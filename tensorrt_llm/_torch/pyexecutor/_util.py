@@ -2748,6 +2748,7 @@ class KvCacheCreator:
         kv_cache_config_override: Optional[KvCacheConfig] = None,
         cold_page_codec_provider: Optional[object] = None,
         remote_donor: Optional["RemoteMemDonor"] = None,
+        draft_gpu_budget_reservation_fn: Optional[Callable[[int], int]] = None,
     ) -> KVCacheManager:
         if getattr(self._llm_args, "enable_locality_domains",
                    False) and self._sparse_attention_config is not None:
@@ -2824,6 +2825,7 @@ class KvCacheCreator:
             layer_specs=draft_specs or unified_layer_specs,
             shared_draft_block_width=shared_draft_block_width,
             remote_donor=remote_donor,
+            draft_gpu_budget_reservation_fn=draft_gpu_budget_reservation_fn,
             **self._unified_draft_cache_kwargs,
         )
 
@@ -4634,11 +4636,16 @@ class KvCacheCreator:
 
         # The early donation goes to the final target, which owns it; a separate draft only waits for it.
         early_donor = None if estimating_kv_cache else self._remote_donor
+        draft_gpu_reservation_fn = (self._build_draft_gpu_reservation_fn(
+            self_kv_cache_config, draft_kv_cache_config)
+                                    if has_separate_one_model_draft
+                                    and not estimating_kv_cache else None)
         kv_cache_manager = self._create_kv_cache_manager(
             estimating_kv_cache,
             kv_cache_config_override=self_kv_cache_config,
             cold_page_codec_provider=cold_page_codec_provider,
             remote_donor=early_donor,
+            draft_gpu_budget_reservation_fn=draft_gpu_reservation_fn,
         )
         if not estimating_kv_cache:
             # The manager owns it now, or the donation it started itself when the estimation was skipped; kept only
@@ -4693,44 +4700,9 @@ class KvCacheCreator:
             resources[ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER] = (
                 compression_manager)
 
-    def _cover_target_tokens_with_draft_budget(
-        self, kv_cache_manager, target_kv_cache_config: KvCacheConfig,
-        draft_kv_cache_config: Optional[KvCacheConfig]
-    ) -> Optional[KvCacheConfig]:
-        """Raise the separate draft pool's GPU budget to cover the target
-        pool's token capacity, bounded by live-request capacity when unpaired.
-
-        An unpaired draft pool has no scheduler-level generation backpressure
-        and never publishes reusable prefix blocks: if live tokens fill the
-        draft pool before the target pool, the draft resize in
-        prepare_resources fails on every rank. The proportional split sizes
-        the draft from the target's cost estimate, which can be slightly below
-        the built target pool's capacity (its fixed cost is an upper bound).
-        For unpaired pools, cap the target token count by the deployment's
-        live-request upper bound (max_batch_size * max_seq_len) so small-batch
-        or short-sequence configs do not over-allocate draft memory to match a
-        large free-memory target pool.
-        """
-        if (draft_kv_cache_config is None
-                or not draft_kv_cache_config.max_gpu_total_bytes
-                or not isinstance(kv_cache_manager, KVCacheManagerV2)
-                or os.environ.get("TLLM_DRAFT_KV_GPU_BUDGET_GIB")):
-            return draft_kv_cache_config
-        draft_cost = self._get_draft_cache_cost(
-            target_kv_cache_config, use_separate_draft_kv_cache=True)
-        if draft_cost is None or draft_cost.slope <= 0:
-            return draft_kv_cache_config
-        # The pool's whole capacity: the upper bound is the largest the C++
-        # clamp's 32-bit argument takes after the manager's extra tokens.
-        upper_bound = 1 << 30
-        target_tokens = int(
-            kv_cache_manager.get_num_available_tokens(
-                token_num_upper_bound=upper_bound))
-        # Hitting upper_bound means no full-attention pool bounded a single
-        # sequence (e.g., an all-SWA target); do not turn that sentinel into
-        # an unbounded draft budget.
-        if target_tokens <= 0 or target_tokens >= upper_bound:
-            return draft_kv_cache_config
+    def _draft_gpu_bytes_for_target_tokens(
+            self, target_tokens: int, draft_cost: CacheCost) -> tuple[int, int]:
+        """Compute ``(tokens_to_cover, needed_gpu_bytes)`` for the separate draft pool."""
         tokens_to_cover = target_tokens
         if (not self._joint_kv_cache_reuse and self._max_batch_size > 0
                 and self._max_seq_len > 0):
@@ -4755,20 +4727,107 @@ class KvCacheCreator:
                     if self._mapping.has_cp_helix() else 1)
         slope_bytes = (draft_cost.slope * tokens_to_cover + cp_scale -
                        1) // cp_scale
-        needed = slope_bytes + draft_cost.intercept
+        return tokens_to_cover, slope_bytes + draft_cost.intercept
+
+    def _build_draft_gpu_reservation_fn(
+        self, target_kv_cache_config: KvCacheConfig,
+        draft_kv_cache_config: Optional[KvCacheConfig]
+    ) -> Optional[Callable[[int], int]]:
+        """Build the target-side callback that reserves extra GPU bytes for the draft pool.
+
+        Passed into target ``KVCacheManagerV2`` construction so the target pool
+        shrinks in place during ``_allocate_cache_pools`` whenever its built
+        token capacity requires more draft GPU bytes than the pre-build split
+        assigned, keeping ``target + draft`` within the combined GPU budget.
+        """
+        if (draft_kv_cache_config is None
+                or not target_kv_cache_config.max_gpu_total_bytes
+                or not draft_kv_cache_config.max_gpu_total_bytes
+                or os.environ.get("TLLM_DRAFT_KV_GPU_BUDGET_GIB")):
+            return None
+        draft_cost = self._get_draft_cache_cost(
+            target_kv_cache_config, use_separate_draft_kv_cache=True)
+        if draft_cost is None or draft_cost.slope <= 0:
+            return None
+        draft_budget = int(draft_kv_cache_config.max_gpu_total_bytes)
+
+        def _reserve_for_draft(target_tokens: int) -> int:
+            _, needed = self._draft_gpu_bytes_for_target_tokens(
+                target_tokens, draft_cost)
+            return max(0, needed - draft_budget)
+
+        return _reserve_for_draft
+
+    def _cover_target_tokens_with_draft_budget(
+        self, kv_cache_manager, target_kv_cache_config: KvCacheConfig,
+        draft_kv_cache_config: Optional[KvCacheConfig]
+    ) -> Optional[KvCacheConfig]:
+        """Transfer freed GPU budget from target to draft to cover target's token capacity.
+
+        An unpaired draft pool has no scheduler-level generation backpressure
+        and never publishes reusable prefix blocks: if live tokens fill the
+        draft pool before the target pool, the draft resize in
+        prepare_resources fails on every rank. Target construction shrinks the
+        target GPU pool in place via ``_build_draft_gpu_reservation_fn`` so
+        raising the draft budget here stays within the combined
+        ``target + draft`` GPU budget. For unpaired pools, cap the target token
+        count by the deployment's live-request upper bound
+        (``max_batch_size * max_seq_len``) so small-batch or short-sequence
+        configs do not over-allocate draft memory.
+        """
+        if (draft_kv_cache_config is None
+                or not draft_kv_cache_config.max_gpu_total_bytes
+                or not isinstance(kv_cache_manager, KVCacheManagerV2)
+                or os.environ.get("TLLM_DRAFT_KV_GPU_BUDGET_GIB")):
+            return draft_kv_cache_config
+        draft_cost = self._get_draft_cache_cost(
+            target_kv_cache_config, use_separate_draft_kv_cache=True)
+        if draft_cost is None or draft_cost.slope <= 0:
+            return draft_kv_cache_config
+        # The pool's whole capacity: the upper bound is the largest the C++
+        # clamp's 32-bit argument takes after the manager's extra tokens.
+        upper_bound = 1 << 30
+        target_tokens = int(
+            kv_cache_manager.get_num_available_tokens(
+                token_num_upper_bound=upper_bound))
+        # Hitting upper_bound means no full-attention pool bounded a single
+        # sequence (e.g., an all-SWA target); do not turn that sentinel into
+        # an unbounded draft budget.
+        if target_tokens <= 0 or target_tokens >= upper_bound:
+            return draft_kv_cache_config
+        tokens_to_cover, needed = self._draft_gpu_bytes_for_target_tokens(
+            target_tokens, draft_cost)
         budget = int(draft_kv_cache_config.max_gpu_total_bytes)
         if needed <= budget:
             return draft_kv_cache_config
+        raised = needed
+        if target_kv_cache_config.max_gpu_total_bytes:
+            total_budget = int(
+                target_kv_cache_config.max_gpu_total_bytes) + budget
+            target_used = int(kv_cache_manager.get_gpu_cache_bytes())
+            available_for_draft = max(budget, total_budget - target_used)
+            if needed > available_for_draft:
+                logger.warning(
+                    f"Target KV cache kept {target_used / GB:.3f} GiB of the "
+                    f"{total_budget / GB:.3f} GiB combined GPU budget; capping "
+                    f"draft KV budget at {available_for_draft / GB:.3f} GiB "
+                    f"(needed {needed / GB:.3f} GiB to cover {tokens_to_cover} "
+                    f"tokens).")
+                raised = available_for_draft
+        if raised <= budget:
+            return draft_kv_cache_config
+        cp_scale = (self._mapping.cp_size
+                    if self._mapping.has_cp_helix() else 1)
         per_token_str = (str(draft_cost.slope //
                              cp_scale) if draft_cost.slope % cp_scale == 0 else
                          f"{draft_cost.slope / cp_scale:.2f}")
         logger.info(
             f"Raising the draft KV cache GPU budget from {budget / GB:.3f} "
-            f"GiB to {needed / GB:.3f} GiB to cover {tokens_to_cover} tokens "
+            f"GiB to {raised / GB:.3f} GiB to cover {tokens_to_cover} tokens "
             f"(target pool capacity {target_tokens}, {per_token_str} "
             f"bytes/token + {draft_cost.intercept} bytes fixed cost).")
         return draft_kv_cache_config.model_copy(
-            update={"max_gpu_total_bytes": int(needed)})
+            update={"max_gpu_total_bytes": int(raised)})
 
     def _build_secondary_managers(
         self, has_separate_one_model_draft: bool, original_max_seq_len: int,
@@ -4971,6 +5030,7 @@ def _create_kv_cache_manager(
         shared_draft_block_width: Optional[int] = None,
         remote_donor: Optional["RemoteMemDonor"] = None,
         gen_preemption_headroom: int = 0,
+        draft_gpu_budget_reservation_fn: Optional[Callable[[int], int]] = None,
         **draft_cache_kwargs) -> KVCacheManager:
     """
     Args:
@@ -5147,6 +5207,9 @@ def _create_kv_cache_manager(
         manager_extra_kwargs[
             "shared_draft_block_width"] = shared_draft_block_width
         manager_extra_kwargs["remote_donor"] = remote_donor
+        if draft_gpu_budget_reservation_fn is not None:
+            manager_extra_kwargs[
+                "draft_gpu_budget_reservation_fn"] = draft_gpu_budget_reservation_fn
         manager_extra_kwargs.update(draft_cache_kwargs)
         # Vocab size also enables multimodal event decoding and its per-block
         # digest scan. Leave it unset for text-only engines. Without an engine

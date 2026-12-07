@@ -1636,6 +1636,142 @@ def test_external_cache_reservation_handles_native_minimum_and_rounding(
         assert not pool.shutdown_called
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "min_quota,external_bytes,extra_limit,expect_error",
+    [
+        (512 << 20, 0, 0, False),
+        # Native minimum blocks full transfer: shrinks to min_quota without failing.
+        ((20 << 30) - (16 << 20), 0, 0, False),
+        # Shrinks to min_quota where external fits, but cannot free full draft delta.
+        ((20 << 30) - (16 << 20), 16 << 20, 0, False),
+        # Native minimum blocks any shrink, yet initial quota + external already fits limit.
+        (20 << 30, 16 << 20, 16 << 20, False),
+        # External storage alone exceeds the budget even at native minimum: still raises.
+        (20 << 30, 128 << 20, 0, True),
+    ],
+    ids=[
+        "converges-fixed-point",
+        "hits-min-quota",
+        "shrinks-to-min-quota-fitting-external",
+        "no-shrink-initial-fits-external",
+        "external-oom",
+    ],
+)
+def test_draft_budget_reservation_shrinks_target_pool_in_place(
+    monkeypatch, min_quota: int, external_bytes: int, extra_limit: int, expect_error: bool
+):
+    from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as module
+
+    target_budget = 20 << 30  # 20 GiB
+    byte_limit = target_budget + extra_limit
+    granularity = 16 << 20  # 16 MiB
+    target_slope = 25_000
+    draft_slope = 2_317
+    draft_budget = 1_710 << 20
+    # Model target holding ~879k tokens at 20 GiB (overshooting draft_budget well past 16 MiB).
+    bonus_tokens = 20_000
+
+    class Pool:
+        quota = target_budget
+        resize_calls = 0
+        shutdown_called = False
+
+        def get_quota(self, level):
+            return self.quota
+
+        def clamp_max_seq_len_for_mem(self, batch_size, upper_bound):
+            return min(upper_bound, self.quota // target_slope + bonus_tokens)
+
+        def resize(self, level, quota):
+            self.resize_calls += 1
+            rounded = (quota + granularity - 1) // granularity * granularity
+            if rounded < min_quota:
+                return False
+            self.quota = rounded
+            return True
+
+        def shutdown(self):
+            self.shutdown_called = True
+
+    manager = object.__new__(KVCacheManagerV2)
+    manager._get_external_cache_bytes = lambda cache: external_bytes
+    manager._draft_gpu_budget_reservation_fn = lambda tokens: max(
+        0, tokens * draft_slope - draft_budget
+    )
+    pool = Pool()
+    monkeypatch.setattr(module, "KVCacheManagerPy", lambda *args, **kwargs: pool)
+    config = KVCacheManagerConfig(
+        tokens_per_block=32, layers=[], cache_tiers=[GpuCacheTierConfig(quota=target_budget)]
+    )
+
+    if expect_error:
+        with pytest.raises(ValueError, match="external cache storage"):
+            manager._allocate_cache_pools(
+                config,
+                event_manager=None,
+                cold_page_codec=None,
+                max_gpu_total_bytes=byte_limit,
+            )
+        assert pool.shutdown_called
+        return
+
+    manager._allocate_cache_pools(
+        config,
+        event_manager=None,
+        cold_page_codec=None,
+        max_gpu_total_bytes=byte_limit,
+    )
+    assert not pool.shutdown_called
+    assert pool.quota + external_bytes <= byte_limit
+    if min_quota == (512 << 20):
+        # Fixed point reached: target + draft_needed <= target_budget + draft_budget.
+        assert pool.resize_calls <= 20
+        final_tokens = pool.clamp_max_seq_len_for_mem(1, 1 << 30)
+        draft_needed = final_tokens * draft_slope
+        assert pool.quota + draft_needed <= byte_limit + draft_budget
+        assert pool.quota < target_budget
+    else:
+        assert pool.quota == min_quota
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("tokens", [0, 1 << 30, 500_000], ids=["empty", "unbounded-swa", "covered"])
+def test_draft_budget_reservation_skips_resize_when_unneeded(monkeypatch, tokens: int):
+    from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as module
+
+    target_budget = 20 << 30
+    draft_budget = 1_710 << 20
+    draft_slope = 2_317
+
+    class Pool:
+        quota = target_budget
+        resize_calls = 0
+
+        def get_quota(self, level):
+            return self.quota
+
+        def clamp_max_seq_len_for_mem(self, batch_size, upper_bound):
+            return min(upper_bound, tokens)
+
+        def resize(self, level, quota):
+            self.resize_calls += 1
+            return True
+
+    manager = object.__new__(KVCacheManagerV2)
+    manager._draft_gpu_budget_reservation_fn = lambda t: max(0, t * draft_slope - draft_budget)
+    pool = Pool()
+    monkeypatch.setattr(module, "KVCacheManagerPy", lambda *args, **kwargs: pool)
+    config = KVCacheManagerConfig(
+        tokens_per_block=32, layers=[], cache_tiers=[GpuCacheTierConfig(quota=target_budget)]
+    )
+
+    manager._allocate_cache_pools(
+        config, event_manager=None, cold_page_codec=None, max_gpu_total_bytes=target_budget
+    )
+    assert pool.resize_calls == 0
+
+
 @pytest.mark.parametrize("manager_cls", [KimiK3HybridCacheManager, Glm5NextCacheManager])
 @pytest.mark.parametrize("stochastic_rounding", [False, True])
 @pytest.mark.parametrize("replay", [False, True])

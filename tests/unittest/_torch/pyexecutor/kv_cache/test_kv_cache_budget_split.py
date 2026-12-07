@@ -36,7 +36,7 @@ from tensorrt_llm._torch.pyexecutor._util import (
 from tensorrt_llm._torch.pyexecutor.config_utils import uses_vswa_kv_cache_layout
 from tensorrt_llm._torch.pyexecutor.kv_cache import remote_donor
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
+from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
 from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm.llmapi.llm_args import (
     DFlashDecodingConfig,
@@ -801,12 +801,14 @@ def test_helix_attention_dp_draft_cost_uses_the_drafter_shard(mocker):
 
 class TestDraftBudgetCoversTheTargetPool:
     """The scheduler admits on the target pool, so the separate draft pool must hold every token
-    the built target pool holds, also when the target holds more than its cost model predicted."""
+    the built target pool holds while shrinking the target pool in place so target + draft stays
+    within the combined GPU budget."""
 
     @staticmethod
-    def _target(tokens: int) -> Mock:
+    def _target(tokens: int, *, gpu_bytes: int = 0) -> Mock:
         target = Mock(spec=KVCacheManagerV2)
         target.get_num_available_tokens.return_value = tokens
+        target.get_gpu_cache_bytes.return_value = gpu_bytes
         return target
 
     def test_the_draft_budget_rises_to_the_target_capacity(self) -> None:
@@ -815,11 +817,39 @@ class TestDraftBudgetCoversTheTargetPool:
         c._max_seq_len = 262_144
         c._get_draft_cache_cost = Mock(return_value=CacheCost(slope=2317, intercept=4745216))
         draft = KvCacheConfig(max_gpu_total_bytes=2317 * 792_574 + 4745216)
-        grown = c._cover_target_tokens_with_draft_budget(
-            self._target(804_446), c._kv_cache_config, draft
+        needed = 2317 * 804_446 + 4745216
+        delta = needed - draft.max_gpu_total_bytes
+        # Target already freed `delta` during _allocate_cache_pools.
+        target = self._target(804_446, gpu_bytes=10 * GB - delta)
+        grown = c._cover_target_tokens_with_draft_budget(target, c._kv_cache_config, draft)
+        assert grown.max_gpu_total_bytes == needed
+        assert (
+            target.get_gpu_cache_bytes() + grown.max_gpu_total_bytes
+            == 10 * GB + draft.max_gpu_total_bytes
         )
-        assert grown.max_gpu_total_bytes == 2317 * 804_446 + 4745216
         assert draft.max_gpu_total_bytes == 2317 * 792_574 + 4745216, "input not mutated"
+
+    def test_the_draft_budget_never_exceeds_combined_budget_when_target_at_minimum(self) -> None:
+        """If target hit its native minimum and freed only part (or none) of the delta,
+        draft receives only what target freed so target + draft <= total_budget."""
+        target_budget = 10 * GB
+        c = _make_creator(max_gpu_total_bytes=target_budget)
+        c._max_batch_size = 64
+        c._max_seq_len = 262_144
+        c._get_draft_cache_cost = Mock(return_value=CacheCost(slope=2317, intercept=4745216))
+        draft = KvCacheConfig(max_gpu_total_bytes=2317 * 792_574 + 4745216)
+        freed = 10 * 1024 * 1024  # 10 MiB freed out of ~27 MiB needed
+        target = self._target(804_446, gpu_bytes=target_budget - freed)
+        grown = c._cover_target_tokens_with_draft_budget(target, c._kv_cache_config, draft)
+        assert grown.max_gpu_total_bytes == draft.max_gpu_total_bytes + freed
+        assert target.get_gpu_cache_bytes() + grown.max_gpu_total_bytes == (
+            target_budget + draft.max_gpu_total_bytes
+        )
+
+        # Target could not shrink at all: draft stays unchanged.
+        unshrunk = self._target(804_446, gpu_bytes=target_budget)
+        kept = c._cover_target_tokens_with_draft_budget(unshrunk, c._kv_cache_config, draft)
+        assert kept is draft
 
     @pytest.mark.parametrize("cap", [None, "1.5"], ids=["covered", "user-cap"])
     def test_the_draft_budget_is_kept(self, cap, monkeypatch) -> None:
@@ -835,6 +865,8 @@ class TestDraftBudgetCoversTheTargetPool:
             self._target(tokens), c._kv_cache_config, draft
         )
         assert kept is draft
+        if cap is not None:
+            assert c._build_draft_gpu_reservation_fn(c._kv_cache_config, draft) is None
 
     @pytest.mark.parametrize("joint_reuse", [False, True], ids=["unpaired", "paired"])
     def test_unpaired_draft_caps_cover_at_live_request_capacity(self, joint_reuse: bool) -> None:
@@ -847,12 +879,16 @@ class TestDraftBudgetCoversTheTargetPool:
         c._get_draft_cache_cost = Mock(return_value=CacheCost(slope=2317, intercept=0))
         # Current budget covers 40k tokens (> 4 * 8192 = 32,768), far below target's 800k.
         draft = KvCacheConfig(max_gpu_total_bytes=2317 * 40_000)
-        result = c._cover_target_tokens_with_draft_budget(
-            self._target(800_000), c._kv_cache_config, draft
-        )
+        reserve_fn = c._build_draft_gpu_reservation_fn(c._kv_cache_config, draft)
+        assert reserve_fn is not None
+        extra = reserve_fn(800_000)
+        target = self._target(800_000, gpu_bytes=10 * GB - extra)
+        result = c._cover_target_tokens_with_draft_budget(target, c._kv_cache_config, draft)
         if joint_reuse:
+            assert extra == 2317 * (800_000 - 40_000)
             assert result.max_gpu_total_bytes == 2317 * 800_000
         else:
+            assert extra == 0
             assert result is draft
 
     def test_helix_cp_does_not_double_scale_draft_slope(self) -> None:
@@ -870,9 +906,13 @@ class TestDraftBudgetCoversTheTargetPool:
         # _get_draft_cache_cost multiplies the drafter's per-global-token slope by cp_size.
         c._get_draft_cache_cost = Mock(return_value=CacheCost(slope=cp * 2317, intercept=4745216))
         draft = KvCacheConfig(max_gpu_total_bytes=2317 * 792_574 + 4745216)
+        reserve_fn = c._build_draft_gpu_reservation_fn(c._kv_cache_config, draft)
+        assert reserve_fn is not None
+        extra = reserve_fn(804_446)
+        assert extra == 2317 * (804_446 - 792_574)
         # get_num_available_tokens returns global ledger tokens under Helix.
         grown = c._cover_target_tokens_with_draft_budget(
-            self._target(804_446), c._kv_cache_config, draft
+            self._target(804_446, gpu_bytes=10 * GB - extra), c._kv_cache_config, draft
         )
         assert grown.max_gpu_total_bytes == 2317 * 804_446 + 4745216
 
@@ -905,11 +945,12 @@ class TestDraftBudgetCoversTheTargetPool:
         c._get_draft_cache_cost.assert_not_called()
 
     @pytest.mark.parametrize("estimating", [False, True], ids=["build", "estimation"])
-    def test_build_managers_applies_raised_draft_budget_only_on_real_build(
+    def test_build_managers_transfers_budget_from_target_to_draft_only_on_real_build(
         self, estimating: bool
     ) -> None:
+        total_gpu = 10 * GB
         c = _make_creator(
-            max_gpu_total_bytes=10 * GB,
+            max_gpu_total_bytes=total_gpu,
             total_kv_per_token=100,
             target_kv_per_token=80,
         )
@@ -918,21 +959,38 @@ class TestDraftBudgetCoversTheTargetPool:
         c._fp8_ctx_mla_kv_len_cap = None
         c._model_engine.model.model_config.is_encoder_decoder = False
         c._needs_gpu_kv_cache_budget_split = Mock(return_value=True)
-        # Split gives draft 20% of 10 GiB = 2 GiB (107,374,182 tokens at slope=20).
-        # Built target holds more tokens than the split predicted.
+        # Split gives target 8 GiB, draft 2 GiB (107,374,182 tokens at slope=20).
+        # Target's built capacity exceeds the split prediction; target shrinks
+        # in place via draft_gpu_budget_reservation_fn to conserve total_gpu.
         target_tokens = 120_000_000
-        c._create_kv_cache_manager = Mock(return_value=self._target(target_tokens))
+
+        def fake_create_target(
+            _estimating, *, kv_cache_config_override, draft_gpu_budget_reservation_fn, **_kwargs
+        ):
+            target_bytes = kv_cache_config_override.max_gpu_total_bytes
+            if draft_gpu_budget_reservation_fn is not None:
+                extra = draft_gpu_budget_reservation_fn(target_tokens)
+                target_bytes -= extra
+            return self._target(target_tokens, gpu_bytes=target_bytes)
+
+        c._create_kv_cache_manager = Mock(side_effect=fake_create_target)
         c._create_one_model_draft_kv_cache_manager = Mock(return_value=Mock())
 
-        c.build_managers({}, estimating_kv_cache=estimating)
+        resources = {}
+        c.build_managers(resources, estimating_kv_cache=estimating)
 
+        target_call_kwargs = c._create_kv_cache_manager.call_args.kwargs
         draft_cfg = c._create_one_model_draft_kv_cache_manager.call_args.kwargs[
             "kv_cache_config_override"
         ]
         if estimating:
-            assert draft_cfg.max_gpu_total_bytes == 10 * GB
+            assert target_call_kwargs["draft_gpu_budget_reservation_fn"] is None
+            assert draft_cfg.max_gpu_total_bytes == total_gpu
         else:
+            assert target_call_kwargs["draft_gpu_budget_reservation_fn"] is not None
             assert draft_cfg.max_gpu_total_bytes == 20 * target_tokens
+            target_mgr = resources[ResourceManagerType.KV_CACHE_MANAGER]
+            assert target_mgr.get_gpu_cache_bytes() + draft_cfg.max_gpu_total_bytes == total_gpu
 
 
 class TestSplitHostCacheBudgetForDraft:

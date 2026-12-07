@@ -2406,6 +2406,12 @@ class KVCacheManagerV2(BaseResourceManager):
     inforward_snapshot_rows: int = 0
     # Block width of a drafter whose layers share this manager, else 0.
     _shared_draft_block_width: int = 0
+    num_extra_kv_tokens: int = 0
+    _gpu_max_tokens: Optional[int] = None
+    # Optional callback (target_tokens -> extra GPU bytes needed above the
+    # pre-split draft budget) used during pool allocation to shrink this target
+    # pool in place so target + separate draft stay within the combined budget.
+    _draft_gpu_budget_reservation_fn: Optional[Callable[[int], int]] = None
     # Deferred KvCache closes of finished generation-only requests (enable_deferred_close);
     # __init__ gives each instance its own queue.
     _defer_close_enabled: bool = False
@@ -2591,6 +2597,7 @@ class KVCacheManagerV2(BaseResourceManager):
         shared_draft_block_width: Optional[int] = None,
         remote_donor: Optional["RemoteMemDonor"] = None,
         gen_preemption_headroom: int = 0,
+        draft_gpu_budget_reservation_fn: Optional[Callable[[int], int]] = None,
         **kwargs,
     ) -> None:
         # A donation started before this manager (remote_donor.start_donation) is owned from here and closed by
@@ -2600,6 +2607,7 @@ class KVCacheManagerV2(BaseResourceManager):
             self._remote_donor = remote_donor
             if remote_config is not None and remote_config.donor is not None:
                 self._planned_donation = remote_config
+            self._draft_gpu_budget_reservation_fn = draft_gpu_budget_reservation_fn
         self.mapping = mapping
         self.gen_preemption_headroom = gen_preemption_headroom
         self.dtype = dtype
@@ -3476,6 +3484,12 @@ class KVCacheManagerV2(BaseResourceManager):
             or kv_cache_config.remote_cache_config is not None
             or (self._has_cp_helix and not is_disagg)
         )
+        # Defensive cap for get_num_available_tokens: when host cache is
+        # enabled, clamp_max_seq_len_for_mem may return a value that spans
+        # both GPU and host tiers.  Storing the explicit max_tokens (if set)
+        # lets us cap the result to GPU-only capacity before pool sizing and
+        # for callers like CUDA graph warmup.
+        self._gpu_max_tokens = kv_cache_config.max_tokens
         if not sync_init_status:
             try:
                 candidate = self._allocate_cache_pools(
@@ -3519,7 +3533,10 @@ class KVCacheManagerV2(BaseResourceManager):
         assert candidate is not None
         if host_tier_numa_node is not None:
             logger.info(f"KV cache manager v2 host tier bound to NUMA node {host_tier_numa_node}")
-        if self._get_external_cache_bytes(candidate):
+        if self._get_external_cache_bytes(candidate) or (
+            self._draft_gpu_budget_reservation_fn is not None
+            and candidate.get_quota(GPU_LEVEL) < config.cache_tiers[0].quota
+        ):
             config = replace(
                 config,
                 cache_tiers=[
@@ -3634,15 +3651,6 @@ class KVCacheManagerV2(BaseResourceManager):
         self._keep_growth_block = False
         # Per request, the slots kept above the rewound capacity; the next update gives them back.
         self._kept_growth_slack: dict[int, int] = {}
-        # Defensive cap for get_num_available_tokens: when host cache is
-        # enabled, clamp_max_seq_len_for_mem may return a value that spans
-        # both GPU and host tiers.  Storing the explicit max_tokens (if set)
-        # lets us cap the result to GPU-only capacity so callers like CUDA
-        # graph warmup don't over-allocate beyond the GPU pool.
-        # None when max_tokens is not explicitly configured — other config
-        # paths (max_gpu_total_bytes, free_gpu_memory_fraction) are already
-        # bounded by the GPU quota passed to GpuCacheTierConfig.
-        self._gpu_max_tokens = kv_cache_config.max_tokens
 
         max_num_tokens = self.get_num_available_tokens(token_num_upper_bound=max_seq_len)
 
@@ -5259,35 +5267,49 @@ class KVCacheManagerV2(BaseResourceManager):
         """Return GPU storage owned outside the native pools for this capacity."""
         return 0
 
-    def _allocate_cache_pools(
-        self,
-        config: KVCacheManagerConfigPy,
-        *,
-        event_manager,
-        cold_page_codec,
-        max_gpu_total_bytes: int | None = None,
-    ) -> KVCacheManagerPy:
-        """Fit native pools and external storage within the physical GPU budget."""
-        cache = KVCacheManagerPy(
-            config, event_manager=event_manager, cold_page_codec=cold_page_codec
-        )
-        external_bytes = self._get_external_cache_bytes(cache)
-        # A token limit sizes the native pools; their minimum slots and allocation
-        # granularity can exceed that logical size. Only a byte limit caps the
-        # combined physical allocation, including model-owned scratch.
-        if not external_bytes or not max_gpu_total_bytes:
-            return cache
-        native_bytes = cache.get_quota(GPU_LEVEL)
-        if native_bytes + external_bytes <= max_gpu_total_bytes:
-            return cache
+    def get_gpu_cache_bytes(self) -> int:
+        """Return physical GPU bytes held by native pools plus external storage."""
+        return int(self.impl.get_quota(GPU_LEVEL)) + int(self._get_external_cache_bytes(self.impl))
 
+    def _get_draft_budget_reservation_bytes(self, cache: KVCacheManagerPy) -> int:
+        """Return extra GPU bytes to carve out of this pool for a separate draft pool."""
+        if self._draft_gpu_budget_reservation_fn is None:
+            return 0
+        # The pool's whole capacity: largest 32-bit clamp bound after extra tokens.
+        upper_bound = 1 << 30
+        target_tokens = int(
+            self._get_num_available_tokens_for_impl(cache, token_num_upper_bound=upper_bound)
+        )
+        if target_tokens <= 0 or target_tokens >= upper_bound:
+            return 0
+        return max(0, int(self._draft_gpu_budget_reservation_fn(target_tokens)))
+
+    @staticmethod
+    def _search_gpu_quota(
+        cache: KVCacheManagerPy,
+        *,
+        upper_quota: int,
+        max_gpu_total_bytes: int,
+        hard_extra_fn: Callable[[KVCacheManagerPy], int],
+        soft_extra_fn: Optional[Callable[[KVCacheManagerPy], int]] = None,
+    ) -> Optional[int]:
+        """Binary-search GPU_LEVEL quota to fit native + hard_extra + soft_extra.
+
+        Returns the largest feasible quota fitting both hard and soft extra
+        bytes, or ``None`` if no such quota exists. When ``None`` is returned,
+        leaves ``cache`` at the smallest resized quota that still fits
+        ``hard_extra_fn`` (if any) so soft reservations keep as much headroom
+        as the native minimum allows.
+        """
+        native_bytes = cache.get_quota(GPU_LEVEL)
+        total_extra = hard_extra_fn(cache) + (soft_extra_fn(cache) if soft_extra_fn else 0)
         lower_quota = 0
-        upper_quota = config.cache_tiers[0].quota
         pool_quota = min(
             upper_quota - 1,
-            native_bytes * max_gpu_total_bytes // (native_bytes + external_bytes),
+            native_bytes * max_gpu_total_bytes // (native_bytes + total_extra),
         )
         best_quota = None
+        min_hard_fit_quota = None
         resized_quota = None
         while lower_quota < pool_quota < upper_quota:
             if not cache.resize(GPU_LEVEL, pool_quota):
@@ -5301,8 +5323,13 @@ class KVCacheManagerV2(BaseResourceManager):
                     upper_quota = pool_quota
             else:
                 resized_quota = pool_quota
-                external_bytes = self._get_external_cache_bytes(cache)
-                if cache.get_quota(GPU_LEVEL) + external_bytes <= max_gpu_total_bytes:
+                hard_extra = hard_extra_fn(cache)
+                soft_extra = soft_extra_fn(cache) if soft_extra_fn else 0
+                cur_quota = cache.get_quota(GPU_LEVEL)
+                if cur_quota + hard_extra <= max_gpu_total_bytes:
+                    if min_hard_fit_quota is None or pool_quota < min_hard_fit_quota:
+                        min_hard_fit_quota = pool_quota
+                if cur_quota + hard_extra + soft_extra <= max_gpu_total_bytes:
                     best_quota = lower_quota = pool_quota
                 else:
                     upper_quota = pool_quota
@@ -5313,9 +5340,88 @@ class KVCacheManagerV2(BaseResourceManager):
         if best_quota is not None and (
             resized_quota == best_quota or cache.resize(GPU_LEVEL, best_quota)
         ):
+            hard_extra = hard_extra_fn(cache)
+            soft_extra = soft_extra_fn(cache) if soft_extra_fn else 0
+            if cache.get_quota(GPU_LEVEL) + hard_extra + soft_extra <= max_gpu_total_bytes:
+                return best_quota
+        if min_hard_fit_quota is not None and resized_quota != min_hard_fit_quota:
+            cache.resize(GPU_LEVEL, min_hard_fit_quota)
+        return None
+
+    def _allocate_cache_pools(
+        self,
+        config: KVCacheManagerConfigPy,
+        *,
+        event_manager,
+        cold_page_codec,
+        max_gpu_total_bytes: int | None = None,
+    ) -> KVCacheManagerPy:
+        """Fit native pools, external storage, and draft reservation within GPU budget."""
+        cache = KVCacheManagerPy(
+            config, event_manager=event_manager, cold_page_codec=cold_page_codec
+        )
+        external_bytes = self._get_external_cache_bytes(cache)
+        draft_extra = self._get_draft_budget_reservation_bytes(cache)
+        # A token limit sizes the native pools; their minimum slots and allocation
+        # granularity can exceed that logical size. Only a byte limit caps the
+        # combined physical allocation, including model-owned scratch and any
+        # bytes carved out for a separate draft pool.
+        if (not external_bytes and not draft_extra) or not max_gpu_total_bytes:
+            return cache
+        native_bytes = cache.get_quota(GPU_LEVEL)
+        if native_bytes + external_bytes + draft_extra <= max_gpu_total_bytes:
+            return cache
+
+        upper_quota = config.cache_tiers[0].quota
+        best_quota = self._search_gpu_quota(
+            cache,
+            upper_quota=upper_quota,
+            max_gpu_total_bytes=max_gpu_total_bytes,
+            hard_extra_fn=self._get_external_cache_bytes,
+            soft_extra_fn=self._get_draft_budget_reservation_bytes if draft_extra else None,
+        )
+        if best_quota is not None:
+            return cache
+
+        if draft_extra:
+            # Target hit its native minimum before freeing the full draft
+            # transfer. Keep the smallest feasible quota (or the initial quota
+            # if no shrink succeeded) whenever it satisfies external storage.
             external_bytes = self._get_external_cache_bytes(cache)
             if cache.get_quota(GPU_LEVEL) + external_bytes <= max_gpu_total_bytes:
+                logger.warning(
+                    "Target KV cache reached its minimum GPU quota (%d bytes) within "
+                    "its %d-byte share while reserving extra bytes for the separate "
+                    "draft pool.",
+                    cache.get_quota(GPU_LEVEL),
+                    max_gpu_total_bytes,
+                )
                 return cache
+            if not external_bytes:
+                logger.warning(
+                    "Target KV cache could not shrink below %d bytes to reserve %d "
+                    "extra bytes for the separate draft pool.",
+                    cache.get_quota(GPU_LEVEL),
+                    draft_extra,
+                )
+                return cache
+            # Fall back to fitting hard external storage alone before failing.
+            hard_best = self._search_gpu_quota(
+                cache,
+                upper_quota=upper_quota,
+                max_gpu_total_bytes=max_gpu_total_bytes,
+                hard_extra_fn=self._get_external_cache_bytes,
+            )
+            if hard_best is not None:
+                logger.warning(
+                    "Target KV cache fit external cache storage (%d bytes) at %d bytes "
+                    "but could not shrink further for the separate draft pool.",
+                    self._get_external_cache_bytes(cache),
+                    cache.get_quota(GPU_LEVEL),
+                )
+                return cache
+
+        external_bytes = self._get_external_cache_bytes(cache)
         cache.shutdown()
         raise ValueError(
             "The GPU cache quota cannot accommodate native pools and "
@@ -6776,6 +6882,28 @@ class KVCacheManagerV2(BaseResourceManager):
         )
         return locality_domain_id
 
+    def _get_num_available_tokens_for_impl(
+        self,
+        impl: KVCacheManagerPy,
+        *,
+        token_num_upper_bound: int,
+        batch_size: int = 1,
+        max_num_draft_tokens: int = 0,
+    ) -> int:
+        extra_tokens = self._kv_alloc_extra_tokens + max_num_draft_tokens
+        # Token num upper bound is the maximum number of tokens that can be allocated in the kv cache manager.
+        # We need to add extra tokens to the token num upper bound to account for the extra tokens.
+        clamped = (
+            impl.clamp_max_seq_len_for_mem(batch_size, token_num_upper_bound + extra_tokens)
+            - extra_tokens
+        )
+        # clamp_max_seq_len_for_mem considers all tiers (GPU + host).  When
+        # max_tokens is explicitly set, cap by GPU-only capacity so callers
+        # (e.g. CUDA graph warmup) don't exceed the GPU pool.
+        if self._gpu_max_tokens is not None:
+            clamped = min(clamped, self._gpu_max_tokens - extra_tokens)
+        return clamped
+
     def get_num_available_tokens(
         self, *, token_num_upper_bound: int, batch_size: int = 1, max_num_draft_tokens: int = 0
     ) -> int:
@@ -6790,19 +6918,12 @@ class KVCacheManagerV2(BaseResourceManager):
         replicates all tokens on every rank, so both bounds constrain the
         same request-length variable.
         """
-        extra_tokens = self._kv_alloc_extra_tokens + max_num_draft_tokens
-        # Token num upper bound is the maximum number of tokens that can be allocated in the kv cache manager.
-        # We need to add extra tokens to the token num upper bound to account for the extra tokens.
-        clamped = (
-            self.impl.clamp_max_seq_len_for_mem(batch_size, token_num_upper_bound + extra_tokens)
-            - extra_tokens
+        return self._get_num_available_tokens_for_impl(
+            self.impl,
+            token_num_upper_bound=token_num_upper_bound,
+            batch_size=batch_size,
+            max_num_draft_tokens=max_num_draft_tokens,
         )
-        # clamp_max_seq_len_for_mem considers all tiers (GPU + host).  When
-        # max_tokens is explicitly set, cap by GPU-only capacity so callers
-        # (e.g. CUDA graph warmup) don't exceed the GPU pool.
-        if self._gpu_max_tokens is not None:
-            clamped = min(clamped, self._gpu_max_tokens - extra_tokens)
-        return clamped
 
     def get_num_free_blocks(self) -> int:
         """Estimate warmup block capacity when only permanent reservations remain.
