@@ -92,6 +92,7 @@ RECIPE_MODULES: Mapping[str, str] = {
     "beam_thop_attention": "v2_beam_attention",
     "mistral_large4_sparse_mla_decode": "v2_mistral_large4_attention",
     "kimi_k31_sparse_decode": "v2_kimi_k31_attention",
+    "deepseek_v41_sparse_decode": "v2_deepseek_v41_attention",
 }
 
 _RECIPES: dict[str, SubgraphRecipe] = {}

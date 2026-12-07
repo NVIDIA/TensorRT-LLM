@@ -142,6 +142,7 @@ FP4_MODEL_GEOMETRIES = {
     "kimi_k3_1_pro": bench_moe_geometry("kimi_k3_1_pro"),
     "glm_5_3_flash": bench_moe_geometry("glm_5_3_flash"),
     "minimax_m3_1_flash": bench_moe_geometry("minimax_m3_1_flash"),
+    "reflection_beam": bench_moe_geometry("reflection_beam"),
     "inkling_2_small": bench_moe_geometry("inkling_2_small"),
 }
 
