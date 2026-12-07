@@ -261,7 +261,9 @@ def _fused_gather_two_level_gen_kernel(
                                 dst_u32 + NOPE_U32 + r_u32,
                                 tl.load(src0_u32 + NOPE_U32 + r_u32),
                             )
-                    tl.store(out_idx_ptr, pair)
+                        tl.store(out_idx_ptr, pair)
+                    else:
+                        tl.store(out_idx_ptr, -1)
                 else:
                     if HAS_LEVEL1:
                         slot1 = tl.load(
@@ -297,7 +299,9 @@ def _fused_gather_two_level_gen_kernel(
                                         scratch_u32_ptr + pair.to(tl.int64) * ROW_U32 + NOPE_U32
                                     )
                                     tl.store(dst_u32 + r_u32, tl.load(rope_src + r_u32))
-                            tl.store(out_idx_ptr, pair)
+                                tl.store(out_idx_ptr, pair)
+                            else:
+                                tl.store(out_idx_ptr, -1)
                         else:
                             tl.store(out_idx_ptr, -1)
                     else:
