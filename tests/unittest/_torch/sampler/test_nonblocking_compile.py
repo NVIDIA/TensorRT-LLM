@@ -529,7 +529,8 @@ def test_out_of_memory_while_cloning_runs_eagerly(enabled, gated, monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_out_of_memory_after_a_partial_clone_frees_it(enabled, gated, monkeypatch):
+@pytest.mark.parametrize("keywords", [False, True], ids=["positional", "keyword"])
+def test_out_of_memory_after_a_partial_clone_frees_it(enabled, gated, monkeypatch, keywords):
     backend = gated()
     backend.release.set()
     f = _make(backend, _sum3)
@@ -557,7 +558,9 @@ def test_out_of_memory_after_a_partial_clone_frees_it(enabled, gated, monkeypatc
     monkeypatch.setattr(nbc, "_release_clone_bytes", release_after_free)
     monkeypatch.setattr(f, "_eager", eager_after_release)
 
-    torch.testing.assert_close(f(x, y, z), _sum3(x, y, z))
+    # With keywords the positional clone is complete when cloning a keyword fails.
+    result = f(x, b=y, c=z) if keywords else f(x, y, z)
+    torch.testing.assert_close(result, _sum3(x, y, z))
     assert seen == [("release", True), ("eager", True, 0)]
 
 
