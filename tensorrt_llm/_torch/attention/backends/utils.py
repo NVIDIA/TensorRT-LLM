@@ -361,7 +361,9 @@ def log_attention_failure_context(backend_name: str, layer_idx: Optional[int],
         if block_offsets is not None:
             parts.append(
                 f"kv_cache_block_offsets_shape={tuple(block_offsets.shape)}")
-        workspace = getattr(metadata, "workspace", None)
+        workspace = getattr(metadata, "effective_workspace", None)
+        if workspace is None:
+            workspace = getattr(metadata, "workspace", None)
         if workspace is not None:
             parts.append(f"workspace_numel={workspace.numel()}, "
                          f"workspace_dtype={workspace.dtype}")

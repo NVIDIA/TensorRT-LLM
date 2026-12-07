@@ -246,6 +246,8 @@ class TokenMajorGenView:
 
 @dataclass(kw_only=True)
 class TrtllmAttentionMetadata(AttentionMetadata):
+    # Eager-only attention scratch; None on CUDA-graph metadata. Kernels read
+    # ``effective_workspace``.
     workspace: Optional[torch.Tensor] = None
     cuda_graph_workspace: Optional[torch.Tensor] = None
     workspace_reclaimable: bool = field(default=True, init=False)
@@ -530,7 +532,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
 
     @property
     def effective_workspace(self) -> Optional[torch.Tensor]:
-        """Attention-kernel workspace, switching to the CUDA-graph copy under capture."""
+        """Attention-kernel workspace, switching to ``cuda_graph_workspace`` on CUDA-graph metadata (where ``workspace`` is ``None``)."""
         return self.cuda_graph_workspace if self.is_cuda_graph else self.workspace
 
     @property
@@ -558,7 +560,8 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         torch.Tensor]] = None
     # Per-locality-domain MLA generation state computed by mla_rope_generation.
     locality_domain_mla_gen_state: Optional[List[Optional[dict]]] = None
-    # Pre-allocated per-locality-domain workspaces.
+    # Eager-only per-locality-domain workspaces; None on CUDA-graph metadata
+    # (which uses ``locality_domain_cuda_graph_workspaces``).
     locality_domain_workspaces: Optional[List[torch.Tensor]] = None
     locality_domain_cuda_graph_workspaces: Optional[List[torch.Tensor]] = None
     # Per-domain trtllm-gen tree mask buffers; entry 0 is None (domain 0 keeps
