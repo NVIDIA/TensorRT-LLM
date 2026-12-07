@@ -4208,10 +4208,10 @@ class DisaggTestCmds(NamedTuple):
         # Same LLM args a plain ctx server gets from its --config file, with
         # the speculative model / load balancer paths already resolved.
         # model_path is set by to_cmd(), which get_commands() runs first.
-        # Without the page-cache release default: each instance is a server
-        # of its own, so it would drop the checkpoint files that the other
-        # instances on its node are still reading.
-        ctx_args = yaml.safe_load(ctx_cfg.generate_extra_llm_api_config()) or {}
+        # Opt DWDP context instances out of the page-cache release default:
+        # each instance is a server of its own, so it would drop the checkpoint
+        # files that the other instances on its node are still reading.
+        ctx_args = yaml.safe_load(ctx_cfg.generate_extra_llm_api_config("0")) or {}
         ctx_args["backend"] = ctx_cfg.backend
         worker_config = {
             "model": ctx_cfg.model_path,
@@ -5819,12 +5819,15 @@ class PerfSanityTestConfig:
             timeout = disagg_config.timeout
             disagg_serving_type = disagg_config.disagg_serving_type
 
+            # Opt single-node co-located CTX and GEN servers out of page-cache
+            # release: both processes run on the same host and read the same
+            # checkpoint files.
+            disagg_page_cache_default = "0" if local_launch else self.page_cache_release_default
+
             # Generate ctx server command
             ctx_cmd = ctx_config.to_cmd(test_output_dir, numa_bind, "CTX")
             if disagg_serving_type == "CTX_0" or local_launch:
-                config_content = ctx_config.generate_extra_llm_api_config(
-                    self.page_cache_release_default
-                )
+                config_content = ctx_config.generate_extra_llm_api_config(disagg_page_cache_default)
                 config_path = os.path.join(
                     test_output_dir, f"extra-llm-api-config.ctx.{ctx_config.name}.yml"
                 )
@@ -5834,9 +5837,7 @@ class PerfSanityTestConfig:
             # Generate gen server command
             gen_cmd = gen_config.to_cmd(test_output_dir, numa_bind, "GEN")
             if disagg_serving_type == "GEN_0" or local_launch:
-                config_content = gen_config.generate_extra_llm_api_config(
-                    self.page_cache_release_default
-                )
+                config_content = gen_config.generate_extra_llm_api_config(disagg_page_cache_default)
                 config_path = os.path.join(
                     test_output_dir, f"extra-llm-api-config.gen.{gen_config.name}.yml"
                 )

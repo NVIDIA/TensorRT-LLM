@@ -26,6 +26,7 @@ that a tensor is file-backed before using `advise_tensor_pageout`.
 
 import ctypes
 import errno as errno_codes
+import glob
 import mmap
 import os
 import time
@@ -39,6 +40,9 @@ __all__ = [
     "release_file_page_cache",
     "page_cache_bytes",
     "wait_for_page_migration_to_settle",
+    "has_lustre_client",
+    "lustre_lock_max_age_ms",
+    "is_lustre_path",
 ]
 
 _MADV_DONTNEED = 4
@@ -279,6 +283,8 @@ def advise_tensor_pageout(tensor, mode: str = "dontneed"):
 
 _MEMINFO_PATH = "/proc/meminfo"
 _VMSTAT_PATH = "/proc/vmstat"
+_MOUNTS_PATH = "/proc/mounts"
+_LUSTRE_LDLM_NAMESPACES_DIR = "/sys/fs/lustre/ldlm/namespaces"
 
 
 def release_file_page_cache(paths: Iterable[str]) -> int:
@@ -365,3 +371,62 @@ def wait_for_page_migration_to_settle(
         previous, previous_time = current, now
         if now - quiet_since >= quiet_s or now - start >= max_wait_s:
             return now - start
+
+
+def has_lustre_client() -> bool:
+    """Return whether the host exposes Lustre LDLM namespaces in sysfs."""
+    return os.path.isdir(_LUSTRE_LDLM_NAMESPACES_DIR)
+
+
+def lustre_lock_max_age_ms() -> int | None:
+    """Shortest idle-lock lifetime (``lru_max_age``, ms) of this node's Lustre client.
+
+    Returns None when no Lustre LDLM namespace exposes a readable integer age.
+    """
+    ages: list[int] = []
+    pattern = os.path.join(_LUSTRE_LDLM_NAMESPACES_DIR, "*", "lru_max_age")
+    for path in glob.glob(pattern):
+        try:
+            with open(path) as age_file:
+                ages.append(int(age_file.read().strip()))
+        except (OSError, ValueError):
+            continue
+    return min(ages) if ages else None
+
+
+def _unescape_mount_field(field: str) -> str:
+    return (
+        field.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+    )
+
+
+def is_lustre_path(path: str) -> bool:
+    """Return whether ``path`` resolves to a Lustre mount according to ``/proc/mounts``."""
+    try:
+        resolved = os.path.realpath(path)
+        with open(_MOUNTS_PATH) as mounts_file:
+            mount_lines = mounts_file.readlines()
+    except OSError:
+        return False
+
+    best_len = -1
+    best_fstype = ""
+    for line in mount_lines:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mount_point = _unescape_mount_field(parts[1])
+        fstype = parts[2]
+        if mount_point == "/":
+            matches = resolved.startswith("/")
+        else:
+            trimmed = mount_point.rstrip("/")
+            matches = resolved == trimmed or resolved.startswith(trimmed + "/")
+            mount_point = trimmed
+        if matches and len(mount_point) > best_len:
+            best_len = len(mount_point)
+            best_fstype = fstype
+    return best_fstype == "lustre"

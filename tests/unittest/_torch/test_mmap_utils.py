@@ -21,6 +21,9 @@ import pytest
 
 from tensorrt_llm._torch import mmap_utils
 from tensorrt_llm._torch.mmap_utils import (
+    has_lustre_client,
+    is_lustre_path,
+    lustre_lock_max_age_ms,
     page_cache_bytes,
     populate_file_pages,
     release_file_page_cache,
@@ -251,3 +254,63 @@ def test_page_cache_bytes_parses_meminfo(
     monkeypatch.setattr(mmap_utils, "_MEMINFO_PATH", str(meminfo))
 
     assert page_cache_bytes() == expected
+
+
+def test_has_lustre_client_checks_sysfs_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    missing = tmp_path / "namespaces"
+    monkeypatch.setattr(mmap_utils, "_LUSTRE_LDLM_NAMESPACES_DIR", str(missing))
+    assert has_lustre_client() is False
+
+    missing.mkdir()
+    assert has_lustre_client() is True
+
+
+def test_lustre_lock_max_age_ms_returns_minimum_valid_age(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ns_dir = tmp_path / "namespaces"
+    (ns_dir / "ns-a").mkdir(parents=True)
+    (ns_dir / "ns-b").mkdir(parents=True)
+    (ns_dir / "ns-bad").mkdir(parents=True)
+    (ns_dir / "ns-a" / "lru_max_age").write_text("900000\n")
+    (ns_dir / "ns-b" / "lru_max_age").write_text("600000\n")
+    (ns_dir / "ns-bad" / "lru_max_age").write_text("invalid\n")
+    monkeypatch.setattr(mmap_utils, "_LUSTRE_LDLM_NAMESPACES_DIR", str(ns_dir))
+
+    assert lustre_lock_max_age_ms() == 600000
+
+
+def test_lustre_lock_max_age_ms_returns_none_without_valid_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mmap_utils, "_LUSTRE_LDLM_NAMESPACES_DIR", str(tmp_path / "absent"))
+    assert lustre_lock_max_age_ms() is None
+
+
+def test_is_lustre_path_uses_longest_mount_and_resolves_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scratch_root = tmp_path / "scratch"
+    model_dir = scratch_root / "models" / "ckpt"
+    submount_dir = scratch_root / "models" / "ro_image"
+    local_dir = tmp_path / "local"
+    model_dir.mkdir(parents=True)
+    submount_dir.mkdir(parents=True)
+    local_dir.mkdir(parents=True)
+    symlink = tmp_path / "lustre_link"
+    symlink.symlink_to(scratch_root)
+
+    mounts = tmp_path / "mounts"
+    mounts.write_text(
+        f"dev / ext4 rw 0 0\n"
+        f"lustre-src {scratch_root} lustre rw 0 0\n"
+        f"squashfuse {submount_dir} fuse.squashfuse ro 0 0\n"
+    )
+    monkeypatch.setattr(mmap_utils, "_MOUNTS_PATH", str(mounts))
+
+    assert is_lustre_path(str(model_dir)) is True
+    assert is_lustre_path(str(symlink / "models" / "ckpt")) is True
+    assert is_lustre_path(str(submount_dir)) is False
+    assert is_lustre_path(str(local_dir)) is False

@@ -43,7 +43,9 @@ from ...llmapi.llm_args import CheckpointIOPolicy, LoadFormat
 from ..locality_domain.policy import LocalityDomainPolicy
 from ..memory.monitor import claims as monitor_claims
 from ..memory.monitor import names as monitor_names
-from ..mmap_utils import (page_cache_bytes, release_file_page_cache,
+from ..mmap_utils import (has_lustre_client, is_lustre_path,
+                          lustre_lock_max_age_ms, page_cache_bytes,
+                          release_file_page_cache,
                           wait_for_page_migration_to_settle)
 from ..model_config import ModelConfig
 from ..modeling_v2 import modeling_v2_resolve, modeling_v2_resolve_on_all_ranks
@@ -1186,6 +1188,9 @@ _CHECKPOINT_PAGE_CACHE_RELEASE_SECONDS = "checkpoint_page_cache_release_seconds"
 # Smaller files can free too little memory to set off compaction worth
 # waiting for.
 _MIN_ADVISED_BYTES_TO_SETTLE = 1 << 30
+# Lustre clients whose idle-lock lifetime is at most 10 minutes drop checkpoint
+# page cache during serving unless released at startup.
+_AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS = 10 * 60 * 1000
 
 
 def _drop_page_cache_of_dirs(checkpoint_dirs: list[str]) -> None:
@@ -1229,12 +1234,19 @@ def _release_checkpoint_page_cache(
         checkpoint_dirs: list[str]) -> Optional[float]:
     """Drop the page cache of the checkpoint files this server read on this node.
 
-    Opt-in with ``TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE=1``. The weights are on the
-    GPU at this point. Left cached, the files are dropped later, at a time the
-    process does not choose, and the kernel's compaction of the freed memory then
-    stalls the server's host threads while it serves. Dropping them here, and
-    waiting for the page migration that follows to settle, moves both into
-    startup. A later restart reads the checkpoint from storage again.
+    Controlled by ``TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE``:
+    - ``"1"``: always drop after loading.
+    - ``"auto"``: drop Lustre-backed checkpoint directories when this node's
+      Lustre client expires idle locks within 10 minutes
+      (``lru_max_age <= 600000`` ms).
+    - unset, ``"0"``, or any other value: off.
+
+    The weights are on the GPU at this point. Left cached on a short-lifetime
+    Lustre mount, the files are dropped later, at a time the process does not
+    choose, and the kernel's compaction of the freed memory then stalls the
+    server's host threads while it serves. Dropping them here, and waiting for
+    the page migration that follows to settle, moves both into startup. A later
+    restart reads the checkpoint from storage again.
 
     Every rank of this server calls it after loading, with the directories it
     read files from (top-level files only). Once all of them have finished,
@@ -1242,18 +1254,30 @@ def _release_checkpoint_page_cache(
     read; the others wait for it. Other servers on the node that read the same
     files are not coordinated with.
 
-    Returns the seconds this rank spent here, or None if the release is off.
+    Returns the seconds this rank spent here, or None if the release did not run.
     """
-    if os.environ.get(_RELEASE_CHECKPOINT_PAGE_CACHE_ENV, "0") != "1":
+    raw_setting = os.environ.get(_RELEASE_CHECKPOINT_PAGE_CACHE_ENV, "0")
+    if raw_setting == "1":
+        auto_mode = False
+    elif raw_setting == "auto":
+        auto_mode = True
+    else:
         return None
+
     if ENABLE_MULTI_DEVICE and mpi_disabled():
-        logger.warning_once(
-            f"{_RELEASE_CHECKPOINT_PAGE_CACHE_ENV}=1 is ignored without MPI, which "
-            "tells when every rank on the node has finished reading.",
-            key=_RELEASE_CHECKPOINT_PAGE_CACHE_ENV)
+        if not auto_mode:
+            logger.warning_once(
+                f"{_RELEASE_CHECKPOINT_PAGE_CACHE_ENV}=1 is ignored without MPI, which "
+                "tells when every rank on the node has finished reading.",
+                key=_RELEASE_CHECKPOINT_PAGE_CACHE_ENV)
         return None
+    if auto_mode and not has_lustre_client():
+        return None
+
     start = time.monotonic()
-    checkpoint_dirs = sorted({d for d in checkpoint_dirs if d})
+    checkpoint_dirs = sorted(
+        {directory
+         for directory in checkpoint_dirs if directory})
     node_comm = None
     is_dropper = True
     if ENABLE_MULTI_DEVICE:
@@ -1262,12 +1286,33 @@ def _release_checkpoint_page_cache(
         checkpoint_dirs = sorted(
             set().union(*node_comm.allgather(checkpoint_dirs)))
         is_dropper = node_comm.Get_rank() == 0
+
+    did_drop = False
     try:
         if is_dropper and checkpoint_dirs:
-            _drop_page_cache_of_dirs(checkpoint_dirs)
+            if auto_mode:
+                max_age_ms = lustre_lock_max_age_ms()
+                if (max_age_ms is not None
+                        and max_age_ms <= _AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS):
+                    dirs_to_drop = [
+                        directory for directory in checkpoint_dirs
+                        if is_lustre_path(directory)
+                    ]
+                else:
+                    dirs_to_drop = []
+            else:
+                dirs_to_drop = checkpoint_dirs
+            if dirs_to_drop:
+                _drop_page_cache_of_dirs(dirs_to_drop)
+                did_drop = True
     finally:
         if node_comm is not None:
             node_comm.Barrier()
+            if auto_mode:
+                did_drop = bool(node_comm.bcast(did_drop, root=0))
+
+    if auto_mode and not did_drop:
+        return None
     return time.monotonic() - start
 
 

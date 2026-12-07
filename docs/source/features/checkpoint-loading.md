@@ -493,7 +493,13 @@ drops a file's cached pages once its lock has been idle for
 hundred GB, and the kernel's compaction of the freed memory, can land about 10
 minutes into serving, where host threads that touch pages under migration stall.
 
-`TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE=1` (default: off) moves both into startup.
+`TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE` moves both into startup:
+- unset or `0` (the `ModelLoader` default, preserving host page cache for
+  non-serving `LLM(...)` and `trtllm-bench` runs): off.
+- `1`: always drop after loading.
+- `auto`: drop Lustre-backed checkpoint directories when this node's Lustre
+  client expires idle locks within 10 minutes (`lru_max_age <= 600000` ms).
+
 Once every rank of the server on a node has finished loading, rank 0 of the node
 advises the kernel to drop (`POSIX_FADV_DONTNEED`) the page cache of the
 top-level files of every directory the load read checkpoint files from: the
@@ -508,11 +514,15 @@ nothing. The time spent is reported as the
 - Other servers on the node that read the same files are not coordinated with.
 - The setting is ignored when MPI is disabled (`TLLM_DISABLE_MPI=1`, as under Ray).
 
-Perf-sanity turns it on for its GB300 servers on nodes whose Lustre client ages
-idle locks out within 10 minutes (`lru_max_age` of at most 600000 ms), as on
-oci-jhb and oci-aga. It sets it through `env_overrides` in the generated server
-config, which every rank applies before loading, and leaves DWDP context
-instances out. A server's YAML `env_vars`, then the job's environment, take
+PyTorch `trtllm-serve` defaults `TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE` to `auto`
+through `env_overrides` when unset in both the environment and the server config,
+except when `disaggregated_mpi_worker` hosts multiple server instances on the
+same physical node (which defaults to `0`). Perf-sanity also sets `1` for its
+GB300 servers on short-lock Lustre nodes (`lru_max_age <= 600000` ms, as on
+oci-jhb and oci-aga), and explicitly sets `0` for DWDP context instances and
+single-node disaggregated (`hardware.single_node: true`) servers so co-located
+processes on one host do not drop each other's shared checkpoint pages. A
+server's YAML `env_vars` / `env_overrides`, then the job's environment, take
 precedence.
 
 ## Startup Telemetry

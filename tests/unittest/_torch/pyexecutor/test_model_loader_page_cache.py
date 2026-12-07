@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from tensorrt_llm._torch import mmap_utils
 from tensorrt_llm._torch.pyexecutor import model_loader
 
 pytestmark = pytest.mark.cpu_only
@@ -44,9 +45,35 @@ class _FakeNodeComm:
     def Barrier(self) -> None:
         self.calls.append("barrier")
 
+    def bcast(self, value: bool, root: int = 0) -> bool:
+        self.calls.append("bcast")
+        return value
+
 
 def _unexpected() -> None:
     raise AssertionError("the node communicator must not be used")
+
+
+def _configure_lustre_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    lru_max_age_ms: int | None,
+    lustre_root: Path | None = None,
+) -> None:
+    """Point mmap_utils at synthetic /sys and /proc files under tmp_path."""
+    ns_dir = tmp_path / "sys_lustre_namespaces"
+    if lru_max_age_ms is not None:
+        (ns_dir / "ns-0").mkdir(parents=True, exist_ok=True)
+        (ns_dir / "ns-0" / "lru_max_age").write_text(f"{lru_max_age_ms}\n")
+    monkeypatch.setattr(mmap_utils, "_LUSTRE_LDLM_NAMESPACES_DIR", str(ns_dir))
+
+    mounts = tmp_path / "proc_mounts"
+    lines = ["dev / ext4 rw 0 0\n"]
+    if lustre_root is not None:
+        lines.append(f"lustre-src {lustre_root} lustre rw 0 0\n")
+    mounts.write_text("".join(lines))
+    monkeypatch.setattr(mmap_utils, "_MOUNTS_PATH", str(mounts))
 
 
 @pytest.fixture
@@ -114,17 +141,113 @@ def test_the_barrier_runs_when_the_drop_fails(
 
 
 @pytest.mark.parametrize("value", [None, "0", "true"])
-def test_off_unless_the_variable_is_1(
-    monkeypatch: pytest.MonkeyPatch, calls: list[str], value: str | None
+def test_off_unless_the_variable_is_1_or_auto(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[str], value: str | None
 ) -> None:
     if value is None:
         monkeypatch.delenv(_ENV)
     else:
         monkeypatch.setenv(_ENV, value)
+    lustre_root = tmp_path / "shared_fs"
+    ckpt_dir = lustre_root / "ckpt"
+    ckpt_dir.mkdir(parents=True)
+    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000, lustre_root=lustre_root)
     monkeypatch.setattr(model_loader, "local_mpi_comm", _unexpected)
 
-    assert model_loader._release_checkpoint_page_cache(["/ckpt"]) is None
+    assert model_loader._release_checkpoint_page_cache([str(ckpt_dir)]) is None
     assert calls == []
+
+
+def test_auto_mode_fast_paths_off_without_lustre_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[str]
+) -> None:
+    monkeypatch.setenv(_ENV, "auto")
+    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=None)
+    monkeypatch.setattr(model_loader, "local_mpi_comm", _unexpected)
+
+    assert model_loader._release_checkpoint_page_cache([str(tmp_path)]) is None
+    assert calls == []
+
+
+def test_auto_mode_drops_only_lustre_dirs_when_lock_age_is_within_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[str]
+) -> None:
+    monkeypatch.setenv(_ENV, "auto")
+    lustre_root = tmp_path / "shared_fs"
+    ckpt_dir = lustre_root / "ckpt"
+    draft_dir = lustre_root / "draft"
+    local_dir = tmp_path / "local_ckpt"
+    ckpt_dir.mkdir(parents=True)
+    draft_dir.mkdir(parents=True)
+    local_dir.mkdir(parents=True)
+    symlink_ckpt = tmp_path / "ckpt_link"
+    symlink_ckpt.symlink_to(ckpt_dir)
+    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000, lustre_root=lustre_root)
+
+    comm = _FakeNodeComm(0, [[str(local_dir), str(draft_dir)]], calls)
+    monkeypatch.setattr(model_loader, "local_mpi_comm", lambda: comm)
+
+    seconds = model_loader._release_checkpoint_page_cache([str(symlink_ckpt)])
+
+    expected = sorted([str(symlink_ckpt), str(draft_dir)])
+    assert calls == ["allgather", f"drop {expected}", "barrier", "bcast"]
+    assert seconds is not None and seconds >= 0
+
+
+def test_auto_mode_skips_when_lustre_lock_age_exceeds_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[str]
+) -> None:
+    monkeypatch.setenv(_ENV, "auto")
+    lustre_root = tmp_path / "shared_fs"
+    ckpt_dir = lustre_root / "ckpt"
+    ckpt_dir.mkdir(parents=True)
+    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_001, lustre_root=lustre_root)
+
+    comm = _FakeNodeComm(0, [], calls)
+    monkeypatch.setattr(model_loader, "local_mpi_comm", lambda: comm)
+
+    assert model_loader._release_checkpoint_page_cache([str(ckpt_dir)]) is None
+    assert calls == ["allgather", "barrier", "bcast"]
+
+
+def test_auto_mode_skips_non_lustre_paths_on_short_lock_lustre_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[str]
+) -> None:
+    monkeypatch.setenv(_ENV, "auto")
+    lustre_root = tmp_path / "shared_fs"
+    local_dir = tmp_path / "local_ckpt"
+    lustre_root.mkdir(parents=True)
+    local_dir.mkdir(parents=True)
+    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000, lustre_root=lustre_root)
+
+    comm = _FakeNodeComm(0, [], calls)
+    monkeypatch.setattr(model_loader, "local_mpi_comm", lambda: comm)
+
+    assert model_loader._release_checkpoint_page_cache([str(local_dir)]) is None
+    assert calls == ["allgather", "barrier", "bcast"]
+
+
+def test_auto_mode_bcast_runs_when_the_drop_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[str]
+) -> None:
+    monkeypatch.setenv(_ENV, "auto")
+    lustre_root = tmp_path / "shared_fs"
+    ckpt_dir = lustre_root / "ckpt"
+    ckpt_dir.mkdir(parents=True)
+    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000, lustre_root=lustre_root)
+
+    comm = _FakeNodeComm(0, [], calls)
+    monkeypatch.setattr(model_loader, "local_mpi_comm", lambda: comm)
+
+    def fail(dirs: list[str]) -> None:
+        raise RuntimeError("drop failed")
+
+    monkeypatch.setattr(model_loader, "_drop_page_cache_of_dirs", fail)
+
+    with pytest.raises(RuntimeError, match="drop failed"):
+        model_loader._release_checkpoint_page_cache([str(ckpt_dir)])
+
+    assert calls == ["allgather", "barrier", "bcast"]
 
 
 def test_off_when_mpi_is_disabled(monkeypatch: pytest.MonkeyPatch, calls: list[str]) -> None:

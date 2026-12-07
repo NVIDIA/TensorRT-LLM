@@ -659,6 +659,43 @@ def _set_rank_info_auth_key(llm_args: dict, key: bytes) -> None:
     llm_args["cache_transceiver_config"] = config
 
 
+_RELEASE_CHECKPOINT_PAGE_CACHE_ENV = "TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE"
+
+
+def _apply_default_checkpoint_page_cache_release(llm_args: dict,
+                                                 default_value: str = "auto"
+                                                 ) -> None:
+    """Default TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE for PyTorch trtllm-serve.
+
+    Explicit values in ``llm_args["env_overrides"]`` or ``os.environ`` take
+    precedence. Non-PyTorch backends are left untouched.
+    """
+    if llm_args.get("backend", "pytorch") != "pytorch":
+        return
+    if _RELEASE_CHECKPOINT_PAGE_CACHE_ENV in os.environ:
+        return
+    overrides = llm_args.get("env_overrides")
+    if overrides and _RELEASE_CHECKPOINT_PAGE_CACHE_ENV in overrides:
+        return
+    llm_args["env_overrides"] = {
+        **(overrides or {}),
+        _RELEASE_CHECKPOINT_PAGE_CACHE_ENV: default_value,
+    }
+
+
+def _has_colocated_disagg_instances(world_comm, sub_comm,
+                                    instance_idx: int) -> bool:
+    """Return whether any host running ``sub_comm`` also hosts another instance."""
+    from mpi4py import MPI
+
+    host_comm = world_comm.Split_type(MPI.COMM_TYPE_SHARED)
+    try:
+        local_colocated = len(set(host_comm.allgather(instance_idx))) > 1
+    finally:
+        host_comm.Free()
+    return any(sub_comm.allgather(local_colocated))
+
+
 def launch_server(
         host: str,
         port: int,
@@ -701,6 +738,8 @@ def launch_server(
             DisaggLauncherEnvs.TLLM_DISAGG_ROLE.value:
             role,
         }
+
+    _apply_default_checkpoint_page_cache_release(llm_args, default_value="auto")
 
     backend = llm_args["backend"]
     model = served_model_name or llm_args["model"]
@@ -1986,6 +2025,8 @@ def serve(
             except KeyError:
                 raise ValueError(f"Invalid server role: {server_role}. " \
                                 f"Must be one of: {', '.join([role.name for role in ServerRole])}")
+        _apply_default_checkpoint_page_cache_release(llm_args,
+                                                     default_value="auto")
         if grpc:
             effective_num_serve_frontends = llm_args.get(
                 "num_serve_frontends", num_serve_frontends)
@@ -3368,8 +3409,12 @@ def disaggregated_mpi_worker(config_file: Optional[str], log_level: str,
         _launch_disaggregated_server(config_file, llm_args)
         return
 
+    from mpi4py import MPI
+
     is_leader, instance_idx, sub_comm = split_world_comm(
         disagg_cfg.server_configs)
+    colocated_instances = _has_colocated_disagg_instances(
+        MPI.COMM_WORLD, sub_comm, instance_idx)
 
     logger.set_level(log_level)
     set_mpi_comm(sub_comm)
@@ -3382,6 +3427,8 @@ def disaggregated_mpi_worker(config_file: Optional[str], log_level: str,
     if is_leader:
         os.environ[DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX] = str(
             instance_idx)
+        os.environ[DisaggLauncherEnvs.TLLM_DISAGG_COLOCATED_INSTANCES] = (
+            "1" if colocated_instances else "0")
         server_cfg = disagg_cfg.server_configs[instance_idx]
 
         # NOTE: the resulting llm_args is currently unused; _launch_disaggregated_leader
@@ -3405,6 +3452,7 @@ class DisaggLauncherEnvs(StrEnum):
     TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT = "TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT"
     TLLM_DISAGG_DEPLOYMENT_ID = "TRTLLM_DISAGG_DEPLOYMENT_ID"
     TLLM_DISAGG_ROLE = "TRTLLM_DISAGG_ROLE"
+    TLLM_DISAGG_COLOCATED_INSTANCES = "TLLM_DISAGG_COLOCATED_INSTANCES"
 
 
 class DisaggWorkerEnvs(StrEnum):
@@ -3454,6 +3502,12 @@ def _launch_disaggregated_server(disagg_config_file: str, llm_args: dict):
                                        "internal_request_auth_key", None)
     if internal_disagg_auth_key is not None:
         launch_kwargs["internal_disagg_auth_key"] = internal_disagg_auth_key
+
+    llm_args = dict(llm_args)
+    colocated = (os.environ.get(
+        DisaggLauncherEnvs.TLLM_DISAGG_COLOCATED_INSTANCES) == "1")
+    _apply_default_checkpoint_page_cache_release(
+        llm_args, default_value="0" if colocated else "auto")
 
     launch_server(host=server_cfg.hostname,
                   port=server_cfg.port,
