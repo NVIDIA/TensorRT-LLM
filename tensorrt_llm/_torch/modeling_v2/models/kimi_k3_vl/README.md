@@ -14,7 +14,6 @@
 | `kimi_k3_nvfp4__sm_107__dep16` | sm_107 | NVFP4 | generation: attention DP over 16 ranks, MoE EP16, `MEGAMOE_CUTEDSL` |
 | `kimi_k3_nvfp4__sm_107__helix8_moeep8` | sm_107 | NVFP4 | generation: Helix CP8 (TP1, no attention DP, NCCL off for the all-to-all), MoE EP8, `CUTEDSL_FC12` |
 | `kimi_k3_nvfp4__sm_107__helix8_moetp2ep4` | sm_107 | NVFP4 | generation: Helix CP8 as above, MoE TP2 x EP4, `CUTEDSL_FC12` |
-| `kimi_k3_nvfp4__sm_107__helix16_moetp4ep4` | sm_107 | NVFP4 | generation: Helix CP16 (TP1, no attention DP, NCCL off and fifo v2 for the all-to-all), MoE TP4 x EP4, `CUTEDSL_FC12` |
 | `kimi_k3_nvfp4__sm_107__helix16_moetp16ep1` | sm_107 | NVFP4 | ultra-low-latency generation: Helix CP16 (TP1, no attention DP, NCCL off for the all-to-all), MoE TP16, `CUTEDSL_FC12`, DSpark 7, at most 4 requests |
 
 ## Blackwell targets (sm_100)
@@ -33,13 +32,12 @@ The MXFP4 checkpoint runs on sm_100 on two targets, TP16 with the experts split 
 
 ## Rubin targets (sm_107)
 
-The NVFP4 checkpoint runs on sm_107 only, on six specialized targets, each one layout of the
+The NVFP4 checkpoint runs on sm_107 only, on five specialized targets, each one layout of the
 recipe below. Routing admits exactly these layouts; anything else raises `NoTarget` with the facts
 it saw (`modeling_v2="require"` turns that into an error).
 
-Set `modeling_v2: require` explicitly on both Helix16 generation workers (`helix16_moetp4ep4` and
-the ULL `helix16_moetp16ep1`, both decorated with `@disable_v2_by_default`). The ULL layout
-requires an explicit MoE TP16 split (`moe_tensor_parallel_size: 16`), a KV cache transceiver, MNNVL
+Set `modeling_v2: require` explicitly on the Helix16 ULL generation worker. This layout requires
+an explicit MoE TP16 split (`moe_tensor_parallel_size: 16`), a KV cache transceiver, MNNVL
 all-reduce (`AUTO` or `MNNVL`), and a standalone MLA DSpark drafter with Markov head weights
 and a fixed draft length of seven tokens. Set
 `kv_cache_config.enable_kv_pool_rebalance` to `false` so KDA checkpoint slot bindings stay fixed.
@@ -108,12 +106,12 @@ Kimi K3 SM107 constants: kimi_k3_nvfp4__sm_107__<layout> (<n>): <field>=<value>,
   cover; the single-GPU ones run in the GR100 stage, the CPU ones in `l0_cpu`.
 - **Multi-node disaggregated perf.** QA runs 8k1k disaggregated deployments under
   `tests/scripts/perf/disaggregated/vr200_kimi-k3-nvfp4-dspark_8k1k_*.yaml` (context servers on
-  `tp1`, generation on `dep16`, `helix8_moetp2ep4`, `helix8_moeep8`, `helix16_moetp4ep4`, or
-  `helix16_moetp16ep1`), listed in `tests/integration/test_lists/qa/llm_perf_multinode.yml`. These
-  perf deployments set `TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS`, so their output is not an
-  accuracy signal. GSM8K accuracy of the DEP16 and Helix16 ULL deployments is covered by
+  `tp1`, generation on `dep16`, `helix8_moetp2ep4`, `helix8_moeep8`, or `helix16_moetp16ep1`),
+  listed in `tests/integration/test_lists/qa/llm_perf_multinode.yml`. These perf deployments set
+  `TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS`, so their output is not an accuracy signal.
+  GSM8K accuracy of the DEP16 and Helix16 ULL deployments is covered by
   `vr200_kimi-k3-nvfp4-dspark_accuracy_gsm8k_*.yaml` in the same list: they drop that variable,
   run only lm_eval (`only_run_accuracy: true`), and QA grades the score against
-  `metadata.accuracy.datasets`. The six SM107 targets stay in `_WAIVED_ACCURACY_TARGETS` in
+  `metadata.accuracy.datasets`. The five SM107 targets stay in `_WAIVED_ACCURACY_TARGETS` in
   `test_modeling_v2_ci_selection.py` because no CI stage runs their standalone ModelingV2
   accuracy tests.

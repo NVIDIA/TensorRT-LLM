@@ -233,3 +233,21 @@ def test_kv_update_plans_with_the_family_geometry():
     source = inspect.getsource(append._scatter_generation_kv_only_2d)
     assert source.count("backend_plan_geometry(") == 1
     assert "_fp4_mla_packed_plan_geometry" not in inspect.getsource(append)
+
+
+def test_ull_v_packed_page_offsets_read_fp4_mla_cache_layout():
+    """Both ULL FP4 MLA cache update and decode look up V-packed/V-scale layer offsets through
+    ``fp4_mla_cache_layout(kv_cache_manager)``, matching the V2 hybrid cache manager layout."""
+    for mod_name, attrs in (
+        ("ops.attention._fp4_mla_cache_update", ("get_mla_v_packed_page_offset",)),
+        (
+            "ops.attention._fp4_mla_decode_ull",
+            ("get_mla_v_packed_page_offset", "get_mla_v_scale_page_offset"),
+        ),
+    ):
+        source = inspect.getsource(importlib.import_module(f"{_FAMILY}.{mod_name}"))
+        assert "fp4_mla_cache_layout(" in source, mod_name
+        for attr in attrs:
+            assert attr in source, (mod_name, attr)
+            assert f'getattr(kv_cache_manager, "{attr}"' not in source, (mod_name, attr)
+            assert f'getattr(metadata.kv_cache_manager, "{attr}"' not in source, (mod_name, attr)

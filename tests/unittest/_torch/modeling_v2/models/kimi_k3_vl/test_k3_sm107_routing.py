@@ -40,10 +40,6 @@ _HELIX8_TP2EP4_RECIPE = (
 _HELIX8_EP8_RECIPE = (
     "vr200_kimi-k3-nvfp4-dspark_8k1k_con8_ctx16_dwdp16_gen1_helix8_moeep8_eplb0_dspark7_ccb-NIXL"
 )
-_HELIX16_TP4EP4_RECIPE = (
-    "vr200_kimi-k3-nvfp4-dspark_8k1k_con4_ctx16_dwdp16_"
-    "gen1_helix16_moetp4ep4_eplb0_dspark7_ccb-NIXL"
-)
 _ULL_RECIPE = (
     "vr200_kimi-k3-nvfp4-dspark_8k1k_con4_ctx12_dwdp12_"
     "gen1_helix16_moetp16ep1_eplb0_dspark7_ccb-NIXL"
@@ -67,10 +63,6 @@ _RECIPE_TARGETS = {
         "kimi_k3_nvfp4__sm_107__tp1",
         "kimi_k3_nvfp4__sm_107__helix8_moeep8",
     ),
-    _HELIX16_TP4EP4_RECIPE: (
-        "kimi_k3_nvfp4__sm_107__tp1",
-        "kimi_k3_nvfp4__sm_107__helix16_moetp4ep4",
-    ),
     _ULL_RECIPE: (
         "kimi_k3_nvfp4__sm_107__tp1",
         "kimi_k3_nvfp4__sm_107__helix16_moetp16ep1",
@@ -85,7 +77,6 @@ _TARGET_CLASSES = {
     "kimi_k3_nvfp4__sm_107__tp1": "ModelingV2KimiK3Nvfp4Sm107Tp1",
     "kimi_k3_nvfp4__sm_107__helix8_moeep8": "ModelingV2KimiK3Nvfp4Sm107Helix8Moeep8",
     "kimi_k3_nvfp4__sm_107__helix8_moetp2ep4": "ModelingV2KimiK3Nvfp4Sm107Helix8Moetp2ep4",
-    "kimi_k3_nvfp4__sm_107__helix16_moetp4ep4": "ModelingV2KimiK3Nvfp4Sm107Helix16Moetp4ep4",
     "kimi_k3_nvfp4__sm_107__dep16": "ModelingV2KimiK3Nvfp4Sm107Dep16",
     "kimi_k3_nvfp4__sm_107__helix16_moetp16ep1": "ModelingV2KimiK3Nvfp4Sm107Helix16Moetp16ep1",
 }
@@ -243,7 +234,7 @@ _FC12 = SimpleNamespace(
             "moe_backend=CUTEDSL",
         ),
         (
-            "helix16 moe 2x8",
+            "helix16 moe 4x4 (ULL)",
             lambda: _model_config(
                 Mapping(
                     world_size=16,
@@ -251,8 +242,8 @@ _FC12 = SimpleNamespace(
                     tp_size=1,
                     cp_size=16,
                     cp_config={"cp_type": "HELIX", "use_nccl_for_alltoall": False},
-                    moe_tp_size=2,
-                    moe_ep_size=8,
+                    moe_tp_size=4,
+                    moe_ep_size=4,
                 )
             ),
             _FC12,
@@ -588,31 +579,6 @@ def test_ull_accepts_default_and_matching_fp8_kv_layers(monkeypatch):
 def test_route_declines_a_non_ull_helix16_moetp16ep1_before_importing_the_target():
     with pytest.raises(NoTarget, match="max_batch_size 8"):
         routing.route(_model_config(_helix16_moetp16()), _ull_args(max_batch_size=8), _SM107)
-
-
-def test_helix16_moetp4ep4_routing_guards():
-    mapping = _helix16_moetp16(moe_tp_size=4, moe_ep_size=4)
-    assert _route_name(_model_config(mapping), _FC12) == "kimi_k3_nvfp4__sm_107__helix16_moetp4ep4"
-    with pytest.raises(NoTarget, match="cp_fifo_version=1"):
-        _route_name(
-            _model_config(_helix16_moetp16(moe_tp_size=4, moe_ep_size=4, fifo_version=1)),
-            _FC12,
-        )
-    with pytest.raises(NoTarget, match="cp_nccl_alltoall=True"):
-        _route_name(
-            _model_config(
-                _helix16_moetp16(moe_tp_size=4, moe_ep_size=4, use_nccl_for_alltoall=True)
-            ),
-            _FC12,
-        )
-    with pytest.raises(NoTarget, match="moe_backend=CUTEDSL"):
-        _route_name(
-            _model_config(mapping),
-            SimpleNamespace(**{**vars(_FC12), "moe_config": SimpleNamespace(backend="CUTEDSL")}),
-        )
-    for flag in ("use_cute_dsl_bf16_bmm", "use_cute_dsl_blockscaling_bmm"):
-        with pytest.raises(NoTarget, match=flag):
-            _route_name(_model_config(mapping), SimpleNamespace(**{**vars(_FC12), flag: True}))
 
 
 def test_route_returns_the_ull_target(monkeypatch):
