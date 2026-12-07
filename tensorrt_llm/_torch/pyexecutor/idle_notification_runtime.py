@@ -360,9 +360,11 @@ _UNMET_MEETINGS: list[MPI.Request] = []
 class IdleNotificationUndelivered(RuntimeError):
     """The leader of a completed loop could not confirm its last notices to remote followers.
 
-    Not every rank reached teardown either, so such a follower may still be
-    waiting for a notice. The executor treats this error as a crashed loop, so
-    its rank-crash kill ends the world instead of leaving the follower parked.
+    Not every rank reached teardown either, and one more look after the
+    meeting still found them unconfirmed, so such a follower may still be
+    waiting for a notice. The executor treats this error as a crashed loop
+    whose kill does not stand down once a client has the error, so the world
+    ends instead of leaving the follower parked.
     """
 
 
@@ -1947,6 +1949,16 @@ class IdleNotificationRuntime:
                                 "MPI idle notification: not every rank reached teardown within "
                                 f"{_REMOTE_MEET_S:g} s; closing without waiting further"
                             )
+                # A flush that timed out cancels nothing, so a last notice can
+                # still land during the meeting: before an unmet meeting
+                # escalates, look once more, without waiting.
+                if unconfirmed and not met:
+                    links = {follower: channel for follower, channel, _ in direct}
+                    unconfirmed = [
+                        follower
+                        for follower in unconfirmed
+                        if not links[follower].flush(time.monotonic())
+                    ]
                 for channel in [entry[1] for entry in direct] + (
                     [direct_in[0]] if direct_in is not None else []
                 ):

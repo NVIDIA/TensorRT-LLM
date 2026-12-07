@@ -2876,6 +2876,7 @@ class PyExecutor:
 
     def _event_loop_wrapper(self) -> None:
         crashed = False
+        stranded = False
         watchdog = None
         self._event_loop_completed = False
         try:
@@ -2917,8 +2918,10 @@ class PyExecutor:
                 # The loop completed, but idle notification could not confirm
                 # its last notices to a remote follower, and not every rank
                 # reached teardown: that follower may wait forever, so contain
-                # the job as for a crash.
-                crashed = True
+                # the job as for a crash. Unlike a crash's, this kill does not
+                # stand down once a client has the error: delivering it does
+                # not reach that follower.
+                crashed = stranded = True
             if crashed:
                 # Armed BEFORE the error is reported and logged and before
                 # cleanup: cleanup can block without bound on a send handle
@@ -2926,7 +2929,8 @@ class PyExecutor:
                 # delayed or never fire.
                 watchdog = start_rank_crash_kill_watchdog(
                     self.dist.world_size,
-                    error_delivered=self._event_loop_error_delivered,
+                    error_delivered=(None if stranded else
+                                     self._event_loop_error_delivered),
                 )
                 # One of the executor's own error exits: an out-of-memory
                 # crash is reported in every monitor mode but off, on its own
@@ -2996,7 +3000,8 @@ class PyExecutor:
                     hard_kill_on_rank_crash(
                         self.dist.world_size,
                         deadline=deadline,
-                        error_delivered=self._event_loop_error_delivered)
+                        error_delivered=(None if stranded else
+                                         self._event_loop_error_delivered))
 
     @property
     def is_warmup(self) -> bool:
