@@ -1086,8 +1086,9 @@ class PrimsTSFmha(PhasedFmha):
         # passes the current scales. A tensor scale can be a view into the workspace that grows,
         # so the plan keeps a copy.
         for name in ("softmax_scale", "output_scale"):
-            if isinstance(kwargs[name], torch.Tensor):
-                kwargs[name] = kwargs[name].clone()
+            scale = kwargs[name]
+            if isinstance(scale, torch.Tensor):
+                kwargs[name] = scale.clone()
         self._decode_plan_args[batch_size] = (args, kwargs, workspace_buffer.numel())
         return wrapper
 
