@@ -2669,7 +2669,10 @@ def test_disagg_node_id_matches_runtime(schemas: dict[str, dict]) -> None:
     for value in (None, 0, maximum):
         validator.validate({"node_id": value})
         config = extract_disagg_cfg(node_id=value)
-        if value is not None:
+        if value is None:
+            assert isinstance(config.node_id, int) and not isinstance(config.node_id, bool)
+            assert 0 <= config.node_id <= maximum
+        else:
             assert config.node_id == value
     for value in (-1, maximum + 1):
         assert not validator.is_valid({"node_id": value})
