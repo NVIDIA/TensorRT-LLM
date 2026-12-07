@@ -4697,15 +4697,19 @@ class KvCacheCreator:
         self, kv_cache_manager, target_kv_cache_config: KvCacheConfig,
         draft_kv_cache_config: Optional[KvCacheConfig]
     ) -> Optional[KvCacheConfig]:
-        """Raise the separate draft pool's GPU budget to hold every token the
-        built target pool holds.
+        """Raise the separate draft pool's GPU budget to cover the target
+        pool's token capacity, bounded by live-request capacity when unpaired.
 
-        The scheduler admits on the target pool alone, and a draft pool that
-        fills first fails the draft resize in prepare_resources, fatal to every
-        rank. The proportional split gives the draft the token count the
-        target's cost model predicts, but the target can hold more (its fixed
-        cost is an upper bound). The difference is usually a few MiB of draft
-        pages.
+        An unpaired draft pool has no scheduler-level generation backpressure
+        and never publishes reusable prefix blocks: if live tokens fill the
+        draft pool before the target pool, the draft resize in
+        prepare_resources fails on every rank. The proportional split sizes
+        the draft from the target's cost estimate, which can be slightly below
+        the built target pool's capacity (its fixed cost is an upper bound).
+        For unpaired pools, cap the target token count by the deployment's
+        live-request upper bound (max_batch_size * max_seq_len) so small-batch
+        or short-sequence configs do not over-allocate draft memory to match a
+        large free-memory target pool.
         """
         if (draft_kv_cache_config is None
                 or not draft_kv_cache_config.max_gpu_total_bytes
@@ -4727,12 +4731,29 @@ class KvCacheCreator:
         # an unbounded draft budget.
         if target_tokens <= 0 or target_tokens >= upper_bound:
             return draft_kv_cache_config
+        tokens_to_cover = target_tokens
+        if (not self._joint_kv_cache_reuse and self._max_batch_size > 0
+                and self._max_seq_len > 0):
+            pp_size = max(1, int(self._mapping.pp_size))
+            max_live_seqs = (self._max_batch_size * pp_size +
+                             self._gen_preemption_headroom)
+            extra = (
+                get_num_extra_kv_tokens(self._speculative_config) +
+                (getattr(self._speculative_config, "max_draft_len", 0) or 0))
+            draft_tpb = (self._get_draft_tokens_per_block()
+                         if self._speculative_config is not None else
+                         self._tokens_per_block)
+            per_req_tokens = ((
+                (self._max_seq_len + extra + draft_tpb - 1) // draft_tpb) *
+                              draft_tpb * max(1, self._max_beam_width))
+            tokens_to_cover = min(tokens_to_cover,
+                                  max_live_seqs * per_req_tokens)
         # Under Helix CP, get_num_available_tokens returns global ledger tokens
         # while _get_draft_cache_cost scales slope by cp_size (per rank-local
         # target token); divide by cp_size so it is not applied twice.
         cp_scale = (self._mapping.cp_size
                     if self._mapping.has_cp_helix() else 1)
-        slope_bytes = (draft_cost.slope * target_tokens + cp_scale -
+        slope_bytes = (draft_cost.slope * tokens_to_cover + cp_scale -
                        1) // cp_scale
         needed = slope_bytes + draft_cost.intercept
         budget = int(draft_kv_cache_config.max_gpu_total_bytes)
@@ -4743,9 +4764,9 @@ class KvCacheCreator:
                          f"{draft_cost.slope / cp_scale:.2f}")
         logger.info(
             f"Raising the draft KV cache GPU budget from {budget / GB:.3f} "
-            f"GiB to {needed / GB:.3f} GiB to hold the target pool's "
-            f"{target_tokens} tokens ({per_token_str} bytes/token + "
-            f"{draft_cost.intercept} bytes fixed cost).")
+            f"GiB to {needed / GB:.3f} GiB to cover {tokens_to_cover} tokens "
+            f"(target pool capacity {target_tokens}, {per_token_str} "
+            f"bytes/token + {draft_cost.intercept} bytes fixed cost).")
         return draft_kv_cache_config.model_copy(
             update={"max_gpu_total_bytes": int(needed)})
 

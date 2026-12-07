@@ -145,7 +145,7 @@ def _make_creator(
             disk_cache_size=disk_cache_size,
             disk_cache_path=disk_cache_path,
         ),
-        mapping=Mock(cp_config={}, cp_size=1, has_cp_helix=Mock(return_value=False)),
+        mapping=Mock(cp_config={}, cp_size=1, pp_size=1, has_cp_helix=Mock(return_value=False)),
         max_num_tokens=0,
         max_seq_len=1024,
         manager_cls=KVCacheManager,
@@ -811,6 +811,8 @@ class TestDraftBudgetCoversTheTargetPool:
 
     def test_the_draft_budget_rises_to_the_target_capacity(self) -> None:
         c = _make_creator(max_gpu_total_bytes=10 * GB)
+        c._max_batch_size = 64
+        c._max_seq_len = 262_144
         c._get_draft_cache_cost = Mock(return_value=CacheCost(slope=2317, intercept=4745216))
         draft = KvCacheConfig(max_gpu_total_bytes=2317 * 792_574 + 4745216)
         grown = c._cover_target_tokens_with_draft_budget(
@@ -824,6 +826,8 @@ class TestDraftBudgetCoversTheTargetPool:
         if cap is not None:
             monkeypatch.setenv("TLLM_DRAFT_KV_GPU_BUDGET_GIB", cap)
         c = _make_creator(max_gpu_total_bytes=10 * GB)
+        c._max_batch_size = 64
+        c._max_seq_len = 262_144
         c._get_draft_cache_cost = Mock(return_value=CacheCost(slope=2317, intercept=0))
         draft = KvCacheConfig(max_gpu_total_bytes=2317 * 800_000)
         tokens = 790_000 if cap is None else 900_000
@@ -832,9 +836,30 @@ class TestDraftBudgetCoversTheTargetPool:
         )
         assert kept is draft
 
+    @pytest.mark.parametrize("joint_reuse", [False, True], ids=["unpaired", "paired"])
+    def test_unpaired_draft_caps_cover_at_live_request_capacity(self, joint_reuse: bool) -> None:
+        """Small-batch/short-seq unpaired pools cap at max_batch_size * max_seq_len instead of
+        inflating to a free-memory-derived target pool capacity; paired pools still cover target."""
+        c = _make_creator(max_gpu_total_bytes=10 * GB)
+        c._max_batch_size = 4
+        c._max_seq_len = 8192
+        c._joint_kv_cache_reuse = joint_reuse
+        c._get_draft_cache_cost = Mock(return_value=CacheCost(slope=2317, intercept=0))
+        # Current budget covers 40k tokens (> 4 * 8192 = 32,768), far below target's 800k.
+        draft = KvCacheConfig(max_gpu_total_bytes=2317 * 40_000)
+        result = c._cover_target_tokens_with_draft_budget(
+            self._target(800_000), c._kv_cache_config, draft
+        )
+        if joint_reuse:
+            assert result.max_gpu_total_bytes == 2317 * 800_000
+        else:
+            assert result is draft
+
     def test_helix_cp_does_not_double_scale_draft_slope(self) -> None:
         cp = 4
         c = _make_creator(max_gpu_total_bytes=10 * GB)
+        c._max_batch_size = 64
+        c._max_seq_len = 262_144
         c._mapping = Mapping(
             world_size=cp,
             rank=0,
@@ -854,6 +879,8 @@ class TestDraftBudgetCoversTheTargetPool:
     @pytest.mark.parametrize("tokens", [0, 1 << 30], ids=["empty", "unbounded-swa"])
     def test_unbounded_or_empty_target_capacity_keeps_draft_budget(self, tokens: int) -> None:
         c = _make_creator(max_gpu_total_bytes=10 * GB)
+        c._max_batch_size = 64
+        c._max_seq_len = 262_144
         c._get_draft_cache_cost = Mock(return_value=CacheCost(slope=2317, intercept=0))
         draft = KvCacheConfig(max_gpu_total_bytes=2317 * 800_000)
         kept = c._cover_target_tokens_with_draft_budget(
@@ -886,6 +913,8 @@ class TestDraftBudgetCoversTheTargetPool:
             total_kv_per_token=100,
             target_kv_per_token=80,
         )
+        c._max_batch_size = 256
+        c._max_seq_len = 1_048_576
         c._fp8_ctx_mla_kv_len_cap = None
         c._model_engine.model.model_config.is_encoder_decoder = False
         c._needs_gpu_kv_cache_budget_split = Mock(return_value=True)
