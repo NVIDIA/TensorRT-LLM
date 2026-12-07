@@ -17,6 +17,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from tensorrt_llm._torch.attention.rotary_embedding import MRotaryEmbedding
 from tensorrt_llm._torch.hostfunc import drain_captured_hostfuncs
 from tensorrt_llm._torch.models.modeling_multimodal_encoder import MultimodalEncoderMixin
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
@@ -115,27 +116,34 @@ def is_multimodal(model: nn.Module, input_processor: InputProcessor) -> bool:
     return isinstance(input_processor, BaseMultimodalInputProcessor)
 
 
-def keeps_text_prefill_body(model: nn.Module, disable_mm_encoder: bool) -> bool:
+def mm_encoder_disabled(model: nn.Module) -> bool:
+    """``disable_mm_encoder`` as the built model's config holds it.
+
+    Text-only Modeling V2 targets set it on their own config, so readers after construction
+    take it from the model rather than from the LLM arguments.
+    """
+    return bool(getattr(getattr(model, "model_config", None), "disable_mm_encoder", False))
+
+
+def keeps_text_prefill_body(model: nn.Module) -> bool:
     """Whether breakable prefill graphs replay the model's text body on ``input_ids`` unchanged.
 
     True for a text LLM and for a multimodal wrapper with ``disable_mm_encoder`` and no
     local encoder. Other multimodal models stage their inputs through
     ``MultimodalModelMixin.prepare_breakable_cuda_graph_inputs``. The engine's startup check
-    and the decoder runner both decide with this, so they pick the same body.
+    and the decoder runner both decide with this, reading ``disable_mm_encoder`` from the
+    built model's config, so they pick the same body.
     """
     if isinstance(model, DecoderModelForCausalLM):
         return True
     decoder = getattr(model, "llm", None)
-    if not disable_mm_encoder or not isinstance(decoder, DecoderModelForCausalLM):
+    if not mm_encoder_disabled(model) or not isinstance(decoder, DecoderModelForCausalLM):
         return False
-    config = getattr(model, "model_config", None)
-    if config is not None and getattr(config, "modeling_v2_target", None) is not None:
+    if getattr(model.model_config, "modeling_v2_target", None) is not None:
         # A routed V2 target builds no tower with disable_mm_encoder.
         return True
     # Some built-in wrappers still run media projections with disable_mm_encoder.
     # A decoder and its positional helper can replay IDs without staging embeddings.
-    from tensorrt_llm._torch.attention.rotary_embedding import MRotaryEmbedding
-
     return all(
         child is decoder or isinstance(child, MRotaryEmbedding) for child in model.children()
     )
@@ -202,8 +210,8 @@ def mm_item_scheduling_enabled(llm_args: TorchLlmArgs, model: nn.Module) -> bool
     ClassVar). This is the actionable flag derived from it: the engine stores it because
     the executor and the scheduler wrap both read it back off the engine, and the setup
     below, the scheduler wrap and the executor encoder step must all agree. Both
-    ``disable_mm_encoder`` and a ``DISABLED`` policy keep the capability but run only the
-    base LLM scheduler.
+    ``disable_mm_encoder`` (read from the built model's config) and a ``DISABLED`` policy
+    keep the capability but run only the base LLM scheduler.
 
     Item scheduling does not yet support pipeline parallelism. Under PP, ``DEFAULT`` falls
     back to inline encode with a warning; ``EAGER`` stays engaged so that
@@ -217,8 +225,8 @@ def mm_item_scheduling_enabled(llm_args: TorchLlmArgs, model: nn.Module) -> bool
         else MultimodalEncoderSchedulingPolicy.DEFAULT
     )
     enabled = (
-        not llm_args.disable_mm_encoder
-        and isinstance(model, MultimodalModelMixin)
+        isinstance(model, MultimodalModelMixin)
+        and not mm_encoder_disabled(model)
         and model.supports_mm_encoder_item_scheduling
         and policy != MultimodalEncoderSchedulingPolicy.DISABLED
     )
