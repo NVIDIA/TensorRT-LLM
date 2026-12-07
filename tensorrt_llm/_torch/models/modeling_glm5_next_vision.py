@@ -63,7 +63,12 @@ from ...inputs.multimodal import (
     MultimodalParams,
 )
 from ...inputs.registry import BaseMultimodalDummyInputsBuilder, BaseMultimodalInputProcessor
-from ...inputs.video import prepare_video_inputs, video_sampling_options
+from ...inputs.video import (
+    prepare_video_inputs,
+    uniform_video_frame_indices,
+    video_sampling_enabled,
+    video_sampling_options,
+)
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..attention.attention import Attention
@@ -881,6 +886,8 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         source_fps: float | None,
         frame_budget: int,
     ) -> list[int]:
+        if not video_sampling_enabled(video_processor, options):
+            return uniform_video_frame_indices(total_num_frames, frame_budget)
         if source_fps is None:
             raise ValueError("GLM video sampling requires source fps or duration in video_metadata")
         source = options.get("video_metadata")

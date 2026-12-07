@@ -394,6 +394,30 @@ def test_chat_video_url_binds_selector_with_null_video_options() -> None:
 
 
 @pytest.mark.cpu_only
+def test_selector_follows_checkpoint_disabled_sampling() -> None:
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+    from tensorrt_llm.inputs.media_io import _select_video_frame_indices
+    from tensorrt_llm.inputs.registry import INPUT_PROCESSOR_REGISTRY
+
+    processor = Glm5NextInputProcessor("unused", _config(), tokenizer=Mock())
+    processor._processor = Mock(
+        video_processor=SimpleNamespace(
+            do_sample_frames=False, fps=2.0, max_duration=0, max_frames=2048
+        )
+    )
+
+    def loaded_indices(mm_processor_kwargs: dict | None) -> list[int]:
+        selector = INPUT_PROCESSOR_REGISTRY.video_frame_selector(processor, mm_processor_kwargs)
+        # A 20-frame source at 10 FPS, loaded with an I/O cap of 10 frames.
+        return _select_video_frame_indices(20, 10.0, 10, 0, selector)
+
+    # Without a request override, the checkpoint's disabled sampling keeps the loader schedule.
+    assert loaded_indices(None) == loaded_indices({"do_sample_frames": False})
+    # An explicit FPS target still samples.
+    assert loaded_indices({"fps": 2}) == [0, 5, 10, 15]
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "options,expected_indices",
     [
@@ -468,7 +492,7 @@ def test_video_selection_uses_source_clock() -> None:
 
     # HF samples at 2 FPS and repeats the final source frame to complete an odd pair.
     select = Glm5NextInputProcessor.select_video_frames
-    component = SimpleNamespace(fps=2.0, max_duration=0, max_frames=2048)
+    component = SimpleNamespace(do_sample_frames=True, fps=2.0, max_duration=0, max_frames=2048)
     assert select(component, {}, 45, 10.0, 10) == [
         0,
         4,
