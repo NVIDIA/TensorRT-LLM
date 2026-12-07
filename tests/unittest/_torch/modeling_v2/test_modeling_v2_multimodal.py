@@ -79,8 +79,8 @@ class _TinyModel(MultimodalModelForCausalLM):
 def _model(cls=_TinyModel, disable=False, text_dtype=torch.float32, **tower_configs):
     config = PretrainedConfig(
         text_config=PretrainedConfig(hidden_size=1, torch_dtype=text_dtype),
-        vision_config=PretrainedConfig(),
-        **tower_configs,
+        # Each declared tower has a subconfig unless the caller overrides it.
+        **({f"{name}_config": PretrainedConfig() for name in cls.mm_encoder_specs} | tower_configs),
     )
     return cls(
         ModelConfig(
@@ -202,6 +202,12 @@ def test_composite_refuses_a_modality_without_a_local_tower() -> None:
     )
     with pytest.raises(ValueError, match=r"No local multimodal encoder supports \['audio'\]"):
         model.validate_request(request)
+
+
+def test_composite_requires_a_config_for_each_declared_tower() -> None:
+    config = PretrainedConfig(text_config=PretrainedConfig(hidden_size=1))
+    with pytest.raises(ValueError, match="declares the 'vision' encoder.*no vision_config"):
+        _TinyModel(ModelConfig(pretrained_config=config, modeling_v2_target=_TinyModel))
 
 
 @pytest.mark.parametrize("disable", [False, True], ids=["encoder", "disabled"])
