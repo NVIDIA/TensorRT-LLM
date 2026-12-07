@@ -202,7 +202,6 @@ def test_restored_qwen_delta_writes_to_engine_cache():
         ([-1, 1, 1, 1, 2], -2),
         ([0, 1, 1, 1, 128], 124),
         ([0, 1, 1, 1, 2**63 - 1], 2**63 - 5),
-        ([0, 1, 1, 1, 5], 1),
     ],
 )
 def test_prepared_decode_rejects_unsafe_mrope_before_tensor_or_handle_creation(
@@ -231,7 +230,7 @@ def test_prepared_decode_rejects_unsafe_mrope_before_tensor_or_handle_creation(
 
 @pytest.mark.parametrize("nested_config", [False, True])
 @pytest.mark.parametrize("delta", [-2, 0, 3])
-def test_prepared_decode_accepts_mrope_within_generation_budget(delta, nested_config):
+def test_prepared_decode_accepts_mrope_past_generation_budget(delta, nested_config):
     llm, request, capture, _ = _fixture()
     if nested_config:
         llm.input_processor._config.text_config = SimpleNamespace(max_position_embeddings=128)
@@ -245,15 +244,53 @@ def test_prepared_decode_accepts_mrope_within_generation_budget(delta, nested_co
             }
         }
     )
-    # Positive deltas reach exactly the last valid RoPE table row.
-    request.stopping.max_tokens = 128 - delta - 5
+    # One token past the table: admission caps decoding, so preparation accepts the budget.
+    request.stopping.max_tokens = 128 - delta - 3
     _handoff(request, _decode_preparation(request, llm, capture))
     restored = _prepared_decode_from_request(request, llm)
     restored.multimodal_params.release_handles()
-    if delta > 0:
-        request.stopping.max_tokens += 1
-        with pytest.raises(ValueError, match="decode positions exceed"):
-            _prepared_decode_from_request(request, llm)
+
+
+def test_prepared_long_video_decode_gets_the_aggregated_cap():
+    from tensorrt_llm._torch.pyexecutor.engine.multimodal import validate_mrope_positions
+    from tensorrt_llm._torch.pyexecutor.llm_request import (
+        LlmRequest,
+        LlmRequestType,
+        SamplingConfig,
+    )
+
+    llm, request, capture, _ = _fixture()
+    # A long video's source clock puts the last prompt position far past the prompt length.
+    mrope_config = {
+        "mrope_position_ids": torch.tensor([0, 1, 1, 1, 100]).reshape(1, 1, 5).expand(3, 1, 5),
+        "mrope_position_deltas": torch.tensor([[96]]),
+    }
+    capture["state"] = llm.input_processor.export_decode_state({"mrope_config": mrope_config})
+    _handoff(request, _decode_preparation(request, llm, capture))
+    params = _prepared_decode_from_request(request, llm).multimodal_params
+
+    def admit(config, request_type):
+        llm_request = LlmRequest(
+            request_id=1,
+            max_new_tokens=128 - 5,
+            input_tokens=capture["prompt_token_ids"],
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+            llm_request_type=request_type,
+        )
+        validate_mrope_positions(llm_request, config, 128, 0, can_finish_disagg_on_first_token=True)
+        return llm_request.max_new_tokens
+
+    try:
+        params.to_tensor("multimodal_data")
+        prepared = admit(
+            params.multimodal_data["mrope_config"], LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
+        )
+    finally:
+        params.release_handles()
+    aggregated = admit(mrope_config, LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION)
+    # Decoding starts at 5 + 96 and stops at the last table position, 127.
+    assert prepared == aggregated == 128 + 1 - (5 + 96)
 
 
 @pytest.mark.parametrize("max_tokens", [None, 8])

@@ -226,8 +226,9 @@ def validate_mrope_positions(
     prompt_length = request.total_input_len_cp
     positions = mrope_config.get("mrope_position_ids")
     delta = mrope_config.get("mrope_position_deltas")
-    # P/D generation and E/PD prefill workers get these on the device. Skip the check there:
-    # a host read on the executor thread would wait for the in-flight forward.
+    # LLM API P/D generation and E/PD prefill workers get these on the device. Skip the check
+    # there: a host read on the executor thread would wait for the in-flight forward. gRPC
+    # prepared decode restores host tensors, so its decode is capped here.
     if any(value is not None and value.device.type != "cpu" for value in (positions, delta)):
         return
     if positions is None or positions.numel() == 0:

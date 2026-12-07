@@ -286,7 +286,11 @@ class BaseMultimodalInputProcessor(ABC):
             state: Dict[str, Any],
             prompt_length: int,
             max_length: Optional[int] = None) -> Dict[str, Any]:
-        """Restore metadata, validating positions through max_length tokens if set."""
+        """Restore metadata and validate the prompt positions.
+
+        max_length, if set, bounds the prompt length. Admission caps decoding
+        at the end of the rotary table.
+        """
         raise ValueError(
             "This processor does not support prepared decode inputs")
 

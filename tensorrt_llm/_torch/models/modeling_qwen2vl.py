@@ -457,12 +457,11 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         if np.any(positions < 0) or np.any(positions >= max_positions):
             raise ValueError("Qwen mRoPE positions exceed model bounds")
         delta = int(arrays["mrope_position_deltas"][0, 0])
+        # This bounds the first decode position, prompt_length + delta, by the
+        # table size. The tensors stay on the host, so admission caps decoding
+        # at the end of the table as for aggregated requests.
         if delta != int(positions.max()) + 1 - prompt_length:
             raise ValueError("inconsistent Qwen mRoPE position delta")
-        # Include every possible decode position before handing state to the GPU.
-        last_position = max_length - 1 + delta
-        if not 0 <= last_position < max_positions:
-            raise ValueError("Qwen mRoPE decode positions exceed model bounds")
         arrays["mrope_position_deltas"] = arrays[
             "mrope_position_deltas"].astype(np.int32)
         return {
