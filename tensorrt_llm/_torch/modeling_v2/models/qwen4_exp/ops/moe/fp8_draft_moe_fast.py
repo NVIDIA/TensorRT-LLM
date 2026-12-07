@@ -8,18 +8,31 @@ combining:
   - 18.8 us flat-tile Triton SM103 FP8 1x128x128 `FC2 * weight` directly to BF16
   - 4.7 us zero-atomic token-major BF16 finalize
 Total end-to-end: ~69 us/L (0.207 ms / 3L) vs `fp8_block_scale_moe_runner` 111.3 us/L (0.334 ms / 3L) -> `-0.127 ms/step`!"""
-import json, statistics, torch, triton, triton.language as tl
+
 import cuda.bindings.driver as cuda
-import cutlass, cutlass.cute as cute
-from cutlass import Int32, Int64, Float32, const_expr
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.renorm_moe_routing_op import renorm_moe_routing_op
+import cutlass
+import cutlass.cute as cute
+import torch
+import triton
+import triton.language as tl
+from cutlass import Float32, Int32, Int64, const_expr
+
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.renorm_moe_routing_op import (
+    renorm_moe_routing_op,
+)
 
 
 @cute.kernel
 def _draft_r1_k(
-    ids_base: Int64, part_base: Int64, tok_cnt_base: Int64,
-    M_IN: Int32, LOCAL_OFF: Int32,
-    CHUNK: cutlass.Constexpr[int], LOCAL_E: cutlass.Constexpr[int], K: cutlass.Constexpr[int], PDL: cutlass.Constexpr[bool],
+    ids_base: Int64,
+    part_base: Int64,
+    tok_cnt_base: Int64,
+    M_IN: Int32,
+    LOCAL_OFF: Int32,
+    CHUNK: cutlass.Constexpr[int],
+    LOCAL_E: cutlass.Constexpr[int],
+    K: cutlass.Constexpr[int],
+    PDL: cutlass.Constexpr[bool],
 ):
     """Pass 1 (`grid = (N_CHUNKS,)`, `block = (128,)`): each CTA handles `CHUNK` tokens (`<= 128`).
     Counts per-token local hits `tok_cnt[t]` and per-expert counts `part[cta, 0..31]` in SMEM (ZERO global atomics!)."""
@@ -34,9 +47,18 @@ def _draft_r1_k(
         cute.arch.griddepcontrol_launch_dependents()
     cute.arch.sync_threads()
 
-    mIds = cute.make_tensor(cute.make_ptr(Int32, ids_base, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout((M_IN, K), stride=(K, 1)))
-    mTokCnt = cute.make_tensor(cute.make_ptr(Int32, tok_cnt_base, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout((M_IN,), stride=(1,)))
-    mPart = cute.make_tensor(cute.make_ptr(Int32, part_base, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout((32, LOCAL_E), stride=(LOCAL_E, 1)))
+    mIds = cute.make_tensor(
+        cute.make_ptr(Int32, ids_base, cute.AddressSpace.gmem, assumed_align=4),
+        cute.make_layout((M_IN, K), stride=(K, 1)),
+    )
+    mTokCnt = cute.make_tensor(
+        cute.make_ptr(Int32, tok_cnt_base, cute.AddressSpace.gmem, assumed_align=4),
+        cute.make_layout((M_IN,), stride=(1,)),
+    )
+    mPart = cute.make_tensor(
+        cute.make_ptr(Int32, part_base, cute.AddressSpace.gmem, assumed_align=4),
+        cute.make_layout((32, LOCAL_E), stride=(LOCAL_E, 1)),
+    )
 
     if tidx < CHUNK:
         t = cta * Int32(CHUNK) + tidx
@@ -55,12 +77,24 @@ def _draft_r1_k(
 
 @cute.kernel
 def _draft_r2_k(
-    ids_base: Int64, wts_base: Int64, part_base: Int64,
-    tok_ids_base: Int64, tok_wts_base: Int64, tok_map_base: Int64,
-    tile_exp_base: Int64, tile_m0_base: Int64, tile_mcnt_base: Int64, num_mtiles_base: Int64,
-    M_IN: Int32, LOCAL_OFF: Int32,
-    N_CHUNKS: cutlass.Constexpr[int], CHUNK: cutlass.Constexpr[int], LOCAL_E: cutlass.Constexpr[int],
-    K: cutlass.Constexpr[int], BM: cutlass.Constexpr[int], PDL: cutlass.Constexpr[bool],
+    ids_base: Int64,
+    wts_base: Int64,
+    part_base: Int64,
+    tok_ids_base: Int64,
+    tok_wts_base: Int64,
+    tok_map_base: Int64,
+    tile_exp_base: Int64,
+    tile_m0_base: Int64,
+    tile_mcnt_base: Int64,
+    num_mtiles_base: Int64,
+    M_IN: Int32,
+    LOCAL_OFF: Int32,
+    N_CHUNKS: cutlass.Constexpr[int],
+    CHUNK: cutlass.Constexpr[int],
+    LOCAL_E: cutlass.Constexpr[int],
+    K: cutlass.Constexpr[int],
+    BM: cutlass.Constexpr[int],
+    PDL: cutlass.Constexpr[bool],
 ):
     """Pass 2 (`grid = (N_CHUNKS,)`, `block = (128,)`, PDL behind Pass 1):
     Warp 0 computes exact `s_off[0..31]` from `part[0..N_CHUNKS-1, 0..31]` (and CTA 0 writes flat M-tile schedule!);
@@ -74,12 +108,30 @@ def _draft_r2_k(
         cute.arch.griddepcontrol_wait()
         cute.arch.griddepcontrol_launch_dependents()
 
-    mPart = cute.make_tensor(cute.make_ptr(Int32, part_base, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout((N_CHUNKS, LOCAL_E), stride=(LOCAL_E, 1)))
-    mIds = cute.make_tensor(cute.make_ptr(Int32, ids_base, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout((M_IN, K), stride=(K, 1)))
-    mWts = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, wts_base, cute.AddressSpace.gmem, assumed_align=2), cute.make_layout((M_IN, K), stride=(K, 1)))
-    mTokIds = cute.make_tensor(cute.make_ptr(Int32, tok_ids_base, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout((M_IN * K,), stride=(1,)))
-    mTokWts = cute.make_tensor(cute.make_ptr(Float32, tok_wts_base, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout((M_IN * K,), stride=(1,)))
-    mTokMap = cute.make_tensor(cute.make_ptr(Int32, tok_map_base, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout((M_IN, K), stride=(K, 1)))
+    mPart = cute.make_tensor(
+        cute.make_ptr(Int32, part_base, cute.AddressSpace.gmem, assumed_align=4),
+        cute.make_layout((N_CHUNKS, LOCAL_E), stride=(LOCAL_E, 1)),
+    )
+    mIds = cute.make_tensor(
+        cute.make_ptr(Int32, ids_base, cute.AddressSpace.gmem, assumed_align=4),
+        cute.make_layout((M_IN, K), stride=(K, 1)),
+    )
+    mWts = cute.make_tensor(
+        cute.make_ptr(cutlass.BFloat16, wts_base, cute.AddressSpace.gmem, assumed_align=2),
+        cute.make_layout((M_IN, K), stride=(K, 1)),
+    )
+    mTokIds = cute.make_tensor(
+        cute.make_ptr(Int32, tok_ids_base, cute.AddressSpace.gmem, assumed_align=4),
+        cute.make_layout((M_IN * K,), stride=(1,)),
+    )
+    mTokWts = cute.make_tensor(
+        cute.make_ptr(Float32, tok_wts_base, cute.AddressSpace.gmem, assumed_align=4),
+        cute.make_layout((M_IN * K,), stride=(1,)),
+    )
+    mTokMap = cute.make_tensor(
+        cute.make_ptr(Int32, tok_map_base, cute.AddressSpace.gmem, assumed_align=4),
+        cute.make_layout((M_IN, K), stride=(K, 1)),
+    )
 
     # Warp 0 (32 lanes = 32 experts!) computes per-expert totals and this CTA's prefix!
     if tidx < LOCAL_E:
@@ -109,10 +161,22 @@ def _draft_r2_k(
                 if e >= Int32(off):
                     inc_t = inc_t + up
             t_start = inc_t - nt
-            mTE = cute.make_tensor(cute.make_ptr(Int32, tile_exp_base, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout((1024,), stride=(1,)))
-            mTM0 = cute.make_tensor(cute.make_ptr(Int32, tile_m0_base, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout((1024,), stride=(1,)))
-            mTMC = cute.make_tensor(cute.make_ptr(Int32, tile_mcnt_base, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout((1024,), stride=(1,)))
-            mNMT = cute.make_tensor(cute.make_ptr(Int32, num_mtiles_base, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout((1,), stride=(1,)))
+            mTE = cute.make_tensor(
+                cute.make_ptr(Int32, tile_exp_base, cute.AddressSpace.gmem, assumed_align=4),
+                cute.make_layout((1024,), stride=(1,)),
+            )
+            mTM0 = cute.make_tensor(
+                cute.make_ptr(Int32, tile_m0_base, cute.AddressSpace.gmem, assumed_align=4),
+                cute.make_layout((1024,), stride=(1,)),
+            )
+            mTMC = cute.make_tensor(
+                cute.make_ptr(Int32, tile_mcnt_base, cute.AddressSpace.gmem, assumed_align=4),
+                cute.make_layout((1024,), stride=(1,)),
+            )
+            mNMT = cute.make_tensor(
+                cute.make_ptr(Int32, num_mtiles_base, cute.AddressSpace.gmem, assumed_align=4),
+                cute.make_layout((1,), stride=(1,)),
+            )
             if e == Int32(LOCAL_E - 1):
                 mNMT[0] = inc_t
             k_t = Int32(0)
@@ -140,30 +204,97 @@ def _draft_r2_k(
 
 
 @cute.jit
-def _r1_entry(ids_b: Int64, part_b: Int64, tc_b: Int64, m_in: Int32, loff: Int32, st: cuda.CUstream,
-              N_CHUNKS: cutlass.Constexpr[int], CHUNK: cutlass.Constexpr[int], LOCAL_E: cutlass.Constexpr[int], K: cutlass.Constexpr[int], PDL: cutlass.Constexpr[bool]):
+def _r1_entry(
+    ids_b: Int64,
+    part_b: Int64,
+    tc_b: Int64,
+    m_in: Int32,
+    loff: Int32,
+    st: cuda.CUstream,
+    N_CHUNKS: cutlass.Constexpr[int],
+    CHUNK: cutlass.Constexpr[int],
+    LOCAL_E: cutlass.Constexpr[int],
+    K: cutlass.Constexpr[int],
+    PDL: cutlass.Constexpr[bool],
+):
     _draft_r1_k(ids_b, part_b, tc_b, m_in, loff, CHUNK, LOCAL_E, K, PDL).launch(
-        grid=(N_CHUNKS, 1, 1), block=(128, 1, 1), smem=LOCAL_E * 4 + 64, stream=st, use_pdl=PDL,
+        grid=(N_CHUNKS, 1, 1),
+        block=(128, 1, 1),
+        smem=LOCAL_E * 4 + 64,
+        stream=st,
+        use_pdl=PDL,
     )
 
 
 @cute.jit
-def _r2_entry(ids_b: Int64, wts_b: Int64, part_b: Int64, tids_b: Int64, twts_b: Int64, tmap_b: Int64,
-              te_b: Int64, tm0_b: Int64, tmc_b: Int64, nmt_b: Int64, m_in: Int32, loff: Int32, st: cuda.CUstream,
-              N_CHUNKS: cutlass.Constexpr[int], CHUNK: cutlass.Constexpr[int], LOCAL_E: cutlass.Constexpr[int],
-              K: cutlass.Constexpr[int], BM: cutlass.Constexpr[int], PDL: cutlass.Constexpr[bool]):
-    _draft_r2_k(ids_b, wts_b, part_b, tids_b, twts_b, tmap_b, te_b, tm0_b, tmc_b, nmt_b, m_in, loff, N_CHUNKS, CHUNK, LOCAL_E, K, BM, PDL).launch(
-        grid=(N_CHUNKS, 1, 1), block=(128, 1, 1), smem=LOCAL_E * 8 + 64, stream=st, use_pdl=PDL,
+def _r2_entry(
+    ids_b: Int64,
+    wts_b: Int64,
+    part_b: Int64,
+    tids_b: Int64,
+    twts_b: Int64,
+    tmap_b: Int64,
+    te_b: Int64,
+    tm0_b: Int64,
+    tmc_b: Int64,
+    nmt_b: Int64,
+    m_in: Int32,
+    loff: Int32,
+    st: cuda.CUstream,
+    N_CHUNKS: cutlass.Constexpr[int],
+    CHUNK: cutlass.Constexpr[int],
+    LOCAL_E: cutlass.Constexpr[int],
+    K: cutlass.Constexpr[int],
+    BM: cutlass.Constexpr[int],
+    PDL: cutlass.Constexpr[bool],
+):
+    _draft_r2_k(
+        ids_b,
+        wts_b,
+        part_b,
+        tids_b,
+        twts_b,
+        tmap_b,
+        te_b,
+        tm0_b,
+        tmc_b,
+        nmt_b,
+        m_in,
+        loff,
+        N_CHUNKS,
+        CHUNK,
+        LOCAL_E,
+        K,
+        BM,
+        PDL,
+    ).launch(
+        grid=(N_CHUNKS, 1, 1),
+        block=(128, 1, 1),
+        smem=LOCAL_E * 8 + 64,
+        stream=st,
+        use_pdl=PDL,
     )
 
 
 @triton.jit
 def _fp8_draft_fc1_flat_k(
-    x_ptr, xs_ptr, w1_ptr, s1_ptr,
-    tok_ids_ptr, tile_exp_ptr, tile_m0_ptr, tile_mcnt_ptr, num_mtiles_ptr,
-    mid_q_ptr, mid_s_ptr,
-    M_IN, H: tl.constexpr, I: tl.constexpr,
-    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+    x_ptr,
+    xs_ptr,
+    w1_ptr,
+    s1_ptr,
+    tok_ids_ptr,
+    tile_exp_ptr,
+    tile_m0_ptr,
+    tile_mcnt_ptr,
+    num_mtiles_ptr,
+    mid_q_ptr,
+    mid_s_ptr,
+    M_IN,
+    H: tl.constexpr,
+    I: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
     EXACT_REQUANT_Y1: tl.constexpr,
 ):
     t_id = tl.program_id(0)
@@ -191,7 +322,9 @@ def _fp8_draft_fc1_flat_k(
 
     for kb in tl.range(0, K_BLKS):
         k0 = kb * BK
-        x_tile = tl.load(x_ptr + tok_idx[:, None] * H + (k0 + offs_k)[None, :], mask=m_mask[:, None], other=0.0)
+        x_tile = tl.load(
+            x_ptr + tok_idx[:, None] * H + (k0 + offs_k)[None, :], mask=m_mask[:, None], other=0.0
+        )
         xs = tl.load(xs_ptr + kb * M_IN.to(tl.int64) + tok_idx, mask=m_mask, other=0.0)
         wu = tl.load(w1_e + offs_n[:, None] * H + (k0 + offs_k)[None, :])
         wg = tl.load(w1_e + (I + offs_n)[:, None] * H + (k0 + offs_k)[None, :])
@@ -217,11 +350,21 @@ def _fp8_draft_fc1_flat_k(
 
 @triton.jit
 def _fp8_draft_fc2_flat_k(
-    mid_q_ptr, mid_s_ptr, w2_ptr, s2_ptr,
-    tok_wts_ptr, tile_exp_ptr, tile_m0_ptr, tile_mcnt_ptr, num_mtiles_ptr,
+    mid_q_ptr,
+    mid_s_ptr,
+    w2_ptr,
+    s2_ptr,
+    tok_wts_ptr,
+    tile_exp_ptr,
+    tile_m0_ptr,
+    tile_mcnt_ptr,
+    num_mtiles_ptr,
     fc2_out_ptr,
-    H: tl.constexpr, I: tl.constexpr,
-    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+    H: tl.constexpr,
+    I: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
 ):
     t_id = tl.program_id(0)
     n_mt = tl.load(num_mtiles_ptr)
@@ -245,19 +388,33 @@ def _fp8_draft_fc2_flat_k(
     K_BLKS: tl.constexpr = I // BK
     for kb in tl.range(0, K_BLKS):
         k0 = kb * BK
-        mq = tl.load(mid_q_ptr + in_rows[:, None] * I + (k0 + offs_k)[None, :], mask=m_mask[:, None], other=0.0)
+        mq = tl.load(
+            mid_q_ptr + in_rows[:, None] * I + (k0 + offs_k)[None, :],
+            mask=m_mask[:, None],
+            other=0.0,
+        )
         ms = tl.load(mid_s_ptr + in_rows * K_BLKS + kb, mask=m_mask, other=0.0)
         w2 = tl.load(w2_e + offs_n[:, None] * I + (k0 + offs_k)[None, :])
         s2 = tl.load(s2_e + pid_n * K_BLKS + kb)
         acc += tl.dot(mq, tl.trans(w2), out_dtype=tl.float32) * (ms[:, None] * s2)
 
-    tl.store(fc2_out_ptr + in_rows[:, None] * H + offs_n[None, :], (acc * wt[:, None]).to(tl.bfloat16), mask=m_mask[:, None])
+    tl.store(
+        fc2_out_ptr + in_rows[:, None] * H + offs_n[None, :],
+        (acc * wt[:, None]).to(tl.bfloat16),
+        mask=m_mask[:, None],
+    )
 
 
 @triton.jit
 def _draft_finalize_bf16_k(
-    fc2_out_ptr, tok_map_ptr, tok_cnt_ptr, out_ptr,
-    M_IN, H: tl.constexpr, MAX_K: tl.constexpr, BLOCK_H: tl.constexpr,
+    fc2_out_ptr,
+    tok_map_ptr,
+    tok_cnt_ptr,
+    out_ptr,
+    M_IN,
+    H: tl.constexpr,
+    MAX_K: tl.constexpr,
+    BLOCK_H: tl.constexpr,
 ):
     t = tl.program_id(0)
     col_blk = tl.program_id(1)
@@ -275,15 +432,24 @@ _WS_CACHE: dict = {}
 
 
 def fp8_draft_moe_fast(
-    logits: torch.Tensor, xq: torch.Tensor, xsf: torch.Tensor,
-    w1: torch.Tensor, s1: torch.Tensor, w2: torch.Tensor, s2: torch.Tensor,
-    local_expert_offset: int, local_num_experts: int = 32, top_k: int = 10,
-    bm: int = 32, exact_requant_y1: bool = False,
+    logits: torch.Tensor,
+    xq: torch.Tensor,
+    xsf: torch.Tensor,
+    w1: torch.Tensor,
+    s1: torch.Tensor,
+    w2: torch.Tensor,
+    s2: torch.Tensor,
+    local_expert_offset: int,
+    local_num_experts: int = 32,
+    top_k: int = 10,
+    bm: int = 32,
+    exact_requant_y1: bool = False,
 ) -> torch.Tensor:
     """Drop-in 100% GPU CUDA-graph-safe fused FP8 block-scale draft MoE (CuTe route + Triton fused FC1_SwiGLU + FC2 + finalize)."""
     m, h = int(xq.shape[0]), int(xq.shape[1])
     i_dim = int(w2.shape[2])
-    dev = xq.device; dev_idx = dev.index or 0
+    dev = xq.device
+    dev_idx = dev.index or 0
     n_chunks = 32
     chunk = max(1, (m + n_chunks - 1) // n_chunks)
     assert chunk <= 128 and local_num_experts == 32
@@ -296,8 +462,35 @@ def fp8_draft_moe_fast(
         cutlass.cuda.initialize_cuda_context(dev_idx)
         st0 = cuda.CUstream(torch.cuda.current_stream(dev).cuda_stream)
         p = Int64(1 << 20)
-        f1 = cute.compile(_r1_entry, p, p, p, Int32(m), Int32(0), st0, n_chunks, chunk, local_num_experts, top_k, False, options="--enable-tvm-ffi")
-        f2 = cute.compile(_r2_entry, *([p] * 10), Int32(m), Int32(0), st0, n_chunks, chunk, local_num_experts, top_k, bm, False, options="--enable-tvm-ffi")
+        f1 = cute.compile(
+            _r1_entry,
+            p,
+            p,
+            p,
+            Int32(m),
+            Int32(0),
+            st0,
+            n_chunks,
+            chunk,
+            local_num_experts,
+            top_k,
+            False,
+            options="--enable-tvm-ffi",
+        )
+        f2 = cute.compile(
+            _r2_entry,
+            *([p] * 10),
+            Int32(m),
+            Int32(0),
+            st0,
+            n_chunks,
+            chunk,
+            local_num_experts,
+            top_k,
+            bm,
+            False,
+            options="--enable-tvm-ffi",
+        )
         rfns = (f1, f2)
         _ROUTE_CACHE[rkey] = rfns
 
@@ -322,27 +515,85 @@ def fp8_draft_moe_fast(
 
     topk_ids, topk_wts = renorm_moe_routing_op(logits, topk=top_k, output_dtype=torch.bfloat16)
     st = cuda.CUstream(torch.cuda.current_stream(dev).cuda_stream)
-    rfns[0](topk_ids.data_ptr(), ws["part"].data_ptr(), ws["tok_cnt"].data_ptr(), m, int(local_expert_offset), st)
+    rfns[0](
+        topk_ids.data_ptr(),
+        ws["part"].data_ptr(),
+        ws["tok_cnt"].data_ptr(),
+        m,
+        int(local_expert_offset),
+        st,
+    )
     rfns[1](
-        topk_ids.data_ptr(), topk_wts.data_ptr(), ws["part"].data_ptr(),
-        ws["tok_ids"].data_ptr(), ws["tok_wts"].data_ptr(), ws["tok_map"].data_ptr(),
-        ws["tile_exp"].data_ptr(), ws["tile_m0"].data_ptr(), ws["tile_mcnt"].data_ptr(), ws["num_mtiles"].data_ptr(),
-        m, int(local_expert_offset), st,
+        topk_ids.data_ptr(),
+        topk_wts.data_ptr(),
+        ws["part"].data_ptr(),
+        ws["tok_ids"].data_ptr(),
+        ws["tok_wts"].data_ptr(),
+        ws["tok_map"].data_ptr(),
+        ws["tile_exp"].data_ptr(),
+        ws["tile_m0"].data_ptr(),
+        ws["tile_mcnt"].data_ptr(),
+        ws["num_mtiles"].data_ptr(),
+        m,
+        int(local_expert_offset),
+        st,
     )
     # Tight upper bound on live M-tiles for grid launch (at M=1536, ~41 live tiles; 160 handles up to 4x skew!)
     grid_mt = min(max_mt, 96)
     _fp8_draft_fc1_flat_k[(grid_mt, i_dim // 128)](
-        xq, xsf, w1, s1, ws["tok_ids"], ws["tile_exp"], ws["tile_m0"], ws["tile_mcnt"], ws["num_mtiles"],
-        ws["mid_q"], ws["mid_s"], m, H=h, I=i_dim, BM=bm, BN=128, BK=128,
-        EXACT_REQUANT_Y1=exact_requant_y1, num_warps=4, num_stages=3, launch_pdl=True,
+        xq,
+        xsf,
+        w1,
+        s1,
+        ws["tok_ids"],
+        ws["tile_exp"],
+        ws["tile_m0"],
+        ws["tile_mcnt"],
+        ws["num_mtiles"],
+        ws["mid_q"],
+        ws["mid_s"],
+        m,
+        H=h,
+        I=i_dim,
+        BM=bm,
+        BN=128,
+        BK=128,
+        EXACT_REQUANT_Y1=exact_requant_y1,
+        num_warps=4,
+        num_stages=3,
+        launch_pdl=True,
     )
     _fp8_draft_fc2_flat_k[(grid_mt, h // 128)](
-        ws["mid_q"], ws["mid_s"], w2, s2, ws["tok_wts"], ws["tile_exp"], ws["tile_m0"], ws["tile_mcnt"], ws["num_mtiles"],
-        ws["fc2_out"], H=h, I=i_dim, BM=bm, BN=128, BK=128, num_warps=4, num_stages=3, launch_pdl=True,
+        ws["mid_q"],
+        ws["mid_s"],
+        w2,
+        s2,
+        ws["tok_wts"],
+        ws["tile_exp"],
+        ws["tile_m0"],
+        ws["tile_mcnt"],
+        ws["num_mtiles"],
+        ws["fc2_out"],
+        H=h,
+        I=i_dim,
+        BM=bm,
+        BN=128,
+        BK=128,
+        num_warps=4,
+        num_stages=3,
+        launch_pdl=True,
     )
     out = torch.empty((m, h), dtype=torch.bfloat16, device=dev)
     _draft_finalize_bf16_k[(m, h // 512)](
-        ws["fc2_out"], ws["tok_map"], ws["tok_cnt"], out,
-        m, H=h, MAX_K=top_k, BLOCK_H=512, num_warps=4, launch_pdl=True,
+        ws["fc2_out"],
+        ws["tok_map"],
+        ws["tok_cnt"],
+        out,
+        m,
+        H=h,
+        MAX_K=top_k,
+        BLOCK_H=512,
+        num_warps=4,
+        launch_pdl=True,
     )
     return out

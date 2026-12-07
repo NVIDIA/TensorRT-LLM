@@ -4,6 +4,7 @@
 `qsa_paged_sparse_gqa_fp8_verify`."""
 
 import math
+
 import pytest
 import torch
 
@@ -56,7 +57,9 @@ def test_block_bitmap_bitwise_parity(monkeypatch, conc):
     req = torch.arange(conc, device=dev, dtype=torch.int32).repeat_interleave(4)
     mapped = [math.ceil((int(x) + 4) / TPB) for x in pos.tolist()]
     total_pages = sum(mapped) + 7
-    raw = torch.randint(0, 256, (total_pages, 2, KV, TPB, D), generator=g, device=dev, dtype=torch.uint8)
+    raw = torch.randint(
+        0, 256, (total_pages, 2, KV, TPB, D), generator=g, device=dev, dtype=torch.uint8
+    )
     raw = torch.where((raw & 0x7F) == 0x7F, raw - 1, raw)
     pool = raw.view(torch.float8_e4m3fn)
     bt = torch.full((conc, BTW), -1, dtype=torch.int32, device=dev)
@@ -83,7 +86,9 @@ def test_block_bitmap_bitwise_parity(monkeypatch, conc):
     tail_col = col - (taken * CR)[:, None]
     tail = (available * CR)[:, None] + tail_col
     in_tail = ~in_body & (tail_col >= 0) & (tail < visible[:, None])
-    sel = torch.where(in_body, body, torch.where(in_tail, tail, torch.full_like(body, -1))).to(torch.int32)
+    sel = torch.where(in_body, body, torch.where(in_tail, tail, torch.full_like(body, -1))).to(
+        torch.int32
+    )
 
     q = torch.randn(rows, HQ, D, generator=g, device=dev, dtype=torch.bfloat16)
     gate = torch.randn(rows, HQ * D, generator=g, device=dev, dtype=torch.bfloat16)
@@ -91,22 +96,60 @@ def test_block_bitmap_bitwise_parity(monkeypatch, conc):
     monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_GQA_BLOCK_BITMAP", "0")
     monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_GQA_SPLIT_PLAN", "0")
     o_ref = mod.fp8_sparse_gqa_verify_grouped(
-        q, pool[:, 0], pool[:, 1], bt, sel, req, TPB, D ** -0.5, 4,
-        output_gate=gate, pdl=True, splits=None, min_groups=2, union_checked=True,
+        q,
+        pool[:, 0],
+        pool[:, 1],
+        bt,
+        sel,
+        req,
+        TPB,
+        D**-0.5,
+        4,
+        output_gate=gate,
+        pdl=True,
+        splits=None,
+        min_groups=2,
+        union_checked=True,
     )
     monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_GQA_BLOCK_BITMAP", "1")
     o_bbm = mod.fp8_sparse_gqa_verify_grouped(
-        q, pool[:, 0], pool[:, 1], bt, sel, req, TPB, D ** -0.5, 4,
-        output_gate=gate, pdl=True, splits=None, min_groups=2, union_checked=True,
+        q,
+        pool[:, 0],
+        pool[:, 1],
+        bt,
+        sel,
+        req,
+        TPB,
+        D**-0.5,
+        4,
+        output_gate=gate,
+        pdl=True,
+        splits=None,
+        min_groups=2,
+        union_checked=True,
     )
     torch.cuda.synchronize()
-    assert torch.equal(o_ref.view(torch.int16), o_bbm.view(torch.int16)), f"not bitwise equal at c={conc}"
+    assert torch.equal(o_ref.view(torch.int16), o_bbm.view(torch.int16)), (
+        f"not bitwise equal at c={conc}"
+    )
 
     # Also verify DP_GQA_SPLIT_PLAN=1 matches reference within FP8/bf16 tolerance on GPU.
     monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_GQA_SPLIT_PLAN", "1")
     o_sp = mod.fp8_sparse_gqa_verify_grouped(
-        q, pool[:, 0], pool[:, 1], bt, sel, req, TPB, D ** -0.5, 4,
-        output_gate=gate, pdl=True, splits=None, min_groups=2, union_checked=True,
+        q,
+        pool[:, 0],
+        pool[:, 1],
+        bt,
+        sel,
+        req,
+        TPB,
+        D**-0.5,
+        4,
+        output_gate=gate,
+        pdl=True,
+        splits=None,
+        min_groups=2,
+        union_checked=True,
     )
     torch.cuda.synchronize()
     torch.testing.assert_close(o_sp, o_ref, atol=2e-2, rtol=2e-2)

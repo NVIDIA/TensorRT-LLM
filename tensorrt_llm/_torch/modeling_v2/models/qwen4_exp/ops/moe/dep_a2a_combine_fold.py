@@ -305,7 +305,9 @@ def _popc(x, *, loc=None, ip=None):
 
 @dsl_user_op
 @dsl_user_op
-def _atom_add_acqrel_gpu(addr: cutlass.Int64, val: cutlass.Int32, *, loc=None, ip=None) -> cutlass.Int32:
+def _atom_add_acqrel_gpu(
+    addr: cutlass.Int64, val: cutlass.Int32, *, loc=None, ip=None
+) -> cutlass.Int32:
     return cutlass.Int32(
         llvm.inline_asm(
             T.i32(),
@@ -1122,8 +1124,6 @@ def _a2a_fold(
         )
 
 
-
-
 @cute.kernel
 def _a2a_fold_strided_kernel(
     mInj: cute.Tensor,
@@ -1260,7 +1260,12 @@ def _a2a_fold_strided_kernel(
                 if cutlass.const_expr(FIN):
                     ci = s_cn[i] * so
                     b_cnt.append(ci)
-                    b_x0.append(_hn._ldg_v4(src_base + (cutlass.Int64(s_cs[i * TOPK]) * N + col) * 2, _flag(cutlass.Int32(0), ci, "lt")))
+                    b_x0.append(
+                        _hn._ldg_v4(
+                            src_base + (cutlass.Int64(s_cs[i * TOPK]) * N + col) * 2,
+                            _flag(cutlass.Int32(0), ci, "lt"),
+                        )
+                    )
                 else:
                     gg_i = cutlass.Int64(src) * T64 + t64
                     b_x0.append(_hn._ldg_v4(src_base + (gg_i * N + col) * 2, so))
@@ -1276,7 +1281,15 @@ def _a2a_fold_strided_kernel(
                     if ci > 1:
                         a0, a1, a2, a3, a4, a5, a6, a7 = _fin_more(
                             [a0, a1, a2, a3, a4, a5, a6, a7],
-                            s_cs, s_cw, i * TOPK, 1, TOPK, ci, src_base, col, N,
+                            s_cs,
+                            s_cw,
+                            i * TOPK,
+                            1,
+                            TOPK,
+                            ci,
+                            src_base,
+                            col,
+                            N,
                         )
                     _stv_v4(
                         ws_base + cutlass.Int64(src) * ws_stride + land_me,
@@ -1291,7 +1304,10 @@ def _a2a_fold_strided_kernel(
                     _stv_v4(
                         ws_base + cutlass.Int64(src) * ws_stride + land_me,
                         so,
-                        _canon(v[0]), _canon(v[1]), _canon(v[2]), _canon(v[3]),
+                        _canon(v[0]),
+                        _canon(v[1]),
+                        _canon(v[2]),
+                        _canon(v[3]),
                     )
         cute.arch.sync_threads()
 
@@ -1351,14 +1367,33 @@ def _a2a_fold_strided_kernel(
                     s_cn[0] = _popc(m_o)
             cute.arch.sync_threads()
             cnt_o = s_cn[0] * in_tok
-            o0 = cutlass.Float32(0.0); o1 = cutlass.Float32(0.0); o2 = cutlass.Float32(0.0); o3 = cutlass.Float32(0.0)
-            o4 = cutlass.Float32(0.0); o5 = cutlass.Float32(0.0); o6 = cutlass.Float32(0.0); o7 = cutlass.Float32(0.0)
+            o0 = cutlass.Float32(0.0)
+            o1 = cutlass.Float32(0.0)
+            o2 = cutlass.Float32(0.0)
+            o3 = cutlass.Float32(0.0)
+            o4 = cutlass.Float32(0.0)
+            o5 = cutlass.Float32(0.0)
+            o6 = cutlass.Float32(0.0)
+            o7 = cutlass.Float32(0.0)
             if cnt_o > 0:
                 o0, o1, o2, o3, o4, o5, o6, o7 = _fin_more(
                     [o0, o1, o2, o3, o4, o5, o6, o7],
-                    s_cs, s_cw, 0, 0, TOPK, cnt_o, src_base, col, N,
+                    s_cs,
+                    s_cw,
+                    0,
+                    0,
+                    TOPK,
+                    cnt_o,
+                    src_base,
+                    col,
+                    N,
                 )
-            own = [_canon(_hn._bf16x2(o0, o1)), _canon(_hn._bf16x2(o2, o3)), _canon(_hn._bf16x2(o4, o5)), _canon(_hn._bf16x2(o6, o7))]
+            own = [
+                _canon(_hn._bf16x2(o0, o1)),
+                _canon(_hn._bf16x2(o2, o3)),
+                _canon(_hn._bf16x2(o4, o5)),
+                _canon(_hn._bf16x2(o6, o7)),
+            ]
         else:
             ov = _hn._ldg_v4(src_base + (own_g2 * N + col) * 2, in_tok)
             own = [_canon(ov[0]), _canon(ov[1]), _canon(ov[2]), _canon(ov[3])]
@@ -1464,7 +1499,10 @@ def _a2a_fold_strided_kernel(
             + (t64 * W + cutlass.Int64(c4_src)) * (16 * IDSV)
             + cutlass.Int64(c4_vec) * 16,
             act_t * c4_base_ok,
-            ids_word, ids_word, ids_word, ids_word,
+            ids_word,
+            ids_word,
+            ids_word,
+            ids_word,
         )
         cute.arch.sync_threads()
 
@@ -1515,10 +1553,42 @@ def _a2a_fold_strided(
     gate = cute.make_tensor(gate_ptr, cute.make_layout((slots,), stride=(s_gate,)))
     grid_y = (slots + SPC - 1) // SPC
     kernel = _a2a_fold_strided_kernel(
-        inj, gate, ws_base, ws_stride, land_off, mask_base, tgt_base, src_base,
-        e2p_base, fw_base, out_base, hc_base, w_base, sh_base, hco_base, nrm_base,
-        slots, local, s_hc, s_sh, eps, dbg, rs_base, ids_base, ids_set,
-        N, ME, W, TOPK, HC, SPC, FIN, INJECT, PDL, FAST, DBG,
+        inj,
+        gate,
+        ws_base,
+        ws_stride,
+        land_off,
+        mask_base,
+        tgt_base,
+        src_base,
+        e2p_base,
+        fw_base,
+        out_base,
+        hc_base,
+        w_base,
+        sh_base,
+        hco_base,
+        nrm_base,
+        slots,
+        local,
+        s_hc,
+        s_sh,
+        eps,
+        dbg,
+        rs_base,
+        ids_base,
+        ids_set,
+        N,
+        ME,
+        W,
+        TOPK,
+        HC,
+        SPC,
+        FIN,
+        INJECT,
+        PDL,
+        FAST,
+        DBG,
     )
     kernel.launch(
         grid=(1, grid_y, 1),
@@ -1537,7 +1607,9 @@ def _compile_epoch(device_index: int):
     fn = _COMPILED.get(key)
     if fn is None:
         cutlass.cuda.initialize_cuda_context(device_index)
-        fn = cute.compile(_epoch, cutlass.Int64(1 << 20), make_fake_stream(), options="--enable-tvm-ffi")
+        fn = cute.compile(
+            _epoch, cutlass.Int64(1 << 20), make_fake_stream(), options="--enable-tvm-ffi"
+        )
         _COMPILED[key] = fn
     return fn
 
@@ -1604,7 +1676,6 @@ def ctas_per_slot(slots: int, hc_count: int, sm_count: int):
         if hc_count % c == 0 and slots * c <= cap:
             return c
     if slots <= 3 * cap:
-        import os as _os_spc
         want = 2
         if want == 3 and slots > cap:
             return -3
@@ -1683,11 +1754,34 @@ class A2aFold:
     def ctas(self, slots: int):
         return ctas_per_slot(slots, self.hc_count, self.sm_count)
 
-    def run(self, slots, local, src, fin=None, site=None, operands=None, eps=1e-6, pre=None, close_cpp=True):
+    def run(
+        self,
+        slots,
+        local,
+        src,
+        fin=None,
+        site=None,
+        operands=None,
+        eps=1e-6,
+        pre=None,
+        close_cpp=True,
+    ):
         import os as _os2k
+
         if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and slots > 152:
             _cp = int(_os2k.environ.get("TRTLLM_QWEN4_EXP_FOLD2K_CPUSH", "15"))
-            return run_2k(self, slots, local, src, fin=fin, site=site, operands=operands, eps=eps, c_push=_cp, close_cpp=close_cpp)
+            return run_2k(
+                self,
+                slots,
+                local,
+                src,
+                fin=fin,
+                site=site,
+                operands=operands,
+                eps=eps,
+                c_push=_cp,
+                close_cpp=close_cpp,
+            )
         """After a sentinel dispatch of `slots` token slots a rank (`local` this rank's own): the
         fold launch on the current stream (the whole round: C1..C4), then the closer. `src`: the
         finalized rows in the workspace payload `[W * slots, H]` (None with `fin`); `fin`: the
@@ -1702,7 +1796,8 @@ class A2aFold:
                 "not after a sentinel dispatch"
             )
             assert (
-                int(st["runtime_max_tokens_per_rank"]) == slots and int(st["local_num_tokens"]) == local
+                int(st["runtime_max_tokens_per_rank"]) == slots
+                and int(st["local_num_tokens"]) == local
             )
         ctas = self.ctas(slots)
         assert ctas is not None, f"{slots} slots: the grid is not one resident wave"
@@ -1844,7 +1939,9 @@ def build(comm, rank: int, world: int, hidden: int, topk: int, hc_count: int, pd
     b = _al(smax * topk * 4)
     need = a + b + 2 * ids_set
     have = int(meta[ix("DISPATCH_PAYLOAD_SIZE")])
-    assert need <= have, f"the closer's scratch needs {need} bytes, the fence payload region has {have}"
+    assert need <= have, (
+        f"the closer's scratch needs {need} bytes, the fence payload region has {have}"
+    )
     mine = ws[rank]
     mine[scratch : scratch + a].zero_()
     mine[scratch + a : scratch + a + b].fill_(0xFF)
@@ -1875,12 +1972,15 @@ def build(comm, rank: int, world: int, hidden: int, topk: int, hc_count: int, pd
         closer=torch.cuda.Stream(device=dev),
     )
 
+
 import os as _os_2k
+
 from cutlass._mlir.dialects import llvm as llvm
 
 # ==============================================================================================
 # 2-KERNEL PDL-OVERLAPPED COMBINE+FINALIZE+INJECT (100% DEADLOCK-FREE AT ANY SLOTS = 384..4096!)
 # ==============================================================================================
+
 
 @cute.kernel
 def _a2a_fold_push_kernel(
@@ -1953,12 +2053,26 @@ def _a2a_fold_push_kernel(
                 if cutlass.const_expr(PDL):
                     cute.arch.griddepcontrol_wait()
                 ci = s_cn[0]
-                a0 = cutlass.Float32(0.0); a1 = cutlass.Float32(0.0); a2 = cutlass.Float32(0.0); a3 = cutlass.Float32(0.0)
-                a4 = cutlass.Float32(0.0); a5 = cutlass.Float32(0.0); a6 = cutlass.Float32(0.0); a7 = cutlass.Float32(0.0)
+                a0 = cutlass.Float32(0.0)
+                a1 = cutlass.Float32(0.0)
+                a2 = cutlass.Float32(0.0)
+                a3 = cutlass.Float32(0.0)
+                a4 = cutlass.Float32(0.0)
+                a5 = cutlass.Float32(0.0)
+                a6 = cutlass.Float32(0.0)
+                a7 = cutlass.Float32(0.0)
                 if ci > 0:
                     a0, a1, a2, a3, a4, a5, a6, a7 = _fin_more(
                         [a0, a1, a2, a3, a4, a5, a6, a7],
-                        s_cs, s_cw, 0, 0, TOPK, ci, src_base, col, N,
+                        s_cs,
+                        s_cw,
+                        0,
+                        0,
+                        TOPK,
+                        ci,
+                        src_base,
+                        col,
+                        N,
                     )
                 land_me = land_off + (cutlass.Int64(ME) * T64 + t64) * rowb + col * 2
                 _stv_v4(
@@ -1975,7 +2089,14 @@ def _a2a_fold_push_kernel(
                 gg0 = cutlass.Int64(src0) * T64 + t64
                 v = _hn._ldg_v4(src_base + (gg0 * N + col) * 2, one)
                 land_me = land_off + (cutlass.Int64(ME) * T64 + t64) * rowb + col * 2
-                _stv_v4(ws_base + cutlass.Int64(src0) * ws_stride + land_me, one, _canon(v[0]), _canon(v[1]), _canon(v[2]), _canon(v[3]))
+                _stv_v4(
+                    ws_base + cutlass.Int64(src0) * ws_stride + land_me,
+                    one,
+                    _canon(v[0]),
+                    _canon(v[1]),
+                    _canon(v[2]),
+                    _canon(v[3]),
+                )
         else:
             if cutlass.const_expr(PDL):
                 cute.arch.griddepcontrol_wait()
@@ -2027,7 +2148,12 @@ def _a2a_fold_push_kernel(
                 if cutlass.const_expr(FIN):
                     ci = s_cn[i] * so
                     b_cnt.append(ci)
-                    b_x0.append(_hn._ldg_v4(src_base + (cutlass.Int64(s_cs[i * TOPK]) * N + col) * 2, _flag(cutlass.Int32(0), ci, "lt")))
+                    b_x0.append(
+                        _hn._ldg_v4(
+                            src_base + (cutlass.Int64(s_cs[i * TOPK]) * N + col) * 2,
+                            _flag(cutlass.Int32(0), ci, "lt"),
+                        )
+                    )
                 else:
                     gg_i = cutlass.Int64(src) * T64 + t64
                     b_x0.append(_hn._ldg_v4(src_base + (gg_i * N + col) * 2, so))
@@ -2043,7 +2169,15 @@ def _a2a_fold_push_kernel(
                     if ci > 1:
                         a0, a1, a2, a3, a4, a5, a6, a7 = _fin_more(
                             [a0, a1, a2, a3, a4, a5, a6, a7],
-                            s_cs, s_cw, i * TOPK, 1, TOPK, ci, src_base, col, N,
+                            s_cs,
+                            s_cw,
+                            i * TOPK,
+                            1,
+                            TOPK,
+                            ci,
+                            src_base,
+                            col,
+                            N,
                         )
                     _stv_v4(
                         ws_base + cutlass.Int64(src) * ws_stride + land_me,
@@ -2058,7 +2192,10 @@ def _a2a_fold_push_kernel(
                     _stv_v4(
                         ws_base + cutlass.Int64(src) * ws_stride + land_me,
                         so,
-                        _canon(v[0]), _canon(v[1]), _canon(v[2]), _canon(v[3]),
+                        _canon(v[0]),
+                        _canon(v[1]),
+                        _canon(v[2]),
+                        _canon(v[3]),
                     )
 
 
@@ -2123,8 +2260,12 @@ def _a2a_fold_poll_kernel(
     s_cw = cutlass.Array(cutlass.Float32, TOPK, space=cutlass.AddressSpace.smem, alignment=16)
     if cutlass.const_expr(INJECT):
         n_b: cutlass.Constexpr = N // _VEC - _SPLIT_T
-        pb = cutlass.Array(cutlass.Float32, 2 * SPP * n_b, space=cutlass.AddressSpace.smem, alignment=16)
-        red = cutlass.Array(cutlass.Float32, SPP * _RED_W, space=cutlass.AddressSpace.smem, alignment=16)
+        pb = cutlass.Array(
+            cutlass.Float32, 2 * SPP * n_b, space=cutlass.AddressSpace.smem, alignment=16
+        )
+        red = cutlass.Array(
+            cutlass.Float32, SPP * _RED_W, space=cutlass.AddressSpace.smem, alignment=16
+        )
 
     own_g2 = cutlass.Int64(ME) * T64 + t64
     if tidx == 0:
@@ -2161,14 +2302,33 @@ def _a2a_fold_poll_kernel(
     # Move `hc/w/sh/gate` loads AFTER `_poll_all` to cut peak live registers from 104 -> ~56 (2x SM occupancy!)
     if cutlass.const_expr(FIN):
         cnt_o = s_m[0] * in_tok
-        o0 = cutlass.Float32(0.0); o1 = cutlass.Float32(0.0); o2 = cutlass.Float32(0.0); o3 = cutlass.Float32(0.0)
-        o4 = cutlass.Float32(0.0); o5 = cutlass.Float32(0.0); o6 = cutlass.Float32(0.0); o7 = cutlass.Float32(0.0)
+        o0 = cutlass.Float32(0.0)
+        o1 = cutlass.Float32(0.0)
+        o2 = cutlass.Float32(0.0)
+        o3 = cutlass.Float32(0.0)
+        o4 = cutlass.Float32(0.0)
+        o5 = cutlass.Float32(0.0)
+        o6 = cutlass.Float32(0.0)
+        o7 = cutlass.Float32(0.0)
         if cnt_o > 0:
             o0, o1, o2, o3, o4, o5, o6, o7 = _fin_more(
                 [o0, o1, o2, o3, o4, o5, o6, o7],
-                s_cs, s_cw, 0, 0, TOPK, cnt_o, src_base, col, N,
+                s_cs,
+                s_cw,
+                0,
+                0,
+                TOPK,
+                cnt_o,
+                src_base,
+                col,
+                N,
             )
-        own = [_canon(_hn._bf16x2(o0, o1)), _canon(_hn._bf16x2(o2, o3)), _canon(_hn._bf16x2(o4, o5)), _canon(_hn._bf16x2(o6, o7))]
+        own = [
+            _canon(_hn._bf16x2(o0, o1)),
+            _canon(_hn._bf16x2(o2, o3)),
+            _canon(_hn._bf16x2(o4, o5)),
+            _canon(_hn._bf16x2(o6, o7)),
+        ]
     else:
         ov = _hn._ldg_v4(src_base + (own_g2 * N + col) * 2, in_tok)
         own = [_canon(ov[0]), _canon(ov[1]), _canon(ov[2]), _canon(ov[3])]
@@ -2217,13 +2377,13 @@ def _a2a_fold_poll_kernel(
         + (t64 * W + cutlass.Int64(c4_src)) * (16 * IDSV)
         + cutlass.Int64(c4_vec) * 16,
         c4_base_ok,
-        ids_word, ids_word, ids_word, ids_word,
+        ids_word,
+        ids_word,
+        ids_word,
+        ids_word,
     )
 
-    acc = [cutlass.Float32(0.0)] * _VEC
-    for j in cutlass.range_constexpr(KMAX):
-        vs = _hn._vals(vals[j])
-        acc = [_hn._add(acc[e], vs[e]) for e in range(_VEC)]
+    acc = _tree_sum([_hn._vals(vals[j]) for j in range(KMAX)], n, KMAX)
     out_w = [_hn._bf16x2(acc[2 * i], acc[2 * i + 1]) for i in range(4)]
 
     if cutlass.const_expr(not INJECT):
@@ -2317,40 +2477,115 @@ def _a2a_fold_poll_kernel(
 
 @cute.jit
 def _a2a_fold_push_entry(
-    ws_base: cutlass.Int64, ws_stride: cutlass.Int64, land_off: cutlass.Int64,
-    mask_base: cutlass.Int64, src_base: cutlass.Int64, e2p_base: cutlass.Int64, fw_base: cutlass.Int64,
-    slots: cutlass.Int32, stream: cuda.CUstream,
-    N: cutlass.Constexpr[int], ME: cutlass.Constexpr[int], W: cutlass.Constexpr[int],
-    TOPK: cutlass.Constexpr[int], C_PUSH: cutlass.Constexpr[int], FIN: cutlass.Constexpr[bool], PDL: cutlass.Constexpr[bool],
+    ws_base: cutlass.Int64,
+    ws_stride: cutlass.Int64,
+    land_off: cutlass.Int64,
+    mask_base: cutlass.Int64,
+    src_base: cutlass.Int64,
+    e2p_base: cutlass.Int64,
+    fw_base: cutlass.Int64,
+    slots: cutlass.Int32,
+    stream: cuda.CUstream,
+    N: cutlass.Constexpr[int],
+    ME: cutlass.Constexpr[int],
+    W: cutlass.Constexpr[int],
+    TOPK: cutlass.Constexpr[int],
+    C_PUSH: cutlass.Constexpr[int],
+    FIN: cutlass.Constexpr[bool],
+    PDL: cutlass.Constexpr[bool],
 ):
     _a2a_fold_push_kernel(
-        ws_base, ws_stride, land_off, mask_base, src_base, e2p_base, fw_base,
-        slots, N, ME, W, TOPK, C_PUSH, FIN, PDL,
+        ws_base,
+        ws_stride,
+        land_off,
+        mask_base,
+        src_base,
+        e2p_base,
+        fw_base,
+        slots,
+        N,
+        ME,
+        W,
+        TOPK,
+        C_PUSH,
+        FIN,
+        PDL,
     ).launch(grid=(C_PUSH, slots, 1), block=(N // _VEC, 1, 1), stream=stream, use_pdl=PDL)
 
 
 @cute.jit
 def _a2a_fold_poll_entry(
-    inj_ptr: cute.Pointer, gate_ptr: cute.Pointer,
-    ws_base: cutlass.Int64, ws_stride: cutlass.Int64, land_off: cutlass.Int64,
-    tgt_base: cutlass.Int64, src_base: cutlass.Int64, e2p_base: cutlass.Int64, fw_base: cutlass.Int64,
-    out_base: cutlass.Int64, hc_base: cutlass.Int64, w_base: cutlass.Int64, sh_base: cutlass.Int64,
-    hco_base: cutlass.Int64, nrm_base: cutlass.Int64,
-    slots: cutlass.Int32, local: cutlass.Int32, s_inj: cutlass.Int32, s_gate: cutlass.Int32,
-    s_hc: cutlass.Int32, s_sh: cutlass.Int32, eps: cutlass.Float32,
-    rs_base: cutlass.Int64, ids_base: cutlass.Int64, ids_set: cutlass.Int64, done_cnt_base: cutlass.Int64,
+    inj_ptr: cute.Pointer,
+    gate_ptr: cute.Pointer,
+    ws_base: cutlass.Int64,
+    ws_stride: cutlass.Int64,
+    land_off: cutlass.Int64,
+    tgt_base: cutlass.Int64,
+    src_base: cutlass.Int64,
+    e2p_base: cutlass.Int64,
+    fw_base: cutlass.Int64,
+    out_base: cutlass.Int64,
+    hc_base: cutlass.Int64,
+    w_base: cutlass.Int64,
+    sh_base: cutlass.Int64,
+    hco_base: cutlass.Int64,
+    nrm_base: cutlass.Int64,
+    slots: cutlass.Int32,
+    local: cutlass.Int32,
+    s_inj: cutlass.Int32,
+    s_gate: cutlass.Int32,
+    s_hc: cutlass.Int32,
+    s_sh: cutlass.Int32,
+    eps: cutlass.Float32,
+    rs_base: cutlass.Int64,
+    ids_base: cutlass.Int64,
+    ids_set: cutlass.Int64,
+    done_cnt_base: cutlass.Int64,
     stream: cuda.CUstream,
-    N: cutlass.Constexpr[int], ME: cutlass.Constexpr[int], W: cutlass.Constexpr[int],
-    TOPK: cutlass.Constexpr[int], HC: cutlass.Constexpr[int], FIN: cutlass.Constexpr[bool],
-    INJECT: cutlass.Constexpr[bool], PDL: cutlass.Constexpr[bool],
+    N: cutlass.Constexpr[int],
+    ME: cutlass.Constexpr[int],
+    W: cutlass.Constexpr[int],
+    TOPK: cutlass.Constexpr[int],
+    HC: cutlass.Constexpr[int],
+    FIN: cutlass.Constexpr[bool],
+    INJECT: cutlass.Constexpr[bool],
+    PDL: cutlass.Constexpr[bool],
 ):
     mInj = cute.make_tensor(inj_ptr, cute.make_layout((slots, HC), stride=(s_inj, 1)))
     mGate = cute.make_tensor(gate_ptr, cute.make_layout((slots,), stride=(s_gate,)))
     _a2a_fold_poll_kernel(
-        mInj, mGate, ws_base, ws_stride, land_off, tgt_base, src_base, e2p_base, fw_base,
-        out_base, hc_base, w_base, sh_base, hco_base, nrm_base,
-        slots, local, s_hc, s_sh, eps, rs_base, ids_base, ids_set, done_cnt_base,
-        N, ME, W, TOPK, HC, FIN, INJECT, PDL,
+        mInj,
+        mGate,
+        ws_base,
+        ws_stride,
+        land_off,
+        tgt_base,
+        src_base,
+        e2p_base,
+        fw_base,
+        out_base,
+        hc_base,
+        w_base,
+        sh_base,
+        hco_base,
+        nrm_base,
+        slots,
+        local,
+        s_hc,
+        s_sh,
+        eps,
+        rs_base,
+        ids_base,
+        ids_set,
+        done_cnt_base,
+        N,
+        ME,
+        W,
+        TOPK,
+        HC,
+        FIN,
+        INJECT,
+        PDL,
     ).launch(grid=(1, slots, 1), block=(N // _VEC, 1, 1), stream=stream, use_pdl=PDL)
 
 
@@ -2366,8 +2601,16 @@ def _compile_push_2k(key):
     p = 1 << 20
     fn = cute.compile(
         _a2a_fold_push_entry,
-        *([cutlass.Int64(p)] * 7), cutlass.Int32(1), make_fake_stream(),
-        hidden, rank, world, topk, c_push, bool(fin), bool(pdl),
+        *([cutlass.Int64(p)] * 7),
+        cutlass.Int32(1),
+        make_fake_stream(),
+        hidden,
+        rank,
+        world,
+        topk,
+        c_push,
+        bool(fin),
+        bool(pdl),
         options="--enable-tvm-ffi",
     )
     _COMPILED_2K[("push", key)] = fn
@@ -2381,29 +2624,54 @@ def _compile_poll_2k(key):
     rank, world, dev_idx, hidden, topk, hc, fin, inject, pdl = key
     cutlass.cuda.initialize_cuda_context(dev_idx)
     from tensorrt_llm._torch.kernels.blackwell.utils import make_ptr
-    gm = cute.AddressSpace.gmem; bf = cutlass.BFloat16; p = 1 << 20
+
+    gm = cute.AddressSpace.gmem
+    bf = cutlass.BFloat16
+    p = 1 << 20
     fn = cute.compile(
         _a2a_fold_poll_entry,
-        make_ptr(bf, p, gm, assumed_align=2), make_ptr(bf, p, gm, assumed_align=2),
+        make_ptr(bf, p, gm, assumed_align=2),
+        make_ptr(bf, p, gm, assumed_align=2),
         *([cutlass.Int64(p)] * 13),
-        cutlass.Int32(1), cutlass.Int32(1), cutlass.Int32(1), cutlass.Int32(1), cutlass.Int32(1), cutlass.Int32(1),
+        cutlass.Int32(1),
+        cutlass.Int32(1),
+        cutlass.Int32(1),
+        cutlass.Int32(1),
+        cutlass.Int32(1),
+        cutlass.Int32(1),
         cutlass.Float32(1e-6),
-        cutlass.Int64(p), cutlass.Int64(p), cutlass.Int64(p), cutlass.Int64(p),
+        cutlass.Int64(p),
+        cutlass.Int64(p),
+        cutlass.Int64(p),
+        cutlass.Int64(p),
         make_fake_stream(),
-        hidden, rank, world, topk, hc, bool(fin), bool(inject), bool(pdl),
+        hidden,
+        rank,
+        world,
+        topk,
+        hc,
+        bool(fin),
+        bool(inject),
+        bool(pdl),
         options="--enable-tvm-ffi",
     )
     _COMPILED_2K[("poll", key)] = fn
     return fn
 
 
-def run_2k(fold, slots, local, src, fin=None, site=None, operands=None, eps=1e-6, c_push=3, close_cpp=False):
+def run_2k(
+    fold, slots, local, src, fin=None, site=None, operands=None, eps=1e-6, c_push=3, close_cpp=False
+):
     """2-kernel PDL-overlapped combine + finalize + inject (grid=(C_PUSH, slots) + grid=(1, slots))."""
     dev = torch.device("cuda", torch.cuda.current_device())
-    H = fold.hidden; bf = torch.bfloat16; inject = site is not None
+    H = fold.hidden
+    bf = torch.bfloat16
+    inject = site is not None
     if inject:
-        hc, inj, norm = site; shared, gate = operands
-        hc_out = torch.empty_like(hc); normed = torch.empty_like(hc)
+        hc, inj, norm = site
+        shared, gate = operands
+        hc_out = torch.empty_like(hc)
+        normed = torch.empty_like(hc)
         gate2 = gate.reshape(slots, -1) if gate.dim() == 1 else gate
         out = None
     else:
@@ -2411,32 +2679,73 @@ def run_2k(fold, slots, local, src, fin=None, site=None, operands=None, eps=1e-6
     g2, w, e2p = fin if fin is not None else (src, None, None)
     stream = _raw_stream(dev.index)
     ws = fold.ws_base + fold.rank * fold.ws_stride
-    f_push = _compile_push_2k((fold.rank, fold.world, dev.index, H, fold.topk, int(c_push), fin is not None, fold.pdl))
-    f_poll = _compile_poll_2k((fold.rank, fold.world, dev.index, H, fold.topk, fold.hc_count, fin is not None, inject, fold.pdl))
-    f_push(
-        fold.ws_base, fold.ws_stride, fold.land_off, ws + fold.state_off + 128,
-        g2.data_ptr(), 0 if e2p is None else e2p.data_ptr(), 0 if w is None else w.data_ptr(),
-        slots, stream,
+    f_push = _compile_push_2k(
+        (fold.rank, fold.world, dev.index, H, fold.topk, int(c_push), fin is not None, fold.pdl)
     )
-    _inline_ep = (not close_cpp) and _os_2k.environ.get("TRTLLM_QWEN4_EXP_FOLD2K_INLINE_EPOCH", "1") != "0"
+    f_poll = _compile_poll_2k(
+        (
+            fold.rank,
+            fold.world,
+            dev.index,
+            H,
+            fold.topk,
+            fold.hc_count,
+            fin is not None,
+            inject,
+            fold.pdl,
+        )
+    )
+    f_push(
+        fold.ws_base,
+        fold.ws_stride,
+        fold.land_off,
+        ws + fold.state_off + 128,
+        g2.data_ptr(),
+        0 if e2p is None else e2p.data_ptr(),
+        0 if w is None else w.data_ptr(),
+        slots,
+        stream,
+    )
+    _inline_ep = (not close_cpp) and _os_2k.environ.get(
+        "TRTLLM_QWEN4_EXP_FOLD2K_INLINE_EPOCH", "1"
+    ) != "0"
     if _inline_ep and not hasattr(fold, "_epoch_done_cnt"):
         fold._epoch_done_cnt = torch.zeros((1,), dtype=torch.int32, device=dev)
     done_ptr = fold._epoch_done_cnt.data_ptr() if _inline_ep else 0
     f_poll(
-        inj.data_ptr() if inject else 0, gate2.data_ptr() if inject else 0,
-        fold.ws_base, fold.ws_stride, fold.land_off, ws + fold.tgt_off,
-        g2.data_ptr(), 0 if e2p is None else e2p.data_ptr(), 0 if w is None else w.data_ptr(),
+        inj.data_ptr() if inject else 0,
+        gate2.data_ptr() if inject else 0,
+        fold.ws_base,
+        fold.ws_stride,
+        fold.land_off,
+        ws + fold.tgt_off,
+        g2.data_ptr(),
+        0 if e2p is None else e2p.data_ptr(),
+        0 if w is None else w.data_ptr(),
         0 if out is None else out.data_ptr(),
-        hc.data_ptr() if inject else 0, norm.data_ptr() if inject else 0, shared.data_ptr() if inject else 0,
-        hc_out.data_ptr() if inject else 0, normed.data_ptr() if inject else 0,
-        slots, local,
-        inj.stride(0) if inject else 0, gate2.stride(0) if inject else 0,
-        hc.stride(0) if inject else 0, shared.stride(0) if inject else 0,
-        float(eps), ws + fold.state_off, ws + fold.ids_off, fold.ids_set, done_ptr, stream,
+        hc.data_ptr() if inject else 0,
+        norm.data_ptr() if inject else 0,
+        shared.data_ptr() if inject else 0,
+        hc_out.data_ptr() if inject else 0,
+        normed.data_ptr() if inject else 0,
+        slots,
+        local,
+        inj.stride(0) if inject else 0,
+        gate2.stride(0) if inject else 0,
+        hc.stride(0) if inject else 0,
+        shared.stride(0) if inject else 0,
+        float(eps),
+        ws + fold.state_off,
+        ws + fold.ids_off,
+        fold.ids_set,
+        done_ptr,
+        stream,
     )
     if close_cpp:
         fold.close(slots, local, None)
-        post = torch.cuda.Event(); post.record(); fold.closer.wait_event(post)
+        post = torch.cuda.Event()
+        post.record()
+        fold.closer.wait_event(post)
         with torch.cuda.stream(fold.closer):
             _compile_epoch(dev.index)(ws + fold.state_off, _raw_stream(dev.index))
     elif not _inline_ep:

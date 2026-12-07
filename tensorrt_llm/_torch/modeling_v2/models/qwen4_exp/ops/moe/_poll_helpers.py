@@ -2,16 +2,38 @@
 # SPDX-License-Identifier: Apache-2.0
 import cutlass.cute as cute
 from cutlass import Int32
+
 try:
-    from .dep_a2a_dispatch_fused import _DATA_SENTINEL, _SPIN_LIMIT, _ldv_v4, _pending_s, _sel_i, _trap
+    from .dep_a2a_dispatch_fused import (
+        _DATA_SENTINEL,
+        _SPIN_LIMIT,
+        _ldv_v4,
+        _pending_s,
+        _sel_i,
+        _trap,
+    )
 except ImportError:
-    from dep_a2a_dispatch_fused import _DATA_SENTINEL, _SPIN_LIMIT, _ldv_v4, _pending_s, _sel_i, _trap
+    from dep_a2a_dispatch_fused import (
+        _DATA_SENTINEL,
+        _SPIN_LIMIT,
+        _ldv_v4,
+        _pending_s,
+        _sel_i,
+        _trap,
+    )
+
 
 @cute.jit
-def _poll_all_3(a0, a1, a2, r0, r1, r2, w0_0, w0_1, w0_2, w0_3, w1_0, w1_1, w1_2, w1_3, w2_0, w2_1, w2_2, w2_3):
+def _poll_all_3(
+    a0, a1, a2, r0, r1, r2, w0_0, w0_1, w0_2, w0_3, w1_0, w1_1, w1_2, w1_3, w2_0, w2_1, w2_2, w2_3
+):
     sent = Int32(_DATA_SENTINEL)
     spins = Int32(0)
-    while (_pending_s(r0, w0_0, w0_1, w0_2, w0_3, sent) | _pending_s(r1, w1_0, w1_1, w1_2, w1_3, sent) | _pending_s(r2, w2_0, w2_1, w2_2, w2_3, sent)) == 1:
+    while (
+        _pending_s(r0, w0_0, w0_1, w0_2, w0_3, sent)
+        | _pending_s(r1, w1_0, w1_1, w1_2, w1_3, sent)
+        | _pending_s(r2, w2_0, w2_1, w2_2, w2_3, sent)
+    ) == 1:
         p0 = _pending_s(r0, w0_0, w0_1, w0_2, w0_3, sent)
         p1 = _pending_s(r1, w1_0, w1_1, w1_2, w1_3, sent)
         p2 = _pending_s(r2, w2_0, w2_1, w2_2, w2_3, sent)
@@ -33,13 +55,78 @@ def _poll_all_3(a0, a1, a2, r0, r1, r2, w0_0, w0_1, w0_2, w0_3, w1_0, w1_1, w1_2
         spins = spins + 1
         if spins > _SPIN_LIMIT:
             _trap()
-    return (w0_0, w0_1, w0_2, w0_3, w1_0, w1_1, w1_2, w1_3, w2_0, w2_1, w2_2, w2_3,)
+    return (
+        w0_0,
+        w0_1,
+        w0_2,
+        w0_3,
+        w1_0,
+        w1_1,
+        w1_2,
+        w1_3,
+        w2_0,
+        w2_1,
+        w2_2,
+        w2_3,
+    )
+
 
 @cute.jit
-def _poll_all_7(a0, a1, a2, a3, a4, a5, a6, r0, r1, r2, r3, r4, r5, r6, w0_0, w0_1, w0_2, w0_3, w1_0, w1_1, w1_2, w1_3, w2_0, w2_1, w2_2, w2_3, w3_0, w3_1, w3_2, w3_3, w4_0, w4_1, w4_2, w4_3, w5_0, w5_1, w5_2, w5_3, w6_0, w6_1, w6_2, w6_3):
+def _poll_all_7(
+    a0,
+    a1,
+    a2,
+    a3,
+    a4,
+    a5,
+    a6,
+    r0,
+    r1,
+    r2,
+    r3,
+    r4,
+    r5,
+    r6,
+    w0_0,
+    w0_1,
+    w0_2,
+    w0_3,
+    w1_0,
+    w1_1,
+    w1_2,
+    w1_3,
+    w2_0,
+    w2_1,
+    w2_2,
+    w2_3,
+    w3_0,
+    w3_1,
+    w3_2,
+    w3_3,
+    w4_0,
+    w4_1,
+    w4_2,
+    w4_3,
+    w5_0,
+    w5_1,
+    w5_2,
+    w5_3,
+    w6_0,
+    w6_1,
+    w6_2,
+    w6_3,
+):
     sent = Int32(_DATA_SENTINEL)
     spins = Int32(0)
-    while (_pending_s(r0, w0_0, w0_1, w0_2, w0_3, sent) | _pending_s(r1, w1_0, w1_1, w1_2, w1_3, sent) | _pending_s(r2, w2_0, w2_1, w2_2, w2_3, sent) | _pending_s(r3, w3_0, w3_1, w3_2, w3_3, sent) | _pending_s(r4, w4_0, w4_1, w4_2, w4_3, sent) | _pending_s(r5, w5_0, w5_1, w5_2, w5_3, sent) | _pending_s(r6, w6_0, w6_1, w6_2, w6_3, sent)) == 1:
+    while (
+        _pending_s(r0, w0_0, w0_1, w0_2, w0_3, sent)
+        | _pending_s(r1, w1_0, w1_1, w1_2, w1_3, sent)
+        | _pending_s(r2, w2_0, w2_1, w2_2, w2_3, sent)
+        | _pending_s(r3, w3_0, w3_1, w3_2, w3_3, sent)
+        | _pending_s(r4, w4_0, w4_1, w4_2, w4_3, sent)
+        | _pending_s(r5, w5_0, w5_1, w5_2, w5_3, sent)
+        | _pending_s(r6, w6_0, w6_1, w6_2, w6_3, sent)
+    ) == 1:
         p0 = _pending_s(r0, w0_0, w0_1, w0_2, w0_3, sent)
         p1 = _pending_s(r1, w1_0, w1_1, w1_2, w1_3, sent)
         p2 = _pending_s(r2, w2_0, w2_1, w2_2, w2_3, sent)
@@ -85,13 +172,150 @@ def _poll_all_7(a0, a1, a2, a3, a4, a5, a6, r0, r1, r2, r3, r4, r5, r6, w0_0, w0
         spins = spins + 1
         if spins > _SPIN_LIMIT:
             _trap()
-    return (w0_0, w0_1, w0_2, w0_3, w1_0, w1_1, w1_2, w1_3, w2_0, w2_1, w2_2, w2_3, w3_0, w3_1, w3_2, w3_3, w4_0, w4_1, w4_2, w4_3, w5_0, w5_1, w5_2, w5_3, w6_0, w6_1, w6_2, w6_3,)
+    return (
+        w0_0,
+        w0_1,
+        w0_2,
+        w0_3,
+        w1_0,
+        w1_1,
+        w1_2,
+        w1_3,
+        w2_0,
+        w2_1,
+        w2_2,
+        w2_3,
+        w3_0,
+        w3_1,
+        w3_2,
+        w3_3,
+        w4_0,
+        w4_1,
+        w4_2,
+        w4_3,
+        w5_0,
+        w5_1,
+        w5_2,
+        w5_3,
+        w6_0,
+        w6_1,
+        w6_2,
+        w6_3,
+    )
+
 
 @cute.jit
-def _poll_all_15(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, w0_0, w0_1, w0_2, w0_3, w1_0, w1_1, w1_2, w1_3, w2_0, w2_1, w2_2, w2_3, w3_0, w3_1, w3_2, w3_3, w4_0, w4_1, w4_2, w4_3, w5_0, w5_1, w5_2, w5_3, w6_0, w6_1, w6_2, w6_3, w7_0, w7_1, w7_2, w7_3, w8_0, w8_1, w8_2, w8_3, w9_0, w9_1, w9_2, w9_3, w10_0, w10_1, w10_2, w10_3, w11_0, w11_1, w11_2, w11_3, w12_0, w12_1, w12_2, w12_3, w13_0, w13_1, w13_2, w13_3, w14_0, w14_1, w14_2, w14_3):
+def _poll_all_15(
+    a0,
+    a1,
+    a2,
+    a3,
+    a4,
+    a5,
+    a6,
+    a7,
+    a8,
+    a9,
+    a10,
+    a11,
+    a12,
+    a13,
+    a14,
+    r0,
+    r1,
+    r2,
+    r3,
+    r4,
+    r5,
+    r6,
+    r7,
+    r8,
+    r9,
+    r10,
+    r11,
+    r12,
+    r13,
+    r14,
+    w0_0,
+    w0_1,
+    w0_2,
+    w0_3,
+    w1_0,
+    w1_1,
+    w1_2,
+    w1_3,
+    w2_0,
+    w2_1,
+    w2_2,
+    w2_3,
+    w3_0,
+    w3_1,
+    w3_2,
+    w3_3,
+    w4_0,
+    w4_1,
+    w4_2,
+    w4_3,
+    w5_0,
+    w5_1,
+    w5_2,
+    w5_3,
+    w6_0,
+    w6_1,
+    w6_2,
+    w6_3,
+    w7_0,
+    w7_1,
+    w7_2,
+    w7_3,
+    w8_0,
+    w8_1,
+    w8_2,
+    w8_3,
+    w9_0,
+    w9_1,
+    w9_2,
+    w9_3,
+    w10_0,
+    w10_1,
+    w10_2,
+    w10_3,
+    w11_0,
+    w11_1,
+    w11_2,
+    w11_3,
+    w12_0,
+    w12_1,
+    w12_2,
+    w12_3,
+    w13_0,
+    w13_1,
+    w13_2,
+    w13_3,
+    w14_0,
+    w14_1,
+    w14_2,
+    w14_3,
+):
     sent = Int32(_DATA_SENTINEL)
     spins = Int32(0)
-    while (_pending_s(r0, w0_0, w0_1, w0_2, w0_3, sent) | _pending_s(r1, w1_0, w1_1, w1_2, w1_3, sent) | _pending_s(r2, w2_0, w2_1, w2_2, w2_3, sent) | _pending_s(r3, w3_0, w3_1, w3_2, w3_3, sent) | _pending_s(r4, w4_0, w4_1, w4_2, w4_3, sent) | _pending_s(r5, w5_0, w5_1, w5_2, w5_3, sent) | _pending_s(r6, w6_0, w6_1, w6_2, w6_3, sent) | _pending_s(r7, w7_0, w7_1, w7_2, w7_3, sent) | _pending_s(r8, w8_0, w8_1, w8_2, w8_3, sent) | _pending_s(r9, w9_0, w9_1, w9_2, w9_3, sent) | _pending_s(r10, w10_0, w10_1, w10_2, w10_3, sent) | _pending_s(r11, w11_0, w11_1, w11_2, w11_3, sent) | _pending_s(r12, w12_0, w12_1, w12_2, w12_3, sent) | _pending_s(r13, w13_0, w13_1, w13_2, w13_3, sent) | _pending_s(r14, w14_0, w14_1, w14_2, w14_3, sent)) == 1:
+    while (
+        _pending_s(r0, w0_0, w0_1, w0_2, w0_3, sent)
+        | _pending_s(r1, w1_0, w1_1, w1_2, w1_3, sent)
+        | _pending_s(r2, w2_0, w2_1, w2_2, w2_3, sent)
+        | _pending_s(r3, w3_0, w3_1, w3_2, w3_3, sent)
+        | _pending_s(r4, w4_0, w4_1, w4_2, w4_3, sent)
+        | _pending_s(r5, w5_0, w5_1, w5_2, w5_3, sent)
+        | _pending_s(r6, w6_0, w6_1, w6_2, w6_3, sent)
+        | _pending_s(r7, w7_0, w7_1, w7_2, w7_3, sent)
+        | _pending_s(r8, w8_0, w8_1, w8_2, w8_3, sent)
+        | _pending_s(r9, w9_0, w9_1, w9_2, w9_3, sent)
+        | _pending_s(r10, w10_0, w10_1, w10_2, w10_3, sent)
+        | _pending_s(r11, w11_0, w11_1, w11_2, w11_3, sent)
+        | _pending_s(r12, w12_0, w12_1, w12_2, w12_3, sent)
+        | _pending_s(r13, w13_0, w13_1, w13_2, w13_3, sent)
+        | _pending_s(r14, w14_0, w14_1, w14_2, w14_3, sent)
+    ) == 1:
         p0 = _pending_s(r0, w0_0, w0_1, w0_2, w0_3, sent)
         p1 = _pending_s(r1, w1_0, w1_1, w1_2, w1_3, sent)
         p2 = _pending_s(r2, w2_0, w2_1, w2_2, w2_3, sent)
@@ -185,14 +409,133 @@ def _poll_all_15(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14
         spins = spins + 1
         if spins > _SPIN_LIMIT:
             _trap()
-    return (w0_0, w0_1, w0_2, w0_3, w1_0, w1_1, w1_2, w1_3, w2_0, w2_1, w2_2, w2_3, w3_0, w3_1, w3_2, w3_3, w4_0, w4_1, w4_2, w4_3, w5_0, w5_1, w5_2, w5_3, w6_0, w6_1, w6_2, w6_3, w7_0, w7_1, w7_2, w7_3, w8_0, w8_1, w8_2, w8_3, w9_0, w9_1, w9_2, w9_3, w10_0, w10_1, w10_2, w10_3, w11_0, w11_1, w11_2, w11_3, w12_0, w12_1, w12_2, w12_3, w13_0, w13_1, w13_2, w13_3, w14_0, w14_1, w14_2, w14_3,)
+    return (
+        w0_0,
+        w0_1,
+        w0_2,
+        w0_3,
+        w1_0,
+        w1_1,
+        w1_2,
+        w1_3,
+        w2_0,
+        w2_1,
+        w2_2,
+        w2_3,
+        w3_0,
+        w3_1,
+        w3_2,
+        w3_3,
+        w4_0,
+        w4_1,
+        w4_2,
+        w4_3,
+        w5_0,
+        w5_1,
+        w5_2,
+        w5_3,
+        w6_0,
+        w6_1,
+        w6_2,
+        w6_3,
+        w7_0,
+        w7_1,
+        w7_2,
+        w7_3,
+        w8_0,
+        w8_1,
+        w8_2,
+        w8_3,
+        w9_0,
+        w9_1,
+        w9_2,
+        w9_3,
+        w10_0,
+        w10_1,
+        w10_2,
+        w10_3,
+        w11_0,
+        w11_1,
+        w11_2,
+        w11_3,
+        w12_0,
+        w12_1,
+        w12_2,
+        w12_3,
+        w13_0,
+        w13_1,
+        w13_2,
+        w13_3,
+        w14_0,
+        w14_1,
+        w14_2,
+        w14_3,
+    )
 
 
 @cute.jit
-def _poll_all_8(a0, a1, a2, a3, a4, a5, a6, a7, r0, r1, r2, r3, r4, r5, r6, r7, w0_0, w0_1, w0_2, w0_3, w1_0, w1_1, w1_2, w1_3, w2_0, w2_1, w2_2, w2_3, w3_0, w3_1, w3_2, w3_3, w4_0, w4_1, w4_2, w4_3, w5_0, w5_1, w5_2, w5_3, w6_0, w6_1, w6_2, w6_3, w7_0, w7_1, w7_2, w7_3):
+def _poll_all_8(
+    a0,
+    a1,
+    a2,
+    a3,
+    a4,
+    a5,
+    a6,
+    a7,
+    r0,
+    r1,
+    r2,
+    r3,
+    r4,
+    r5,
+    r6,
+    r7,
+    w0_0,
+    w0_1,
+    w0_2,
+    w0_3,
+    w1_0,
+    w1_1,
+    w1_2,
+    w1_3,
+    w2_0,
+    w2_1,
+    w2_2,
+    w2_3,
+    w3_0,
+    w3_1,
+    w3_2,
+    w3_3,
+    w4_0,
+    w4_1,
+    w4_2,
+    w4_3,
+    w5_0,
+    w5_1,
+    w5_2,
+    w5_3,
+    w6_0,
+    w6_1,
+    w6_2,
+    w6_3,
+    w7_0,
+    w7_1,
+    w7_2,
+    w7_3,
+):
     sent = Int32(_DATA_SENTINEL)
     spins = Int32(0)
-    while (_pending_s(r0, w0_0, w0_1, w0_2, w0_3, sent) | _pending_s(r1, w1_0, w1_1, w1_2, w1_3, sent) | _pending_s(r2, w2_0, w2_1, w2_2, w2_3, sent) | _pending_s(r3, w3_0, w3_1, w3_2, w3_3, sent) | _pending_s(r4, w4_0, w4_1, w4_2, w4_3, sent) | _pending_s(r5, w5_0, w5_1, w5_2, w5_3, sent) | _pending_s(r6, w6_0, w6_1, w6_2, w6_3, sent) | _pending_s(r7, w7_0, w7_1, w7_2, w7_3, sent)) == 1:
+    while (
+        _pending_s(r0, w0_0, w0_1, w0_2, w0_3, sent)
+        | _pending_s(r1, w1_0, w1_1, w1_2, w1_3, sent)
+        | _pending_s(r2, w2_0, w2_1, w2_2, w2_3, sent)
+        | _pending_s(r3, w3_0, w3_1, w3_2, w3_3, sent)
+        | _pending_s(r4, w4_0, w4_1, w4_2, w4_3, sent)
+        | _pending_s(r5, w5_0, w5_1, w5_2, w5_3, sent)
+        | _pending_s(r6, w6_0, w6_1, w6_2, w6_3, sent)
+        | _pending_s(r7, w7_0, w7_1, w7_2, w7_3, sent)
+    ) == 1:
         p0 = _pending_s(r0, w0_0, w0_1, w0_2, w0_3, sent)
         p1 = _pending_s(r1, w1_0, w1_1, w1_2, w1_3, sent)
         p2 = _pending_s(r2, w2_0, w2_1, w2_2, w2_3, sent)
@@ -244,4 +587,37 @@ def _poll_all_8(a0, a1, a2, a3, a4, a5, a6, a7, r0, r1, r2, r3, r4, r5, r6, r7, 
         spins = spins + 1
         if spins > _SPIN_LIMIT:
             _trap()
-    return (w0_0, w0_1, w0_2, w0_3, w1_0, w1_1, w1_2, w1_3, w2_0, w2_1, w2_2, w2_3, w3_0, w3_1, w3_2, w3_3, w4_0, w4_1, w4_2, w4_3, w5_0, w5_1, w5_2, w5_3, w6_0, w6_1, w6_2, w6_3, w7_0, w7_1, w7_2, w7_3,)
+    return (
+        w0_0,
+        w0_1,
+        w0_2,
+        w0_3,
+        w1_0,
+        w1_1,
+        w1_2,
+        w1_3,
+        w2_0,
+        w2_1,
+        w2_2,
+        w2_3,
+        w3_0,
+        w3_1,
+        w3_2,
+        w3_3,
+        w4_0,
+        w4_1,
+        w4_2,
+        w4_3,
+        w5_0,
+        w5_1,
+        w5_2,
+        w5_3,
+        w6_0,
+        w6_1,
+        w6_2,
+        w6_3,
+        w7_0,
+        w7_1,
+        w7_2,
+        w7_3,
+    )

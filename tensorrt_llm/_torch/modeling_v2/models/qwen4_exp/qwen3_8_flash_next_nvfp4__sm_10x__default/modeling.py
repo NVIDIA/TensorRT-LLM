@@ -218,8 +218,11 @@ def cublas_mm(a, b, bias=None, out_dtype=None):
         and (a.shape[0], a.shape[1], b.shape[1]) in _FI_MM_SHAPES
     ):
         import flashinfer
+
         return flashinfer.mm_bf16(a, b, backend="cublaslt")
     return _stock_cublas_mm(a, b, bias, out_dtype)
+
+
 from tensorrt_llm._torch.modeling_v2.catalog.graph.eager_on_graph import eager_on_graph
 from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
     MAX_CERTIFIED_TOKENS as _MOE_MAX_ROWS,
@@ -490,9 +493,14 @@ def qwen4_exp_hc_inject_norm(hc, block_out, inject, norm_w, eps, hc_count, *args
         and block_out.data_ptr() % 16 == 0
         and norm_w.data_ptr() % 16 == 0
     ):
-        from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.hc_inject_norm_spp1 import hc_inject_norm_spp1
+        from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.hc_inject_norm_spp1 import (
+            hc_inject_norm_spp1,
+        )
+
         return hc_inject_norm_spp1(hc, block_out, inject, norm_w, eps, hc_count)
     return _stock_hc_inject_norm(hc, block_out, inject, norm_w, eps, hc_count, *args, **kwargs)
+
+
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_inject_rstd import (
     qwen4_exp_hc_inject_rstd,
 )
@@ -638,7 +646,9 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.norm.rms_norm_gated_to
 _RNG_V4_C: dict = {}
 
 
-def rms_norm_gated_token_major(x, z, weight, eps=1e-6, fp8_scale=None, gate_activation="sigmoid", pdl=False):
+def rms_norm_gated_token_major(
+    x, z, weight, eps=1e-6, fp8_scale=None, gate_activation="sigmoid", pdl=False
+):
     if (
         os.environ.get("TRTLLM_QWEN4_EXP_RNG_V4", "1") != "0"
         and fp8_scale is None
@@ -656,23 +666,50 @@ def rms_norm_gated_token_major(x, z, weight, eps=1e-6, fp8_scale=None, gate_acti
         import cuda.bindings.driver as _cu_rg
         import cutlass as _cl_rg
         import cutlass.cute as _ct_rg
-        from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm import rms_norm_gated_v4 as _rv4
-        _hv = int(z.shape[1]); _th = int(x.shape[0]); _di = x.device.index; _p = bool(pdl)
+
+        from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.norm import (
+            rms_norm_gated_v4 as _rv4,
+        )
+
+        _hv = int(z.shape[1])
+        _th = int(x.shape[0])
+        _di = x.device.index
+        _p = bool(pdl)
         _k = (_di, _hv, 12, _p)
         _fn = _RNG_V4_C.get(_k)
         if _fn is None:
             _cl_rg.cuda.initialize_cuda_context(_di)
             _st0 = _cu_rg.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
             _fn = _ct_rg.compile(
-                _rv4._rng_v4_entry, *([_cl_rg.Int64(1 << 20)] * 5), _cl_rg.Float32(1e-6), _cl_rg.Int32(_th), _st0,
-                _hv, 12, _p, options="--enable-tvm-ffi",
+                _rv4._rng_v4_entry,
+                *([_cl_rg.Int64(1 << 20)] * 5),
+                _cl_rg.Float32(1e-6),
+                _cl_rg.Int32(_th),
+                _st0,
+                _hv,
+                12,
+                _p,
+                options="--enable-tvm-ffi",
             )
             _RNG_V4_C[_k] = _fn
         _out = torch.empty_like(x)
         _st = _cu_rg.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
-        _fn(x.data_ptr(), z.data_ptr(), weight.data_ptr(), _out.data_ptr(), int(z.stride(0)), float(eps), _th, _st)
+        _fn(
+            x.data_ptr(),
+            z.data_ptr(),
+            weight.data_ptr(),
+            _out.data_ptr(),
+            int(z.stride(0)),
+            float(eps),
+            _th,
+            _st,
+        )
         return _out
-    return _stock_rng_tm(x, z, weight=weight, eps=eps, fp8_scale=fp8_scale, gate_activation=gate_activation, pdl=pdl)
+    return _stock_rng_tm(
+        x, z, weight=weight, eps=eps, fp8_scale=fp8_scale, gate_activation=gate_activation, pdl=pdl
+    )
+
+
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ple.ple_gate_conv_inject_norm import (
     ple_gate_conv_inject_norm,
 )
@@ -927,7 +964,11 @@ DP_ROUTER_FRONT_ENV = "TRTLLM_QWEN4_EXP_DP_ROUTER_FRONT"
 #: 1..24 requests a rank; dep8 1..24, where 32 and more a rank measured a loss).
 _DP_ROUTER_FRONT_ROWS = (33, 112)  # capacity: fixed: dispatch thresholds
 #: dep16 (routing.DEP16_ENV only): dep8's 1..24 requests a rank, in gathered rows.
-_DP_ROUTER_FRONT_RELEASE_ROWS = {4: (16, 384), 8: (32, 768), 16: (64, 1536)}  # capacity: fixed: thresholds
+_DP_ROUTER_FRONT_RELEASE_ROWS = {
+    4: (16, 384),
+    8: (32, 768),
+    16: (64, 1536),
+}  # capacity: fixed: thresholds
 
 
 def _dp_moe_comm() -> str:
@@ -1100,7 +1141,12 @@ _PLE_CLAMP_MIN = 1e-6
 #: MMA tiles). Every decode batch and MTP verify step a member captures is inside it
 #: (the HC is replicated, so the rows are this rank's tokens); larger steps keep cuBLAS.
 DP_WIDE384_ENV = "TRTLLM_QWEN4_EXP_DP_WIDE384"
-_DP_WIDE384_ON = os.environ.get(DP_WIDE384_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
+_DP_WIDE384_ON = os.environ.get(DP_WIDE384_ENV, "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
 _HC_TC_FIRST_MAX_ROWS = _HC_TC_FIRST_ROWS if _DP_WIDE384_ON else min(256, _HC_TC_FIRST_ROWS)
 #: At one rank (`hc_fast_sites`), decode rows up to which a hyper-connection site runs as
 #: `qwen4_exp_hc_decode_first_cute` + `qwen4_exp_hc_decode_mix_cute` (or its NVFP4 variant at an
@@ -1490,6 +1536,7 @@ def _dense_mm(x, weight_t, fp8, gemm, kind: str, packed=None, mid=None) -> torch
         and (rows, x.shape[1], weight_t.shape[1]) in _FI_MM_SHAPES
     ):
         import flashinfer
+
         return flashinfer.mm_bf16(x, weight_t, backend="cublaslt")
     return gemm(x, weight_t)
 
@@ -1838,9 +1885,9 @@ def _dp_gqa_bitmap(core) -> int:
     if core.dp_size == 1:
         if os.environ.get(DP_GQA_BITMAP_ENV, "").strip():
             logger.warning(
-            f"{DP_GQA_BITMAP_ENV} is set but ignored: it serves attention-DP ranks; this rank "
-            f"has attention DP {core.dp_size}"
-        )
+                f"{DP_GQA_BITMAP_ENV} is set but ignored: it serves attention-DP ranks; this rank "
+                f"has attention DP {core.dp_size}"
+            )
         return 0
     if os.environ.get(DP_GQA_MIN_REQUESTS_ENV, "").strip():
         return core.dp_gqa_min_requests
@@ -1855,9 +1902,9 @@ def _dp_draft_gqa_g1(core) -> bool:
     if core.dp_size == 1:
         if os.environ.get(DP_DRAFT_GQA_GROUPED1_ENV, "").strip():
             logger.warning(
-            f"{DP_DRAFT_GQA_GROUPED1_ENV} is set but ignored: it serves attention-DP ranks; this "
-            f"rank has attention DP {core.dp_size}"
-        )
+                f"{DP_DRAFT_GQA_GROUPED1_ENV} is set but ignored: it serves attention-DP ranks; this "
+                f"rank has attention DP {core.dp_size}"
+            )
         return False
     return True
 
@@ -2121,11 +2168,11 @@ def _tep_draft_layer(core) -> bool:
         return True
     if os.environ.get(TEP_DRAFT_LAYER_ENV, "").strip():
         logger.warning(
-        f"{TEP_DRAFT_LAYER_ENV} is set but ignored: it serves a tep4 rank with MTP; this rank has "
-        f"world size {core.mapping.world_size}, attention TP {core.attn_tp_size}, attention DP "
-        f"{core.dp_size}, {core.local_experts} of {core.num_experts} experts, MTP "
-        f"{'on' if core.mtp_enabled else 'off'}"
-    )
+            f"{TEP_DRAFT_LAYER_ENV} is set but ignored: it serves a tep4 rank with MTP; this rank has "
+            f"world size {core.mapping.world_size}, attention TP {core.attn_tp_size}, attention DP "
+            f"{core.dp_size}, {core.local_experts} of {core.num_experts} experts, MTP "
+            f"{'on' if core.mtp_enabled else 'off'}"
+        )
     return False
 
 
@@ -2155,10 +2202,10 @@ def _dp_mtp_attn_pack(core) -> bool:
         return True
     if os.environ.get(DP_MTP_ATTN_PACK_ENV, "").strip():
         logger.warning(
-        f"{DP_MTP_ATTN_PACK_ENV} is set but ignored: it serves a dep4 / dep8 rank with MTP; this "
-        f"rank has attention DP {core.dp_size}, attention TP {core.attn_tp_size}, MTP "
-        f"{'on' if core.mtp_enabled else 'off'}"
-    )
+            f"{DP_MTP_ATTN_PACK_ENV} is set but ignored: it serves a dep4 / dep8 rank with MTP; this "
+            f"rank has attention DP {core.dp_size}, attention TP {core.attn_tp_size}, MTP "
+            f"{'on' if core.mtp_enabled else 'off'}"
+        )
     return False
 
 
@@ -2245,9 +2292,9 @@ def _tep_draft_prologue_build(core, device) -> bool:
     ):
         if os.environ.get(TEP_DRAFT_PROLOGUE_ENV, "").strip():
             logger.warning(
-            f"{TEP_DRAFT_PROLOGUE_ENV} is set but ignored: it serves a tep4 rank with "
-            f"{TEP_FAST_DECODE_ENV} and {TEP_DRAFT_LAYER_ENV} on, on SM103"
-        )
+                f"{TEP_DRAFT_PROLOGUE_ENV} is set but ignored: it serves a tep4 rank with "
+                f"{TEP_FAST_DECODE_ENV} and {TEP_DRAFT_LAYER_ENV} on, on SM103"
+            )
         return False
     try:
         bad = _tep_draft_prologue_check(core, device)
@@ -2384,9 +2431,9 @@ def _tep_gqa_e4m3(core, device) -> bool:
         return True
     if os.environ.get(TEP_GQA_E4M3_ENV, "").strip():
         logger.warning(
-        f"{TEP_GQA_E4M3_ENV} is set but ignored: it serves a tep4 rank with "
-        f"{TEP_FAST_DECODE_ENV} on, on SM103"
-    )
+            f"{TEP_GQA_E4M3_ENV} is set but ignored: it serves a tep4 rank with "
+            f"{TEP_FAST_DECODE_ENV} on, on SM103"
+        )
     return False
 
 
@@ -2503,9 +2550,9 @@ def _tep_index_prefetch(core) -> bool:
         return True
     if os.environ.get(TEP_INDEX_PREFETCH_ENV, "").strip():
         logger.warning(
-        f"{TEP_INDEX_PREFETCH_ENV} is set but ignored: it serves a tep4 rank with "
-        f"{TEP_FAST_DECODE_ENV} on and PDL on (TRTLLM_ENABLE_PDL)"
-    )
+            f"{TEP_INDEX_PREFETCH_ENV} is set but ignored: it serves a tep4 rank with "
+            f"{TEP_FAST_DECODE_ENV} on and PDL on (TRTLLM_ENABLE_PDL)"
+        )
     return False
 
 
@@ -2518,8 +2565,8 @@ def _tep_proj(core) -> bool:
         return True
     if os.environ.get(TEP_PROJ_ENV, "").strip():
         logger.warning(
-        f"{TEP_PROJ_ENV} is set but ignored: it serves a tep4 rank with {TEP_FAST_DECODE_ENV} on"
-    )
+            f"{TEP_PROJ_ENV} is set but ignored: it serves a tep4 rank with {TEP_FAST_DECODE_ENV} on"
+        )
     return False
 
 
@@ -3513,10 +3560,10 @@ def _out_proj_build(core, device) -> dict | None:
     if not _dp_decode_rank(core, device) or bad:
         if os.environ.get(DP_OUT_PROJ_BF16_ENV, "").strip():
             logger.warning(
-            f"{DP_OUT_PROJ_BF16_ENV} is set but ignored: it serves a dep4 / dep8 rank on SM103 "
-            f"whose output projections are bf16 {_OUT_PROJ_GEOM[0]} x {_OUT_PROJ_GEOM[1]} "
-            f"weights without another decode copy ({len(bad)} are not)"
-        )
+                f"{DP_OUT_PROJ_BF16_ENV} is set but ignored: it serves a dep4 / dep8 rank on SM103 "
+                f"whose output projections are bf16 {_OUT_PROJ_GEOM[0]} x {_OUT_PROJ_GEOM[1]} "
+                f"weights without another decode copy ({len(bad)} are not)"
+            )
         return None
     rowslo = _out_proj_rowslo()
     gdn = {}
@@ -3798,9 +3845,9 @@ def _siteb_build(core, device) -> _SiteB | None:
         if plan32:
             if os.environ.get(DP_SITEB_PLAN32_ENV, "").strip():
                 logger.warning(
-                f"{DP_SITEB_PLAN32_ENV} is set but ignored: it rides on {DP_OUT_PROJ_INJECT_ENV}, "
-                "which is not set"
-            )
+                    f"{DP_SITEB_PLAN32_ENV} is set but ignored: it rides on {DP_OUT_PROJ_INJECT_ENV}, "
+                    "which is not set"
+                )
         return None
     out = core._out_proj
     why = None
@@ -3862,10 +3909,10 @@ def _siteb_build(core, device) -> _SiteB | None:
     if not gemm:
         if os.environ.get(DP_OUT_PROJ_INJECT_ENV, "").strip():
             logger.warning(
-            f"{DP_OUT_PROJ_INJECT_ENV} is set but ignored at rank {core.dp_rank}: no row count of "
-            f"the output projections' table ({sorted(out['gdn_out'])}) in {want[0]}..{want[1]} "
-            f"rows takes the fold (not served: {missed})"
-        )
+                f"{DP_OUT_PROJ_INJECT_ENV} is set but ignored at rank {core.dp_rank}: no row count of "
+                f"the output projections' table ({sorted(out['gdn_out'])}) in {want[0]}..{want[1]} "
+                f"rows takes the fold (not served: {missed})"
+            )
         return None
     # One check a distinct launch shape (each first-projection kind and up tile, not only each
     # GEMM plan), at its smallest row count.
@@ -3878,9 +3925,9 @@ def _siteb_build(core, device) -> _SiteB | None:
         if bad is not None:
             if os.environ.get(DP_OUT_PROJ_INJECT_ENV, "").strip():
                 logger.warning(
-                f"{DP_OUT_PROJ_INJECT_ENV} is set but ignored at rank {core.dp_rank}: {bad}; every "
-                "MoE-side site keeps qwen4_exp_hc_inject_norm"
-            )
+                    f"{DP_OUT_PROJ_INJECT_ENV} is set but ignored at rank {core.dp_rank}: {bad}; every "
+                    "MoE-side site keeps qwen4_exp_hc_inject_norm"
+                )
             return None
     logger.info(
         f"site-B fold into the output projection ({DP_OUT_PROJ_INJECT_ENV}="
@@ -4030,7 +4077,14 @@ DP_DRAFT_MOE_TILE_ENV = "TRTLLM_QWEN4_EXP_DP_DRAFT_MOE_TILE"
 #: Local draft experts a rank -> `((first rows, last rows, (token tile, config)), ...)`: the
 #: gathered row counts of one runner call that take a tactic. Measured at dep8 only; 64..95 rows
 #: (10..11 requests a rank) measured no gain ([8, 8]: within noise) and keep the fallback.
-_DRAFT_MOE_TACTICS = {64: ((96, 192, (16, 8)),), **({32: ((1024, 2048, (64, 2)),)} if os.environ.get("TRTLLM_QWEN4_EXP_DRAFT_MOE_32", "1") != "0" else {})}  # capacity: fixed: a dispatch table
+_DRAFT_MOE_TACTICS = {
+    64: ((96, 192, (16, 8)),),
+    **(
+        {32: ((1024, 2048, (64, 2)),)}
+        if os.environ.get("TRTLLM_QWEN4_EXP_DRAFT_MOE_32", "1") != "0"
+        else {}
+    ),
+}  # capacity: fixed: a dispatch table
 
 
 def _draft_moe_tactics_build(core, device) -> dict | None:
@@ -4715,9 +4769,9 @@ def _dp_pack_build(core, device) -> "_DpPack | None":
     if errors:
         if os.environ.get(DP_MOE_PACK_GATHER_ENV, "").strip():
             logger.warning(
-            f"{DP_MOE_PACK_GATHER_ENV} is set but not engaged at rank {core.dp_rank}: "
-            f"{len(errors)} rank(s) failed the build: {errors[0]}"
-        )
+                f"{DP_MOE_PACK_GATHER_ENV} is set but not engaged at rank {core.dp_rank}: "
+                f"{len(errors)} rank(s) failed the build: {errors[0]}"
+            )
         return None
     every = dist.tp_allgather(sorted(pk.rows))
     rows = sorted(set.intersection(*(set(r) for r in every)))
@@ -4928,9 +4982,9 @@ def _hc_first_x2_build(core, device) -> bool:
     if not core.hc_tiles:
         if os.environ.get(DP_HC_FIRST_X2_ENV, "").strip():
             logger.warning(
-            f"{DP_HC_FIRST_X2_ENV} is set but ignored: it rides on the attention-DP mixer plans "
-            f"({DP_HC_TILES_ENV}), which serve a dep4 / dep8 rank on SM103 and are not engaged"
-        )
+                f"{DP_HC_FIRST_X2_ENV} is set but ignored: it rides on the attention-DP mixer plans "
+                f"({DP_HC_TILES_ENV}), which serve a dep4 / dep8 rank on SM103 and are not engaged"
+            )
         return False
     hc_tc_first_precompile(core.stream, core.hc_lowrank, core.hc_count, device, tile64x2=True)
     lo, hi = _HC_FIRST_X2_ROWS
@@ -5250,21 +5304,39 @@ def _dep_cd_runners(core, tile: int = 128):
     if r is None:
         import tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops as _cdo
         from tensorrt_llm._torch.utils import ActivationType as _ActT
+
         _sw_lim = _cdo._canonicalize_swiglu_limit_scalar(_cdo.SWIGLU_LIMIT_SCALAR_DISABLED)
         fc1 = _cdo.Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner(
-            _ep, core.topk, core.local_experts, core.expert_offset,
-            tile, 16, activation_type=_ActT.Swiglu, swiglu_limit_scalar=_sw_lim,
+            _ep,
+            core.topk,
+            core.local_experts,
+            core.expert_offset,
+            tile,
+            16,
+            activation_type=_ActT.Swiglu,
+            swiglu_limit_scalar=_sw_lim,
         )
         fc2 = _cdo.Sm100BlockScaledContiguousGroupedGemmRunner(
-            _ep, core.topk, core.local_experts, core.expert_offset,
-            tile, torch.bfloat16, 16,
+            _ep,
+            core.topk,
+            core.local_experts,
+            core.expert_offset,
+            tile,
+            torch.bfloat16,
+            16,
         )
         from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.fp4_moe_renorm_cute_dsl import (
             _Fc2HintRunner,
         )
+
         fc2_fin = _Fc2HintRunner(
-            _ep, core.topk, core.local_experts, core.expert_offset,
-            tile, torch.bfloat16, 16,
+            _ep,
+            core.topk,
+            core.local_experts,
+            core.expert_offset,
+            tile,
+            torch.bfloat16,
+            16,
         )
         r = (fc1, fc2, fc2_fin)
         _DEP_CD_RUNNERS[key] = r
@@ -5278,34 +5350,64 @@ def _dep_cd_exec_tables(core, L, xq, xsf, t2e, t2lim, p2e, e2p, live, wts, out, 
     p2e_use = p2e[: t2e.shape[0] * tile]
     h, h_sf = fc1.forward(
         [
-            xq.view(_fp4), L.fc1_w.view(_fp4),
+            xq.view(_fp4),
+            L.fc1_w.view(_fp4),
             xsf.view(torch.uint8).view(m, core.hidden // _SF_VEC),
-            L.fc1_s.view(torch.uint8), L.alpha1,
-            t2e, t2lim, p2e_use, live, L.global_sf,
+            L.fc1_s.view(torch.uint8),
+            L.alpha1,
+            t2e,
+            t2lim,
+            p2e_use,
+            live,
+            L.global_sf,
         ],
         tactic=((128, 256), (1, 1), False),
     )
     if out is not None and m >= 8192:
         out.zero_()
         fc2_fin.forward(
-            [h.view(_fp4), L.fc2_w.view(_fp4), h_sf.view(torch.uint8), L.fc2_s.view(torch.uint8), L.alpha2, out, t2e, t2lim, p2e_use, live, wts.float()],
+            [
+                h.view(_fp4),
+                L.fc2_w.view(_fp4),
+                h_sf.view(torch.uint8),
+                L.fc2_s.view(torch.uint8),
+                L.alpha2,
+                out,
+                t2e,
+                t2lim,
+                p2e_use,
+                live,
+                wts.float(),
+            ],
             tactic=((128, 256), (1, 2), False),
         )
         return out
     y = fc2.forward(
-        [h.view(_fp4), L.fc2_w.view(_fp4), h_sf.view(torch.uint8), L.fc2_s.view(torch.uint8), L.alpha2, t2e, live],
+        [
+            h.view(_fp4),
+            L.fc2_w.view(_fp4),
+            h_sf.view(torch.uint8),
+            L.fc2_s.view(torch.uint8),
+            L.alpha2,
+            t2e,
+            live,
+        ],
         tactic=((128, 128), (1, 2)),
     )
     if out is None:
         return _Unfinalized(y, wts, e2p.view(m, core.topk))
     moe_unpermute_inplace(
-        permuted_input=y, output=out,
-        expanded_idx_to_permuted_idx=e2p.view(m, core.topk), topk_scales=wts.float(),
+        permuted_input=y,
+        output=out,
+        expanded_idx_to_permuted_idx=e2p.view(m, core.topk),
+        topk_scales=wts.float(),
     )
     return out
 
 
-def _eplb544_map_ids(core, layer_idx: int, ids: torch.Tensor, tok_offset: int = 0, rank_phase: int | None = None) -> torch.Tensor:
+def _eplb544_map_ids(
+    core, layer_idx: int, ids: torch.Tensor, tok_offset: int = 0, rank_phase: int | None = None
+) -> torch.Tensor:
     if getattr(core, "_eplb544_slots", None) is None:
         return ids
     reps = core._eplb544_reps[layer_idx]
@@ -5319,7 +5421,7 @@ def _eplb544_map_ids(core, layer_idx: int, ids: torch.Tensor, tok_offset: int = 
     else:
         t_all = torch.arange(ids.shape[0], device=ids.device, dtype=torch.int32).unsqueeze(1)
         _slots_r = max(1, ids.shape[0] // max(1, core.dp_size))
-        _is_g = (ids.shape[0] % max(1, core.dp_size) == 0 and ids.shape[0] >= core.dp_size)
+        _is_g = ids.shape[0] % max(1, core.dp_size) == 0 and ids.shape[0] >= core.dp_size
         rk_t = (t_all // _slots_r) if _is_g else torch.zeros_like(t_all)
         t_local = (t_all % _slots_r) if _is_g else t_all
     r_cnt = reps[safe]
@@ -5350,7 +5452,18 @@ def _eplb544_map_ids(core, layer_idx: int, ids: torch.Tensor, tok_offset: int = 
     return torch.where(valid, mapped.to(ids.dtype), ids)
 
 
-def _dep_cd_exec_ids(core, L, xq, xsf, ids, wts, out, tile: int = 128, layer_idx: int | None = None, already_phys: bool = False):
+def _dep_cd_exec_ids(
+    core,
+    L,
+    xq,
+    xsf,
+    ids,
+    wts,
+    out,
+    tile: int = 128,
+    layer_idx: int | None = None,
+    already_phys: bool = False,
+):
     _ep = getattr(core, "num_experts_phys", core.num_experts)
     if not already_phys and layer_idx is not None and _ep != core.num_experts:
         ids = _eplb544_map_ids(core, layer_idx, ids)
@@ -5366,7 +5479,9 @@ def _dep_cd_exec_ids(core, L, xq, xsf, ids, wts, out, tile: int = 128, layer_idx
     return _dep_cd_exec_tables(core, L, xq, xsf, t2e, t2lim, p2e, e2p, live, wts, out, tile=tile)
 
 
-def _moe_layer_scalars_cd(w, i: int, start: int = 0, count: int | None = None) -> dict[str, torch.Tensor]:
+def _moe_layer_scalars_cd(
+    w, i: int, start: int = 0, count: int | None = None
+) -> dict[str, torch.Tensor]:
     isc2_max = w[f"l{i}_e_isc2"].max()
     win = slice(start, start + count) if count is not None else slice(None)
     return dict(
@@ -5851,26 +5966,42 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         # The CuteDSL scalars: of the second expert copy (`moe_prefill_copy`), or of the
         # experts themselves on the CuteDSL backend.
         self._moe_scalars_cd = (
-            [_moe_layer_scalars_cd(w, i, self.expert_offset, self.local_experts) for i in range(self.num_layers)]
-            if self.moe_prefill_copy or self.trunk_moe_backend == "CUTEDSL" or _dep_cutedsl_moe_enabled()
+            [
+                _moe_layer_scalars_cd(w, i, self.expert_offset, self.local_experts)
+                for i in range(self.num_layers)
+            ]
+            if self.moe_prefill_copy
+            or self.trunk_moe_backend == "CUTEDSL"
+            or _dep_cutedsl_moe_enabled(self)
             else None
         )
         _e544_p = os.environ.get("TRTLLM_QWEN4_EXP_EPLB544_JSON", "").strip()
         if _e544_p and self.num_experts_phys != self.num_experts:
             import json as _j544
+
             _ed = _j544.load(open(_e544_p))
             _luts = []
             for _li in range(self.num_layers):
                 _r = _ed["logical_reps"][_li]
                 _sl = _ed["logical_slots"][_li]
                 _packed = [
-                    (int(_r[e]) << 48) | (int(_sl[e][3]) << 36) | (int(_sl[e][2]) << 24) | (int(_sl[e][1]) << 12) | int(_sl[e][0])
+                    (int(_r[e]) << 48)
+                    | (int(_sl[e][3]) << 36)
+                    | (int(_sl[e][2]) << 24)
+                    | (int(_sl[e][1]) << 12)
+                    | int(_sl[e][0])
                     for e in range(self.num_experts)
                 ]
                 _luts.append(torch.tensor(_packed, dtype=torch.int64, device=device))
             self._eplb544_luts = _luts
-            self._eplb544_reps = [torch.tensor(_ed["logical_reps"][_li], dtype=torch.int32, device=device) for _li in range(self.num_layers)]
-            self._eplb544_slots = [torch.tensor(_ed["logical_slots"][_li], dtype=torch.int32, device=device) for _li in range(self.num_layers)]
+            self._eplb544_reps = [
+                torch.tensor(_ed["logical_reps"][_li], dtype=torch.int32, device=device)
+                for _li in range(self.num_layers)
+            ]
+            self._eplb544_slots = [
+                torch.tensor(_ed["logical_slots"][_li], dtype=torch.int32, device=device)
+                for _li in range(self.num_layers)
+            ]
         # The delta-rule entries index A_log and dt_bias as `ptr + head` and certify fp32;
         # the checkpoint is bf16.
         self._gdn_gating = {
@@ -6045,8 +6176,8 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         if self.dp_mtp_attn_pack and not _dp_decode_rank(self, device):
             if os.environ.get(DP_MTP_ATTN_PACK_ENV, "").strip():
                 logger.warning(
-                f"{DP_MTP_ATTN_PACK_ENV} is set but ignored: it was measured on SM103 GPUs only"
-            )
+                    f"{DP_MTP_ATTN_PACK_ENV} is set but ignored: it was measured on SM103 GPUs only"
+                )
             self.dp_mtp_attn_pack = False
         if not (self.one_rank or self.tep_draft_layer or self.dp_mtp_attn_pack):
             return
@@ -6201,7 +6332,15 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         if self._lamport_trip is not None:
             return self._lamport_trip
         world = self.dp_size
-        layout = _LAMPORT_LAYOUTS.get(world) if (world != 16 or os.environ.get("TRTLLM_QWEN4_EXP_DEP16", "").strip().lower() in ("1", "true", "on")) else None
+        layout = (
+            _LAMPORT_LAYOUTS.get(world)
+            if (
+                world != 16
+                or os.environ.get("TRTLLM_QWEN4_EXP_DEP16", "").strip().lower()
+                in ("1", "true", "on")
+            )
+            else None
+        )
         if (
             layout is None
             or self.mapping.world_size != world
@@ -6852,7 +6991,9 @@ def _layer_views(core: Qwen4ExpDefaultModelingV2) -> list[_LayerWeights]:
             )
         scalars = core._moe_scalars[i]
         cute_dsl: dict = {}
-        if getattr(core, "trunk_moe_backend", "TRTLLM") == "CUTEDSL" or _dep_cutedsl_moe_enabled():
+        if getattr(core, "trunk_moe_backend", "TRTLLM") == "CUTEDSL" or _dep_cutedsl_moe_enabled(
+            core
+        ):
             scalars_cd = core._moe_scalars_cd[i]
             cute_dsl = dict(
                 alpha1=scalars_cd["alpha1"],
@@ -7540,41 +7681,51 @@ def _mtp_moe_block(
                 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.fp8_draft_moe_fast import (
                     fp8_draft_moe_fast,
                 )
+
                 parts.append(
                     fp8_draft_moe_fast(
-                        logits, xq, xsf, M.fc1_w, M.fc1_s, M.fc2_w, M.fc2_s,
-                        core.mtp_expert_offset, core.mtp_local_experts, core.topk,
-                        bm=32, exact_requant_y1=True,
+                        logits,
+                        xq,
+                        xsf,
+                        M.fc1_w,
+                        M.fc1_s,
+                        M.fc2_w,
+                        M.fc2_s,
+                        core.mtp_expert_offset,
+                        core.mtp_local_experts,
+                        core.topk,
+                        bm=32,
+                        exact_requant_y1=True,
                     )
                 )
             else:
                 parts.append(
-                fp8_block_scale_moe_runner(
-                    routing_logits=logits if route else None,
-                    routing_bias=None,
-                    hidden_states=xq,
-                    hidden_states_scale=xsf,
-                    gemm1_weights=M.fc1_w,
-                    gemm1_weights_scale=M.fc1_s,
-                    gemm2_weights=M.fc2_w,
-                    gemm2_weights_scale=M.fc2_s,
-                    num_experts=core.num_experts,
-                    top_k=core.topk,
-                    num_fused_shared_experts=None,
-                    n_group=None,
-                    topk_group=None,
-                    intermediate_size=core.moe_inter,
-                    local_expert_offset=core.mtp_expert_offset,
-                    local_num_experts=core.mtp_local_experts,
-                    routed_scaling_factor=None,
-                    routing_method_type=_ROUTING_METHOD_RENORM,
-                    topk_weights=topk_w,
-                    topk_ids=topk_ids,
-                    act_type=_ACT_TYPE_SWIGLU,
-                    gemm1_clamp_limit=None,
-                    tactic=_draft_moe_tactic(core, chunk.shape[0]),
+                    fp8_block_scale_moe_runner(
+                        routing_logits=logits if route else None,
+                        routing_bias=None,
+                        hidden_states=xq,
+                        hidden_states_scale=xsf,
+                        gemm1_weights=M.fc1_w,
+                        gemm1_weights_scale=M.fc1_s,
+                        gemm2_weights=M.fc2_w,
+                        gemm2_weights_scale=M.fc2_s,
+                        num_experts=core.num_experts,
+                        top_k=core.topk,
+                        num_fused_shared_experts=None,
+                        n_group=None,
+                        topk_group=None,
+                        intermediate_size=core.moe_inter,
+                        local_expert_offset=core.mtp_expert_offset,
+                        local_num_experts=core.mtp_local_experts,
+                        routed_scaling_factor=None,
+                        routing_method_type=_ROUTING_METHOD_RENORM,
+                        topk_weights=topk_w,
+                        topk_ids=topk_ids,
+                        act_type=_ACT_TYPE_SWIGLU,
+                        gemm1_clamp_limit=None,
+                        tactic=_draft_moe_tactic(core, chunk.shape[0]),
+                    )
                 )
-            )
         return parts[0] if len(parts) == 1 else torch.cat(parts, 0)
 
     if core.dp_size == 1:
@@ -7925,7 +8076,11 @@ def _hc_mixer(core, normed, first, up, with_inject, release: bool = False):
     releases (bitwise)."""
     low, inject = _hc_first(core, normed, first, with_inject)
     tm = _hc_up_tile(core, normed.shape[0], release)
-    _w2 = (os.environ.get("TRTLLM_QWEN4_EXP_HC2_WIDE", "1") != "0" and 256 <= normed.shape[0] <= 512 and tm == 128)
+    _w2 = (
+        os.environ.get("TRTLLM_QWEN4_EXP_HC2_WIDE", "1") != "0"
+        and 256 <= normed.shape[0] <= 512
+        and tm == 128
+    )
     if tm == 128 and not release and not _w2:
         return qwen4_exp_hc_up_gate_mean(low, up, normed, core.hc_count), inject
     _hc2_kw = {"release_early": release, "tm": tm}
@@ -8425,7 +8580,10 @@ def _route_front_build(core, layers, device) -> _RouteFront | None:
     # `DP_MOE_LOWM_FC2_ENV`: the gathered row range whose FC2 may run on `moe_lowm_fc2`.
     lowm_rows = _dp_lowm_fc2_rows(core) if dp else None
     if lowm_rows is not None and not all(
-        getattr(L, "fc2_w", None) is not None and L.fc2_w.dim() == 3 and 2 * L.fc2_w.shape[-1] == core.expert_inter for L in layers
+        getattr(L, "fc2_w", None) is not None
+        and L.fc2_w.dim() == 3
+        and 2 * L.fc2_w.shape[-1] == core.expert_inter
+        for L in layers
     ):
         if os.environ.get(DP_MOE_LOWM_FC2_ENV, "").strip():
             logger.warning(f"{DP_MOE_LOWM_FC2_ENV} is set but ignored: the FC2 weights are not 3-D")
@@ -8675,9 +8833,9 @@ def _dp_router_front_build(core, layers, device) -> "_DpRouterFront | None":
     if errors or not (rows or release):
         if os.environ.get(DP_ROUTER_FRONT_ENV, "").strip():
             logger.warning(
-            f"{DP_ROUTER_FRONT_ENV} is set but not engaged at rank {core.dp_rank}: "
-            f"{errors[0] if errors else 'no CUDA-graph row count in either range'}"
-        )
+                f"{DP_ROUTER_FRONT_ENV} is set but not engaged at rank {core.dp_rank}: "
+                f"{errors[0] if errors else 'no CUDA-graph row count in either range'}"
+            )
         return None
     logger.info(
         f"DP router front: rank {core.dp_rank} of {core.dp_size}, bf16 router at gathered rows "
@@ -8754,9 +8912,9 @@ def _tep_decode_front_build(core, st: _RouteFront | None, layers, device) -> Non
     if not core.tep_fast or device.type != "cuda":
         if os.environ.get(TEP_MOE_FRONT_ENV, "").strip():
             logger.warning(
-            f"{TEP_MOE_FRONT_ENV} is set but ignored: it needs a tep4 rank with "
-            f"{TEP_FAST_DECODE_ENV} on (its route front)"
-        )
+                f"{TEP_MOE_FRONT_ENV} is set but ignored: it needs a tep4 rank with "
+                f"{TEP_FAST_DECODE_ENV} on (its route front)"
+            )
         return
     cap = _decode_front.MAX_ROWS
     found, mine = {}, []
@@ -8800,9 +8958,9 @@ def _tep_decode_front_build(core, st: _RouteFront | None, layers, device) -> Non
     if not agreed:
         if os.environ.get(TEP_MOE_FRONT_ENV, "").strip():
             logger.warning(
-            f"{TEP_MOE_FRONT_ENV} is set but serves no row count on every rank of the group "
-            f"(this rank: {found}); every block keeps the stock router"
-        )
+                f"{TEP_MOE_FRONT_ENV} is set but serves no row count on every rank of the group "
+                f"(this rank: {found}); every block keeps the stock router"
+            )
         return
     st.stages = [_decode_front.staging_buffer(device) for _ in layers]
     st.decode = agreed
@@ -9056,13 +9214,13 @@ def _tep_tpsum_build(core, device):
         op = tep_tp_sum_build(rank, get_env_enable_pdl(), early=True)
         gen = torch.Generator(device=device).manual_seed(4242 + rank)
         diffs = []
-        for i, rows in enumerate(_TEP_TPSUM_CHECK_ROWS):
+        for rows in _TEP_TPSUM_CHECK_ROWS:
             x = torch.randn(rows, core.hidden, generator=gen, device=device).to(torch.bfloat16)
             # -0.0 lanes on this rank only: where every rank's partial of a lane is -0.0 the
             # stock sum keeps -0.0 and the launch +0.0 (its not-ready marker), as the finalize
             # launch's sum does.
             x[:, rank::37] = -0.0
-            got = op(x, i % _TEP_FINAR.SLOTS)
+            got = op(x)
             want = stock(x)
             diffs.append(int((got.view(torch.int16) != want.view(torch.int16)).sum()))
         ok = torch.tensor([int(not any(diffs))], dtype=torch.int32, device=device)
@@ -9094,7 +9252,9 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
     if not mode:
         if _switch(TEP_FINAR_SHARED_ENV, default=True):
             if os.environ.get(TEP_FINAR_SHARED_ENV, "").strip():
-                logger.warning(f"{TEP_FINAR_SHARED_ENV} is set but ignored: it needs {TEP_FINAR_ENV}")
+                logger.warning(
+                    f"{TEP_FINAR_SHARED_ENV} is set but ignored: it needs {TEP_FINAR_ENV}"
+                )
         return None
     # Host values every rank of the group shares: the ranks decline together.
     why = None
@@ -9306,10 +9466,29 @@ def _routed_experts(core, x, L: _LayerWeights, fp4=None, router_mm=cublas_mm) ->
         else:
             xq, xsf = fp4[0][lo:hi], fp4[1][lo * sf_cols : hi * sf_cols]
         if _dep_cutedsl_moe_enabled(core):
-            _rids, _rwts = renorm_moe_routing_op(logits, topk=core.topk, output_dtype=torch.bfloat16)
+            _rids, _rwts = renorm_moe_routing_op(
+                logits, topk=core.topk, output_dtype=torch.bfloat16
+            )
             _out_c = torch.zeros((hi - lo, core.hidden), dtype=torch.bfloat16, device=xq.device)
-            _li_re = next((idx_l for idx_l, Ly in enumerate(core._decode._layers) if Ly.fc1_w.data_ptr() == L.fc1_w.data_ptr()), 0)
-            _dep_cd_exec_ids(core, L, xq, xsf, _rids.to(torch.int32), _rwts, _out_c, layer_idx=_li_re, already_phys=False)
+            _li_re = next(
+                (
+                    idx_l
+                    for idx_l, Ly in enumerate(core._decode._layers)
+                    if Ly.fc1_w.data_ptr() == L.fc1_w.data_ptr()
+                ),
+                0,
+            )
+            _dep_cd_exec_ids(
+                core,
+                L,
+                xq,
+                xsf,
+                _rids.to(torch.int32),
+                _rwts,
+                _out_c,
+                layer_idx=_li_re,
+                already_phys=False,
+            )
             parts.append(_out_c)
         else:
             parts.append(
@@ -9488,7 +9667,9 @@ def _dp_a2a_wide_state(
     for g in sorted(set(rows_list)):
         tactic = next((t for below, t in pins if g < below), None)
         if tactic is None or g > _ROUTE_FRONT_IDS32_MAX_ROWS:
-            notes.append(f"wide at {g} received rows: no pin for a {core.local_experts}-expert window")
+            notes.append(
+                f"wide at {g} received rows: no pin for a {core.local_experts}-expert window"
+            )
             continue
         tile = int(tactic[0])
         n = sum(table_sizes(g, core.topk, core.local_experts, tile))
@@ -9528,7 +9709,7 @@ def _dp_a2a_build(core, device) -> "_DpA2a | None":
     rows = max(1, min(rows, int(core.max_num_tokens)))
     comm = NVLinkOneSided(
         core.mapping,
-        num_slots=getattr(core, 'num_experts_phys', core.num_experts),
+        num_slots=getattr(core, "num_experts_phys", core.num_experts),
         top_k=core.topk,
         max_num_tokens_per_rank=rows,
         payload_in_workspace=True,
@@ -9551,19 +9732,24 @@ def _dp_a2a_form(a2a: "_DpA2a | None") -> str:
     if a2a is None:
         return "off"
     mode = "fp4" if a2a.fp4 else "bf16"
-    return (
-        f"{mode} up to {a2a.max_rows} rows, sentinel up to {a2a.comm.sentinel_max_tokens}"
-        + (
-            f", levers {sorted(a2a.levers)} (front at own rows {sorted(a2a.front)}, routed at "
-            f"gathered rows {sorted(a2a.routed)}, fold {dict(sorted(a2a.fold_rows.items()))}, fused_disp {sorted(a2a.fused_disp_bufs)})"
-            if a2a.levers
-            else ""
-        )
+    return f"{mode} up to {a2a.max_rows} rows, sentinel up to {a2a.comm.sentinel_max_tokens}" + (
+        f", levers {sorted(a2a.levers)} (front at own rows {sorted(a2a.front)}, routed at "
+        f"gathered rows {sorted(a2a.routed)}, fold {dict(sorted(a2a.fold_rows.items()))}, fused_disp {sorted(a2a.fused_disp_bufs)})"
+        if a2a.levers
+        else ""
     )
 
 
 def _dp_a2a_routed(
-    core, a2a: _DpA2a, x, L: _LayerWeights, pad_rows: int, shared_expert=None, site=None, operands=None, pre_gug=None
+    core,
+    a2a: _DpA2a,
+    x,
+    L: _LayerWeights,
+    pad_rows: int,
+    shared_expert=None,
+    site=None,
+    operands=None,
+    pre_gug=None,
 ):
     """The routed experts over this rank's rows `x` as a dispatch / combine (`DP_MOE_A2A_ENV`):
     the router GEMM and the Renormalize top-k over `x` alone, the rows (NVFP4 or bf16) with
@@ -9621,6 +9807,7 @@ def _dp_a2a_routed(
             from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.route6144_fast import (
                 get_part_buf,
             )
+
             _pbuf = get_part_buf(x.device, core.local_experts, 64)
         _lbuf = None
         if getattr(core, "_eplb544_luts", None) is not None:
@@ -9630,7 +9817,14 @@ def _dp_a2a_routed(
         _pf_ptr = L.fc1_w.data_ptr() if _pf_l > 0 else 0
         _pf_nb = (L.fc1_w.numel() * L.fc1_w.element_size()) if _pf_l > 0 else 0
         got_x, got_sf, got_ids, got_w = a2a.fused_disp.run_fused(
-            logits, x, L.moe_gscale, padded, rxq, rxsf, rids, rwts,
+            logits,
+            x,
+            L.moe_gscale,
+            padded,
+            rxq,
+            rxsf,
+            rids,
+            rwts,
             part_buf=_pbuf,
             lut_buf=_lbuf,
             pf_ptr=_pf_ptr,
@@ -9639,8 +9833,17 @@ def _dp_a2a_routed(
         if shared_expert is not None and not _sh_before:
             shared_expert()
         unfin = _dp_a2a_routed_front(
-            core, a2a, L, padded, got_x, got_sf, got_ids, got_w, None,
-            skip_pass1=_inline_p1, part_buf=_pbuf,
+            core,
+            a2a,
+            L,
+            padded,
+            got_x,
+            got_sf,
+            got_ids,
+            got_w,
+            None,
+            skip_pass1=_inline_p1,
+            part_buf=_pbuf,
         )
         assert unfin is not None, f"fused_disp requires routed front at {padded}"
         return _dp_a2a_fold_combine(
@@ -9664,7 +9867,14 @@ def _dp_a2a_routed(
         logits = cublas_mm(x, L.router)
         ids, weights = renorm_moe_routing_op(logits, topk=core.topk, output_dtype=torch.bfloat16)
         if getattr(core, "_eplb544_slots", None) is not None:
-            _li_nf = next((idx_l for idx_l, Ly in enumerate(core._decode._layers) if Ly.fc1_w.data_ptr() == L.fc1_w.data_ptr()), 0)
+            _li_nf = next(
+                (
+                    idx_l
+                    for idx_l, Ly in enumerate(core._decode._layers)
+                    if Ly.fc1_w.data_ptr() == L.fc1_w.data_ptr()
+                ),
+                0,
+            )
             ids = _eplb544_map_ids(core, _li_nf, ids.to(torch.int32), rank_phase=core.dp_rank)
         if pad_rows:
             x = nn.functional.pad(x, [0, 0, 0, pad_rows])
@@ -9701,12 +9911,29 @@ def _dp_a2a_routed(
     if _dp_a2a_routed_front(core, a2a, L, padded, rq, rsf, got_ids, got_w, out):
         if "inject" in forms:
             return _dp_a2a_fold_combine(
-            core, fold, forms, padded, rows, out, None, site, operands, pre
-        )
+                core, fold, forms, padded, rows, out, None, site, operands, pre
+            )
         return _dp_a2a_combine(comm, out, rows, pad_rows)
     if _dep_cutedsl_moe_enabled(core):
-        _li_fb = next((idx_l for idx_l, Ly in enumerate(core._decode._layers) if Ly.fc1_w.data_ptr() == L.fc1_w.data_ptr()), 0)
-        _dep_cd_exec_ids(core, L, rq.contiguous(), rsf.contiguous(), got_ids.contiguous(), got_w.to(torch.bfloat16), out, layer_idx=_li_fb, already_phys=True)
+        _li_fb = next(
+            (
+                idx_l
+                for idx_l, Ly in enumerate(core._decode._layers)
+                if Ly.fc1_w.data_ptr() == L.fc1_w.data_ptr()
+            ),
+            0,
+        )
+        _dep_cd_exec_ids(
+            core,
+            L,
+            rq.contiguous(),
+            rsf.contiguous(),
+            got_ids.contiguous(),
+            got_w.to(torch.bfloat16),
+            out,
+            layer_idx=_li_fb,
+            already_phys=True,
+        )
     else:
         torch.ops.trtllm.fp4_block_scale_moe_runner(
             None,
@@ -9741,9 +9968,7 @@ def _dp_a2a_routed(
             output=out,
         )
     if "inject" in forms:
-        return _dp_a2a_fold_combine(
-            core, fold, forms, padded, rows, out, None, site, operands, pre
-        )
+        return _dp_a2a_fold_combine(core, fold, forms, padded, rows, out, None, site, operands, pre)
     return _dp_a2a_combine(comm, out, rows, pad_rows)
 
 
@@ -9816,7 +10041,9 @@ def _dp_a2a_prerouted(core, st, L: _LayerWeights, layer: int, g: int, xq, xsf, i
     tile = int(tactic[0])
     if _dep_cutedsl_moe_enabled(core):
         v = st.views[g][layer]
-        return _dep_cd_exec_tables(core, L, xq, xsf, v[2], v[3], v[1], v[0], v[4], wts, out, tile=tile)
+        return _dep_cd_exec_tables(
+            core, L, xq, xsf, v[2], v[3], v[1], v[0], v[4], wts, out, tile=tile
+        )
     head = (
         None,
         None,
@@ -9889,7 +10116,9 @@ def _dp_a2a_fold_combine(
     if "inject" in forms:
         shared, gate = operands()
         return _RsInjected(
-            *fold.run(padded, padded, out, unfin, site, (shared, gate), core.eps, pre, close_cpp=close_cpp)
+            *fold.run(
+                padded, padded, out, unfin, site, (shared, gate), core.eps, pre, close_cpp=close_cpp
+            )
         )
     mine = fold.run(padded, padded, out, unfin, None, None, core.eps, pre, close_cpp=close_cpp)
     return mine if rows == padded else mine[:rows]
@@ -9916,7 +10145,10 @@ def _dp_a2a_fold_check(core, a2a: _DpA2a, fold, rows: int, want, gen, device) ->
     x = (torch.randn([rows, H], generator=gen, device=device) * 0.7).to(torch.bfloat16)
     lg = torch.randn([rows, core.num_experts], generator=gen, device=device).to(torch.bfloat16)
     ids, wts = renorm_moe_routing_op(lg, topk=core.topk, output_dtype=torch.bfloat16)
-    ids, wts = _eplb544_map_ids(core, 0, ids.to(torch.int32), rank_phase=core.dp_rank).contiguous(), wts.contiguous()
+    ids, wts = (
+        _eplb544_map_ids(core, 0, ids.to(torch.int32), rank_phase=core.dp_rank).contiguous(),
+        wts.contiguous(),
+    )
     xq, xsf = fp4_quantize(x, L.moe_gscale, _SF_VEC, False, False)
     xsf = xsf.view(torch.uint8).view(rows, H // _SF_VEC)
     hc, inj, norm, shared, gate = _dp_rs_inject_operands(core, rows, gen, device)
@@ -9935,9 +10167,7 @@ def _dp_a2a_fold_check(core, a2a: _DpA2a, fold, rows: int, want, gen, device) ->
     except Exception as e:  # noqa: BLE001 -- the combine below still runs
         prep = f"the routed window: {type(e).__name__}: {e}"
     routed_ref = comm.combine(out).clone()
-    ref = qwen4_exp_hc_inject_norm(
-        hc, routed_ref, inj, norm, core.eps, core.hc_count, shared, gate
-    )
+    ref = qwen4_exp_hc_inject_norm(hc, routed_ref, inj, norm, core.eps, core.hc_count, shared, gate)
     rounds = [("fin", True, False)] if "fin" in want else []
     rounds += [("inject", False, True)] if "inject" in want else []
     rounds += [("both", True, True)] if {"fin", "inject"} <= want else []
@@ -10057,13 +10287,16 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
             rows[r] = frozenset(ok)
     skipped = sorted(set(own) - set(rows_list))
     if skipped:
-        notes.append(f"fin / inject not at own rows {skipped}: the fold grid is not one resident wave")
+        notes.append(
+            f"fin / inject not at own rows {skipped}: the fold grid is not one resident wave"
+        )
     a2a.fold = fold if rows else None
     a2a.fold_rows = rows
     if "fused_disp" in want and a2a.fold is not None and core.dp_size in (4, 8, 16):
         from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
             dep_a2a_dispatch_fused as _disp_op,
         )
+
         disp, derr = None, ""
         try:
             disp = _disp_op.build(
@@ -10094,23 +10327,44 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
                 rids = torch.empty((g_r, core.topk), dtype=torch.int32, device=device)
                 rwts = torch.empty((g_r, core.topk), dtype=torch.bfloat16, device=device)
                 L0 = core._decode._layers[0]
-                x_t = (torch.randn([r, core.hidden], generator=gen, device=device) * 0.7).to(torch.bfloat16)
-                lg_t = torch.randn([r, core.num_experts], generator=gen, device=device).to(torch.bfloat16)
-                ids_r, wts_r = renorm_moe_routing_op(lg_t, topk=core.topk, output_dtype=torch.bfloat16)
-                ids_r, wts_r = _eplb544_map_ids(core, 0, ids_r.to(torch.int32), rank_phase=core.dp_rank).contiguous(), wts_r.contiguous()
+                x_t = (torch.randn([r, core.hidden], generator=gen, device=device) * 0.7).to(
+                    torch.bfloat16
+                )
+                lg_t = torch.randn([r, core.num_experts], generator=gen, device=device).to(
+                    torch.bfloat16
+                )
+                ids_r, wts_r = renorm_moe_routing_op(
+                    lg_t, topk=core.topk, output_dtype=torch.bfloat16
+                )
+                ids_r, wts_r = (
+                    _eplb544_map_ids(
+                        core, 0, ids_r.to(torch.int32), rank_phase=core.dp_rank
+                    ).contiguous(),
+                    wts_r.contiguous(),
+                )
                 xq_r, xsf_r = fp4_quantize(x_t, L0.moe_gscale, _SF_VEC, False, False)
                 xsf_r = xsf_r.view(torch.uint8).view(r, core.hidden // _SF_VEC)
                 gx, gsf, gid, gw = a2a.comm.dispatch(xq_r, xsf_r, ids_r, wts_r, [r] * core.dp_size)
-                out_r = a2a.comm.get_combine_payload_tensor_in_workspace(r, core.hidden, torch.bfloat16)
+                out_r = a2a.comm.get_combine_payload_tensor_in_workspace(
+                    r, core.hidden, torch.bfloat16
+                )
                 a2a.comm.payload_in_workspace = True
                 _dp_a2a_routed_front(core, a2a, L0, r, gx.view(xq_r.dtype), gsf, gid, gw, out_r)
                 ref_routed = a2a.comm.combine(out_r).clone()
                 ferr = ""
                 for _ep in range(2):
-                    _l0_lut = core._eplb544_luts[0] if getattr(core, "_eplb544_luts", None) is not None else None
-                    disp.run_fused(lg_t, x_t, L0.moe_gscale, r, rxq, rxsf, rids, rwts, lut_buf=_l0_lut)
+                    _l0_lut = (
+                        core._eplb544_luts[0]
+                        if getattr(core, "_eplb544_luts", None) is not None
+                        else None
+                    )
+                    disp.run_fused(
+                        lg_t, x_t, L0.moe_gscale, r, rxq, rxsf, rids, rwts, lut_buf=_l0_lut
+                    )
                     unfin_f = _dp_a2a_routed_front(core, a2a, L0, r, rxq, rxsf, rids, rwts, None)
-                    got_routed = fold.run(r, r, None, unfin_f, None, None, core.eps, close_cpp=False)
+                    got_routed = fold.run(
+                        r, r, None, unfin_f, None, None, core.eps, close_cpp=False
+                    )
                     torch.cuda.synchronize(device)
                     if not _bitwise(got_routed, ref_routed):
                         md = float((got_routed.float() - ref_routed.float()).abs().max().item())
@@ -10123,25 +10377,65 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
                     notes.append(f"fused_disp at {r} own rows: {ferrs[0]}")
             if ok_rows:
                 a2a.fused_disp = disp
-                if os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_INLINE_PASS1", "1") != "0" and core.dp_size == 16:
+                if (
+                    os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_INLINE_PASS1", "1") != "0"
+                    and core.dp_size == 16
+                ):
                     from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.dep_a2a_dispatch_fused import (
-                        _compile_dpush, _compile_dpoll,
+                        _compile_dpoll,
+                        _compile_dpush,
                     )
-                    _dev_i = device.index if device.index is not None else torch.cuda.current_device()
+
+                    _dev_i = (
+                        device.index if device.index is not None else torch.cuda.current_device()
+                    )
                     _cp_i = int(os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_CPOLL", "1"))
                     _e_ph = getattr(core, "num_experts_phys", core.num_experts)
                     _use_l = getattr(core, "_eplb544_luts", None) is not None
-                    _cpush_i = int(os.environ.get('TRTLLM_QWEN4_EXP_DISP2K_CPUSH', '1'))
-                    _compile_dpush((disp.rank, disp.world, _dev_i, disp.hidden, _e_ph, disp.topk, True, disp.pdl, True, _use_l, _cpush_i))
+                    _cpush_i = int(os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_CPUSH", "1"))
+                    _compile_dpush(
+                        (
+                            disp.rank,
+                            disp.world,
+                            _dev_i,
+                            disp.hidden,
+                            _e_ph,
+                            disp.topk,
+                            True,
+                            disp.pdl,
+                            True,
+                            _use_l,
+                            _cpush_i,
+                        )
+                    )
                     _pfl_i = int(os.environ.get("TRTLLM_QWEN4_EXP_DISP_PF_LINES", "14"))
-                    _compile_dpoll((disp.rank, disp.world, _dev_i, disp.hidden, disp.topk, _cp_i, disp.pdl, _e_ph // disp.world, True, _pfl_i))
+                    _compile_dpoll(
+                        (
+                            disp.rank,
+                            disp.world,
+                            _dev_i,
+                            disp.hidden,
+                            disp.topk,
+                            _cp_i,
+                            disp.pdl,
+                            _e_ph // disp.world,
+                            True,
+                            _pfl_i,
+                        )
+                    )
                 if os.environ.get("TRTLLM_QWEN4_EXP_FUSED_ROUTER_SHARED", "1") != "0":
                     a2a.rs_gug_w = {}
                     for _Ly in core._decode._layers:
-                        if _Ly.router.dtype == torch.bfloat16 and _Ly.sh_gug.dtype == torch.bfloat16:
-                            a2a.rs_gug_w[_Ly.router.data_ptr()] = torch.cat([_Ly.router.t(), _Ly.sh_gug.t()], dim=0).contiguous().t()
+                        if (
+                            _Ly.router.dtype == torch.bfloat16
+                            and _Ly.sh_gug.dtype == torch.bfloat16
+                        ):
+                            a2a.rs_gug_w[_Ly.router.data_ptr()] = (
+                                torch.cat([_Ly.router.t(), _Ly.sh_gug.t()], dim=0).contiguous().t()
+                            )
                 if _fi_mm_enabled() and not _FI_MM_SHAPES:
                     import flashinfer
+
                     _cand_shapes = set()
                     for _Ly in core._decode._layers:
                         for _attr in ("in_proj", "attn_in", "out", "qkv", "o", "sh_dn"):
@@ -10151,20 +10445,36 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
                     with flashinfer.autotune(True):
                         for _m, _k, _n in sorted(_cand_shapes):
                             _da = torch.randn((_m, _k), dtype=torch.bfloat16, device=device) * 0.1
-                            _db = (torch.randn((_n, _k), dtype=torch.bfloat16, device=device) * 0.02).t()
+                            _db = (
+                                torch.randn((_n, _k), dtype=torch.bfloat16, device=device) * 0.02
+                            ).t()
                             _y_fi = flashinfer.mm_bf16(_da, _db, backend="cublaslt")
                             _y_st = _stock_cublas_mm(_da, _db)
                             _md = float((_y_fi - _y_st).abs().max().item())
                             if _md < 0.05:
                                 _FI_MM_SHAPES.add((_m, _k, _n))
                             else:
-                                logger.warning(f"FI_MM_384 rejected ({_m},{_k},{_n}): max_diff={_md}")
+                                logger.warning(
+                                    f"FI_MM_384 rejected ({_m},{_k},{_n}): max_diff={_md}"
+                                )
                     if core.mapping.rank == 0:
                         logger.info(f"FI_MM_384 engaged shapes: {sorted(_FI_MM_SHAPES)}")
                 a2a.fused_disp_bufs = bufs
 
 
-def _dp_a2a_routed_front(core, a2a: _DpA2a, L: _LayerWeights, padded: int, rq, rsf, ids, wts, out, skip_pass1=False, part_buf=None):
+def _dp_a2a_routed_front(
+    core,
+    a2a: _DpA2a,
+    L: _LayerWeights,
+    padded: int,
+    rq,
+    rsf,
+    ids,
+    wts,
+    out,
+    skip_pass1=False,
+    part_buf=None,
+):
     """`routed`, where it was built for `dp_size x padded` received rows: the routing-only route
     front over the received experts / weights (`ids32`) and the pre-routed runner into `out`.
     True when it ran (the caller then skips the runner's own routing); `out` None (`fin`): the
@@ -10191,13 +10501,14 @@ def _dp_a2a_routed_front(core, a2a: _DpA2a, L: _LayerWeights, padded: int, rq, r
         from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.route6144_fast import (
             route6144_ids32_fast,
         )
+
         route6144_ids32_fast(
             ids,
             st.flats[g][layer],
             int(st.tactics[g][0]),
             core.expert_offset,
             core.local_experts,
-            expanded_p2e=_dep_cutedsl_moe_enabled(),
+            expanded_p2e=_dep_cutedsl_moe_enabled(core),
             skip_pass1=skip_pass1,
             part_buf=part_buf,
         )
@@ -10243,10 +10554,22 @@ def _dp_a2a_routed_check(core, st, L: _LayerWeights, layer: int, g: int, gen, de
     xsf = xsf.view(torch.uint8).reshape(g, -1)
     ref = torch.zeros([g, core.hidden], dtype=torch.bfloat16, device=device)
     if _dep_cutedsl_moe_enabled(core):
-        from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.route6144_fast import route6144_ids32_fast
-        _dep_cd_exec_ids(core, L, xq, xsf, ids, wts, ref, tile=int(st.tactics[g][0]), already_phys=True)
+        from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.route6144_fast import (
+            route6144_ids32_fast,
+        )
+
+        _dep_cd_exec_ids(
+            core, L, xq, xsf, ids, wts, ref, tile=int(st.tactics[g][0]), already_phys=True
+        )
         got_cd = torch.zeros_like(ref)
-        route6144_ids32_fast(ids, st.flats[g][layer], int(st.tactics[g][0]), core.expert_offset, core.local_experts, expanded_p2e=True)
+        route6144_ids32_fast(
+            ids,
+            st.flats[g][layer],
+            int(st.tactics[g][0]),
+            core.expert_offset,
+            core.local_experts,
+            expanded_p2e=True,
+        )
         _dp_a2a_prerouted(core, st, L, layer, g, xq, xsf, ids, wts, got_cd)
         _diff = float((got_cd - ref).abs().max().item())
         return "" if _diff == 0.0 else f"DEP_CUTEDSL_MOE check diff={_diff}"
@@ -10296,9 +10619,7 @@ def _dp_a2a_routed_check(core, st, L: _LayerWeights, layer: int, g: int, gen, de
         wts_in=wts,
         **_route_front_early_kw(st, g),
     )
-    if not torch.equal(ids2, ids) or not torch.equal(
-        wts2.view(torch.int16), wts.view(torch.int16)
-    ):
+    if not torch.equal(ids2, ids) or not torch.equal(wts2.view(torch.int16), wts.view(torch.int16)):
         return "the experts / weights the front passes on differ from the received ones"
     bad = _route_front_check_tables(
         st.views[g][layer], ids, core.expert_offset, core.local_experts, tile
@@ -10330,10 +10651,7 @@ def _dp_a2a_levers_build(core, a2a: _DpA2a, device) -> None:
         logger.warning(f"{DP_MOE_A2A_LEVERS_ENV}: front / routed serve fp4 rows only; ignored")
         want = want & {"order"}
     sizes = getattr(core.model_config, "cuda_graph_batch_sizes", None) or ()
-    own = sorted(
-        {core.max_verify_rows * int(b) for b in sizes}
-        & set(range(1, a2a.max_rows + 1))
-    )
+    own = sorted({core.max_verify_rows * int(b) for b in sizes} & set(range(1, a2a.max_rows + 1)))
     layers = core._decode._layers
     gen = torch.Generator(device=device).manual_seed(20261130)
     notes, front, routed = [], {}, set()
@@ -10362,7 +10680,9 @@ def _dp_a2a_levers_build(core, a2a: _DpA2a, device) -> None:
                 if g % core.dp_size or g // core.dp_size not in own:
                     continue
                 if g <= _ROUTE_FRONT_LEAN_MAX_ROWS and "wide" not in want:
-                    notes.append(f"routed at {g} gathered rows: the lean front takes no routed rows")
+                    notes.append(
+                        f"routed at {g} gathered rows: the lean front takes no routed rows"
+                    )
                     continue
                 if g > _ROUTE_FRONT_LEAN_MAX_ROWS:
                     cands[g] = st
@@ -10378,7 +10698,7 @@ def _dp_a2a_levers_build(core, a2a: _DpA2a, device) -> None:
             bad = ""
             try:
                 _use_r6_direct = (
-                    _dep_cutedsl_moe_enabled()
+                    _dep_cutedsl_moe_enabled(core)
                     and os.environ.get("TRTLLM_QWEN4_EXP_ROUTE6144_FAST", "1") != "0"
                     and g == 6144
                     and core.local_experts in (32, 34, 36, 38)
@@ -10410,7 +10730,9 @@ def _dp_a2a_levers_build(core, a2a: _DpA2a, device) -> None:
     a2a.front = front
     a2a.routed = frozenset(routed)
     a2a.states = states
-    own_tables = sorted(g for g, v in states.items() if v is not getattr(core, "_route_front", None))
+    own_tables = sorted(
+        g for g, v in states.items() if v is not getattr(core, "_route_front", None)
+    )
     wide_rows = own_tables
     if want & {"fin", "inject"}:
         _dp_a2a_fold_build(core, a2a, want, own, device, notes)
@@ -10534,6 +10856,7 @@ def _moe_block(
         late_shared = not forked and "order" in a2a.levers
         if not forked and not late_shared:
             shared_expert()
+
         def operands() -> tuple:
             # `inject`: the fold launch reads the shared expert's output and gate logit.
             if not forked:
@@ -10550,7 +10873,11 @@ def _moe_block(
             shared_expert if late_shared else None,
             rs_next,
             operands,
-            pre_gug=(_pre_gug if (late_shared and not (decode_gemm is not None and L.sh_gu_g is not None)) else None),
+            pre_gug=(
+                _pre_gug
+                if (late_shared and not (decode_gemm is not None and L.sh_gu_g is not None))
+                else None
+            ),
         )
         if type(routed) is _RsInjected:
             # Joined in front of the fold launch; nothing is left for the next site.
@@ -10805,10 +11132,18 @@ def _selection(
             # The op's block top-k: `topk_indices` is `[rows, token_topk / compress_ratio]`.
             took = _topk_takes_context(scores, core.token_topk // core.compress_ratio)
             _ctx_form("ctx top-k cta" if took else "ctx top-k decode launch", scores.shape[0])
-        _ro = getattr(core, "_step_topk_ro", None) if (not context and not draft and scores.shape[0] >= 256) else None
+        _ro = (
+            getattr(core, "_step_topk_ro", None)
+            if (not context and not draft and scores.shape[0] >= 256)
+            else None
+        )
         if _ro is not None and _ro.shape[0] != scores.shape[0]:
             _ro = None
-        _pq_sel = (out is not None and topk_indices is not None and out.shape[1] == topk_indices.shape[1] + 1)
+        _pq_sel = (
+            out is not None
+            and topk_indices is not None
+            and out.shape[1] == topk_indices.shape[1] + 1
+        )
         qsa_topk_expand_decode(
             scores,
             visible_blocks,
@@ -11257,8 +11592,17 @@ def _index_scores(core, **kw):
 
 
 def _index_anchors_fp8(
-    core, index_cache, block_table, req_idx, logical, tpb, use_pdl: bool = False
+    core,
+    index_cache,
+    block_table,
+    req_idx,
+    logical,
+    tpb,
+    use_pdl: bool = False,
+    already_fused: bool = False,
 ) -> None:
+    if already_fused:
+        return
     """Under `INDEX_KEY_FP8_ENV`, the anchors a writer just compressed (as bf16) at `logical`'s
     group ends, converted to e4m3 in place; on the writer's stream, right behind it. `use_pdl`
     (`DP_SCORES_EARLY_ENV`, behind the attention decode prologue): a PDL launch that releases
@@ -11375,7 +11719,11 @@ def _sparse_gqa_decode(
         return None
     _sel_cols = selected.shape[1] if selected is not None else -1
     _cr4 = getattr(core, "compress_ratio", 4) == 4
-    bitmap = (getattr(core, "dp_gqa_bitmap", 0) if (trunk and _cr4 and _sel_cols != getattr(core, "block_topk", 0) + 1) else 0)
+    bitmap = (
+        getattr(core, "dp_gqa_bitmap", 0)
+        if (trunk and _cr4 and _sel_cols != getattr(core, "block_topk", 0) + 1)
+        else 0
+    )
     if bitmap and _gqa_bitmap_serves(bitmap, kv, q, block_table, selected, req_idx, tpb, gate, p):
         return fp8_sparse_gqa_verify_grouped(
             q, kv.k, kv.v, block_table, selected, req_idx, tpb, core.softmax_scale, p,
@@ -11403,18 +11751,30 @@ def _sparse_gqa_decode(
             q, kv.k, kv.v, block_table, selected, req_idx, tpb, core.softmax_scale, gate
         )
     min_requests = getattr(core, "dp_gqa_min_requests", _GROUPED_DECODE_MIN_REQUESTS)
-    _pq_gqa = (_sel_cols == getattr(core, "block_topk", 0) + 1)
+    _pq_gqa = _sel_cols == getattr(core, "block_topk", 0) + 1
     if (
         p > 1
         and _cr4
         and q.shape[0] >= min_requests * p
-        and (_pq_gqa or qsa_sparse_gqa_grouped_cute.serves(q, kv.k, selected, p, min_groups=min_requests))
+        and (
+            _pq_gqa
+            or qsa_sparse_gqa_grouped_cute.serves(q, kv.k, selected, p, min_groups=min_requests)
+        )
     ):
         _grp_kw = {"min_groups": min_requests}
         if _pq_gqa:
             _grp_kw["packed_quads"] = True
         return qsa_sparse_gqa_grouped_cute(
-            q, kv.k, kv.v, block_table, selected, req_idx, tpb, core.softmax_scale, p, gate,
+            q,
+            kv.k,
+            kv.v,
+            block_table,
+            selected,
+            req_idx,
+            tpb,
+            core.softmax_scale,
+            p,
+            gate,
             **_grp_kw,
         )
     if _splitk_serves(core, q, kv.k, selected):
@@ -13264,7 +13624,11 @@ class DecodeTarget:
                     core.compress_ratio,
                     core.token_topk,
                     row_order=_ro,
-                    context=(os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_CTX", "1") != "0" and scores.shape[0] >= 256 and _ro is None),
+                    context=(
+                        os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_CTX", "1") != "0"
+                        and scores.shape[0] >= 256
+                        and _ro is None
+                    ),
                 )
             else:
                 selected = torch.empty(
@@ -13544,7 +13908,11 @@ class DecodeTarget:
                 and core.token_topk == 4 * topk_indices.shape[1]
                 and kv.k.dtype == torch.float8_e4m3fn
             )
-            _sel_cols = (topk_indices.shape[1] + 1) if _pq384 else (core.token_topk + core.compress_ratio - 1)
+            _sel_cols = (
+                (topk_indices.shape[1] + 1)
+                if _pq384
+                else (core.token_topk + core.compress_ratio - 1)
+            )
             selected = torch.empty(
                 [num_tokens, _sel_cols],
                 dtype=torch.int32,
@@ -13897,7 +14265,10 @@ class DecodeTarget:
                         topk_indices,
                         core.compress_ratio,
                         core.token_topk,
-                        context=(os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_CTX", "1") != "0" and scores.shape[0] >= 256),
+                        context=(
+                            os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_CTX", "1") != "0"
+                            and scores.shape[0] >= 256
+                        ),
                     )
                 else:
                     selected = torch.empty(
@@ -14123,7 +14494,7 @@ class DecodeTarget:
                 md,
                 draft,
                 torch.reshape(head[:, : core.q_width], [n, core.heads_q, core.head_dim]),
-                torch.reshape(head[:, core.qkv_width :], [n, core.heads_q, core.head_dim]),
+                head[:, core.qkv_width :],
                 None if reuse else q_index,
                 req_idx,
                 logical,
@@ -14766,8 +15137,14 @@ class DecodeTarget:
             sparse,
         )
         core._step_topk_ro = (
-            torch.argsort(md.qsa_visible_blocks[:num_tokens], descending=True).to(torch.int32).contiguous()
-            if (sparse and num_tokens >= 256 and os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_768", "1") != "0")
+            torch.argsort(md.qsa_visible_blocks[:num_tokens], descending=True)
+            .to(torch.int32)
+            .contiguous()
+            if (
+                sparse
+                and num_tokens >= 256
+                and os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_768", "1") != "0"
+            )
             else None
         )
 
@@ -15230,7 +15607,10 @@ DP_HEAD_SHARD_ENV = "TRTLLM_QWEN4_EXP_DP_HEAD_SHARD"
 #: rank instead of 1/4, as measured).
 DP_HEAD_SHARD_GROUP_ENV = "TRTLLM_QWEN4_EXP_DP_HEAD_SHARD_GROUP"
 #: Requests a rank each head was measured to serve (the verify head with 4 rows a request).
-_DP_HEAD_SHARD_REQUESTS = {"verify": (1, 96 if _DP_WIDE384_ON else 32), "draft": (1, 96 if _DP_WIDE384_ON else 64)}  # capacity: fixed: dispatch
+_DP_HEAD_SHARD_REQUESTS = {
+    "verify": (1, 96 if _DP_WIDE384_ON else 32),
+    "draft": (1, 96 if _DP_WIDE384_ON else 64),
+}  # capacity: fixed: dispatch
 
 
 def _dp_head_shard_heads() -> frozenset:
@@ -15489,7 +15869,8 @@ def _dp_head_shard_build(shell, device):
     for head in heads:
         lo, hi = _DP_HEAD_SHARD_REQUESTS[head]
         if head == "verify" and "head" in _dp_hicap(core):
-            lo, hi = _DP_HICAP_HEAD_VERIFY
+            lo = min(lo, _DP_HICAP_HEAD_VERIFY[0])
+            hi = max(hi, _DP_HICAP_HEAD_VERIFY[1])
         scale = per if head == "verify" else 1
         want[head] = frozenset(scale * b for b in sizes if lo <= b <= hi)
     max_rows = max((max(r) for r in want.values() if r), default=0)

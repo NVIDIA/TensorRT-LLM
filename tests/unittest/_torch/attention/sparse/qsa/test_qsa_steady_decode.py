@@ -332,3 +332,38 @@ def test_copy_changed_block_offsets_reuses_keys_and_guards_beam_width(monkeypatc
     assert md._copy_changed_block_offsets(("t0", None)) == (False, False)
     assert key_calls == [(3, 4)]
     assert md._precomputed_steady_block_table_keys == ("t0", None)
+
+
+@pytest.mark.cpu_only
+def test_row_diff_copy_grows_staging_buffer_past_512(monkeypatch):
+    md = _metadata(QsaRuntimePolicy(steady_decode=True, steady_replay_gap=True), draft=False)
+    num_seqs = 514
+    md.beam_width = 1
+    md.num_seqs = num_seqs
+    md.request_ids = list(range(num_seqs))
+    old_key = tuple(0 for _ in range(num_seqs))
+    new_key = tuple(0 if r == 0 else 1 for r in range(num_seqs))
+    md._steady_block_table_keys = (old_key, None)
+    seen = []
+    monkeypatch.setattr(qsa_metadata, "_QSA_ROW_DIFF_COPY", True)
+    monkeypatch.setattr(qsa_metadata, "_plain_block_offsets_copy", lambda *a: True)
+    monkeypatch.setattr(
+        qsa_metadata,
+        "triton_qsa_copy_block_offsets_rows",
+        lambda **kw: seen.append(kw["changed_rows"].shape[0]),
+    )
+    md.kv_cache_manager = SimpleNamespace(
+        batch_block_table_key=lambda req_ids: new_key,
+        host_kv_cache_block_offsets=torch.zeros((1, num_seqs, 1, 4), dtype=torch.int32),
+        index_mapper=SimpleNamespace(
+            get_copy_index=lambda *a: torch.zeros((num_seqs,), dtype=torch.int32)
+        ),
+        index_scales=torch.ones((1,), dtype=torch.int32),
+        kv_offset=torch.zeros((1,), dtype=torch.int32),
+    )
+    md.kv_cache_block_offsets = torch.zeros((1, num_seqs, 1, 4), dtype=torch.int32)
+    md.qsa_block_table = torch.zeros((num_seqs, 4), dtype=torch.int32)
+    md._qsa_attention_pool_id = 0
+    md._qsa_page_index_scale = 1
+    assert md._copy_changed_block_offsets(md._steady_block_table_keys) == (True, False)
+    assert seen == [513]

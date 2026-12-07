@@ -1298,7 +1298,9 @@ def _sms(device) -> int:
     return sms
 
 
-def _wide_config(rows: int, device, ordered: bool = False, context: bool = False) -> tuple:
+def _wide_config(
+    rows: int, device, ordered: bool = False, context: bool = False, block_topk: int = 512
+) -> tuple:
     """The wide kernel's `(threads, CTAs an SM, prefilter, order, context)` for a call of `rows`
     rows: one 1024-thread CTA an SM (the largest window cache) while the rows fit one wave, two
     once they do not, so one CTA's walks overlap the other's loads. With `ordered` (a
@@ -1306,7 +1308,11 @@ def _wide_config(rows: int, device, ordered: bool = False, context: bool = False
     takes the shortest windows: one CTA an SM up to two waves, two past them. A `context` call
     (`takes_context`) runs `CONTEXT_CTAS` CTAs of `CONTEXT_THREADS` an SM without the window
     cache, the bound from all lanes. The same selection every way."""
-    if os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_768", "1") != "0" and rows > CONTEXT_MIN_ROWS:
+    if (
+        os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_768", "1") != "0"
+        and rows > CONTEXT_MIN_ROWS
+        and 768 >= block_topk
+    ):
         return (768, 2, True, ordered, True)
     if context:
         return (CONTEXT_THREADS, CONTEXT_CTAS, True, False, True)
@@ -1353,7 +1359,9 @@ def launch(
     else `[rows, token_topk + compress_ratio - 1]` token indices)."""
     rows, width = scores.shape
     block_topk = topk_indices.shape[1]
-    pq = bool(packed_quads and width > MAX_WIDTH and compress_ratio == 4 and token_topk == 4 * block_topk)
+    pq = bool(
+        packed_quads and width > MAX_WIDTH and compress_ratio == 4 and token_topk == 4 * block_topk
+    )
     out_cols = (block_topk + 1) if pq else (token_topk + compress_ratio - 1)
     sel = out
     if sel is None:
@@ -1383,7 +1391,7 @@ def launch(
         pq,
         None
         if width <= MAX_WIDTH
-        else _wide_config(rows, scores.device, row_order is not None, context),
+        else _wide_config(rows, scores.device, row_order is not None, context, block_topk),
     )
     ptrs = (
         row_ends.data_ptr(),

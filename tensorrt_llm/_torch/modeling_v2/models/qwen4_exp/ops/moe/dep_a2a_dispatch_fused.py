@@ -23,7 +23,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import Float32, Int32, Int64
+from cutlass import Int32, Int64
 from cutlass.cute.runtime import make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
 
@@ -33,7 +33,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc import qwen4_exp_hc
 
 _SPIN_LIMIT = 1 << 26
 _IDS_SENTINEL = -2004318072  # 0x88888888 as signed int32
-_DATA_SENTINEL = -1          # 0xFFFFFFFF as signed int32
+_DATA_SENTINEL = -1  # 0xFFFFFFFF as signed int32
 _NVFP4_XOR = 0x77777777
 _raw_stream = torch._C._cuda_getCurrentRawStream
 
@@ -383,12 +383,12 @@ def _a2a_dispatch_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     cta, t, _ = cute.arch.block_idx()
 
-    PVEC: cutlass.Constexpr = H // 32       # 80 for H=2560
-    SVEC: cutlass.Constexpr = H // 256      # 10 for H=2560
+    PVEC: cutlass.Constexpr = H // 32  # 80 for H=2560
+    SVEC: cutlass.Constexpr = H // 256  # 10 for H=2560
     PV_CTA: cutlass.Constexpr = PVEC // C_DISP
     SV_CTA: cutlass.Constexpr = SVEC // C_DISP
     NV_CTA: cutlass.Constexpr = PV_CTA + SV_CTA  # 45 for C_DISP=2, 90 for C_DISP=1
-    IDSV: cutlass.Constexpr = (TOPK + 3) // 4    # 3 for TOPK=10
+    IDSV: cutlass.Constexpr = (TOPK + 3) // 4  # 3 for TOPK=10
     EPR: cutlass.Constexpr = E // W
     MAX_REM: cutlass.Constexpr = W - 1
     PAY_ROW_B: cutlass.Constexpr = H // 2
@@ -611,16 +611,45 @@ def _a2a_dispatch_kernel(
                     r_id_row = rids_base + own_recv_row * Int64(TOPK * 4)
                     r_wt_row = rwts_base + own_recv_row * Int64(TOPK * 2)
                     base_k = iv * Int32(4)
-                    _st_s32p(r_id_row + Int64(base_k + 0) * 4, _flag(base_k + 0, Int32(TOPK), "lt"), id0)
-                    _st_s32p(r_id_row + Int64(base_k + 1) * 4, _flag(base_k + 1, Int32(TOPK), "lt"), id1)
-                    _st_s32p(r_id_row + Int64(base_k + 2) * 4, _flag(base_k + 2, Int32(TOPK), "lt"), id2)
-                    _st_s32p(r_id_row + Int64(base_k + 3) * 4, _flag(base_k + 3, Int32(TOPK), "lt"), id3)
-                    _st_u16p(r_wt_row + Int64(base_k + 0) * 2, is_tgt * _flag(base_k + 0, Int32(TOPK), "lt"), wt0 >> Int32(16))
-                    _st_u16p(r_wt_row + Int64(base_k + 1) * 2, is_tgt * _flag(base_k + 1, Int32(TOPK), "lt"), wt1 >> Int32(16))
-                    _st_u16p(r_wt_row + Int64(base_k + 2) * 2, is_tgt * _flag(base_k + 2, Int32(TOPK), "lt"), wt2 >> Int32(16))
-                    _st_u16p(r_wt_row + Int64(base_k + 3) * 2, is_tgt * _flag(base_k + 3, Int32(TOPK), "lt"), wt3 >> Int32(16))
+                    _st_s32p(
+                        r_id_row + Int64(base_k + 0) * 4, _flag(base_k + 0, Int32(TOPK), "lt"), id0
+                    )
+                    _st_s32p(
+                        r_id_row + Int64(base_k + 1) * 4, _flag(base_k + 1, Int32(TOPK), "lt"), id1
+                    )
+                    _st_s32p(
+                        r_id_row + Int64(base_k + 2) * 4, _flag(base_k + 2, Int32(TOPK), "lt"), id2
+                    )
+                    _st_s32p(
+                        r_id_row + Int64(base_k + 3) * 4, _flag(base_k + 3, Int32(TOPK), "lt"), id3
+                    )
+                    _st_u16p(
+                        r_wt_row + Int64(base_k + 0) * 2,
+                        is_tgt * _flag(base_k + 0, Int32(TOPK), "lt"),
+                        wt0 >> Int32(16),
+                    )
+                    _st_u16p(
+                        r_wt_row + Int64(base_k + 1) * 2,
+                        is_tgt * _flag(base_k + 1, Int32(TOPK), "lt"),
+                        wt1 >> Int32(16),
+                    )
+                    _st_u16p(
+                        r_wt_row + Int64(base_k + 2) * 2,
+                        is_tgt * _flag(base_k + 2, Int32(TOPK), "lt"),
+                        wt2 >> Int32(16),
+                    )
+                    _st_u16p(
+                        r_wt_row + Int64(base_k + 3) * 2,
+                        is_tgt * _flag(base_k + 3, Int32(TOPK), "lt"),
+                        wt3 >> Int32(16),
+                    )
                 else:
-                    peer_off = ws_base + Int64(peer) * ws_stride + land_row_me * Int64(IDS_ROW_B) + Int64(iv * 16)
+                    peer_off = (
+                        ws_base
+                        + Int64(peer) * ws_stride
+                        + land_row_me * Int64(IDS_ROW_B)
+                        + Int64(iv * 16)
+                    )
                     _stv_v4(peer_off + ids_off + ids_set_off, one, id0, id1, id2, id3)
                     _stv_v4(peer_off + wt_off, is_tgt, wt0, wt1, wt2, wt3)
 
@@ -690,17 +719,8 @@ def _a2a_dispatch_kernel(
         is_p = is_pay
         col_off = _sel_i(is_p, pvec_i * Int32(16), svec_i * Int32(16))
         row_b = _sel_i(is_p, Int32(PAY_ROW_B), Int32(SF_ROW_B))
-        reg_base = (
-            me_ws
-            + pay_off * Int64(is_p)
-            + sf_off * Int64(one - is_p)
-            + Int64(col_off)
-        )
-        out_base = (
-            rxq_base * Int64(is_p)
-            + rxsf_base * Int64(one - is_p)
-            + Int64(col_off)
-        )
+        reg_base = me_ws + pay_off * Int64(is_p) + sf_off * Int64(one - is_p) + Int64(col_off)
+        out_base = rxq_base * Int64(is_p) + rxsf_base * Int64(one - is_p) + Int64(col_off)
         row_b64 = Int64(row_b)
         addrs = []
         rems = []
@@ -748,10 +768,26 @@ def _a2a_dispatch_kernel(
                     recv_row = Int64(s_rk) * T64 + t64
                     r_wt_row = rwts_base + recv_row * Int64(TOPK * 2)
                     base_k = wv * Int32(4)
-                    _st_u16p(r_wt_row + Int64(base_k + 0) * 2, _flag(base_k + 0, Int32(TOPK), "lt"), g0 >> Int32(16))
-                    _st_u16p(r_wt_row + Int64(base_k + 1) * 2, _flag(base_k + 1, Int32(TOPK), "lt"), g1 >> Int32(16))
-                    _st_u16p(r_wt_row + Int64(base_k + 2) * 2, _flag(base_k + 2, Int32(TOPK), "lt"), g2 >> Int32(16))
-                    _st_u16p(r_wt_row + Int64(base_k + 3) * 2, _flag(base_k + 3, Int32(TOPK), "lt"), g3 >> Int32(16))
+                    _st_u16p(
+                        r_wt_row + Int64(base_k + 0) * 2,
+                        _flag(base_k + 0, Int32(TOPK), "lt"),
+                        g0 >> Int32(16),
+                    )
+                    _st_u16p(
+                        r_wt_row + Int64(base_k + 1) * 2,
+                        _flag(base_k + 1, Int32(TOPK), "lt"),
+                        g1 >> Int32(16),
+                    )
+                    _st_u16p(
+                        r_wt_row + Int64(base_k + 2) * 2,
+                        _flag(base_k + 2, Int32(TOPK), "lt"),
+                        g2 >> Int32(16),
+                    )
+                    _st_u16p(
+                        r_wt_row + Int64(base_k + 3) * 2,
+                        _flag(base_k + 3, Int32(TOPK), "lt"),
+                        g3 >> Int32(16),
+                    )
                     _stv_v4(w_addr, one, neg, neg, neg, neg)
 
 
@@ -921,11 +957,33 @@ class A2aDispatchFused:
     ):
         """Fused top-10 + NVFP4 quant + single-phase 16-src parallel dispatch."""
         import os as _os2k
+
         if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and slots > 152:
             if not hasattr(self, "_tmask_buf") or self._tmask_buf.shape[0] < slots:
-                self._tmask_buf = torch.empty((max(slots, 512),), dtype=torch.int32, device=x.device)
+                self._tmask_buf = torch.empty(
+                    (max(slots, 512),), dtype=torch.int32, device=x.device
+                )
             _cp = int(_os2k.environ.get("TRTLLM_QWEN4_EXP_DISP2K_CPOLL", "1"))
-            return run_disp_2k(self, self._tmask_buf, True, logits, x, global_scale, None, slots, rxq, rxsf, rids, rwts, c_poll=_cp, between_fn=between_fn, part_buf=part_buf, lut_buf=lut_buf, pf_ptr=pf_ptr, pf_bytes=pf_bytes)
+            return run_disp_2k(
+                self,
+                self._tmask_buf,
+                True,
+                logits,
+                x,
+                global_scale,
+                None,
+                slots,
+                rxq,
+                rxsf,
+                rids,
+                rwts,
+                c_poll=_cp,
+                between_fn=between_fn,
+                part_buf=part_buf,
+                lut_buf=lut_buf,
+                pf_ptr=pf_ptr,
+                pf_bytes=pf_bytes,
+            )
         local = int(x.shape[0])
         fn = self.compiled(True)
         dev_idx = torch.cuda.current_device()
@@ -971,11 +1029,28 @@ class A2aDispatchFused:
     ):
         """Drop-in single-phase 16-src parallel dispatch over pre-quantized NVFP4 inputs."""
         import os as _os2k
+
         if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and slots > 152:
             if not hasattr(self, "_tmask_buf") or self._tmask_buf.shape[0] < slots:
-                self._tmask_buf = torch.empty((max(slots, 512),), dtype=torch.int32, device=xq.device)
+                self._tmask_buf = torch.empty(
+                    (max(slots, 512),), dtype=torch.int32, device=xq.device
+                )
             _cp = int(_os2k.environ.get("TRTLLM_QWEN4_EXP_DISP2K_CPOLL", "1"))
-            return run_disp_2k(self, self._tmask_buf, False, xq, xsf, ids, wts, slots, rxq, rxsf, rids, rwts, c_poll=_cp)
+            return run_disp_2k(
+                self,
+                self._tmask_buf,
+                False,
+                xq,
+                xsf,
+                ids,
+                wts,
+                slots,
+                rxq,
+                rxsf,
+                rids,
+                rwts,
+                c_poll=_cp,
+            )
         local = int(xq.shape[0])
         fn = self.compiled(False)
         dev_idx = torch.cuda.current_device()
@@ -1067,44 +1142,87 @@ def build(
 # 2-KERNEL PDL-OVERLAPPED FUSED DISPATCH (100% DEADLOCK-FREE AT ANY SLOTS = 384..4096!)
 # ==============================================================================================
 
+
 @dsl_user_op
 def _atom_add_g(addr: Int64, v: Int32, *, loc=None, ip=None) -> Int32:
-    return Int32(_hn._asm(
-        T.i32(), [Int64(addr), Int32(v)],
-        "atom.global.add.s32 $0, [$1], $2;", "=r,l,r",
-        loc, ip, side_effects=True,
-    ))
+    return Int32(
+        _hn._asm(
+            T.i32(),
+            [Int64(addr), Int32(v)],
+            "atom.global.add.s32 $0, [$1], $2;",
+            "=r,l,r",
+            loc,
+            ip,
+            side_effects=True,
+        )
+    )
 
 
 @dsl_user_op
 def _ld_u64_nc(addr: Int64, pred: Int32, *, loc=None, ip=None) -> Int64:
-    return Int64(_hn._asm(
-        T.i64(), [Int64(addr), Int32(pred)],
-        "{ .reg .pred %p; setp.ne.b32 %p, $2, 0; mov.u64 $0, 0; @%p ld.global.nc.u64 $0, [$1]; }", "=l,l,r",
-        loc, ip, side_effects=False,
-    ))
+    return Int64(
+        _hn._asm(
+            T.i64(),
+            [Int64(addr), Int32(pred)],
+            "{ .reg .pred %p; setp.ne.b32 %p, $2, 0; mov.u64 $0, 0; @%p ld.global.nc.u64 $0, [$1]; }",
+            "=l,l,r",
+            loc,
+            ip,
+            side_effects=False,
+        )
+    )
 
 
 @dsl_user_op
 def _prefetch_l2(addr: Int64, *, loc=None, ip=None) -> None:
     _hn._asm(
-        None, [Int64(addr)],
-        "prefetch.global.L2 [$0];", "l",
-        loc, ip, side_effects=True,
+        None,
+        [Int64(addr)],
+        "prefetch.global.L2 [$0];",
+        "l",
+        loc,
+        ip,
+        side_effects=True,
     )
 
 
 @cute.kernel
 def _a2a_disp_push_kernel(
-    ws_base: Int64, ws_stride: Int64, pay_off: Int64, sf_off: Int64, wt_off: Int64,
-    ids_off: Int64, ids_set: Int64, rs_base: Int64, tgt_base: Int64, tmask_base: Int64,
-    in0_base: Int64, in1_base: Int64, in2_base: Int64, in3_base: Int64, x_stride: Int32, l_stride: Int32,
-    rxq_base: Int64, rxsf_base: Int64, rids_base: Int64, rwts_base: Int64,
-    part_base: Int64, lut_base: Int64,
-    slots: Int32, local: Int32, invalid_id: Int32,
-    H: cutlass.Constexpr[int], ME: cutlass.Constexpr[int], W: cutlass.Constexpr[int],
-    E: cutlass.Constexpr[int], TOPK: cutlass.Constexpr[int], FUSED_ROUTE: cutlass.Constexpr[bool], PDL: cutlass.Constexpr[bool],
-    INLINE_P1: cutlass.Constexpr[bool], USE_LUT: cutlass.Constexpr[bool], C_PUSH: cutlass.Constexpr[int],
+    ws_base: Int64,
+    ws_stride: Int64,
+    pay_off: Int64,
+    sf_off: Int64,
+    wt_off: Int64,
+    ids_off: Int64,
+    ids_set: Int64,
+    rs_base: Int64,
+    tgt_base: Int64,
+    tmask_base: Int64,
+    in0_base: Int64,
+    in1_base: Int64,
+    in2_base: Int64,
+    in3_base: Int64,
+    x_stride: Int32,
+    l_stride: Int32,
+    rxq_base: Int64,
+    rxsf_base: Int64,
+    rids_base: Int64,
+    rwts_base: Int64,
+    part_base: Int64,
+    lut_base: Int64,
+    slots: Int32,
+    local: Int32,
+    invalid_id: Int32,
+    H: cutlass.Constexpr[int],
+    ME: cutlass.Constexpr[int],
+    W: cutlass.Constexpr[int],
+    E: cutlass.Constexpr[int],
+    TOPK: cutlass.Constexpr[int],
+    FUSED_ROUTE: cutlass.Constexpr[bool],
+    PDL: cutlass.Constexpr[bool],
+    INLINE_P1: cutlass.Constexpr[bool],
+    USE_LUT: cutlass.Constexpr[bool],
+    C_PUSH: cutlass.Constexpr[int],
 ):
     """Kernel 1 (ROUTE + QUANT + PUSH): grid = `(1, slots, 1)`, block = `(128, 1, 1)`."""
     if cutlass.const_expr(PDL):
@@ -1121,8 +1239,11 @@ def _a2a_disp_push_kernel(
     SF_ROW_B: cutlass.Constexpr = H // 16
     IDS_ROW_B: cutlass.Constexpr = 16 * IDSV
 
-    one = Int32(1); zero = Int32(0)
-    t64 = Int64(t); T64 = Int64(slots); in_tok = _flag(t, local, "lt")
+    one = Int32(1)
+    zero = Int32(0)
+    t64 = Int64(t)
+    T64 = Int64(slots)
+    in_tok = _flag(t, local, "lt")
     is_pay = _flag(tidx, Int32(PVEC), "lt")
     is_sf = _flag(tidx, Int32(PVEC), "ge") * _flag(tidx, Int32(NV_CTA), "lt")
     pvec_i = tidx
@@ -1138,7 +1259,10 @@ def _a2a_disp_push_kernel(
             if t < 64:
                 if tidx < EPR:
                     _st_s32p(part_base + Int64(t * Int32(EPR) + tidx) * 4, one, zero)
-    vw0 = zero; vw1 = zero; vw2 = zero; vw3 = zero
+    vw0 = zero
+    vw1 = zero
+    vw2 = zero
+    vw3 = zero
     if cutlass.const_expr(FUSED_ROUTE):
         if tidx < PVEC:
             gs_val = _ld_f32(in2_base)
@@ -1149,7 +1273,10 @@ def _a2a_disp_push_kernel(
             b4, b5, b6, b7 = _hn._ldg_v4(x_row + Int64(48), in_tok)
             u0, v0, sf0 = _nvfp4_block(a0, a1, a2, a3, a4, a5, a6, a7, gs_val)
             u1, v1, sf1 = _nvfp4_block(b0, b1, b2, b3, b4, b5, b6, b7, gs_val)
-            vw0 = _canon_fp4_xor(u0); vw1 = _canon_fp4_xor(v0); vw2 = _canon_fp4_xor(u1); vw3 = _canon_fp4_xor(v1)
+            vw0 = _canon_fp4_xor(u0)
+            vw1 = _canon_fp4_xor(v0)
+            vw2 = _canon_fp4_xor(u1)
+            vw3 = _canon_fp4_xor(v1)
             s_sf_bytes[tidx * 2] = sf0
             s_sf_bytes[tidx * 2 + 1] = sf1
         if tidx >= 96:
@@ -1158,8 +1285,14 @@ def _a2a_disp_push_kernel(
             p0, p1, p2, p3 = _hn._ldg_v4(l_addr, in_tok)
             p4, p5, p6, p7 = _hn._ldg_v4(l_addr + Int64(16), in_tok)
             packed = cute.make_rmem_tensor(cute.make_layout((8,)), Int32)
-            packed[0] = p0; packed[1] = p1; packed[2] = p2; packed[3] = p3
-            packed[4] = p4; packed[5] = p5; packed[6] = p6; packed[7] = p7
+            packed[0] = p0
+            packed[1] = p1
+            packed[2] = p2
+            packed[3] = p3
+            packed[4] = p4
+            packed[5] = p5
+            packed[6] = p6
+            packed[7] = p7
             my_sel, my_w = route_one_token(packed, lane, TOPK)
             if cutlass.const_expr(USE_LUT):
                 is_k_lut = in_tok * _flag(lane, Int32(TOPK), "lt")
@@ -1198,7 +1331,11 @@ def _a2a_disp_push_kernel(
                 s_ids[lane] = _sel_i(is_k, _canon_id(eid, invalid_id), invalid_id)
                 s_wts[lane] = _sel_i(is_k, _canon_word(w_u32), zero)
             if cta_p == 0:
-                _st_s32p(tgt_base + (t64 * Int64(TOPK) + Int64(lane)) * Int64(4), in_tok * _flag(lane, Int32(TOPK), "lt"), tgt_rk)
+                _st_s32p(
+                    tgt_base + (t64 * Int64(TOPK) + Int64(lane)) * Int64(4),
+                    in_tok * _flag(lane, Int32(TOPK), "lt"),
+                    tgt_rk,
+                )
             if lane == 0:
                 s_meta[0] = _ld_epoch_set(rs_base)
                 s_meta[1] = tmask
@@ -1206,11 +1343,21 @@ def _a2a_disp_push_kernel(
                     _st_s32p(tmask_base + t64 * Int64(4), one, tmask)
     else:
         if is_pay == 1:
-            q0, q1, q2, q3 = _hn._ldg_v4(in0_base + t64 * Int64(PAY_ROW_B) + Int64(pvec_i) * Int64(16), in_tok)
-            vw0 = _canon_fp4_xor(q0); vw1 = _canon_fp4_xor(q1); vw2 = _canon_fp4_xor(q2); vw3 = _canon_fp4_xor(q3)
+            q0, q1, q2, q3 = _hn._ldg_v4(
+                in0_base + t64 * Int64(PAY_ROW_B) + Int64(pvec_i) * Int64(16), in_tok
+            )
+            vw0 = _canon_fp4_xor(q0)
+            vw1 = _canon_fp4_xor(q1)
+            vw2 = _canon_fp4_xor(q2)
+            vw3 = _canon_fp4_xor(q3)
         elif is_sf == 1:
-            q0, q1, q2, q3 = _hn._ldg_v4(in1_base + t64 * Int64(SF_ROW_B) + Int64(svec_i) * Int64(16), in_tok)
-            vw0 = _canon_word(q0); vw1 = _canon_word(q1); vw2 = _canon_word(q2); vw3 = _canon_word(q3)
+            q0, q1, q2, q3 = _hn._ldg_v4(
+                in1_base + t64 * Int64(SF_ROW_B) + Int64(svec_i) * Int64(16), in_tok
+            )
+            vw0 = _canon_word(q0)
+            vw1 = _canon_word(q1)
+            vw2 = _canon_word(q2)
+            vw3 = _canon_word(q3)
         if tidx >= 96:
             lane = tidx - Int32(96)
             is_k = in_tok * _flag(lane, Int32(TOPK), "lt")
@@ -1239,11 +1386,34 @@ def _a2a_disp_push_kernel(
     if cutlass.const_expr(FUSED_ROUTE):
         if is_sf == 1:
             sb0 = (tidx - Int32(PVEC)) * Int32(16)
-            w0 = s_sf_bytes[sb0] | (s_sf_bytes[sb0 + 1] << Int32(8)) | (s_sf_bytes[sb0 + 2] << Int32(16)) | (s_sf_bytes[sb0 + 3] << Int32(24))
-            w1 = s_sf_bytes[sb0 + 4] | (s_sf_bytes[sb0 + 5] << Int32(8)) | (s_sf_bytes[sb0 + 6] << Int32(16)) | (s_sf_bytes[sb0 + 7] << Int32(24))
-            w2 = s_sf_bytes[sb0 + 8] | (s_sf_bytes[sb0 + 9] << Int32(8)) | (s_sf_bytes[sb0 + 10] << Int32(16)) | (s_sf_bytes[sb0 + 11] << Int32(24))
-            w3 = s_sf_bytes[sb0 + 12] | (s_sf_bytes[sb0 + 13] << Int32(8)) | (s_sf_bytes[sb0 + 14] << Int32(16)) | (s_sf_bytes[sb0 + 15] << Int32(24))
-            vw0 = _canon_word(w0); vw1 = _canon_word(w1); vw2 = _canon_word(w2); vw3 = _canon_word(w3)
+            w0 = (
+                s_sf_bytes[sb0]
+                | (s_sf_bytes[sb0 + 1] << Int32(8))
+                | (s_sf_bytes[sb0 + 2] << Int32(16))
+                | (s_sf_bytes[sb0 + 3] << Int32(24))
+            )
+            w1 = (
+                s_sf_bytes[sb0 + 4]
+                | (s_sf_bytes[sb0 + 5] << Int32(8))
+                | (s_sf_bytes[sb0 + 6] << Int32(16))
+                | (s_sf_bytes[sb0 + 7] << Int32(24))
+            )
+            w2 = (
+                s_sf_bytes[sb0 + 8]
+                | (s_sf_bytes[sb0 + 9] << Int32(8))
+                | (s_sf_bytes[sb0 + 10] << Int32(16))
+                | (s_sf_bytes[sb0 + 11] << Int32(24))
+            )
+            w3 = (
+                s_sf_bytes[sb0 + 12]
+                | (s_sf_bytes[sb0 + 13] << Int32(8))
+                | (s_sf_bytes[sb0 + 14] << Int32(16))
+                | (s_sf_bytes[sb0 + 15] << Int32(24))
+            )
+            vw0 = _canon_word(w0)
+            vw1 = _canon_word(w1)
+            vw2 = _canon_word(w2)
+            vw3 = _canon_word(w3)
 
     landing_set = s_meta[0]
     tmask = s_meta[1]
@@ -1263,21 +1433,53 @@ def _a2a_disp_push_kernel(
                 id1 = _sel_i(is_tgt, s_ids[iv * 4 + 1], invalid_id)
                 id2 = _sel_i(is_tgt, s_ids[iv * 4 + 2], invalid_id)
                 id3 = _sel_i(is_tgt, s_ids[iv * 4 + 3], invalid_id)
-                wt0 = s_wts[iv * 4 + 0]; wt1 = s_wts[iv * 4 + 1]; wt2 = s_wts[iv * 4 + 2]; wt3 = s_wts[iv * 4 + 3]
+                wt0 = s_wts[iv * 4 + 0]
+                wt1 = s_wts[iv * 4 + 1]
+                wt2 = s_wts[iv * 4 + 2]
+                wt3 = s_wts[iv * 4 + 3]
                 if peer == ME:
                     r_id_row = rids_base + own_recv_row * Int64(TOPK * 4)
                     r_wt_row = rwts_base + own_recv_row * Int64(TOPK * 2)
                     base_k = iv * Int32(4)
-                    _st_s32p(r_id_row + Int64(base_k + 0) * 4, _flag(base_k + 0, Int32(TOPK), "lt"), id0)
-                    _st_s32p(r_id_row + Int64(base_k + 1) * 4, _flag(base_k + 1, Int32(TOPK), "lt"), id1)
-                    _st_s32p(r_id_row + Int64(base_k + 2) * 4, _flag(base_k + 2, Int32(TOPK), "lt"), id2)
-                    _st_s32p(r_id_row + Int64(base_k + 3) * 4, _flag(base_k + 3, Int32(TOPK), "lt"), id3)
-                    _st_u16p(r_wt_row + Int64(base_k + 0) * 2, is_tgt * _flag(base_k + 0, Int32(TOPK), "lt"), wt0 >> Int32(16))
-                    _st_u16p(r_wt_row + Int64(base_k + 1) * 2, is_tgt * _flag(base_k + 1, Int32(TOPK), "lt"), wt1 >> Int32(16))
-                    _st_u16p(r_wt_row + Int64(base_k + 2) * 2, is_tgt * _flag(base_k + 2, Int32(TOPK), "lt"), wt2 >> Int32(16))
-                    _st_u16p(r_wt_row + Int64(base_k + 3) * 2, is_tgt * _flag(base_k + 3, Int32(TOPK), "lt"), wt3 >> Int32(16))
+                    _st_s32p(
+                        r_id_row + Int64(base_k + 0) * 4, _flag(base_k + 0, Int32(TOPK), "lt"), id0
+                    )
+                    _st_s32p(
+                        r_id_row + Int64(base_k + 1) * 4, _flag(base_k + 1, Int32(TOPK), "lt"), id1
+                    )
+                    _st_s32p(
+                        r_id_row + Int64(base_k + 2) * 4, _flag(base_k + 2, Int32(TOPK), "lt"), id2
+                    )
+                    _st_s32p(
+                        r_id_row + Int64(base_k + 3) * 4, _flag(base_k + 3, Int32(TOPK), "lt"), id3
+                    )
+                    _st_u16p(
+                        r_wt_row + Int64(base_k + 0) * 2,
+                        is_tgt * _flag(base_k + 0, Int32(TOPK), "lt"),
+                        wt0 >> Int32(16),
+                    )
+                    _st_u16p(
+                        r_wt_row + Int64(base_k + 1) * 2,
+                        is_tgt * _flag(base_k + 1, Int32(TOPK), "lt"),
+                        wt1 >> Int32(16),
+                    )
+                    _st_u16p(
+                        r_wt_row + Int64(base_k + 2) * 2,
+                        is_tgt * _flag(base_k + 2, Int32(TOPK), "lt"),
+                        wt2 >> Int32(16),
+                    )
+                    _st_u16p(
+                        r_wt_row + Int64(base_k + 3) * 2,
+                        is_tgt * _flag(base_k + 3, Int32(TOPK), "lt"),
+                        wt3 >> Int32(16),
+                    )
                 else:
-                    peer_off = ws_base + Int64(peer) * ws_stride + land_row_me * Int64(IDS_ROW_B) + Int64(iv * 16)
+                    peer_off = (
+                        ws_base
+                        + Int64(peer) * ws_stride
+                        + land_row_me * Int64(IDS_ROW_B)
+                        + Int64(iv * 16)
+                    )
                     _stv_v4(peer_off + ids_off + ids_set_off, one, id0, id1, id2, id3)
                     _stv_v4(peer_off + wt_off, is_tgt, wt0, wt1, wt2, wt3)
 
@@ -1290,16 +1492,37 @@ def _a2a_disp_push_kernel(
                 for step_p in cutlass.range_constexpr(1, W):
                     if cutlass.const_expr(C_PUSH == 1) or ((step_p % C_PUSH) == cta_p):
                         peer: cutlass.Constexpr = (ME + step_p) % W
-                        _stv_v4(ws_base + Int64(peer) * ws_stride + reg_off, (tmask >> Int32(peer)) & one, vw0, vw1, vw2, vw3)
+                        _stv_v4(
+                            ws_base + Int64(peer) * ws_stride + reg_off,
+                            (tmask >> Int32(peer)) & one,
+                            vw0,
+                            vw1,
+                            vw2,
+                            vw3,
+                        )
                 if cta_p == 0:
-                    _hn._stg_v4(own_dst, (tmask >> Int32(ME)) & one, vw0 ^ xor_c, vw1 ^ xor_c, vw2 ^ xor_c, vw3 ^ xor_c)
+                    _hn._stg_v4(
+                        own_dst,
+                        (tmask >> Int32(ME)) & one,
+                        vw0 ^ xor_c,
+                        vw1 ^ xor_c,
+                        vw2 ^ xor_c,
+                        vw3 ^ xor_c,
+                    )
             else:
                 reg_off = sf_off + land_row_me * Int64(SF_ROW_B) + Int64(svec_i) * Int64(16)
                 own_dst = rxsf_base + own_recv_row * Int64(SF_ROW_B) + Int64(svec_i) * Int64(16)
                 for step_p in cutlass.range_constexpr(1, W):
                     if cutlass.const_expr(C_PUSH == 1) or ((step_p % C_PUSH) == cta_p):
                         peer: cutlass.Constexpr = (ME + step_p) % W
-                        _stv_v4(ws_base + Int64(peer) * ws_stride + reg_off, (tmask >> Int32(peer)) & one, vw0, vw1, vw2, vw3)
+                        _stv_v4(
+                            ws_base + Int64(peer) * ws_stride + reg_off,
+                            (tmask >> Int32(peer)) & one,
+                            vw0,
+                            vw1,
+                            vw2,
+                            vw3,
+                        )
                 if cta_p == 0:
                     _hn._stg_v4(own_dst, (tmask >> Int32(ME)) & one, vw0, vw1, vw2, vw3)
 
@@ -1309,14 +1532,34 @@ def _a2a_disp_push_kernel(
 
 @cute.kernel
 def _a2a_disp_poll_kernel(
-    ws_base: Int64, ws_stride: Int64, pay_off: Int64, sf_off: Int64, wt_off: Int64,
-    ids_off: Int64, ids_set: Int64, rs_base: Int64, mask_base: Int64, tmask_base: Int64,
-    rxq_base: Int64, rxsf_base: Int64, rids_base: Int64, rwts_base: Int64,
-    part_base: Int64, pf_base: Int64, pf_bytes: Int32,
-    slots: Int32, invalid_id: Int32,
-    H: cutlass.Constexpr[int], ME: cutlass.Constexpr[int], W: cutlass.Constexpr[int],
-    TOPK: cutlass.Constexpr[int], C_POLL: cutlass.Constexpr[int], PDL: cutlass.Constexpr[bool],
-    EPR: cutlass.Constexpr[int], INLINE_P1: cutlass.Constexpr[bool], PF_LINES: cutlass.Constexpr[int],
+    ws_base: Int64,
+    ws_stride: Int64,
+    pay_off: Int64,
+    sf_off: Int64,
+    wt_off: Int64,
+    ids_off: Int64,
+    ids_set: Int64,
+    rs_base: Int64,
+    mask_base: Int64,
+    tmask_base: Int64,
+    rxq_base: Int64,
+    rxsf_base: Int64,
+    rids_base: Int64,
+    rwts_base: Int64,
+    part_base: Int64,
+    pf_base: Int64,
+    pf_bytes: Int32,
+    slots: Int32,
+    invalid_id: Int32,
+    H: cutlass.Constexpr[int],
+    ME: cutlass.Constexpr[int],
+    W: cutlass.Constexpr[int],
+    TOPK: cutlass.Constexpr[int],
+    C_POLL: cutlass.Constexpr[int],
+    PDL: cutlass.Constexpr[bool],
+    EPR: cutlass.Constexpr[int],
+    INLINE_P1: cutlass.Constexpr[bool],
+    PF_LINES: cutlass.Constexpr[int],
 ):
     """Kernel 2 (POLL ALL <=15 REMOTE SOURCES): grid = `(C_POLL, slots, 1)`, block = `(128, 1, 1)`."""
     if cutlass.const_expr(PDL):
@@ -1335,8 +1578,10 @@ def _a2a_disp_poll_kernel(
     SF_ROW_B: cutlass.Constexpr = H // 16
     IDS_ROW_B: cutlass.Constexpr = 16 * IDSV
 
-    one = Int32(1); zero = Int32(0)
-    t64 = Int64(t); T64 = Int64(slots)
+    one = Int32(1)
+    zero = Int32(0)
+    t64 = Int64(t)
+    T64 = Int64(slots)
     me_ws = ws_base + Int64(ME) * ws_stride
     is_pay = _flag(tidx, Int32(PV_CTA), "lt")
     pvec_i = cta * Int32(PV_CTA) + tidx
@@ -1364,7 +1609,13 @@ def _a2a_disp_poll_kernel(
         src = tidx // Int32(IDSV)
         iv = tidx % Int32(IDSV)
         do_poll = _flag(src, Int32(ME), "ne")
-        id_addr = me_ws + ids_off + ids_set_off + (t64 * Int64(W) + Int64(src)) * Int64(IDS_ROW_B) + Int64(iv * 16)
+        id_addr = (
+            me_ws
+            + ids_off
+            + ids_set_off
+            + (t64 * Int64(W) + Int64(src)) * Int64(IDS_ROW_B)
+            + Int64(iv * 16)
+        )
         i0, i1, i2, i3 = _poll_one(id_addr, do_poll, Int32(_IDS_SENTINEL))
         if do_poll == 1:
             if _any_ne4(i0, i1, i2, i3, invalid_id) == 1:
@@ -1382,14 +1633,33 @@ def _a2a_disp_poll_kernel(
                 base_k = iv * Int32(4)
                 p_row = src * Int32(4) + (t // Int32(96))
                 loc_off = Int32(ME * EPR)
-                c0 = i0; c1 = i1; c2 = i2; c3 = i3
+                c0 = i0
+                c1 = i1
+                c2 = i2
+                c3 = i3
                 if do_poll == 0:
                     recv_me = Int64(ME) * T64 + t64
                     me_id_row = rids_base + recv_me * Int64(TOPK * 4)
-                    c0 = _ld_s32p(me_id_row + Int64(base_k + 0) * 4, _flag(base_k + 0, Int32(TOPK), "lt"), Int32(-1))
-                    c1 = _ld_s32p(me_id_row + Int64(base_k + 1) * 4, _flag(base_k + 1, Int32(TOPK), "lt"), Int32(-1))
-                    c2 = _ld_s32p(me_id_row + Int64(base_k + 2) * 4, _flag(base_k + 2, Int32(TOPK), "lt"), Int32(-1))
-                    c3 = _ld_s32p(me_id_row + Int64(base_k + 3) * 4, _flag(base_k + 3, Int32(TOPK), "lt"), Int32(-1))
+                    c0 = _ld_s32p(
+                        me_id_row + Int64(base_k + 0) * 4,
+                        _flag(base_k + 0, Int32(TOPK), "lt"),
+                        Int32(-1),
+                    )
+                    c1 = _ld_s32p(
+                        me_id_row + Int64(base_k + 1) * 4,
+                        _flag(base_k + 1, Int32(TOPK), "lt"),
+                        Int32(-1),
+                    )
+                    c2 = _ld_s32p(
+                        me_id_row + Int64(base_k + 2) * 4,
+                        _flag(base_k + 2, Int32(TOPK), "lt"),
+                        Int32(-1),
+                    )
+                    c3 = _ld_s32p(
+                        me_id_row + Int64(base_k + 3) * 4,
+                        _flag(base_k + 3, Int32(TOPK), "lt"),
+                        Int32(-1),
+                    )
                 for j_c, cv in ((0, c0), (1, c1), (2, c2), (3, c3)):
                     if base_k + Int32(j_c) < TOPK:
                         le = cv - loc_off
@@ -1441,19 +1711,31 @@ def _a2a_disp_poll_kernel(
         reg_base = me_ws + pay_off * Int64(is_p) + sf_off * Int64(one - is_p) + Int64(col_off)
         out_base = rxq_base * Int64(is_p) + rxsf_base * Int64(one - is_p) + Int64(col_off)
         row_b64 = Int64(row_b)
-        addrs = []; rems = []; probes = []; srcs = []
+        addrs = []
+        rems = []
+        probes = []
+        srcs = []
         for j in cutlass.range_constexpr(MAX_REM):
             valid = _flag(Int32(j), num_src, "lt")
             s_rk = _sel_i(valid, s_sources[j], zero)
             a = reg_base + (t64 * Int64(W) + Int64(s_rk)) * row_b64
-            addrs.append(a); rems.append(valid); srcs.append(s_rk); probes.append(_ldv_v4(a, valid))
+            addrs.append(a)
+            rems.append(valid)
+            srcs.append(s_rk)
+            probes.append(_ldv_v4(a, valid))
         poller = _get_poller(MAX_REM)
         flat = poller(*addrs, *rems, *[x for pr in probes for x in pr])
         for j in cutlass.range_constexpr(MAX_REM):
             if rems[j] == 1:
-                w0 = flat[4 * j + 0]; w1 = flat[4 * j + 1]; w2 = flat[4 * j + 2]; w3 = flat[4 * j + 3]
+                w0 = flat[4 * j + 0]
+                w1 = flat[4 * j + 1]
+                w2 = flat[4 * j + 2]
+                w3 = flat[4 * j + 3]
                 if is_p == 1:
-                    w0 = w0 ^ xor_c; w1 = w1 ^ xor_c; w2 = w2 ^ xor_c; w3 = w3 ^ xor_c
+                    w0 = w0 ^ xor_c
+                    w1 = w1 ^ xor_c
+                    w2 = w2 ^ xor_c
+                    w3 = w3 ^ xor_c
                 dst_row = Int64(srcs[j]) * T64 + t64
                 _hn._stg_v4(out_base + dst_row * row_b64, one, w0, w1, w2, w3)
                 _stv_v4(addrs[j], one, neg, neg, neg, neg)
@@ -1471,16 +1753,37 @@ def _a2a_disp_poll_kernel(
                     iv = w_idx % Int32(IDSV)
                     valid = _flag(j, num_src, "lt")
                     s_rk = _sel_i(valid, s_sources[j], zero)
-                    wt_addr = me_ws + wt_off + (t64 * Int64(W) + Int64(s_rk)) * Int64(IDS_ROW_B) + Int64(iv * 16)
+                    wt_addr = (
+                        me_ws
+                        + wt_off
+                        + (t64 * Int64(W) + Int64(s_rk)) * Int64(IDS_ROW_B)
+                        + Int64(iv * 16)
+                    )
                     w0, w1, w2, w3 = _poll_one(wt_addr, valid, neg)
                     if valid == 1:
                         recv_row = Int64(s_rk) * T64 + t64
                         r_wt_row = rwts_base + recv_row * Int64(TOPK * 2)
                         base_k = iv * Int32(4)
-                        _st_u16p(r_wt_row + Int64(base_k + 0) * 2, _flag(base_k + 0, Int32(TOPK), "lt"), w0 >> Int32(16))
-                        _st_u16p(r_wt_row + Int64(base_k + 1) * 2, _flag(base_k + 1, Int32(TOPK), "lt"), w1 >> Int32(16))
-                        _st_u16p(r_wt_row + Int64(base_k + 2) * 2, _flag(base_k + 2, Int32(TOPK), "lt"), w2 >> Int32(16))
-                        _st_u16p(r_wt_row + Int64(base_k + 3) * 2, _flag(base_k + 3, Int32(TOPK), "lt"), w3 >> Int32(16))
+                        _st_u16p(
+                            r_wt_row + Int64(base_k + 0) * 2,
+                            _flag(base_k + 0, Int32(TOPK), "lt"),
+                            w0 >> Int32(16),
+                        )
+                        _st_u16p(
+                            r_wt_row + Int64(base_k + 1) * 2,
+                            _flag(base_k + 1, Int32(TOPK), "lt"),
+                            w1 >> Int32(16),
+                        )
+                        _st_u16p(
+                            r_wt_row + Int64(base_k + 2) * 2,
+                            _flag(base_k + 2, Int32(TOPK), "lt"),
+                            w2 >> Int32(16),
+                        )
+                        _st_u16p(
+                            r_wt_row + Int64(base_k + 3) * 2,
+                            _flag(base_k + 3, Int32(TOPK), "lt"),
+                            w3 >> Int32(16),
+                        )
                         _stv_v4(wt_addr, one, neg, neg, neg, neg)
     if cutlass.const_expr(PDL):
         cute.arch.griddepcontrol_launch_dependents()
@@ -1488,40 +1791,144 @@ def _a2a_disp_poll_kernel(
 
 @cute.jit
 def _a2a_disp_push_entry(
-    ws_base: Int64, ws_stride: Int64, pay_off: Int64, sf_off: Int64, wt_off: Int64,
-    ids_off: Int64, ids_set: Int64, rs_base: Int64, tgt_base: Int64, tmask_base: Int64,
-    in0_base: Int64, in1_base: Int64, in2_base: Int64, in3_base: Int64, x_stride: Int32, l_stride: Int32,
-    rxq_base: Int64, rxsf_base: Int64, rids_base: Int64, rwts_base: Int64,
-    part_base: Int64, lut_base: Int64,
-    slots: Int32, local: Int32, invalid_id: Int32, stream: cuda.CUstream,
-    H: cutlass.Constexpr[int], ME: cutlass.Constexpr[int], W: cutlass.Constexpr[int],
-    E: cutlass.Constexpr[int], TOPK: cutlass.Constexpr[int], FUSED_ROUTE: cutlass.Constexpr[bool], PDL: cutlass.Constexpr[bool],
-    INLINE_P1: cutlass.Constexpr[bool], USE_LUT: cutlass.Constexpr[bool], C_PUSH: cutlass.Constexpr[int],
+    ws_base: Int64,
+    ws_stride: Int64,
+    pay_off: Int64,
+    sf_off: Int64,
+    wt_off: Int64,
+    ids_off: Int64,
+    ids_set: Int64,
+    rs_base: Int64,
+    tgt_base: Int64,
+    tmask_base: Int64,
+    in0_base: Int64,
+    in1_base: Int64,
+    in2_base: Int64,
+    in3_base: Int64,
+    x_stride: Int32,
+    l_stride: Int32,
+    rxq_base: Int64,
+    rxsf_base: Int64,
+    rids_base: Int64,
+    rwts_base: Int64,
+    part_base: Int64,
+    lut_base: Int64,
+    slots: Int32,
+    local: Int32,
+    invalid_id: Int32,
+    stream: cuda.CUstream,
+    H: cutlass.Constexpr[int],
+    ME: cutlass.Constexpr[int],
+    W: cutlass.Constexpr[int],
+    E: cutlass.Constexpr[int],
+    TOPK: cutlass.Constexpr[int],
+    FUSED_ROUTE: cutlass.Constexpr[bool],
+    PDL: cutlass.Constexpr[bool],
+    INLINE_P1: cutlass.Constexpr[bool],
+    USE_LUT: cutlass.Constexpr[bool],
+    C_PUSH: cutlass.Constexpr[int],
 ) -> None:
     _a2a_disp_push_kernel(
-        ws_base, ws_stride, pay_off, sf_off, wt_off, ids_off, ids_set, rs_base, tgt_base, tmask_base,
-        in0_base, in1_base, in2_base, in3_base, x_stride, l_stride, rxq_base, rxsf_base, rids_base, rwts_base,
-        part_base, lut_base,
-        slots, local, invalid_id, H, ME, W, E, TOPK, FUSED_ROUTE, PDL, INLINE_P1, USE_LUT, C_PUSH,
+        ws_base,
+        ws_stride,
+        pay_off,
+        sf_off,
+        wt_off,
+        ids_off,
+        ids_set,
+        rs_base,
+        tgt_base,
+        tmask_base,
+        in0_base,
+        in1_base,
+        in2_base,
+        in3_base,
+        x_stride,
+        l_stride,
+        rxq_base,
+        rxsf_base,
+        rids_base,
+        rwts_base,
+        part_base,
+        lut_base,
+        slots,
+        local,
+        invalid_id,
+        H,
+        ME,
+        W,
+        E,
+        TOPK,
+        FUSED_ROUTE,
+        PDL,
+        INLINE_P1,
+        USE_LUT,
+        C_PUSH,
     ).launch(grid=(C_PUSH, slots, 1), block=(128, 1, 1), stream=stream, use_pdl=PDL)
 
 
 @cute.jit
 def _a2a_disp_poll_entry(
-    ws_base: Int64, ws_stride: Int64, pay_off: Int64, sf_off: Int64, wt_off: Int64,
-    ids_off: Int64, ids_set: Int64, rs_base: Int64, mask_base: Int64, tmask_base: Int64,
-    rxq_base: Int64, rxsf_base: Int64, rids_base: Int64, rwts_base: Int64,
-    part_base: Int64, pf_base: Int64, pf_bytes: Int32,
-    slots: Int32, invalid_id: Int32, stream: cuda.CUstream,
-    H: cutlass.Constexpr[int], ME: cutlass.Constexpr[int], W: cutlass.Constexpr[int],
-    TOPK: cutlass.Constexpr[int], C_POLL: cutlass.Constexpr[int], PDL: cutlass.Constexpr[bool],
-    EPR: cutlass.Constexpr[int], INLINE_P1: cutlass.Constexpr[bool], PF_LINES: cutlass.Constexpr[int],
+    ws_base: Int64,
+    ws_stride: Int64,
+    pay_off: Int64,
+    sf_off: Int64,
+    wt_off: Int64,
+    ids_off: Int64,
+    ids_set: Int64,
+    rs_base: Int64,
+    mask_base: Int64,
+    tmask_base: Int64,
+    rxq_base: Int64,
+    rxsf_base: Int64,
+    rids_base: Int64,
+    rwts_base: Int64,
+    part_base: Int64,
+    pf_base: Int64,
+    pf_bytes: Int32,
+    slots: Int32,
+    invalid_id: Int32,
+    stream: cuda.CUstream,
+    H: cutlass.Constexpr[int],
+    ME: cutlass.Constexpr[int],
+    W: cutlass.Constexpr[int],
+    TOPK: cutlass.Constexpr[int],
+    C_POLL: cutlass.Constexpr[int],
+    PDL: cutlass.Constexpr[bool],
+    EPR: cutlass.Constexpr[int],
+    INLINE_P1: cutlass.Constexpr[bool],
+    PF_LINES: cutlass.Constexpr[int],
 ) -> None:
     POLL_TH: cutlass.Constexpr = 160 if C_POLL == 1 else 128
     _a2a_disp_poll_kernel(
-        ws_base, ws_stride, pay_off, sf_off, wt_off, ids_off, ids_set, rs_base, mask_base, tmask_base,
-        rxq_base, rxsf_base, rids_base, rwts_base, part_base, pf_base, pf_bytes,
-        slots, invalid_id, H, ME, W, TOPK, C_POLL, PDL, EPR, INLINE_P1, PF_LINES,
+        ws_base,
+        ws_stride,
+        pay_off,
+        sf_off,
+        wt_off,
+        ids_off,
+        ids_set,
+        rs_base,
+        mask_base,
+        tmask_base,
+        rxq_base,
+        rxsf_base,
+        rids_base,
+        rwts_base,
+        part_base,
+        pf_base,
+        pf_bytes,
+        slots,
+        invalid_id,
+        H,
+        ME,
+        W,
+        TOPK,
+        C_POLL,
+        PDL,
+        EPR,
+        INLINE_P1,
+        PF_LINES,
     ).launch(grid=(C_POLL, slots, 1), block=(POLL_TH, 1, 1), stream=stream, use_pdl=PDL)
 
 
@@ -1536,13 +1943,42 @@ def _compile_dpush(key):
         rank, world, dev_idx, hidden, num_experts, topk, fused_route, pdl, inline_p1, use_lut = key
         c_push = 1
     else:
-        rank, world, dev_idx, hidden, num_experts, topk, fused_route, pdl, inline_p1, use_lut, c_push = key
+        (
+            rank,
+            world,
+            dev_idx,
+            hidden,
+            num_experts,
+            topk,
+            fused_route,
+            pdl,
+            inline_p1,
+            use_lut,
+            c_push,
+        ) = key
     cutlass.cuda.initialize_cuda_context(dev_idx)
-    p = 1 << 20; i64 = Int64(p)
+    p = 1 << 20
+    i64 = Int64(p)
     fn = cute.compile(
         _a2a_disp_push_entry,
-        *([i64] * 14), Int32(hidden), Int32(num_experts), *([i64] * 6), Int32(1), Int32(1), Int32(-1), make_fake_stream(),
-        hidden, rank, world, num_experts, topk, bool(fused_route), bool(pdl), bool(inline_p1), bool(use_lut), int(c_push),
+        *([i64] * 14),
+        Int32(hidden),
+        Int32(num_experts),
+        *([i64] * 6),
+        Int32(1),
+        Int32(1),
+        Int32(-1),
+        make_fake_stream(),
+        hidden,
+        rank,
+        world,
+        num_experts,
+        topk,
+        bool(fused_route),
+        bool(pdl),
+        bool(inline_p1),
+        bool(use_lut),
+        int(c_push),
         options="--enable-tvm-ffi",
     )
     _COMPILED_D2K[("push", key)] = fn
@@ -1559,18 +1995,61 @@ def _compile_dpoll(key):
     else:
         rank, world, dev_idx, hidden, topk, c_poll, pdl, epr, inline_p1, pf_lines = key
     cutlass.cuda.initialize_cuda_context(dev_idx)
-    p = 1 << 20; i64 = Int64(p)
+    p = 1 << 20
+    i64 = Int64(p)
     fn = cute.compile(
         _a2a_disp_poll_entry,
-        *([i64] * 16), Int32(0), Int32(1), Int32(-1), make_fake_stream(),
-        hidden, rank, world, topk, int(c_poll), bool(pdl), int(epr), bool(inline_p1), int(pf_lines),
+        *([i64] * 16),
+        Int32(0),
+        Int32(1),
+        Int32(-1),
+        make_fake_stream(),
+        hidden,
+        rank,
+        world,
+        topk,
+        int(c_poll),
+        bool(pdl),
+        int(epr),
+        bool(inline_p1),
+        int(pf_lines),
         options="--enable-tvm-ffi",
     )
     _COMPILED_D2K[("poll", key)] = fn
     return fn
 
 
-def run_disp_2k(disp, tmask_buf, fused_route, in0, in1, in2, in3, slots, rxq, rxsf, rids, rwts, c_poll=1, between_fn=None, part_buf=None, lut_buf=None, pf_ptr=0, pf_bytes=0):
+def _validate_c_poll(hidden: int, c_poll: int) -> int:
+    c_poll = int(c_poll)
+    if c_poll <= 0 or (hidden // 32) % c_poll != 0 or (hidden // 256) % c_poll != 0:
+        raise ValueError(
+            f"TRTLLM_QWEN4_EXP_DISP2K_CPOLL={c_poll} must be a positive divisor of "
+            f"{hidden // 32} and {hidden // 256}"
+        )
+    return c_poll
+
+
+def run_disp_2k(
+    disp,
+    tmask_buf,
+    fused_route,
+    in0,
+    in1,
+    in2,
+    in3,
+    slots,
+    rxq,
+    rxsf,
+    rids,
+    rwts,
+    c_poll=1,
+    between_fn=None,
+    part_buf=None,
+    lut_buf=None,
+    pf_ptr=0,
+    pf_bytes=0,
+):
+    c_poll = _validate_c_poll(disp.hidden, c_poll)
     dev_idx = torch.cuda.current_device()
     stream = _raw_stream(dev_idx)
     ws = disp.ws_base + disp.rank * disp.ws_stride
@@ -1582,27 +2061,88 @@ def run_disp_2k(disp, tmask_buf, fused_route, in0, in1, in2, in3, slots, rxq, rx
     e_phys = disp.num_experts
     epr = e_phys // disp.world
     import os as _os_cp
+
     c_push = int(_os_cp.environ.get("TRTLLM_QWEN4_EXP_DISP2K_CPUSH", "1"))
     pf_lines = int(_os_cp.environ.get("TRTLLM_QWEN4_EXP_DISP_PF_LINES", "14")) if pf_ptr else 0
-    fp = _compile_dpush((disp.rank, disp.world, dev_idx, disp.hidden, e_phys, disp.topk, bool(fused_route), disp.pdl, inline_p1, use_lut, c_push))
-    fq = _compile_dpoll((disp.rank, disp.world, dev_idx, disp.hidden, disp.topk, int(c_poll), disp.pdl, epr, inline_p1, pf_lines))
+    fp = _compile_dpush(
+        (
+            disp.rank,
+            disp.world,
+            dev_idx,
+            disp.hidden,
+            e_phys,
+            disp.topk,
+            bool(fused_route),
+            disp.pdl,
+            inline_p1,
+            use_lut,
+            c_push,
+        )
+    )
+    fq = _compile_dpoll(
+        (
+            disp.rank,
+            disp.world,
+            dev_idx,
+            disp.hidden,
+            disp.topk,
+            int(c_poll),
+            disp.pdl,
+            epr,
+            inline_p1,
+            pf_lines,
+        )
+    )
     fp(
-        disp.ws_base, disp.ws_stride, disp.pay_off, disp.sf_off, disp.wt_off, disp.ids_off, disp.ids_set,
-        ws + disp.state_off, ws + disp.tgt_off, tmask_buf.data_ptr(),
-        in0.data_ptr(), in1.data_ptr(), in2.data_ptr(), 0 if in3 is None else in3.data_ptr(), x_st, l_st,
-        rxq.data_ptr(), rxsf.data_ptr(), rids.data_ptr(), rwts.data_ptr(),
+        disp.ws_base,
+        disp.ws_stride,
+        disp.pay_off,
+        disp.sf_off,
+        disp.wt_off,
+        disp.ids_off,
+        disp.ids_set,
+        ws + disp.state_off,
+        ws + disp.tgt_off,
+        tmask_buf.data_ptr(),
+        in0.data_ptr(),
+        in1.data_ptr(),
+        in2.data_ptr(),
+        0 if in3 is None else in3.data_ptr(),
+        x_st,
+        l_st,
+        rxq.data_ptr(),
+        rxsf.data_ptr(),
+        rids.data_ptr(),
+        rwts.data_ptr(),
         0 if part_buf is None else part_buf.data_ptr(),
         0 if lut_buf is None else lut_buf.data_ptr(),
-        int(slots), local, int(disp.invalid_id), stream,
+        int(slots),
+        local,
+        int(disp.invalid_id),
+        stream,
     )
     if between_fn is not None:
         between_fn()
     fq(
-        disp.ws_base, disp.ws_stride, disp.pay_off, disp.sf_off, disp.wt_off, disp.ids_off, disp.ids_set,
-        ws + disp.state_off, ws + disp.state_off + 128, tmask_buf.data_ptr(),
-        rxq.data_ptr(), rxsf.data_ptr(), rids.data_ptr(), rwts.data_ptr(),
+        disp.ws_base,
+        disp.ws_stride,
+        disp.pay_off,
+        disp.sf_off,
+        disp.wt_off,
+        disp.ids_off,
+        disp.ids_set,
+        ws + disp.state_off,
+        ws + disp.state_off + 128,
+        tmask_buf.data_ptr(),
+        rxq.data_ptr(),
+        rxsf.data_ptr(),
+        rids.data_ptr(),
+        rwts.data_ptr(),
         0 if part_buf is None else part_buf.data_ptr(),
-        int(pf_ptr), int(pf_bytes),
-        int(slots), int(disp.invalid_id), stream,
+        int(pf_ptr),
+        int(pf_bytes),
+        int(slots),
+        int(disp.invalid_id),
+        stream,
     )
     return rxq, rxsf, rids, rwts

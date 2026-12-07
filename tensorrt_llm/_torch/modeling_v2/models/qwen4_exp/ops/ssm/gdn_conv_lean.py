@@ -123,10 +123,41 @@ def _conv_lean(x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, 
     out = torch.empty((rows, c), dtype=x.dtype, device=x.device)
     if n == 0:
         return out
-    if os.environ.get("TRTLLM_QWEN4_EXP_CONV_V4", "1") != "0" and x.dtype == torch.bfloat16 and c % 512 == 0 and int(seqlen) == 4 and x.stride(1) == 1 and x.stride(0) % 8 == 0 and conv_state.stride(0) % 8 == 0 and conv_state.stride(1) == 3 and conv_state.stride(2) == 1 and x.data_ptr() % 16 == 0 and conv_state.data_ptr() % 16 == 0 and weight.data_ptr() % 16 == 0 and xsave.data_ptr() % 16 == 0:
-        return _conv_lean_v4_dispatch(x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, wait, release)
-    if os.environ.get("TRTLLM_QWEN4_EXP_GDN_VEC", "0") == "1" and x.dtype == torch.bfloat16 and c % 1024 == 0 and x.stride(1) == 1 and x.stride(0) % 8 == 0 and conv_state.stride(0) % 8 == 0 and conv_state.stride(1) == 3 and conv_state.stride(2) == 1 and x.data_ptr() % 16 == 0 and conv_state.data_ptr() % 16 == 0 and weight.data_ptr() % 16 == 0 and xsave.data_ptr() % 16 == 0:
-        return _conv_lean_vec_dispatch(x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, wait, release)
+    if (
+        os.environ.get("TRTLLM_QWEN4_EXP_CONV_V4", "1") != "0"
+        and x.dtype == torch.bfloat16
+        and c % 512 == 0
+        and int(seqlen) == 4
+        and x.stride(1) == 1
+        and x.stride(0) % 8 == 0
+        and conv_state.stride(0) % 8 == 0
+        and conv_state.stride(1) == 3
+        and conv_state.stride(2) == 1
+        and x.data_ptr() % 16 == 0
+        and conv_state.data_ptr() % 16 == 0
+        and weight.data_ptr() % 16 == 0
+        and xsave.data_ptr() % 16 == 0
+    ):
+        return _conv_lean_v4_dispatch(
+            x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, wait, release
+        )
+    if (
+        os.environ.get("TRTLLM_QWEN4_EXP_GDN_VEC", "0") == "1"
+        and x.dtype == torch.bfloat16
+        and c % 1024 == 0
+        and x.stride(1) == 1
+        and x.stride(0) % 8 == 0
+        and conv_state.stride(0) % 8 == 0
+        and conv_state.stride(1) == 3
+        and conv_state.stride(2) == 1
+        and x.data_ptr() % 16 == 0
+        and conv_state.data_ptr() % 16 == 0
+        and weight.data_ptr() % 16 == 0
+        and xsave.data_ptr() % 16 == 0
+    ):
+        return _conv_lean_vec_dispatch(
+            x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, wait, release
+        )
     _conv_lean_kernel[(n, c // block_n)](
         x, weight, conv_state, slots, xrows, out, xsave, x.stride(0), conv_state.stride(0),
         pad_slot_id=pad_slot_id, C=c, T=seqlen, BLOCK=block_n, WAIT=wait, RELEASE=release,
@@ -389,8 +420,36 @@ def _promote_x(pool_stack, xsave, src_rows, slots, accepted, dummy, pnat, cbi, r
     if n == 0:
         return
     ridx = slots if replay_slots is None else replay_slots
-    if os.environ.get("TRTLLM_QWEN4_EXP_PROMOTE_VEC", "1") != "0" and pool_stack.dtype == torch.bfloat16 and c % 2048 == 0 and pool_stack.stride(2) == 3 and pool_stack.stride(3) == 1 and pool_stack.stride(0) % 8 == 0 and pool_stack.stride(1) % 8 == 0 and xsave.stride(0) % 8 == 0 and pool_stack.data_ptr() % 16 == 0 and xsave.data_ptr() % 16 == 0:
-        _promote_x_vec_dispatch(pool_stack, xsave, src_rows, slots, accepted, dummy, pnat, cbi, replay_slots, step_width, history, pad_slot_id)
+    if (
+        os.environ.get("TRTLLM_QWEN4_EXP_PROMOTE_VEC", "1") != "0"
+        and pool_stack.dtype == torch.bfloat16
+        and c % 2048 == 0
+        and pool_stack.stride(2) == 3
+        and pool_stack.stride(3) == 1
+        and pool_stack.stride(0) % 8 == 0
+        and pool_stack.stride(1) % 8 == 0
+        and xsave.stride(0) % 8 == 0
+        and pool_stack.data_ptr() % 16 == 0
+        and xsave.data_ptr() % 16 == 0
+        and accepted.dtype == torch.int32
+        and slots.dtype == torch.int32
+        and src_rows.dtype == torch.int32
+        and ridx.dtype == torch.int32
+    ):
+        _promote_x_vec_dispatch(
+            pool_stack,
+            xsave,
+            src_rows,
+            slots,
+            accepted,
+            dummy,
+            pnat,
+            cbi,
+            replay_slots,
+            step_width,
+            history,
+            pad_slot_id,
+        )
         return
     _promote_x_kernel[(layers * n, triton.cdiv(c, block_n))](
         xsave, pool_stack, accepted, src_rows, slots, ridx, dummy, pnat, cbi, n,
@@ -627,24 +686,54 @@ def _build_gdn_vec_kernels():
     from cutlass import Int32, Int64
     from cutlass._mlir.dialects import llvm
     from cutlass.cutlass_dsl import T, dsl_user_op
+
     # Expose annotation types in module globals (required under `from __future__ import annotations`!)
     globals().update(cuda=cuda, cutlass=cutlass, cute=cute, Int32=Int32, Int64=Int64)
 
     @dsl_user_op
     def _ldg_u32(addr: Int64, *, loc=None, ip=None) -> Int32:
-        return Int32(llvm.inline_asm(T.i32(), [addr.ir_value(loc=loc, ip=ip)], "ld.global.nc.b32 $0, [$1];", "=r,l", has_side_effects=False, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
+        return Int32(
+            llvm.inline_asm(
+                T.i32(),
+                [addr.ir_value(loc=loc, ip=ip)],
+                "ld.global.nc.b32 $0, [$1];",
+                "=r,l",
+                has_side_effects=False,
+                is_align_stack=False,
+                asm_dialect=llvm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+        )
 
     @dsl_user_op
     def _ldg_u8(addr: Int64, *, loc=None, ip=None) -> Int32:
-        return Int32(llvm.inline_asm(T.i32(), [addr.ir_value(loc=loc, ip=ip)], "{ .reg .u8 t; ld.global.nc.u8 t, [$1]; cvt.u32.u8 $0, t; }", "=r,l", has_side_effects=False, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
+        return Int32(
+            llvm.inline_asm(
+                T.i32(),
+                [addr.ir_value(loc=loc, ip=ip)],
+                "{ .reg .u8 t; ld.global.nc.u8 t, [$1]; cvt.u32.u8 $0, t; }",
+                "=r,l",
+                has_side_effects=False,
+                is_align_stack=False,
+                asm_dialect=llvm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+        )
 
     @dsl_user_op
     def _ldg_v4(addr: Int64, *, loc=None, ip=None):
         st = llvm.inline_asm(
             llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
             [addr.ir_value(loc=loc, ip=ip)],
-            "ld.global.nc.v4.b32 {$0,$1,$2,$3}, [$4];", "=r,=r,=r,=r,l",
-            has_side_effects=False, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+            "ld.global.nc.v4.b32 {$0,$1,$2,$3}, [$4];",
+            "=r,=r,=r,=r,l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
         )
         return tuple(Int32(llvm.extractvalue(T.i32(), st, [i], loc=loc, ip=ip)) for i in range(4))
 
@@ -652,22 +741,52 @@ def _build_gdn_vec_kernels():
     def _stg_v4(addr: Int64, w0: Int32, w1: Int32, w2: Int32, w3: Int32, *, loc=None, ip=None):
         llvm.inline_asm(
             None,
-            [addr.ir_value(loc=loc, ip=ip), w0.ir_value(loc=loc, ip=ip), w1.ir_value(loc=loc, ip=ip), w2.ir_value(loc=loc, ip=ip), w3.ir_value(loc=loc, ip=ip)],
-            "st.global.v4.b32 [$0], {$1,$2,$3,$4};", "l,r,r,r,r",
-            has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+            [
+                addr.ir_value(loc=loc, ip=ip),
+                w0.ir_value(loc=loc, ip=ip),
+                w1.ir_value(loc=loc, ip=ip),
+                w2.ir_value(loc=loc, ip=ip),
+                w3.ir_value(loc=loc, ip=ip),
+            ],
+            "st.global.v4.b32 [$0], {$1,$2,$3,$4};",
+            "l,r,r,r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
         )
 
     @dsl_user_op
     def _stg_u32(addr: Int64, v: Int32, *, loc=None, ip=None):
-        llvm.inline_asm(None, [addr.ir_value(loc=loc, ip=ip), v.ir_value(loc=loc, ip=ip)], "st.global.b32 [$0], $1;", "l,r", has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+        llvm.inline_asm(
+            None,
+            [addr.ir_value(loc=loc, ip=ip), v.ir_value(loc=loc, ip=ip)],
+            "st.global.b32 [$0], $1;",
+            "l,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
 
     @dsl_user_op
-    def _conv4_silu_bf16(c0: Int32, c1: Int32, c2: Int32, c3: Int32, w01: Int32, w23: Int32, *, loc=None, ip=None) -> Int32:
-        return Int32(llvm.inline_asm(
-            T.i32(),
-            [c0.ir_value(loc=loc, ip=ip), c1.ir_value(loc=loc, ip=ip), c2.ir_value(loc=loc, ip=ip), c3.ir_value(loc=loc, ip=ip),
-             w01.ir_value(loc=loc, ip=ip), w23.ir_value(loc=loc, ip=ip)],
-            """{
+    def _conv4_silu_bf16(
+        c0: Int32, c1: Int32, c2: Int32, c3: Int32, w01: Int32, w23: Int32, *, loc=None, ip=None
+    ) -> Int32:
+        return Int32(
+            llvm.inline_asm(
+                T.i32(),
+                [
+                    c0.ir_value(loc=loc, ip=ip),
+                    c1.ir_value(loc=loc, ip=ip),
+                    c2.ir_value(loc=loc, ip=ip),
+                    c3.ir_value(loc=loc, ip=ip),
+                    w01.ir_value(loc=loc, ip=ip),
+                    w23.ir_value(loc=loc, ip=ip),
+                ],
+                """{
                 .reg .b32 p01, p23, m0, m1;
                 .reg .f32 f0, f1, f2, f3, acc, neg, ex, den, y;
                 .reg .b16 h0, h1, h2, h3, yh;
@@ -690,15 +809,33 @@ def _build_gdn_vec_kernels():
                 div.approx.f32 y, acc, den;
                 cvt.rn.bf16.f32 yh, y;
                 mov.b32 $0, {yh, 0};
-            }""", "=r,r,r,r,r,r,r",
-            has_side_effects=False, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
-        ))
+            }""",
+                "=r,r,r,r,r,r,r",
+                has_side_effects=False,
+                is_align_stack=False,
+                asm_dialect=llvm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+        )
 
     @cute.kernel
     def _conv_vec_k(
-        x_base: Int64, w_base: Int64, st_base: Int64, slot_base: Int64, xrow_base: Int64,
-        o_base: Int64, xs_base: Int64, x_stride: Int64, st_stride: Int64, pad_slot: Int32,
-        C: cutlass.Constexpr[int], T_STEP: cutlass.Constexpr[int], TH: cutlass.Constexpr[int], WAIT: cutlass.Constexpr[bool], REL: cutlass.Constexpr[bool],
+        x_base: Int64,
+        w_base: Int64,
+        st_base: Int64,
+        slot_base: Int64,
+        xrow_base: Int64,
+        o_base: Int64,
+        xs_base: Int64,
+        x_stride: Int64,
+        st_stride: Int64,
+        pad_slot: Int32,
+        C: cutlass.Constexpr[int],
+        T_STEP: cutlass.Constexpr[int],
+        TH: cutlass.Constexpr[int],
+        WAIT: cutlass.Constexpr[bool],
+        REL: cutlass.Constexpr[bool],
     ):
         if cutlass.const_expr(REL):
             cute.arch.griddepcontrol_launch_dependents()
@@ -709,56 +846,151 @@ def _build_gdn_vec_kernels():
             c0 = bidy * Int32(TH * 8) + tidx * Int32(8)
             xr = _ldg_u32(xrow_base + Int64(b) * 4)
             p_addr = st_base + (Int64(sl) * st_stride + Int64(c0) * 3) * 2
-            pv0 = _ldg_v4(p_addr); pv1 = _ldg_v4(p_addr + 16); pv2 = _ldg_v4(p_addr + 32)
+            pv0 = _ldg_v4(p_addr)
+            pv1 = _ldg_v4(p_addr + 16)
+            pv2 = _ldg_v4(p_addr + 32)
             w_addr = w_base + Int64(c0) * 8
-            wv0 = _ldg_v4(w_addr); wv1 = _ldg_v4(w_addr + 16); wv2 = _ldg_v4(w_addr + 32); wv3 = _ldg_v4(w_addr + 48)
+            wv0 = _ldg_v4(w_addr)
+            wv1 = _ldg_v4(w_addr + 16)
+            wv2 = _ldg_v4(w_addr + 32)
+            wv3 = _ldg_v4(w_addr + 48)
             if cutlass.const_expr(WAIT):
                 cute.arch.griddepcontrol_wait()
             xs = []
             for t in cutlass.range_constexpr(T_STEP):
                 v = _ldg_v4(x_base + (Int64(b * T_STEP + t) * x_stride + Int64(c0)) * 2)
                 xs.append(v)
-                _stg_v4(xs_base + (Int64(xr * T_STEP + t) * Int64(C) + Int64(c0)) * 2, v[0], v[1], v[2], v[3])
-            pw = [pv0[0], pv0[1], pv0[2], pv0[3], pv1[0], pv1[1], pv1[2], pv1[3], pv2[0], pv2[1], pv2[2], pv2[3]]
-            tw = [wv0[0], wv0[1], wv0[2], wv0[3], wv1[0], wv1[1], wv1[2], wv1[3], wv2[0], wv2[1], wv2[2], wv2[3], wv3[0], wv3[1], wv3[2], wv3[3]]
+                _stg_v4(
+                    xs_base + (Int64(xr * T_STEP + t) * Int64(C) + Int64(c0)) * 2,
+                    v[0],
+                    v[1],
+                    v[2],
+                    v[3],
+                )
+            pw = [
+                pv0[0],
+                pv0[1],
+                pv0[2],
+                pv0[3],
+                pv1[0],
+                pv1[1],
+                pv1[2],
+                pv1[3],
+                pv2[0],
+                pv2[1],
+                pv2[2],
+                pv2[3],
+            ]
+            tw = [
+                wv0[0],
+                wv0[1],
+                wv0[2],
+                wv0[3],
+                wv1[0],
+                wv1[1],
+                wv1[2],
+                wv1[3],
+                wv2[0],
+                wv2[1],
+                wv2[2],
+                wv2[3],
+                wv3[0],
+                wv3[1],
+                wv3[2],
+                wv3[3],
+            ]
             mask16 = Int32(0xFFFF)
             out_r = [[] for _ in range(T_STEP)]
             for j in cutlass.range_constexpr(8):
-                h0: cutlass.Constexpr = 3 * j; h1: cutlass.Constexpr = 3 * j + 1; h2: cutlass.Constexpr = 3 * j + 2
+                h0: cutlass.Constexpr = 3 * j
+                h1: cutlass.Constexpr = 3 * j + 1
+                h2: cutlass.Constexpr = 3 * j + 2
                 cc0 = (pw[h0 // 2] >> Int32(16 * (h0 % 2))) & mask16
                 cc1 = (pw[h1 // 2] >> Int32(16 * (h1 % 2))) & mask16
                 cc2 = (pw[h2 // 2] >> Int32(16 * (h2 % 2))) & mask16
-                w01 = tw[2 * j]; w23 = tw[2 * j + 1]
+                w01 = tw[2 * j]
+                w23 = tw[2 * j + 1]
                 for t in cutlass.range_constexpr(T_STEP):
                     xv = (xs[t][j // 2] >> Int32(16 * (j % 2))) & mask16
                     y = _conv4_silu_bf16(cc0, cc1, cc2, xv, w01, w23)
                     out_r[t].append(y)
-                    cc0 = cc1; cc1 = cc2; cc2 = xv
+                    cc0 = cc1
+                    cc1 = cc2
+                    cc2 = xv
             for t in cutlass.range_constexpr(T_STEP):
                 ow = [out_r[t][2 * i] | (out_r[t][2 * i + 1] << Int32(16)) for i in range(4)]
-                _stg_v4(o_base + (Int64(b * T_STEP + t) * Int64(C) + Int64(c0)) * 2, ow[0], ow[1], ow[2], ow[3])
+                _stg_v4(
+                    o_base + (Int64(b * T_STEP + t) * Int64(C) + Int64(c0)) * 2,
+                    ow[0],
+                    ow[1],
+                    ow[2],
+                    ow[3],
+                )
         else:
             if cutlass.const_expr(WAIT):
                 cute.arch.griddepcontrol_wait()
 
     @cute.jit
     def _conv_vec_entry(
-        x_base: Int64, w_base: Int64, st_base: Int64, slot_base: Int64, xrow_base: Int64,
-        o_base: Int64, xs_base: Int64, n_req: Int32, x_stride: Int64, st_stride: Int64, pad_slot: Int32,
-        stream: cuda.CUstream, C: cutlass.Constexpr[int], T_STEP: cutlass.Constexpr[int], TH: cutlass.Constexpr[int],
-        WAIT: cutlass.Constexpr[bool], REL: cutlass.Constexpr[bool],
+        x_base: Int64,
+        w_base: Int64,
+        st_base: Int64,
+        slot_base: Int64,
+        xrow_base: Int64,
+        o_base: Int64,
+        xs_base: Int64,
+        n_req: Int32,
+        x_stride: Int64,
+        st_stride: Int64,
+        pad_slot: Int32,
+        stream: cuda.CUstream,
+        C: cutlass.Constexpr[int],
+        T_STEP: cutlass.Constexpr[int],
+        TH: cutlass.Constexpr[int],
+        WAIT: cutlass.Constexpr[bool],
+        REL: cutlass.Constexpr[bool],
     ):
         _conv_vec_k(
-            x_base, w_base, st_base, slot_base, xrow_base, o_base, xs_base, x_stride, st_stride, pad_slot,
-            C, T_STEP, TH, WAIT, REL,
-        ).launch(grid=(n_req, C // (8 * TH), 1), block=(TH, 1, 1), stream=stream, use_pdl=(WAIT or REL))
+            x_base,
+            w_base,
+            st_base,
+            slot_base,
+            xrow_base,
+            o_base,
+            xs_base,
+            x_stride,
+            st_stride,
+            pad_slot,
+            C,
+            T_STEP,
+            TH,
+            WAIT,
+            REL,
+        ).launch(
+            grid=(n_req, C // (8 * TH), 1), block=(TH, 1, 1), stream=stream, use_pdl=(WAIT or REL)
+        )
 
     @cute.kernel
     def _prom_vec_k(
-        xs_base: Int64, pool_base: Int64, acc_base: Int64, src_base: Int64, slot_base: Int64,
-        ridx_base: Int64, dummy_base: Int64, pnat_base: Int64, cbi_base: Int64,
-        n_gens: Int32, pnat_st: Int32, cbi_st: Int32, xs_l_st: Int64, pool_l_st: Int64, pool_s_st: Int64,
-        pad_slot: Int32, C: cutlass.Constexpr[int], T_STEP: cutlass.Constexpr[int], HIST: cutlass.Constexpr[int],
+        xs_base: Int64,
+        pool_base: Int64,
+        acc_base: Int64,
+        src_base: Int64,
+        slot_base: Int64,
+        ridx_base: Int64,
+        dummy_base: Int64,
+        pnat_base: Int64,
+        cbi_base: Int64,
+        n_gens: Int32,
+        pnat_st: Int32,
+        cbi_st: Int32,
+        xs_l_st: Int64,
+        pool_l_st: Int64,
+        pool_s_st: Int64,
+        pad_slot: Int32,
+        C: cutlass.Constexpr[int],
+        T_STEP: cutlass.Constexpr[int],
+        HIST: cutlass.Constexpr[int],
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, bidy, _ = cute.arch.block_idx()
@@ -776,26 +1008,60 @@ def _build_gdn_vec_kernels():
                             old_pnat = _ldg_u32(pnat_base + Int64(ri) * Int64(pnat_st) * 4)
                             old_cbi = _ldg_u32(cbi_base + Int64(ri) * Int64(cbi_st) * 4)
                             wrote = old_pnat + Int32(T_STEP) > Int32(HIST)
-                            _stg_u32(pnat_base + Int64(ri) * Int64(pnat_st) * 4, k if wrote else (old_pnat + k))
-                            _stg_u32(cbi_base + Int64(ri) * Int64(cbi_st) * 4, (Int32(1) - old_cbi) if wrote else old_cbi)
+                            _stg_u32(
+                                pnat_base + Int64(ri) * Int64(pnat_st) * 4,
+                                k if wrote else (old_pnat + k),
+                            )
+                            _stg_u32(
+                                cbi_base + Int64(ri) * Int64(cbi_st) * 4,
+                                (Int32(1) - old_cbi) if wrote else old_cbi,
+                            )
             if k > 0:
                 c0 = bidy * Int32(256 * 8) + tidx * Int32(8)
                 sr = _ldg_u32(src_base + Int64(g) * 4)
-                p_addr = pool_base + (Int64(ly) * pool_l_st + Int64(sl) * pool_s_st + Int64(c0) * 3) * 2
-                x_row0 = xs_base + (Int64(ly) * xs_l_st + Int64(sr) * Int64(T_STEP * C) + Int64(c0)) * 2
+                p_addr = (
+                    pool_base + (Int64(ly) * pool_l_st + Int64(sl) * pool_s_st + Int64(c0) * 3) * 2
+                )
+                x_row0 = (
+                    xs_base + (Int64(ly) * xs_l_st + Int64(sr) * Int64(T_STEP * C) + Int64(c0)) * 2
+                )
                 p_v0 = (Int32(0), Int32(0), Int32(0), Int32(0))
                 p_v1 = (Int32(0), Int32(0), Int32(0), Int32(0))
                 p_v2 = (Int32(0), Int32(0), Int32(0), Int32(0))
                 if k < 3:
-                    p_v0 = _ldg_v4(p_addr); p_v1 = _ldg_v4(p_addr + 16); p_v2 = _ldg_v4(p_addr + 32)
+                    p_v0 = _ldg_v4(p_addr)
+                    p_v1 = _ldg_v4(p_addr + 16)
+                    p_v2 = _ldg_v4(p_addr + 32)
                 x2 = _ldg_v4(x_row0 + Int64(k - 1) * Int64(C * 2))
-                x1 = _ldg_v4(x_row0 + Int64(cutlass.max(k - 2, Int32(0))) * Int64(C * 2)) if k >= 2 else x2
-                x0 = _ldg_v4(x_row0 + Int64(cutlass.max(k - 3, Int32(0))) * Int64(C * 2)) if k >= 3 else x2
-                pw = [p_v0[0], p_v0[1], p_v0[2], p_v0[3], p_v1[0], p_v1[1], p_v1[2], p_v1[3], p_v2[0], p_v2[1], p_v2[2], p_v2[3]]
+                x1 = (
+                    _ldg_v4(x_row0 + Int64(cutlass.max(k - 2, Int32(0))) * Int64(C * 2))
+                    if k >= 2
+                    else x2
+                )
+                x0 = (
+                    _ldg_v4(x_row0 + Int64(cutlass.max(k - 3, Int32(0))) * Int64(C * 2))
+                    if k >= 3
+                    else x2
+                )
+                pw = [
+                    p_v0[0],
+                    p_v0[1],
+                    p_v0[2],
+                    p_v0[3],
+                    p_v1[0],
+                    p_v1[1],
+                    p_v1[2],
+                    p_v1[3],
+                    p_v2[0],
+                    p_v2[1],
+                    p_v2[2],
+                    p_v2[3],
+                ]
                 out_h = []
                 mask16 = Int32(0xFFFF)
                 for j in cutlass.range_constexpr(8):
-                    h1: cutlass.Constexpr = 3 * j + 1; h2: cutlass.Constexpr = 3 * j + 2
+                    h1: cutlass.Constexpr = 3 * j + 1
+                    h2: cutlass.Constexpr = 3 * j + 2
                     op1 = (pw[h1 // 2] >> Int32(16 * (h1 % 2))) & mask16
                     op2 = (pw[h2 // 2] >> Int32(16 * (h2 % 2))) & mask16
                     xv0 = (x0[j // 2] >> Int32(16 * (j % 2))) & mask16
@@ -811,23 +1077,60 @@ def _build_gdn_vec_kernels():
 
     @cute.jit
     def _prom_vec_entry(
-        xs_base: Int64, pool_base: Int64, acc_base: Int64, src_base: Int64, slot_base: Int64,
-        ridx_base: Int64, dummy_base: Int64, pnat_base: Int64, cbi_base: Int64,
-        n_layers: Int32, n_gens: Int32, pnat_st: Int32, cbi_st: Int32, xs_l_st: Int64, pool_l_st: Int64, pool_s_st: Int64,
-        pad_slot: Int32, stream: cuda.CUstream,
-        C: cutlass.Constexpr[int], T_STEP: cutlass.Constexpr[int], HIST: cutlass.Constexpr[int],
+        xs_base: Int64,
+        pool_base: Int64,
+        acc_base: Int64,
+        src_base: Int64,
+        slot_base: Int64,
+        ridx_base: Int64,
+        dummy_base: Int64,
+        pnat_base: Int64,
+        cbi_base: Int64,
+        n_layers: Int32,
+        n_gens: Int32,
+        pnat_st: Int32,
+        cbi_st: Int32,
+        xs_l_st: Int64,
+        pool_l_st: Int64,
+        pool_s_st: Int64,
+        pad_slot: Int32,
+        stream: cuda.CUstream,
+        C: cutlass.Constexpr[int],
+        T_STEP: cutlass.Constexpr[int],
+        HIST: cutlass.Constexpr[int],
     ):
         _prom_vec_k(
-            xs_base, pool_base, acc_base, src_base, slot_base, ridx_base, dummy_base, pnat_base, cbi_base,
-            n_gens, pnat_st, cbi_st, xs_l_st, pool_l_st, pool_s_st, pad_slot, C, T_STEP, HIST,
+            xs_base,
+            pool_base,
+            acc_base,
+            src_base,
+            slot_base,
+            ridx_base,
+            dummy_base,
+            pnat_base,
+            cbi_base,
+            n_gens,
+            pnat_st,
+            cbi_st,
+            xs_l_st,
+            pool_l_st,
+            pool_s_st,
+            pad_slot,
+            C,
+            T_STEP,
+            HIST,
         ).launch(grid=(n_layers * n_gens, C // (8 * 256), 1), block=(256, 1, 1), stream=stream)
 
     _GDN_VEC_CACHE["built"] = (_conv_vec_entry, _prom_vec_entry, cuda, cute, Int32, Int64)
     return _GDN_VEC_CACHE["built"]
 
 
-def _conv_lean_vec_dispatch(x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, wait, release):
-    rows = x.shape[0]; n = rows // seqlen; c = weight.shape[0]
+def _conv_lean_vec_dispatch(
+    x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, wait, release
+):
+    rows = x.shape[0]
+    n = rows // seqlen
+    c = weight.shape[0]
     out = torch.empty((rows, c), dtype=x.dtype, device=x.device)
     if n == 0:
         return out
@@ -839,18 +1142,57 @@ def _conv_lean_vec_dispatch(x, weight, conv_state, slots, xrows, xsave, seqlen, 
     if fn is None:
         fn = cute.compile(
             _conv_vec_entry,
-            Int64(x.data_ptr()), Int64(weight.data_ptr()), Int64(conv_state.data_ptr()),
-            Int64(slots.data_ptr()), Int64(xrows.data_ptr()), Int64(out.data_ptr()), Int64(xsave.data_ptr()),
-            Int32(n), Int64(x.stride(0)), Int64(conv_state.stride(0)), Int32(pad_slot_id),
-            st, c, seqlen, th, bool(wait), bool(release), options="--enable-tvm-ffi",
+            Int64(x.data_ptr()),
+            Int64(weight.data_ptr()),
+            Int64(conv_state.data_ptr()),
+            Int64(slots.data_ptr()),
+            Int64(xrows.data_ptr()),
+            Int64(out.data_ptr()),
+            Int64(xsave.data_ptr()),
+            Int32(n),
+            Int64(x.stride(0)),
+            Int64(conv_state.stride(0)),
+            Int32(pad_slot_id),
+            st,
+            c,
+            seqlen,
+            th,
+            bool(wait),
+            bool(release),
+            options="--enable-tvm-ffi",
         )
         _GDN_VEC_CACHE[key] = fn
-    fn(x.data_ptr(), weight.data_ptr(), conv_state.data_ptr(), slots.data_ptr(), xrows.data_ptr(),
-       out.data_ptr(), xsave.data_ptr(), n, x.stride(0), conv_state.stride(0), pad_slot_id, st)
+    fn(
+        x.data_ptr(),
+        weight.data_ptr(),
+        conv_state.data_ptr(),
+        slots.data_ptr(),
+        xrows.data_ptr(),
+        out.data_ptr(),
+        xsave.data_ptr(),
+        n,
+        x.stride(0),
+        conv_state.stride(0),
+        pad_slot_id,
+        st,
+    )
     return out
 
 
-def _promote_x_vec_dispatch(pool_stack, xsave, src_rows, slots, accepted, dummy, pnat, cbi, replay_slots, step_width, history, pad_slot_id):
+def _promote_x_vec_dispatch(
+    pool_stack,
+    xsave,
+    src_rows,
+    slots,
+    accepted,
+    dummy,
+    pnat,
+    cbi,
+    replay_slots,
+    step_width,
+    history,
+    pad_slot_id,
+):
     layers, _, c, _ = pool_stack.shape
     n = slots.shape[0]
     if n == 0:
@@ -863,28 +1205,67 @@ def _promote_x_vec_dispatch(pool_stack, xsave, src_rows, slots, accepted, dummy,
     if fn is None:
         fn = cute.compile(
             _prom_vec_entry,
-            Int64(xsave.data_ptr()), Int64(pool_stack.data_ptr()), Int64(accepted.data_ptr()),
-            Int64(src_rows.data_ptr()), Int64(slots.data_ptr()), Int64(ridx.data_ptr()),
-            Int64(dummy.data_ptr()), Int64(pnat.data_ptr()), Int64(cbi.data_ptr()),
-            Int32(layers), Int32(n), Int32(pnat.stride(0)), Int32(cbi.stride(0)),
-            Int64(xsave.stride(0)), Int64(pool_stack.stride(0)), Int64(pool_stack.stride(1)),
-            Int32(pad_slot_id), st, c, step_width, history, options="--enable-tvm-ffi",
+            Int64(xsave.data_ptr()),
+            Int64(pool_stack.data_ptr()),
+            Int64(accepted.data_ptr()),
+            Int64(src_rows.data_ptr()),
+            Int64(slots.data_ptr()),
+            Int64(ridx.data_ptr()),
+            Int64(dummy.data_ptr()),
+            Int64(pnat.data_ptr()),
+            Int64(cbi.data_ptr()),
+            Int32(layers),
+            Int32(n),
+            Int32(pnat.stride(0)),
+            Int32(cbi.stride(0)),
+            Int64(xsave.stride(0)),
+            Int64(pool_stack.stride(0)),
+            Int64(pool_stack.stride(1)),
+            Int32(pad_slot_id),
+            st,
+            c,
+            step_width,
+            history,
+            options="--enable-tvm-ffi",
         )
         _GDN_VEC_CACHE[key] = fn
-    fn(xsave.data_ptr(), pool_stack.data_ptr(), accepted.data_ptr(), src_rows.data_ptr(), slots.data_ptr(),
-       ridx.data_ptr(), dummy.data_ptr(), pnat.data_ptr(), cbi.data_ptr(),
-       layers, n, pnat.stride(0), cbi.stride(0), xsave.stride(0), pool_stack.stride(0), pool_stack.stride(1),
-       pad_slot_id, st)
+    fn(
+        xsave.data_ptr(),
+        pool_stack.data_ptr(),
+        accepted.data_ptr(),
+        src_rows.data_ptr(),
+        slots.data_ptr(),
+        ridx.data_ptr(),
+        dummy.data_ptr(),
+        pnat.data_ptr(),
+        cbi.data_ptr(),
+        layers,
+        n,
+        pnat.stride(0),
+        cbi.stride(0),
+        xsave.stride(0),
+        pool_stack.stride(0),
+        pool_stack.stride(1),
+        pad_slot_id,
+        st,
+    )
 
 
 _CONV_V4_COMPILED = {}
 
-def _conv_lean_v4_dispatch(x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, wait, release):
+
+def _conv_lean_v4_dispatch(
+    x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, wait, release
+):
     import cuda.bindings.driver as _cu_v4
     import cutlass as _cl_v4
     import cutlass.cute as _ct_v4
+
     from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm import gdn_conv_lean_v4 as _cv4
-    rows = int(x.shape[0]); n = rows // int(seqlen); c = int(weight.shape[0])
+
+    rows = int(x.shape[0])
+    n = rows // int(seqlen)
+    c = int(weight.shape[0])
     out = torch.empty((rows, c), dtype=x.dtype, device=x.device)
     dev_idx = x.device.index
     pdl = bool(wait or release)
@@ -894,11 +1275,31 @@ def _conv_lean_v4_dispatch(x, weight, conv_state, slots, xrows, xsave, seqlen, p
         _cl_v4.cuda.initialize_cuda_context(dev_idx)
         st0 = _cu_v4.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
         fn = _ct_v4.compile(
-            _cv4._conv_v4_entry, *([_cl_v4.Int64(1 << 20)] * 9), _cl_v4.Int32(-1), _cl_v4.Int32(n), st0,
-            c, int(seqlen), 64, pdl, options="--enable-tvm-ffi",
+            _cv4._conv_v4_entry,
+            *([_cl_v4.Int64(1 << 20)] * 9),
+            _cl_v4.Int32(-1),
+            _cl_v4.Int32(n),
+            st0,
+            c,
+            int(seqlen),
+            64,
+            pdl,
+            options="--enable-tvm-ffi",
         )
         _CONV_V4_COMPILED[key] = fn
     st = _cu_v4.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
-    fn(x.data_ptr(), weight.data_ptr(), conv_state.data_ptr(), slots.data_ptr(), xrows.data_ptr(),
-       out.data_ptr(), xsave.data_ptr(), int(x.stride(0)), int(conv_state.stride(0)), int(pad_slot_id), n, st)
+    fn(
+        x.data_ptr(),
+        weight.data_ptr(),
+        conv_state.data_ptr(),
+        slots.data_ptr(),
+        xrows.data_ptr(),
+        out.data_ptr(),
+        xsave.data_ptr(),
+        int(x.stride(0)),
+        int(conv_state.stride(0)),
+        int(pad_slot_id),
+        n,
+        st,
+    )
     return out

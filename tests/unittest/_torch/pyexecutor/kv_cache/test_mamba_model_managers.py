@@ -2753,7 +2753,9 @@ def test_qwen4_inforward_snapshot_stages_and_restores_ple_state(monkeypatch):
         ([0, 128], 0, 128),  # a model that names no limit
     ],
 )
-def test_qwen4_inforward_snapshot_tail_is_capped_at_the_model_split(offsets, cap, want):
+def test_qwen4_inforward_snapshot_tail_is_capped_at_the_model_split(
+    monkeypatch, offsets, cap, want
+):
     """The manager keeps its staging rows but plans in-forward tails no longer than the model's
     split runs (`inforward_snapshot_max_tail`). A longer tail keeps the two-iteration path: the
     scheduler ends the chunk at P (`_inforward_snapshot_point`), so the binding never sees a

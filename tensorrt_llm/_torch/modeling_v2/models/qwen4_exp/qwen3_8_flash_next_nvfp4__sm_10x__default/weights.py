@@ -455,6 +455,8 @@ def _group_interleave_perm(rows: int, group: int, device) -> torch.Tensor:
 
 
 def _use_cutedsl_weights(d) -> bool:
+    if getattr(d, "force_trtllm_gen", False):
+        return False
     if d.trunk_moe_backend == "CUTEDSL":
         return True
     raw = os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "").strip()
@@ -656,7 +658,7 @@ def _mtp_fc2_s(t: torch.Tensor, d) -> torch.Tensor:
 
 #: The layout argument of the draft experts' NVFP4 copy: the draft MoE runs it on trtllm-gen
 #: whatever the trunk's routed backend is.
-_TRTLLM_GEN_LAYOUT = SimpleNamespace(trunk_moe_backend="TRTLLM")
+_TRTLLM_GEN_LAYOUT = SimpleNamespace(trunk_moe_backend="TRTLLM", force_trtllm_gen=True)
 
 #: `448 * 6`: an NVFP4 global scale is this over the tensor's amax (modelopt's recipe).
 NVFP4_AMAX_TO_GLOBAL = 448.0 * 6.0
@@ -792,9 +794,19 @@ def _routing_space(d) -> tuple[int, int]:
     return 0, getattr(d, "physical_experts", d.num_experts)
 
 
-
 _EPLB_PERM_CACHE = None
 _EPLB544_CACHE = None
+
+
+def _eplb544_for(d):
+    e = _eplb544()
+    if (
+        e is not None
+        and getattr(d, "moe_ep_size", None) == int(e["num_ranks"])
+        and getattr(d, "num_experts", None) == int(e["logical_experts"])
+    ):
+        return e
+    return None
 
 
 def _eplb544():
@@ -806,6 +818,7 @@ def _eplb544():
         _EPLB544_CACHE = False
         return None
     import json as _j544
+
     _EPLB544_CACHE = _j544.load(open(path))
     return _EPLB544_CACHE
 
@@ -815,7 +828,9 @@ def _eplb_perm() -> list[list[int]] | None:
     global _EPLB_PERM_CACHE
     if _EPLB_PERM_CACHE is not None:
         return None if _EPLB_PERM_CACHE is False else _EPLB_PERM_CACHE
-    import json as _je, os as _oe
+    import json as _je
+    import os as _oe
+
     p = _oe.environ.get("TRTLLM_QWEN4_EXP_EPLB_PERM_JSON", "").strip()
     if not p:
         _EPLB_PERM_CACHE = False
@@ -834,8 +849,20 @@ def _experts(prefix, *suffixes, window):
     def build(d, i):
         start, count = window(d)
         base = prefix(i)
-        e544 = _eplb544() if (i is not None and window in (_trunk_window, _routing_space)) else None
-        perms = e544["slot_to_logical"] if e544 is not None else (_eplb_perm() if (i is not None and window in (_trunk_window, _routing_space)) else None)
+        e544 = (
+            _eplb544_for(d)
+            if (i is not None and window in (_trunk_window, _routing_space))
+            else None
+        )
+        perms = (
+            e544["slot_to_logical"]
+            if e544 is not None
+            else (
+                _eplb_perm()
+                if (i is not None and window in (_trunk_window, _routing_space))
+                else None
+            )
+        )
         perm_i = perms[i] if (perms is not None and i < len(perms)) else None
         out = []
         for local in range(count):
@@ -1592,10 +1619,14 @@ class Qwen4ExpDefaultWeights:
         checkpoint, so a key that belongs to a real weight can never land here."""
         out = set()
         start, count = _trunk_window(d)
-        _e544_u = _eplb544()
+        _e544_u = _eplb544_for(d)
         perms = _e544_u["slot_to_logical"] if _e544_u is not None else _eplb_perm()
         for i in range(d.num_layers):
-            owned = set(perms[i][start : start + count]) if (perms is not None and i < len(perms)) else None
+            owned = (
+                set(perms[i][start : start + count])
+                if (perms is not None and i < len(perms))
+                else None
+            )
             for e in range(d.num_experts):
                 in_win = (e in owned) if owned is not None else (start <= e < start + count)
                 if not in_win:
@@ -1713,12 +1744,18 @@ class Qwen4ExpDefaultWeights:
                 continue
             for ckpt_key, index, cut, transform in sources:
                 fill(core.w[param_key], ckpt_key, index, cut, transform)
-            if param_key.startswith("l") and param_key.endswith("_router") and param_key[1:-7].isdigit():
-                _perms_r = None if _eplb544() is not None else _eplb_perm()
+            if (
+                param_key.startswith("l")
+                and param_key.endswith("_router")
+                and param_key[1:-7].isdigit()
+            ):
+                _perms_r = None if _eplb544_for(d) is not None else _eplb_perm()
                 if _perms_r is not None:
                     _li = int(param_key[1:-7])
                     if _li < len(_perms_r):
-                        _idx = torch.tensor(_perms_r[_li], dtype=torch.long, device=core.w[param_key].device)
+                        _idx = torch.tensor(
+                            _perms_r[_li], dtype=torch.long, device=core.w[param_key].device
+                        )
                         core.w[param_key].data.copy_(core.w[param_key].data.index_select(0, _idx))
             if param_key.endswith(_RELEASE_AFTER):
                 torch.cuda.empty_cache()
@@ -1812,7 +1849,11 @@ def rank_dims(
         mapping.tp_size,
     )
     _e544_d = _eplb544()
-    if _e544_d is not None and mapping.moe_ep_size == int(_e544_d["num_ranks"]) and num_experts == int(_e544_d["logical_experts"]):
+    if (
+        _e544_d is not None
+        and mapping.moe_ep_size == int(_e544_d["num_ranks"])
+        and num_experts == int(_e544_d["logical_experts"])
+    ):
         local_experts = int(_e544_d["slots_per_rank"])
         physical_experts = int(_e544_d["physical_experts"])
     else:
@@ -1866,6 +1907,8 @@ def rank_dims(
         in_proj_split=(2 * key_dim + value_dim, value_dim, num_v_heads, num_v_heads),
         conv_kernel=cfg.linear_conv_kernel_dim,
         # --- MoE ---
+        moe_ep_size=mapping.moe_ep_size,
+        dp_size=mapping.tp_size if mapping.enable_attention_dp else 1,
         num_experts=num_experts,
         physical_experts=physical_experts,
         expert_split="ep" if mapping.moe_tp_size == 1 else "tp",

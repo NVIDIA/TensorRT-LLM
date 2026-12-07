@@ -35,6 +35,7 @@ _MAP = dict(tpc=8, warps=4, pf=0, minb=4, early_acc=True)
     ],
 )
 def test_parse(monkeypatch, env, spec, expected):
+    monkeypatch.setattr(M, "_GDN_IKC_DEFAULT", (16, 96))
     for name, value in (
         (M.DP_GDN_COMMIT_IN_REPLAY_ENV, env),
         (M.DP_GDN_COMMIT_IN_REPLAY_MAP_ENV, spec),

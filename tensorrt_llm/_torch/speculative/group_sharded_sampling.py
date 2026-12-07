@@ -36,7 +36,6 @@ by then), and a call's pushes wait until every member has released the previous 
 from __future__ import annotations
 
 import os
-
 from typing import List, Optional
 
 import torch
@@ -260,7 +259,6 @@ def _slice_stats_kernel(
         )
 
 
-
 @triton.jit
 def _slice_stats_1cta_kernel(
     logits_ptr,
@@ -289,12 +287,14 @@ def _slice_stats_1cta_kernel(
     sampled = temperature > greedy_threshold
     if sampled:
         inv_t = 1.0 / temperature
-        top = float("-inf")
-        mass = 0.0
+        top = tl.full([], float("-inf"), dtype=tl.float32)
+        mass = tl.full([], 0.0, dtype=tl.float32)
         for chunk in tl.range(0, num_chunks):
             cols = chunk * BLOCK + tl.arange(0, BLOCK)
             valid = cols < local_vocab
-            x = tl.load(logits_ptr + row.to(tl.int64) * stride_row + cols, mask=valid, other=float("-inf")).to(tl.float32)
+            x = tl.load(
+                logits_ptr + row.to(tl.int64) * stride_row + cols, mask=valid, other=float("-inf")
+            ).to(tl.float32)
             s = tl.where(valid, x * inv_t, float("-inf"))
             m = tl.max(s, 0)
             z = tl.sum(tl.where(valid, tl.exp(s - m), 0.0), 0)
@@ -306,21 +306,27 @@ def _slice_stats_1cta_kernel(
         word0 = top.to(tl.int32, bitcast=True)
         word1 = mass.to(tl.int32, bitcast=True)
     else:
-        best = float("-inf")
-        idx = NO_INDEX
+        best = tl.full([], float("-inf"), dtype=tl.float32)
+        idx = tl.full([], NO_INDEX, dtype=tl.int32)
         for chunk in tl.range(0, num_chunks):
             cols = chunk * BLOCK + tl.arange(0, BLOCK)
             valid = cols < local_vocab
-            x = tl.load(logits_ptr + row.to(tl.int64) * stride_row + cols, mask=valid, other=float("-inf")).to(tl.float32)
+            x = tl.load(
+                logits_ptr + row.to(tl.int64) * stride_row + cols, mask=valid, other=float("-inf")
+            ).to(tl.float32)
             top = tl.max(x, 0)
-            key = tl.where(x != x, cols, tl.where(valid & (x == top), cols + _FIRST_MAX, 2 * _FIRST_MAX))
+            key = tl.where(
+                x != x, cols, tl.where(valid & (x == top), cols + _FIRST_MAX, 2 * _FIRST_MAX)
+            )
             first = tl.min(key, 0)
             c_best = tl.where(first < _FIRST_MAX, float("nan"), top)
             c_idx = (first % _FIRST_MAX) + vocab_offset
             # prefer_argmax order: NaN beats finite; else larger value; else smaller index!
             c_nan = c_best != c_best
             b_nan = best != best
-            take = (c_nan & (~b_nan)) | ((~b_nan) & ((c_best > best) | ((c_best == best) & (c_idx < idx))))
+            take = (c_nan & (~b_nan)) | (
+                (~b_nan) & ((c_best > best) | ((c_best == best) & (c_idx < idx)))
+            )
             best = tl.where(take, c_best, best)
             idx = tl.where(take, c_idx, idx)
         word0 = best.to(tl.int32, bitcast=True)
@@ -332,7 +338,9 @@ def _slice_stats_1cta_kernel(
     bases = (tl.load(peers_ptr + member).to(tl.uint64) + stats_offset).to(tl.pointer_type(tl.int64))
     offset = (rank * max_total_rows + row) * 2
     tl.atomic_xchg(bases + offset, tl.broadcast_to(entry0, [NRANKS]), sem="relaxed", scope="sys")
-    tl.atomic_xchg(bases + offset + 1, tl.broadcast_to(entry1, [NRANKS]), sem="relaxed", scope="sys")
+    tl.atomic_xchg(
+        bases + offset + 1, tl.broadcast_to(entry1, [NRANKS]), sem="relaxed", scope="sys"
+    )
 
 
 @triton.jit
@@ -517,9 +525,12 @@ class GroupShardedVerify:
         ``transport``: how the members map each other's buffers. IPC (the default) needs a node-local group; None lets
         the peer buffers pick, so a group of every attention-DP rank may also span the nodes of one NVLink domain
         (MNNVL)."""
+        from tensorrt_llm._utils import mpi_disabled
+
         spans_nodes = group_size > mapping.gpus_per_node
         if (
             group_size not in (2, 4, 8)
+            or (mpi_disabled() and group_size != mapping.tp_size)
             or mapping.tp_size % group_size
             or (
                 (transport is PeerTransport.IPC or group_size != mapping.tp_size)
@@ -608,10 +619,23 @@ class GroupShardedVerify:
         params = self.params[:total]
         if os.environ.get("TRTLLM_QWEN4_EXP_GSS_1CTA", "1") != "0" and total >= 256:
             _slice_stats_1cta_kernel[(total,)](
-                slice_logits, slice_logits.stride(0), params, self.part_a, self.part_b,
-                self.calls, self.peers, self.layout["stats"], g * self.max_rows,
-                self.local_vocab, self.vocab_offset, self.num_chunks, self.rank,
-                GREEDY_TEMPERATURE_THRESHOLD, NRANKS=g, BLOCK=_BLOCK, NO_INDEX=_NO_INDEX,
+                slice_logits,
+                slice_logits.stride(0),
+                params,
+                self.part_a,
+                self.part_b,
+                self.calls,
+                self.peers,
+                self.layout["stats"],
+                g * self.max_rows,
+                self.local_vocab,
+                self.vocab_offset,
+                self.num_chunks,
+                self.rank,
+                GREEDY_TEMPERATURE_THRESHOLD,
+                NRANKS=g,
+                BLOCK=_BLOCK,
+                NO_INDEX=_NO_INDEX,
                 num_warps=4,
             )
         else:

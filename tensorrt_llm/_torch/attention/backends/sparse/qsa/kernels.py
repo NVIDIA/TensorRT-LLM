@@ -169,7 +169,7 @@ def _qsa_copy_block_offsets_kernel(
     src,  # int32 [pools, src_rows, 2, width]: the manager's host table (read through its device mapping)
     dst,  # int32 [pools, >= dst_rows, 2, width]: the metadata's block offsets
     copy_idx,  # int32 [num_seqs]: each sequence's row in src
-    dst_idx,   # int32 [num_seqs]: each sequence's row in dst (when HAS_DST_IDX)
+    dst_idx,  # int32 [num_seqs]: each sequence's row in dst (when HAS_DST_IDX)
     scales,  # int32 [pools]: page-index scale
     kv_offset,  # int32 [pools]: the value role's page distance from the key role
     qsa_table,  # int32 [>= num_seqs, width] (HAS_QSA): the slot table of pool qsa_pool

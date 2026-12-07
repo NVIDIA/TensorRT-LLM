@@ -474,7 +474,10 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
         for i, (manager, block_offsets, table) in enumerate(zip(managers, offsets, tables)):
             if manager is None or table is None:
                 continue
-            cache_k = (id(manager), tuple(block_offsets.shape) if block_offsets is not None else None)
+            cache_k = (
+                id(manager),
+                tuple(block_offsets.shape) if block_offsets is not None else None,
+            )
             is_plain = plain_cache.get(cache_k)
             if is_plain is None:
                 is_plain = _plain_block_offsets_copy(manager, block_offsets)
@@ -513,7 +516,10 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
                     if len(_chg) < num_seqs:
                         _bufs = getattr(self, "_qsa_chg_host_bufs", None)
                         if _bufs is None:
-                            _bufs = [torch.empty((512,), dtype=torch.int32, pin_memory=True) for _ in range(2)]
+                            _bufs = [
+                                torch.empty((512,), dtype=torch.int32, pin_memory=True)
+                                for _ in range(2)
+                            ]
                             self._qsa_chg_host_bufs = _bufs
                         _b = _bufs[i]
                         for _ci, _rv in enumerate(_chg):

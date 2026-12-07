@@ -5113,6 +5113,8 @@ def _create_kv_cache_manager(
             config,
             spec_config=spec_config,
             quant_config=quant_config,
+            ssm_state_pool_geometry=getattr(_model_config,
+                                            "ssm_state_pool_geometry", None),
         )
         mamba_layer_mask, full_attention_layer_mask = (
             _get_mamba_cache_layer_masks(
