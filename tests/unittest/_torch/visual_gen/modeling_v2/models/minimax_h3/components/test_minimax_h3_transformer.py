@@ -39,10 +39,11 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components imp
     attention as attention_module,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
-    mlp as gated_mlp_module,
+    linear,
+    projection_weights,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
-    projection_weights,
+    mlp as gated_mlp_module,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
     transformer as h3,
@@ -1988,6 +1989,77 @@ def test_static_nvfp4_projection_uses_checkpoint_activation_scale(
 
     projection.disable_quantization()
     assert not projection.has_static_input_scale
+
+
+@pytest.mark.parametrize(
+    ("with_input_scale", "force_dynamic", "static"),
+    [(True, False, True), (False, False, False), (True, True, False)],
+    ids=["calibrated", "no_checkpoint_scale", "forced_dynamic"],
+)
+def test_static_nvfp4_forward_passes_the_checkpoint_activation_scale(
+    monkeypatch: pytest.MonkeyPatch, with_input_scale: bool, force_dynamic: bool, static: bool
+) -> None:
+    """The GEMM gets the calibrated scale and alpha only when the checkpoint has one."""
+    monkeypatch.setattr(
+        projection_weights,
+        "pack_nvfp4_weight_scales",
+        lambda scales: torch.zeros(128 * 4, dtype=torch.uint8),
+    )
+    calls = {}
+
+    def quantize(x, scale, block):
+        calls["scale"] = torch.as_tensor(scale).float().reshape(())
+        return x, None
+
+    def gemm(q, weight, sf, weight_scale, alpha, dtype, *rest):
+        calls["alpha"] = torch.as_tensor(alpha).float().reshape(())
+        return torch.zeros(q.shape[0], 32, dtype=dtype)
+
+    monkeypatch.setattr(linear, "tunable_fp4_quantize", quantize)
+    monkeypatch.setattr(linear, "nvfp4_gemm", gemm)
+    config = _make_static_model_config()
+    name = "proj"
+    weights = {
+        f"{name}.weight": torch.zeros(32, 16, dtype=torch.uint8),
+        f"{name}.weight_scale": torch.ones(32, 2, dtype=torch.float32),
+        f"{name}.weight_scale_2": torch.tensor(0.5),
+    }
+    if with_input_scale:
+        weights[f"{name}.input_scale"] = torch.tensor(0.25)
+    projection = h3.Linear(
+        32,
+        32,
+        bias=False,
+        dtype=torch.bfloat16,
+        quant_config=config.quant_config,
+        force_dynamic_quantization=force_dynamic,
+    )
+    assert projection.load_checkpoint(name, weights, config) == []
+
+    hidden_states = torch.full((2, 32), 2.0, dtype=torch.bfloat16)
+    hidden_states[0, 0] = -8.0
+    assert projection(hidden_states).shape == (2, 32)
+
+    if static:
+        expected_scale, expected_alpha = 4.0, 0.125
+    else:
+        expected_scale = 448.0 * 6.0 / 8.0
+        expected_alpha = 8.0 / (448.0 * 6.0) * 0.5
+    torch.testing.assert_close(calls["scale"], torch.tensor(expected_scale))
+    torch.testing.assert_close(calls["alpha"], torch.tensor(expected_alpha))
+
+
+@pytest.mark.parametrize("quant_algo", [QuantAlgo.NVFP4, QuantAlgo.FP8])
+def test_static_projection_rejects_a_high_precision_checkpoint(quant_algo: QuantAlgo) -> None:
+    """A pre-quantized serving config never casts BF16 weights into a quantized layout."""
+    config = _make_static_model_config(quant_algo)
+    projection = h3.Linear(
+        32, 32, bias=False, dtype=torch.bfloat16, quant_config=config.quant_config
+    )
+    weights = {"proj.weight": torch.zeros(32, 32, dtype=torch.bfloat16)}
+
+    with pytest.raises(ValueError, match="holds no quantized weight for proj"):
+        projection.load_checkpoint("proj", weights, config)
 
 
 def test_feed_forward_remap_shares_per_module_scales() -> None:

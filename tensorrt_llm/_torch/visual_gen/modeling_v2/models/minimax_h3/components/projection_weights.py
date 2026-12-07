@@ -115,6 +115,20 @@ def load_projection(
                 model_config.quant_config.group_size if model_config.quant_config else 128,
             )
 
+    elif module.has_any_quant and model_config is not None:
+        unquantized = [
+            prefix
+            for prefix, p in zip(prefixes, parts)
+            if p["weight"].dtype in _HP_DTYPES
+            or not ("weight_scale" in p or "weight_scale_inv" in p)
+        ]
+        if unquantized:
+            raise ValueError(
+                f"H3 projection {name} is served as pre-quantized {module.quant_algo.name}, but "
+                f"the checkpoint holds no quantized weight for {', '.join(unquantized)}; "
+                "use quant_config dynamic: true to quantize a high-precision checkpoint at load."
+            )
+
     device = module.weight.device
     values = [
         module.load_shard(
