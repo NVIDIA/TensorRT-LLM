@@ -120,11 +120,7 @@ def _key(
     # `early` moves only the release past the lean rows, and only with PDL.
     early = bool(early) and pdl and rows > LEAN_MAX_ROWS
     # `LEAN_WAIT_ENV` moves only the lean rows' release, and only with PDL.
-    lean_wait = (
-        pdl
-        and rows <= LEAN_MAX_ROWS
-        and os.environ.get(LEAN_WAIT_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
-    )
+    lean_wait = pdl and rows <= LEAN_MAX_ROWS and os.environ.get(LEAN_WAIT_ENV, "") == "1"
     return (
         # form 1 keys as `True`, as before form 2 existed
         (rows, hidden, row_stride, num_local, tile, pdl, form if form != 1 else True)

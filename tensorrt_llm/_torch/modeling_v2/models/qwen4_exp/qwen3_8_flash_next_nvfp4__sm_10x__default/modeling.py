@@ -14360,7 +14360,11 @@ def _host_step_forms(core, device=None) -> dict:
     `qsa_replay_gap`. A switch set to 1 where its row table does not reach warns once. Decided
     from the layout and the GPU only, so every rank of a group decides alike."""
     if device is None:
-        device = torch.device("cuda", torch.cuda.current_device())
+        device = (
+            torch.device("cuda", torch.cuda.current_device())
+            if torch.cuda.is_available()
+            else torch.device("cpu")
+        )
     dp = _dp_decode_rank(core, device)
     tep = _tep4_layout(core) and _is_sm103(device)
     dp_steady = dp and _switch(DP_STEPEDGE_ENV, default=True)
@@ -14848,7 +14852,12 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
             # rank constructs the model in step); None at one rank, under attention DP, without
             # peer memory or with `TLLM_SPEC_VOCAB_PARALLEL_ARGMAX=0`.
             key_exchange = None
-            if not self.one_rank and vocab_parallel_argmax_enabled():
+            if (
+                not self.one_rank
+                and not model_config.mapping.enable_attention_dp
+                and torch.cuda.is_available()
+                and vocab_parallel_argmax_enabled()
+            ):
                 from tensorrt_llm._torch.distributed import ll_exchange
 
                 key_exchange = ll_exchange.create_tp_key_exchange(
