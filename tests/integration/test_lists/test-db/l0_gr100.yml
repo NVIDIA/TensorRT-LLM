@@ -212,6 +212,16 @@ l0_gr100:
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency/ops/moe
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency/ops/quantization
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency/spec
+  # The Mistral Large 4 sm_107 family entries: the Rubin MXFP8 linear, fused FP8 GEMV,
+  # narrow BF16 direct GEMM, Triton indexer scorer, split radix top-k of DSpark
+  # verification, and sparse MLA decode's low-row global split. The B300 list reaches
+  # the family's op tests too, where the sm_107 cases skip.
+  - unittest/_torch/modeling_v2/models/mistral_large4/ops/gemm/test_modeling_v2_cute_dsl_fp8_block_scale_linear.py
+  - unittest/_torch/modeling_v2/models/mistral_large4/ops/gemm/test_modeling_v2_cute_dsl_fused_fp8_block_scale_linear.py
+  - unittest/_torch/modeling_v2/models/mistral_large4/ops/gemm/test_modeling_v2_low_m_cublas_mm.py
+  - unittest/_torch/modeling_v2/models/mistral_large4/ops/attention/test_modeling_v2_triton_fp8_mqa_logits.py
+  - unittest/_torch/modeling_v2/models/mistral_large4/ops/attention/test_modeling_v2_split_radix_topk_decode.py
+  - unittest/_torch/modeling_v2/models/mistral_large4/ops/attention/test_modeling_v2_cute_dsl_ds_mla_sparse_decode.py
   - unittest/_torch/visual_gen/kernels/parallel/test_fmha_dense_fp8.py
   - unittest/_torch/visual_gen/kernels/parallel/test_fused_dit_qk_norm_rope_fp8.py
   - unittest/_torch/visual_gen/test_attention_deco.py
@@ -267,9 +277,9 @@ l0_gr100:
   # VisualGen accuracy checks.
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_nano_t2i_lpips_against_golden TIMEOUT (10)
   - examples/visual_gen/test_visual_gen_flux.py::test_flux2_lpips_against_golden
-  - examples/visual_gen/test_minimax_h3_e2e.py::test_minimax_h3_diffusers_lpips_and_audio_reference[t2va]
-  - examples/visual_gen/test_minimax_h3_e2e.py::test_minimax_h3_diffusers_lpips_and_audio_reference[fl2va]
-  - examples/visual_gen/test_minimax_h3_e2e.py::test_minimax_h3_diffusers_lpips_and_audio_reference[ref2va] TIMEOUT (30)
+  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[t2va]
+  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[fl2va]
+  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[ref2va] TIMEOUT (30)
   # FLUX.2 conditioning, FP8 and CUDA graph coverage.
   - examples/visual_gen/test_visual_gen_flux.py::test_flux2_reference_image_example
   - examples/visual_gen/test_visual_gen_flux.py::test_flux_accuracy_against_golden[flux2-fp8-blockwise]
@@ -279,11 +289,11 @@ l0_gr100:
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_edge_i2v_lpips_against_golden TIMEOUT (15)
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_edge_t2i_lpips_against_golden TIMEOUT (15)
   # MiniMax-H3 executor API and dynamic-quantization coverage.
-  - examples/visual_gen/test_minimax_h3_e2e.py::test_minimax_h3_public_visual_gen_api_smoke
-  - examples/visual_gen/test_minimax_h3_e2e.py::test_minimax_h3_released_transformer_dynamic_quant_compile_smoke[FP8] TIMEOUT (30)
-  - examples/visual_gen/test_minimax_h3_e2e.py::test_minimax_h3_released_transformer_dynamic_quant_compile_smoke[FP8_BLOCK_SCALES] TIMEOUT (30)
-  - examples/visual_gen/test_minimax_h3_e2e.py::test_minimax_h3_released_transformer_dynamic_quant_compile_smoke[NVFP4] TIMEOUT (30)
-  - examples/visual_gen/test_minimax_h3_e2e.py::test_minimax_h3_diffusers_lpips_and_audio_reference[t2va-fp8-blockwise] TIMEOUT (30)
+  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_loading.py::test_minimax_h3_public_visual_gen_api_smoke
+  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_loading.py::test_minimax_h3_released_transformer_dynamic_quant_compile_smoke[FP8] TIMEOUT (30)
+  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_loading.py::test_minimax_h3_released_transformer_dynamic_quant_compile_smoke[FP8_BLOCK_SCALES] TIMEOUT (30)
+  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_loading.py::test_minimax_h3_released_transformer_dynamic_quant_compile_smoke[NVFP4] TIMEOUT (30)
+  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[t2va-fp8-blockwise] TIMEOUT (30)
   # The Kimi K3.1 family's unit tests on SM 10.7, one entry per directory: the family's ops and kernels and
   # the three sm_107 NVFP4 targets. Tests of other architectures skip here, and so do the multi-rank tests
   # (no CI stage runs several SM107 ranks yet).
