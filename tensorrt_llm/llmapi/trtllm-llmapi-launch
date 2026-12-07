@@ -265,7 +265,19 @@ function configure_flashinfer_workspace {
         return
     fi
 
-    local workspace_slot="$mpi_rank"
+    local preferred_slot=
+    local slot_record=
+    if [ -n "$TLLM_FAULT_TOLERANCE_RANK" ]; then
+        # The node supervisor (the parent) restarts a failed rank. The replacement first tries the
+        # slot of the rank's earlier process, whose JIT cache holds this deployment's kernels.
+        slot_record="${TMPDIR:-/tmp}/trtllm-flashinfer-rank-${mpi_rank}.supervisor-${PPID}.slot"
+        if [ -O "$slot_record" ] && [ ! -L "$slot_record" ]; then
+            read -r preferred_slot < "$slot_record" || true
+        fi
+        [[ "$preferred_slot" =~ ^[0-9]+$ ]] || preferred_slot=
+    fi
+
+    local workspace_slot="${preferred_slot:-$mpi_rank}"
     local workspace
     local lock_status
     # Slots intentionally persist for JIT cache reuse. Contention can create
@@ -284,6 +296,9 @@ function configure_flashinfer_workspace {
             export FLASHINFER_WORKSPACE_BASE="$workspace"
             export TRTLLM_FLASHINFER_WORKSPACE_MANAGED=1
             log_stderr "FlashInfer JIT workspace: $FLASHINFER_WORKSPACE_BASE"
+            if [ -n "$slot_record" ] && ! printf '%s\n' "$workspace_slot" 2>/dev/null > "$slot_record"; then
+                log_stderr "Failed to record the FlashInfer JIT workspace slot in $slot_record"
+            fi
             return
         else
             lock_status=$?

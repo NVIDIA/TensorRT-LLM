@@ -3,6 +3,7 @@
 
 """Exercise launcher supervision without importing TensorRT-LLM or initializing MPI."""
 
+import fcntl
 import importlib.util
 import json
 import os
@@ -568,6 +569,44 @@ def test_fault_tolerant_rank_reuses_its_temporary_flashinfer_workspace(tmp_path:
     workspaces = (tmp_path / "workspaces").read_text().splitlines()
     assert len(workspaces) == 2 and workspaces[0] == workspaces[1]
     assert list(temporary_root.iterdir()) == [Path(workspaces[0])]
+
+
+def test_fault_tolerant_replacement_reuses_its_predecessors_flashinfer_workspace(
+    tmp_path: Path,
+) -> None:
+    """Check that a replacement takes its predecessor's persistent FlashInfer JIT workspace.
+
+    That slot holds the deployment's JIT builds; a lower slot freed since by another job may not.
+    """
+    env = _launcher_env(tmp_path, "clean")
+    (tmp_path / "bin" / "python3").write_text(
+        f'#!/bin/sh\nif [ "$1" = -S ]; then exec {sys.executable} "$@"; fi\n'
+        'echo "$FLASHINFER_WORKSPACE_BASE" >> "$LAUNCHER_TEST_ROOT/workspaces"\n'
+    )
+    workspace_root = Path(env["HOME"]) / ".cache" / "tensorrt_llm" / "flashinfer"
+    (workspace_root / "rank-1").mkdir(parents=True)
+    temporary_root = tmp_path / "tmp"
+    temporary_root.mkdir()
+    env["TMPDIR"] = str(temporary_root)
+
+    def launch(replacement: int) -> None:
+        env["TLLM_FAULT_TOLERANCE_RANK"] = f"1,2,1,{replacement}"
+        result = subprocess.run(  # nosec B603
+            ["bash", str(_LAUNCHER), "/usr/bin/true"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+
+    # Another job holds rank 1's first slot while the rank starts, and ends before the replacement.
+    with (workspace_root / "rank-1" / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        launch(replacement=0)
+    launch(replacement=1)
+    workspaces = (tmp_path / "workspaces").read_text().splitlines()
+    assert workspaces == [str(workspace_root / "rank-3")] * 2
 
 
 @pytest.mark.parametrize("server_status", [0, 17])
