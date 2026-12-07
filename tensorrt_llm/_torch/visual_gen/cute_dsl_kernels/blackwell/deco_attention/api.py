@@ -61,7 +61,7 @@ import torch
 
 from . import target
 from .constants import BASES, HEAD_DIM, RESCALE_THRESHOLDS
-from .inputs import Compensation, rank_pair
+from .inputs import Compensation, rank_pair, sample_rows
 from .runtime import Basis
 
 
@@ -293,10 +293,9 @@ def prepare(
         rank, bases: the compensation channels and their bases (module docstring).
         rows: int32 [m] on that device at a 16-byte aligned address, not empty: the tokens the Gram matrices of Q and
             of K are estimated on; a pair (rows of Q, rows of K) gives each operand its own.
-            * A rank with compensation channels takes rows, grams or a basis: sample_rows(seq_len, device,
-              rate=..., min_rows=...) draws the rows.
-            * A draw should hold at least twice the channels of the larger term where the sequence has that many
-              tokens; the kernels clamp a row outside [0, S) to the sequence.
+            * None selects the default draw, sample_rows(seq_len, device, rank=rank), when grams and basis are absent.
+            * A caller's draw should hold at least twice the channels of the larger term where the sequence has that
+              many tokens, as the default draw does; the kernels clamp a row outside [0, S) to the sequence.
         grams: FP32 [2, B, H, 128, 128] on the input device. The matrices of Q and K, in that order, are read in
             place before trace normalization and must lie outside the workspace. A packed sequence can pass
             modality_grams(...). Mutually exclusive with rows and basis.
@@ -313,9 +312,10 @@ def prepare(
               only its valid keys, its output rows from n on are zero, and q, k and v from n on have no influence.
             * The kernels read the tensor in place, also in the attention (it must hold until then); nothing reads it
               on the host.
-            * The rows, [m] or [B, m] per batch element, are taken as given, and a row from n on stands for token
-              n - 1. A draw is therefore made within the valid tokens:
-              sample_rows(seq_len, device, tokens=mask, rate=..., min_rows=...) with the bool mask
+            * The default draw is mapped into each valid prefix (row r stands for token floor(r n / S)); rows of the
+              caller, [m] or [B, m] per batch element, are taken as given, and a row from n on stands for token n - 1.
+              A caller's draw is therefore made within the valid tokens:
+              sample_rows(seq_len, device, rank=rank, tokens=mask, rate=..., min_rows=...) with the bool mask
               [B, seq_len] of the valid prefixes, arange(seq_len) < valid_seq_lens[:, None]. Eager calls can reuse
               the draw for the same mask while its version counter matches. Inference tensors are sampled each time.
     """
@@ -364,10 +364,8 @@ def prepare(
         basis = _basis_tensors(basis, bases, shape, device)
     elif compensated:
         if rows is None:
-            raise ValueError(
-                f"rank {rank} has compensation channels and takes rows, grams or a basis"
-            )
-        if isinstance(rows, (tuple, list)):
+            rows_q = rows_k = sample_rows(shape[1], device, rank=rank)
+        elif isinstance(rows, (tuple, list)):
             if len(rows) != 2:
                 raise ValueError("rows must be one tensor or a pair (rows of Q, rows of K)")
             rows_q, rows_k = rows
@@ -380,7 +378,8 @@ def prepare(
         else:
             _check_rows("rows", rows, shape, device, lens is not None)
             rows_q = rows_k = rows
-    comp = Compensation(rank, bases, q_weight, rows_q, rows_k, basis, grams)
+    map_rows = rows_q is not None and rows is None and lens is not None
+    comp = Compensation(rank, bases, q_weight, rows_q, rows_k, map_rows, basis, grams)
     buffers = family.prepare(q, k, v, workspace, pv, lens, comp)
     if compensated and basis is None:
         basis = family.basis(buffers, pv, bases)

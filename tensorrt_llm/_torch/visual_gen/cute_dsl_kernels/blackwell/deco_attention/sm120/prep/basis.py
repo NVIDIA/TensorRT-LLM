@@ -129,8 +129,10 @@ def sampled_token(st, mat, sidx):
     * From the rows of that operand (st.rows_p, st.N of them); without lengths a row is clamped to the sequence.
     * With lengths (st.lens_p is their address) the batch element has st.nv valid tokens, and the rows mode of
       the operand decides (st.rows_mode holds it once per operand: that of q in bits 0..1, that of k in bits
-      2..3): 1 and 2, the caller's rows, shared by the batch [N] or per batch element [B, N], taken as given
-      below nv, and as the last valid token from nv on.
+      2..3):
+        - 0, the default draw over the padded sequence: row r stands for token floor(r nv / S).
+        - 1 and 2, the caller's rows, shared by the batch [N] or per batch element [B, N]: taken as given
+          below nv, and as the last valid token from nv on.
     """
     rows_p = of_side(Int64, st.rows_p, mat)
     if cutlass.const_expr(st.lens_p is None):
@@ -139,7 +141,9 @@ def sampled_token(st, mat, sidx):
     mode = of_side(Int32, (st.rows_mode & 3, st.rows_mode >> 2), mat)
     own = Int64(cutlass.select_(mode == 2, st.b * of_side(Int32, st.N, mat), Int32(0)))
     r = Int32(load_invariant(Uint32, rows_p + (own + Int64(sidx)) * 4))
-    return Uint32(cutlass.max(cutlass.min(r, st.nv - 1), Int32(0)))
+    mapped = Int32((Int64(r) * Int64(st.nv)) // Int64(st.S))
+    tok = Int32(cutlass.select_(mode == 0, mapped, cutlass.min(r, st.nv - 1)))
+    return Uint32(cutlass.max(tok, Int32(0)))
 
 
 @cute.jit

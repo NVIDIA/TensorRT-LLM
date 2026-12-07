@@ -105,44 +105,16 @@ def _backend(num_heads: int, recipe: DeCoQuantAttentionConfig) -> DeCoAttention:
     return attn
 
 
-# The sampling of the default recipe: the direct kernel calls of this file draw their rows with it.
-_SAMPLING = dict(
-    rate=DeCoQuantAttentionConfig().q_sample_rate,
-    min_rows=DeCoQuantAttentionConfig().min_sample_rows,
-)
-
-
-def _rows(seq_len: int, device: torch.device, tokens: torch.Tensor | None = None) -> torch.Tensor:
-    """The basis rows the backend draws under the default recipe, within the valid prefixes of
-    ``tokens`` ``[B, seq_len]`` when given."""
-    return deco_attention.sample_rows(
-        seq_len,
-        device,
-        tokens=tokens,
-        rate=_SAMPLING["rate"],
-        min_rows=max(min(_SAMPLING["min_rows"], seq_len), 1),
-        prefix=tokens is not None,
+def _kernel_recipe(v_dtype: str = "fp8", **overrides) -> DeCoQuantAttentionConfig:
+    """Match the standalone kernel's shared basis and unmasked draw for direct comparisons."""
+    rate = 1 / deco_attention.constants.SAMPLE_FRAC
+    rank = (overrides["q_channels"], overrides["k_channels"]) if "q_channels" in overrides else None
+    # The kernel's own minimum for the rank: its count for a sequence shorter than one sample.
+    min_rows = deco_attention.sample_count(0, rank)
+    settings = dict(
+        basis="shared", q_sample_rate=rate, k_sample_rate=rate, min_sample_rows=min_rows
     )
-
-
-def _prepare(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    workspace: torch.Tensor,
-    pv: str | None = None,
-    rank: int | tuple[int, int] | None = None,
-    **kwargs,
-):
-    """``prepare`` of the kernel package, with the rows of ``_rows`` for a compensated call that
-    passes neither rows, Grams nor a basis."""
-    if not kwargs.keys() & {"rows", "grams", "basis"} and rank not in (0, (0, 0)):
-        seq_len, lens = q.shape[1], kwargs.get("valid_seq_lens")
-        tokens = None
-        if lens is not None:
-            tokens = torch.arange(seq_len, device=q.device) < lens[:, None]
-        kwargs["rows"] = _rows(seq_len, q.device, tokens)
-    return deco_attention.prepare(q, k, v, workspace, pv, rank, **kwargs)
+    return DeCoQuantAttentionConfig(v_dtype=v_dtype, **(settings | overrides))
 
 
 def _random_qkv(
@@ -195,7 +167,7 @@ def _kernels(
         bases=kwargs.get("bases", "shared"),
     )
     workspace = torch.empty(num_bytes, dtype=torch.uint8, device=q.device)
-    operands = _prepare(q, k, v, workspace, v_dtype, **kwargs)
+    operands = deco_attention.prepare(q, k, v, workspace, v_dtype, **kwargs)
     return deco_attention.attention(operands, torch.empty_like(q))
 
 
@@ -498,8 +470,8 @@ def test_deco_temporary_inputs_require_pytorch_graph(require_deco_kernels) -> No
         )
 
     calls = (
-        lambda: deco_attention.sample_rows(seq_len, device, tokens=mask, **_SAMPLING),
-        lambda: deco_attention.sample_rows(0, device, **_SAMPLING),
+        lambda: deco_attention.sample_rows(seq_len, device, tokens=mask),
+        lambda: deco_attention.sample_rows(0, device),
         lambda: grams(q, tags),
         lambda: grams(empty, empty_tags),
         lambda: rank_zero.forward(q, q, q, key_padding_mask=integer_mask),
@@ -508,14 +480,14 @@ def test_deco_temporary_inputs_require_pytorch_graph(require_deco_kernels) -> No
     stream = torch.cuda.Stream(device=device)
     stream.wait_stream(torch.cuda.current_stream(device))
     with torch.cuda.stream(stream):
-        static = _rows(seq_len, device)
+        static = deco_attention.sample_rows(seq_len, device)
         for call in calls:
             call()
         stream.synchronize()
         mode = runtime.cudaStreamCaptureMode.cudaStreamCaptureModeThreadLocal
         CUASSERT(runtime.cudaStreamBeginCapture(stream.cuda_stream, mode))
         try:
-            assert _rows(seq_len, device) is static
+            assert deco_attention.sample_rows(seq_len, device) is static
             for call in calls:
                 with pytest.raises(RuntimeError, match="torch.cuda.CUDAGraph"):
                     call()
@@ -574,7 +546,7 @@ def test_deco_mask_holes_follow_the_valid_prefix(
     assert torch.equal(captured, expected)
 
     # Standalone callers may instead select the actual bits. The same tensor caches both draws.
-    sample_args = dict(tokens=holes, **_SAMPLING)
+    sample_args = dict(tokens=holes, min_rows=1024)
     raw = deco_attention.sample_rows(seq_len, device, **sample_args)
     compact = deco_attention.sample_rows(seq_len, device, **sample_args, prefix=True)
     assert deco_attention.sample_rows(seq_len, device, **sample_args) is raw
@@ -597,6 +569,7 @@ def test_deco_zero_rank_skips_sampling(
         pytest.fail("a zero-rank attention must not draw basis rows")
 
     monkeypatch.setattr(deco_attention, "sample_rows", unexpected_draw)
+    monkeypatch.setattr(deco_attention.api, "sample_rows", unexpected_draw)
     monkeypatch.setattr(deco_attention, "modality_grams", unexpected_draw)
     eager = attn.forward(q, k, v, token_tags=tags, key_padding_mask=mask)
     rows, lengths, grams = kernel_inputs[-1]
@@ -744,7 +717,7 @@ def test_deco_compensation_follows_the_shared_directions(
     ],
 )
 def test_deco_compensation_fields_follow_the_scores(
-    require_deco_kernels, deco_recipe, v_dtype: str, rank: tuple[int, int], bases: str
+    require_deco_kernels, v_dtype: str, rank: tuple[int, int], bases: str
 ) -> None:
     """One-sided and unequal compensation splits reach the kernels and follow the SDPA reference."""
     device = require_deco_kernels(v_dtype)
@@ -752,12 +725,12 @@ def test_deco_compensation_fields_follow_the_scores(
         pytest.skip(f"{sum(rank)} compensation channels have no kernel on this GPU.")
     num_heads = 2
     q, k, v = _random_qkv(1, 1024, num_heads, device, q_scale=4.0)
-    recipe = deco_recipe(v_dtype, q_channels=rank[0], k_channels=rank[1], basis=bases)
+    recipe = _kernel_recipe(v_dtype, q_channels=rank[0], k_channels=rank[1], basis=bases)
     out = _backend(num_heads, recipe).forward(q, k, v)
 
     _assert_follows_the_scores(out, q, k, v)
     assert torch.equal(out, _kernels(q, k, v, v_dtype, rank=rank, bases=bases))
-    assert not torch.equal(out, _backend(num_heads, deco_recipe(v_dtype)).forward(q, k, v))
+    assert not torch.equal(out, _backend(num_heads, _kernel_recipe(v_dtype)).forward(q, k, v))
 
 
 def test_deco_sample_rates_and_minimum_set_the_basis_rows(
@@ -772,10 +745,11 @@ def test_deco_sample_rates_and_minimum_set_the_basis_rows(
     batch_size, seq_len, num_heads = 2, 4096, 2
     q, k, v = _random_qkv(batch_size, seq_len, num_heads, device, q_scale=4.0)
 
+    _backend(num_heads, _kernel_recipe()).forward(q, k, v)
+    torch.testing.assert_close(kernel_inputs[-1][0], deco_attention.sample_rows(seq_len, device))
     _backend(num_heads, deco_recipe()).forward(q, k, v)
     default_rows = kernel_inputs[-1][0]
     assert isinstance(default_rows, torch.Tensor) and default_rows.shape == (1024,)
-    torch.testing.assert_close(default_rows, _rows(seq_len, device))
     equal_rates = deco_recipe(q_sample_rate=1 / 32, k_sample_rate=1 / 32, min_sample_rows=64)
     _backend(num_heads, equal_rates).forward(q, k, v)
     equal_rows = kernel_inputs[-1][0]
@@ -922,7 +896,7 @@ def test_deco_basis_spans_the_leading_eigenspace(
     workspace = torch.empty(num_bytes, dtype=torch.uint8, device=device)
     rounds = torch.arange(3 * HEAD_DIM, dtype=torch.int32, device=device)
     for rows in (rounds, rounds % 5):
-        operands = _prepare(q, k, v, workspace, "fp8", rank, rows=rows, bases=bases)
+        operands = deco_attention.prepare(q, k, v, workspace, "fp8", rank, rows=rows, bases=bases)
         basis = operands.basis if isinstance(operands.basis, tuple) else (operands.basis,)
         share_gap, deviation = _basis_gaps(q, k, rows, basis, terms)
         assert share_gap <= 1e-5 and deviation <= 1e-5, (share_gap, deviation)
@@ -942,15 +916,15 @@ def test_deco_large_caller_draw_follows_the_scores(require_deco_kernels) -> None
     q[:, perm[513]] *= 16  # the row only the second draw samples weighs on the basis
     size = deco_attention.workspace_size(1, seq_len, 2, device, "fp8")
     workspace = torch.empty(size, device=device, dtype=torch.uint8)
-    first = _prepare(q, k, v, workspace, "fp8", rows=rows)
+    first = deco_attention.prepare(q, k, v, workspace, "fp8", rows=rows)
     assert isinstance(first.basis, torch.Tensor)
     saved_basis = first.basis.clone()
     out = deco_attention.attention(first, torch.empty_like(q))
-    second = _prepare(q, k, v, workspace, "fp8", rows=other)
+    second = deco_attention.prepare(q, k, v, workspace, "fp8", rows=other)
     out_other = deco_attention.attention(second, torch.empty_like(q))
     _assert_follows_the_scores(out, q, k, v)
     assert not torch.equal(out, out_other)
-    reused = _prepare(q, k, v, workspace, "fp8", basis=saved_basis)
+    reused = deco_attention.prepare(q, k, v, workspace, "fp8", basis=saved_basis)
     assert torch.equal(deco_attention.attention(reused, torch.empty_like(q)), out)
 
 
@@ -969,7 +943,7 @@ def _run_on_two_streams(device: torch.device, shape: tuple[int, int, int]) -> No
     for round_outs in outs:
         for stream, (q, k, v), workspace, out in zip(streams, calls, workspaces, round_outs):
             with torch.cuda.stream(stream):
-                deco_attention.attention(_prepare(q, k, v, workspace, "fp8"), out)
+                deco_attention.attention(deco_attention.prepare(q, k, v, workspace, "fp8"), out)
     torch.cuda.synchronize(device)
     for round_outs in outs:
         for out, want in zip(round_outs, expected):
@@ -1038,33 +1012,32 @@ def test_deco_kernel_api_host_checks(
     out = backing[128:].view(shape)
     num_bytes = deco_attention.workspace_size(*shape[:3], device, "fp8")
     workspace = torch.empty(num_bytes, dtype=torch.uint8, device=device)
-    assert torch.equal(deco_attention.attention(_prepare(q, k, v, workspace, "fp8"), out), expected)
+    assert torch.equal(
+        deco_attention.attention(deco_attention.prepare(q, k, v, workspace, "fp8"), out), expected
+    )
 
     attn = _backend(shape[2], deco_recipe())
     for offset in (1, 8):
         misaligned = backing[offset : offset + q.numel()].view(shape)
         assert misaligned.is_contiguous()
         with pytest.raises(ValueError, match="aligned"):
-            _prepare(misaligned, k, v, workspace, "fp8")
+            deco_attention.prepare(misaligned, k, v, workspace, "fp8")
         with pytest.raises(ValueError, match="aligned"):
-            deco_attention.attention(_prepare(q, k, v, workspace, "fp8"), misaligned)
+            deco_attention.attention(deco_attention.prepare(q, k, v, workspace, "fp8"), misaligned)
         # The backend copies such a view before the kernels.
         misaligned.copy_(q)
         assert torch.equal(attn.forward(misaligned, k, v), attn.forward(q, k, v))
     with pytest.raises(ValueError, match="empty dimension"):
-        _prepare(q[:, :0], k[:, :0], v[:, :0], workspace, "fp8")
+        deco_attention.prepare(q[:, :0], k[:, :0], v[:, :0], workspace, "fp8")
     # rows and valid_seq_lens are read through descriptors that assume 16-byte addresses: a view at an offset
     # of one element is rejected, not misread.
     ints = torch.zeros(9, dtype=torch.int32, device=device)
     lens = ints[1:2].fill_(shape[1])
     rows = ints[1:9].copy_(torch.arange(8, dtype=torch.int32, device=device))
     with pytest.raises(ValueError, match="aligned"):
-        _prepare(q, k, v, workspace, "fp8", valid_seq_lens=lens)
+        deco_attention.prepare(q, k, v, workspace, "fp8", valid_seq_lens=lens)
     with pytest.raises(ValueError, match="aligned"):
-        _prepare(q, k, v, workspace, "fp8", rows=rows)
-    # A compensated call names what its bases come from.
-    with pytest.raises(ValueError, match="takes rows, grams or a basis"):
-        deco_attention.prepare(q, k, v, workspace, "fp8")
+        deco_attention.prepare(q, k, v, workspace, "fp8", rows=rows)
     # The two input Grams require active compensation and their own FP32 layout, away from the workspace.
     grams = torch.empty((2, 1, shape[2], HEAD_DIM, HEAD_DIM), dtype=torch.float32, device=device)
     gram_workspace = torch.empty(
@@ -1083,7 +1056,7 @@ def test_deco_kernel_api_host_checks(
         (dict(grams=inside), "overlaps the preparation workspace"),
     ):
         with pytest.raises(ValueError, match=message):
-            _prepare(q, k, v, gram_workspace, "fp8", **kwargs)
+            deco_attention.prepare(q, k, v, gram_workspace, "fp8", **kwargs)
 
     # The rotation matrix is built on the CPU whatever the default device is, and the SM count of
     # "cuda" is that of the current device, not a value cached under the string.
@@ -1133,9 +1106,9 @@ def test_deco_reads_the_slices_of_a_fused_projection(
     workspace = torch.empty(num_bytes, dtype=torch.uint8, device=device)
     channels_outer = torch.empty((batch_size, 128, num_heads, seq_len), device=device).bfloat16()
     with pytest.raises(ValueError, match="fused projection"):
-        _prepare(q, k, channels_outer.permute(0, 3, 2, 1), workspace, v_dtype)
+        deco_attention.prepare(q, k, channels_outer.permute(0, 3, 2, 1), workspace, v_dtype)
     with pytest.raises(ValueError, match="contiguous"):
-        deco_attention.attention(_prepare(q, k, v, workspace, v_dtype), q)
+        deco_attention.attention(deco_attention.prepare(q, k, v, workspace, v_dtype), q)
 
     if deco_attention.min_seq_len(v_dtype) == 1:
         # A contiguous [B, 1, H, D] view can have an arbitrary sequence stride. A third row
@@ -1313,13 +1286,13 @@ def test_deco_standalone_sample_rows_cpu(monkeypatch: pytest.MonkeyPatch) -> Non
         pytest.fail("CPU sampling tried to discover a CUDA kernel family")
 
     monkeypatch.setattr(deco_attention.inputs.target, "family", no_target)
-    rows = deco_attention.sample_rows(4, "cpu", rate=1 / 64, min_rows=3)
+    rows = deco_attention.sample_rows(4, "cpu", rank=32, min_rows=3)
     order = torch.randperm(4, generator=torch.Generator("cpu").manual_seed(0))
     assert torch.equal(rows, order[:3].int())
 
     mask = torch.empty(2, 0, dtype=torch.bool)
     for extra, shape in (({}, (0,)), ({"tokens": mask}, (2, 3))):
-        rows = deco_attention.sample_rows(0, "cpu", rate=1 / 64, min_rows=3, **extra)
+        rows = deco_attention.sample_rows(0, "cpu", rank=32, min_rows=3, **extra)
         assert rows.device.type == "cpu" and rows.dtype == torch.int32
         assert torch.equal(rows, torch.zeros(shape, dtype=torch.int32))
 
@@ -1329,8 +1302,8 @@ def test_deco_standalone_sample_rows(require_deco_kernels) -> None:
     device = require_deco_kernels()
     batch_size, seq_len, num_heads = 1, 4096, 2
     q, k, v = _random_qkv(batch_size, seq_len, num_heads, device, q_scale=4.0)
-    num_rows = deco_attention.sample_count(seq_len, **_SAMPLING)
-    rows = _rows(seq_len, device)
+    num_rows = deco_attention.sample_count(seq_len)
+    rows = deco_attention.sample_rows(seq_len, device)
     assert rows.unique().numel() == num_rows
 
     # The preparation takes a draw of fewer rows than twice its rank and rejects an empty one.
@@ -1351,7 +1324,7 @@ def test_deco_standalone_sample_rows(require_deco_kernels) -> None:
     positions = torch.arange(seq_len, device=device)[None]
     for num_tokens in (3500, 50, 0):
         key_padding_mask = positions < num_tokens
-        rows = deco_attention.sample_rows(seq_len, device, tokens=key_padding_mask, **_SAMPLING)
+        rows = deco_attention.sample_rows(seq_len, device, tokens=key_padding_mask)
         assert rows.shape == (batch_size, num_rows)
         assert int(rows.max()) < max(num_tokens, 1)
         assert rows.unique().numel() == max(min(num_rows, num_tokens), 1)
@@ -1359,7 +1332,7 @@ def test_deco_standalone_sample_rows(require_deco_kernels) -> None:
 
 @pytest.mark.parametrize("v_dtype", V_DTYPES)
 def test_deco_prefix_mask_attends_the_prefix(
-    require_deco_kernels, deco_recipe, kernel_inputs: list, v_dtype: str
+    require_deco_kernels, kernel_inputs: list, v_dtype: str
 ) -> None:
     """The tokens of a sample are its first rows and the rows after them padding: the tokens
     attend their own keys only, whatever the padding holds, and the padded rows come back zero.
@@ -1367,12 +1340,13 @@ def test_deco_prefix_mask_attends_the_prefix(
     device = require_deco_kernels(v_dtype)
     batch_size, seq_len, num_tokens, num_heads = 2, 1024, 700, 3
     q, k, v = _random_qkv(batch_size, seq_len, num_heads, device, q_scale=4.0)
-    attn = _backend(num_heads, deco_recipe(v_dtype))
+    attn = _backend(num_heads, _kernel_recipe(v_dtype))
 
     positions = torch.arange(seq_len, device=device).expand(batch_size, -1)
     prefix_mask = positions < num_tokens
     expected = attn.forward(q, k, v, key_padding_mask=prefix_mask)
-    torch.testing.assert_close(kernel_inputs[-1][0], _rows(seq_len, device, prefix_mask))
+    rows = deco_attention.sample_rows(seq_len, device, tokens=prefix_mask, prefix=True)
+    torch.testing.assert_close(kernel_inputs[-1][0], rows)
 
     assert expected.shape == q.shape and expected.dtype == torch.bfloat16
     assert not expected[:, num_tokens:].any()
@@ -1403,9 +1377,11 @@ def test_deco_prefix_mask_attends_the_prefix(
         assert torch.equal(out[:, :num_tokens], prefix)
         assert not out[:, num_tokens:].any()
 
-    # A standalone call with lengths zeroes a sample without tokens and the padding of the other.
+    # Standalone prepare maps its implicit draw from the padded sequence into each prefix.
     lens = torch.tensor([0, num_tokens], dtype=torch.int32, device=device)
+    mapped = deco_attention.sample_rows(seq_len, device) * lens[:, None] // seq_len
     out = _kernels(q, k, v, v_dtype, valid_seq_lens=lens)
+    assert torch.equal(out, _kernels(q, k, v, v_dtype, rows=mapped, valid_seq_lens=lens))
     assert not out[0].any()
     assert not out[1, num_tokens:].any()
 
@@ -1424,8 +1400,10 @@ def test_deco_skipped_tile_leaves_zero_scales(require_deco_kernels, v_dtype: str
     workspace = torch.empty(num_bytes, dtype=torch.uint8, device=device)
     lens = torch.tensor([128], dtype=torch.int32, device=device)
 
-    deco_attention.attention(_prepare(q, k, v, workspace, v_dtype), torch.empty_like(q))
-    operands = _prepare(q, k, v, workspace, v_dtype, valid_seq_lens=lens)
+    deco_attention.attention(
+        deco_attention.prepare(q, k, v, workspace, v_dtype), torch.empty_like(q)
+    )
+    operands = deco_attention.prepare(q, k, v, workspace, v_dtype, valid_seq_lens=lens)
     out = deco_attention.attention(operands, torch.empty_like(q))
 
     prov = operands.buffers["prov"].reshape(-1).view(torch.uint8)
@@ -1484,8 +1462,8 @@ def test_deco_sm120_fp8_takes_at_least_one_key_tile(require_deco_kernels) -> Non
     num_bytes = deco_attention.workspace_size(1, 127, num_heads, device, "nvfp4")
     workspace = torch.empty(num_bytes, dtype=torch.uint8, device=device)
     with pytest.raises(ValueError, match="at least 128 tokens"):
-        _prepare(q, k, v, workspace)
-    operands = _prepare(q, k, v, workspace, "nvfp4")
+        deco_attention.prepare(q, k, v, workspace)
+    operands = deco_attention.prepare(q, k, v, workspace, "nvfp4")
     assert operands.pv == "nvfp4"
 
 
@@ -1500,7 +1478,7 @@ def test_deco_rescale_threshold_on_rising_scores(require_deco_kernels, v_dtype: 
     ref = _sdpa(q, k, v)
     size = deco_attention.workspace_size(batch, seq_len, heads, device, v_dtype)
     workspace = torch.empty(size, dtype=torch.uint8, device=device)
-    operands = _prepare(q, k, v, workspace, v_dtype)
+    operands = deco_attention.prepare(q, k, v, workspace, v_dtype)
     default = deco_attention.attention(operands, torch.empty_like(q))
     changed = False
     for threshold in deco_attention.rescale_thresholds(v_dtype)[1:]:
@@ -1528,7 +1506,7 @@ def test_deco_sm120_nvfp4_split_units_merge_a_padded_half(require_deco_kernels) 
     workspace = torch.empty(num_bytes, dtype=torch.uint8, device=device)
 
     def run() -> torch.Tensor:
-        operands = _prepare(q, k, v, workspace, "nvfp4", valid_seq_lens=lens)
+        operands = deco_attention.prepare(q, k, v, workspace, "nvfp4", valid_seq_lens=lens)
         return deco_attention.attention(operands, torch.empty_like(q))
 
     out = run()
@@ -1739,7 +1717,7 @@ def test_deco_tagged_bases_against_fp64_grams(
         torch.testing.assert_close(grams.double(), expected, rtol=2e-5, atol=2e-6)
         assert not out[~mask].any() and torch.isfinite(out).all()
 
-        operands = _prepare(
+        operands = deco_attention.prepare(
             q, k, v, workspace, "fp8", rank, grams=grams, valid_seq_lens=valid_lengths, bases=bases
         )
         assert torch.equal(out, deco_attention.attention(operands, torch.empty_like(q)))
@@ -1835,4 +1813,4 @@ def test_deco_cuda_graph(require_deco_kernels, v_dtype: str) -> None:
     workspace = torch.empty(num_bytes, dtype=torch.uint8, device=device)
     with pytest.raises(RuntimeError, match="eagerly once before capturing"):
         with torch.cuda.graph(torch.cuda.CUDAGraph()):
-            _prepare(*unseen, workspace, v_dtype)
+            deco_attention.prepare(*unseen, workspace, v_dtype)

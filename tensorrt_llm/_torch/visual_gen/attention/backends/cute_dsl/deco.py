@@ -232,7 +232,7 @@ class DeCoAttention(AttentionBackend):
         seq_len = q.shape[1]
         min_rows = min(config.min_sample_rows, seq_len)
         q_budget, k_budget = (
-            min(seq_len, kernels.sample_count(seq_len, rate, min_rows))
+            min(seq_len, kernels.sample_count(seq_len, self._rank, rate, min_rows))
             for rate in (config.q_sample_rate, config.k_sample_rate)
         )
         if token_tags is not None:
@@ -253,6 +253,7 @@ class DeCoAttention(AttentionBackend):
             return kernels.sample_rows(
                 seq_len,
                 q.device,
+                rank=self._rank,
                 tokens=mask,
                 rate=rate,
                 min_rows=min_rows,

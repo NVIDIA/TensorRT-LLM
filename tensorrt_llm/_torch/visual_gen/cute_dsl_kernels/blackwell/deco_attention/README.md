@@ -36,10 +36,9 @@ q, k, v = (torch.randn(1, 4096, 8, 128, dtype=torch.bfloat16, device="cuda") for
 size = workspace_size(batch=1, seq_len=4096, heads=8)       # FP8 PV and the GPU's default ranks
 workspace = torch.empty(size, dtype=torch.uint8, device="cuda")
 out = torch.empty_like(q)
-rows = sample_rows(4096, q.device, rate=1 / 64, min_rows=1024)   # the tokens that estimate the bases
 
-operands = prepare(q, k, v, workspace, rows=rows)     # contiguous BF16 [B, S, H, 128] in
-attention(operands, out)                              # BF16 [B, S, H, 128] out
+operands = prepare(q, k, v, workspace)     # contiguous BF16 [B, S, H, 128] in
+attention(operands, out)                   # BF16 [B, S, H, 128] out
 ```
 
 | Function | Result |
@@ -52,8 +51,8 @@ attention(operands, out)                              # BF16 [B, S, H, 128] out
 | `workspace_size(batch, seq_len, heads, device, pv, rank, *, bases)` | The bytes of workspace of a call, a small multiple of the bytes of `q`. |
 | `prepare(q, k, v, workspace, pv, rank, rows, valid_seq_lens, *, bases, grams, basis)` | The operands of the attention, views into the workspace that hold until it is written again. |
 | `attention(operands, out, *, rescale_threshold)` | `out`, written by the attention kernel. |
-| `sample_count(s, rate, min_rows)` | Requested row count for a sequence of length `s`, including the sampling floor. It can exceed `s` for short sequences. |
-| `sample_rows(seq_len, device, tokens, *, rate, min_rows, prefix)` | Basis row indices for `prepare`. With `prefix=True`, each mask describes a valid prefix by its token count. |
+| `sample_count(s, rank=None, rate=None, min_rows=None)` | Requested row count for a sequence of length `s`, including the sampling floor. It can exceed `s` for short sequences. |
+| `sample_rows(seq_len, device, rank, tokens, *, rate, min_rows, prefix)` | Basis row indices for `prepare`. With `prefix=True`, each mask describes a valid prefix by its token count. |
 | `modality_grams(q, k, token_tags, tokens, *, q_rows, k_rows, visual_weight)` | FP32 Q and K Gram matrices with the caller's modality weights, ready for `prepare(..., grams=...)`. |
 
 `workspace_size` and `prepare` raise `ValueError` for a PV format or a rank that the GPU does not offer, for an
@@ -92,7 +91,7 @@ with `rows` and `basis`. A pair (`rank`, `rows`, `basis`) is a tuple or a list o
 ```python
 graph = torch.cuda.CUDAGraph()
 with torch.cuda.graph(graph):
-    attention(prepare(q, k, v, workspace, rows=rows), out)
+    attention(prepare(q, k, v, workspace), out)
 graph.replay()     # after writing new data into q, k, v
 ```
 
@@ -102,7 +101,7 @@ graph.replay()     # after writing new data into q, k, v
 rank = (48, 16)
 size = workspace_size(batch=1, seq_len=4096, heads=8, rank=rank, bases="separate")
 separate_workspace = torch.empty(size, dtype=torch.uint8, device=q.device)
-operands = prepare(q, k, v, separate_workspace, rank=rank, rows=rows, bases="separate")
+operands = prepare(q, k, v, separate_workspace, rank=rank, bases="separate")
 attention(operands, out, rescale_threshold=2.0)
 ```
 
@@ -122,15 +121,15 @@ attention(operands, out, rescale_threshold=2.0)
 - **Basis rows.** `rows` are the int32 indices of the tokens the Gram matrices are estimated on, a one-dimensional
   tensor on the device of `q` at a 16-byte aligned address (as every allocation is). A pair `(rows_q, rows_k)`
   gives Gq and Gk rows of their own. Both tensors must be one-dimensional, or both must use the
-  per-sample form `[B, m]` with `valid_seq_lens`. Their sample counts can differ. A rank with
-  compensation channels takes `rows`, `grams` or a `basis`. `sample_rows(seq_len, rate=1 / 64, min_rows=1024)`
-  draws `rate` of the tokens and at least `min_rows`; a draw should hold at least twice the channels of the
-  larger term. The draws of one length are nested, a smaller one
+  per-sample form `[B, m]` with `valid_seq_lens`. Their sample counts can differ. The default,
+  `sample_rows(seq_len, rank=rank)`, holds 1/256 of the tokens and
+  at least twice the channels of the larger term (never fewer than 64). `rate` and `min_rows` change both:
+  `sample_rows(seq_len, rank=rank, rate=1 / 64, min_rows=256)`; the draws of one length are nested, a smaller one
   being the start of a larger one. With `tokens` (bool `[B, seq_len]`, true for a token),
   every batch element gets the draw of its own tokens, `[B, m]`. The draw visits valid
   tokens in the same permutation order as the unmasked draw. Eager calls can reuse the last two draws when the
   supplied mask has a matching identity and version counter. Inference tensors have no version counter,
-  so each call samples them again. An empty draw is rejected. A
+  so each call samples them again. A draw may hold fewer rows than the default. An empty one is rejected. A
   Gram matrix is summed in parts (`GRAM_PART_ROWS` rows, per family), so that a basis of many rows, up to every
   token, is as accurate as one of few.
 - **Packed modalities.** Pass the result of `modality_grams` to `prepare(..., grams=...)`. Supply
@@ -161,10 +160,7 @@ attention(operands, out, rescale_threshold=2.0)
 
 ```python
 lens = torch.tensor([3000], dtype=torch.int32, device="cuda")     # one valid prefix length per batch element
-seq_len = q.shape[1]
-tokens = torch.arange(seq_len, device=q.device)[None] < lens[:, None]   # bool [B, seq_len]
-rows = sample_rows(seq_len, q.device, tokens=tokens, rate=1 / 64, min_rows=1024)   # int32 [B, m]
-attention(prepare(q, k, v, workspace, rows=rows, valid_seq_lens=lens), out)
+attention(prepare(q, k, v, workspace, valid_seq_lens=lens), out)
 ```
 
 `valid_seq_lens` is an int32 tensor [B] on the device of `q` at a 16-byte aligned address: batch element b holds
@@ -176,8 +172,16 @@ tokens on its first n = clamp(valid_seq_lens[b], 0, S) positions and padding aft
 - **Lifetime.** The kernels read the tensor in place, in `prepare` and in `attention`, so it must hold until
   `attention` has run. A CUDA graph captured with a lengths tensor holds its address: the caller writes other
   lengths into the same tensor before a replay. A graph captured without lengths takes none later.
-- **Basis rows.** `rows` are taken as given, one-dimensional for every batch element or [B, m] per batch element;
-  a row from n on stands for token n - 1. A draw is therefore made within the valid tokens, as above.
+- **Basis rows.** The default draw is mapped into each valid prefix. `rows` given by the caller are taken as given,
+  one-dimensional for every batch element or [B, m] per batch element; a row from n on stands for token n - 1. A
+  draw of another rate or minimum, or a second row set, is therefore made within the valid tokens:
+
+```python
+seq_len = q.shape[1]
+tokens = torch.arange(seq_len, device=q.device)[None] < lens[:, None]   # bool [B, seq_len]
+rows = sample_rows(seq_len, q.device, tokens=tokens, rate=1 / 64, min_rows=256)   # int32 [B, m]
+attention(prepare(q, k, v, workspace, rows=rows, valid_seq_lens=lens), out)
+```
 
 ## Method
 

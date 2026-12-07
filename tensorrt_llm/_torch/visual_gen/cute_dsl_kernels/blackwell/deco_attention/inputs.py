@@ -28,7 +28,7 @@ import triton
 import triton.language as tl
 
 from . import target
-from .constants import HEAD_DIM, QK_BLOCK
+from .constants import HEAD_DIM, MIN_SAMPLE_ROWS, QK_BLOCK, SAMPLE_FRAC
 from .runtime import Basis, not_under_capture
 
 # Key of a position that a draw of given tokens does not take, above every priority.
@@ -50,8 +50,10 @@ class Compensation(NamedTuple):
                   basis of the other operand)
     gram_weight   internal Q contribution for the eigensolver, as determined by the rank and basis kind
     rows_q, rows_k    int32 [m] or [B, m]: the tokens that the Gram matrices of Q and of K are taken over, the same
-                  tensor when one set serves both, taken as given (with valid lengths a row at or past a length
-                  stands for the last valid token); None with caller-supplied grams or basis, or zero channels
+                  tensor when one set serves both; None with caller-supplied grams or basis, or zero channels
+    map_rows      with valid lengths: the rows are the default draw over the padded sequence, which the eigensolver
+                  maps into each valid prefix (row r stands for token floor(r n / S) of n valid tokens); otherwise
+                  they are taken as given (a row at or past a length stands for the last valid token)
     basis         None, or the caller's basis, which the kernels read in place: no eigensolver runs and the rows are
                   not read
     grams         None, or contiguous FP32 [2, B, H, 128, 128] containing the unnormalized Gq and Gk
@@ -62,6 +64,7 @@ class Compensation(NamedTuple):
     gram_weight: float
     rows_q: torch.Tensor | None
     rows_k: torch.Tensor | None
+    map_rows: bool
     basis: Basis | None
     grams: torch.Tensor | None = None
 
@@ -74,7 +77,10 @@ def rank_pair(rank: int | tuple[int, int] | list[int] | None) -> tuple[int, int]
     if rank is None:
         default = target.default_rank()
         return default, default
-    limit = target.family().max_comp_channels()
+    return _explicit_rank(rank, target.family().max_comp_channels())
+
+
+def _explicit_rank(rank: int | tuple[int, int] | list[int], limit: int | None) -> tuple[int, int]:
     r_q = r_k = None
     if type(rank) is int:
         r_q = r_k = rank
@@ -87,26 +93,45 @@ def rank_pair(rank: int | tuple[int, int] | list[int] | None) -> tuple[int, int]
         or r_k < 0
         or r_q % QK_BLOCK
         or r_k % QK_BLOCK
-        or r_q + r_k > limit
+        or (limit is not None and r_q + r_k > limit)
     ):
+        rule = f"an int or a pair of ints, multiples of {QK_BLOCK} from 0 up"
+        if limit is None:
+            raise ValueError(f"invalid rank {rank!r}: {rule}")
         raise ValueError(
-            f"rank {rank!r} is not offered on {target.arch()}: an int or a pair of ints, multiples of "
-            f"{QK_BLOCK} from 0 up, r_q + r_k at most {limit}"
+            f"rank {rank!r} is not offered on {target.arch()}: {rule}, r_q + r_k at most {limit}"
         )
     return r_q, r_k
 
 
-def sample_count(s: int, rate: float, min_rows: int) -> int:
+def sample_count(
+    s: int,
+    rank: int | tuple[int, int] | list[int] | None = None,
+    rate: float | None = None,
+    min_rows: int | None = None,
+) -> int:
     """Return the number of sampled tokens of a sequence of s tokens: floor(s rate), at least min_rows.
 
-    * rate: a fraction of the tokens in (0, 1], a float (or the int 1).
-    * min_rows: an int from 1 up.
+    * rank: a rank argument (rank_pair), checked whatever the other arguments.
+    * rate: None is 1 / SAMPLE_FRAC; a fraction of the tokens in (0, 1], a float (or the int 1).
+    * min_rows: None is twice the channels of the larger compensation term of the rank, at least MIN_SAMPLE_ROWS; an
+      int from 1 up.
     """
-    if type(rate) not in (float, int) or not 0.0 < rate <= 1.0:
+    return _sample_count(s, rank_pair(rank), rate, min_rows)
+
+
+def _sample_count(s: int, pair: tuple[int, int], rate: float | None, min_rows: int | None) -> int:
+    if rate is None:
+        rows = s // SAMPLE_FRAC
+    elif type(rate) not in (float, int) or not 0.0 < rate <= 1.0:
         raise ValueError(f"rate must be a fraction of the tokens in (0, 1], got {rate!r}")
-    if type(min_rows) is not int or min_rows < 1:
+    else:
+        rows = int(s * rate)
+    if min_rows is None:
+        min_rows = max(2 * max(pair), MIN_SAMPLE_ROWS)
+    elif type(min_rows) is not int or min_rows < 1:
         raise ValueError(f"min_rows must be an int from 1 up, got {min_rows!r}")
-    return max(int(s * rate), min_rows)
+    return max(rows, min_rows)
 
 
 def _indexed(device: torch.device | str) -> torch.device:
@@ -165,29 +190,36 @@ def _tags_and_priorities(
 def sample_rows(
     s: int,
     device: torch.device | str = "cuda",
+    rank: int | tuple[int, int] | list[int] | None = None,
     tokens: torch.Tensor | None = None,
     *,
-    rate: float,
-    min_rows: int,
+    rate: float | None = None,
+    min_rows: int | None = None,
     prefix: bool = False,
 ) -> torch.Tensor:
     """Return the draw of the tokens that estimate a compensation basis: int32 indices, for
-    m = sample_count(s, rate, min_rows) [min(m, s)] without `tokens`, [B, m] with them.
+    m = sample_count(s, rank, rate, min_rows) [min(m, s)] of the default draw, [B, m] with `tokens`.
 
-    * Without tokens: the first min(m, s) tokens of a permutation from a CUDA generator seeded 0, built once per
-      length, m and device: the same tokens every call, and the draw of a smaller m is the start of a larger one's.
+    * Default draw (no tokens): the first min(m, s) tokens of a permutation from a CUDA generator seeded 0, built
+      once per length, m and device: the same tokens every call, and the draw of a smaller m is the start of a
+      larger one's.
     * tokens (bool tensor [B, s]): True where a batch element holds a token. The draw takes the valid tokens in the
-      order of that permutation and repeats them if needed; a sample without tokens gets row 0.
+      order of the default permutation and repeats them if needed; a sample without tokens gets row 0.
       With prefix=True, use the first n positions of each sample, where n is the number of True entries in its
       mask. This follows the kernels' valid prefix lengths and lets repeated calls reuse the original mask's draw.
     * A draw with tokens runs on the device and reads nothing back to the host: a torch.cuda.CUDAGraph can capture
       it. Outside a capture the last _KEPT_DRAWS are reused when the mask has a version counter and its identity and
       version match. Inference tensors have no version counter and are sampled again.
-    * The rows may be shared with later calls; clone them before writing.
+    * The rows may be shared with later calls; clone them before writing. A CPU draw uses the requested channels
+      or the minimum sampling floor with no rank, independent of GPU architecture.
     """
     device = _indexed(device)
     graph = _capture_graph(device) if s == 0 or tokens is not None else None
-    m = sample_count(s, rate, min_rows)
+    if device.type == "cpu":
+        pair = (0, 0) if rank is None else _explicit_rank(rank, None)
+        m = _sample_count(s, pair, rate, min_rows)
+    else:
+        m = sample_count(s, rank, rate, min_rows)
     if tokens is not None and (
         tokens.dtype != torch.bool or tokens.dim() != 2 or tokens.shape[1] != s
     ):
@@ -263,7 +295,7 @@ def _permutation(s: int, device: torch.device) -> torch.Tensor:
 def _permutation_ranks(
     s: int, device: torch.device
 ) -> tuple[torch.Tensor, torch.cuda.Event | None]:
-    """Rank each token by its position in the seeded permutation. All masked sample sizes of one length share it."""
+    """Rank each token by its position in the default permutation. All masked sample sizes of one length share it."""
     not_under_capture(device, f"permutation ranks of sequence length {s}")
     order = _permutation(s, device)
     ranks = torch.empty(s, device=device, dtype=torch.int32)
@@ -276,7 +308,7 @@ def _permutation_ranks(
 def _sample_rows(
     s: int, device: torch.device, m: int
 ) -> tuple[torch.Tensor, torch.cuda.Event | None]:
-    """Return the cached unmasked draw of m rows and the event of its completion on the stream that drew it, which the
+    """Return the cached default draw of m rows and the event of its completion on the stream that drew it, which the
     streams of later callers wait on."""
     not_under_capture(device, f"sampled rows of sequence length {s}")
     rows = _permutation(s, device)[:m].to(torch.int32).contiguous()
