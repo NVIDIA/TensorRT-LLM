@@ -41,7 +41,7 @@ def jit_package(tmp_path, monkeypatch):
     for relative in ("cutlass/include/cutlass", "cutlass/tools/util/include"):
         (package / relative).mkdir(parents=True)
     (package / "cutlass/include/cutlass/version.h").write_text(
-        "#define CUTLASS_MAJOR 4\n#define CUTLASS_MINOR 4\n#define CUTLASS_PATCH 2\n"
+        "#define CUTLASS_MAJOR 4\n#define CUTLASS_MINOR 8\n#define CUTLASS_PATCH 0\n"
     )
     (package / "cutlass/tools/util/include/util.h").write_text("test-util\n")
 

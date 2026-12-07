@@ -239,7 +239,7 @@ def test_installed_package_builder_loader_round_trip(tmp_path, monkeypatch):
     headers = package / "cutlass/include/cutlass"
     headers.mkdir(parents=True)
     (headers / "version.h").write_text(
-        "#define CUTLASS_MAJOR 4\n#define CUTLASS_MINOR 4\n#define CUTLASS_PATCH 2\n"
+        "#define CUTLASS_MAJOR 4\n#define CUTLASS_MINOR 8\n#define CUTLASS_PATCH 0\n"
     )
     (package / "cutlass/tools/util/include").mkdir(parents=True)
     warmup = tmp_path / "warmup.py"
@@ -387,7 +387,7 @@ def test_real_patched_worker_builds_and_loads_complete_stock_artifacts(tmp_path,
     headers = package / "cutlass/include/cutlass"
     headers.mkdir(parents=True)
     (headers / "version.h").write_text(
-        "#define CUTLASS_MAJOR 4\n#define CUTLASS_MINOR 4\n#define CUTLASS_PATCH 2\n"
+        "#define CUTLASS_MAJOR 4\n#define CUTLASS_MINOR 8\n#define CUTLASS_PATCH 0\n"
     )
     (package / "cutlass/tools/util/include").mkdir(parents=True)
     dependencies = tmp_path / "dependencies"
@@ -574,8 +574,8 @@ def test_wheel_staging_allows_symlinks_without_touching_package_target(
     real_build = tmp_path / "real/build"
     real_build.mkdir(parents=True)
     build = real_build
+    target = tmp_path / "shared"
     if layout == "package_symlink":
-        target = tmp_path / "shared"
         target.mkdir()
         (target / "marker").write_text("untouched")
         (build / "fmha_sm100").symlink_to(target, target_is_directory=True)

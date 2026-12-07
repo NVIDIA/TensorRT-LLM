@@ -22,9 +22,9 @@ The deployment is the one the targets route (``models/minimax_m3/routing.py``): 
 (GB300, 4 or 8 ranks) or sm_107 (Rubin, 2, 4 or 8 ranks), tensor-parallel attention and experts, the MiniMax-M3 MSA
 sparse attention with the fused five-way QKV/index projection, an FP8 indexer and an NVFP4 KV cache.
 ``_MiniMaxM3Target`` runs GSM8K without speculation and with one-model Eagle3, where a chat-GSM8K acceptance probe
-also guards the drafter (accuracy alone does not notice a corrupted draft KV). On the sm_107 targets the run without
-speculation uses fullgraph piecewise prefill CUDA graphs, the context-server compile setup of the VR200 serving
-configs. Each target subclass sets only its TP size.
+also guards the drafter (accuracy alone does not notice a corrupted draft KV). The sm_103 TP4 target covers eager
+and fullgraph piecewise prefill with and without speculation. The sm_107 targets use fullgraph piecewise prefill
+without speculation. Each target subclass sets its TP size and selects the prefill mode.
 """
 
 import json
@@ -62,7 +62,7 @@ skip_not_sm107 = pytest.mark.skipif(
     reason="these MiniMax-M3 modeling_v2 targets are certified on sm_107 only",
 )
 
-# The chat-GSM8K acceptance floors of the in-tree test on an NVFP4 KV cache (test_llm_api_pytorch.TestMiniMaxM3).
+# The chat-GSM8K acceptance floors on an NVFP4 KV cache.
 MIN_ACCEPTANCE_RATE = 0.78
 MIN_ACCEPTANCE_LENGTH = 3.3
 

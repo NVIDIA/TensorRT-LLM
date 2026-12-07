@@ -3591,7 +3591,7 @@ class DFlashWorker(RubinDFlash2WorkerMixin, UnifiedDraftCacheWorkerMixin, _Engin
         logits = self._reshape_logits_for_accept(logits, num_contexts, num_gens, spec_metadata)
         if logits.dim() == 1:
             logits = logits.unsqueeze(0)
-        logits = self._apply_occurrence_penalties(
+        logits = self._edit_target_logits(
             logits, draft_tokens, num_contexts, batch_size, spec_metadata
         )
         K = draft_tokens.shape[1]
@@ -3654,7 +3654,7 @@ class DFlashWorker(RubinDFlash2WorkerMixin, UnifiedDraftCacheWorkerMixin, _Engin
         num_accepted_tokens = self._apply_force_accepted_tokens(
             num_accepted_tokens, num_contexts, K, spec_metadata=spec_metadata
         )
-        return self._commit_occurrence_counts(
+        return self._commit_accepted_tokens(
             agree_verified_tokens(self, accepted_tokens, num_accepted_tokens),
             batch_size,
             spec_metadata,
@@ -4676,7 +4676,7 @@ class ModelingV2KimiK31ProNvfp4Sm107Tep8(
         frozen, model_config._frozen = model_config._frozen, False
         model_config.pretrained_config = cfg
         model_config._frozen = frozen
-        # The cache manager the executor builds later reads these (extra_init_kwargs).
+        # The cache manager the executor builds later reads these in __init__.
         bind_kv_cache_args(text, **_CACHE_ARGS[core.role])
         self.spec_config = text.spec_config
         self.draft_config = draft_config_for(text)
