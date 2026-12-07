@@ -143,6 +143,7 @@ FP4_MODEL_GEOMETRIES = {
     "glm_5_3_flash": bench_moe_geometry("glm_5_3_flash"),
     "minimax_m3_1_flash": bench_moe_geometry("minimax_m3_1_flash"),
     "reflection_beam": bench_moe_geometry("reflection_beam"),
+    "mistral_large_4": bench_moe_geometry("mistral_large_4"),
 }
 
 
