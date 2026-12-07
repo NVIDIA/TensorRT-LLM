@@ -844,6 +844,8 @@ def gpu_pci_address(device: int) -> str | None:
         import torch
 
         props = torch.cuda.get_device_properties(device)
+        # torch's type stub lacks these PCI fields; its builds have them.
+        # pyrefly: ignore [missing-attribute]
         return f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}.0"
     except Exception:  # noqa: BLE001 - no CUDA, no such device, or an older torch: unknown
         return None

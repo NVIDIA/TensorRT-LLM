@@ -1215,6 +1215,7 @@ class IdleNotificationRuntime:
         agreed: set[int] = set()
         try:
             offer = None
+            topology = None
             if rank in followers or rank == 0:
                 from tensorrt_llm.logger import logger
 
