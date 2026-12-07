@@ -1601,6 +1601,7 @@ class Scheduler:
                     "MV2FLOW_JOB_NODES": str(gang["nodes"]),
                     "MV2FLOW_JOB_NODE_RANK": str(gang["rank"]),
                     "MV2FLOW_JOB_HOSTS": ",".join(gang["hosts"]),
+                    "MV2FLOW_JOB_MASTER": gang["hosts"][0],
                 }
             )
         header = (
