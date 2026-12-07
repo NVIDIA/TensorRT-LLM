@@ -480,21 +480,29 @@ def _jitter(rng: random.Random) -> None:
         time.sleep(0)
 
 
+def _receive_within(connection, seconds: float = 10):
+    """The next message, or ``TimeoutError`` if none comes within ``seconds``."""
+    if not connection.poll(seconds):
+        raise TimeoutError("no message from the other process")
+    return connection.recv()
+
+
 def _echo_in_child(name: str, nonce: int, impl: str, rounds: int, connection) -> None:
     rng = random.Random(2)
     leader = NodeWakeGroup.attach(name, nonce, impl=impl)
     reply = NodeWakeGroup.create(impl=impl)
-    connection.send((reply.name, reply.nonce))
-    connection.recv()
-    reply.unlink()
-    last = 0
     try:
+        connection.send((reply.name, reply.nonce))
+        _receive_within(connection)
+        reply.unlink()
+        last = 0
         for _ in range(rounds):
             last = leader.wait(last, timeout=10)
             _jitter(rng)
             reply.publish(last)
-        connection.recv()
+        _receive_within(connection)
     finally:
+        connection.close()
         reply.close()
         leader.close()
 
@@ -510,10 +518,12 @@ def test_cross_process_ping_pong_loses_no_wake(make_group, impl) -> None:
         target=_echo_in_child, args=(group.name, group.nonce, impl, rounds, child_end)
     )
     child.start()
+    # The child holds its own end, so a child that exits early ends the parent's receive.
+    child_end.close()
     rng = random.Random(1)
     reply = None
     try:
-        reply = NodeWakeGroup.attach(*parent.recv(), impl=impl)
+        reply = NodeWakeGroup.attach(*_receive_within(parent), impl=impl)
         parent.send(True)
         seen = 0
         for value in range(1, rounds + 1):
@@ -523,7 +533,11 @@ def test_cross_process_ping_pong_loses_no_wake(make_group, impl) -> None:
             assert seen == value
         parent.send(True)
     finally:
+        parent.close()
         child.join(10)
+        if child.is_alive():
+            child.terminate()
+            child.join(10)
         if reply is not None:
             reply.close()
     assert child.exitcode == 0
