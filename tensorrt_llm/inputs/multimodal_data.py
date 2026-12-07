@@ -282,8 +282,6 @@ class MultimodalHasher:
         The flat ``uint8`` view also handles zero-size and datetime arrays, which
         a direct ``memoryview(array).cast("B")`` rejects.
         """
-        if array.dtype.hasobject:
-            return array.tobytes()
         return memoryview(array.reshape(-1).view(np.uint8))
 
     @classmethod
@@ -357,6 +355,11 @@ class MultimodalHasher:
                 obj = cls._to_host(obj).numpy()
             array = np.asarray(obj, order="C")
             yield cls._array_header(b"\x11", array.dtype.str, array.shape, array.nbytes)
+            if array.dtype.hasobject:
+                # The raw bytes of an object array are addresses; key its elements in C order.
+                for item in array.flat:
+                    yield from cls._iter_serialized_item(item, settings=settings)
+                return
             yield cls._array_payload(array)
             return
 
