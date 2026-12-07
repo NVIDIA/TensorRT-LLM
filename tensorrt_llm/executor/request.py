@@ -215,6 +215,7 @@ class GenerationRequest:
         self.conversation_params = conversation_params
         self.kv_hints = snapshot_kv_hints(kv_hints)
         self.prompt_embeds = prompt_embeds
+        self._checkpoint_validation_token: str | None = None
         if cache_salt is not None:
             if not isinstance(cache_salt, str):
                 raise TypeError(
@@ -360,6 +361,7 @@ class GenerationRequest:
     def __setstate__(self, state):
         state.setdefault("kv_hints", None)
         state.setdefault("prompt_embeds", None)
+        state.setdefault("_checkpoint_validation_token", None)
         buf = None
         pt = state.get("_prompt_token_ids")
         if type(pt) is tuple and len(
