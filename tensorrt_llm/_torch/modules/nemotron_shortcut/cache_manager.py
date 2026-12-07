@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import torch
@@ -19,9 +20,9 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHyb
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     _get_local_mamba_cache_layout,
 )
-from tensorrt_llm._utils import get_size_in_bytes
+from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, get_size_in_bytes
 from tensorrt_llm.bindings import DataType
-from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig
+from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig, DataRole, PageIndexMode
 
 
 def get_nemotron_shortcut_cache_params(
@@ -104,6 +105,60 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
         else:
             kv_bytes = get_size_in_bytes(kv_elements, DataType.BF16)
         return layer_count * (kv_bytes + index_dim * torch.bfloat16.itemsize), 0, 0
+
+    def _get_view_by_role_and_layer(
+        self,
+        layer_idx: int,
+        roles: tuple[DataRole, ...],
+        *,
+        dtype: torch.dtype,
+        page_shape: list[int],
+    ) -> torch.Tensor:
+        """Return a zero-copy strided view of one layer's selected roles across the pool.
+
+        The view has shape [slots, roles, *page_shape] and preserves the physical
+        slot stride when layers or roles share a pool. Selected roles must be
+        adjacent and equal-sized; expanded page mappings are unsupported.
+        """
+        if not roles:
+            raise ValueError("A slot view requires at least one role")
+        layer_offset = self.layer_offsets[layer_idx]
+        first_role = roles[0]
+        address = self.impl.get_mem_pool_base_address(
+            layer_offset, first_role, PageIndexMode.SHARED
+        )
+        page_stride = self.impl.get_page_stride(layer_offset, first_role)
+        expected_stride = math.prod(page_shape) * dtype.itemsize
+        if page_stride != expected_stride:
+            raise RuntimeError(
+                f"Slot-view page stride mismatch: expected {expected_stride}, got {page_stride}"
+            )
+        for offset, role in enumerate(roles[1:], start=1):
+            role_address = self.impl.get_mem_pool_base_address(
+                layer_offset, role, PageIndexMode.SHARED
+            )
+            if (
+                role_address != address + offset * page_stride
+                or self.impl.get_page_stride(layer_offset, role) != page_stride
+            ):
+                raise RuntimeError(f"Slot-view roles are not adjacent equal-sized pages: {roles}")
+
+        converter = self.impl.get_page_index_converter(layer_offset, first_role)
+        scale = int(converter.scale)
+        if scale < len(roles):
+            raise RuntimeError(
+                f"Invalid slot-view page-index scale: {scale} for {len(roles)} roles"
+            )
+        if int(converter.expansion) != 1:
+            raise RuntimeError("Slot views do not support expanded page indices")
+        page_upper = self.impl.get_page_index_upper_bound(layer_offset, first_role)
+        num_pages_with_offset = page_upper + int(converter.layer_offset)
+        if num_pages_with_offset % scale != 0:
+            raise RuntimeError("Slot-view page mapping is inconsistent")
+        view = convert_to_torch_tensor(
+            TensorWrapper(address, dtype, [num_pages_with_offset // scale, scale, *page_shape])
+        )
+        return view[:, : len(roles)]
 
     def get_nvfp4_kv_buffers(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Packed K/V data and block scales in HND order, indexed by lifecycle slot."""
