@@ -2281,6 +2281,8 @@ class DeepseekV4MoE(nn.Module):
                             topk_score=unreduced_fused.topk_score,
                             single_round=True,
                             is_live=unreduced_fused.is_live,
+                            shared_live_row_word=unreduced_fused.shared_live_row_word,
+                            shared_live_rows=unreduced_fused.shared_live_rows,
                         )
                     final_hidden_states = MoeCombinePlane(
                         shared=torch.zeros_like(final_hidden_states),

@@ -118,6 +118,28 @@ def _add(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
     )
 
 
+@dsl_user_op
+def _selp_f32(pred: Int32, a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
+    """Branchless ``a if pred != 0 else b`` (preserves ``-0.0`` without control-flow overhead)."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [
+                Int32(pred).ir_value(loc=loc, ip=ip),
+                Float32(a).ir_value(loc=loc, ip=ip),
+                Float32(b).ir_value(loc=loc, ip=ip),
+            ],
+            "{\n\t.reg .pred p;\n\tsetp.ne.s32 p, $1, 0;\n\tselp.f32 $0, $2, $3, p;\n\t}",
+            "=f,r,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 def _asm(res, operands, text: str, constraints: str, *, loc=None, ip=None):
     return llvm.inline_asm(
         res,
@@ -628,6 +650,7 @@ class MhcPostCollapseNormKernel:
         fold_scores: bool = False,
         fold_num_experts: int = 0,
         fold_idx_i32: bool = False,
+        fold_shared_live_rows: bool = False,
     ):
         if not (post_update or collapse):
             raise ValueError("the kernel needs a post update or a collapse")
@@ -669,6 +692,7 @@ class MhcPostCollapseNormKernel:
         self.fold_scores = bool(fold_scores) and self.fold_topk > 0
         self.fold_num_experts = int(fold_num_experts) if self.fold_topk > 0 else 0
         self.fold_idx_i32 = bool(fold_idx_i32)
+        self.fold_shared_live_rows = bool(fold_shared_live_rows) and is_combine_fold
         # Cluster boundaries exchange the RMSNorm partials with st.async on an mbarrier per CTA.
         self.mbar_exchange = False
 
@@ -692,6 +716,8 @@ class MhcPostCollapseNormKernel:
         plane_row_bytes: Int64,
         plane_k_bytes: Int64,
         idx_row_elems: Int64,
+        shared_live_word_addr: Int64,
+        shared_live_rows: Int32,
         stream,
     ) -> None:
         m = cute.size(gRes, mode=[0])
@@ -728,6 +754,8 @@ class MhcPostCollapseNormKernel:
             plane_row_bytes,
             plane_k_bytes,
             idx_row_elems,
+            shared_live_word_addr,
+            shared_live_rows,
             copy_bf16,
             copy_f32,
             store_bf16,
@@ -759,6 +787,8 @@ class MhcPostCollapseNormKernel:
         plane_row_bytes: Int64,
         plane_k_bytes: Int64,
         idx_row_elems: Int64,
+        shared_live_word_addr: Int64,
+        shared_live_rows: Int32,
         copy_bf16: cute.CopyAtom,
         copy_f32: cute.CopyAtom,
         store_bf16: cute.CopyAtom,
@@ -786,6 +816,8 @@ class MhcPostCollapseNormKernel:
                 plane_row_bytes,
                 plane_k_bytes,
                 idx_row_elems,
+                shared_live_word_addr,
+                shared_live_rows,
             )
         else:
             self._kernel_single(
@@ -808,6 +840,8 @@ class MhcPostCollapseNormKernel:
                 plane_row_bytes,
                 plane_k_bytes,
                 idx_row_elems,
+                shared_live_word_addr,
+                shared_live_rows,
                 copy_bf16,
                 copy_f32,
                 store_bf16,
@@ -835,6 +869,8 @@ class MhcPostCollapseNormKernel:
         plane_row_bytes: Int64,
         plane_k_bytes: Int64,
         idx_row_elems: Int64,
+        shared_live_word_addr: Int64,
+        shared_live_rows: Int32,
         copy_bf16: cute.CopyAtom,
         copy_f32: cute.CopyAtom,
         store_bf16: cute.CopyAtom,
@@ -886,6 +922,7 @@ class MhcPostCollapseNormKernel:
         x_bf = cute.make_rmem_tensor(cute.make_layout((VEC,)), BFloat16)
         if const_expr(self.post_update and self.fold_mode is not None):
             valid_mask = self._load_fold_valid_mask(tok, tidx % 32, idx_addr, idx_row_elems)
+            shared_live = self._load_shared_live(tok, shared_live_word_addr, shared_live_rows)
             x_words = cute.recast_tensor(x_bf, Int32)
             words = self._fold_x_words(
                 tok,
@@ -896,6 +933,7 @@ class MhcPostCollapseNormKernel:
                 plane_row_bytes,
                 plane_k_bytes,
                 valid_mask,
+                shared_live,
             )
             for i in cutlass.range_constexpr(VEC // 2):
                 x_words[i] = Int32(words[i])
@@ -949,6 +987,8 @@ class MhcPostCollapseNormKernel:
         plane_row_bytes: Int64,
         plane_k_bytes: Int64,
         idx_row_elems: Int64,
+        shared_live_word_addr: Int64,
+        shared_live_rows: Int32,
     ) -> None:
         """``kernel`` with ``vectors`` 8-wide vectors per thread, ``tidx + i * threads``.
 
@@ -991,6 +1031,7 @@ class MhcPostCollapseNormKernel:
         x = []
         if const_expr(self.post_update and self.fold_mode is not None):
             valid_mask = self._load_fold_valid_mask(tok, lane, idx_addr, idx_row_elems)
+            shared_live = self._load_shared_live(tok, shared_live_word_addr, shared_live_rows)
             x = [
                 self._fold_x_words(
                     tok,
@@ -1001,6 +1042,7 @@ class MhcPostCollapseNormKernel:
                     plane_row_bytes,
                     plane_k_bytes,
                     valid_mask,
+                    shared_live,
                 )
                 for i in range(V)
             ]
@@ -1115,6 +1157,24 @@ class MhcPostCollapseNormKernel:
         return Int32(cute.arch.vote_ballot_sync(lane_valid))
 
     @cute.jit
+    def _load_shared_live(
+        self, tok, shared_live_word_addr: Int64, shared_live_rows: Int32
+    ) -> Int32:
+        """Return 1 when ``tok`` is below the live-row bound at ``shared_live_word_addr``, else 0."""
+        if const_expr(not self.fold_shared_live_rows):
+            return Int32(1)
+        word = _ldg_u32_ordered(shared_live_word_addr)
+        real = word & Int32(0xFFFF)
+        requests = (word >> Int32(16)) & Int32(0xFFFF)
+        live = shared_live_rows
+        if requests == Int32(0):
+            live = Int32(0)
+        elif real < requests:
+            if shared_live_rows % requests == Int32(0):
+                live = shared_live_rows // requests * real
+        return Int32(1) if Int32(tok) < live else Int32(0)
+
+    @cute.jit
     def _fold_x_words(
         self,
         tok,
@@ -1125,11 +1185,13 @@ class MhcPostCollapseNormKernel:
         plane_row_bytes: Int64,
         plane_k_bytes: Int64,
         valid_mask: Int32 = Int32(-1),
+        shared_live: Int32 = Int32(1),
     ) -> list[cutlass.Uint32]:
         """Reduce ``shared`` plus folded BF16 MoE input into 4 packed BF16x2 words for vector ``vi``."""
         H = self.hidden
-        shared = _ldg_v4_u32_ordered(gX.iterator.toint() + (Int64(tok) * H + Int64(vi) * VEC) * 2)
+        shared_addr = gX.iterator.toint() + (Int64(tok) * H + Int64(vi) * VEC) * 2
         if const_expr(self.fold_mode == "shared_add"):
+            shared = _ldg_v4_u32_ordered(shared_addr)
             x2 = _ldg_v4_u32_ordered(rows_addr + (Int64(tok) * H + Int64(vi) * VEC) * 2)
             words = []
             for p in cutlass.range_constexpr(VEC // 2):
@@ -1170,17 +1232,33 @@ class MhcPostCollapseNormKernel:
                     acc[2 * p] = _add(acc[2 * p], v_lo)
                     acc[2 * p + 1] = _add(acc[2 * p + 1], v_hi)
 
+        if const_expr(self.fold_shared_live_rows):
+            shared = _ldg_v4_u32_pred(shared_addr, shared_live)
+        else:
+            shared = _ldg_v4_u32_ordered(shared_addr)
         words = []
         if const_expr(self.fold_mode == "bf16_two"):
             for p in cutlass.range_constexpr(VEC // 2):
                 rw = pack_bf16x2(acc[2 * p], acc[2 * p + 1])
-                lo = _add(bf16x2_lo(shared[p]), bf16x2_lo(rw))
-                hi = _add(bf16x2_hi(shared[p]), bf16x2_hi(rw))
+                rw_lo = bf16x2_lo(rw)
+                rw_hi = bf16x2_hi(rw)
+                if const_expr(self.fold_shared_live_rows):
+                    lo = _selp_f32(shared_live, _add(bf16x2_lo(shared[p]), rw_lo), rw_lo)
+                    hi = _selp_f32(shared_live, _add(bf16x2_hi(shared[p]), rw_hi), rw_hi)
+                else:
+                    lo = _add(bf16x2_lo(shared[p]), rw_lo)
+                    hi = _add(bf16x2_hi(shared[p]), rw_hi)
                 words.append(pack_bf16x2(lo, hi))
         else:
             for p in cutlass.range_constexpr(VEC // 2):
-                lo = _add(acc[2 * p], bf16x2_lo(shared[p]))
-                hi = _add(acc[2 * p + 1], bf16x2_hi(shared[p]))
+                if const_expr(self.fold_shared_live_rows):
+                    lo = _selp_f32(shared_live, _add(acc[2 * p], bf16x2_lo(shared[p])), acc[2 * p])
+                    hi = _selp_f32(
+                        shared_live, _add(acc[2 * p + 1], bf16x2_hi(shared[p])), acc[2 * p + 1]
+                    )
+                else:
+                    lo = _add(acc[2 * p], bf16x2_lo(shared[p]))
+                    hi = _add(acc[2 * p + 1], bf16x2_hi(shared[p]))
                 words.append(pack_bf16x2(lo, hi))
         return words
 

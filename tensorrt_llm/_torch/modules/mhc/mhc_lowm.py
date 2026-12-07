@@ -103,6 +103,7 @@ def _compiled_post_collapse_norm(
     fold_scores: bool = False,
     fold_num_experts: int = 0,
     fold_idx_i32: bool = False,
+    fold_shared_live_rows: bool = False,
     l2_residual: bool = True,
 ):
     import cutlass
@@ -127,6 +128,7 @@ def _compiled_post_collapse_norm(
         fold_scores=fold_scores,
         fold_num_experts=fold_num_experts,
         fold_idx_i32=fold_idx_i32,
+        fold_shared_live_rows=fold_shared_live_rows,
     )
     m = cute.sym_int()
     bf16, f32 = cutlass.BFloat16, cutlass.Float32
@@ -149,6 +151,8 @@ def _compiled_post_collapse_norm(
         cutlass.Int64(0),
         cutlass.Int64(0),
         cutlass.Int64(0),
+        cutlass.Int64(0),
+        cutlass.Int32(0),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
     )
@@ -323,6 +327,10 @@ class MoeCombinePlane:
             round the routed FP32 sum to BF16 before adding ``shared``.
         is_live: Optional zero-argument predicate verifying that the underlying borrowed
             workspace has not been overwritten by a newer MoE launch before consumption.
+        shared_live_row_word: Optional CUDA ``int32[1]`` live-row word bounding which leading
+            rows of ``shared`` were written by a fused shared expert (``moe/live_rows.py``).
+        shared_live_rows: Optional total row count paired with ``shared_live_row_word``
+            (defaults to ``shared.shape[0]``).
     """
 
     shared: torch.Tensor
@@ -332,6 +340,8 @@ class MoeCombinePlane:
     topk_score: torch.Tensor | None = None
     single_round: bool = False
     is_live: Callable[[], bool] | None = None
+    shared_live_row_word: torch.Tensor | None = None
+    shared_live_rows: int | None = None
 
     @property
     def shape(self) -> torch.Size:
@@ -346,7 +356,7 @@ class MoeCombinePlane:
 
     def fold_spec(
         self, m: int, hidden: int, device: torch.device | None = None
-    ) -> tuple[FoldMode, int, bool, int, bool] | None:
+    ) -> tuple[FoldMode, int, bool, int, bool, bool] | None:
         """Validate layout/alignment invariants for fused kernel execution.
 
         Args:
@@ -355,9 +365,9 @@ class MoeCombinePlane:
             device: Expected execution device (defaults to ``self.shared.device``).
 
         Returns:
-            ``(fold_mode, fold_topk, fold_scores, fold_num_experts, fold_idx_i32)`` when all
-            tensors satisfy the kernel's layout, dtype, device, and alignment preconditions,
-            or ``None`` to fall back to :meth:`finalize`.
+            ``(fold_mode, fold_topk, fold_scores, fold_num_experts, fold_idx_i32,
+            fold_shared_live_rows)`` when all tensors satisfy the kernel's layout, dtype, device,
+            and alignment preconditions, or ``None`` to fall back to :meth:`finalize`.
         """
         self._check_live()
         plane = self.combine_plane
@@ -403,6 +413,15 @@ class MoeCombinePlane:
             or scores.data_ptr() % 4 != 0
         ):
             return None
+        word = self.shared_live_row_word
+        if word is not None and (
+            word.dtype != torch.int32
+            or word.numel() != 1
+            or word.device != dev
+            or word.data_ptr() % 4 != 0
+            or (self.shared_live_rows is not None and int(self.shared_live_rows) < 0)
+        ):
+            return None
         mode: FoldMode = "bf16" if self.single_round else "bf16_two"
         return (
             mode,
@@ -410,6 +429,7 @@ class MoeCombinePlane:
             scores is not None,
             int(self.num_experts),
             idx.dtype == torch.int32,
+            word is not None,
         )
 
     def finalize(self) -> torch.Tensor:
@@ -435,6 +455,39 @@ class MoeCombinePlane:
                 acc = torch.addcmul(acc, term, sc)
             else:
                 acc = acc + term
+        word = self.shared_live_row_word
+        if word is not None:
+            if word.dtype != torch.int32 or word.numel() != 1 or word.device != self.shared.device:
+                raise ValueError(
+                    f"shared_live_row_word must be one int32 on {self.shared.device}, "
+                    f"got {word.numel()} {word.dtype} on {word.device}"
+                )
+            rows = m if self.shared_live_rows is None else int(self.shared_live_rows)
+            if rows < 0:
+                raise ValueError(f"shared_live_rows must be >= 0, got {rows}")
+            # Compute live_rows_at on device without .item() so finalize stays CUDA-graph-safe.
+            w = word.reshape(()).to(torch.int64)
+            real = w & 0xFFFF
+            reqs = (w >> 16) & 0xFFFF
+            safe_reqs = reqs.clamp_min(1)
+            rows_t = torch.full((), rows, dtype=torch.int64, device=self.shared.device)
+            divisible = (rows_t % safe_reqs) == 0
+            bound = torch.where(
+                reqs == 0,
+                torch.zeros_like(rows_t),
+                torch.where((real >= reqs) | (~divisible), rows_t, (rows_t // safe_reqs) * real),
+            )
+            live_mask = (
+                torch.arange(m, dtype=torch.int64, device=self.shared.device) < bound
+            ).unsqueeze(1)
+            if self.single_round:
+                return torch.where(live_mask, acc + self.shared.float(), acc).to(self.shared.dtype)
+            routed_bf = acc.to(self.shared.dtype)
+            return torch.where(
+                live_mask,
+                (self.shared.float() + routed_bf.float()).to(self.shared.dtype),
+                routed_bf,
+            )
         if self.single_round:
             return (acc + self.shared.float()).to(self.shared.dtype)
         return (self.shared.float() + acc.to(self.shared.dtype).float()).to(self.shared.dtype)
@@ -727,7 +780,7 @@ def mhc_post_update(
         vectors=_vectors(m, hidden),
     )
     # pre / weight / out are unused without the collapse.
-    fn(x, res_flat, post, comb, post, x[:1], res_out, x, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    fn(x, res_flat, post, comb, post, x[:1], res_out, x, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     return res_out.view(m, mult, hidden)
 
 
@@ -774,12 +827,15 @@ def mhc_post_collapse_norm(
     fold_scores = False
     fold_num_experts = 0
     fold_idx_i32 = False
+    fold_shared_live_rows = False
     rows_addr = 0
     scores_addr = 0
     idx_addr = 0
     plane_row_bytes = 0
     plane_k_bytes = 0
     idx_row_elems = 0
+    shared_live_word_addr = 0
+    shared_live_rows = 0
     # Keep temporary aligned tensors alive through the raw-pointer kernel launch.
     routed_buf: torch.Tensor | None = None
     x_src: torch.Tensor | None = None
@@ -789,7 +845,14 @@ def mhc_post_collapse_norm(
         if spec is None:
             x_src = x_prev.finalize()
         else:
-            fold_mode, fold_topk, fold_scores, fold_num_experts, fold_idx_i32 = spec
+            (
+                fold_mode,
+                fold_topk,
+                fold_scores,
+                fold_num_experts,
+                fold_idx_i32,
+                fold_shared_live_rows,
+            ) = spec
             plane = x_prev.combine_plane
             rows_addr = plane.data_ptr()
             plane_row_bytes = int(plane.stride(0)) * 2
@@ -800,6 +863,12 @@ def mhc_post_collapse_norm(
             if fold_num_experts > 0:
                 idx_addr = x_prev.topk_idx.data_ptr()
                 idx_row_elems = int(x_prev.topk_idx.stride(0))
+            if fold_shared_live_rows:
+                assert x_prev.shared_live_row_word is not None
+                shared_live_word_addr = x_prev.shared_live_row_word.data_ptr()
+                shared_live_rows = (
+                    m if x_prev.shared_live_rows is None else int(x_prev.shared_live_rows)
+                )
             x_src = x_prev.shared
     elif isinstance(x_prev, MoeSharedAdd):
         routed = x_prev.routed
@@ -863,6 +932,7 @@ def mhc_post_collapse_norm(
         fold_scores=fold_scores,
         fold_num_experts=fold_num_experts,
         fold_idx_i32=fold_idx_i32,
+        fold_shared_live_rows=fold_shared_live_rows,
         l2_residual=True,
     )
     fn(
@@ -883,6 +953,8 @@ def mhc_post_collapse_norm(
         plane_row_bytes,
         plane_k_bytes,
         idx_row_elems,
+        shared_live_word_addr,
+        shared_live_rows,
     )
     if quant:
         return res_out.view(m, mult, hidden), out, quantized

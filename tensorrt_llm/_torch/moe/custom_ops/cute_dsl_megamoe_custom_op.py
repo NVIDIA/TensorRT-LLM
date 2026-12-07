@@ -1528,15 +1528,6 @@ def _shared_live_row_word_tensor(
     return word
 
 
-def _is_all_rows_live_word(word: Optional[torch.Tensor]) -> bool:
-    """Return True when ``word`` guarantees every row is live (never drops padding rows)."""
-    if word is None:
-        return True
-    from tensorrt_llm._torch.moe import live_rows
-
-    return any(entry._tensor is word for entry in live_rows._ALL_ROWS_WORDS.values())
-
-
 def _megamoe_tmp_buffer_span(kernel: Any) -> Tuple[int, int]:
     """Return (offset, bytes) of the kernel's tmp buffer behind its local workspace state."""
     if not hasattr(kernel, "get_tmp_buffer_bytes"):
@@ -2745,6 +2736,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
         topk_score: Optional[torch.Tensor]
         shared_output: Optional[torch.Tensor]
         is_live: Callable[[], bool]
+        shared_live_row_word: Optional[torch.Tensor] = None
+        shared_live_rows: Optional[int] = None
 
     # Monotonic per-workspace launch counter so borrowed combine-plane views fail loud if a newer
     # MegaMoE launch overwrites the workspace before the consumer folds or finalizes them.
@@ -3916,11 +3909,6 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 and not getattr(kernel, "internode", False)
                 and not getattr(kernel, "topk_reduce_persistent", False)
                 and not getattr(kernel, "combine_dedup", False)
-                and not (
-                    getattr(kernel, "fuse_shared", False)
-                    and getattr(kernel, "shared_live_rows", False)
-                    and not _is_all_rows_live_word(self._shared_live_row_word)
-                )
                 and int(combine_output.shape[0]) > 0
             )
             if (
@@ -3978,6 +3966,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
                     tuple(int(s) for s in region["stride"]),
                 )
                 shared_out = None
+                shared_live_word = None
+                shared_live_rows = None
                 if getattr(launch_kernel, "fuse_shared", False):
                     ws = launch_kernel._device_workspace
                     sh_reg = launch_kernel.shared_output_region
@@ -3992,6 +3982,12 @@ if IS_MEGAMOE_OP_AVAILABLE:
                         (rows, int(self.hidden_size)),
                         sh_stride,
                     )
+                    if (
+                        getattr(launch_kernel, "shared_live_rows", False)
+                        and self._shared_live_row_word is not None
+                    ):
+                        shared_live_word = self._shared_live_row_word
+                        shared_live_rows = int(shared_num_tokens)
                 num_experts = int(
                     getattr(launch_kernel, "adaptive_route_experts", None)
                     or launch_kernel.expert_count
@@ -4016,6 +4012,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
                             and _MEGAMOE_LAUNCH_EPOCH.get(_lp, 0) == _le
                         )
                     ),
+                    shared_live_row_word=shared_live_word,
+                    shared_live_rows=shared_live_rows,
                 )
             return combine_output
 

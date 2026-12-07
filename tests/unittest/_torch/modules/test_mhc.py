@@ -2937,6 +2937,7 @@ def test_post_collapse_norm_lossless_fold_bitwise() -> None:
             use_scores,
             num_experts,
             True,
+            False,
         )
         out_res, out_li = mhc_post_collapse_norm(
             plane, res, post, comb, pre, weight, V41_RMS_NORM_EPS
@@ -2970,6 +2971,7 @@ def test_post_collapse_norm_lossless_fold_bitwise() -> None:
             True,
             bf_ne,
             bf_idx.dtype == torch.int32,
+            False,
         )
         out_res, out_li = mhc_post_collapse_norm(
             bf_p, res2, post2, comb2, pre2, weight2, V41_RMS_NORM_EPS
@@ -3073,6 +3075,166 @@ def test_post_collapse_norm_lossless_fold_bitwise() -> None:
     assert torch.equal(cg_p_res, eager_p_res) and torch.equal(cg_p_li, eager_p_li)
     assert torch.equal(cg_s_res, eager_s_res) and torch.equal(cg_s_li, eager_s_li)
 
+    # 5. Live-row-bounded shared term (fused shared expert with padding-row drop): select rather
+    #    than multiply so NaN bytes past live_rows_at(word, rows) never leak, across fused
+    #    single/multi-vector kernels, misaligned finalize() fallback, and CUDA graph replays with
+    #    mutating LiveRowWord values.
+    from tensorrt_llm._torch.moe import live_rows
+
+    word = live_rows.LiveRowWord()
+    word_t = word.tensor(res.device)
+    for m_lr, lr_inputs in (
+        (m_small, (xs, rs, ps, cs, prs, ws)),
+        (m_v2, (x2, res2, post2, comb2, pre2, weight2)),
+        (m, (x, res, post, comb, pre, weight)),
+    ):
+        x_lr, r_lr, p_lr, c_lr, pr_lr, w_lr = lr_inputs
+        x_nan = x_lr.clone()
+        # Drop trailing rows via encode(1, 2) when even, else keep all via non-divisible encode(1, 3).
+        w_val = live_rows.encode(1, 2) if m_lr % 2 == 0 else live_rows.encode(1, 3)
+        live_cnt = live_rows.live_row_count(w_val, m_lr)
+        word.write(w_val)
+        if live_cnt < m_lr:
+            x_nan[live_cnt:].fill_(float("nan"))
+        p_view = plane_bf16[:m_lr].contiguous()
+        i_view = idx[:m_lr].contiguous()
+        s_view = scores_tensor[:m_lr].contiguous()
+        for single_round in (True, False):
+            lr_plane = MoeCombinePlane(
+                shared=x_nan,
+                combine_plane=p_view,
+                topk_idx=i_view,
+                topk_score=s_view,
+                num_experts=num_experts,
+                single_round=single_round,
+                shared_live_row_word=word_t,
+                shared_live_rows=m_lr,
+            )
+            assert lr_plane.fold_spec(m_lr, hidden, r_lr.device) == (
+                "bf16" if single_round else "bf16_two",
+                topk,
+                True,
+                num_experts,
+                True,
+                True,
+            )
+            mat = lr_plane.finalize()
+            assert torch.isfinite(mat).all()
+            out_r, out_l = mhc_post_collapse_norm(
+                lr_plane, r_lr, p_lr, c_lr, pr_lr, w_lr, V41_RMS_NORM_EPS
+            )
+            ref_r, ref_l = mhc_post_collapse_norm(
+                mat, r_lr, p_lr, c_lr, pr_lr, w_lr, V41_RMS_NORM_EPS
+            )
+            assert torch.equal(out_r, ref_r) and torch.equal(out_l, ref_l)
+            # Manual unmasked reference with dropped shared rows excluded.
+            x_zero_dropped = x_lr.clone()
+            if live_cnt < m_lr:
+                x_zero_dropped[live_cnt:].zero_()
+            routed_only = MoeCombinePlane(
+                shared=torch.zeros_like(x_zero_dropped),
+                combine_plane=p_view,
+                topk_idx=i_view,
+                topk_score=s_view,
+                num_experts=num_experts,
+                single_round=single_round,
+            ).finalize()
+            full_ref = MoeCombinePlane(
+                shared=x_zero_dropped,
+                combine_plane=p_view,
+                topk_idx=i_view,
+                topk_score=s_view,
+                num_experts=num_experts,
+                single_round=single_round,
+            ).finalize()
+            expected_mat = full_ref.clone()
+            if live_cnt < m_lr:
+                expected_mat[live_cnt:] = routed_only[live_cnt:]
+            assert torch.equal(mat, expected_mat)
+
+    # Validation failures on shared_live_row_word / shared_live_rows fall back cleanly.
+    bad_word_plane = MoeCombinePlane(
+        shared=x,
+        combine_plane=plane_bf16,
+        topk_idx=idx,
+        num_experts=num_experts,
+        single_round=True,
+        shared_live_row_word=torch.ones((1,), dtype=torch.int64, device="cuda"),
+        shared_live_rows=m,
+    )
+    assert bad_word_plane.fold_spec(m, hidden, res.device) is None
+    bad_rows_plane = MoeCombinePlane(
+        shared=x,
+        combine_plane=plane_bf16,
+        topk_idx=idx,
+        num_experts=num_experts,
+        single_round=True,
+        shared_live_row_word=word_t,
+        shared_live_rows=-1,
+    )
+    assert bad_rows_plane.fold_spec(m, hidden, res.device) is None
+
+    # CUDA graph replay of both fused live-row fold and misaligned finalize() fallback across
+    # mutating LiveRowWord values (ALL_ROWS, partial drop, non-divisible, NO_ROWS).
+    mis_buf = torch.empty((m * topk * hidden + 1,), dtype=torch.bfloat16, device="cuda")
+    mis_plane_view = mis_buf[1:].view(m, topk, hidden)
+    mis_plane_view.copy_(plane_bf16)
+    x_live_cg = x.clone()
+    lr_cg_plane = MoeCombinePlane(
+        shared=x_live_cg,
+        combine_plane=plane_bf16,
+        topk_idx=idx,
+        topk_score=scores_tensor,
+        num_experts=num_experts,
+        single_round=True,
+        shared_live_row_word=word_t,
+        shared_live_rows=m,
+    )
+    lr_cg_mis = MoeCombinePlane(
+        shared=x_live_cg,
+        combine_plane=mis_plane_view,
+        topk_idx=idx,
+        topk_score=scores_tensor,
+        num_experts=num_experts,
+        single_round=True,
+        shared_live_row_word=word_t,
+        shared_live_rows=m,
+    )
+    assert lr_cg_mis.fold_spec(m, hidden, res.device) is None
+    word.write(live_rows.ALL_ROWS)
+    # Warm up both fused kernel and finalize() graph allocations outside capture.
+    with torch.cuda.stream(stream):
+        mhc_post_collapse_norm(lr_cg_plane, res, post, comb, pre, weight, V41_RMS_NORM_EPS)
+        mhc_post_collapse_norm(lr_cg_mis, res, post, comb, pre, weight, V41_RMS_NORM_EPS)
+    torch.cuda.current_stream().wait_stream(stream)
+    lr_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(lr_graph):
+        cg_lr_res, cg_lr_li = mhc_post_collapse_norm(
+            lr_cg_plane, res, post, comb, pre, weight, V41_RMS_NORM_EPS
+        )
+        cg_mis_res, cg_mis_li = mhc_post_collapse_norm(
+            lr_cg_mis, res, post, comb, pre, weight, V41_RMS_NORM_EPS
+        )
+    for w_val in (
+        live_rows.ALL_ROWS,
+        live_rows.encode(3, 8),
+        live_rows.encode(1, 5),  # 768 % 5 != 0 -> keeps all rows
+        live_rows.NO_ROWS,
+    ):
+        live_cnt = live_rows.live_row_count(w_val, m)
+        x_live_cg.copy_(x)
+        if live_cnt < m:
+            x_live_cg[live_cnt:].fill_(float("nan"))
+        word.write(w_val)
+        lr_graph.replay()
+        torch.cuda.synchronize()
+        ref_res, ref_li = mhc_post_collapse_norm(
+            lr_cg_plane.finalize(), res, post, comb, pre, weight, V41_RMS_NORM_EPS
+        )
+        assert torch.isfinite(cg_lr_res).all() and torch.isfinite(cg_mis_res).all()
+        assert torch.equal(cg_lr_res, ref_res) and torch.equal(cg_lr_li, ref_li)
+        assert torch.equal(cg_mis_res, ref_res) and torch.equal(cg_mis_li, ref_li)
+
 
 @skip_pre_blackwell
 def test_deepseek_v4_moe_deferred_fold_wiring() -> None:
@@ -3085,6 +3247,7 @@ def test_deepseek_v4_moe_deferred_fold_wiring() -> None:
     from tensorrt_llm._torch.models.modeling_deepseekv4 import DeepseekV4MoE
     from tensorrt_llm._torch.modules.mhc.hyper_connection import HCState
     from tensorrt_llm._torch.modules.mhc.mhc_lowm import MoeCombinePlane, MoeSharedAdd
+    from tensorrt_llm._torch.moe import live_rows
     from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import MegaMoEUnreducedBF16
     from tensorrt_llm._torch.utils import EventType
 
@@ -3093,6 +3256,10 @@ def test_deepseek_v4_moe_deferred_fold_wiring() -> None:
     hc = _build_mhc(hidden)
     x_in, res, post, comb, pre, weight = _split_inputs(m)
     shared_out = torch.randn((m, hidden), dtype=torch.bfloat16, device="cuda")
+    shared_out[m // 2 :].fill_(float("nan"))
+    live_word = live_rows.LiveRowWord()
+    live_word_t = live_word.tensor(res.device)
+    live_word.write(live_rows.encode(1, 2))
     plane_bf16 = torch.randn((m, topk, hidden), dtype=torch.bfloat16, device="cuda")
     idx = torch.randint(0, num_experts, (m, topk), dtype=torch.int64, device="cuda")
     idx[0, -1] = -1
@@ -3145,7 +3312,9 @@ def test_deepseek_v4_moe_deferred_fold_wiring() -> None:
         moe._full_tp_shared_piece = None
         moe.shared_output_scale = None
         moe.experts = SimpleNamespace(backend=backend, comm=None)
-        moe.shared_experts = None if fused_shared else (lambda _x: shared_out)
+        moe.shared_experts = (
+            None if fused_shared else (lambda _x: torch.nan_to_num(shared_out, nan=0.0))
+        )
 
         def _compute_routed(*_args, **_kwargs):
             if backend.slot is not None:
@@ -3156,6 +3325,8 @@ def test_deepseek_v4_moe_deferred_fold_wiring() -> None:
                     topk_score=scores,
                     shared_output=shared_out if fused_shared else None,
                     is_live=lambda: True,
+                    shared_live_row_word=live_word_t if fused_shared else None,
+                    shared_live_rows=m if fused_shared else None,
                 )
                 return torch.empty_like(shared_out)
             if fused_shared:
@@ -3166,6 +3337,8 @@ def test_deepseek_v4_moe_deferred_fold_wiring() -> None:
                     topk_score=scores,
                     num_experts=num_experts,
                     single_round=True,
+                    shared_live_row_word=live_word_t,
+                    shared_live_rows=m,
                 ).finalize()
             return routed_ref
 

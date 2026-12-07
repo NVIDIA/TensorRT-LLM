@@ -1161,6 +1161,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         # Whether the immediate consumer of this layer's deferred MoE output can fold a
         # lossless MoeCombinePlane / MoeSharedAdd directly into its split boundary.
         self._v41_next_consumes_folded_moe = False
+        self._v41_is_last_layer = False
         # Whether the FFN boundary also writes the NVFP4 input of the routed experts; set by
         # DeepseekV41ForCausalLM.post_load_weights once the MoE backend is built.
         self._moe_nvfp4_input = False
@@ -1550,12 +1551,18 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             and not spec_metadata.spec_dec_mode.is_dspark()
         )
         moe_unfinalized = moe_partial and self._moe_supports_unfinalized() and not materializes_next
+        final_close_blocked = (
+            self._v41_is_last_layer
+            and spec_metadata is not None
+            and spec_metadata.is_layer_capture(-1)
+        )
         defer_moe_fold = (
             self._v41_defer_post_mapping
             and self._v41_next_consumes_folded_moe
             and moe_allreduce is None
             and not moe_partial
             and not materializes_next
+            and not final_close_blocked
             and self._mhc_split(residual.shape[0])
         )
         x_ffn = self.forward_MoE(
@@ -3897,9 +3904,10 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             layer._v41_defer_post_mapping = defer_ok and (
                 idx + 1 < len(layers) or not self.model.disagg_context_only
             )
+            layer._v41_is_last_layer = idx + 1 == len(layers)
             layer._v41_next_consumes_folded_moe = layer._v41_defer_post_mapping and (
                 (idx + 1 < len(layers) and layers[idx + 1].engram is None)
-                or (idx + 1 == len(layers) and self.model_config.mapping.enable_attention_dp)
+                or (layer._v41_is_last_layer and self.model_config.mapping.enable_attention_dp)
             )
             # Look up the all-reduce workspace now rather than during CUDA-graph capture.
             layer._mhc_fused_allreduce()
