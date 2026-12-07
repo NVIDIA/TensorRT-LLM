@@ -71,12 +71,12 @@ def test_target_reads_no_environment_variable():
 def test_target_class_declares_its_constants_opt_in_and_no_model_defaults():
     import importlib
 
-    from tensorrt_llm._torch.modeling_v2 import is_disabled_by_default
+    from tensorrt_llm._torch.modeling_v2._router_index import _V2_DISABLED_BY_DEFAULT
 
     module = importlib.import_module(f"{_FAMILY}.{_TARGET}.modeling")
     cls = getattr(module, _CLASS)
     assert cls.__module__ == module.__name__
     assert issubclass(cls, module.KimiK3Sm107ForConditionalGeneration)
     assert cls.K3_CONSTANTS is module.CONSTANTS
-    assert is_disabled_by_default(cls)
+    assert cls in _V2_DISABLED_BY_DEFAULT
     assert not hasattr(cls, "get_model_defaults")

@@ -560,7 +560,7 @@ def test_constructor_binds_v2_factory_kwargs(monkeypatch) -> None:
         "spec_config": NS(tokens_per_gen_step=1 + NUM_SPEC),
         "is_estimating_kv_cache": False,
         "execution_stream": None,
-        "model_config": NS(),
+        "model_config": NS(pretrained_config=NS(kv_lora_rank=512, qk_rope_head_dim=64)),
         "model": NS(),
         "sparse_attention_config": None,
     }
@@ -570,7 +570,14 @@ def test_constructor_binds_v2_factory_kwargs(monkeypatch) -> None:
     monkeypatch.setattr(MambaHybridCacheManagerV2, "__init__", fake_base_init)
     manager = cache.K3UllCacheManager(**factory_kwargs)
     assert isinstance(manager, cache.K3UllCacheManager)
-    assert received == factory_kwargs
+    assert received["num_kv_heads"] == 1
+    assert received["head_dim"] == 576
+    assert received["conv_state_layout"] == "q_k_v"
+    assert received["max_batch_size"] == 4
+    assert received["max_seq_len"] == 10240
+    assert received["tokens_per_block"] == 128
+    assert received["mapping"] is factory_kwargs["mapping"]
+    assert received["pretrained_config"] is factory_kwargs["model_config"].pretrained_config
 
     received.clear()
     rebalance_kwargs = {
