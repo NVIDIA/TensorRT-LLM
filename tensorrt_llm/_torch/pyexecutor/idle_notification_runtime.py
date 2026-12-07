@@ -1088,6 +1088,7 @@ def _follower_address(
     gpu_pci: str | None,
     rdma_devices: str | None,
     allow_frontend: bool = False,
+    peer: str = "the leader",
 ) -> _SocketAddress:
     """A remote follower's socket address, by the card verdict that gives it its RDMA card.
 
@@ -1111,7 +1112,9 @@ def _follower_address(
     source at DEBUG, or at INFO with each reason when something fell back: an
     unusable or refused map entry, or no card (the front-end opt-in). A local
     check is no proof that the leader reaches the address; the setup's
-    connection is.
+    connection is. ``peer`` names the rank on ``leader_host`` in those lines:
+    the leader, or a follower where the roles are reversed (the group pace's
+    relay pairs, ``pace_group._relay_address``).
     """
     from tensorrt_llm.logger import logger
 
@@ -1180,13 +1183,13 @@ def _follower_address(
     if allow_frontend:
         try:
             if leader_host is None:
-                raise ValueError("the leader's host is unknown")
+                raise ValueError(f"{peer}'s host is unknown")
             leader_ip = socket.gethostbyname(leader_host)
             address = _route_source(leader_ip)
         except (ValueError, OSError) as error:
-            misses.append(f"no route to the leader's host ({error})")
+            misses.append(f"no route to {peer}'s host ({error})")
         else:
-            route = f"its route to the leader's host {leader_host} ({leader_ip})"
+            route = f"its route to {peer}'s host {leader_host} ({leader_ip})"
             why = _checked_address(address, True)
             if why is None:
                 # The main table's route: not in a VRF.
@@ -1362,10 +1365,12 @@ class IdleNotificationRuntime:
         allow_frontend: bool = False,
         card: tuple[str, str, str, int] | None = None,
         measure: bool = False,
+        wake: bool = False,
     ) -> None:
         self._comm = comm
         _RETAINED_COMMS.append(comm)
         self._measure = measure
+        self._wake = wake
         self._address = address
         self._address_note = address_note
         self._addressless = frozenset(addressless)
@@ -1541,7 +1546,7 @@ class IdleNotificationRuntime:
                             devices=self._rdma_devices,
                         )
                     )
-                    channel = remote_wake.Channel(domains[0], receive=True)
+                    channel = remote_wake.Channel(domains[0], receive=True, wake=self._wake)
                 except OSError as error:
                     mine = _setup_failure(error, topology)
                 else:
@@ -1598,7 +1603,7 @@ class IdleNotificationRuntime:
                         if card not in on_card:
                             on_card[card] = _leader_rdma_domain(self._address, card)
                             domains.append(on_card[card])
-                        channel = remote_wake.Channel(on_card[card], receive=False)
+                        channel = remote_wake.Channel(on_card[card], receive=False, wake=self._wake)
                     except OSError as error:
                         led[follower] = (
                             f"the leader's {card[0]} port {card[1]}: {_setup_failure(error)}"
@@ -1801,7 +1806,11 @@ class IdleNotificationRuntime:
                     domains.append(remote_wake.TcpDomain(self._address))
                     # When the pair pins, both ends say so, an end in a VRF with no device.
                     channel = remote_wake.Channel(
-                        domains[0], receive=True, bind_device=pin, pinned=pin is not None
+                        domains[0],
+                        receive=True,
+                        bind_device=pin,
+                        pinned=pin is not None,
+                        wake=self._wake,
                     )
                 except OSError as error:
                     mine = f"listen: {_error_name(error)}"
@@ -1865,6 +1874,7 @@ class IdleNotificationRuntime:
                             bind_device=pin,
                             pinned=pin is not None,
                             strict=strict,
+                            wake=self._wake,
                         )
                     except OSError as error:
                         led[follower] = f"the leader's endpoint: {_error_name(error)}"
@@ -2557,6 +2567,17 @@ class IdleNotificationRuntime:
                 ) from cleanup_error
             if cleanup_error is not None:
                 raise cleanup_error
+
+
+def idle_notification_opted_out() -> bool:
+    """Whether this rank sets ``TLLM_MPI_IDLE_NOTIFICATION=0``.
+
+    One rank's opt-out keeps the whole group's existing wait
+    (:func:`prepare_idle_notification`). The executor reads it before that,
+    when it builds its request queue: such a rank never paces as a group
+    (``pace_group.group_pace``), so it takes the stock queue.
+    """
+    return os.environ.get("TLLM_MPI_IDLE_NOTIFICATION", "auto") == "0"
 
 
 def prepare_idle_notification(executor: PyExecutor) -> IdleNotificationRuntime | None:

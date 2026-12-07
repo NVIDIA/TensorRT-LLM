@@ -1880,6 +1880,7 @@ def test_writer_result_correlation_uses_session_provenance_not_wire_id(
                 )
             ),
             process_kv_agent_result=Mock(),
+            settled=False,
         )
     )
     receiver = object.__new__(Receiver)
@@ -5545,3 +5546,28 @@ def test_interrupted_bounce_request_fan_out_stops_awaiting_only_unasked_writers(
         session.process_kv_agent_result(rank, 0, True, AgentResult.SUCCESS, tokens[rank])
     slot.apply_reuse_decision(session.close())
     assert slot.is_reusable
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("retiring", ["nothing", "group_vote", "peer_intent", "cancelled_fence"])
+def test_a_retiring_cancelled_receive_bounds_the_idle_pacing_wait(monkeypatch, retiring) -> None:
+    """A retiring cancelled receive bounds the idle pacing's wait by its fixed sleep.
+
+    It retires at a poll that finds its CUDA fences done, every writer told and
+    every rank's safe vote, and a peer's intent waits for this rank's next poll.
+    Nothing rings for those.
+    """
+    transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
+    transceiver._recv_sessions = {}
+    transceiver._cancelled_receive_fences = {}
+    monkeypatch.setattr(transceiver_mod, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    if retiring == "group_vote":
+        transceiver._cancelled_gen_receives[7] = Mock()
+    elif retiring == "peer_intent":
+        transceiver._receive_cancellation_intents[7] = False
+    elif retiring == "cancelled_fence":
+        transceiver._cancelled_receive_fences[7] = {3: Mock()}
+
+    expected = None if retiring == "nothing" else 100.0 + transceiver_mod._POLLED_RETRY_S
+    assert transceiver.next_progress_deadline() == expected

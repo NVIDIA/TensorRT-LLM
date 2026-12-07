@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Optional, cast
 
 if TYPE_CHECKING:
+    from ..disaggregation.orchestration.coordinator import DisaggTransferCoordinator
     from .executor_request_queue import ExecutorRequestQueue, RequestQueueItem
     from .scheduler import WaitingQueue
     from .scheduler.adp_router import ADPRouter
@@ -485,6 +486,11 @@ class RequestBroadcaster:
     ``deliver_prompts`` sends each prompt only to the rank the request is admitted on.
     """
 
+    # The group pace (pace_group.group_pace), without attention DP: rank 0's
+    # vote rides at the end of each request count, and every rank takes it.
+    # The same on every rank, since it lengthens the count.
+    pace: Optional["DisaggTransferCoordinator"] = None
+
     def __init__(
         self,
         dist: Distributed,
@@ -652,16 +658,24 @@ class RequestBroadcaster:
         return received
 
     def _broadcast_request_count(self, request_count: int, prefer_cpu: bool = False) -> int:
-        """Broadcast rank 0's request count and, with ``sync_clock``, its clock and aux in us."""
+        """Broadcast rank 0's request count and, with ``sync_clock``, its clock and aux in us.
+
+        With ``pace``, rank 0's pace vote rides at the end and every rank takes it.
+        """
         header = [request_count]
+        is_root = self.dist.rank == 0
         if self.sync_clock:
-            is_root = self.dist.rank == 0
             header.append(int(time.monotonic() * 1e6) if is_root else 0)
             header.append(int(self.aux * 1e6) if is_root and self.aux is not None else -1)
+        pace = self.pace
+        if pace is not None:
+            header.extend(pace.pace_vote() if is_root else (0, 0))
         header = self._broadcast_header(header, prefer_cpu=prefer_cpu)
         if self.sync_clock:
             self.rank0_now = header[1] / 1e6
             self.rank0_aux = None if header[2] < 0 else header[2] / 1e6
+        if pace is not None:
+            pace.take_pace_votes([(int(header[-2]), int(header[-1]))])
         return header[0]
 
     def _broadcast_header(self, header: list[int], prefer_cpu: bool = False) -> list[int]:

@@ -82,11 +82,12 @@ from ..disaggregation.orchestration.admission import \
 from ..disaggregation.orchestration.cancellation import ReceiveCancellation
 from ..disaggregation.orchestration.coordinator import (
     DisaggTransferCoordinator, NoopDisaggCoordinator,
-    is_gen_only_no_context_benchmark, transfer_window_bypass_eligible,
-    uses_async_gen_transfer)
+    is_gen_only_no_context_benchmark, paces_on_transfer_progress,
+    transfer_window_bypass_eligible, uses_async_gen_transfer)
 from ..disaggregation.orchestration.pp_termination import \
     DisaggPPTerminationHandler
 from ..disaggregation.orchestration.transfer_manager import AsyncTransferManager
+from ..disaggregation.progress import TRANSFER_PROGRESS
 from ..distributed import Distributed
 from ..distributed.communicator import ReduceOp
 from ..distributed.mpi_polling import recv_until, try_recv
@@ -139,6 +140,7 @@ from .hang_diagnostics import create_executor_hang_diagnostics
 from .idle_notification_runtime import (IdleNotificationRuntime,
                                         IdleNotificationUndelivered,
                                         can_park_idle_requests,
+                                        idle_notification_opted_out,
                                         prepare_idle_notification)
 from .iteration_stats import IterationStatsRecord
 from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -159,6 +161,7 @@ from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, REQUEST_TYPE_MAPPING,
                           release_consumed_mm_items)
 # yapf: enable
 from .model_engine import ModelEngine
+from .pace_group import group_pace
 from .perf_metrics_manager import PerfMetricsManager, arm_gpu_timestamps
 from .pp_utils import (MpiProgressPump, PPCommTag, get_with_mpi_progress,
                        make_mpi_progress_exit_hook, make_mpi_progress_pump)
@@ -1891,6 +1894,26 @@ class PyExecutor:
         # clock, so that every rank pops the same order.
         self._waiting_queue_needs_clock = waiting_queue_max_wait_s is not None
 
+        # The idle pacing waits for transfer progress instead of sleeping 1 ms
+        # where every change it waits for rings TRANSFER_PROGRESS or has a
+        # deadline (paces_on_transfer_progress). Timed generation admission and
+        # the waiting queue's wait cap act on the clock alone, so they keep the
+        # sleep.
+        clock_free = (not self._gen_admission.enabled
+                      and not self._waiting_queue_needs_clock)
+        self._paces_on_transfer_progress = (paces_on_transfer_progress(
+            self.kv_cache_transceiver, self.dist, self.kv_connector_manager
+            is not None) and clock_free and TRANSFER_PROGRESS.start())
+        # On more ranks, the group pace does the same once MPI idle
+        # notification is active (pace_group.group_pace starts the doorbell).
+        # A rank that opts out of idle notification never paces as a group,
+        # so it keeps the stock request queue.
+        self._pace_group_eligible = (paces_on_transfer_progress(
+            self.kv_cache_transceiver,
+            self.dist,
+            self.kv_connector_manager is not None,
+            group=True) and clock_free and not idle_notification_opted_out())
+
         # request fetcher initialization
         self._set_global_steady_clock_offset()
         self.executor_request_queue = ExecutorRequestQueue(
@@ -1900,6 +1923,9 @@ class PyExecutor:
             batch_wait_timeout_ms=self.batch_wait_timeout_ms,
             stamp_admission_times=self._gen_admission.enabled
             or self._waiting_queue_needs_clock,
+            ring_on_put=(TRANSFER_PROGRESS.ring
+                         if self._paces_on_transfer_progress
+                         or self._pace_group_eligible else None),
         )
         if self._ctx_batch_wait_skip:
             self.executor_request_queue.skip_batch_wait_when = self._holds_context_work
@@ -2649,7 +2675,7 @@ class PyExecutor:
                                            None)
             notification = (notification_runtime.worker(self) if
                             notification_runtime is not None else nullcontext())
-            with notification, \
+            with notification, group_pace(self), \
                  host_profiler_context(enable=enable_profiler), \
                  customized_gc_thresholds(self.garbage_collection_gen0_threshold):
                 # Inside the idle notification worker, which owns the prepared
@@ -7242,6 +7268,11 @@ class PyExecutor:
             and not getattr(self, "disable_overlap_scheduler", True)
             and self._dist_size(getattr(self, "dist", None), "pp_size") == 1
             and getattr(self, "kv_connector_manager", None) is None)
+
+        def pause_hang_detector():
+            detector = getattr(self, "hang_detector", None)
+            return nullcontext() if detector is None else detector.pause()
+
         return DisaggTransferCoordinator(
             transceiver=transceiver,
             transfer_manager=getattr(self, "async_transfer_manager", None),
@@ -7257,7 +7288,10 @@ class PyExecutor:
             is_kv_manager_v2=is_kv_manager_v2,
             defer_unready_gen_receives=defer_unready_gen_receives,
             enable_transfer_metrics=getattr(self, "enable_iter_perf_stats",
-                                            False))
+                                            False),
+            paces_on_progress=getattr(self, "_paces_on_transfer_progress",
+                                      False),
+            pause_hang_detector=pause_hang_detector)
 
     @staticmethod
     def _dist_size(dist, name: str) -> int:
@@ -9052,6 +9086,9 @@ class PyExecutor:
             if deadline is None:
                 deadline = time.monotonic() + _CONTROL_DRAIN_TRANSFER_TIMEOUT_S
                 self._control_drain_transfer_deadline = deadline
+                # The idle pacing may wait for transfer progress: end its waits
+                # by this deadline, which only this loop checks.
+                TRANSFER_PROGRESS.wake_by(deadline)
                 self._control_drain_deadline_warned = False
             if time.monotonic() < deadline:
                 return False

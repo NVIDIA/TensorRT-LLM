@@ -64,3 +64,12 @@ class PyExecutorRequestRegistry(ActiveRequestRegistry):
 
     def canceled_request_ids(self) -> Collection[int]:
         return self._executor.canceled_req_ids
+
+    def has_queued_requests(self) -> bool:
+        # With a control request pending, the fetch takes no new request: under
+        # attention DP it may take nothing, and otherwise only cancellations.
+        if self._executor.control_requests:
+            return False
+        # Read on every idle pass, so without the queue's lock: a put that races
+        # the read shows on the next pass.
+        return self._executor.executor_request_queue.request_queue_size_snapshot() > 0

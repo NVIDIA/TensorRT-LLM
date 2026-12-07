@@ -95,6 +95,9 @@ if TYPE_CHECKING:
 
 _FP4_MLA_OWNERSHIP_BRIDGE_ENV = "TRTLLM_ENABLE_FP4_MLA_KV_OWNERSHIP_BRIDGE"
 _FATAL_LOG_JOIN_TIMEOUT_S = 0.5
+# How soon next_progress_deadline asks for a poll that only polling advances,
+# as the executor's fixed idle pacing would.
+_POLLED_RETRY_S = 0.001
 
 
 def _log_unproven_kv_transfer(event: QuiescenceFatalEvent) -> None:
@@ -427,6 +430,13 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     @property
     def consumes_transfer_buffer(self) -> bool:
         return False
+
+    @property
+    def rings_transfer_progress(self) -> bool:
+        # The Sender and Receiver listeners ring after each message, the send
+        # workers after each item and in-doubt settlement, and the retirement
+        # watchdog when a deadline latches; next_progress_deadline covers the rest.
+        return True
 
     @property
     def reads_unique_tokens(self) -> bool:
@@ -1624,6 +1634,31 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 # ranks already agreed on stays.
                 req.py_kv_transfer_committed_cause = "error"
             req.py_kv_send_session_retired = True
+
+    def next_progress_deadline(self) -> Optional[float]:
+        now = time.monotonic()
+        due = None
+        if (
+            getattr(self, "_cancelled_gen_receives", None)
+            or getattr(self, "_receive_cancellation_intents", None)
+            or getattr(self, "_cancelled_receive_fences", None)
+        ):
+            # A cancelled receive retires at a poll that finds its CUDA fences
+            # done, every writer told and every rank's safe vote, and a peer's
+            # intent waits for this rank's next poll; nothing rings for those.
+            # Poll again as soon as the fixed pacing would.
+            due = now + _POLLED_RETRY_S
+        for session in self._recv_sessions.values():
+            if not isinstance(session, RxSession) or not session.has_failed():
+                continue
+            if self._ownership_blocks_retirement(session):
+                # _collect_done re-sends its cancellation each poll until every
+                # writer was told; poll again as soon as the fixed pacing would.
+                return now + _POLLED_RETRY_S
+            deadline = session.writer_wait_deadline(now)
+            if deadline is not None and (due is None or deadline < due):
+                due = deadline
+        return due
 
     @staticmethod
     def _ownership_blocks_retirement(session: object) -> bool:

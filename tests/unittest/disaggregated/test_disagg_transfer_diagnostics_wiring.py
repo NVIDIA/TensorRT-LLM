@@ -141,7 +141,9 @@ def test_sender_reports_worker_dequeue_before_transfer_preparation(
 ) -> None:
     task_queue = queue.Queue()
     write_meta = SimpleNamespace(
-        task=SimpleNamespace(_params=DisaggregatedParams(disagg_request_id=1010)),
+        task=SimpleNamespace(
+            _params=DisaggregatedParams(disagg_request_id=1010), session_settled=False
+        ),
         meta_type=transfer_module.WriteMetaType.KV,
         src_ptrs=SimpleNamespace(size=1),
         sizes=SimpleNamespace(sum=Mock(side_effect=AssertionError("must reuse descriptor size"))),

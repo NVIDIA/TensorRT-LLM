@@ -4845,13 +4845,20 @@ class _FakeNiql:
             self.tcp_domains.append(domain)
         return domain
 
-    def channel(self, domain, *, receive, bind_device=None, pinned=False, strict=False):
-        return _FakeChannel(self, domain, receive, bind_device, pinned, strict)
+    def channel(self, domain, *, receive, bind_device=None, pinned=False, strict=False, wake=False):
+        return _FakeChannel(self, domain, receive, bind_device, pinned, strict, wake)
 
 
 class _FakeChannel:
     def __init__(
-        self, fabric: _FakeNiql, domain, receive: bool, bind_device=None, pinned=False, strict=False
+        self,
+        fabric: _FakeNiql,
+        domain,
+        receive: bool,
+        bind_device=None,
+        pinned=False,
+        strict=False,
+        wake=False,
     ) -> None:
         self.fabric = fabric
         self.domain = domain
@@ -4860,6 +4867,7 @@ class _FakeChannel:
         self.pinned = pinned
         self.strict = strict
         self.rank = getattr(_RANK, "value", None)
+        self.wake = wake
         self.tcp = getattr(domain, "tcp", False)
         self.box: queue.Queue = queue.Queue()
         self.held: list = []
@@ -5494,6 +5502,8 @@ def test_the_executor_contains_the_job_only_for_unconfirmed_last_notices(monkeyp
 
     monkeypatch.setattr(pe, "host_profiler_context", lambda enable: nullcontext())
     monkeypatch.setattr(pe, "customized_gc_thresholds", lambda threshold: nullcontext())
+    # The group pace sets up over a real runtime's communicator; this stand-in only raises at teardown.
+    monkeypatch.setattr(pe, "group_pace", lambda executor: nullcontext())
     monkeypatch.setattr(
         pe,
         "start_rank_crash_kill_watchdog",
@@ -5628,6 +5638,8 @@ def test_the_worker_thread_enters_the_runtime_before_anything_that_can_raise(mon
 
     monkeypatch.setattr(pe, "host_profiler_context", lambda enable: nullcontext())
     monkeypatch.setattr(pe, "customized_gc_thresholds", lambda threshold: nullcontext())
+    # The group pace sets up over a real runtime's communicator, which this stand-in lacks.
+    monkeypatch.setattr(pe, "group_pace", lambda executor: nullcontext())
     monkeypatch.setattr(
         pe, "start_rank_crash_kill_watchdog", lambda world_size, *, error_delivered: None
     )

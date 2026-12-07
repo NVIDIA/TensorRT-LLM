@@ -1486,3 +1486,288 @@ def test_native_send_keeps_idle_and_shutdown_polling_until_sampler_release(
     executor.executor_request_queue.get_from_request_queue.assert_called_with(
         None, wait_for_batch=True
     )
+
+
+@pytest.mark.parametrize("queued", [False, True], ids=["queue_empty", "request_queued"])
+def test_pace_idle_does_not_delay_a_queued_request(monkeypatch, queued) -> None:
+    """A request already in the request queue is work the next iteration
+    fetches, so a pending transfer does not hold it back with a sleep."""
+    sleep = Mock()
+    monkeypatch.setattr(coordinator_module.time, "sleep", sleep)
+    h = _Harness()
+    h.send(_Request(1))
+    h.registry.queued = queued
+
+    h.coordinator.pace_idle()
+
+    assert sleep.called is not queued
+
+
+def test_pace_idle_keeps_the_sleep_on_more_ranks(monkeypatch) -> None:
+    """On two ranks the next pass starts with a collective that waits for the
+    other rank's sleep, so a queued request does not skip this rank's."""
+    sleep = Mock()
+    monkeypatch.setattr(coordinator_module.time, "sleep", sleep)
+    h = _Harness(world_size=2)
+    h.send(_Request(1))
+    h.registry.queued = True
+
+    h.coordinator.pace_idle()
+
+    sleep.assert_called_once_with(0.001)
+
+
+@pytest.mark.parametrize(
+    "rings, world_size, kv_connector, env, paces",
+    [
+        pytest.param(True, 1, False, {}, True, id="python_transceiver"),
+        pytest.param(False, 1, False, {}, False, id="cpp_transceiver"),
+        pytest.param(True, 2, False, {}, False, id="two_ranks"),
+        pytest.param(True, 1, True, {}, False, id="kv_connector"),
+        pytest.param(
+            True, 1, False, {"TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP": "1"}, False, id="sync"
+        ),
+    ],
+)
+def test_pacing_waits_for_progress_only_where_every_change_rings(
+    monkeypatch, rings, world_size, kv_connector, env, paces
+) -> None:
+    """pace_idle waits for TRANSFER_PROGRESS only with a transceiver whose
+    threads ring it, one rank, asynchronous receives and no KV connector;
+    anything else keeps the 1 ms sleep."""
+    for name in ("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", "TRTLLM_DISAGG_BENCHMARK_GEN_ONLY"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    transceiver = SimpleNamespace(rings_transfer_progress=rings)
+    dist = SimpleNamespace(world_size=world_size)
+
+    paced = coordinator_module.paces_on_transfer_progress(transceiver, dist, kv_connector)
+
+    assert paced is (paces and coordinator_module.TransferProgress.supported())
+
+
+def _paced_harness(monkeypatch, rings=0, **kwargs):
+    """A coordinator that paces on progress, its waits and sleeps recorded.
+
+    The doorbell's count reads ``rings``; each recorded wait gets its timeout.
+    """
+    waits, sleeps = [], []
+    monkeypatch.setattr(coordinator_module.time, "sleep", sleeps.append)
+    progress = coordinator_module.TRANSFER_PROGRESS
+    monkeypatch.setattr(progress, "wait", lambda since, timeout: waits.append(timeout))
+    monkeypatch.setattr(progress, "rings", lambda: rings)
+    h = _Harness(**kwargs)
+    h.coordinator._paces_on_progress = True
+    return h, waits, sleeps
+
+
+def test_paced_wait_ends_just_after_the_first_transfer_deadline(monkeypatch) -> None:
+    """A send's and a receive's timeouts run from their starts; the wait ends at
+    a ring or just after the first, since the timeout check is strict."""
+    h, waits, sleeps = _paced_harness(monkeypatch, kv_transfer_timeout_ms=1000)
+    monkeypatch.setattr(coordinator_module.time, "monotonic", lambda: 100.0)
+    h.send(_Request(1))
+    h.transfers.requests_in_transfer()[1].py_kv_transfer_start_time = 99.75
+    h.active.append(
+        _Request(
+            2,
+            is_context_only_request=False,
+            is_disagg_generation_transmission_in_progress=True,
+            py_kv_transfer_start_time=99.5,
+        )
+    )
+
+    h.coordinator.pace_idle()
+
+    assert sleeps == []
+    assert waits == [pytest.approx(0.5 + coordinator_module._DEADLINE_SLACK_S)]
+
+
+def test_paced_wait_without_a_transfer_timeout_waits_for_a_ring(monkeypatch) -> None:
+    h, waits, sleeps = _paced_harness(monkeypatch, kv_transfer_timeout_ms=None)
+    h.send(_Request(1))
+
+    h.coordinator.pace_idle()
+
+    assert sleeps == [] and waits == [None]
+
+
+@pytest.mark.parametrize("peer", ["waiting", "ready"])
+def test_paced_wait_follows_a_sends_peer(monkeypatch, peer) -> None:
+    """A send still waiting for its peer is exempt until the peer-wait cap; once
+    the peer has asked, its timeout runs from that moment."""
+    h, waits, _ = _paced_harness(monkeypatch, kv_transfer_timeout_ms=1000)
+    monkeypatch.setattr(coordinator_module.time, "monotonic", lambda: 100.0)
+    if peer == "waiting":
+        h.transceiver.context_transfer_is_waiting_for_peer = lambda req: True
+        expected = coordinator_module._CTX_PEER_WAIT_TIMEOUT_MULTIPLIER - 1.0
+    else:
+        h.transceiver.context_transfer_peer_ready_time = lambda req: 99.9
+        expected = 0.9
+    h.send(_Request(1))
+    h.transfers.requests_in_transfer()[1].py_kv_transfer_start_time = 99.0
+
+    h.coordinator.pace_idle()
+
+    assert waits == [pytest.approx(expected + coordinator_module._DEADLINE_SLACK_S)]
+
+
+@pytest.mark.parametrize(
+    "pending",
+    [
+        "legacy_retry",
+        "timed_out_send",
+        "deferred_receive",
+        "cancellation_handoff",
+        "peer_failed_cancellation",
+        "agent_recovery",
+    ],
+)
+def test_work_only_polling_advances_keeps_the_1ms_sleep(monkeypatch, pending) -> None:
+    h, waits, sleeps = _paced_harness(monkeypatch, kv_transfer_timeout_ms=1000)
+    h.send(_Request(1))
+    if pending == "legacy_retry":
+        h.coordinator._legacy_retire_retry[7] = 3
+    elif pending == "timed_out_send":
+        h.transfers.requests_in_transfer()[1].py_kv_transfer_timed_out = True
+    elif pending == "deferred_receive":
+        h.coordinator._deferred_gen_receives.append(_Request(3))
+    elif pending == "cancellation_handoff":
+        # Each poll retries the handoff until the fence and the transceiver take it.
+        h.coordinator._pending_gen_cancellation_intents[3] = False
+    elif pending == "peer_failed_cancellation":
+        # The error path retries the cancellation each poll after a peer's failure.
+        h.coordinator._peer_failed_gen_cancellations.add(3)
+    else:
+        # A rebuilt NIXL agent rings nothing: admission reopens at a poll.
+        h.transceiver.has_pending_agent_recovery = True
+
+    h.coordinator.pace_idle()
+
+    assert sleeps == [0.001] and waits == []
+
+
+@pytest.mark.parametrize(
+    "average_gap, quiet_paces, parks",
+    [(0.010, 1, True), (0.002, 5, False), (0.002, 12, True), (0.010, 0, False)],
+    ids=["rare_rings", "frequent_rings", "quiet_again", "after_a_ring"],
+)
+def test_pacing_parks_only_where_a_park_costs_less_than_the_sleep(
+    monkeypatch, average_gap, quiet_paces, parks
+) -> None:
+    """A wake by a ring costs several fixed-pacing wakes, so the loop parks only
+    while rings are rare (or have stopped), and never right after a pace that
+    saw one: it wakes no more often than the fixed pacing, and rings during a
+    sleep coalesce. Otherwise it keeps the 1 ms sleep."""
+    h, waits, sleeps = _paced_harness(monkeypatch, kv_transfer_timeout_ms=None)
+    h.send(_Request(1))
+    c = h.coordinator
+    c._progress_gap = average_gap
+    c._progress_quiet_paces = quiet_paces
+
+    c.pace_idle()
+
+    assert (waits, sleeps) == (([None], []) if parks else ([], [0.001]))
+
+
+@pytest.mark.parametrize(
+    "quiet_paces, rings, gap_after, quiet_after",
+    [
+        (4, 2, 0.004 + (0.0025 - 0.004) / 8, 0),
+        (100, 1, 0.004 + (coordinator_module._GAP_CAP_S - 0.004) / 8, 0),
+        (1, 1, 0.004 * 0.875, 0),
+        (0, 1, 0.004 * 0.875, 0),
+        (3, 0, 0.004, 4),
+    ],
+    ids=["after_a_quiet_spell", "capped", "short_spell", "back_to_back", "no_ring"],
+)
+def test_the_average_gap_follows_the_rings_a_pace_sees(
+    monkeypatch, quiet_paces, rings, gap_after, quiet_after
+) -> None:
+    """A pace's rings fold into an average over about eight rings: the time
+    since the last pace with rings, per ring and capped, or zero when that time
+    is under half the park gap. A pace with none extends the quiet spell. A
+    busy pace after a busy one leaves its decay pending until the next quiet
+    pace, so the average checked is the one the gate reads then."""
+    h, _, _ = _paced_harness(monkeypatch, kv_transfer_timeout_ms=None)
+    count = {"rings": 0}
+    monkeypatch.setattr(coordinator_module.TRANSFER_PROGRESS, "rings", lambda: count["rings"])
+    monkeypatch.setattr(coordinator_module.time, "sleep", lambda seconds: count.update(rings=rings))
+    monkeypatch.setattr(
+        coordinator_module.TRANSFER_PROGRESS,
+        "wait",
+        lambda since, timeout: count.update(rings=rings),
+    )
+    clock = iter([100.0, 100.001])
+    monkeypatch.setattr(coordinator_module.time, "monotonic", lambda: next(clock, 100.001))
+    h.send(_Request(1))
+    c = h.coordinator
+    c._progress_gap, c._progress_quiet_paces = 0.004, quiet_paces
+
+    c.pace_idle()
+
+    assert c._progress_gap * 0.875**c._progress_decays == pytest.approx(gap_after)
+    assert c._progress_decays == (1 if quiet_paces == 0 and rings else 0)
+    assert c._progress_quiet_paces == quiet_after
+    assert c._progress_counted == rings and c._progress_seen == rings
+
+
+def test_a_ring_since_the_snapshot_keeps_the_sleep(monkeypatch) -> None:
+    """The iteration's head snapshots the ring count; a ring after it means this
+    pass's polls may not have seen that progress, so the loop does not park:
+    it sleeps, as the fixed pacing does, and polls again."""
+    h, waits, sleeps = _paced_harness(monkeypatch, rings=5, kv_transfer_timeout_ms=None)
+    h.send(_Request(1))
+    h.coordinator.handle_errors_synced()
+    assert h.coordinator._progress_seen == 5
+    monkeypatch.setattr(coordinator_module.TRANSFER_PROGRESS, "rings", lambda: 6)
+
+    h.coordinator.pace_idle()
+
+    assert sleeps == [0.001] and waits == []
+
+
+def test_paced_wait_pauses_hang_detection(monkeypatch) -> None:
+    """A wait for progress may outlast the hang timeout, as a blocking request
+    fetch may, so it runs with hang detection paused."""
+    h, _, _ = _paced_harness(monkeypatch, kv_transfer_timeout_ms=None)
+    events = []
+
+    class _Pause:
+        def __enter__(self):
+            events.append("pause")
+
+        def __exit__(self, *exc):
+            events.append("resume")
+
+    h.coordinator._pause_hang_detector = _Pause
+    monkeypatch.setattr(
+        coordinator_module.TRANSFER_PROGRESS, "wait", lambda since, timeout: events.append("wait")
+    )
+    h.send(_Request(1))
+
+    h.coordinator.pace_idle()
+
+    assert events == ["pause", "wait", "resume"]
+
+
+def test_a_paced_receive_rings_when_its_admission_fence_completes(monkeypatch) -> None:
+    """A receive published only after its admission fence has the fence ring
+    the doorbell, so the poll that publishes it follows the fence."""
+    for name in ("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", "TRTLLM_DISAGG_BENCHMARK_GEN_ONLY"):
+        monkeypatch.delenv(name, raising=False)
+    rung_after = []
+    monkeypatch.setattr(coordinator_module.TRANSFER_PROGRESS, "ring_after", rung_after.append)
+    h = _Harness(defer_unready_gen_receives=True)
+    h.coordinator._paces_on_progress = True
+    fence = Mock()
+    fence.query.return_value = False
+    h.kv_cache_manager.take_disagg_receive_ready = Mock(return_value=fence)
+    request = _Request(
+        7, is_context_only_request=False, state=LlmRequestState.DISAGG_GENERATION_INIT
+    )
+
+    h.coordinator.receive_gen_init([request])
+
+    assert rung_after == [fence]

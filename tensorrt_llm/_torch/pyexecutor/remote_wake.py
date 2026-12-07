@@ -82,6 +82,9 @@ KEY_BYTES = 32
 _RECORD = struct.Struct("<4sIB3sI")
 _NOTICE_MAGIC = b"TIN1"
 _HELLO_MAGIC = b"TIH1"
+# The group pace's records (pace_record): the leader's go and a follower's relay.
+_GO_MAGIC = b"TIG1"
+_RELAY_MAGIC = b"TIR1"
 _PAD = bytes(3)
 _EPOCHS = 1 << 32
 # Linux's get-interface-address ioctl: an interface's primary IPv4 address.
@@ -407,6 +410,29 @@ def open_hello(key: bytes, data: bytes) -> None:
         raise ValueError("Invalid idle notification hello")
 
 
+def pace_record(go: bool, epoch: int) -> bytes:
+    """The 16 bytes of a group pace's go (leader to follower) or relay (follower to leader)."""
+    return _RECORD.pack(_GO_MAGIC if go else _RELAY_MAGIC, epoch % _EPOCHS, 0, _PAD, 0)
+
+
+def open_pace(key: bytes, data: bytes, go: bool) -> int:
+    """Verify a sealed go or relay; returns its pace epoch, modulo 2**32.
+
+    Raises:
+        RuntimeError: The MAC does not match (checked first, in constant time).
+        ValueError: The record is not of that kind.
+    """
+    if len(data) != NOTICE_BYTES:
+        raise ValueError("Invalid group pace record")
+    record = data[: _RECORD.size]
+    if not hmac.compare_digest(hmac.digest(key, record, "sha256"), data[_RECORD.size :]):
+        raise RuntimeError("HMAC verification failed")
+    magic, field, flags, pad, code = _RECORD.unpack(record)
+    if magic != (_GO_MAGIC if go else _RELAY_MAGIC) or pad != _PAD or flags or code:
+        raise ValueError("Invalid group pace record")
+    return field
+
+
 def open_notice(key: bytes, data: bytes, epoch: int) -> Notice:
     """Verify and decode one notice for ``epoch``.
 
@@ -431,6 +457,7 @@ def open_notice(key: bytes, data: bytes, epoch: int) -> Notice:
 _LIBRARY_ENV = "TLLM_REMOTE_WAKE_LIBRARY"
 _VERBS, _TCP = 1, 4
 _ROLE_SEND, _ROLE_RECV = 1, 2
+_ROLE_WAKE = 4  # with SEND or RECV: a wake-only endpoint (NIQL 1.0.0-rc8.9)
 _F_AFFINE_ONLY, _F_NUMA_ONLY, _F_PARK_ON_IRQ_CPU = 1, 2, 4
 # With no device, a receiver opens niql_remote_topology()'s choice: a fabric card on its GPU's NUMA
 # node. A card is a fabric card on positive evidence (InfiniBand, a RoCE
@@ -604,6 +631,9 @@ _SIGNATURES = {
         True,
     ),
     "niql_remote_flush": (ctypes.c_int32, [ctypes.c_void_p, ctypes.c_uint64], True),
+    # A receiver waiting in the caller's poll set: arm, poll wait_fd, then recv with NIQL_NO_WAIT.
+    "niql_remote_arm": (ctypes.c_int32, [ctypes.c_void_p], False),
+    "niql_remote_wait_fd": (ctypes.c_int, [ctypes.c_void_p], False),
     "niql_remote_info_get": (ctypes.c_int32, [ctypes.c_void_p, ctypes.POINTER(_Info)], False),
     "niql_remote_stats_get": (ctypes.c_int32, [ctypes.c_void_p, ctypes.POINTER(_Stats)], False),
     "niql_remote_reason_name": (ctypes.c_char_p, [ctypes.c_int32], False),
@@ -1592,6 +1622,9 @@ class Channel:
             rather than fall back to the plain path when the pinned connection
             fails (``NIQL_REMOTE_EP_PIN_STRICT``): for a pair whose plain path
             a screen refused.
+        wake: A wake-only endpoint: its frames are hints, and a plain close at
+            either end, in either order, is enough (a hint in flight may be
+            lost). Both ends of a pair must be wake-only.
 
     Raises:
         OSError: The endpoint cannot be opened.
@@ -1605,6 +1638,7 @@ class Channel:
         bind_device: str | None = None,
         pinned: bool = False,
         strict: bool = False,
+        wake: bool = False,
     ) -> None:
         self._lib = domain._lib
         self._domain = domain
@@ -1612,7 +1646,7 @@ class Channel:
         # Allocated before NIQL opens the endpoint, which nothing would close if they failed.
         self._buffer = ctypes.create_string_buffer(_MAX_MESSAGE)
         self._length = ctypes.c_uint32()
-        role = _ROLE_RECV if receive else _ROLE_SEND
+        role = (_ROLE_RECV if receive else _ROLE_SEND) | (_ROLE_WAKE if wake else 0)
         options = None
         if bind_device or pinned or strict:
             options = ctypes.byref(
@@ -1682,6 +1716,39 @@ class Channel:
                 return self._buffer.raw[: self._length.value]
             if result != -errno.EINTR:
                 _check(result, "niql_remote_recv")
+
+    def arm(self) -> bool:
+        """Get ready to wait in the caller's poll set: whether a message is already here.
+
+        When it is not, :meth:`wait_fd` becomes readable once one arrives;
+        :meth:`receive_nowait` then takes it. Only for this receiver's own
+        poll waits: it leaves a VERBS endpoint non-blocking.
+
+        Raises:
+            OSError: The endpoint failed (for example ``ECONNRESET``).
+        """
+        result = self._lib.arm(self._ep)
+        _check(result, "niql_remote_arm")
+        return result == 1
+
+    def wait_fd(self) -> int:
+        """The file descriptor that :meth:`arm` makes readable when a message arrives."""
+        fd = self._lib.wait_fd(self._ep)
+        if fd < 0:
+            raise OSError(errno.ENOTCONN, "niql_remote_wait_fd: not connected")
+        return fd
+
+    def receive_nowait(self) -> bytes | None:
+        """A message already delivered, or ``None``, without waiting.
+
+        Raises:
+            OSError: The connection failed.
+        """
+        result = self._lib.recv(self._ep, self._buffer, _MAX_MESSAGE, ctypes.byref(self._length), 0)
+        if result == -errno.ETIMEDOUT:
+            return None
+        _check(result, "niql_remote_recv")
+        return self._buffer.raw[: self._length.value]
 
     def flush(self, deadline: float) -> bool:
         """Wait until every earlier send has left this end, by ``deadline``.

@@ -1,0 +1,279 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Wakes the executor's idle pacing when disaggregated transfer work progresses.
+
+While a KV transfer is pending and the executor loop has nothing else to do, the loop waits in
+``DisaggTransferCoordinator.pace_idle``. :data:`TRANSFER_PROGRESS` ends that wait. It is rung by:
+
+- the threads that advance transfers, when a session finishes or fails, or a settlement or
+  cancellation arrives;
+- the request queue, when an item is put on it;
+- a helper thread, when a CUDA fence the loop polls completes.
+
+The executor also registers deadlines that it re-checks each iteration.
+
+A ring only counts, with no system call, unless the loop is waiting. The loop snapshots the count
+before its polls, then arms the doorbell, re-checks the count and parks only if nothing rang since
+the snapshot. A ring before the arm shows in the count, and a ring after it writes an eventfd that
+the parked wait polls. The wait sleeps in the kernel without holding the GIL.
+
+Nothing rings until the executor starts pacing on progress (:meth:`TransferProgress.start`), so a
+process whose executor keeps the fixed sleep is unchanged.
+"""
+
+import atexit
+import heapq
+import os
+import queue
+import select
+import sys
+import threading
+import time
+from typing import Callable, List, Optional
+
+
+class TransferProgress:
+    """A ring count and an eventfd for the executor's idle pacing, with deadlines it wakes up by."""
+
+    def __init__(self) -> None:
+        self._fd: Optional[int] = None
+        self._poller = None
+        self._lock = threading.Lock()
+        self._deadlines: List[float] = []
+        self._rings = 0
+        self._armed = False
+        self._ring_streams = {}
+        self._fences: Optional[queue.SimpleQueue] = None
+        self._fence_thread: Optional[threading.Thread] = None
+        self._relay: Optional[Callable[[], None]] = None
+
+    @staticmethod
+    def supported() -> bool:
+        """Whether this platform has the eventfd and poll the doorbell waits on."""
+        return hasattr(os, "eventfd") and hasattr(select, "poll")
+
+    def start(self) -> bool:
+        """Turn the doorbell on for this process.
+
+        Returns:
+            Whether the executor can pace on progress here: False without eventfd.
+        """
+        with self._lock:
+            if self._fd is None and self.supported():
+                fd = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
+                poller = select.poll()
+                poller.register(fd, select.POLLIN)
+                self._poller = poller
+                self._fd = fd
+            return self._fd is not None
+
+    @property
+    def started(self) -> bool:
+        """Whether :meth:`start` turned the doorbell on in this process."""
+        return self._fd is not None
+
+    def rings(self) -> int:
+        """The ring count, for :meth:`wait`'s ``since``."""
+        return self._rings
+
+    def fileno(self) -> int:
+        """The eventfd a parked wait polls, for a poll set that also holds other sources."""
+        if self._fd is None:
+            raise ValueError("the doorbell is not started")
+        return self._fd
+
+    def set_relay(self, relay: Optional[Callable[[], None]]) -> None:
+        """While set, each ring also calls ``relay``, from the ringing thread.
+
+        A follower rank's group pace sets it, so its progress reaches the rank
+        whose wait ends the group's pace.
+        """
+        self._relay = relay
+
+    def ring(self) -> None:
+        """Count a ring, and end the wait if one is parked; no-op until started."""
+        if self._fd is None:
+            return
+        # Concurrent rings may count once between them; a waiter only needs the count to change.
+        self._rings += 1
+        if self._armed:
+            os.eventfd_write(self._fd, 1)
+        relay = self._relay
+        if relay is not None:
+            relay()
+
+    def ring_after(self, event) -> None:
+        """Ring once a recorded CUDA event completes, without waiting for it on this thread.
+
+        A side stream waits for the event and records a blocking-sync event, which a helper thread
+        synchronizes on (releasing the GIL, asleep in the driver) before it rings. No stream waits
+        on the GIL.
+
+        Args:
+            event: A recorded ``torch.cuda.Event``; None rings nothing.
+        """
+        if self._fd is None or event is None:
+            return
+        import torch
+
+        device = torch.cuda.current_device()
+        stream = self._ring_streams.get(device)
+        if stream is None:
+            stream = self._ring_streams[device] = torch.cuda.Stream()
+        done = torch.cuda.Event(blocking=True)
+        stream.wait_event(event)
+        done.record(stream)
+        self._ring_when_done(done)
+
+    def _ring_when_done(self, done) -> None:
+        """Hand ``done`` (anything with ``synchronize()``) to the helper thread, which rings after it."""
+        with self._lock:
+            fences = self._fences
+            if fences is None:  # set and cleared with the thread
+                fences = self._fences = queue.SimpleQueue()
+                self._fence_thread = threading.Thread(
+                    target=self._ring_after_fences,
+                    args=(fences,),
+                    name="kv-transfer-fences",
+                    daemon=True,
+                )
+                self._fence_thread.start()
+                # At exit, end the thread at its next fence: it is then never writing while the
+                # interpreter finalizes.
+                atexit.register(self.stop)
+        fences.put(done)
+
+    def stop(self, timeout: Optional[float] = None) -> None:
+        """End the fence helper thread once it has rung after the fences queued before.
+
+        A later fence starts a new thread.
+
+        Args:
+            timeout: Seconds to wait for the thread to end; None does not wait.
+        """
+        with self._lock:
+            thread, fences = self._fence_thread, self._fences
+            self._fence_thread = self._fences = None
+        if thread is None or fences is None:  # set and cleared together
+            return
+        fences.put(None)
+        if timeout is not None:
+            thread.join(timeout)
+
+    def _ring_after_fences(self, fences: queue.SimpleQueue) -> None:
+        """Ring after each fence in turn, until the None that ``stop`` queues.
+
+        A fence that fails rings too, and the thread goes on to the next: the loop's own poll
+        finds the error.
+        """
+        while True:
+            done = fences.get()
+            if done is None:
+                return
+            try:
+                done.synchronize()
+            except Exception as error:
+                if sys.is_finalizing():
+                    return
+                from tensorrt_llm.logger import logger
+
+                logger.debug(f"KV transfer fence failed ({error!r}); ringing for the loop's poll")
+            self.ring()
+
+    def wake_by(self, deadline: float) -> None:
+        """End pacing waits by ``deadline``, a ``time.monotonic()`` time; no-op until started."""
+        if self._fd is None:
+            return
+        with self._lock:
+            heapq.heappush(self._deadlines, deadline)
+
+    def next_deadline(self) -> Optional[float]:
+        """The earliest deadline registered by :meth:`wake_by`, or None.
+
+        A group pace waits on more than this doorbell, so it ends by the
+        deadline itself rather than in :meth:`wait`.
+        """
+        with self._lock:
+            return self._deadlines[0] if self._deadlines else None
+
+    def drop_deadlines(self, now: float) -> None:
+        """Drop the registered deadlines up to ``now``.
+
+        A group pace that ended by them calls it, as :meth:`wait` drops the
+        ones due for a single rank.
+        """
+        with self._lock:
+            while self._deadlines and self._deadlines[0] <= now:
+                heapq.heappop(self._deadlines)
+
+    def wait(self, since: int, timeout: Optional[float], poller=None, ready=None) -> bool:
+        """Park until a ring after ``since``, for at most ``timeout`` seconds.
+
+        Arms the doorbell, then re-checks the count: a ring after ``since`` either shows in the
+        count or writes the eventfd that the parked wait polls, so none is lost.
+
+        Args:
+            since: The count (:meth:`rings`) the caller's polls have seen.
+            timeout: Seconds to wait at most; None waits for a ring or a registered deadline alone.
+            poller: A ``select.poll`` holding :meth:`fileno` and other sources (a group's leader
+                rank adds its followers' connections); the wait then also ends when one is ready.
+            ready: A list that gets the descriptors of ``poller``'s other sources that the poll
+                found ready, so that the caller reads only those.
+
+        Returns:
+            Whether a ring after ``since``, or a write to the eventfd (a group follower's relay
+            on this node), ended the wait. Another source of ``poller`` ends it too, returning
+            False. A registered deadline that has passed ends it at once.
+        """
+        if self._deadlines:
+            now = time.monotonic()
+            with self._lock:
+                due = None
+                while self._deadlines and self._deadlines[0] <= now:
+                    heapq.heappop(self._deadlines)
+                    due = 0.0
+                if due is None and self._deadlines:
+                    due = self._deadlines[0] - now
+            if due is not None:
+                timeout = due if timeout is None else min(timeout, due)
+        self._armed = True
+        try:
+            if self._rings != since:
+                return True
+            if poller is None:
+                poller = self._poller
+            assert poller is not None, "wait() needs a poller or a started doorbell"
+            events = poller.poll(-1 if timeout is None else max(timeout, 0.0) * 1000.0)
+        finally:
+            self._armed = False
+        written = False
+        for fd, _ in events:
+            if fd != self._fd:
+                if ready is not None:
+                    ready.append(fd)
+                continue
+            try:
+                written = os.eventfd_read(self._fd) > 0
+            except BlockingIOError:
+                pass
+        return self._rings != since or written
+
+    def _forget(self) -> None:
+        # A forked child must not share its parent's doorbell, streams or helper thread.
+        self._fd = None
+        self._poller = None
+        self._lock = threading.Lock()
+        self._deadlines = []
+        self._rings = 0
+        self._armed = False
+        self._ring_streams = {}
+        self._fences = None
+        self._fence_thread = None
+        self._relay = None
+
+
+TRANSFER_PROGRESS = TransferProgress()
+"""This process's doorbell for the executor's idle pacing."""
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=TRANSFER_PROGRESS._forget)

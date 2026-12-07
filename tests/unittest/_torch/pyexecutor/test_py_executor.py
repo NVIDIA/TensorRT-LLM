@@ -2734,10 +2734,53 @@ class TestIdleDisaggLoopPacing:
         executor.async_transfer_manager = Mock()
         executor.async_transfer_manager.has_any_inflight_requests.return_value = ctx_inflight
         executor.active_requests = [self._make_request(**request_kwargs)]
+        executor.executor_request_queue = Mock(**{"request_queue_size_snapshot.return_value": 0})
+        executor.control_requests = []
 
         executor.disagg.pace_idle()
 
         assert sleep.called is expect_sleep
+
+    def test_does_not_pace_while_a_request_is_queued(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A request already queued is work the next iteration fetches."""
+        sleep = Mock()
+        monkeypatch.setattr(
+            "tensorrt_llm._torch.disaggregation.orchestration.coordinator.time.sleep", sleep
+        )
+        executor = object.__new__(PyExecutor)
+        executor.kv_cache_transceiver = Mock()
+        executor.async_transfer_manager = Mock()
+        executor.async_transfer_manager.has_any_inflight_requests.return_value = True
+        executor.active_requests = []
+        executor.executor_request_queue = Mock(**{"request_queue_size_snapshot.return_value": 1})
+        executor.control_requests = []
+
+        executor.disagg.pace_idle()
+
+        sleep.assert_not_called()
+
+    def test_paces_while_a_pending_control_holds_back_a_queued_request(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With a control request pending the fetch takes no new request, so a
+        queued one would never leave the queue: it must not skip the sleep, or
+        the loop spins until the control fires."""
+        sleep = Mock()
+        monkeypatch.setattr(
+            "tensorrt_llm._torch.disaggregation.orchestration.coordinator.time.sleep", sleep
+        )
+        executor = object.__new__(PyExecutor)
+        executor.kv_cache_transceiver = Mock()
+        executor.kv_cache_transceiver.supports_idle_request_cancellation.return_value = False
+        executor.async_transfer_manager = Mock()
+        executor.async_transfer_manager.has_any_inflight_requests.return_value = True
+        executor.active_requests = []
+        executor.executor_request_queue = Mock(**{"request_queue_size_snapshot.return_value": 1})
+        executor.control_requests = [Mock(control_requires_drain=True)]
+
+        executor.disagg.pace_idle()
+
+        sleep.assert_called_once_with(0.001)
 
 
 class TestDeferUnreadyGenReceivesGate:
