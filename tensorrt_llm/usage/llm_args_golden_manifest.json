@@ -1355,6 +1355,11 @@
       "path": "moe_config.load_balancer.warmup_placement.decay"
     },
     {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "moe_config.load_balancer.warmup_placement.drift_alpha"
+    },
+    {
       "capture_policy": "int",
       "kind": "value",
       "path": "moe_config.load_balancer.warmup_placement.interval_steps"
@@ -1402,6 +1407,11 @@
       "capture_policy": "int",
       "kind": "value",
       "path": "moe_config.load_balancer.warmup_placement.start_step"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "moe_config.load_balancer.warmup_placement.step_ema"
     },
     {
       "capture_policy": "int|none",
