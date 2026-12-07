@@ -261,5 +261,4 @@ trtllm-serve <model> --engine-endpoint 127.0.0.1:8001 --port 8000
 
 Any external custom inference engine that implements the `trtllm.engine.v1`
 gRPC contract (`contracts/engine/v1/*.proto`) can be attached directly using
-`trtllm-serve <model> --engine-endpoint <host:port>`. See
-`custom_engines/README.md` for directory layout and integration requirements.
+`trtllm-serve <model> --engine-endpoint <host:port>`.

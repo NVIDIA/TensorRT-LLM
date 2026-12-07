@@ -17,7 +17,7 @@ from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
-from tensorrt_llm.grpc.engine import EngineGrpcServer
+from tensorrt_llm.executor.grpc import EngineGrpcServer
 from tensorrt_llm.llmapi.engine_client.grpc.blobs import BlobClient, TensorData
 from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
 from tensorrt_llm.llmapi.engine_client.grpc.frame_decoder import DecodedRow
@@ -61,10 +61,10 @@ pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
 
 
 def _load_engine_server_conftest() -> ModuleType:
-    name = "_trtllm_grpc_engine_conftest"
+    name = "_trtllm_executor_grpc_conftest"
     if name in sys.modules:
         return sys.modules[name]
-    path = Path(__file__).resolve().parents[3] / "grpc" / "engine" / "conftest.py"
+    path = Path(__file__).resolve().parents[3] / "executor" / "grpc" / "conftest.py"
     spec = importlib.util.spec_from_file_location(name, str(path))
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)

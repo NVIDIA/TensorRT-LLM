@@ -78,8 +78,12 @@ def _run_managed_engine_from_config(config_path: str) -> None:
         _provision_kv_cache_pool,
         _set_rank_info_auth_key,
     )
+    from tensorrt_llm.commands.serve_cli._engine_grpc import (
+        _is_llmapi_tracing_enabled,
+        _resolve_llmapi_preprocessed_inputs,
+    )
+    from tensorrt_llm.executor.grpc.server import EngineGrpcServer
     from tensorrt_llm.executor.zmq_wire.transport import ENGINE_TRANSPORT_ENV_VAR
-    from tensorrt_llm.grpc.engine.server import EngineGrpcServer
     from tensorrt_llm.llmapi.disagg_utils import ServerRole
 
     cfg_file = Path(config_path)
@@ -279,6 +283,8 @@ def _run_managed_engine_from_config(config_path: str) -> None:
                         if llm is None:
                             llm = loaded
                     if not stop_event.is_set():
+                        tracing_enabled = _is_llmapi_tracing_enabled()
+                        preprocessed_inputs_factory = _resolve_llmapi_preprocessed_inputs()
                         try:
                             server = EngineGrpcServer(
                                 host=bind_host,
@@ -286,6 +292,8 @@ def _run_managed_engine_from_config(config_path: str) -> None:
                                 llm=loaded,
                                 model=model,
                                 server_role=server_role,
+                                tracing_enabled=tracing_enabled,
+                                preprocessed_inputs_factory=preprocessed_inputs_factory,
                             )
                             if bind_host.startswith("unix://"):
                                 uds_path = bind_host[len("unix://") :]
@@ -302,6 +310,8 @@ def _run_managed_engine_from_config(config_path: str) -> None:
                                 llm=loaded,
                                 model=model,
                                 server_role=server_role,
+                                tracing_enabled=tracing_enabled,
+                                preprocessed_inputs_factory=preprocessed_inputs_factory,
                             )
 
                         if os.getenv("TRTLLM_SERVER_DISABLE_GC", "0") == "1":

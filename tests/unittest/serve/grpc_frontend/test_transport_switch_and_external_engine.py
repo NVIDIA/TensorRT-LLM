@@ -237,7 +237,7 @@ def _run_serve_cli_with_mocks(
     monkeypatch.setattr(launch_mod, "launch_engine_frontend", _rec("launch_engine_frontend"))
     monkeypatch.setattr(launch_mod, "launch_managed_grpc_serve", _rec("launch_managed_grpc_serve"))
 
-    grpc_engine_server_mod = pytest.importorskip("tensorrt_llm.grpc.engine.server")
+    grpc_engine_server_mod = pytest.importorskip("tensorrt_llm.commands.serve_cli._engine_grpc")
     monkeypatch.setattr(
         grpc_engine_server_mod,
         "launch_engine_grpc_server",
@@ -618,7 +618,7 @@ def test_managed_engine_tears_down_server_and_llm_before_kv_cache_pool_exit(
     """_managed_engine exits _provision_kv_cache_pool AFTER server.stop() and llm.shutdown() (P37)."""
     serve_mod = pytest.importorskip("tensorrt_llm.commands.serve")
     managed_mod = pytest.importorskip("tensorrt_llm.commands.serve_cli._managed_engine")
-    grpc_server_mod = pytest.importorskip("tensorrt_llm.grpc.engine.server")
+    grpc_server_mod = pytest.importorskip("tensorrt_llm.executor.grpc.server")
     import tensorrt_llm as trtllm_pkg
 
     events: list[str] = []
@@ -702,7 +702,7 @@ def test_managed_engine_tears_down_server_and_llm_before_kv_cache_pool_exit(
 
 # Standalone script using ONLY grpc + google.protobuf + trtllm.engine.v1 proto
 # descriptors/wire_codec — ZERO imports from tensorrt_llm._torch, executor,
-# llmapi, serve, or grpc.engine.
+# llmapi, or serve.
 _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
     """
     from __future__ import annotations

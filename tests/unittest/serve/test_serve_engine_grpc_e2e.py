@@ -57,7 +57,7 @@ from test_common.llm_data import llm_models_root
 from tensorrt_llm._utils import get_free_port
 from tensorrt_llm.contracts.engine.v1 import bindings as engine_pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs as engine_grpc_stubs
-from tensorrt_llm.grpc.engine.native_server import is_native_available
+from tensorrt_llm.executor.grpc.native_server import is_native_available
 from tensorrt_llm.serve import perf_metrics
 
 pytestmark = pytest.mark.threadleak(enabled=False)

@@ -2159,7 +2159,7 @@ def serve(
                         "--server_role CONTEXT or GENERATION only, got "
                         f"{server_role.name}")
                 try:
-                    from tensorrt_llm.grpc.engine.server import \
+                    from tensorrt_llm.commands.serve_cli._engine_grpc import \
                         launch_engine_grpc_server
                 except ImportError as error:
                     raise click.ClickException(

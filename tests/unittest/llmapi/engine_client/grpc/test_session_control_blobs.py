@@ -22,8 +22,8 @@ from grpc_health.v1 import health_pb2
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
-from tensorrt_llm.grpc.engine import EngineGrpcServer
-from tensorrt_llm.grpc.engine.native_server import is_native_available
+from tensorrt_llm.executor.grpc import EngineGrpcServer
+from tensorrt_llm.executor.grpc.native_server import is_native_available
 from tensorrt_llm.llmapi.engine_client.grpc.blobs import (
     BlobClient,
     TensorData,
@@ -67,11 +67,11 @@ pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
 
 
 def _load_engine_server_conftest() -> ModuleType:
-    """Load FakeLLM test doubles from tests/unittest/grpc/engine/conftest.py."""
-    name = "_trtllm_grpc_engine_conftest"
+    """Load FakeLLM test doubles from tests/unittest/executor/grpc/conftest.py."""
+    name = "_trtllm_executor_grpc_conftest"
     if name in sys.modules:
         return sys.modules[name]
-    path = Path(__file__).resolve().parents[3] / "grpc" / "engine" / "conftest.py"
+    path = Path(__file__).resolve().parents[3] / "executor" / "grpc" / "conftest.py"
     spec = importlib.util.spec_from_file_location(name, str(path))
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
