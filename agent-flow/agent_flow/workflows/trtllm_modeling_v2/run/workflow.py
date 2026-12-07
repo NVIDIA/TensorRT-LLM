@@ -52,7 +52,6 @@ from ..checks import check_runtime
 from ..checks import verdict as check_result
 from ..infra.compute.commands import CommandExecutor
 from ..infra.compute.environment import RunEnvironment
-from ..infra.compute.rebuild import LIBRARY_PATTERNS
 from ..infra.files import write_text_atomic
 from ..infra.git import CommitPolicy, git_output
 from ..spec.task_schema import load_and_validate_task_yaml
@@ -243,8 +242,6 @@ class TrtllmModelingV2Workflow:
         self._prior_art_block: str = ""
         self._prior_art: Any = None
         self._engine_limits: list[Any] = []
-        # Whether the survey review already sent this run's survey back once.
-        self._survey_reviewed = False
         # Backend kind -> the skills its sessions load besides the run's own (the user's),
         # which the agent probe reads and every role then runs without.
         self._foreign_skills: dict[str, tuple[str, ...]] = {}
@@ -1141,6 +1138,10 @@ def porcelain_paths(status: str) -> Iterator[tuple[str, str]]:
             if index < len(fields) and fields[index]:
                 yield fields[index], code
             index += 1
+
+
+#: Shared-library filename patterns hashed into a tree's fingerprint.
+LIBRARY_PATTERNS: tuple[str, ...] = ("*.so", "*.so.*")
 
 
 def native_libraries(repo: Path) -> list[str]:

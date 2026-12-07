@@ -563,7 +563,7 @@ def test_model_forward_aborts_unconsumed_ple_prefetch(monkeypatch) -> None:
     monkeypatch.setattr(
         Qwen4ExpModel,
         "_prepare_ple_state",
-        lambda *args, **kwargs: (object(), object(), object()),
+        lambda *args, **kwargs: (object(), object(), object(), object()),
     )
 
     with pytest.raises(RuntimeError, match="simulated layer failure"):
@@ -796,6 +796,42 @@ def test_v2_cache_estimator_counts_ple_lifecycle_state(
     assert with_ple[1] - without_ple[1] == expected_state_slots * bytes_per_slot
 
 
+@pytest.mark.parametrize(
+    "is_draft,payload",
+    [(False, 2 * 64 + 12), (True, 64 + 12)],
+    ids=["target", "separate-mtp-draft"],
+)
+def test_v2_cache_estimator_charges_the_qsa_pages(is_draft: bool, payload: int) -> None:
+    from tensorrt_llm._torch.configs import Qwen4ExpTextConfig
+    from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
+    from tensorrt_llm.llmapi import QSASparseAttentionConfig
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MTPDecodingConfig
+    from tensorrt_llm.mapping import Mapping
+
+    fields = _text_config_dict()
+    fields["layer_types"] *= 2
+    fields["num_hidden_layers"] = len(fields["layer_types"])
+    config = Qwen4ExpTextConfig.from_dict(fields)
+
+    def slope(sparse: QSASparseAttentionConfig | None) -> int:
+        model_config = SimpleNamespace(
+            pretrained_config=config, quant_config=None, sparse_attention_config=sparse
+        )
+        return Qwen4ExpHybridCacheManager.get_cache_size_per_token(
+            model_config,
+            Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+            max_batch_size=2,
+            tokens_per_block=32,
+            kv_cache_config=KvCacheConfig(),
+            spec_config=MTPDecodingConfig(max_draft_len=3),
+            is_draft=is_draft,
+            use_separate_draft_kv_cache=True,
+        )[0]
+
+    delta = slope(QSASparseAttentionConfig()) - slope(None)
+    assert payload <= delta <= payload + 1
+
+
 def test_ple_states_use_v2_lifecycle_buffers(monkeypatch) -> None:
     from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import (
         PLE_CONV_STATE,
@@ -830,6 +866,7 @@ def test_ple_states_use_v2_lifecycle_buffers(monkeypatch) -> None:
     manager._ple_conv_state_dtype = torch.bfloat16
     manager._ple_ngram_contexts = {}
     manager._ple_conv_states = {}
+    manager._ple_speculative_records = {}
     manager.layer_offsets = {1: 0}
 
     manager._setup_ple_states(num_state_slots=12)
@@ -1561,37 +1598,6 @@ def test_mtp3_reuses_one_checkpoint_layer(monkeypatch) -> None:
     assert created == [config.num_hidden_layers]
 
 
-def test_mtp_worker_commits_hybrid_target_state(monkeypatch) -> None:
-    from tensorrt_llm._torch.speculative import mtp as mtp_module
-
-    captured = {}
-
-    class _FakeMambaHybridCacheManager:
-        def update_mamba_states(self, **kwargs) -> None:
-            assert self is manager
-            captured.update(kwargs)
-
-    monkeypatch.setattr(mtp_module, "MambaHybridCacheManager", _FakeMambaHybridCacheManager)
-    manager = _FakeMambaHybridCacheManager()
-    worker = object.__new__(mtp_module.MTPWorker)
-    nn.Module.__init__(worker)
-    worker._auxiliary_state_handlers = []
-    worker._is_mamba_hybrid_cache = None
-    state_indices = torch.tensor([3], dtype=torch.int32)
-    accepted = torch.tensor([2], dtype=torch.int32)
-    attn_metadata = SimpleNamespace(
-        num_contexts=0,
-        kv_cache_manager=manager,
-        mamba_metadata=SimpleNamespace(state_indices=state_indices),
-    )
-
-    worker._commit_target_mamba_states(attn_metadata, accepted, batch_size=1)
-
-    assert captured["attn_metadata"] is attn_metadata
-    assert captured["num_accepted_tokens"] is accepted
-    assert captured["state_indices"] is state_indices
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_ple_prefill_reuses_prepared_device_metadata(monkeypatch) -> None:
     from tensorrt_llm._torch.models import modeling_qwen4_exp
@@ -1627,7 +1633,7 @@ def test_ple_prefill_reuses_prepared_device_metadata(monkeypatch) -> None:
     monkeypatch.setattr(
         Qwen4ExpModel,
         "_resolve_ple_pools",
-        lambda self, *args: (conv_state, ngram_context),
+        lambda self, *args: (conv_state, ngram_context, None),
     )
 
     seq_lens = torch.tensor([2, 3], dtype=torch.int32)

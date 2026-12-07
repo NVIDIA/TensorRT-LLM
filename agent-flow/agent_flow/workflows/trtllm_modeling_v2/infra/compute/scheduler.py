@@ -137,11 +137,9 @@ from typing import Any, Callable, Iterable, Mapping
 try:
     from ..files import read_json, write_json_atomic, write_text_atomic
     from . import provenance as _provenance
-    from . import rebuild as _rebuild
 except ImportError:  # run by path: the sibling modules are on sys.path[0]
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     import provenance as _provenance  # type: ignore[no-redef]
-    import rebuild as _rebuild  # type: ignore[no-redef]
     from files import read_json, write_json_atomic, write_text_atomic
 
 # --------------------------------------------------------------------------- protocol
@@ -771,7 +769,6 @@ class RunningJob:
     kill_sent_at: float | None = None
     unsafe_pids: tuple[int, ...] = ()
     rss_gb: float = 0.0
-    pids: tuple[int, ...] = ()
     log_size: int = 0
     last_progress: float = 0.0
     failure_line: str = ""
@@ -828,8 +825,6 @@ class Scheduler:
         self._device_reading: Mapping[str, int] | None = None
         self._device_read = False
         self._device_read_epoch = 0.0
-        #: This pass's native locations by job tree (see _admission_hold).
-        self._native_seen: dict[str, list[str]] = {}
         #: The multi-node job this node drains for, while it forms (see _serve_gangs).
         self._reserved_for = ""
         self.paths.ensure()
@@ -1041,7 +1036,6 @@ class Scheduler:
         pending = self._scan_pending()
         self._last_pending = []
         self.pending_reasons = {}
-        self._native_seen = {}
         if self._device_quarantine and now - self._device_read_epoch >= DEVICE_RECHECK_S:
             self._read_device_memory(now)
         blocked_by: str | None = None
@@ -1227,37 +1221,9 @@ class Scheduler:
         """Why this job must wait whatever the devices say; ``None`` if it may start.
 
         These holds never block the jobs ranked below: they are about the job
-        itself (the session is ending, the native build it loads is being
-        rebuilt), not about a resource it shares with them.
+        itself (the session is ending), not about a resource it shares with them.
         """
-        hold = self._handover_hold(spec, now)
-        if hold is not None:
-            return hold
-        if spec.holds_gpus:
-            for marker in _rebuild.active_announcements(self.paths.root, now):
-                # A job that names no tree imports whatever the session's
-                # interpreter resolves, which is most often the tree being
-                # rebuilt, so it waits too.
-                if spec.tree and not _rebuild.loads_rebuilt(
-                    spec.tree, marker, self._native_locations(spec.tree)
-                ):
-                    continue
-                linked = (
-                    f"; {spec.tree} shares its native build"
-                    if spec.tree and not _rebuild.same_tree(spec.tree, marker.get("tree"))
-                    else ""
-                )
-                return Hold(
-                    f"native rebuild of {marker.get('tree')} in progress since "
-                    f"{utc_iso(float(marker.get('started', now)))} on {marker.get('host')}" + linked
-                )
-        return None
-
-    def _native_locations(self, tree: str) -> list[str]:
-        """Where ``tree``'s native build really is, resolved once a pass."""
-        if tree not in self._native_seen:
-            self._native_seen[tree] = _rebuild.native_locations(tree)
-        return self._native_seen[tree]
+        return self._handover_hold(spec, now)
 
     # -------------------------------------------------------------- hand-over
 
@@ -1706,7 +1672,6 @@ class Scheduler:
         pids = job_processes(job.proc.pid, table) if table else []
         if leader_rc is None and job.proc.pid not in pids:
             pids.append(job.proc.pid)
-        job.pids = tuple(pids)
         job.rss_gb = sum(rss_bytes(pid) for pid in pids) / _GB
 
         self._track_progress(job, now)
@@ -1733,7 +1698,6 @@ class Scheduler:
                 table, str(self.paths.root), job.spec.name, self.watcher_id
             )
             pids = sorted(set(pids) | set(escaped))
-            job.pids = tuple(pids)
 
         live = [pid for pid in pids if pid != job.proc.pid or leader_rc is None]
         safe = [pid for pid in live if pid not in job.unsafe_pids]

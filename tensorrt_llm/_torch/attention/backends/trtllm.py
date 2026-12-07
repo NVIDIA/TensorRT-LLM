@@ -35,7 +35,6 @@ if TYPE_CHECKING:
     from ...speculative.spec_tree_manager import SpecTreeManager
     from .fmha.gqa_decode import GqaDecodeFmha, GqaDecodeSetup
     from .fmha.interface import Fmha, FmhaPrewarmConfig
-    from .sparse.dsa.metadata import TokenMajorGenView
 
 from itertools import accumulate
 
@@ -60,9 +59,13 @@ from ...pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from ...utils import (compute_swizzled_sf_shape, get_global_attrs,
                       get_model_extra_attrs, helix_local_len_tensor)
 from ..kernels.sage_quant import SageQuantized, sage_quantize
+from .fmha.fallback import FallbackFmha
+from .fmha.fmha_v2 import FmhaV2Fmha
 from .fmha.fp4_mla import Fp4MlaFmha
 from .fmha.manager import FmhaManager
 from .fmha.registry import is_fmha_lib_enabled, step_planning_fmha_lib_classes
+from .fmha.trtllm_gen import TrtllmGenFmha
+from .fmha.xqa import XqaFmha
 from .fp4_mla import (can_fuse_fp4_mla_q_quant, fp4_mla_cache_layout,
                       has_fp4_mla_cache_layout, load_fp4_mla_chunked_kv_cache,
                       populate_helix_spec_buffers, scatter_fp4_mla_kv_cache)
@@ -221,6 +224,26 @@ class HelixMlaChunkPlan:
     max_local_seq_len: int
 
 
+@dataclass(frozen=True)
+class TokenMajorGenView:
+    """One attention row per generation query token.
+
+    Only the generation attention ops consume this view. The request-major
+    metadata remains unchanged for every other consumer.
+    """
+
+    num_rows: int
+    sequence_length: torch.Tensor
+    host_past_key_value_lengths: torch.Tensor
+    host_context_lengths: torch.Tensor
+    prompt_lens_cuda: torch.Tensor
+    host_request_types: torch.Tensor
+    kv_cache_block_offsets: torch.Tensor
+    # Static row ceiling, not this step's row count. The attention op caches
+    # workspace by max_num_requests, so a per-step value would thrash it.
+    max_num_rows: int
+
+
 @dataclass(kw_only=True)
 class TrtllmAttentionMetadata(AttentionMetadata):
     workspace: Optional[torch.Tensor] = None
@@ -295,6 +318,9 @@ class TrtllmAttentionMetadata(AttentionMetadata):
     # when actual per-batch sequence lengths vary. Only set by
     # EncoderCUDAGraphRunner; None elsewhere.
     max_context_q_len_override: Optional[int] = None
+    # Set by EncoderCUDAGraphRunner for padded token-mode graphs, whose replays
+    # leave rows no sequence covers.
+    zero_fill_attention_output: bool = False
 
     # Flags to enable spec-dec mode (multi-query mode) in TRTLLM XQA Kernels
     # spec decoding mode can be enabled for non-TRTLLM-gen kernels (pre-Blackwell XQA kernels)
@@ -427,6 +453,81 @@ class TrtllmAttentionMetadata(AttentionMetadata):
     # `DSAtrtllmAttentionMetadata` overrides this; the dense path keeps 0.
     num_sparse_topk: int = 0
 
+    # Whether ragged verification needs the engine to compile this class's
+    # KV-compressor metadata helpers at warmup.
+    needs_ragged_compressor_warmup: ClassVar[bool] = False
+    # Whether __post_init__(), update_spec_dec_param(), prepare() and
+    # on_update_kv_lens() of this class allocate, build and refresh the ragged
+    # rows. A subclass that sequences those steps with its own per-step state
+    # clears this and calls the builders itself.
+    uses_base_ragged_row_hooks: ClassVar[bool] = True
+    # Query tokens per generation request this step, in batch order. None
+    # denotes the uniform runtime stride.
+    ragged_verify_lens: Optional[List[int]] = None
+    # Allocate the row-major and token-major buffers used only by ragged
+    # verification. This is fixed before CUDA-graph metadata is created.
+    enable_ragged_verification: bool = False
+    # In device-window mode the host windows determine only the captured
+    # shape; `apply_device_ragged_layout` installs the true windows before
+    # replay.
+    device_windows_mode: bool = False
+    # Generation rows, and context plus generation rows, of the ragged layout
+    # the last prepare() built.
+    _ragged_num_rows: int = field(default=0, init=False, repr=False)
+    _attn_num_rows: int = field(default=0, init=False, repr=False)
+    # Rows per request of the uniform layout `ragged_uniform_rows` last
+    # mapped this step's rows to; 0 while the maps are stale.
+    _ragged_uniform_rows_width: int = field(default=0, init=False, repr=False)
+    # Largest draft-token count per sequence announced through
+    # update_spec_dec_param(); sizes the ragged row buffers.
+    _draft_alloc_cap: int = field(default=0, init=False, repr=False)
+
+    @property
+    def is_ragged_verify(self) -> bool:
+        return self.ragged_verify_lens is not None
+
+    def _validate_ragged_verification(self) -> None:
+        """Reject layouts whose stable buffers were not enabled at allocation."""
+        if (self.ragged_verify_lens is not None
+                and not self.enable_ragged_verification):
+            raise RuntimeError(
+                "ragged verification metadata was installed without enabling "
+                "ragged-verification buffers")
+
+    def _validate_ragged_verification_support(self) -> None:
+        """Reject kernels and KV caches the token-major rows do not serve."""
+        if not (self.enable_ragged_verification
+                and self.uses_base_ragged_row_hooks):
+            return
+        # The other kernels verify drafts in spec-decoding mode, one row per
+        # request, which prepare() does not build next to the rows.
+        if not self.is_sm_version_trtllm_gen_kernel(sm=get_sm_version()):
+            raise ValueError(
+                "Ragged verification on the dense TRTLLM attention metadata "
+                "requires the SM100-family attention kernels")
+        # Both read page tables of their own instead of the block offsets.
+        if (self.fp4_mla_state is not None
+                or self._has_mixed_precision_staging()):
+            raise ValueError(
+                "Ragged verification is not validated with an NVFP4 or "
+                "mixed-precision KV cache on the dense TRTLLM attention "
+                "metadata")
+
+    @property
+    def _draft_sizing_cap(self) -> int:
+        """Draft tokens per sequence the persistent row buffers hold."""
+        return self._draft_alloc_cap
+
+    @property
+    def helix_spec_tokens_valid(self) -> bool:
+        return self._helix_spec_tokens_valid
+
+    @property
+    def uses_trtllm_gen_only_page_size(self) -> bool:
+        """Whether the KV page size is one only the trtllm-gen kernels outside the native op read."""
+        return self.tokens_per_block in getattr(
+            self.kv_cache_manager, "trtllm_gen_extra_tokens_per_block", ())
+
     @property
     def effective_workspace(self) -> Optional[torch.Tensor]:
         """Attention-kernel workspace, switching to the CUDA-graph copy under capture."""
@@ -532,6 +633,13 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                 and self.kv_cache_manager.enable_swa_scratch_reuse):
             self._validate_swa_scratch_reuse()
         super().__post_init__()
+        if self.is_cross:
+            # Ragged verification is a target self-attention capability. A
+            # cross-attention metadata object may be a shallow copy of one, but
+            # must not inherit its verifier-only buffers or per-step layout.
+            self.enable_ragged_verification = False
+            self.ragged_verify_lens = None
+        self._validate_ragged_verification()
         self.enable_helix = self.mapping.has_cp_helix(
         ) if self.mapping is not None else False
         self.use_paged_context_fmha = (
@@ -776,8 +884,15 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                     pin_memory=prefer_pinned(),
                 )
 
+        if self.uses_base_ragged_row_hooks:
+            self._reset_ragged_verification_buffers()
+            if self.enable_ragged_verification:
+                self._create_ragged_verification_buffers(buffers, capture_graph)
+
         if has_fp4_mla_cache_layout(self.kv_cache_manager):
             self.fp4_mla_state = Fp4MlaState.create(self, buffers)
+
+        self._validate_ragged_verification_support()
 
         # Allocate static buffers for helix parallelism support.
         if self.enable_helix:
@@ -869,6 +984,11 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             n = lengths.shape[1]
             lengths[1].copy_(self.kv_lens_cuda[:n])
             torch.sub(lengths[1], self.seq_lens_kv_cuda[:n], out=lengths[0])
+        # The overlap correction may have changed request KV lengths after
+        # prepare(); rebuild each ragged row's causal extent on device.
+        if self.enable_ragged_verification and self.uses_base_ragged_row_hooks:
+            self.refresh_ragged_row_kv_lens()
+            self.refresh_token_major_gen_rows()
 
     def _ensure_locality_domain_workspaces(self) -> None:
         if not self.locality_domain_enabled:
@@ -923,6 +1043,8 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         self._mla_scheduler_buffers_valid = False
         self._mla_ctx_cu_seqlens_valid = False
         self._cute_dsl_mla_split_plan_key = None
+        # The ragged row maps are derived from q_lens as well.
+        self._ragged_uniform_rows_width = 0
         plans = self.locality_domain_cute_dsl_mla_split_plans
         if plans is not None:
             plans[:] = [(plan, None) for plan, _ in plans]
@@ -1040,15 +1162,17 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             num_tokens = len(helix_position_offsets)
             self.helix_position_offsets_cpu[:num_tokens].copy_(
                 torch.tensor(helix_position_offsets, dtype=torch.int))
-            self.helix_position_offsets[:num_tokens].copy_(
-                self.helix_position_offsets_cpu[:num_tokens], non_blocking=True)
+            step_inputs.copy_metadata_(
+                self.helix_position_offsets[:num_tokens],
+                self.helix_position_offsets_cpu[:num_tokens])
 
         if helix_is_inactive_rank is not None and self.helix_is_inactive_rank is not None:
             batch_size = len(helix_is_inactive_rank)
             self.helix_is_inactive_rank_cpu[:batch_size].copy_(
                 torch.tensor(helix_is_inactive_rank, dtype=torch.bool))
-            self.helix_is_inactive_rank[:batch_size].copy_(
-                self.helix_is_inactive_rank_cpu[:batch_size], non_blocking=True)
+            step_inputs.copy_metadata_(
+                self.helix_is_inactive_rank[:batch_size],
+                self.helix_is_inactive_rank_cpu[:batch_size])
 
         self._helix_spec_tokens_valid = False
         if helix_owned_new_tokens is not None:
@@ -1067,9 +1191,9 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             torch.add(self.helix_position_offsets_cpu[:num_generations],
                       1,
                       out=self.helix_global_kv_lens_cpu[:num_generations])
-            self.helix_global_kv_lens[:num_generations].copy_(
-                self.helix_global_kv_lens_cpu[:num_generations],
-                non_blocking=True)
+            step_inputs.copy_metadata_(
+                self.helix_global_kv_lens[:num_generations],
+                self.helix_global_kv_lens_cpu[:num_generations])
 
     def _prepare_helix_context_slots(
             self, cached_token_lens: Optional[torch.Tensor]) -> None:
@@ -1252,6 +1376,10 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         touches the device copy. Results land in fixed-address buffers so a captured
         CUDA graph keeps reading the same pointers, and no D2H sync is introduced.
         """
+        view = self.token_major_gen_view()
+        if view is not None:
+            return self._mla_prepare_token_major_scheduler_buffers(
+                view, num_heads)
         num_ctx = self.num_contexts
         n_gen = self.num_seqs - num_ctx
         if not self._mla_scheduler_buffers_valid:
@@ -1270,6 +1398,35 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             self._mla_scheduler_buffers_valid = True
         return (self.mla_cu_q_rows[:n_gen + 1],
                 self.mla_cu_kv_seqlens[:n_gen + 1])
+
+    def _mla_prepare_token_major_scheduler_buffers(
+            self, view: TokenMajorGenView,
+            num_heads: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Precompute prefixes for the same rows presented to MLA generation."""
+        num_ctx = self.num_contexts
+        n_gen = view.num_rows - num_ctx
+        if not self._mla_scheduler_buffers_valid:
+            # RoPE presents one query token per generation row. The device
+            # extents are causal, pre-extra-KV lengths, just like the
+            # cache_seq_lens scanned by the non-precomputed kernel path.
+            torch.cumsum(
+                view.prompt_lens_cuda[num_ctx:],
+                0,
+                dtype=torch.int32,
+                out=self.ragged_mla_cu_q_rows[1:n_gen + 1],
+            )
+            self.ragged_mla_cu_q_rows[1:n_gen + 1] *= num_heads
+            torch.cumsum(
+                view.sequence_length[num_ctx:],
+                0,
+                dtype=torch.int32,
+                out=self.ragged_mla_cu_kv_seqlens[1:n_gen + 1],
+            )
+            self._mla_scheduler_buffers_valid = True
+        return (
+            self.ragged_mla_cu_q_rows[:n_gen + 1],
+            self.ragged_mla_cu_kv_seqlens[:n_gen + 1],
+        )
 
     def mla_prepare_ctx_cu_seqlens(self) -> Optional[torch.Tensor]:
         """Token-wise cumulative Q seqlens over the context sequences.
@@ -1323,25 +1480,411 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         """Restore backend state modified for draft-forward execution."""
         return None
 
-    def token_major_gen_view(self) -> Optional["TokenMajorGenView"]:
+    def _reset_ragged_verification_buffers(self) -> None:
+        """Drop the ragged row layout and the buffers that hold it."""
+        self._ragged_num_rows = 0
+        self._attn_num_rows = 0
+        self.row_kv_lens_cuda = None
+        self.row_kv_lens_host = None
+        self.row_kv_correction_cuda = None
+        self.row_kv_correction_host = None
+        self.row_req_idx_cuda = None
+        self.row_req_idx_host = None
+        self.ragged_uniform_source_rows = None
+        self.ragged_uniform_kept_rows = None
+        self.attn_row_kv_lens_cuda = None
+        self.attn_row_kv_correction_cuda = None
+        self.attn_row_req_idx_cuda = None
+        self.attn_row_kv_lens_host = None
+        self.attn_row_kv_correction_host = None
+        self.attn_row_req_idx_host = None
+        self.attn_row_request_types_host = None
+        self.attn_row_prompt_lens_cuda = None
+        self.attn_row_prompt_lens_cpu = None
+        self.attn_row_block_offsets = None
+        self.ragged_mla_cu_q_rows = None
+        self.ragged_mla_cu_kv_seqlens = None
+
+    def _create_ragged_verification_buffers(self, buffers,
+                                            capture_graph: bool) -> None:
+        """Allocate persistent row layouts required only by ragged verification."""
+        row_cap = self.max_num_sequences * (1 + self._draft_sizing_cap)
+        for name in ("ragged_mla_cu_q_rows", "ragged_mla_cu_kv_seqlens"):
+            prefix = self.get_empty(
+                buffers,
+                (row_cap + 1, ),
+                cache_name=name,
+                dtype=torch.int32,
+                capture_graph=capture_graph,
+            )
+            prefix[:1].zero_()
+            setattr(self, name, prefix)
+        self.row_kv_lens_cuda = self.get_empty(
+            buffers,
+            (row_cap, ),
+            cache_name="row_kv_lens_cuda",
+            dtype=torch.int32,
+            capture_graph=capture_graph,
+        )
+        self.row_kv_lens_host = torch.zeros_like(self.row_kv_lens_cuda,
+                                                 device="cpu",
+                                                 pin_memory=prefer_pinned())
+        self.row_kv_correction_cuda = self.get_empty(
+            buffers,
+            (row_cap, ),
+            cache_name="row_kv_correction_cuda",
+            dtype=torch.int32,
+            capture_graph=capture_graph,
+        )
+        self.row_kv_correction_host = torch.zeros_like(
+            self.row_kv_correction_cuda,
+            device="cpu",
+            pin_memory=prefer_pinned())
+        self.row_req_idx_cuda = self.get_empty(
+            buffers,
+            (row_cap, ),
+            cache_name="row_req_idx_cuda",
+            dtype=torch.long,
+            capture_graph=capture_graph,
+        )
+        self.row_req_idx_host = torch.zeros_like(self.row_req_idx_cuda,
+                                                 device="cpu",
+                                                 pin_memory=prefer_pinned())
+        for name in ("ragged_uniform_source_rows", "ragged_uniform_kept_rows"):
+            setattr(
+                self, name,
+                self.get_empty(
+                    buffers,
+                    (row_cap, ),
+                    cache_name=name,
+                    dtype=torch.long,
+                    capture_graph=capture_graph,
+                ))
+
+        # The generation attention ops consume one row per query token; every
+        # other consumer keeps using request-major metadata.
+        attn_rows_cap = self.max_num_sequences * (2 + self._draft_sizing_cap)
+        self.attn_row_kv_lens_cuda = self.get_empty(
+            buffers,
+            (attn_rows_cap, ),
+            cache_name="attn_row_kv_lens_cuda",
+            dtype=torch.int32,
+            capture_graph=capture_graph,
+        )
+        self.attn_row_kv_correction_cuda = self.get_empty(
+            buffers,
+            (attn_rows_cap, ),
+            cache_name="attn_row_kv_correction_cuda",
+            dtype=torch.int32,
+            capture_graph=capture_graph,
+        )
+        self.attn_row_req_idx_cuda = self.get_empty(
+            buffers,
+            (attn_rows_cap, ),
+            cache_name="attn_row_req_idx_cuda",
+            dtype=torch.long,
+            capture_graph=capture_graph,
+        )
+        self.attn_row_kv_lens_host = torch.zeros((attn_rows_cap, ),
+                                                 dtype=torch.int32,
+                                                 pin_memory=prefer_pinned())
+        self.attn_row_kv_correction_host = torch.zeros(
+            (attn_rows_cap, ), dtype=torch.int32, pin_memory=prefer_pinned())
+        self.attn_row_req_idx_host = torch.zeros((attn_rows_cap, ),
+                                                 dtype=torch.long,
+                                                 pin_memory=prefer_pinned())
+        self.attn_row_request_types_host = torch.ones(
+            (attn_rows_cap, ), dtype=torch.int32, pin_memory=prefer_pinned())
+        self.attn_row_prompt_lens_cuda = self.get_empty(
+            buffers,
+            (attn_rows_cap, ),
+            cache_name="attn_row_prompt_lens_cuda",
+            dtype=torch.int32,
+            capture_graph=capture_graph,
+        )
+        self.attn_row_prompt_lens_cpu = torch.zeros((attn_rows_cap, ),
+                                                    dtype=torch.int32,
+                                                    pin_memory=prefer_pinned())
+        num_attention_op_pools = getattr(
+            self.kv_cache_manager,
+            "num_attention_op_pools",
+            self.kv_cache_manager.num_pools,
+        )
+        self.attn_row_block_offsets = self.get_empty(
+            buffers,
+            (
+                num_attention_op_pools,
+                attn_rows_cap,
+                2,
+                self.kv_cache_manager.max_blocks_per_seq,
+            ),
+            cache_name="attn_row_block_offsets",
+            dtype=torch.int32,
+            capture_graph=capture_graph,
+        )
+
+    def _reserve_ragged_verification_rows(self, draft_cap: int) -> None:
+        """Grow the ragged row buffers to ``draft_cap`` draft tokens a sequence."""
+        if draft_cap <= self._draft_alloc_cap:
+            return
+        self._draft_alloc_cap = draft_cap
+        self._reset_ragged_verification_buffers()
+        self._create_ragged_verification_buffers(self.cuda_graph_buffers,
+                                                 self.is_cuda_graph)
+
+    def _prepare_ragged_row_kv_lens(self, kv_lens: torch.Tensor) -> None:
+        """Populate the causal KV extent of each ragged generation row."""
+        verify_lens = self.ragged_verify_lens
+        if not verify_lens:
+            return
+        gen_kv_lens = kv_lens[self.num_contexts:self.num_seqs].tolist()
+        assert len(gen_kv_lens) == len(verify_lens), (
+            f"ragged verify lengths {len(verify_lens)} != generation requests {len(gen_kv_lens)}"
+        )
+        expected_gen_tokens = self.num_tokens - self.num_ctx_tokens
+        assert sum(verify_lens) == expected_gen_tokens, (
+            f"ragged verify windows sum to {sum(verify_lens)} but this step has "
+            f"{expected_gen_tokens} generation tokens")
+
+        rows: List[int] = []
+        corrections: List[int] = []
+        request_indices: List[int] = []
+        for request_idx, (kv_len,
+                          verify_len) in enumerate(zip(gen_kv_lens,
+                                                       verify_lens)):
+            verify_len = int(verify_len)
+            base = int(kv_len) - verify_len + 1
+            rows.extend(range(base, base + verify_len))
+            corrections.extend(range(1 - verify_len, 1))
+            request_indices.extend([request_idx] * verify_len)
+
+        num_rows = len(rows)
+        assert num_rows <= self.row_kv_lens_cuda.shape[0]
+        self._ragged_num_rows = num_rows
+        self.row_kv_lens_host[:num_rows].copy_(
+            torch.tensor(rows, dtype=torch.int32))
+        self.row_kv_correction_host[:num_rows].copy_(
+            torch.tensor(corrections, dtype=torch.int32))
+        self.row_req_idx_host[:num_rows].copy_(
+            torch.tensor(request_indices, dtype=torch.long))
+        self.row_kv_lens_cuda[:num_rows].copy_(self.row_kv_lens_host[:num_rows],
+                                               non_blocking=True)
+        self.row_kv_correction_cuda[:num_rows].copy_(
+            self.row_kv_correction_host[:num_rows], non_blocking=True)
+        self.row_req_idx_cuda[:num_rows].copy_(self.row_req_idx_host[:num_rows],
+                                               non_blocking=True)
+
+    def refresh_ragged_row_kv_lens(self) -> None:
+        """Refresh ragged extents after overlap changes ``kv_lens_cuda``."""
+        num_rows = self._ragged_num_rows
+        if not self.is_ragged_verify or num_rows <= 0:
+            return
+        gen_kv_lens = self.kv_lens_cuda[self.num_contexts:self.num_seqs]
+        row_kv_lens = self.row_kv_lens_cuda[:num_rows]
+        torch.index_select(
+            gen_kv_lens,
+            0,
+            self.row_req_idx_cuda[:num_rows],
+            out=row_kv_lens,
+        )
+        row_kv_lens.add_(self.row_kv_correction_cuda[:num_rows])
+
+    def _prepare_token_major_gen_rows(self, kv_lens: torch.Tensor) -> None:
+        """Build the temporary one-row-per-query-token attention view."""
+        verify_lens = self.ragged_verify_lens
+        num_gen_rows = self._ragged_num_rows
+        if not verify_lens or num_gen_rows <= 0:
+            self._attn_num_rows = 0
+            return
+
+        num_contexts = self.num_contexts
+        num_rows = num_contexts + num_gen_rows
+        capacity = self.attn_row_kv_lens_cuda.shape[0]
+        assert num_rows <= capacity, (
+            f"token-major generation needs {num_rows} rows but capacity is {capacity}"
+        )
+
+        if num_contexts:
+            self.attn_row_kv_lens_host[:num_contexts].copy_(
+                kv_lens[:num_contexts].to(torch.int32))
+            self.attn_row_kv_correction_host[:num_contexts].zero_()
+            self.attn_row_req_idx_host[:num_contexts].copy_(
+                torch.arange(num_contexts, dtype=torch.long))
+            self.attn_row_prompt_lens_cpu[:num_contexts].copy_(
+                self.prompt_lens_cpu[:num_contexts].to(torch.int32))
+
+        self.attn_row_kv_lens_host[num_contexts:num_rows].copy_(
+            self.row_kv_lens_host[:num_gen_rows])
+        self.attn_row_kv_correction_host[num_contexts:num_rows].copy_(
+            self.row_kv_correction_host[:num_gen_rows])
+        torch.add(
+            self.row_req_idx_host[:num_gen_rows],
+            num_contexts,
+            out=self.attn_row_req_idx_host[num_contexts:num_rows],
+        )
+        self.attn_row_prompt_lens_cpu[num_contexts:num_rows].fill_(1)
+        if num_contexts:
+            self.attn_row_request_types_host[:num_contexts].zero_()
+        self.attn_row_request_types_host[num_contexts:num_rows].fill_(1)
+
+        self.attn_row_kv_correction_cuda[:num_rows].copy_(
+            self.attn_row_kv_correction_host[:num_rows], non_blocking=True)
+        self.attn_row_kv_lens_cuda[:num_rows].copy_(
+            self.attn_row_kv_lens_host[:num_rows], non_blocking=True)
+        self.attn_row_req_idx_cuda[:num_rows].copy_(
+            self.attn_row_req_idx_host[:num_rows], non_blocking=True)
+        self.attn_row_prompt_lens_cuda[:num_rows].copy_(
+            self.attn_row_prompt_lens_cpu[:num_rows], non_blocking=True)
+        self._attn_num_rows = num_rows
+        self.refresh_token_major_block_table()
+
+    def refresh_token_major_gen_rows(self) -> None:
+        """Refresh token-major KV extents after overlap correction."""
+        num_rows = self._attn_num_rows
+        if not self.is_ragged_verify or num_rows <= 0:
+            return
+        torch.index_select(
+            self.kv_lens_cuda[:self.num_seqs],
+            0,
+            self.attn_row_req_idx_cuda[:num_rows],
+            out=self.attn_row_kv_lens_cuda[:num_rows],
+        )
+        self.attn_row_kv_lens_cuda[:num_rows].add_(
+            self.attn_row_kv_correction_cuda[:num_rows])
+
+    def refresh_token_major_block_table(self) -> None:
+        """Expand the main attention block table along its sequence axis."""
+        num_rows = self._attn_num_rows
+        if num_rows <= 0 or self.kv_cache_block_offsets is None:
+            return
+        source = self.kv_cache_block_offsets
+        num_pools = min(source.shape[0], self.attn_row_block_offsets.shape[0])
+        width = min(source.shape[-1], self.attn_row_block_offsets.shape[-1])
+        torch.index_select(
+            source[:num_pools, :, :, :width],
+            1,
+            self.attn_row_req_idx_cuda[:num_rows],
+            out=self.attn_row_block_offsets[:num_pools, :num_rows, :, :width],
+        )
+
+    @property
+    def _max_verify_window(self) -> int:
+        """Most tokens a generation request verifies: its anchor and every draft."""
+        return 1 + self._draft_alloc_cap
+
+    def _prepare_device_window_kv_lens(self,
+                                       kv_lens: torch.Tensor) -> torch.Tensor:
+        """Bound host-side KV extents until device-selected windows are installed."""
+        if self.device_windows_mode and self.is_ragged_verify:
+            nc, ns = self.num_contexts, self.num_seqs
+            kv_lens = kv_lens.clone()
+            kv_lens[nc:ns] += self._max_verify_window - self.seq_lens_kv[nc:ns]
+            self.kv_lens[nc:ns] = kv_lens[nc:ns]
+        return kv_lens
+
+    def apply_device_ragged_layout(
+        self,
+        verify_lens: torch.Tensor,
+        req_idx: torch.Tensor,
+        kv_correction: torch.Tensor,
+    ) -> None:
+        """Install device-selected windows into stable captured buffers."""
+        self._validate_ragged_verification()
+        if not self.is_ragged_verify:
+            raise RuntimeError(
+                "device ragged layout requires enabled ragged verification")
+        num_contexts = self.num_contexts
+        num_rows = self._ragged_num_rows
+        self.seq_lens_cuda[num_contexts:self.num_seqs] = verify_lens.to(
+            self.seq_lens_cuda.dtype)
+        self.row_req_idx_cuda[:num_rows] = req_idx
+        self.row_kv_correction_cuda[:num_rows] = kv_correction
+        attn_row_start = num_contexts
+        attn_row_end = attn_row_start + num_rows
+        self.attn_row_req_idx_cuda[
+            attn_row_start:attn_row_end] = req_idx + num_contexts
+        self.attn_row_kv_correction_cuda[
+            attn_row_start:attn_row_end] = kv_correction
+        self.refresh_token_major_block_table()
+
+    def token_major_gen_view(self) -> Optional[TokenMajorGenView]:
         """The token-major generation presentation, or None.
 
-        None on every backend but DSA, and on every uniform DSA batch. See
-        ``DSAtrtllmAttentionMetadata.token_major_gen_view``.
+        None unless this step verifies a ragged batch.
         """
-        return None
+        num_rows = self._attn_num_rows
+        if not self.is_ragged_verify or num_rows <= 0:
+            return None
+        return TokenMajorGenView(
+            num_rows=num_rows,
+            sequence_length=self.attn_row_kv_lens_cuda[:num_rows],
+            host_past_key_value_lengths=self.attn_row_kv_lens_host[:num_rows],
+            host_context_lengths=self.attn_row_prompt_lens_cpu[:num_rows],
+            prompt_lens_cuda=self.attn_row_prompt_lens_cuda[:num_rows],
+            host_request_types=self.attn_row_request_types_host[:num_rows],
+            kv_cache_block_offsets=self.attn_row_block_offsets[:, :num_rows],
+            max_num_rows=self.attn_row_kv_lens_cuda.shape[0],
+        )
+
+    def ragged_row_kv_lens(self, num_tokens: int) -> Optional[torch.Tensor]:
+        if not self.is_ragged_verify:
+            return None
+        assert num_tokens == self._ragged_num_rows, (
+            f"ragged row count moved between prepare ({self._ragged_num_rows}) "
+            f"and forward ({num_tokens})")
+        return self.row_kv_lens_cuda[:num_tokens]
+
+    def ragged_uniform_rows(self,
+                            width: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Row maps between a ragged step's generation rows and a uniform layout.
+
+        Generation request ``i`` owns ``n_i`` contiguous packed rows,
+        ``1 <= n_i <= width``. Returns ``(source_rows, kept_rows)``, both
+        counted from the first generation row: ``source_rows[i * width + j]``
+        is the packed row that row ``j`` of request ``i`` reads in a layout of
+        ``width`` rows per request (its own for ``j < n_i``, the request's last
+        one past that), and ``kept_rows[r]`` is the uniform-layout row of
+        packed row ``r``. A layer that only runs uniform groups pads a ragged
+        step through the first map and returns its rows through the second.
+
+        The windows differ between replays of one captured graph, so the maps
+        are computed on device from the persistent row buffers, once per step.
+        """
+        num_gens = self.num_generations
+        num_rows = self._ragged_num_rows
+        assert num_gens <= num_rows <= num_gens * width <= (
+            self.ragged_uniform_source_rows.shape[0]), (
+                f"ragged step: {num_rows} rows for {num_gens} requests of at "
+                f"most {width} rows")
+        source_rows = self.ragged_uniform_source_rows[:num_gens * width]
+        kept_rows = self.ragged_uniform_kept_rows[:num_rows]
+        if self._ragged_uniform_rows_width != width:
+            lens = self.seq_lens_cuda[self.num_contexts:self.num_seqs]
+            ends = torch.cumsum(lens, 0, dtype=torch.long)
+            starts = ends - lens
+            steps = torch.arange(width, device=lens.device)
+            torch.minimum(starts.unsqueeze(1) + steps,
+                          ends.unsqueeze(1) - 1,
+                          out=source_rows.view(num_gens, width))
+            requests = self.row_req_idx_cuda[:num_rows]
+            rows = torch.arange(num_rows, device=lens.device)
+            torch.add(requests * width,
+                      rows - starts.index_select(0, requests),
+                      out=kept_rows)
+            self._ragged_uniform_rows_width = width
+        return source_rows, kept_rows
 
     @contextlib.contextmanager
     def presented_token_major(
-            self, view: Optional["TokenMajorGenView"]) -> Iterator[None]:
+            self, view: Optional[TokenMajorGenView]) -> Iterator[None]:
         """Temporarily present the generation half as one row per query token.
 
-        The MLA rope and sparse-MLA generation ops learn their sequence count
-        from ``host_context_lengths.size(0)`` and then require the query tokens
-        to divide evenly across it. A ragged batch does not divide. Swapping in
-        per-token views for the duration of those two calls makes the division
-        trivial (seq_len == 1) and satisfies their asserts rather than weakening
-        them.
+        The MLA rope and the dense and sparse MLA generation ops learn their
+        sequence count from ``host_context_lengths.size(0)`` and then require
+        the query tokens to divide evenly across it. A ragged batch does not
+        divide. Swapping in per-token views for the duration of those calls
+        makes the division trivial (seq_len == 1) and satisfies their asserts
+        rather than weakening them.
 
         Scoped deliberately: ``num_seqs`` is read as a *request* count almost
         everywhere else -- spec workers sizing acceptance rectangles, the
@@ -1654,6 +2197,21 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                 "HND", min(self.kv_cache_manager.tokens_per_block, 32))
         self._fill_mixed_precision_high_block_tables()
 
+        if self.is_ragged_verify and self.uses_base_ragged_row_hooks:
+            # The rows expand the block offsets staged above, and their causal
+            # extents start from the KV lengths without the extra tokens.
+            self._validate_ragged_verification()
+            assert not self.is_spec_decoding_enabled, (
+                "ragged verification requires dense spec-decoding metadata to be disabled"
+            )
+            row_kv_lens = self._prepare_device_window_kv_lens(kv_lens)
+            self._prepare_ragged_row_kv_lens(row_kv_lens)
+            self._prepare_token_major_gen_rows(row_kv_lens)
+
+        # Refresh FMHA plans before forward, including CUDA graph capture and replay.
+        for fmha_cls in step_planning_fmha_lib_classes():
+            fmha_cls.plan_step(self)
+
     @property
     def redirects_mixed_precision_block_offsets(self) -> bool:
         """Dense attention: the block offsets of held blocks point at the high layer's blocks."""
@@ -1761,12 +2319,6 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                                 int(manager.kv_offset[pool_id]),
                                 pool_block_offsets[:, 1],
                                 out=pool_block_offsets[:, 1])
-
-        # Per-step host planning of the enabled FMHA libraries that plan steps
-        # (Fmha.plan_step). It must run here, ahead of every forward of the
-        # step, so that under CUDA graphs it precedes both capture and replay.
-        for fmha_cls in step_planning_fmha_lib_classes():
-            fmha_cls.plan_step(self)
 
     def _on_mixed_precision_kv_prepared(self, view) -> None:
         """Lay out the staging pages as TRTLLM block offsets for this batch."""
@@ -1987,7 +2539,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         ``prepare()``), no FP4-MLA state, no helix / cross attention / locality
         domains / flash-MLA / MLA cached-kv prefill handling, no mixed-precision
         KV staging or cold-page window (prepare() redirects its block offsets),
-        and a KV cache manager with a known block size.
+        no FMHA step planner, and a KV cache manager with a known block size.
         """
         return (type(self) is TrtllmAttentionMetadata
                 and self.fp4_mla_state is None
@@ -2000,7 +2552,8 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                 and not self._has_mixed_precision_staging()
                 and self.mixed_precision_high_block_table is None
                 and self.kv_cache_params is not None
-                and self.kv_cache_params.use_cache)
+                and self.kv_cache_params.use_cache
+                and not step_planning_fmha_lib_classes())
 
     def prepare_steady_gen_step(self, num_real: int, *,
                                 refresh_block_offsets: bool) -> None:
@@ -2478,6 +3031,9 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         self.force_prepare_spec_dec_tree_mask = is_spec_dec_dynamic_tree
         # Forward the tree length to FMHA kernel selection.
         self.max_total_draft_tokens = max_total_draft_tokens
+        if self.enable_ragged_verification and self.uses_base_ragged_row_hooks:
+            self._reserve_ragged_verification_rows(
+                max(int(max_draft_len), int(max_total_draft_tokens or 0)))
 
         # Parameters can be fixed and not changed during runtime if the
         if self.is_spec_decoding_enabled:
@@ -3295,6 +3851,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         cache_context_plan: bool = False,
         context_fmha_head_dim_per_stage_kv: int = 0,
         context_last_rows_only: bool = False,
+        fmha_libs: list[str | type["Fmha"]] | None = None,
+        use_fmha_libs_env: bool = True,
         **kwargs,
     ) -> None:
         """
@@ -3326,12 +3884,15 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                 kernel from that plan (dense, non-sparse layers only).
             context_fmha_head_dim_per_stage_kv (int): See the class attribute.
             context_last_rows_only (bool): See the class attribute.
+            fmha_libs: Ordered FMHA names or classes for this layer. None
+                uses the default candidates.
+            use_fmha_libs_env: Apply TLLM_FMHA_LIBS to the layer's candidates.
         """
         super().__init__(layer_idx, num_heads, head_dim, num_kv_heads,
                          quant_config, **kwargs)
         self.sparse_params = sparse_params
         self.kv_cache_dtype = kv_cache_dtype
-        self.use_fp8_ds_mla = kv_cache_dtype == "fp8_ds_mla"
+        self.use_fp8_ds_mla: bool = kv_cache_dtype == "fp8_ds_mla"
         self.is_mla_enable = mla_params is not None
         sparse_algorithm = getattr(self.sparse_params, "algorithm", None)
         if (self.is_mla_enable and sparse_algorithm in ("deepseek_v4", "dsa")
@@ -3397,6 +3958,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         self.kv_scale_orig_quant = 1.0 / self.kv_cache_scaling_factor
 
         self.local_layer_idx: Optional[int] = None
+        self._fmha_libs = None if fmha_libs is None else tuple(fmha_libs)
+        self._use_fmha_libs_env = use_fmha_libs_env
         self._fmha_manager: Optional[FmhaManager] = None
         self.gqa_decode = gqa_decode
         if context_fmha_head_dim_per_stage_kv < 0 or (
@@ -3421,8 +3984,14 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         self._context_plan_fmha: Optional["Fmha"] = None
         self._context_plan_fmha_owner: Optional[FmhaManager] = None
         self._context_plan_counter_rows = 0
+        self._set_layer_quant_config(self.quant_config)
         if not skip_create_weights_in_init:
             self.update_quant_config(self.quant_config)
+
+    @property
+    def uses_dsa_sparse_mla(self) -> bool:
+        return getattr(self.sparse_params, "algorithm",
+                       None) in ("deepseek_v4", "dsa")
 
     @property
     def uses_fp4_mla_attention(self) -> bool:
@@ -3444,8 +4013,9 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         if manager is not None:
             manager.prewarm(config, attempted)
 
-    def update_quant_config(self, new_quant_config: Optional[QuantConfig]):
-        self.quant_config = new_quant_config or QuantConfig()
+    def _set_layer_quant_config(self,
+                                quant_config: Optional[QuantConfig]) -> None:
+        self.quant_config = quant_config or QuantConfig()
         self.quant_mode = self.quant_config.layer_quant_mode
         self.has_fp8_qdq = self.has_fp8_kv_cache = self.has_nvfp4 = False
         if self.quant_config is not None:
@@ -3462,22 +4032,31 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             self.has_nvfp4 = self.quant_config.layer_quant_mode.has_nvfp4()
             self.has_w4a8_nvfp4_fp8 = self.quant_config.layer_quant_mode.has_w4a8_nvfp4_fp8(
             )
-        self._fmha_manager = FmhaManager(self)
+
+    def update_quant_config(self, new_quant_config: Optional[QuantConfig]):
+        self._set_layer_quant_config(new_quant_config)
+        self._rebuild_fmha_manager()
+
+    def _rebuild_fmha_manager(self) -> None:
+        manager = FmhaManager(self,
+                              fmha_libs=self._fmha_libs,
+                              use_fmha_libs_env=self._use_fmha_libs_env)
+        self._fmha_manager = manager
         # Every layer input of the FMHA selection and of the context workspace size.
         self._context_plan_layer_key = ()
         if self.cache_context_plan:
             self._context_plan_layer_key = (tuple(
-                type(fmha)
-                for fmha in self._fmha_manager.fmha_libs), self.num_heads,
+                type(fmha) for fmha in manager.fmha_libs), self.num_heads,
                                             self.num_kv_heads, self.head_dim,
                                             self.rope_dim, self.quant_mode,
                                             self.position_embedding_type,
                                             self.attention_chunk_size,
                                             self.q_scaling, self.kv_cache_dtype)
         from .fmha.gqa_decode import GqaDecodeFmha
-        self.gqa_decode_fmha = next((fmha
-                                     for fmha in self._fmha_manager.fmha_libs
-                                     if isinstance(fmha, GqaDecodeFmha)), None)
+        self.gqa_decode_fmha = next(
+            (fmha
+             for fmha in manager.fmha_libs if isinstance(fmha, GqaDecodeFmha)),
+            None)
 
     @classmethod
     def runtime_workspace_bytes_per_token(cls, model_config: "ModelConfig",
@@ -3838,6 +4417,14 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             self.rotary_inv_freq, self.rotary_cos_sin = (
                 self.rope_params.create_rope_const_params())
 
+    def _has_fmha_lib(self, fmha_cls: type) -> bool:
+        """Whether this layer enables ``fmha_cls``, alone or in the native fallback group."""
+        manager = self._fmha_manager
+        assert manager is not None
+        return any(
+            isinstance(fmha, (fmha_cls, FallbackFmha))
+            for fmha in manager.fmha_libs)
+
     def _is_nvfp4_output_kernel_available(
         self,
         *,
@@ -3863,6 +4450,9 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             self.quant_mode,
             use_paged_context_fmha,
             is_mla_enable,
+            self._has_fmha_lib(TrtllmGenFmha),
+            self._has_fmha_lib(FmhaV2Fmha),
+            self._has_fmha_lib(XqaFmha),
         )
 
     def out_head_size(self, is_gen_only: bool) -> int:
@@ -3901,6 +4491,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             self.attention_chunk_size,
             metadata.kv_cache_manager is not None,
             metadata.use_paged_context_fmha,
+            self._has_fmha_lib(TrtllmGenFmha),
+            self._has_fmha_lib(FmhaV2Fmha),
         )
 
     def create_output(self, q, *, is_quantize_output: bool,
@@ -3917,21 +4509,26 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         if out_dtype is None:
             out_dtype = q.dtype
         v_head_size = self.out_head_size(is_gen_only)
+        # Padded token-mode encoder graph replays leave rows no sequence covers
+        # (past the last sequence or between fixed slots); they must stay finite
+        # for the masked K/V loads of the next layer.
+        new_output = (q.new_zeros
+                      if metadata.zero_fill_attention_output else q.new_empty)
         if use_nvfp4_output:
             num_nvfp4_elements_per_container = 2
             scaling_vector_size = 16
             size_per_token = self.num_heads * v_head_size
-            output = q.new_empty(
+            output = new_output(
                 (num_tokens,
                  size_per_token // num_nvfp4_elements_per_container),
                 dtype=torch.uint8)
             padded_row, padded_col = compute_swizzled_sf_shape(
                 num_tokens, size_per_token // scaling_vector_size)
-            output_sf = q.new_empty(padded_row * padded_col, dtype=torch.uint8)
+            output_sf = new_output(padded_row * padded_col, dtype=torch.uint8)
             return [output, output_sf]
         return [
-            q.new_empty((num_tokens, self.num_heads * v_head_size),
-                        dtype=out_dtype)
+            new_output((num_tokens, self.num_heads * v_head_size),
+                       dtype=out_dtype)
         ]
 
     @property
@@ -4319,6 +4916,47 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                             "The per-tensor FP8 attention recipe needs the PrimTS "
                             "FMHA library (TLLM_FMHA_LIBS=+prims_ts), which is not "
                             "enabled or does not support this request.")
+                    if part_args.sage_attn_smooth_v:
+                        raise RuntimeError(
+                            "SageAttention V smoothing needs the PrimTS FMHA library "
+                            "(TLLM_FMHA_LIBS=+prims_ts_block_sparse), which is not "
+                            "enabled or does not support this request.")
+                    if (metadata.num_contexts > 0
+                            and metadata.use_paged_context_fmha
+                            and metadata.uses_trtllm_gen_only_page_size):
+                        raise RuntimeError(
+                            "No TRT-LLM attention FMHA library serves paged prefill "
+                            f"with {metadata.tokens_per_block}-token KV pages. Enable "
+                            "flashinfer_trtllm_gen in TLLM_FMHA_LIBS, use a supported "
+                            "TRTLLM-Gen configuration or disable chunked prefill, KV "
+                            "reuse and speculative decoding.")
+                    if (metadata.num_contexts > 0
+                            and metadata.use_paged_context_fmha
+                            and metadata.kv_cache_manager is not None
+                            and part_args.variable_window_token_starts is None
+                            and part_args.attention_mask
+                            in (PredefinedAttentionMask.CAUSAL,
+                                PredefinedAttentionMask.FULL)):
+                        features = [
+                            name for name in (
+                                "chunked_prefill",
+                                "cache_reuse",
+                                "has_speculative_draft_tokens",
+                            ) if getattr(metadata.runtime_features, name, False)
+                        ]
+                        feature_desc = ("/".join(features) if features else
+                                        "use_paged_context_fmha")
+                        raise RuntimeError(
+                            f"{feature_desc} requires a fused paged-context FMHA "
+                            f"kernel, but no enabled library serves head_dim="
+                            f"{self.head_dim} on SM{get_sm_version()} (kv_cache_dtype="
+                            f"{getattr(metadata.kv_cache_manager, 'dtype', 'unknown')}, "
+                            f"tokens_per_block={metadata.tokens_per_block}). The "
+                            "unfused path cannot attend to cached KV without "
+                            "corrupting the prefix. Check that --cuda_architectures "
+                            f"includes SM{get_sm_version()}, use the FLASHINFER "
+                            "attention backend, or disable chunked prefill, KV block "
+                            "reuse and speculative decoding.")
                     raise RuntimeError(
                         "No TRT-LLM attention FMHA library supports this request."
                     )

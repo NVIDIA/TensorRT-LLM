@@ -5,8 +5,8 @@
 The matrix of an entry, ``_<entry>_op_matrix.py``, is its own launcher: one rank
 per device, its own process group, and a deadline it enforces by killing that group, which keeps a
 wedged Lamport exchange from taking the calling run down with it. This only selects the devices,
-starts the launcher in a fresh interpreter (it must carry no CUDA or torch.distributed state of
-its own), and turns its exit code into an assertion.
+starts the launcher in a fresh interpreter (it must carry no CUDA context or process group of
+its own; it holds only the ranks' rendezvous store), and turns its exit code into an assertion.
 
 The ranks import ``tensorrt_llm`` from where this pytest process finds it, so a source checkout
 and an installed wheel both work.

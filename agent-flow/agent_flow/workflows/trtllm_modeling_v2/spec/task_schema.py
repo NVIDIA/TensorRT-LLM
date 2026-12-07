@@ -397,7 +397,11 @@ def derive_slug(data: Mapping[str, Any]) -> str:
 
 def derive_family(architecture: str) -> str:
     """``GptOssForCausalLM`` -> ``gpt_oss``: the modeling_v2 family directory."""
-    name = re.sub(r"For(Causal|Conditional|Seq2Seq|Sequence)?LM$", "", architecture)
+    name = re.sub(
+        r"For(?:(?:Causal|Conditional|Seq2Seq|Sequence)?LM|ConditionalGeneration)$",
+        "",
+        architecture,
+    )
     name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name)
     name = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", name)
     return re.sub(r"[^a-zA-Z0-9]+", "_", name).strip("_").lower()
@@ -638,10 +642,6 @@ def _text(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def _strings(value: Any) -> bool:
-    return isinstance(value, list) and all(isinstance(v, str) for v in value)
-
-
 def _nonempty_strings(value: Any) -> bool:
     return isinstance(value, list) and all(_text(v) for v in value)
 
@@ -649,7 +649,6 @@ def _nonempty_strings(value: Any) -> bool:
 _FLAG = (lambda v: isinstance(v, bool), "must be true or false")
 _TEXT = (_text, "must be a non-empty string")
 _POS_INT = (_positive_int, "must be an integer >= 1")
-_STRINGS = (_strings, "must be a list of strings")
 _NONEMPTY_STRINGS = (_nonempty_strings, "must be a list of non-empty strings")
 
 
