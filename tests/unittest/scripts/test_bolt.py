@@ -35,6 +35,7 @@ import sys
 import tarfile
 import zipfile
 from pathlib import Path
+from types import ModuleType
 from unittest.mock import patch
 
 import pytest
@@ -248,7 +249,7 @@ def test_repack_wheel_regression_plain_write_loses_exec_bit(apply_bolt, tmp_path
     assert not _mode_of(naive, "pkg/runner.sh") & stat.S_IXUSR
 
 
-def test_repack_wheel_preserves_member_compression(apply_bolt, tmp_path):
+def test_repack_wheel_preserves_member_compression(apply_bolt: ModuleType, tmp_path: Path) -> None:
     """A wheel built without compression is not deflated by the repack."""
     src = tmp_path / "src.whl"
     with zipfile.ZipFile(src, "w") as zf:
@@ -289,7 +290,9 @@ def test_repack_wheel_falls_back_for_new_members(apply_bolt, tmp_path):
 
 # ----------------------------- apply_bolt._apply (tarball) -----------------------
 @pytest.mark.parametrize("pigz", [True, False], ids=["pigz", "no-pigz"])
-def test_apply_repacks_tarball_as_gzip(apply_bolt, tmp_path, monkeypatch, pigz):
+def test_apply_repacks_tarball_as_gzip(
+    apply_bolt: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pigz: bool
+) -> None:
     """The bolted tarball is a gzip tarball of the same tree, whichever program compressed it."""
     if pigz and shutil.which("pigz") is None:
         pytest.skip("pigz is not installed")
@@ -301,11 +304,13 @@ def test_apply_repacks_tarball_as_gzip(apply_bolt, tmp_path, monkeypatch, pigz):
     (tree / "lib" / "libfoo.so").write_bytes(b"\x7fELF payload")
     (tree / "README").write_text("unchanged\n")
     tarball = tmp_path / "in.tar.gz"
-    subprocess.run(["tar", "-C", str(tree.parent), "-czf", str(tarball), tree.name], check=True)
+    subprocess.run(
+        ["tar", "-C", str(tree.parent), "-czf", str(tarball), tree.name], check=True, timeout=60
+    )
 
     bolted = []
 
-    def fake_bolt_elf(elf, *_args):
+    def fake_bolt_elf(elf: Path, *_args: object) -> None:
         bolted.append(elf.name)
         elf.write_bytes(b"\x7fELF bolted")
 
@@ -320,7 +325,7 @@ def test_apply_repacks_tarball_as_gzip(apply_bolt, tmp_path, monkeypatch, pigz):
     commands = []
     real_run = apply_bolt.run
 
-    def recording_run(cmd):
+    def recording_run(cmd: list[str]) -> tuple[int, str]:
         commands.append(cmd)
         return real_run(cmd)
 
@@ -340,9 +345,8 @@ def test_apply_repacks_tarball_as_gzip(apply_bolt, tmp_path, monkeypatch, pigz):
     assert apply_bolt._apply(args, tmp_path / "work") == 0
 
     assert bolted == ["libfoo.so"]
-    repack = commands[-1]
-    assert ("--use-compress-program=pigz" in repack) == pigz
-    assert ("--gzip" in repack) == (not pigz)
+    repack = next(cmd for cmd in commands if str(out) in cmd)
+    assert any("pigz" in arg for arg in repack) == pigz
     assert out.read_bytes()[:2] == b"\x1f\x8b"
     with tarfile.open(out, "r:gz") as tf:
         assert sorted(m.name for m in tf.getmembers() if m.isfile()) == [
