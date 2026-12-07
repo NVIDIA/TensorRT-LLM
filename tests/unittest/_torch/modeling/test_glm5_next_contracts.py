@@ -375,6 +375,25 @@ def test_mixed_processor_kwargs(overrides: dict, image_rescale: bool, video_resc
 
 
 @pytest.mark.cpu_only
+def test_chat_video_url_binds_selector_with_null_video_options() -> None:
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+    from tensorrt_llm.inputs.utils import MultimodalDataTracker
+    from tensorrt_llm.serve.chat_utils import parse_chat_message_content_part
+
+    processor = Glm5NextInputProcessor("unused", _config(), tokenizer=Mock())
+    processor._processor = Mock(
+        video_processor=SimpleNamespace(fps=2.0, max_duration=0, max_frames=2048)
+    )
+    tracker = MultimodalDataTracker(
+        "glm5_next", processor=processor, mm_processor_kwargs={"videos_kwargs": None}
+    )
+    part = {"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"}}
+    parse_chat_message_content_part(part, tracker)["data"].close()
+    selector = tracker.video_media_io_kwargs["video"]["select_video_frames"]
+    assert selector.func is Glm5NextInputProcessor.select_video_frames
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "options,expected_indices",
     [
