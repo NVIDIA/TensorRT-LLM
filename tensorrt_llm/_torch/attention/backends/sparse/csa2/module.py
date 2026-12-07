@@ -2189,6 +2189,32 @@ class DeepseekV41Attention(nn.Module):
         if prefetch_ctas and self._prefetch_events is None:
             self._prefetch_events = (torch.cuda.Event(), torch.cuda.Event())
         rotated_back = direct and self._o_a_takes_rotated_back(q, positions)
+        h8_ok = (
+            direct
+            and not rotated_back
+            and attn_metadata.num_ctx_tokens == 0
+            and q.dtype == torch.bfloat16
+            and (self.num_heads_tp, self.n_local_groups, self.qk_head_dim, self.qk_nope_head_dim)
+            == (8, 1, 512, 448)
+            and (self.qk_rope_head_dim, *self.o_a_proj.shape[::2], self.layout.window_size)
+            == (64, 1, 4096, 128)
+            and pad_up(extra_width, 128) in (0, 512)
+            and getattr(self, "_o_a_mxfp8_scale", None) is not None
+            and not self.inverse_rotary_emb.is_neox
+            and self._rope_tables_match()
+            and positions.dtype == torch.int32
+            and positions.reshape(-1).is_contiguous()
+            and not self._small_m_o_a_fits(q, positions)
+        )
+        direct_h8_mxfp8 = None
+        if h8_ok:
+            from .direct_decode import h8_sm103_supported
+
+            if h8_sm103_supported(q.get_device()):
+                direct_h8_mxfp8 = (
+                    q.new_empty((1, q.shape[0], 4096), dtype=torch.float8_e4m3fn),
+                    q.new_empty(pad_up(q.shape[0], 128) * 128, dtype=torch.uint8),
+                )
         state = CSA2ForwardState(
             metadata=attn_metadata,
             swa_kv=swa,
@@ -2207,6 +2233,7 @@ class DeepseekV41Attention(nn.Module):
             else None,
             output_fp8=output_fp8,
             output_mxfp8=output_mxfp8,
+            direct_h8_mxfp8=direct_h8_mxfp8,
             query_rope=(positions.reshape(-1), self.rotary_emb.rotary_cos_sin) if direct else None,
             output_rope=rotated_back,
             decode_start=self._prefetch_events[0] if prefetch_ctas else None,
@@ -2290,8 +2317,9 @@ class DeepseekV41Attention(nn.Module):
             projected = self._project_output(
                 output, positions, prequantized=output_fp8[:2], out=out
             )
-        elif output_mxfp8 is not None:
-            projected = self._project_output_mxfp8(output, positions, prequantized=output_mxfp8[:2])
+        elif output_mxfp8 is not None or direct_h8_mxfp8 is not None:
+            preq = direct_h8_mxfp8 if direct_h8_mxfp8 is not None else output_mxfp8[:2]
+            projected = self._project_output_mxfp8(output, positions, prequantized=preq)
             if projected is None:
                 raise RuntimeError(
                     "Warm up the CSA2 grouped o_a projection before CUDA Graph capture"

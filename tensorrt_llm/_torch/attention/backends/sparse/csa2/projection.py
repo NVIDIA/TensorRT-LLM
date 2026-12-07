@@ -370,6 +370,29 @@ def fused_qnorm_mxfp8_swa_scatter(
     return quantized, scales
 
 
+def _sm103_lowm_bf16_ok(
+    x: torch.Tensor, width: int, pos: torch.Tensor | None = None, cs: torch.Tensor | None = None
+) -> bool:
+    rows = x.shape[0]
+    if not (
+        0 < rows <= 64
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.shape[1] == width
+        and x.stride(1) == 1
+        and (rows == 1 or x.stride(0) % 8 == 0)
+        and x.data_ptr() % 16 == 0
+    ):
+        return False
+    if pos is not None and not (pos.is_cuda and pos.dtype == torch.int32 and pos.is_contiguous()):
+        return False
+    if cs is not None and not (cs.is_cuda and cs.dtype == torch.float32 and cs.is_contiguous()):
+        return False
+    from .direct_decode import h8_sm103_supported
+
+    return h8_sm103_supported(x.get_device())
+
+
 def rms_norm_mxfp8(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -431,6 +454,11 @@ def rms_norm_mxfp8(
                 scales,
                 float(eps),
                 bool(pdl),
+            )
+            return output, quantized, scales
+        if quantize and not prefetch and _sm103_lowm_bf16_ok(x, 1280):
+            torch.ops.trtllm.csa2_rms_norm_mxfp8_1280(
+                x, weight, output, quantized, scales, float(eps), bool(pdl)
             )
             return output, quantized, scales
         _rms_norm_mxfp8_kernel[(programs,)](
@@ -1165,6 +1193,11 @@ def inverse_rope_mxfp8(
     sf_rows = triton.cdiv(rows, 128) * 128
     quantized = torch.empty((groups, rows, depth), device=output.device, dtype=torch.float8_e4m3fn)
     scales = torch.empty(groups * sf_rows * (depth // 32), device=output.device, dtype=torch.uint8)
+    if groups == 1 and _sm103_lowm_bf16_ok(output, 4096, positions, cos_sin):
+        torch.ops.trtllm.csa2_invrope_mxfp8_4096(
+            output, positions, cos_sin, quantized, scales, bool(_pdl())
+        )
+        return quantized, scales
     heads = next(count for count in (8, 4, 2, 1) if (depth // 512) % count == 0)
     _inverse_rope_mxfp8_kernel[(sf_rows, groups, depth // 512 // heads)](
         output,

@@ -284,6 +284,9 @@ class CSA2ForwardState:
     # decode kernel or the ``gen_fmha`` generation core writes data and scale instead of the BF16
     # output.
     output_mxfp8: tuple[torch.Tensor, ...] | None = None
+    # (data, scale) of the TP8 8-head O-A projection's MXFP8 input written directly by the SM103
+    # H8 direct decode kernel (inverse RoPE + MXFP8 fused in the epilogue).
+    direct_h8_mxfp8: tuple[torch.Tensor, torch.Tensor] | None = None
     # (positions, cos/sin) when the query still awaits its RoPE, which the direct decode applies.
     query_rope: tuple[torch.Tensor, torch.Tensor] | None = None
     # With ``query_rope``: the direct decode writes its output rotated back for the O-A.

@@ -404,13 +404,18 @@ class CSA2TrtllmAttention(TrtllmAttention):
     def direct_decode_serves(self, rows, context_tokens, main_width, device) -> bool:
         """The forward-level part of ``direct_decode_applies``: the module asks it before
         projecting, to leave the query RoPE to the launch."""
-        from .direct_decode import MAX_ROWS, direct_decode_device_supported, direct_decode_fits
+        from .direct_decode import (
+            direct_decode_device_supported,
+            direct_decode_fits,
+            direct_decode_max_rows,
+        )
 
+        max_rows = direct_decode_max_rows(self.num_heads, _SWA_TILE, main_width, device)
         return (
             self.native_fp8
             and not self.sparse_params.use_packed_sparse_attention
             and context_tokens == 0
-            and 0 < rows <= MAX_ROWS
+            and 0 < rows <= max_rows
             and direct_decode_fits(self.num_heads, _SWA_TILE, main_width)
             and direct_decode_device_supported(device)
         )
@@ -546,6 +551,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
             slots_out=slots_out,
             rows_out=row_images if slots_out is not None else None,
             rows_in=row_images if main_ready else None,
+            out_mxfp8=None if state is None else state.direct_h8_mxfp8,
         )
         return result.flatten(1)
 

@@ -52,7 +52,10 @@ resolved to, which its Reuse layers attend unmapped; on SM100/SM103 a keys-as-M
 source also exports its decoded main rows, which those Reuse layers copy in
 instead of decoding them again. On SM100/SM103, when the small-M O-A follows,
 the launch writes its output rotated back by the query's RoPE angle, so the O-A
-runs without inverse RoPE.
+runs without inverse RoPE. On SM103, 8-head (TP8) generation tiles with 128 SWA
+and 0 or 512 main keys extend direct decode up to 64 query rows via precompiled
+CUDA cluster kernels (`cpp/tensorrt_llm/kernels/csa2Sm103Kernels`), optionally
+fusing inverse RoPE and MXFP8 quantization into the epilogue for grouped O-A.
 
 Other generation tiles with 64 query heads per rank, except the `gen_fmha` tiles
 below, do not stage either: `forward_fused_decode` runs
