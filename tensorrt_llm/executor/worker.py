@@ -579,10 +579,11 @@ def worker_main(
                                   if multi_frontend_addrs is not None else
                                   [worker_queues.result_queue_addr])
             if is_shm_postproc_relay_enabled():
+                cap_mb = get_shm_postproc_relay_capacity_mb()
                 try:
                     shm_relay = ShmPostprocRelay(
                         postproc_worker_config.num_postprocess_workers,
-                        get_shm_postproc_relay_capacity_mb(),
+                        cap_mb,
                         proxy_result_addrs=proxy_result_addrs,
                     )
                     result_queues = shm_relay.proxy_queues
@@ -625,25 +626,40 @@ def worker_main(
     worker_publisher_stopped = False
     all_result_lanes_failed = False
 
+    postproc_shutting_down = False
+
     def stop_local_postproc_workers(*, shutdown_pool: bool = False) -> None:
-        nonlocal shm_relay
+        nonlocal shm_relay, postproc_shutting_down, worker_publisher_stopped
+        postproc_shutting_down = True
+        pub_stopped = True
+        resp_t = getattr(worker, "await_response_thread", None) if (
+            shm_relay is not None and worker is not None) else None
+        if resp_t is not None and resp_t.is_alive():
+            try:
+                resp_t.stop()
+                resp_t.join(timeout=_AWAIT_RESPONSE_STOP_TIMEOUT_S)
+            except Exception as err:
+                logger.warning(f"Failed stopping await_response_thread: {err}")
+            pub_stopped = not resp_t.is_alive()
+            worker_publisher_stopped = pub_stopped
         failed_wids = []
         for wid, q in enumerate(result_queues or ()):
             try:
-                ok = shm_relay.send_quit(wid) if shm_relay is not None else (
-                    q.put(None) is None)
+                ok = shm_relay.send_quit(wid) if shm_relay else (q.put(None)
+                                                                 is None)
                 if not ok:
                     failed_wids.append(wid)
             except Exception:
                 failed_wids.append(wid)
-        if shm_relay is not None:
-            shm_relay.close()
+        if shutdown_pool and shm_relay is not None:
+            shm_relay.close(close_error_queues=pub_stopped)
             shm_relay = None
-        if postproc_worker_pool is not None and (failed_wids or shutdown_pool):
+        all_failed = bool(failed_wids) and len(failed_wids) >= len(result_queues
+                                                                   or ())
+        if postproc_worker_pool is not None and (shutdown_pool or all_failed):
             if failed_wids:
                 logger.warning(
-                    f"Failed quit delivery to PostprocWorker(s) {failed_wids}; "
-                    "terminating pool processes.")
+                    f"Postproc quit failed ({failed_wids}); terminating pool.")
             for p in list((getattr(postproc_worker_pool, "_processes", None)
                            or {}).values()):
                 try:
@@ -780,6 +796,10 @@ def worker_main(
                 PostprocWorker.default_record_creator,
                 postproc_worker_config.post_processor_hook,
             )
+            if shm_relay is not None:
+                fut.add_done_callback(
+                    lambda _f, w=i: shm_relay.mark_lane_faulted(w) if shm_relay
+                    is not None and not postproc_shutting_down else None)
             postprocess_worker_futures.append(fut)
 
     # Error handling in the Worker/MPI process
@@ -1006,7 +1026,9 @@ def worker_main(
                     control_server.close()
     finally:
         if is_leader and shm_relay is not None:
-            shm_relay.close()
+            resp_t = getattr(worker, "await_response_thread", None)
+            shm_relay.close(
+                close_error_queues=(resp_t is None or not resp_t.is_alive()))
             shm_relay = None
         if is_leader and response_shm_token is not None:
             resp_thread = getattr(worker, "await_response_thread", None)
