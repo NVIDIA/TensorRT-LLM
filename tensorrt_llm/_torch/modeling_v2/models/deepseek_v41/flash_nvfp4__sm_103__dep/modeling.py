@@ -77,6 +77,7 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.host_staging import copy_host_to_device
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather as cat_allgather
 from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import (
@@ -1707,14 +1708,17 @@ class DecodeTarget:
         return core._run_layers(step, ctx, attn_metadata, input_ids, **kwargs)
 
 
+def _static_eplb(feature: MoeLoadBalancer) -> bool:
+    """Static EPLB on the MegaMoE path: its layers take their slots from the engine's placement and
+    join the warmup placement controller (`megamoe.py`); routing declines the load balancer on the
+    TRTLLM path (`limits.dep_refused`)."""
+    return feature.mode == "static"
+
+
+@MoeLoadBalancer.supported(when=_static_eplb)
 class ModelingV2DeepseekV41FlashNvfp4Sm103Dep(
     SpecDecOneEngineForCausalLM[ModelingV2Core, PretrainedConfig]
 ):
-    #: Static EPLB on the MegaMoE path: its layers take their slots from the engine's placement and join the warmup
-    #: placement controller (`megamoe.py`); routing declines the load balancer on the TRTLLM path
-    #: (`limits.dep_refused`).
-    EPLB_MODES = frozenset({"static"})
-
     @property
     def runtime_hooks(self) -> RuntimeHooks:
         """The built-in model's step-loop hooks (`step_hooks`), the speculative set when DSpark runs."""

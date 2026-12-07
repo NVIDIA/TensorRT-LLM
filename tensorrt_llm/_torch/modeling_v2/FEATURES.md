@@ -70,7 +70,7 @@ proposed and not implemented yet.
 | `ReturnRoutedExperts` | `enable_return_routed_experts` | planned | |
 | `GuidedDecoding` | `guided_decoding_backend` | planned | GLM-5.3-Flash mtp_fused refuses it in `route`. |
 | `ReturnGenerationLogits` | `gather_generation_logits` | planned | |
-| `MoeLoadBalancer` | `moe_config.load_balancer` (the EPLB mode the engine runs) | in code | DeepSeek R1 declares static EPLB; no other target declares a mode. A target that does not register its MoE layers with the load balancer runs on fixed expert windows. |
+| `MoeLoadBalancer` | `moe_config.load_balancer` (the EPLB mode the engine runs) | in code | DeepSeek R1 and DeepSeek-V4.1 dep declare static EPLB; no other target declares a mode. A target that does not register its MoE layers with the load balancer runs on fixed expert windows. |
 
 ### Advanced perf features
 
