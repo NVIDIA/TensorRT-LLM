@@ -256,11 +256,12 @@ unless the ModelCore sets it.
 A family whose checkpoint has no Modeling V1 model also declares its input
 processor in `routing.py` with `@input_processor_for(...)`. The function
 takes the checkpoint config and returns a processor class, or `None` for
-the default tokenizer. A family can register a second selector with
-`text_only=True` for deployments that disable the multimodal encoder.
+the default tokenizer.
 When its layers carry recurrent state, a function decorated with
 `@recurrent_state_specs(...)` declares that state as
 `get_recurrent_state_spec` does for a Modeling V1 model class.
+A function decorated with `@recurrent_kv_cache_managers(...)` returns the
+family's recurrent KV cache manager class.
 [Nemotron Shortcut routing](models/nemotron_shortcut/routing.py) is an example.
 
 `route` reads no MoE tactic (`moe_config.tactic`, `speculative_config.moe_tactic`),
