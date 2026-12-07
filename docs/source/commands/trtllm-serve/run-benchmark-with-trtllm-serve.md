@@ -290,10 +290,12 @@ curl -s -X POST http://127.0.0.1:8000/start_profile \
 
 ### Troubleshooting
 
+> **Security & paths note**: `output_dir` is a server-side filesystem path created and written by every rank (for multi-node jobs, pass a shared directory visible to all ranks; when omitted, rank 0 creates a temporary directory and peers fall back to a local temporary directory if that path is not accessible). When `TRTLLM_RUNTIME_CONTROL_API_KEY` (or the server's `runtime_control_api_key`) is configured, both `POST /start_profile` and `POST /stop_profile` require runtime-control request signing.
+
 | Symptom | Cause / fix |
 | --- | --- |
 | `/start_profile` returns **409** | A profile window is already active or pending. Call `/stop_profile` first or wait for `num_steps` to elapse. |
-| `/stop_profile` returns 200 but takes up to ~30 s | The engine was idle and the wake had to cycle the executor loop to reach the flush point. Send any small completion to keep the loop warm, or pass `num_steps` so the engine self-terminates. |
+| `/stop_profile` returns **504** | The profile window did not finish flushing within the 30 s budget (for example, an idle engine or a large `with_stack`/`profile_memory` trace). Traces may still finish writing on disk; retry `/stop_profile` or pass a smaller `num_steps`. |
 | Trace file missing on non-zero ranks | The engine is not running the PyTorch backend, or you built the server with `--disable-overlap-scheduler` against an older code path that lacks the broadcast plumbing. Verify with `POST /version` and with the server log line `_apply_profile_start_config[rank=N]:` appearing on every rank when `TLLM_LOG_LEVEL=info`. |
 
 ## About `--config`

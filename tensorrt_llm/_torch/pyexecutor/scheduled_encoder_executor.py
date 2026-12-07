@@ -281,6 +281,7 @@ class ScheduledEncoderExecutor:
             broadcast_start=self._request_queue.enqueue_profile_start_request,
             broadcast_stop=self._request_queue.enqueue_profile_stop_request,
             pause_hang_detector=self._hang_detector.pause,
+            extend_hang_detector=self._hang_detector.extend,
             sync_ranks_stop=self.dist.allgather if self.dist.world_size > 1 else None,
         )
 

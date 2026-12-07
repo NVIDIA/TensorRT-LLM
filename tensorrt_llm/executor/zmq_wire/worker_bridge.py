@@ -1031,8 +1031,18 @@ def encode_profile_control_payload(request: object) -> tuple[int, bytes]:
         cmd = pb.control_pb2.StartProfileCommand(
             start_step=request.start_step if valid_start else 0
         )
+        resolved_output_dir: str | None = None
+        valid_output_dir = request.output_dir is None
         if request.output_dir is not None and isinstance(request.output_dir, (str, os.PathLike)):
-            cmd.output_dir = os.fspath(request.output_dir)
+            try:
+                candidate_dir = os.fspath(request.output_dir)
+                if isinstance(candidate_dir, str) and candidate_dir:
+                    resolved_output_dir = candidate_dir
+                    valid_output_dir = True
+            except TypeError:
+                pass
+        if resolved_output_dir is not None:
+            cmd.output_dir = resolved_output_dir
         valid_num = (
             isinstance(request.num_steps, int)
             and not isinstance(request.num_steps, bool)
@@ -1040,9 +1050,12 @@ def encode_profile_control_payload(request: object) -> tuple[int, bytes]:
         )
         if valid_num:
             cmd.num_steps = request.num_steps
-        if isinstance(request.activities, (list, tuple)) and all(
-            isinstance(a, str) for a in request.activities
-        ):
+        valid_activities = (
+            isinstance(request.activities, (list, tuple))
+            and len(request.activities) > 0
+            and all(isinstance(a, str) for a in request.activities)
+        )
+        if valid_activities:
             cmd.activities.extend(request.activities)
         admin_req = pb.control_pb2.AdminRequest(start_profile=cmd)
         sub_tag = _PROFILE_SUB_TAG_START
@@ -1053,15 +1066,22 @@ def encode_profile_control_payload(request: object) -> tuple[int, bytes]:
             "profile_prefix": request.profile_prefix,
             "request_id": getattr(request, "request_id", None),
         }
+
+        def _json_safe_invalid(value: object, sentinel: object) -> object:
+            try:
+                json.dumps(value)
+                return value
+            except (TypeError, ValueError):
+                return sentinel
+
+        if not valid_output_dir:
+            extra_fields["raw_output_dir"] = _json_safe_invalid(request.output_dir, 0)
         if not valid_start:
-            extra_fields["raw_start_step"] = request.start_step
+            extra_fields["raw_start_step"] = _json_safe_invalid(request.start_step, -1)
         if request.num_steps is not None and not valid_num:
-            extra_fields["raw_num_steps"] = request.num_steps
-        if request.activities is not None and not (
-            isinstance(request.activities, (list, tuple))
-            and all(isinstance(a, str) for a in request.activities)
-        ):
-            extra_fields["raw_activities"] = request.activities
+            extra_fields["raw_num_steps"] = _json_safe_invalid(request.num_steps, 0)
+        if request.activities is not None and not valid_activities:
+            extra_fields["raw_activities"] = _json_safe_invalid(request.activities, [])
     elif isinstance(request, StopProfileRequest):
         admin_req = pb.control_pb2.AdminRequest(stop_profile=pb.control_pb2.StopProfileCommand())
         sub_tag = _PROFILE_SUB_TAG_STOP
@@ -1108,8 +1128,13 @@ def decode_profile_control_payload(sub_tag: int, payload: bytes) -> object:
             if "raw_activities" in env
             else (list(sp.activities) if sp.activities else None)
         )
+        output_dir = (
+            env["raw_output_dir"]
+            if "raw_output_dir" in env
+            else (sp.output_dir if sp.HasField("output_dir") else None)
+        )
         req = StartProfileRequest(
-            output_dir=sp.output_dir if sp.HasField("output_dir") else None,
+            output_dir=output_dir,
             num_steps=num_steps,
             start_step=start_step,
             activities=activities,

@@ -1066,6 +1066,9 @@ class PyExecutor:
             pause_hang_detector=lambda:
             (self.hang_detector.pause()
              if self.hang_detector is not None else nullcontext()),
+            extend_hang_detector=lambda seconds:
+            (self.hang_detector.extend(seconds)
+             if self.hang_detector is not None else nullcontext()),
         )
         self._perf_metrics = PerfMetricsCollector()
         self._profile_manager = PyExecutorProfileManager(self)

@@ -1818,11 +1818,13 @@ class BaseLLM:
         example via the ``trtllm-serve`` ``/start_profile`` HTTP endpoint).
 
         Args:
-            output_dir (str, optional): Directory where chrome traces are
-                written. If ``None``, falls back to the
+            output_dir (str | os.PathLike, optional): Directory where chrome traces
+                are written on every rank. If ``None``, falls back to the
                 ``TLLM_TORCH_PROFILER_DIR`` environment variable and finally
-                to one temporary directory chosen by rank 0. For a
-                multi-node job, use a directory visible to all ranks.
+                to a temporary directory created by rank 0 (peers reuse it
+                when accessible and safe, or fall back to a local temporary
+                directory). For a multi-node job, pass a shared directory
+                visible to all ranks.
             num_steps (int, optional): Number of engine iterations to
                 capture. When set, the engine stops the window automatically
                 and ``stop_profile`` does not need to be called. When
@@ -1831,17 +1833,19 @@ class BaseLLM:
             start_step (int): Iterations to skip before profiling. Defaults to 0.
             activities (List[str], optional): Case-insensitive activity names
                 from CPU, GPU (alias CUDA), XPU, MEM, and CUDA_PROFILER.
-                Defaults to CPU and GPU. MEM enables memory profiling and
-                selects CPU and GPU if no torch activity is specified.
-                CUDA_PROFILER by itself uses only CUDA profiler start and
-                stop markers for capture tools such as Nsight Systems.
+                Defaults to CPU and GPU. Mixed XPU/non-XPU rank groups are
+                unsupported. MEM enables memory profiling and selects CPU and
+                GPU if no torch activity is specified. CUDA_PROFILER by itself
+                uses only CUDA profiler start and stop markers for capture
+                tools such as Nsight Systems.
             with_stack (bool): Record source stack traces. Defaults to False.
             record_shapes (bool): Record operator input shapes. Defaults to True.
             profile_memory (bool): Track tensor memory allocations. Defaults to False.
                 Requires a torch activity or MEM.
             profile_prefix (str, optional): Prefix for each trace filename.
                 Must be non-empty and contain no path separators, ``..``, or NUL bytes.
-                The trace basename must fit within 240 UTF-8 bytes.
+                The trace basename must fit within 240 UTF-8 bytes and the
+                target filesystem's ``NAME_MAX``.
         """
         if not hasattr(self, "_executor") or self._executor is None:
             raise RuntimeError(
@@ -1857,7 +1861,14 @@ class BaseLLM:
 
     @set_api_status("prototype")
     def stop_profile(self) -> None:
-        """Cancel a scheduled profile or stop an active profile and flush its traces."""
+        """Cancel a scheduled profile or stop an active profile and flush its traces.
+
+        For runtime windows, waits for all ranks to finish flushing and raises
+        on timeout or export failure. For environment-var driven windows
+        (``TLLM_PROFILE_START_STOP``), broadcasts the stop to all ranks and
+        waits for rank 0's local window to finish (peer env windows stop at the
+        same iteration without being awaited).
+        """
         if not hasattr(self, "_executor") or self._executor is None:
             raise RuntimeError(
                 "LLM executor is not initialized; cannot stop profiling.")

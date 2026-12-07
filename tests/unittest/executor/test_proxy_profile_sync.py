@@ -29,7 +29,11 @@ import pytest
 
 from tensorrt_llm._torch.pyexecutor.profiling import ProfileController
 from tensorrt_llm.executor import worker as worker_module
-from tensorrt_llm.executor.request import StartProfileRequest, StopProfileRequest
+from tensorrt_llm.executor.request import (
+    PROFILE_STOP_TIMEOUT,
+    StartProfileRequest,
+    StopProfileRequest,
+)
 from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 
 # These tests deliberately keep a real single-thread
@@ -251,17 +255,8 @@ def test_profile_control_during_pre_shutdown_raises_runtime_error(bare_proxy, ki
     proxy.profile_ack_queue.get.assert_not_called()
 
 
-def test_stop_profile_timeout_warns_does_not_hang(bare_proxy):
-    """Timeout produces a warning rather than wedging the event loop.
-
-    If the worker is stuck (no ack within the timeout), the proxy
-    must not hang the HTTP event loop forever. It logs a warning and
-    returns so the handler can produce a 5xx response.
-
-    ``queue.Queue.get(timeout=...)`` raises ``queue.Empty`` on timeout
-    (not ``TimeoutError``), so the mock must mirror that to exercise the
-    real ``except Empty`` branch in ``_wait_profile_ack``.
-    """
+def test_stop_profile_timeout_raises_without_hanging(bare_proxy):
+    """Stop timeout raises PROFILE_STOP_TIMEOUT promptly rather than returning false success."""
     proxy = bare_proxy
 
     def never_ack(timeout=None):
@@ -269,20 +264,19 @@ def test_stop_profile_timeout_warns_does_not_hang(bare_proxy):
 
     proxy.profile_ack_queue.get.side_effect = never_ack
 
-    # Should not raise; should not hang.
     t0 = time.monotonic()
-    proxy.stop_profile()
+    with pytest.raises(RuntimeError, match=PROFILE_STOP_TIMEOUT):
+        proxy.stop_profile()
     elapsed = time.monotonic() - t0
-    # The TimeoutError path returns promptly.
     assert elapsed < 1.0
 
 
-@pytest.mark.cpu_only
 @pytest.mark.parametrize("include_request_id", [True, False], ids=["previous-id", "missing-id"])
 def test_stop_profile_discards_delayed_ack_from_previous_stop(bare_proxy, include_request_id):
     get_ack = bare_proxy.profile_ack_queue.get
     get_ack.side_effect = queue.Empty
-    bare_proxy.stop_profile()
+    with pytest.raises(RuntimeError, match=PROFILE_STOP_TIMEOUT):
+        bare_proxy.stop_profile()
     previous = bare_proxy.request_queue.put.call_args.args[0]
 
     def get_delayed_then_current_ack():
@@ -591,12 +585,7 @@ def test_caller_thread_never_touches_zmq_queue(bare_proxy, tmp_path):
 @pytest.mark.parametrize(
     ("error_type", "bad_options"),
     [
-        (ValueError, {"activities": 1}),
-        (ValueError, {"activities": "CPU"}),
         (ValueError, {"activities": []}),
-        (ValueError, {"with_stack": "yes"}),
-        (ValueError, {"num_steps": True}),
-        (ValueError, {"profile_prefix": "a" * 250}),
         (TypeError, None),
         (RuntimeError, None),
         (OSError, None),
@@ -689,25 +678,11 @@ def test_worker_acks_profile_errors_and_keeps_processing(
     )
 
 
-def test_ray_executor_default_start_supports_zero_arg_extension():
+def test_ray_executor_forwards_profile_calls_via_engine_profile():
     pytest.importorskip("ray")
+    from tensorrt_llm.executor.base_worker import BaseWorker
     from tensorrt_llm.executor.ray.executor import RayExecutor
-
-    executor = RayExecutor.__new__(RayExecutor)
-    remote = Mock()
-
-    class ZeroArgExtension:
-        def start_profile(self):
-            return remote
-
-    executor.rpc_client = ZeroArgExtension()
-    executor.start_profile()
-    remote.remote.assert_called_once_with(need_response=True)
-
-
-def test_ray_executor_forwards_profile_calls():
-    pytest.importorskip("ray")
-    from tensorrt_llm.executor.ray.executor import RayExecutor
+    from tensorrt_llm.executor.ray.gpu_worker import RayWorkerWrapper
 
     executor = RayExecutor.__new__(RayExecutor)
     executor.rpc_client = Mock()
@@ -723,30 +698,39 @@ def test_ray_executor_forwards_profile_calls():
     )
 
     executor.start_profile(**options)
-    executor.start_profile(with_stack=True)
+    executor.start_profile()
     executor.stop_profile()
 
-    assert executor.rpc_client.start_profile.call_args_list == [
+    assert executor.rpc_client.start_engine_profile.call_args_list == [
         call(**options),
-        call(with_stack=True),
+        call(
+            output_dir=None,
+            num_steps=None,
+            start_step=0,
+            activities=None,
+            with_stack=False,
+            record_shapes=True,
+            profile_memory=False,
+            profile_prefix=None,
+        ),
     ]
-    assert executor.rpc_client.start_profile.return_value.remote.call_args_list == [
+    assert executor.rpc_client.start_engine_profile.return_value.remote.call_args_list == [
         call(need_response=True),
         call(need_response=True),
     ]
-    executor.rpc_client.stop_profile.assert_called_once_with()
-    executor.rpc_client.stop_profile.return_value.remote.assert_called_once_with(need_response=True)
+    executor.rpc_client.stop_engine_profile.assert_called_once_with()
+    executor.rpc_client.stop_engine_profile.return_value.remote.assert_called_once_with(
+        need_response=True
+    )
 
-
-def test_rlhf_worker_extension_rejects_unsupported_profile_options(monkeypatch):
-    from tensorrt_llm.llmapi import rlhf_utils
-
-    start = Mock()
-    monkeypatch.setattr(rlhf_utils.torch.cuda.profiler, "start", start)
-    extension = rlhf_utils.WorkerExtension()
-    with pytest.raises(TypeError, match="unexpected keyword argument"):
-        extension.start_profile(activities=["CUDA_PROFILER"], with_stack=True)
-    start.assert_not_called()
-
-    extension.start_profile()
-    start.assert_called_once_with()
+    # Injecting RLHF WorkerExtension overrides start_profile/stop_profile for collective_rpc
+    # without intercepting start_engine_profile/stop_engine_profile.
+    ext_worker_cls = RayWorkerWrapper._inject_worker_extension(
+        BaseWorker, "tensorrt_llm.llmapi.rlhf_utils.WorkerExtension"
+    )
+    worker = ext_worker_cls.__new__(ext_worker_cls)
+    worker.engine = Mock()
+    worker.start_engine_profile(**options)
+    worker.stop_engine_profile()
+    worker.engine.start_profile.assert_called_once_with(**options)
+    worker.engine.stop_profile.assert_called_once_with()

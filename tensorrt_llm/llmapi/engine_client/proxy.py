@@ -45,7 +45,8 @@ from ...executor.executor import GenerationExecutor
 from ...executor.ipc import FusedIpcQueue, IpcQueue, RawServeEngineFrame
 from ...executor.postproc_worker import PostprocWorker
 from ...executor.prompt_tail import PromptTailPolicy
-from ...executor.request import (CancellingRequest, GenerationRequest,
+from ...executor.request import (PROFILE_STOP_TIMEOUT, PROFILE_STOP_TIMEOUT_S,
+                                 CancellingRequest, GenerationRequest,
                                  StartProfileRequest, StopProfileRequest)
 from ...executor.result import GenerationResult, IterationResult
 from ...executor.rpc import RPCClient
@@ -904,10 +905,10 @@ class GenerationExecutorProxy(GenerationExecutor):
         self._send_request(CancellingRequest(request_id))
 
     # Per-call timeouts for the synchronous worker round-trip. The stop
-    # path can take up to 30s while PyExecutor.stop_profile waits for
-    # the trace to flush. The IPC timeout includes a safety margin.
+    # path can take up to PROFILE_STOP_TIMEOUT_S while PyExecutor.stop_profile
+    # waits for the trace to flush. The IPC timeout includes a 5s safety margin.
     _START_PROFILE_ACK_TIMEOUT_S = 60.0
-    _STOP_PROFILE_ACK_TIMEOUT_S = 35.0
+    _STOP_PROFILE_ACK_TIMEOUT_S = PROFILE_STOP_TIMEOUT_S + 5.0
 
     def _wait_profile_ack(self, expected_kind: str, request_id: str,
                           timeout: float) -> None:
@@ -920,34 +921,37 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         If a stale or out-of-order ack is read (e.g. the previous call
         timed out and its ack arrived after we returned), we discard it
-        and keep waiting for the matching request. Returning on a mismatch
-        would break the synchronous contract: the next call could return
-        before its own request has been processed, making the documented
-        guarantee ("trace is on disk by the time /stop_profile returns
-        200") unsound under back-to-back invocations.
+        and keep waiting for the matching request.
 
         Validation errors retain their type across IPC. Other rejections
-        raise ``RuntimeError``. On true timeout we log a warning
-        and return — the chrome trace may still be flushing on the
-        backend, but blocking the FastAPI event loop indefinitely is
-        worse than a possibly-stale 200.
+        raise ``RuntimeError``. On ``stop`` timeout we raise ``RuntimeError``
+        carrying ``PROFILE_STOP_TIMEOUT`` so callers (and HTTP ``/stop_profile``
+        via 504) never mistake a slow flush for a completed trace on disk.
         """
         deadline = time.monotonic() + timeout
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                if expected_kind == "stop":
+                    logger.warning(
+                        f"stop_profile: timed out waiting for worker ack after "
+                        f"{timeout:.1f}s.")
+                    raise RuntimeError(PROFILE_STOP_TIMEOUT)
                 logger.warning(
                     f"{expected_kind}_profile: timed out waiting for "
-                    f"worker ack after {timeout:.1f}s. The chrome trace "
-                    "may not be on disk yet.")
+                    f"worker ack after {timeout:.1f}s.")
                 return
             try:
                 ack = self.profile_ack_queue.get(timeout=remaining)
             except Empty:
+                if expected_kind == "stop":
+                    logger.warning(
+                        f"stop_profile: timed out waiting for worker ack after "
+                        f"{timeout:.1f}s.")
+                    raise RuntimeError(PROFILE_STOP_TIMEOUT)
                 logger.warning(
                     f"{expected_kind}_profile: timed out waiting for "
-                    f"worker ack after {timeout:.1f}s. The chrome trace "
-                    "may not be on disk yet.")
+                    f"worker ack after {timeout:.1f}s.")
                 return
             if isinstance(ack, RawServeEngineFrame):
                 from ...executor.zmq_wire.worker_bridge import \

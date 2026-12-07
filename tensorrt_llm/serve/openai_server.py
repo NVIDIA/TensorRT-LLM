@@ -47,7 +47,8 @@ from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.executor import CppExecutorError
 from tensorrt_llm.executor.request import (DEFAULT_REQUEST_PRIORITY,
                                            PROFILE_ALREADY_IN_PROGRESS,
-                                           PostprocArgs, PostprocParams)
+                                           PROFILE_STOP_TIMEOUT, PostprocArgs,
+                                           PostprocParams)
 from tensorrt_llm.executor.rpc import RPCError
 from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
                                          is_context_length_exceeded_message)
@@ -1540,12 +1541,7 @@ class OpenAIServer(_VideoRoutesMixin):
                                methods=["POST"])
 
         # Profiling endpoints (PyTorch backend only)
-        self.app.add_api_route("/start_profile",
-                               self.start_profile,
-                               methods=["POST"])
-        self.app.add_api_route("/stop_profile",
-                               self.stop_profile,
-                               methods=["POST"])
+        self._register_profile_routes()
 
         self._register_runtime_control_routes()
         self._register_memory_report_route()
@@ -1625,6 +1621,30 @@ class OpenAIServer(_VideoRoutesMixin):
                 status_code=HTTPStatus.UNAUTHORIZED,
                 detail=str(error),
             ) from error
+
+    def _register_profile_routes(self) -> None:
+        """Register ``POST /start_profile`` and ``POST /stop_profile``.
+
+        When a runtime-control API key is configured (via the server's
+        ``runtime_control_api_key`` or ``TRTLLM_RUNTIME_CONTROL_API_KEY``),
+        require runtime-control request signing on both endpoints.
+        """
+        api_key = (getattr(self, "_runtime_control_api_key", None)
+                   or os.getenv("TRTLLM_RUNTIME_CONTROL_API_KEY"))
+        dependencies = None
+        if api_key:
+            self._runtime_control_api_key = api_key
+            if not hasattr(self, "_runtime_control_replay_cache"):
+                self._runtime_control_replay_cache = RuntimeControlReplayCache()
+            dependencies = [Depends(self._require_runtime_control_auth)]
+        self.app.add_api_route("/start_profile",
+                               self.start_profile,
+                               methods=["POST"],
+                               dependencies=dependencies)
+        self.app.add_api_route("/stop_profile",
+                               self.stop_profile,
+                               methods=["POST"],
+                               dependencies=dependencies)
 
     def _register_memory_report_route(self) -> None:
         """Serve ``GET /memory_report`` in the GPU memory monitor's full mode.
@@ -4309,10 +4329,16 @@ class OpenAIServer(_VideoRoutesMixin):
             logger.error(f"/stop_profile failed: {e}")
             error = e.cause if isinstance(
                 e, RPCError) and e.cause is not None else e
-            status = (HTTPStatus.BAD_REQUEST if isinstance(error, ValueError)
-                      else HTTPStatus.INTERNAL_SERVER_ERROR)
-            return JSONResponse(content={"error": str(error)},
-                                status_code=status)
+            msg = str(error)
+            if isinstance(error, ValueError):
+                status = HTTPStatus.BAD_REQUEST
+            elif isinstance(
+                    error,
+                    RuntimeError) and msg.startswith(PROFILE_STOP_TIMEOUT):
+                status = HTTPStatus.GATEWAY_TIMEOUT
+            else:
+                status = HTTPStatus.INTERNAL_SERVER_ERROR
+            return JSONResponse(content={"error": msg}, status_code=status)
 
         return JSONResponse(content={"message": "Profiling stopped"})
 

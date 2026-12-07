@@ -330,8 +330,11 @@ def test_runtime_api_keeps_unique_paths_and_requested_configuration(
             config = configs.pop()
             manager.apply_start_config(config)
             filename = f"trtllm-trace-{config['profile_id']}-rank-0.json"
-            expected.add(f"{prefix}-{filename}" if prefix else filename)
+            expected_name = f"{prefix}-{filename}" if prefix else filename
+            expected.add(expected_name)
             _advance(executor, step, start, start + 2)
+            assert not manager.enabled
+            assert (tmp_path / expected_name).is_file()
     assert len(expected) == (1 if collision else 2)
     assert {path.name for path in tmp_path.glob("*.json")} == expected
     for name in expected:
@@ -425,7 +428,7 @@ def test_explicit_stop_closes_environment_trace_after_warmup(
     runtime_start: int,
     runtime_stop: int,
 ) -> None:
-    """An explicit stop closes the active trace and preserves a future runtime request."""
+    """An explicit stop closes the active env trace and cancels any pending runtime start."""
     monkeypatch.setenv("TLLM_PROFILE_START_STOP", "1-8")
     monkeypatch.setenv("TLLM_TORCH_PROFILE_TRACE", str(tmp_path / "environment.json"))
     executor = _Executor()
@@ -443,11 +446,11 @@ def test_explicit_stop_closes_environment_trace_after_warmup(
         _advance(executor, step, 0, 1)
         executor.is_warmup = True
         _advance(executor, step, 2, 2)
-        assert not manager.apply_stop_config()
+        assert manager.apply_stop_config()
         executor.is_warmup = False
         _advance(executor, step, 3, 3)
         assert not manager.enabled
-        if runtime_start == 2 and runtime_stop > 3:
+        if runtime_stop > 3:
             assert runtime_stop not in manager.profile_stop_iters
         _advance(executor, step, 4, 8)
 
@@ -457,14 +460,7 @@ def test_explicit_stop_closes_environment_trace_after_warmup(
         "iteration-2",
     }
     runtime_trace = tmp_path / "trtllm-trace-runtime-rank-7.json"
-    if runtime_start > 2:
-        names = _event_names(runtime_trace)
-        assert {name for name in names if name.startswith("iteration-")} == {
-            "iteration-5",
-            "iteration-6",
-        }
-    else:
-        assert not runtime_trace.exists()
+    assert not runtime_trace.exists()
 
 
 def test_warmup_keeps_queued_and_revisited_runtime_start(cpu_runtime: Mock, tmp_path: Path) -> None:

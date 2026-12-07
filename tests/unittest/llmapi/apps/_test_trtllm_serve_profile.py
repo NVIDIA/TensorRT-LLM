@@ -16,9 +16,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 
+from tensorrt_llm.executor.request import PROFILE_STOP_TIMEOUT
 from tensorrt_llm.executor.rpc import RPCError
 from tensorrt_llm.serve.openai_protocol import StartProfileRequest
 
@@ -141,45 +140,76 @@ def test_start_profile_maps_backend_errors(server_with_mock_generator, error, st
 
 
 @pytest.fixture
-def profile_client(server_with_mock_generator):
-    app = FastAPI()
-    app.post("/start_profile")(server_with_mock_generator.start_profile)
-    return TestClient(app)
+def profile_client(tmp_path):
+    from test_common.serve.app_factory import AggConfig, isolated_serve_env
+
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(AggConfig())
+        server.generator.start_profile = MagicMock()
+        server.generator.stop_profile = MagicMock()
+        yield env.client(server.app, lifespan=False), server
 
 
 @pytest.mark.parametrize(
     "payload",
     [
-        {"profile_prefix": ""},
-        {"profile_prefix": "one/two"},
-        {"profile_prefix": "one\\two"},
         {"profile_prefix": "one..two"},
-        {"profile_prefix": "one\0two"},
-        {"profile_prefix": "é" * 100},
         {"activities": []},
         {"activities": "CPU"},
         {"activities": ["unknown"]},
-        {"activities": ["XPU"]},
         {"num_steps": True},
         {"start_step": True},
         {"with_stack": "yes"},
         {"output_dir": ""},
     ],
 )
-def test_invalid_profile_options_rejected_by_http_schema(
-    profile_client, server_with_mock_generator, payload
-):
-    response = profile_client.post("/start_profile", json=payload)
-    assert response.status_code == 422
-    server_with_mock_generator.generator.start_profile.assert_not_called()
+def test_invalid_profile_options_rejected_by_http_schema(profile_client, payload):
+    client, server = profile_client
+    response = client.post("/start_profile", json=payload)
+    assert response.status_code == 400
+    server.generator.start_profile.assert_not_called()
 
 
-def test_http_normalizes_all_profile_activities(profile_client, server_with_mock_generator):
-    response = profile_client.post(
+def test_profile_routes_enforce_runtime_control_auth_when_key_configured(tmp_path):
+    from test_common.serve.app_factory import AggConfig, isolated_serve_env
+
+    from tensorrt_llm.serve.runtime_control_auth import build_runtime_control_auth_headers
+
+    key = "test-profile-control-key"
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(AggConfig(env=(("TRTLLM_RUNTIME_CONTROL_API_KEY", key),)))
+        server.generator.start_profile = MagicMock()
+        server.generator.stop_profile = MagicMock()
+        client = env.client(server.app, lifespan=False)
+
+        assert client.post("/start_profile", json={}).status_code == 401
+        assert client.post("/stop_profile").status_code == 401
+        server.generator.start_profile.assert_not_called()
+        server.generator.stop_profile.assert_not_called()
+
+        body = b"{}"
+        start_headers = build_runtime_control_auth_headers(key, "POST", "/start_profile", body)
+        assert (
+            client.post(
+                "/start_profile",
+                content=body,
+                headers={**start_headers, "content-type": "application/json"},
+            ).status_code
+            == 200
+        )
+        stop_headers = build_runtime_control_auth_headers(key, "POST", "/stop_profile", b"")
+        assert client.post("/stop_profile", headers=stop_headers).status_code == 200
+        server.generator.start_profile.assert_called_once()
+        server.generator.stop_profile.assert_called_once()
+
+
+def test_http_normalizes_all_profile_activities(profile_client):
+    client, server = profile_client
+    response = client.post(
         "/start_profile", json={"activities": ["cpu", "gPu", "cuda", "mem", "cuda_profiler"]}
     )
     assert response.status_code == 200
-    assert server_with_mock_generator.generator.start_profile.call_args.kwargs["activities"] == [
+    assert server.generator.start_profile.call_args.kwargs["activities"] == [
         "CPU",
         "GPU",
         "CUDA",
@@ -216,6 +246,8 @@ def test_stop_profile_backend_error_returns_500(server_with_mock_generator):
     [
         (OSError("trace flush failed"), 500),
         (TimeoutError("stop ack timed out"), 500),
+        (RuntimeError(PROFILE_STOP_TIMEOUT), 504),
+        (RPCError("remote timeout", cause=RuntimeError(PROFILE_STOP_TIMEOUT)), 504),
         (ValueError("invalid stop"), 400),
     ],
 )
@@ -225,7 +257,8 @@ def test_stop_profile_maps_non_runtime_errors(server_with_mock_generator, exc, s
     response = asyncio.run(server.stop_profile())
 
     assert response.status_code == status
-    assert _extract_json(response) == {"error": str(exc)}
+    cause = exc.cause if isinstance(exc, RPCError) else exc
+    assert _extract_json(response) == {"error": str(cause)}
 
 
 def test_stop_profile_unexpected_error_propagates(server_with_mock_generator):

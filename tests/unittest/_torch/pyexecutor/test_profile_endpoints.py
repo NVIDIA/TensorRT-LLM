@@ -19,6 +19,7 @@ models, or an MPI/RPC environment.
 """
 
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
@@ -34,7 +35,14 @@ from tensorrt_llm.executor.utils import RequestError
 from tensorrt_llm.metrics.perf import PerfMetricsCollector
 
 
-def _controller(rank=0, *, barrier=None, sync_ranks_stop=None, pause_hang_detector=nullcontext):
+def _controller(
+    rank=0,
+    *,
+    barrier=None,
+    sync_ranks_stop=None,
+    pause_hang_detector=nullcontext,
+    extend_hang_detector=None,
+):
     """A controller and the stand-in loop that supplies its iteration and request queue."""
     loop = SimpleNamespace(iter_counter=0, executor_request_queue=None)
 
@@ -54,6 +62,7 @@ def _controller(rank=0, *, barrier=None, sync_ranks_stop=None, pause_hang_detect
         barrier=barrier,
         sync_ranks_stop=sync_ranks_stop,
         pause_hang_detector=pause_hang_detector,
+        extend_hang_detector=extend_hang_detector,
     )
     return controller, loop
 
@@ -244,6 +253,7 @@ def test_stop_profile_waits_for_coordinated_flush(monkeypatch, tmp_path, failure
     barrier_entered = threading.Event()
     release_barrier = threading.Event()
     paused = False
+    extended_budgets = []
 
     @contextmanager
     def pause_hang_detector():
@@ -254,9 +264,15 @@ def test_stop_profile_waits_for_coordinated_flush(monkeypatch, tmp_path, failure
         finally:
             paused = False
 
+    @contextmanager
+    def extend_hang_detector(seconds):
+        extended_budgets.append(seconds)
+        yield
+
     def allgather(local_error):
         assert local_error == ("export failed" if failure_rank == 0 else None)
-        assert paused
+        assert not paused
+        assert extended_budgets == [profiling.ProfileController._STOP_SYNC_HANG_TIMEOUT_S]
         assert controller.enabled
         profiler.export_chrome_trace.assert_called_once()
         cudart.cudaProfilerStop.assert_called_once()
@@ -265,7 +281,9 @@ def test_stop_profile_waits_for_coordinated_flush(monkeypatch, tmp_path, failure
         return [local_error, "export failed" if failure_rank == 1 else None]
 
     controller, loop = _controller(
-        sync_ranks_stop=allgather, pause_hang_detector=pause_hang_detector
+        sync_ranks_stop=allgather,
+        pause_hang_detector=pause_hang_detector,
+        extend_hang_detector=extend_hang_detector,
     )
 
     def broadcast_stop():
@@ -513,13 +531,9 @@ def test_peer_directory_failure_reaches_stop_collective(monkeypatch, tmp_path):
     assert not controller.enabled
 
 
-def test_exceptional_exit_flushes_without_barrier(monkeypatch, tmp_path):
-    monkeypatch.setattr(profiling, "get_calibrator", Mock())
-    monkeypatch.setattr(profiling.torch.cuda, "cudart", Mock())
-    profiler = Mock()
-    monkeypatch.setattr(profiling.torch.profiler, "profile", Mock(return_value=profiler))
-    barrier = Mock()
-    controller, loop = _controller(barrier=barrier)
+def test_exceptional_exit_flushes_without_sync_collective(tmp_path, mock_runtime_profiler):
+    sync_ranks_stop = Mock()
+    controller, loop = _controller(sync_ranks_stop=sync_ranks_stop)
     controller.apply_start_config({"output_dir": str(tmp_path), "activities": ["CPU"]})
     completion = controller._runtime_completion
     assert completion is not None
@@ -530,23 +544,24 @@ def test_exceptional_exit_flushes_without_barrier(monkeypatch, tmp_path):
             controller.begin_iteration()
             raise RuntimeError("executor exited")
 
-    profiler.export_chrome_trace.assert_called_once()
-    barrier.assert_not_called()
+    mock_runtime_profiler.export_chrome_trace.assert_called_once()
+    sync_ranks_stop.assert_not_called()
     assert not controller.enabled
     assert completion.event.is_set()
-    assert completion.error is None
+    assert isinstance(completion.error, RuntimeError)
+    assert "cross-rank" in str(completion.error)
     assert controller._runtime_completion is None
 
 
 @pytest.mark.cpu_only
-def test_stop_profile_without_runtime_window_does_not_broadcast(monkeypatch):
+def test_stop_profile_without_runtime_window_still_broadcasts_and_returns(monkeypatch):
     controller, _ = _controller()
     broadcast_stop = Mock()
     monkeypatch.setattr(controller, "_broadcast_stop", broadcast_stop)
 
     controller.stop_profile()
 
-    broadcast_stop.assert_not_called()
+    broadcast_stop.assert_called_once_with()
 
 
 @pytest.mark.cpu_only
@@ -887,6 +902,29 @@ def test_concurrent_start_stop_and_replacement_claim(monkeypatch, tmp_path):
         signal.set()
         method(*args)
 
+    real_lock = controller._control_lock
+    contenders = 0
+    contenders_lock = threading.Lock()
+    both_waiting_on_lock = threading.Event()
+
+    class _ObservedLock:
+        def __enter__(self):
+            nonlocal contenders
+            if real_lock.locked():
+                with contenders_lock:
+                    contenders += 1
+                    if contenders >= 2:
+                        both_waiting_on_lock.set()
+            real_lock.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            real_lock.release()
+
+        def locked(self):
+            return real_lock.locked()
+
+    controller._control_lock = _ObservedLock()
     monkeypatch.setattr(controller, "_broadcast_start", broadcast_start)
     monkeypatch.setattr(controller, "_broadcast_stop", broadcast_stop)
     with ThreadPoolExecutor(max_workers=3) as pool:
@@ -900,6 +938,7 @@ def test_concurrent_start_stop_and_replacement_claim(monkeypatch, tmp_path):
             )
             stop = pool.submit(call_after_signalling, stop_attempted, controller.stop_profile)
             assert start_attempted.wait(5) and stop_attempted.wait(5)
+            assert both_waiting_on_lock.wait(5)
             assert not stop_queued.is_set()
             assert controller._control_lock.locked()
         finally:
@@ -1111,3 +1150,216 @@ def test_profile_step_collects_with_source_and_logging_gates(
         )
     assert reader.call_count == int(rank == 0 and not stats_enabled)
     assert any("iter = " in message for message in messages) == (rank == 0)
+
+
+@pytest.mark.cpu_only
+def test_fixed_length_export_failure_reported_on_later_stop_and_cleared_for_next_window(
+    tmp_path, mock_runtime_profiler
+):
+    """Automatic num_steps export errors remain observable to a subsequent stop_profile()."""
+    controller, loop = _controller()
+    configs = []
+    loop.executor_request_queue = SimpleNamespace(enqueue_profile_start_request=configs.append)
+    mock_runtime_profiler.export_chrome_trace.side_effect = [OSError("disk full"), None]
+    with controller.iterations():
+        controller.start_profile(output_dir=tmp_path, num_steps=1, activities=["CPU"])
+        controller.apply_start_config(configs[-1])
+        loop.iter_counter = 1
+        controller.begin_iteration()
+        loop.iter_counter = 2
+        controller.end_iteration()
+
+        with pytest.raises(RequestError, match="disk full"):
+            controller.stop_profile()
+
+        # Next capture succeeds cleanly once the prior failure has been reported.
+        controller.start_profile(output_dir=tmp_path, num_steps=1, activities=["CPU"])
+        controller.apply_start_config(configs[-1])
+        loop.iter_counter = 3
+        controller.begin_iteration()
+        loop.iter_counter = 4
+        controller.end_iteration()
+        controller.stop_profile()
+
+
+@pytest.mark.cpu_only
+def test_rank_local_env_window_cancels_pending_runtime_start_on_both_ranks(
+    monkeypatch, tmp_path, mock_runtime_profiler
+):
+    """Stop cancels a pending runtime start on every rank even if rank 1 has an open env window."""
+    sync_0, sync_1 = Mock(return_value=[None, None]), Mock(return_value=[None, None])
+    monkeypatch.delenv(profiling.PROFILE_START_STOP_ENV_VAR_NAME, raising=False)
+    profiling.load_iteration_indexes.cache_clear()
+    rank0, loop0 = _controller(rank=0, sync_ranks_stop=sync_0)
+
+    monkeypatch.setenv(profiling.PROFILE_START_STOP_ENV_VAR_NAME, "4-7")
+    profiling.load_iteration_indexes.cache_clear()
+    rank1, loop1 = _controller(rank=1, sync_ranks_stop=sync_1)
+
+    with rank0.iterations(), rank1.iterations():
+        loop0.iter_counter = loop1.iter_counter = 4
+        rank0.begin_iteration()
+        rank1.begin_iteration()
+        assert not rank0.enabled and rank1.enabled
+
+        loop0.iter_counter = loop1.iter_counter = 5
+        cfg = {
+            "start_iter": 7,
+            "stop_iter": 9,
+            "profile_id": "p1",
+            "output_dir": str(tmp_path),
+            "activities": ["CPU"],
+        }
+        rank0.apply_start_config(cfg)
+        rank1.apply_start_config(cfg)
+
+        loop0.iter_counter = loop1.iter_counter = 6
+        assert rank0.apply_stop_config() is True
+        assert rank1.apply_stop_config() is True
+
+        for it in (7, 8, 9):
+            loop0.iter_counter = loop1.iter_counter = it
+            rank0.end_iteration()
+            rank1.end_iteration()
+            rank0.begin_iteration()
+            rank1.begin_iteration()
+
+    sync_0.assert_not_called()
+    sync_1.assert_not_called()
+    assert not rank0.enabled and not rank1.enabled
+
+
+@pytest.mark.cpu_only
+def test_stop_profile_stops_active_env_window_and_waits_for_flush(
+    monkeypatch, tmp_path, mock_runtime_profiler
+):
+    monkeypatch.setenv(profiling.PROFILE_START_STOP_ENV_VAR_NAME, "1-10")
+    monkeypatch.setenv(profiling.PROFILE_TRACE_ENV_VAR_NAME, str(tmp_path / "env.json"))
+    profiling.load_iteration_indexes.cache_clear()
+    controller, loop = _controller()
+    stop_queued = threading.Event()
+    monkeypatch.setattr(controller, "_broadcast_stop", stop_queued.set)
+
+    def run_loop():
+        with controller.iterations():
+            loop.iter_counter = 1
+            controller.begin_iteration()
+            assert controller.enabled
+            assert stop_queued.wait(5)
+            controller.apply_stop_config()
+            loop.iter_counter = 2
+            controller.end_iteration()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        exec_fut = pool.submit(run_loop)
+        while not controller.enabled:
+            time.sleep(0.005)
+        controller.stop_profile()
+        exec_fut.result(timeout=5)
+    assert not controller.enabled
+    mock_runtime_profiler.export_chrome_trace.assert_called_once()
+
+
+@pytest.mark.cpu_only
+def test_env_and_runtime_window_overlaps_do_not_crash(monkeypatch, tmp_path, mock_runtime_profiler):
+    """Runtime window skips overlapping env start; runtime start closes an active env window first."""
+    monkeypatch.setenv(profiling.PROFILE_START_STOP_ENV_VAR_NAME, "2,10-15")
+    profiling.load_iteration_indexes.cache_clear()
+    controller, loop = _controller()
+    with controller.iterations():
+        # Runtime 1-5 active when single-iter env start at 2 arrives: skipped cleanly
+        controller.apply_start_config(
+            {
+                "start_iter": 1,
+                "stop_iter": 5,
+                "profile_id": "r1",
+                "output_dir": str(tmp_path),
+                "activities": ["CPU"],
+            }
+        )
+        for it in range(1, 6):
+            loop.iter_counter = it
+            controller.end_iteration()
+            controller.begin_iteration()
+        assert not controller.enabled
+
+        # Env 10-15 open when runtime start at 12 arrives: closes env locally, opens runtime cleanly
+        controller.apply_start_config(
+            {
+                "start_iter": 12,
+                "stop_iter": 14,
+                "profile_id": "r2",
+                "output_dir": str(tmp_path),
+                "activities": ["CPU"],
+            }
+        )
+        for it in (10, 11, 12, 13, 14):
+            loop.iter_counter = it
+            controller.end_iteration()
+            controller.begin_iteration()
+        assert not controller.enabled
+
+
+@pytest.mark.cpu_only
+def test_cleanup_and_stop_timeout_settle_promptly(monkeypatch, tmp_path):
+    # 1. cleanup() settles pending start completion so post-shutdown stop_profile() does not wait 30s
+    controller, _ = _controller()
+    controller.start_profile(output_dir=tmp_path, start_step=5, activities=["CPU"])
+    controller.cleanup()
+    t0 = time.monotonic()
+    controller.stop_profile()
+    assert time.monotonic() - t0 < 1.0
+
+    # 2. Active stop_profile() raises PROFILE_STOP_TIMEOUT when completion wait expires
+    from tensorrt_llm.executor import request as req_mod
+
+    monkeypatch.setattr(req_mod, "PROFILE_STOP_TIMEOUT_S", 0.05)
+    c2, _ = _controller()
+    c2.start_profile(output_dir=tmp_path, activities=["CPU"])
+    with pytest.raises(RequestError, match=req_mod.PROFILE_STOP_TIMEOUT):
+        c2.stop_profile()
+
+
+@pytest.mark.cpu_only
+def test_peer_default_temp_dir_uses_0700_and_falls_back_when_inaccessible(monkeypatch, tmp_path):
+    # 1. Inaccessible parent on peer falls back to local mkdtemp
+    fallback = tmp_path / "peer-local"
+    fallback.mkdir(mode=0o700)
+    monkeypatch.setattr(profiling.tempfile, "mkdtemp", Mock(return_value=str(fallback)))
+    peer, _ = _controller(rank=1)
+    peer.apply_start_config(
+        {
+            "start_iter": 2,
+            "profile_id": "p1",
+            "output_dir": str(tmp_path / "missing-node-parent" / "trtllm-profile-x"),
+            "default_temp_dir": True,
+            "activities": ["CPU"],
+        }
+    )
+    assert Path(peer._runtime_profile_trace_path).parent == fallback
+    assert peer._runtime_profile_output_error is None
+
+    # 2. Safe parent on peer creates leaf with 0o700
+    safe_parent = tmp_path / "safe-parent"
+    safe_parent.mkdir(mode=0o700)
+    shared_leaf = safe_parent / "trtllm-profile-shared"
+    peer2, _ = _controller(rank=1)
+    peer2.apply_start_config(
+        {
+            "start_iter": 3,
+            "profile_id": "p2",
+            "output_dir": str(shared_leaf),
+            "default_temp_dir": True,
+            "activities": ["CPU"],
+        }
+    )
+    assert shared_leaf.is_dir() and (shared_leaf.stat().st_mode & 0o777) == 0o700
+    assert Path(peer2._runtime_profile_trace_path).parent == shared_leaf
+
+
+@pytest.mark.cpu_only
+def test_start_profile_rejects_prefix_exceeding_filesystem_name_max(monkeypatch, tmp_path):
+    controller, _ = _controller()
+    monkeypatch.setattr(profiling.os, "pathconf", lambda _p, _k: 64)
+    with pytest.raises(ValueError, match="filesystem limit"):
+        controller.start_profile(output_dir=tmp_path, profile_prefix="p" * 40, activities=["CPU"])

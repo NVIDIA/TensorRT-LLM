@@ -338,7 +338,7 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
                       record_shapes: bool = True,
                       profile_memory: bool = False,
                       profile_prefix: Optional[str] = None) -> None:
-        return self.rpc_client.start_profile(
+        return self.rpc_client.start_engine_profile(
             output_dir=output_dir,
             num_steps=num_steps,
             start_step=start_step,
@@ -349,7 +349,7 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
             profile_prefix=profile_prefix).remote(need_response=True)
 
     def stop_profile(self) -> None:
-        return self.rpc_client.stop_profile().remote(need_response=True)
+        return self.rpc_client.stop_engine_profile().remote(need_response=True)
 
     def shutdown(self):
         if self._shutdown_event.is_set():
