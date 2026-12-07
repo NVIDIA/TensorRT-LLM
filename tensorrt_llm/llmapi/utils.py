@@ -28,6 +28,7 @@ import huggingface_hub
 import psutil
 import torch
 from huggingface_hub import snapshot_download
+from huggingface_hub.errors import LocalEntryNotFoundError
 from pydantic import BaseModel
 from tqdm.auto import tqdm
 
@@ -253,15 +254,38 @@ def download_hf_model(model: str, revision: Optional[str] = None) -> Path:
         download_kwargs = {"ignore_patterns": ["original/**/*"]}
     else:
         download_kwargs = {"allow_patterns": [f"{subfolder}/*"]}
-    logger.info(f"Downloading model {model} from HuggingFace")
+    logger.info(f"Resolving model {model} from HuggingFace")
     with get_file_lock(model):
+        offline = huggingface_hub.constants.HF_HUB_OFFLINE
+        if not offline:
+            try:
+                snapshot_download(
+                    repo_id,
+                    local_files_only=True,
+                    revision=revision,
+                    tqdm_class=DisabledTqdm,
+                    **download_kwargs)
+            except LocalEntryNotFoundError:
+                revision_note = (f" at revision {revision!r}"
+                                 if revision is not None else "")
+                logger.warning(
+                    f"Hugging Face cache miss for {model}{revision_note} "
+                    f"(cache: {huggingface_hub.constants.HF_HUB_CACHE}). "
+                    "Missing model files may be downloaded before generation "
+                    "starts. If this process is already running in a GPU "
+                    "allocation, the GPUs remain reserved during the wait. "
+                    "To pre-stage the model, set HF_HUB_CACHE to persistent "
+                    "storage visible to all compute nodes and download the "
+                    "same revision in a CPU-only job before launching the GPU "
+                    "job. You can also pass a complete local model directory "
+                    "to LLM.")
         hf_folder = snapshot_download(
             repo_id,
-            local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+            local_files_only=offline,
             revision=revision,
             tqdm_class=DisabledTqdm,
             **download_kwargs)
-    logger.info(f"Finished downloading model {model} from HuggingFace")
+    logger.info(f"Resolved model {model} from HuggingFace")
     model_dir = Path(hf_folder)
     if subfolder is not None:
         model_dir = model_dir / subfolder

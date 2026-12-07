@@ -19,6 +19,18 @@ To start the server, you can run a command like the following example inside a D
 trtllm-serve "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
 ```
 
+To avoid waiting for a cold Hugging Face cache while GPUs are allocated, use
+the same persistent cache path in a CPU-only job and the GPU job:
+
+```bash
+export HF_HUB_CACHE=/shared/huggingface/hub
+hf download TinyLlama/TinyLlama-1.1B-Chat-v1.0 --revision main
+```
+
+Set `HF_HUB_CACHE` to that same path when launching the GPU job. If the GPU job
+runs in a container, the cache path must also be mounted and visible inside the
+container.
+
 You may also deploy pre-quantized models to improve performance.
 Ensure your GPU supports FP8 quantization before running the following:
 
