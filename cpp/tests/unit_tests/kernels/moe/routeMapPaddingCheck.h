@@ -49,7 +49,8 @@ std::vector<T> copyToHost(tensorrt_llm::runtime::BufferManager const& bufferMana
 }
 
 //! Check valid token indices and require every observed active-tile padding slot to hold -1.
-void assertActiveTilePaddingIsNegOne(int32_t numTokens, int32_t tileTokensDim, int32_t permutedIdxSize,
-    int32_t numNonExitingCtas, std::vector<int32_t> const& ctaLimits, std::vector<int32_t> const& p2t);
+void assertActiveTilePaddingIsNegOne(int32_t numTokens, int32_t topK, int32_t tileTokensDim, int32_t permutedIdxSize,
+    int32_t numNonExitingCtas, std::vector<int32_t> const& ctaLimits, std::vector<int32_t> const& p2t,
+    std::vector<int32_t> const& expandedToPermuted);
 
 } // namespace tensorrt_llm::tests::kernels::moeRoutingPadding

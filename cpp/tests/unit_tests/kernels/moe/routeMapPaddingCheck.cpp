@@ -22,14 +22,25 @@
 namespace tensorrt_llm::tests::kernels::moeRoutingPadding
 {
 
-void assertActiveTilePaddingIsNegOne(int32_t numTokens, int32_t tileTokensDim, int32_t permutedIdxSize,
-    int32_t numNonExitingCtas, std::vector<int32_t> const& ctaLimits, std::vector<int32_t> const& p2t)
+void assertActiveTilePaddingIsNegOne(int32_t numTokens, int32_t topK, int32_t tileTokensDim, int32_t permutedIdxSize,
+    int32_t numNonExitingCtas, std::vector<int32_t> const& ctaLimits, std::vector<int32_t> const& p2t,
+    std::vector<int32_t> const& expandedToPermuted)
 {
     ASSERT_GT(permutedIdxSize, 0);
     ASSERT_GT(numNonExitingCtas, 0);
     ASSERT_EQ(numNonExitingCtas * tileTokensDim, permutedIdxSize);
     ASSERT_LE(static_cast<size_t>(numNonExitingCtas), ctaLimits.size());
     ASSERT_LE(static_cast<size_t>(permutedIdxSize), p2t.size());
+    ASSERT_EQ(expandedToPermuted.size(), static_cast<size_t>(numTokens) * topK);
+
+    for (size_t expandedIdx = 0; expandedIdx < expandedToPermuted.size(); ++expandedIdx)
+    {
+        int32_t const permutedIdx = expandedToPermuted[expandedIdx];
+        ASSERT_GE(permutedIdx, 0) << "expanded index " << expandedIdx;
+        ASSERT_LT(permutedIdx, permutedIdxSize) << "expanded index " << expandedIdx;
+        int32_t const tokenIdx = static_cast<int32_t>(expandedIdx / topK);
+        ASSERT_EQ(p2t[permutedIdx], tokenIdx) << "expanded index " << expandedIdx << " permuted slot " << permutedIdx;
+    }
 
     int32_t totalPaddingSlots = 0;
     for (int32_t c = 0; c < numNonExitingCtas; ++c)

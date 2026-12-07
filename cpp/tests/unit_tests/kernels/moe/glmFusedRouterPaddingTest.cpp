@@ -139,8 +139,10 @@ TEST_P(GlmFusedRouterPaddingTest, InitializesActiveTilePaddingToNegOne)
     auto const hostNumCtas = copyToHost<int32_t>(bufferManager, *stream, *numNonExitingCtas);
     auto const hostLimits = copyToHost<int32_t>(bufferManager, *stream, *ctaToMnLimit);
     auto const hostP2t = copyToHost<int32_t>(bufferManager, *stream, *permutedToToken);
+    auto const hostExpandedToPermuted = copyToHost<int32_t>(bufferManager, *stream, *expandedToPermuted);
 
-    assertActiveTilePaddingIsNegOne(numTokens, kTileTokensDim, hostPermSize[0], hostNumCtas[0], hostLimits, hostP2t);
+    assertActiveTilePaddingIsNegOne(
+        numTokens, kTopK, kTileTokensDim, hostPermSize[0], hostNumCtas[0], hostLimits, hostP2t, hostExpandedToPermuted);
 }
 
 INSTANTIATE_TEST_SUITE_P(GlmFusedRouter, GlmFusedRouterPaddingTest, ::testing::Values(4, 12, 20));
