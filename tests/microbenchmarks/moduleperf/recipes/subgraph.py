@@ -87,6 +87,7 @@ RECIPE_MODULES: Mapping[str, str] = {
     "glm5_next_sparse_mla_decode": "v2_glm5_next_attention",
     "minimax_m3_sparse_decode": "v2_minimax_m3_attention",
     "mistral_large4_sparse_mla_decode": "v2_mistral_large4_attention",
+    "kimi_k31_sparse_decode": "v2_kimi_k31_attention",
 }
 
 _RECIPES: dict[str, SubgraphRecipe] = {}

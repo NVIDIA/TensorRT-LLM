@@ -32,6 +32,7 @@ from moduleperf.adapters.registry import create_adapter_for_impl
 from moduleperf.recipes import subgraph
 from moduleperf.recipes import v2_glm5_next_attention as glm
 from moduleperf.recipes import v2_inkling2_attention as inkling
+from moduleperf.recipes import v2_kimi_k31_attention as kimi
 from moduleperf.recipes import v2_minimax_m3_attention as minimax
 from moduleperf.recipes import v2_mistral_large4_attention as mistral
 
@@ -70,6 +71,7 @@ def test_every_recipe_is_registered_with_layout_and_semantics():
     assert glm.RECIPE.stages == ("indexer", "attention")
     assert minimax.RECIPE.stages == ("indexer", "attention")
     assert mistral.RECIPE.stages == ("indexer", "attention")
+    assert kimi.RECIPE.stages == ("indexer", "attention")
     assert {r["recipe"] for r in _rows()} == set(dispatch.recipe_names())
 
 
@@ -124,6 +126,13 @@ def test_rows_route_and_carry_e2e_and_provenance():
         ("mistral_large4_sparse_mla_decode", {"num_cached_tokens": "40000"}, "32768"),
         ("mistral_large4_sparse_mla_decode", {"kv_cache_dtype": "bf16"}, "fp8_ds_mla"),
         ("mistral_large4_sparse_mla_decode", {"dtype": "float16"}, "bfloat16"),
+        ("kimi_k31_sparse_decode", {"num_heads": "96"}, "num_heads=128"),
+        ("kimi_k31_sparse_decode", {"index_topk": "1024"}, "index_topk=2048"),
+        ("kimi_k31_sparse_decode", {"model": "custom"}, "model="),
+        ("kimi_k31_sparse_decode", {"world_size": "4"}, "world_size=1"),
+        ("kimi_k31_sparse_decode", {"num_cached_tokens": "1000"}, "2048"),
+        ("kimi_k31_sparse_decode", {"kv_cache_dtype": "bf16", "quant_mode": "0"}, "FP8"),
+        ("kimi_k31_sparse_decode", {"dtype": "float16"}, "bfloat16"),
     ],
 )
 def test_non_production_geometry_is_rejected(recipe, overrides, match):
@@ -176,7 +185,7 @@ def test_dispatch_delegates_to_recipe(monkeypatch):
     fake.RECIPE = recipe
     fake.build = lambda run, ctx: ModuleHandle(None, {"recipe": recipe.name}, {})
     fake.make_inputs = lambda run, handle, ctx: InputPack({}, {}, 0)
-    fake.chain = lambda handle, inputs: (lambda: "chain")
+    fake.chain = lambda handle, inputs: lambda: "chain"
     fake.stages = lambda handle, inputs: (
         subgraph.ChainStage("a", lambda: 1),
         subgraph.ChainStage("b", lambda: 2),
@@ -287,6 +296,14 @@ _OP_MODULES = {
         "tensorrt_llm.deep_gemm",
         "tensorrt_llm.flash_mla",
     ),
+    kimi.RECIPE.name: (
+        f"{kimi._OPS}.cute_dsl_fp8_paged_mqa_logits",
+        f"{kimi._OPS}.indexer_topk_decode_gvr",
+        f"{kimi._OPS}.convert_req_index_to_global",
+        f"{kimi._OPS}.get_paged_mqa_logits_metadata",
+        f"{kimi._OPS}.dsa_indexer",
+        kimi._THOP,
+    ),
 }
 
 #: Ops each chain launches, in order (stage callables included).
@@ -299,6 +316,12 @@ _CHAIN_OPS = {
         "cute_dsl_radix_topk_decode",
         "convert_req_index_to_global",
         "flash_mla_sparse_decode",
+    ],
+    kimi.RECIPE.name: [
+        "cute_dsl_fp8_paged_mqa_logits",
+        "indexer_topk_decode_gvr",
+        "convert_req_index_to_global",
+        "thop_attention",
     ],
 }
 
@@ -396,6 +419,17 @@ def test_mistral_large4_step_plan_matches_op_tests():
     assert plan["num_blocks"] == 8 * 256 and plan["table_width"] == 256
     assert plan["stride_factor"] == 63 * 32 and plan["layer_id"] == 1
     assert plan["softmax_scale"] == pytest.approx(128**-0.5)
+
+
+def test_kimi_step_plan_matches_op_tests():
+    case = dispatch.AttentionSubgraphAdapter().validate_row(_row(kimi.RECIPE.name))
+    plan = kimi.step_plan(case)
+    # One decode row per request at kv8k (8191 cached + 1), 64-token pages, 2048-key top-k.
+    assert plan["batch"] == 8 and plan["rows"] == 8 and plan["kv_len"] == 8192
+    assert plan["pages_per_request"] == 128 and plan["num_pages"] == 1024
+    assert plan["max_context_len"] == 8192 and plan["max_seq_len"] == 8192
+    assert plan["stride_factor"] == 64 and plan["layer_id"] == 0
+    assert plan["bmm1"] == 192
 
 
 def test_build_import_failure_becomes_version_skip(monkeypatch):
