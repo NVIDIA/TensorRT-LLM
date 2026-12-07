@@ -308,7 +308,7 @@ def _fp8_draft_fc1_flat_k(
     mid_s_ptr,
     M_IN,
     H: tl.constexpr,
-    I: tl.constexpr,
+    I: tl.constexpr,  # noqa: E741
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
@@ -378,7 +378,7 @@ def _fp8_draft_fc2_flat_k(
     num_mtiles_ptr,
     fc2_out_ptr,
     H: tl.constexpr,
-    I: tl.constexpr,
+    I: tl.constexpr,  # noqa: E741
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
