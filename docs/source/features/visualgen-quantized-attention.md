@@ -73,7 +73,7 @@ After a recipe meets the quality target, benchmark its end-to-end throughput wit
 | Field | Type | Default | Meaning |
 |---|---|---|---|
 | `qk_dtype` | `"bf16" \| "fp8" \| "mxfp8" \| "nvfp4"` | `"bf16"` | Q/K element format for BMM1. `bf16` leaves Q/K unquantized. `SageQuantAttentionConfig`: `"int8" \| "fp8"`, unset by default and resolved to the GPU's recommended recipe (int8 on SM90 and SM100, fp8 on SM103); `VCQuantAttentionConfig`: `"bf16" \| "fp8"`; `DeCoQuantAttentionConfig`: `"nvfp4"`. |
-| `v_dtype` | `"fp8" \| "mxfp8" \| "nvfp4"` | `"fp8"` | V element or block-scaled format for BMM2. `SageQuantAttentionConfig` and `VCQuantAttentionConfig`: `"fp8"`; `DeCoQuantAttentionConfig`: `"fp8" \| "nvfp4"`, `"nvfp4"` on SM120. |
+| `v_dtype` | `"fp8" \| "mxfp8" \| "nvfp4"` | `"fp8"` | V element or block-scaled format for BMM2. `SageQuantAttentionConfig` and `VCQuantAttentionConfig` use `"fp8"`. `DeCoQuantAttentionConfig` accepts `"fp8"` on every supported GPU (the default) and `"nvfp4"` only on SM120. |
 | `algorithm` | `"default" \| "sage_attention" \| "vc_attention" \| "deco_attention"` | `"default"` | Selects the config class. `default`, or unset, is a `QuantAttentionConfig`, a recipe given by `qk_dtype`, `v_dtype` and `v_scale_granularity`; the other values select the config of an algorithm with fields of its own, described in its section below. |
 | `v_scale_granularity` | `"per_tensor" \| "per_channel"` | `"per_tensor"` | Granularity of the V scale: one tensor-wide V scale, or one scale per head and channel. Only the `CUTEDSL` MXFP8 and NVFP4 recipes take `per_channel`; the other recipes fix their V scale, see the recipe table. `QuantAttentionConfig` only. |
 | `q_block_size` | int ≥ 1 | unset | Q tokens per SageAttention quantization block; unset, that of the GPU's recommended recipe (2 on SM90, 1 on SM100 and SM103). `SageQuantAttentionConfig` only. |
@@ -81,13 +81,13 @@ After a recipe meets the quality target, benchmark its end-to-end throughput wit
 | `smooth_k` | bool | `False` | SageAttention only. Subtract the per-channel K mean before quantizing K. |
 | `smooth_v` | bool | `False` | SageAttention only. Subtract the per-channel V mean before quantizing V and add it back to the output. Requires the PrimTS kernels, and attention calls they cannot serve raise an error; see [SageAttention in the `TRTLLM` backend](#sageattention-in-the-trtllm-backend). |
 | `repair_budget` | float in `[0, 1)` | `0.0` | Fraction of tokens VC-Attention appends as V repair rows instead of restoring tile means. `0` restores the means. `VCQuantAttentionConfig` only. |
-| `q_channels` | int ≥ 0, multiple of 16 | unset | Compensation channels of the Q-residual term of DeCo-Attention; `0` drops the term. Unset, the default of the GPU (32, or 64 on SM107). `DeCoQuantAttentionConfig` only. |
-| `k_channels` | int ≥ 0, multiple of 16 | unset | Compensation channels of the K-residual term of DeCo-Attention; `0` drops the term. Unset, the default of the GPU (32, or 64 on SM107). `DeCoQuantAttentionConfig` only. |
+| `q_channels` | int ≥ 0, multiple of 16, or `null` | `null` | Compensation channels of the Q-residual term of DeCo-Attention. `null` selects the GPU default (32, or 64 on SM107). `0` drops the term. `DeCoQuantAttentionConfig` only. |
+| `k_channels` | int ≥ 0, multiple of 16, or `null` | `null` | Compensation channels of the K-residual term of DeCo-Attention. `null` selects the GPU default (32, or 64 on SM107). `0` drops the term. `DeCoQuantAttentionConfig` only. |
 | `basis` | `"shared" \| "separate"` | `"shared"` | Bases of the two compensation terms: one shared basis, or one basis per term from the other operand's Gram matrix. `DeCoQuantAttentionConfig` only. |
 | `visual_weight` | float in `[0, 1]` | `0.7` | Weight of the visual rows in each Q and K Gram matrix of a tagged sequence; text and audio rows together take the rest. `DeCoQuantAttentionConfig` only. |
 | `q_sample_rate` | float in `(0, 1]` | `1/64` | Fraction of the sequence length that gives the Q Gram sample budget. `DeCoQuantAttentionConfig` only. |
 | `k_sample_rate` | float in `(0, 1]` | `1/64` | Fraction of the sequence length that gives the K Gram sample budget. `DeCoQuantAttentionConfig` only. |
-| `min_sample_rows` | int ≥ 1 | `1024` | Minimum sample budget per Gram matrix. Unset, twice the channels of the larger compensation term, at least 64. `DeCoQuantAttentionConfig` only. |
+| `min_sample_rows` | int ≥ 1 or `null` | `1024` | Minimum sample budget per Gram matrix. Set to `null` to use twice the larger compensation channel count, with a minimum of 64. `DeCoQuantAttentionConfig` only. |
 | `ignore` | list of strings | `[]` | Attention module paths that keep their native BF16/FP16 dtype at every step. Uses the same patterns as Linear exclusions. Every config. |
 | `ignore_steps` | list of integers ≥ 0 | `[]` | Steps that use the selected backend's native BF16/FP16 attention for every layer. Step 0 is the first denoising step. Every config. |
 

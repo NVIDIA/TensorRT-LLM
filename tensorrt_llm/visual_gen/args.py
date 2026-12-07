@@ -298,16 +298,16 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
         None,
         status="prototype",
         description=(
-            "Compensation channels of the Q-residual term, a multiple of 16; 0 drops the "
-            "term. Unset, the default of the GPU."
+            "Compensation channels of the Q-residual term, in multiples of 16. Use 0 to drop "
+            "the term. Defaults to null, which selects the GPU's default channel count."
         ),
     )
     k_channels: Optional[DeCoChannels] = Field(
         None,
         status="prototype",
         description=(
-            "Compensation channels of the K-residual term, a multiple of 16; 0 drops the "
-            "term. Unset, the default of the GPU."
+            "Compensation channels of the K-residual term, in multiples of 16. Use 0 to drop "
+            "the term. Defaults to null, which selects the GPU's default channel count."
         ),
     )
     basis: Literal["shared", "separate"] = Field(
@@ -356,7 +356,8 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
         description=(
             "Minimum sample budget per Gram matrix. Tagged sequences use at most the available "
             "valid visual rows. Untagged draws may repeat rows from a short valid prefix. "
-            "Unset, twice the channels of the larger compensation term, at least 64."
+            "Defaults to 1024. Set to null to use twice the larger compensation channel count, "
+            "with a minimum of 64."
         ),
     )
 
