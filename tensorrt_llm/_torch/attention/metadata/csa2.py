@@ -136,8 +136,10 @@ class CSA2Metadata(Metadata):
             # the first CSA2 layer.
             self._csa2_pending_prepare = None
             manager = self.kv_cache_manager
-            self.prepare_csa2(swa_publication=manager.swa_publication_token)
-            manager.open_swa_publication()
+            try:
+                self.prepare_csa2(swa_publication=manager.swa_publication_token)
+            finally:
+                manager.open_swa_publication()
         if self._csa2_ready_for_kv_update:
             self._refresh_live_endpoints()
 

@@ -160,6 +160,7 @@ def build_feature_attention_metadata(
         UnsupportedMetadataConfiguration: The configuration is outside what the
             feature-split metadata cover.
     """
+    from tensorrt_llm._torch.attention.backends.fp4_mla import has_fp4_mla_cache_layout
     from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
     from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4 import DeepseekV4TrtllmAttention
     from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import (
@@ -176,7 +177,6 @@ def build_feature_attention_metadata(
     from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
     from tensorrt_llm._torch.attention.metadata.csa2 import CSA2Metadata
     from tensorrt_llm._torch.attention.metadata.deepseek_v4 import DeepseekV4Metadata
-    from tensorrt_llm._torch.attention.metadata.draft.csa2 import CSA2DraftMetadata
     from tensorrt_llm._torch.attention.metadata.draft.deepseek_v4 import DeepseekV4DraftMetadata
     from tensorrt_llm._torch.attention.metadata.draft.dense_linear import DenseLinearDraftMetadata
     from tensorrt_llm._torch.attention.metadata.draft.dflash import DFlashDraftMetadata
@@ -247,6 +247,15 @@ def build_feature_attention_metadata(
         raise UnsupportedMetadataConfiguration("Helix context parallelism")
     if model_config.enable_flash_mla:
         raise UnsupportedMetadataConfiguration("FlashMLA")
+    if has_fp4_mla_cache_layout(kv_cache_manager) or has_fp4_mla_cache_layout(
+        draft_kv_cache_manager
+    ):
+        raise UnsupportedMetadataConfiguration("FP4 MLA KV cache")
+    if any(
+        getattr(manager, "mixed_precision_high_layers", None)
+        for manager in (kv_cache_manager, draft_kv_cache_manager)
+    ):
+        raise UnsupportedMetadataConfiguration("mixed-precision KV cache")
     if locality_domain_forkjoin_enabled(kv_cache_manager):
         raise UnsupportedMetadataConfiguration("fork-join attention over locality domains")
 
@@ -283,6 +292,8 @@ def build_feature_attention_metadata(
             draft_kv_cache_manager is not None and draft_kv_cache_manager is not kv_cache_manager
         )
         if spec_dec_mode.is_mtp_eagle_one_model() and spec_config.is_linear_tree:
+            if is_csa2:
+                raise UnsupportedMetadataConfiguration("CSA2 with MTP-Eagle")
             metadata_types.append(
                 LinearDraftMetadata
                 if has_separate_draft_cache
@@ -292,8 +303,6 @@ def build_feature_attention_metadata(
             metadata_types.append(LinearDraftLengthsMetadata)
             if is_deepseek_v4:
                 metadata_types.append(DeepseekV4DraftMetadata)
-            elif is_csa2:
-                metadata_types.append(CSA2DraftMetadata)
         elif spec_dec_mode.is_eagle3_one_model() and spec_config.is_linear_tree:
             # The Eagle3 drafter is a dense model of its own.
             metadata_types.append(

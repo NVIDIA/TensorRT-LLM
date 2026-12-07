@@ -26,7 +26,7 @@ import torch
 import tensorrt_llm.bindings
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.utils import maybe_compile
-from tensorrt_llm._utils import get_sm_version, prefer_pinned
+from tensorrt_llm._utils import get_sm_version, maybe_pin_memory, prefer_pinned
 from tensorrt_llm.deep_gemm import get_num_sms, get_paged_mqa_logits_metadata
 from tensorrt_llm.logger import logger
 
@@ -347,7 +347,10 @@ class DSAMetadata(Metadata):
 
     @property
     def gen_token_stride(self) -> int:
-        """Query tokens of each generation request."""
+        """Query tokens of each generation request in the active step."""
+        core = self._core
+        if core.num_generations > 0:
+            return (core.num_tokens - core.num_ctx_tokens) // core.num_generations
         return 1 + self.max_draft_tokens
 
     def gen_token_repeat_list(self) -> List[int]:
@@ -375,6 +378,43 @@ class DSAMetadata(Metadata):
         return context_lens
 
     # Step preparation, called by the subclass in its own order.
+
+    def prepare_indexer_host(self) -> None:
+        """Stage the indexer's host inputs; generation schedules are built in derive_from_lengths."""
+        from ..backends.sparse.dsa.indexer import (
+            Indexer,
+            _effective_compress_ratio_divisor,
+            _select_indexer_compress_ratio,
+            compute_cu_seqlen_kv_bounds_with_cache,
+        )
+
+        core = self._core
+        indexer_params = Indexer.build_indexer_params(core)
+        if indexer_params is None:
+            return
+        num_contexts = core.num_contexts
+        num_ctx_tokens = core.num_ctx_tokens
+        compress_ratio = _effective_compress_ratio_divisor(
+            _select_indexer_compress_ratio(self.compress_ratios)
+        )
+        self.num_ctx_kv_tokens = indexer_params.new_kv_tokens[:num_contexts].sum().item()
+        Indexer.prepare_for_update_k_cache(core, indexer_params)
+        if num_contexts > 0:
+            host_cu_seqlen_ks, host_cu_seqlen_ke = compute_cu_seqlen_kv_bounds_with_cache(
+                core.seq_lens[:num_contexts],
+                num_contexts,
+                num_ctx_tokens,
+                indexer_params._num_past_tokens_tensor[:num_contexts],
+                indexer_params.kv_lens[:num_contexts],
+                compress_ratio,
+            )
+            self.cu_seqlen_ks[:num_ctx_tokens].copy_(
+                maybe_pin_memory(host_cu_seqlen_ks), non_blocking=True
+            )
+            self.cu_seqlen_ke[:num_ctx_tokens].copy_(
+                maybe_pin_memory(host_cu_seqlen_ke), non_blocking=True
+            )
+            Indexer.prepare_for_chunked_prefill(core, indexer_params)
 
     def prepare_req_idx_per_token(self) -> None:
         core = self._core
@@ -581,7 +621,7 @@ class DSAMetadata(Metadata):
             ),
             non_blocking=True,
         )
-        if self.max_draft_tokens > 0 and not self.use_cute_dsl_paged_mqa_logits:
+        if self.gen_token_stride > 1 and not self.use_cute_dsl_paged_mqa_logits:
             self.scheduler_metadata_buffer_full_next_n.copy_(
                 get_paged_mqa_logits_metadata(
                     scheduler_context_lens.contiguous(), _DG_SCHEDULE_BLOCK_KV, self.num_sms
