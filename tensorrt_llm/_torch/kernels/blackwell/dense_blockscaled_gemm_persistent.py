@@ -691,12 +691,23 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         if cutlass.const_expr(self.argmax_out):
             am_stride = (argmax_tensor.stride[0] if isinstance(
                 argmax_tensor.stride, tuple) else argmax_tensor.stride)
+            am_m = (argmax_tensor.shape[0] if isinstance(
+                argmax_tensor.shape, tuple) else argmax_tensor.shape)
+            am_contig = (isinstance(am_stride, int)
+                         and am_stride == 1) or (isinstance(am_m, int)
+                                                 and am_m == 1)
             if cutlass.const_expr(
                     cute.rank(argmax_tensor) != 1
                     or argmax_tensor.element_type != cutlass.Int64
-                    or not (isinstance(am_stride, int) and am_stride == 1)):
+                    or not am_contig):
                 raise ValueError(
                     "argmax_tensor must be a 1D contiguous Int64 tensor")
+            c_m = c_tensor.shape[0]
+            if cutlass.const_expr(
+                    isinstance(am_m, int) and isinstance(c_m, int)
+                    and am_m < c_m):
+                raise ValueError(
+                    f"argmax_tensor length ({am_m}) must be >= M ({c_m})")
         if cutlass.const_expr(
                 self.argmax_add_base != (argmax_base_tensor is not None)):
             raise ValueError(
@@ -1848,6 +1859,10 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             else:
                 am_best = cute.make_rmem_tensor((1, ), cutlass.Int64)
                 am_rows = cutlass.Int32(mC_mnl.shape[0])
+                am_k_rows = cutlass.Int32(mArgmax.shape[0] if isinstance(
+                    mArgmax.shape, tuple) else mArgmax.shape)
+                if am_k_rows < am_rows:
+                    am_rows = am_k_rows
                 am_cols = cutlass.Int32(mC_mnl.shape[1])
                 if cutlass.const_expr(self.argmax_add_base):
                     am_base_vec = cute.make_rmem_tensor((8, 4),

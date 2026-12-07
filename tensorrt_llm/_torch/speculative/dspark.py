@@ -811,6 +811,10 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         from .group_sharded_sampling import GroupShardedVerify
         from .sharded_sampling import VocabShardedSampler
 
+        # VocabShardedSampler.create (sharded_sampling.py) and GroupShardedVerify.create
+        # (group_sharded_sampling.py) already return None under PP. Returning early here avoids
+        # touching stripped LMHead weights on non-last PP stages and keeps
+        # samples_fused_target_temperature symmetric (False) across all PP stages.
         if self.mapping is not None and self.mapping.has_pp():
             return
         if self._vocab_sharded_sampler is not None or not isinstance(lm_head, LMHead):
@@ -1038,7 +1042,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         reps = bf16_argmax_bucket_rows(max_rows, vocab)
         if not reps:
             return compiled
-        key_buf = self._ensure_fused_target_keys(max(reps), device)
+        key_buf = self._ensure_fused_target_keys(max_rows, device)
         modes = [False]
         if not self.spec_config.use_rejection_sampling:
             modes.append(True)
@@ -1084,7 +1088,12 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         self, lm_head: nn.Module, spec_metadata: SpecMetadata
     ) -> Callable[[torch.Tensor], torch.Tensor]:
         """Return a callable that computes BF16 target tokens in the GEMM epilogue with zero
-        logits writeback and caches them for :meth:`_fused_accept`."""
+        logits writeback and caches them for :meth:`_fused_accept`.
+
+        Contract: the caller's ``logits_processor`` must invoke the returned callable once on a
+        2-D ``[rows, hidden]`` tensor and return its output untouched (no post-projection edits
+        such as soft-capping or logit multipliers).
+        """
         gather_ids = spec_metadata.gather_ids
         assert gather_ids is not None
         rows = gather_ids.shape[0]
@@ -2115,6 +2124,10 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         if accepted is None:
             if vocab_sharded_logits:
                 raise RuntimeError("Vocabulary-sharded target logits need the fused acceptance")
+            if logits.dim() == 2 and logits.shape[1] == 0:
+                raise RuntimeError(
+                    "Fused target head emitted zero-width logits without fused acceptance"
+                )
             accepted = self.sample_and_accept_draft_tokens(logits, attn_metadata, spec_metadata)
         accepted_tokens, num_accepted_tokens = accepted[:2]
         prepared = accepted[2:] or None

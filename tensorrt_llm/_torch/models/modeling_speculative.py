@@ -2002,6 +2002,14 @@ def _key_exchange_max_rows(model_config: ModelConfig) -> int:
     return max_rows
 
 
+def _logits_processor_supports_fused_target_head(
+        logits_processor: object) -> bool:
+    """Whether ``logits_processor`` invokes ``lm_head(x)`` once on a 2-D
+    ``[rows, hidden]`` input and returns its output untouched (no post-projection edits)."""
+    return (type(logits_processor) is LogitsProcessor or bool(
+        getattr(logits_processor, "supports_fused_target_head", False)))
+
+
 class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                                   Generic[TModel, TConfig]):
 
@@ -2241,12 +2249,15 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
     def spec_samples_sharded_temperature(self) -> bool:
         """Whether the spec worker captures a dedicated ``temperature_only`` CUDA graph variant:
         either sampling temperature-only batches from vocabulary shards (stock ``LogitsProcessor``)
-        or drawing directly in a replicated fused Gumbel-Max target head.
+        or drawing directly in a replicated fused Gumbel-Max target head (stock or opt-in
+        ``supports_fused_target_head`` processor).
         Configuration only: identical on every rank."""
         return self.spec_worker is not None and (
             (self.spec_worker.samples_sharded_temperature
-             and type(self.logits_processor) is LogitsProcessor)
-            or self.spec_worker.samples_fused_target_temperature)
+             and type(self.logits_processor) is LogitsProcessor) or
+            (self.spec_worker.samples_fused_target_temperature
+             and _logits_processor_supports_fused_target_head(
+                 self.logits_processor)))
 
     def prewarm_decode_kernels(self, max_num_tokens: int,
                                verify_batches: bool) -> int:
@@ -2290,15 +2301,26 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
         if (self.spec_worker is not None and spec_config is not None
                 and spec_config.spec_dec_mode.is_mtp_eagle_one_model()
                 and spec_config.draft_lm_head_dtype == "mxfp8"):
+            from ..modules.bf16_draft_head import is_plain_mtp_shared_head
             from ..modules.mxfp8_draft_head import build_mxfp8_draft_head
 
             # Rebuilt from the current BF16 weights (idempotent on reloads),
-            # from the LM head the draft passes project with.
-            draft_lm_head = getattr(self.draft_model, "lm_head", None)
+            # from the LM head the draft passes project with. Decline when the
+            # draft shared_head applies preprocessing (e.g. DeepSeek-V4 HCHead+norm)
+            # that MXFP8DraftHead would bypass.
             self.spec_worker.draft_head = None
-            self.spec_worker.draft_head = build_mxfp8_draft_head(
-                self.lm_head if draft_lm_head is None else draft_lm_head,
-                self.model_config.mapping, self.spec_worker.key_exchange)
+            mtp_layers = getattr(self.draft_model, "mtp_layers", None)
+            if mtp_layers and not all(
+                    is_plain_mtp_shared_head(layer.shared_head)
+                    for layer in mtp_layers):
+                logger.warning(
+                    "draft_lm_head_dtype=mxfp8 ignored: draft shared_head requires preprocessing"
+                )
+            else:
+                draft_lm_head = getattr(self.draft_model, "lm_head", None)
+                self.spec_worker.draft_head = build_mxfp8_draft_head(
+                    self.lm_head if draft_lm_head is None else draft_lm_head,
+                    self.model_config.mapping, self.spec_worker.key_exchange)
 
     def post_load_weights(self) -> None:
         super().post_load_weights()
@@ -2341,8 +2363,9 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
             ), False
         if vocab_sharded:
             head = worker.vocab_sharded_head(self.lm_head, spec_metadata)
-        elif worker.takes_fused_target_head(self.lm_head, attn_metadata,
-                                            spec_metadata):
+        elif (_logits_processor_supports_fused_target_head(
+                self.logits_processor) and worker.takes_fused_target_head(
+                    self.lm_head, attn_metadata, spec_metadata)):
             head = worker.fused_target_head(self.lm_head, spec_metadata)
         else:
             head = self.lm_head

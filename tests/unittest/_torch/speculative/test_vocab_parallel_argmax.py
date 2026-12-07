@@ -889,11 +889,15 @@ def test_model_reports_the_temperature_variant():
     class _Custom(LogitsProcessor):
         pass
 
+    class _OptedCustom(LogitsProcessor):
+        supports_fused_target_head = True
+
     assert reports()
     assert not reports(samples=False)
     assert not reports(worker=False)
     assert not reports(processor=_Custom())
-    assert reports(samples=False, processor=_Custom(), fused=True)
+    assert not reports(samples=False, processor=_Custom(), fused=True)
+    assert reports(samples=False, processor=_OptedCustom(), fused=True)
 
 
 @pytest.mark.parametrize(

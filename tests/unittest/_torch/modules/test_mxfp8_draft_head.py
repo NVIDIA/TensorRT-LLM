@@ -300,9 +300,26 @@ def test_persistent_gemm_path_handles_large_batches_and_graph_replay():
     assert retired_u64 is not None
     assert torch.all(retired_u64[:rows] == 0)
 
+    # Prewarm reserves key buffers for max_rows even when representative bucket < max_rows,
+    # allowing immediate CUDA graph capture at 513 rows without an intervening eager call.
+    h_pw = LMHead(shard_vocab := 2049, hidden, dtype=torch.bfloat16).cuda()
+    dh_pw = mod.build_mxfp8_draft_head(h_pw, mapping=None)
+    assert dh_pw is not None
+    dh_pw.prewarm_fused_gemm(513)
+    assert dh_pw._gemm_u64_keys is not None and dh_pw._gemm_u64_keys.numel() >= 513
+    x_513 = _acts(513, k=hidden, seed=35)
+    g_513 = torch.cuda.CUDAGraph()
+    s_513 = torch.cuda.Stream()
+    with torch.cuda.stream(s_513):
+        with torch.cuda.graph(g_513, stream=s_513):
+            out_513 = dh_pw.sample(x_513)
+    g_513.replay()
+    torch.cuda.synchronize()
+    assert out_513.shape == (513,)
+
     # Signed key ordering across shards + partial-tile scale padding (2049 % 128 != 0):
-    # positive winner on shard 1 must beat negative winner on shard 0.
-    shard_rows, shard_vocab = mod.MAX_ROWS + 4, 2049
+    # last valid row (2048) wins on shard 1 over negative winner (11) on shard 0.
+    shard_rows = mod.MAX_ROWS + 4
     x_s = torch.zeros((shard_rows, hidden), dtype=torch.bfloat16, device="cuda")
     x_s[:, 0] = 2.0
     h0 = LMHead(shard_vocab, hidden, dtype=torch.bfloat16).cuda()
@@ -314,13 +331,17 @@ def test_persistent_gemm_path_handles_large_batches_and_graph_replay():
     h1 = LMHead(shard_vocab, hidden, dtype=torch.bfloat16).cuda()
     h1.weight.data.zero_()
     h1.weight.data[:, 0] = -2.0
-    h1.weight.data[29, 0] = 1.0  # best logit on shard 1 is +2.0 (positive)
+    h1.weight.data[29, 0] = 0.5  # smaller positive logit in first tile
+    h1.weight.data[shard_vocab - 1, 0] = 1.0  # best logit at last valid row (2048)
     dh1 = mod.build_mxfp8_draft_head(h1, mapping=None)
     assert dh1 is not None
     dh1.vocab_offset = shard_vocab
     k0 = dh0.local_keys(x_s).clone()
     k1 = dh1.local_keys(x_s).clone()
     scratch = torch.empty((shard_rows,), dtype=torch.int64, device="cuda")
+    # Decoding shard 0 alone must still pick token 11 when every logit is negative.
+    only0 = mod.decode_keys(k0.clone(), 1, scratch)
     merged = mod.decode_keys(torch.cat([k0, k1]), 2, scratch)
     torch.cuda.synchronize()
-    assert torch.all(merged == shard_vocab + 29)
+    assert torch.all(only0 == 11)
+    assert torch.all(merged == shard_vocab + (shard_vocab - 1))

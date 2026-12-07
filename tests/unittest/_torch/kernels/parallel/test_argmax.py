@@ -276,7 +276,8 @@ def test_persistent_gemm_gumbel_greedy_and_boundaries():
     gemm_mxfp8 = Sm100BlockScaledPersistentDenseGemmKernel(
         32, (256, 128), (2, 1), argmax_gumbel=True, argmax_mslots=0
     )
-    clusters = cutlass.utils.HardwareInfo().get_max_active_clusters(2)
+    # max_active_clusters=1 forces the same cluster to process both M tiles (exercises rollover).
+    clusters = 1
     ptrs_mxfp8 = (
         ptr(a_fp8, cutlass.Float8E4M3FN, 32),
         ptr(b_fp8, cutlass.Float8E4M3FN, 32),
@@ -342,10 +343,14 @@ def test_persistent_gemm_gumbel_greedy_and_boundaries():
     # Columns 0..31 -> 3 * 2**31 (exact BF16), 32.. -> -inf for single-block FMA-rounding check.
     b_bf16[:32, 5] = float(3 * (1 << 31))
     b_bf16[32:, 6] = -max_bf16
+    # Row 2: largest finite BF16 at col 1 and 0 elsewhere at T=1 (max_z * LOG2_E overflows to +inf).
+    b_bf16[1, 7] = max_bf16
     a_bf16[:, 0] = 1.0
     a_bf16[0, 0] = float("-inf")  # row 0: all logits -inf -> must resolve to vocab_offset
     a_bf16[1, 0] = 0.0
     a_bf16[1, 1] = float("inf")  # row 1: NaN only at col 73 -> must pick 73 + vocab_offset
+    a_bf16[2, 0] = 0.0
+    a_bf16[2, 7] = 1.0  # row 2: max_bf16 at col 1, 0 elsewhere at T=1 -> must pick 1 + vocab_offset
     a_bf16[3, 0] = 0.0
     a_bf16[3, 2] = float(
         "inf"
@@ -394,6 +399,7 @@ def test_persistent_gemm_gumbel_greedy_and_boundaries():
     out_bf16 = argmax_tokens_from_keys(keys_bf16)
     assert out_bf16[0].item() == vocab_offset
     assert out_bf16[1].item() == vocab_offset + 73
+    assert out_bf16[2].item() == vocab_offset + 1
     assert out_bf16[3].item() == vocab_offset + 99
     inf_local = out_bf16[4:68] - vocab_offset
     assert torch.all((inf_local >= 0) & (inf_local < 64))
@@ -418,6 +424,8 @@ def test_persistent_gemm_gumbel_greedy_and_boundaries():
     alias_keys = torch.zeros((8,), dtype=torch.int64, device=device)
     with pytest.raises(ValueError, match="overlap"):
         bf16_head_argmax(x_hi, w_hi, tokens=alias_keys[:4], keys=alias_keys)
+    # Alias rejection must happen before GEMM launch, leaving the active prefix untouched.
+    assert torch.all(alias_keys[:4] == 0)
     # Disjoint tail of an oversized key buffer must remain valid.
     tail_tokens = bf16_head_argmax(x_hi, w_hi, tokens=alias_keys[4:8], keys=alias_keys)
     assert torch.all(tail_tokens == 9) and torch.all(alias_keys[:4] == 0)
@@ -641,6 +649,37 @@ def test_persistent_gemm_gumbel_greedy_and_boundaries():
         stream,
     )
     assert torch.all(argmax_tokens_from_keys(keys_nv) == 32)
+    # Non-BF16-exact alpha=1.003 rounds to bf16(1.0) in the ordinary NVFP4 epilogue:
+    # col 0 gets 0 + 0 = 0, col 1 gets bf16(1.5) * bf16(1.003) + (-1.5) = 0 -> tie to col 0.
+    a_nv_r = torch.zeros((nv_m, nv_k // 2), dtype=torch.uint8, device=device)
+    b_nv_r = torch.zeros((nv_n, nv_k // 2), dtype=torch.uint8, device=device)
+    a_nv_r[:, 0] = 0x02  # nibble 0 -> +1.0, nibble 1 -> 0.0
+    b_nv_r[1, 0] = 0x03  # nibble 0 -> +1.5 (FP4 E2M1 0x3 == 1.5), col 0 -> 0.0
+    base_nv_r = torch.zeros((nv_m, nv_n), dtype=torch.bfloat16, device=device)
+    base_nv_r[:, 1] = -1.5
+    alpha_nv.fill_(1.003)
+    ptrs_nv_r = (
+        ptr(a_nv_r, cutlass.Float4E2M1FN, 32),
+        ptr(b_nv_r, cutlass.Float4E2M1FN, 32),
+        ptr(sfa_nv, cutlass.Float8E4M3FN, 16),
+        ptr(sfb_nv, cutlass.Float8E4M3FN, 16),
+        ptr(base_nv_r, cutlass.BFloat16, 2),
+        ptr(keys_nv, cutlass.Int64, 8),
+    )
+    compiled_nv_ab(
+        nv_m,
+        nv_n,
+        nv_k,
+        sf_m_nv,
+        sf_n_nv,
+        sf_k_nv,
+        cutlass.Int64(base_nv_r.stride(0)),
+        cutlass.Int32(0),
+        *ptrs_nv_r,
+        alpha_nv_cute,
+        stream,
+    )
+    assert torch.all(argmax_tokens_from_keys(keys_nv) == 0)
 
     # 6. Direct __call__ rejects q_fp8_tensor in argmax_out mode.
     gemm_reject = Sm100BlockScaledPersistentDenseGemmKernel(32, (128, 128), (1, 1), argmax_out=True)
@@ -776,6 +815,26 @@ def test_persistent_gemm_gumbel_greedy_and_boundaries():
     with pytest.raises(ValueError, match="1D contiguous Int64"):
         cute.compile(
             _reject_strided_keys_dense,
+            ptr(a_bf16, cutlass.BFloat16, 16),
+            ptr(b_bf16, cutlass.BFloat16, 16),
+            ptr(keys_bf16, cutlass.Int64, 16),
+            stream,
+        )
+
+    @cute.jit
+    def _reject_short_keys_dense(a_p, b_p, k_p, cur_stream):
+        a_t = cute.make_tensor(a_p, layout=cute.make_ordered_layout((bm, bk, 1), order=(1, 0, 2)))
+        b_t = cute.make_tensor(b_p, layout=cute.make_ordered_layout((bn, bk, 1), order=(1, 0, 2)))
+        c_t = cute.make_tensor(
+            cute.recast_ptr(k_p, dtype=cutlass.BFloat16),
+            layout=cute.make_ordered_layout((bm, bn, 1), order=(1, 0, 2)),
+        )
+        am_t = cute.make_tensor(k_p, layout=cute.make_layout(2))
+        gemm_dense_reject(a_t, b_t, c_t, clusters_1, cur_stream, argmax_tensor=am_t)
+
+    with pytest.raises(ValueError, match="argmax_tensor length"):
+        cute.compile(
+            _reject_short_keys_dense,
             ptr(a_bf16, cutlass.BFloat16, 16),
             ptr(b_bf16, cutlass.BFloat16, 16),
             ptr(keys_bf16, cutlass.Int64, 16),
@@ -932,6 +991,12 @@ def test_blockscaled_gemm_gumbel_unbiased_sampling():
         float((((counts[mask] - expected[mask]) ** 2) / expected[mask]).sum().item()) / dof
     )
     assert chi2_per_dof < 2.2, f"Gumbel-Max sampling biased: chi2/dof={chi2_per_dof:.3f}"
+    # Also check pooled rare lanes in the partial final Block-64 tile (cols 192..199).
+    tail_mask = torch.zeros_like(mask)
+    tail_mask[192:valid_n] = True
+    tail_exp = float(expected[tail_mask].sum().item())
+    tail_obs = float(counts[tail_mask].sum().item())
+    assert tail_exp >= 20.0 and abs(tail_obs - tail_exp) <= 5.0 * (tail_exp**0.5)
 
 
 @pytest.mark.skipif(

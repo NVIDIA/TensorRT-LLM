@@ -438,12 +438,23 @@ def test_dspark_replicated_bf16_fused_target_head_e2e(temperature_only):
 
             k1_wrapper = _make_dspark_wrapper(block_size=1)
             worker.set_draft_model(k1_wrapper)
-            custom_lp = type("CustomLogitsProcessor", (), {})()
+            unopted_lp = type("CustomLogitsProcessor", (), {})()
+            opted_lp = type("OptedLogitsProcessor", (), {"supports_fused_target_head": True})()
+            unopted_model = SimpleNamespace(
+                spec_worker=worker,
+                lm_head=lm_head,
+                draft_model=k1_wrapper,
+                logits_processor=unopted_lp,
+                model_config=SimpleNamespace(mapping=mapping, max_batch_size=160),
+            )
+            assert not SpecDecOneEngineForCausalLM.spec_samples_sharded_temperature.fget(
+                unopted_model
+            )
             prewarm_model = SimpleNamespace(
                 spec_worker=worker,
                 lm_head=lm_head,
                 draft_model=k1_wrapper,
-                logits_processor=custom_lp,
+                logits_processor=opted_lp,
                 model_config=SimpleNamespace(mapping=mapping, max_batch_size=160),
             )
             assert SpecDecOneEngineForCausalLM.spec_samples_sharded_temperature.fget(prewarm_model)

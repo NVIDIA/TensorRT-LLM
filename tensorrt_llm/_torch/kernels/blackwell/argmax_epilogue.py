@@ -30,8 +30,10 @@ An epilogue thread holding one accumulator row folds each subtile into a 64-bit 
 
 from __future__ import annotations
 
+import contextlib
 import math
-from typing import Any, Callable, Optional
+import threading
+from typing import Any, Callable, Iterator, Optional
 
 import cutlass
 import cutlass.cute as cute
@@ -782,8 +784,10 @@ def _bf16x2_pack_and_reduce_max(
     half: cutlass.Constexpr = width // 2
     pairs = cute.make_rmem_tensor((half,), cutlass.Uint32)
     if cutlass.const_expr(apply_alpha):
+        # Match the ordinary NVFP4 epilogue rounding: alpha.to(bf16) * acc.to(bf16).
+        alpha_bf16 = cutlass.BFloat16(scale_alpha).to(cutlass.Float32)
         for j in cutlass.range_constexpr(width):
-            values[j] = values[j] * scale_alpha
+            values[j] = cutlass.BFloat16(values[j]).to(cutlass.Float32) * alpha_bf16
     if col0 + width > n:
         for j in cutlass.range_constexpr(width):
             if col0 + j >= n:
@@ -867,6 +871,13 @@ def argmax_fold_gumbel_row(
           keys with natural-log per-entry ``_gumbel_scores`` keys or across shards with different
           block widths.
     """
+    # Exact-in-distribution pruning bounds via Gumbel max-stability (Yellott 1977; Maddison et al. 2014):
+    #   max_{v in B_b} (z_v / (T ln 2) + G_v) =^d log2(sum_{v in B_b} 2^(z_v / (T ln 2))) + G_b.
+    # - Bound 2 (blk_log2): each normalized weight 2^(z_v*inv_temp_log2 - m_b) <= 1 over <= width lanes,
+    #   so log2(Z_b) <= log2(width); +0.01 absorbs FP32 ex2.approx/lg2.approx rounding (<= 2^-21).
+    # - Bound 1 (ub_total): uniform u = (r + 0.5) * 2^-32 >= 2^-33 gives -log2(1 - u) >= 2^-33 / ln 2,
+    #   so G_b = -log2(-log2(1 - u)) <= 33 + log2(ln 2) ~= 32.47123; 32.59 adds >0.11 margin over
+    #   lg2.approx and Horner-tail error so strict `<` pruning never drops a winning block.
     half: cutlass.Constexpr = width // 2
     blk_log2: cutlass.Constexpr = math.log2(width) + 0.01
     ub_total: cutlass.Constexpr = blk_log2 + 32.59
@@ -885,44 +896,56 @@ def argmax_fold_gumbel_row(
     elif max_z > cutlass.Float32(-float("inf")):
         # max_z is finite here, so max_z * 0.0 is exact 0.0 when T = +inf (inv_temp_log2 == 0.0).
         m_b = max_z * inv_temp_log2
-        cur_f32 = _key_to_best_f32(best[0])
-        if not (m_b + cutlass.Float32(ub_total) < cur_f32):
-            # Key Philox by the unique global subtile start column (collision-free for any offset).
-            block_col = cutlass.Uint32(col0 + vocab_offset)
-            rnd_pair = _philox4x32_10_pair(block_col, off_lo, off_hi, seed_lo, seed_hi)
-            r_block = i64_lo_u32(rnd_pair)
-            g_b = _gumbel_log2_from_u32(r_block)
-            if not (m_b + cutlass.Float32(blk_log2) + g_b < cur_f32):
-                weights = cute.make_rmem_tensor((width,), cutlass.Float32)
-                z_sum = cutlass.Float32(0.0)
-                for i in cutlass.range_constexpr(half):
-                    lo_v = _bf16x2_unpack_lo_f32(pairs[i])
-                    hi_v = _bf16x2_unpack_hi_f32(pairs[i])
-                    w_lo = _gumbel_weight(lo_v, inv_temp_log2, m_b)
-                    w_hi = _gumbel_weight(hi_v, inv_temp_log2, m_b)
-                    weights[2 * i] = w_lo
-                    weights[2 * i + 1] = w_hi
-                    z_sum = z_sum + w_lo + w_hi
-                s_b = m_b + _lg2_approx(z_sum) + g_b
-                if not (s_b < cur_f32):
-                    r_pick = i64_hi_u32(rnd_pair)
-                    target = _u32_to_uniform01(r_pick) * z_sum
-                    cum = cutlass.Float32(0.0)
-                    pick_j = cutlass.Int32(0)
-                    found = cutlass.Int32(0)
-                    last_pos = cutlass.Int32(0)
-                    for j in cutlass.range_constexpr(width):
-                        wj = weights[j]
-                        if wj > cutlass.Float32(0.0):
-                            last_pos = cutlass.Int32(j)
-                        cum = cum + wj
+        if (m_b == cutlass.Float32(float("inf"))) | (m_b == cutlass.Float32(-float("inf"))):
+            # Finite max_z overflowed FP32 scaling (|max_z|/T > ~2.35e38): non-maximal BF16 lanes
+            # differ by >= 2^120 so probability mass concentrates on max_z without inf-inf NaN.
+            idx = cutlass.Int32(0)
+            for ii in cutlass.range_constexpr(half):
+                i = half - 1 - ii
+                hi_v = _bf16x2_unpack_hi_f32(pairs[i])
+                lo_v = _bf16x2_unpack_lo_f32(pairs[i])
+                idx = _pick_eq_or_nan(hi_v, max_z, cutlass.Int32(2 * i + 1), idx)
+                idx = _pick_eq_or_nan(lo_v, max_z, cutlass.Int32(2 * i), idx)
+            best[0] = _fold_f32_col_offset(m_b, col0 + idx, vocab_offset, best[0], n)
+        else:
+            cur_f32 = _key_to_best_f32(best[0])
+            if not (m_b + cutlass.Float32(ub_total) < cur_f32):
+                # Key Philox by the unique global subtile start column (collision-free for any offset).
+                block_col = cutlass.Uint32(col0 + vocab_offset)
+                rnd_pair = _philox4x32_10_pair(block_col, off_lo, off_hi, seed_lo, seed_hi)
+                r_block = i64_lo_u32(rnd_pair)
+                g_b = _gumbel_log2_from_u32(r_block)
+                if not (m_b + cutlass.Float32(blk_log2) + g_b < cur_f32):
+                    weights = cute.make_rmem_tensor((width,), cutlass.Float32)
+                    z_sum = cutlass.Float32(0.0)
+                    for i in cutlass.range_constexpr(half):
+                        lo_v = _bf16x2_unpack_lo_f32(pairs[i])
+                        hi_v = _bf16x2_unpack_hi_f32(pairs[i])
+                        w_lo = _gumbel_weight(lo_v, inv_temp_log2, m_b)
+                        w_hi = _gumbel_weight(hi_v, inv_temp_log2, m_b)
+                        weights[2 * i] = w_lo
+                        weights[2 * i + 1] = w_hi
+                        z_sum = z_sum + w_lo + w_hi
+                    s_b = m_b + _lg2_approx(z_sum) + g_b
+                    if not (s_b < cur_f32):
+                        r_pick = i64_hi_u32(rnd_pair)
+                        target = _u32_to_uniform01(r_pick) * z_sum
+                        cum = cutlass.Float32(0.0)
+                        pick_j = cutlass.Int32(0)
+                        found = cutlass.Int32(0)
+                        last_pos = cutlass.Int32(0)
+                        for j in cutlass.range_constexpr(width):
+                            wj = weights[j]
+                            if wj > cutlass.Float32(0.0):
+                                last_pos = cutlass.Int32(j)
+                            cum = cum + wj
+                            if found == cutlass.Int32(0):
+                                if cum > target:
+                                    pick_j = cutlass.Int32(j)
+                                    found = cutlass.Int32(1)
                         if found == cutlass.Int32(0):
-                            if cum > target:
-                                pick_j = cutlass.Int32(j)
-                                found = cutlass.Int32(1)
-                    if found == cutlass.Int32(0):
-                        pick_j = last_pos
-                    best[0] = _fold_f32_col_offset(s_b, col0 + pick_j, vocab_offset, best[0], n)
+                            pick_j = last_pos
+                        best[0] = _fold_f32_col_offset(s_b, col0 + pick_j, vocab_offset, best[0], n)
     elif i64_hi_u32(best[0]) <= cutlass.Uint32(0x007FFFFF):
         # All valid lanes in this subtile are -inf (ordered key 0x007FFFFF). Update only while no
         # finite score has been seen so an all-(-inf) row resolves deterministically to the lowest
@@ -944,10 +967,16 @@ def argmax_add_base_fold_fast_row(
     scale_alpha: cutlass.Float32 = cutlass.Float32(1.0),
     apply_alpha: cutlass.Constexpr = False,
 ):
-    """Bitwise-exact ``argmax(base + bf16(values * alpha))`` with balanced ``max.NaN.f32`` tree."""
-    for j in cutlass.range_constexpr(width):
-        val = values[j] * scale_alpha if cutlass.const_expr(apply_alpha) else values[j]
-        values[j] = _add_round_bf16(base[j].to(cutlass.Float32), val)
+    """Bitwise-exact ``argmax(base + bf16(values) * bf16(alpha))`` with balanced ``max.NaN.f32`` tree."""
+    if cutlass.const_expr(apply_alpha):
+        # Match the ordinary NVFP4 epilogue rounding: alpha.to(bf16) * acc.to(bf16).
+        alpha_bf16 = cutlass.BFloat16(scale_alpha).to(cutlass.Float32)
+        for j in cutlass.range_constexpr(width):
+            val = cutlass.BFloat16(values[j]).to(cutlass.Float32) * alpha_bf16
+            values[j] = _add_round_bf16(base[j].to(cutlass.Float32), val)
+    else:
+        for j in cutlass.range_constexpr(width):
+            values[j] = _add_round_bf16(base[j].to(cutlass.Float32), values[j])
     if col0 + width > n:
         for j in cutlass.range_constexpr(width):
             if col0 + j >= n:
@@ -973,8 +1002,11 @@ def argmax_add_base_fold_fast_row(
 # ------------------------------------------------------------------------------
 
 _COMPILED_HEADS: dict = {}
-# Per-(device_index, stream_ptr) eager key workspaces so concurrent streams never alias.
+# Per-(device_index, stream_ptr) eager key workspaces and locks so concurrent host threads on one
+# stream serialize their (GEMM, decode) pair while distinct streams execute in parallel.
 _KEY_SCRATCH: dict[tuple[int, int], torch.Tensor] = {}
+_KEY_SCRATCH_LOCKS: dict[tuple[int, int], threading.Lock] = {}
+_KEY_SCRATCH_META_LOCK = threading.Lock()
 _MAX_STREAM_SCRATCH_ENTRIES = 32
 
 
@@ -994,15 +1026,38 @@ def _key_scratch(rows: int, device: torch.device) -> torch.Tensor:
             return torch.zeros((rows,), dtype=torch.int64, device=device)
         stream_ptr = torch.cuda.current_stream(device).cuda_stream
         cache_key = (_device_index(device), stream_ptr)
-        keys = _KEY_SCRATCH.get(cache_key)
-        if keys is None or keys.numel() < rows:
-            prev = keys.numel() if keys is not None else 0
-            cap = max(rows, prev * 2, 4096)
-            keys = torch.zeros((cap,), dtype=torch.int64, device=device)
-            _KEY_SCRATCH[cache_key] = keys
-            while len(_KEY_SCRATCH) > _MAX_STREAM_SCRATCH_ENTRIES:
-                _KEY_SCRATCH.pop(next(iter(_KEY_SCRATCH)))
-        return keys
+        with _KEY_SCRATCH_META_LOCK:
+            keys = _KEY_SCRATCH.get(cache_key)
+            if keys is None or keys.numel() < rows:
+                prev = keys.numel() if keys is not None else 0
+                cap = max(rows, prev * 2, 4096)
+                keys = torch.zeros((cap,), dtype=torch.int64, device=device)
+                _KEY_SCRATCH[cache_key] = keys
+                while len(_KEY_SCRATCH) > _MAX_STREAM_SCRATCH_ENTRIES:
+                    evicted = next(iter(_KEY_SCRATCH))
+                    _KEY_SCRATCH.pop(evicted, None)
+                    _KEY_SCRATCH_LOCKS.pop(evicted, None)
+            return keys
+
+
+@contextlib.contextmanager
+def _key_workspace(
+    rows: int, device: torch.device, keys: Optional[torch.Tensor]
+) -> Iterator[torch.Tensor]:
+    if keys is not None:
+        yield keys
+        return
+    with torch.cuda.device(device):
+        if torch.cuda.is_current_stream_capturing():
+            yield _key_scratch(rows, device)
+            return
+        cache_key = (_device_index(device), torch.cuda.current_stream(device).cuda_stream)
+        with _KEY_SCRATCH_META_LOCK:
+            lock = _KEY_SCRATCH_LOCKS.get(cache_key)
+            if lock is None:
+                lock = _KEY_SCRATCH_LOCKS[cache_key] = threading.Lock()
+    with lock:
+        yield _key_scratch(rows, device)
 
 
 def supports_blackwell_fused_argmax(device: torch.device) -> bool:
@@ -1359,11 +1414,11 @@ def bf16_head_argmax(
 ) -> torch.Tensor:
     """Compute exact ``int64`` greedy tokens of ``bf16(x @ weight[:valid_n].T)`` with zero logits."""
     rows = x.shape[0]
-    key_buf = _key_scratch(rows, x.device) if keys is None else keys
-    _validate_keys_buf(key_buf, rows, x.device)
-    tokens_out = _prepare_tokens_out(tokens, rows, x.device, key_buf[:rows])
-    bf16_head_argmax_keys(x, weight, key_buf, valid_n=valid_n, vocab_offset=vocab_offset)
-    return argmax_tokens_from_keys(key_buf[:rows], tokens_out)
+    with _key_workspace(rows, x.device, keys) as key_buf:
+        _validate_keys_buf(key_buf, rows, x.device)
+        tokens_out = _prepare_tokens_out(tokens, rows, x.device, key_buf[:rows])
+        bf16_head_argmax_keys(x, weight, key_buf, valid_n=valid_n, vocab_offset=vocab_offset)
+        return argmax_tokens_from_keys(key_buf[:rows], tokens_out)
 
 
 def bf16_head_gumbel_keys(
@@ -1440,20 +1495,20 @@ def bf16_head_gumbel(
     draws a different token for the same ``(seed, offset)`` (intended for unseeded rows).
     """
     rows = x.shape[0]
-    key_buf = _key_scratch(rows, x.device) if keys is None else keys
-    _validate_keys_buf(key_buf, rows, x.device)
-    tokens_out = _prepare_tokens_out(tokens, rows, x.device, key_buf[:rows])
-    bf16_head_gumbel_keys(
-        x,
-        weight,
-        temperatures,
-        seeds,
-        offsets,
-        key_buf,
-        valid_n=valid_n,
-        vocab_offset=vocab_offset,
-    )
-    return argmax_tokens_from_keys(key_buf[:rows], tokens_out)
+    with _key_workspace(rows, x.device, keys) as key_buf:
+        _validate_keys_buf(key_buf, rows, x.device)
+        tokens_out = _prepare_tokens_out(tokens, rows, x.device, key_buf[:rows])
+        bf16_head_gumbel_keys(
+            x,
+            weight,
+            temperatures,
+            seeds,
+            offsets,
+            key_buf,
+            valid_n=valid_n,
+            vocab_offset=vocab_offset,
+        )
+        return argmax_tokens_from_keys(key_buf[:rows], tokens_out)
 
 
 def bf16_head_argmax_add_base(
@@ -1472,8 +1527,6 @@ def bf16_head_argmax_add_base(
     x = _ensure_bf16_aligned(x)
     rows, k = x.shape
     n = weight.shape[0] if valid_n is None else int(valid_n)
-    key_buf = _key_scratch(rows, x.device) if keys is None else keys
-    _validate_keys_buf(key_buf, rows, x.device)
     if (
         not supports_bf16_argmax_head(rows, n, k, x, weight, vocab_offset=vocab_offset)
         or base.dim() != 2
@@ -1487,25 +1540,27 @@ def bf16_head_argmax_add_base(
             f"Unsupported BF16 head add-base operands: x={tuple(x.shape)}, "
             f"weight={tuple(weight.shape)}, base={tuple(base.shape)} {base.dtype}, valid_n={n}"
         )
-    tokens_out = _prepare_tokens_out(tokens, rows, x.device, key_buf[:rows])
-    dims = (
-        cutlass.Int32(rows),
-        cutlass.Int32(n),
-        cutlass.Int32(k),
-        cutlass.Int64(base.stride(0)),
-        cutlass.Int32(vocab_offset),
-    )
-    ptrs = (
-        _gmem_ptr(x, cutlass.BFloat16, 16),
-        _gmem_ptr(weight, cutlass.BFloat16, 16),
-        _gmem_ptr(base, cutlass.BFloat16, 2),
-        _gmem_ptr(key_buf, cutlass.Int64, 8),
-    )
-    with torch.cuda.device(x.device):
-        compiled = _compile_bf16_head("base", rows, n, x.device, dims, ptrs)
-        stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-        compiled(*dims, *ptrs, stream)
-    return argmax_tokens_from_keys(key_buf[:rows], tokens_out)
+    with _key_workspace(rows, x.device, keys) as key_buf:
+        _validate_keys_buf(key_buf, rows, x.device)
+        tokens_out = _prepare_tokens_out(tokens, rows, x.device, key_buf[:rows])
+        dims = (
+            cutlass.Int32(rows),
+            cutlass.Int32(n),
+            cutlass.Int32(k),
+            cutlass.Int64(base.stride(0)),
+            cutlass.Int32(vocab_offset),
+        )
+        ptrs = (
+            _gmem_ptr(x, cutlass.BFloat16, 16),
+            _gmem_ptr(weight, cutlass.BFloat16, 16),
+            _gmem_ptr(base, cutlass.BFloat16, 2),
+            _gmem_ptr(key_buf, cutlass.Int64, 8),
+        )
+        with torch.cuda.device(x.device):
+            compiled = _compile_bf16_head("base", rows, n, x.device, dims, ptrs)
+            stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+            compiled(*dims, *ptrs, stream)
+        return argmax_tokens_from_keys(key_buf[:rows], tokens_out)
 
 
 def _validate_mxfp8_scales(
@@ -1588,13 +1643,19 @@ def mxfp8_head_argmax(
 ) -> torch.Tensor:
     """Compute exact ``int64`` greedy tokens of an MXFP8 LM head with zero logits writeback."""
     rows = act.shape[0]
-    key_buf = _key_scratch(rows, act.device) if keys is None else keys
-    _validate_keys_buf(key_buf, rows, act.device)
-    tokens_out = _prepare_tokens_out(tokens, rows, act.device, key_buf[:rows])
-    mxfp8_head_argmax_keys(
-        act, act_scale, weight, weight_scale, key_buf, valid_n=valid_n, vocab_offset=vocab_offset
-    )
-    return argmax_tokens_from_keys(key_buf[:rows], tokens_out)
+    with _key_workspace(rows, act.device, keys) as key_buf:
+        _validate_keys_buf(key_buf, rows, act.device)
+        tokens_out = _prepare_tokens_out(tokens, rows, act.device, key_buf[:rows])
+        mxfp8_head_argmax_keys(
+            act,
+            act_scale,
+            weight,
+            weight_scale,
+            key_buf,
+            valid_n=valid_n,
+            vocab_offset=vocab_offset,
+        )
+        return argmax_tokens_from_keys(key_buf[:rows], tokens_out)
 
 
 def mxfp8_head_gumbel_keys(
@@ -1681,22 +1742,22 @@ def mxfp8_head_gumbel(
     a different token for the same ``(seed, offset)`` (intended for unseeded rows).
     """
     rows = act.shape[0]
-    key_buf = _key_scratch(rows, act.device) if keys is None else keys
-    _validate_keys_buf(key_buf, rows, act.device)
-    tokens_out = _prepare_tokens_out(tokens, rows, act.device, key_buf[:rows])
-    mxfp8_head_gumbel_keys(
-        act,
-        act_scale,
-        weight,
-        weight_scale,
-        temperatures,
-        seeds,
-        offsets,
-        key_buf,
-        valid_n=valid_n,
-        vocab_offset=vocab_offset,
-    )
-    return argmax_tokens_from_keys(key_buf[:rows], tokens_out)
+    with _key_workspace(rows, act.device, keys) as key_buf:
+        _validate_keys_buf(key_buf, rows, act.device)
+        tokens_out = _prepare_tokens_out(tokens, rows, act.device, key_buf[:rows])
+        mxfp8_head_gumbel_keys(
+            act,
+            act_scale,
+            weight,
+            weight_scale,
+            temperatures,
+            seeds,
+            offsets,
+            key_buf,
+            valid_n=valid_n,
+            vocab_offset=vocab_offset,
+        )
+        return argmax_tokens_from_keys(key_buf[:rows], tokens_out)
 
 
 def mxfp8_head_argmax_add_base(
@@ -1716,8 +1777,6 @@ def mxfp8_head_argmax_add_base(
 
     rows, k = act.shape
     n = weight.shape[0] if valid_n is None else int(valid_n)
-    key_buf = _key_scratch(rows, act.device) if keys is None else keys
-    _validate_keys_buf(key_buf, rows, act.device)
     if (
         not supports_mxfp8_argmax_head(rows, n, k, act, weight, vocab_offset=vocab_offset)
         or base.dim() != 2
@@ -1734,27 +1793,29 @@ def mxfp8_head_argmax_add_base(
     sf_m, sf_n, sf_k = _validate_mxfp8_scales(
         rows, weight.shape[0], k, act_scale, weight_scale, act.device
     )
-    tokens_out = _prepare_tokens_out(tokens, rows, act.device, key_buf[:rows])
-    dims = (
-        rows,
-        n,
-        k,
-        sf_m,
-        sf_n,
-        sf_k,
-        cutlass.Int64(base.stride(0)),
-        cutlass.Int32(vocab_offset),
-    )
-    ptrs = (
-        _gmem_ptr(act, cutlass.Float8E4M3FN, 32),
-        _gmem_ptr(weight, cutlass.Float8E4M3FN, 32),
-        _gmem_ptr(act_scale, cutlass.Float8E8M0FNU, 16),
-        _gmem_ptr(weight_scale, cutlass.Float8E8M0FNU, 16),
-        _gmem_ptr(base, cutlass.BFloat16, 2),
-        _gmem_ptr(key_buf, cutlass.Int64, 8),
-    )
-    with torch.cuda.device(act.device):
-        compiled, _, alpha_cute = _compile_mxfp8_head("base", rows, n, act.device, dims, ptrs)
-        stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-        compiled(*dims, *ptrs, alpha_cute, stream)
-    return argmax_tokens_from_keys(key_buf[:rows], tokens_out)
+    with _key_workspace(rows, act.device, keys) as key_buf:
+        _validate_keys_buf(key_buf, rows, act.device)
+        tokens_out = _prepare_tokens_out(tokens, rows, act.device, key_buf[:rows])
+        dims = (
+            rows,
+            n,
+            k,
+            sf_m,
+            sf_n,
+            sf_k,
+            cutlass.Int64(base.stride(0)),
+            cutlass.Int32(vocab_offset),
+        )
+        ptrs = (
+            _gmem_ptr(act, cutlass.Float8E4M3FN, 32),
+            _gmem_ptr(weight, cutlass.Float8E4M3FN, 32),
+            _gmem_ptr(act_scale, cutlass.Float8E8M0FNU, 16),
+            _gmem_ptr(weight_scale, cutlass.Float8E8M0FNU, 16),
+            _gmem_ptr(base, cutlass.BFloat16, 2),
+            _gmem_ptr(key_buf, cutlass.Int64, 8),
+        )
+        with torch.cuda.device(act.device):
+            compiled, _, alpha_cute = _compile_mxfp8_head("base", rows, n, act.device, dims, ptrs)
+            stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+            compiled(*dims, *ptrs, alpha_cute, stream)
+        return argmax_tokens_from_keys(key_buf[:rows], tokens_out)

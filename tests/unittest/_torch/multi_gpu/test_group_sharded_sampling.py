@@ -213,8 +213,21 @@ def _run(world: int, group_size: int) -> bool:
         # is compared against true cuBLAS logits rather than a second fused argmax kernel.
         plain.spec_worker.takes_fused_target_head = lambda *a, **kw: False
 
-        # Greedy: every member runs every call with the same row count before any assertion.
+        # Exercise GroupShardedVerify.prewarm_fused_argmax before the first grouped forward.
         results = []
+        group_obj = grouped.spec_worker.group_verify
+        if group_obj is not None and group_obj._local_keys is not None:
+            from tensorrt_llm._torch.kernels.blackwell.argmax_epilogue import is_bf16_argmax_ready
+
+            group_obj.prewarm_fused_argmax(25 * (DRAFT_LEN + 1))
+            results.append(
+                is_bf16_argmax_ready(
+                    group_size * (DRAFT_LEN + 1), group_obj.local_vocab, group_obj.weight.device
+                )
+            )
+            results.append(bool((group_obj._local_keys == 0).all().item()))
+
+        # Greedy: every member runs every call with the same row count before any assertion.
         for step in range(STEPS):
             num_gens = (1, 4, 25)[step % 3]
             hidden, draft = inputs(num_gens, 1000 + step)

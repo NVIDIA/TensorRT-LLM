@@ -1415,7 +1415,7 @@ class CompactTPArgmax:
                 reps = mxfp8_argmax_bucket_rows(max_rows, vocab, add_base=True)
                 if not reps:
                     return 0
-                key_buf = self._ensure_argmax_keys(max(reps), device)
+                key_buf = self._ensure_argmax_keys(max_rows, device)
                 for rep_m in reps:
                     if is_mxfp8_argmax_ready(rep_m, vocab, device, add_base=True):
                         continue
@@ -1432,7 +1432,7 @@ class CompactTPArgmax:
                 reps = bf16_argmax_bucket_rows(max_rows, vocab, add_base=True)
                 if not reps:
                     return 0
-                key_buf = self._ensure_argmax_keys(max(reps), device)
+                key_buf = self._ensure_argmax_keys(max_rows, device)
                 for rep_m in reps:
                     if is_bf16_argmax_ready(rep_m, vocab, device, add_base=True):
                         continue
