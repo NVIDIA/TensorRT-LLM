@@ -1668,6 +1668,7 @@ def test_deep_gemm_seeded_cache_hit_without_headers(tmp_path):
     reason="The test is for Hopper only. Current SM is %d." % getSMVersion(),
 )
 def test_deep_gemm_nvrtc_recovers_after_restoring_cuda_headers(tmp_path):
+    import json
     import pathlib
 
     import tensorrt_llm
@@ -1675,15 +1676,26 @@ def test_deep_gemm_nvrtc_recovers_after_restoring_cuda_headers(tmp_path):
     real_pkg = pathlib.Path(tensorrt_llm.__file__).resolve().parent
     real_include = real_pkg / "include"
     real_deep_gemm = real_include / "deep_gemm"
-    cuda_header_src = (real_include / "cuda" / "include" if
-                       (real_include / "cuda" /
-                        "include").is_dir() else real_include)
-    cuda_headers = [
-        name for name in ("cuda_bf16.h", "cuda_bf16.hpp", "cuda_fp16.h",
-                          "cuda_fp16.hpp", "cuda_fp8.h", "cuda_fp8.hpp")
-        if (cuda_header_src / name).is_file()
-    ]
-    if not real_deep_gemm.is_dir() or "cuda_bf16.h" not in cuda_headers:
+    cuda_headers = ("cuda_bf16.h", "cuda_bf16.hpp", "cuda_fp16.h",
+                    "cuda_fp16.hpp", "cuda_fp8.h", "cuda_fp8.hpp")
+    # Match resolveDeepGemmIncludeDirs() search order (include/ before
+    # include/cuda/include) and restore via relative forwarding headers backed
+    # by fixed directory symlinks ("flat" / "nested") so arbitrary installation
+    # paths (including non-ASCII, quotes, or backslashes) work and each header
+    # keeps its source directory for quoted sibling includes.
+    cuda_header_roots = (("flat", real_include),
+                         ("nested", real_include / "cuda" / "include"))
+    cuda_header_sources = {
+        name:
+        next(
+            (alias
+             for alias, root in cuda_header_roots if (root / name).is_file()),
+            None,
+        )
+        for name in cuda_headers
+    }
+    if not real_deep_gemm.is_dir() or any(
+            path is None for path in cuda_header_sources.values()):
         pytest.skip("Packaged DeepGEMM or CUDA NVRTC headers are not present")
 
     shadow_site, shadow_pkg, check_env = stage_headerless_trtllm_package(
@@ -1698,10 +1710,10 @@ def test_deep_gemm_nvrtc_recovers_after_restoring_cuda_headers(tmp_path):
     check_env["TRTLLM_DG_CACHE_DIR"] = str(cache_dir)
 
     check_code = (
-        "import pathlib, sys, torch, tensorrt_llm\n"
+        "import json, pathlib, re, sys, torch, tensorrt_llm\n"
         "shadow_pkg = pathlib.Path(sys.argv[1]).resolve()\n"
-        "cuda_src = pathlib.Path(sys.argv[2]).resolve()\n"
-        "header_names = sys.argv[3].split(',')\n"
+        "real_include = pathlib.Path(sys.argv[2]).resolve()\n"
+        "header_sources = json.loads(sys.argv[3])\n"
         "assert pathlib.Path(tensorrt_llm.__file__).parent.resolve() == shadow_pkg\n"
         "torch.manual_seed(0)\n"
         "a = torch.randn((16, 256), device='cuda', dtype=torch.bfloat16) / 256\n"
@@ -1712,13 +1724,18 @@ def test_deep_gemm_nvrtc_recovers_after_restoring_cuda_headers(tmp_path):
         "try:\n"
         "    torch.ops.trtllm.fp8_block_scaling_gemm(aq, bq, asf, bsf)\n"
         "except RuntimeError as exc:\n"
-        "    assert 'NVRTC compilation failed' in str(exc), str(exc)\n"
+        "    msg = str(exc)\n"
+        "    assert 'NVRTC compilation failed' in msg, msg\n"
+        "    assert re.search(r'kernel\\.cu\\(\\d+\\):[^\\n]*error:[^\\n]*cuda_bf16\\.h', msg), msg\n"
         "else:\n"
         "    raise AssertionError('Expected NVRTC failure while packaged CUDA headers are absent')\n"
         "cuda_dst = shadow_pkg / 'include' / 'cuda' / 'include'\n"
         "cuda_dst.mkdir(parents=True)\n"
-        "for name in header_names:\n"
-        "    (cuda_dst / name).symlink_to(cuda_src / name)\n"
+        "alias_dirs = {'flat': real_include, 'nested': real_include / 'cuda' / 'include'}\n"
+        "for alias in sorted(set(header_sources.values())):\n"
+        "    (cuda_dst / alias).symlink_to(alias_dirs[alias])\n"
+        "for name, alias in header_sources.items():\n"
+        "    (cuda_dst / name).write_text(f'#include \"{alias}/{name}\"\\n', encoding='utf-8')\n"
         "out = torch.ops.trtllm.fp8_block_scaling_gemm(aq, bq, asf, bsf)\n"
         "torch.cuda.synchronize()\n"
         "assert tuple(out.shape) == (16, 256) and torch.isfinite(out).all()\n")
@@ -1726,7 +1743,8 @@ def test_deep_gemm_nvrtc_recovers_after_restoring_cuda_headers(tmp_path):
         [
             sys.executable, "-c", check_code,
             str(shadow_pkg),
-            str(cuda_header_src), ",".join(cuda_headers)
+            str(real_include),
+            json.dumps(cuda_header_sources)
         ],
         capture_output=True,
         text=True,

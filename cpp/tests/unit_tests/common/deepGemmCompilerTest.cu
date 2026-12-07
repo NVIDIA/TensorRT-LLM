@@ -18,6 +18,8 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -144,6 +146,15 @@ struct ScopedTempDir
         }
     }
 };
+
+FILE* openBinaryRead(fs::path const& path)
+{
+#if defined(_WIN32)
+    return _wfopen(path.c_str(), L"rb");
+#else
+    return std::fopen(path.c_str(), "rb");
+#endif
+}
 
 std::size_t countDirEntries(fs::path const& dir)
 {
@@ -600,6 +611,145 @@ TEST(DeepGemmCompilerTest, NvccBuildPropagatesFailureAndCleansTemporaryDirectory
     ASSERT_NE(rt, nullptr);
     EXPECT_EQ(countDirEntries(deep_gemm::jit::getTmpDir()), 0U);
     writeChildSentinelIfPassed();
+}
+
+TEST(DeepGemmCompilerTest, WindowsPopenLaunchFailureReportsExecutableAndOsError)
+{
+    std::string const fakeExe = R"(C:\CUDA\bin\nvcc.exe)";
+    std::vector<std::string> const command = {fakeExe, "kernel.cu", "-o", "kernel.cubin"};
+
+    // Null _popen with EMFILE must report executable and OS error rather than exit code -1.
+    {
+        int opened = 0;
+        int closed = 0;
+        std::string captured;
+        int const rc = deep_gemm::jit::detail::runCommandWithPopen(
+            command,
+            [&](char const*, char const*) -> FILE*
+            {
+                errno = EMFILE;
+                return nullptr;
+            },
+            [&](FILE*) -> int
+            {
+                ++closed;
+                return 0;
+            },
+            &captured);
+        EXPECT_EQ(rc, -1);
+        EXPECT_EQ(opened, 0);
+        EXPECT_EQ(closed, 0);
+        std::string const message = deep_gemm::jit::detail::formatNvccFailureMessage(rc, captured);
+        EXPECT_NE(message.find("NVCC compilation failed: failed to launch '" + fakeExe + "': "), std::string::npos)
+            << message;
+        EXPECT_NE(message.find(std::generic_category().message(EMFILE)), std::string::npos) << message;
+        EXPECT_EQ(message.find("exit code -1"), std::string::npos) << message;
+    }
+
+    // Null _popen with errno == 0 must still report executable and avoid exit code -1.
+    {
+        int closed = 0;
+        std::string captured;
+        int const rc = deep_gemm::jit::detail::runCommandWithPopen(
+            command,
+            [](char const*, char const*) -> FILE*
+            {
+                errno = 0;
+                return nullptr;
+            },
+            [&](FILE*) -> int
+            {
+                ++closed;
+                return 0;
+            },
+            &captured);
+        EXPECT_EQ(rc, -1);
+        EXPECT_EQ(closed, 0);
+        std::string const message = deep_gemm::jit::detail::formatNvccFailureMessage(rc, captured);
+        EXPECT_EQ(message, "NVCC compilation failed: failed to launch '" + fakeExe + "': popen returned null");
+        EXPECT_EQ(message.find("exit code -1"), std::string::npos) << message;
+    }
+
+    fs::path const tempDir = fs::temp_directory_path() / ("trtllm_dg_popen_test_" + deep_gemm::jit::generateUniqueId());
+    ASSERT_TRUE(fs::create_directories(tempDir)) << "Failed to create unique test directory " << tempDir;
+    ScopedTempDir tempGuard{tempDir};
+
+    // Successful _popen with compiler stderr and nonzero _pclose status preserves diagnostic and closes pipe once.
+    {
+        fs::path const stderrFile = tempGuard.dir / "nvcc_stderr.txt";
+        {
+            std::ofstream out(stderrFile, std::ios::binary);
+            ASSERT_TRUE(out.good());
+            out << "nvcc fatal : bad flag\n";
+            out.flush();
+            ASSERT_TRUE(out.good());
+        }
+        FILE* const stream = openBinaryRead(stderrFile);
+        ASSERT_NE(stream, nullptr) << "Failed to open test fixture stream in " << tempGuard.dir;
+
+        int opened = 0;
+        int closed = 0;
+        std::string captured;
+        int const rc = deep_gemm::jit::detail::runCommandWithPopen(
+            command,
+            [&](char const*, char const*) -> FILE*
+            {
+                ++opened;
+                return stream;
+            },
+            [&](FILE* fp) -> int
+            {
+                ++closed;
+                if (fp != nullptr)
+                {
+                    std::fclose(fp);
+                }
+                return 2;
+            },
+            &captured);
+        EXPECT_EQ(opened, 1);
+        EXPECT_EQ(closed, 1);
+        EXPECT_EQ(rc, 2);
+        EXPECT_EQ(deep_gemm::jit::detail::formatNvccFailureMessage(rc, captured),
+            "NVCC compilation failed: nvcc fatal : bad flag");
+    }
+
+    // Successful _popen with empty output and nonzero _pclose status reports exit code cleanly.
+    {
+        fs::path const emptyFile = tempGuard.dir / "nvcc_empty.txt";
+        {
+            std::ofstream out(emptyFile, std::ios::binary);
+            ASSERT_TRUE(out.good());
+        }
+        FILE* const stream = openBinaryRead(emptyFile);
+        ASSERT_NE(stream, nullptr) << "Failed to open empty test fixture stream in " << tempGuard.dir;
+
+        int opened = 0;
+        int closed = 0;
+        std::string captured;
+        int const rc = deep_gemm::jit::detail::runCommandWithPopen(
+            command,
+            [&](char const*, char const*) -> FILE*
+            {
+                ++opened;
+                return stream;
+            },
+            [&](FILE* fp) -> int
+            {
+                ++closed;
+                if (fp != nullptr)
+                {
+                    std::fclose(fp);
+                }
+                return 3;
+            },
+            &captured);
+        EXPECT_EQ(opened, 1);
+        EXPECT_EQ(closed, 1);
+        EXPECT_EQ(rc, 3);
+        EXPECT_EQ(
+            deep_gemm::jit::detail::formatNvccFailureMessage(rc, captured), "NVCC compilation failed (exit code 3)");
+    }
 }
 
 } // namespace

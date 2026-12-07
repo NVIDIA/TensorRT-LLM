@@ -19,8 +19,10 @@
 
 #include <array>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -29,6 +31,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "jit_utils.cuh"
@@ -43,6 +46,91 @@
 
 namespace deep_gemm::jit
 {
+
+namespace detail
+{
+
+template <typename PopenFn, typename PcloseFn>
+inline int runCommandWithPopen(
+    std::vector<std::string> const& command, PopenFn&& popenFn, PcloseFn&& pcloseFn, std::string* capturedOutput)
+{
+    std::string cmd;
+    for (auto const& arg : command)
+    {
+        cmd += arg + " ";
+    }
+    cmd += "2>&1";
+
+    struct ScopedPopenPipe
+    {
+        FILE* stream{nullptr};
+        PcloseFn& closeFn;
+
+        ~ScopedPopenPipe()
+        {
+            if (stream != nullptr)
+            {
+                (void) closeFn(stream);
+            }
+        }
+
+        int close()
+        {
+            if (stream == nullptr)
+            {
+                return -1;
+            }
+            FILE* const target = stream;
+            stream = nullptr;
+            return closeFn(target);
+        }
+    };
+
+    errno = 0;
+    ScopedPopenPipe pipeGuard{popenFn(cmd.c_str(), "r"), pcloseFn};
+    int const popenErrno = pipeGuard.stream == nullptr ? errno : 0;
+
+    if (pipeGuard.stream == nullptr)
+    {
+        if (capturedOutput != nullptr)
+        {
+            std::string const executable = command.empty() ? std::string("<empty>") : command.front();
+            *capturedOutput = "failed to launch '" + executable
+                + "': " + (popenErrno != 0 ? std::generic_category().message(popenErrno) : "popen returned null");
+        }
+        return -1;
+    }
+
+    std::array<char, 256> buffer{};
+    while (std::fgets(buffer.data(), static_cast<int>(buffer.size()), pipeGuard.stream) != nullptr)
+    {
+        if (capturedOutput != nullptr)
+        {
+            *capturedOutput += buffer.data();
+        }
+    }
+    return pipeGuard.close();
+}
+
+inline std::string formatNvccFailureMessage(int const nvccExitCode, std::string output)
+{
+    while (!output.empty() && (output.back() == '\n' || output.back() == '\r' || output.back() == ' '))
+    {
+        output.pop_back();
+    }
+    std::string message = "NVCC compilation failed";
+    if (!output.empty())
+    {
+        message += ": " + output;
+    }
+    else
+    {
+        message += " (exit code " + std::to_string(nvccExitCode) + ")";
+    }
+    return message;
+}
+
+} // namespace detail
 
 // Generate a unique ID for temporary directories to avoid collisions
 std::string generateUniqueId()
@@ -409,47 +497,9 @@ public:
             int const nvccExitCode
                 = tensorrt_llm::common::runCommandWithInheritedFds(command, includeDirsResult.inheritedDirFds, &result);
 #else
-            std::string cmd;
-            for (auto const& arg : command)
-            {
-                cmd += arg + " ";
-            }
-            cmd += "2>&1";
-
-            struct ScopedPopenPipe
-            {
-                FILE* stream{nullptr};
-
-                ~ScopedPopenPipe()
-                {
-                    if (stream != nullptr)
-                    {
-                        (void) _pclose(stream);
-                    }
-                }
-
-                int close() noexcept
-                {
-                    if (stream == nullptr)
-                    {
-                        return -1;
-                    }
-                    FILE* const target = stream;
-                    stream = nullptr;
-                    return _pclose(target);
-                }
-            } pipeGuard{_popen(cmd.c_str(), "r")};
-
-            int nvccExitCode = -1;
-            if (pipeGuard.stream != nullptr)
-            {
-                std::array<char, 256> buffer{};
-                while (std::fgets(buffer.data(), static_cast<int>(buffer.size()), pipeGuard.stream) != nullptr)
-                {
-                    result += buffer.data();
-                }
-                nvccExitCode = pipeGuard.close();
-            }
+            int const nvccExitCode = detail::runCommandWithPopen(
+                command, [](char const* cmdLine, char const* mode) { return _popen(cmdLine, mode); },
+                [](FILE* stream) { return _pclose(stream); }, &result);
 #endif
             if (kJitDebugging)
             {
@@ -460,19 +510,7 @@ public:
             }
             if (nvccExitCode != 0)
             {
-                while (!result.empty() && (result.back() == '\n' || result.back() == '\r' || result.back() == ' '))
-                {
-                    result.pop_back();
-                }
-                std::string message = "NVCC compilation failed";
-                if (!result.empty())
-                {
-                    message += ": " + result;
-                }
-                else
-                {
-                    message += " (exit code " + std::to_string(nvccExitCode) + ")";
-                }
+                std::string const message = detail::formatNvccFailureMessage(nvccExitCode, std::move(result));
                 TLLM_LOG_ERROR("%s", message.c_str());
                 throw std::runtime_error(message);
             }
