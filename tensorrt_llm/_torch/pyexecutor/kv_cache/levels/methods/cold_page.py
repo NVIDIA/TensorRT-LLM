@@ -173,7 +173,7 @@ class ColdPage(KVCacheCompressionManager):
             if (
                 HOST_HI in names
                 and GPU_LO in names
-                and levels.matrix.transition(GPU_HI, HOST_HI)[0] == "page_pressure"
+                and levels.transition(GPU_HI, HOST_HI)[0] == "page_pressure"
             ):
                 kept, low = names.index(HOST_HI), names.index(GPU_LO)
                 self._tail_groups = [

@@ -333,39 +333,8 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
     # For other attention types, block size is tokens_per_block.
     compressed_block_sizes: List[int]
 
-    # ---- Cache levels (pyexecutor/kv_cache/levels/plan.py): what DeepSeek-V4 declares ----
-
-    @classmethod
-    def cache_levels_low_formats(cls, facts: object) -> tuple:
-        """FP8 level 0: the 288-byte ``dsv4_records`` of the compressed history, read in gpu.lo, and main's page."""
-        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import sparse_record_low_formats
-
-        return sparse_record_low_formats(facts, "dsv4_records", super().cache_levels_low_formats)
-
-    @classmethod
-    def create_cache_levels_codec_provider(
-        cls,
-        low_format: Optional[str],
-        model_engine: object,
-        kv_cache_config: KvCacheConfig,
-        compression_config: Optional[object] = None,
-    ) -> Optional[object]:
-        if low_format == "dsv4_records":
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import (
-                CacheLevelsRecordCodecProvider,
-            )
-
-            return CacheLevelsRecordCodecProvider()
-        return super().create_cache_levels_codec_provider(
-            low_format, model_engine, kv_cache_config, compression_config
-        )
-
-    def attach_cache_levels_reader(self, codec_provider: object) -> Optional[object]:
-        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import (
-            attach_cache_levels_read,
-        )
-
-        return attach_cache_levels_read(self, codec_provider)
+    # Cache levels: FP8 level 0 uses 288-byte ``dsv4_records`` read in gpu.lo.
+    cache_levels_sparse_record_format = "dsv4_records"
 
     def _get_typical_seq_len(self, kv_cache_config: KvCacheConfig) -> int:
         """Retain DeepSeek-V4's max-length pool-sizing model by default."""

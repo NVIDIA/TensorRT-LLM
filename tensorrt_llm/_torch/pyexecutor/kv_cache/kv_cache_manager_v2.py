@@ -2564,13 +2564,22 @@ class KVCacheManagerV2(BaseResourceManager):
 
     # ---- Cache levels: what a model family declares (levels/plan.py) ----------------------------------------------
     # Asked of the class before a manager exists. A class whose attention reads gpu.lo through main's staging context
-    # says ``cache_levels_attention_enters_staging = True`` in its own body; this class is dense attention.
+    # says ``cache_levels_attention_enters_staging = True``; a sparse record family declares its record format name.
+    cache_levels_sparse_record_format: Optional[str] = None
 
     @classmethod
     def cache_levels_low_formats(cls, facts: object) -> tuple:
         """The low-precision page formats of this family for a deployment (``levels.plan.LowFormat``)."""
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.staging import dense_formats
 
+        if cls.cache_levels_sparse_record_format is not None:
+            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
+                sparse_record_low_formats,
+            )
+
+            return sparse_record_low_formats(
+                facts, cls.cache_levels_sparse_record_format, lambda f: dense_formats(cls, f)
+            )
         return dense_formats(cls, facts)
 
     @classmethod
@@ -2581,7 +2590,16 @@ class KVCacheManagerV2(BaseResourceManager):
         kv_cache_config: KvCacheConfig,
         compression_config: Optional[object] = None,
     ) -> Optional[object]:
-        """The codec provider that writes ``low_format`` (main's cold-page codec, or the row codec)."""
+        """The codec provider that writes ``low_format`` (main's cold-page codec, record codec, or row codec)."""
+        if (
+            cls.cache_levels_sparse_record_format is not None
+            and low_format == cls.cache_levels_sparse_record_format
+        ):
+            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import (
+                CacheLevelsRecordCodecProvider,
+            )
+
+            return CacheLevelsRecordCodecProvider()
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import create_codec_provider
 
         return create_codec_provider(
@@ -2590,6 +2608,12 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def attach_cache_levels_reader(self, codec_provider: object) -> Optional[object]:
         """Attach the reader that lets attention read gpu.lo where it is; None when the family has none."""
+        if self.cache_levels_sparse_record_format is not None:
+            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import (
+                attach_cache_levels_read,
+            )
+
+            return attach_cache_levels_read(self, codec_provider)
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.staging import (
             attach_cache_levels_staging_reader,
             attention_enters_staging,
