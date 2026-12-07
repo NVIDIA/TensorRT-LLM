@@ -16,7 +16,12 @@ from types import SimpleNamespace
 import pytest
 from moduleperf.adapters.base import InputPack, ModuleHandle
 from moduleperf.adapters.moe_subgraph import MoeV2SubgraphAdapter, _impl
-from moduleperf.recipes import v2_beam_moe, v2_glm5_next_moe, v2_minimax_m3_1_flash_moe
+from moduleperf.recipes import (
+    v2_beam_moe,
+    v2_glm5_next_moe,
+    v2_kimi_k31_moe,
+    v2_minimax_m3_1_flash_moe,
+)
 from moduleperf.recipes.subgraph import ChainStage, get_recipe, recipes
 
 torch = pytest.importorskip("torch", reason="moduleperf recipe construction requires CPU torch")
@@ -550,6 +555,150 @@ def test_glm5_next_runner_stage_matches_production_partial(monkeypatch):
     assert calls[1][1] is production[1][1] is layer.logits
     assert calls[2][1] is layer.w.shared and calls[2][4] == layer.limit == 10.0
     assert torch.equal(stage_out, chain_out)
+
+
+# --------------------------------------------------------------------------- Kimi K3.1
+
+
+_KIMI_ROUTING = _REPO / "tensorrt_llm/_torch/modeling_v2/models/kimi_k31/routing.py"
+_KIMI_PACK = _REPO / "tensorrt_llm/_torch/modeling_v2/models/kimi_k31/ops/moe/mxfp4_expert_pack.py"
+
+
+def _module_constants(path: Path, names: set[str]) -> dict:
+    """Exec the top-level assignments of ``names`` in ``path`` without importing it."""
+    namespace: dict = {}
+    tree = ast.parse(path.read_text())
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and node.targets[0].id in names:
+            exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    return namespace
+
+
+def test_kimi_k31_production_geometry_matches_constants():
+    routing = _module_constants(_KIMI_ROUTING, {"_SHAPE", "_SHAPE_FIELDS", "_ROUTED_EXPERT_WIDTH"})
+    pack = _module_constants(_KIMI_PACK, {"_K31_HIDDEN", "_K31_INTERMEDIATE"})
+    shape = dict(zip(routing["_SHAPE_FIELDS"], routing["_SHAPE"]))
+    geometry = v2_kimi_k31_moe.get_geometry("kimi_k3_1_pro")
+    assert geometry.hidden_size == shape["hidden_size"] == 7168
+    assert geometry.num_experts == shape["num_experts"] == 896
+    assert geometry.top_k == shape["num_experts_per_token"] == 16
+    assert geometry.routed_hidden_size == pack["_K31_HIDDEN"] == 3584
+    assert (
+        geometry.intermediate_size
+        == pack["_K31_INTERMEDIATE"]
+        == routing["_ROUTED_EXPERT_WIDTH"]
+        == 3072
+    )
+
+
+def test_kimi_k31_weight_shapes_match_production_layout():
+    # EP8 rank0 (112 experts), MoE TP 1: inter_pad 3072, hidden 3584 (no padding).
+    shapes = v2_kimi_k31_moe.expert_weight_shapes(112, 3072, 3584, 1)
+    assert shapes["w3_w1_weight"] == (112, 6144, 1792)
+    assert shapes["w3_w1_weight_scale"] == (112, 6144, 112)
+    assert shapes["w2_weight"] == (112, 3584, 1536)
+    assert shapes["w2_weight_scale"] == (112, 3584, 96)
+    # MoE TP 4: inter_pad round_up(768, 128) == 768.
+    shapes = v2_kimi_k31_moe.expert_weight_shapes(112, 3072, 3584, 4)
+    assert shapes["w3_w1_weight"] == (112, 1536, 1792)
+    assert shapes["w3_w1_weight_scale"] == (112, 1536, 112)
+    assert shapes["w2_weight"] == (112, 3584, 384)
+    assert shapes["w2_weight_scale"] == (112, 3584, 24)
+
+
+def _small_kimi(monkeypatch):
+    geometry = v2_kimi_k31_moe.KimiK31MoeGeometry(
+        key="kimi_cpu_h512_r512_i128_e8_k2",
+        hidden_size=512,
+        routed_hidden_size=512,
+        intermediate_size=128,
+        num_experts=8,
+        top_k=2,
+        gate_cap=4.0,
+        linear_cap=25.0,
+        routed_scaling_factor=1.0,
+        geometry_source="CPU regression geometry",
+    )
+    monkeypatch.setitem(v2_kimi_k31_moe.KIMI_K31_MODEL_GEOMETRIES, geometry.key, geometry)
+    return geometry
+
+
+def test_kimi_k31_chain_and_stages_follow_production_order(monkeypatch):
+    geometry = _small_kimi(monkeypatch)
+    events: list = []
+    logits = torch.zeros(4, geometry.num_experts)
+    ids = torch.zeros(4, geometry.top_k, dtype=torch.int32)
+    weights = torch.ones(4, geometry.top_k)
+    x_fp8 = torch.zeros(4, geometry.routed_hidden_size)
+    x_sf = torch.zeros(4, geometry.routed_hidden_size // 32, dtype=torch.uint8)
+
+    def router(mat_a, mat_b):
+        events.append(("router", mat_a, mat_b))
+        assert mat_a.shape == (4, geometry.hidden_size)
+        assert mat_b.shape == (geometry.hidden_size, geometry.num_experts)
+        return logits
+
+    def route_quant(router_logits, bias, scale, x, runner_weights):
+        events.append(("route_quant", router_logits, bias, scale, x, runner_weights))
+        assert router_logits is logits and runner_weights is True and scale == 1.0
+        return ids, weights, x_fp8, x_sf
+
+    def experts(
+        x,
+        x_sf_,
+        topk_ids,
+        topk_weights,
+        w3_w1,
+        w3_w1_s,
+        w2,
+        w2_s,
+        alpha,
+        beta,
+        inter_pad,
+        inter_lean,
+        offset,
+        local,
+        gate_cap,
+        linear_cap,
+        tune,
+        use_dp,
+    ):
+        events.append(
+            ("experts", topk_ids, topk_weights, inter_pad, inter_lean, offset, local, use_dp)
+        )
+        assert (gate_cap, linear_cap) == (geometry.gate_cap, geometry.linear_cap)
+        assert use_dp is False
+        return x
+
+    pkg = "tensorrt_llm._torch.modeling_v2.models.kimi_k31"
+    _install(monkeypatch, f"{pkg}.ops.moe.dsv3_router_gemm_op", dsv3_router_gemm_op=router)
+    _install(monkeypatch, f"{pkg}.ops.moe.moe_prologue", route_quant=route_quant)
+    _install(monkeypatch, f"{pkg}.ops.moe.routed_experts", k31_routed_experts=experts)
+    row = _row(
+        "kimi_k31_router_experts_mxfp4",
+        model=geometry.key,
+        num_tokens="4",
+        moe_ep_size="1",
+        moe_tp_size="1",
+    )
+    adapter, case, run = _expand(row)
+    handle = adapter.build(run, _ctx())
+    inputs = adapter.make_inputs(run, handle, _ctx())
+    assert handle.state["local_expert_offset"] == 0
+    assert handle.state["local_num_experts"] == geometry.num_experts
+
+    adapter.run(handle, inputs)()
+    assert [c[0] for c in events] == ["router", "route_quant", "experts"]
+    events.clear()
+
+    stages = adapter.stage_callables(handle, inputs)
+    assert [s.name for s in stages] == ["router", "experts"]
+    assert [c[0] for c in events] == ["router"]
+    events.clear()
+    stages[1].call()
+    assert [c[0] for c in events] == ["route_quant", "experts"], (
+        "experts stage must not re-run the router"
+    )
 
 
 @pytest.mark.parametrize("name", sorted(recipes("moe")))
