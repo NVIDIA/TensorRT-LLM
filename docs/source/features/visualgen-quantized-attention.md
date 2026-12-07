@@ -43,7 +43,7 @@ A recipe names its algorithm and its Q/K and V formats. The Fields column lists 
 | `CUTEDSL` | `bf16` | `fp8` | — | QK16PV8 |
 | `CUTEDSL` | `mxfp8` | `fp8` | `v_scale_granularity`: `per_tensor`, `per_channel` | MXFP8 Q/K |
 | `CUTEDSL` | `nvfp4` | `fp8` | `v_scale_granularity`: `per_tensor`, `per_channel` | NVFP4 Q/K |
-| `CUTEDSL` | `nvfp4` | `fp8` (default) or `nvfp4` (SM120 only) | `q_channels`, `k_channels` in nonnegative multiples of 16 or `null`<br>`basis` in {`shared`, `separate`}<br>`visual_weight` in [0, 1]<br>`q_sample_rate`, `k_sample_rate` in (0, 1]<br>`min_sample_rows` ≥ 1 (integer) or `null` | DeCo-Attention (`algorithm: deco_attention`). See [`DeCoQuantAttentionConfig` field defaults](#configuration-surface). |
+| `CUTEDSL` | `nvfp4` | `fp8` (default) or `nvfp4` (SM120 only) | `q_channels`, `k_channels` in nonnegative multiples of 16 or `null`<br>`basis` in {`shared`, `separate`}<br>`visual_weight` in [0, 1]<br>`q_sample_rate`, `k_sample_rate` in (0, 1]<br>`min_sample_rows` ≥ 1 (integer) | DeCo-Attention (`algorithm: deco_attention`). See [`DeCoQuantAttentionConfig` field defaults](#configuration-surface). |
 | `FLASHINFER` | `mxfp8` | `fp8` | — | MXFP8 Q/K |
 | `FLASHINFER` | `nvfp4` | `fp8` | — | NVFP4 Q/K |
 | `FLASHINFER` | `nvfp4` | `nvfp4` | — | NVFP4 Attention |
@@ -86,7 +86,7 @@ After a recipe meets the quality target, benchmark its end-to-end throughput wit
 | `visual_weight` | float in `[0, 1]` | `0.7` | Weight of the visual rows in each Q and K Gram matrix of a tagged sequence; text and audio rows together take the rest. `DeCoQuantAttentionConfig` only. |
 | `q_sample_rate` | float in `(0, 1]` | `1/64` | Fraction of the sequence length that gives the Q Gram sample budget. `DeCoQuantAttentionConfig` only. |
 | `k_sample_rate` | float in `(0, 1]` | `1/64` | Fraction of the sequence length that gives the K Gram sample budget. `DeCoQuantAttentionConfig` only. |
-| `min_sample_rows` | int ≥ 1 or `null` | `1024` | Minimum sample budget per Gram matrix. Set to `null` to use twice the larger compensation channel count, with a minimum of 64. `DeCoQuantAttentionConfig` only. |
+| `min_sample_rows` | int ≥ 1 | `1024` | Minimum sample budget per Gram matrix. `DeCoQuantAttentionConfig` only. |
 | `ignore` | list of strings | `[]` | Attention module paths that keep their native BF16/FP16 dtype at every step. Uses the same patterns as Linear exclusions. Every config. |
 | `ignore_steps` | list of integers ≥ 0 | `[]` | Steps that use the selected backend's native BF16/FP16 attention for every layer. Step 0 is the first denoising step. Every config. |
 

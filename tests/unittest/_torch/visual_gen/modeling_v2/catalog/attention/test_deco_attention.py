@@ -22,7 +22,7 @@ def _relative_error(out: torch.Tensor, ref: torch.Tensor) -> float:
     + [
         pytest.param(
             dict(v_dtype="fp8", tokens=8448, padding=(256, 0), untagged_rate=1 / 256),
-            id="untagged-per-sample-padding-1over256-rank-floor",
+            id="untagged-per-sample-padding-1over256",
         )
     ],
 )
@@ -49,7 +49,7 @@ def test_deco_attention(spec, require_deco_kernels):
         v[~tokens_mask] = float("nan")
         if untagged_rate is not None:
             kwargs.update(
-                q_sample_rate=untagged_rate, k_sample_rate=untagged_rate, min_sample_rows=None
+                q_sample_rate=untagged_rate, k_sample_rate=untagged_rate, min_sample_rows=64
             )
         else:
             tags = torch.zeros(tokens, dtype=torch.long, device="cuda")
@@ -69,7 +69,7 @@ def test_deco_attention(spec, require_deco_kernels):
             assert prepare.call_args.kwargs["grams"] is not None
         else:
             rows = provider.sample_rows(
-                tokens, q.device, tokens=tokens_mask, rate=untagged_rate, prefix=True
+                tokens, q.device, tokens=tokens_mask, rate=untagged_rate, min_rows=64, prefix=True
             )
             torch.testing.assert_close(prepare.call_args.kwargs["rows"], rows)
     assert torch.equal(actual[~tokens_mask], torch.zeros_like(actual[~tokens_mask]))

@@ -108,7 +108,12 @@ def _backend(num_heads: int, recipe: DeCoQuantAttentionConfig) -> DeCoAttention:
 def _kernel_recipe(v_dtype: str = "fp8", **overrides) -> DeCoQuantAttentionConfig:
     """Match the standalone kernel's shared basis and unmasked draw for direct comparisons."""
     rate = 1 / deco_attention.constants.SAMPLE_FRAC
-    settings = dict(basis="shared", q_sample_rate=rate, k_sample_rate=rate, min_sample_rows=None)
+    rank = (overrides["q_channels"], overrides["k_channels"]) if "q_channels" in overrides else None
+    # The kernel's own minimum for the rank: its count for a sequence shorter than one sample.
+    min_rows = deco_attention.sample_count(0, rank)
+    settings = dict(
+        basis="shared", q_sample_rate=rate, k_sample_rate=rate, min_sample_rows=min_rows
+    )
     return DeCoQuantAttentionConfig(v_dtype=v_dtype, **(settings | overrides))
 
 
@@ -745,7 +750,7 @@ def test_deco_sample_rates_and_minimum_set_the_basis_rows(
     _backend(num_heads, deco_recipe()).forward(q, k, v)
     default_rows = kernel_inputs[-1][0]
     assert isinstance(default_rows, torch.Tensor) and default_rows.shape == (1024,)
-    equal_rates = deco_recipe(q_sample_rate=1 / 32, k_sample_rate=1 / 32, min_sample_rows=None)
+    equal_rates = deco_recipe(q_sample_rate=1 / 32, k_sample_rate=1 / 32, min_sample_rows=64)
     _backend(num_heads, equal_rates).forward(q, k, v)
     equal_rows = kernel_inputs[-1][0]
     assert isinstance(equal_rows, torch.Tensor) and equal_rows.shape == (seq_len // 32,)

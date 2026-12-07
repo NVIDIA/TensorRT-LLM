@@ -230,9 +230,7 @@ class DeCoAttention(AttentionBackend):
         assert kernels is not None
         config = self.quant_attention_config
         seq_len = q.shape[1]
-        min_rows = config.min_sample_rows
-        if min_rows is not None:
-            min_rows = min(min_rows, seq_len)
+        min_rows = min(config.min_sample_rows, seq_len)
         q_budget, k_budget = (
             min(seq_len, kernels.sample_count(seq_len, self._rank, rate, min_rows))
             for rate in (config.q_sample_rate, config.k_sample_rate)

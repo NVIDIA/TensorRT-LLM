@@ -348,16 +348,14 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
             "sample budget. In tagged sequences the budget applies to visual rows."
         ),
     )
-    min_sample_rows: Optional[int] = Field(
+    min_sample_rows: int = Field(
         1024,
         ge=1,
         strict=True,
         status="prototype",
         description=(
             "Minimum sample budget per Gram matrix. Tagged sequences use at most the available "
-            "valid visual rows. Untagged draws may repeat rows from a short valid prefix. "
-            "Defaults to 1024. Set to null to use twice the larger compensation channel count, "
-            "with a minimum of 64."
+            "valid visual rows. Untagged draws may repeat rows from a short valid prefix."
         ),
     )
 

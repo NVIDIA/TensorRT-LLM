@@ -116,15 +116,14 @@ def _basis_inputs(
     visual_weight: float,
     q_sample_rate: float,
     k_sample_rate: float,
-    min_sample_rows: int | None,
+    min_sample_rows: int,
 ) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None, torch.Tensor | None]:
     """Return modality-weighted Grams for tagged inputs or sampled rows for untagged inputs."""
     if rank == (0, 0):
         return None, None
 
     seq_len = q.shape[1]
-    if min_sample_rows is not None:
-        min_sample_rows = min(min_sample_rows, seq_len)
+    min_sample_rows = min(min_sample_rows, seq_len)
     q_budget, k_budget = (
         min(seq_len, kernels.sample_count(seq_len, rank, rate, min_sample_rows))
         for rate in (q_sample_rate, k_sample_rate)
@@ -172,7 +171,7 @@ def _launch(
     visual_weight: float,
     q_sample_rate: float,
     k_sample_rate: float,
-    min_sample_rows: int | None,
+    min_sample_rows: int,
 ) -> torch.Tensor:
     kernels = _kernels()
     # The kernels read contiguous tensors and slices of a fused projection in place.
@@ -268,7 +267,7 @@ class DeCoAttention(OpWrapper):
         visual_weight: float = 0.7,
         q_sample_rate: float = 1 / 64,
         k_sample_rate: float = 1 / 64,
-        min_sample_rows: int | None = 1024,
+        min_sample_rows: int = 1024,
     ) -> torch.Tensor:
         if not q.shape == k.shape == v.shape:
             raise ValueError("DeCo-Attention takes self-attention: q, k and v of one shape.")
@@ -313,7 +312,7 @@ class DeCoAttention(OpWrapper):
         visual_weight: float = 0.7,
         q_sample_rate: float = 1 / 64,
         k_sample_rate: float = 1 / 64,
-        min_sample_rows: int | None = 1024,
+        min_sample_rows: int = 1024,
     ) -> torch.Tensor:
         tokens = None
         if key_padding_mask is not None:
@@ -347,7 +346,7 @@ class DeCoAttention(OpWrapper):
         visual_weight: float = 0.7,
         q_sample_rate: float = 1 / 64,
         k_sample_rate: float = 1 / 64,
-        min_sample_rows: int | None = 1024,
+        min_sample_rows: int = 1024,
     ) -> None:
         assert q.ndim == 4 and q.shape == k.shape == v.shape
         if deco_attention_ineligible_reason(q, k, v) is None:

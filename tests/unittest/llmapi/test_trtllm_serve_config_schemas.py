@@ -754,7 +754,7 @@ _DECO_FIELD_CASES = [
     ({"visual_weight": 1.1}, False),
     ({"visual_weight": None}, False),
     ({"basis": None}, False),
-    ({"min_sample_rows": None}, True),
+    ({"min_sample_rows": None}, False),
     ({"v_dtype": None}, False),
     ({"v_dtype": "fp8", "min_sample_rows": 64}, True),
     ({"v_dtype": "auto"}, False),

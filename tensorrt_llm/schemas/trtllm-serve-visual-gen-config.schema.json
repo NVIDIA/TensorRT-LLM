@@ -454,19 +454,12 @@
           "type": "number"
         },
         "min_sample_rows": {
-          "anyOf": [
-            {
-              "minimum": 1,
-              "type": "integer"
-            },
-            {
-              "type": "null"
-            }
-          ],
           "default": 1024,
-          "description": "Minimum sample budget per Gram matrix. Tagged sequences use at most the available valid visual rows. Untagged draws may repeat rows from a short valid prefix. Defaults to 1024. Set to null to use twice the larger compensation channel count, with a minimum of 64.",
+          "description": "Minimum sample budget per Gram matrix. Tagged sequences use at most the available valid visual rows. Untagged draws may repeat rows from a short valid prefix.",
+          "minimum": 1,
           "status": "prototype",
-          "title": "Min Sample Rows"
+          "title": "Min Sample Rows",
+          "type": "integer"
         },
         "q_channels": {
           "anyOf": [

@@ -507,7 +507,6 @@ class TestAttentionConfigQuantValidation:
         "recipe",
         [
             pytest.param({}, id="defaults"),
-            pytest.param(dict(min_sample_rows=None), id="unset_floor"),
             pytest.param(
                 dict(
                     v_dtype="nvfp4",
