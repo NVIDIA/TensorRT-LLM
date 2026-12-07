@@ -26,6 +26,8 @@ from typing import TYPE_CHECKING, Dict, Optional, Tuple
 import torch
 from torch import Tensor
 
+from tensorrt_llm.logger import logger
+
 if TYPE_CHECKING:
     from flashinfer.prims_ts.gemm import PrimsTsGemmConfig
 
@@ -37,6 +39,11 @@ _M_BUCKETS = (1024, 8192, 10240, 32768, 40960)
 # (operand_format, epilogue, K, N) -> {M bucket: (cluster, tmem_overlap, ab_stages,
 # epilogue_warps, use_tma_store)}, registered by the models that tuned them.
 _TACTICS: Dict[Tuple[str, str, int, int], Dict[int, Tuple[int, bool, int, int, bool]]] = {}
+# Whether this process has tuned or loaded FP8 tactics. Only ever set, so FlashInfer's generic
+# tile never replaces a pinned one before there is something tuned to replace it with.
+_tactics_ready = False
+# Whether an FP8 GEMM kept its pinned tile because autotuning was on but nothing was ready.
+_kept_pinned = False
 
 
 def device_supported(device: torch.device) -> bool:
@@ -140,12 +147,16 @@ def config_for(
 ) -> Optional["PrimsTsGemmConfig"]:
     """Tile configuration for an [m, k] x [n, k] GEMM on ``device``, keyed by its M bucket.
 
-    None under ``autotune_enabled()``, for FlashInfer's autotuner to pick, except for the NVFP4
-    Q/K/V planes: the tuner's configs write packed Q|K|V.
+    None under ``autotune_enabled()`` once this process has tuned or loaded tactics, for
+    FlashInfer's autotuner to pick, except for the NVFP4 Q/K/V planes: the tuner's configs write
+    packed Q|K|V.
     """
+    global _kept_pinned
     planes = epilogue == "qkv_qknorm_rope" and operand_format == "nvfp4_e2m1"
     if autotune_enabled() and not planes:
-        return None
+        if _tactics_ready:
+            return None
+        _kept_pinned = True
     major, minor = torch.cuda.get_device_capability(device)
     return _gemm_config(
         major * 10 + minor, operand_format, epilogue, m_bucket(m), k, n, head_dim, qkv_scale
@@ -165,16 +176,36 @@ def autotune_context(
     ``tune`` profiles uncached shapes and saves the winners to one file per GPU name under
     ``TRTLLM_FLUX3_PRIMS_TS_CACHE_DIR``; ``load`` reads that file first; otherwise tuned tactics
     are only looked up. M rounds up to the tactic-table buckets, or to the comma-separated
-    ``TRTLLM_FLUX3_PRIMS_TS_TUNING_BUCKETS``.
+    ``TRTLLM_FLUX3_PRIMS_TS_TUNING_BUCKETS``. The FP8 GEMMs keep their pinned tiles until a
+    ``tune`` context or a ``load`` that FlashInfer accepts.
     """
+    global _tactics_ready
     if not autotune_enabled():
         return nullcontext()
     from flashinfer import autotune
+    from flashinfer.autotuner import AutoTuner
 
     raw = os.environ.get("TRTLLM_FLUX3_PRIMS_TS_TUNING_BUCKETS")
     buckets = tuple(sorted({int(b) for b in raw.split(",")})) if raw else _M_BUCKETS
     cache = str(_autotune_cache(device)) if tune or load else None
+    if tune:
+        _tactics_ready = True
+    elif load and os.path.isfile(cache):
+        # autotune() loads the file again but drops the verdict; a stale file loads nothing.
+        _tactics_ready = AutoTuner.get().load_configs(cache) or _tactics_ready
     return autotune(tune, cache=cache, tuning_buckets=buckets, round_up=True)
+
+
+def warn_if_untuned(device: torch.device) -> None:
+    """Warn once when fused FP8 GEMMs ran on pinned tiles because no tactics were ready."""
+    if _kept_pinned and not _tactics_ready:
+        logger.warning_once(
+            "TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE=1, but this process has no Prims-TS tactics, so the "
+            "fused FP8 GEMMs keep their pinned tiles. Warmup tunes them on rank 0 (with "
+            f"torch_compile_config.enable_autotune) into {_autotune_cache(device)}, which every "
+            "rank then loads; delete a file FlashInfer reports as from a different environment.",
+            key="flux3_prims_ts_untuned",
+        )
 
 
 def _autotune_cache(device: torch.device) -> Path:

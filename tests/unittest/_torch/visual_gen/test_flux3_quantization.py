@@ -1131,9 +1131,12 @@ def test_fused_blocks_compile_once(tmp_path, monkeypatch, variant):
 
 @pytest.mark.cpu_only
 def test_prims_ts_autotune_is_opt_in(monkeypatch):
-    """Pinned tiles by default; TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE=1 leaves the FP8 tiles to FlashInfer."""
+    """Pinned tiles by default; TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE=1 leaves the FP8 tiles to FlashInfer
+    once this process has tuned or loaded tactics, and keeps the pinned ones until then."""
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
     monkeypatch.delenv("TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE", raising=False)
+    monkeypatch.setattr(prims_ts.common, "_tactics_ready", False)
+    monkeypatch.setattr(prims_ts.common, "_kept_pinned", False)
     device = torch.device("cuda")
 
     def configs():
@@ -1153,8 +1156,66 @@ def test_prims_ts_autotune_is_opt_in(monkeypatch):
     assert isinstance(prims_ts.autotune_context(device, tune=True), contextlib.nullcontext)
 
     monkeypatch.setenv("TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE", "1")
+    assert not prims_ts.common._kept_pinned
+    # Nothing tuned or loaded yet: FlashInfer would only have its generic tile.
+    assert configs() == (swiglu, qkv, planes)
+    assert prims_ts.common._kept_pinned
+    monkeypatch.setattr(prims_ts.common, "_tactics_ready", True)
     # FlashInfer's tuned configs write packed Q|K|V, so the NVFP4 planes keep their tile.
     assert configs() == (None, None, planes)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "initial, tune, load, saved, accepted, ready",
+    [
+        pytest.param(False, True, False, False, None, True, id="tune"),
+        pytest.param(False, False, False, True, None, False, id="lookup_only"),
+        pytest.param(False, False, True, False, None, False, id="load_missing_file"),
+        pytest.param(False, False, True, True, False, False, id="load_stale_file"),
+        pytest.param(False, False, True, True, True, True, id="load_current_file"),
+        # Rank 0 keeps the tactics it tuned in memory when FlashInfer rejects the file.
+        pytest.param(True, False, True, True, False, True, id="tuned_then_stale_file"),
+    ],
+)
+def test_prims_ts_tactics_ready_only_after_tune_or_accepted_load(
+    monkeypatch, tmp_path, initial, tune, load, saved, accepted, ready
+):
+    """Only tuning, or a saved file FlashInfer accepts, hands the FP8 tiles to FlashInfer."""
+    import sys
+    import types
+
+    cache = tmp_path / "gemm.json"
+    if saved:
+        cache.write_text("{}")
+    loaded = []
+    tuner = SimpleNamespace(load_configs=lambda path: loaded.append(path) or accepted)
+    # Stand-ins for FlashInfer's autotune() and AutoTuner, so this runs without a GPU.
+    flashinfer = types.ModuleType("flashinfer")
+    flashinfer.autotune = lambda *args, **kwargs: contextlib.nullcontext()
+    autotuner = types.ModuleType("flashinfer.autotuner")
+    autotuner.AutoTuner = SimpleNamespace(get=lambda: tuner)
+    monkeypatch.setitem(sys.modules, "flashinfer", flashinfer)
+    monkeypatch.setitem(sys.modules, "flashinfer.autotuner", autotuner)
+    monkeypatch.setattr(prims_ts.common, "_autotune_cache", lambda device: cache)
+    monkeypatch.setattr(prims_ts.common, "_tactics_ready", initial)
+    monkeypatch.setattr(prims_ts.common, "_kept_pinned", False)
+    warnings = []
+    monkeypatch.setattr(
+        prims_ts.common.logger, "warning_once", lambda *args, **kwargs: warnings.append(args)
+    )
+    monkeypatch.setenv("TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE", "1")
+    device = torch.device("cuda")
+    with prims_ts.autotune_context(device, tune=tune, load=load):
+        pass
+    assert prims_ts.common._tactics_ready == ready
+    assert loaded == ([str(cache)] if load and saved else [])
+    # A real request warns only when fused FP8 GEMMs ran on the pinned tiles.
+    prims_ts.warn_if_untuned(device)
+    assert warnings == []
+    monkeypatch.setattr(prims_ts.common, "_kept_pinned", True)
+    prims_ts.warn_if_untuned(device)
+    assert len(warnings) == (not ready)
 
 
 @pytest.mark.cpu_only
@@ -1219,6 +1280,7 @@ def test_prims_ts_autotune_tunes_fp8r_blocks_and_tracks_trtllm(tmp_path, monkeyp
     cache = tmp_path / "cache"
     monkeypatch.setenv("TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE", "1")
     monkeypatch.setenv("TRTLLM_FLUX3_PRIMS_TS_CACHE_DIR", str(cache))
+    monkeypatch.setattr(prims_ts.common, "_tactics_ready", False)
     # One bucket above the 96 test tokens and two candidates per GEMM keep compiles few.
     monkeypatch.setenv("TRTLLM_FLUX3_PRIMS_TS_TUNING_BUCKETS", "128")
     candidates = PrimsTsGemmRunner.get_valid_tactics
@@ -1249,10 +1311,12 @@ def test_prims_ts_autotune_tunes_fp8r_blocks_and_tracks_trtllm(tmp_path, monkeyp
         with prims_ts.autotune_context(hidden.device, tune=True):
             fused()
         choices.clear()
-        # FlashInfer looks up in-memory winners before the file; drop them so the tactics
-        # can only come from the saved file.
+        # FlashInfer looks up in-memory winners before the file; drop them and the tuning
+        # pass's flag so the tactics, and the handoff to FlashInfer, can only come from the file.
         tuner.clear_cache()
+        monkeypatch.setattr(prims_ts.common, "_tactics_ready", False)
         with prims_ts.autotune_context(hidden.device, load=True):
+            assert prims_ts.common._tactics_ready
             actual = assert_cuda_graph_replays(fused)
         attended = trtllm_block.attn.attend(hidden, rope)
         mlp = trtllm_block.ff(hidden.reshape(-1, hidden.shape[-1])).reshape_as(hidden)

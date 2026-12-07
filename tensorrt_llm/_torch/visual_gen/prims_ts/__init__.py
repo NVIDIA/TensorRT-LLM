@@ -24,6 +24,7 @@ from .common import (
     nvfp4_qkv_available,
     register_tactics,
     token_positions,
+    warn_if_untuned,
 )
 from .fp8 import fp8_gemm_eligible, quantize_per_token
 
@@ -39,4 +40,5 @@ __all__ = [
     "quantize_per_token",
     "register_tactics",
     "token_positions",
+    "warn_if_untuned",
 ]

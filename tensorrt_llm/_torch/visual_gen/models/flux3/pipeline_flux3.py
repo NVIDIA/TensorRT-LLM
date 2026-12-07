@@ -806,6 +806,9 @@ class Flux3Pipeline(BasePipeline):
                 guidance_scale,
                 cfg_parallel,
             )
+        if not self._is_warmup:
+            # Warmup tunes or loads the tactics; checked after the GEMMs ran.
+            prims_ts.warn_if_untuned(self.device)
         timer.mark_post_start()
         crop = references.crop if references is not None else None
         output = self.decode_latents(latents, lambda x: self._decode(x, height, width, crop))
