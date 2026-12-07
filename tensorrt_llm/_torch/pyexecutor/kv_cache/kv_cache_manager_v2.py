@@ -10579,13 +10579,7 @@ class KVCacheManagerV2(BaseResourceManager):
             custom_priority_callback=self._context_priority_callback(req),
         )
 
-<<<<<<< HEAD
-    def claim_context_ahead(
-        self, requests: Sequence[LlmRequest], *, submit: bool = True
-    ) -> int:
-=======
     def claim_context_ahead(self, requests: Sequence[LlmRequest], *, submit: bool = True) -> int:
->>>>>>> prfix/22995
         """Queue claims for waiting first context chunks on the host helper, in order, while
         fewer than the claim limit are parked. Each claim creates and resumes the request's cache
         (its reused prefix included) on the helper's stream; `_create_kv_cache` adopts it when the
