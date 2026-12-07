@@ -103,15 +103,12 @@ def _sampled_token(rowsb, n_rows, sample, batch, S, lens):
         r = Int32(load_invariant(Uint32, rowsb + Int64(sample) * Int64(4)))
         tok = cutlass.max(cutlass.min(r, S - 1), Int32(0))
     else:
-        # with lengths: the row of the batch element, mapped into its valid prefix or kept below its end
+        # with lengths: the row of the batch element, kept below the end of its valid prefix
         if cutlass.const_expr(lens[1]):
             sample = batch * n_rows + sample
         r = Int32(load_invariant(Uint32, rowsb + Int64(sample) * Int64(4)))
         n = valid_len(lens[0], batch, S)
-        if cutlass.const_expr(lens[2]):
-            tok = Int32((Int64(r) * Int64(n)) // Int64(S))
-        else:
-            tok = cutlass.max(cutlass.min(r, n - 1), Int32(0))
+        tok = cutlass.max(cutlass.min(r, n - 1), Int32(0))
     return Uint32(tok)
 
 
@@ -199,10 +196,9 @@ def _gram(
     * rows_q (NQ rows) gives the tokens of Gq; rows_k (the global address of NK rows) those of Gk, or None: the
       tokens of rows_q.
     * All 288 threads participate (eight warps stage, four read TMEM rows); the step's last barrier publishes VH.
-    * lens: None, or (the global address of the valid prefix lengths, rows per sample, mapped rows). With rows per
-      sample a row argument is [B, rows] and the batch element uses its own row; a row r of a batch element of n valid
-      tokens stands for token floor(r n / S) with mapped rows and for token min(r, n - 1) otherwise (token 0 when n
-      is 0).
+    * lens: None, or (the global address of the valid prefix lengths, rows per sample). With rows per sample a row
+      argument is [B, rows] and the batch element uses its own row; a row r of a batch element of n valid tokens
+      stands for token min(r, n - 1) (token 0 when n is 0).
     """
     sRed = st.sRed
     if st.tidx == 0:
@@ -1635,15 +1631,14 @@ def eig_kernel(
 ):
     """Run the eigensolver CTA (_eig_body) of DIRECTIONS directions.
 
-    * ROWS_MODE: None for a call whose batch elements are all full (lens is not read); else (rows per sample, mapped
-      rows) for valid prefix lengths, int32 [B] at the address lens: a row argument is [B, rows] or [rows], and
-      with mapped rows _gram maps them from the padded sequence into each valid prefix.
+    * ROWS_MODE: None for a call whose batch elements are all full (lens is not read); else whether the row arguments
+      are per sample, [B, rows], for valid prefix lengths, int32 [B] at the address lens.
     * TWO_ROW_SETS: Gk takes the NK rows at the address rows_k; without it the rows of rows_q (rows_k and NK are
       not read).
     * SEPARATE: the grid holds two CTAs per (batch, head) and gram_weight is not read.
     * GRAMS: rows_q carries the two input Gram matrices and the CTA skips sampled-row accumulation.
     """
-    lens_arg = (lens, ROWS_MODE[0], ROWS_MODE[1]) if ROWS_MODE else None
+    lens_arg = (lens, ROWS_MODE) if ROWS_MODE is not None else None
     _eig_body(
         qtens,
         ktens,

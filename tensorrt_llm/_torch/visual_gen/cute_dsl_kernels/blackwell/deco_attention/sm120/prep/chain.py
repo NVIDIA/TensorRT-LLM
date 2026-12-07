@@ -381,9 +381,9 @@ def run(
         grids.nv_items,
         grids.nv_cta,
         grids.nenc_cta,
-        # the rows mode of the eigensolver, once per operand (q in bits 0..1, k in bits 2..3): 0 the mapped
-        # default draw, 1 the caller's shared rows, 2 its rows per element
-        0 if comp.map_rows or neig == 0 or with_grams else rows[0].dim() | rows[1].dim() << 2,
+        # the rows mode of the eigensolver, once per operand (q in bits 0..1, k in bits 2..3): 1 the caller's shared
+        # rows, 2 its rows per element; 0 where no rows are read
+        0 if neig == 0 or with_grams else rows[0].dim() | rows[1].dim() << 2,
         # weight_q and weight_k of one problem per (batch, head): 1 and 1 at gram_weight 0.5 (the two problems of
         # bases "separate" each take one Gram matrix alone)
         2.0 * comp.gram_weight,

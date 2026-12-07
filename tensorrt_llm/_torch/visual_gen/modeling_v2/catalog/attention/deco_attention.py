@@ -125,7 +125,7 @@ def _basis_inputs(
     seq_len = q.shape[1]
     min_sample_rows = min(min_sample_rows, seq_len)
     q_budget, k_budget = (
-        min(seq_len, kernels.sample_count(seq_len, rank, rate, min_sample_rows))
+        min(seq_len, kernels.sample_count(seq_len, rate, min_sample_rows))
         for rate in (q_sample_rate, k_sample_rate)
     )
     if token_tags is not None:
@@ -144,7 +144,6 @@ def _basis_inputs(
         return kernels.sample_rows(
             seq_len,
             q.device,
-            rank=rank,
             tokens=key_padding_mask,
             rate=rate,
             min_rows=min_sample_rows,

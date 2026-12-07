@@ -147,9 +147,8 @@ def _make_host(config: tuple) -> Callable:
           are not read (rank (0, 0)), and the rows and the Gram weight are not read.
         - two_row_sets: the Gram matrix of K takes the NK rows at the address rows_k (else both take rows_q).
         - rows_mode: None for a call whose batch elements are all full (the host function's lens is not read);
-          otherwise lens is the address of the valid prefix lengths [B], and rows_mode is (rows per sample, mapped
-          rows): the row arguments are [B, rows] or [rows], and the eigensolver maps them into each valid prefix
-          (the default draw) or takes them as given.
+          otherwise lens is the address of the valid prefix lengths [B], and rows_mode says whether the row arguments
+          are per sample, [B, rows]: the eigensolver takes them as given.
         - pdl: the launches of the chain follow each other as programmatic dependents.
         - grams: rows_q carries both FP32 Gram matrices for the eigensolver.
     * The score prescale log2(e) / sqrt(128) is folded into Q' (QPRE), so the multiplier of the raw scores in log2
@@ -280,7 +279,7 @@ def run(
     dev = q.device
     nsm = num_sms(dev)
     BH = B * H
-    rank, bases, gram_weight, rows_q, rows_k, map_rows, caller_basis, grams = comp
+    rank, bases, gram_weight, rows_q, rows_k, caller_basis, grams = comp
     separate = bases == "separate"
     compensated = rank != (0, 0)
     eig = compensated and caller_basis is None
@@ -297,7 +296,7 @@ def run(
         rows_q = rows_k = grams
     two_row_sets = rows_k is not rows_q
     nk, rows_k_addr = (rows_k.shape[-1], rows_k.data_ptr()) if two_row_sets else (0, 0)
-    rows_mode = None if lens is None else (eig and rows_q.dim() == 2, eig and map_rows)
+    rows_mode = None if lens is None else eig and rows_q.dim() == 2
     # The V scan runs beside the eigensolver CTAs, V_CTAS_PER_SM per SM. A pass of at most V_SMALL_PASS_BYTES per
     # free SM is launched on the SMs that the eigensolver launch leaves free (at least V_SMALL_PASS_MIN_SMS, at most
     # the device's); a larger one on every SM.

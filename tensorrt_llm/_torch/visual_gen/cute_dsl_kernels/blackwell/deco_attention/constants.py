@@ -21,10 +21,6 @@ import math
 VALIDATED_DSL_VERSIONS = ("4.8.0", "4.8.1")
 # The alignment the launches assume of their pointers: of the address of a workspace and of every buffer offset in it
 ALIGN = 256
-# The default draw of the rows of a compensation basis takes one token in SAMPLE_FRAC, and at least twice the
-# channels of the larger compensation term (never fewer than MIN_SAMPLE_ROWS)
-SAMPLE_FRAC = 256
-MIN_SAMPLE_ROWS = 64
 # A Gram matrix of the rows of a compensation basis whose trace is below this counts as zero, like the one of zero
 # rows: the squares of its tokens are too close to the smallest FP32 to hold its directions
 MIN_GRAM_TRACE = 2.0**-100
