@@ -761,14 +761,86 @@ def test_prims_ts_generation_main_values_independent_of_tile_rows(
 
 
 @skip_prims_ts_unsupported
+@pytest.mark.parametrize(("exponent", "value"), [(-2, 256.0), (2, 2048.0)])
+@torch.inference_mode()
+def test_prims_ts_generation_main_values_across_direct_decode_rows(
+    exponent: int, value: float, swa_fp8_storage_exponent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At a non-unit swa_fp8 storage scale a request attends the same MAIN values in a 16-row
+    generation step, the most rows the direct decode takes at a unit scale, and in a 17-row one.
+
+    Request 0 weights one MAIN row of ``value``s, which the packed kernels saturate in the SWA
+    rows' domain at ``448 * 2**e`` and the direct decode, keeping MAIN in BF16, would not.
+    """
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import direct_decode
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+
+    swa_fp8_storage_exponent(exponent)
+    heads, rows = 16, direct_decode.MAX_ROWS
+    attn = _backend(heads, compute_backend="prims_ts", kv_cache_dtype="fp8")
+    sink = torch.linspace(-1.0, 1.0, heads, device="cuda")
+    direct = []
+    forward_direct = CSA2TrtllmAttention._forward_direct
+
+    def record(self, *args, **kwargs):
+        direct.append(args[1].num_tokens)
+        return forward_direct(self, *args, **kwargs)
+
+    monkeypatch.setattr(CSA2TrtllmAttention, "_forward_direct", record)
+
+    def step(count: int, seed: int) -> tuple[torch.Tensor, ...]:
+        torch.manual_seed(seed)
+        return (
+            torch.randn(count, heads, 512, device="cuda", dtype=torch.bfloat16),
+            torch.randn(count, 128, 512, device="cuda", dtype=torch.bfloat16),
+            torch.randn(count, 512, 512, device="cuda", dtype=torch.bfloat16),
+            torch.ones(count, 128, device="cuda", dtype=torch.bool),
+            torch.ones(count, 512, device="cuda", dtype=torch.bool),
+        )
+
+    direct_step, packed_step = step(rows, 531), step(rows + 1, 532)
+    for packed, alone in zip(packed_step, direct_step):
+        packed[0].copy_(alone[0])
+    # Request 0's Q reads only those 16 channels, so that MAIN row dominates its softmax.
+    for q, _, main, _, _ in (direct_step, packed_step):
+        main[0, 5, :16] = value
+        q[0] = 0.0
+        q[0, :, :16] = 0.25
+
+    def request_zero(inputs: tuple[torch.Tensor, ...]) -> torch.Tensor:
+        q, swa, main, swa_valid, main_valid = inputs
+        args = _inputs(
+            q, swa, main, swa_valid, main_valid, sink, swa_cache_format=attn.swa_cache_format
+        )
+        metadata = CSA2TrtllmMetadata.for_query_tile(q, 512, kv_input_mode="packed")
+        # The backend's one decision point, which asks direct_decode_serves as the module does.
+        if attn.direct_decode_applies(q.flatten(1), metadata, args):
+            out = attn.forward(q.flatten(1), None, None, metadata, forward_args=args)
+        else:
+            out = _helper_forward(attn, q.flatten(1), metadata, args)
+        return out.view(q.shape[0], heads, 512)[0].float()
+
+    expected = request_zero(packed_step)
+    saturated = torch.full_like(expected[:, :16], 448.0 * 2.0**exponent)
+    torch.testing.assert_close(expected[:, :16], saturated, atol=0, rtol=2e-2)
+    torch.testing.assert_close(request_zero(direct_step), expected, atol=5e-2, rtol=2e-2)
+    assert direct == []
+    # At a unit scale the 16-row step takes the direct decode.
+    swa_fp8_storage_exponent(0)
+    request_zero(direct_step)
+    assert direct == [rows]
+
+
+@skip_prims_ts_unsupported
 @torch.inference_mode()
 def test_prims_ts_large_plan_query_counts_once_in_workspace(
-    q_fp8_exponent, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A plan of more rows than its arena's E4M3 Q holds rounds a BF16 Q into an E4M3 Q of its
     own on its first run. The metadata's workspace bytes count that Q once and a rerun of the
-    plan adds nothing. The reservation charges one such Q at a non-unit Q scale, at which
-    context tiles round their BF16 Q."""
+    plan adds nothing. The startup reservation charges exactly that Q, here at the default unit
+    Q scale, at which a prefill whose Q projection is not fused also hands PrimTS BF16 Q."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import _prims_ts_packed
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import prims_ts as prims_ts_module
     from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
@@ -802,16 +874,12 @@ def test_prims_ts_large_plan_query_counts_once_in_workspace(
     assert metadata.get_workspace_bytes() == counted
     torch.testing.assert_close(again, first, atol=0, rtol=0)
 
-    def reservations() -> tuple[int, int]:
-        reserve = prims_ts_module.workspace_reservation_bytes
-        return reserve(q.device, heads, 128, count), reserve(q.device, heads, 128, count - 1)
-
-    q_fp8_exponent(0)
-    unit = reservations()
-    q_fp8_exponent(-1)
-    scaled = reservations()
-    assert scaled[0] - unit[0] == own.numel()
-    assert scaled[1] == unit[1]
+    assert prims_ts_module._own_query_bytes(heads, count) == own.untyped_storage().nbytes()
+    assert prims_ts_module._own_query_bytes(heads, count - 1) == 0
+    reserved = prims_ts_module.workspace_reservation_bytes(q.device, heads, 128, count)
+    monkeypatch.setattr(prims_ts_module, "_own_query_bytes", lambda heads, queries: 0)
+    unreserved = prims_ts_module.workspace_reservation_bytes(q.device, heads, 128, count)
+    assert reserved - unreserved == own.untyped_storage().nbytes()
 
 
 @skip_prims_ts_unsupported
@@ -3240,6 +3308,38 @@ def test_prims_ts_direct_decode_serves_every_layer_mode(
     assert not CSA2TrtllmAttention.direct_decode_serves(
         attn, direct_decode.MAX_ROWS + 1, 0, 512, torch.device("cpu")
     )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("exponent", [-2, 0, 2])
+def test_prims_ts_direct_decode_needs_unit_swa_storage_scale(
+    monkeypatch: pytest.MonkeyPatch, exponent: int, swa_fp8_storage_exponent
+) -> None:
+    """PrimTS takes the direct decode, which keeps MAIN in BF16, over swa_fp8 rows only at a unit
+    storage scale; over scaled swa records, and for native FP8 staging, the scale is no matter."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import direct_decode
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
+
+    monkeypatch.setattr(direct_decode, "direct_decode_device_supported", lambda device: True)
+    swa_fp8_storage_exponent(exponent)
+
+    def serves(compute_backend: str, native_fp8: bool, swa_cache_format: str) -> bool:
+        attn = SimpleNamespace(
+            compute_backend=compute_backend,
+            native_fp8=native_fp8,
+            swa_cache_format=swa_cache_format,
+            sparse_params=CSA2Params(use_packed_sparse_attention=False),
+            num_heads=16,
+        )
+        return CSA2TrtllmAttention.direct_decode_serves(
+            attn, direct_decode.MAX_ROWS, 0, 512, torch.device("cpu")
+        )
+
+    assert serves("prims_ts", False, "swa_fp8") is (exponent == 0)
+    assert serves("prims_ts", False, "swa")
+    assert serves("trtllm", True, "swa")
 
 
 @skip_pre_blackwell

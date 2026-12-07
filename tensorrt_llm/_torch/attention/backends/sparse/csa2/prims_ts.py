@@ -97,9 +97,9 @@ def workspace_reservation_bytes(
     All wrapper Q8/reduction/LSE/dummy storage is carved from the byte
     workspace (Q8 only for plans of up to ``_Q8_ARENA_ROWS`` rows). Plans own no
     additional defaults or cache tensors, except that a plan of more rows than that
-    rounds a BF16 Q into an E4M3 Q of its own: context tiles take BF16 Q at a non-unit
-    Q scale (``q_fp8_scale_exponent``), so then one such Q of ``queries`` rows is
-    reserved. Compact
+    rounds a BF16 Q into an E4M3 Q of its own (``_own_query_bytes``). A context tile takes
+    BF16 Q at a non-unit Q scale, and at a unit one wherever its forward does not run the
+    fused Q projection, so one such Q of ``queries`` rows is always reserved. Compact
     metadata is the only separate allocation, plus, for widths with MAIN rows,
     the reserved storage of the device's decoded context MAIN bank and its
     one-byte row marks (a phase that owns more MAIN rows grows them past the
@@ -119,19 +119,20 @@ def workspace_reservation_bytes(
             )
             bank += 2 * 4 * selections
             bank += 8 * (min(main_pool_rows, main_record_owners_reserved_rows()) + 1)
-    from ._prims_ts_packed import _Q8_ARENA_ROWS
-
-    own_query = (
-        queries * heads * _HEAD_DIM
-        if queries > _Q8_ARENA_ROWS and q_fp8_scale_exponent() != 0
-        else 0
-    )
     return (
         _workspace_capacity(device, heads, width, queries)
         + 4 * queries * (width + 2)
         + bank
-        + own_query
+        + _own_query_bytes(heads, queries)
     )
+
+
+def _own_query_bytes(heads: int, queries: int) -> int:
+    """Bytes of the E4M3 Q of its own that a plan of ``queries`` rows makes for a BF16 Q:
+    none up to ``_Q8_ARENA_ROWS`` rows, whose Q the arena holds."""
+    from ._prims_ts_packed import _Q8_ARENA_ROWS
+
+    return queries * heads * _HEAD_DIM if queries > _Q8_ARENA_ROWS else 0
 
 
 def _selection_bank_rows(metadata: CSA2TrtllmMetadata) -> int:
