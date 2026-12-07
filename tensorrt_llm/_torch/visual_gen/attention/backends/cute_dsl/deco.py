@@ -214,11 +214,22 @@ class DeCoAttention(AttentionBackend):
         ).transpose(1, 2)
         return out if padded is None else out.masked_fill(padded, 0)
 
-    def _sample_budgets(self, seq_len: int) -> tuple[int, int, int | None]:
-        """Return the Q and K sample budgets and the minimum of sampled rows of a sequence."""
+    def _basis_inputs(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        token_tags: torch.Tensor | None,
+        mask: torch.Tensor | None,
+        valid_lengths: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None, torch.Tensor | None]:
+        """Return modality-weighted Grams for tagged inputs or sampled rows for untagged inputs."""
+        if self._rank == (0, 0):
+            return None, None
+
         kernels = deco_attention
         assert kernels is not None
         config = self.quant_attention_config
+        seq_len = q.shape[1]
         min_rows = config.min_sample_rows
         if min_rows is not None:
             min_rows = min(min_rows, seq_len)
@@ -226,45 +237,24 @@ class DeCoAttention(AttentionBackend):
             min(seq_len, kernels.sample_count(seq_len, self._rank, rate, min_rows))
             for rate in (config.q_sample_rate, config.k_sample_rate)
         )
-        return q_budget, k_budget, min_rows
-
-    def _tagged_grams(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        token_tags: torch.Tensor,
-        valid_lengths: torch.Tensor | None,
-    ) -> torch.Tensor:
-        """Return the modality-weighted Q/K Grams of a tagged sequence."""
-        kernels = deco_attention
-        assert kernels is not None
-        seq_len = q.shape[1]
-        q_budget, k_budget, _ = self._sample_budgets(seq_len)
-        valid = _valid_prefix(valid_lengths, seq_len) if valid_lengths is not None else None
-        return kernels.modality_grams(
-            q,
-            k,
-            token_tags,
-            valid,
-            q_rows=q_budget,
-            k_rows=k_budget,
-            visual_weight=self.quant_attention_config.visual_weight,
-        )
-
-    def _untagged_rows(
-        self, seq_len: int, device: torch.device, mask: torch.Tensor | None
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """Sample untagged rows, sharing one draw when Q and K have the same budget."""
-        kernels = deco_attention
-        assert kernels is not None
-        config = self.quant_attention_config
-        q_budget, k_budget, min_rows = self._sample_budgets(seq_len)
+        if token_tags is not None:
+            valid = _valid_prefix(valid_lengths, seq_len) if valid_lengths is not None else None
+            grams = kernels.modality_grams(
+                q,
+                k,
+                token_tags,
+                valid,
+                q_rows=q_budget,
+                k_rows=k_budget,
+                visual_weight=config.visual_weight,
+            )
+            return None, grams
 
         def draw(rate: float) -> torch.Tensor:
             # The sampler caches draws by the original mask's identity and version.
             return kernels.sample_rows(
                 seq_len,
-                device,
+                q.device,
                 rank=self._rank,
                 tokens=mask,
                 rate=rate,
@@ -273,7 +263,9 @@ class DeCoAttention(AttentionBackend):
             )
 
         rows = draw(config.q_sample_rate)
-        return rows if q_budget == k_budget else (rows, draw(config.k_sample_rate))
+        if q_budget == k_budget:
+            return rows, None
+        return (rows, draw(config.k_sample_rate)), None
 
     @torch.compiler.disable
     def _launch(
@@ -300,12 +292,7 @@ class DeCoAttention(AttentionBackend):
             valid_lengths = key_padding_mask.sum(dim=1, dtype=torch.int32)
 
         q, k, v = map(_as_kernel_input, (q, k, v))
-        rows = grams = None
-        if self._rank != (0, 0):
-            if token_tags is not None:
-                grams = self._tagged_grams(q, k, token_tags, valid_lengths)
-            else:
-                rows = self._untagged_rows(seq_len, q.device, key_padding_mask)
+        rows, grams = self._basis_inputs(q, k, token_tags, key_padding_mask, valid_lengths)
         config = self.quant_attention_config
         with torch.cuda.device(q.device):
             num_bytes = kernels.workspace_size(
