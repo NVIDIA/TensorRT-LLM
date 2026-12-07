@@ -66,16 +66,20 @@ ref. A license failure fails the same job as a pre-commit failure. Keep
 workflow without starting Jenkins. It uses the Blossom actor allowlist and marks
 `blossom-ci` as skipped successfully for the current PR head; the required GHA
 checks still run independently. PRs authored by non-members also require
-`--ok-to-test-commit <full PR head SHA>`. Existing Jenkins runs are not stopped.
+`--ok-to-test-commit <full PR head SHA>`. Existing Jenkins runs are not stopped
+(send `/bot kill` if you want to cancel one); if an in-progress run finishes for
+the same commit, it posts its result comment for reference without overwriting
+the `blossom-ci` status.
 `/bot reuse-pipeline` is also handled entirely by GHA. It uses the latest actual
 CI result comment from `tensorrt-cicd`, requiring both the bot job and its L0
 pipeline to report `SUCCESS`, with no `(Partly Tested)` marker or resource
 maintenance warning that test coverage was reduced. That comment must never
 have been edited; GitHub's `lastEditedAt` metadata is checked before
-reuse. A newer failed, aborted, partial or edited result prevents falling back
-to an older PASS. A successful reuse marks `blossom-ci` successful on the current
-PR head and links to the original result comment; it does not start or stop
-Jenkins jobs. Authorization and reviewed-SHA checks are the same as for skip.
+reuse. A newer failed, aborted, force-killed, partial or edited result prevents
+falling back to an older PASS. A successful reuse marks `blossom-ci` successful
+on the current PR head and links to the original result comment; it does not
+start or stop Jenkins jobs, and an in-progress run for the same commit will not
+overwrite it. Authorization and reviewed-SHA checks are the same as for skip.
 
 ## Test definitions
 

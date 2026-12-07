@@ -69,10 +69,10 @@ jobs:
             "Kill all running builds associated with pull request.\n\n" +
             "### skip\n\n" +
             "`skip --comment COMMENT [--ok-to-test-commit FULL_SHA]`\n\n" +
-            "Skip Jenkins checks for the latest commit without starting a Jenkins job. `--comment \"Reason for skipping build/test\"` is required. GitHub Actions checks run independently. `--ok-to-test-commit FULL_SHA` is required for pull requests from outside the NVIDIA GitHub organization.\n\n" +
+            "Skip Jenkins checks for the latest commit without starting a Jenkins job. `--comment \"Reason for skipping build/test\"` is required. GitHub Actions checks run independently. Existing Jenkins runs are not stopped (send `/bot kill` to cancel one), and an in-progress run for this commit will post its comment for reference without overwriting this status. `--ok-to-test-commit FULL_SHA` is required for pull requests from outside the NVIDIA GitHub organization.\n\n" +
             "### reuse-pipeline\n\n" +
             "`reuse-pipeline [--ok-to-test-commit FULL_SHA]`\n\n" +
-            "Reuse only the latest tensorrt-cicd CI result comment when it reports full SUCCESS and has never been edited. Partial results and older successes behind a newer failure are rejected. No Jenkins job is started; existing Jenkins runs are not stopped. `--ok-to-test-commit FULL_SHA` is required for pull requests from outside the NVIDIA GitHub organization.\n\n" +
+            "Reuse only the latest tensorrt-cicd CI result comment when it reports full SUCCESS and has never been edited. Partial results and older successes behind a newer failure or force-killed build are rejected. No Jenkins job is started; existing Jenkins runs are not stopped (send `/bot kill` to cancel one) and will not overwrite this status on the same commit. `--ok-to-test-commit FULL_SHA` is required for pull requests from outside the NVIDIA GitHub organization.\n\n" +
             "</details>";
 
             await github.rest.issues.createComment({
@@ -84,6 +84,9 @@ jobs:
 
   Bot-command-ci:
     name: Skip or reuse Jenkins checks
+    concurrency:
+      group: bot-command-ci-${{ github.event.issue.number }}
+      cancel-in-progress: false
     if: |
       github.repository == 'NVIDIA/TensorRT-LLM' &&
       github.event.issue.pull_request != null &&
