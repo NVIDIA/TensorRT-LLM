@@ -1281,6 +1281,8 @@ _WARMUP_PLACEMENT = {"start_step": 0, "interval_steps": 4000}
                     "decay": 0.5,
                     "min_round_gain": 0.5,
                     "count_every_steps": 4,
+                    "step_ema": 0.5,
+                    "drift_alpha": 0.4,
                 },
             },
             True,
@@ -1288,6 +1290,9 @@ _WARMUP_PLACEMENT = {"start_step": 0, "interval_steps": 4000}
         ({"num_slots": 288, "warmup_placement": {"interval_steps": 4000}}, False),
         ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "interval_steps": 0}}, False),
         ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "decay": 0}}, False),
+        ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "step_ema": 1.0}}, False),
+        ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "step_ema": -0.1}}, False),
+        ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "drift_alpha": -0.1}}, False),
         (
             {
                 "num_slots": 288,

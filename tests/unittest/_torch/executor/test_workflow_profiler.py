@@ -796,6 +796,7 @@ def test_eager_model_physical_rows_are_not_generation_requests(
         _model_caller=lambda **kwargs: kwargs["input_ids"],
         _eager_workspace_reclaimer=None,
         _moe_workspace_reclaimer=None,
+        _inputs=SimpleNamespace(moe_graph_padding=None),
     )
     with (
         execution_trace_observer(tmp_path / "model.json") as observer,

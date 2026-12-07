@@ -14,12 +14,15 @@ bitwise the one-copy identity placement's; after the last one the counters stop.
 """
 
 import functools
+import math
 import pickle
 import sys
+import weakref
 from types import SimpleNamespace
 from typing import Optional
 
 import cloudpickle
+import numpy as np
 import pytest
 import torch
 from _torch.moe.moe_test_utils import count_separate_staging
@@ -31,6 +34,7 @@ from transformers import PretrainedConfig
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.moe.fused_moe import SwigluActivation, create_moe
 from tensorrt_llm._torch.moe.fused_moe import moe_warmup_placement as mwp
+from tensorrt_llm._torch.moe.fused_moe.interface import MoE
 from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
     MoeLoadBalancer,
     MoeLoadBalancerIterContext,
@@ -75,7 +79,7 @@ def _routing(bias: torch.Tensor) -> DeepSeekV4MoeRoutingMethod:
     )
 
 
-def _build(weights, bias, settings, tokens: int, passes):
+def _build(weights, bias, settings, tokens: int, passes, drift_config=None):
     """One layer per (row pass, rows per request, extra slots per rank) of ``passes`` on a static balancer, with a
     warmup placement controller for ``settings``."""
     rank, world_size = mpi_rank(), mpi_world_size()
@@ -110,7 +114,9 @@ def _build(weights, bias, settings, tokens: int, passes):
         max_num_tokens=tokens,
         moe_max_num_tokens=tokens,
     )
-    controller = mwp.WarmupPlacementController(settings, ep_rank=rank, ep_size=world_size)
+    controller = mwp.WarmupPlacementController(
+        settings, ep_rank=rank, ep_size=world_size, drift_config=drift_config
+    )
     balancer = MoeLoadBalancer(
         ep_rank=rank, ep_size=world_size, layer_updates_per_iter=0, warmup_placement=controller
     )
@@ -214,6 +220,9 @@ def _check_live_round(controller, layers, balancer, inputs, reference, graphs, b
         if len(new) > _NUM_EXPERTS:
             cover = mwp.is_replicated_cover(new, _NUM_EXPERTS, spr, world)
             _assert_on_all_ranks(None if cover else f"layer {i}: two copies on one rank")
+        else:
+            bijective = mwp.is_bijective_placement(new, _NUM_EXPERTS)
+            _assert_on_all_ranks(None if bijective else f"layer {i}: placement is not a bijection")
         moved = sum(a != b for a, b in zip(old, new))
         budget = 2 * (int(0.1 * len(new)) // 2)
         _assert_on_all_ranks(
@@ -268,6 +277,11 @@ def _run_placement(gens: int, draft_len: int) -> None:
             decay=0.5,
             max_moved_fraction=0.1,
             min_gain=0.0,
+            step_ema=0.0 if gens == 25 else 0.5,
+            drift_alpha=0.0 if gens == 25 else 0.4,
+        )
+        drift_cfg = mwp.OnlineDriftConfig(
+            step_ema=settings.step_ema, drift_alpha=settings.drift_alpha
         )
         layers, balancer, controller = _build(
             weights,
@@ -275,6 +289,7 @@ def _run_placement(gens: int, draft_len: int) -> None:
             settings,
             tokens,
             passes=(("main", None, 0), ("draft", draft_len, 0), ("main", None, 1)),
+            drift_config=drift_cfg,
         )
         del weights
         default = list(layers[2].initial_global_assignments)
@@ -368,6 +383,272 @@ def _run_placement(gens: int, draft_len: int) -> None:
         _assert_on_all_ranks(
             f"separate count launches: {len(separate_counts)}" if separate_counts else None
         )
+        if gens == 25:
+            _check_controller_lifecycle_contracts(layers[0])
+
+
+def _check_controller_lifecycle_contracts(moe: MoE) -> None:
+    """Exercise production MPI post-decay reduction, fresh-row baseline, alternating-load
+    cadence alignment, collective readaptation reopen/refreeze, zero-baseline reopen, and
+    deadline rebase (including zero remaining steps) on restart."""
+    rank, world = mpi_rank(), mpi_world_size()
+    num_experts, spr = 8, 8 // world
+    device = torch.device("cuda", rank)
+
+    def make_ctrl(
+        settings: MoeWarmupPlacementConfig,
+        drift_cfg: mwp.OnlineDriftConfig,
+        *,
+        movable: bool = False,
+    ) -> mwp.WarmupPlacementController:
+        ctrl = mwp.WarmupPlacementController(
+            settings, ep_rank=rank, ep_size=world, drift_config=drift_cfg
+        )
+        ctrl._finalized = True
+        ctrl._comm = MPI.COMM_WORLD
+        with torch.inference_mode(False):
+            ctrl._hist = torch.zeros((1, num_experts), dtype=torch.int32, device=device)
+            ctrl._flag = torch.zeros(1, dtype=torch.int32, device=device)
+            ctrl._bounds = [torch.full((1,), -1, dtype=torch.int32, device=device)]
+        ctrl.layers = [
+            mwp._Layer(
+                index=0,
+                num_experts=num_experts,
+                top_k=1,
+                slots_per_rank=spr,
+                moe=weakref.ref(moe),
+                balancer=moe.layer_load_balancer,
+                assign=list(range(num_experts)),
+                movable=movable,
+            )
+        ]
+        return ctrl
+
+    # 1. Production _decay_counters keeps exact retained fresh-row baseline and EMA increment sync
+    #    even when every rank's local counter floors to 0 (both EMA/drift disabled and enabled),
+    #    without compounding step_ema with decay; movable=True with min_gain=1e9 exercises _round's
+    #    rank-0 layer_load + predict_drifted_load path without mutating weights.
+    for step_ema, drift_alpha in ((0.0, 0.0), (0.5, 0.4)):
+        s_dec = MoeWarmupPlacementConfig(
+            start_step=0,
+            interval_steps=1,
+            max_migrations=4,
+            min_rows=1,
+            decay=0.5,
+            min_gain=1e9,
+            min_round_gain=1e9,
+            step_ema=step_ema,
+            drift_alpha=drift_alpha,
+        )
+        ctrl = make_ctrl(
+            s_dec,
+            mwp.OnlineDriftConfig(step_ema=step_ema, drift_alpha=drift_alpha),
+            movable=True,
+        )
+        ctrl.on_step(0)
+        ctrl._hist[0, 0] = 1  # 1 pick per rank -> 4 global; each rank floors to 0 at decay=0.5
+        ctrl.on_step(1)  # skipped by min_round_gain=1e9, runs _decay_counters
+        _assert_on_all_ranks(
+            None
+            if ctrl._rows_at_last_round == 0
+            else f"ema={step_ema}: rows_at_last_round={ctrl._rows_at_last_round} != 0"
+        )
+        # One fresh row on rank 0 (expert 1) must register as fresh=1, deliver the full +1 delta
+        # to EMA, and produce a non-trivial prev_prob update for drift extrapolation.
+        if rank == 0:
+            ctrl._hist[0, 1] = 1
+        ctrl.settings = s_dec.model_copy(update={"min_round_gain": 0.0})
+        ctrl.on_step(2)
+        _assert_on_all_ranks(
+            None
+            if ctrl.migrations_done == 1
+            else f"ema={step_ema}: 1 fresh row was deferred after floor decay"
+        )
+        ema_problem = None
+        if step_ema > 0.0 and rank == 0:
+            # Round 1 observed [4, 0, ...] -> committed EMA=[4.0, 0.0, ...], post-decay baseline=0;
+            # round 2 observes [0, 1, ...] -> EMA=[2.0, 1.0, ...] (no decay compounding) and
+            # prev_prob=[2/3, 1/3, ...].
+            expected_e0 = 0.5 * float(world)
+            expected_e1 = 1.0
+            expected_p1 = expected_e1 / (expected_e0 + expected_e1)
+            ema = ctrl._tracker._ema
+            prev_p = ctrl._tracker._prev_prob.get(0)
+            if ema is None:
+                ema_problem = "tracker has no EMA after two rounds"
+            elif not math.isclose(
+                float(ema[0, 0]), expected_e0, rel_tol=0.0, abs_tol=1e-9
+            ) or not math.isclose(float(ema[0, 1]), expected_e1, rel_tol=0.0, abs_tol=1e-9):
+                ema_problem = f"ema=({float(ema[0, 0])}, {float(ema[0, 1])}) != ({expected_e0}, {expected_e1})"
+            elif drift_alpha > 0.0 and (
+                prev_p is None
+                or not math.isclose(float(prev_p[1]), expected_p1, rel_tol=0.0, abs_tol=1e-9)
+            ):
+                ema_problem = (
+                    f"prev_prob[1]={None if prev_p is None else float(prev_p[1])} != {expected_p1}"
+                )
+        _assert_on_all_ranks(ema_problem)
+
+    # 2. Alternating workload under count_every_steps=2 must not trigger false readaptation;
+    #    a true load shift must reopen every rank, reset_schedule must preserve a bounded
+    #    rebased deadline (distinguishing readapt_min_window_steps=8 from 3*interval_steps=6),
+    #    and the controller must refreeze at deadline without a second reopen.
+    def reqs_with_gens(n: int) -> SimpleNamespace:
+        live = [
+            SimpleNamespace(is_dummy=False, max_beam_num_tokens=1100, orig_prompt_len=100)
+            for _ in range(n)
+        ]
+        return SimpleNamespace(context_requests=[], generation_requests=live)
+
+    s_ra = MoeWarmupPlacementConfig(
+        start_step=2,
+        interval_steps=2,
+        max_migrations=1,
+        min_rows=1,
+        count_every_steps=2,
+        deadline_step=6,
+    )
+    d_ra = mwp.OnlineDriftConfig(
+        step_ema=0.0,
+        drift_alpha=0.4,
+        max_readapts=1,
+        readapt_cooldown_steps=4,
+        readapt_check_interval=2,
+        readapt_min_window_steps=8,
+    )
+    ra = make_ctrl(s_ra, d_ra)
+    for step in range(7):
+        ra.on_step(step)
+        if step < 6:
+            ra.set_live_rows(reqs_with_gens(10 if step % 2 == 0 else 100), draft_len=0)
+    _assert_on_all_ranks(None if ra.frozen and ra.active else "expected frozen with readapt active")
+
+    # Unchanged alternating workload past cooldown + checks must stay frozen.
+    for step in range(7, 15):
+        ra.on_step(step)
+        ra.set_live_rows(reqs_with_gens(10 if step % 2 == 0 else 100), draft_len=0)
+    _assert_on_all_ranks(
+        None if ra.frozen and ra._readapt_count == 0 else "spurious readapt on alternating load"
+    )
+
+    # Real 4x load shift on counted steps reopens all ranks together.
+    reopen_step = -1
+    for step in range(15, 21):
+        ra.on_step(step)
+        if ra.frozen:
+            ra.set_live_rows(reqs_with_gens(40 if step % 2 == 0 else 100), draft_len=0)
+        else:
+            reopen_step = step
+            break
+    orig_window = max(d_ra.readapt_min_window_steps, 3 * s_ra.interval_steps)
+    expected_orig_deadline = reopen_step + orig_window
+    _assert_on_all_ranks(
+        None
+        if (
+            not ra.frozen
+            and ra._readapt_count == 1
+            and ra._readapt_deadline == expected_orig_deadline
+        )
+        else "failed to reopen all ranks on real load shift"
+    )
+
+    # Executor restart during open readapt window rebases the remaining unrun steps from
+    # start_step, and a repeated reset before the next step is idempotent even with start_step > 0.
+    expected_rebased_deadline = s_ra.start_step + max(
+        0, expected_orig_deadline - max(s_ra.start_step, reopen_step + 1)
+    )
+    ra.reset_schedule()
+    first_deadline = ra._readapt_deadline
+    ra.reset_schedule()
+    _assert_on_all_ranks(
+        None
+        if (
+            not ra.frozen
+            and first_deadline == expected_rebased_deadline
+            and ra._readapt_deadline == expected_rebased_deadline
+        )
+        else (
+            f"reset_schedule deadline mismatch: first={first_deadline}, "
+            f"second={ra._readapt_deadline}, expected={expected_rebased_deadline}"
+        )
+    )
+    for step in range(expected_rebased_deadline):
+        ra.on_step(step)
+    _assert_on_all_ranks(
+        None
+        if not ra.frozen
+        else f"controller froze early before rebased deadline {expected_rebased_deadline}"
+    )
+    # Reset after the last permitted forward preserves zero remaining steps -> freezes at start_step.
+    ra.reset_schedule()
+    _assert_on_all_ranks(
+        None
+        if (not ra.frozen and ra._readapt_deadline == s_ra.start_step)
+        else f"zero-remaining reset deadline={ra._readapt_deadline} != {s_ra.start_step}"
+    )
+    for step in range(s_ra.start_step):
+        ra.on_step(step)
+    _assert_on_all_ranks(None if not ra.frozen else "froze before restarted start_step")
+    ra.on_step(s_ra.start_step)
+    _assert_on_all_ranks(
+        None
+        if (ra.frozen and not ra.active)
+        else "controller did not refreeze at start_step or stayed active past max_readapts"
+    )
+
+    # Further shifts after reaching max_readapts=1 must never reopen again.
+    for step in range(s_ra.start_step + 1, s_ra.start_step + 12):
+        ra.on_step(step)
+        ra.set_live_rows(reqs_with_gens(80), draft_len=0)
+    _assert_on_all_ranks(
+        None if (ra.frozen and ra._readapt_count == 1) else "reopened past max_readapts"
+    )
+
+    # 3. Frozen reset_schedule resets cooldown/buffer, low-ratio drop reopens all ranks, and a
+    #    zero-baseline freeze reopens once live traffic arrives.
+    ra_low = make_ctrl(s_ra, d_ra)
+    for step in range(7):
+        ra_low.on_step(step)
+        if step < 6:
+            ra_low.set_live_rows(reqs_with_gens(100), draft_len=0)
+    ra_low.on_step(8)
+    ra_low.set_live_rows(reqs_with_gens(100), draft_len=0)
+    ra_low.reset_schedule()
+    expected_check = max(s_ra.start_step, d_ra.readapt_cooldown_steps)
+    _assert_on_all_ranks(
+        None
+        if (
+            ra_low.frozen
+            and ra_low._next_readapt_check == expected_check
+            and not ra_low._post_freeze_rows
+        )
+        else "frozen reset_schedule failed to reset readapt cooldown or buffer"
+    )
+    for step in range(0, expected_check + 3):
+        ra_low.on_step(step)
+        if ra_low.frozen:
+            ra_low.set_live_rows(reqs_with_gens(40), draft_len=0)
+        else:
+            break
+    _assert_on_all_ranks(
+        None
+        if (not ra_low.frozen and ra_low._readapt_count == 1)
+        else "low-ratio load drop failed to reopen all ranks"
+    )
+
+    ra_zero = make_ctrl(s_ra, d_ra)
+    ra_zero.on_step(6)  # freezes before any live_rows sample -> baseline 0
+    for step in range(7, 13):
+        ra_zero.on_step(step)
+        if ra_zero.frozen:
+            ra_zero.set_live_rows(reqs_with_gens(20), draft_len=0)
+        else:
+            break
+    _assert_on_all_ranks(
+        None
+        if (not ra_zero.frozen and ra_zero._readapt_count == 1)
+        else "zero-baseline freeze failed to reopen when traffic arrived"
+    )
 
 
 @pytest.mark.threadleak(enabled=False)
@@ -389,3 +670,291 @@ def test_megamoe_placement(gens: int, draft_len: int) -> None:
     ) as executor:
         results = [executor.submit(run) for _ in range(_WORLD_SIZE)]
         assert all(result.result() is None for result in results)
+
+
+@pytest.mark.cpu_only
+def test_online_drift_rebalance_bijection_and_determinism() -> None:
+    """Verify drift extrapolation improvement, EMA immutability under lpt replicated planning,
+    exact swap parity on min_gain=0 floating-point ties, bijection/cover invariants, and
+    fail-closed guards."""
+    ep_size, spr, num_experts = 8, 8, 64
+    spr_rep = spr + 1
+    max_swaps = 4
+
+    def make_phase_counts(hot_weights: dict[int, int], cold: int = 1) -> np.ndarray:
+        local = np.full((ep_size, 1, num_experts), cold, dtype=np.int64)
+        for rank_idx, val in hot_weights.items():
+            local[:, 0, rank_idx * spr : (rank_idx + 1) * spr] = val
+        return local
+
+    # Phase 0 concentrates load on rank 0; phase 1 drifts toward rank 3 while rank 0 cools;
+    # evaluated out-of-sample on the completed shift to rank 3.
+    phases = [
+        make_phase_counts({0: 120}),
+        make_phase_counts({0: 25, 3: 65}),
+    ]
+    next_target = make_phase_counts({3: 120}).sum(axis=0)[0].astype(np.float64)
+
+    def run_sequence(
+        cfg: mwp.OnlineDriftConfig, decay: float = 0.5
+    ) -> tuple[list[int], list[int], list[np.ndarray]]:
+        tracker = mwp._OnlineLoadTracker(cfg)
+        assign = list(range(num_experts))
+        rep_assign = list(range(num_experts)) + list(range(ep_size))
+        hist_local = np.zeros((ep_size, 1, num_experts), dtype=np.int64)
+        loads_seen: list[np.ndarray] = []
+        for delta_local in phases:
+            hist_local += delta_local
+            glob = hist_local.sum(axis=0)
+            ema_next = tracker.preview_ema(glob)
+            load, cur_prob = tracker.layer_load(0, num_experts, glob, ema=ema_next)
+            assert cur_prob is not None
+            loads_seen.append(load.copy())
+
+            assign, _ = mwp.plan_layer_swaps(load[assign], assign, spr, max_swaps, min_gain=0.0)
+            assert mwp.is_bijective_placement(assign, num_experts)
+
+            lam, weight = mwp._replica_inputs(load, top_k=6, cost=None, row_space=0)
+            chosen, moves = mwp.plan_layer_copy_moves(
+                lam, rep_assign, spr_rep, weight, 2 * max_swaps
+            )
+            copies = np.bincount(chosen, minlength=num_experts)
+            slot_w = weight(lam[chosen] / copies[chosen])
+            rep_assign, _ = mwp.plan_layer_swaps(
+                slot_w, chosen, spr_rep, (2 * max_swaps - moves) // 2, min_gain=0.0
+            )
+            assert mwp.is_replicated_cover(rep_assign, num_experts, spr_rep, ep_size)
+            hist_local = np.floor(hist_local.astype(np.float64) * decay).astype(np.int64)
+            tracker.commit_round(ema_next, hist_local.sum(axis=0), {0: cur_prob})
+        return assign, rep_assign, loads_seen
+
+    default_cfg = mwp.OnlineDriftConfig()
+    assert not default_cfg.uses_ema and not default_cfg.uses_drift
+
+    # Exact formula check for predict_drifted_load.
+    p_prev = np.array([0.8, 0.2], dtype=np.float64)
+    pred, p_cur = mwp.predict_drifted_load(np.array([40.0, 60.0]), p_prev, drift_alpha=0.5)
+    np.testing.assert_allclose(p_cur, np.array([0.4, 0.6]))
+    np.testing.assert_allclose(pred, np.array([20.0, 80.0]))
+
+    # Drift extrapolation alone (step_ema=0) improves out-of-sample tail excess over static counts.
+    drift_a, rep_a, loads_a = run_sequence(
+        mwp.OnlineDriftConfig(step_ema=0.0, drift_alpha=0.4), decay=0.5
+    )
+    static_a, _, _ = run_sequence(default_cfg, decay=0.5)
+    assert mwp._excess(next_target, drift_a, spr) < mwp._excess(next_target, static_a, spr)
+    assert mwp.is_replicated_cover(rep_a, num_experts, spr_rep, ep_size)
+    assert len(loads_a) == len(phases)
+
+    # _create_warmup_placement forwards step_ema and drift_alpha from MoeWarmupPlacementConfig.
+    from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import _create_warmup_placement
+
+    wp_cfg = MoeWarmupPlacementConfig(start_step=0, interval_steps=1, step_ema=0.5, drift_alpha=0.4)
+    lb_cfg = MoeLoadBalancerConfig(num_slots=num_experts, warmup_placement=wp_cfg)
+    mock_mc = SimpleNamespace(
+        moe_load_balancer=lb_cfg,
+        pretrained_config=SimpleNamespace(num_hidden_layers=4),
+    )
+    wired = _create_warmup_placement(mock_mc, ep_rank=0, ep_size=ep_size)
+    assert wired is not None
+    assert wired.drift_config.step_ema == 0.5
+    assert wired.drift_config.drift_alpha == 0.4
+    for bad_wp in (
+        {"step_ema": float("nan")},
+        {"drift_alpha": float("inf")},
+        {"drift_alpha": float("nan")},
+    ):
+        with pytest.raises(ValueError):
+            MoeWarmupPlacementConfig(start_step=0, interval_steps=1, **bad_wp)
+
+    # Regression (B1): lpt replicated planning must not mutate tracker._ema through a view.
+    ema_tracker = mwp._OnlineLoadTracker(mwp.OnlineDriftConfig(step_ema=0.5, drift_alpha=0.4))
+    skew = np.array([[100] + [10] * 7], dtype=np.int64)
+    ema_next = ema_tracker.preview_ema(skew)
+    assert ema_next is not None
+    ema_tracker.commit_round(ema_next, skew, {})
+    assert ema_tracker._ema is not None
+    before_ema = ema_tracker._ema.copy()
+    load_lpt, _ = ema_tracker.layer_load(0, 8, skew)
+    assert not np.shares_memory(load_lpt, ema_tracker._ema)
+    lam_lpt, w_lpt = mwp._replica_inputs(load_lpt, top_k=2, cost=None, row_space=0)
+    mwp.plan_layer_copy_moves(lam_lpt, list(range(8)) + list(range(4)), 3, w_lpt, max_moves=4)
+    np.testing.assert_array_equal(ema_tracker._ema, before_ema)
+
+    # Regression (P1): plan_layer_swaps at min_gain=0 must reject exact rank-load exchanges and
+    # match the reference acceptance/ranking rules across floating-point tie-heavy cases.
+    def ref_plan_swaps(
+        slot_w: np.ndarray, slot_e: list[int], rank_slots: int, limit: int
+    ) -> tuple[list[int], int]:
+        ex = np.asarray(slot_e, dtype=np.int64).reshape(-1, rank_slots).copy()
+        wt = np.asarray(slot_w, dtype=np.float64).reshape(-1, rank_slots).copy()
+        r = ex.shape[0]
+        has_copies = np.bincount(ex.reshape(-1)).max(initial=1) > 1
+        lds = wt.sum(axis=1)
+        mn = float(lds.mean())
+        n_swaps = 0
+        while n_swaps < limit and mn > 0:
+            order = np.argsort(-lds, kind="stable")
+            heavy = order[: max(1, r // 4)]
+            light = order[r - max(1, r // 2) :]
+            gap = lds[heavy][:, None] - lds[light][None, :]
+            p_hi, p_lo = np.nonzero((gap > 0) & (gap >= -1e-9 * lds[heavy][:, None]))
+            if p_hi.size == 0:
+                break
+            his, los = heavy[p_hi], light[p_lo]
+            shift = wt[his][:, :, None] - wt[los][:, None, :]
+            l_hi, l_lo = lds[his][:, None, None], lds[los][:, None, None]
+            drop = 2.0 * shift * ((l_hi - l_lo) - shift)
+            ok = (l_hi - np.maximum(l_hi - shift, l_lo + shift)) > 0.0
+            if has_copies:
+                same = ex[his][:, :, None] == ex[los][:, None, :]
+                ok &= ~same.any(axis=2)[:, :, None] & ~same.any(axis=1)[:, None, :]
+            drop = np.where(ok, drop, -np.inf)
+            p, i, j = np.unravel_index(int(np.argmax(drop)), drop.shape)
+            if not np.isfinite(drop[p, i, j]):
+                break
+            hi, lo, i, j = int(his[p]), int(los[p]), int(i), int(j)
+            ex[hi, i], ex[lo, j] = ex[lo, j], ex[hi, i]
+            wt[hi, i], wt[lo, j] = wt[lo, j], wt[hi, i]
+            lds[hi], lds[lo] = wt[hi].sum(), wt[lo].sum()
+            n_swaps += 1
+        return ex.reshape(-1).tolist(), n_swaps
+
+    rng = np.random.default_rng(12345)
+    for case_idx in range(50):
+        r = (4, 8, 16)[case_idx % 3]
+        rs = (2, 4, 8)[(case_idx // 3) % 3]
+        u = float(rng.uniform(0.9, 1.1))
+        counts = rng.integers(0, 6, size=r * rs)
+        sw = counts.astype(np.float64) * u / 3.0
+        se = list(range(r * rs)) if case_idx % 2 == 0 else [i % (r * rs - r) for i in range(r * rs)]
+        assert mwp.plan_layer_swaps(sw, se, rs, 6, 0.0) == ref_plan_swaps(sw, se, rs, 6)
+
+    # Fail-closed validation rejects duplicate/missing experts, bad apply_plan inputs before any
+    # collective, and invalid drift bounds / non-integer limits.
+    bad_bijection = list(range(num_experts))
+    bad_bijection[0] = bad_bijection[1]
+    assert not mwp.is_valid_placement(bad_bijection, num_experts, spr, ep_size)
+    bad_rep = list(range(num_experts)) + [0] * ep_size
+    assert not mwp.is_valid_placement(bad_rep, num_experts, spr_rep, ep_size)
+
+    guard_ctrl = mwp.WarmupPlacementController(
+        MoeWarmupPlacementConfig(start_step=0, interval_steps=1), ep_rank=0, ep_size=ep_size
+    )
+    dummy_ref = weakref.ref(guard_ctrl)
+    guard_ctrl.layers = [
+        mwp._Layer(
+            index=0,
+            num_experts=num_experts,
+            top_k=6,
+            slots_per_rank=spr,
+            moe=dummy_ref,
+            balancer=None,
+            assign=list(range(num_experts)),
+            movable=True,
+        ),
+        mwp._Layer(
+            index=1,
+            num_experts=num_experts,
+            top_k=6,
+            slots_per_rank=spr_rep,
+            moe=dummy_ref,
+            balancer=None,
+            assign=list(range(num_experts)) + list(range(ep_size)),
+            replicated=True,
+            movable=True,
+        ),
+    ]
+    with pytest.raises(ValueError, match="plan length"):
+        guard_ctrl.apply_plan([None], step=0)
+    with pytest.raises(ValueError, match="invalid placement"):
+        guard_ctrl.apply_plan([bad_bijection, None], step=0)
+    with pytest.raises(ValueError, match="invalid placement"):
+        guard_ctrl.apply_plan([None, bad_rep], step=0)
+
+    with pytest.raises(ValueError, match="step_ema"):
+        mwp.OnlineDriftConfig(step_ema=1.0)
+    with pytest.raises(ValueError, match="drift_alpha"):
+        mwp.OnlineDriftConfig(drift_alpha=-0.1)
+    with pytest.raises(ValueError, match="readapt_ratio_low"):
+        mwp.OnlineDriftConfig(readapt_ratio_low=1.0)
+    with pytest.raises(ValueError, match="readapt_ratio_low"):
+        mwp.OnlineDriftConfig(readapt_ratio_low=0.0)
+    with pytest.raises(ValueError, match="max_readapts"):
+        mwp.OnlineDriftConfig(**{"max_readapts": 1.5})
+    with pytest.raises(ValueError, match="max_readapts"):
+        mwp.OnlineDriftConfig(max_readapts=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@pytest.mark.parametrize(
+    ("rows", "live_bound", "use_mask"),
+    [(96, 64, True), (2049, 2046, True), (2049, -1, False)],
+    ids=["rows1_masked", "rows4_tile_split_masked", "rows4_unmasked_unbounded"],
+)
+def test_count_routing_early_exit_mask_and_cuda_graph(
+    rows: int, live_bound: int, use_mask: bool
+) -> None:
+    """The Triton route-counting kernel honors flag early-exit, live-row bounds (including
+    4-row tile splits above 2048 rows and unbounded bound=-1), row_offset, masked/unmasked modes,
+    out-of-range expert ids, and zero-logit filtering under CUDA graph replay."""
+    top_k, num_experts = 6, 384
+    row_offset = 16
+    device = torch.device("cuda", 0)
+    gen = torch.Generator(device="cpu").manual_seed(2026 + rows + int(use_mask))
+    ids = torch.randint(0, num_experts, (rows, top_k), generator=gen, dtype=torch.int32).to(device)
+    # Include out-of-range ids to verify they are ignored without corrupting memory.
+    ids[0, 0] = -1
+    ids[1, 1] = num_experts
+    logits = torch.randn((rows, num_experts), generator=gen, dtype=torch.bfloat16).to(device)
+    logits[10:20].zero_()
+
+    hist = torch.zeros(num_experts, dtype=torch.int32, device=device)
+    flag = torch.ones(1, dtype=torch.int32, device=device)
+    bound_val = -1 if live_bound < 0 else row_offset + live_bound
+    bound = torch.tensor([bound_val], dtype=torch.int32, device=device)
+    mask: Optional[torch.Tensor] = None
+    if use_mask:
+        mask = torch.zeros(row_offset + rows, dtype=torch.int8, device=device)
+        # Stride 3 exercises both even and odd lanes of 4-row programs.
+        mask[row_offset : row_offset + rows : 3] = 1
+        # Keep both live_bound - 1 and live_bound unmasked so the bound alone separates them.
+        mask[row_offset + live_bound - 1] = 1
+        mask[row_offset + live_bound] = 1
+    counters = mwp.RouteCounters(
+        hist=hist, flag=flag, bound=bound, mask=mask, row_offset=row_offset
+    )
+
+    # Warmup JIT before graph capture.
+    mwp.count_routing(ids, counters, logits)
+    torch.cuda.synchronize()
+    hist.zero_()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        mwp.count_routing(ids, counters, logits)
+
+    # Replay 1: active counting with bound, optional mask, row_offset, zero-logit and OOB ids.
+    graph.replay()
+    torch.cuda.synchronize()
+    limit = rows if live_bound < 0 else live_bound
+    valid_rows = (torch.arange(rows, device=device) < limit) & (logits.abs().amax(dim=1) > 0)
+    if mask is not None:
+        valid_rows &= mask[row_offset : row_offset + rows] != 0
+    kept_ids = ids[valid_rows].reshape(-1).long()
+    kept_ids = kept_ids[(kept_ids >= 0) & (kept_ids < num_experts)]
+    expected = torch.bincount(kept_ids, minlength=num_experts).to(torch.int32)
+    assert torch.equal(hist, expected)
+
+    # Replay 2: flag cleared -> early exit leaves counters untouched.
+    flag.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(hist, expected)
+
+    # Replay 3: flag restored but bound <= row_offset -> zero rows counted.
+    flag.fill_(1)
+    bound.fill_(row_offset)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(hist, expected)

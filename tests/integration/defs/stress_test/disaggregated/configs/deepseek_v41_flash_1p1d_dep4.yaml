@@ -1,0 +1,79 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+model: DeepSeek-V4.1-Flash-NVFP4
+
+# All timeouts are in seconds. Phase limits share the case budget, including
+# cleanup. The pytest safety limit leaves 30 minutes before the 4-hour job limit.
+timeouts:
+  case: 10800
+  pytest: 12600
+  cleanup: 600
+  coordination: 300
+  worker_startup: 7200
+  frontend_startup: 300
+  stress: 10200
+  accuracy: 7200
+  warmup: 600
+  post_stress_warmup: 30
+  peer_completion: 300
+
+# Overrides of deepseek_v41_serving.model_kwargs(attention_dp=True).
+worker_config:
+  scheduler_config:
+    capacity_scheduler_policy: MAX_UTILIZATION
+  max_batch_size: 128
+  max_num_tokens: 10240
+  max_seq_len: 10240
+  speculative_config:
+    decoding_type: DSpark
+    max_draft_len: 5
+  enable_iter_perf_stats: true
+  print_iter_log: true
+  cache_transceiver_config:
+    backend: NIXL
+    transceiver_runtime: PYTHON
+  kv_cache_config:
+    max_tokens: null
+    free_gpu_memory_fraction: 0.8
+    host_cache_size: 2147483648
+  cuda_graph_config:
+    enable_padding: true
+    batch_sizes: [1, 2, 4, 8, 16, 32, 64, 128]
+
+# Role-specific settings replace the corresponding top-level worker_config fields.
+context_config:
+  max_num_tokens: 16640
+  max_seq_len: 8232
+  cuda_graph_config: null
+  disable_overlap_scheduler: true
+
+generation_config: {}
+
+env:
+  OMPI_ALLOW_RUN_AS_ROOT: "1"
+  OMPI_ALLOW_RUN_AS_ROOT_CONFIRM: "1"
+  TRTLLM_NIXL_KVCACHE_BACKEND: UCX
+  TLLM_KV_CACHE_MANAGER_V2_THP: "0"
+
+stress:
+  request_count: 50000
+  concurrency: 512
+  input_len_mean: 8192
+  input_len_std: 0
+  output_len_mean: 1024
+  output_len_std: 102
+  max_error_rate: 0.01
+  min_cancelled_requests: 2500
+  # Require sustained decoding even if client cancellation behavior changes.
+  min_successful_requests: 40000
+  extra_args:
+    - --tokenizer-trust-remote-code
+    - --extra-inputs
+    - ignore_eos:true
+    - --request-cancellation-rate
+    - "10"
+    - --request-cancellation-delay
+    - "0.5"
+
+# Post-stress accuracy uses the shared DeepSeek V4.1 GSM8K and DSpark gates.
