@@ -134,16 +134,21 @@ def test_engine_keeps_eager_prefill_for_an_unsupported_model(monkeypatch):
     assert args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.DISABLED
 
 
-def _modeling_v2_target_model():
+def _model_with_config(**model_config):
     model = object.__new__(SpecDecOneEngineForCausalLM)
-    model.__dict__["model_config"] = SimpleNamespace(modeling_v2_target=object())
+    model.__dict__["model_config"] = SimpleNamespace(**model_config)
     return model
 
 
 @pytest.mark.parametrize(
     "model",
-    [object(), _modeling_v2_target_model()],
-    ids=["no_decoder_body", "modeling_v2_target"],
+    [
+        object(),
+        _model_with_config(modeling_v2_target=object()),
+        # The checkpoint can enable sparse attention without sparse_attention_config.
+        _model_with_config(sparse_attention_config=object()),
+    ],
+    ids=["no_decoder_body", "modeling_v2_target", "checkpoint_sparse_attention"],
 )
 def test_engine_keeps_eager_prefill_for_other_models(monkeypatch, model):
     def validate(_):
