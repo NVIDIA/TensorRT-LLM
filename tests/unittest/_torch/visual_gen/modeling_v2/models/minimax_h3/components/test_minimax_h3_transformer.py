@@ -407,6 +407,8 @@ def test_post_load_preserves_dynamic_fp8_projection_weights() -> None:
 @requires_cuda
 def test_transformer_keeps_dynamic_fp8_linear_inputs_high_precision() -> None:
     class _RecordingFP8Linear(nn.Module):
+        has_nvfp4 = False
+
         def __init__(self, out_features: int, output_dtype: torch.dtype) -> None:
             super().__init__()
             self.weight = nn.Parameter(
