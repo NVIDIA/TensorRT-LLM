@@ -796,6 +796,42 @@ def test_v2_cache_estimator_counts_ple_lifecycle_state(
     assert with_ple[1] - without_ple[1] == expected_state_slots * bytes_per_slot
 
 
+@pytest.mark.parametrize(
+    "is_draft,payload",
+    [(False, 2 * 64 + 12), (True, 64 + 12)],
+    ids=["target", "separate-mtp-draft"],
+)
+def test_v2_cache_estimator_charges_the_qsa_pages(is_draft: bool, payload: int) -> None:
+    from tensorrt_llm._torch.configs import Qwen4ExpTextConfig
+    from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
+    from tensorrt_llm.llmapi import QSASparseAttentionConfig
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MTPDecodingConfig
+    from tensorrt_llm.mapping import Mapping
+
+    fields = _text_config_dict()
+    fields["layer_types"] *= 2
+    fields["num_hidden_layers"] = len(fields["layer_types"])
+    config = Qwen4ExpTextConfig.from_dict(fields)
+
+    def slope(sparse: QSASparseAttentionConfig | None) -> int:
+        model_config = SimpleNamespace(
+            pretrained_config=config, quant_config=None, sparse_attention_config=sparse
+        )
+        return Qwen4ExpHybridCacheManager.get_cache_size_per_token(
+            model_config,
+            Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+            max_batch_size=2,
+            tokens_per_block=32,
+            kv_cache_config=KvCacheConfig(),
+            spec_config=MTPDecodingConfig(max_draft_len=3),
+            is_draft=is_draft,
+            use_separate_draft_kv_cache=True,
+        )[0]
+
+    delta = slope(QSASparseAttentionConfig()) - slope(None)
+    assert payload <= delta <= payload + 1
+
+
 def test_ple_states_use_v2_lifecycle_buffers(monkeypatch) -> None:
     from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import (
         PLE_CONV_STATE,
