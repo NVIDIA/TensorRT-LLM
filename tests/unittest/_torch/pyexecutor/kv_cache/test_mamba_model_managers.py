@@ -2801,17 +2801,14 @@ def test_qwen4_inforward_snapshot_64_token_cap_end_to_end_scheduler(monkeypatch)
 
     monkeypatch.setenv("TRTLLM_INFORWARD_SNAPSHOT_MAX_ROWS", "4")
     monkeypatch.setenv("TRTLLM_INFORWARD_SNAPSHOT_STAGING_MIB", "512")
-    assert qwen38_modeling.Qwen4ExpDefaultModelingV2.inforward_snapshot_max_tail == 64
+    model_cls = qwen38_modeling.ModelingV2Qwen38FlashNextNvfp4Sm10xDefault
+    assert model_cls.inforward_snapshot_max_tail == 64
 
     manager = object.__new__(Qwen4ExpHybridCacheManager)
     manager._inforward_snapshots = InforwardSnapshots()
     manager._supports_inforward_snapshot = True
-    manager._inforward_min_main_request = (
-        qwen38_modeling.Qwen4ExpDefaultModelingV2.inforward_snapshot_min_main
-    )
-    manager._inforward_max_tail_request = (
-        qwen38_modeling.Qwen4ExpDefaultModelingV2.inforward_snapshot_max_tail
-    )
+    manager._inforward_min_main_request = model_cls.inforward_snapshot_min_main
+    manager._inforward_max_tail_request = model_cls.inforward_snapshot_max_tail
     manager._inforward_stage_ple = {}
     manager._ple_layer_ids = []
     manager.layer_offsets = {}

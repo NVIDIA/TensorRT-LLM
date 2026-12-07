@@ -219,7 +219,8 @@ def test_attention_core_passes_proj_view_only_for_context_only_steps(
     context+generation step takes the compact `proj_qkv` copy."""
     rows = 6
     qkv_width = (QH + 2 * HKV) * D
-    proj = torch.zeros(rows, qkv_width + EXTRA, dtype=torch.bfloat16)
+    attn_in_width = qkv_width + EXTRA
+    proj = torch.zeros(rows, attn_in_width, dtype=torch.bfloat16)
     proj_qkv = torch.zeros(rows, qkv_width, dtype=torch.bfloat16)
     attn_out = torch.zeros(rows, QH * D, dtype=torch.bfloat16)
     index_scratch = torch.zeros(rows, 1, dtype=torch.bfloat16)
@@ -231,6 +232,8 @@ def test_attention_core_passes_proj_view_only_for_context_only_steps(
         q_width=QH * D,
         kv_width=HKV * D,
         qkv_width=qkv_width,
+        attn_in_width=attn_in_width,
+        attn_in_tail_heads=attn_in_width // D - QH - HKV,
         compress_ratio=RATIO,
         token_topk=16,
         one_rank=False,
