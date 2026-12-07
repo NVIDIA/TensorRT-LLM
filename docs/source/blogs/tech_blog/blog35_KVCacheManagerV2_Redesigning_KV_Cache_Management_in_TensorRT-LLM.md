@@ -189,12 +189,12 @@ That is the extension pattern in general. A model needing more than pages — ex
 
 ## Current State
 
-KVCM2 is now the default KV cache manager; V1 is reached only by asking for it or by tripping one of the few feature combinations V2 does not yet serve. See the [user guide](../../features/kvcache.md#selecting-the-kv-cache-manager) for configuration. The implementation spent its first year in pure Python, chosen to lower the barrier for outside contributors, and was translated to C++ once coding agents made the implementation language a much weaker constraint on who can contribute than the language a team's reviewers know best.
+KVCM2 is now the default KV cache manager and V1 is deprecated. V1 is reached only by setting `use_kv_cache_manager_v2` to `false` (for example, to keep the C++ cache transceiver with non-NIXL backends such as MPI or UCX), or via `auto` for models without a V2 preference or disaggregated serving outside the Python NIXL transceiver. See the [user guide](../../features/kvcache.md#selecting-the-kv-cache-manager) for configuration, selection rules, and the remaining V2 restrictions (such as beam search combined with hybrid Mamba, non-Skip-Softmax sparse attention, KV connectors, or pipelined KV transfer). The implementation spent its first year in pure Python, chosen to lower the barrier for outside contributors, and was translated to C++ once coding agents made the implementation language a much weaker constraint on who can contribute than the language a team's reviewers know best.
 
 ## Future Work
 
 - **Sparse attention**: HiSparse-style schemes keep a *selected* subset of a sequence's history resident at each step rather than a contiguous window.
-- **Retiring V1**: With V2 the default, V1 survives only as the fallback for the last feature combinations V2 does not yet serve. As those close out, so does V1.
+- **Retiring V1**: With V2 the default and V1 deprecated, V1 remains only as an opt-out path for the C++ / non-NIXL cache transceiver and the remaining unsupported beam-search combinations (hybrid Mamba, non-Skip-Softmax sparse attention, KV connectors, and pipelined KV transfer) until V1 is removed.
 
 ## Acknowledgment
 
