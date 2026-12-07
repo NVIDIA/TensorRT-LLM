@@ -290,6 +290,20 @@ def test_prepared_decode_preserves_multimodal_cache_identity_and_item_layout():
     finally:
         restored.multimodal_params.release_handles()
 
+    # An earlier context worker recorded the identity but omitted Qwen positions.
+    _handoff(request, _decode_preparation(request, llm, {}, preprocessed))
+    assert _prepared_decode_from_request(request, llm) is None
+
+
+def test_native_image_encoder_without_hf_configuration_can_export_decode_state():
+    llm, request, capture, _ = _fixture()
+    llm.input_processor._processor = SimpleNamespace(image_processor=object())
+    _handoff(request, _decode_preparation(request, llm, capture))
+    restored = _prepared_decode_from_request(request, llm)
+    assert restored is not None and restored.multimodal_params is not None
+    assert restored.prompt_token_ids == capture["prompt_token_ids"]
+    restored.multimodal_params.release_handles()
+
 
 @pytest.mark.parametrize("field", ["hash_width", "hash_type", "run_bounds", "position_bounds"])
 def test_prepared_decode_rejects_invalid_multimodal_layout(field):

@@ -38,10 +38,11 @@ The model owns the `TensorLRUCache`; the executor owns request cleanup.
 Text-only requests do not need a Params aggregate. Live cache references and
 CUDA events stay in the executor rather than the cross-process payload.
 
-The worker clears the processor-side `multimodal_input` after converting it to
-C++ fields. Persistent encoder caching lazily reconstructs one Python
-`MultimodalInput` per request. Selected inputs copy this wrapper before slicing
-its hashes, and prefill/termination cleanup clears it.
+The worker converts the processor-side `multimodal_input` to C++ fields and
+preserves it for resubmission and disaggregated responses. Persistent encoder
+caching lazily reconstructs a Python `MultimodalInput` per request. Selected
+inputs copy this wrapper before slicing its hashes. Prefill and termination
+cleanup clear the executor-owned copy.
 
 Inline encoding and prefetch write encoder outputs back to the request.
 Item-scheduled LLM chunks keep their assembled embeddings local to the forward.
