@@ -50,8 +50,8 @@ public:
     void forgetPeer(std::string const& peerName);
     [[nodiscard]] bool hasPeer(std::string const& peerName) const;
     [[nodiscard]] bool canCoverRemoteDescs(std::string const& peerName, MemoryDescs const& memoryDescs) const;
-    [[nodiscard]] std::unique_ptr<TransferStatus> trySubmitWrite(
-        std::string const& peerName, TransferDescs const& srcDescs, TransferDescs const& dstDescs);
+    [[nodiscard]] std::unique_ptr<TransferStatus> trySubmitWrite(std::string const& peerName,
+        TransferDescs const& srcDescs, TransferDescs const& dstDescs, VramRegionMap const& localRegions);
 
     [[nodiscard]] std::uint64_t getSubmitCount() const noexcept;
     [[nodiscard]] std::uint64_t getFallbackCount() const noexcept;
@@ -60,6 +60,7 @@ public:
 
     [[nodiscard]] CUresult queryEvent(CUevent event) const noexcept;
     void returnEvent(CUevent event) noexcept;
+    void retireInFlightEvent(CUevent event) noexcept;
     [[nodiscard]] bool isShutdown() const noexcept;
 
 private:
@@ -67,8 +68,9 @@ private:
 
     PostXferFabricTransport(
         std::string agentName, int deviceId, CUdevice cuDevice, CUcontext cuContext, CUstream copyStream);
-    void bindContext() const noexcept;
     void erasePeerLocked(std::string const& peerName) noexcept;
+    void reapRetiredEventsLocked() noexcept;
+    void recycleEventLocked(CUevent event) noexcept;
 
     std::string mAgentName;
     int mDeviceId{0};
@@ -80,6 +82,7 @@ private:
     mutable std::mutex mStreamMutex;
     std::vector<CUevent> mAllEvents;
     std::vector<CUevent> mFreeEvents;
+    std::vector<CUevent> mPendingReapEvents;
     std::unique_ptr<PeerTable> mPeers;
     std::atomic<std::uint64_t> mSubmitCount{0};
     std::atomic<std::uint64_t> mFallbackCount{0};

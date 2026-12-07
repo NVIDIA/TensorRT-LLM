@@ -262,9 +262,8 @@ def _validate_fp4_mla_bridge_profile(
         raise ValueError(
             "FP4 MLA lifecycle bridge requires a disaggregated NVFP4 SELFKONLY "
             "KVCacheManagerV2, the C++ NIXL agent binding, a finite timeout, "
-            "no-retry ADP, PP1/CP1, "
-            "async monolithic non-layerwise transfer, and kv_cache_bounce_size_mb=0 "
-            "(transfer-agent bounce disabled)"
+            "no-retry ADP, PP1/CP1, async monolithic non-layerwise transfer, "
+            "kv_cache_bounce_size_mb=0, and enable_fabric_d2d_transfer=False"
         )
     return True
 

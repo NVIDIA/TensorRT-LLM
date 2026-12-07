@@ -50,7 +50,6 @@
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/BounceTransport.h"
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/ExecPool.h"
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/ZmqControlChannel.h"
-#include <cuda_runtime_api.h>
 #include <future>
 #endif
 
@@ -917,6 +916,16 @@ void NixlTransferAgent::maybeInitPostXferFabric(bool enableFabricD2dTransfer)
     {
         return;
     }
+#ifdef TLLM_BOUNCE_V2
+    if (mBounce != nullptr)
+    {
+        TLLM_LOG_WARNING(
+            "NixlTransferAgent(%s): enable_fabric_d2d_transfer cannot be combined with bounce buffer; disabling "
+            "PostXfer Fabric D2D",
+            mName.c_str());
+        return;
+    }
+#endif
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess)
     {
@@ -1074,6 +1083,11 @@ void NixlTransferAgent::invalidateRemoteAgent(std::string const& name)
     mRawAgent->invalidateRemoteMD(name);
 }
 
+bool NixlTransferAgent::isFabricD2dEnabled() const noexcept
+{
+    return mPostXferFabric != nullptr && !mPostXferFabric->isShutdown();
+}
+
 bool NixlTransferAgent::peerSupportsFabricD2d(std::string const& name) const
 {
     std::shared_lock<std::shared_mutex> lock(mLock);
@@ -1115,7 +1129,7 @@ bool NixlTransferAgent::peerSupportsBounce(std::string const& name) const
         if (request.getOp() == TransferOp::kWRITE && !request.getSyncMessage().has_value())
         {
             auto fabricStatus = mPostXferFabric->trySubmitWrite(
-                request.getRemoteName(), request.getSrcDescs(), request.getDstDescs());
+                request.getRemoteName(), request.getSrcDescs(), request.getDstDescs(), mLocalVramRegionInfo);
             if (fabricStatus != nullptr)
             {
                 return fabricStatus;
@@ -1356,8 +1370,9 @@ void NixlTransferAgent::shutdown() noexcept
 
     if (mPostXferFabric)
     {
+        // Keep mPostXferFabric pointer immutable after construction so lock-free observability
+        // getters remain data-race-free while shutdown() drains and releases all CUDA resources.
         mPostXferFabric->shutdown();
-        mPostXferFabric.reset();
     }
 
 #ifdef TLLM_BOUNCE_V2

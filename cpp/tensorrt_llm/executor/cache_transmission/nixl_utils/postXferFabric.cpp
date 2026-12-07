@@ -24,6 +24,7 @@
 #include <limits>
 #include <map>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 
@@ -41,7 +42,6 @@ constexpr std::uint64_t kMaxCoalesce = 16ULL << 20;
 constexpr std::size_t kMaxPoolEvents = 512U;
 constexpr int64_t kSpinPolls = 64;
 constexpr int64_t kPollUs = 50;
-constexpr int64_t kDrainMs = 5000;
 static_assert(kHandleBytes == 64U, "CUmemFabricHandle must be 64 bytes");
 
 struct SerialHeader
@@ -58,6 +58,9 @@ struct SerialChunk
     std::uint64_t size;
     std::uint8_t handle[kHandleBytes];
 };
+
+static_assert(sizeof(SerialHeader) == 16U && std::is_trivially_copyable_v<SerialHeader>);
+static_assert(sizeof(SerialChunk) == 80U && std::is_trivially_copyable_v<SerialChunk>);
 
 struct MappedChunk
 {
@@ -77,6 +80,8 @@ struct MappedRegion
 
 struct PeerMapping
 {
+    std::uint32_t deviceId{0};
+    std::string rawBlob;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> registered;
     std::vector<MappedRegion> regions;
 };
@@ -87,6 +92,43 @@ std::string cuErrName(CUresult st)
     return (cuGetErrorName(st, &name) == CUDA_SUCCESS && name != nullptr) ? name
                                                                           : "CUresult(" + std::to_string(st) + ")";
 }
+
+CUmemAllocationProp makeFabricProp(int dev) noexcept
+{
+    CUmemAllocationProp prop{};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = dev;
+    prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_FABRIC;
+    return prop;
+}
+
+class ScopedCudaContext final
+{
+public:
+    explicit ScopedCudaContext(CUcontext target) noexcept
+    {
+        if (target != nullptr && (cuCtxGetCurrent(&mPrev) != CUDA_SUCCESS || mPrev != target))
+        {
+            mSwitched = (cuCtxSetCurrent(target) == CUDA_SUCCESS);
+        }
+    }
+
+    ~ScopedCudaContext() noexcept
+    {
+        if (mSwitched)
+        {
+            (void) cuCtxSetCurrent(mPrev);
+        }
+    }
+
+    ScopedCudaContext(ScopedCudaContext const&) = delete;
+    ScopedCudaContext& operator=(ScopedCudaContext const&) = delete;
+
+private:
+    CUcontext mPrev{nullptr};
+    bool mSwitched{false};
+};
 
 void unmapPeer(PeerMapping& pm) noexcept
 {
@@ -103,22 +145,107 @@ void unmapPeer(PeerMapping& pm) noexcept
     pm.registered.clear();
 }
 
-bool mapAddress(PeerMapping const& peer, std::uint64_t dst, std::uint64_t len, std::uint64_t& outMapped) noexcept
+std::vector<std::pair<std::uint64_t, std::uint64_t>> buildMergedRanges(std::vector<VramRegionMeta> const& regs)
 {
-    auto const inReg = [dst, len](auto const& r) { return dst >= r.first && dst <= r.second && len <= r.second - dst; };
-    if (!std::any_of(peer.registered.begin(), peer.registered.end(), inReg))
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> out;
+    out.reserve(regs.size());
+    for (auto const& r : regs)
     {
-        return false;
-    }
-    for (auto const& r : peer.regions)
-    {
-        if (dst >= r.remoteBase && dst <= r.remoteEnd && len <= r.remoteEnd - dst)
+        if (r.totalLen > 0 && r.totalLen <= std::numeric_limits<std::uint64_t>::max() - r.baseAddr)
         {
-            outMapped = static_cast<std::uint64_t>(r.mappedBase) + (dst - r.remoteBase);
-            return true;
+            out.emplace_back(r.baseAddr, r.baseAddr + r.totalLen);
         }
     }
-    return false;
+    std::sort(out.begin(), out.end());
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
+    merged.reserve(out.size());
+    for (auto const& iv : out)
+    {
+        if (!merged.empty() && iv.first <= merged.back().second)
+        {
+            merged.back().second = std::max(merged.back().second, iv.second);
+        }
+        else
+        {
+            merged.push_back(iv);
+        }
+    }
+    return merged;
+}
+
+bool mapAddress(PeerMapping const& peer, std::uint64_t dst, std::uint64_t len, std::uint64_t& outMapped,
+    std::size_t& outRegionIdx, std::size_t& hintReg, std::size_t& hintMap) noexcept
+{
+    auto const inIv = [dst, len](auto const& r) { return dst >= r.first && dst < r.second && len <= r.second - dst; };
+    bool regOk = hintReg < peer.registered.size() && inIv(peer.registered[hintReg]);
+    if (!regOk)
+    {
+        auto it = std::upper_bound(peer.registered.begin(), peer.registered.end(), dst,
+            [](std::uint64_t a, auto const& r) { return a < r.first; });
+        if (it == peer.registered.begin())
+        {
+            return false;
+        }
+        --it;
+        if (!inIv(*it))
+        {
+            return false;
+        }
+        hintReg = static_cast<std::size_t>(it - peer.registered.begin());
+    }
+
+    auto const inMap = [dst, len](MappedRegion const& r)
+    { return dst >= r.remoteBase && dst < r.remoteEnd && len <= r.remoteEnd - dst; };
+    std::size_t idx = hintMap;
+    if (!(idx < peer.regions.size() && inMap(peer.regions[idx])))
+    {
+        auto it = std::upper_bound(peer.regions.begin(), peer.regions.end(), dst,
+            [](std::uint64_t a, MappedRegion const& r) { return a < r.remoteBase; });
+        if (it == peer.regions.begin())
+        {
+            return false;
+        }
+        --it;
+        if (!inMap(*it))
+        {
+            return false;
+        }
+        idx = static_cast<std::size_t>(it - peer.regions.begin());
+        hintMap = idx;
+    }
+    auto const& mr = peer.regions[idx];
+    outMapped = static_cast<std::uint64_t>(mr.mappedBase) + (dst - mr.remoteBase);
+    outRegionIdx = idx;
+    return true;
+}
+
+std::uint64_t findLocalRegionKey(VramRegionMap const& localRegions, std::uint64_t addr, std::uint64_t len,
+    std::uint64_t& hintBase, std::uint64_t& hintEnd) noexcept
+{
+    if (hintBase != 0 && addr >= hintBase && addr <= hintEnd && len <= hintEnd - addr)
+    {
+        return hintBase;
+    }
+    auto it = localRegions.upper_bound(addr);
+    if (it == localRegions.begin())
+    {
+        return 0;
+    }
+    --it;
+    std::uint64_t const base = it->first;
+    std::uint64_t const regLen = it->second.totalLen;
+    if (regLen == 0 || regLen > std::numeric_limits<std::uint64_t>::max() - base)
+    {
+        return 0;
+    }
+    std::uint64_t const end = base + regLen;
+    if (addr >= base && addr < end && len <= end - addr)
+    {
+        hintBase = base;
+        hintEnd = end;
+        return base;
+    }
+    return 0;
 }
 
 CUresult launchBatchCopy(CUdeviceptr* dsts, CUdeviceptr* srcs, std::size_t* sizes, std::size_t count, CUstream stream)
@@ -126,6 +253,7 @@ CUresult launchBatchCopy(CUdeviceptr* dsts, CUdeviceptr* srcs, std::size_t* size
 #if defined(CUDA_VERSION) && (CUDA_VERSION >= 12080)
     CUmemcpyAttributes attr{};
     attr.srcAccessOrder = CU_MEMCPY_SRC_ACCESS_ORDER_STREAM;
+    attr.flags = CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE;
     std::size_t attrIdx = 0;
 #if CUDA_VERSION >= 13000
     return cuMemcpyBatchAsync(dsts, srcs, sizes, count, &attr, &attrIdx, 1U, stream);
@@ -143,6 +271,40 @@ CUresult launchBatchCopy(CUdeviceptr* dsts, CUdeviceptr* srcs, std::size_t* size
 #endif
 }
 
+class SettledFabricStatus final : public TransferStatus
+{
+public:
+    SettledFabricStatus(TransferState state, std::string err = {})
+        : mState(state)
+        , mErr(std::move(err))
+    {
+    }
+
+    [[nodiscard]] bool isCompleted() const override
+    {
+        return mState == TransferState::kSUCCESS;
+    }
+
+    [[nodiscard]] TransferState wait(int64_t = -1) const override
+    {
+        return mState;
+    }
+
+    [[nodiscard]] bool release() override
+    {
+        return true;
+    }
+
+    [[nodiscard]] std::string getLastStatusStr() const override
+    {
+        return mErr;
+    }
+
+private:
+    TransferState mState;
+    std::string mErr;
+};
+
 class PostXferFabricStatus final : public TransferStatus
 {
 public:
@@ -154,16 +316,25 @@ public:
 
     ~PostXferFabricStatus() noexcept override
     {
-        if (auto t = mEvent != nullptr ? mTransport.lock() : nullptr)
+        try
         {
-            if (wait(0) == TransferState::kIN_PROGRESS && !t->isShutdown())
+            if (auto t = mEvent != nullptr ? mTransport.lock() : nullptr)
             {
-                (void) wait(kDrainMs);
+                if (mState == TransferState::kIN_PROGRESS && !t->isShutdown()
+                    && t->queryEvent(mEvent) == CUDA_ERROR_NOT_READY)
+                {
+                    TLLM_LOG_WARNING(
+                        "PostXferFabricStatus destroyed while copy event still in flight; deferring event reap");
+                    t->retireInFlightEvent(mEvent);
+                }
+                else
+                {
+                    t->returnEvent(mEvent);
+                }
             }
-            if (wait(0) != TransferState::kIN_PROGRESS || t->isShutdown())
-            {
-                t->returnEvent(mEvent);
-            }
+        }
+        catch (...)
+        {
         }
         mEvent = nullptr;
     }
@@ -181,12 +352,18 @@ public:
             return pollLocked();
         };
         TransferState state = poll();
-        auto const deadline
-            = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 0);
-        for (int64_t polls = 0; state == TransferState::kIN_PROGRESS && timeoutMs != 0; ++polls, state = poll())
+        if (state != TransferState::kIN_PROGRESS || timeoutMs == 0)
         {
-            auto const now = std::chrono::steady_clock::now();
-            if (timeoutMs > 0 && now >= deadline)
+            return state;
+        }
+        auto const start = std::chrono::steady_clock::now();
+        bool const bounded = timeoutMs > 0;
+        for (int64_t polls = 0; state == TransferState::kIN_PROGRESS; ++polls, state = poll())
+        {
+            auto const elapsedUs
+                = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start)
+                      .count();
+            if (bounded && elapsedUs / 1000 >= timeoutMs)
             {
                 return TransferState::kIN_PROGRESS;
             }
@@ -196,10 +373,17 @@ public:
             }
             else
             {
-                auto const cap = timeoutMs > 0 ? std::chrono::duration_cast<std::chrono::microseconds>(deadline - now)
-                                               : std::chrono::microseconds(kPollUs);
-                std::this_thread::sleep_for(
-                    std::max(std::chrono::microseconds(0), std::min(std::chrono::microseconds(kPollUs), cap)));
+                int64_t sleepUs = kPollUs;
+                if (bounded)
+                {
+                    int64_t const remMs = timeoutMs - elapsedUs / 1000;
+                    if (remMs <= 1)
+                    {
+                        sleepUs = std::max<int64_t>(1, remMs * 1000 - (elapsedUs % 1000));
+                    }
+                    sleepUs = std::min(sleepUs, kPollUs);
+                }
+                std::this_thread::sleep_for(std::chrono::microseconds(sleepUs));
             }
         }
         return state;
@@ -273,27 +457,56 @@ bool PostXferFabricTransport::probeFabricSupport(int deviceId, std::string& fail
     failureReason = "CUDA toolkit < 12.8 lacks cuMemcpyBatchAsync";
     return false;
 #else
-    CUdevice cuDev = 0;
-    int supported = 0;
-    std::size_t gran = 0;
-    CUmemGenericAllocationHandle handle = 0;
-    CUmemGenericAllocationHandle imported = 0;
-    CUmemFabricHandle fh{};
-    CUmemAllocationProp prop{
-        CU_MEM_ALLOCATION_TYPE_PINNED, CU_MEM_HANDLE_TYPE_FABRIC, {CU_MEM_LOCATION_TYPE_DEVICE, deviceId}, nullptr, {}};
-    bool const created = cuInit(0) == CUDA_SUCCESS && cuDeviceGet(&cuDev, deviceId) == CUDA_SUCCESS
-        && cuDeviceGetAttribute(&supported, CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, cuDev) == CUDA_SUCCESS
-        && supported != 0
-        && cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS && gran > 0
-        && cuMemCreate(&handle, gran, &prop, 0) == CUDA_SUCCESS;
-    if (!created)
+    auto fail = [&](char const* op, CUresult st)
     {
-        failureReason = "fabric VMM allocation unsupported on device";
+        failureReason = std::string(op) + " failed: " + cuErrName(st);
+        return false;
+    };
+    CUresult st = cuInit(0);
+    if (st != CUDA_SUCCESS)
+    {
+        return fail("cuInit", st);
+    }
+    int drvVer = 0;
+    st = cuDriverGetVersion(&drvVer);
+    if (st != CUDA_SUCCESS || drvVer < 12080)
+    {
+        failureReason = "CUDA driver < 12.8 (" + std::to_string(drvVer) + ") lacks cuMemcpyBatchAsync";
         return false;
     }
-    CUresult st = cuMemExportToShareableHandle(&fh, handle, CU_MEM_HANDLE_TYPE_FABRIC, 0);
+    CUdevice cuDev = 0;
+    st = cuDeviceGet(&cuDev, deviceId);
+    if (st != CUDA_SUCCESS)
+    {
+        return fail("cuDeviceGet", st);
+    }
+    int supported = 0;
+    st = cuDeviceGetAttribute(&supported, CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, cuDev);
+    if (st != CUDA_SUCCESS || supported == 0)
+    {
+        return fail(
+            "CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED", st == CUDA_SUCCESS ? CUDA_ERROR_NOT_SUPPORTED : st);
+    }
+    auto const prop = makeFabricProp(deviceId);
+    std::size_t gran = 0;
+    st = cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+    if (st != CUDA_SUCCESS || gran == 0)
+    {
+        return fail("cuMemGetAllocationGranularity(FABRIC)", st == CUDA_SUCCESS ? CUDA_ERROR_INVALID_VALUE : st);
+    }
+    CUmemGenericAllocationHandle handle = 0;
+    st = cuMemCreate(&handle, gran, &prop, 0);
+    if (st != CUDA_SUCCESS)
+    {
+        return fail("cuMemCreate(FABRIC)", st);
+    }
+    CUmemFabricHandle fh{};
+    CUmemGenericAllocationHandle imported = 0;
+    st = cuMemExportToShareableHandle(&fh, handle, CU_MEM_HANDLE_TYPE_FABRIC, 0);
+    char const* op = "cuMemExportToShareableHandle(FABRIC)";
     if (st == CUDA_SUCCESS)
     {
+        op = "cuMemImportFromShareableHandle(FABRIC)";
         st = cuMemImportFromShareableHandle(&imported, &fh, CU_MEM_HANDLE_TYPE_FABRIC);
         if (st == CUDA_SUCCESS)
         {
@@ -301,12 +514,7 @@ bool PostXferFabricTransport::probeFabricSupport(int deviceId, std::string& fail
         }
     }
     cuMemRelease(handle);
-    if (st != CUDA_SUCCESS)
-    {
-        failureReason = "fabric export/import failed: " + cuErrName(st);
-        return false;
-    }
-    return true;
+    return st == CUDA_SUCCESS ? true : fail(op, st);
 #endif
 }
 
@@ -321,23 +529,27 @@ std::shared_ptr<PostXferFabricTransport> PostXferFabricTransport::tryCreate(std:
     }
     CUdevice cuDev = 0;
     CUcontext primaryCtx = nullptr;
-    CUcontext prevCtx = nullptr;
     CUstream stream = nullptr;
-    if (cuDeviceGet(&cuDev, deviceId) != CUDA_SUCCESS || cuDevicePrimaryCtxRetain(&primaryCtx, cuDev) != CUDA_SUCCESS
-        || primaryCtx == nullptr)
+    CUresult st = cuDeviceGet(&cuDev, deviceId);
+    if (st == CUDA_SUCCESS)
     {
+        st = cuDevicePrimaryCtxRetain(&primaryCtx, cuDev);
+    }
+    if (st != CUDA_SUCCESS || primaryCtx == nullptr)
+    {
+        TLLM_LOG_WARNING("NixlTransferAgent(%s): PostXfer Fabric D2D primary ctx retain failed (%s); NIXL fallback",
+            agentName.c_str(), cuErrName(st).c_str());
         return nullptr;
     }
-    cuCtxGetCurrent(&prevCtx);
-    bool const ok = cuCtxSetCurrent(primaryCtx) == CUDA_SUCCESS
-        && cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING) == CUDA_SUCCESS;
-    if (prevCtx != nullptr && prevCtx != primaryCtx)
     {
-        cuCtxSetCurrent(prevCtx);
+        ScopedCudaContext ctxScope(primaryCtx);
+        st = cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING);
     }
-    if (!ok || stream == nullptr)
+    if (st != CUDA_SUCCESS || stream == nullptr)
     {
         cuDevicePrimaryCtxRelease(cuDev);
+        TLLM_LOG_WARNING("NixlTransferAgent(%s): PostXfer Fabric D2D stream create failed (%s); NIXL fallback",
+            agentName.c_str(), cuErrName(st).c_str());
         return nullptr;
     }
     TLLM_LOG_INFO("NixlTransferAgent(%s): 0-SM PostXfer Fabric D2D enabled on device %d (cuMemcpyBatchAsync)",
@@ -355,20 +567,13 @@ PostXferFabricTransport::PostXferFabricTransport(
     , mCopyStream(copyStream)
     , mPeers(std::make_unique<PeerTable>())
 {
+    mFreeEvents.reserve(kMaxPoolEvents);
+    mPendingReapEvents.reserve(kMaxPoolEvents);
 }
 
 PostXferFabricTransport::~PostXferFabricTransport() noexcept
 {
     shutdown();
-}
-
-void PostXferFabricTransport::bindContext() const noexcept
-{
-    CUcontext cur = nullptr;
-    if (mCuContext != nullptr && (cuCtxGetCurrent(&cur) != CUDA_SUCCESS || cur != mCuContext))
-    {
-        cuCtxSetCurrent(mCuContext);
-    }
 }
 
 void PostXferFabricTransport::erasePeerLocked(std::string const& peerName) noexcept
@@ -378,16 +583,49 @@ void PostXferFabricTransport::erasePeerLocked(std::string const& peerName) noexc
     {
         return;
     }
-    bindContext();
+    ScopedCudaContext ctxScope(mCuContext);
     {
         std::lock_guard<std::mutex> streamLock(mStreamMutex);
         if (mCopyStream != nullptr)
         {
             (void) cuStreamSynchronize(mCopyStream);
         }
+        reapRetiredEventsLocked();
     }
     unmapPeer(it->second);
     mPeers->map.erase(it);
+}
+
+void PostXferFabricTransport::recycleEventLocked(CUevent event) noexcept
+{
+    if (mFreeEvents.size() < kMaxPoolEvents)
+    {
+        mFreeEvents.push_back(event);
+        return;
+    }
+    if (auto it = std::find(mAllEvents.begin(), mAllEvents.end(), event); it != mAllEvents.end())
+    {
+        mAllEvents.erase(it);
+    }
+    (void) cuEventDestroy(event);
+}
+
+void PostXferFabricTransport::reapRetiredEventsLocked() noexcept
+{
+    std::size_t writeIdx = 0;
+    for (std::size_t i = 0; i < mPendingReapEvents.size(); ++i)
+    {
+        CUevent const ev = mPendingReapEvents[i];
+        if (cuEventQuery(ev) == CUDA_ERROR_NOT_READY)
+        {
+            mPendingReapEvents[writeIdx++] = ev;
+        }
+        else
+        {
+            recycleEventLocked(ev);
+        }
+    }
+    mPendingReapEvents.resize(writeIdx);
 }
 
 void PostXferFabricTransport::shutdown() noexcept
@@ -397,33 +635,36 @@ void PostXferFabricTransport::shutdown() noexcept
     {
         return;
     }
-    bindContext();
     {
-        std::lock_guard<std::mutex> streamLock(mStreamMutex);
+        ScopedCudaContext ctxScope(mCuContext);
+        {
+            std::lock_guard<std::mutex> streamLock(mStreamMutex);
+            if (mCopyStream != nullptr)
+            {
+                (void) cuStreamSynchronize(mCopyStream);
+            }
+            for (CUevent ev : mAllEvents)
+            {
+                (void) cuEventDestroy(ev);
+            }
+            mAllEvents.clear();
+            mFreeEvents.clear();
+            mPendingReapEvents.clear();
+        }
+        for (auto& [_, pm] : mPeers->map)
+        {
+            unmapPeer(pm);
+        }
+        mPeers->map.clear();
         if (mCopyStream != nullptr)
         {
-            (void) cuStreamSynchronize(mCopyStream);
+            (void) cuStreamDestroy(mCopyStream);
+            mCopyStream = nullptr;
         }
-        for (CUevent ev : mAllEvents)
-        {
-            cuEventDestroy(ev);
-        }
-        mAllEvents.clear();
-        mFreeEvents.clear();
-    }
-    for (auto& [_, pm] : mPeers->map)
-    {
-        unmapPeer(pm);
-    }
-    mPeers->map.clear();
-    if (mCopyStream != nullptr)
-    {
-        cuStreamDestroy(mCopyStream);
-        mCopyStream = nullptr;
     }
     if (mCuContext != nullptr)
     {
-        cuDevicePrimaryCtxRelease(mCuDevice);
+        (void) cuDevicePrimaryCtxRelease(mCuDevice);
         mCuContext = nullptr;
     }
 }
@@ -435,7 +676,7 @@ std::string PostXferFabricTransport::exportLocalRegions(VramRegionMap const& loc
     {
         return {};
     }
-    bindContext();
+    ScopedCudaContext ctxScope(mCuContext);
     std::map<std::uint64_t, SerialChunk> chunks;
     for (auto const& [basePtr, info] : localRegions)
     {
@@ -448,22 +689,31 @@ std::string PostXferFabricTransport::exportLocalRegions(VramRegionMap const& loc
                 != CUDA_SUCCESS
             || ptrDev != mDeviceId)
         {
-            return {};
+            TLLM_LOG_WARNING(
+                "NixlTransferAgent(%s): skipping non-local VRAM region (ptrDev=%d != %d) from PostXfer Fabric export",
+                mAgentName.c_str(), ptrDev, mDeviceId);
+            continue;
         }
+        std::vector<SerialChunk> regionChunks;
+        bool regionOk = true;
         for (std::uint64_t cur = basePtr, end = basePtr + info.totalLen; cur < end;)
         {
             CUdeviceptr cbase = 0;
             std::size_t csize = 0;
-            if (cuMemGetAddressRange(&cbase, &csize, static_cast<CUdeviceptr>(cur)) != CUDA_SUCCESS || csize == 0
-                || cbase > cur || csize > std::numeric_limits<std::uint64_t>::max() - cbase)
+            CUresult st = cuMemGetAddressRange(&cbase, &csize, static_cast<CUdeviceptr>(cur));
+            if (st != CUDA_SUCCESS || csize == 0 || cbase > cur || (cur - cbase) >= csize
+                || csize > std::numeric_limits<std::uint64_t>::max() - cbase)
             {
-                return {};
+                TLLM_LOG_WARNING("NixlTransferAgent(%s): skipping VRAM region (cuMemGetAddressRange failed: %s)",
+                    mAgentName.c_str(), cuErrName(st).c_str());
+                regionOk = false;
+                break;
             }
             if (chunks.find(cbase) == chunks.end())
             {
                 CUmemGenericAllocationHandle h = 0;
                 CUmemFabricHandle fh{};
-                CUresult st = cuMemRetainAllocationHandle(&h, reinterpret_cast<void*>(cbase));
+                st = cuMemRetainAllocationHandle(&h, reinterpret_cast<void*>(cbase));
                 if (st == CUDA_SUCCESS)
                 {
                     st = cuMemExportToShareableHandle(&fh, h, CU_MEM_HANDLE_TYPE_FABRIC, 0);
@@ -471,15 +721,24 @@ std::string PostXferFabricTransport::exportLocalRegions(VramRegionMap const& loc
                 }
                 if (st != CUDA_SUCCESS)
                 {
-                    TLLM_LOG_WARNING("NixlTransferAgent(%s): PostXfer Fabric export failed (%s); NIXL fallback",
+                    TLLM_LOG_WARNING(
+                        "NixlTransferAgent(%s): skipping non-fabric VRAM region (%s); NIXL fallback for that region",
                         mAgentName.c_str(), cuErrName(st).c_str());
-                    return {};
+                    regionOk = false;
+                    break;
                 }
                 SerialChunk sc{cbase, csize, {}};
                 std::memcpy(sc.handle, &fh, kHandleBytes);
-                chunks.emplace(cbase, sc);
+                regionChunks.push_back(sc);
             }
             cur = static_cast<std::uint64_t>(cbase) + csize;
+        }
+        if (regionOk)
+        {
+            for (auto const& sc : regionChunks)
+            {
+                chunks.emplace(sc.remoteBase, sc);
+            }
         }
     }
     if (chunks.empty() || chunks.size() > kMaxChunks)
@@ -507,13 +766,14 @@ bool PostXferFabricTransport::importRemoteRegions(
     {
         return false;
     }
+    auto mergedReg = buildMergedRanges(registeredRegions);
     SerialHeader hdr{};
-    bool valid = blob.size() >= sizeof(hdr) && !registeredRegions.empty();
+    bool valid = blob.size() >= sizeof(hdr) && !mergedReg.empty();
     if (valid)
     {
         std::memcpy(&hdr, blob.data(), sizeof(hdr));
-        valid = std::memcmp(hdr.magic, kMagic, sizeof(kMagic)) == 0 && hdr.version == kVersion && hdr.numChunks > 0
-            && hdr.numChunks <= kMaxChunks
+        valid = std::memcmp(hdr.magic, kMagic, sizeof(kMagic)) == 0 && hdr.version == kVersion && hdr.deviceId >= 0
+            && hdr.numChunks > 0 && hdr.numChunks <= kMaxChunks
             && blob.size() == sizeof(hdr) + static_cast<std::size_t>(hdr.numChunks) * sizeof(SerialChunk);
     }
     std::vector<SerialChunk> chunks;
@@ -530,29 +790,39 @@ bool PostXferFabricTransport::importRemoteRegions(
     }
     if (!valid)
     {
+        if (!blob.empty())
+        {
+            TLLM_LOG_WARNING("NixlTransferAgent(%s): ignoring malformed PostXfer Fabric metadata from peer %s",
+                mAgentName.c_str(), peerName.c_str());
+        }
         erasePeerLocked(peerName);
         return false;
     }
+    if (auto it = mPeers->map.find(peerName);
+        it != mPeers->map.end() && it->second.rawBlob == blob && it->second.registered == mergedReg)
+    {
+        return true;
+    }
 
-    bindContext();
-    CUmemAllocationProp gprop{CU_MEM_ALLOCATION_TYPE_PINNED, CU_MEM_HANDLE_TYPE_FABRIC,
-        {CU_MEM_LOCATION_TYPE_DEVICE, mDeviceId}, nullptr, {}};
+    erasePeerLocked(peerName);
+    ScopedCudaContext ctxScope(mCuContext);
+    auto const gprop = makeFabricProp(mDeviceId);
     std::size_t gran = kMinGran;
     std::size_t qGran = 0;
     if (cuMemGetAllocationGranularity(&qGran, &gprop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS && qGran > 0)
     {
         gran = std::max(gran, qGran);
     }
-    CUmemAccessDesc access{{CU_MEM_LOCATION_TYPE_DEVICE, mDeviceId}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
+    CUmemAccessDesc access{};
+    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    access.location.id = mDeviceId;
+    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+
     PeerMapping pm;
-    for (auto const& r : registeredRegions)
-    {
-        if (r.totalLen > 0 && r.totalLen <= std::numeric_limits<std::uint64_t>::max() - r.baseAddr)
-        {
-            pm.registered.emplace_back(r.baseAddr, r.baseAddr + r.totalLen);
-        }
-    }
-    bool ok = !pm.registered.empty();
+    pm.deviceId = static_cast<std::uint32_t>(hdr.deviceId);
+    pm.rawBlob = blob;
+    pm.registered = std::move(mergedReg);
+    bool ok = true;
     for (std::size_t i = 0; ok && i < chunks.size();)
     {
         std::size_t j = i + 1;
@@ -564,9 +834,13 @@ bool PostXferFabricTransport::importRemoteRegions(
         std::size_t const totalLen = static_cast<std::size_t>(spanEnd - chunks[i].remoteBase);
         std::size_t const pad = (totalLen % gran == 0) ? 0 : (gran - (totalLen % gran));
         CUdeviceptr va = 0;
-        if (pad > std::numeric_limits<std::size_t>::max() - totalLen
-            || cuMemAddressReserve(&va, totalLen + pad, gran, 0, 0) != CUDA_SUCCESS)
+        CUresult const resSt = (pad > std::numeric_limits<std::size_t>::max() - totalLen)
+            ? CUDA_ERROR_INVALID_VALUE
+            : cuMemAddressReserve(&va, totalLen + pad, gran, 0, 0);
+        if (resSt != CUDA_SUCCESS)
         {
+            TLLM_LOG_WARNING("NixlTransferAgent(%s): PostXfer Fabric cuMemAddressReserve for peer %s failed (%s)",
+                mAgentName.c_str(), peerName.c_str(), cuErrName(resSt).c_str());
             ok = false;
             break;
         }
@@ -577,37 +851,49 @@ bool PostXferFabricTransport::importRemoteRegions(
             std::memcpy(&fh, chunks[k].handle, kHandleBytes);
             CUmemGenericAllocationHandle h = 0;
             CUresult const impSt = cuMemImportFromShareableHandle(&h, &fh, CU_MEM_HANDLE_TYPE_FABRIC);
-            CUdeviceptr const chunkVa = va + static_cast<std::size_t>(chunks[k].remoteBase - mr.remoteBase);
-            std::size_t const chunkLen = static_cast<std::size_t>(chunks[k].size);
-            if (impSt != CUDA_SUCCESS || cuMemMap(chunkVa, chunkLen, 0, h, 0) != CUDA_SUCCESS)
+            if (impSt != CUDA_SUCCESS)
             {
-                if (h != 0)
-                {
-                    cuMemRelease(h);
-                }
                 TLLM_LOG_WARNING(
                     "NixlTransferAgent(%s): PostXfer Fabric import from peer %s failed (%s); NIXL fallback",
                     mAgentName.c_str(), peerName.c_str(), cuErrName(impSt).c_str());
                 ok = false;
                 break;
             }
+            CUdeviceptr const chunkVa = va + static_cast<std::size_t>(chunks[k].remoteBase - mr.remoteBase);
+            std::size_t const chunkLen = static_cast<std::size_t>(chunks[k].size);
+            CUresult const mapSt = cuMemMap(chunkVa, chunkLen, 0, h, 0);
+            if (mapSt != CUDA_SUCCESS)
+            {
+                cuMemRelease(h);
+                TLLM_LOG_WARNING(
+                    "NixlTransferAgent(%s): PostXfer Fabric cuMemMap for peer %s failed (%s); NIXL fallback",
+                    mAgentName.c_str(), peerName.c_str(), cuErrName(mapSt).c_str());
+                ok = false;
+                break;
+            }
             mr.chunks.push_back(MappedChunk{chunkVa, chunkLen, h});
         }
-        ok = ok && (cuMemSetAccess(va, totalLen, &access, 1) == CUDA_SUCCESS);
+        if (ok)
+        {
+            CUresult const accSt = cuMemSetAccess(va, totalLen, &access, 1);
+            if (accSt != CUDA_SUCCESS)
+            {
+                TLLM_LOG_WARNING("NixlTransferAgent(%s): PostXfer Fabric cuMemSetAccess for peer %s failed (%s)",
+                    mAgentName.c_str(), peerName.c_str(), cuErrName(accSt).c_str());
+                ok = false;
+            }
+        }
         pm.regions.push_back(std::move(mr));
         i = j;
     }
     if (!ok)
     {
         unmapPeer(pm);
-        erasePeerLocked(peerName);
         return false;
     }
-    std::sort(pm.registered.begin(), pm.registered.end());
-    erasePeerLocked(peerName);
     mPeers->map[peerName] = std::move(pm);
-    TLLM_LOG_INFO("NixlTransferAgent(%s): imported PostXfer Fabric regions for peer %s (%zu chunks)",
-        mAgentName.c_str(), peerName.c_str(), chunks.size());
+    TLLM_LOG_INFO("NixlTransferAgent(%s): imported PostXfer Fabric regions for peer %s (%zu chunks, remote dev %d)",
+        mAgentName.c_str(), peerName.c_str(), chunks.size(), hdr.deviceId);
     return true;
 }
 
@@ -628,23 +914,34 @@ bool PostXferFabricTransport::hasPeer(std::string const& peerName) const
 
 bool PostXferFabricTransport::canCoverRemoteDescs(std::string const& peerName, MemoryDescs const& memoryDescs) const
 {
-    if (memoryDescs.getType() != MemoryType::kVRAM)
+    auto const& descs = memoryDescs.getDescs();
+    if (memoryDescs.getType() != MemoryType::kVRAM || descs.empty())
     {
         return false;
     }
     std::shared_lock<std::shared_mutex> lock(mStateMutex);
     auto const it = mPeers->map.find(peerName);
-    return !mShutdown.load(std::memory_order_acquire) && it != mPeers->map.end()
-        && std::all_of(memoryDescs.getDescs().begin(), memoryDescs.getDescs().end(),
-            [&](MemoryDesc const& d)
-            {
-                std::uint64_t mapped = 0;
-                return mapAddress(it->second, d.getAddr(), d.getLen(), mapped);
-            });
+    if (mShutdown.load(std::memory_order_acquire) || it == mPeers->map.end())
+    {
+        return false;
+    }
+    std::size_t hintReg = 0;
+    std::size_t hintMap = 0;
+    for (auto const& d : descs)
+    {
+        std::uint64_t mapped = 0;
+        std::size_t regIdx = 0;
+        if (d.getDeviceId() != it->second.deviceId
+            || !mapAddress(it->second, d.getAddr(), d.getLen(), mapped, regIdx, hintReg, hintMap))
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
-std::unique_ptr<TransferStatus> PostXferFabricTransport::trySubmitWrite(
-    std::string const& peerName, TransferDescs const& srcDescs, TransferDescs const& dstDescs)
+std::unique_ptr<TransferStatus> PostXferFabricTransport::trySubmitWrite(std::string const& peerName,
+    TransferDescs const& srcDescs, TransferDescs const& dstDescs, VramRegionMap const& localRegions)
 {
     auto fallback = [&]() -> std::unique_ptr<TransferStatus>
     {
@@ -669,6 +966,8 @@ std::unique_ptr<TransferStatus> PostXferFabricTransport::trySubmitWrite(
     {
         return fallback();
     }
+    auto const& peer = peerIt->second;
+
     thread_local std::vector<CUdeviceptr> tSrcs;
     thread_local std::vector<CUdeviceptr> tDsts;
     thread_local std::vector<std::size_t> tSizes;
@@ -680,12 +979,25 @@ std::unique_ptr<TransferStatus> PostXferFabricTransport::trySubmitWrite(
     tSizes.reserve(n);
 
     std::uint64_t totalBytes = 0;
+    std::size_t hintReg = 0;
+    std::size_t hintMap = 0;
+    std::uint64_t srcHintBase = 0;
+    std::uint64_t srcHintEnd = 0;
+    std::size_t prevDstRegIdx = std::numeric_limits<std::size_t>::max();
+    std::uint64_t prevSrcRegKey = 0;
     for (std::size_t i = 0; i < n; ++i)
     {
         std::uint64_t const sAddr = srcVec[i].getAddr();
         std::uint64_t const dAddr = dstVec[i].getAddr();
         std::uint64_t const sz = srcVec[i].getLen();
-        if (sz != dstVec[i].getLen() || srcVec[i].getDeviceId() != static_cast<std::uint32_t>(mDeviceId))
+        if (sz != dstVec[i].getLen() || srcVec[i].getDeviceId() != static_cast<std::uint32_t>(mDeviceId)
+            || dstVec[i].getDeviceId() != peer.deviceId)
+        {
+            return fallback();
+        }
+        std::uint64_t mappedDst = 0;
+        std::size_t dstRegIdx = 0;
+        if (!mapAddress(peer, dAddr, sz, mappedDst, dstRegIdx, hintReg, hintMap))
         {
             return fallback();
         }
@@ -693,13 +1005,10 @@ std::unique_ptr<TransferStatus> PostXferFabricTransport::trySubmitWrite(
         {
             continue;
         }
-        std::uint64_t mappedDst = 0;
-        if (!mapAddress(peerIt->second, dAddr, sz, mappedDst))
-        {
-            return fallback();
-        }
+        std::uint64_t const srcRegKey = findLocalRegionKey(localRegions, sAddr, sz, srcHintBase, srcHintEnd);
         totalBytes += sz;
-        if (!tSizes.empty() && static_cast<std::uint64_t>(tSrcs.back()) + tSizes.back() == sAddr
+        if (!tSizes.empty() && srcRegKey != 0 && srcRegKey == prevSrcRegKey && dstRegIdx == prevDstRegIdx
+            && static_cast<std::uint64_t>(tSrcs.back()) + tSizes.back() == sAddr
             && static_cast<std::uint64_t>(tDsts.back()) + tSizes.back() == mappedDst && sz <= kMaxCoalesce
             && tSizes.back() <= kMaxCoalesce - sz)
         {
@@ -709,12 +1018,18 @@ std::unique_ptr<TransferStatus> PostXferFabricTransport::trySubmitWrite(
         tSrcs.push_back(static_cast<CUdeviceptr>(sAddr));
         tDsts.push_back(static_cast<CUdeviceptr>(mappedDst));
         tSizes.push_back(static_cast<std::size_t>(sz));
+        prevSrcRegKey = srcRegKey;
+        prevDstRegIdx = dstRegIdx;
     }
 
     CUevent ev = nullptr;
     {
         std::lock_guard<std::mutex> streamLock(mStreamMutex);
-        bindContext();
+        ScopedCudaContext ctxScope(mCuContext);
+        if (!mPendingReapEvents.empty())
+        {
+            reapRetiredEventsLocked();
+        }
         if (!mFreeEvents.empty())
         {
             ev = mFreeEvents.back();
@@ -731,15 +1046,26 @@ std::unique_ptr<TransferStatus> PostXferFabricTransport::trySubmitWrite(
         CUresult const copySt = tSizes.empty()
             ? CUDA_SUCCESS
             : launchBatchCopy(tDsts.data(), tSrcs.data(), tSizes.data(), tSizes.size(), mCopyStream);
-        if (copySt != CUDA_SUCCESS || cuEventRecord(ev, mCopyStream) != CUDA_SUCCESS)
+        if (copySt != CUDA_SUCCESS)
         {
-            mFreeEvents.push_back(ev);
-            if (copySt != CUDA_SUCCESS)
-            {
-                TLLM_LOG_WARNING("NixlTransferAgent(%s): cuMemcpyBatchAsync to peer %s failed (%s); NIXL fallback",
-                    mAgentName.c_str(), peerName.c_str(), cuErrName(copySt).c_str());
-            }
+            recycleEventLocked(ev);
+            TLLM_LOG_WARNING("NixlTransferAgent(%s): cuMemcpyBatchAsync to peer %s failed (%s); NIXL fallback",
+                mAgentName.c_str(), peerName.c_str(), cuErrName(copySt).c_str());
             return fallback();
+        }
+        CUresult const recSt = cuEventRecord(ev, mCopyStream);
+        if (recSt != CUDA_SUCCESS)
+        {
+            // Batch copy is already enqueued on mCopyStream; never fall back to a second concurrent NIXL write.
+            recycleEventLocked(ev);
+            TLLM_LOG_WARNING("NixlTransferAgent(%s): cuEventRecord failed (%s); synchronizing copy stream",
+                mAgentName.c_str(), cuErrName(recSt).c_str());
+            CUresult const syncSt = cuStreamSynchronize(mCopyStream);
+            mSubmitCount.fetch_add(1, std::memory_order_relaxed);
+            mTotalBytes.fetch_add(totalBytes, std::memory_order_relaxed);
+            return syncSt == CUDA_SUCCESS ? std::make_unique<SettledFabricStatus>(TransferState::kSUCCESS)
+                                          : std::make_unique<SettledFabricStatus>(TransferState::kFAILURE,
+                                              "cuStreamSynchronize after cuEventRecord failure: " + cuErrName(syncSt));
         }
     }
     mSubmitCount.fetch_add(1, std::memory_order_relaxed);
@@ -779,7 +1105,7 @@ CUresult PostXferFabricTransport::queryEvent(CUevent event) const noexcept
     {
         return CUDA_ERROR_DEINITIALIZED;
     }
-    bindContext();
+    ScopedCudaContext ctxScope(mCuContext);
     return cuEventQuery(event);
 }
 
@@ -791,17 +1117,36 @@ void PostXferFabricTransport::returnEvent(CUevent event) noexcept
         return;
     }
     std::lock_guard<std::mutex> streamLock(mStreamMutex);
-    if (mFreeEvents.size() < kMaxPoolEvents)
+    ScopedCudaContext ctxScope(mCuContext);
+    recycleEventLocked(event);
+    if (!mPendingReapEvents.empty())
     {
-        mFreeEvents.push_back(event);
+        reapRetiredEventsLocked();
+    }
+}
+
+void PostXferFabricTransport::retireInFlightEvent(CUevent event) noexcept
+{
+    std::shared_lock<std::shared_mutex> lock(mStateMutex);
+    if (mShutdown.load(std::memory_order_acquire) || event == nullptr)
+    {
         return;
     }
-    if (auto it = std::find(mAllEvents.begin(), mAllEvents.end(), event); it != mAllEvents.end())
+    std::lock_guard<std::mutex> streamLock(mStreamMutex);
+    if (mPendingReapEvents.size() < kMaxPoolEvents)
     {
-        mAllEvents.erase(it);
+        mPendingReapEvents.push_back(event);
     }
-    bindContext();
-    cuEventDestroy(event);
+    else
+    {
+        // Still tracked in mAllEvents so shutdown() drains mCopyStream and destroys it.
+        ScopedCudaContext ctxScope(mCuContext);
+        reapRetiredEventsLocked();
+        if (mPendingReapEvents.size() < kMaxPoolEvents)
+        {
+            mPendingReapEvents.push_back(event);
+        }
+    }
 }
 
 } // namespace tensorrt_llm::executor::kv_cache

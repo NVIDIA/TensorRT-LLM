@@ -200,10 +200,7 @@ public:
     }
 
     /// Whether the opt-in 0-SM PostXfer Fabric D2D fast path is active on this agent.
-    [[nodiscard]] bool isFabricD2dEnabled() const noexcept
-    {
-        return mPostXferFabric != nullptr;
-    }
+    [[nodiscard]] bool isFabricD2dEnabled() const noexcept;
 
     /// Whether remote peer `name` has imported fabric regions ready for 0-SM D2D writes.
     [[nodiscard]] bool peerSupportsFabricD2d(std::string const& name) const;

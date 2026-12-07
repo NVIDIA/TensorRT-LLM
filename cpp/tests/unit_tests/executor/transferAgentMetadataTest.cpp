@@ -212,18 +212,33 @@ TEST(AgentDescTest, FabricRegionsRoundTripAndDefaultWireInvariance)
     EXPECT_EQ(withoutFabric.serialize(), emptyFabric.serialize());
     EXPECT_TRUE(AgentDesc::deserialize(withoutFabric.serialize()).getFabricRegions().empty());
 
+    // Empty bounce handshake with empty vs non-empty fabric regions (common when bounce is OFF).
+    AgentDesc const emptyBoth3{"nixl_blob", regions, ""};
+    AgentDesc const emptyBoth4{"nixl_blob", regions, "", ""};
+    EXPECT_EQ(emptyBoth3.serialize(), emptyBoth4.serialize());
+
     std::string const fabricBlob = std::string("PXF2\x01\x00\x00\x00", 8) + std::string(16, '\x5a');
+    AgentDesc const fabricNoBounce{"nixl_blob", regions, "", fabricBlob};
+    auto const decodedNoBounce = AgentDesc::deserialize(fabricNoBounce.serialize());
+    EXPECT_EQ(decodedNoBounce.getBackendAgentDesc(), "nixl_blob");
+    EXPECT_TRUE(decodedNoBounce.getBounceHandshake().empty());
+    EXPECT_EQ(decodedNoBounce.getFabricRegions(), fabricBlob);
+
     AgentDesc const withFabric{"nixl_blob", regions, "bounce_hs", fabricBlob};
     auto const decoded = AgentDesc::deserialize(withFabric.serialize());
     EXPECT_EQ(decoded.getBackendAgentDesc(), "nixl_blob");
     EXPECT_EQ(decoded.getBounceHandshake(), "bounce_hs");
     EXPECT_EQ(decoded.getFabricRegions(), fabricBlob);
 
-    // Oversized fabric regions length must be rejected before allocation.
+    // Oversized fabric regions length and truncated length prefix must be rejected before allocation.
     std::string badWire = withoutFabric.serialize();
     appendSize(badWire, std::size_t{1} << 20);
     badWire += "short";
     EXPECT_THAT(deserializeError(badWire), HasSubstr("the fabric regions declares"));
+
+    std::string truncLenWire = emptyBoth3.serialize();
+    truncLenWire.append(3, '\x01');
+    EXPECT_THROW(static_cast<void>(AgentDesc::deserialize(truncLenWire)), std::exception);
 }
 
 // ── VmmDescSplitter tests (backend-agnostic, no NIXL dependency) ──

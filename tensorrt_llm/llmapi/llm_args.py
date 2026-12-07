@@ -7594,6 +7594,10 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
                 "enables the C++ transfer-agent bounce buffer. Remove the "
                 "field; it will be deleted in a future release.",
                 key="cache_transceiver_config.agent_bounce_buffer_enable")
+        if self.kv_cache_bounce_size_mb > 0 and self.enable_fabric_d2d_transfer:
+            raise ValueError(
+                "kv_cache_bounce_size_mb > 0 and enable_fabric_d2d_transfer=True "
+                "are mutually exclusive; enable only one transfer fast path.")
         if self.agent_bounce_params:
             if self.kv_cache_bounce_size_mb == 0:
                 raise ValueError(

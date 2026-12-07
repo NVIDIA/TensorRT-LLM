@@ -210,7 +210,7 @@ The two sides must also agree on `request_timeout_ms` (an `agent_bounce_params` 
 
 - When enabled on both context and generation workers inside one NVLink / MNNVL fabric domain (such as an NVL72 GB300 rack), each worker probes `CU_MEM_HANDLE_TYPE_FABRIC` and CUDA 12.8+ `cuMemcpyBatchAsync` at startup, exports its registered VMM KV pools (including unified DSpark draft KV pools) inside `AgentDesc`, and submits eligible VRAM-to-VRAM writes as a single hardware copy-engine batch with zero SM occupancy and zero bounce VRAM.
 - If the runtime fabric probe fails (for example, missing IMEX permissions or an unsupported GPU), if registered memory is not fabric-exportable, or if a remote peer is disabled or in a different NVLink domain, the worker logs a warning and automatically falls back to standard NIXL.
-- It requires the Python transceiver (`transceiver_runtime: PYTHON`) with the C++ NIXL agent binding. The C++ transceiver and the pure-Python NIXL agent ignore it with a warning. Leaving it `false` (default) preserves standard NIXL behavior unchanged.
+- It requires the Python transceiver (`transceiver_runtime: PYTHON`) with the C++ NIXL agent binding. It is mutually exclusive with `kv_cache_bounce_size_mb > 0` and with PACT lifecycle enforcement (`TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT=1`). The C++ transceiver and the pure-Python NIXL agent ignore it with a warning. Leaving it `false` (default) preserves standard NIXL behavior unchanged.
 
 #### KV transfer lifecycle enforcement (PACT)
 

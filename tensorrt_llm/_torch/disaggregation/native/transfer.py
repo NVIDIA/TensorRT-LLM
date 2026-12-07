@@ -6725,7 +6725,7 @@ class TransferWorker:
                         f"{agent.fabric_d2d_bytes}"
                     )
             except Exception as e:  # observability only; never skip deregister/shutdown below
-                logger.debug(f"TransferWorker.shutdown: bounce counters unavailable: {e}")
+                logger.debug(f"TransferWorker.shutdown: transfer-agent counters unavailable: {e}")
             registered = getattr(self, "_registered_mem", [])
             while registered:
                 desc = registered.pop(0)

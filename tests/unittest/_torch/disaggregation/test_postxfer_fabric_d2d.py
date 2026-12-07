@@ -28,6 +28,10 @@ def test_cache_transceiver_config_enable_fabric_d2d_default_off() -> None:
     assert not any("fabric_d2d" in attr for attr in dir(enabled_cfg._to_pybind()))
     with pytest.raises(ValidationError):
         CacheTransceiverConfig(backend="NIXL", enable_fabric_d2d_transfer="not-a-bool")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        CacheTransceiverConfig(
+            backend="NIXL", kv_cache_bounce_size_mb=64, enable_fabric_d2d_transfer=True
+        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -84,8 +88,22 @@ def test_fabric_d2d_default_off_and_fallbacks(monkeypatch: pytest.MonkeyPatch) -
                 None,
             )
             status = sender.submit_transfer_requests(req)
-            assert status.wait(timeout_ms=30_000) and status.release()
+            assert status.wait(timeout_ms=30_000) and status.is_completed() and status.release()
             assert sender.fabric_d2d_submit_count == 0
+            if sender_on and sender.fabric_d2d_enabled:
+                assert sender.fabric_d2d_fallback_count >= 1
+                # sync_message and READ ops also fall back cleanly to standard NIXL.
+                prev_fb = sender.fabric_d2d_fallback_count
+                sync_req = TransferRequest(
+                    TransferOp.WRITE,
+                    MemoryDescs(MemoryType.VRAM, [(src.data_ptr(), 4096, 0)]),
+                    MemoryDescs(MemoryType.VRAM, [(dst.data_ptr(), 4096, 0)]),
+                    receiver.name,
+                    "sync_ping",
+                )
+                sync_st = sender.submit_transfer_requests(sync_req)
+                assert sync_st.wait(timeout_ms=30_000) and sync_st.release()
+                assert sender.fabric_d2d_fallback_count == prev_fb + 1
             torch.cuda.synchronize()
             torch.testing.assert_close(dst, src, rtol=0, atol=0)
         finally:
@@ -200,6 +218,14 @@ def _two_proc_worker(
         )
         transceiver = KvCacheTransceiverV2(mapping, _SingleRankDist(), manager, cfg)
         agent = transceiver._transfer_worker._agent
+        # Register an extra non-VMM cudaMalloc buffer alongside VMM KV slabs to verify mixed-VRAM
+        # isolation: VMM slabs stay fabric-exportable while non-VMM regions fall back to NIXL.
+        from tensorrt_llm._torch.disaggregation.base.agent import RegMemoryDescs
+
+        aux_vram = torch.zeros((4096,), dtype=torch.uint8, device=f"cuda:{dev}")
+        aux_desc = RegMemoryDescs("VRAM", [(aux_vram.data_ptr(), 4096, dev, "aux_vram")])
+        agent.register_memory(aux_desc)
+        transceiver._transfer_worker._registered_mem.append(aux_desc)
         req_type = (
             LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY
             if role == "ctx"
@@ -233,16 +259,29 @@ def _two_proc_worker(
                 transceiver.respond_and_send_async(req)
                 status = transceiver.check_context_transfer_status(1, mark_complete=True)
                 assert disagg_id in status.completed_request_ids
-                assert gen_to_ctx.get(timeout=60) == f"verified_{rnd}"
+                ack = gen_to_ctx.get(timeout=60)
+                assert ack[0] == f"verified_{rnd}"
+                gen_vram_base = ack[1]
                 manager.free_resources(req)
             peer = next(iter(transceiver._transfer_worker._sender._loaded_remote_agents))
+            # Verify OOB address AND valid address with wrong remote device_id both return False.
+            assert agent.check_remote_descs(
+                peer, MemoryDescs(MemoryType.VRAM, [(gen_vram_base, 4096, 1)])
+            )
+            assert not agent.check_remote_descs(
+                peer, MemoryDescs(MemoryType.VRAM, [(gen_vram_base, 4096, 99)])
+            )
             assert not agent.check_remote_descs(
                 peer, MemoryDescs(MemoryType.VRAM, [(0x1000, 4096, 1)])
             )
+            assert torch.cuda.current_device() == dev
+            was_peer_fabric = agent.peer_supports_fabric_d2d(peer)
+            agent.invalidate_remote_agent(peer)
+            assert not agent.peer_supports_fabric_d2d(peer)
             res = (
                 True,
                 agent.fabric_d2d_enabled,
-                agent.peer_supports_fabric_d2d(peer),
+                was_peer_fabric,
                 agent.fabric_d2d_submit_count,
                 agent.fabric_d2d_bytes,
             )
@@ -269,7 +308,10 @@ def _two_proc_worker(
                 torch.cuda.synchronize()
                 actual = _snapshot_pages(manager, 100 + rnd, prompt_len)
                 assert actual == expected and any(k.startswith("d_") for k in actual)
-                gen_to_ctx.put(f"verified_{rnd}")
+                gen_vram_base = manager.get_buffers(
+                    manager.draft_layer_ids[0], kv_layout="HND"
+                ).data_ptr()
+                gen_to_ctx.put((f"verified_{rnd}", gen_vram_base))
                 manager.free_resources(req)
             result_q.put(("gen", (True, agent.fabric_d2d_enabled)))
     except BaseException as exc:
@@ -286,7 +328,7 @@ def _two_proc_worker(
 )
 @pytest.mark.timeout(180)
 def test_fabric_d2d_two_process_csa2_with_dspark_private_kv() -> None:
-    """2-process cross-GPU PostXfer Fabric D2D with #22866 CSA2 + DSpark PRIVATE draft KV pages."""
+    """2-process cross-GPU PostXfer Fabric D2D with CSA2 and unified DSpark PRIVATE draft KV."""
     if torch.cuda.get_device_capability(0)[0] < 10:
         pytest.skip("CSA2 requires Blackwell (SM100+) GPUs")
     ctx = mp.get_context("spawn")
