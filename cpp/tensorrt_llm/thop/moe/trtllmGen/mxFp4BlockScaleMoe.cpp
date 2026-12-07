@@ -39,12 +39,12 @@ using tensorrt_llm::kernels::trtllmGenFp8BlockScaleMoe::computeSelectedTileN;
 // when supplied, the routing kernel is not launched.
 struct MxPreRoutedBuffers
 {
-    torch::Tensor expanded_idx_to_permuted_idx; // [num_tokens * top_k]
-    torch::Tensor permuted_idx_to_token_idx;    // >= getRouteMapAllocCount(max permuted padded count)
-    torch::Tensor cta_idx_xy_to_batch_idx;      // >= getMaxNumCtasInBatchDim(...)
-    torch::Tensor cta_idx_xy_to_mn_limit;       // >= getMaxNumCtasInBatchDim(...)
-    torch::Tensor num_non_exiting_ctas;         // [1]
-    torch::Tensor total_num_padded_tokens;      // [1]
+    torch::Tensor expanded_idx_to_permuted_idx; //!< [num_tokens * top_k]
+    torch::Tensor permuted_idx_to_token_idx;    //!< >= getRouteMapAllocCount(max permuted padded count)
+    torch::Tensor cta_idx_xy_to_batch_idx;      //!< >= getMaxNumCtasInBatchDim(...)
+    torch::Tensor cta_idx_xy_to_mn_limit;       //!< >= getMaxNumCtasInBatchDim(...)
+    torch::Tensor num_non_exiting_ctas;         //!< [1]
+    torch::Tensor total_num_padded_tokens;      //!< [1]
 };
 
 // Returns {output}; un-finalized {gemm2 output, expert weights, expanded -> permuted index}; fc1_only, leaving FC2 to
@@ -232,14 +232,17 @@ std::vector<torch::Tensor> run_mxe2m1_block_scale_moe(torch::optional<torch::Ten
         args.num_tokens, args.top_k, args.num_experts, tile_tokens_dim);
     if (prerouted != nullptr)
     {
-        auto check = [&](torch::Tensor const& t, int64_t min_numel, char const* name)
+        auto check = [&hidden_states](torch::Tensor const& t, int64_t min_numel, char const* name)
         {
             TORCH_CHECK(t.is_cuda() && t.scalar_type() == at::ScalarType::Int && t.is_contiguous(), name,
                 " must be a contiguous int32 CUDA tensor.");
+            TORCH_CHECK(t.device() == hidden_states.device(), name, " must be on the device of hidden_states.");
             TORCH_CHECK(t.numel() >= min_numel, name, " has ", t.numel(), " elements, needs ", min_numel, ".");
         };
         TORCH_CHECK(topk_ids.has_value() && topk_weights.has_value() && !routing_logits.has_value(),
             "pre-routed buffers require topk_ids, topk_weights and no routing_logits.");
+        TORCH_CHECK(args.local_num_experts == args.num_experts && args.local_expert_offset == 0,
+            "pre-routed buffers require the problem to be run with all experts local (EP: local numbering).");
         check(prerouted->expanded_idx_to_permuted_idx, args.num_tokens * args.top_k, "expanded_idx_to_permuted_idx");
         check(prerouted->permuted_idx_to_token_idx, route_map_alloc_count, "permuted_idx_to_token_idx");
         check(prerouted->cta_idx_xy_to_batch_idx, max_num_ctas, "cta_idx_xy_to_batch_idx");
@@ -825,7 +828,8 @@ public:
             gemm2_weights_scale, gemm2_bias, output1_scale_scalar, output1_scale_gate_scalar, output2_scale_scalar,
             num_experts, top_k, n_group, topk_group, intermediate_size, valid_hidden_size, valid_intermediate_size,
             local_expert_offset, local_num_experts, routed_scaling_factor, routing_method_type, tile_config_pair,
-            topk_weights, topk_ids, output, true, nullptr, 0, false)[0];
+            topk_weights, topk_ids, output, /*do_finalize=*/true, /*prerouted=*/nullptr, /*routing_tile_n=*/0,
+            /*fc1_only=*/false)[0];
     }
 
     // run() with do_finalize, fc1_only and pre-routed tables used in place of the routing kernel for tile
@@ -963,6 +967,8 @@ private:
                              num_tokens, validHidden, validInter);
         }
 
+        TORCH_CHECK(prerouted == nullptr || tileN == routing_tile_n, "pre-routed call built for tile ", routing_tile_n,
+            " cannot run with tile ", tileN);
         // Prefer the fine-grained runner for the tuned tile when it has a valid config for this shape; only that
         // pair has no FC1-only entry.
         int64_t configToRun = config;
@@ -979,8 +985,7 @@ private:
             gemm2_weights_scale, gemm2_bias, output1_scale_scalar, output1_scale_gate_scalar, output2_scale_scalar,
             num_experts, top_k, n_group, topk_group, intermediate_size, valid_hidden_size, valid_intermediate_size,
             local_expert_offset, local_num_experts, routed_scaling_factor, tileN, routing_method_type, mDtypeAct,
-            *runner, configToRun, topk_weights, topk_ids, output, do_finalize,
-            tileN == routing_tile_n ? prerouted : nullptr, fc1_only);
+            *runner, configToRun, topk_weights, topk_ids, output, do_finalize, prerouted, fc1_only);
     }
 
     std::vector<int32_t> const mSupportedTileN;

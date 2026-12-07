@@ -119,7 +119,7 @@ def _scale_pack_bf16x2_tail(lo, hi, s) -> Int32:
     )
 
 
-class MoeLowMFc2Nvfp4:
+class MoeLowMFc2:
     """Routed NVFP4 (``mx``: MXFP4 x MXFP8) FC2, tile 128 (hidden) x 8 (rows) x ``tile_k``, with the cubins'
     block-scaled MMAs (M128 N8 K64; ``mx``: K32) in their K order, ``num_stages`` K stages per CTA."""
 
@@ -855,6 +855,10 @@ class MoeLowMFc2Nvfp4:
                         _st_global_b32(c_addr + (Int64(r) * Int64(h_total) + col) * 2, packed)
 
 
+MoeLowMFc2.kernel.set_name_prefix(
+    MoeLowMFc2.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
 _COMPILED = {}
 
 
@@ -953,7 +957,7 @@ def moe_lowm_fc2(
     if fn is None:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("compile the low-M MoE FC2 before CUDA graph capture")
-        kern = MoeLowMFc2Nvfp4(
+        kern = MoeLowMFc2(
             mx,
             k_tiles,
             k // (4 * sf_vec),

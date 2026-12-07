@@ -881,3 +881,8 @@ class DSparkMarkovChainKernel:
                 if cutlass.const_expr(self.next_tokens):
                     gNext[tidx, k + 1] = ti
         cute.arch.sync_threads()
+
+
+DSparkMarkovChainKernel.kernel.set_name_prefix(
+    DSparkMarkovChainKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)

@@ -74,11 +74,18 @@ def test_split_head_requires_agreed_group_counts_within_capacity(rows, counts, s
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "strategy, peer_access, expect_table",
-    [("NCCL", [True, True], False), ("AUTO", [True, False], False), ("AUTO", [True, True], True)],
+    "strategy, peer_access, table_option, batch_sizes, markov, expect_table",
+    [
+        ("NCCL", [True, True], "1", (1,), None, False),
+        ("AUTO", [True, False], "1", (1,), None, False),
+        ("AUTO", [True, True], None, (1,), None, False),
+        ("AUTO", [True, True], "1", (2, 4), None, False),
+        ("AUTO", [True, True], "1", (1,), object(), False),
+        ("AUTO", [True, True], "True", (1,), None, True),
+    ],
 )
-def test_stage0_table_requires_each_stages_fused_allreduce(
-    monkeypatch, strategy, peer_access, expect_table
+def test_stage0_table_allocation_requires_eligible_capture(
+    monkeypatch, strategy, peer_access, table_option, batch_sizes, markov, expect_table
 ):
     from tensorrt_llm import _ipc_utils
     from tensorrt_llm._torch.distributed import ops
@@ -96,7 +103,11 @@ def test_stage0_table_requires_each_stages_fused_allreduce(
     monkeypatch.setattr(low_m_gemm, "mxfp8_linear_scale", lambda linear: torch.ones(1))
     monkeypatch.setattr(modeling_dspark, "IS_CUTLASS_DSL_AVAILABLE", True)
     monkeypatch.setattr(modeling_dspark, "get_sm_version", lambda: 100)
-    monkeypatch.setenv(modeling_dspark._STAGE0_TABLE_ENV, "1")
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    if table_option is None:
+        monkeypatch.delenv(modeling_dspark._STAGE0_TABLE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(modeling_dspark._STAGE0_TABLE_ENV, table_option)
     table = object()
     allocate_table = Mock(return_value=table)
     monkeypatch.setattr(dspark_stage0_table, "Stage0Table", allocate_table)
@@ -107,9 +118,11 @@ def test_stage0_table_requires_each_stages_fused_allreduce(
         enable_attention_dp=False, tp_size=4, tp_rank=0, is_multi_node=lambda: False
     )
     model.model_config = SimpleNamespace(
-        mapping=mapping, allreduce_strategy=getattr(ops.AllReduceStrategy, strategy)
+        mapping=mapping,
+        allreduce_strategy=getattr(ops.AllReduceStrategy, strategy),
+        cuda_graph_batch_sizes=batch_sizes,
     )
-    model.config = SimpleNamespace(vocab_size=64)
+    model.config = SimpleNamespace(vocab_size=64, hidden_size=256)
     model._attn_params = dict(head_dim=512, rope_head_dim=64, window_size=128)
     model.block_size = 5
     model.hc_mult = 4
@@ -142,7 +155,7 @@ def test_stage0_table_requires_each_stages_fused_allreduce(
             _mhc_coeff_stream=object(),
             _mhc_lamport_resolved=False,
             _mhc_split=lambda rows: True,
-            markov_head=None,
+            markov_head=markov,
         )
         stage._mhc_fused_allreduce = MethodType(DSv41DSparkBlock._mhc_fused_allreduce, stage)
         model.mtp_layers.append(stage)
@@ -154,6 +167,66 @@ def test_stage0_table_requires_each_stages_fused_allreduce(
     if expect_table:
         model._stage0_ready = True
     assert model._stage0_table_for(1, model.block_size) is (table if expect_table else None)
+
+
+@pytest.mark.cpu_only
+def test_v41_draft_stage_opts_into_mx_cute_fc2(monkeypatch):
+    from tensorrt_llm._torch.models.modeling_dspark_v41 import (
+        DeepseekV41DecoderLayer,
+        DSv41DSparkBlock,
+        TrtllmTrtllmGenW4a8Mxfp4Mxfp8Impl,
+    )
+
+    backend = Mock(spec=TrtllmTrtllmGenW4a8Mxfp4Mxfp8Impl)
+    backend.unfinalized_output_opt_in = False
+    backend.cute_fc2_rows = 0
+
+    def decoder_init(self, *_args, **_kwargs):
+        nn.Module.__init__(self)
+        self.mlp = SimpleNamespace(experts=SimpleNamespace(backend=backend))
+
+    monkeypatch.setattr(DeepseekV41DecoderLayer, "__init__", decoder_init)
+    config = SimpleNamespace(pretrained_config=SimpleNamespace(vocab_size=128, hc_mult=4))
+    stage = DSv41DSparkBlock(config, 10, {}, stage_id=1, num_stages=3, num_capture_layers=0)
+    assert stage.mlp.experts.backend is backend
+    assert backend.unfinalized_output_opt_in is True
+    assert backend.cute_fc2_rows == 16
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("mode", [None, "bf16", "BF16"])
+def test_v41_attention_dp_explicit_bf16_skips_mxfp8_weights(monkeypatch, mode):
+    if mode is None:
+        monkeypatch.delenv(modeling_dspark._DSPARK_LINEAR_BACKEND_ENV, raising=False)
+    else:
+        monkeypatch.setenv(modeling_dspark._DSPARK_LINEAR_BACKEND_ENV, mode)
+    monkeypatch.setattr(modeling_dspark, "is_blackwell_datacenter", lambda: True)
+    attention_operands, capture_operands = object(), object()
+    monkeypatch.setattr(modeling_dspark, "dspark_mxfp8_projections", lambda *_: attention_operands)
+    monkeypatch.setattr(modeling_dspark, "_mxfp8_weight", lambda *_: capture_operands)
+
+    model = DSv41DSparkDraftModel.__new__(DSv41DSparkDraftModel)
+    nn.Module.__init__(model)
+    stage = SimpleNamespace(
+        self_attn=SimpleNamespace(projection_quantization="mxfp8"),
+        input_layernorm=SimpleNamespace(weight=torch.empty(1)),
+        _dspark_attn_mxfp8=object(),
+    )
+    model.mtp_layers = [stage]
+    model.model_config = SimpleNamespace(
+        mapping=SimpleNamespace(enable_attention_dp=True), max_num_tokens=8
+    )
+    model._attn_params = dict(n_groups=1, o_lora_rank=32, rope_head_dim=64)
+    model._main_proj_mxfp8 = object()
+    weights = {}
+    for path in ("mtp.0.attn.wo_a", "mtp.0.main_proj"):
+        weights[path + ".weight"] = torch.empty((32, 32), dtype=torch.float8_e4m3fn)
+        weights[path + ".scale"] = torch.ones((1, 1))
+
+    model._cache_mxfp8_weights(weights)
+
+    assert stage._dspark_attn_mxfp8 is (attention_operands if mode is None else None)
+    assert model._main_proj_mxfp8 is (capture_operands if mode is None else None)
 
 
 @pytest.mark.cpu_only

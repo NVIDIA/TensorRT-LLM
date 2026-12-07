@@ -542,9 +542,7 @@ def warmup_paged_dspark(
             )
 
 
-def warmup_fused_dsv4_dspark_attention(
-    block_size: int, eps: float, num_heads: int, *, pdl: bool = False
-) -> None:
+def warmup_fused_dsv4_dspark_attention(block_size: int, eps: float, num_heads: int) -> None:
     """Best-effort prewarm of the production DSV4 DSpark fused-op path."""
     if (
         _get_dspark_arch_str() is None
@@ -619,7 +617,6 @@ def warmup_fused_dsv4_dspark_attention(
                     2,
                 ),
                 1.0,
-                pdl=pdl,
             )
         torch.cuda.synchronize()
     except RuntimeError as e:

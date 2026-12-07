@@ -126,14 +126,14 @@ def _run(tp_size: int, fabric: bool) -> bool:
         offset = rank * local
         w2_shard = w2[offset : offset + local].contiguous()
 
-        def fused(base, bonus):
+        def fused(base, bonus, next_tokens=True):
             shard = base[:, :, offset : offset + local].contiguous()
             supported = markov_chain_supported(shard, w2_shard, w1, workspace)
             assert supported == (
                 torch.cuda.get_device_capability() != (10, 7) or shard.shape[0] <= 2
             )
             return markov_chain_fused(
-                shard, w2_shard, w1, bonus, offset, VOCAB, workspace, next_tokens=True
+                shard, w2_shard, w1, bonus, offset, VOCAB, workspace, next_tokens=next_tokens
             )
 
         sm107 = torch.cuda.get_device_capability() == (10, 7)
@@ -141,6 +141,12 @@ def _run(tp_size: int, fabric: bool) -> bool:
         if sm107:
             unsupported = torch.empty(3, BLOCK, local, dtype=torch.bfloat16, device="cuda")
             assert not markov_chain_supported(unsupported, w2_shard, w1, workspace)
+        base, bonus = _make_inputs(1, 99, VOCAB)
+        got = fused(base, bonus, next_tokens=False)
+        assert isinstance(got, torch.Tensor)
+        torch.testing.assert_close(
+            got.long(), _reference(base, bonus, w1, w2_double), rtol=0, atol=0
+        )
         for batch in batches:
             for trial in range(3):
                 base, bonus = _make_inputs(batch, 100 * batch + trial, VOCAB)

@@ -368,6 +368,11 @@ class DSparkDraftRoutingKernel:
                     tables[t, 4, 1] = total * tile
 
 
+DSparkDraftRoutingKernel.kernel.set_name_prefix(
+    DSparkDraftRoutingKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 @functools.cache
 def _compile(
     num_experts: int,

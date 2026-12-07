@@ -84,7 +84,7 @@ import os
 import re
 from contextlib import nullcontext
 from functools import lru_cache
-from typing import Any, Callable, Dict, List, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, NamedTuple, Optional
 
 import torch
 import torch.nn.functional as F
@@ -110,7 +110,11 @@ from ..modules.embedding import Embedding, LMHead
 from ..modules.gated_mlp import GatedMLP
 from ..modules.linear import Linear, TensorParallelMode
 from ..modules.mhc.hyper_connection import HCHead
-from ..modules.mhc.mhc_lowm import MoeUnfinalized, mhc_allreduce_post_collapse_norm
+from ..modules.mhc.mhc_lowm import (
+    MoeUnfinalized,
+    mhc_allreduce_post_collapse_norm,
+    mhc_split_enabled,
+)
 from ..modules.multi_stream_utils import private_stream
 from ..modules.mxfp8_draft_head import quantize_mxfp8_rows
 from ..modules.rms_norm import RMSNorm
@@ -146,6 +150,10 @@ from .modeling_utils import (
     register_auto_model,
     register_draft_model,
 )
+
+if TYPE_CHECKING:
+    from ..speculative.group_sharded_draft_head import GroupShardedDraftHead
+    from .dspark_stage0_table import Stage0Table, Stage0Weights
 
 _DSPARK_LINEAR_BACKEND_ENV = "TRTLLM_DSPARK_LINEAR_BACKEND"
 
@@ -1084,8 +1092,17 @@ def dspark_attention_forward_batched(
 
 # Row cap of the small-M kernels the TP path uses (one row per draft position).
 _TP_ATTN_ROW_LIMIT = 64
-# "0" skips the stage-0 token table, freeing its device memory (stage 0 runs its projections).
+# The stage-0 token table trades KV-cache capacity for lower batch-one draft latency.
 _STAGE0_TABLE_ENV = "TRTLLM_DSPARK_STAGE0_TABLE"
+
+
+def _stage0_table_enabled() -> bool:
+    value = os.environ.get(_STAGE0_TABLE_ENV, "0").strip().lower()
+    if value in ("1", "true", "on"):
+        return True
+    if value in ("0", "false", "off"):
+        return False
+    raise ValueError(f"{_STAGE0_TABLE_ENV} must be a boolean, got {value!r}")
 
 
 def _ue8m0_row_scales(scale: torch.Tensor, rows: int, block: int) -> Optional[torch.Tensor]:
@@ -1540,7 +1557,7 @@ class CompactTPArgmax:
         # The copy's linear-layout UE8M0 scales for a vocabulary-sharded head's GEMV, else None.
         self._head_fp8_linear_scales: torch.Tensor | None = None
         # Attention-DP group's vocabulary-split head (``GroupShardedDraftHead``), else None.
-        self.group = None
+        self.group: GroupShardedDraftHead | None = None
         # ``[B, K + 1]`` int32 ``[bonus, tokens]`` of the last ``next_tokens`` fused chain, or None.
         self.next_new_tokens: torch.Tensor | None = None
         # Instance-owned key workspace for fused K=1 add-base argmax (isolated from other streams).
@@ -2174,8 +2191,6 @@ class DSv4DSparkBlock(DeepseekV4DecoderLayer):
             attention_layer_idx=stage_id,
             disable_post_moe_fusion=True,
         )
-        experts = self.mlp.experts
-        getattr(experts, "backend", experts).unfinalized_output_opt_in = True
         config = model_config.pretrained_config
         spec_cfg = getattr(model_config, "spec_config", None)
         self.stage_id = int(stage_id)
@@ -2419,7 +2434,6 @@ class DSv4DSparkDraftModel(nn.Module):
     _backfill_kv_norm_weight: Optional[torch.Tensor] = None
     _context_wkv_fp8: Optional[tuple] = None
     # MXFP8 GEMM operands of attention-DP rows (set by _cache_mxfp8_weights).
-    _backfill_wkv_mxfp8: Optional[tuple] = None
     _main_proj_mxfp8: Optional[tuple] = None
 
     def __init__(
@@ -2548,7 +2562,7 @@ class DSv4DSparkDraftModel(nn.Module):
         # The K-slice all-reduce on a workspace of its own, for the forked back-fill projection.
         self.prep_fork_allreduce: nn.Module | None = None
         # The stage-0 token table and whether it passed its check (None: not checked yet).
-        self._stage0_table = None
+        self._stage0_table: Stage0Table | None = None
         self._stage0_ready: Optional[bool] = None
         self._stage0_disabled_for_refit = False
 
@@ -2682,13 +2696,16 @@ class DSv4DSparkDraftModel(nn.Module):
         self._tp_attention_ready = True
         if (
             self._stage0_table is None
+            and self._stage0_ready is None
             and not self._stage0_disabled_for_refit
             and has_fused_allreduce
-            and os.environ.get(_STAGE0_TABLE_ENV, "1") == "1"
+            and _stage0_table_enabled()
             and get_sm_version() in (100, 103)
-            # It serves only captured steps, whose stage 0 needs the coefficient stream.
             and self.captures_cuda_graphs
-            and self.mtp_layers[0]._mhc_coeff_stream is not None
+            and 1 in self.model_config.cuda_graph_batch_sizes
+            and type(self.mtp_layers[-1].markov_head) in (type(None), VanillaMarkov)
+            and all(stage._mhc_coeff_stream is not None for stage in self.mtp_layers)
+            and mhc_split_enabled(self.block_size, self.config.hidden_size, self.hc_mult)
         ):
             # Allocated with the weights, so the KV-cache budget sees it; filled at the first step.
             from .dspark_stage0_table import Stage0Table
@@ -2739,7 +2756,7 @@ class DSv4DSparkDraftModel(nn.Module):
             block_rope_freqs=inverse.view(rows, half, 2),
         )
 
-    def _stage0_weights(self):
+    def _stage0_weights(self) -> "Stage0Weights":
         from ..modules.low_m_gemm import mxfp8_linear_scale
         from .dspark_stage0_table import Stage0Weights
 
@@ -2766,13 +2783,14 @@ class DSv4DSparkDraftModel(nn.Module):
             coefficients=stage.hc_attn.lagged_coefficients,
         )
 
-    def _stage0_table_for(self, gens: int, rows: int):
+    def _stage0_table_for(self, gens: int, rows: int) -> "Stage0Table | None":
         """The stage-0 token table when it serves a one-request attention-TP step of ``rows`` rows,
         else None; the first eager step that would take it fills and checks it."""
+        table = self._stage0_table
         if (
-            gens != 1
+            table is None
+            or gens != 1
             or not self._tp_attention_ready
-            or os.environ.get(_STAGE0_TABLE_ENV, "1") != "1"
             or get_sm_version() not in (100, 103)
             or not self._fuses_moe_boundary(rows)
             or self.embed_tokens is None
@@ -2780,14 +2798,17 @@ class DSv4DSparkDraftModel(nn.Module):
             or self.mtp_layers[0]._mhc_coeff_stream is None
         ):
             return None
-        table = self._stage0_table
-        if table is not None and self._stage0_ready is None:
+        if self._stage0_ready is None:
             if torch.cuda.is_current_stream_capturing():
                 return None
             from .dspark_stage0_table import check_stage0_table, fill_stage0_table
 
             w = self._stage0_weights()
             if w.embed.shape[0] != table.vocab:
+                logger.warning(
+                    f"[DSpark] stage-0 table vocabulary {table.vocab} differs from the "
+                    f"embedding vocabulary {w.embed.shape[0]}. Stage 0 will compute its inputs live."
+                )
                 self._stage0_ready, self._stage0_table = False, None
                 return None
             fill_stage0_table(table, w, self.block_size)
@@ -2802,10 +2823,14 @@ class DSv4DSparkDraftModel(nn.Module):
                 f"{coefficients} entry coefficients)"
             )
             if not self._stage0_ready:
+                logger.warning(
+                    f"[DSpark] stage 0 will compute its inputs live on this rank. "
+                    f"Set {_STAGE0_TABLE_ENV}=0 to skip allocating the table."
+                )
                 self._stage0_table = None
         return self._stage0_table if self._stage0_ready else None
 
-    def _stage0_coefficients(self, stage, residual: torch.Tensor) -> tuple:
+    def _stage0_coefficients(self, stage: DSv4DSparkBlock, residual: torch.Tensor) -> tuple:
         """Stage 0's entry coefficients on the coefficient stream, as ``split_hc_lagged`` computes
         them: ``(pre, post, comb, done event)``."""
         from ..modules.mhc.hyper_connection import _join_sinkhorn
@@ -2878,16 +2903,15 @@ class DSv4DSparkDraftModel(nn.Module):
             )
 
     def _cache_mxfp8_weights(self, src: Dict) -> None:
-        """MXFP8 GEMM operands for attention-DP rows: each stage's attention projections (its CSA2
-        module's, ``wo_a`` from the checkpoint), ``main_proj`` and the packed back-fill ``wkv``."""
+        """Cache MXFP8 attention-DP operands for each stage's attention and ``main_proj``."""
         for stage in self.mtp_layers:
             stage._dspark_attn_mxfp8 = None
-        self._backfill_wkv_mxfp8 = None
         self._main_proj_mxfp8 = None
         block = self.checkpoint_fp8_block_size
         attns = [getattr(stage, "self_attn", None) for stage in self.mtp_layers]
         if (
             not self.uses_lagged_pre
+            or os.environ.get(_DSPARK_LINEAR_BACKEND_ENV, "").lower() == "bf16"
             or not self.model_config.mapping.enable_attention_dp
             or not is_blackwell_datacenter()
             or block % 32
@@ -2921,12 +2945,6 @@ class DSv4DSparkDraftModel(nn.Module):
             return
         for stage, projection in zip(self.mtp_layers, projections):
             stage._dspark_attn_mxfp8 = projection
-        wkv = [projection.wkv for projection in projections]
-        # Each stage's rows are whole 128-row scale tiles, so the swizzled scales concatenate.
-        self._backfill_wkv_mxfp8 = (
-            torch.cat([w for w, _ in wkv]),
-            torch.cat([sc for _, sc in wkv]),
-        )
         if (
             "mtp.0.main_proj.scale" in src
             and src["mtp.0.main_proj.weight"].dtype == torch.float8_e4m3fn
@@ -3472,11 +3490,6 @@ class DSv4DSparkDraftModel(nn.Module):
                 weight, scale = self._backfill_wkv_fp8
                 kv = mxfp8_lowm_linear(main_x.reshape(G * M, -1), weight, scale)
                 kv = kv.view(G, M, -1)
-            elif self._backfill_wkv_mxfp8 is not None and main_x.dtype == torch.bfloat16:
-                from ..attention.backends.sparse.csa2.projection import mxfp8_quantize_rows
-
-                act = mxfp8_quantize_rows(main_x.reshape(G * M, -1))
-                kv = _mxfp8_gemm(act, self._backfill_wkv_mxfp8).view(G, M, -1)
             elif self._backfill_wkv_weight is not None:
                 kv = F.linear(main_x, self._backfill_wkv_weight)  # [G, M, num_stages * head_dim]
             else:
@@ -6813,12 +6826,12 @@ def _fused_fp8_output_projection_from_quantized(
 
 
 def _use_dspark_bf16_linear(mapping, fp8_supported: bool = True) -> bool:
-    """Return whether the DSpark draft attention projections run in BF16.
+    """Select the weight binder for the DSpark draft attention projections.
 
     Without ``TRTLLM_DSPARK_LINEAR_BACKEND``, FP8 is used only on SM107 with
     unsharded attention (TP=1 or attention DP). ``fp8_supported=False`` marks a
-    drafter that binds BF16 projections only (DeepSeek-V4.1); it always gets
-    BF16, and an explicit ``fp8`` request raises.
+    drafter that requires BF16 fallback weights (DeepSeek-V4.1). Its batched
+    paths can use native MXFP8 operands under their own eligibility checks.
     """
     requested = os.environ.get(_DSPARK_LINEAR_BACKEND_ENV)
     sharded = mapping.tp_size > 1 and not mapping.enable_attention_dp
@@ -6830,7 +6843,7 @@ def _use_dspark_bf16_linear(mapping, fp8_supported: bool = True) -> bool:
     if backend == "fp8" and not fp8_supported:
         raise ValueError(
             f"{_DSPARK_LINEAR_BACKEND_ENV}=fp8 is not supported by this DSpark drafter "
-            "(DeepSeek-V4.1 binds BF16 attention projections); unset "
+            "(DeepSeek-V4.1 uses the BF16 weight binder); unset "
             f"{_DSPARK_LINEAR_BACKEND_ENV} or set it to bf16"
         )
     if backend == "fp8" and sharded:

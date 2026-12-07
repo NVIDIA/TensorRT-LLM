@@ -53,8 +53,14 @@ class Stage0Table:
     non-RoPE columns, FP32 RoPE pairs and, with ``hc_mult``, FP32 entry coefficients."""
 
     def __init__(
-        self, vocab: int, heads: int, head_dim: int, rope_dim: int, device, hc_mult: int = 0
-    ):
+        self,
+        vocab: int,
+        heads: int,
+        head_dim: int,
+        rope_dim: int,
+        device: torch.device,
+        hc_mult: int = 0,
+    ) -> None:
         self.vocab, self.heads, self.head_dim, self.rope_dim = vocab, heads, head_dim, rope_dim
         rows, nope = vocab + 1, head_dim - rope_dim
         self.q_nope = torch.empty((rows, heads, nope), dtype=torch.bfloat16, device=device)
@@ -178,7 +184,7 @@ def _wq_b_fp32(
 
 
 @functools.lru_cache(maxsize=None)
-def _compile_kv_norm_fp32(head_dim: int, eps: float):
+def _compile_kv_norm_fp32(head_dim: int, eps: float) -> Callable[..., None]:
     """``DSparkRMSNormRoPEKernel`` without RoPE and with unrounded FP32 outputs."""
     import cutlass
     import cutlass.cute as cute
@@ -485,7 +491,15 @@ def stage0_gather(
     return q, draft_block, rope_table, coeffs
 
 
-def _mismatches(table, w, bonus, block_rope_freqs, noise_id, block, modes) -> dict:
+def _mismatches(
+    table: Stage0Table,
+    w: Stage0Weights,
+    bonus: torch.Tensor,
+    block_rope_freqs: torch.Tensor,
+    noise_id: int,
+    block: int,
+    modes: dict[str, int],
+) -> dict[str, int]:
     """Mismatching elements of the gather vs the live chain per column class."""
     g = bonus.shape[0]
     tokens = torch.full((g, block), int(noise_id), dtype=torch.int64, device=bonus.device)
@@ -511,7 +525,14 @@ def _mismatches(table, w, bonus, block_rope_freqs, noise_id, block, modes) -> di
     }
 
 
-def _coeff_mismatches(table, w, bonus, block_rope_freqs, noise_id, block) -> int:
+def _coeff_mismatches(
+    table: Stage0Table,
+    w: Stage0Weights,
+    bonus: torch.Tensor,
+    block_rope_freqs: torch.Tensor,
+    noise_id: int,
+    block: int,
+) -> int:
     """Mismatching entry-coefficient elements of the gather vs the live kernels."""
     g = bonus.shape[0]
     tokens = torch.full((g, block), int(noise_id), dtype=torch.int64, device=bonus.device)
@@ -562,18 +583,22 @@ def check_stage0_table(
             )
             table.coeff_ready = wrong == 0
             if wrong:
-                logger.warning(f"[DSpark] stage-0 table: {wrong} entry coefficients differ")
+                logger.warning(
+                    f"[DSpark] stage-0 table: {wrong} entry coefficients differ. "
+                    "Entry coefficients will be computed live."
+                )
         for mode in _ROPE_MODES:
             modes = dict.fromkeys(keys, mode)
             totals = dict.fromkeys(keys, 0)
-            other = 0
+            other = dict.fromkeys(("q_nope", "kv_nope", "pad", "table"), 0)
             for bonus, block_freqs in batches:
                 diffs = _mismatches(table, w, bonus, block_freqs, noise_id, block, modes)
                 for key in keys:
                     totals[key] += diffs.pop(key)
-                other += sum(diffs.values())
-            if other:
-                logger.warning(f"[DSpark] stage-0 table: {other} non-RoPE elements differ")
+                for key, count in diffs.items():
+                    other[key] += count
+            if any(other.values()):
+                logger.warning(f"[DSpark] stage-0 table mismatch counts: {other}")
                 return False
             for key in keys:
                 if key not in chosen and totals[key] == 0:

@@ -39,6 +39,7 @@ def _combined(parts, rows):
 @torch.inference_mode()
 def test_draft_moe_on_route_kernel_tables(monkeypatch):
     from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import MxE4m3MxE2m1BlockScaleMoERunner
+    from tensorrt_llm._torch.models.modeling_dspark_v41 import _enable_dspark_draft_moe
     from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
 
     on_tables = []
@@ -116,10 +117,8 @@ def test_draft_moe_on_route_kernel_tables(monkeypatch):
                     activation=SwigluActivation(clamp=_CLAMP),
                 )
             )
-            # As the DSpark draft MoE does; without it the runner routes itself.
-            moe.backend.unfinalized_output_opt_in = opt_in
-            # DeepSeek-V4.1's draft takes the CuTe FC2 (cute_fc2_rows); plain keeps the FC2 cubin.
-            moe.backend.cute_fc2_rows = 16 if opt_in else 0
+            if opt_in:
+                _enable_dspark_draft_moe(moe)
             moe.load_weights([weights])
             moe.post_load_weights()
             modules[opt_in] = moe

@@ -1299,15 +1299,6 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                     eps=float(draft_model._attn_params["eps"]),
                     num_heads=int(draft_model._attn_params["n_heads"]),
                 )
-            inner = getattr(draft_model, "dspark_model", draft_model)
-            if inner._tp_attention_ready:
-                for heads in sorted({stage.self_attn.num_heads_tp for stage in inner.mtp_layers}):
-                    warmup_fused_dsv4_dspark_attention(
-                        block_size,
-                        eps=float(draft_model._attn_params["eps"]),
-                        num_heads=heads,
-                        pdl=True,
-                    )
         self._attention_warmup_attempted = True
 
     def _assign_slot(self, req_id: int, reset: bool, resets: Optional[list] = None) -> int:

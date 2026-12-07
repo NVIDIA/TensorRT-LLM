@@ -999,8 +999,7 @@ def test_dspark_fused_fp8_output_projection_matches_separate_and_replays_graph()
 
 
 @pytest.mark.parametrize("num_heads", [64, 128])
-@pytest.mark.parametrize("use_pdl", [False, True])
-def test_warmup_uses_configured_head_count(monkeypatch, num_heads, use_pdl):
+def test_warmup_uses_configured_head_count(monkeypatch, num_heads):
     monkeypatch.setattr(
         attention_op,
         "cute_dsl_dspark_rmsnorm_rope_cache_write",
@@ -1014,15 +1013,15 @@ def test_warmup_uses_configured_head_count(monkeypatch, num_heads, use_pdl):
     calls = []
 
     def attention(
-        q, draft, cache, tables, positions, lengths, capacities, sink, freqs, scale, *, pdl
+        q, draft, cache, tables, positions, lengths, capacities, sink, freqs, scale, *, pdl=False
     ):
         assert q.shape == (1, 5, num_heads, 512)
-        assert pdl == use_pdl
+        assert not pdl
         assert sink.shape == (num_heads,)
         calls.append(num_heads)
 
     monkeypatch.setattr(attention_op, "fused_dsv4_dspark_attention", attention)
-    attention_op.warmup_fused_dsv4_dspark_attention(5, 1e-6, num_heads, pdl=use_pdl)
+    attention_op.warmup_fused_dsv4_dspark_attention(5, 1e-6, num_heads)
     assert calls == [num_heads]
 
 

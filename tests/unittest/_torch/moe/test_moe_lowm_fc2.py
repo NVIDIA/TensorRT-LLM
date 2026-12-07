@@ -730,6 +730,7 @@ def test_mx_moe_ext_schema_and_offset_routing_tables(monkeypatch, local_experts)
     monkeypatch.setattr(AutoTuner.get(), "choose_one", choose_tile)
     routes = dict(topk_weights=weights, topk_ids=ids)
     table_kwargs = dict(routing_tables=tables, routing_tiles=[_TILE])
+    input_weights = weights.clone()
     native = op(*args, False, **routes)
     tabled = op(*args, False, **routes, **table_kwargs)
     expected_local = (ids >= offset) & (ids < offset + shape.local)
@@ -741,8 +742,8 @@ def test_mx_moe_ext_schema_and_offset_routing_tables(monkeypatch, local_experts)
         assert tabled[2].shape == (0, _TILE)
     _assert_same_table_rows(tabled, native, table_kwargs, m, shape.top_k)
     for result in (native, tabled):
-        assert torch.equal(result[1], weights)
-        assert result[1].data_ptr() != weights.data_ptr()
+        assert result[1].shape == (0, shape.top_k)
+    torch.testing.assert_close(weights, input_weights, rtol=0, atol=0)
     for kwargs in ({}, table_kwargs):
         torch.library.opcheck(op, (*args, False), routes | kwargs, test_utils=("test_faketensor",))
 
@@ -752,7 +753,18 @@ def test_mx_moe_ext_schema_and_offset_routing_tables(monkeypatch, local_experts)
         torch.testing.assert_close(fallback, expected, rtol=0, atol=0)
     output = torch.full_like(expected, float("nan"))
     buffered = routes | dict(output=output)
-    torch.library.opcheck(op, (*args, True), buffered, test_utils=("test_schema",))
+    # SchemaCheckMode uses allclose to detect mutations, but CUDA allclose
+    # cannot compare the FP8 activations. Only cast the comparison operands.
+    allclose = torch.allclose
+
+    def allclose_with_float8(actual, expected, *compare_args, **compare_kwargs):
+        if actual.dtype == expected.dtype == torch.float8_e4m3fn:
+            actual, expected = actual.float(), expected.float()
+        return allclose(actual, expected, *compare_args, **compare_kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "allclose", allclose_with_float8)
+        torch.library.opcheck(op, (*args, True), buffered, test_utils=("test_schema",))
     (placeholder,) = op(*args, True, **buffered)
     assert placeholder.numel() == 0
     torch.testing.assert_close(output, expected, rtol=0, atol=0)

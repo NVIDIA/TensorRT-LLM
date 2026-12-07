@@ -341,8 +341,7 @@ class TRTLLMGenNvfp4Base(TRTLLMGenFp4BlockScaleBase):
     def supports_unfinalized_output(self) -> bool:
         """The NVFP4 runner honors ``do_finalize=False``.
 
-        Declared here rather than on the family base: the MXFP4 siblings call
-        runners without a ``do_finalize`` parameter, which finalize regardless.
+        MXFP4 leaves declare un-finalized support independently of NVFP4.
         """
         return True
 

@@ -2240,7 +2240,9 @@ def mxe4m3_mxe2m1_block_scale_moe_runner_ext(
         cute_fc2_rows: int = 0) -> List[torch.Tensor]:
     """The finalizing op with ``do_finalize``, ``routing_tables`` and ``cute_fc2_rows``
     (``MoEDecodeOptions.cute_fc2_rows``), same tuner key: [output], or
-    un-finalized [gemm2 output, weights, permutation]."""
+    un-finalized [gemm2 output, weights, permutation]. When ``topk_weights``
+    supplies the weights buffer, its result slot is an empty [0, top_k] tensor.
+    """
     tuner = AutoTuner.get()
     kernel_runner = MxE4m3MxE2m1BlockScaleMoERunner(
         num_experts,
@@ -2316,8 +2318,8 @@ def mxe4m3_mxe2m1_block_scale_moe_runner_ext(
         # Written in place: an empty tensor avoids aliasing an input.
         return [torch.empty(0, device=output.device, dtype=output.dtype)]
     if not do_finalize and topk_weights is not None:
-        # The native runner returns the supplied buffer in this case.
-        return [result[0], result[1].clone(), result[2]]
+        # This buffer is supplied by the caller. Avoid a copy after the FC2 launch.
+        return [result[0], topk_weights.new_empty((0, top_k)), result[2]]
     return list(result)
 
 
@@ -2371,7 +2373,8 @@ def _(routing_logits,
     outputs = [
         hidden_states.new_empty((ctx.new_dynamic_size(), hidden_size),
                                 dtype=torch.bfloat16),
-        hidden_states.new_empty((num_tokens, top_k), dtype=torch.bfloat16),
+        hidden_states.new_empty((num_tokens, top_k), dtype=torch.bfloat16)
+        if topk_weights is None else topk_weights.new_empty((0, top_k)),
         hidden_states.new_empty((num_tokens, top_k), dtype=torch.int32),
     ]
     if routing_tables is not None and routing_tiles and local_num_experts > top_k:

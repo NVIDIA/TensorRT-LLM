@@ -2723,3 +2723,8 @@ class DSparkAttentionKernel:
     ):
         """Build scheduler state supplied by the concrete attention specialization."""
         raise NotImplementedError
+
+
+DSparkAttentionKernel.kernel.set_name_prefix(
+    DSparkAttentionKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
