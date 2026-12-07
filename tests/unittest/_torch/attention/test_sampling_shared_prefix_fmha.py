@@ -32,6 +32,7 @@ import pytest
 import torch
 from utils.llm_data import llm_models_root
 
+from tensorrt_llm._torch.attention.backends.fmha import registry
 from tensorrt_llm._torch.attention.backends.fmha import sampling_shared_prefix as lib
 
 
@@ -238,7 +239,7 @@ def test_step_stats_are_reported_only_while_the_library_is_enabled(monkeypatch):
     )
 
     manager = _Manager()
-    monkeypatch.setenv("TLLM_FMHA_LIBS", "+sampling_shared_prefix")
+    monkeypatch.setattr(registry, "INITIALIZED_FMHA_LIBS", {lib.SamplingSharedPrefixFmha})
     lib.reset_step_stats()
     lib._record_step(_stats_meta(manager, [5, 6]), None)
     assert fmha_step_stats(manager) == {
@@ -251,7 +252,7 @@ def test_step_stats_are_reported_only_while_the_library_is_enabled(monkeypatch):
     assert fmha_step_stats(None) is None
     reset_fmha_step_stats(manager)
     assert fmha_step_stats(manager)["sharedPrefixAttnStats"]["requestSteps"] == 0
-    monkeypatch.delenv("TLLM_FMHA_LIBS")
+    registry.INITIALIZED_FMHA_LIBS.clear()
     assert fmha_step_stats(manager) is None
     lib.reset_step_stats()
 
@@ -1145,10 +1146,13 @@ _LIBRARY_ENV = {
 def _env(values):
     values = {"TLLM_WORKER_USE_SINGLE_PROCESS": "1", **values}
     previous = {key: os.environ.get(key) for key in values}
+    previous_fmha_libs = registry.INITIALIZED_FMHA_LIBS
     os.environ.update(values)
     try:
+        registry.INITIALIZED_FMHA_LIBS = set()
         yield
     finally:
+        registry.INITIALIZED_FMHA_LIBS = previous_fmha_libs
         for key, value in previous.items():
             if value is None:
                 os.environ.pop(key, None)

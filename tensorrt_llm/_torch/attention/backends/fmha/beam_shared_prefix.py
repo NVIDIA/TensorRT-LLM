@@ -38,7 +38,6 @@ rejected at planning time.
 
 from __future__ import annotations
 
-import functools
 import math
 import os
 import weakref
@@ -61,6 +60,7 @@ from tensorrt_llm.quantization.mode import QuantMode
 from .fallback import FallbackFmha
 from .interface import FmhaPhase
 from .phased import FmhaParams, PhasedFmha
+from .registry import fmha_lib, is_fmha_lib_enabled
 
 if IS_FLASHINFER_AVAILABLE:
     import flashinfer
@@ -176,20 +176,6 @@ def _float_workspace_bytes(
         int(getattr(manager, "max_batch_size", 0)) * int(getattr(manager, "max_beam_width", 1)),
     )
     return _SPLIT_KV_WORKSPACE_FACTOR * max_rows * key.num_heads * key.head_dim * key.dtype.itemsize
-
-
-@functools.lru_cache(maxsize=8)
-def _enabled_for(libs_env: Optional[str]) -> bool:
-    """Whether this ``TLLM_FMHA_LIBS`` value enables the library."""
-    from .registry import is_fmha_lib_enabled
-
-    return is_fmha_lib_enabled(LIB_NAME)
-
-
-def _lib_enabled() -> bool:
-    """Whether ``TLLM_FMHA_LIBS`` enables this library; the parse is cached per value since this
-    runs every beam step."""
-    return _enabled_for(os.environ.get("TLLM_FMHA_LIBS"))
 
 
 class _PlanKey:
@@ -449,7 +435,11 @@ def plan_step(metadata: "TrtllmAttentionMetadata") -> None:
         # A step that returns early below must not leave the previous step's plan in place.
         stale.plan = None
         stale.indices = None
-    if metadata.beam_width <= 1 or metadata.num_generations == 0 or not _lib_enabled():
+    if (
+        metadata.beam_width <= 1
+        or metadata.num_generations == 0
+        or not is_fmha_lib_enabled(LIB_NAME)
+    ):
         return
     if metadata.kv_cache_manager is not None and not _is_kv_manager_v2(metadata.kv_cache_manager):
         raise NotImplementedError(
@@ -814,6 +804,7 @@ def _lse_rows_log2(lse: torch.Tensor, rows: int, lse_scale: float) -> torch.Tens
     return lse[:, :rows].t().contiguous() * lse_scale
 
 
+@fmha_lib(LIB_NAME)
 class BeamSharedPrefixFmha(PhasedFmha):
     """Generation-phase library for wide-beam decoding; see the module docstring."""
 
