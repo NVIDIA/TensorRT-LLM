@@ -58,6 +58,12 @@ class GlmExecutorEvents:
             # End-of-serving report of this rank; rank-local and non-raising inside
             # cleanup (a device error is logged at ERROR).
             check_health("end_of_serving", raise_on_error=False)
+        if self._plan.enabled("indexer_topk_shard") and self._plan.validate:
+            from .kernels.indexer_topk.shard_decode import validate_counters
+
+            # Diagnostics only: this rank's gathered top-k rows against its own unsharded
+            # region (logged; rank-local).
+            validate_counters()
 
 
 def make_runtime_hooks(model: "GlmMoeDsaForCausalLM") -> RuntimeHooks:
@@ -78,4 +84,20 @@ def make_runtime_hooks(model: "GlmMoeDsaForCausalLM") -> RuntimeHooks:
         loop_on_execution_stream=plan.enabled("execution_stream_loop"),
         decode_prologue=decode_prologue,
         executor_events=GlmExecutorEvents(plan),
+        # The step's small host-to-device input copies in one pinned window, uploaded early on a side copy stream and
+        # scattered by the replayed graph's prologue; unchanged uploads and changed spans only; the speculative
+        # sampler's small uploads packed, its Philox uploads skipped on all-greedy batches; its D2H and the
+        # iteration timing on side streams. Data movement only: c30 TP8 b1 MTP5 -0.02 ms per step, tokens identical.
+        pack_step_inputs=True,
+        pack_parallel_scatter=True,
+        pack_in_graph=True,
+        pack_early_copy=True,
+        skip_unchanged_h2d=True,
+        h2d_changed_span=True,
+        stage_decode_inputs=True,
+        spec_small_h2d=True,
+        pack_spec_rng_uploads=True,
+        skip_greedy_rng_upload=True,
+        sampler_d2h_side_stream=True,
+        iteration_timing_one_event=True,
     )

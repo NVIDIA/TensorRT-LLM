@@ -56,7 +56,7 @@ from ... import dispatch
 from .workspace import PostMoeHopWorkspace, _all_ranks_agree
 
 FEATURE_ID = "post_moe_hop"
-DEFAULT_MAX_ROWS = 16
+DEFAULT_MAX_ROWS = 48
 DEFAULT_BLOCK = 1024
 DEFAULT_NUM_WARPS = 4
 # Upper bound of any legitimate cross-rank skew at the hop, including the

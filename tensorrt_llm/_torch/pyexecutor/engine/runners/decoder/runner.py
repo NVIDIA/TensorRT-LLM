@@ -25,7 +25,7 @@ from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModel
 from tensorrt_llm._torch.models.modeling_multimodal_utils import needs_multimodal_encoder
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 from tensorrt_llm._torch.modules.context_logits import context_logits_heads, context_logits_scope
-from tensorrt_llm._torch.moe.fused_moe import moe_warmup_placement
+from tensorrt_llm._torch.moe.fused_moe import moe_warmup_placement, padding_rows
 from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
     MoeLoadBalancer,
     MoeLoadBalancerIterContext,
@@ -1006,6 +1006,9 @@ class DecoderRunner(ScheduledModelRunner):
                 # The warmup expert placement counts only the live rows (no attention-DP
                 # dummies or graph padding) and, with min_pos, rows far into their response.
                 moe_warmup_placement.set_live_rows(execution_requests, runtime_draft_len)
+            if padding_rows.active() and not torch.cuda.is_current_stream_capturing():
+                # MoE layers that opted in route the attention-DP dummy and graph padding rows nowhere.
+                padding_rows.set_live_rows(execution_requests, runtime_draft_len)
             # A drafter that keeps its context KV in the target's KV cache manager binds this step's
             # requests to their draft pages from host state, so outside CUDA graphs.
             spec_worker = None

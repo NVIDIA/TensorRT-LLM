@@ -638,6 +638,15 @@ class DeepSeekV3MoeRoutingMethod(BaseMoeRoutingMethod):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return self.routing_impl.apply(logits, self.e_score_correction_bias)
 
+    @property
+    def sigmoid_bias_selection(self) -> bool:
+        """Whether experts are the top-k of ``sigmoid(logits) + bias`` over one group (ties to the lowest),
+        weighted by their renormalized unbiased scores times ``routed_scaling_factor`` (the fused noAuxTc
+        kernel), so a backend may fuse ``apply`` with its input quantization."""
+        impl = self.routing_impl
+        return bool(impl.is_fused and impl.n_group == 1
+                    and impl.topk_group == 1)
+
     def apply_with_sort(
         self,
         router_logits: torch.Tensor,

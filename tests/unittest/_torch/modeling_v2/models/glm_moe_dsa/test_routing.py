@@ -777,3 +777,47 @@ def test_tp8_declines_other_mixed_precision(monkeypatch, changes, missed):
     _stub_target(monkeypatch, _TP8_TARGET)
     with pytest.raises(ValueError, match=missed):
         modeling_v2_resolve(_glm53_tp8_config(**changes), _llm_args("require"))
+
+
+@pytest.mark.parametrize("tp,ep,k", [(8, 1, 7), (16, 1, 7), (16, 16, 5), (16, 16, 7)])
+def test_sm103_glm53_route_and_dense_precision(monkeypatch, tp, ep, k):
+    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa._glm53_tp16_contract import (
+        REQUIRED_FIELDS,
+    )
+
+    if ep == 1:
+        target = f"models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__tp{tp}.modeling.ModelingV2Glm53Nvfp4Sm103Tp{tp}"
+    else:
+        target = "models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dep16.modeling.ModelingV2Glm53Nvfp4Sm103Dep16"
+    _stub_target(monkeypatch, target)
+    projections = {
+        f"model.layers.{i}.mlp.{proj}_proj": "FP8"
+        for i in range(3)
+        for proj in ("gate", "up", "down")
+    }
+    quant = _glm53_tp8_config(**projections).pretrained_config.quantization_config
+    cfg = _glm52_config(
+        **REQUIRED_FIELDS,
+        indexer_types=["full" if i < 3 or i % 4 == 2 else "shared" for i in range(78)],
+        quantization_config=quant,
+    )
+    model = _model_config(
+        cfg,
+        spec_config=MTPDecodingConfig(max_draft_len=k),
+        world_size=tp,
+        tp_size=tp,
+        moe_ep_size=ep,
+        moe_tp_size=tp // ep,
+        enable_attention_dp=ep > 1,
+    )
+    model.sparse_attention_config = DeepSeekSparseAttentionConfig()
+    model.moe_backend = "TRTLLM"
+    args = _llm_args(
+        "require",
+        max_batch_size=1 if ep == 1 else 12,
+        kv_cache_config=KvCacheConfig(tokens_per_block=64),
+    )
+    assert _qualified(modeling_v2_resolve(model, args)) == target
+    quant["quantized_layers"]["model.layers.2.mlp.down_proj"]["quant_algo"] = "NVFP4"
+    with pytest.raises(ValueError, match="must use FP8"):
+        modeling_v2_resolve(model, args)

@@ -25,21 +25,32 @@ Registered entry points (``dispatch.get_impl("indexer_topk", name)``):
   ``cross_rank_topk``).
 - ``cp_decode_topk``: :func:`cross_rank_indexer_decode.cp_decode_topk`, its
   tensor-level entry.
+
+Registered for ``indexer_topk_shard`` (``dispatch.get_impl("indexer_topk_shard", name)``):
+
+- ``shard_indexer_decode``: :func:`shard_decode.try_shard_indexer_decode`, the adapter hook
+  of the request-sharded variant;
+- ``shard_decode_topk``: :func:`shard_decode.shard_decode_topk`, its tensor-level entry.
 """
 
 from ...dispatch import register
 from .cross_rank_indexer_decode import cp_decode_topk, try_cp_indexer_decode
 from .indexer_decode import decode_topk, paged_mqa_logits, try_indexer_decode
+from .shard_decode import shard_decode_topk, try_shard_indexer_decode
 
 register("indexer_topk", "indexer_decode", try_indexer_decode)
 register("indexer_topk", "decode_topk", decode_topk)
 register("indexer_topk", "cp_indexer_decode", try_cp_indexer_decode)
 register("indexer_topk", "cp_decode_topk", cp_decode_topk)
+register("indexer_topk_shard", "shard_indexer_decode", try_shard_indexer_decode)
+register("indexer_topk_shard", "shard_decode_topk", shard_decode_topk)
 
 __all__ = [
     "cp_decode_topk",
     "decode_topk",
     "paged_mqa_logits",
+    "shard_decode_topk",
     "try_cp_indexer_decode",
     "try_indexer_decode",
+    "try_shard_indexer_decode",
 ]

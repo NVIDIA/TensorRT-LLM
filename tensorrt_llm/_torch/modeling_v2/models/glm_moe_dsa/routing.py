@@ -63,7 +63,9 @@ _DENSE_MLP_MODULES = frozenset(
 _LAYER_MODULE = re.compile(r"model\.layers\.(\d+)\.(.+)")
 
 
-def _nvfp4_experts_mixed_precision(normalized: dict, pretrained_config: Any) -> Tuple[bool, str]:
+def _nvfp4_experts_mixed_precision(
+    normalized: dict, pretrained_config: Any, *, fp8_dense: bool = False
+) -> Tuple[bool, str]:
     """Whether a MIXED_PRECISION export quantizes only NVFP4 routed experts (in every MoE
     layer) and dense MLPs before the first MoE layer, as GLM-5.3-NVFP4 does, and why not.
     """
@@ -75,6 +77,7 @@ def _nvfp4_experts_mixed_precision(normalized: dict, pretrained_config: Any) -> 
     if not isinstance(first_moe, int):
         return False, "MIXED_PRECISION on a config without first_k_dense_replace"
     nvfp4_expert_layers = set()
+    dense_projections = set()
     for name, entry in layers.items():
         match = _LAYER_MODULE.fullmatch(name) if isinstance(name, str) else None
         try:
@@ -90,15 +93,27 @@ def _nvfp4_experts_mixed_precision(normalized: dict, pretrained_config: Any) -> 
             return False, f"MIXED_PRECISION with the MTP layer quantized ({name!r}, {algo.name})"
         if module == "mlp.experts" and layer >= first_moe and algo == QuantAlgo.NVFP4:
             nvfp4_expert_layers.add(layer)
-        elif not (module in _DENSE_MLP_MODULES and layer < first_moe):
+        elif module in _DENSE_MLP_MODULES and layer < first_moe:
+            if fp8_dense and algo != QuantAlgo.FP8:
+                return False, f"{name} must use FP8"
+            if fp8_dense:
+                names = (
+                    ("mlp.gate_proj", "mlp.up_proj") if module == "mlp.gate_up_proj" else (module,)
+                )
+                dense_projections.update((layer, n) for n in names)
+        else:
             return False, f"MIXED_PRECISION quantizing {name!r} as {algo.name}"
     missing = sorted(set(range(first_moe, num_layers)) - nvfp4_expert_layers)
     if missing:
         return False, f"MIXED_PRECISION without NVFP4 routed experts in layers {missing}"
+    if fp8_dense and len(dense_projections) != 3 * first_moe:
+        return False, "all dense gate, up and down projections must use FP8"
     return True, "MIXED_PRECISION (NVFP4 routed experts)"
 
 
-def _nvfp4_with_bf16_mtp_layer(pretrained_config: Any) -> Tuple[bool, str]:
+def _nvfp4_with_bf16_mtp_layer(
+    pretrained_config: Any, *, fp8_dense: bool = False
+) -> Tuple[bool, str]:
     """Whether the checkpoint has NVFP4 MoE layers and a bf16 MTP layer, and its quantization
     in words: a uniform NVFP4 export (GLM-5.2), or a MIXED_PRECISION one whose per-layer map
     ``_nvfp4_experts_mixed_precision`` accepts (GLM-5.3).
@@ -138,10 +153,12 @@ def _nvfp4_with_bf16_mtp_layer(pretrained_config: Any) -> Tuple[bool, str]:
         mtp_layer
     )
     if quant_algo == QuantAlgo.MIXED_PRECISION and unquantized:
-        served, layers = _nvfp4_experts_mixed_precision(normalized, pretrained_config)
+        served, layers = _nvfp4_experts_mixed_precision(
+            normalized, pretrained_config, fp8_dense=fp8_dense
+        )
         return served, f"{layers} with the MTP layer unquantized"
     words = f"{quant_algo.name} with the MTP layer {'unquantized' if unquantized else 'quantized'}"
-    return quant_algo == QuantAlgo.NVFP4 and unquantized, words
+    return not fp8_dense and quant_algo == QuantAlgo.NVFP4 and unquantized, words
 
 
 def _unquantized_mlps(model_config: ModelConfig) -> tuple[bool, str]:
@@ -391,6 +408,108 @@ def route(
 
             return ModelingV2Glm52Nvfp4Sm103Tep4
 
+    # Attention DP over 32 ranks with EP32 experts: the GLM-5.3 MegaMoE decode target only.
+    dep32 = (
+        mapping.world_size == mapping.tp_size == mapping.moe_ep_size == 32
+        and mapping.moe_tp_size == 1
+        and mapping.enable_attention_dp
+        and mapping.pp_size == mapping.cp_size == 1
+    )
+    if compute_capability == (10, 3) and ((dep4_or_16 and mapping.world_size == 16) or dep32):
+        from ._glm53_tp16_contract import checkpoint_rejection_reasons
+
+        # GLM-5.3 decode with MegaMoE CuTe DSL experts (the AgentX DEP16 / DEP32 gen roles): the built-in layers
+        # with the measured MegaMoE decode levers.
+        if (
+            model_config.moe_backend == "MEGAMOE_CUTEDSL"
+            and not checkpoint_rejection_reasons(pretrained_config)
+            and draft_len in (5, 6, 7)
+            and _mtp_eagle_linear(spec_config, draft_len)
+            and getattr(spec_config, "eagle_choices", None) is None
+            and kv_cache_quant_algo == QuantAlgo.FP8
+            and llm_args.moe_config.load_balancer is None
+            and model_config.moe_load_balancer is None
+            and _nvfp4_with_bf16_mtp_layer(pretrained_config, fp8_dense=True)[0]
+        ):
+            # fmt: off
+            # isort: off
+            from .glm_5_3_nvfp4__sm_103__dep16_megamoe.modeling import ModelingV2Glm53Nvfp4Sm103Dep16MegaMoe
+            # isort: on
+            # fmt: on
+            return ModelingV2Glm53Nvfp4Sm103Dep16MegaMoe
+
+        if mapping.world_size == 16 and not checkpoint_rejection_reasons(pretrained_config):
+            sparse = model_config.sparse_attention_config
+            if not (
+                draft_len in (5, 7)
+                and _mtp_eagle_linear(spec_config, draft_len)
+                and getattr(spec_config, "eagle_choices", None) is None
+                and kv_cache_quant_algo == QuantAlgo.FP8
+                and llm_args.kv_cache_config.tokens_per_block == 64
+                and getattr(sparse, "indexer_k_dtype", None) == "fp8"
+                and getattr(sparse, "index_topk", None) in (None, 2048)
+                and getattr(sparse, "index_head_dim", None) in (None, 128)
+                and getattr(sparse, "index_n_heads", None) in (None, 32)
+                and model_config.moe_backend == "TRTLLM"
+                and llm_args.moe_config.load_balancer is None
+                and model_config.moe_load_balancer is None
+            ):
+                raise NoTarget(
+                    "SM103 GLM-5.3 DEP16 requires linear MTP5/7, 64-token FP8 KV and FP8 DSA, and fixed TRTLLM experts"
+                )
+            served, detail = _nvfp4_with_bf16_mtp_layer(pretrained_config, fp8_dense=True)
+            if not served:
+                raise NoTarget(detail)
+            from .glm_5_3_nvfp4__sm_103__dep16.modeling import ModelingV2Glm53Nvfp4Sm103Dep16
+
+            return ModelingV2Glm53Nvfp4Sm103Dep16
+
+    tp16_detail = ""
+    if (
+        compute_capability == (10, 3)
+        and pure_tp
+        and (mapping.tp_size == 16 or (mapping.tp_size == 8 and draft_len == 7))
+    ):
+        from ._glm53_tp16_contract import model_rejection_reasons
+
+        reasons = model_rejection_reasons(pretrained_config, mapping, mapping.world_size)
+        if (
+            not _mtp_eagle_linear(spec_config, 7)
+            or getattr(spec_config, "eagle_choices", None) is not None
+        ):
+            reasons.append("requires the linear one-model MTP7 chain")
+        if kv_cache_quant_algo != QuantAlgo.FP8 or llm_args.kv_cache_config.tokens_per_block != 64:
+            reasons.append("requires FP8 latent KV with 64-token pages")
+        sparse = model_config.sparse_attention_config
+        if getattr(sparse, "indexer_k_dtype", None) != "fp8":
+            reasons.append("requires DSA with FP8 indexer keys")
+        if sparse is not None and any(
+            getattr(sparse, name, None) not in (None, value)
+            for name, value in (
+                ("index_topk", 2048),
+                ("index_head_dim", 128),
+                ("index_n_heads", 32),
+            )
+        ):
+            reasons.append("requires 32 index heads of width 128 and 2048 selected keys")
+        if model_config.moe_backend != "TRTLLM" or llm_args.max_batch_size != 1:
+            reasons.append("requires TRTLLM experts and batch one")
+        if not reasons:
+            served, quant = _nvfp4_with_bf16_mtp_layer(pretrained_config, fp8_dense=True)
+            if served:
+                # fmt: off
+                # isort: off
+                if mapping.world_size == 8:
+                    from .glm_5_3_nvfp4__sm_103__tp8.modeling import ModelingV2Glm53Nvfp4Sm103Tp8
+
+                    return ModelingV2Glm53Nvfp4Sm103Tp8
+                from .glm_5_3_nvfp4__sm_103__tp16.modeling import ModelingV2Glm53Nvfp4Sm103Tp16
+                # isort: on
+                # fmt: on
+                return ModelingV2Glm53Nvfp4Sm103Tp16
+            reasons.append(quant)
+        tp16_detail = f"; SM103 GLM-5.3 TP{mapping.world_size}: " + ", ".join(reasons)
+
     # tp8: the attention heads and the experts both tensor-parallel over eight ranks,
     # every expert on every rank, no attention DP. The low-latency decode fast paths
     # of the sm103 tp8 target are built for this split and for its layer pattern.
@@ -443,7 +562,7 @@ def route(
         f"moe_backend={getattr(model_config, 'moe_backend', None)} "
         f"pp={mapping.pp_size} cp={mapping.cp_size}, speculative decoding {spec}; "
         f"KV cache {kv_cache_quant_algo or 'bf16'}; "
-        "the glm_moe_dsa targets are GLM-5.2-NVFP4 on sm107, TP4/TP8/TP16 (4/8/16 ranks, "
+        f"{tp16_detail} the glm_moe_dsa targets are GLM-5.2-NVFP4 on sm107, TP4/TP8/TP16 (4/8/16 ranks, "
         "tensor-parallel attention and experts, no attention DP), with one-model "
         "MTP-Eagle as a linear chain or no speculative decoding; GLM-5.2-NVFP4 "
         "on sm103, tep4 (4 ranks, tensor-parallel attention, expert-parallel MoE; "

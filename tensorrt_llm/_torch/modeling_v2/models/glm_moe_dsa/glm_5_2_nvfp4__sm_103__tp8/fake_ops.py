@@ -31,6 +31,8 @@ _host_query(f"{_NS}::cross_rank_topk_workspace_info")
 _host_query(f"{_NS}::cross_rank_topk_cluster_merge_workspace_info")
 _host_query(f"{_NS}::cross_rank_topk_global_emit_workspace_info")
 _host_query(f"{_NS}::sparse_mla_decode_supported")
+_host_query(f"{_NS}::sparse_mla_decode_plan")
+_host_query(f"{_NS}::post_attention_hop_wide_max_active_clusters")
 
 
 @torch.library.register_fake(f"{_NS}::cross_rank_topk")
@@ -227,6 +229,15 @@ def _(input, residual, gamma, eps, router_weight, uc_buffer, mc_ptr, flags, rank
     return [torch.empty_like(input), torch.empty_like(residual), logits]
 
 
+@torch.library.register_fake(f"{_NS}::post_attention_hop_wide")
+def _(
+    input, residual, gamma, eps, router_weight, uc_buffer, mc_ptr, flags, rank, nranks, row_split=0
+):
+    rows = input.numel() // input.shape[-1]
+    logits = input.new_empty((rows, _NUM_EXPERTS), dtype=torch.float32)
+    return [torch.empty_like(input), torch.empty_like(residual), logits]
+
+
 @torch.library.register_fake(f"{_NS}::post_attention_hop_from_partials")
 def _(
     residual, gamma, eps, router_weight, uc_buffer, flags, rank, nranks, early_poll, router_load=1
@@ -270,4 +281,20 @@ def _(
 
 @torch.library.register_fake(f"{_NS}::sparse_mla_decode")
 def _(q, kv_pool_ptr, indices, bmm1_scale, bmm2_scale, seq_lens_kv, seq_len_q, out):
+    return None
+
+
+@torch.library.register_fake(f"{_NS}::sparse_mla_decode_schedule")
+def _(
+    q,
+    kv_pool_ptr,
+    indices,
+    bmm1_scale,
+    bmm2_scale,
+    seq_lens_kv,
+    seq_len_q,
+    out,
+    schedule,
+    cluster_size,
+):
     return None

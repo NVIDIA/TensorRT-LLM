@@ -159,8 +159,10 @@ class TopK(nn.Module):
                 self-sampling engine does not consume this state.
                 ``gvr_row_order`` is an optional int32 request ordering with
                 shape ``[num_requests]`` on the same device. ``gvr_pdl``,
-                ``gvr_r_cap`` and ``gvr_finalize`` (``done`` set once the launch
-                ran it) are the self-sampling decode's ``run_varlen`` options.
+                ``gvr_r_cap``, ``gvr_split_rows``, ``gvr_u_ref_n``, ``gvr_split_samples``, ``gvr_cluster_merge`` and
+                ``gvr_finalize`` (``done``
+                set once the launch ran it) are the self-sampling decode's
+                ``run_varlen`` options.
             radix_aux_indices: Caller-owned int32 workspace for native CUDA
                 Radix split work.
             radix_aux_logits: Caller-owned float32 workspace for native CUDA
@@ -457,6 +459,10 @@ class TopK(nn.Module):
         gvr_pdl: bool = False,
         gvr_r_cap: int = 0,
         gvr_finalize: dict | None = None,
+        gvr_split_rows: int = 0,
+        gvr_u_ref_n: int = 0,
+        gvr_split_samples: int = 0,
+        gvr_cluster_merge: int = 0,
     ) -> torch.Tensor:
         if self.decode_implementation == TopKImplementation.CUTE_DSL_GVR and self.gvr_self_sampling:
             assert max_seq_len is not None
@@ -509,6 +515,10 @@ class TopK(nn.Module):
                     **({"wide_cta_rows": True} if self.wide_cta_rows else {}),
                     **({"pdl": True} if gvr_pdl else {}),
                     **({"r_cap": gvr_r_cap} if gvr_r_cap else {}),
+                    **({"split_rows": gvr_split_rows} if gvr_split_rows else {}),
+                    **({"u_ref_n": gvr_u_ref_n} if gvr_u_ref_n else {}),
+                    **({"split_samples": gvr_split_samples} if gvr_split_samples else {}),
+                    **({"cluster_merge": gvr_cluster_merge} if gvr_cluster_merge else {}),
                 ):
                     # the engine never JIT-compiles under capture; a launcher
                     # missed by warmup takes the exact radix path in the graph
@@ -545,6 +555,10 @@ class TopK(nn.Module):
                         **({"pdl": True} if gvr_pdl else {}),
                         **({"r_cap": gvr_r_cap} if gvr_r_cap else {}),
                         **({"finalize": gvr_finalize} if gvr_finalize is not None else {}),
+                        **({"split_rows": gvr_split_rows} if gvr_split_rows else {}),
+                        **({"u_ref_n": gvr_u_ref_n} if gvr_u_ref_n else {}),
+                        **({"split_samples": gvr_split_samples} if gvr_split_samples else {}),
+                        **({"cluster_merge": gvr_cluster_merge} if gvr_cluster_merge else {}),
                     )
                     return output_indices
             else:

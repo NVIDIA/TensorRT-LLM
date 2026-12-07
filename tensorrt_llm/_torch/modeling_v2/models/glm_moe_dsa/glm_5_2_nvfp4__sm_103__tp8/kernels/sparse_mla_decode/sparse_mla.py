@@ -136,10 +136,39 @@ def sparse_mla_decode(
         seq_len_q: Query rows per sequence.
         out: ``[R, 8 * 512]`` BF16 output.
     """
-    native_ops.sparse_mla_decode(
-        q_fp8, kv_pool_ptr, indices, bmm1_scale, bmm2_scale, seq_lens_kv, seq_len_q, out
-    )
+    for start, stop in row_split(q_fp8.shape[0], seq_len_q):
+        native_ops.sparse_mla_decode(
+            q_fp8[start:stop],
+            kv_pool_ptr,
+            indices[start:stop],
+            bmm1_scale,
+            bmm2_scale,
+            seq_lens_kv[start // seq_len_q : stop // seq_len_q],
+            seq_len_q,
+            out[start:stop],
+        )
     return out
+
+
+#: A call of ``SPLIT_MIN_ROWS``..``SPLIT_MAX_ROWS`` rows runs as two launches, the first
+#: ``SPLIT_HEAD_ROWS`` rows (which the library serves with its grouped 4-CTA-cluster schedule) and
+#: the rest (its split-per-CTA schedule). Rows are independent, so the output is bit-identical
+#: to one launch; 48 rows measured 23.8 us as one launch and 13.2 + 6.8 us split (GB300).
+SPLIT_HEAD_ROWS = 36
+SPLIT_MIN_ROWS = 43
+SPLIT_MAX_ROWS = 48
+
+
+def row_split(num_rows: int, seq_len_q: int):
+    """Row ranges of the launches for a ``num_rows``-row call (whole sequences per launch)."""
+    if (
+        SPLIT_MIN_ROWS <= num_rows <= SPLIT_MAX_ROWS
+        and seq_len_q > 0
+        and SPLIT_HEAD_ROWS % seq_len_q == 0
+        and num_rows % seq_len_q == 0
+    ):
+        return ((0, SPLIT_HEAD_ROWS), (SPLIT_HEAD_ROWS, num_rows))
+    return ((0, num_rows),)
 
 
 def pool_base_pointer(metadata: "TrtllmAttentionMetadata", local_layer_idx: int) -> int:

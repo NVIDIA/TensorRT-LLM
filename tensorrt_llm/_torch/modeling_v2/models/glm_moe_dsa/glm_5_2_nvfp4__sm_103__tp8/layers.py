@@ -434,6 +434,14 @@ class _AdoptedLayerMixin:
         if self._into_hop is not None and dispatch.is_enabled("hop_routing"):
             self._hop_routing = dispatch.get_impl("hop_routing", "make_transport")(self._into_hop)
 
+    def _experts_are_nvfp4(self) -> bool:
+        """Whether this MoE layer's routed experts resolve to NVFP4 (construction-time quant
+        config, as ``Deepseekv3MoE`` resolves it for its experts)."""
+        from tensorrt_llm.quantization.mode import QuantAlgo
+
+        quant_config = Deepseekv3MoE._get_experts_quant_config(self.model_config, self.layer_idx)
+        return quant_config is not None and quant_config.quant_algo == QuantAlgo.NVFP4
+
     def _adopt_post_moe(self) -> None:
         """The post-MoE hop, its routed input and the deferred-norm hop (MoE layers only)."""
         config = self.model_config.pretrained_config
@@ -448,10 +456,14 @@ class _AdoptedLayerMixin:
         # Construction negotiates capability, including the raw-tuple contract the MoE module
         # declares, and allocates its workspace collectively; it stays None (native path)
         # unless every TP rank engages.
+        # The hop consumes the NVFP4 experts' raw output. The built-in layer's ``is_nvfp4`` is
+        # false on a MIXED_PRECISION export (GLM-5.3) although its MoE layers are quantized as
+        # GLM-5.2-NVFP4's are, so the experts' own resolved quantization decides (the module's
+        # ``has_nvfp4`` needs created weights, which construction does not have yet).
         if (
             dispatch.is_enabled("post_moe_hop")
             and self.fusion_config.POST_MOE_FUSION
-            and self.is_nvfp4
+            and (self.is_nvfp4 or self._experts_are_nvfp4())
             and self.model_config.moe_backend == "TRTLLM"
         ):
             hop = dispatch.get_impl("post_moe_hop", "post_moe_hop")(
@@ -1047,10 +1059,29 @@ class GlmMtpLayer(_AdoptedLayerMixin, _PostAttentionHopMixin, DeepseekV3MTP):
         # MTP Layer Must have sparse MOE
         router_logits = None
         router_weight = self._post_attn_router_weight()
+        live_rows = self._draft_live_rows
+        if (
+            live_rows is not None
+            and self.draft_live_row_hop is not None
+            and self.fusion_config.PRE_MOE_FUSION
+            and hidden_states.dim() == 2
+            and hidden_states.shape[0] > _LIVE_ROW_HOP_INPUT_ROWS
+            and residual.shape[0] == hidden_states.shape[0]
+            and live_rows.shape[0] <= _LIVE_ROW_HOP_INPUT_ROWS
+        ):
+            # Draft step 0 of a batch of 2+ requests has more input rows than the live-row hop
+            # takes (6 per request at MTP5). Every operation after attention is row-wise, so
+            # gather the live rows' attention partials and residuals first: the hop, the MoE and
+            # the post-MoE all-reduce then run on the live rows only, as at batch 1.
+            hidden_states = hidden_states.index_select(0, live_rows)
+            residual = residual.index_select(0, live_rows)
+            self._draft_live_rows_compacted = True
+            live_rows = None
+            if all_rank_num_tokens is not None:
+                all_rank_num_tokens = [hidden_states.shape[0]] * len(all_rank_num_tokens)
         use_post_attn_hop = self.fusion_config.PRE_MOE_FUSION and self._can_use_post_attn_hop(
             hidden_states, residual, router_weight
         )
-        live_rows = self._draft_live_rows
         if (
             use_post_attn_hop
             and live_rows is not None
@@ -1146,6 +1177,10 @@ def adopt_model(model: "GlmMoeDsaForCausalLM", plan: dispatch.Plan) -> None:
 # The fast-path objects a decoder layer (and the draft layer) carries: per submodule (empty for
 # the layer itself), the attributes that hold them. An object a target's plan never attaches
 # reads None and is left out of the state.
+#: Input rows the draft step-0 live-row hop takes (its native op's kMaxRows); a wider step 0 is
+#: compacted to its live rows before the hop.
+_LIVE_ROW_HOP_INPUT_ROWS = 8
+
 _LAYER_STATE: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "",

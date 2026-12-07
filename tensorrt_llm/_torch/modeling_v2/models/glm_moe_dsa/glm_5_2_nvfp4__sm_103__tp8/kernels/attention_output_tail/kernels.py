@@ -35,6 +35,12 @@ The default engine (``cute_stream``) runs two attention_output_tail-owned kernel
   once. It lets its own PDL consumer launch once all copies are issued; the
   consumer still waits for the whole grid.
 
+Rows 17-48 (``attn_tail_wide``, up to ``TailConfig.wide_max_rows``) run
+``_wuv_wide_kernel`` (Triton, one dot over every row, ``v`` written in the
+wide o_proj's fragment layout) and ``cute_oproj_wide.stream_oproj_wide`` (the
+1-16-row o_proj's per-element MMA chain and warp-order reduction for up to six
+8-row token tiles); every row is bit-identical to the 1-16-row tail's.
+
 ``_oproj_kernel`` (Triton) and ``cute_fused`` (one CuTe DSL
 kernel for both GEMMs) remain selectable through ``TailConfig`` for
 experiments. Every engine is deterministic; rows ``[num_rows, out_rows)`` of
@@ -133,6 +139,24 @@ class TailConfig:
     prefetch_ctas: int = 52
     prefetch_threads: int = 32
     prefetch_gap_ns: int = 0
+    wide_max_rows: int = 23
+    """Largest row count the tail takes on the 17-48-row kernels (``attn_tail_wide``);
+    larger calls run the native tail. TP8 engine, paired ladder (GB300): 18 rows (b3)
+    -0.06..-0.09 ms/step in three pairs, 24 rows (b4) -0.00..+0.04, 30 rows +0.12,
+    36 rows +0.19..+0.27, 48 rows +0.22..+0.26: above ~24 rows the o_proj is
+    mma.sync-bound (2304 MMAs per CTA at 48 rows)."""
+    wide_grid: int = 128
+    """17-48 rows (``cute_oproj_wide``): CTAs of the wide o_proj. 128 gives
+    every CTA 48 ``w_o`` rows (three full 16-row MMA tiles) and leaves 24 SMs
+    for the PDL successor."""
+    wide_early_rows: int = 24
+    """17-48 rows: ``w_o`` rows per CTA copied at entry; the rest are staged
+    into shared memory before the PDL wait once those landed (the served
+    1-16-row staging schedule)."""
+    wide_stage_rows: int = -1
+    """17-48 rows: after-entry rows staged before the wait (-1: all)."""
+    wide_wuv_warps: int = 0
+    """17-48 rows: warps per wide W_UV program (0: 4 up to 32 rows, 8 above)."""
 
 
 DEFAULT_CONFIG = TailConfig()
@@ -256,6 +280,78 @@ def _wuv_kernel(
         v_ptr + offs_r[None, :] * stride_v_row + head * V + offs_v[:, None],
         v_out,
         mask=row_mask[None, :],
+    )
+
+
+@triton.jit
+def _wuv_wide_kernel(
+    latent_ptr,
+    w_uv_ptr,
+    vf_ptr,
+    num_rows,
+    stride_lat_row,
+    stride_lat_head,
+    stride_wuv_head,
+    stride_wuv_v,
+    C: tl.constexpr,
+    V: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+    ROWS_P2: tl.constexpr,
+    NT: tl.constexpr,
+    K_PER_WARP: tl.constexpr,
+    USE_PDL: tl.constexpr,
+    WAIT_PRODUCER: tl.constexpr,
+):
+    """W_UV for 17-48 rows with ``_wuv_kernel``'s arithmetic.
+
+    One program per head and ``BLOCK_V`` columns (the ``w_uv`` tile loaded
+    before the wait) runs one ``tl.dot`` over every row (``ROWS_P2``, a power
+    of two). The dot never splits K, so each ``v`` value is the same K-ordered
+    chain as in ``_wuv_kernel`` and bit-identical to it. ``v`` is stored in
+    the wide o_proj's fragment layout (``cute_oproj_wide``): for o_proj warp
+    ``w = k // K_PER_WARP``, step ``s``, token tile ``j = r // 8`` and lane
+    ``(r % 8) * 4 + q``, the B fragment's 4 BF16 values (``k`` pairs
+    ``2q, 2q + 1`` and ``2q + 8, 2q + 9`` of the step) are contiguous. Rows
+    ``[num_rows, 8 * NT)`` are written as zeros.
+    """
+    head = tl.program_id(0)
+    v_block = tl.program_id(1)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+    offs_v = v_block * BLOCK_V + tl.arange(0, BLOCK_V)
+    offs_c = tl.arange(0, C)
+    w = tl.load(
+        w_uv_ptr + head * stride_wuv_head + offs_v[:, None] * stride_wuv_v + offs_c[None, :]
+    )
+    # Fragment-layout offset of column k = head * V + offs_v (BF16 elements,
+    # without the token-row part).
+    k = head * V + offs_v
+    kw = k // K_PER_WARP
+    kk = k % K_PER_WARP
+    step = kk // 16
+    kin = kk % 16
+    col_off = (
+        ((kw * (K_PER_WARP // 16) + step) * NT) * 128
+        + ((kin % 8) // 2) * 4
+        + (kin // 8) * 2
+        + kin % 2
+    )
+    if WAIT_PRODUCER:
+        _gdc_wait_with_memory_clobber()
+    offs_r = tl.arange(0, ROWS_P2)
+    lat_t = tl.load(
+        latent_ptr + offs_r[None, :] * stride_lat_row + head * stride_lat_head + offs_c[:, None],
+        mask=(offs_r < num_rows)[None, :],
+        other=0.0,
+    )
+    acc = tl.dot(w, lat_t)
+    v_out = acc.to(vf_ptr.dtype.element_ty)
+    row_off = (offs_r // 8) * 128 + (offs_r % 8) * 16
+    tl.store(
+        vf_ptr + col_off[:, None] + row_off[None, :],
+        v_out,
+        mask=(offs_r < 8 * NT)[None, :],
     )
 
 
@@ -429,6 +525,56 @@ def launch_wuv(
         USE_PDL=trigger_dependents,
         WAIT_PRODUCER=wait_producer,
         num_warps=config.wuv_warps,
+        num_stages=1,
+        **({"launch_pdl": True} if wait_producer else {}),
+    )
+
+
+def wide_tiles(num_rows: int) -> int:
+    """Token tiles (8 rows) of the wide o_proj for ``num_rows`` rows."""
+    return (num_rows + 7) // 8
+
+
+def launch_wuv_wide(
+    latent: torch.Tensor,
+    w_uv: torch.Tensor,
+    vf: torch.Tensor,
+    num_rows: int,
+    config: TailConfig = DEFAULT_CONFIG,
+    trigger_dependents: bool = False,
+    wait_producer: bool = False,
+) -> None:
+    """Launch the wide W_UV kernel (17-48 rows): ``v = bf16(latent @ w_uv^T)``
+    per head, written in the wide o_proj's fragment layout ``vf``
+    (``8 * ceil(num_rows / 8) * H * V`` BF16)."""
+    from .cute_oproj_wide import frag_words
+
+    heads, v_dim, c_dim = w_uv.shape
+    k_dim = heads * v_dim
+    nt = wide_tiles(num_rows)
+    assert vf.numel() * vf.element_size() == frag_words(k_dim, nt) * 8
+    if latent.dim() == 2:
+        stride_lat_row, stride_lat_head = latent.stride(0), c_dim
+    else:
+        stride_lat_row, stride_lat_head = latent.stride(0), latent.stride(1)
+    _wuv_wide_kernel[(heads, v_dim // config.wuv_block_v)](
+        latent,
+        w_uv,
+        vf,
+        num_rows,
+        stride_lat_row,
+        stride_lat_head,
+        w_uv.stride(0),
+        w_uv.stride(1),
+        C=c_dim,
+        V=v_dim,
+        BLOCK_V=config.wuv_block_v,
+        ROWS_P2=triton.next_power_of_2(num_rows),
+        NT=nt,
+        K_PER_WARP=k_dim // 8,
+        USE_PDL=trigger_dependents,
+        WAIT_PRODUCER=wait_producer,
+        num_warps=config.wide_wuv_warps or (4 if num_rows <= 32 else 8),
         num_stages=1,
         **({"launch_pdl": True} if wait_producer else {}),
     )
@@ -609,4 +755,108 @@ def attn_tail(
         )
     else:
         launch_oproj(v, w_o, out, num_rows, out_rows, config, use_pdl=use_pdl)
+    return out
+
+
+def check_wide_shapes(
+    latent: torch.Tensor,
+    w_uv: torch.Tensor,
+    w_o: torch.Tensor,
+    num_rows: int,
+    out_rows: int,
+    config: TailConfig = DEFAULT_CONFIG,
+) -> Optional[str]:
+    """Return why the 17-48-row kernels cannot take these tensors, or ``None``."""
+    from .cute_oproj_wide import check_shapes as wide_shapes
+
+    if not ROW_TILE < num_rows <= WIDE_MAX_ROWS or out_rows < num_rows:
+        return f"rows {num_rows}/{out_rows} outside [{ROW_TILE + 1}, {WIDE_MAX_ROWS}]"
+    if config.oproj_engine != "cute_stream" or config.prefetch_l2:
+        return f"engine {config.oproj_engine!r} (prefetch_l2={config.prefetch_l2}) has no wide tail"
+    reason = check_tail_shapes(latent, w_uv, w_o, 1, 1)
+    if reason is not None:
+        return reason
+    if latent.shape[0] < num_rows:
+        return "latent has fewer rows than num_rows"
+    heads, v_dim, _ = w_uv.shape
+    n_dim, k_dim = w_o.shape
+    if v_dim % config.wuv_block_v or (k_dim // 8) % 16 or (k_dim // 8) % config.wuv_block_v:
+        return "W_UV columns do not tile the o_proj's k steps"
+    return wide_shapes(n_dim, k_dim, config.wide_grid, wide_tiles(num_rows))
+
+
+WIDE_MAX_ROWS = 48
+"""Largest row count of the wide (17-48-row) tail kernels."""
+
+
+def attn_tail_wide(
+    latent: torch.Tensor,
+    w_uv: torch.Tensor,
+    w_o: torch.Tensor,
+    num_rows: int,
+    out_rows: Optional[int] = None,
+    use_pdl: Optional[bool] = None,
+    vf_scratch: Optional[torch.Tensor] = None,
+    config: TailConfig = DEFAULT_CONFIG,
+) -> torch.Tensor:
+    """The rank-local o_proj partial for 17-48 rows (``attn_tail`` for more rows).
+
+    Each row of the result is bit-identical to what ``attn_tail`` computes
+    for that row: the wide W_UV kernel runs ``_wuv_kernel``'s arithmetic on
+    every 16-row tile, and the wide o_proj (``cute_oproj_wide``) runs the
+    1-16-row o_proj's per-element MMA chain and warp-order reduction. The
+    caller validates the arguments with ``check_wide_shapes`` first.
+
+    Args:
+        latent: ``[>= num_rows, H, C]`` or ``[>= num_rows, H * C]`` BF16.
+        w_uv: ``[H, V, C]`` BF16 (the module's ``v_b_proj``).
+        w_o: ``[N, H * V]`` BF16 (the local ``o_proj`` weight).
+        num_rows: live rows (17-48).
+        out_rows: rows of the returned partial (default ``num_rows``); rows
+            past ``num_rows`` are zero.
+        use_pdl: launch the o_proj as a PDL dependent of the W_UV kernel
+            (default: ``TRTLLM_ENABLE_PDL``).
+        vf_scratch: optional BF16 buffer for the fragment-layout ``v``
+            (``8 * ceil(num_rows / 8) * H * V`` elements); allocated per call
+            otherwise.
+        config: kernel launch configuration (the ``wide_*`` fields).
+
+    Returns:
+        ``[out_rows, N]`` BF16 partial on ``latent``'s device.
+    """
+    from .cute_oproj_wide import stream_oproj_wide
+
+    if out_rows is None:
+        out_rows = num_rows
+    if use_pdl is None:
+        use_pdl = pdl_enabled()
+    n_dim, k_dim = w_o.shape
+    nt = wide_tiles(num_rows)
+    vf = vf_scratch
+    if vf is None:
+        vf = torch.empty((8 * nt * k_dim,), dtype=w_uv.dtype, device=latent.device)
+    out = torch.empty((out_rows, n_dim), dtype=w_o.dtype, device=latent.device)
+    if out_rows > 8 * nt:
+        out[8 * nt :].zero_()
+    launch_wuv_wide(
+        latent,
+        w_uv,
+        vf,
+        num_rows,
+        config,
+        trigger_dependents=use_pdl,
+        wait_producer=config.pdl_entry and pdl_entry_enabled(),
+    )
+    stream_oproj_wide(
+        vf.view(torch.int64),
+        w_o,
+        out,
+        nt,
+        use_pdl=use_pdl,
+        early_rows=config.wide_early_rows,
+        grid=config.wide_grid,
+        stage_rows=config.wide_stage_rows,
+        copy_hint=True,
+        trigger_dependents=config.trigger_dependents and pdl_enabled(),
+    )
     return out

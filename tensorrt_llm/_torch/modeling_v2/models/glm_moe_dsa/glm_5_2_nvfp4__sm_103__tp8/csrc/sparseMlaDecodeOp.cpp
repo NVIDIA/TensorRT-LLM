@@ -25,6 +25,7 @@
 #include <torch/types.h>
 
 #include <optional>
+#include <vector>
 
 namespace tk = TRTLLM_MV2_NS::sparse_mla_decode;
 
@@ -43,10 +44,13 @@ bool isFp8ByteTensor(torch::Tensor const& t)
 
 } // namespace
 
-// Sparse MLA generation attention; see sparseMlaDecode.h.
-void sparseMlaDecode(torch::Tensor const& q, int64_t kvPoolPtr, torch::Tensor const& indices,
+namespace
+{
+
+// Runs `schedule` (kAuto: the library's selection) with a workspace when it is grouped.
+void runSparseMlaDecode(torch::Tensor const& q, int64_t kvPoolPtr, torch::Tensor const& indices,
     torch::Tensor const& bmm1Scale, torch::Tensor const& bmm2Scale, torch::Tensor const& seqLensKv, int64_t seqLenQ,
-    torch::Tensor& out)
+    torch::Tensor& out, tk::SparseMlaDecodeSchedule schedule, int clusterSize)
 {
     TORCH_CHECK(q.is_cuda() && indices.is_cuda() && bmm1Scale.is_cuda() && bmm2Scale.is_cuda() && out.is_cuda(),
         "glm_moe_dsa_sparse_mla_decode expects CUDA tensors");
@@ -81,9 +85,59 @@ void sparseMlaDecode(torch::Tensor const& q, int64_t kvPoolPtr, torch::Tensor co
     params.seqLenQ = static_cast<int32_t>(seqLenQ);
     params.out = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
     params.numRows = static_cast<int32_t>(numRows);
+    if (numRows <= 0)
+    {
+        return;
+    }
+    if (schedule == tk::SparseMlaDecodeSchedule::kAuto)
+    {
+        tk::SparseMlaDecodePlan const plan = tk::getSparseMlaDecodePlan(static_cast<int>(numRows));
+        schedule = plan.schedule;
+        clusterSize = plan.clusterSize;
+    }
+
+    // The grouped schedule exchanges partials through a private FP32 workspace; the caching
+    // allocator keeps it stream-ordered (and inside the graph pool under CUDA graph capture).
+    torch::Tensor workspace;
+    if (schedule == tk::SparseMlaDecodeSchedule::kGrouped)
+    {
+        auto const floats
+            = static_cast<int64_t>(tk::getSparseMlaDecodeWorkspaceBytes(static_cast<int>(numRows)) / sizeof(float));
+        workspace = torch::empty({floats}, torch::dtype(torch::kFloat32).device(q.device()));
+        params.workspace = workspace.data_ptr<float>();
+    }
 
     auto const stream = at::cuda::getCurrentCUDAStream(q.get_device());
-    tk::invokeSparseMlaDecode(params, stream);
+    tk::invokeSparseMlaDecodeSchedule(params, stream, schedule, clusterSize);
+}
+
+} // namespace
+
+// Sparse MLA generation attention; see sparseMlaDecode.h.
+void sparseMlaDecode(torch::Tensor const& q, int64_t kvPoolPtr, torch::Tensor const& indices,
+    torch::Tensor const& bmm1Scale, torch::Tensor const& bmm2Scale, torch::Tensor const& seqLensKv, int64_t seqLenQ,
+    torch::Tensor& out)
+{
+    runSparseMlaDecode(
+        q, kvPoolPtr, indices, bmm1Scale, bmm2Scale, seqLensKv, seqLenQ, out, tk::SparseMlaDecodeSchedule::kAuto, 0);
+}
+
+// The same with a given schedule (1: split-per-CTA, 2: grouped with `cluster_size` 2..8); tests
+// use it to check that every schedule produces the same bits.
+void sparseMlaDecodeSchedule(torch::Tensor const& q, int64_t kvPoolPtr, torch::Tensor const& indices,
+    torch::Tensor const& bmm1Scale, torch::Tensor const& bmm2Scale, torch::Tensor const& seqLensKv, int64_t seqLenQ,
+    torch::Tensor& out, int64_t schedule, int64_t clusterSize)
+{
+    TORCH_CHECK(schedule == 1 || schedule == 2, "schedule must be 1 (split-per-CTA) or 2 (grouped)");
+    runSparseMlaDecode(q, kvPoolPtr, indices, bmm1Scale, bmm2Scale, seqLensKv, seqLenQ, out,
+        static_cast<tk::SparseMlaDecodeSchedule>(schedule), static_cast<int>(clusterSize));
+}
+
+// [schedule, cluster size, CTAs] of the library's selection for `num_rows` rows.
+std::vector<int64_t> sparseMlaDecodePlan(int64_t numRows)
+{
+    tk::SparseMlaDecodePlan const plan = tk::getSparseMlaDecodePlan(static_cast<int>(numRows));
+    return {static_cast<int64_t>(plan.schedule), plan.clusterSize, plan.ctas};
 }
 
 bool sparseMlaDecodeSupported(int64_t device)
@@ -100,15 +154,21 @@ TRTLLM_MV2_LIBRARY_FRAGMENT(m)
     m.def(
         "sparse_mla_decode(Tensor q, int kv_pool_ptr, Tensor indices, Tensor bmm1_scale, "
         "Tensor bmm2_scale, Tensor seq_lens_kv, int seq_len_q, Tensor(a!) out) -> ()");
+    m.def(
+        "sparse_mla_decode_schedule(Tensor q, int kv_pool_ptr, Tensor indices, Tensor bmm1_scale, "
+        "Tensor bmm2_scale, Tensor seq_lens_kv, int seq_len_q, Tensor(a!) out, int schedule, int cluster_size) -> ()");
     m.def("sparse_mla_decode_supported(int device) -> bool");
+    m.def("sparse_mla_decode_plan(int num_rows) -> int[]");
 }
 
 TRTLLM_MV2_LIBRARY_IMPL(CUDA, m)
 {
     m.impl("sparse_mla_decode", &TRTLLM_MV2_NS::torch_ext::sparseMlaDecode);
+    m.impl("sparse_mla_decode_schedule", &TRTLLM_MV2_NS::torch_ext::sparseMlaDecodeSchedule);
 }
 
 TRTLLM_MV2_LIBRARY_IMPL(CompositeExplicitAutograd, m)
 {
     m.impl("sparse_mla_decode_supported", &TRTLLM_MV2_NS::torch_ext::sparseMlaDecodeSupported);
+    m.impl("sparse_mla_decode_plan", &TRTLLM_MV2_NS::torch_ext::sparseMlaDecodePlan);
 }

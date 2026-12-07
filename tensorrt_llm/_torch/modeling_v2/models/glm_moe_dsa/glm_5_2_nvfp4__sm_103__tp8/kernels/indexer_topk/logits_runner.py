@@ -176,6 +176,21 @@ def _compile(
     )
 
 
+def ensure_compiled(
+    device: torch.device,
+    phys_block_kv: int,
+    num_heads: int,
+    head_dim: int,
+    next_n: int,
+    config: LogitsConfig = DEFAULT_CONFIG,
+) -> None:
+    """Compile the kernel ``paged_mqa_logits_rows`` launches for this shape (no GPU work)."""
+    num_sms = _num_sms(device)
+    key = (phys_block_kv, num_heads, head_dim, next_n, num_sms, config)
+    if key not in _KERNEL_CACHE:
+        _KERNEL_CACHE[key] = _compile(phys_block_kv, num_heads, head_dim, next_n, num_sms, config)
+
+
 def paged_mqa_logits_rows(
     q: torch.Tensor,
     kv_fused: torch.Tensor,
@@ -185,6 +200,8 @@ def paged_mqa_logits_rows(
     schedule_meta: torch.Tensor,
     max_context_len: int,
     config: LogitsConfig = DEFAULT_CONFIG,
+    total_rows: Optional[int] = None,
+    row_offset: int = 0,
 ) -> torch.Tensor:
     """Score every verify row of every request in one launch.
 
@@ -199,23 +216,35 @@ def paged_mqa_logits_rows(
             ``context_lens.view(-1, 1)`` with 64-token schedule blocks.
         max_context_len: Capture-stable logits width.
         config: Compile-time kernel knobs.
+        total_rows: Rows of the arena when the ``B`` requests are a slice of a
+            larger batch (``indexer_topk_shard``); None sizes it to
+            ``B * next_n``.
+        row_offset: First arena row of request 0 of this launch (with
+            ``total_rows``).
 
     Returns:
-        ``[B * next_n, max_context_len]`` float32 view of a 256-column-aligned,
-        graph-stable arena; columns at or beyond a row's KV length are
-        unspecified.
+        ``[total_rows or B * next_n, max_context_len]`` float32 view of a
+        256-column-aligned, graph-stable arena; this launch writes rows
+        ``[row_offset, row_offset + B * next_n)``, other rows are unspecified,
+        and so are columns at or beyond a row's KV length.
     """
     batch, next_n, num_heads, head_dim = q.shape
     phys_block_kv = kv_fused.shape[1]
     num_phys_blocks = kv_fused.shape[0]
     num_sms = _num_sms(q.device)
     aligned = (max_context_len + SPLIT_KV - 1) // SPLIT_KV * SPLIT_KV
-    logits = get_memory_buffers().get_buffer(
-        [batch * next_n, aligned],
+    rows = batch * next_n
+    if total_rows is None:
+        total_rows = rows
+    if row_offset < 0 or row_offset + rows > total_rows:
+        raise ValueError(f"rows [{row_offset}, {row_offset + rows}) outside {total_rows}")
+    arena = get_memory_buffers().get_buffer(
+        [total_rows, aligned],
         torch.float32,
         buffer_name=LOGITS_BUFFER_NAME,
         reserve_buffer=torch.cuda.is_current_stream_capturing(),
     )[:, :max_context_len]
+    logits = arena[row_offset : row_offset + rows]
     key = (phys_block_kv, num_heads, head_dim, next_n, num_sms, config)
     compiled = _KERNEL_CACHE.get(key)
     if compiled is None:
@@ -234,4 +263,4 @@ def paged_mqa_logits_rows(
         num_phys_blocks,
         batch,
     )
-    return logits
+    return arena

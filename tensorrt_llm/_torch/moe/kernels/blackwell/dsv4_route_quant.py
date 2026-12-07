@@ -103,6 +103,34 @@ def _mul_rn(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
     )
 
 
+def _noaux_weight_ptx(scale: float) -> str:
+    """``(float)(score * (double)scale / ((double)total + 1e-20))``: the noAuxTc routing kernel's weight, whose
+    routed scale is a double, so its product and quotient are double and rounded to float once."""
+    import struct
+
+    def hexd(x: float) -> str:
+        return "0d" + struct.pack(">d", x).hex().upper()
+
+    return (
+        "{\n.reg .f64 s, t, w;\n"
+        "cvt.f64.f32 s, $1;\n"
+        "cvt.f64.f32 t, $2;\n"
+        f"mul.rn.f64 w, s, {hexd(scale)};\n"
+        f"add.rn.f64 t, t, {hexd(1e-20)};\n"
+        "div.rn.f64 w, w, t;\n"
+        "cvt.rn.f32.f64 $0, w;\n}"
+    )
+
+
+@dsl_user_op
+def _noaux_weight(score: Float32, total: Float32, scale: float, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        _inline_asm(
+            T.f32(), [Float32(score), Float32(total)], _noaux_weight_ptx(scale), "=f,f,f", loc, ip
+        )
+    )
+
+
 @dsl_user_op
 def _abs(value: Float32, *, loc=None, ip=None) -> Float32:
     return Float32(_inline_asm(T.f32(), [Float32(value)], "abs.f32 $0, $1;", "=f,f", loc, ip))
@@ -229,6 +257,8 @@ class DSv4RouteNvfp4QuantKernel:
         splits: int = 1,
         dynamic_ep: tuple[int, int] = (0, 0),
         drop_rows: bool = False,
+        sigmoid: bool = False,
+        bound_rows: bool = False,
     ):
         warp = cute.arch.WARP_SIZE
         num_local = num_experts if num_local is None else num_local
@@ -264,6 +294,10 @@ class DSv4RouteNvfp4QuantKernel:
         self.experts_per_lane = num_experts // warp
         self.top_k = top_k
         self.routed_scaling_factor = routed_scaling_factor
+        # Sigmoid scores (DeepSeek-V3 noaux_tc with one group, e.g. GLM-5): score = sigmoid(logit) as the
+        # noAuxTc kernel's 0.5 * tanh(0.5 * x) + 0.5, weights (score * scale) / (sum + 1e-20) in its double
+        # arithmetic, so ids, order and weights match it bit for bit.
+        self.sigmoid = sigmoid
         self.routing_tiles = routing_tiles
         # Plain bools for the DSL's compile-time branches (it rejects a tuple operand).
         self.has_tables = bool(routing_tiles)
@@ -287,6 +321,9 @@ class DSv4RouteNvfp4QuantKernel:
             raise ValueError(f"MXFP8 needs hidden divisible by {self.group_size * warp}")
         self.mxfp8 = mxfp8
         self.k_atoms = hidden_size // 128
+        # Rows at or past a device live-row bound (padding_rows) get expert -1 and weight 0. Named apart from
+        # ``live_rows`` (the method reading the forward's live-row word for ``drop_rows``).
+        self.bound_rows = bound_rows
 
     @cute.jit
     def __call__(
@@ -311,6 +348,7 @@ class DSv4RouteNvfp4QuantKernel:
         x_fp8: Optional[cute.Tensor],
         x_sf8: Optional[cute.Tensor],
         live_word: Optional[cute.Tensor],
+        live_bound: Optional[cute.Tensor],
         stream: cuda.CUstream,
     ):
         rows = self.num_rows(logits)
@@ -339,6 +377,7 @@ class DSv4RouteNvfp4QuantKernel:
             x_fp8,
             x_sf8,
             live_word,
+            live_bound,
         ).launch(
             grid=[rows, 1 + self.quant_ctas, 1],
             block=[self.num_threads, 1, 1],
@@ -370,6 +409,7 @@ class DSv4RouteNvfp4QuantKernel:
         x_fp8: Optional[cute.Tensor],
         x_sf8: Optional[cute.Tensor],
         live_word: Optional[cute.Tensor],
+        live_bound: Optional[cute.Tensor],
     ):
         tidx, _, _ = cute.arch.thread_idx()
         row, part, _ = cute.arch.block_idx()
@@ -460,6 +500,17 @@ class DSv4RouteNvfp4QuantKernel:
                             count_row_offset,
                             live_word,
                         )
+                if cutlass.const_expr(self.bound_rows):
+                    # A padding row goes to no expert. Lane k of warp 0 stored pick k of this row
+                    # above, so the same thread overwrites it.
+                    limit = Int32(live_bound[0])
+                    if limit >= Int32(0):
+                        if row >= limit:
+                            if tidx < self.top_k:
+                                ids[row, tidx] = Int32(-1)
+                                if cutlass.const_expr(self.staged):
+                                    staged_ids[row, tidx] = staged_ids.element_type(-1)
+                                weights[row, tidx] = weights.element_type(0.0)
             elif cutlass.const_expr(self.staged):
                 self.clear_tail(self.num_rows(logits), staged_ids, weights, row, tidx)
         else:
@@ -512,16 +563,43 @@ class DSv4RouteNvfp4QuantKernel:
         slot: Int32,
     ) -> Int32:
         """:meth:`score` for a loaded logit and selection bias."""
-        softplus = cute.math.log1p(cute.math.exp(logit))
-        if logit > Float32(20.0):
-            softplus = logit
-        score = cute.math.sqrt(softplus, rounding=cute.math.RoundingMode.NEAREST_EVEN)
+        score = self.score_of(logit)
         scores_s[slot] = score
         keys_s[slot] = _ordered(_add_rn(score, bias))
         nonzero = Int32(0)
         if logit != Float32(0.0):
             nonzero = Int32(1)
         return nonzero
+
+    @cute.jit
+    def weight_of(self, score: Float32, total: Float32) -> Float32:
+        """A pick's routing weight from its unbiased score and the sum of the row's picked scores."""
+        weight = Float32(0.0)
+        if cutlass.const_expr(self.sigmoid):
+            weight = _noaux_weight(score, total, self.routed_scaling_factor)
+        else:
+            weight = cute.math.div(
+                score,
+                _add_rn(total, Float32(1e-20)),
+                rounding=cute.math.RoundingMode.NEAREST_EVEN,
+            )
+            weight = _mul_rn(weight, Float32(self.routed_scaling_factor))
+        return weight
+
+    @cute.jit
+    def score_of(self, logit: Float32) -> Float32:
+        """The unbiased routing score of a logit: sqrt(softplus) (DeepSeek-V4) or sigmoid (DeepSeek-V3 /
+        GLM, the noAuxTc kernel's 0.5 * tanh(0.5 * x) + 0.5)."""
+        score = Float32(0.0)
+        if cutlass.const_expr(self.sigmoid):
+            half = Float32(0.5)
+            score = _add_rn(_mul_rn(half, cute.math.tanh(_mul_rn(half, logit))), half)
+        else:
+            softplus = cute.math.log1p(cute.math.exp(logit))
+            if logit > Float32(20.0):
+                softplus = logit
+            score = cute.math.sqrt(softplus, rounding=cute.math.RoundingMode.NEAREST_EVEN)
+        return score
 
     @cute.jit
     def route(
@@ -688,10 +766,7 @@ class DSv4RouteNvfp4QuantKernel:
             if cutlass.const_expr(self.count):
                 if logit != Float32(0.0):
                     nonzero = Int32(1)
-            softplus = cute.math.log1p(cute.math.exp(logit))
-            if logit > Float32(20.0):
-                softplus = logit
-            score = cute.math.sqrt(softplus, rounding=cute.math.RoundingMode.NEAREST_EVEN)
+            score = self.score_of(logit)
             scores.append(score)
             keys.append(_ordered(_add_rn(score, Float32(bias[expert]))))
         picked = []
@@ -798,12 +873,7 @@ class DSv4RouteNvfp4QuantKernel:
                             -1
                         )  # a padding request's row: neither routed nor computed
                 staged_ids[row, lane] = bucket_id.to(staged_ids.element_type)
-            weight = cute.math.div(
-                score,
-                _add_rn(total, Float32(1e-20)),
-                rounding=cute.math.RoundingMode.NEAREST_EVEN,
-            )
-            weight = _mul_rn(weight, Float32(self.routed_scaling_factor))
+            weight = self.weight_of(score, total)
             if cutlass.const_expr(self.drop_rows):
                 if row >= self.live_rows(live_word, ids.shape[0]):
                     weight = Float32(0.0)
@@ -1119,6 +1189,8 @@ def _compile(
     splits: int = 1,
     dynamic_ep: tuple[int, int] = (0, 0),
     drop_rows: bool = False,
+    sigmoid: bool = False,
+    bound_rows: bool = False,
 ):
     tokens = cute.sym_int()
     # A launch bucket has its own row count, at least the tokens'.
@@ -1186,6 +1258,8 @@ def _compile(
             splits=splits,
             dynamic_ep=dynamic_ep,
             drop_rows=drop_rows,
+            sigmoid=sigmoid,
+            bound_rows=bound_rows,
         ),
         logits,
         cute.runtime.make_fake_compact_tensor(Float32, (num_experts,), stride_order=(0,)),
@@ -1211,6 +1285,7 @@ def _compile(
         x_fp8,
         x_sf8,
         scalar(drop_rows),
+        scalar(bound_rows),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--opt-level 2 --enable-tvm-ffi",
     )
@@ -1305,6 +1380,8 @@ def dsv4_route_nvfp4_quant(
     dynamic_ep: Optional[tuple[int, int]] = None,
     one_cluster: bool = False,
     live_row_word: Optional[torch.Tensor] = None,
+    sigmoid: bool = False,
+    live_bound: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """DeepSeek-V4 routing and NVFP4 input quantization in one launch, bitwise ``routing.apply``
     then ``fp4_quantize``; ``with_routing_tables`` also returns ``run_moe``'s routing tables for
@@ -1330,6 +1407,12 @@ def dsv4_route_nvfp4_quant(
     MXFP8, exactly as ``mxfp8_quantize_megamoe`` writes it.
 
     ``router_logits`` may be ``RouterLogitPartials``: the launch routes on their sum, s = 0 .. S-1.
+
+    ``sigmoid`` scores with sigmoid instead of sqrt-softplus (DeepSeek-V3 noaux_tc with one group, as
+    GLM-5), bitwise the noAuxTc routing kernel (ids, order and weights) then ``fp4_quantize``.
+
+    ``live_bound`` (int32 [1] on the device, ``padding_rows.bound``): rows at or past it get expert -1 and
+    weight 0 in ``ids`` and the bucket (a negative bound keeps every row); the other rows are unchanged.
     """
     from tensorrt_llm._torch.custom_ops.router_logit_partials import RouterLogitPartials
 
@@ -1396,6 +1479,7 @@ def dsv4_route_nvfp4_quant(
     routing_tiles = routing_tiles if with_routing_tables else ()
     if (
         one_cluster
+        and not sigmoid
         and tables is not None
         and splits == 1
         and mxfp8 is None
@@ -1438,6 +1522,8 @@ def dsv4_route_nvfp4_quant(
             splits=splits,
             dynamic_ep=tuple(dynamic_ep) if dynamic_ep else (0, 0),
             drop_rows=live_row_word is not None,
+            sigmoid=sigmoid,
+            bound_rows=live_bound is not None,
         )(
             logits,
             selection_bias,
@@ -1459,6 +1545,7 @@ def dsv4_route_nvfp4_quant(
             x_fp8,
             x_sf8,
             None if live_row_word is None else live_row_word.view(1),
+            live_bound,
         )
     if staged is not None:
         rows = slice(0, num_tokens)
@@ -1547,6 +1634,7 @@ def dsv4_route(
             None,
             None,
             0,
+            None,
             None,
             None,
             None,

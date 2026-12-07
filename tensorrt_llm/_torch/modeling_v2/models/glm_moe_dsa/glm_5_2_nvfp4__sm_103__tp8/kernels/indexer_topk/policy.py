@@ -39,7 +39,7 @@ SUPPORTED_HEAD_DIM = 128
 SUPPORTED_TOKENS_PER_BLOCK = 64
 # 1 target row + K = 5 MTP draft rows per request.
 SUPPORTED_NEXT_N = 6
-MAX_GENERATIONS = 4
+MAX_GENERATIONS = 8
 # The indexer max_seq_len is the KV-cache manager's max_seq_len: the engine's
 # net max_seq_len plus (tokens_per_gen_step - 1) with the overlap scheduler,
 # plus (max_draft_len - 1) extra one-model KV tokens, plus
@@ -114,6 +114,7 @@ def decide(
     num_gen_tokens: int,
     num_generations: int,
     uniform_verify_width: bool,
+    max_generations: int = MAX_GENERATIONS,
 ) -> Decision:
     """Decide whether indexer_topk may run the GEN indexer logits + top-k region.
 
@@ -155,6 +156,9 @@ def decide(
         num_generations: Generation requests in this call.
         uniform_verify_width: Whether every generation request has the same
             number of query rows (from the host ``seq_lens``).
+        max_generations: Largest request count the caller's launch takes
+            (``MAX_GENERATIONS`` for the all-rows launch; the request-sharded
+            launch of ``decide_shard`` holds only a rank's share of the requests).
 
     Returns:
         The decision with a fallback reason when ineligible.
@@ -228,8 +232,8 @@ def decide(
         return Decision(False, "context requests in the same forward")
     if num_generations <= 0 or num_gen_tokens <= 0:
         return Decision(False, "no generation rows")
-    if num_generations > MAX_GENERATIONS:
-        return Decision(False, f"{num_generations} generation requests > {MAX_GENERATIONS}")
+    if num_generations > max_generations:
+        return Decision(False, f"{num_generations} generation requests > {max_generations}")
     if token_offset < 0 or token_offset + num_gen_tokens > min(query_shape[0], weights_shape[0]):
         return Decision(False, "generation rows exceed the query/weight tensors")
     if num_gen_tokens % num_generations != 0 or not uniform_verify_width:
@@ -237,4 +241,70 @@ def decide(
     next_n = num_gen_tokens // num_generations
     if next_n != SUPPORTED_NEXT_N:
         return Decision(False, f"next_n {next_n} != {SUPPORTED_NEXT_N}")
+    return Decision(True)
+
+
+# Request sharding (the ``indexer_topk_shard`` fast path). The indexer projections and the
+# indexer K cache are replicated over the tensor-parallel ranks, so every rank would score and
+# select the same rows. With sharding, rank ``r`` scores and selects only the rows of its
+# contiguous share of the requests (``owned_requests``), with the same logits kernel and the same
+# top-k launch (the full-batch launch, whose other rows are made short), and one multicast
+# all-gather gives every rank every row.
+#: Fewest generation requests the sharded launch takes. Below it the exchange (about 5 us) costs
+#: what the logits save: the selection launch is the full-batch one and does not shrink. Measured
+#: in-engine on GB300 TP8 at 96k context, MTP5, paired with the unsharded path (ms per step):
+#: 2-4 requests flat (+0.03 / -0.05 / +0.01), 5 -0.10..-0.15, 6 -0.18, 7 -0.23, 8 -0.27..-0.32,
+#: 12 -0.82, 16 -1.20.
+SHARD_MIN_GENERATIONS = 5
+#: Most generation requests the sharded launch takes (the decode prologue's batch domain); a rank
+#: scores at most ``ceil(B / world)`` of them in one launch.
+MAX_SHARD_GENERATIONS = 64
+#: Tensor-parallel group sizes the exchange serves.
+SHARD_WORLD_SIZES = (2, 4, 8)
+
+
+def owned_requests(num_generations: int, world_size: int, rank: int) -> Tuple[int, int]:
+    """The ``[lo, hi)`` generation requests that ``rank`` scores and selects.
+
+    Contiguous shares whose sizes differ by at most one; the shares of the ranks tile
+    ``[0, num_generations)`` in rank order. A rank may own none (``lo == hi``) when there are
+    fewer requests than ranks.
+    """
+    if world_size <= 0 or not 0 <= rank < world_size or num_generations < 0:
+        raise ValueError(f"rank {rank} of {world_size} with {num_generations} requests")
+    return (rank * num_generations) // world_size, ((rank + 1) * num_generations) // world_size
+
+
+def decide_shard(
+    *, world_size: int, attention_dp: bool, num_generations: int, **kwargs
+) -> Decision:
+    """Decide whether the request-sharded variant may run the GEN logits + top-k region.
+
+    Every input is a host fact identical on every rank of the tensor-parallel group, so every
+    rank decides alike (the exchange is a collective). The envelope is ``decide``'s with the
+    request bound raised to ``MAX_SHARD_GENERATIONS`` (a rank's launch holds only its share),
+    from ``SHARD_MIN_GENERATIONS`` requests on, for a tensor-parallel group of
+    ``SHARD_WORLD_SIZES`` ranks.
+
+    Args:
+        world_size: Ranks of the tensor-parallel group.
+        attention_dp: Whether attention data parallelism is enabled.
+        num_generations: Generation requests in this call.
+        **kwargs: Every other keyword of ``decide``.
+
+    Returns:
+        The decision with a fallback reason when ineligible.
+    """
+    base = decide(
+        attention_dp=attention_dp,
+        num_generations=num_generations,
+        max_generations=MAX_SHARD_GENERATIONS,
+        **kwargs,
+    )
+    if not base.eligible:
+        return base
+    if world_size not in SHARD_WORLD_SIZES:
+        return Decision(False, f"tensor-parallel size {world_size} not in {SHARD_WORLD_SIZES}")
+    if num_generations < SHARD_MIN_GENERATIONS:
+        return Decision(False, f"{num_generations} generation requests < {SHARD_MIN_GENERATIONS}")
     return Decision(True)

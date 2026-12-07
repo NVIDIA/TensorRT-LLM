@@ -200,6 +200,23 @@ def tmem_ld_32x32b_x8(taddr: Int32, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def tmem_ld_32x32b_x16(taddr: Int32, *, loc=None, ip=None):
+    """tcgen05.ld 32x32b.x16: this thread's lane, 16 consecutive columns."""
+    regs = ", ".join(f"${i}" for i in range(16))
+    res = _asm(
+        llvm.StructType.get_literal([T.f32()] * 16),
+        [Int32(taddr).ir_value(loc=loc, ip=ip)],
+        "tcgen05.ld.sync.aligned.32x32b.x16.b32 "
+        f"{{{regs}}}, [$16];\n"
+        "tcgen05.wait::ld.sync.aligned;",
+        "=f," * 16 + "r",
+        loc=loc,
+        ip=ip,
+    )
+    return [Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(16)]
+
+
+@dsl_user_op
 def st_relaxed_gpu_u32(addr: Int64, value: Uint32, *, loc=None, ip=None):
     _asm(
         None,
@@ -824,4 +841,306 @@ def bulk_s2cluster(
         "r,r,r,r",
         loc=loc,
         ip=ip,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pure (side-effect free) twins of the arithmetic primitives above, used by the wide
+# expert-cluster kernel (kernel_xcw) only. Same PTX text, so the same results; without the
+# side-effect flag the compiler may interleave independent rows / tokens and if-convert the
+# selects around them. The primitives above stay as they are: the 8-row kernels keep their
+# compiled code.
+# ---------------------------------------------------------------------------
+def _pure(res, operands, text, constraints, *, loc=None, ip=None):
+    return llvm.inline_asm(
+        res,
+        operands,
+        text,
+        constraints,
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def cvt_e4m3_rn_sat_p(x: Float32, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        _pure(
+            T.i32(),
+            [Float32(x).ir_value(loc=loc, ip=ip)],
+            "{\n.reg .b16 h;\n.reg .f32 z;\n"
+            "mov.f32 z, 0f00000000;\n"
+            "cvt.rn.satfinite.e4m3x2.f32 h, z, $1;\n"
+            "cvt.u32.u16 $0, h;\n}",
+            "=r,f",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def e4m3_to_f32_p(byte: Uint32, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        _pure(
+            T.f32(),
+            [Uint32(byte).ir_value(loc=loc, ip=ip)],
+            "{\n.reg .b16 lo;\n.reg .b32 hx2;\n.reg .b16 h0, h1;\n"
+            "cvt.u16.u32 lo, $1;\n"
+            "cvt.rn.f16x2.e4m3x2 hx2, lo;\n"
+            "mov.b32 {h0, h1}, hx2;\n"
+            "cvt.f32.f16 $0, h0;\n}",
+            "=f,r",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def cvt_e2m1x2_p(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        _pure(
+            T.i32(),
+            [Float32(hi).ir_value(loc=loc, ip=ip), Float32(lo).ir_value(loc=loc, ip=ip)],
+            "{\n.reg .b8 b;\n.reg .b32 t;\n"
+            "cvt.rn.satfinite.e2m1x2.f32 b, $1, $2;\n"
+            "mov.b32 t, {b, b, b, b};\n"
+            "and.b32 $0, t, 255;\n}",
+            "=r,f,f",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def cvt_e2m1x8_p(
+    v0: Float32,
+    v1: Float32,
+    v2: Float32,
+    v3: Float32,
+    v4: Float32,
+    v5: Float32,
+    v6: Float32,
+    v7: Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> Uint32:
+    ops = [Float32(v).ir_value(loc=loc, ip=ip) for v in (v1, v0, v3, v2, v5, v4, v7, v6)]
+    return Uint32(
+        _pure(
+            T.i32(),
+            ops,
+            "{\n.reg .b8 b0, b1, b2, b3;\n"
+            "cvt.rn.satfinite.e2m1x2.f32 b0, $1, $2;\n"
+            "cvt.rn.satfinite.e2m1x2.f32 b1, $3, $4;\n"
+            "cvt.rn.satfinite.e2m1x2.f32 b2, $5, $6;\n"
+            "cvt.rn.satfinite.e2m1x2.f32 b3, $7, $8;\n"
+            "mov.b32 $0, {b0, b1, b2, b3};\n}",
+            "=r,f,f,f,f,f,f,f,f",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def rcp_approx_ftz_p(x: Float32, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        _pure(
+            T.f32(),
+            [Float32(x).ir_value(loc=loc, ip=ip)],
+            "rcp.approx.ftz.f32 $0, $1;",
+            "=f,f",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ex2_approx_p(x: Float32, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        _pure(
+            T.f32(),
+            [Float32(x).ir_value(loc=loc, ip=ip)],
+            "ex2.approx.ftz.f32 $0, $1;",
+            "=f,f",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def bf16_bits_p(x: Float32, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        _pure(
+            T.i32(),
+            [Float32(x).ir_value(loc=loc, ip=ip)],
+            "{\n.reg .b16 h;\ncvt.rn.bf16.f32 h, $1;\ncvt.u32.u16 $0, h;\n}",
+            "=r,f",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def bf16_round_p(x: Float32, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        _pure(
+            T.f32(),
+            [Float32(x).ir_value(loc=loc, ip=ip)],
+            "{\n.reg .b16 h;\ncvt.rn.bf16.f32 h, $1;\ncvt.f32.bf16 $0, h;\n}",
+            "=f,f",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def bf16x2_to_f32_p(packed: Uint32, upper: bool, *, loc=None, ip=None) -> Float32:
+    text = (
+        "{\n.reg .b32 t;\nand.b32 t, $1, 0xFFFF0000;\nmov.b32 $0, t;\n}"
+        if upper
+        else "{\n.reg .b32 t;\nshl.b32 t, $1, 16;\nmov.b32 $0, t;\n}"
+    )
+    return Float32(
+        _pure(T.f32(), [Uint32(packed).ir_value(loc=loc, ip=ip)], text, "=f,r", loc=loc, ip=ip)
+    )
+
+
+@dsl_user_op
+def selp_f32(cond: Uint32, a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
+    """``a`` if ``cond != 0`` else ``b`` (bit-exact select)."""
+    return Float32(
+        _pure(
+            T.f32(),
+            [
+                Uint32(cond).ir_value(loc=loc, ip=ip),
+                Float32(a).ir_value(loc=loc, ip=ip),
+                Float32(b).ir_value(loc=loc, ip=ip),
+            ],
+            "{\n.reg .pred p;\nsetp.ne.u32 p, $1, 0;\nselp.f32 $0, $2, $3, p;\n}",
+            "=f,r,f,f",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def selp_u32(cond: Uint32, a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
+    """``a`` if ``cond != 0`` else ``b``."""
+    return Uint32(
+        _pure(
+            T.i32(),
+            [
+                Uint32(cond).ir_value(loc=loc, ip=ip),
+                Uint32(a).ir_value(loc=loc, ip=ip),
+                Uint32(b).ir_value(loc=loc, ip=ip),
+            ],
+            "{\n.reg .pred p;\nsetp.ne.u32 p, $1, 0;\nselp.b32 $0, $2, $3, p;\n}",
+            "=r,r,r,r",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ne0_f32(x: Float32, *, loc=None, ip=None) -> Uint32:
+    """1 if ``x != 0.0`` (FP32 compare: NaN != 0 is true, -0 == 0) else 0."""
+    return Uint32(
+        _pure(
+            T.i32(),
+            [Float32(x).ir_value(loc=loc, ip=ip)],
+            "{\n.reg .pred p;\nsetp.neu.f32 p, $1, 0f00000000;\nselp.u32 $0, 1, 0, p;\n}",
+            "=r,f",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def st_u16_if(addr: Int64, value: Uint32, cond: Uint32, *, loc=None, ip=None):
+    """``st.global.u16`` of the low half of ``value`` when ``cond != 0`` (predicated, no branch)."""
+    _asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Uint32(value).ir_value(loc=loc, ip=ip),
+            Uint32(cond).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n.reg .pred p;\n.reg .b16 h;\nsetp.ne.u32 p, $2, 0;\ncvt.u16.u32 h, $1;\n"
+        "@p st.global.b16 [$0], h;\n}",
+        "l,r,r",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def st_async_b32(cluster_addr: Int32, value: Uint32, mbar_cluster: Int32, *, loc=None, ip=None):
+    """Asynchronous 4-byte store into a cluster CTA's shared memory that performs complete-tx
+    (4 bytes) on that CTA's mbarrier ``mbar_cluster`` once the store is visible to its waiters."""
+    _asm(
+        None,
+        [
+            Int32(cluster_addr).ir_value(loc=loc, ip=ip),
+            Uint32(value).ir_value(loc=loc, ip=ip),
+            Int32(mbar_cluster).ir_value(loc=loc, ip=ip),
+        ],
+        "st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [$0], $1, [$2];",
+        "r,r,r",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def st_async_v4_b32(
+    cluster_addr: Int32,
+    a: Uint32,
+    b: Uint32,
+    c: Uint32,
+    d: Uint32,
+    mbar_cluster: Int32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """16-byte ``st.async`` (see ``st_async_b32``), complete-tx of 16 bytes."""
+    _asm(
+        None,
+        [Int32(cluster_addr).ir_value(loc=loc, ip=ip)]
+        + [Uint32(v).ir_value(loc=loc, ip=ip) for v in (a, b, c, d)]
+        + [Int32(mbar_cluster).ir_value(loc=loc, ip=ip)],
+        "st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 [$0], {$1, $2, $3, $4}, [$5];",
+        "r,r,r,r,r,r",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def ballot_u32(pred: Uint32, *, loc=None, ip=None) -> Uint32:
+    """Warp ballot (all 32 lanes) of ``pred != 0``."""
+    return Uint32(
+        _asm(
+            T.i32(),
+            [Uint32(pred).ir_value(loc=loc, ip=ip)],
+            "{\n.reg .pred p;\nsetp.ne.u32 p, $1, 0;\nvote.sync.ballot.b32 $0, p, 0xffffffff;\n}",
+            "=r,r",
+            loc=loc,
+            ip=ip,
+        )
     )
