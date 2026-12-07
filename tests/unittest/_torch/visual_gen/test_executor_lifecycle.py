@@ -1411,7 +1411,20 @@ def test_wait_ready_failure_shuts_down_workers() -> None:
         event_loop.close()
 
 
-def test_shutdown_is_idempotent() -> None:
+def test_shutdown_is_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
+    allow_thread_exit = threading.Event()
+
+    class CleanupThread(threading.Thread):
+        def run(self) -> None:
+            super().run()
+            # Keep the thread alive after _perform_shutdown signals completion.
+            allow_thread_exit.wait(timeout=10.0)
+
+        def join(self, timeout: float | None = None) -> None:
+            allow_thread_exit.set()
+            super().join(timeout)
+
+    monkeypatch.setattr(executor_module, "_Thread", CleanupThread)
     client = DiffusionRemoteClient.__new__(DiffusionRemoteClient)
     client._shutdown_lock = threading.Lock()
     client._shutdown_started = False
@@ -1426,8 +1439,13 @@ def test_shutdown_is_idempotent() -> None:
     client.worker_processes = [worker]
     client._ext_worker_thread = None
 
-    client.shutdown()
-    client.shutdown()
+    try:
+        client.shutdown()
+        assert not client._shutdown_thread.is_alive()
+        client.shutdown()
+    finally:
+        allow_thread_exit.set()
+        client._shutdown_thread.join()
 
     client.pending_requests.put.assert_called_once_with(None)
     client.background_thread.join.assert_called_once_with(timeout=executor_module.THREAD_TIMEOUT)
