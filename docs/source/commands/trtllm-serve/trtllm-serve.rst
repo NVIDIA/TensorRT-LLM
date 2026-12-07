@@ -219,6 +219,8 @@ The Responses API takes an image as an ``input_image`` content part whose ``imag
 
 Images referenced by ``file_id`` and ``input_file`` content are not supported; a request that carries them is rejected with a 400 error.
 
+The ``image_embeds`` and ``video_embeds`` parts described below are accepted in Responses input as well, unchanged.
+
 Multimodal Modality Coverage
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -311,10 +313,10 @@ model.
 
 **Video embeddings**
 
-Qwen2.5-VL and Qwen3-VL also take precomputed video embeddings, with the video's
-grid and timing.
+Qwen2.5-VL, Qwen3-VL and Qwen3.5 also take precomputed video embeddings, with
+the video's grid and timing.
 
-* Using "video_embeds" with base64-encoded data:
+* Using "video_embeds" with base64-encoded data (Qwen3-VL timing):
 
   .. code-block:: json
 
@@ -323,12 +325,23 @@ grid and timing.
          {"type": "video_embeds", "video_embeds": {"data": "{video_embeddings_base64}", "video_grid_thw": [4, 34, 60], "fps": 2.0, "frames_indices": [0, 1, 2, 3, 4, 5, 6, 7]}}
      ]}
 
+* The same part for Qwen2.5-VL, which takes ``second_per_grid_ts`` instead:
+
+  .. code-block:: json
+
+     {"type": "video_embeds", "video_embeds": {"data": "{video_embeddings_base64}", "video_grid_thw": [4, 34, 60], "second_per_grid_ts": 1.0}}
+
 .. note::
-   `data` is a base64 `torch.save` float tensor of shape `[rows, hidden]`, and
+   `data` is a base64 `torch.save` float tensor of shape `[rows, width]`, and
    `video_grid_thw` is the video's grid `[t, h, w]` from the model's video
-   processor. Qwen3-VL takes either `video_timestamps` (one per temporal patch)
-   or `fps` with `frames_indices`; Qwen2.5-VL takes `second_per_grid_ts`. Other
-   keys are rejected, and a key sent as `null` counts as absent.
+   processor. `width` is the text model's `hidden_size` for Qwen2.5-VL and
+   Qwen3.5; for Qwen3-VL it is `hidden_size * (1 + len(deepstack_visual_indexes))`,
+   with the deepstack levels after the main embedding, as the TRT-LLM vision
+   encoder emits them. Image embeddings use the same width. Qwen3-VL and
+   Qwen3.5 take either `video_timestamps` (one per temporal patch) or `fps`
+   with `frames_indices`, where `fps` is the source frame rate the indices
+   count in; Qwen2.5-VL takes only `second_per_grid_ts`. Other keys are
+   rejected, and a key sent as `null` counts as absent.
 
 .. note::
    The embedding parts of one request share a byte limit,
