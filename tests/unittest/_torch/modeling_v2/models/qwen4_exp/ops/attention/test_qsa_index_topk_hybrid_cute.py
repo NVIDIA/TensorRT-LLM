@@ -47,7 +47,9 @@ def _make_inputs(
     total_pages = sum(n_pages_req) + 4
 
     # Real engine layout: bf16 [pages, 32, 1, 128] storing e4m3 anchors in first 128 bytes per token slot
-    raw = torch.randint(0, 256, (total_pages, TPB, 1, 256), generator=g, device=dev, dtype=torch.uint8)
+    raw = torch.randint(
+        0, 256, (total_pages, TPB, 1, 256), generator=g, device=dev, dtype=torch.uint8
+    )
     raw = torch.where((raw & 0x7F) == 0x7F, raw - 1, raw)
     index_cache = raw.view(torch.bfloat16)
 
@@ -85,7 +87,12 @@ def test_bitwise_parity_standard_and_ragged():
         ([512, 512], [120, 8200], torch.int32, torch.int64),
     ]:
         q, cache, bt, pos, req, vis, seqlen, max_seq = _make_inputs(
-            rows_per_req, cached_per_req, seed=len(rows_per_req), pos_dtype=pdt, req_dtype=rdt, extra_bt_cols=128
+            rows_per_req,
+            cached_per_req,
+            seed=len(rows_per_req),
+            pos_dtype=pdt,
+            req_dtype=rdt,
+            extra_bt_cols=128,
         )
         tk_ref, sel_ref = _run_ref(q, cache, bt, pos, req, vis, seqlen)
         tk = torch.full_like(tk_ref, -7)
@@ -93,7 +100,19 @@ def test_bitwise_parity_standard_and_ragged():
         assert qsa_index_topk_hybrid_cute_supports(q, cache, bt, TPB, CR, TOKEN_TOPK, sel)
         live_cols = (max_seq + 4) // CR + 1
         qsa_index_topk_hybrid_cute(
-            q, cache, bt, pos, req, vis, seqlen, tk, sel, TPB, CR, live_cols=live_cols, sort_topk=True
+            q,
+            cache,
+            bt,
+            pos,
+            req,
+            vis,
+            seqlen,
+            tk,
+            sel,
+            TPB,
+            CR,
+            live_cols=live_cols,
+            sort_topk=True,
         )
         torch.cuda.synchronize()
         assert torch.equal(tk, tk_ref), f"topk mismatch on {rows_per_req}"
@@ -105,7 +124,11 @@ def test_bitwise_parity_standard_and_ragged():
         )
         torch.cuda.synchronize()
         assert torch.equal(torch.sort(tk_u, dim=1).values, torch.sort(tk_ref, dim=1).values)
-        assert torch.equal(sel_u[:, 2048:], sel_ref[:, 2048:])
+        assert torch.equal(
+            torch.sort(sel_u[:, :TOKEN_TOPK], dim=1).values,
+            torch.sort(sel_ref[:, :TOKEN_TOPK], dim=1).values,
+        )
+        assert torch.equal(sel_u[:, TOKEN_TOPK:], sel_ref[:, TOKEN_TOPK:])
 
 
 def test_edge_cases_zero_const_and_forced_overflow():
@@ -115,7 +138,9 @@ def test_edge_cases_zero_const_and_forced_overflow():
     cache.zero_()
     tk_ref, sel_ref = _run_ref(q, cache, bt, pos, req, vis, seqlen)
     tk, sel = torch.full_like(tk_ref, -7), torch.full_like(sel_ref, -7)
-    qsa_index_topk_hybrid_cute(q, cache, bt, pos, req, vis, seqlen, tk, sel, TPB, CR, sort_topk=True)
+    qsa_index_topk_hybrid_cute(
+        q, cache, bt, pos, req, vis, seqlen, tk, sel, TPB, CR, sort_topk=True
+    )
     torch.cuda.synchronize()
     assert torch.equal(tk, tk_ref) and torch.equal(sel, sel_ref)
 
@@ -125,7 +150,9 @@ def test_edge_cases_zero_const_and_forced_overflow():
     q.fill_(1.0)
     tk_ref, sel_ref = _run_ref(q, cache, bt, pos, req, vis, seqlen)
     tk, sel = torch.full_like(tk_ref, -7), torch.full_like(sel_ref, -7)
-    qsa_index_topk_hybrid_cute(q, cache, bt, pos, req, vis, seqlen, tk, sel, TPB, CR, sort_topk=True)
+    qsa_index_topk_hybrid_cute(
+        q, cache, bt, pos, req, vis, seqlen, tk, sel, TPB, CR, sort_topk=True
+    )
     torch.cuda.synchronize()
     assert torch.equal(tk, tk_ref) and torch.equal(sel, sel_ref)
 
@@ -144,6 +171,45 @@ def test_edge_cases_zero_const_and_forced_overflow():
     q, cache, bt, pos, req, vis, seqlen, _ = _make_inputs([300], [50], seed=14)
     tk_ref, sel_ref = _run_ref(q, cache, bt, pos, req, vis, seqlen)
     tk, sel = torch.full_like(tk_ref, -7), torch.full_like(sel_ref, -7)
-    qsa_index_topk_hybrid_cute(q, cache, bt, pos, req, vis, seqlen, tk, sel, TPB, CR, sort_topk=True)
+    qsa_index_topk_hybrid_cute(
+        q, cache, bt, pos, req, vis, seqlen, tk, sel, TPB, CR, sort_topk=True
+    )
     torch.cuda.synchronize()
     assert torch.equal(tk, tk_ref) and torch.equal(sel, sel_ref)
+
+
+def test_edge_cases_default_mode_and_large_tie():
+    _requires_sm10x()
+    # Cover default unsorted mode on zero, constant-positive, 8192-block tie, overflow, and short rows
+    cases = [
+        ("zero", [512], [20000], 11, None),
+        ("const_pos_8192", [256], [32768], 12, None),
+        ("overflow", [512], [40000], 13, 64),
+        ("short", [300], [50], 14, None),
+    ]
+    for name, rpr, cached, seed, cap in cases:
+        q, cache, bt, pos, req, vis, seqlen, _ = _make_inputs(rpr, cached, seed=seed)
+        if name == "zero":
+            cache.zero_()
+        elif name == "const_pos_8192":
+            cache.view(torch.float8_e4m3fn).fill_(1.0)
+            q.fill_(1.0)
+        tk_ref, sel_ref = _run_ref(q, cache, bt, pos, req, vis, seqlen)
+        kw = {"cand_cap": cap} if cap is not None else {}
+        tk_s, sel_s = torch.full_like(tk_ref, -7), torch.full_like(sel_ref, -7)
+        qsa_index_topk_hybrid_cute(
+            q, cache, bt, pos, req, vis, seqlen, tk_s, sel_s, TPB, CR, sort_topk=True, **kw
+        )
+        tk_u, sel_u = torch.full_like(tk_ref, -7), torch.full_like(sel_ref, -7)
+        qsa_index_topk_hybrid_cute(q, cache, bt, pos, req, vis, seqlen, tk_u, sel_u, TPB, CR, **kw)
+        torch.cuda.synchronize()
+        assert torch.equal(tk_s, tk_ref), f"sorted topk mismatch on {name}"
+        assert torch.equal(sel_s, sel_ref), f"sorted sel mismatch on {name}"
+        assert torch.equal(torch.sort(tk_u, dim=1).values, torch.sort(tk_ref, dim=1).values), (
+            f"default topk mismatch on {name}"
+        )
+        assert torch.equal(
+            torch.sort(sel_u[:, :TOKEN_TOPK], dim=1).values,
+            torch.sort(sel_ref[:, :TOKEN_TOPK], dim=1).values,
+        ), f"default sel prefix mismatch on {name}"
+        assert torch.equal(sel_u[:, TOKEN_TOPK:], sel_ref[:, TOKEN_TOPK:]), name

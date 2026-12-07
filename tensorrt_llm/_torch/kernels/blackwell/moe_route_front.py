@@ -700,21 +700,32 @@ class MoeRouteFrontKernel:
         my_sel = Int32(0)
         my_w = Int32(0)
         if const_expr(self.ids_in):
-            # tokens warp (and warp + #warps), routed by their owners; stored here
+            # Preload all `tpw` tokens' routing slots before issuing global stores so ptxas
+            # overlaps their L2 waits instead of serializing behind store side effects.
+            sel_buf = cute.make_rmem_tensor(cute.make_layout((self.tpw,)), Int32)
+            wt_buf = cute.make_rmem_tensor(cute.make_layout((self.tpw,)), Int32)
             for rr in cutlass.range_constexpr(self.tpw):
                 ids_tok = warp + Int32(self.warps * rr)
-                if ids_tok < n_tok:
-                    self._route_warp_ids(
-                        logits_ptr,
-                        ids_ptr,
-                        wts_ptr,
-                        local_start,
-                        smask,
-                        spick,
-                        t_first,
-                        ids_tok,
-                        lane,
-                    )
+                if lane < self.top_k and ids_tok < n_tok:
+                    row = logits_ptr + Int64(t_first + ids_tok) * Int64(IDS_ROW_BYTES)
+                    sel_buf[rr] = _ld_u16(row + Int64(lane) * Int64(2))
+                    wt_buf[rr] = _ld_u16(row + (Int64(self.top_k) + Int64(lane)) * Int64(2))
+            for rr in cutlass.range_constexpr(self.tpw):
+                ids_tok = warp + Int32(self.warps * rr)
+                if lane < self.top_k and ids_tok < n_tok:
+                    my_sel = sel_buf[rr]
+                    my_w = wt_buf[rr]
+                    o = Int64(t_first + ids_tok) * Int64(self.top_k) + Int64(lane)
+                    _st_b32(ids_ptr + o * Int64(4), my_sel)
+                    _st_b16(wts_ptr + o * Int64(2), my_w)
+                    lid = my_sel - local_start
+                    pick = _sel_lt(lid, Int32(num_local), lid, Int32(-1))
+                    if pick >= Int32(0):
+                        _red_or_shared(
+                            smask + (pick * Int32(self.mw) + ids_tok // Int32(32)) * 4,
+                            _bit(ids_tok % Int32(32)),
+                        )
+                    _st_shared(spick + (ids_tok * self.top_k + lane) * 4, pick)
         elif const_expr(self.tpw == 1):
             # one token per warp; its ids / weights are stored after the cluster barrier (the barrier's release
             # then only waits for shared memory)

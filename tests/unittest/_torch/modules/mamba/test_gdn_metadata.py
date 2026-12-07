@@ -180,3 +180,27 @@ def test_metadata_of_the_batch_capacity_is_kept():
     assert gdn_metadata_for_batch(attn) is current
     attn.mamba_metadata = None
     assert gdn_metadata_for_batch(attn) is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("before,after", [(8, 0), (9, -1)])
+def test_prepare_inforward_split_rejects_non_positive_tail(before, after):
+    from tensorrt_llm._torch.modules.fla.inforward_snapshot import InforwardSnapshotEntry
+
+    md = GDNMambaMetadata(max_batch_size=2, chunk_size=128)
+    manager = SimpleNamespace(
+        inforward_snapshot_rows=1,
+        inforward_snapshot_plan={
+            10: InforwardSnapshotEntry(row=0, point=before, num_before=before, num_after=after)
+        },
+        inforward_snapshot_max_tail=64,
+        conv_state_shape=[8, 3],
+    )
+    attn = SimpleNamespace(
+        num_contexts=1,
+        request_ids=[10],
+        seq_lens=torch.tensor([8], dtype=torch.int32),
+        kv_cache_manager=manager,
+    )
+    with pytest.raises(RuntimeError, match="does not match the plan"):
+        md._prepare_inforward_split(attn)

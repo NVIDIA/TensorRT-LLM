@@ -475,14 +475,19 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
                 continue
             qsa_table, pool, scale = table
             num_seqs = self.num_seqs
-            copy_index = manager.index_mapper.get_copy_index(self.request_ids, 0, 1, False)
+            index_mapper = getattr(manager, "index_mapper", None)
+            index_scales = getattr(manager, "index_scales", None)
+            kv_offset = getattr(manager, "kv_offset", None)
+            if index_mapper is None or index_scales is None or kv_offset is None:
+                continue
+            copy_index = index_mapper.get_copy_index(self.request_ids, 0, 1, False)
             assert copy_index.shape[0] == num_seqs
             triton_qsa_copy_block_offsets(
                 host_block_offsets=manager.host_kv_cache_block_offsets,
                 block_offsets=block_offsets,
                 copy_index=copy_index,
-                index_scales=manager.index_scales,
-                kv_offset=manager.kv_offset,
+                index_scales=index_scales,
+                kv_offset=kv_offset,
                 num_seqs=num_seqs,
                 qsa_table=qsa_table,
                 qsa_pool=pool,

@@ -118,7 +118,10 @@ def _ctz_u32(x: Int32, *, loc=None, ip=None) -> Int32:
 def _stg_f32(addr: Int64, val: Float32, *, loc=None, ip=None):
     _llvm.inline_asm(
         T.i32(),
-        [cutlass.Int64(addr).ir_value(loc=loc, ip=ip), cutlass.Float32(val).ir_value(loc=loc, ip=ip)],
+        [
+            cutlass.Int64(addr).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(val).ir_value(loc=loc, ip=ip),
+        ],
         "{ st.global.f32 [$1], $2; mov.u32 $0, 0; }",
         "=r,l,f",
         has_side_effects=True,
@@ -158,9 +161,7 @@ def _ldg_v4_f32(addr: Int64, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
-    return tuple(
-        Float32(_llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(4)
-    )
+    return tuple(Float32(_llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(4))
 
 
 class _IndexTableAndGmaxKernel:
@@ -646,11 +647,37 @@ class _IndexTableAndGmaxKernel:
                         full = b0 + BM <= hi
                         if full:
                             self.copy_keys(
-                                atom, cache, sA_c, page, cache_stride_page, toff, chunk, kq, pgrp, pstep, ring, b0, hi, False
+                                atom,
+                                cache,
+                                sA_c,
+                                page,
+                                cache_stride_page,
+                                toff,
+                                chunk,
+                                kq,
+                                pgrp,
+                                pstep,
+                                ring,
+                                b0,
+                                hi,
+                                False,
                             )
                         else:
                             self.copy_keys(
-                                atom, cache, sA_c, page, cache_stride_page, toff, chunk, kq, pgrp, pstep, ring, b0, hi, True
+                                atom,
+                                cache,
+                                sA_c,
+                                page,
+                                cache_stride_page,
+                                toff,
+                                chunk,
+                                kq,
+                                pgrp,
+                                pstep,
+                                ring,
+                                b0,
+                                hi,
+                                True,
                             )
                         cute.arch.cp_async_mbarrier_arrive_noinc(k_full + ring)
                         ring = ring + 1
@@ -790,7 +817,6 @@ class _IndexTableAndGmaxKernel:
         r3 = cute.arch.fmax(v3, z)
         return (r0 + r1) + (r2 + r3)
 
-
     @cute.jit
     def fused_epilogue(
         self,
@@ -857,7 +883,9 @@ class _IndexTableAndGmaxKernel:
                 min_vis = Int32(0)
                 if starts == Int64(1):
                     min_vis = cutlass.min((Int32(mPos[row0]) + 1) // self.cr, table_width)
-                whole_tbl = (rows_in == qrows) & (starts == Int64(1)) & (c0 + total * BM <= table_width)
+                whole_tbl = (
+                    (rows_in == qrows) & (starts == Int64(1)) & (c0 + total * BM <= table_width)
+                )
                 if (not whole_tbl) | (c0 + total * BM > min_vis):
                     epi_bar.arrive_and_wait()
                     if tidx < qrows:
@@ -895,7 +923,9 @@ class _IndexTableAndGmaxKernel:
                                 cute.arch.mbarrier_arrive(acc_empty + ab)
                             r0_loc = cc * rpc
                             r0 = half * 32 + r0_loc
-                            base_bytes = scores_base + (Int64(row0) * Int64(scores_stride) + Int64(b)) * Int64(4)
+                            base_bytes = scores_base + (
+                                Int64(row0) * Int64(scores_stride) + Int64(b)
+                            ) * Int64(4)
                             if all_vis:
                                 for rr in cutlass.range_constexpr(rpc):
                                     val = (
@@ -925,20 +955,26 @@ class _IndexTableAndGmaxKernel:
                                                     * scale
                                                 )
                                                 _stg_f32(base_bytes + Int64(r) * sc_row_bytes, val)
-                                                rmax[r0_loc + rr] = cute.arch.fmax(rmax[r0_loc + rr], val)
+                                                rmax[r0_loc + rr] = cute.arch.fmax(
+                                                    rmax[r0_loc + rr], val
+                                                )
                         t = t + 1
                     if nt > 0:
                         gcol = ch * BM + m
                         gbase = Int64(row0) * gmax_stride + gcol
                         if whole_tbl:
                             for rr in cutlass.range_constexpr(32):
-                                mGmax[gbase + Int64(half * 32 + rr) * gmax_stride] = _f32_to_i32(rmax[rr])
+                                mGmax[gbase + Int64(half * 32 + rr) * gmax_stride] = _f32_to_i32(
+                                    rmax[rr]
+                                )
                         else:
                             for rr in cutlass.range_constexpr(32):
                                 r = half * 32 + rr
                                 if r >= s:
                                     if r < e:
-                                        mGmax[gbase + Int64(r) * gmax_stride] = _f32_to_i32(rmax[rr])
+                                        mGmax[gbase + Int64(r) * gmax_stride] = _f32_to_i32(
+                                            rmax[rr]
+                                        )
                     s = e
 
 
@@ -1021,7 +1057,9 @@ class _BoundRadixKernel:
                             kv = mG[gbase + idx]
                             if (kv & Int32(pmask)) == prefix:
                                 b_id = (kv >> Int32(shift)) & Int32(255)
-                                cute.arch.atomic_add(sH_ptr + (w * 256 + b_id), Int32(1), scope="cta")
+                                cute.arch.atomic_add(
+                                    sH_ptr + (w * 256 + b_id), Int32(1), scope="cta"
+                                )
                             idx = idx + 32
                         cute.arch.sync_warp()
                         cum = Int32(0)
@@ -1042,7 +1080,9 @@ class _BoundRadixKernel:
                                 if bal != Int32(0):
                                     hit = _ctz_u32(bal)
                                     chosen = Int32(c * 32 + 31) - hit
-                                    above_chosen = cum + cute.arch.shuffle_sync(incl - cnt, offset=hit)
+                                    above_chosen = cum + cute.arch.shuffle_sync(
+                                        incl - cnt, offset=hit
+                                    )
                                     found = Int32(1)
                                 cum = cum + ctot
                         prefix = prefix | (chosen << Int32(shift))
@@ -1369,7 +1409,9 @@ class _StreamFilterSelectExpandKernel:
                     # Walk chunks descending to collect at least need_tie highest-blk ties into sCB
                     ch = ((n_vis + Int32(255)) >> 8) - Int32(1)
                     while ch >= Int32(0):
-                        if sCnt[1] < need_tie:
+                        have_ties = sCnt[1]
+                        cute.arch.sync_threads()
+                        if have_ties < need_tie:
                             idx = ch * Int32(256) + tidx
                             if idx < n_vis:
                                 kv = _f32_to_i32(_ldg_f32(row_sc_bytes + Int64(idx) * Int64(4)))
@@ -1533,24 +1575,36 @@ class _StreamFilterSelectExpandKernel:
                         cute.arch.sync_threads()
                         ch = n_chunks - Int32(1)
                         while ch >= Int32(0):
-                            if sCnt[1] < need_tie:
+                            have_ties = sCnt[1]
+                            cute.arch.sync_threads()
+                            if have_ties < need_tie:
                                 b0 = ch * Int32(1024) + tidx * Int32(4)
                                 if b0 < n_vis4:
-                                    v0, v1, v2, v3 = _ldg_v4_f32(row_sc_bytes + Int64(b0) * Int64(4))
+                                    v0, v1, v2, v3 = _ldg_v4_f32(
+                                        row_sc_bytes + Int64(b0) * Int64(4)
+                                    )
                                     if v3 == lo_f:
-                                        ts = cute.arch.atomic_add(sCnt_ptr + 1, Int32(1), scope="cta")
+                                        ts = cute.arch.atomic_add(
+                                            sCnt_ptr + 1, Int32(1), scope="cta"
+                                        )
                                         if ts < cap:
                                             sCB[ts] = b0 + Int32(3)
                                     if v2 == lo_f:
-                                        ts = cute.arch.atomic_add(sCnt_ptr + 1, Int32(1), scope="cta")
+                                        ts = cute.arch.atomic_add(
+                                            sCnt_ptr + 1, Int32(1), scope="cta"
+                                        )
                                         if ts < cap:
                                             sCB[ts] = b0 + Int32(2)
                                     if v1 == lo_f:
-                                        ts = cute.arch.atomic_add(sCnt_ptr + 1, Int32(1), scope="cta")
+                                        ts = cute.arch.atomic_add(
+                                            sCnt_ptr + 1, Int32(1), scope="cta"
+                                        )
                                         if ts < cap:
                                             sCB[ts] = b0 + Int32(1)
                                     if v0 == lo_f:
-                                        ts = cute.arch.atomic_add(sCnt_ptr + 1, Int32(1), scope="cta")
+                                        ts = cute.arch.atomic_add(
+                                            sCnt_ptr + 1, Int32(1), scope="cta"
+                                        )
                                         if ts < cap:
                                             sCB[ts] = b0
                             cute.arch.sync_threads()
@@ -1723,7 +1777,9 @@ def _compile_k2(chunk_tiles, lo_t):
     return fn
 
 
-def _compile_k3(cr, out_cols, pos_dtype, seq_dtype, topk_t, cand_cap=SMEM_CAND_CAP, sort_topk=False):
+def _compile_k3(
+    cr, out_cols, pos_dtype, seq_dtype, topk_t, cand_cap=SMEM_CAND_CAP, sort_topk=False
+):
     key = (cr, out_cols, pos_dtype, seq_dtype, cand_cap, bool(sort_topk))
     fn = _C_K3.get(key)
     if fn is None:

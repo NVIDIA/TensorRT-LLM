@@ -353,7 +353,9 @@ def test_group_sharded_verify_node_spanning_gating(
     monkeypatch.setattr(
         gss.PeerBuffers,
         "create",
-        classmethod(lambda cls, grp, nbytes, transport=None: called.append((grp, transport)) or fake_buffers),
+        classmethod(
+            lambda cls, grp, nbytes, transport=None: called.append((grp, transport)) or fake_buffers
+        ),
     )
     monkeypatch.setattr(
         gss.GroupShardedVerify,
@@ -366,7 +368,7 @@ def test_group_sharded_verify_node_spanning_gating(
     weight = torch.empty((128, 64), dtype=torch.bfloat16)
     got = gss.GroupShardedVerify.create(mapping, weight, group_size, 32, transport=transport)
     if expect_accept:
-        assert got is not None and len(called) == 1
+        assert got is not None and len(called) == 1 and called[0][1] is transport
     else:
         assert got is None and not called
 

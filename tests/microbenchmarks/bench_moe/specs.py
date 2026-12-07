@@ -49,6 +49,7 @@ _ROUTING_METHODS: Dict[str, type | str] = {
     "RENORMALIZE_NAIVE": RenormalizeNaiveMoeRoutingMethod,
     "LLAMA4_RENORMALIZE": Llama4RenormalizeMoeRoutingMethod,
     "DEEPSEEK_V3": DeepSeekV3MoeRoutingMethod,
+    "ERGO": ".ergo:ErgoRoutingMethod",
     "DEEPSEEK_V4": DeepSeekV4MoeRoutingMethod,
     "MINIMAX_M2": MiniMaxM2MoeRoutingMethod,
     "MINIMAX_M3": MiniMaxM3MoeRoutingMethod,
@@ -142,7 +143,7 @@ class ModelSpec:
     router_fp32: bool = False
     # Muse routing's denominator epsilon before weights are cast to the output dtype.
     routing_renorm_eps: float | None = None
-    # Enables the Muse per-expert norm wrapper and its layout/capability restrictions.
+    # Enables the model-specific per-expert normalization before weighted combine.
     post_expert_norm_eps: float | None = None
     # SiTU constants (Kimi-K3: activation_situ_beta / activation_situ_linear_beta).
     # SiTU is gated, so ``activation_type`` stays SWIGLU and only the epilogue
@@ -192,10 +193,17 @@ class ModelSpec:
                 raise ValueError(
                     f"MUSE_SPARK_OPEN requires swiglu_limit=inf, got {self.swiglu_limit!r}."
                 )
+        elif self.routing_method == "ERGO":
+            if self.post_expert_norm_eps is None or not self.post_expert_norm_eps > 0:
+                raise ValueError("ERGO requires a positive post_expert_norm_eps.")
+            if self.activation_type != "RELU2" or self.quant_algo != "NVFP4":
+                raise ValueError("The Ergo routed-expert benchmark requires RELU2 and NVFP4.")
+            if (self.n_group, self.topk_group) != (1, 1) or not self.router_fp32:
+                raise ValueError("ERGO requires single-group FP32 routing.")
         elif self.post_expert_norm_eps is not None:
             raise ValueError(
                 f"post_expert_norm_eps={self.post_expert_norm_eps!r} requires "
-                f"routing_method='MUSE_SPARK_OPEN', got {self.routing_method!r}."
+                f"MUSE_SPARK_OPEN or ERGO routing, got {self.routing_method!r}."
             )
         if self.routing_renorm_eps is not None and self.routing_method != "MUSE_SPARK_OPEN":
             raise ValueError(
@@ -205,7 +213,7 @@ class ModelSpec:
         if (
             self.routed_scaling_factor != 1.0
             and not self.routed_scale_after_combine
-            and self.routing_method not in ("DEEPSEEK_V3", "DEEPSEEK_V4", "MINIMAX_M3")
+            and self.routing_method not in ("DEEPSEEK_V3", "DEEPSEEK_V4", "MINIMAX_M3", "ERGO")
         ):
             raise ValueError(
                 f"routing_method={self.routing_method!r} does not apply "
@@ -254,7 +262,7 @@ class ModelSpec:
         if isinstance(cls, str):
             # Keep model imports lazy so other presets do not depend on this model module.
             module, name = cls.split(":")
-            cls = getattr(import_module(module), name)
+            cls = getattr(import_module(module, __package__), name)
             _ROUTING_METHODS[self.routing_method] = cls
         return cls
 
@@ -554,6 +562,7 @@ BUILT_IN_MODELS: Dict[str, ModelSpec] = {
         routing_method="DEEPSEEK_V3",
         n_group=1,
         topk_group=1,
+        router_fp32=True,
         situ_beta=4.0,  # text_config.activation_situ_beta
         situ_linear_beta=25.0,  # text_config.activation_situ_linear_beta
     ),
@@ -584,6 +593,7 @@ BUILT_IN_MODELS: Dict[str, ModelSpec] = {
         routing_method="DEEPSEEK_V3",
         n_group=1,
         topk_group=1,
+        router_fp32=True,
         situ_beta=4.0,
         situ_linear_beta=25.0,
     ),
@@ -643,6 +653,22 @@ BUILT_IN_MODELS: Dict[str, ModelSpec] = {
         router_fp32=True,
         routing_renorm_eps=1e-15,
         post_expert_norm_eps=1e-8,
+    ),
+    # Amazon-FMR/Ergo: synthetic NVFP4 routed experts at the checkpoint dimensions.
+    "ergo": ModelSpec(
+        name="ergo",
+        num_experts=256,
+        top_k=8,
+        hidden_size=8192,
+        intermediate_size=4096,
+        quant_algo="NVFP4",
+        routing_method="ERGO",
+        n_group=1,
+        topk_group=1,
+        router_fp32=True,
+        activation_type="RELU2",
+        routed_scaling_factor=2.8284271247461903,
+        post_expert_norm_eps=1e-12,
     ),
     # mistralai/Mistral-Large-4-1T-A52B: routed-expert shape in text_config.
     "mistral_large_4": ModelSpec(

@@ -304,3 +304,18 @@ def test_on_update_kv_lens_rewrites_the_mapping(monkeypatch):
     )
     md.on_update_kv_lens()
     assert calls == ["parent", "mapping"]
+
+
+@pytest.mark.cpu_only
+def test_copy_changed_block_offsets_declines_when_beam_width_exceeds_one(monkeypatch):
+    md = _metadata(QsaRuntimePolicy(steady_decode=True, steady_replay_gap=True), draft=False)
+    md.beam_width = 2
+    initial_keys = (b"k0", None)
+    md._steady_block_table_keys = initial_keys
+    calls = []
+    monkeypatch.setattr(
+        qsa_metadata, "triton_qsa_copy_block_offsets", lambda **kw: calls.append(kw)
+    )
+    assert md._copy_changed_block_offsets(initial_keys) == (False, False)
+    assert calls == []
+    assert md._steady_block_table_keys == initial_keys

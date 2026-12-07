@@ -597,13 +597,27 @@ class LamportSteps:
         self.depth = 0
         self.counts: dict = {}
 
-    def next(self, trip: "DepRoundTrip", stream) -> int | None:
-        """`trip`'s index in the open region, or None outside any region."""
+    def peek(self, trip: "DepRoundTrip") -> int | None:
+        """`trip`'s next index in the open region without recording it yet."""
         if self.depth == 0:
             return None
+        entry = self.counts.get(id(trip.state))
+        return 0 if entry is None else entry[1]
+
+    def record(self, trip: "DepRoundTrip", stream) -> None:
+        """Record one enqueued launch of `trip` in the open region."""
+        if self.depth == 0:
+            return
         entry = self.counts.setdefault(id(trip.state), [trip, 0, stream])
-        index = entry[1]
-        entry[1], entry[2] = index + 1, stream
+        entry[1] += 1
+        entry[2] = stream
+
+    def next(self, trip: "DepRoundTrip", stream) -> int | None:
+        """`trip`'s index in the open region, or None outside any region."""
+        index = self.peek(trip)
+        if index is None:
+            return None
+        self.record(trip, stream)
         return index
 
     @contextlib.contextmanager
@@ -670,10 +684,13 @@ class DepRoundTrip:
 
     def _launch(self, fn, a: torch.Tensor, out: torch.Tensor) -> None:
         stream = _raw_stream(a.device.index)
-        index = None if self.steps is None else self.steps.next(self, stream)
+        index = None if self.steps is None else self.steps.peek(self)
         fn(a, out, self.peer_buffers, self.state, 0 if index is None else index, stream)
-        if self.steps is not None and index is None:
-            self.advance(1, stream)
+        if self.steps is not None:
+            if index is None:
+                self.advance(1, stream)
+            else:
+                self.steps.record(self, stream)
 
     def releasing_gather_fn(self):
         """The gather launch that releases its PDL dependents at its start, on this workspace
@@ -693,6 +710,8 @@ class DepRoundTrip:
         """`[R, H]` on every rank -> the group's rows `[world * R, H]`, rank-major. `release`:
         the launch releases its PDL dependents at its start (the same rows, slots and bytes)."""
         x = x.contiguous()
+        if x.data_ptr() % 16:
+            x = x.clone(memory_format=torch.contiguous_format)
         out = torch.empty((self.world * x.shape[0], self.hidden), dtype=x.dtype, device=x.device)
         self._launch(self.releasing_gather_fn() if release else self.gather_fn, x, out)
         return out
@@ -700,6 +719,8 @@ class DepRoundTrip:
     def reduce_scatter(self, y: torch.Tensor) -> torch.Tensor:
         """`[world * R, H]` partials on every rank -> this rank's `[R, H]` summed slice."""
         y = y.contiguous()
+        if y.data_ptr() % 16:
+            y = y.clone(memory_format=torch.contiguous_format)
         rows = y.shape[0] // self.world
         assert rows * self.world == y.shape[0] and rows <= self.max_rows, (y.shape, self.max_rows)
         out = torch.empty((rows, self.hidden), dtype=y.dtype, device=y.device)
@@ -782,11 +803,11 @@ def build(
     buffer.view(torch.int16).fill_(_NEG_ZERO)
     group = dist.group.WORLD
     handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
-    peer_buffers = [handle.get_buffer(p, buffer.shape, buffer.dtype) for p in range(world)]
     # Every rank reaches the readiness all-reduce, its own build failed or not: a rank that
     # raised before it would leave its peers waiting there.
     built, failure = None, None
     try:
+        peer_buffers = [handle.get_buffer(p, buffer.shape, buffer.dtype) for p in range(world)]
         built = _assemble(
             hidden, max_rows, rank, world, buffer, peer_buffers, sum_order, steps, None
         )
