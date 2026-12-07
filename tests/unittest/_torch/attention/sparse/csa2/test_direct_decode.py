@@ -155,9 +155,9 @@ def test_matches_fp32_reference(
     with monkeypatch.context() as patch:
         patch.setattr(cute, "compile", record_compile)
         out = _run(case)
-    # On SM103, 8-head decode with rows > 8 uses the precompiled SM103 CUDA kernel (no CuTe DSL
-    # compile); rows <= 8 BF16 and non-SM103 keep the CuTe DSL keys-as-M path.
-    if heads == 8 and rows > 8 and direct_decode.h8_sm103_supported(case[0].get_device()):
+    # SM103 8-head BF16 > (12 full / 16 SWA) uses precompiled CUDA; smaller/non-SM103 keep CuTe DSL.
+    h8_cu = heads == 8 and rows > (12 if main_width else 16)
+    if h8_cu and direct_decode.h8_sm103_supported(case[0].get_device()):
         assert compiled_variants == []
     else:
         assert compiled_variants == [heads == 8]
@@ -524,22 +524,22 @@ def test_exported_main_rows_replace_the_decode_bitwise():
         check()
 
 
-_SKIP_NO_SM103 = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or not direct_decode.h8_sm103_supported(torch.cuda.current_device()),
-    reason="SM103 H8 sparse decode kernel required",
-)
+def _require_sm103() -> None:
+    if not torch.cuda.is_available() or not direct_decode.h8_sm103_supported(
+        torch.cuda.current_device()
+    ):
+        pytest.skip("SM103 H8 sparse decode kernel required")
 
 
-@_SKIP_NO_SM103
 @pytest.mark.parametrize(
     "rows,main_width",
     [(1, 512), (24, 512), (48, 512), (64, 512), (24, 0), (48, 0)],
     ids=["r1-full", "r24-full", "r48-full", "r64-full", "r24-swa", "r48-swa"],
 )
 @torch.inference_mode()
-def test_sm103_h8_mxfp8_and_large_rows_cuda_graph(rows: int, main_width: int) -> None:
-    """SM103 H8-MLA covers 1..64 rows (BF16, fused invRoPE+MXFP8, CUDA Graph replay)."""
+def test_sm103_h8_mxfp8_and_large_rows_cuda_graph(rows: int, main_width: int, monkeypatch) -> None:
+    """SM103 H8-MLA covers 1..64 rows (BF16, invRoPE+MXFP8, 2-pass TMA, PDL, CUDA Graph)."""
+    _require_sm103()
     from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import inverse_rope_mxfp8
 
     case = _case(rows, 8, 128, main_width, mapped=main_width > 0, seed=rows + main_width)
@@ -551,76 +551,90 @@ def test_sm103_h8_mxfp8_and_large_rows_cuda_graph(rows: int, main_width: int) ->
     pos = torch.arange(rows, device="cuda", dtype=torch.int32)
     ang = pos.float()[:, None] / (10000.0 ** (torch.arange(0, 64, 2, device="cuda").float() / 64.0))
     cs = torch.cat((ang.cos(), ang.sin()), dim=1).contiguous()
-    bf16 = _run(case, query_rope=(pos, cs))
-    roped = q.clone()
+    qr = (pos, cs)
+    bf16, roped = _run(case, query_rope=qr), q.clone()
     torch.ops.trtllm.mla_rope_inplace(roped, pos, cs.view(rows, 2, 32), 8, 448, 64, False, False)
     _assert_close_to_fp32(bf16, _reference((roped, swa, si, main, mi, sink, mapping)))
     assert rows == 1 or torch.count_nonzero(bf16[-1]) == 0
-    sf_rows = ((rows + 127) // 128) * 128
     fp8 = torch.empty((1, rows, 4096), device="cuda", dtype=torch.float8_e4m3fn)
-    sf = torch.full((sf_rows * 128,), 0xFF, device="cuda", dtype=torch.uint8)
-    _run(case, query_rope=(pos, cs), out_mxfp8=(fp8, sf))
-    if rows > 16:
-        ef, es = inverse_rope_mxfp8(bf16.flatten(1), pos, cs, 1)
-        assert torch.equal(fp8.view(torch.uint8), ef.view(torch.uint8)) and torch.equal(sf, es)
-    else:
-        rev = torch.ops.trtllm.block_scale_interleave_reverse(sf.view(sf_rows, 128))
-        assert not rev[rows:].any()
+    sf = torch.full((((rows + 127) // 128) * 128 * 128,), 0xFF, device="cuda", dtype=torch.uint8)
+    _run(case, query_rope=qr, out_mxfp8=(fp8, sf))
+    h8_b = bf16
+    if rows <= 12 and main_width:
+        h8_b, op = torch.empty_like(q), torch.ops.trtllm.csa2_h8_sparse_decode
+        z = (pos, cs, False, None, None, None, False, False, False, False)
+        op(q, swa, si, main, mi, sink, SCALE, h8_b, None, None, *mapping, *z)
+    ef, es = inverse_rope_mxfp8(h8_b.flatten(1), pos, cs, 1)
+    assert torch.equal(fp8.view(torch.uint8), ef.view(torch.uint8)) and torch.equal(sf, es)
+    if rows == 24 and main_width:
+        rot, ref = _run(case, query_rope=qr, output_rope=True), bf16.clone()
+        cs_i = torch.cat((ang.cos(), -ang.sin()), dim=1).view(rows, 2, 32).contiguous()
+        torch.ops.trtllm.mla_rope_inplace(ref, pos, cs_i, 8, 448, 64, False, False)
+        assert torch.equal(_bits(rot), _bits(ref))
+    if rows == 48 and main_width:
+        slots = torch.empty((rows, main_width), device="cuda", dtype=torch.int64)
+        rb = direct_decode.main_rows_bytes(8, 128, main_width, q.device)
+        imgs = torch.empty((rows, rb), device="cuda", dtype=torch.uint8)
+        exp = _run(case, query_rope=qr, slots_out=slots, rows_out=imgs)
+        c2 = (q, swa, si, main, slots, sink, None)
+        imp = _run(c2, query_rope=qr, main_ready=True, rows_in=imgs)
+        assert torch.equal(_bits(exp), _bits(bf16)) and torch.equal(_bits(imp), _bits(bf16))
+        monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+        assert torch.equal(_bits(_run(case, query_rope=qr, plain_edge=True)), _bits(bf16))
+        assert torch.equal(_bits(_run(case, query_rope=qr, plain_edge=False)), _bits(bf16))
     cg_b, cg_f, cg_s = torch.empty_like(bf16), torch.empty_like(fp8), torch.full_like(sf, 0xFF)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        _run(case, output=cg_b, query_rope=(pos, cs))
-        _run(case, query_rope=(pos, cs), out_mxfp8=(cg_f, cg_s))
+        _run(case, output=cg_b, query_rope=qr)
+        _run(case, query_rope=qr, out_mxfp8=(cg_f, cg_s))
     q.mul_(0.75)
     graph.replay()
-    torch.cuda.synchronize()
-    rf, rs = torch.empty_like(fp8), torch.full_like(sf, 0xFF)
-    _run(case, query_rope=(pos, cs), out_mxfp8=(rf, rs))
-    assert torch.equal(_bits(cg_b), _bits(_run(case, query_rope=(pos, cs))))
-    assert torch.equal(cg_f.view(torch.uint8), rf.view(torch.uint8)) and torch.equal(cg_s, rs)
+    _run(case, query_rope=qr, out_mxfp8=(fp8, sf.fill_(0xFF)))
+    assert torch.equal(_bits(cg_b), _bits(_run(case, query_rope=qr)))
+    assert torch.equal(cg_f.view(torch.uint8), fp8.view(torch.uint8)) and torch.equal(cg_s, sf)
 
 
 @torch.inference_mode()
 def test_sm103_h8_fail_closed_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Non-SM103 devices and H!=8 fall back to MAX_ROWS and reject out_mxfp8 fail-closed."""
-    dev = torch.device("cuda", torch.cuda.current_device())
-    assert direct_decode.direct_decode_max_rows(16, 128, 512, dev) == direct_decode.MAX_ROWS
+    """Non-SM103/CPU devices and H!=8 fall back to MAX_ROWS and reject out_mxfp8 fail-closed."""
+    dev, mxr = torch.device("cuda", torch.cuda.current_device()), direct_decode.MAX_ROWS
+    fn = direct_decode.direct_decode_max_rows
+    assert fn(8, 128, 512, torch.device("cpu")) == mxr and fn(16, 128, 512, dev) == mxr
     monkeypatch.setattr(direct_decode, "h8_sm103_supported", lambda _idx: False)
-    assert direct_decode.direct_decode_max_rows(8, 128, 512, dev) == direct_decode.MAX_ROWS
+    assert fn(8, 128, 512, dev) == mxr
     qr = (torch.arange(2, device="cuda", dtype=torch.int32), torch.zeros((4, 64), device="cuda"))
     f8 = torch.empty((1, 2, 4096), device="cuda", dtype=torch.float8_e4m3fn)
-    sf = torch.empty((128 * 128,), device="cuda", dtype=torch.uint8)
     with pytest.raises(ValueError, match="out_mxfp8 requires SM103 8-head geometry"):
+        sf = torch.empty(16384, device="cuda", dtype=torch.uint8)
         _run(_case(2, 8, 128, 512, mapped=False, seed=91), query_rope=qr, out_mxfp8=(f8, sf))
 
 
-@_SKIP_NO_SM103
 @pytest.mark.parametrize("rows", [1, 24, 48, 64])
 @torch.inference_mode()
-def test_sm103_lowm_rmsnorm_and_invrope_mxfp8_parity(
-    rows: int, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_sm103_lowm_rmsnorm_and_invrope_mxfp8_parity(rows: int, monkeypatch) -> None:
     """SM103 PDL RMSNorm-MXFP8 (N=1280) and InvRoPE-MXFP8 (N=4096) match Triton fallback."""
+    _require_sm103()
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection
 
     g = torch.Generator(device="cuda").manual_seed(rows * 17)
-    x12 = (torch.randn(rows, 1280, device="cuda", generator=g) * 2).to(torch.bfloat16)
+    x12 = (torch.randn(rows, 1792, device="cuda", generator=g) * 2).to(torch.bfloat16)[:, :1280]
     x12[0, :32] = 0.0
-    w12 = (torch.rand(1280, device="cuda", generator=g) + 0.5).to(torch.bfloat16)
-    yc, qc, sc = projection.rms_norm_mxfp8(x12, w12, 1e-6)
+    w = (torch.rand(1281, device="cuda", generator=g) + 0.5).to(torch.bfloat16)
+    yc, qc, sc = projection.rms_norm_mxfp8(x12, w[:1280], 1e-6)
     assert yc is not None and qc is not None and sc is not None
     rq, rs = torch.ops.trtllm.mxfp8_quantize(yc, True)
-    assert torch.equal(qc.view(torch.uint8), rq.view(torch.uint8))
-    assert torch.equal(sc, rs.view(torch.uint8).reshape(-1))
-    _, qn, sn = projection.rms_norm_mxfp8(x12, w12, 1e-6, normalized=False)
-    assert torch.equal(qn.view(torch.uint8), qc.view(torch.uint8)) and torch.equal(sn, sc)
+    eq = lambda a, b: torch.equal(a.view(torch.uint8), b.view(torch.uint8))  # noqa: E731
+    assert eq(qc, rq) and torch.equal(sc, rs.view(torch.uint8).reshape(-1))
+    _, qn, sn = projection.rms_norm_mxfp8(x12, w[:1280], 1e-6, normalized=False)
+    assert eq(qn, qc) and torch.equal(sn, sc)
     x40 = (torch.randn(rows, 4096, device="cuda", generator=g) * 2).to(torch.bfloat16)
     pos = torch.randint(0, 256, (rows,), device="cuda", generator=g, dtype=torch.int32)
     cs = (torch.rand(256, 64, device="cuda", generator=g) * 2 - 1).contiguous()
     qi, si = projection.inverse_rope_mxfp8(x40, pos, cs, 1)
-    with monkeypatch.context() as patch:
-        patch.setattr(direct_decode, "h8_sm103_supported", lambda _idx: False)
-        yt, _, _ = projection.rms_norm_mxfp8(x12, w12, 1e-6)
-        qt, st = projection.inverse_rope_mxfp8(x40, pos, cs, 1)
+    assert projection.rms_norm_mxfp8(x12, w[1:], 1e-6)[1] is not None
+    assert projection.inverse_rope_mxfp8(x40, pos.repeat(2), cs, 1)[0].shape == qi.shape
+    monkeypatch.setattr(direct_decode, "h8_sm103_supported", lambda _idx: False)
+    yt, _, _ = projection.rms_norm_mxfp8(x12, w[:1280], 1e-6)
+    qt, st = projection.inverse_rope_mxfp8(x40, pos, cs, 1)
     torch.testing.assert_close(yc, yt, atol=0, rtol=1 / 128)
-    assert torch.equal(qi.view(torch.uint8), qt.view(torch.uint8)) and torch.equal(si, st)
+    assert eq(qi, qt) and torch.equal(si, st)
