@@ -87,6 +87,20 @@ def test_failure_context_reports_shapes_and_window(monkeypatch) -> None:
     assert "max_attention_window_vec=[2048, None]" in message
     assert "RuntimeError" in message
 
+    # On CUDA-graph metadata where ``workspace`` is None, ``effective_workspace``
+    # must still be logged.
+    capturing_logger.messages.clear()
+    log_attention_failure_context(
+        "TrtllmAttention",
+        3,
+        _fake_metadata(workspace=None, effective_workspace=torch.zeros(2048, dtype=torch.uint8)),
+        2048,
+        RuntimeError("CUBLAS_STATUS_EXECUTION_FAILED"),
+    )
+    assert len(capturing_logger.messages) == 1
+    assert "workspace_numel=2048" in capturing_logger.messages[0]
+    assert "workspace_dtype=torch.uint8" in capturing_logger.messages[0]
+
 
 def test_failure_context_tolerates_missing_fields() -> None:
     """A metadata object missing every optional field must not raise."""

@@ -418,10 +418,13 @@ persistent decode plans remain metadata-local.
 block information, TRTLLM runtime state, chunked-prefill/speculative-decode/Helix
 state, and MLA-specific state. If a source attention needs paged KV, chunked
 prefill, FlashMLA, speculative decoding, or Helix-aware execution, the fit
-question is mostly a `TrtllmAttentionMetadata` fit question. Note that
-`workspace` and `locality_domain_workspaces` are eager-only and set to `None` on
-CUDA-graph metadata; kernels and diagnostics should read `effective_workspace`
-(and `locality_domain_cuda_graph_workspaces` when `is_cuda_graph` is true).
+question is mostly a `TrtllmAttentionMetadata` fit question. Note that on
+metadata initialized as CUDA-graph metadata, `workspace` and
+`locality_domain_workspaces` are eager-only and set to `None` (CSA2 query tiles
+are an exception: they alias `workspace` to `cuda_graph_workspace` before
+capture and retain both while `is_cuda_graph` is true); kernels and diagnostics
+should read `effective_workspace` (and `locality_domain_cuda_graph_workspaces`
+when `is_cuda_graph` is true).
 
 **`VanillaAttentionMetadata`** is lighter — base metadata plus simple
 cache-index information. Use it when the `Attention` module boundary fits but
