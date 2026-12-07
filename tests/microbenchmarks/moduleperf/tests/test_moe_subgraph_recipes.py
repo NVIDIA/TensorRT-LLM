@@ -637,8 +637,6 @@ def test_minimax_m3_1_flash_weights_match_production_layout():
     [
         ({"moe_tp_size": "2"}, "moe_tp_size must be 4"),
         ({"moe_ep_size": "2", "moe_tp_size": "1"}, "moe_ep_size must be 1"),
-        ({"num_tokens": "9"}, "1..8"),
-        ({"num_tokens": "16"}, "1..8"),
     ],
 )
 def test_minimax_m3_1_flash_rejects_unsupported_rows(overrides, match):
@@ -646,6 +644,15 @@ def test_minimax_m3_1_flash_rejects_unsupported_rows(overrides, match):
         MoeV2SubgraphAdapter().validate_row(
             _row("minimax_m3_1_flash_router_experts_nvfp4", **overrides)
         )
+
+
+def test_minimax_m3_1_flash_accepts_prefill_rows():
+    adapter = MoeV2SubgraphAdapter()
+    for num_tokens in ("9", "1024", "131072"):
+        case = adapter.validate_row(
+            _row("minimax_m3_1_flash_router_experts_nvfp4", num_tokens=num_tokens)
+        )
+        assert case.workload["num_tokens"] == int(num_tokens)
 
 
 def test_minimax_m3_1_flash_chain_and_stages_follow_production_order():
@@ -666,7 +673,7 @@ def test_minimax_m3_1_flash_chain_and_stages_follow_production_order():
 
     layer = SimpleNamespace(router_weight=router_weight, bias=bias)
     module = SimpleNamespace(
-        state=None, layer=layer, m3_moe_engine=m3_moe_engine, moe_route=moe_route
+        state=None, layer=layer, path="decode", m3_moe_engine=m3_moe_engine, moe_route=moe_route
     )
     handle = ModuleHandle(
         module=module,
@@ -689,3 +696,75 @@ def test_minimax_m3_1_flash_chain_and_stages_follow_production_order():
     events.clear()
     stages[1].call()
     assert events == ["experts"]
+
+
+def test_minimax_m3_1_flash_prefill_path_follows_production_order():
+    events: list = []
+    x = torch.zeros(16, 6144, dtype=torch.bfloat16)
+    logits = torch.zeros(16, 128)
+    routed = torch.zeros(16, 6144, dtype=torch.bfloat16)
+    shared = torch.zeros(16, 6144, dtype=torch.bfloat16)
+
+    def m3_fp32_linear(xx, w):
+        events.append("router")
+        return logits
+
+    def fp4_quantize(xx, scale, block, a, b):
+        events.append("quantize")
+        return xx, torch.zeros(16, 6144 // 16)
+
+    def fp4_block_scale_moe_runner(*args, **kwargs):
+        events.append("runner")
+        return [routed]
+
+    def m3_silu_and_mul(gu, limit, alpha, beta, native_vec):
+        events.append("silu")
+        return gu
+
+    def m3_mxfp8_linear(xx, w, s, alpha, dtype, *flags):
+        events.append("mxfp8")
+        return shared
+
+    core = SimpleNamespace(
+        router_weight=torch.zeros(128, 6144),
+        bias=torch.zeros(128),
+        w3_w1_weight=torch.zeros(128, 1536, 3072, dtype=torch.uint8),
+        w3_w1_weight_scale=torch.zeros(128, 1536, 384, dtype=torch.float8_e4m3fn),
+        w2_weight=torch.zeros(128, 6144, 384, dtype=torch.uint8),
+        w2_weight_scale=torch.zeros(128, 6144, 48, dtype=torch.float8_e4m3fn),
+        act_alpha=torch.zeros(128),
+        act_beta=torch.zeros(128),
+        act_clamp=torch.zeros(128),
+        fc31_scale_c=torch.zeros(128),
+        fc31_alpha=torch.zeros(128),
+        fc2_alpha=torch.zeros(128),
+        fc31_input_scale=torch.ones(1),
+        shared_gate_up=torch.zeros(1536, 6144, dtype=torch.float8_e4m3fn),
+        shared_gate_up_scale=torch.zeros(294912, dtype=torch.uint8),
+        shared_down=torch.zeros(6144, 768, dtype=torch.float8_e4m3fn),
+        shared_down_scale=torch.zeros(147456, dtype=torch.uint8),
+        num_experts=128,
+        top_k=4,
+        moe_inter=768,
+        routed_scaling_factor=2.0,
+        swiglu_limit=7.0,
+        swiglu_alpha=1.702,
+        swiglu_beta=1.0,
+        mx_alpha=torch.ones(1),
+        moe_max_num_tokens=8192,
+    )
+    module = SimpleNamespace(
+        path="prefill",
+        core=core,
+        m3_fp32_linear=m3_fp32_linear,
+        fp4_quantize=fp4_quantize,
+        fp4_block_scale_moe_runner=fp4_block_scale_moe_runner,
+        m3_silu_and_mul=m3_silu_and_mul,
+        m3_mxfp8_linear=m3_mxfp8_linear,
+        routing_minimax2=0,
+        act_swiglu=0,
+    )
+
+    out = v2_minimax_m3_1_flash_moe._prefill_moe(module, x)
+    assert events == ["router", "quantize", "runner", "mxfp8", "silu", "mxfp8"], events
+    assert out.shape == (16, 6144)
