@@ -1426,11 +1426,15 @@ class KvCacheCreator:
                 choice,
                 keeps_mains_code=True,
                 reasons=("the V1 KV cache manager has no cache levels", ))
-        if not choice.runs and getattr(self._kv_cache_config, "cache_levels",
-                                       None) is not None:
-            raise ValueError(
-                "kv_cache_config.cache_levels gives the shares of the cache levels, but "
-                f"{choice.describe()}. Remove cache_levels.")
+        if not choice.runs:
+            if getattr(self._kv_cache_config, "cache_levels", None) is not None:
+                raise ValueError(
+                    "kv_cache_config.cache_levels gives the shares of the cache levels, but "
+                    f"{choice.describe()}. Remove cache_levels.")
+            if choice.feature == plan.COLD_PAGE and choice.gpu_lo:
+                raise ValueError(
+                    "kv_cache_compression_config.cold_page_v2=True requires cache levels with a low-precision GPU "
+                    f"level, but {choice.describe()}.")
         if choice.runs and choice.manager_cls is not None:
             self._kv_cache_manager_cls = choice.manager_cls
         if choice.runs and choice.feature == plan.MIXED_DTYPE:
