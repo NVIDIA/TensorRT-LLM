@@ -360,6 +360,12 @@ llm = LLM("/path/to/target_model", speculative_config=speculative_config)
 
 ## Advanced runtime controls
 
+### Prefill steps
+
+A step that carries a context request cannot replay the decode CUDA graph. With speculation a request finishes in fewer target steps, so a larger share of steps carries a context request, and each eager step also runs the drafter. One-model EAGLE 3 and MTP therefore capture those steps with breakable prefill CUDA graphs by default when decode CUDA graphs are enabled and `prefill_cuda_graph_backend` is left unset. The engine keeps eager prefill steps for models and configurations the breakable backend does not support, and with attention DP, pipeline or context parallelism, beam search, LoRA, `torch_compile_config`, a non-TRTLLM attention backend, sparse attention, or a MoE load balancer. See [Torch Compile & Prefill CUDA Graph](./torch_compile_and_piecewise_cuda_graph.md).
+
+Set `prefill_cuda_graph_backend: disabled` to keep eager prefill steps.
+
 ### Batch-size-based draft lengths
 
 These batch-size controls are advanced options; `draft_len_schedule` is an **experimental developer interface**. Use them with the mode and configuration restrictions below. `max_concurrency` and `draft_len_schedule` are mutually exclusive: configure one at startup, and the runtime selects the draft length for each scheduled batch.
