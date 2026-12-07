@@ -20,7 +20,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from ..llm_request import LlmRequest
+from ..llm_request import LlmRequest, is_unkeyed_request
 
 # Prompt prefixes are compared in units of this many cache blocks.
 PREFIX_UNIT_BLOCKS = 8
@@ -127,6 +127,7 @@ class PrefixWaitPlanner:
             and req.multimodal_hashes is None
             # Embedding rows key the blocks, so equal ids are no shared prefix.
             and req.py_prompt_embeds is None
+            and not is_unkeyed_request(req)
         )
 
     def _drop_finished_owners(self) -> None:

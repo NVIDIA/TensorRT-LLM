@@ -45,7 +45,6 @@ def _decode_preparation(
     elif (
         isinstance(preprocessed, PreprocessedInputs)
         and request.media
-        and mm_input is not None
         and isinstance(llm.input_processor, BaseMultimodalInputProcessor)
         and not (params and params.multimodal_data.get("mrope_config"))
         # The reader ignores a record without state for processors that restore one.
@@ -149,14 +148,14 @@ def _prepared_decode_from_request(request: Any, llm: Any) -> PreprocessedInputs 
         if not isinstance(mm_input, dict):
             raise ValueError("prepared multimodal identity must be an object")
         try:
-            mm_input = MultimodalInput(**normalize(mm_input))
+            fields = normalize(mm_input)
+            if fields.get("multimodal_hashes") is None:
+                fields["multimodal_hashes"] = []
+            mm_input = MultimodalInput(**fields)
         except (TypeError, RecursionError) as error:
             raise ValueError("invalid prepared multimodal identity fields") from error
-        if any(
-            len(digest) != 8 or any(type(value) is not int for value in digest)
-            for digest in mm_input.multimodal_hashes
-        ):
-            raise ValueError("prepared multimodal hashes must contain eight int32 values")
+        if any(type(value) is not int for digest in mm_input.multimodal_hashes for value in digest):
+            raise ValueError("prepared multimodal hashes must contain int32 values")
         if any(
             position + length > len(tokens)
             for position, length in zip(mm_input.multimodal_positions, mm_input.multimodal_lengths)

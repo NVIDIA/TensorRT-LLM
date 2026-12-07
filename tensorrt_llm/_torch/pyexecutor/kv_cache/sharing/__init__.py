@@ -120,18 +120,10 @@ def attach_lender(manager: "KVCacheManagerV2", *, scope: bytes, staging: Staging
           would name blocks alike), fetch through both, since a fetch fills only this manager's
           blocks, and resume as ``ResumeBounds`` states, keeping what ``Lender`` states for
           such a pair.
-        - A caller serving requests the input processor may treat differently keeps them apart with
-          per-item ``multi_modal_uuids``, which names and the multimodal encoder cache both cover,
-          since a name trusts the multimodal digests the input pipeline computes, as the manager's
-          own prefix reuse does. A digest covers an item's bytes, not how the input processor treats
-          them, so blocks with different KV bytes can share a name: a NumPy array and a
-          ``torch.Tensor`` with the same dtype, shape and bytes share a digest though some input
-          processors rescale only one, and a request's ``mm_processor_kwargs`` reach the processor
-          but not the digest. A ``cache_salt`` covers names but not that cache, which some models
-          keep by default and which keys an item's embedding by its digest and
-          ``mm_processor_kwargs``: salted requests can still share an embedding, so a ``cache_salt``
-          alone keeps them apart only with that cache off
-          (``multimodal_config.encoder_cache_max_bytes=0``).
+        - Block names and the multimodal encoder cache use the item digest from the input
+          processor. It covers the item's processing settings, its content and any
+          caller-supplied UUID. Use a distinct ``cache_salt`` per tenant to isolate both KV
+          blocks and encoder outputs.
         - Under ``SaveHiddenStatesDecodingConfig`` a fetch restores only this manager's KV blocks,
           so the hidden states saved for a resumed request pair its whole prompt with the rows of
           the tokens it computed, then stale rows, misaligned as after the manager's own prefix

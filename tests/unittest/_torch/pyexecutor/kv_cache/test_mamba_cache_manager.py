@@ -159,6 +159,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequest,
     LlmRequestState,
     SamplingConfig,
+    new_private_cache_salt,
 )
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     BaseResourceManager,
@@ -2586,6 +2587,10 @@ def test_v2_hybrid_prepare_expect_snapshot_points():
         SimpleNamespace(prompt_len=150, expect_snapshot_points=[999]),
         SimpleNamespace(prompt_len=128, expect_snapshot_points=[]),
         SimpleNamespace(prompt_len=32, expect_snapshot_points=[]),
+        # A private-salt request is never reused, so it needs no snapshot points.
+        SimpleNamespace(
+            prompt_len=150, expect_snapshot_points=[999], cache_salt=new_private_cache_salt()
+        ),
     ]
 
     mgr.prepare_expect_snapshot_points(requests)
@@ -2594,6 +2599,7 @@ def test_v2_hybrid_prepare_expect_snapshot_points():
         [64, 128, 150],
         [64, 106, 128],
         [10, 32],
+        [],
     ]
 
 
