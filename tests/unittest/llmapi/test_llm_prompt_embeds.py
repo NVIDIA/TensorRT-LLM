@@ -472,13 +472,15 @@ def test_disaggregated_handoff() -> None:
                 )
 
 
-@pytest.mark.parametrize("model_dtype", [torch.float16, torch.bfloat16])
-def test_rows_staged_in_model_dtype(model_dtype: torch.dtype) -> None:
+@pytest.mark.parametrize("model_dtype", [torch.float16, torch.bfloat16, None])
+def test_rows_staged_in_model_dtype(model_dtype: Optional[torch.dtype]) -> None:
     # Rows of every caller dtype upload in the model dtype, so a mixed batch is
-    # not promoted; float32 rows at the model dtype's limit stay finite.
+    # not promoted; float32 rows at the model dtype's limit stay finite. A
+    # checkpoint that names no dtype runs in bfloat16.
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import DecoderInputPreparer
 
-    limit = torch.finfo(model_dtype).max
+    staged_dtype = model_dtype or torch.bfloat16
+    limit = torch.finfo(staged_dtype).max
     caller_rows = [
         torch.tensor([[limit, -limit, 1 / 3, 0.1]], dtype=torch.float32),
         torch.tensor([[0.1, 0.2, 0.3, 0.4], [1.5, -2.5, 3.5, 4.5]], dtype=torch.bfloat16),
@@ -495,8 +497,8 @@ def test_rows_staged_in_model_dtype(model_dtype: torch.dtype) -> None:
         _config=SimpleNamespace(dtype=model_dtype), mapping=SimpleNamespace(tp_size=1, tp_rank=0)
     )
     _, rows = DecoderInputPreparer._ship_prompt_embeds(preparer, host)
-    assert rows.dtype == model_dtype
-    assert torch.equal(rows.cpu(), torch.cat([r.to(model_dtype) for r in caller_rows]))
+    assert rows.dtype == staged_dtype
+    assert torch.equal(rows.cpu(), torch.cat([r.to(staged_dtype) for r in caller_rows]))
     assert bool(torch.isfinite(rows).all())
 
 

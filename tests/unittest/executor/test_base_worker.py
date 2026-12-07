@@ -1252,11 +1252,15 @@ def test_first_postproc_params_carry_prompt_embeds_identity(
 
 def _prompt_embeds_worker(torch_dtype: str,
                           keys_rows: bool = True) -> SimpleNamespace:
-    """A worker serving a hidden-size-4 model that admits prompt_embeds."""
+    """A worker serving a hidden-size-4 model that admits prompt_embeds.
+
+    The checkpoint config names no dtype; the model runs in ``torch_dtype``.
+    """
     model = SimpleNamespace(
         supports_prompt_embeds=True,
         prompt_embeds_config_unsupported_reason=lambda: None,
-        config=SimpleNamespace(hidden_size=4, torch_dtype=torch_dtype),
+        config=SimpleNamespace(hidden_size=4, torch_dtype=None),
+        model_config=SimpleNamespace(torch_dtype=torch_dtype),
     )
     return SimpleNamespace(
         llm_args=SimpleNamespace(

@@ -3516,7 +3516,8 @@ class DecoderInputPreparer:
         src_rows = host.lists.prompt_embeds_src_rows
         num_rows = sum(hi - lo for _, lo, hi in src_rows)
         hidden_size = src_rows[0][0].hidden_size
-        dtype = self._config.dtype
+        # ModelConfig.torch_dtype's fallback when the checkpoint names no dtype.
+        dtype = self._config.dtype or torch.bfloat16
         pin = prefer_pinned()
         dst_host = torch.empty((num_rows,), dtype=torch.long, pin_memory=pin)
         torch.cat(host.lists.prompt_embeds_dst_rows, out=dst_host)

@@ -474,7 +474,8 @@ class BaseWorker(GenerationExecutor):
             raise RequestError(
                 f"prompt_embeds hidden size ({prompt_embeds.hidden_size}) "
                 f"does not match the model hidden size ({hidden_size}).")
-        model_dtype = getattr(config, "torch_dtype", None)
+        # The dtype the weights load in: bfloat16 when the checkpoint names none.
+        model_dtype = model.model_config.torch_dtype
         if isinstance(model_dtype, str):
             model_dtype = getattr(torch, model_dtype, None)
         # The overlay casts rows to the model dtype, where values beyond its
