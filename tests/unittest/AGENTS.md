@@ -40,7 +40,9 @@ When writing or pruning Python unit tests:
   scope env and event-loop changes and clean up owned threads, processes, and
   connections. For stress/concurrency tests, assert completeness, ordering, and
   error behavior so an empty stream cannot pass silently, and keep real
-  communication when communication is under test.
+  communication when communication is under test. Mark tests that need the GPU
+  to themselves, such as checks of device-wide free memory, `no_xdist`: entries
+  with pytest-xdist workers run them serially after the workers.
 - **When claiming runtime or cost improvements**: compare the same selected
   tests under matching hardware and runtime settings, and report total execution
   work and slowest shard separately (fewer cases alone does not prove faster

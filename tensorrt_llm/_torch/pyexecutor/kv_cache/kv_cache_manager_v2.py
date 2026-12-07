@@ -10399,6 +10399,8 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def _close_next_deferred(self) -> None:
         """The host helper's release item: the oldest deferred close, if one is left."""
+        if not isinstance(self._deferred_closes, deque):
+            return
         try:
             request_id, kv_cache = self._deferred_closes.popleft()
         except IndexError:
@@ -10412,7 +10414,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._num_late_helper_closes += 1
 
     def _flush_deferred_closes_here(self) -> bool:
-        if not self._deferred_closes:
+        if not isinstance(self._deferred_closes, deque) or not self._deferred_closes:
             return False
         while self._deferred_closes:
             self._close_deferred(*self._deferred_closes.popleft())
@@ -10577,9 +10579,13 @@ class KVCacheManagerV2(BaseResourceManager):
             custom_priority_callback=self._context_priority_callback(req),
         )
 
+<<<<<<< HEAD
     def claim_context_ahead(
         self, requests: Sequence[LlmRequest], *, submit: bool = True
     ) -> int:
+=======
+    def claim_context_ahead(self, requests: Sequence[LlmRequest], *, submit: bool = True) -> int:
+>>>>>>> prfix/22995
         """Queue claims for waiting first context chunks on the host helper, in order, while
         fewer than the claim limit are parked. Each claim creates and resumes the request's cache
         (its reused prefix included) on the helper's stream; `_create_kv_cache` adopts it when the

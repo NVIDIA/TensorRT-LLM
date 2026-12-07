@@ -156,7 +156,7 @@ def _make_case_config(checkpoint: str, case: QuantIgnoreCase) -> dict:
     else:
         recipe = dict(qk_dtype=case.qk_dtype, v_dtype=case.v_dtype, **ignore_config)
         if case.backend == "TRTLLM":
-            recipe.update(q_block_size=1, k_block_size=16, v_block_size=1)
+            recipe.update(algorithm="sage_attention", q_block_size=1, k_block_size=16)
         config["attention_config"] = dict(backend=case.backend, quant_attention_config=recipe)
     return config
 
