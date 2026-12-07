@@ -137,6 +137,7 @@ from .hang_detector import (HangDetector, distributed_warmup_guard,
                             start_rank_crash_kill_watchdog)
 from .hang_diagnostics import create_executor_hang_diagnostics
 from .idle_notification_runtime import (IdleNotificationRuntime,
+                                        IdleNotificationUndelivered,
                                         can_park_idle_requests,
                                         prepare_idle_notification)
 from .iteration_stats import IterationStatsRecord
@@ -2673,6 +2674,12 @@ class PyExecutor:
                 # A callback can fail outside the synchronized start/poll gates.
                 # Mark retention before cleanup wakes shutdown callers.
                 self._kv_connector_failed = True
+            if isinstance(e, IdleNotificationUndelivered):
+                # The loop completed, but idle notification could not confirm
+                # its last notices to a remote follower, and not every rank
+                # reached teardown: that follower may wait forever, so contain
+                # the job as for a crash.
+                crashed = True
             if crashed:
                 # Armed BEFORE the error is reported and logged and before
                 # cleanup: cleanup can block without bound on a send handle

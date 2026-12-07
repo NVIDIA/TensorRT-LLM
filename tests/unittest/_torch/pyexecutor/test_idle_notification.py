@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -3476,6 +3476,117 @@ def test_ranks_stop_waiting_for_a_rank_whose_loop_failed(monkeypatch) -> None:
         "MPI idle notification: not every rank reached teardown within 0.2 s; "
         "closing without waiting further"
     ] * 2
+
+
+@pytest.mark.parametrize("confirmed, met", [(False, False), (False, True), (True, False)])
+def test_a_leader_that_cannot_confirm_its_last_notices_fails_only_if_a_rank_is_missing(
+    monkeypatch, confirmed, met
+) -> None:
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm._torch.pyexecutor import remote_wake
+    from tensorrt_llm.logger import logger
+
+    # The NIC finishes a send only when the leader flushes. At shutdown the
+    # leader's last flush is confirmed or not, and the ranks' meeting completes
+    # or a rank never arrives.
+    fabric = _FakeNiql(hold=True)
+    _use_fake_niql(monkeypatch, fabric)
+    monkeypatch.setattr(runtime, "_REMOTE_MEET_S", 0.05)
+    monkeypatch.setattr(runtime, "_UNMET_MEETINGS", [])
+    warning = Mock()
+    monkeypatch.setattr(logger, "warning", warning)
+    follower = fabric.channel(fabric.domain(None, receiver=True), receive=True)
+    key = remote_wake.new_key()
+    comm = SimpleNamespace(
+        gather=Mock(return_value=[None, (follower.blob(), key, "mlx5_0", "roce", "", 1)]),
+        scatter=Mock(return_value=None),
+        allgather=Mock(return_value=[(None, {}), (None, {})]),
+        Ibarrier=Mock(return_value=SimpleNamespace(Test=Mock(return_value=met))),
+        Free=Mock(),
+    )
+    executor = _remote_executor(0, completed=False)
+    tiers = [runtime.WakeTier.REMOTE] * 2
+
+    def serve() -> None:
+        with IdleNotificationRuntime(comm, None, tiers, None, remote=("rdma",)).worker(executor):
+            notification = executor.request_broadcaster.idle_notification
+            notification.count(0, [], Mock(side_effect=[-1]), lambda: ["shutdown"])
+            fabric.undelivered = not confirmed
+            executor._event_loop_completed = True
+
+    if confirmed or met:
+        serve()
+    else:
+        # Follower 1 may still be waiting for the shutdown notice.
+        with pytest.raises(runtime.IdleNotificationUndelivered, match=r"followers \[1\]"):
+            serve()
+    assert fabric.channels[1].closed
+    # Only a group whose ranks all met retires its communicator.
+    assert comm.Free.call_count == int(met)
+    assert len(runtime._UNMET_MEETINGS) == int(not met)
+    assert [call.args[0] for call in warning.call_args_list if "teardown" in call.args[0]] == (
+        []
+        if met
+        else [
+            "MPI idle notification: not every rank reached teardown within 0.05 s; "
+            "closing without waiting further"
+        ]
+    )
+
+
+@pytest.mark.parametrize("unconfirmed", [True, False])
+def test_the_executor_contains_the_job_only_for_unconfirmed_last_notices(
+    monkeypatch, unconfirmed
+) -> None:
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm._torch.pyexecutor import py_executor as pe
+
+    # Idle notification's teardown raises after the loop completed: the error
+    # for unconfirmed last notices, or another teardown error, which the
+    # wrapper logs without escalating.
+    error = (
+        runtime.IdleNotificationUndelivered("not confirmed")
+        if unconfirmed
+        else OSError(errno.EIO, "close failed")
+    )
+    events = []
+
+    class Notification:
+        @contextmanager
+        def worker(self, executor):
+            yield
+            raise error
+
+    monkeypatch.setattr(pe, "host_profiler_context", lambda enable: nullcontext())
+    monkeypatch.setattr(pe, "customized_gc_thresholds", lambda threshold: nullcontext())
+    monkeypatch.setattr(
+        pe,
+        "start_rank_crash_kill_watchdog",
+        lambda world_size, *, error_delivered: events.append("watchdog"),
+    )
+    monkeypatch.setattr(
+        pe,
+        "hard_kill_on_rank_crash",
+        lambda world_size, deadline=None, *, error_delivered: events.append("kill"),
+    )
+    executor = pe.PyExecutor.__new__(pe.PyExecutor)
+    executor.dist = SimpleNamespace(world_size=2)
+    executor.garbage_collection_gen0_threshold = None
+    executor.is_warmup = False
+    executor.enable_batch_waiting = False
+    executor._event_loop_error_delivered = threading.Event()
+    executor._idle_notification_runtime = Notification()
+    executor._executor_loop_cleanup = lambda: events.append("cleanup")
+    executor._release_memory_monitor = lambda: events.append("release")
+
+    def event_loop() -> None:
+        executor._event_loop_completed = True
+
+    executor.event_loop = event_loop
+    with pytest.raises(type(error)):
+        executor._event_loop_wrapper()
+    assert executor._event_loop_error is error
+    assert events == (["watchdog", "cleanup", "kill"] if unconfirmed else ["cleanup", "release"])
 
 
 def _run_rdma_world(monkeypatch, fabric: _FakeNiql, size: int):

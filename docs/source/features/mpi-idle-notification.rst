@@ -408,7 +408,10 @@ the ranks of a completed loop then meet before any of them closes, for at most
 two seconds: a follower that closed its queue pair while the leader's flush was
 still under way would fail that flush. If a rank does not arrive in time (its
 loop failed), the others log it and close as a failed loop does, without
-retiring the communicator. A failed loop closes at once. The ready path keeps
+retiring the communicator. If the leader also could not confirm its last
+notices to a remote follower, that follower may still be waiting for them, so
+the leader's executor then fails as a crashed loop does and the rank-crash kill
+ends the world. A failed loop closes at once. The ready path keeps
 its existing count/payload behavior; active single-round broadcasting is not
 routed through notification. No Python polling thread or periodic wake timer is
 added. The leader closes its shared-memory segment when its executor loop ends.
