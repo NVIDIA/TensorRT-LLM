@@ -20,6 +20,7 @@ import torch
 from torch import nn
 
 from tensorrt_llm._torch.configs import Qwen4ExpVisionConfig
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import _vision
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default import (  # noqa: E501
     modeling as M,
 )
@@ -90,6 +91,15 @@ def test_the_tower_reads_the_weight_tables_vision_rows_at_the_ops_layouts():
         assert tuple(block.qkv_b.shape) == (3456,) and tuple(block.fc1_b.shape) == (4304,)
     assert tuple(views.m_fc1.shape) == (4608, 4608) and views.m_fc1.stride() == (1, 4608)
     assert tuple(views.m_fc2.shape) == (4608, HIDDEN_OUT) and views.m_fc2.stride() == (1, 4608)
+
+
+def test_qwen4_exp_nvfp4_vision_post_load_on_cpu() -> None:
+    config = Qwen4ExpVisionConfig(depth=1, hidden_size=8, intermediate_size=16, num_heads=2)
+    with torch.device("cpu"):
+        tower = V.VisionTower(config, torch.bfloat16)
+    tower.post_load_weights()
+    assert tower._w is not None
+    assert tower._w.pos is tower.w["vis_pos"]
 
 
 # --------------------------------------------------------------- angle table ---
@@ -528,6 +538,27 @@ def test_a_mixed_request_lists_its_items():
     )
     with pytest.raises(ValueError, match="item_refs and output_embedding_lengths"):
         _admit(request)
+
+
+def test_qwen4_exp_admission_rejects_non_media_item_refs():
+    tower = SimpleNamespace(merge=2, pixel_width=1, dtype=torch.float32)
+    data = {
+        "image": {"pixel_values": torch.zeros(4, 1), "image_grid_thw": torch.tensor([[1, 2, 2]])},
+        "mrope_config": {"mrope_position_ids": torch.zeros(3, 1, 2)},
+        "multimodal_embed_mask_cumsum": torch.tensor([1, 1]),
+        MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
+            [("image", 0)], output_embedding_lengths=[1]
+        ),
+    }
+    request = SimpleNamespace(py_multimodal_data=data, prompt_len=2)
+    _vision.validate_request(tower, request, max_patches=4)
+
+    data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+        [("image", 0), ("mrope_config", 0)], output_embedding_lengths=[1, 1]
+    )
+    data["multimodal_embed_mask_cumsum"] = torch.tensor([1, 2])
+    with pytest.raises(ValueError, match="item_refs.*'mrope_config'"):
+        _vision.validate_request(tower, request, max_patches=4)
 
 
 def test_the_placeholder_count_is_the_sum_over_both_modalities():
