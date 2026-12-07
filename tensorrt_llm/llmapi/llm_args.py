@@ -495,10 +495,11 @@ class EncodeExtraInputSpec(StrictBaseModel):
 class EncodeCudaGraphConfig(BaseCudaGraphConfig):
     """CUDA graph configuration for encode-only requests (``LLM.encode()``).
 
-    A graph is captured at startup for every feasible combination of
-    ``batch_sizes``, ``num_tokens`` and ``seq_lens``. A batch runs the graph
-    for its (batch size, total tokens, longest request) shape, rounded up when
-    ``enable_padding`` is set, and runs eagerly if no graph matches.
+    Ordinary token encoders capture feasible combinations of ``batch_sizes``,
+    ``num_tokens`` and ``seq_lens``. For FlashInfer multi-item scoring,
+    ``multi_item_seq_lens`` lists the ordered packed request widths for each
+    startup capture. With ``enable_padding``, the runner rounds up to buckets
+    before matching. A batch runs eagerly if no graph matches.
 
     Example::
 
@@ -526,10 +527,9 @@ class EncodeCudaGraphConfig(BaseCudaGraphConfig):
         min_length=1,
         description=
         "List of total token counts (sum of all per-request sequence lengths "
-        "in a batch) to create encoder CUDA graphs for. Required for an "
-        "encoder that packs a variable number of tokens per request; ignored "
-        "by an encoder whose input is a fixed-shape per-request feature "
-        "tensor, which derives this from the model.")
+        "in a batch) for ordinary variable-length token encoder graphs. "
+        "Multi-item graphs use `multi_item_seq_lens`. Ignored by a fixed-shape "
+        "feature encoder.")
 
     max_num_token: NonNegativeInt = Field(
         default=0,
@@ -542,11 +542,9 @@ class EncodeCudaGraphConfig(BaseCudaGraphConfig):
         default=None,
         min_length=1,
         description=
-        "List of max per-request sequence lengths to create encoder CUDA "
-        "graphs for. Required for an encoder that packs a variable number of "
-        "tokens per request; ignored by an encoder whose input is a "
-        "fixed-shape per-request feature tensor, which derives this from the "
-        "model.")
+        "Longest-request buckets for ordinary variable-length token encoder "
+        "graphs. These can also supply per-request padding buckets for "
+        "multi-item graphs. Ignored by a fixed-shape feature encoder.")
 
     max_seq_len: NonNegativeInt = Field(
         default=0,
@@ -556,7 +554,7 @@ class EncodeCudaGraphConfig(BaseCudaGraphConfig):
         "`seq_lens` is generated from this value. Ignored by a fixed-shape "
         "feature encoder.")
 
-    multi_item_sequence_lengths: Optional[List[Annotated[
+    multi_item_seq_lens: Optional[List[Annotated[
         List[Annotated[int, Field(ge=4, le=65535)]],
         Field(min_length=1)]]] = Field(
             default=None,
@@ -8847,12 +8845,11 @@ class TorchLlmArgs(BaseLlmArgs):
     def infer_cuda_graph_config_mode(cls, v):
         if isinstance(v, dict) and "mode" not in v:
             encoder_keys = {
-                "num_tokens", "max_num_token", "seq_lens", "max_seq_len",
-                "multi_item_sequence_lengths"
+                "num_tokens", "max_num_token", "seq_lens", "max_seq_len"
             }
-            v = dict(v)
-            v["mode"] = "encode" if any(k in v and v[k] not in (None, 0)
-                                        for k in encoder_keys) else "decode"
+            is_encoder = "multi_item_seq_lens" in v or any(
+                v.get(key) not in (None, 0) for key in encoder_keys)
+            v = dict(v, mode="encode" if is_encoder else "decode")
         return v
 
     multimodal_config: MultimodalConfig = Field(

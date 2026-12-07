@@ -5651,7 +5651,7 @@
     },
     "EncodeCudaGraphConfig": {
       "additionalProperties": false,
-      "description": "CUDA graph configuration for encode-only requests (``LLM.encode()``).\n\nA graph is captured at startup for every feasible combination of\n``batch_sizes``, ``num_tokens`` and ``seq_lens``. A batch runs the graph\nfor its (batch size, total tokens, longest request) shape, rounded up when\n``enable_padding`` is set, and runs eagerly if no graph matches.\n\nExample::\n\n    cuda_graph_config = EncodeCudaGraphConfig(\n        batch_sizes=[1, 2, 4, 8],\n        num_tokens=[128, 256, 512],\n        seq_lens=[64, 128],\n        enable_padding=True,\n        extra_model_inputs=[\n            EncodeExtraInputSpec(name=\"token_type_ids\",\n                                 shape=(\"num_tokens\",),\n                                 dtype=\"int32\"),\n        ],\n    )\n    llm = LLM(model, encode_only=True, cuda_graph_config=cuda_graph_config)\n    # token_type_ids: one value per token, prompts packed in order.\n    outputs = llm.encode(prompts, token_type_ids=token_type_ids)",
+      "description": "CUDA graph configuration for encode-only requests (``LLM.encode()``).\n\nOrdinary token encoders capture feasible combinations of ``batch_sizes``,\n``num_tokens`` and ``seq_lens``. For FlashInfer multi-item scoring,\n``multi_item_seq_lens`` lists the ordered packed request widths for each\nstartup capture. With ``enable_padding``, the runner rounds up to buckets\nbefore matching. A batch runs eagerly if no graph matches.\n\nExample::\n\n    cuda_graph_config = EncodeCudaGraphConfig(\n        batch_sizes=[1, 2, 4, 8],\n        num_tokens=[128, 256, 512],\n        seq_lens=[64, 128],\n        enable_padding=True,\n        extra_model_inputs=[\n            EncodeExtraInputSpec(name=\"token_type_ids\",\n                                 shape=(\"num_tokens\",),\n                                 dtype=\"int32\"),\n        ],\n    )\n    llm = LLM(model, encode_only=True, cuda_graph_config=cuda_graph_config)\n    # token_type_ids: one value per token, prompts packed in order.\n    outputs = llm.encode(prompts, token_type_ids=token_type_ids)",
       "properties": {
         "batch_sizes": {
           "anyOf": [
@@ -5711,7 +5711,7 @@
           "title": "Mode",
           "type": "string"
         },
-        "multi_item_sequence_lengths": {
+        "multi_item_seq_lens": {
           "anyOf": [
             {
               "items": {
@@ -5736,7 +5736,7 @@
           "telemetry": {
             "exclude": true
           },
-          "title": "Multi Item Sequence Lengths"
+          "title": "Multi Item Seq Lens"
         },
         "num_tokens": {
           "anyOf": [
@@ -5753,7 +5753,7 @@
             }
           ],
           "default": null,
-          "description": "List of total token counts (sum of all per-request sequence lengths in a batch) to create encoder CUDA graphs for. Required for an encoder that packs a variable number of tokens per request; ignored by an encoder whose input is a fixed-shape per-request feature tensor, which derives this from the model.",
+          "description": "List of total token counts (sum of all per-request sequence lengths in a batch) for ordinary variable-length token encoder graphs. Multi-item graphs use `multi_item_seq_lens`. Ignored by a fixed-shape feature encoder.",
           "title": "Num Tokens"
         },
         "seq_lens": {
@@ -5771,7 +5771,7 @@
             }
           ],
           "default": null,
-          "description": "List of max per-request sequence lengths to create encoder CUDA graphs for. Required for an encoder that packs a variable number of tokens per request; ignored by an encoder whose input is a fixed-shape per-request feature tensor, which derives this from the model.",
+          "description": "Longest-request buckets for ordinary variable-length token encoder graphs. These can also supply per-request padding buckets for multi-item graphs. Ignored by a fixed-shape feature encoder.",
           "title": "Seq Lens"
         }
       },

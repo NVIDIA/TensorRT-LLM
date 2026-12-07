@@ -656,15 +656,16 @@ def test_graph_metadata_accepts_additive_call_keywords(
         is_warmup_only=False,
         WARMUP_STEPS=1,
         max_beam_width=1,
-        feature_mode=True,
         graph_variants=(),
         _get_num_tokens_for_key=lambda key: 12,
     )
     inputs = {
         "input_ids": torch.arange(12),
         "encoder_hidden_states": torch.ones(5, 8),
-        cuda_graph_runner._ENCODER_SOURCE_SEQ_LENS: [4, 6],
     }
+    is_multi_item = isinstance(key, cuda_graph_runner.MultiItemEncoderKey)
+    if is_multi_item and operation == "replay":
+        inputs[cuda_graph_runner._ENCODER_SOURCE_SEQ_LENS] = [4, 6]
     factory = getattr(cuda_graph_runner, f"_{kind}_{operation}_workflow_metadata")
     args = (
         (owner, key, lambda inputs: None, inputs)
@@ -676,12 +677,13 @@ def test_graph_metadata_accepts_additive_call_keywords(
     assert fields["workflow.graph.operation"] == operation
     if kind == "decoder":
         assert fields["workflow.graph.encoder_hidden_state_rows"] == 5
-    if isinstance(key, cuda_graph_runner.MultiItemEncoderKey):
+    if is_multi_item:
         assert fields["workflow.graph.key.padded_batch_size"] == 2
         assert fields["workflow.graph.key.padded_total_tokens"] == 12
         assert fields["workflow.graph.key.max_seq_len_bucket"] == 7
-        assert fields["workflow.graph.source_tokens"] == 10
-        assert fields["workflow.graph.padding_tokens"] == 2
+        if operation == "replay":
+            assert fields["workflow.graph.source_tokens"] == 10
+            assert fields["workflow.graph.padding_tokens"] == 2
 
 
 @pytest.mark.parametrize(

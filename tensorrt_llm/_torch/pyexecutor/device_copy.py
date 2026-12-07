@@ -123,7 +123,7 @@ class CopySite(CopySiteEnum):
     ATTN_PROMPT_LENS = ("attn.prompt_lens", Direction.H2D)
     CSA2_STEADY_TABLE_COLUMNS = ("csa2.steady_table_columns", Direction.H2D)
     # FlashInferAttentionMetadata.
-    FLASHINFER_MULTI_ITEM_MASK = ("flashinfer.multi_item_mask", Direction.D2D)
+    ATTN_MULTI_ITEM_MASK = ("attn.multi_item_mask", Direction.D2D)
     # SpecMetadata: the one-model speculative sampler's per-step Philox seeds and offsets (first read by the forward).
     SPEC_RNG_REQUEST_SEEDS = ("spec.rng_request_seeds", Direction.H2D)
     SPEC_RNG_REQUEST_OFFSETS = ("spec.rng_request_offsets", Direction.H2D)

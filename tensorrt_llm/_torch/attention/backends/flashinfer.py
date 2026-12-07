@@ -1679,23 +1679,23 @@ class FlashInferAttentionMetadata(AttentionMetadata):
 
     def prepare_multi_item_cuda_graph(
         self,
-        sequence_lengths: list[int],
+        seq_lens: list[int],
         multi_item_part_lens: list[list[int]],
     ) -> None:
         """Prepare fresh metadata for one fixed, padded encoder layout."""
         if (self.seq_lens is not None or self.kv_cache_manager is not None
                 or self.has_cross_sub_metadata or self.is_cuda_graph):
             raise ValueError("Expected fresh no-KV encoder metadata.")
-        if (not 0 < len(sequence_lengths) <= self.max_num_requests
-                or sum(sequence_lengths) > self.max_num_tokens):
+        if (not 0 < len(seq_lens) <= self.max_num_requests
+                or sum(seq_lens) > self.max_num_tokens):
             raise ValueError("Multi-item CUDA graph layout exceeds capacity.")
 
         # Fixed geometry lets the ordinary page-size-one wrapper keep its plan.
-        self.seq_lens = torch.tensor(sequence_lengths, dtype=torch.int32)
-        self.num_contexts = len(sequence_lengths)
+        self.seq_lens = torch.tensor(seq_lens, dtype=torch.int32)
+        self.num_contexts = len(seq_lens)
         self.request_ids = list(range(self.num_contexts))
         self.multi_item_part_lens = multi_item_part_lens
-        self._multi_item_cuda_graph_stride = max(sequence_lengths)
+        self._multi_item_cuda_graph_stride = max(seq_lens)
         self.prepare_encoder_only()
 
     def update_multi_item_cuda_graph(
@@ -1709,12 +1709,11 @@ class FlashInferAttentionMetadata(AttentionMetadata):
 
         staged = self._process_multi_item_part_lens(
             multi_item_part_lens, device=params.prefix_len_ptr.device)
-        site = CopySite.FLASHINFER_MULTI_ITEM_MASK
+        site = CopySite.ATTN_MULTI_ITEM_MASK
         device_copy.copy(site, params.prefix_len_ptr, staged.prefix_len_ptr)
         device_copy.copy(site, params.max_item_len_ptr, staged.max_item_len_ptr)
         device_copy.copy(site, params.token_pos_in_items_ptr,
                          staged.token_pos_in_items_ptr)
-        self.multi_item_part_lens = multi_item_part_lens
 
     def _process_multi_item_part_lens(
         self,
@@ -1730,7 +1729,7 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             raise ValueError(
                 "\"multi_item_part_lens\" needs to be provided for all requests."
             )
-        if any([len(part_lens) < 2 for part_lens in multi_item_part_lens]):
+        if any(len(part_lens) < 2 for part_lens in multi_item_part_lens):
             raise ValueError(
                 "\"multi_item_part_lens\" must have at least two elements")
 
