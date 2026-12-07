@@ -280,6 +280,8 @@ def test_no_stale_allowances(edges):
         "tensorrt_llm.executor.mpi_session",
         "tensorrt_llm.llmapi",
         "tensorrt_llm.llmapi.async_llm",
+        "tensorrt_llm.models.modeling_utils",
+        "tensorrt_llm._torch.peft.lora.config",
         "tensorrt_llm.inputs",
         "tensorrt_llm.commands.serve",
     ],
@@ -670,13 +672,14 @@ def test_legacy_executor_submodule_attributes_in_fresh_interpreter(tmp_path) -> 
         "import tensorrt_llm.executor as ex\n"
         "import tensorrt_llm.llmapi as llmapi\n"
         "import tensorrt_llm._torch as torch_pkg\n"
-        "assert {'llm', 'llm_utils', 'mm_encoder'}.issubset(set(dir(llmapi)))\n"
+        "assert {'llm', 'llm_args', 'llm_utils', 'mm_encoder'}.issubset(set(dir(llmapi)))\n"
         "assert 'llm' in dir(torch_pkg)\n"
         "res_cls = ex.result.GenerationResult\n"
         "exec_cls = ex.executor.GenerationExecutor\n"
         "pw_cls = ex.postproc_worker.PostprocWorker\n"
         "hook_cls = ex.postprocessor_hook.PostProcessorHookChunk\n"
         "llmapi_llm_mod = llmapi.llm\n"
+        "llmapi_args_mod = llmapi.llm_args\n"
         "llmapi_utils_mod = llmapi.llm_utils\n"
         "llmapi_mm_mod = llmapi.mm_encoder\n"
         "torch_llm_mod = torch_pkg.llm\n"
@@ -689,20 +692,16 @@ def test_legacy_executor_submodule_attributes_in_fresh_interpreter(tmp_path) -> 
         "assert pw_cls is PostprocWorker\n"
         "assert hook_cls is PostProcessorHookChunk\n"
         "assert llmapi_llm_mod is importlib.import_module('tensorrt_llm.llmapi.llm')\n"
+        "assert llmapi_args_mod is importlib.import_module('tensorrt_llm.llmapi.llm_args')\n"
         "assert llmapi_utils_mod is importlib.import_module('tensorrt_llm.llmapi.llm_utils')\n"
         "assert llmapi_mm_mod is importlib.import_module('tensorrt_llm.llmapi.mm_encoder')\n"
         "assert torch_llm_mod is importlib.import_module('tensorrt_llm._torch.llm')\n"
-    )
-    existing_pythonpath = os.environ.get("PYTHONPATH")
-    pythonpath = (
-        f"{REPO_ROOT}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else str(REPO_ROOT)
     )
     result = subprocess.run(
         [sys.executable, "-c", script],
         cwd=tmp_path,
         env={
             **os.environ,
-            "PYTHONPATH": pythonpath,
             "MPI4PY_RC_INITIALIZE": "0",
             "TRT_LLM_NO_LIB_INIT": "1",
             "TLLM_DISABLE_MPI": "1",

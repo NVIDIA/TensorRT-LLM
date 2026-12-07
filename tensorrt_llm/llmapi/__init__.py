@@ -11,33 +11,6 @@ from ..disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 from ..kv_hints import KvHintAction, KvHintsEnvelope, KvHintsInput
 from ..sampling_params import GuidedDecodingParams, SamplingParams
 from ..scheduling_params import SchedulingParams
-# yapf: disable
-from .llm_args import (AttentionDpConfig, AutoDecodingConfig,
-                       AutoTunerNvMMHConfig, BlockReuseConfig,
-                       CacheTransceiverConfig, CalibConfig,
-                       CapacitySchedulerPolicy, CheckpointIOPolicy,
-                       ColdPageQuantizationCompressionConfig,
-                       ContextChunkingPolicy, CudaGraphConfig,
-                       DecodeCudaGraphConfig, DeepSeekSparseAttentionConfig,
-                       DeepSeekV4SparseAttentionConfig, DFlashDecodingConfig,
-                       DraftTargetDecodingConfig, DSparkDecodingConfig,
-                       DynamicBatchConfig, Eagle3DecodingConfig,
-                       EagleDecodingConfig, EncodeCudaGraphConfig,
-                       EncodeExtraInputSpec, ExecutorMemoryType, KvCacheConfig,
-                       KVEventsConfig, LlmArgs, LoraConfig, MambaStateConfig,
-                       MemoryMonitorConfig, MiniMaxM3SparseAttentionConfig,
-                       MoeConfig, MTPDecodingConfig, MultimodalConfig,
-                       NGramDecodingConfig, PARDDecodingConfig,
-                       PrefillCudaGraphBackend, PrometheusMetricsConfig,
-                       PromptTokenCacheConfig, QSASparseAttentionConfig,
-                       ReorderRequestPolicyConfig, RocketSparseAttentionConfig,
-                       RuntimeMemoryStatus, SADecodingConfig, SAEnhancerConfig,
-                       SaveHiddenStatesDecodingConfig, SchedulerConfig,
-                       SkipSoftmaxAttentionConfig, SleepConfig,
-                       SparseKvCacheOffloadConfig, TorchCompileConfig,
-                       TorchLlmArgs, TriAttentionKvCacheCompressionConfig,
-                       UserProvidedDecodingConfig)
-# yapf: enable
 from .thinking_budget import (ThinkingBudgetLogitsProcessor,
                               add_thinking_budget_logits_processor)
 
@@ -48,12 +21,99 @@ if TYPE_CHECKING:
     from .async_llm import AsyncLLM
     from .engine_client.result import CompletionOutput
     from .llm import LLM, RequestOutput
+    # yapf: disable
+    from .llm_args import (AttentionDpConfig, AutoDecodingConfig,
+                           AutoTunerNvMMHConfig, BlockReuseConfig,
+                           CacheTransceiverConfig, CalibConfig,
+                           CapacitySchedulerPolicy, CheckpointIOPolicy,
+                           ColdPageQuantizationCompressionConfig,
+                           ContextChunkingPolicy, CudaGraphConfig,
+                           DecodeCudaGraphConfig, DeepSeekSparseAttentionConfig,
+                           DeepSeekV4SparseAttentionConfig,
+                           DFlashDecodingConfig, DraftTargetDecodingConfig,
+                           DSparkDecodingConfig, DynamicBatchConfig,
+                           Eagle3DecodingConfig, EagleDecodingConfig,
+                           EncodeCudaGraphConfig, EncodeExtraInputSpec,
+                           ExecutorMemoryType, KvCacheConfig, KVEventsConfig,
+                           LlmArgs, LoraConfig, MambaStateConfig,
+                           MemoryMonitorConfig, MiniMaxM3SparseAttentionConfig,
+                           MoeConfig, MTPDecodingConfig, MultimodalConfig,
+                           NGramDecodingConfig, PARDDecodingConfig,
+                           PrefillCudaGraphBackend, PrometheusMetricsConfig,
+                           PromptTokenCacheConfig, QSASparseAttentionConfig,
+                           ReorderRequestPolicyConfig,
+                           RocketSparseAttentionConfig, RuntimeMemoryStatus,
+                           SADecodingConfig, SAEnhancerConfig,
+                           SaveHiddenStatesDecodingConfig, SchedulerConfig,
+                           SkipSoftmaxAttentionConfig, SleepConfig,
+                           SparseKvCacheOffloadConfig, TorchCompileConfig,
+                           TorchLlmArgs, TriAttentionKvCacheCompressionConfig,
+                           UserProvidedDecodingConfig)
+    # yapf: enable
     from .llm_utils import KvCacheRetentionConfig, QuantAlgo, QuantConfig
     from .mm_encoder import MultimodalEncoder
 
-# Engine modules import llmapi utilities during startup. Resolve re-exports that
-# depend on the engine only when requested, so either layer can be imported first.
+# Engine modules (including models.modeling_utils and _torch.peft.lora.config)
+# import llmapi.utils during startup. Resolve re-exports that depend on the
+# engine or llm_args only when requested, so either layer can be imported first.
+_LLM_ARGS_EXPORTS = (
+    "AttentionDpConfig",
+    "AutoDecodingConfig",
+    "AutoTunerNvMMHConfig",
+    "BlockReuseConfig",
+    "CacheTransceiverConfig",
+    "CalibConfig",
+    "CapacitySchedulerPolicy",
+    "CheckpointIOPolicy",
+    "ColdPageQuantizationCompressionConfig",
+    "ContextChunkingPolicy",
+    "CudaGraphConfig",
+    "DecodeCudaGraphConfig",
+    "DeepSeekSparseAttentionConfig",
+    "DeepSeekV4SparseAttentionConfig",
+    "DFlashDecodingConfig",
+    "DraftTargetDecodingConfig",
+    "DSparkDecodingConfig",
+    "DynamicBatchConfig",
+    "Eagle3DecodingConfig",
+    "EagleDecodingConfig",
+    "EncodeCudaGraphConfig",
+    "EncodeExtraInputSpec",
+    "ExecutorMemoryType",
+    "KvCacheConfig",
+    "KVEventsConfig",
+    "LlmArgs",
+    "LoraConfig",
+    "MambaStateConfig",
+    "MemoryMonitorConfig",
+    "MiniMaxM3SparseAttentionConfig",
+    "MoeConfig",
+    "MTPDecodingConfig",
+    "MultimodalConfig",
+    "NGramDecodingConfig",
+    "PARDDecodingConfig",
+    "PrefillCudaGraphBackend",
+    "PrometheusMetricsConfig",
+    "PromptTokenCacheConfig",
+    "QSASparseAttentionConfig",
+    "ReorderRequestPolicyConfig",
+    "RocketSparseAttentionConfig",
+    "RuntimeMemoryStatus",
+    "SADecodingConfig",
+    "SAEnhancerConfig",
+    "SaveHiddenStatesDecodingConfig",
+    "SchedulerConfig",
+    "SkipSoftmaxAttentionConfig",
+    "SleepConfig",
+    "SparseKvCacheOffloadConfig",
+    "TorchCompileConfig",
+    "TorchLlmArgs",
+    "TriAttentionKvCacheCompressionConfig",
+    "UserProvidedDecodingConfig",
+)
+
 _LAZY_EXPORTS = {
+    **dict.fromkeys(_LLM_ARGS_EXPORTS, ".llm_args"),
     "AsyncLLM": ".async_llm",
     "CompletionOutput": ".engine_client.result",
     "KvCacheRetentionConfig": ".llm_utils",
@@ -67,7 +127,7 @@ _LAZY_EXPORTS = {
     "RequestOutput": ".llm",
 }
 
-_LAZY_SUBMODULES = frozenset({"llm", "llm_utils", "mm_encoder"})
+_LAZY_SUBMODULES = frozenset({"llm", "llm_args", "llm_utils", "mm_encoder"})
 
 
 def __getattr__(name: str) -> Any:
