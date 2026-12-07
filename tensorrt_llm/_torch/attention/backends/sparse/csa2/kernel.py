@@ -8281,7 +8281,12 @@ def stage_selected_rows(
     page_size_pow2 = 0 < page_size_int < (1 << 30) and (page_size_int & (page_size_int - 1)) == 0
     count_i = int(count)
     cap_i = int(capacity)
-    staged_scales = getattr(metadata, "_csa2_staged_scales", None) if fp8 else None
+    # Only check properties not already guaranteed by upstream callers so eager decode
+    # stays low-overhead (C++ op TORCH_CHECKs remain as backstop):
+    # - metadata.stage_selected guarantees pool/slot device, rank, width, and FP32 scalar scales;
+    # - _page_mapping_args guarantees int32 2D table on device and contiguous int64 requests/visible;
+    # - _mapping_args guarantees main_slots rows and logical shape;
+    # - metadata._allocate & _stage_scratch guarantee staging/scratch buffer dtypes, devices, and extents.
     sm103_stage_ok = (
         fp8
         and has_main
@@ -8291,145 +8296,20 @@ def stage_selected_rows(
         and sm103_indexer_supported(device)
         and count_i > 0
         and 0 <= swa_width <= 128
-        and 0 < main_width <= 512
         and cap_i >= 128
-        and swa_pool.dim() == 2
-        and swa_pool.stride(1) == 1
+        and 0 < main_width <= 512
         and swa_pool.element_size() == 1
-        and swa_pool.shape[1] >= 528
-        and int(swa_pool.shape[0]) < (1 << 30)
-        and main_pool.is_cuda
-        and main_pool.device == device
-        and main_pool.dim() == 2
-        and main_pool.stride(1) == 1
         and main_pool.element_size() == 1
-        and main_pool.shape[1] >= 288
+        and int(swa_pool.shape[0]) < (1 << 30)
         and int(main_pool.shape[0]) < (1 << 30)
         and page_size_pow2
-        and swa_slots.is_cuda
-        and swa_slots.device == device
-        and swa_slots.dim() == 2
         and swa_slots.stride(1) == 1
-        and swa_slots.shape[0] >= count_i
-        and swa_slots.shape[1] >= swa_width
-        and logical.is_cuda
-        and logical.device == device
-        and logical.dim() == 2
         and logical.dtype == torch.int32
         and logical.stride(1) == 1
-        and logical.shape[0] >= count_i
-        and logical.shape[1] >= main_width
-        and not logical_int64
-        and requests.is_cuda
-        and requests.device == device
-        and requests.dtype in (torch.int32, torch.int64)
-        and requests.numel() >= count_i
-        and visible.is_cuda
-        and visible.device == device
-        and visible.dtype == torch.int64
-        and visible.numel() >= count_i
         and main_mapping is not None
-        and isinstance(main_mapping[0], torch.Tensor)
-        and main_mapping[0].is_cuda
-        and main_mapping[0].device == device
-        and main_mapping[0].dim() == 2
-        and main_mapping[0].dtype == torch.int32
         and main_mapping[0].stride(1) == 1
-        and tags.is_cuda
-        and tags.device == device
-        and tags.dtype == torch.int32
-        and tags.dim() == 2
-        and tags.stride(1) == 1
-        and tags.shape[0] >= count_i
-        and tags.shape[1] >= cap_i
-        and (count_i <= 1 or tags.stride(0) >= cap_i)
-        and row_slots.is_cuda
-        and row_slots.device == device
-        and row_slots.dtype == torch.int32
-        and row_slots.dim() == 2
-        and row_slots.stride(1) == 1
-        and row_slots.shape[0] >= count_i
-        and row_slots.shape[1] >= cap_i
-        and (count_i <= 1 or row_slots.stride(0) >= cap_i)
-        and own_blocks.is_cuda
-        and own_blocks.device == device
-        and own_blocks.dtype == torch.int32
-        and own_blocks.is_contiguous()
-        and own_blocks.numel() >= count_i
-        and metadata.prepared_lens.is_cuda
-        and metadata.prepared_lens.device == device
-        and metadata.prepared_lens.dtype == torch.int32
-        and metadata.prepared_lens.is_contiguous()
-        and metadata.prepared_lens.numel() >= count_i
-        and metadata.prepared_indices.is_cuda
-        and metadata.prepared_indices.device == device
-        and metadata.prepared_indices.dtype == torch.int32
-        and metadata.prepared_indices.dim() == 2
-        and metadata.prepared_indices.stride(1) == 1
-        and metadata.prepared_indices.shape[0] >= count_i
-        and metadata.prepared_indices.shape[1] >= cap_i
-        and (count_i <= 1 or metadata.prepared_indices.stride(0) >= cap_i)
-        and metadata.swa_pool.is_cuda
-        and metadata.swa_pool.device == device
-        and metadata.swa_pool.is_contiguous()
-        and metadata.swa_pool.dim() == 3
-        and metadata.swa_pool.shape[0] >= count_i
-        and metadata.swa_pool.shape[1] == 128
-        and metadata.swa_pool.shape[2] == 512
         and metadata.swa_pool.data_ptr() % 32 == 0
-        and metadata.extra_pool.is_cuda
-        and metadata.extra_pool.device == device
-        and metadata.extra_pool.is_contiguous()
-        and metadata.extra_pool.dim() == 3
-        and metadata.extra_pool.shape[2] == 512
-        and (
-            cap_i <= 128
-            or (
-                metadata.extra_pool.shape[0] >= count_i
-                and metadata.extra_pool.shape[1] >= (cap_i - 128)
-            )
-        )
         and metadata.extra_pool.data_ptr() % 32 == 0
-        and metadata.prepared_counter.is_cuda
-        and metadata.prepared_counter.device == device
-        and metadata.prepared_counter.dtype in (torch.int32, torch.uint32)
-        and metadata.prepared_counter.numel() >= 1
-        and staged_scales is not None
-        and staged_scales.is_cuda
-        and staged_scales.device == device
-        and staged_scales.dtype == torch.float32
-        and staged_scales.is_contiguous()
-        and staged_scales.numel() >= 2
-        and quant is not None
-        and quant.is_cuda
-        and quant.device == device
-        and quant.dtype == torch.float32
-        and quant.is_contiguous()
-        and quant.numel() >= 1
-        and q_dequant is not None
-        and q_dequant.is_cuda
-        and q_dequant.device == device
-        and q_dequant.dtype == torch.float32
-        and q_dequant.is_contiguous()
-        and q_dequant.numel() >= 1
-        and dequant is not None
-        and dequant.is_cuda
-        and dequant.device == device
-        and dequant.dtype == torch.float32
-        and dequant.is_contiguous()
-        and dequant.numel() >= 1
-        and bmm1 is not None
-        and bmm1.is_cuda
-        and bmm1.device == device
-        and bmm1.dtype == torch.float32
-        and bmm1.is_contiguous()
-        and bmm1.numel() >= 2
-        and bmm2 is not None
-        and bmm2.is_cuda
-        and bmm2.device == device
-        and bmm2.dtype == torch.float32
-        and bmm2.is_contiguous()
-        and bmm2.numel() >= 1
         and swa_pool.data_ptr() % 16 == 0
         and swa_pool.stride(0) % 16 == 0
         and main_pool.data_ptr() % 16 == 0
@@ -8464,23 +8344,21 @@ def stage_selected_rows(
             # fallback layer with compact=False can misread SM103-encoded scratch.
             metadata._csa2_staged_group = None
             scratch["_csa2_stage_format"] = ("sm103", token)
-            req_c = requests if requests.is_contiguous() else requests.contiguous()
-            vis_c = visible if visible.is_contiguous() else visible.contiguous()
             torch.ops.trtllm.csa2_stage_compact_dedup_sm103(
                 swa_slots,
                 logical,
-                req_c,
-                vis_c,
+                requests,
+                visible,
                 main_mapping[0],
                 tags,
                 row_slots,
                 scratch["own_blocks"],
                 metadata.prepared_lens,
                 metadata.prepared_indices,
-                int(count),
+                count_i,
                 int(swa_width),
                 int(main_width),
-                int(capacity),
+                cap_i,
                 int(swa_pool.shape[0]),
                 int(main_pool.shape[0]),
                 page_size_int,
