@@ -53,7 +53,11 @@ from ...inputs.multimodal import (
     MultimodalParams,
     validate_multimodal_output_lengths,
 )
-from ...inputs.video import prepare_video_inputs
+from ...inputs.video import (
+    prepare_video_inputs,
+    uniform_video_frame_indices,
+    video_sampling_enabled,
+)
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..modules.linear import Linear
@@ -430,6 +434,8 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
     ) -> list[int]:
         from transformers.video_utils import VideoMetadata
 
+        if not video_sampling_enabled(video_processor, options):
+            return uniform_video_frame_indices(total_num_frames, frame_budget)
         num_frames = options.get("num_frames")
         target_fps = options.get("fps")
         if num_frames is None and target_fps is None:
