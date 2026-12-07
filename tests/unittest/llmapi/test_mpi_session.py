@@ -1402,10 +1402,25 @@ def test_mpi_session_destructors_survive_cleared_module_globals(
 
     pool_session = MpiPoolSession.__new__(MpiPoolSession)
     pool_mock = Mock()
+    wait_exit_mock = Mock()
     pool_session.mpi_pool = pool_mock
     pool_session.n_workers = 1
     pool_session._wait_shutdown = True
     pool_session._worker_identities = ((os.getpid(), 0), )
+    pool_session._wait_workers_exit = wait_exit_mock
+
+    # Normal-runtime control: wait_shutdown=True still invokes _wait_workers_exit().
+    normal_pool_session = MpiPoolSession.__new__(MpiPoolSession)
+    normal_pool_mock = Mock()
+    normal_wait_exit_mock = Mock()
+    normal_pool_session.mpi_pool = normal_pool_mock
+    normal_pool_session.n_workers = 1
+    normal_pool_session._wait_shutdown = True
+    normal_pool_session._worker_identities = ((os.getpid(), 0), )
+    normal_pool_session._wait_workers_exit = normal_wait_exit_mock
+    normal_pool_session.shutdown()
+    normal_pool_mock.shutdown.assert_called_once_with(wait=True)
+    normal_wait_exit_mock.assert_called_once_with()
 
     comm_session = MpiCommSession.__new__(MpiCommSession)
     comm_pool_mock = Mock()
@@ -1415,6 +1430,15 @@ def test_mpi_session_destructors_survive_cleared_module_globals(
     comm_session.n_workers = 2
     comm_session._rank0_dispatcher = dispatcher_mock
     comm_session._rank0_futures = set()
+
+    shared_comm_session = MpiCommSession.__new__(MpiCommSession)
+    shared_pool_mock = Mock()
+    shared_dispatcher_mock = Mock()
+    shared_comm_session.mpi_pool = shared_pool_mock
+    shared_comm_session.owns_mpi_pool = False
+    shared_comm_session.n_workers = 2
+    shared_comm_session._rank0_dispatcher = shared_dispatcher_mock
+    shared_comm_session._rank0_futures = set()
 
     failing_pool_session = MpiPoolSession.__new__(MpiPoolSession)
     failing_pool = Mock()
@@ -1434,6 +1458,7 @@ def test_mpi_session_destructors_survive_cleared_module_globals(
 
     pool_session.__del__()
     pool_mock.shutdown.assert_called_once_with(wait=False)
+    wait_exit_mock.assert_not_called()
     assert pool_session.mpi_pool is None
 
     comm_session.__del__()
@@ -1441,6 +1466,14 @@ def test_mpi_session_destructors_survive_cleared_module_globals(
     dispatcher_mock.executor.shutdown.assert_called_once_with(wait=False)
     assert comm_session.mpi_pool is None
     assert comm_session._rank0_dispatcher is None
+
+    # Shared-session shutdown(wait=True) must survive futures_wait=None and leave
+    # the shared pool and dispatcher executor untouched.
+    shared_comm_session.shutdown(wait=True)
+    shared_pool_mock.shutdown.assert_not_called()
+    shared_dispatcher_mock.executor.shutdown.assert_not_called()
+    assert shared_comm_session.mpi_pool is None
+    assert shared_comm_session._rank0_dispatcher is None
 
     failing_pool_session.__del__()
     failing_pool.shutdown.assert_called_once_with(wait=False)

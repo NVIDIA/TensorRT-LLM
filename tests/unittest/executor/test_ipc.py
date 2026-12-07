@@ -1098,5 +1098,38 @@ class TestIpcShutdownSafety:
         fused2._obj_counter = 6
         monkeypatch.setattr(ipc, "enable_llm_debug", lambda: True)
 
-        fused2.__del__()
+        # Call directly (outside __del__) so the print_colored guard is directly observable.
+        fused2.print_fuse_stats()
+        fused2.close()
         fused2.queue.close.assert_called_once_with()
+
+    @pytest.mark.parametrize("is_finalizing", [False, True])
+    def test_fused_ipc_queue_close_joins_sender_only_when_not_finalizing(
+        self, monkeypatch: pytest.MonkeyPatch, is_finalizing: bool
+    ) -> None:
+        """FusedIpcQueue.close() joins the sender thread only outside interpreter finalization."""
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from tensorrt_llm.executor import ipc
+        from tensorrt_llm.executor.ipc import FusedIpcQueue
+
+        fused = FusedIpcQueue.__new__(FusedIpcQueue)
+        fused.queue = MagicMock()
+        send_thread = MagicMock()
+        fused._send_thread = send_thread
+        fused._message_counter = 0
+        fused._obj_counter = 0
+
+        monkeypatch.setattr(ipc, "sys", SimpleNamespace(is_finalizing=lambda: is_finalizing))
+        monkeypatch.setattr(ipc, "enable_llm_debug", lambda: False)
+
+        fused.close()
+
+        fused.queue.close.assert_called_once_with()
+        send_thread.stop.assert_called_once_with()
+        if is_finalizing:
+            send_thread.join.assert_not_called()
+        else:
+            send_thread.join.assert_called_once_with()
+        assert fused._send_thread is None
