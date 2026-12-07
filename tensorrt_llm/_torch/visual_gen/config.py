@@ -31,12 +31,14 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
+    BatchingConfig,
     CacheBackendName,
     CacheConfig,
     CacheDiTConfig,
     CompilationConfig,
     CpuOffloadConfig,
     CudaGraphConfig,
+    LinearQuantConfig,
     ParallelConfig,
     RuntimeLoRAConfig,
     SeaCacheConfig,
@@ -213,6 +215,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
     compilation: CompilationConfig = PydanticField(default_factory=CompilationConfig)
     torch_compile: TorchCompileConfig = PydanticField(default_factory=TorchCompileConfig)
     cuda_graph: CudaGraphConfig = PydanticField(default_factory=CudaGraphConfig)
+    batching: BatchingConfig = PydanticField(default_factory=BatchingConfig)
     cpu_offload_config: CpuOffloadConfig = PydanticField(default_factory=CpuOffloadConfig)
     attention: AttentionConfig = PydanticField(default_factory=AttentionConfig)
     # Seed state copied into each model component before attention metadata is created.
@@ -315,7 +318,20 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
         if isinstance(user_quant, dict) and user_quant.get("quant_algo") is not None:
             return cls.load_diffusion_quant_config(user_quant)
         if isinstance(user_quant, QuantConfig) and user_quant.quant_algo is not None:
-            return user_quant, None, False, False
+            ignore_steps = (
+                user_quant.ignore_steps if isinstance(user_quant, LinearQuantConfig) else []
+            )
+            # Keep the validated typed fields and resolve loading modes through the shared parser.
+            _, layer_quant_config, dynamic_weights, dynamic_activations = (
+                cls.load_diffusion_quant_config(
+                    {
+                        "quant_algo": user_quant.quant_algo,
+                        "dynamic": bool(ignore_steps),
+                        "ignore_steps": ignore_steps,
+                    }
+                )
+            )
+            return user_quant, layer_quant_config, dynamic_weights, dynamic_activations
         if isinstance(checkpoint_quant, dict):
             return cls.load_diffusion_quant_config(checkpoint_quant)
         return QuantConfig(), None, False, False
@@ -335,7 +351,9 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
         """
         quant_algo_str = quant_config_dict.get("quant_algo")
         quant_algo = None
-        if quant_algo_str:
+        if isinstance(quant_algo_str, QuantAlgo):
+            quant_algo = quant_algo_str
+        elif quant_algo_str:
             algo_map = {
                 "FP8": QuantAlgo.FP8,
                 "FP8_BLOCK_SCALES": QuantAlgo.FP8_BLOCK_SCALES,
@@ -387,11 +405,18 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
             if quant_algo == QuantAlgo.FP8_PER_CHANNEL_PER_TOKEN:
                 dynamic_activation_quant = True
 
-        quant_config = QuantConfig(
+        quant_config = LinearQuantConfig(
             quant_algo=quant_algo,
             group_size=group_size,
             exclude_modules=quant_config_dict.get("ignore"),
+            ignore_steps=quant_config_dict.get("ignore_steps", []),
         )
+
+        if quant_config.ignore_steps and not dynamic_weight_quant:
+            raise ValueError(
+                "quant_config.ignore_steps requires a quant_algo and dynamic weight "
+                "quantization from a BF16/FP16 checkpoint (dynamic: true)."
+            )
 
         # TODO: Per-layer config (None for now - future: parse mixed precision settings)
         layer_quant_config = None
@@ -624,6 +649,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
         compilation_cfg = args.compilation_config if args else CompilationConfig()
         torch_compile_cfg = args.torch_compile_config if args else TorchCompileConfig()
         cuda_graph_cfg = args.cuda_graph_config if args else CudaGraphConfig()
+        batching_cfg = args.batching_config if args else BatchingConfig()
         offload_cfg = args.cpu_offload_config if args else CpuOffloadConfig()
         attention_cfg = args.attention_config if args else AttentionConfig()
         parallel_cfg = args.parallel_config if args else ParallelConfig()
@@ -652,9 +678,10 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
             with open(model_index_path) as f:
                 model_index = json.load(f)
 
+        family = model_index.get("_class_name")
         h3_workflow = None
-        if model_index.get("_class_name") == "MiniMaxH3ModularPipeline" or (
-            model_index.get("_class_name") is None
+        if family == "MiniMaxH3ModularPipeline" or (
+            family is None
             and model_index.get("transformer") == ["diffusers", "MiniMaxH3Transformer3DModel"]
         ):
             h3_workflow = resolved_pipeline_config.get("workflow")
@@ -684,6 +711,18 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
             for component_name, component_config_path in components.items():
                 with open(component_config_path) as f:
                     component_config_dicts[component_name] = json.load(f)
+            if model_index.get("_class_name") in (
+                "Flux3ModularPipeline",
+                "Flux3DistilledModularPipeline",
+            ):
+                from .models.flux3.variants import apply_variant_quantization
+
+                component_config_dicts = apply_variant_quantization(
+                    str(checkpoint_path),
+                    component_config_dicts,
+                    resolved_pipeline_config.get("variant"),
+                    args.quant_config if args else None,
+                )
 
             config_dict = component_config_dicts[component]
             pretrained_config = SimpleNamespace(**config_dict)
@@ -811,21 +850,25 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
             vae_conv_dynamic_weight_quant = None
             vae_conv_dynamic_activation_quant = None
 
-        # Enable tunable FP4 quantize for visual gen: larger activation
-        # tensors (full image/video latents) amortize the AutoTuner overhead.
-        if QuantAlgo.NVFP4 in transformer_quant_algos:
-            from tensorrt_llm._torch.modules.linear import NVFP4LinearMethod
+        # MiniMax-H3 selects its own quantization kernels.
+        if family != "MiniMaxH3ModularPipeline":
+            if QuantAlgo.NVFP4 in transformer_quant_algos:
+                from tensorrt_llm._torch.modules.linear import NVFP4LinearMethod
 
-            NVFP4LinearMethod.use_tunable_quantize = True
+                NVFP4LinearMethod.use_tunable_quantize = True
 
-        if QuantAlgo.FP8_PER_CHANNEL_PER_TOKEN in transformer_quant_algos:
-            from tensorrt_llm._torch.modules.linear import FP8RowwiseLinearMethod
+            if QuantAlgo.FP8_PER_CHANNEL_PER_TOKEN in transformer_quant_algos:
+                from tensorrt_llm._torch.modules.linear import FP8RowwiseLinearMethod
 
-            FP8RowwiseLinearMethod.use_tunable_quantize = True
+                FP8RowwiseLinearMethod.use_tunable_quantize = True
 
+        recipe = attention_cfg.quant_attention_config
+        needs_quant_ignore_state = any(
+            getattr(quant[0], "ignore_steps", []) for quant in transformer_quant_configs.values()
+        ) or (recipe is not None and bool(recipe.ignore_steps))
         attention_metadata_state = (
             create_attention_metadata_state()
-            if attention_cfg.backend in ("TRTLLM", "FLASHINFER")
+            if attention_cfg.backend in ("TRTLLM", "FLASHINFER") or needs_quant_ignore_state
             else None
         )
 
@@ -843,6 +886,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
             compilation=compilation_cfg,
             torch_compile=torch_compile_cfg,
             cuda_graph=cuda_graph_cfg,
+            batching=batching_cfg,
             cpu_offload_config=offload_cfg,
             attention=attention_cfg,
             attention_metadata_state=attention_metadata_state,

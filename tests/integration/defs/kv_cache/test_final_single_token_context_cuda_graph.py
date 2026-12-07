@@ -33,10 +33,10 @@ from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.speculative.interface import SpecMetadata
 from tensorrt_llm._utils import mpi_rank
 from tensorrt_llm.executor.executor import GenerationExecutor
-from tensorrt_llm.executor.postproc_worker import PostprocWorkerConfig
-from tensorrt_llm.executor.proxy import GenerationExecutorProxy
+from tensorrt_llm.executor.utils import PostprocWorkerConfig
 from tensorrt_llm.executor.worker import GenerationExecutorWorker
 from tensorrt_llm.llmapi import CudaGraphConfig, Eagle3DecodingConfig, KvCacheConfig, RequestOutput
+from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 from tensorrt_llm.llmapi.mpi_session import MpiSession
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 
@@ -128,12 +128,14 @@ class _CudaGraphExecutionProbe:
         *,
         position_id_offsets: torch.Tensor | None = None,
         static_inputs_staged: int = 0,
+        pre_replay_staged: bool = False,
     ) -> torch.Tensor | None:
         output = self._replay(
             key,
             current_inputs,
             position_id_offsets=position_id_offsets,
             static_inputs_staged=static_inputs_staged,
+            pre_replay_staged=pre_replay_staged,
         )
         if self._pending_execution is not None and self._pending_execution.key == key:
             self._pending_execution.replayed = True
