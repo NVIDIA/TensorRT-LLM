@@ -54,19 +54,26 @@ from ..pyexecutor.scheduler import ScheduledRequests
 from . import logit_edits, spec_host
 from .spec_store_scatter import spec_store_scatter
 
+_CPU_DEVICE = torch.device("cpu")
+_UPDATE_CONSTS = (LlmRequestState.GENERATION_COMPLETE, FinishReason.END_ID, FinishReason.LENGTH)
+
 
 def _add_tokens_with_stop_words(
-    request: LlmRequest, tokens: list[int], num_new_tokens: int, room: int
+    request: LlmRequest,
+    tokens: list[int],
+    num_new_tokens: int,
+    room: int,
+    beam_idx: int = DEFAULT_BEAM_IDX,
 ) -> None:
-    beam_idx, end_id = DEFAULT_BEAM_IDX, request.py_end_id
+    end_id = request.py_end_id
     for i in range(num_new_tokens):
         new_token = tokens[i]
         request.add_new_token(new_token, beam_idx)
         if new_token == end_id:
-            request.finish_by(FinishReason.END_ID, beam_idx)
+            request.finish_by(_UPDATE_CONSTS[1], beam_idx)
             break
         if i + 1 >= room:
-            request.finish_by(FinishReason.LENGTH, beam_idx)
+            request.finish_by(_UPDATE_CONSTS[2], beam_idx)
             break
         if meet_stop_token_criteria(request, new_token, beam_idx):
             request.finish_by(FinishReason.STOP_WORDS, beam_idx)
@@ -740,48 +747,30 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             return False
         if not state.requests:
             return True
-        nt, lens, drafts = (
-            state.host.new_tokens,
-            state.host.new_tokens_lens,
-            state.host.next_draft_tokens,
-        )
+        host = state.host
+        nt, lens, drafts = host.new_tokens, host.new_tokens_lens, host.next_draft_tokens
+        nt_s, lens_s, dr_s = nt.shape, lens.shape, drafts.shape
         rlen = getattr(state, "runtime_draft_len", self.draft_len)
-        if not (
+        valid = (
             nt.dtype is lens.dtype is drafts.dtype is torch.int32
-            and nt.device.type == lens.device.type == drafts.device.type == "cpu"
-            and nt.dim() == 3
-            and lens.dim() == 1
-            and drafts.dim() == 2
+            and nt.device == lens.device == drafts.device == _CPU_DEVICE
+            and (len(nt_s), len(lens_s), len(dr_s)) == (3, 1, 2)
             and nt.is_contiguous()
             and lens.is_contiguous()
             and drafts.is_contiguous()
-            and nt.shape[2] == 1
-            and nt.shape[0] == self.max_accepted_path_len
-            and lens.shape[0] == nt.shape[1] == drafts.shape[0]
+            and nt_s[2] == 1
+            and nt_s[0] == self.max_accepted_path_len > 0
+            and lens_s[0] == nt_s[1] == dr_s[0] > 0
             and type(rlen) is int
             and rlen >= 0
-        ):
-            spec_host.log_declined(
-                "fused_update", "host snapshot is not contiguous int32 [path, slots, 1]"
-            )
+        )
+        if not valid:
+            spec_host.log_declined("fused_update", "host snapshot is not contiguous int32")
             return False
+        p1 = (state.requests, nt.data_ptr(), lens.data_ptr(), drafts.data_ptr(), nt_s[1], nt_s[0])
+        p2 = (dr_s[1], rlen, state.draft_lens, self.max_seq_len, self.max_accepted_path_len)
         done, reason = mod.fused_update(
-            state.requests,
-            nt.data_ptr(),
-            lens.data_ptr(),
-            drafts.data_ptr(),
-            nt.shape[1],
-            nt.shape[0],
-            drafts.shape[1],
-            rlen,
-            state.draft_lens,
-            self.max_seq_len,
-            self.max_accepted_path_len,
-            LlmRequestState.GENERATION_COMPLETE,
-            FinishReason.END_ID,
-            FinishReason.LENGTH,
-            _add_tokens_with_stop_words,
-            DEFAULT_BEAM_IDX,
+            *p1, *p2, *_UPDATE_CONSTS, _add_tokens_with_stop_words, DEFAULT_BEAM_IDX
         )
         if not done:
             spec_host.log_declined("fused_update", reason)
@@ -935,7 +924,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             try:
                 scanned = scan_mod.scan_sample2(
                     sampling_requests,
-                    check_verify_len=(o_verify_lens is None and not native_uniform),
+                    check_verify_len=(o_verify_lens is None and native_uniform is False),
                 )
             except AttributeError:
                 scanned = None

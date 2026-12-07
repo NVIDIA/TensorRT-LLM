@@ -15826,7 +15826,6 @@ class PyExecutor:
         slow_indices: Optional[List[int]] = None
         filt_mod = (spec_host.get(spec_host.SPEC_HOST_FILTER_RESPONSES_ENV_VAR)
                     if (not check_preemption and not perf_metrics_enabled
-                        and getattr(self, "guided_decoder", None) is None
                         and type(iter_active_requests) is list
                         and len(iter_active_requests) >= 4) else None)
         if filt_mod is not None:
@@ -15841,15 +15840,18 @@ class PyExecutor:
                     getattr(self, "stream_interval", 1),
                     getattr(self, "first_content_emit_iters", 1),
                 ))
-            for request in fast_requests:
-                publish_execution_metadata(request)
-            if not slow_indices:
-                new_active_requests = list(iter_active_requests)
-                iter_active_requests = []
+            if not fast_requests:
+                slow_indices = None
             else:
-                iter_active_requests = [
-                    iter_active_requests[idx] for idx in slow_indices
-                ]
+                for request in fast_requests:
+                    publish_execution_metadata(request)
+                if not slow_indices:
+                    new_active_requests = list(iter_active_requests)
+                    iter_active_requests = []
+                else:
+                    iter_active_requests = [
+                        iter_active_requests[idx] for idx in slow_indices
+                    ]
 
         for request in iter_active_requests:
             req_id = request.py_request_id
