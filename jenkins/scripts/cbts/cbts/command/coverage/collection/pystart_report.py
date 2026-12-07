@@ -61,7 +61,9 @@ def _collect_defs(node: ast.AST, prefix: str, rel: str, funcs: set[tuple[str, st
 def enumerate_defs(source_root: str) -> tuple[set[str], set[tuple[str, str]]]:
     """Return (coverable_files, funcs) for the coverage-rate denominator, matching what the tracker records."""
     funcs: set[tuple[str, str]] = set()
-    patterns = read_source_config().get("run", "include", fallback="").split()
+    config = read_source_config()
+    patterns = config.get("run", "include", fallback="").split()
+    omitted = config.get("run", "omit", fallback="").split()
     source_root = os.path.realpath(source_root)
     repository_root = source_root
     if os.path.basename(repository_root) == "tensorrt_llm":
@@ -74,11 +76,21 @@ def enumerate_defs(source_root: str) -> tuple[set[str], set[tuple[str, str]]]:
     for dirpath, dirs, names in os.walk(source_root):
         if dirpath == repository_root and prune_top_level:
             dirs[:] = [name for name in dirs if name in top_levels]
+        dirs[:] = [
+            name
+            for name in dirs
+            if not any(
+                fnmatchcase(os.path.relpath(os.path.join(dirpath, name), repository_root) + "/", p)
+                for p in omitted
+            )
+        ]
         for nm in names:
             if not nm.endswith(".py"):
                 continue
             full = os.path.join(dirpath, nm)
             rel = canon(os.path.abspath(full), repository_root)
+            if any(fnmatchcase(rel, pattern) for pattern in omitted):
+                continue
             if patterns and not any(fnmatchcase(rel, pattern) for pattern in patterns):
                 continue
             try:

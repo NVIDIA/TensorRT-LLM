@@ -72,20 +72,24 @@ def test_canonicalize_without_repository_root(
         ("conftest.py", True),
         ("tests/conftest.py", True),
         ("tests/unittest/a/conftest.py", True),
-        ("tests/unittest/a/test_x.py", False),
-        ("jenkins/scripts/x.py", False),
+        ("tests/unittest/a/test_x.py", True),
+        ("jenkins/scripts/x.py", True),
+        ("tests/integration/defs/common.py", True),
+        ("3rdparty/x.py", False),
+        (".venv/lib/site-packages/other/x.py", False),
         ("examples/data.json", False),
     ],
 )
 def test_tracker_uses_configured_include_patterns(
     tmp_path: Path, path: str, included: bool
 ) -> None:
-    """Include globs cross directory separators without including ordinary tests."""
+    """Include globs cross directory separators and omit dependency trees."""
     tracker = PyStartTracker(
         [str(tmp_path)],
         str(tmp_path),
         repository_root=str(tmp_path),
         include=read_source_config().get("run", "include").split(),
+        omit=read_source_config().get("run", "omit").split(),
     )
     assert tracker._in_source(str(tmp_path / path)) is included
 
@@ -211,8 +215,9 @@ def test_report_scope_and_directory_pruning(
         "conftest.py",
         "tests/conftest.py",
         "tests/unittest/a/conftest.py",
+        "tests/unittest/test_x.py",
     }
-    excluded = {".git/x.py", "cpp/build/x.py", "3rdparty/x.py", "tests/unittest/test_x.py"}
+    excluded = {".git/x.py", "cpp/build/x.py", "3rdparty/x.py"}
     for relative in included | excluded:
         path = checkout / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -236,7 +241,7 @@ def test_report_scope_and_directory_pruning(
     files, definitions = pystart_report.enumerate_defs(str(source_root))
     assert files == included
     assert definitions == {(path, "run") for path in included}
-    assert not visited.intersection({".git", "cpp", "cpp/build", "3rdparty"})
+    assert not visited.intersection({".git", "cpp/build", "3rdparty"})
 
 
 @pytest.mark.parametrize("pattern", ["tools/*.py", "*.py"])
