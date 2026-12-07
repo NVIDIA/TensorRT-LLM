@@ -175,6 +175,12 @@ def run(
     device = activation.device
     placeholder = _placeholder(device)
     if mode == "qkv":
+        # The QKV epilogue splits N into Q, K and V planes of heads x 128 columns each.
+        if columns % 384:
+            raise ValueError(
+                "FLUX 3 NVFP4 qkv mode needs N to be a multiple of 384 (3 planes of heads x 128), "
+                f"got N={columns}"
+            )
         missing = [
             name
             for name, value in (

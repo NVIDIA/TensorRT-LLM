@@ -162,6 +162,24 @@ def test_flux3_sm120_nvfp4_epilogue(mode, shape):
     assert_parity(actual, expected, relative_l2=1e-2, cosine=0.9999)
 
 
+@requires_sm120
+def test_flux3_sm120_qkv_rejects_widths_that_are_not_three_planes():
+    """N=512 passes the 128 alignment check, but QKV needs N = 3 planes of heads x 128."""
+    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.sm120 import flux3_sm120_nvfp4
+
+    rows, columns, reduction = 128, 512, 256
+    activation = torch.zeros((rows, reduction // 2), device="cuda", dtype=torch.uint8)
+    weight = torch.zeros((columns, reduction // 2), device="cuda", dtype=torch.uint8)
+    activation_scale = torch.zeros(
+        nvfp4_scale_bytes(rows, reduction), device="cuda", dtype=torch.uint8
+    )
+    weight_scale = torch.zeros(
+        nvfp4_scale_bytes(columns, reduction), device="cuda", dtype=torch.uint8
+    )
+    with pytest.raises(ValueError, match="multiple of 384"):
+        flux3_sm120_nvfp4.run("qkv", activation, weight, activation_scale, weight_scale)
+
+
 @pytest.mark.cpu_only
 def test_packed_reference_rounds_ties_to_even():
     """Midpoints between E2M1 levels take the even code, as cvt.rn does; past 6 saturates."""
