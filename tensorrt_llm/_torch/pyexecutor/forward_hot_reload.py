@@ -461,19 +461,19 @@ class DecoderAdapter:
             return _state_module().forward_state_owners(self.core, exclude=exclude)
 
     def _check_speculation(self):
-        # One-engine speculation whose drafter is embedded in the target and
-        # whose spec worker owns a drained-state reset hook
-        # (``reset_forward_hot_reload_state``; e.g. DSpark's DSv4DSparkWorker).
-        # The worker sits outside the swapped core. Any separate drafter
-        # engine, draft KV pool or spec resource manager is still refused by
-        # the generic checks.
+        # One-engine speculation drafted inside the target (embedded DSpark or
+        # one-engine DFlash/DFlash2) whose spec worker owns a drained-state
+        # reset hook (``reset_forward_hot_reload_state``; e.g. DSv4DSparkWorker,
+        # DFlashWorker / K31DFlashWorker). The worker sits outside the swapped
+        # core. Any separate drafter engine, draft KV pool or spec resource
+        # manager is still refused by the generic checks.
         for config in (
             getattr(self.engine, "spec_config", None),
             getattr(self.executor.llm_args, "speculative_config", None),
         ):
             if config is None:
                 continue
-            if getattr(config, "draft_is_embedded_in_target", False) is not True:
+            if not _is_target_drafted_spec_config(config):
                 raise ValueError(
                     "Forward hot reload supports only speculation drafted inside the target"
                 )
@@ -1052,6 +1052,18 @@ class WorkerReloadControl:
                     self._safe_point_completed_at = time.monotonic()
                     pending[1].set()
                     self._wait_cond.notify_all()
+
+
+def _is_target_drafted_spec_config(config: Any) -> bool:
+    """Whether speculation drafts inside the target model (embedded DSpark or one-engine DFlash)."""
+    if getattr(config, "draft_is_embedded_in_target", False) is True:
+        return True
+    mode = getattr(config, "spec_dec_mode", None)
+    is_dflash = getattr(mode, "is_dflash", None)
+    use_one_engine = getattr(mode, "use_one_engine", None)
+    return bool(
+        callable(is_dflash) and is_dflash() and callable(use_one_engine) and use_one_engine()
+    )
 
 
 def _metric(metrics: dict[str, Any] | None, name: str) -> Any:

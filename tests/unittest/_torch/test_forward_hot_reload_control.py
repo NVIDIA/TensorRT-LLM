@@ -785,6 +785,102 @@ class AdapterTests(unittest.TestCase):
             control.DecoderAdapter(executor).check_supported()
         self.assertEqual(EVENTS, [])
 
+    def test_one_engine_dflash_and_wrapper_properties_supported(self):
+        """One-engine DFlash (without draft_is_embedded_in_target) and VLM-wrapped cores work."""
+        dflash_cfg = SimpleNamespace(
+            spec_dec_mode=SimpleNamespace(is_dflash=lambda: True, use_one_engine=lambda: True)
+        )
+        executor = make_executor()
+        executor.model_engine.spec_config = dflash_cfg
+        executor.llm_args.speculative_config = dflash_cfg
+        with patch.dict(os.environ, {}, clear=True):
+            control.DecoderAdapter(executor).check_supported()
+
+        # VLM-style outer wrapper forwarding model & spec_worker as properties (as in K31VLWrapper).
+        core = Core()
+        spec_worker = SimpleNamespace(
+            reset_forward_hot_reload_state=lambda: EVENTS.append("dflash-reset")
+        )
+
+        class WrappedModel:
+            def __init__(self):
+                self.llm = SimpleNamespace(model=core, spec_worker=spec_worker)
+
+            @property
+            def model(self):
+                return self.llm.model
+
+            @property
+            def spec_worker(self):
+                return self.llm.spec_worker
+
+        executor.model_engine.model = WrappedModel()
+        with patch.dict(os.environ, TLLM_FORWARD_HOT_RELOAD_STATELESS="1", clear=True):
+            adapter = control.DecoderAdapter(executor)
+            adapter.check_supported()
+            self.assertIs(adapter.core, core)
+            with patch.dict(sys.modules, torch=FAKE_TORCH):
+                adapter.reset_state()
+                adapter.reset_captured_state()
+        self.assertEqual(
+            EVENTS,
+            [
+                "sync",
+                "inference>",
+                "prefix",
+                "recurrent-reset",
+                "dflash-reset",
+                "<inference",
+                "sync",
+                "sync",
+                "inference>",
+                "recurrent-reset",
+                "dflash-reset",
+                "<inference",
+                "sync",
+            ],
+        )
+
+        # Non-one-engine DFlash, non-DFlash non-embedded spec, missing worker hook, or a
+        # separate draft KV manager are still refused.
+        refused = [
+            (
+                SimpleNamespace(
+                    spec_dec_mode=SimpleNamespace(
+                        is_dflash=lambda: True, use_one_engine=lambda: False
+                    )
+                ),
+                spec_worker,
+                None,
+                "drafted inside",
+            ),
+            (
+                SimpleNamespace(
+                    spec_dec_mode=SimpleNamespace(
+                        is_dflash=lambda: False, use_one_engine=lambda: True
+                    )
+                ),
+                spec_worker,
+                None,
+                "drafted inside",
+            ),
+            (dflash_cfg, object(), None, "spec worker"),
+            (dflash_cfg, spec_worker, object(), "DRAFT_KV_CACHE_MANAGER"),
+        ]
+        for cfg, worker, draft_kv, message in refused:
+            with (
+                self.subTest(message),
+                patch.dict(os.environ, TLLM_FORWARD_HOT_RELOAD_STATELESS="1", clear=True),
+            ):
+                ex = make_executor()
+                ex.model_engine.model.model.owners = []
+                ex.model_engine.spec_config = cfg
+                ex.llm_args.speculative_config = cfg
+                ex.model_engine.model.spec_worker = worker
+                ex.resource_manager.resource_managers["DRAFT_KV_CACHE_MANAGER"] = draft_kv
+                with self.assertRaisesRegex(ValueError, message):
+                    control.DecoderAdapter(ex).check_supported()
+
     def test_unsupported_configurations_are_refused_before_mutation(self):
         class ForgotReset(state.ResettableForwardState):
             pass

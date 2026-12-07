@@ -232,6 +232,12 @@ class DFlash2ProposalStore:
     def invalidate(self, slot_ids: torch.Tensor) -> None:
         self.tokens[slot_ids] = -1
 
+    def reset_forward_hot_reload_state(self) -> None:
+        """Invalidate all proposal rows in place without reallocating captured buffers."""
+        self.candidate_ids.zero_()
+        self.q.zero_()
+        self.tokens.fill_(-1)
+
     def load(
         self, slot_ids: torch.Tensor, draft_tokens: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -308,6 +314,16 @@ def dflash2_proposal_store(worker, spec_metadata) -> DFlash2ProposalStore:
         f"{rows} proposal slots"
     )
     return store
+
+
+def reset_dflash2_sampling_state(worker) -> None:
+    """Clear DFlash2 proposal store and arrived-request tracking on ``worker`` in place."""
+    store = getattr(worker, "_dflash2_proposals", None)
+    if store is not None:
+        store.reset_forward_hot_reload_state()
+    known = getattr(worker, "_dflash2_proposal_requests", None)
+    if known is not None:
+        known.clear()
 
 
 def dflash2_arrived_generation_rows(

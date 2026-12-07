@@ -377,6 +377,23 @@ class KimiK3DSAHybridCacheManager(K31HybridCacheManager):
         return self._unique_primary_pool
 
     @override
+    def reset_forward_hot_reload_state(self) -> None:
+        """Clear KDA/draft state and zero DSA indexer K-cache pools in place."""
+        super().reset_forward_hot_reload_state()
+        covered_end = 0
+        for buf in sorted(
+            self.indexer_k_cache_pool_per_layer.values(),
+            key=lambda t: (t.data_ptr(), -t.nbytes),
+        ):
+            contiguous = buf.is_contiguous()
+            end = buf.data_ptr() + buf.nbytes
+            if contiguous and end <= covered_end:
+                continue
+            buf.zero_()
+            if contiguous:
+                covered_end = max(covered_end, end)
+
+    @override
     def shutdown(self) -> None:
         self.indexer_k_cache_pool_per_layer = {}
         self._unique_primary_pool = None

@@ -239,6 +239,12 @@ class K31HybridCacheManager(UnifiedDraftCacheMixin, _EngineKimiK3HybridCacheMana
         )
         self._gates_gen_init_admission = not self._has_cp_helix
 
+    @override
+    def reset_forward_hot_reload_state(self) -> None:
+        """Clear transient gen-init admission state alongside recurrent and draft caches."""
+        self._gen_init_pass = None
+        super().reset_forward_hot_reload_state()
+
     @classmethod
     @override
     def accepts_appended_draft_layers(cls) -> bool:

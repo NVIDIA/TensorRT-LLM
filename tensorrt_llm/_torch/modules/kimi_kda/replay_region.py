@@ -227,6 +227,20 @@ class KDAReplayRegion:
         self._initialized_requests.discard(request_id)
         self._last_index_key = None
 
+    def reset_forward_hot_reload_state(self, active_request_ids=()) -> None:
+        """Clear replay slot tracking and index buffers in place without moving captured storage."""
+        self._last_index_key = None
+        active = set(active_request_ids)
+        for request_id in list(self._request_indices):
+            if request_id not in active:
+                self._request_indices.pop(request_id, None)
+        self._initialized_requests.intersection_update(active)
+        if self._host_indices is not None:
+            self._host_indices.zero_()
+        if self._indices is not None:
+            self._indices.tensor.zero_()
+            self._indices.invalidate()
+
     def shutdown(self) -> None:
         self._indices = None
         self._host_indices = None
