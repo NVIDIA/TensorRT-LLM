@@ -3705,3 +3705,70 @@ def test_hf_draft_loader_without_target_body_keeps_existing_weight_path(monkeypa
     loader._load_weights_impl(weights)
     forwarded.assert_called_once_with(weights, skip_modules=[])
     assert loader.census is None
+
+
+@pytest.mark.cpu_only
+def test_deepseek_v41_partial_loading_skips_missing_modules_and_keeps_unexpected_audit(
+    monkeypatch,
+):
+    """allow_partial_loading=True updates only supplied modules, resets Engram cache, and still rejects unexpected keys."""
+    from tensorrt_llm._torch.models.checkpoints import model_hooks
+
+    class _FakeNorm(nn.Module):
+        def __init__(self, init_val: float):
+            super().__init__()
+            self.weight = nn.Parameter(torch.full((4,), init_val, dtype=torch.bfloat16))
+
+    class _FakeEngram(v41.DeepseekV41Engram):
+        def __init__(self):
+            nn.Module.__init__(self)
+            self._gate_norm_product = torch.ones(4)
+
+    class _FakeModel(v41.DeepseekV41ForCausalLM):
+        def __init__(self):
+            nn.Module.__init__(self)
+            self.config = SimpleNamespace(
+                num_hidden_layers=2,
+                kv_lora_rank=448,
+                num_nextn_predict_layers=0,
+            )
+            self.model_config = SimpleNamespace(
+                pretrained_config=self.config,
+                mapping=SimpleNamespace(
+                    tp_size=1, tp_rank=0, cp_size=1, cp_rank=0, enable_attention_dp=False
+                ),
+            )
+            self.model = nn.Module()
+            self.model.norm = _FakeNorm(0.0)
+            self.model.untouched = _FakeNorm(1.0)
+            self.model.engram = _FakeEngram()
+
+    model = _FakeModel()
+    weights = {"model.norm.weight": torch.full((4,), 2.5, dtype=torch.bfloat16)}
+    model_hooks.call_load_weights(model.load_weights, weights, None, allow_partial_loading=True)
+
+    assert torch.equal(model.model.norm.weight.data, torch.full((4,), 2.5, dtype=torch.bfloat16))
+    assert torch.equal(
+        model.model.untouched.weight.data, torch.full((4,), 1.0, dtype=torch.bfloat16)
+    )
+    assert model.model.engram._gate_norm_product is None
+
+    # assert_load_complete(allow_partial_loading=True) permits unfed params but still rejects unexpected keys.
+    loader = v41.DeepseekV41WeightLoader(model)
+    loader._forwarded = SimpleNamespace(
+        all_keys={"model.norm.weight"},
+        forwarded_keys={"model.norm.weight"},
+        synthesized_keys=set(),
+    )
+    monkeypatch.setattr(
+        v41, "_v41_load_coverage", lambda *args, **kwargs: ([], ["model.untouched.weight"])
+    )
+    loader.assert_load_complete(allow_partial_loading=True)
+
+    monkeypatch.setattr(
+        v41,
+        "_v41_load_coverage",
+        lambda *args, **kwargs: (["model.typo.weight"], ["model.untouched.weight"]),
+    )
+    with pytest.raises(ValueError, match="no module would load"):
+        loader.assert_load_complete(allow_partial_loading=True)
