@@ -992,13 +992,15 @@ class ModelEngine:
             self.llm_args, self.spec_config, self.mapping
         ):
             return
-        # A modeling_v2 target was resolved for eager prefill steps.
+        # A modeling_v2 target was resolved for eager prefill steps, and the checkpoint can turn
+        # on sparse attention that the arguments leave unset.
         model_config = getattr(self.model, "model_config", None)
         if (
             not isinstance(self.model, DecoderModelForCausalLM)
             or isinstance(self.model, MultimodalModelMixin)
             or isinstance(self.input_processor, BaseMultimodalInputProcessor)
             or getattr(model_config, "modeling_v2_target", None) is not None
+            or getattr(model_config, "sparse_attention_config", None) is not None
         ):
             return
         requested_args = self.llm_args
