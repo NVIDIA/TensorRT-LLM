@@ -64,8 +64,18 @@ def nonblocking_compile_enabled() -> bool:
 
 
 def _switch_interval_s() -> Optional[float]:
+    """Switch interval for the worker in seconds, or None to leave it unchanged."""
     value = os.environ.get(SWITCH_INTERVAL_ENV)
-    us = _DEFAULT_SWITCH_INTERVAL_US if value is None else int(value)
+    us = _DEFAULT_SWITCH_INTERVAL_US
+    if value is not None:
+        try:
+            us = int(value)
+        except ValueError:
+            logger.warning_once(
+                f"{SWITCH_INTERVAL_ENV}={value!r} is not an integer, "
+                f"using {_DEFAULT_SWITCH_INTERVAL_US}",
+                key=SWITCH_INTERVAL_ENV,
+            )
     return us * 1e-6 if us > 0 else None
 
 
@@ -88,10 +98,40 @@ def _spec(x: Any) -> Hashable:
             shape = tuple(shape)
         else:
             shape = tuple(x.shape)
-        return (x.dtype, x.device, shape, x.is_contiguous(), x.requires_grad, x.is_inference())
+        # Dynamo guards on the strides of a non-contiguous tensor.
+        layout = x.is_contiguous() or tuple(x.stride())
+        return (x.dtype, x.device, shape, layout, x.requires_grad, x.is_inference())
     if x is None or isinstance(x, (bool, int, float, str)):
         return (type(x), x)
     return type(x)
+
+
+def _alias_pattern(values: tuple) -> Optional[tuple]:
+    """Which tensor arguments are the same object, or None if none are.
+
+    Each tensor argument maps to the index of the first tensor argument it is identical to.
+    Dynamo guards on such repeats.
+    """
+    ids = [id(v) for v in values if isinstance(v, torch.Tensor)]
+    if len(set(ids)) == len(ids):
+        return None
+    first: dict[int, int] = {}
+    return tuple(first.setdefault(i, n) for n, i in enumerate(ids))
+
+
+def _clone_strided(x: torch.Tensor) -> torch.Tensor:
+    """Clone ``x`` with its strides, including those of views with gaps such as ``a[:, 0]``."""
+    if x.is_contiguous():
+        return x.clone()
+    # Expanded dims (stride 0) are cloned at size 1 and expanded again.
+    base = x
+    for dim in range(x.dim()):
+        if x.stride(dim) == 0 and x.size(dim) > 1:
+            base = base.narrow(dim, 0, 1)
+    clone = torch.empty_strided(base.shape, base.stride(), dtype=x.dtype, device=x.device)
+    # With equal strides, elements that share memory in ``clone`` also share it in ``base``.
+    clone.copy_(base)
+    return clone if base is x else clone.expand(x.shape)
 
 
 def _clone_arg(x: Any) -> Any:
@@ -100,7 +140,7 @@ def _clone_arg(x: Any) -> Any:
     # Cloning a normal tensor under inference mode gives an inference tensor, and the graph
     # compiled for that would not match the real call.
     with torch.inference_mode(x.is_inference()):
-        clone = x.clone()
+        clone = _clone_strided(x)
     for attr in _DYNAMO_MARK_ATTRS:
         value = getattr(x, attr, None)
         if value is not None:
@@ -134,12 +174,12 @@ class _CompileWorker:
         while True:
             job = self._queue.get()
             previous_interval = sys.getswitchinterval()
-            interval = _switch_interval_s()
-            if interval is not None:
-                sys.setswitchinterval(interval)
             error: Optional[Exception] = None
             start = time.perf_counter()
             try:
+                interval = _switch_interval_s()
+                if interval is not None:
+                    sys.setswitchinterval(interval)
                 self._compile(job)
             except Exception as e:
                 # Reported to the owner; its next call compiles on the caller thread and raises.
@@ -147,8 +187,9 @@ class _CompileWorker:
             finally:
                 sys.setswitchinterval(previous_interval)
             job.owner._on_compiled(job.key, error, time.perf_counter() - start)
-            # Free the clones before waiting for the next job.
-            del job
+            # Free the clones before waiting for the next job. The traceback of ``error`` holds
+            # the frames that reference them.
+            del job, error
 
     def _compile(self, job: _CompileJob) -> None:
         with torch.inference_mode(job.inference_mode), torch.set_grad_enabled(job.grad_enabled):
@@ -159,10 +200,15 @@ class _CompileWorker:
             if stream is None:
                 stream = torch.cuda.Stream(device=job.device)
                 self._streams[job.device] = stream
-            with torch.cuda.stream(stream):
-                stream.wait_event(job.inputs_ready)
-                job.owner._compiled(*job.args, **job.kwargs)
-            stream.synchronize()
+            try:
+                with torch.cuda.stream(stream):
+                    stream.wait_event(job.inputs_ready)
+                    job.owner._compiled(*job.args, **job.kwargs)
+            finally:
+                # The clones were allocated on the caller's stream. Their memory must not go back
+                # to the allocator while kernels on this stream may still read it, also when the
+                # compile raised after launching some.
+                stream.synchronize()
 
 
 _worker: Optional[_CompileWorker] = None
@@ -197,6 +243,7 @@ class _NonBlockingCompiledFunction:
         key = (
             tuple(map(_spec, args)),
             tuple(sorted((k, _spec(v)) for k, v in kwargs.items())) if kwargs else (),
+            _alias_pattern((*args, *kwargs.values())),
             torch.is_grad_enabled(),
             torch.is_inference_mode_enabled(),
         )
@@ -207,7 +254,14 @@ class _NonBlockingCompiledFunction:
             if submit:
                 self._pending.add(key)
         if submit:
-            self._submit(key, args, kwargs)
+            try:
+                self._submit(key, args, kwargs)
+            except BaseException:
+                # Nothing was queued; let a later call submit this specialization again.
+                with self._lock:
+                    self._pending.discard(key)
+                    self._lock.notify_all()
+                raise
         return self._eager(*args, **kwargs)
 
     def wait_for_compiles(self, timeout: Optional[float] = None) -> bool:
@@ -216,8 +270,18 @@ class _NonBlockingCompiledFunction:
             return self._lock.wait_for(lambda: not self._pending, timeout)
 
     def _submit(self, key: Hashable, args: tuple, kwargs: dict) -> None:
-        clones = tuple(_clone_arg(a) for a in args)
-        kwarg_clones = {k: _clone_arg(v) for k, v in kwargs.items()}
+        # A tensor passed more than once gets one clone, so the repeat is kept.
+        memo: dict[int, Any] = {}
+
+        def clone(x: Any) -> Any:
+            if not isinstance(x, torch.Tensor):
+                return x
+            if id(x) not in memo:
+                memo[id(x)] = _clone_arg(x)
+            return memo[id(x)]
+
+        clones = tuple(map(clone, args))
+        kwarg_clones = {k: clone(v) for k, v in kwargs.items()}
         device = next(
             (
                 t.device
