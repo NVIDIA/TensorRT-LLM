@@ -258,6 +258,34 @@ def _json_bool(raw: Dict[str, Any], name: str, default: bool, path: str) -> bool
     return value
 
 
+def _json_int(
+    raw: Dict[str, Any], name: str, default: Optional[int], path: str, *, optional: bool = False
+) -> Optional[int]:
+    """A JSON integer setting, refusing anything else.
+
+    `int(true)` is 1 and `int(2.7)` is 2, so coercing would silently turn
+    `soft_pin_ttl_ms: true` into a 1 ms TTL. A missing or null optional
+    setting stays None.
+    """
+    value = raw.get(name, default)
+    if value is None and optional:
+        return None
+    # `bool` is a subclass of `int`, so test the exact type.
+    if type(value) is not int:
+        raise ValueError(f"{name}={value!r} in {path} must be a JSON integer")
+    return value
+
+
+def _json_number(raw: Dict[str, Any], name: str, path: str) -> Optional[float]:
+    """An optional JSON number setting (integer or float, never a boolean)."""
+    value = raw.get(name)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name}={value!r} in {path} must be a JSON number")
+    return float(value)
+
+
 def pool_config(llm_args: "TorchLlmArgs") -> Optional["MooncakeStoreConfig"]:
     """The `mooncake_store` block of `llm_args`, if the deployment set one.
 
@@ -421,14 +449,10 @@ class MooncakeStoreConnectorConfig:
                 raw.get("staging_buffer_bytes", DEFAULT_STAGING_BUFFER_BYTES), strict_units=True
             ),
             async_load=_json_bool(raw, "async_load", False, path),
-            async_load_workers=int(raw.get("async_load_workers", 1)),
-            soft_pin_ttl_ms=(
-                int(raw["soft_pin_ttl_ms"]) if raw.get("soft_pin_ttl_ms") is not None else None
-            ),
+            async_load_workers=_json_int(raw, "async_load_workers", 1, path),
+            soft_pin_ttl_ms=_json_int(raw, "soft_pin_ttl_ms", None, path, optional=True),
             group_blocks=_json_bool(raw, "group_blocks", False, path),
-            stats_interval=(
-                float(raw["stats_interval"]) if raw.get("stats_interval") is not None else None
-            ),
+            stats_interval=_json_number(raw, "stats_interval", path),
         )
 
     @staticmethod

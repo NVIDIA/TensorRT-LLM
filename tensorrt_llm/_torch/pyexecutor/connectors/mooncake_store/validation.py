@@ -208,6 +208,28 @@ def _available_host_memory() -> Optional[int]:
         return None
 
 
+def _node_available_memory(ranks_on_node: int) -> Optional[int]:
+    """One available-memory figure every rank of this server on the node agrees on.
+
+    Each rank reads the kernel's figure, then the local ranks take the smallest.
+    The exchange is a collective, so no rank leaves it, and so none mounts its
+    segment or pins staging, before every rank has read: a rank that read after
+    a peer mounted would otherwise count that segment twice and refuse a
+    deployment its peers accept. `HfWeightLoader._get_local_available_host_memory`
+    agrees on its reading the same way. A rank that cannot read makes every rank
+    skip the check, as one rank alone would.
+    """
+    reading = _available_host_memory()
+    if ranks_on_node <= 1:
+        return reading
+    from mpi4py import MPI
+
+    from tensorrt_llm._utils import local_mpi_comm
+
+    agreed = local_mpi_comm().allreduce(-1 if reading is None else reading, op=MPI.MIN)
+    return None if agreed < 0 else agreed
+
+
 def validate_node_budget(
     config: "MooncakeStoreConnectorConfig",
     *,
@@ -227,7 +249,8 @@ def validate_node_budget(
         ranks_on_node: Ranks of this server sharing this physical node.
             Defaults to the local MPI communicator's size.
         available_bytes: Host memory to measure against. Defaults to the
-            kernel's own figure.
+            smallest figure the local ranks read before any of them mounts or
+            pins (a collective over the local ranks; see `_node_available_memory`).
 
     Returns:
         The available host memory this decision used, taken before this
@@ -256,7 +279,7 @@ def validate_node_budget(
         return None
 
     if available_bytes is None:
-        available_bytes = _available_host_memory()
+        available_bytes = _node_available_memory(ranks_on_node)
     if available_bytes is None:
         logger.warning(
             "mooncake-store: cannot read this node's available memory, so the "

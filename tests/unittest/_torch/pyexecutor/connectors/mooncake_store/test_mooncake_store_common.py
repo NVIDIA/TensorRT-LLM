@@ -659,13 +659,35 @@ def test_config_rejects_a_soft_pin_ttl_that_is_not_positive(store_config, ttl):
         resolve_config()
 
 
-@pytest.mark.parametrize("name", ["group_blocks", "stage_through_host"])
+@pytest.mark.parametrize("name", ["group_blocks", "stage_through_host", "async_load"])
 @pytest.mark.parametrize("value", ["yes", "false", 1])
 def test_config_boolean_settings_must_be_json_booleans(store_config, name, value):
     """`bool("false")` is True, so anything but a JSON boolean is refused."""
     set_pool_setting(store_config, **{name: value})
     with pytest.raises(ValueError, match=name):
         resolve_config()
+
+
+@pytest.mark.parametrize("name", ["async_load_workers", "soft_pin_ttl_ms"])
+@pytest.mark.parametrize("value", [True, 2.7, "2"])
+def test_config_integer_settings_must_be_json_integers(store_config, name, value):
+    """`int(true)` is 1 and `int(2.7)` is 2, so anything but a JSON integer is refused."""
+    set_pool_setting(store_config, **{name: value})
+    with pytest.raises(ValueError, match=name):
+        resolve_config()
+
+
+@pytest.mark.parametrize("value", [True, "30"])
+def test_config_stats_interval_must_be_a_json_number(store_config, value):
+    set_pool_setting(store_config, stats_interval=value)
+    with pytest.raises(ValueError, match="stats_interval"):
+        resolve_config()
+
+
+def test_config_numeric_settings_accept_json_numbers(store_config):
+    set_pool_setting(store_config, async_load_workers=2, soft_pin_ttl_ms=5, stats_interval=0.5)
+    config = resolve_config()
+    assert (config.async_load_workers, config.soft_pin_ttl_ms, config.stats_interval) == (2, 5, 0.5)
 
 
 def test_config_stats_interval_defaults_off_and_reads_the_json(store_config):
@@ -834,6 +856,77 @@ def test_validate_node_budget_returns_the_figure_it_measured():
     assert validate_node_budget(config, ranks_on_node=2, available_bytes=available) == available
     config.global_segment_size = 0
     assert validate_node_budget(config, ranks_on_node=2, available_bytes=available) is None
+
+
+class _MinLocalComm:
+    """A local communicator whose MIN allreduce folds in the other ranks' readings."""
+
+    def __init__(self, peer_readings):
+        self.peer_readings = peer_readings
+        self.calls = 0
+
+    def allreduce(self, value, op):
+        from mpi4py import MPI
+
+        assert op is MPI.MIN
+        self.calls += 1
+        return min([value, *self.peer_readings])
+
+
+@pytest.mark.parametrize(
+    "own, peers, expected",
+    [
+        # A peer read after another rank mounted: every rank uses the smallest figure.
+        (300, [200], 200),
+        # This rank read late: it still agrees with the rest.
+        (200, [300], 200),
+        # A rank that could not read makes every rank skip the check.
+        (300, [-1], None),
+        (None, [300], None),
+    ],
+    ids=["peer_lower", "own_lower", "peer_unknown", "own_unknown"],
+)
+def test_node_budget_decides_from_one_figure_per_node(monkeypatch, own, peers, expected):
+    """Every rank on a node decides from the same reading, taken before any mounts."""
+    import tensorrt_llm._utils as utils_module
+
+    comm = _MinLocalComm(peers)
+    monkeypatch.setattr(utils_module, "local_mpi_comm", lambda: comm)
+    monkeypatch.setattr(validation_module, "_available_host_memory", lambda: own)
+    assert validation_module._node_available_memory(2) == expected
+    assert comm.calls == 1
+
+
+def test_node_budget_on_a_single_rank_does_not_exchange(monkeypatch):
+    import tensorrt_llm._utils as utils_module
+
+    def no_comm():
+        raise AssertionError("a single rank must not join a collective")
+
+    monkeypatch.setattr(utils_module, "local_mpi_comm", no_comm)
+    monkeypatch.setattr(validation_module, "_available_host_memory", lambda: 123)
+    assert validation_module._node_available_memory(1) == 123
+
+
+def test_node_budget_uses_the_agreed_figure(monkeypatch):
+    """A rank whose own reading would pass still refuses when the node figure does not fit."""
+    gib = 1024**3
+    config = SimpleNamespace(
+        global_segment_size=gib,
+        stage_through_host=False,
+        role=SimpleNamespace(loads=True, saves=True),
+        staging_buffer_bytes=0,
+    )
+    monkeypatch.setattr(
+        validation_module,
+        "_node_available_memory",
+        lambda ranks: gib + NODE_BUDGET_RESERVE_BYTES,
+    )
+    monkeypatch.setattr(
+        validation_module, "_available_host_memory", lambda: 8 * gib + NODE_BUDGET_RESERVE_BYTES
+    )
+    with pytest.raises(ValueError):
+        validate_node_budget(config, ranks_on_node=2)
 
 
 def test_client_config_renders_the_async_and_staging_settings(tmp_path):

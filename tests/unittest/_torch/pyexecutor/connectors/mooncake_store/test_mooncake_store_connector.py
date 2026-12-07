@@ -1020,6 +1020,7 @@ def test_worker_load_skips_the_rest_of_a_failed_request_and_keeps_the_others(
     store_config, fake_store
 ):
     """Only the request that lost a page restarts; its later pages are not fetched."""
+    set_pool_setting(store_config, stats_interval=60)
     with make_worker(fake_store, layout=make_layout()) as worker:
         present, missing, later = (bytes([1]) * 16, bytes([2]) * 16, bytes([3]) * 16)
         for block_hash in (present, later):
@@ -1040,6 +1041,8 @@ def test_worker_load_skips_the_rest_of_a_failed_request_and_keeps_the_others(
         fetched = [key for keys, _addresses, _sizes in fake_store.get_calls for key in keys]
         assert worker._namespaces[0].key(present) in fetched
         assert worker._namespaces[0].key(later) not in fetched
+        # Two batches were planned, but the skipped one made no store call.
+        assert worker._load_stats.batches == 1
 
 
 def test_worker_load_counts_a_short_answer_as_every_page_failed(
@@ -2481,6 +2484,7 @@ def test_worker_async_load_announced_first_waits_for_the_pages(store_config, fak
 def test_worker_async_load_failure_is_handed_to_the_executor(store_config, fake_store):
     """A missing page still releases the parked request, marked for a restart."""
     enable_async_load(store_config)
+    set_pool_setting(store_config, stats_interval=60)
     with make_worker(fake_store, layout=make_layout()) as worker:
         present, missing, later = (bytes([1]) * 16, bytes([2]) * 16, bytes([3]) * 16)
         for block_hash in (present, later):
@@ -2505,9 +2509,13 @@ def test_worker_async_load_failure_is_handed_to_the_executor(store_config, fake_
         assert worker.take_failed_async_load_requests() == {8}
         # Cleared on return.
         assert worker.take_failed_async_load_requests() == set()
-        # The page after the missing one was not fetched: the request restarts.
+        # The pages up to the missing one were fetched in order, and the page
+        # after it was not: the request restarts.
+        namespace = worker._namespaces[0]
         fetched = [key for keys, _addresses, _sizes in fake_store.get_calls for key in keys]
-        assert worker._namespaces[0].key(later) not in fetched
+        assert fetched == [namespace.key(present), namespace.key(missing)]
+        # Three batches were planned; the stats count the two store calls made.
+        assert worker._load_stats.batches == 2
 
 
 def test_worker_async_load_with_nothing_to_load_completes_at_once(store_config, fake_store):

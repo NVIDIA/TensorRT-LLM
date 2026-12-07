@@ -1234,7 +1234,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 fence({entry.request_id for entry in loads})
 
         transfer_start = time.perf_counter() if phases is not None else 0.0
-        failed_requests, num_failed_pages, first_failure, loaded_bytes = self._load_pages(
+        (
+            failed_requests,
+            num_failed_pages,
+            first_failure,
+            loaded_bytes,
+            store_calls,
+        ) = self._load_pages(
             keys,
             addresses,
             sizes,
@@ -1249,7 +1255,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             self._load_stats.record(
                 time.perf_counter() - transfer_start,
                 pages=total_pages,
-                batches=-(-len(keys) // self._batch_size),
+                batches=store_calls,
                 loaded_bytes=loaded_bytes,
                 phases=phases,
                 failed_pages=num_failed_pages,
@@ -1282,7 +1288,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         *,
         recover: bool,
         phases: Optional[Dict[str, List[float]]] = None,
-    ) -> Tuple[Set[int], int, Optional[str], int]:
+    ) -> Tuple[Set[int], int, Optional[str], int, int]:
         """Fetch pages batch by batch, scattering staged ones onto the device.
 
         Shared by the synchronous path (executor thread and stream) and the
@@ -1306,7 +1312,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
         Returns:
             The requests that lost a page, how many pages were lost, the first
-            missing key, and the bytes that landed.
+            missing key, the bytes that landed, and the store calls made. A batch
+            whose pages all belong to failed requests is skipped, so the calls
+            can be fewer than the planned batches.
 
         Raises:
             RuntimeError: On the first batch with a missing page when `recover`
@@ -1316,6 +1324,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         first_failure: Optional[str] = None
         num_failed_pages = 0
         loaded_bytes = 0
+        store_calls = 0
 
         for start in range(0, len(keys), batch_size):
             indices = [
@@ -1337,6 +1346,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 results = self._store.batch_get_into_multi_buffers(
                     batch_keys, target_addresses, target_sizes
                 )
+            store_calls += 1
             if len(results) != len(batch_keys):
                 # Which pages landed is unknowable, so none of them counts.
                 results = [-1] * len(batch_keys)
@@ -1375,7 +1385,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 # these pages, so the scatter has to complete before either.
                 with _timed_phase(phases, "sync"):
                     _sync_stream(handle)
-        return failed_requests, num_failed_pages, first_failure, loaded_bytes
+        return failed_requests, num_failed_pages, first_failure, loaded_bytes, store_calls
 
     # ---- asynchronous load path ----
 
@@ -1536,10 +1546,15 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             started_at = time.monotonic()
             with _timed_phase(phases, "resolve"):
                 keys, addresses, sizes, total_pages = self._resolve([transfers])
-            batches = -(-len(keys) // self._async_batch_size)
             # Recovered here whatever the rank: `get_finished` decides whether
             # a failed request is fatal.
-            failed_requests, num_failed_pages, first_failure, loaded_bytes = self._load_pages(
+            (
+                failed_requests,
+                num_failed_pages,
+                first_failure,
+                loaded_bytes,
+                batches,
+            ) = self._load_pages(
                 keys,
                 addresses,
                 sizes,
