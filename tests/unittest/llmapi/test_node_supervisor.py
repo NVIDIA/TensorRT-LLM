@@ -1309,6 +1309,8 @@ def fake_mpirun(tmp_path):
         (bin_dir / "prterun").symlink_to(shutil.which("bash"))
         mpirun = subprocess.Popen([str(bin_dir / "prterun"), "-c", "sleep 60; :", *arguments])
         started.append(mpirun)
+        # Popen returns during the exec, before the kernel publishes the new command line.
+        _until(lambda: Path(f"/proc/{mpirun.pid}/cmdline").read_bytes())
         return mpirun, f"prterun-{socket.gethostname()}-{mpirun.pid}@0.0;tcp4://127.0.0.1:1"
 
     yield start
