@@ -295,6 +295,20 @@ def _dg_only_bigfuse_widths(lagged: bool) -> tuple[int, ...]:
 #   tile_m:  FMA M-tile (only used for "fma" backend, 0 otherwise)
 #   bigfuse_bs: BigFuse block size {128, 256, 512}
 _FALLBACK_TACTIC = ("fma", 0, 0, 0)
+_PRE_MAPPING_DETERMINISTIC_BIGFUSE_BS = 256
+
+
+def _force_mhc_deterministic() -> bool:
+    return (
+        os.getenv("FORCE_DETERMINISTIC", "0") == "1"
+        or os.getenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0") == "1"
+    )
+
+
+def _pre_mapping_deterministic_tactic(n_out: int) -> tuple[str, int, int, int]:
+    """Fixed single-split FMA + BigFuse-256 tactic with a single reduction order."""
+    tile_n = next((tn for tn in (6, 4, 2, 1) if n_out % tn == 0), 1)
+    return ("fma", tile_n, 1, _PRE_MAPPING_DETERMINISTIC_BIGFUSE_BS)
 
 
 class MhcPreMappingRunner(TunableRunner):
@@ -558,16 +572,21 @@ def mhc_pre_mapping_fused(
         sinkhorn_repeat=sinkhorn_repeat,
     )
 
-    tuner = AutoTuner.get()
-    _, best_tactic = tuner.choose_one(
-        "trtllm::mhc_pre_mapping",
-        [runner],
-        MhcPreMappingRunner.tuning_config,
-        [x, w_t, residual, hc_scale, hc_base],
-        norm_weight=norm_weight,
-        norm_eps=norm_eps,
-        pre_mix_ext=pre_mix_ext,
-    )
+    if _force_mhc_deterministic():
+        # Fixed single-split FMA + BigFuse-256 tactic: keeps one reduction order
+        # across token counts and ranks, bypassing timing-dependent autotuning.
+        best_tactic = _pre_mapping_deterministic_tactic(w_t.shape[0])
+    else:
+        tuner = AutoTuner.get()
+        _, best_tactic = tuner.choose_one(
+            "trtllm::mhc_pre_mapping",
+            [runner],
+            MhcPreMappingRunner.tuning_config,
+            [x, w_t, residual, hc_scale, hc_base],
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+            pre_mix_ext=pre_mix_ext,
+        )
 
     return runner(
         inputs=[x, w_t, residual, hc_scale, hc_base],
@@ -1411,10 +1430,7 @@ def mhc_fused_hc(
     """
     if skip_bf16 and not mxfp8:
         raise ValueError("mhc_fused_hc_cuda: skip_bf16=True requires mxfp8=True")
-    force_deterministic = (
-        os.getenv("FORCE_DETERMINISTIC", "0") == "1"
-        or os.getenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0") == "1"
-    )
+    force_deterministic = _force_mhc_deterministic()
     if (
         not force_deterministic
         and pre_mix_ext is not None
