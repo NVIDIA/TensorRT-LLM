@@ -1122,6 +1122,7 @@ def test_fused_blocks_compile_once(tmp_path, monkeypatch, variant):
             torch.compile(block, backend=counter)(hidden, rope, mod)
             if index == 0:
                 first = counter.frame_count
+    assert first > 0, "the first block did not compile"
     assert counter.frame_count == first
 
 
