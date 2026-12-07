@@ -1895,3 +1895,51 @@ def test_sparse_attention_breakable_graph_replays_live_rows_of_padded_batches(mo
                 graph_output[num_tokens:], torch.ones_like(graph_output[num_tokens:])
             )
     assert [rows.shape[0] for rows in layer.rows_seen] == [10, 7, 13, bucket]
+
+
+@pytest.mark.cpu_only
+def test_load_weights_allows_unquantized_bf16(monkeypatch) -> None:
+    """Unquantized BF16 checkpoints pass whole-model load_weights without rejection."""
+    from tensorrt_llm._torch.models.checkpoints.hf.glm5_next_weight_mapper import (
+        Glm5NextHfWeightMapper,
+    )
+
+    model = Glm5NextForCausalLM.__new__(Glm5NextForCausalLM)
+    model.quantized = False
+    model.schedule = SimpleNamespace(num_layers=1)
+    model.mtp_layers = []
+    model.model = SimpleNamespace(
+        layers=[SimpleNamespace(self_attn=None)],
+        embed_tokens=SimpleNamespace(),
+        norm=SimpleNamespace(),
+    )
+    model.lm_head = SimpleNamespace()
+
+    mapper = Glm5NextHfWeightMapper()
+    monkeypatch.setattr(
+        mapper,
+        "audit",
+        lambda keys: SimpleNamespace(
+            destinations={"model.embed_tokens.weight": "model.language_model.embed_tokens.weight"},
+            unresolved=set(),
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    filled = []
+    monkeypatch.setattr(
+        model,
+        "_fill_module",
+        lambda module, owner, prefix, entries, weights, device: filled.append(
+            (owner, list(entries))
+        ),
+    )
+
+    weights = {"model.language_model.embed_tokens.weight": torch.zeros(4, 4, dtype=torch.bfloat16)}
+    model.load_weights(weights, weight_mapper=mapper)
+
+    owners = {owner: entries for owner, entries in filled}
+    assert set(owners) == {0, "embed", "norm", "head"}
+    assert owners["embed"] == [
+        ("model.language_model.embed_tokens.weight", "model.embed_tokens.weight")
+    ]

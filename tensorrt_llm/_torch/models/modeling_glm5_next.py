@@ -663,13 +663,6 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
                 "glm5_next needs its registered Glm5NextHfWeightMapper; got "
                 f"{type(weight_mapper).__name__}"
             )
-        if not self.quantized:
-            raise ValueError(
-                "glm5_next whole-model loading requires a block-FP8 or NVFP4 build "
-                "(quantized=True). Dequantizing all 288 experts of 42 routed "
-                "layers to bf16 would double the resident model to ~656 GB and "
-                "exceed the supported loading footprint."
-            )
         # Decoder stack plus the aliased MTP draft layer(s), if any: owners
         # ``45..`` are the draft layers, placed from the checkpoint's own
         # ``layers.45.*`` keys instead of being allowlisted away.
