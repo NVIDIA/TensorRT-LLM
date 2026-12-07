@@ -107,6 +107,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     KVCacheEventManager,
     KVCacheIterationStatsDelta,
     LayerId,
+    MmItemContext,
     OutOfMemoryError,
     OutOfPagesError,
     PageIndexMode,
@@ -1735,12 +1736,13 @@ def _augment_tokens_with_prompt_embeds(
     prompt_embeds: "PromptEmbeds",
     chunk_start: int,
     rows: tuple[int, int],
-    memo: Optional[tuple[list[int], list[Optional[bytes]]]] = None,
+    memo: Optional[tuple[list[int], list[Optional[MmItemContext]]]] = None,
 ) -> list[TokenIdExt]:
     """Key the embedding positions of ``result`` (the prompt slice from ``chunk_start``).
 
     ``rows``: the ``[lo, hi)`` supplied rows inside that slice (``PromptEmbeds.chunk_rows``).
-    The placeholder id stays in the key because some models still read it.
+    The placeholder id stays in the key because some models still read it. ``prompt_embed``
+    marks the key as a row, so KV cache events do not report it as a multimodal item.
     ``memo``: the request's row positions and the keys computed so far, filled in place.
     """
     if memo is None:
@@ -1751,8 +1753,10 @@ def _augment_tokens_with_prompt_embeds(
         offset = positions[row] - chunk_start
         key = keys[row]
         if key is None:
-            key = keys[row] = prompt_embeds_block_key(
-                prompt_embeds.row_digest(row), int(result[offset])
+            key = keys[row] = MmItemContext(
+                prompt_embeds_block_key(prompt_embeds.row_digest(row), int(result[offset])),
+                None,
+                prompt_embed=True,
             )
         result[offset] = key
     return result
