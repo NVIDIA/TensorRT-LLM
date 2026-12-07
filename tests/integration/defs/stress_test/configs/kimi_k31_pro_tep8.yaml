@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The shared Kimi K3.1 Pro baseline supplies the MXFP4 checkpoint, FP8 KV,
+# DSA index keys, TP8/EP8, eight-sequence scheduler and disabled prefix reuse.
+model: Kimi-K3.1-Pro
+nodes: 2
+gpus_per_node: 4
+max_seq_len: 10240
+stress:
+  request_count: 5000
+  concurrency: 64
+  input_tokens: 8192
+  output_tokens: 1024
+  timeout: 7200
+  request_timeout: 600
