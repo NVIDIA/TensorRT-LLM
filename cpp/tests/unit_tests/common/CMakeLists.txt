@@ -146,6 +146,21 @@ add_tllm_gtest(
   LABELS
   "unit;common;host")
 add_dependencies(packageLocationTest packageLocationProbeLib)
+if(TARGET trtllm_gen_fmha_interface)
+  target_link_libraries(packageLocationTest PRIVATE trtllm_gen_fmha_interface)
+  target_compile_definitions(packageLocationTest
+                             PRIVATE TRTLLM_TEST_HAS_FMHA_INTERFACE=1)
+endif()
+add_tllm_gtest(
+  deepGemmCompilerTest
+  OWNER
+  common
+  SOURCES
+  deepGemmCompilerTest.cu
+  LINK_LIBRARIES
+  tllm::common_logging
+  LABELS
+  "unit;common;host")
 add_tllm_gtest(
   cudaDriverWrapperTest
   OWNER

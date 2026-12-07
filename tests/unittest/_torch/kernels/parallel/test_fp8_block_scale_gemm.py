@@ -1661,3 +1661,144 @@ def test_deep_gemm_seeded_cache_hit_without_headers(tmp_path):
         timeout=600,
     )
     assert check_res.returncode == 0, check_res.stdout + check_res.stderr
+
+
+@pytest.mark.skipif(
+    getSMVersion() != 90,
+    reason="The test is for Hopper only. Current SM is %d." % getSMVersion(),
+)
+def test_deep_gemm_nvrtc_recovers_after_restoring_cuda_headers(tmp_path):
+    import pathlib
+
+    import tensorrt_llm
+
+    real_pkg = pathlib.Path(tensorrt_llm.__file__).resolve().parent
+    real_include = real_pkg / "include"
+    real_deep_gemm = real_include / "deep_gemm"
+    cuda_header_src = (real_include / "cuda" / "include" if
+                       (real_include / "cuda" /
+                        "include").is_dir() else real_include)
+    cuda_headers = [
+        name for name in ("cuda_bf16.h", "cuda_bf16.hpp", "cuda_fp16.h",
+                          "cuda_fp16.hpp", "cuda_fp8.h", "cuda_fp8.hpp")
+        if (cuda_header_src / name).is_file()
+    ]
+    if not real_deep_gemm.is_dir() or "cuda_bf16.h" not in cuda_headers:
+        pytest.skip("Packaged DeepGEMM or CUDA NVRTC headers are not present")
+
+    shadow_site, shadow_pkg, check_env = stage_headerless_trtllm_package(
+        tmp_path)
+    shadow_include = shadow_pkg / "include"
+    shadow_include.mkdir()
+    (shadow_include / "deep_gemm").symlink_to(real_deep_gemm)
+    # Leave shadow_include/cuda/include absent for the first cold NVRTC compile,
+    # then populate it inside the same process after the first failure.
+    cache_dir = tmp_path / "dg_cache"
+    check_env["TRTLLM_DG_JIT_USE_NVCC"] = "0"
+    check_env["TRTLLM_DG_CACHE_DIR"] = str(cache_dir)
+
+    check_code = (
+        "import pathlib, sys, torch, tensorrt_llm\n"
+        "shadow_pkg = pathlib.Path(sys.argv[1]).resolve()\n"
+        "cuda_src = pathlib.Path(sys.argv[2]).resolve()\n"
+        "header_names = sys.argv[3].split(',')\n"
+        "assert pathlib.Path(tensorrt_llm.__file__).parent.resolve() == shadow_pkg\n"
+        "torch.manual_seed(0)\n"
+        "a = torch.randn((16, 256), device='cuda', dtype=torch.bfloat16) / 256\n"
+        "b = torch.randn((256, 256), device='cuda', dtype=torch.bfloat16) / 256\n"
+        "aq, asf = torch.ops.trtllm.fp8_quantize_1x128(a)\n"
+        "bq = b.to(torch.float8_e4m3fn)\n"
+        "bsf = torch.ones((2, 2), device='cuda', dtype=torch.float32)\n"
+        "try:\n"
+        "    torch.ops.trtllm.fp8_block_scaling_gemm(aq, bq, asf, bsf)\n"
+        "except RuntimeError as exc:\n"
+        "    assert 'NVRTC compilation failed' in str(exc), str(exc)\n"
+        "else:\n"
+        "    raise AssertionError('Expected NVRTC failure while packaged CUDA headers are absent')\n"
+        "cuda_dst = shadow_pkg / 'include' / 'cuda' / 'include'\n"
+        "cuda_dst.mkdir(parents=True)\n"
+        "for name in header_names:\n"
+        "    (cuda_dst / name).symlink_to(cuda_src / name)\n"
+        "out = torch.ops.trtllm.fp8_block_scaling_gemm(aq, bq, asf, bsf)\n"
+        "torch.cuda.synchronize()\n"
+        "assert tuple(out.shape) == (16, 256) and torch.isfinite(out).all()\n")
+    check_res = subprocess.run(
+        [
+            sys.executable, "-c", check_code,
+            str(shadow_pkg),
+            str(cuda_header_src), ",".join(cuda_headers)
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(shadow_site),
+        env=check_env,
+        timeout=600,
+    )
+    assert check_res.returncode == 0, check_res.stdout + check_res.stderr
+
+
+@pytest.mark.skipif(
+    getSMVersion() != 90,
+    reason="The test is for Hopper only. Current SM is %d." % getSMVersion(),
+)
+def test_deep_gemm_nvcc_failure_propagates_diagnostics_and_cleans_tmp(tmp_path):
+    import pathlib
+    import shutil
+
+    import tensorrt_llm
+
+    real_pkg = pathlib.Path(tensorrt_llm.__file__).resolve().parent
+    real_deep_gemm = real_pkg / "include" / "deep_gemm"
+    if not real_deep_gemm.is_dir() or shutil.which("nvcc") is None:
+        pytest.skip("Packaged DeepGEMM headers or nvcc are not available")
+
+    shadow_site, shadow_pkg, check_env = stage_headerless_trtllm_package(
+        tmp_path)
+    shadow_dg = shadow_pkg / "include" / "deep_gemm"
+    shadow_dg.mkdir(parents=True)
+    for entry in real_deep_gemm.iterdir():
+        if entry.name == "fp8_gemm_impl.cuh":
+            continue
+        (shadow_dg / entry.name).symlink_to(entry)
+    (shadow_dg /
+     "fp8_gemm_impl.cuh").write_text('#error "SYNTHETIC_NVCC_BROKEN_HEADER"\n')
+
+    cache_dir = tmp_path / "dg_cache"
+    check_env["TRTLLM_DG_JIT_USE_NVCC"] = "1"
+    check_env["TRTLLM_DG_CACHE_DIR"] = str(cache_dir)
+
+    check_code = (
+        "import pathlib, sys, torch, tensorrt_llm\n"
+        "shadow_pkg = pathlib.Path(sys.argv[1]).resolve()\n"
+        "cache_dir = pathlib.Path(sys.argv[2]).resolve()\n"
+        "assert pathlib.Path(tensorrt_llm.__file__).parent.resolve() == shadow_pkg\n"
+        "torch.manual_seed(0)\n"
+        "a = torch.randn((16, 256), device='cuda', dtype=torch.bfloat16) / 256\n"
+        "b = torch.randn((256, 256), device='cuda', dtype=torch.bfloat16) / 256\n"
+        "aq, asf = torch.ops.trtllm.fp8_quantize_1x128(a)\n"
+        "bq = b.to(torch.float8_e4m3fn)\n"
+        "bsf = torch.ones((2, 2), device='cuda', dtype=torch.float32)\n"
+        "for attempt in range(2):\n"
+        "    try:\n"
+        "        torch.ops.trtllm.fp8_block_scaling_gemm(aq, bq, asf, bsf)\n"
+        "    except RuntimeError as exc:\n"
+        "        msg = str(exc)\n"
+        "        assert 'NVCC compilation failed' in msg, msg\n"
+        "        assert 'SYNTHETIC_NVCC_BROKEN_HEADER' in msg, msg\n"
+        "    else:\n"
+        "        raise AssertionError(f'Expected NVCC failure on attempt {attempt}')\n"
+        "    tmp_dir = cache_dir / 'tmp'\n"
+        "    leftovers = list(tmp_dir.iterdir()) if tmp_dir.exists() else []\n"
+        "    assert leftovers == [], f'Leftover tmp entries after attempt {attempt}: {leftovers}'\n"
+    )
+    check_res = subprocess.run(
+        [sys.executable, "-c", check_code,
+         str(shadow_pkg),
+         str(cache_dir)],
+        capture_output=True,
+        text=True,
+        cwd=str(shadow_site),
+        env=check_env,
+        timeout=600,
+    )
+    assert check_res.returncode == 0, check_res.stdout + check_res.stderr

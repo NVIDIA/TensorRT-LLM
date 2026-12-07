@@ -20,6 +20,7 @@
 #include "tensorrt_llm/common/config.h"
 
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -37,11 +38,27 @@ struct PackageLocationResult
     std::filesystem::path parentDir;
     bool isEditable{false};
     std::string detail;
+    std::filesystem::path accessPackageDir;
+    std::filesystem::path accessParentDir;
+    // Owns any OS directory descriptors referenced by accessPackageDir/accessParentDir.
+    std::shared_ptr<void> dirHandle;
 
     //! \brief Returns true when a package directory was resolved.
     [[nodiscard]] bool found() const noexcept
     {
         return !packageDir.empty();
+    }
+
+    //! \brief Returns an OS-accessible package directory path (falls back to packageDir).
+    [[nodiscard]] std::filesystem::path const& usablePackageDir() const noexcept
+    {
+        return accessPackageDir.empty() ? packageDir : accessPackageDir;
+    }
+
+    //! \brief Returns an OS-accessible parent directory path (falls back to parentDir).
+    [[nodiscard]] std::filesystem::path const& usableParentDir() const noexcept
+    {
+        return accessParentDir.empty() ? parentDir : accessParentDir;
     }
 };
 
@@ -50,6 +67,10 @@ struct JitIncludeDirsResult
 {
     std::vector<std::filesystem::path> includeDirs;
     std::string errorDetail;
+    // Directory descriptors that must be inherited solely by an external compiler child (e.g. NVCC).
+    std::vector<int> inheritedDirFds;
+    // Owns any OS directory descriptors referenced by includeDirs.
+    std::shared_ptr<void> dirHandle;
 
     //! \brief Returns true when at least one usable include directory was found.
     [[nodiscard]] bool found() const noexcept
@@ -63,6 +84,8 @@ struct FmhaExecPathResult
 {
     std::string execPath;
     std::string errorDetail;
+    // Owns any OS directory descriptor referenced by execPath.
+    std::shared_ptr<void> dirHandle;
 
     //! \brief Returns true when a valid FMHA header directory was found.
     [[nodiscard]] bool found() const noexcept
@@ -97,6 +120,14 @@ struct FmhaExecPathResult
 //! \brief Returns the validated FMHA exec path, caching the first successful resolution thread-safely and retrying
 //! after failure; throws on missing headers.
 [[nodiscard]] std::string const& getFmhaExecPath(std::string_view buildRelPath, std::string_view buildAbsDir = {});
+
+#if !defined(_WIN32)
+//! \brief Runs an external compiler command without shell word-splitting, resolving the executable in the parent and
+//! clearing FD_CLOEXEC strictly inside the spawned child for inheritedDirFds before calling execve(). Captures both
+//! stdout and stderr into capturedOutput and returns the child's exit code (or -1 on spawn/signal error).
+int runCommandWithInheritedFds(std::vector<std::string> const& command, std::vector<int> const& inheritedDirFds,
+    std::string* capturedOutput = nullptr);
+#endif
 
 } // namespace common
 

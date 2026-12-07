@@ -46,6 +46,38 @@ extern "C"
         return result.found() ? 1 : 0;
     }
 
+    int probeResolveDeepGemmIncludeDirs(int useNvcc, char* outBuffer, std::size_t outSize)
+    {
+        static tensorrt_llm::common::JitIncludeDirsResult sLastResult;
+        auto const pkg = tensorrt_llm::common::resolveTensorrtLlmPackageLocation();
+        auto result = tensorrt_llm::common::resolveDeepGemmIncludeDirs(pkg, useNvcc != 0);
+        if (result.found())
+        {
+            sLastResult = result;
+        }
+        std::string text;
+        if (result.found())
+        {
+            for (std::size_t idx = 0; idx < result.includeDirs.size(); ++idx)
+            {
+                if (idx > 0U)
+                {
+                    text += '\n';
+                }
+                text += result.includeDirs[idx].string();
+            }
+        }
+        else
+        {
+            text = result.errorDetail;
+        }
+        if (outBuffer != nullptr && outSize > 0U)
+        {
+            std::snprintf(outBuffer, outSize, "%s", text.c_str());
+        }
+        return result.found() ? 1 : 0;
+    }
+
     int probeGetFmhaExecPath(char const* buildRelPath, char const* buildAbsDir, char* outBuffer, std::size_t outSize)
     {
         try
