@@ -2811,6 +2811,10 @@ def test_fused_hc_lagged_mega_mhc_capture_after_eager_launches_before_any_graph(
     mega_mhc = mhc_cuda._get_mega_mhc()
     if mega_mhc is None:
         pytest.skip("needs DeepGEMM's mega_mhc")
+    from tensorrt_llm._utils import get_sm_version
+
+    if get_sm_version() not in (100, 103, 107):
+        pytest.skip("mhc_fused_hc takes mega_mhc on SM100, SM103 and SM107 only")
     # A process before its first graph: no capture stream, and no stream holds mega_mhc's barriers.
     monkeypatch.setattr(torch.cuda.graph, "default_capture_stream", None)
     monkeypatch.setattr(mhc_cuda, "_MEGA_MHC_CAPTURE_STREAMS", set())

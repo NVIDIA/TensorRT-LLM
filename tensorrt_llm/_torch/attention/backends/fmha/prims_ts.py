@@ -926,7 +926,8 @@ class PrimsTSFmha(PhasedFmha):
 
         When the workspace grew in place (a later shape's preparation resized the same tensor), the cached plans
         are made again on the new allocation, so every shape planned so far stays planned for CUDA graph capture.
-        A plan of another workspace is dropped.
+        The plans of another workspace, or of a workspace too small for a plan's scratch, are dropped, as are all
+        of them when planning again fails.
         """
 
         storage = workspace.untyped_storage()
@@ -941,27 +942,44 @@ class PrimsTSFmha(PhasedFmha):
         if allocation == self._workspace_allocation:
             return
         same_workspace = self._workspace_ref is not None and self._workspace_ref() is workspace
-        self._workspace_allocation = allocation
         self._workspace_ref = weakref.ref(workspace)
-        if not same_workspace:
-            self._decode_wrappers.clear()
-            self._decode_plan_args.clear()
-            self._mla_decode_wrappers.clear()
-            self._mla_decode_plan_args.clear()
-            return
         root_bytes = workspace.reshape(-1).view(torch.uint8)
-        for batch_size, (args, kwargs, scratch_bytes) in self._decode_plan_args.items():
-            # The tail prepare_workspace reserves for this batch's scratch on the grown workspace.
-            offset = (
-                (root_bytes.numel() - scratch_bytes) // _WORKSPACE_ALIGNMENT * _WORKSPACE_ALIGNMENT
-            )
-            self._decode_wrappers[batch_size].plan(
-                *args, **kwargs, workspace_buffer=root_bytes[offset : offset + scratch_bytes]
-            )
-        for key, kwargs in self._mla_decode_plan_args.items():
-            self._mla_decode_wrappers[key].plan(
-                **kwargs, workspace_buffer=root_bytes, zero_empty_rows=False
-            )
+        if not same_workspace or any(
+            scratch_bytes > root_bytes.numel()
+            for _, _, scratch_bytes in self._decode_plan_args.values()
+        ):
+            # A plan of another workspace, or one whose scratch no longer fits, is dropped.
+            self._clear_decode_plans()
+            self._workspace_allocation = allocation
+            return
+        # The allocation is current only once every plan is made again on it.
+        self._workspace_allocation = None
+        try:
+            for batch_size, (args, kwargs, scratch_bytes) in self._decode_plan_args.items():
+                # The tail prepare_workspace reserves for this batch's scratch on the grown workspace.
+                offset = (
+                    (root_bytes.numel() - scratch_bytes)
+                    // _WORKSPACE_ALIGNMENT
+                    * _WORKSPACE_ALIGNMENT
+                )
+                self._decode_wrappers[batch_size].plan(
+                    *args, **kwargs, workspace_buffer=root_bytes[offset : offset + scratch_bytes]
+                )
+            for key, kwargs in self._mla_decode_plan_args.items():
+                self._mla_decode_wrappers[key].plan(
+                    **kwargs, workspace_buffer=root_bytes, zero_empty_rows=False
+                )
+        except BaseException:
+            # The next forward of each shape plans it again.
+            self._clear_decode_plans()
+            raise
+        self._workspace_allocation = allocation
+
+    def _clear_decode_plans(self) -> None:
+        self._decode_wrappers.clear()
+        self._decode_plan_args.clear()
+        self._mla_decode_wrappers.clear()
+        self._mla_decode_plan_args.clear()
 
     def _get_or_plan_context_wrapper(
         self,
@@ -1064,6 +1082,12 @@ class PrimsTSFmha(PhasedFmha):
         )
         wrapper.plan(*args, **kwargs, workspace_buffer=workspace_buffer)
         self._decode_wrappers[batch_size] = wrapper
+        # Planning again on a grown workspace needs only the scales' types, since each launch
+        # passes the current scales. A tensor scale can be a view into the workspace that grows,
+        # so the plan keeps a copy.
+        for name in ("softmax_scale", "output_scale"):
+            if isinstance(kwargs[name], torch.Tensor):
+                kwargs[name] = kwargs[name].clone()
         self._decode_plan_args[batch_size] = (args, kwargs, workspace_buffer.numel())
         return wrapper
 

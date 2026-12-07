@@ -2159,12 +2159,12 @@ def _send_rsp(
     # raw responses must go to the postproc workers first — their finished
     # Output records re-enter the result_queue via the collector thread
     # (see RpcWorkerMixin.init_postproc_workers). ErrorResponse records are
-    # exempt when a direct route exists: PostprocWorker reads input.rsp.result,
-    # which they lack, so they ride the result queue instead (the proxy demux
-    # already terminates on them). Note the direct route can overtake earlier
-    # responses of the same client still queued for postproc; the proxy pops
-    # the record on the error, so a trailing Output may log a benign
-    # "unknown client_id" warning.
+    # exempt when a direct route exists: they ride the result queue, whose
+    # proxy demux terminates on them. Without one, a postproc worker passes
+    # them on to the proxy as they are. Note the direct route can overtake
+    # earlier responses of the same client still queued for postproc; the
+    # proxy pops the record on the error, so a trailing Output may log a
+    # benign "unknown client_id" warning.
     _error_with_direct_route = (isinstance(response, ErrorResponse)
                                 and (worker.frontend_result_queues is not None
                                      or worker.result_queue is not None))

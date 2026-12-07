@@ -2226,15 +2226,22 @@ class K3DFlashWorker(SpecWorkerBase):
         """
         request_ids = spec_metadata.request_ids or []
         num_contexts = max(0, len(request_ids) - spec_metadata.num_generations)
+        if num_contexts == len(request_ids):
+            return
+        seq_lens = spec_metadata.seq_lens
+        positions = spec_metadata.host_position_ids
+        if seq_lens is None or positions is None:
+            raise RuntimeError(
+                "DFlash: no host positions to seed the generation slots of a CUDA-graph warmup batch"
+            )
+        first_token = sum(int(seq_len) for seq_len in seq_lens[:num_contexts])
         updates: dict[int, int] = {}
         bases: dict[int, int] = {}
         for row, rid in enumerate(request_ids[num_contexts:], start=num_contexts):
             slot = self._req_to_slot.get(rid)
-            if slot is None or rid == ATTENTION_DP_DUMMY_REQUEST_ID:
-                continue
-            first_token = sum(int(seq_len) for seq_len in spec_metadata.seq_lens[:row])
-            position = int(spec_metadata.host_position_ids[first_token])
-            self._seed_generation_slot(slot, position, updates, bases)
+            if slot is not None and rid != ATTENTION_DP_DUMMY_REQUEST_ID:
+                self._seed_generation_slot(slot, int(positions[first_token]), updates, bases)
+            first_token += int(seq_lens[row])
         self._write_ctx_len(updates, bases)
 
     def _write_ctx_len(
