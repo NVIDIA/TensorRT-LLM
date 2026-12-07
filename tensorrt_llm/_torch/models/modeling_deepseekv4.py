@@ -1769,6 +1769,8 @@ def full_tp_shared_expert_forward(
             and 1 <= x.shape[0] <= 8
             and x.shape[1] == 5120
             and w13.shape[0] % 16 == 0
+            and swiglu_limit is not None
+            and swiglu_limit < float("inf")
             and sm103_lowm_moe_supported(x.device)
             and x.dtype == torch.bfloat16
             and x.is_contiguous()

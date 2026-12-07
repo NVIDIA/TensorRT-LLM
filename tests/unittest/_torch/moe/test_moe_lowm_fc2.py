@@ -893,7 +893,8 @@ def test_sm103_lowm_moe_fc1_fc2_frontiers_and_cuda_graph(num_tokens, monkeypatch
         )  # fmt: skip
         orig_fc1_op = torch.ops.trtllm.sm103_lowm_moe_fc1
         orig_fc2_op = torch.ops.trtllm.sm103_lowm_moe_fc2
-        stock_native_calls = [0, 0]
+        orig_cute_fc2 = cute_fc2_mod.moe_lowm_fc2
+        stock_native_calls = [0, 0, 0]
 
         def _spy_stock_fc1(*a, **kw):
             stock_native_calls[0] += 1
@@ -903,11 +904,16 @@ def test_sm103_lowm_moe_fc1_fc2_frontiers_and_cuda_graph(num_tokens, monkeypatch
             stock_native_calls[1] += 1
             return orig_fc2_op(*a, **kw)
 
+        def _spy_stock_cute_fc2(*a, **kw):
+            stock_native_calls[2] += 1
+            return orig_cute_fc2(*a, **kw)
+
         with monkeypatch.context() as mp:
             mp.setattr(torch.ops.trtllm, "sm103_lowm_moe_fc1", _spy_stock_fc1)
             mp.setattr(torch.ops.trtllm, "sm103_lowm_moe_fc2", _spy_stock_fc2)
+            mp.setattr(cute_fc2_mod, "moe_lowm_fc2", _spy_stock_cute_fc2)
             stock_out = stock_cute_runner.forward(inputs, tactic=tactic, **table_kwargs)
-        assert stock_native_calls == [0, 0]
+        assert stock_native_calls == [0, 0, 1]
         _assert_same_table_rows(stock_out, expected, table_kwargs, num_tokens, shape.top_k)
 
         sm103_runner = FP4BlockScaleMoERunner(
@@ -1052,6 +1058,67 @@ def test_sm103_lowm_moe_fc1_fc2_frontiers_and_cuda_graph(num_tokens, monkeypatch
         assert handoff_counts == {"fc1": 1, "sm103_fc2": 0, "cute_fc2": 1}
         ref_1152 = cubin_1152.forward(in_1152, tactic=tactic_1152, **tb_1152)
         _assert_same_table_rows(got_1152, ref_1152, tb_1152, num_tokens, shape_1152.top_k)
+
+        # Above cute_fc2_rows=16, inter=1152 (native FC2 ineligible) stays on stock cubins.
+        in_1152_24, tb_1152_24 = _dsv41_inputs(24, shape_1152, local_offset=0, seed=724)
+        tactic_1152_24 = list(_bitwise_tactics(_runner(), 24, shape_1152)[0])
+        handoff_counts.update({"fc1": 0, "sm103_fc2": 0, "cute_fc2": 0})
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.ops.trtllm, "sm103_lowm_moe_fc1", _count_fc1)
+            mp.setattr(torch.ops.trtllm, "sm103_lowm_moe_fc2", _count_sm103_fc2)
+            mp.setattr(cute_fc2_mod, "moe_lowm_fc2", _count_cute_fc2)
+            got_1152_24 = handoff_runner.forward(in_1152_24, tactic=tactic_1152_24, **tb_1152_24)
+        assert handoff_counts == {"fc1": 0, "sm103_fc2": 0, "cute_fc2": 0}
+        ref_1152_24 = cubin_1152.forward(in_1152_24, tactic=tactic_1152_24, **tb_1152_24)
+        _assert_same_table_rows(got_1152_24, ref_1152_24, tb_1152_24, 24, shape_1152.top_k)
+
+        # Misaligned 1-byte offset views of w31_sf / w2_sf must be rejected before bulk TMA launch.
+        bad_w31_sf = torch.empty(
+            args.gemm1_weights_scale.numel() + 16, dtype=torch.uint8, device="cuda"
+        )[1 : args.gemm1_weights_scale.numel() + 1].view(args.gemm1_weights_scale.shape)
+        bad_w2_sf = torch.empty(
+            args.gemm2_weights_scale.numel() + 16, dtype=torch.uint8, device="cuda"
+        )[1 : args.gemm2_weights_scale.numel() + 1].view(args.gemm2_weights_scale.shape)
+        with pytest.raises(RuntimeError, match="16-byte aligned"):
+            torch.ops.trtllm.sm103_lowm_moe_fc1(
+                args.hidden_states.view(torch.uint8),
+                args.hidden_states_scale.view(torch.uint8).reshape(num_tokens, -1).contiguous(),
+                torch.zeros((8,), dtype=torch.int32, device="cuda"),
+                torch.zeros((1,), dtype=torch.int32, device="cuda"),
+                torch.zeros((1,), dtype=torch.int32, device="cuda"),
+                torch.zeros((1,), dtype=torch.int32, device="cuda"),
+                1,
+                args.gemm1_weights.view(torch.uint8),
+                bad_w31_sf,
+                args.output1_scale_scalar.contiguous(),
+                args.output1_scale_gate_scalar.contiguous(),
+                None,
+                torch.zeros((8, shape.inter // 2), dtype=torch.uint8, device="cuda"),
+                torch.zeros(((shape.inter // 64) * 32,), dtype=torch.uint8, device="cuda"),
+                False,
+                1,
+                3,
+                True,
+                -1,
+            )
+        with pytest.raises(RuntimeError, match="16-byte aligned"):
+            torch.ops.trtllm.sm103_lowm_moe_fc2(
+                torch.zeros((8, shape.inter // 2), dtype=torch.uint8, device="cuda"),
+                torch.zeros(((shape.inter // 64) * 32,), dtype=torch.uint8, device="cuda"),
+                args.gemm2_weights.view(torch.uint8),
+                bad_w2_sf,
+                args.output2_scale_scalar.contiguous(),
+                torch.zeros((1,), dtype=torch.int32, device="cuda"),
+                torch.zeros((1,), dtype=torch.int32, device="cuda"),
+                torch.zeros((1,), dtype=torch.int32, device="cuda"),
+                1,
+                torch.zeros((8, shape.hidden), dtype=torch.bfloat16, device="cuda"),
+                0,
+                1,
+                True,
+                0,
+                False,
+            )
 
         # Negative boundary: m = SM103_LOWM_FC1_MAX_TOKENS + 1 (49) must decline SM103 FC1.
         in_49, tb_49 = _dsv41_inputs(

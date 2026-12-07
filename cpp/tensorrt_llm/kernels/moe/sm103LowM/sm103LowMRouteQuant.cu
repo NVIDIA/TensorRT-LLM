@@ -150,7 +150,7 @@ __device__ __forceinline__ void dsv4QuantGroup16(nv_bfloat16 const* __restrict__
     U32x8 const u = ldgV8(xRow + group * 16);
     uint32_t const a0 = bf16x2Absmax4(u.v[0], u.v[1], u.v[2], u.v[3]);
     uint32_t const a1 = bf16x2Absmax4(u.v[4], u.v[5], u.v[6], u.v[7]);
-    float const amax = bf16x2PairMaxF32(a0, a1);
+    float const amax = fmaxf(0.0F, bf16x2PairMaxF32(a0, a1));
 
     float el[16];
     unpackBf16x16(u, el);

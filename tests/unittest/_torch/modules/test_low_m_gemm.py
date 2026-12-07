@@ -783,8 +783,7 @@ def test_shared_expert_piece_stores_the_swiglu(m, monkeypatch):
 
     new_input(2)
     assert torch.equal(folded(use_sm103_fast_fc1=False), separate())
-    if sm103_opt_in:
-        assert torch.equal(folded(use_sm103_fast_fc1=True), separate())
+    assert torch.equal(folded(use_sm103_fast_fc1=True), separate())
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):

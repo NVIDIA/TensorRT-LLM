@@ -526,6 +526,9 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         allocated (e.g. ``torch.distributed`` not initialised).
     """
 
+    # MoEDecodeOptions.sm103_lowm_route_quant, set in __init__.
+    _sm103_lowm_route_quant: bool = False
+
     descriptor = MoEImplDescriptor(
         identity=MoEImplId("trtllm", "cutedsl", "mega_moe", "nvfp4"),
         # Kernel owns dispatch + GEMM1 + SwiGLU + GEMM2 + combine via the

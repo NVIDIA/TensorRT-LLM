@@ -104,6 +104,7 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
             tune_max_num_tokens=self.max_num_tokens,
             use_dp=self.use_dp,
             decode_tuning=self.decode_tuning,
+            sm103_lowm_moe_rows=self.sm103_lowm_moe_rows,
         )
         packed_hidden = self.w3_w1_weight.shape[-1]
 

@@ -908,8 +908,9 @@ def test_fp4_block_scale_moe_decode_tuning(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("do_finalize", [False, True])
+@pytest.mark.parametrize("sm103_lowm_moe_rows", [0, 48])
 def test_fp4_block_scale_decode_tactic_key_matches_tuning(
-    monkeypatch: pytest.MonkeyPatch, do_finalize: bool
+    monkeypatch: pytest.MonkeyPatch, do_finalize: bool, sm103_lowm_moe_rows: int
 ) -> None:
     """``decode_tactic`` finds the entry the MoE op's own lookup finds for a call of that ``do_finalize``: the
     entry is stored under the runner, tuning config and shapes that ``_run_fp4_block_scale_moe`` builds. A
@@ -965,6 +966,7 @@ def test_fp4_block_scale_decode_tactic_key_matches_tuning(
         max_num_tokens=8192,
         use_dp=False,
         decode_tuning=True,
+        sm103_lowm_moe_rows=sm103_lowm_moe_rows,
         bias=False,
         act_alpha=None,
         act_beta=None,
@@ -1016,6 +1018,7 @@ def test_fp4_block_scale_decode_tactic_key_matches_tuning(
             tune_max_num_tokens=backend.max_num_tokens,
             use_dp=backend.use_dp,
             decode_tuning=backend.decode_tuning,
+            sm103_lowm_moe_rows=backend.sm103_lowm_moe_rows,
         )
     assert (
         TRTLLMGenFp4BlockScaleBase.decode_tactic(
@@ -1034,6 +1037,63 @@ def test_fp4_block_scale_decode_tactic_key_matches_tuning(
         )
         is None
     )
+
+
+@pytest.mark.cpu_only
+def test_fp4_block_scale_split_rows_tuning_buckets() -> None:
+    """``split_rows`` gives rows right above the SM103 low-M cutoff their own tuning bucket so
+    cubin runs above the cutoff never inherit a tactic profiled on native SM103 kernels."""
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import FP4BlockScaleMoERunner
+
+    cfg_std = FP4BlockScaleMoERunner.get_tuning_config(1, decode_tuning=False, split_rows=48)
+    spec_std = cfg_std.dynamic_tensor_specs[0]
+    assert 49 in spec_std.gen_tuning_buckets
+    rule_std = spec_std.map_to_tuning_buckets
+    assert (rule_std(48), rule_std(49), rule_std(63), rule_std(64)) == (32, 49, 49, 64)
+
+    cfg_dec = FP4BlockScaleMoERunner.get_tuning_config(1, decode_tuning=True, split_rows=48)
+    spec_dec = cfg_dec.dynamic_tensor_specs[0]
+    assert 49 in spec_dec.gen_tuning_buckets
+    rule_dec = spec_dec.map_to_tuning_buckets
+    assert (rule_dec(48), rule_dec(49), rule_dec(55), rule_dec(56)) == (48, 49, 49, 56)
+
+
+@pytest.mark.cpu_only
+def test_sm103_lowm_moe_supported_device_probing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Device probing fails closed on CPU and SM100 while probing explicit CUDA indices."""
+    import contextlib
+
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
+
+    assert not decode_moe.sm103_lowm_moe_supported(torch.device("cpu"))
+    active_dev = [-1]
+
+    @contextlib.contextmanager
+    def _track_device(idx):
+        prev = active_dev[0]
+        active_dev[0] = idx
+        try:
+            yield
+        finally:
+            active_dev[0] = prev
+
+    try:
+        with monkeypatch.context() as mp:
+            decode_moe._sm103_lowm_moe_supported_for_device.cache_clear()
+            caps = {0: (10, 0), 1: (10, 3)}
+            mp.setattr(torch.cuda, "is_available", lambda: True)
+            mp.setattr(torch.cuda, "get_device_capability", lambda idx: caps[idx])
+            mp.setattr(torch.cuda, "device", _track_device)
+            mp.setattr(
+                torch.ops.trtllm,
+                "sm103_lowm_moe_supported",
+                lambda: active_dev[0] == 1,
+                raising=False,
+            )
+            assert not decode_moe.sm103_lowm_moe_supported(torch.device("cuda:0"))
+            assert decode_moe.sm103_lowm_moe_supported(torch.device("cuda:1"))
+    finally:
+        decode_moe._sm103_lowm_moe_supported_for_device.cache_clear()
 
 
 @pytest.mark.cpu_only

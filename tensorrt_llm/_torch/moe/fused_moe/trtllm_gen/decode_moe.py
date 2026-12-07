@@ -546,6 +546,28 @@ def _sm103_fc2_grid_ctas(variant: int, max_ctas: int, hidden: int, device: torch
     return min(max_work, avail_sms * ctas_per_sm)
 
 
+def sm103_lowm_fc2_serves(args: "FP4BlockScaleMoEInputs") -> bool:
+    """Return whether the native SM103 packed-sSFB FC2 kernel serves these weights and scales.
+
+    Args:
+        args: TRTLLM-Gen FP4 block-scale MoE input bundle containing FC2 weights and scales.
+    """
+    w2, w2_sf = args.gemm2_weights, args.gemm2_weights_scale
+    if (
+        not sm103_lowm_moe_supported(w2.device)
+        or getattr(args, "gemm2_bias", None) is not None
+        or args.output2_scale_scalar is None
+        or w2.dim() != 3
+        or w2_sf.dim() != 3
+        or not (w2.is_contiguous() and w2_sf.is_contiguous())
+        or w2_sf.data_ptr() % 16 != 0
+    ):
+        return False
+    hidden = int(w2.shape[1])
+    inter = int(w2.shape[2]) * 2
+    return hidden > 0 and hidden % 128 == 0 and inter >= 256 and (inter % 256) in (0, 64)
+
+
 def sm103_lowm_fc2_applies(
     args: "FP4BlockScaleMoEInputs",
     act: torch.Tensor,
@@ -558,22 +580,13 @@ def sm103_lowm_fc2_applies(
         act: Permuted NVFP4 FC1 output tensor ``[rows, inter // 2]``.
         act_sf: Swizzled 8x4 E4M3 activation scale tensor from FC1.
     """
-    w2, w2_sf = args.gemm2_weights, args.gemm2_weights_scale
-    if (
-        not sm103_lowm_moe_supported(w2.device)
-        or getattr(args, "gemm2_bias", None) is not None
-        or args.output2_scale_scalar is None
-        or w2.dim() != 3
-        or w2_sf.dim() != 3
-        or not (w2.is_contiguous() and w2_sf.is_contiguous())
-        or not (act.is_contiguous() and act_sf.is_contiguous())
-        or act.data_ptr() % 16 != 0
-        or act_sf.data_ptr() % 4 != 0
-    ):
-        return False
-    hidden = int(w2.shape[1])
-    inter = int(w2.shape[2]) * 2
-    return hidden > 0 and hidden % 128 == 0 and inter >= 256 and (inter % 256) in (0, 64)
+    return (
+        sm103_lowm_fc2_serves(args)
+        and act.is_contiguous()
+        and act_sf.is_contiguous()
+        and act.data_ptr() % 16 == 0
+        and act_sf.data_ptr() % 4 == 0
+    )
 
 
 def _launch_sm103_lowm_fc2(
@@ -707,6 +720,7 @@ def sm103_lowm_fc1_applies(
         or not (x.is_contiguous() and w13.is_contiguous() and w13_sf.is_contiguous())
         or x.data_ptr() % 16 != 0
         or args.hidden_states_scale.data_ptr() % 4 != 0
+        or w13_sf.data_ptr() % 16 != 0
     ):
         return False
     m = int(x.shape[0])

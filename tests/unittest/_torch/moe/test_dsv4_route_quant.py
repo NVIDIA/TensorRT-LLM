@@ -349,6 +349,7 @@ def test_sm103_splitk_route_quant_is_bitwise_and_cuda_graph_safe(
     if num_tokens >= 6:
         x[3, :32] = 0
         x[4, 16:32] = 1e-40
+        x[5, 32:48] = float("nan")
     global_scale = torch.tensor([448.0 * 6.0 / 20.0], device="cuda")
 
     bucket = num_tokens + 17
@@ -359,7 +360,7 @@ def test_sm103_splitk_route_quant_is_bitwise_and_cuda_graph_safe(
     hist_sm103 = torch.zeros(num_experts, dtype=torch.int32, device="cuda")
     flag = torch.ones(1, dtype=torch.int32, device="cuda")
     bound = torch.tensor([num_tokens], dtype=torch.int32, device="cuda")
-    slot = torch.randperm(num_experts, dtype=torch.int32, device="cuda")
+    slot = torch.randperm(num_experts, dtype=torch.int32, device="cuda", generator=gen)
 
     staged_ids_ref = staged_ids_sm103.clone()
     staged_w_ref = staged_w_sm103.clone()
@@ -401,9 +402,8 @@ def test_sm103_splitk_route_quant_is_bitwise_and_cuda_graph_safe(
         (staged_ids_sm103, staged_w_sm103, hist_sm103), (staged_ids_ref, staged_w_ref, hist_ref)
     )
     int_view = torch.int16 if weights_dtype == torch.bfloat16 else torch.int32
-    assert torch.equal(
-        staged_w_sm103[num_tokens:].view(int_view), staged_w_ref[num_tokens:].view(int_view)
-    )
+    assert torch.equal(got[1].view(int_view), want[1].view(int_view))
+    assert torch.equal(staged_w_sm103.view(int_view), staged_w_ref.view(int_view))
 
     # CUDA Graph capture & replay on two representative sizes.
     if num_tokens in (1, 48):
@@ -421,14 +421,30 @@ def test_sm103_splitk_route_quant_is_bitwise_and_cuda_graph_safe(
                 native_sm103=True,
             )
         assert native_calls == prev_calls + 1
-        parts.copy_(torch.randn_like(parts) * 1.5)
-        x.copy_((torch.randn_like(x.float()) * 3).bfloat16())
+        parts.copy_(torch.randn(parts.shape, device="cuda", generator=gen) * 1.5)
+        x.copy_((torch.randn(x.shape, device="cuda", generator=gen) * 3).bfloat16())
         graph.replay()
         cg_want = dsv4_route_nvfp4_quant(
             rlp.RouterLogitPartials(parts), bias, x, global_scale, top_k, SCALING, weights_dtype
         )
         assert native_calls == prev_calls + 1
         _assert_equal(cg_got[:4], cg_want[:4])
+        assert torch.equal(cg_got[1].view(int_view), cg_want[1].view(int_view))
+        # Also verify native_sm103=True fails closed to CuTe when SM103 support is false.
+        with monkeypatch.context() as mp:
+            mp.setattr(decode_moe, "sm103_lowm_moe_supported", lambda *_a, **_kw: False)
+            fb_want = dsv4_route_nvfp4_quant(
+                rlp.RouterLogitPartials(parts),
+                bias,
+                x,
+                global_scale,
+                top_k,
+                SCALING,
+                weights_dtype,
+                native_sm103=True,
+            )
+        assert native_calls == prev_calls + 1
+        _assert_equal(fb_want[:4], cg_want[:4])
 
     if num_tokens == 24 and num_experts == 384:
         # Cover int64 staged_ids, 2-replica mapping, count_flag/count_bound/count_rows, and live_row_word.

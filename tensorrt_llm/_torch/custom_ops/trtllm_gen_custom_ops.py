@@ -535,11 +535,16 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
         self.sm103_lowm_moe_rows = sm103_lowm_moe_rows
         self.use_dp = use_dp
 
+        from ..moe.fused_moe.trtllm_gen import decode_moe
+        split_rows = (sm103_lowm_moe_rows
+                      if sm103_lowm_moe_rows > 0 and not use_dp
+                      and decode_moe.sm103_lowm_moe_supported() else 0)
         self.tuning_config = FP4BlockScaleMoERunner.get_tuning_config(
             self.num_experts // self.local_num_experts,
             tune_max_num_tokens=tune_max_num_tokens,
             use_dp=use_dp,
-            decode_tuning=decode_tuning)
+            decode_tuning=decode_tuning,
+            split_rows=split_rows)
         self.routing_key = _routing_key(num_experts, use_dp,
                                         routing_method_type, n_group,
                                         topk_group)
@@ -672,7 +677,9 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
                           if self.sm103_lowm_moe_rows > 0
                           and decode_moe.sm103_lowm_moe_supported(
                               args.gemm2_weights.device) else 0)
-            effective_rows = max(self.cute_fc2_rows, sm103_rows)
+            # Raise the bound above cute_fc2_rows only where the native FC2 serves these weights.
+            native_rows = (sm103_rows if sm103_rows > 0
+                           and decode_moe.sm103_lowm_fc2_serves(args) else 0)
             tile_k = decode_moe.cute_fc2_opt_in(
                 kernel_runner,
                 self.act_type,
@@ -680,7 +687,7 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
                 args,
                 top_k=self.top_k,
                 intermediate_size=self.intermediate_size,
-                rows=effective_rows,
+                rows=max(self.cute_fc2_rows, native_rows),
                 use_dp=self.use_dp,
                 do_finalize=self.do_finalize,
                 output=output)
@@ -785,8 +792,9 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
             use_sm103 = (self.sm103_lowm_moe_rows > 0
                          and args.hidden_states.shape[0]
                          <= self.sm103_lowm_moe_rows)
-            fc1_entry = (kernel_runner.run_moe_prerouted_fc1 if prerouted
-                         is not None else kernel_runner.run_moe_fc1)
+            fc1_entry = getattr(
+                kernel_runner, "run_moe_prerouted_fc1"
+                if prerouted is not None else "run_moe_fc1")
             fc1_outputs = decode_moe.run_fc1_for_cute_fc2(
                 args,
                 self.act_type,
@@ -842,7 +850,8 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
             ep_size: int,
             tune_max_num_tokens: int = 8192,
             use_dp: bool = False,
-            decode_tuning: bool = False) -> Tuple[DynamicTensorSpec, ...]:
+            decode_tuning: bool = False,
+            split_rows: int = 0) -> Tuple[DynamicTensorSpec, ...]:
         HIDDEN_STATES_IDX = 2
         TUNED_DIM = 0
         MAX_PROFILE_BUCKET = 8192
@@ -854,6 +863,8 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
             m_values = tuple(
                 sorted(
                     set(m_values) | set(range(1, 8)) | set(range(8, 129, 8))))
+        if 0 < split_rows < MAX_PROFILE_BUCKET:
+            m_values = tuple(sorted(set(m_values) | {split_rows + 1}))
         if tune_max_num_tokens > MAX_PROFILE_BUCKET:
             m_values = tuple(m_values) + (tune_max_num_tokens, )
 
@@ -865,11 +876,15 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
                     and tune_max_num_tokens > MAX_PROFILE_BUCKET):
                 return tune_max_num_tokens
             if decode_tuning and deflated < 8:
-                return max(1, deflated)
-            if decode_tuning and deflated <= 128:
-                return deflated // 8 * 8
-            value = last_positive_power_of_2(deflated)
-            return min(max(1, value), MAX_PROFILE_BUCKET)
+                b = max(1, deflated)
+            elif decode_tuning and deflated <= 128:
+                b = deflated // 8 * 8
+            else:
+                value = last_positive_power_of_2(deflated)
+                b = min(max(1, value), MAX_PROFILE_BUCKET)
+            if 0 < split_rows < MAX_PROFILE_BUCKET and b <= split_rows < deflated:
+                return split_rows + 1
+            return b
 
         specs = (DynamicTensorSpec(HIDDEN_STATES_IDX,
                                    TUNED_DIM,
@@ -939,14 +954,15 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
                           ep_size: int,
                           tune_max_num_tokens: int = 8192,
                           use_dp: bool = False,
-                          decode_tuning: bool = False) -> TuningConfig:
+                          decode_tuning: bool = False,
+                          split_rows: int = 0) -> TuningConfig:
         """``decode_tuning`` (declared by the model): exact buckets for the decode
         steps' token counts, and every rank runs rank 0's tactic, as ranks that
         time a decode shape differently would run different tactics and the
         slowest rank sets every layer's pace."""
 
         dynamic_tensor_specs = cls.get_dynamic_tensor_specs(
-            ep_size, tune_max_num_tokens, use_dp, decode_tuning)
+            ep_size, tune_max_num_tokens, use_dp, decode_tuning, split_rows)
         constraint_specs = cls.get_constraint_specs()
 
         tuning_config = TuningConfig(

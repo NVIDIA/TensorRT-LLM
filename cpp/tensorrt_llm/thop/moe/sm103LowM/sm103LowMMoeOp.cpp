@@ -122,8 +122,9 @@ void sm103LowMMoeFc1(at::Tensor const& xq, at::Tensor const& xsf, at::Tensor con
         reinterpret_cast<uintptr_t>(xq.data_ptr()) % 16 == 0 && reinterpret_cast<uintptr_t>(xsf.data_ptr()) % 4 == 0,
         "sm103_lowm_moe_fc1: xq must be 16-byte aligned and xsf 4-byte aligned");
     TORCH_CHECK(!compactM2 || xq.size(0) <= 2, "sm103_lowm_moe_fc1: compact_m2 requires xq.size(0) <= 2");
-    TORCH_CHECK(w31Sf.scalar_type() == at::kByte && w31Sf.is_contiguous(),
-        "sm103_lowm_moe_fc1: w31_sf must be contiguous CUDA uint8");
+    TORCH_CHECK(w31Sf.scalar_type() == at::kByte && w31Sf.is_contiguous()
+            && reinterpret_cast<uintptr_t>(w31Sf.data_ptr()) % 16 == 0,
+        "sm103_lowm_moe_fc1: w31_sf must be 16-byte aligned contiguous CUDA uint8");
     TORCH_CHECK(p2t.scalar_type() == at::kInt && p2t.is_contiguous() && ctaBatch.scalar_type() == at::kInt
             && ctaBatch.is_contiguous() && ctaLimit.scalar_type() == at::kInt && ctaLimit.is_contiguous()
             && numCtas.scalar_type() == at::kInt && numCtas.is_contiguous() && numCtas.numel() >= 1,
@@ -213,8 +214,9 @@ void sm103LowMMoeFc2(at::Tensor const& act, at::Tensor const& actSf, at::Tensor 
     TORCH_CHECK(
         reinterpret_cast<uintptr_t>(act.data_ptr()) % 16 == 0 && reinterpret_cast<uintptr_t>(actSf.data_ptr()) % 4 == 0,
         "sm103_lowm_moe_fc2: act must be 16-byte aligned and act_sf 4-byte aligned");
-    TORCH_CHECK(w2Sf.scalar_type() == at::kByte && w2Sf.is_contiguous(),
-        "sm103_lowm_moe_fc2: w2_sf must be contiguous CUDA uint8");
+    TORCH_CHECK(w2Sf.scalar_type() == at::kByte && w2Sf.is_contiguous()
+            && reinterpret_cast<uintptr_t>(w2Sf.data_ptr()) % 16 == 0,
+        "sm103_lowm_moe_fc2: w2_sf must be 16-byte aligned contiguous CUDA uint8");
     TORCH_CHECK(scale.scalar_type() == at::kFloat && scale.is_contiguous(),
         "sm103_lowm_moe_fc2: scale must be contiguous CUDA float32");
     TORCH_CHECK(ctaBatch.scalar_type() == at::kInt && ctaBatch.is_contiguous() && ctaLimit.scalar_type() == at::kInt
