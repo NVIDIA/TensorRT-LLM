@@ -257,10 +257,11 @@ def test_uuid_count_is_checked_before_processing(mocker):
     preprocess.assert_not_called()
 
     inputs["multi_modal_uuids"] = {"image": ["first"]}
+    inputs["mm_processor_kwargs"] = {"custom_setting": object()}
     ids, extra = process(inputs, None)
     preprocess.assert_called_once()
     assert ids == [101, 102] and extra["multimodal_data"]
-    assert extra["multimodal_input"].multimodal_uuids == ["first"]
+    assert "multimodal_input" not in extra
 
 
 @pytest.mark.parametrize(
@@ -744,20 +745,12 @@ def test_reject_mixed_media_representations(modality, caller, decoded, kinds, re
         wrapped({"prompt": "two items", "multi_modal_data": {modality: items}}, None)
 
 
-def test_hashing_probe_latches_off_only_when_the_basic_path_alone_succeeds() -> None:
+def test_unplaceable_media_is_rejected_before_hashing() -> None:
     class Processor(_KwargsHashFakeProcessor):
-        multimodal_hashing_supported = None
-        reject = True
-        concurrent_probe = False
         media_tokens = True
         hash_error = False
 
         def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
-            if self.reject:
-                raise ValueError("prompt too long")
-            if self.concurrent_probe:
-                # A concurrent first-time probe succeeds while this fallback runs.
-                self.multimodal_hashing_supported = True
             ids = [10, 101, 102, 20] if self.media_tokens else [10, 20]
             return ids, {"multimodal_data": {"image": {}}}
 
@@ -769,45 +762,25 @@ def test_hashing_probe_latches_off_only_when_the_basic_path_alone_succeeds() -> 
     processor = Processor()
     wrapped = create_input_processor_with_hash(processor)
     inputs = {"prompt": "unused", "multi_modal_data": {"image": [np.array([1], dtype=np.uint8)]}}
-    # A request both paths reject says nothing about hashing support.
-    with pytest.raises(ValueError, match="prompt too long"):
+    # Items missing from the prompt are rejected. The span check comes first,
+    # so a hashing error cannot turn the rejection into a private request.
+    processor.media_tokens, processor.hash_error = False, True
+    with pytest.raises(
+        ValueError, match=r"Processor cannot place the media items \[\('image', 0\)\]"
+    ):
         wrapped(inputs, None)
-    assert processor.multimodal_hashing_supported is None
-    processor.reject = False
-    # Items missing from the prompt are rejected and keep the latch, before and
-    # after a successful probe.
-    for latch in (None, True):
-        # The span check comes first, so a hashing error cannot change the latch.
-        processor.media_tokens, processor.hash_error = False, True
-        with pytest.raises(
-            ValueError, match=r"Processor cannot place the media items \[\('image', 0\)\]"
-        ):
-            wrapped(inputs, None)
-        assert processor.multimodal_hashing_supported is latch
-        processor.media_tokens, processor.hash_error = True, False
-        _, extra = wrapped(inputs, None)
-        assert processor.multimodal_hashing_supported is True
-        assert extra["multimodal_input"].multimodal_hashes
+    # A hashing error leaves only that request without an identity.
+    processor.media_tokens = True
+    _, extra = wrapped(inputs, None)
+    assert "multimodal_input" not in extra
+    processor.hash_error = False
+    _, extra = wrapped(inputs, None)
+    assert extra["multimodal_input"].multimodal_hashes
     # An empty payload of another modality does not turn item identity off.
     media = {**inputs["multi_modal_data"], "image_embeds": []}
     _, extra = wrapped({**inputs, "multi_modal_data": media}, None)
     assert extra["multimodal_input"].multimodal_hashes
-    # A hashing error rejects the request after a successful probe and turns
-    # hashing off when the probe itself fails.
-    processor.hash_error = True
-    with pytest.raises(ValueError, match="geometry unavailable"):
-        wrapped(inputs, None)
-    processor.multimodal_hashing_supported = None
-    _, extra = wrapped(inputs, None)
-    assert "multimodal_input" not in extra
-    assert processor.multimodal_hashing_supported is False
-    # A concurrent probe's success stands.
-    processor.multimodal_hashing_supported = None
-    processor.concurrent_probe = True
-    wrapped(inputs, None)
-    assert processor.multimodal_hashing_supported is True
     # Mixed media without an item order cannot be placed either.
-    processor.hash_error = processor.concurrent_probe = False
     video = VideoData(frames=[np.full((2, 2, 3), 2, dtype=np.uint8)], metadata={})
     mixed = {
         "prompt": "unused",
@@ -903,14 +876,9 @@ def test_media_scales_are_checked_per_modality_with_reuse_disabled(mocker, tmp_p
         BaseLLM._preprocess(llm, inputs, SamplingParams())
 
 
-@pytest.mark.parametrize("hashing_enabled", [False, True])
 @pytest.mark.parametrize("hook_returns_metadata", [False, True])
-def test_mm_item_metadata_rejects_conflicting_prompt_order(
-    hashing_enabled: bool, hook_returns_metadata: bool
-) -> None:
+def test_mm_item_metadata_rejects_conflicting_prompt_order(hook_returns_metadata: bool) -> None:
     class Processor(_KwargsHashFakeProcessor):
-        multimodal_hashing_supported = hashing_enabled
-
         def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
             return [10, 101, 102, 20, 101, 102, 30], {
                 "multimodal_data": {
@@ -947,7 +915,6 @@ def test_mm_item_metadata_rejects_conflicting_prompt_order(
     metadata = extra["multimodal_data"][MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
     assert metadata.item_refs == (("video", 0), ("image", 0))
     assert metadata.output_embedding_lengths == (2, 2)
-    assert processor.multimodal_hashing_supported is hashing_enabled
 
 
 @pytest.mark.parametrize(
@@ -976,7 +943,6 @@ def _process_mm_contract(
     explicit_ids: list[int] | None,
     special_ids: list[int] | None,
     *,
-    hashing_enabled: bool = True,
     use_uuids: bool = False,
     frontend_order: bool = True,
 ) -> tuple[list[int], dict]:
@@ -984,7 +950,6 @@ def _process_mm_contract(
     num_items = len(item_refs)
 
     class Processor(_KwargsHashFakeProcessor):
-        multimodal_hashing_supported = hashing_enabled
         mm_bidirectional_blocks = True
 
         def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
@@ -1029,7 +994,6 @@ def _process_mm_contract(
     return create_input_processor_with_hash(Processor())(inputs, None)
 
 
-@pytest.mark.parametrize("hashing_enabled", [False, True], ids=["fallback", "hashing"])
 @pytest.mark.parametrize(
     "modalities,token_ids,explicit_ids,special_ids,expected_cumsum,expected_runs",
     [
@@ -1070,12 +1034,9 @@ def test_multimodal_input_contract_snapshot(
     special_ids: list[int] | None,
     expected_cumsum: list[int],
     expected_runs: tuple[list[int], list[int], list[int]],
-    hashing_enabled: bool,
 ) -> None:
     """Pin framework metadata independently of model-specific media encoding."""
-    actual_token_ids, extra = _process_mm_contract(
-        modalities, token_ids, explicit_ids, special_ids, hashing_enabled=hashing_enabled
-    )
+    actual_token_ids, extra = _process_mm_contract(modalities, token_ids, explicit_ids, special_ids)
     item_refs = [(modality, 0) for modality in modalities]
     num_items = len(item_refs)
 
@@ -1090,9 +1051,6 @@ def test_multimodal_input_contract_snapshot(
     assert data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] == MultimodalItemMetadata(
         item_refs, [4] * num_items, [2] * num_items
     )
-    if not hashing_enabled:
-        assert "multimodal_input" not in extra
-        return
 
     mm_input = extra["multimodal_input"]
     assert mm_input.multimodal_uuids is None
@@ -1171,15 +1129,16 @@ def test_processor_settings_scope_item_identity(monkeypatch, tmp_path):
         _, extra = process({**request, "mm_processor_kwargs": settings}, None)
         return extra["multimodal_input"].multimodal_hashes
 
-    # Settings without a canonical encoding get a random scope and share no entries.
-    nested = []
-    for _ in range(sys.getrecursionlimit()):
-        nested = [nested]
-    for custom in ({"custom": object()}, {"custom": 10**700}, {"custom": nested}):
-        assert identity(custom) != identity(custom)
     assert identity({"a": torch.tensor([1]), "b": [2, 3]}) == identity(
         {"b": [2, 3], "a": torch.tensor([1])}
     )
+    # Settings that cannot be hashed leave only that request without an identity.
+    nested = []
+    for _ in range(sys.getrecursionlimit()):
+        nested = [nested]
+    for custom in (object(), 10**700, nested):
+        _, unkeyed = process({**request, "mm_processor_kwargs": {"custom": custom}}, None)
+        assert "multimodal_input" not in unkeyed
     assert identity({"do_normalize": True}) != identity({"do_normalize": False})
     settings = identity({"images_kwargs": {"device": torch.device("cpu"), "dtype": torch.bfloat16}})
     assert settings == identity({"images_kwargs": {"device": "cpu", "dtype": "torch.bfloat16"}})
@@ -1315,18 +1274,14 @@ def test_clip_decoded_by_the_processor_has_no_encoded_size_limit(tmp_path, monke
     def opened(*args, **kwargs):
         raise AssertionError("File was read into memory")
 
-    def process(decodes_video_bytes, source=path, hashing=None):
+    def process(decodes_video_bytes, source=path):
         processor = Processor()
         processor.decodes_video_bytes = decodes_video_bytes
-        processor.multimodal_hashing_supported = hashing
         request = {"prompt": "unused", "multi_modal_data": {"video": [source]}}
         with monkeypatch.context() as context:
             context.setattr(Path, "open", opened)
-            if hashing is False:
-                context.setattr(os, "open", opened)
             extra = create_input_processor_with_hash(processor)(request, None)[1]
-        identity = extra.get("multimodal_input")
-        return processor.sources, identity and identity.multimodal_hashes
+        return processor.sources, extra["multimodal_input"].multimodal_hashes
 
     def assert_not_opened(decodes_video_bytes):
         with pytest.raises(ValueError, match="maximum allowed size"):
@@ -1340,18 +1295,6 @@ def test_clip_decoded_by_the_processor_has_no_encoded_size_limit(tmp_path, monke
     assert sources == [os.path.realpath(path)] and len(digests) == 1
     assert process(True, b"encoded") == ([b"encoded"], digests)
     assert process(True, path.as_uri()) == (sources, digests)
-    # With item hashing off for the processor the file is not opened at all.
-    assert process(True, hashing=False) == (sources, None)
-
-    # The state is read once: a concurrent first request that turns hashing on
-    # after the file was left unhashed does not fail this one.
-    class Racing(Processor):
-        decodes_video_bytes = True
-        multimodal_hashing_supported = property(lambda self: self.states.pop(0))
-
-    racing = Racing(states=[False, True])
-    request = {"prompt": "unused", "multi_modal_data": {"video": [path]}}
-    assert "multimodal_input" not in create_input_processor_with_hash(racing)(request, None)[1]
     # Kimi K2.5 decodes clips itself. Kimi K3 derives from it but takes images only.
     from tensorrt_llm._torch.models.modeling_kimi_k3_vl import KimiK3InputProcessor
     from tensorrt_llm._torch.models.modeling_kimi_k25 import KimiK25InputProcessor

@@ -129,13 +129,7 @@ class MultimodalHasher:
         processor_kwargs: dict[str, Any],
         prefix: bytes = b"",
     ) -> bytes:
-        try:
-            chunks = list(cls._iter_serialized_item(processor_kwargs, settings=True))
-        except (TypeError, ValueError, OverflowError, RuntimeError):
-            # Settings without a canonical encoding (RecursionError is a RuntimeError)
-            # cannot key shared entries. A random scope keeps these items out of shared
-            # KV blocks and encoder outputs.
-            chunks = [b"<unserializable settings>", os.urandom(32)]
+        chunks = cls._iter_serialized_item(processor_kwargs, settings=True)
         return cls._hash_chunks(chain((prefix, processor.get_cache_fingerprint()), chunks)).digest()
 
     @classmethod
@@ -405,8 +399,9 @@ class MultimodalHasher:
                 try:
                     serialized = cls.serialize_item(options)
                 except (TypeError, ValueError, OverflowError, RuntimeError):
-                    # As for request settings: a value without a canonical
-                    # encoding cannot key a shared entry.
+                    # A value without a canonical encoding (RecursionError is a
+                    # RuntimeError) cannot key a shared entry. A random scope
+                    # keeps the item out of shared KV blocks and encoder outputs.
                     serialized = b"<unserializable settings>" + os.urandom(32)
                 item_scopes[modality, i] = cls._hash_chunks((settings_digest, serialized)).digest()
             if len(conventions) > 1:

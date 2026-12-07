@@ -197,8 +197,8 @@ def test_qwen3_vl_attached_embeddings_are_keyed_by_content() -> None:
     first = torch.full((3, width), 0.5, dtype=torch.bfloat16)
     second = torch.full((2, width), -0.5, dtype=torch.bfloat16)
 
-    _, extra_processed_inputs = _attach(processor, inputs,
-                                        _qwen_items(config, first, second))
+    prompt_ids, extra_processed_inputs = _attach(
+        processor, inputs, _qwen_items(config, first, second))
     multimodal_input = extra_processed_inputs["multimodal_input"]
     hashes = multimodal_input.multimodal_hashes
 
@@ -221,6 +221,13 @@ def test_qwen3_vl_attached_embeddings_are_keyed_by_content() -> None:
                                                      second + 1))[1]
     assert changed["multimodal_input"].multimodal_hashes[0] == hashes[0]
     assert changed["multimodal_input"].multimodal_hashes[1] != hashes[1]
+    # Settings that cannot be hashed leave the request without an identity,
+    # so it runs in a private cache scope instead of failing.
+    unkeyed_inputs = {**inputs, "mm_processor_kwargs": {"opaque": object()}}
+    unkeyed_ids, unkeyed = _attach(processor, unkeyed_inputs,
+                                   _qwen_items(config, first, second))
+    assert unkeyed_ids == prompt_ids
+    assert unkeyed["multimodal_input"] is None
 
 
 def test_qwen3_vl_attached_embedding_uuid_is_hashed_with_content() -> None:

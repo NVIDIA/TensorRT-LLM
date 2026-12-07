@@ -1380,20 +1380,15 @@ def local_file_identity(target: str | int, location: str) -> tuple[int, ...]:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-def hash_local_file(
-    location: str | Path, hashed: bool = True
-) -> tuple[str, bytes | None, tuple[int, ...] | None]:
+def hash_local_file(location: str | Path) -> tuple[str, bytes, tuple[int, ...]]:
     """Hash a path or ``file://`` URI in chunks, without loading the file.
 
     Returns the resolved path, the BLAKE3 digest and the identity of the opened file.
-    With ``hashed`` false the file is not opened and the last two are None.
     """
     path = os.path.realpath(
         location if isinstance(location, Path) else _normalize_file_uri(location)
     )
     _stat_regular_file(path, path)  # Never open a FIFO.
-    if not hashed:
-        return path, None, None
     digest = blake3()
     try:
         fd = os.open(path, os.O_RDONLY | _O_NONBLOCK | _O_CLOEXEC)

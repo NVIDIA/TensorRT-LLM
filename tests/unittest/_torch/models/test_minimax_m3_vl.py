@@ -2274,7 +2274,6 @@ def _make_minimax_m3_vl_fast_path_processor():
     obj._model_path = "/dev/null"
     obj._tokenizer = None
     obj._use_fast = True
-    obj._multimodal_hashing_supported = None
     # __init__ is bypassed via cls.__new__(cls); wire the special-token ids
     # the processor would otherwise resolve from config + tokenizer.
     obj._image_token_id = _IMG_TOK

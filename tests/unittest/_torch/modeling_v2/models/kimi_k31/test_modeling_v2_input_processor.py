@@ -337,7 +337,7 @@ def _fake_kimi_processor(processor_cls, *, include_sep: bool = True, add_bos: bo
         vision_config=SimpleNamespace(patch_size=_PATCH, merge_kernel_size=(2, 2)),
     )
     proc._tokenizer, proc._processor, proc._dtype = tok, hf_proc, torch.bfloat16
-    proc._media_placeholder_token_id, proc._multimodal_hashing_supported = 163605, None
+    proc._media_placeholder_token_id = 163605
     if processor_cls is K31InputProcessor:
         proc._encode_prompt = lambda text: encode(text, True)
     return proc, raw_tok

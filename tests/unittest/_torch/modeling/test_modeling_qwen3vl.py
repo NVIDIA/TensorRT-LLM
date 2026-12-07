@@ -21,7 +21,7 @@ from transformers import PretrainedConfig, Qwen3VLConfig
 from transformers import Qwen3VLForConditionalGeneration as HFQwen3VLForConditionalLM
 from utils.llm_data import llm_models_root
 
-from tensorrt_llm import mpi_rank
+from tensorrt_llm import LLM, mpi_rank
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import modeling_multimodal_utils, modeling_qwen2vl, modeling_qwen3vl
 from tensorrt_llm._torch.models.checkpoints.hf.qwen3vl_weight_mapper import Qwen3VLHfWeightMapper
@@ -45,6 +45,7 @@ from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
 from tensorrt_llm._torch.pyexecutor.engine.multimodal import setup_mm_encoder_attn_metadata
 from tensorrt_llm._torch.pyexecutor.model_loader import _validate_encoder_attention_backend_support
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.inputs import default_multimodal_input_loader
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalInput,
@@ -52,6 +53,7 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalParams,
     MultimodalRuntimeData,
 )
+from tensorrt_llm.inputs.multimodal_data import MultimodalHasher
 from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
 from tensorrt_llm.llmapi.llm_args import MultimodalConfig, MultimodalEncoderCudaGraphConfig
 from tensorrt_llm.mapping import Mapping
@@ -4466,3 +4468,38 @@ def test_replicated_encoder_rows_match_default(tower, attention_dp, monkeypatch)
             tuple(model._encoder_parallel_layout.mapping.tp_group),
         }
         torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_qwen3vl_hash_failure_runs_without_reusing_blocks() -> None:
+    root = llm_models_root()
+    model = root / "Qwen3" / "Qwen3-VL-2B-Instruct"
+    sampling = SamplingParams(max_tokens=2, temperature=0, return_perf_metrics=True)
+    with LLM(
+        model=model,
+        max_batch_size=1,
+        max_seq_len=1024,
+        max_num_tokens=1024,
+        cuda_graph_config=None,
+        enable_autotuner=False,
+    ) as llm:
+        (prompt,) = default_multimodal_input_loader(
+            tokenizer=llm.tokenizer,
+            model_dir=str(model),
+            model_type="qwen3_vl",
+            modality="image",
+            prompts=["Describe this image."],
+            media=[str(root / "multimodals" / "test_data" / "seashore.png")],
+        )
+
+        def generate() -> int:
+            output = llm.generate_async(prompt, sampling).result().outputs[0]
+            assert output.token_ids
+            assert output.request_perf_metrics is not None
+            return output.request_perf_metrics.kv_cache_metrics.num_reused_blocks
+
+        assert generate() == 0
+        assert generate() > 0
+        with patch.object(MultimodalHasher, "apply_mm_hashes", side_effect=ValueError("no digest")):
+            assert generate() == 0
+            assert generate() == 0

@@ -217,11 +217,11 @@ declared item without its bounds when the processor gave no run counts, or,
 without a framing declaration, an item next to a framing token that stands
 apart from its placeholders, such as one typed into the text. Item identity,
 and with it this placement check, is off for a processor that does not derive from
-`BaseMultimodalInputProcessor`, such as Whisper, for one whose first hashing
-attempt failed, and for a request with a modality outside image, video and
-audio. A `BaseMultimodalInputProcessor` that returns no multimodal data for the
-image, video or audio items of a request is rejected with item identity on or
-off. The item order comes from
+`BaseMultimodalInputProcessor`, such as Whisper. Its requests, and a request
+whose items cannot be hashed, run in a private cache scope and share no KV
+blocks or encoder outputs. A `BaseMultimodalInputProcessor` that returns no
+multimodal data for the image, video or audio items of a request is always
+rejected. The item order comes from
 the request's `mm_item_order` or from the `item_refs` of the item metadata.
 
 Processors implement

@@ -17,7 +17,6 @@
 
 import enum
 import importlib
-import threading
 from abc import ABC, abstractmethod
 from collections import Counter
 from contextlib import contextmanager
@@ -53,7 +52,8 @@ from .model_config import resolve_top_level_model_type
 # yapf: disable
 from .multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalInput,
                          MultimodalItemMetadata, _as_cpu_tensor,
-                         _compute_mm_masks, get_multimodal_item_metadata)
+                         _compute_mm_masks, get_multimodal_item_metadata,
+                         warn_unkeyed_multimodal_request)
 # yapf: enable
 from .multimodal_data import (MEDIA_MODALITIES, ContentHasher, ImageData,
                               MultimodalHasher, VideoData, _mm_data_to_counts)
@@ -69,10 +69,6 @@ N = TypeVar("N", bound=Type[nn.Module])
 ExtraProcessedInputs = Dict[str, Any]
 _PromptMasks = tuple[torch.Tensor, torch.Tensor, torch.Tensor,
                      torch.Tensor | None]
-
-# Serializes the first-time hashing probes, which run on preprocessing thread
-# pools and share an input processor's multimodal_hashing_supported latch.
-_HASHING_PROBE_LOCK = threading.Lock()
 
 
 class MultimodalItemSpans(NamedTuple):
@@ -155,7 +151,6 @@ class DefaultInputProcessor(InputProcessor):
         self.tokenizer = tokenizer
         self.config = config
         self.model_path = model_path
-        self.multimodal_hashing_supported = None
         # None when disabled or the tokenizer cannot support the cache.
         self._prefix_token_cache = (create_prefix_token_cache(tokenizer)
                                     if enable_tokenization_cache else None)
@@ -256,7 +251,6 @@ class BaseMultimodalInputProcessor(ABC):
     _prefix_token_cache_tokenizer: Optional[PreTrainedTokenizerBase] = None
     _processor_fingerprint: bytes | None = None
     _use_fast: bool = True
-    _multimodal_hashing_supported: Optional[bool] = None
 
     _decode_state_capture: ClassVar[ContextVar] = ContextVar(
         "multimodal_decode_state_capture", default=None)
@@ -699,7 +693,6 @@ class BaseMultimodalInputProcessor(ABC):
         self._use_fast: bool = kwargs.get('use_fast', True)
         self._trust_remote_code = trust_remote_code
         self._vision_gpu_normalize = vision_gpu_normalize
-        self._multimodal_hashing_supported: Optional[bool] = None
 
     def _init_tokenization_cache(self, enable_tokenization_cache: bool,
                                  tokenizer: PreTrainedTokenizerBase) -> None:
@@ -780,7 +773,7 @@ class BaseMultimodalInputProcessor(ABC):
         multimodal_uuids: dict[str, list[str | None]] | None,
         attached_items: dict[str, Any],
         processor_kwargs: dict[str, Any],
-    ) -> MultimodalInput:
+    ) -> MultimodalInput | None:
         """Locate each attached embedding using the mask consumed by fusion.
 
         Prompt positions and lengths cover embedding slots, excluding framing
@@ -819,12 +812,18 @@ class BaseMultimodalInputProcessor(ABC):
                 and len(embeddings) != len(lengths)):
             raise ValueError(
                 "Attached embeddings do not match the item metadata")
-        hashes, uuids = MultimodalHasher.hash_attached_embeddings(
-            self, item_metadata, embeddings, attached_items, multimodal_uuids,
-            processor_kwargs)
-        digests = [
-            MultimodalHasher.hexdigest_to_int32(hashes[m][i]) for m, i in refs
-        ]
+        try:
+            hashes, uuids = MultimodalHasher.hash_attached_embeddings(
+                self, item_metadata, embeddings, attached_items,
+                multimodal_uuids, processor_kwargs)
+            digests = [
+                MultimodalHasher.hexdigest_to_int32(hashes[m][i])
+                for m, i in refs
+            ]
+        except (TypeError, ValueError, OSError, OverflowError,
+                RuntimeError) as error:
+            warn_unkeyed_multimodal_request(str(error))
+            return None
         return MultimodalInput.from_components(
             digests, layout.multimodal_positions, layout.multimodal_lengths,
             [uuids[m][i] for m, i in refs] if uuids is not None else None,
@@ -1084,21 +1083,6 @@ class BaseMultimodalInputProcessor(ABC):
         Default is True for most multimodal models.
         """
         return self._use_fast
-
-    @property
-    def multimodal_hashing_supported(self) -> Optional[bool]:
-        """
-        Whether multimodal hashing is supported for this processor.
-
-        Returns None if unknown (will be detected at runtime),
-        True if supported, False if not supported.
-        """
-        return self._multimodal_hashing_supported
-
-    @multimodal_hashing_supported.setter
-    def multimodal_hashing_supported(self, value: Optional[bool]) -> None:
-        """Set the multimodal hashing support status (used for runtime detection)."""
-        self._multimodal_hashing_supported = value
 
     def get_vocab_size(self) -> Optional[int]:
         """Return the tokenizer/model vocabulary size if available; otherwise None.
@@ -1963,8 +1947,6 @@ def create_input_processor_with_hash(
             MultimodalHasher.validate_mm_uuids(item_counts, uuids)
         if not isinstance(input_processor, BaseMultimodalInputProcessor):
             return input_processor(inputs, sampling_params)
-        # Read once: a concurrent first request can change it meanwhile.
-        hashing_supported = input_processor.multimodal_hashing_supported
         encoded_videos = {}
         for modality, payload in media.items():
             items = payload if isinstance(payload, list) else [payload]
@@ -1983,10 +1965,8 @@ def create_input_processor_with_hash(
                     (isinstance(item, Path)
                      or isinstance(item, str) and is_local_media_url(item))):
                     # The processor's decoder opens the file. Hash it in
-                    # place, unless item hashing is off for the processor,
-                    # and hand over its resolved path.
-                    encoded_videos[len(values)] = hash_local_file(
-                        item, hashing_supported is not False)
+                    # place and hand over its resolved path.
+                    encoded_videos[len(values)] = hash_local_file(item)
                     item = encoded_videos[len(values)][0]
                 elif isinstance(item, (bytes, str, Path)):
                     # The standard video decoder rejects an item over the
@@ -2003,7 +1983,7 @@ def create_input_processor_with_hash(
                         if item is None:
                             raise
                     if loader:
-                        if modality == "image" and hashing_supported is not False:
+                        if modality == "image":
                             image_sources[len(
                                 values)] = MultimodalHasher.source_digest(
                                     item).hex()
@@ -2039,15 +2019,8 @@ def create_input_processor_with_hash(
                     "Multimodal item references do not match the provided media"
                 )
             refs = ordered_refs
-        # Requests with other modalities skip item identity, unless their
-        # payload is None or empty. A processor whose first hashing attempt
-        # failed skips it for every later request.
-        identify = bool(
-            media and refs and hashing_supported is not False
-            and all(m in MEDIA_MODALITIES
-                    for m, items in inputs["multi_modal_data"].items()
-                    if items is not None
-                    and not (isinstance(items, (list, tuple)) and not items)))
+        # Only media items are keyed.
+        identify = bool(media and refs)
         # Decode the clips that the processor decodes itself, so that every
         # item is identified from the request's inputs before the processor
         # runs.
@@ -2105,9 +2078,10 @@ def create_input_processor_with_hash(
                     for m, values in hashes.items()
                     for i, digest in enumerate(values)
                 }
-            except Exception as error:
+            except (TypeError, ValueError, OSError, OverflowError,
+                    RuntimeError) as error:
                 # Reported once the processor accepted the request and its
-                # items were placed, so a rejected request leaves the latch.
+                # items were placed. The request then runs without an identity.
                 hashing_error = error
         prompt_ids, extra = input_processor(inputs, sampling_params)
         # Read the processor's own output, before the wrapper adds to it.
@@ -2160,23 +2134,6 @@ def create_input_processor_with_hash(
                 f"{type(input_processor).__name__} cannot place the media "
                 f"items {list(refs)} in the prompt")
         refs, layout = spans
-        if hashing_error is not None:
-            if hashing_supported:
-                logger.warning(f"Multimodal hashing failed: {hashing_error}.")
-                raise hashing_error
-            # The first failure turns hashing off for this processor unless a
-            # concurrent first request succeeded.
-            logger.warning_once(
-                "Multimodal hashing is off for "
-                f"{type(input_processor).__name__}: {hashing_error}",
-                key=f"mm_hashing_off_{type(input_processor).__qualname__}")
-            with _HASHING_PROBE_LOCK:
-                if input_processor.multimodal_hashing_supported is None:
-                    input_processor.multimodal_hashing_supported = False
-            return prompt_ids, extra
-        if hashing_supported is None:
-            with _HASHING_PROBE_LOCK:
-                input_processor.multimodal_hashing_supported = True
         processed[
             MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = _merge_mm_item_metadata(
                 MultimodalItemMetadata(refs,
@@ -2184,6 +2141,9 @@ def create_input_processor_with_hash(
                                        multimodal_embedding_lengths), metadata)
         if layout.special_token_offsets:
             processed["special_token_offsets"] = layout.special_token_offsets
+        if hashing_error is not None:
+            warn_unkeyed_multimodal_request(str(hashing_error))
+            return prompt_ids, extra
         extra["multimodal_input"] = MultimodalInput.from_components(
             [digests[ref] for ref in refs], layout.multimodal_positions,
             layout.multimodal_lengths,

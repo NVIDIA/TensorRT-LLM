@@ -1228,16 +1228,7 @@ class TestKimiK25E2ESmoke(unittest.TestCase):
             # trtllm-serve when a client uploads a raw video to the OpenAI API
             # (KimiK25InputProcessor.decode_videos handles file paths / bytes
             # natively).
-            #
-            # Earlier image tests in this shared-LLM class set
-            # multimodal_hashing_supported. Reset it so this request starts
-            # from the first-request state, whatever ran before it.
-            saved = self.llm.input_processor.multimodal_hashing_supported
-            self.llm.input_processor.multimodal_hashing_supported = None
-            try:
-                result = self.llm.generate(inp, sampling_params=SamplingParams(max_tokens=4096))
-            finally:
-                self.llm.input_processor.multimodal_hashing_supported = saved
+            result = self.llm.generate(inp, sampling_params=SamplingParams(max_tokens=4096))
             video_out = result.outputs[0].text
             print(f"[url-video] {video_out!r}")
             self.assertGreater(len(video_out), 0, "Video produced empty output")

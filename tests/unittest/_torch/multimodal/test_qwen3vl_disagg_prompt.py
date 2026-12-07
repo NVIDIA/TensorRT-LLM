@@ -326,7 +326,6 @@ def video_handoff(request):
     processor._processor = SimpleNamespace()
     if request.param:
         processor._processor.mm_special_token_ids = torch.tensor([_VISION_START_TOKEN_ID])
-    processor.multimodal_hashing_supported = True
     processor._tokenizer = _FakeTokenizer(
         [11, _VISION_START_TOKEN_ID, _VIDEO_TOKEN_ID, _VISION_END_TOKEN_ID, 12]
     )
