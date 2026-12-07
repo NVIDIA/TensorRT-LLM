@@ -428,13 +428,13 @@ void csa2StageDequantSm103(at::Tensor const& swaPool, at::Tensor const& mainPool
     {
         return;
     }
-    TORCH_CHECK(swaPool.is_cuda() && swaPool.dim() == 2 && swaPool.stride(1) == 1 && swaPool.size(1) >= 528
-            && isAlignedPtr(swaPool.data_ptr(), 16) && (swaPool.stride(0) & 15) == 0,
-        "csa2_stage_dequant_sm103: swa_pool must be 16-B aligned CUDA 2D [N, >=528] with stride(0) % 16 == 0");
+    TORCH_CHECK(swaPool.is_cuda() && swaPool.dim() == 2 && swaPool.stride(1) == 1 && swaPool.element_size() == 1
+            && swaPool.size(1) >= 528 && isAlignedPtr(swaPool.data_ptr(), 16) && (swaPool.stride(0) & 15) == 0,
+        "csa2_stage_dequant_sm103: swa_pool must be 16-B aligned 1-byte CUDA 2D [N, >=528] with stride(0) % 16 == 0");
     TORCH_CHECK(mainPool.is_cuda() && mainPool.device() == swaPool.device() && mainPool.dim() == 2
-            && mainPool.stride(1) == 1 && mainPool.size(1) >= 288 && isAlignedPtr(mainPool.data_ptr(), 16)
-            && (mainPool.stride(0) & 15) == 0,
-        "csa2_stage_dequant_sm103: main_pool must be 16-B aligned CUDA 2D [N, >=288] with stride(0) % 16 == 0");
+            && mainPool.stride(1) == 1 && mainPool.element_size() == 1 && mainPool.size(1) >= 288
+            && isAlignedPtr(mainPool.data_ptr(), 16) && (mainPool.stride(0) & 15) == 0,
+        "csa2_stage_dequant_sm103: main_pool must be 16-B aligned 1-byte CUDA 2D [N, >=288] with stride(0) % 16 == 0");
     TORCH_CHECK(swaSlots.is_cuda() && swaSlots.device() == swaPool.device() && swaSlots.scalar_type() == at::kLong
             && swaSlots.dim() == 2 && swaSlots.stride(1) == 1 && swaSlots.size(0) >= count
             && swaSlots.size(1) >= swaWidth,
@@ -488,9 +488,7 @@ void csa2StageDequantSm103(at::Tensor const& swaPool, at::Tensor const& mainPool
                 && qFixupTarget->scalar_type() == at::kFloat8_e4m3fn && qFixupTarget->is_contiguous()
                 && (qFixupTarget->numel() % 16) == 0 && isAlignedPtr(qFixupTarget->data_ptr(), 16),
             "csa2_stage_dequant_sm103: q_fixup_target must be 16-B aligned contiguous E4M3 with numel % 16 == 0");
-        TORCH_CHECK(qFixupScale->is_cuda() && qFixupScale->device() == swaPool.device()
-                && qFixupScale->scalar_type() == at::kFloat,
-            "csa2_stage_dequant_sm103: q_fixup_scale must be CUDA float32");
+        checkScale(*qFixupScale, 1, "q_fixup_scale");
         qFixupPtr = static_cast<uint8_t*>(qFixupTarget->data_ptr());
         qFixupScalePtr = qFixupScale->data_ptr<float>();
         qFixupChunks = static_cast<int32_t>(qFixupTarget->numel() / 16);

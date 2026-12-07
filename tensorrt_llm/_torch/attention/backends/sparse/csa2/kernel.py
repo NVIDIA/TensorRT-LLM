@@ -8295,12 +8295,14 @@ def stage_selected_rows(
         and cap_i >= 128
         and swa_pool.dim() == 2
         and swa_pool.stride(1) == 1
+        and swa_pool.element_size() == 1
         and swa_pool.shape[1] >= 528
         and int(swa_pool.shape[0]) < (1 << 30)
         and main_pool.is_cuda
         and main_pool.device == device
         and main_pool.dim() == 2
         and main_pool.stride(1) == 1
+        and main_pool.element_size() == 1
         and main_pool.shape[1] >= 288
         and int(main_pool.shape[0]) < (1 << 30)
         and page_size_pow2
@@ -8451,6 +8453,8 @@ def stage_selected_rows(
                 and fixup_q.data_ptr() % 16 == 0
                 and fixup_q.device == device
                 and fixup_scale.dtype == torch.float32
+                and fixup_scale.is_contiguous()
+                and fixup_scale.numel() >= 1
                 and fixup_scale.device == device,
                 "CSA2 staged Q rescale needs a contiguous 16-byte aligned E4M3 Q and an FP32 scale",
             )

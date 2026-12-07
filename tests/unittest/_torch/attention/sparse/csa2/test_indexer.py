@@ -2935,7 +2935,8 @@ def test_sm103_sparse_topk_v2_pre_mqa_and_full_logits_bitwise_exact(monkeypatch)
         (4, 2, [skew_width - 7, 128, 64, 192], 8),
         (4, 2, [128, skew_width - 13, 64, 192], 8),
         (3, 6, [skew_width - 3, 256, 1024], 12),
-        (1, 1, [skew_width - 5], 4),
+        # Single CTA processes all 40 tiles, crossing the 16-tile table & valid refresh guards.
+        (1, 1, [skew_width - 5], 1),
     ):
         fl_rows = num_reqs * fl_next_n
         q_raw = torch.randn(fl_rows, 32, 128, device="cuda", dtype=torch.bfloat16)

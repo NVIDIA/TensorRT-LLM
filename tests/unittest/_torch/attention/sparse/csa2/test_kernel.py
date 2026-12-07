@@ -2925,6 +2925,66 @@ def test_sm103_stage_block8_pow2_overflow_and_extent_validation(monkeypatch):
         bank_extra=count * 128,
     )
     assert scratch.get("_csa2_stage_format", (None,))[0] == "sm103"
+    # Main rows must retain their previous staged bytes while SWA rows refresh to swa_slots_reuse.
+    assert torch.equal(meta.extra_pool.view(torch.uint8), sm_ext)
+    reuse_sm_bank = torch.cat(
+        [
+            meta.swa_pool.view(torch.uint8).view(-1, 512),
+            meta.extra_pool.view(torch.uint8).view(-1, 512),
+        ],
+        dim=0,
+    )
+    q_reuse_ref = torch.empty((count, 1, 512), dtype=torch.bfloat16, device=device)
+    m_reuse_ref = CSA2TrtllmMetadata.for_query_tile(
+        q_reuse_ref, main_width, staging_dtype=torch.float8_e4m3fn
+    )
+    m_reuse_ref._csa2_staged_scales = torch.zeros(2, dtype=torch.float32, device=device)
+    m_reuse_ref.mla_bmm1_scale = torch.zeros(2, dtype=torch.float32, device=device)
+    m_reuse_ref.mla_bmm2_scale = torch.zeros(1, dtype=torch.float32, device=device)
+    sc_reuse_ref = {
+        "serial": 3,
+        "tags": torch.empty((count, capacity), dtype=torch.int32, device=device),
+        "counts": torch.empty(count, dtype=torch.int32, device=device),
+        "row_slots": torch.empty((count, capacity), dtype=torch.int32, device=device),
+        "refs": torch.empty((count, capacity), dtype=torch.int32, device=device),
+        "own_blocks": torch.empty(count, dtype=torch.int32, device=device),
+        "main_slots": torch.empty((count, main_width), dtype=torch.int64, device=device),
+    }
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            torch.ops.trtllm, "csa2_indexer_sm103_supported", lambda: False, raising=False
+        )
+        stage_selected_rows(
+            swa_pool,
+            swa_slots_reuse,
+            main_pool,
+            sc_reuse_ref["main_slots"],
+            m_reuse_ref,
+            sc_reuse_ref,
+            compact=True,
+            main_logical=main_logical,
+            main_mapping=(table, page_size, 1024, requests, visible),
+            kv_scale_orig_quant=quant,
+            kv_scale_quant_orig=deq,
+            q_scale_quant_orig=q_deq,
+            softmax_scale=0.125,
+            dedup=True,
+            bank_extra=count * 128,
+        )
+    reuse_ref_bank = torch.cat(
+        [
+            m_reuse_ref.swa_pool.view(torch.uint8).view(-1, 512),
+            m_reuse_ref.extra_pool.view(torch.uint8).view(-1, 512),
+        ],
+        dim=0,
+    )
+    assert torch.equal(
+        reuse_sm_bank[meta.prepared_indices[0]], reuse_ref_bank[m_reuse_ref.prepared_indices[0]]
+    )
+    assert torch.equal(
+        reuse_sm_bank[meta.prepared_indices[1]], reuse_ref_bank[m_reuse_ref.prepared_indices[1]]
+    )
+    assert not torch.equal(meta.swa_pool.view(torch.uint8), sm_pri)
     # Verify non-aligned / partially valid general compaction path matches CuTe-DSL byte-for-byte.
     gen_main_logical = torch.stack(
         [
@@ -3097,4 +3157,92 @@ def test_sm103_stage_block8_pow2_overflow_and_extent_validation(monkeypatch):
         False,
         None,
         None,
+    )
+    # Reject non-byte-sized pools and empty q_fixup_scale before launch; valid controls succeed.
+    bad_f32_swa = torch.empty((2, 528), dtype=torch.float32, device=device)
+    with pytest.raises(RuntimeError, match="1-byte CUDA"):
+        torch.ops.trtllm.csa2_stage_dequant_sm103(
+            bad_f32_swa,
+            main_pool,
+            swa_slots[:1],
+            neg_desc,
+            ok_rtag,
+            ok_own,
+            ok_primary,
+            ok_extra,
+            meta.prepared_counter,
+            quant,
+            meta._csa2_staged_scales,
+            q_deq,
+            deq,
+            bmm1,
+            bmm2,
+            1,
+            128,
+            128,
+            0,
+            0.125,
+            False,
+            False,
+            False,
+            None,
+            None,
+        )
+    q_fix_target = torch.empty((16,), dtype=torch.float8_e4m3fn, device=device)
+    empty_fix_scale = torch.empty((0,), dtype=torch.float32, device=device)
+    ok_fix_scale = torch.ones((1,), dtype=torch.float32, device=device)
+    with pytest.raises(RuntimeError, match="q_fixup_scale"):
+        torch.ops.trtllm.csa2_stage_dequant_sm103(
+            swa_pool,
+            main_pool,
+            swa_slots[:1],
+            neg_desc,
+            ok_rtag,
+            ok_own,
+            ok_primary,
+            ok_extra,
+            meta.prepared_counter,
+            quant,
+            meta._csa2_staged_scales,
+            q_deq,
+            deq,
+            bmm1,
+            bmm2,
+            1,
+            128,
+            128,
+            0,
+            0.125,
+            False,
+            False,
+            False,
+            q_fix_target,
+            empty_fix_scale,
+        )
+    torch.ops.trtllm.csa2_stage_dequant_sm103(
+        swa_pool,
+        main_pool,
+        swa_slots[:1],
+        neg_desc,
+        ok_rtag,
+        ok_own,
+        ok_primary,
+        ok_extra,
+        meta.prepared_counter,
+        quant,
+        meta._csa2_staged_scales,
+        q_deq,
+        deq,
+        bmm1,
+        bmm2,
+        1,
+        128,
+        128,
+        0,
+        0.125,
+        False,
+        False,
+        False,
+        q_fix_target,
+        ok_fix_scale,
     )

@@ -433,17 +433,31 @@ def test_sm103_reindex_select_and_mapped_radix_cl22_bitwise_exact(monkeypatch, r
     scores[0, 2048:4096] = -0.0
     scores[1, ::3] = 1.5
     counts = torch.full((rows,), 16384, device="cuda", dtype=torch.int32)
-    counts[0] = 512
-    counts[1] = 257
+    # Tie rows must have > 512 candidates so both +/-0.0 and 1.5 ties reach radix cutoff selection;
+    # keep separate short rows (<= 512) for copy-and-pad coverage.
+    counts[0] = 4096
+    counts[1] = 8192
     counts[2] = 9001
+    counts[3] = 512
+    counts[4] = 257
     perm_pos = torch.randperm(16384, device="cuda", dtype=torch.int32)
     positions = (
         perm_pos[None, :] + torch.arange(rows, device="cuda", dtype=torch.int32)[:, None] * 17
     ).contiguous()
     out_cl22 = torch.empty((rows, TOP_K), device="cuda", dtype=torch.int32)
     out_ref = torch.empty_like(out_cl22)
-    decode_select.select_mapped_consumer_topk_(scores, counts, positions, out_cl22)
+    mr_calls: list[bool] = []
+    orig_mr = torch.ops.trtllm.csa2_mapped_radix_topk_sm103
+
+    def record_mr(*args, **kwargs):
+        mr_calls.append(True)
+        return orig_mr(*args, **kwargs)
+
     with monkeypatch.context() as patch:
+        patch.setattr(torch.ops.trtllm, "csa2_mapped_radix_topk_sm103", record_mr)
+        decode_select.select_mapped_consumer_topk_(scores, counts, positions, out_cl22)
+        assert len(mr_calls) == 1
         patch.setattr(decode_select, "_sm103_mapped_radix_available", lambda *a: False)
         decode_select.select_mapped_consumer_topk_(scores, counts, positions, out_ref)
+        assert len(mr_calls) == 1
     assert torch.equal(out_cl22, out_ref)
