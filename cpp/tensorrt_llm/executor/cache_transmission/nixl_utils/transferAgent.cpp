@@ -35,7 +35,6 @@
 #include <netinet/in.h>
 #include <nixl_types.h>
 #include <numeric>
-#include <set>
 #include <shared_mutex>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -124,6 +123,20 @@ public:
             return mFut.get().state;
         }
         return TransferState::kIN_PROGRESS;
+    }
+
+    [[nodiscard]] bool waitForBounceScatterDrain(int64_t timeoutMs) const override
+    {
+        if (!mFut.valid() || mFut.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        {
+            return false;
+        }
+        auto const& result = mFut.get();
+        return result.state == TransferState::kSUCCESS || result.remoteDrained
+            || (result.remoteDrain != nullptr
+                && result.remoteDrain->result.wait_for(std::chrono::milliseconds(timeoutMs))
+                    == std::future_status::ready
+                && result.remoteDrain->result.get());
     }
 
     /// Failure cause recorded by the bounce transport (empty while in flight / on success).
@@ -859,14 +872,11 @@ NixlTransferAgent::NixlTransferAgent(BaseAgentConfig const& config)
         mRawAgent = std::make_shared<nixlAgent>(config.mName, std::move(nixlConfig));
     }
 
-    std::string nixlBackend = common::getEnvNixlBackend();
-    // List of supported backends - extend this list as new backends are added
-    static std::set<std::string> const kSUPPORTED_BACKENDS = {"UCX", "LIBFABRIC"};
-
-    if (kSUPPORTED_BACKENDS.find(nixlBackend) == kSUPPORTED_BACKENDS.end())
+    auto const requestedBackend = common::getEnvNixlBackend();
+    auto const nixlBackend = normalizeBackend(requestedBackend);
+    if (nixlBackend != requestedBackend)
     {
-        TLLM_LOG_WARNING("Unsupported NIXL backend: %s, fallback to UCX", nixlBackend.c_str());
-        nixlBackend = "UCX";
+        TLLM_LOG_WARNING("Unsupported NIXL backend: %s, fallback to UCX", requestedBackend.c_str());
     }
 
     TLLM_LOG_INFO("NixlTransferAgent::NixlTransferAgent using NIXL backend: %s", nixlBackend.c_str());
@@ -896,6 +906,11 @@ NixlTransferAgent::NixlTransferAgent(BaseAgentConfig const& config)
     // Bring up bounce v2 now, if enabled, so its shared arena is registered before any peer fetches
     // our metadata. This is a no-op when bounce is disabled or not built.
     maybeInitBounce(config.agentBufferSizeMb, config.bounceParams);
+}
+
+std::string NixlTransferAgent::normalizeBackend(std::string const& backend)
+{
+    return backend == "LIBFABRIC" ? "LIBFABRIC" : "UCX";
 }
 
 void NixlTransferAgent::registerMemory(RegisterDescs const& descs)
@@ -1024,6 +1039,16 @@ void NixlTransferAgent::invalidateRemoteAgent(std::string const& name)
     }
 #endif
     mRawAgent->invalidateRemoteMD(name);
+}
+
+bool NixlTransferAgent::peerSupportsBounce(std::string const& name) const
+{
+#ifdef TLLM_BOUNCE_V2
+    std::shared_lock<std::shared_mutex> lock(mLock);
+    return mBounce && mBounce->transport && mBounce->transport->hasPeerHandshake(name);
+#else
+    return false;
+#endif
 }
 
 [[nodiscard]] std::unique_ptr<TransferStatus> NixlTransferAgent::submitTransferRequests(TransferRequest const& request)
@@ -1233,7 +1258,11 @@ bool NixlTransferAgent::checkRemoteDescs(std::string const& name, MemoryDescs co
 {
     std::shared_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::checkRemoteDescs called after shutdown");
-    auto status = mRawAgent->checkRemoteMD(name, NixlHelper::convertXferDist(memoryDescs));
+    static VramRegionMap const kEmptyMap;
+    auto const remoteIt = mRemoteVramRegionInfo.find(name);
+    auto const& remoteRegionMap = (remoteIt != mRemoteVramRegionInfo.end()) ? remoteIt->second : kEmptyMap;
+    auto const splitDescs = VmmDescSplitter::splitDescsWithRegionMap(memoryDescs, remoteRegionMap);
+    auto status = mRawAgent->checkRemoteMD(name, NixlHelper::convertXferDist(splitDescs));
     TLLM_CHECK_WITH_INFO(status == NIXL_SUCCESS || status == NIXL_ERR_NOT_FOUND, "checkRemoteMD failed with status: %s",
         nixlEnumStrings::statusStr(status).c_str());
     return status == NIXL_SUCCESS;

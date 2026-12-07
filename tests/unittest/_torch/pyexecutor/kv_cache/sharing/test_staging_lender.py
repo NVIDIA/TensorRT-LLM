@@ -20,13 +20,14 @@ import mmap
 import threading
 import weakref
 from types import SimpleNamespace
-from typing import List, Set
+from typing import Callable, ContextManager, List, Set
 
 import numpy as np
 import pytest
 import torch
 from utils.util import skip_pre_blackwell
 
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.sharing import (
     Lease,
     LeaseView,
@@ -36,6 +37,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.sharing import (
     StagingOptions,
     attach_lender,
 )
+from tensorrt_llm._torch.virtual_memory import RestoreMode
 from tensorrt_llm._utils import prefer_pinned
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="allocates KV cache pools")
@@ -176,19 +178,15 @@ def test_recurrent_state_is_refused(kit, hybrid_manager):
 
 
 def sparse_layers(monkeypatch, indices):
-    """Managers built from now on give their layers ``indices`` sparse attention, which no model
+    """Managers built from now on give their layers ``indices`` sparse buffers, which no model
     here does: their K/V buffers become sparse, and each also carries the dense indexer buffer
-    that selects from them and the sparse cache it selects into. ``indices`` must cover whole
-    life cycles, as a model with sparse attention does; the runtime may then lock those layer
-    groups' read-only pages in host memory."""
+    that would select from them. ``indices`` must cover whole life cycles, as a model with
+    sparse attention does; the runtime may then lock those layer groups' read-only pages in
+    host memory."""
     from dataclasses import replace
 
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
-        AttentionLayerConfig,
-        BufferConfig,
-        SparseCacheConfig,
-    )
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig, BufferConfig
 
     build = KVCacheManagerV2._build_cache_config
 
@@ -206,9 +204,9 @@ def sparse_layers(monkeypatch, indices):
                 buffers=buffers,
                 sliding_window_size=layer.sliding_window_size,
                 num_sink_tokens=layer.num_sink_tokens,
-                sparse_cache=SparseCacheConfig(
-                    num_selected_blocks=1, max_cached_units=2, unit_tokens=self.tokens_per_block
-                ),
+                # No sparse_cache: declaring one obliges the manager to be given a
+                # sparse_kv_offload_config to reserve the arenas from, and the refusal
+                # under test is about sparse buffers, which a layer has either way.
             )
         return build(self, replace(config, layers=layers))
 
@@ -232,7 +230,8 @@ def test_a_layer_group_of_sparse_buffers_is_refused(kit, host_tier_manager, monk
     with host_tier_manager(**keywords) as mgr:
         layers = {int(layer.layer_id): layer for layer in mgr.impl.init_config.layers}
         flags = [
-            any(b.is_sparse for b in layers[int(ids[0])].buffers) for ids in mgr.impl.layer_grouping
+            any(b.is_sparse for lid in ids for b in layers[int(lid)].buffers)
+            for ids in mgr.impl.layer_grouping
         ]
         sparse = [lg for lg, flag in enumerate(flags) if flag]
         assert sparse and (0 in sparse) == (case == "first"), (
@@ -380,13 +379,20 @@ def test_staging_refuses_a_manager_that_commits_no_blocks(kit, real_manager, cas
 
 @pytest.mark.parametrize("capacity_only", [False, True])
 def test_staging_refuses_a_manager_with_a_kv_cache_connector(
-    kit, real_manager, capacity_only, attach=attach
-):
+    kit: SimpleNamespace,
+    real_manager: Callable[..., ContextManager[KVCacheManagerV2]],
+    capacity_only: bool,
+    attach: Callable[..., Lender] = attach,
+) -> None:
     """A KV cache connector serves a request's prefix at its first context chunk, measured from the
     committed tokens, so it cannot lower a history a windowed fetch moved, and its loads run off the
     manager's stream. Staging refuses either transfer or capacity-only connectors at the attach,
     which then changed nothing. A stand-in exposing the connector mode suffices here."""
-    connector = SimpleNamespace(capacity_only=capacity_only)
+    connector = SimpleNamespace(
+        capacity_only=capacity_only,
+        requires_block_aligned_reuse=False,
+        reports_failed_loads=False,
+    )
     with real_manager(windows=[WINDOW, 256], kv_connector_manager=connector) as mgr:
         assert mgr.kv_connector_manager is connector
         before = len(kit.retained())
@@ -2704,9 +2710,10 @@ def test_a_windowed_joint_draft_pool_resumes_only_where_its_context_resize_holds
         ) as draft,
     ):
         pools = (target, draft)
-        for mgr in pools:
-            assert JOINT_WINDOW in kit.windows(mgr), "a pool has no window: nothing checked"
-            beg, end = kit.stale_blocks(mgr, kit.windows(mgr).index(JOINT_WINDOW), PAIRED_END)
+        # A DFlash draft pool retains one page below its window (_draft_slot_trail_tokens).
+        for mgr, window in ((target, JOINT_WINDOW), (draft, JOINT_WINDOW + TPB)):
+            assert window in kit.windows(mgr), "a pool has no window: nothing checked"
+            beg, end = kit.stale_blocks(mgr, kit.windows(mgr).index(window), PAIRED_END)
             assert end <= beg, "a window released blocks at the fetch's end: nothing checked"
         scheduler = KVCacheV2Scheduler(
             max_batch_size=4,
@@ -3710,6 +3717,37 @@ def test_resume_bounds_waits_on_nothing_and_settles_by_being_asked(kit, real_man
 
 
 # -- a reset of the manager's reuse state ----------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", list(RestoreMode))
+@pytest.mark.parametrize("open_lease", [False, True])
+def test_sleep_refusal_preserves_a_real_lender(kit, real_manager, mode, open_lease):
+    with real_manager() as mgr:
+        source = kit.published(mgr, SOURCE, PROMPT)
+        lender = attach(mgr, tokens_per_fetch=END)
+        lease = lender.lend_read(source, 0, END) if open_lease else None
+        before = state_of(kit, mgr, lender, source)
+        version = mgr.impl.get_reuse_state_version()
+        try:
+            for operation in (
+                mgr.validate_sleep_config,
+                mgr.validate_memory_release,
+                mgr.release_memory,
+            ):
+                with pytest.raises(ValueError, match="attached KV cache lender"):
+                    operation(mode)
+                assert mgr._sleep_restore_mode is None
+                assert mgr.impl.is_memory_ready()
+                assert mgr.impl.get_reuse_state_version() == version
+                assert state_of(kit, mgr, lender, source) == before
+            if lease is None:
+                lease = lender.lend_read(source, 0, END)
+            check_staged(kit, mgr, lender, source, ready_view(lease, mgr))
+        finally:
+            if lease is not None:
+                lease.release()
+            mgr.free_resources(source)
+
 
 RESET = "reset its reuse state"
 

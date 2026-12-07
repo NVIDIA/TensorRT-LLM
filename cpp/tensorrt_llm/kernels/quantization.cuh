@@ -30,67 +30,6 @@ TRTLLM_NAMESPACE_BEGIN
 namespace kernels
 {
 
-__global__ static void quantizedKernel(char4* dst, float4 const* src, int64_t const sizeDiv4, float const* scalePtr)
-{
-    for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < sizeDiv4; idx += blockDim.x * gridDim.x)
-    {
-        float const scale = __ldg(scalePtr);
-        char4 tmp;
-        float4 const floatTmp = __ldg(src + idx);
-        tmp.x = cuda_cast<int8_t>(floatTmp.x * scale);
-        tmp.y = cuda_cast<int8_t>(floatTmp.y * scale);
-        tmp.z = cuda_cast<int8_t>(floatTmp.z * scale);
-        tmp.w = cuda_cast<int8_t>(floatTmp.w * scale);
-        dst[idx] = tmp;
-    }
-}
-
-__global__ static void quantizedKernel(char4* dst, half2 const* src, int64_t const sizeDiv4, float const* scalePtr)
-{
-    for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < sizeDiv4; idx += blockDim.x * gridDim.x)
-    {
-        float const scale = __ldg(scalePtr);
-        char4 tmp;
-        int srcId = idx << 1;
-
-        uint2 const h2 = __ldg(reinterpret_cast<uint2 const*>(src + srcId));
-
-        half2 const half2Tmp = reinterpret_cast<half2 const&>(h2.x);
-        half2 const half2Tmp2 = reinterpret_cast<half2 const&>(h2.y);
-
-        tmp.x = cuda_cast<int8_t>(cuda_cast<float>(half2Tmp.x) * scale);
-        tmp.y = cuda_cast<int8_t>(cuda_cast<float>(half2Tmp.y) * scale);
-        tmp.z = cuda_cast<int8_t>(cuda_cast<float>(half2Tmp2.x) * scale);
-        tmp.w = cuda_cast<int8_t>(cuda_cast<float>(half2Tmp2.y) * scale);
-        dst[idx] = tmp;
-    }
-}
-
-#ifdef ENABLE_BF16
-__global__ static void quantizedKernel(
-    char4* dst, __nv_bfloat162 const* src, int64_t const sizeDiv4, float const* scalePtr)
-{
-    for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < sizeDiv4; idx += blockDim.x * gridDim.x)
-    {
-        float const scale = __ldg(scalePtr);
-        char4 tmp;
-        int srcId = idx << 1;
-
-        uint2 const h2 = __ldg(reinterpret_cast<uint2 const*>(src + srcId));
-
-        __nv_bfloat162 const bfloat162Tmp = reinterpret_cast<__nv_bfloat162 const&>(h2.x);
-        __nv_bfloat162 const bfloat162Tmp2 = reinterpret_cast<__nv_bfloat162 const&>(h2.y);
-
-        tmp.x = cuda_cast<int8_t>(cuda_cast<float>(bfloat162Tmp.x) * scale);
-        tmp.y = cuda_cast<int8_t>(cuda_cast<float>(bfloat162Tmp.y) * scale);
-        tmp.z = cuda_cast<int8_t>(cuda_cast<float>(bfloat162Tmp2.x) * scale);
-        tmp.w = cuda_cast<int8_t>(cuda_cast<float>(bfloat162Tmp2.y) * scale);
-
-        dst[idx] = tmp;
-    }
-}
-#endif
-
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 template <typename T, int NUM_ELTS>
@@ -843,16 +782,13 @@ quantize_with_block_size(
     using PackedVec = PackedVec<Type>;
     static constexpr int CVT_NUM_THREADS_PER_SF = SF_VEC_SIZE / ELTS_PER_THREAD;
     static constexpr int SF_REPLICATION = SF_VEC_SIZE / SF_OUTPUT_VEC_SIZE;
+    static constexpr bool kUsesGlobalScale = quantization_type == BlockScaleQuantizationType::FP8_TO_FP4
+        || (quantization_type == BlockScaleQuantizationType::FP16_TO_FP4 && !UE8M0_SF);
     static_assert(SF_VEC_SIZE % ELTS_PER_THREAD == 0, "SF vector size must be divisible by elements per thread.");
     static_assert(SF_VEC_SIZE % SF_OUTPUT_VEC_SIZE == 0, "Quantization SF size must be divisible by output SF size.");
     static_assert(
         SF_REPLICATION == 1 || SF_REPLICATION == 2 || SF_REPLICATION == 4, "SF replication must divide a K4 atom.");
     static_assert(sizeof(PackedVec) == sizeof(Type) * ELTS_PER_THREAD, "Vec size is not matched.");
-
-    // Get the global scaling factor, which will be applied to the SF.
-    // Note SFScale is the same as next GEMM's alpha, which is (448.f / (Alpha_A / 6.f)).
-    // This value is prepared by model, no need to be protected by ACKBULK
-    float const SFScaleVal = SFScale == nullptr ? 1.0f : SFScale[0];
 
     // Is it swizzled layout?
     bool isSfSwizzledLayout = layout == QuantizationSFLayout::SWIZZLED;
@@ -861,13 +797,18 @@ quantize_with_block_size(
     int numPaddedRowsForSf = isSfSwizzledLayout ? PadUpFn(numRows, 128) : numRows;
     int numColsForSf = isSfSwizzledLayout ? PadUpFn(numPaddedCols, 4 * SF_OUTPUT_VEC_SIZE) : numPaddedCols;
 
-    // The number of threads in the column dimension。
+    // The number of threads in the column dimension.
     // Note that numCols/numPaddedCols/numColsForSf are guaranteed to be multiples of ELTS_PER_THREAD.
     int numColThreads = numCols / ELTS_PER_THREAD;
     int numPaddedColThreads = numPaddedCols / ELTS_PER_THREAD;
     int numColThreadsForSf = numColsForSf / ELTS_PER_THREAD;
 
     cudaGridDependencySynchronize();
+
+    // Per-tensor global scale, (448 * 6) / amax(input); the next GEMM alpha is 1 / (this scale * weight global scale).
+    // Read after cudaGridDependencySynchronize() so device-side scale updates from the preceding kernel are visible
+    // under programmatic dependent launch.
+    [[maybe_unused]] float const SFScaleVal = (kUsesGlobalScale && SFScale != nullptr) ? SFScale[0] : 1.0f;
     // Input tensor batch/row/col loops.
     // Optimization: Iterate over actual rows first (hot path), then padding rows (cold path)
     // This improves performance for small batch sizes with swizzled layout
@@ -974,6 +915,64 @@ quantize_with_block_size(
     // wait_on_dependent_grids returns. Each thread first makes its own stores
     // device-visible; the barrier then guarantees every thread has done so
     // before any thread can reach the trigger.
+    __threadfence();
+    __syncthreads();
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+//! MXFP8 (K32 UE8M0 scales, swizzled 128x4 layout) quantization of one unpadded [numRows, numCols] matrix with the
+//! per-element math of quantize_with_block_size (cvt_warp_fp16_to_mxfp8): one 8-element column chunk per thread
+//! (blockDim.x == numCols / 8) and ROWS rows loaded before any is converted, so more bytes are in flight per thread.
+//! Requires numCols % 128 == 0 and numCols / 8 <= 1024 a multiple of 32.
+template <class Type, int ROWS>
+__global__ void __launch_bounds__(1024)
+    quantize_mxfp8_rows(int32_t numRows, int32_t numCols, Type const* in, uint64_t* out, uint32_t* SFout)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    using PackedVec = PackedVec<Type>;
+    static constexpr int CVT_NUM_THREADS_PER_SF = 32 / CVT_ELTS_PER_THREAD;
+    int const colIdx = threadIdx.x;
+    int const numColThreads = numCols / CVT_ELTS_PER_THREAD;
+    int const numPaddedRowsForSf = PadUpFn(numRows, 128);
+    std::optional<int> const optionalBatchIdx = 0;
+    std::optional<int> const optionalNumRows = numRows;
+
+    cudaGridDependencySynchronize();
+    for (int rowBase = blockIdx.x * ROWS; rowBase < numPaddedRowsForSf; rowBase += gridDim.x * ROWS)
+    {
+        PackedVec inVecs[ROWS];
+#pragma unroll
+        for (int r = 0; r < ROWS; r++)
+        {
+            if (rowBase + r < numRows)
+            {
+                inVecs[r] = reinterpret_cast<PackedVec const*>(
+                    in)[static_cast<int64_t>(rowBase + r) * numColThreads + colIdx];
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < ROWS; r++)
+        {
+            int const rowIdx = rowBase + r;
+            if (rowIdx >= numPaddedRowsForSf)
+            {
+                break;
+            }
+            auto sf_out = cvt_quant_get_sf_out_offset<uint32_t, CVT_NUM_THREADS_PER_SF>(
+                optionalBatchIdx, rowIdx, colIdx, optionalNumRows, numCols / 32, SFout, QuantizationSFLayout::SWIZZLED);
+            if (rowIdx < numRows)
+            {
+                out[static_cast<int64_t>(rowIdx) * numColThreads + colIdx]
+                    = cvt_warp_fp16_to_mxfp8<Type, 32>(inVecs[r], sf_out);
+            }
+            else
+            {
+                cvt_store_replicated_sf<1>(sf_out, 0x00);
+            }
+        }
+    }
+    // See quantize_with_block_size: every thread's stores are visible before any thread triggers completion.
     __threadfence();
     __syncthreads();
     cudaTriggerProgrammaticLaunchCompletion();

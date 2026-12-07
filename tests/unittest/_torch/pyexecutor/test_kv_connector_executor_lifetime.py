@@ -30,6 +30,9 @@ pytestmark = pytest.mark.cpu_only
 def _executor() -> PyExecutor:
     executor = object.__new__(PyExecutor)
     executor.enable_attention_dp = False
+    executor.enable_iter_perf_stats = False
+    executor.execution_stream = Mock()
+    executor.model_engine = SimpleNamespace(_dspark_confidence_enabled=False)
     executor._kv_connector_failed = False
     executor._kv_connector_has_pending = False
     executor._closed = False
@@ -39,6 +42,9 @@ def _executor() -> PyExecutor:
     # leaves it unset fails loudly rather than silently lifting the executor
     # off the connector's per-request path.
     executor.kv_connector_manager.capacity_only = False
+    executor.kv_connector_manager.reports_failed_loads = False
+    executor.kv_connector_manager.speculative_prefill_only = False
+    executor.kv_connector_manager.refuses.return_value = False
     executor.kv_connector_manager.prefix_reservations_enabled = True
     executor.kv_connector_manager.defer_load_termination.return_value = False
     executor.kv_connector_manager.has_outstanding_save.return_value = False
@@ -55,7 +61,7 @@ def _executor() -> PyExecutor:
     executor.active_requests = []
     executor.canceled_req_ids = []
     executor.waiting_queue = Mock()
-    executor.dist = SimpleNamespace(rank=0)
+    executor.dist = SimpleNamespace(rank=0, tp_size=1, world_size=1)
     executor.enable_attention_dp = False
     executor._disagg_pp_termination_handler = None
     executor._do_terminate_request = Mock()
@@ -72,9 +78,18 @@ def _request(request_id: int = 1) -> SimpleNamespace:
         state=LlmRequestState.CONTEXT_INIT,
         is_child=False,
         is_dummy_request=False,
+        py_connector_load_failed=False,
         is_finished=False,
         py_decoding_iter=0,
         cached_tokens=32,
+        py_draft_tokens=[],
+        py_per_pos_drafted=[],
+        py_per_pos_accepted=[],
+        py_total_draft_tokens=0,
+        py_total_accepted_draft_tokens=0,
+        py_disaggregated_params=None,
+        py_kv_transfer_timed_out=False,
+        py_kv_transfer_committed_cause=None,
         create_response=Mock(return_value=response),
     )
 
@@ -113,8 +128,9 @@ def test_unstarted_load_can_be_released_before_teardown() -> None:
     executor = _executor()
     request = _request()
     calls = []
-    executor.kv_connector_manager.release_unstarted_prefix_loads.side_effect = (
-        lambda req: calls.append("release")
+    assert isinstance(executor.kv_connector_manager, Mock)
+    executor.kv_connector_manager.release_unstarted_prefix_loads.side_effect = lambda req: (
+        calls.append("release")
     )
     executor._do_terminate_request.side_effect = lambda req: calls.append("free")
 
@@ -311,7 +327,9 @@ def test_polling_continues_for_save_after_load_completion(use_kv_cache_manager_v
     assert not executor.async_transfer_manager.has_any_inflight_requests()
 
     executor._fetch_and_enqueue_requests(executor.waiting_queue, total_num_live_requests=0)
-    executor.executor_request_queue.get_from_request_queue.assert_called_with(None)
+    executor.executor_request_queue.get_from_request_queue.assert_called_with(
+        None, wait_for_batch=True
+    )
     executor.is_shutdown = True
     assert executor.should_stop_processing
 
@@ -346,7 +364,9 @@ def test_control_drain_waits_for_detached_connector_load() -> None:
 def test_control_drain_waits_for_peer_ranks_under_attention_dp() -> None:
     executor = _executor()
     executor.enable_attention_dp = True
-    executor.dist = SimpleNamespace(rank=0, world_size=2, tp_allgather=lambda drained: [drained, 0])
+    executor.dist = SimpleNamespace(
+        rank=0, tp_size=2, world_size=2, tp_allgather=lambda drained: [drained, 0]
+    )
     executor.waiting_queue = []
     pending = SimpleNamespace(control_requires_drain=True)
     executor.control_requests = [pending]
@@ -374,13 +394,19 @@ def test_completion_is_broadcast_without_new_requests(control_pending: bool) -> 
     executor.executor_request_queue.get_from_request_queue.return_value = []
     waiting_queue = Mock()
     waiting_queue.__len__ = Mock(return_value=0)
+    waiting_queue.__iter__ = Mock(return_value=iter(()))
+    executor.async_transfer_manager = AsyncTransferManager(
+        SimpleNamespace(resource_managers={}), should_store_blocks=False
+    )
 
     executor._fetch_and_enqueue_requests(waiting_queue, total_num_live_requests=0)
 
     connector.finish_prefix_loads.assert_called_once_with([17])
     waiting_queue.add_requests.assert_called_once_with([])
     if control_pending:
-        executor.executor_request_queue.get_from_request_queue.assert_not_called()
+        args, kwargs = executor.executor_request_queue.get_from_request_queue.call_args
+        assert args[0].total_seconds() == 0
+        assert kwargs == {"wait_for_batch": False}
     else:
         timeout = executor.executor_request_queue.get_from_request_queue.call_args.args[0]
         assert timeout.total_seconds() == 0
@@ -425,7 +451,7 @@ def test_empty_iteration_keeps_request_broadcast_fast_path() -> None:
     broadcaster = RequestBroadcaster(dist, SimpleNamespace(pause=nullcontext))
     broadcaster._broadcast_requests = Mock(side_effect=AssertionError("Unexpected payload"))
 
-    assert broadcaster.broadcast([]) == ([], None)
+    assert broadcaster.broadcast([]) == []
 
 
 def test_completion_envelope_reaches_every_rank_without_a_compute_batch() -> None:
@@ -525,6 +551,7 @@ def _preemption_executor() -> PyExecutor:
     # Wide enough that a mid-stream request emits nothing of its own, so any
     # response seen below came from the finish path rather than from streaming.
     executor.stream_interval = 100
+    executor.first_content_emit_iters = 1
     return executor
 
 
@@ -797,9 +824,84 @@ def test_shutdown_drains_the_connector_before_the_pools_it_reads_are_freed() -> 
     executor.virtual_memory_pools = None
     executor.sampler = Mock()
     executor.dwdp_manager = None
+    executor.dense_dwdp_manager = None
 
     executor.shutdown()
 
     # The worker thread first: it is the one still handing the connector work.
     executor.worker_thread.join.assert_called_once_with()
     assert order == ["connector", "kv pools"]
+
+
+def test_single_rank_connector_does_not_poll_native_sends() -> None:
+    executor = _executor()
+    executor.async_transfer_manager = Mock()
+    executor.async_transfer_manager.has_any_inflight_requests.return_value = True
+
+    assert not executor._has_pending_native_sends()
+    executor.async_transfer_manager.has_any_inflight_requests.assert_not_called()
+
+
+@pytest.mark.parametrize("enable_adp", [False, True])
+def test_multirank_native_only_keeps_existing_progress_contract(enable_adp: bool) -> None:
+    executor = _executor()
+    executor.kv_connector_manager = None
+    executor.enable_attention_dp = enable_adp
+    executor.dist.tp_size = 1
+    executor.dist.world_size = 2
+    executor.async_transfer_manager = Mock()
+    executor.async_transfer_manager.has_any_inflight_requests.return_value = True
+
+    assert not executor._has_pending_connector_transfers()
+    assert not executor._has_pending_native_sends()
+    executor.async_transfer_manager.has_any_inflight_requests.assert_not_called()
+
+
+@pytest.mark.parametrize("request_count", [0, 2])
+def test_failed_connector_load_batch_preserves_cleanup_order(request_count: int) -> None:
+    executor = object.__new__(PyExecutor)
+    requests = [
+        SimpleNamespace(request_id=i, py_connector_load_failed=False) for i in range(request_count)
+    ]
+    calls: list[str | tuple[str, int]] = []
+    executor.execution_stream = SimpleNamespace(synchronize=lambda: calls.append("fence"))
+    executor.kv_connector_manager = SimpleNamespace(
+        drop_bound_saves=Mock(side_effect=lambda reqs: calls.append("drop_saves"))
+    )
+    executor.kv_cache_manager = SimpleNamespace(
+        drop_context_allocation=lambda req: calls.append(("drop_allocation", req.request_id))
+    )
+    spec_manager = SimpleNamespace(
+        free_resources=lambda req: calls.append(("drop_spec", req.request_id))
+    )
+    executor.resource_manager = SimpleNamespace(get_resource_manager=lambda kind: spec_manager)
+
+    assert executor._restart_failed_connector_loads(requests) == list(range(request_count))
+
+    assert all(req.py_connector_load_failed for req in requests)
+    if request_count:
+        executor.kv_connector_manager.drop_bound_saves.assert_called_once_with(requests)
+        # Each request is released exactly once, in order.
+        assert calls == ["fence", "drop_saves"] + [
+            (operation, request_id)
+            for request_id in range(request_count)
+            for operation in ("drop_allocation", "drop_spec")
+        ]
+    else:
+        executor.kv_connector_manager.drop_bound_saves.assert_not_called()
+        assert calls == []
+
+
+def test_repeated_failed_load_fails_request_without_restarting_again() -> None:
+    executor = _executor()
+    executor._handle_errors = Mock()
+    request = _request()
+    request.py_connector_load_failed = True
+    assert not executor._restart_failed_connector_loads([request])
+    executor._handle_errors.assert_called_once()
+    executor.kv_connector_manager.drop_bound_saves.assert_called_once_with([request])
+    assert executor._handle_errors.call_args.kwargs == {
+        "requests": [request],
+        "charge_budget": False,
+    }
+    executor.kv_cache_manager.drop_context_allocation.assert_not_called()
