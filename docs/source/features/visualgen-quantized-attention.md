@@ -393,8 +393,6 @@ Start with the minimal YAML above and check that the target layer runs DeCo. Sel
 | Try a narrower QK product on Rubin (SM107) | Set `q_channels: 32` and `k_channels: 32` to take the product from the default 256 channels to 192. Compare full attention latency and LPIPS on the target workload. |
 | Prioritize throughput on RTX Blackwell (SM120) | Try `v_dtype: nvfp4`. Compare outputs per second at your production batch size and LPIPS against the `v_dtype: fp8` default. |
 
-For the earlier channel, format and sampling settings on **untagged** sequences, use `v_dtype: fp8`, `q_channels: 32`, `k_channels: 32`, `basis: shared`, both sample rates of `0.00390625` (1/256), and `min_sample_rows: null`.
-
 ## Layer and step exclusions
 
 Use `ignore` for layer exclusions or `ignore_steps` for step exclusions under
