@@ -442,7 +442,7 @@ def test_deco_unmasked_draw_matches_a_full_prefix(
     assert table() is None
 
 
-def test_deco_temporary_inputs_require_pytorch_graph(require_deco_kernels):
+def test_deco_temporary_inputs_require_pytorch_graph(require_deco_kernels) -> None:
     """CUDA runtime capture can borrow a static draw. Operations needing temporary buffers
     must fail before recording any work on storage whose lifetime the raw graph cannot track."""
     from cuda.bindings import runtime
@@ -459,7 +459,7 @@ def test_deco_temporary_inputs_require_pytorch_graph(require_deco_kernels):
     float_q, integer_mask = q.float(), mask.int()
     rank_zero = _backend(1, DeCoQuantAttentionConfig(q_channels=0, k_channels=0))
 
-    def grams(x, labels):
+    def grams(x: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
         return deco_attention.modality_grams(
             x, x, labels, None, q_rows=8, k_rows=8, visual_weight=0.7
         )
@@ -494,7 +494,9 @@ def test_deco_temporary_inputs_require_pytorch_graph(require_deco_kernels):
 
 
 @pytest.mark.parametrize("tagged", [False, True], ids=["untagged", "tagged"])
-def test_deco_mask_holes_follow_the_valid_prefix(require_deco_kernels, kernel_inputs, tagged):
+def test_deco_mask_holes_follow_the_valid_prefix(
+    require_deco_kernels, kernel_inputs: list, tagged: bool
+) -> None:
     """The attention reads padding as a length. A hole and a true bit in a NaN-filled tail
     must preserve the basis inputs and output of the contiguous prefix of that length."""
     device = require_deco_kernels()
@@ -558,7 +560,7 @@ def test_deco_zero_rank_skips_sampling(
     tags = torch.arange(512, device=device) % 3
     mask = torch.arange(512, device=device)[None] < 400
 
-    def unexpected_draw(*args, **kwargs):
+    def unexpected_draw(*args, **kwargs) -> None:
         pytest.fail("a zero-rank attention must not draw basis rows")
 
     monkeypatch.setattr(deco_attention, "sample_rows", unexpected_draw)
@@ -1275,7 +1277,7 @@ def test_deco_delegates_short_calls(
 def test_deco_standalone_sample_rows_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
     """Sampling on the CPU owns no CUDA target and preserves empty batch shapes."""
 
-    def no_target():
+    def no_target() -> None:
         pytest.fail("CPU sampling tried to discover a CUDA kernel family")
 
     monkeypatch.setattr(deco_attention.inputs.target, "family", no_target)
