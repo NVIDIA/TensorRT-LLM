@@ -79,7 +79,12 @@ def _reference_serialize(obj: object) -> bytes:
             _u8(array.ndim),
         ]
         parts.extend(_u64(dim) for dim in array.shape)
-        parts.append(_len_prefixed(array.tobytes()))
+        if array.dtype.hasobject:
+            # Object arrays are keyed by their elements, not their addresses.
+            parts.append(_u64(array.nbytes))
+            parts.extend(_reference_serialize(item) for item in array.flat)
+        else:
+            parts.append(_len_prefixed(array.tobytes()))
         return b"".join(parts)
     if isinstance(obj, (tuple, list)):
         parts = [_u8(0x20), _u64(len(obj))]
@@ -401,6 +406,15 @@ def test_array_hash_preserves_scalar_shape() -> None:
         assert MultimodalHasher.serialize_item(item) != MultimodalHasher.serialize_item(
             item.reshape(1)
         )
+
+
+def test_object_array_hash_follows_its_elements() -> None:
+    # Equal strings built separately live at different addresses.
+    first, second = (np.array([[bytes([97, 98]).decode(), 1]], dtype=object) for _ in range(2))
+    assert first[0, 0] is not second[0, 0]
+    assert MultimodalHasher.serialize_item(first) == MultimodalHasher.serialize_item(second)
+    second[0, 1] = 2
+    assert MultimodalHasher.serialize_item(first) != MultimodalHasher.serialize_item(second)
 
 
 def test_rgb_hash_preserves_transparency() -> None:
