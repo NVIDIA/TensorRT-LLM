@@ -529,8 +529,6 @@ _DEPLOY: tuple[EnvVar, ...] = (
         ),
         also_read_by=(
             "tensorrt_llm/_torch/distributed/ops.py",
-            "tensorrt_llm/_torch/modeling_v2/models/minimax_m3/"
-            "minimax_m3_1_flash_nvfp4__sm_107__tp2ctx/modeling.py",
             "tensorrt_llm/_torch/pyexecutor/checkpoint.py",
             "tensorrt_llm/_torch/visual_gen/pipeline.py",
         ),
