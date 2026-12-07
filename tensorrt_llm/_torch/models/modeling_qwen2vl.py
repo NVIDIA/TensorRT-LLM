@@ -308,13 +308,16 @@ def _as_float_tuple(value: Any, name: str) -> Tuple[float, ...]:
     return tuple(result)
 
 
-def _as_positive_float(value: Any, name: str) -> float:
-    """Convert a scalar to a finite positive float."""
+def _as_positive_float(value: Any,
+                       name: str,
+                       allow_zero: bool = False) -> float:
+    """Convert a scalar to a finite positive float, or zero if allowed."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a number, got {type(value).__name__}")
     value = float(value)
-    if not math.isfinite(value) or value <= 0:
-        raise ValueError(f"{name} must be finite and positive, got {value}")
+    if not math.isfinite(value) or value < 0 or (value == 0 and not allow_zero):
+        bound = "nonnegative" if allow_zero else "positive"
+        raise ValueError(f"{name} must be finite and {bound}, got {value}")
     return value
 
 
@@ -1607,13 +1610,15 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
 
         HF derives ``second_per_grid_ts`` as ``temporal_patch_size / fps``
         from the sampled frame rate. Rows and grid do not determine it, so it
-        is required.
+        is required. Zero is valid: the raw path gives it to a clip whose
+        temporal groups all show one source instant.
         """
         if "second_per_grid_ts" not in metadata:
             raise ValueError(f"{name} requires 'second_per_grid_ts' "
                              "(temporal_patch_size / sampled fps)")
         second_per_grid_t = _as_positive_float(metadata["second_per_grid_ts"],
-                                               "second_per_grid_ts")
+                                               "second_per_grid_ts",
+                                               allow_zero=True)
         # mRoPE takes the time scale as float32.
         if second_per_grid_t > torch.finfo(torch.float32).max:
             raise ValueError(

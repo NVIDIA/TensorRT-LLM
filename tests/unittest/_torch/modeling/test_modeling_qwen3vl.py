@@ -2071,7 +2071,19 @@ def test_qwen_vl_embeddings_with_image_grid_match_processor_path(model, sizes):
 
 
 @pytest.mark.cpu_only
-def test_qwen2_5_image_and_video_embeddings_match_processor_path() -> None:
+@pytest.mark.parametrize(
+    "clock,seconds",
+    [
+        # A complete clip of a 0.5 fps source gives each temporal patch 4 s, so time is scaled.
+        ({"total_num_frames": 4, "fps": 0.5, "frames_indices": [0, 1, 2, 3]}, 4.0),
+        # Both groups show one source instant: zero seconds per grid.
+        ({"total_num_frames": 300, "fps": 30.0, "frames_indices": [0, 0, 0, 0]}, 0.0),
+    ],
+    ids=["complete", "one-instant"],
+)
+def test_qwen2_5_image_and_video_embeddings_match_processor_path(
+    clock: dict, seconds: float
+) -> None:
     """An image then a video in one Qwen2.5-VL prompt match the raw-media ids and mRoPE."""
     from tensorrt_llm.inputs.multimodal_data import VideoData
 
@@ -2089,9 +2101,7 @@ def test_qwen2_5_image_and_video_embeddings_match_processor_path() -> None:
     prompt = (
         "<|vision_start|><|image_pad|><|vision_end|>x<|vision_start|><|video_pad|><|vision_end|>"
     )
-    # A complete clip of a 0.5 fps source gives each temporal patch 4 s, so time is scaled.
     # The clock comes from the source: fps in mm_processor_kwargs selects frames instead.
-    clock = {"total_num_frames": 4, "fps": 0.5, "frames_indices": [0, 1, 2, 3]}
     media = {"image": [Image.fromarray(frames[0])], "video": [VideoData(frames, clock)]}
     options = {}
     hf = processor._preprocess(prompt, media, options)
@@ -2102,7 +2112,7 @@ def test_qwen2_5_image_and_video_embeddings_match_processor_path() -> None:
     width = processor.config.text_config.hidden_size
     image_grid, video_grid = hf["image_grid_thw"][0], hf["video_grid_thw"][0]
     second_per_grid = float(hf["second_per_grid_ts"][0])
-    assert second_per_grid != 1.0
+    assert second_per_grid == pytest.approx(seconds)
     ids, extra = processor.attach_multimodal_embeddings(
         {"prompt": prompt},
         {
