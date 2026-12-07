@@ -339,7 +339,7 @@ def test_row_diff_copy_grows_staging_buffer_past_512(monkeypatch):
     md = _metadata(QsaRuntimePolicy(steady_decode=True, steady_replay_gap=True), draft=False)
     num_seqs = 514
     md.beam_width = 1
-    md.num_seqs = num_seqs
+    md.seq_lens = torch.ones((num_seqs,), dtype=torch.int32)
     md.request_ids = list(range(num_seqs))
     old_key = tuple((8, 0) for _ in range(num_seqs))
     new_key = tuple((8, 0) if r == 0 else (9, 1) for r in range(num_seqs))

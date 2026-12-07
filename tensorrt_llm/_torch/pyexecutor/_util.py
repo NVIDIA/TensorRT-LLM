@@ -4560,7 +4560,7 @@ class KvCacheCreator:
             # stripped offload budgets do not suppress a tier-dependent codec factory.
             if not self._cold_page_codec_provider_built:
                 self._cold_page_codec_provider = model_codec(
-                    self._kv_cache_config)
+                    getattr(self, "_kv_cache_config", None) or kv_cache_config)
                 self._cold_page_codec_provider_built = True
             return self._cold_page_codec_provider
         if config is None or config.algorithm != "quantization_for_cold_page":

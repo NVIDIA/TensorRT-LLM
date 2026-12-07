@@ -207,7 +207,9 @@ def compile_front(
         or (rows > 4096 and (rows != 6144 or num_local != 32))
         or (ids_in and not route_only)
         or (ids32 and not ids_in)
-        or not MoeRouteFrontKernel.supports(ids_in=ids_in, fast2=int(key[6]), **config)
+        or not MoeRouteFrontKernel.supports(
+            route_only=route_only, ids_in=ids_in, fast2=int(key[6]), **config
+        )
     ):
         _COMPILED[key] = None
         return False
