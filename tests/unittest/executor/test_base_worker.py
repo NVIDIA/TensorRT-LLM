@@ -1209,7 +1209,7 @@ def test_failed_enqueue_preserves_media_ownership(
 
 
 @pytest.mark.cpu_only
-def test_generation_mrope_uses_resolved_worker_budget():
+def test_generation_mrope_budget_stops_at_rotary_table():
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
     from tensorrt_llm.inputs.multimodal import MultimodalParams
 
@@ -1222,7 +1222,8 @@ def test_generation_mrope_uses_resolved_worker_budget():
     worker.engine = SimpleNamespace(is_generation_model=True,
                                     kv_cache_transceiver=object(),
                                     model_engine=SimpleNamespace(
-                                        model=model, max_total_draft_tokens=0),
+                                        model=model,
+                                        original_max_total_draft_tokens=0),
                                     enqueue_request=Mock(return_value=42))
     params = MultimodalParams(
         multimodal_data={
@@ -1230,6 +1231,7 @@ def test_generation_mrope_uses_resolved_worker_budget():
                 "mrope_position_deltas": torch.tensor([[-1]], dtype=torch.int32)
             }
         })
+    delta = params.multimodal_data["mrope_config"]["mrope_position_deltas"]
 
     def make_request() -> GenerationRequest:
         return GenerationRequest(prompt_token_ids=[1, 91, 91, 2],
@@ -1239,42 +1241,44 @@ def test_generation_mrope_uses_resolved_worker_budget():
                                      disagg_request_id=1),
                                  multimodal_params=params).set_id(1)
 
-    # Default worker limit, followed by a worker allowing a longer sequence.
+    def enqueued_max_tokens() -> int:
+        assert worker._enqueue_request(make_request()) == 42
+        return worker.engine.enqueue_request.call_args.args[0].max_tokens
+
+    # Decode starts at position 4 - 1 and forwards max_tokens - 2 more at
+    # most: the final sampled token is never forwarded. The worker's budget
+    # fits; a longer configured sequence stops at the table's end.
     worker.max_seq_len = 16
-    assert worker._enqueue_request(make_request()) == 42
+    assert enqueued_max_tokens() == 12
     worker.max_seq_len = 32
-    with pytest.raises(RequestError, match="mRoPE decode positions exceed"):
-        worker._enqueue_request(make_request())
-    # The final sampled token is never forwarded. One extra draft verifies
-    # the last valid rotary position; the next extra draft would pass it.
-    worker.max_seq_len = 16
-    worker.engine.model_engine.max_total_draft_tokens = 2
-    assert worker._enqueue_request(make_request()) == 42
-    worker.engine.model_engine.max_total_draft_tokens = 3
-    with pytest.raises(RequestError, match="mRoPE decode positions exceed"):
-        worker._enqueue_request(make_request())
-    # One draft ends at the last valid position. With one-model speculative
-    # decoding, the overlap scheduler's extra step forwards one window more.
-    params.multimodal_data["mrope_config"]["mrope_position_deltas"].fill_(0)
-    worker.engine.model_engine.max_total_draft_tokens = 1
+    assert enqueued_max_tokens() == 14
+    # The draft tokens of a step and of the overlap scheduler's next step,
+    # plus the one-model drafter's extra token, count as in the KV cache.
+    delta.fill_(0)
+    worker.engine.model_engine.original_max_total_draft_tokens = 2
     worker.engine.model_engine.spec_config = SimpleNamespace(
-        tokens_per_gen_step=2,
-        max_draft_len=1,
+        max_draft_len=2,
         spec_dec_mode=SimpleNamespace(use_one_engine=lambda: True))
     worker.engine.disable_overlap_scheduler = True
-    assert worker._enqueue_request(make_request()) == 42
+    assert enqueued_max_tokens() == 10
     worker.engine.disable_overlap_scheduler = False
-    with pytest.raises(RequestError, match="mRoPE decode positions exceed"):
-        worker._enqueue_request(make_request())
-    # Prepared local state must fit the same lower bound as a wire handoff.
-    params.multimodal_data["mrope_config"]["mrope_position_deltas"].fill_(-5)
-    with pytest.raises(RequestError, match="mRoPE decode positions exceed"):
-        worker._enqueue_request(make_request())
+    assert enqueued_max_tokens() == 8
+    # With no room for a decode step, a request that can finish on the first
+    # token from context gets that token only. One position later fails, and
+    # prepared local state must fit the same lower bound as a wire handoff.
+    delta.fill_(6)
+    assert enqueued_max_tokens() == 2
+    delta.fill_(7)
+    assert enqueued_max_tokens() == 1
+    for value in (8, -5):
+        delta.fill_(value)
+        with pytest.raises(RequestError, match="mRoPE decode positions exceed"):
+            worker._enqueue_request(make_request())
     params.multimodal_data["mrope_config"][
         "mrope_position_deltas"] = torch.tensor([[0.5]])
     with pytest.raises(RequestError, match="integer position delta"):
         worker._enqueue_request(make_request())
-    assert worker.engine.enqueue_request.call_count == 3
+    assert worker.engine.enqueue_request.call_count == 6
 
 
 @pytest.mark.cpu_only

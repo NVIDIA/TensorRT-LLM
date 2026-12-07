@@ -669,18 +669,6 @@ def strip_mm_encoder_inputs(mm_data: Dict[str, Any]) -> None:
         mm_data.pop(modality, None)
 
 
-def last_mrope_decode_position(prompt_len: int,
-                               max_tokens: int,
-                               delta: int,
-                               draft_tokens: int = 0) -> int:
-    """Last rotary index in a generation step, including speculative verification.
-
-    Prefill sampled the first token. Decode forwards that token and each
-    subsequent token up to the one that samples the final output.
-    """
-    return prompt_len + delta + max(0, max_tokens - 2) + draft_tokens
-
-
 @dataclass
 class MultimodalInput:
     """Per-logical-unit multimodal metadata for KV-cache hashing (C++ layer).

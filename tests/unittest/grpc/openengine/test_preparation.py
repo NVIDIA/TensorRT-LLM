@@ -202,7 +202,6 @@ def test_restored_qwen_delta_writes_to_engine_cache():
         ([-1, 1, 1, 1, 2], -2),
         ([0, 1, 1, 1, 128], 124),
         ([0, 1, 1, 1, 2**63 - 1], 2**63 - 5),
-        ([0, 1, 1, 1, 6], 2),
     ],
 )
 def test_prepared_decode_rejects_unsafe_mrope_before_tensor_or_handle_creation(
@@ -231,7 +230,7 @@ def test_prepared_decode_rejects_unsafe_mrope_before_tensor_or_handle_creation(
 
 @pytest.mark.parametrize("nested_config", [False, True])
 @pytest.mark.parametrize("delta", [-2, 0, 3])
-def test_prepared_decode_accepts_mrope_within_generation_budget(delta, nested_config):
+def test_prepared_decode_accepts_mrope_past_generation_budget(delta, nested_config):
     llm, request, capture, _ = _fixture()
     if nested_config:
         llm.input_processor._config.text_config = SimpleNamespace(max_position_embeddings=128)
@@ -245,15 +244,11 @@ def test_prepared_decode_accepts_mrope_within_generation_budget(delta, nested_co
             }
         }
     )
-    # Positive deltas reach exactly the last valid RoPE table row.
-    request.stopping.max_tokens = 128 - delta - 5 + 1
+    # The worker stops decoding at the table's end, so the budget may pass it.
+    request.stopping.max_tokens = 128
     _handoff(request, _decode_preparation(request, llm, capture))
     restored = _prepared_decode_from_request(request, llm)
     restored.multimodal_params.release_handles()
-    if delta > 0:
-        request.stopping.max_tokens += 1
-        with pytest.raises(ValueError, match="decode positions exceed"):
-            _prepared_decode_from_request(request, llm)
 
 
 @pytest.mark.parametrize("max_tokens", [None, 8])

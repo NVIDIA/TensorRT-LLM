@@ -463,43 +463,103 @@ def test_invalid_multimodal_identity_is_rejected(llm, update, error):
 
 
 @pytest.mark.parametrize(
-    "positions, delta, max_tokens, error",
+    "positions, delta, error",
     [
-        ([0, 1, 1, 2], -1, 4, None),
-        ([-1, 0, 0, 1], -2, 4, "Qwen mRoPE positions exceed"),
-        ([0, 1, 1, 16], 13, 4, "Qwen mRoPE positions exceed"),
-        ([0, 1, 1, 2], -100, 4, "inconsistent"),
-        ([0, 1, 1, 10], 7, 7, "decode positions exceed"),
-        ([0, 1, 1, 2], -1, None, None),
-        ([0, 1, 1, 5], 2, None, "decode positions exceed"),
+        ([0, 1, 1, 2], -1, None),
+        ([-1, 0, 0, 1], -2, "Qwen mRoPE positions exceed"),
+        ([0, 1, 1, 16], 13, "Qwen mRoPE positions exceed"),
+        ([0, 1, 1, 2], -100, "inconsistent"),
     ],
-    ids=[
-        "valid",
-        "negative",
-        "past-table",
-        "delta",
-        "decode-past-table",
-        "no-max-tokens",
-        "no-max-tokens-past-table",
-    ],
+    ids=["valid", "negative", "past-table", "delta"],
 )
-def test_mrope_positions_must_fit_the_rotary_table(llm, positions, delta, max_tokens, error):
+def test_mrope_positions_must_fit_the_rotary_table(llm, positions, delta, error):
     # The worker indexes its rotary table with these values: a bad one fails the request here.
     llm.input_processor = Processor()
-    # Above the 16-row table: the worker caps it, so the check must too.
-    llm.args.max_seq_len = 32
     llm.args.kv_cache_config.enable_block_reuse = False
     disagg = table_params(positions, delta)
     request = {"prompt_token_ids": [1, 91, 91, 2]}
     if error is None:
-        mm = submit(llm, request, disagg, max_tokens=max_tokens)
+        mm = submit(llm, request, disagg)
         assert mm.multimodal_data["mrope_config"]["mrope_position_ids"] is (
             disagg.mrope_position_ids_handle
         )
         return
     with pytest.raises(ValueError, match=error):
-        submit(llm, request, disagg, max_tokens=max_tokens)
+        submit(llm, request, disagg)
     assert llm._executor.requests == []
+
+
+@pytest.mark.parametrize("path", ["llm_api", "grpc"])
+def test_long_video_generation_stops_at_rotary_table(llm, path):
+    # A long video's source-clock positions leave a positive delta. Its
+    # default budget passes the table; decoding stops at the table's end.
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.models.modeling_qwen2vl import Qwen2VLInputProcessorBase
+    from tensorrt_llm.executor.base_worker import BaseWorker
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.grpc.openengine.bindings import generation_pb2, kv_pb2
+    from tensorrt_llm.grpc.openengine.preparation import (
+        _DECODE_PREPARATION_KEY,
+        _decode_preparation,
+        _prepared_decode_from_request,
+    )
+
+    processor = object.__new__(Qwen2VLInputProcessorBase)
+    processor._config = SimpleNamespace(
+        model_type="qwen2_vl",
+        max_position_embeddings=16,
+        to_dict=lambda: {"model_type": "qwen2_vl"},
+    )
+    processor._processor = None
+    llm.input_processor = processor
+    llm.args.max_seq_len = 32
+    llm.args.kv_cache_config.enable_block_reuse = False
+    prompt, positions, delta = [1, 91, 91, 2], [0, 1, 1, 9], 6
+    disagg = DisaggregatedParams(request_type="generation_only", disagg_request_id=1)
+    if path == "llm_api":
+        inputs = {"prompt_token_ids": prompt}
+        disagg = replace(table_params(positions, delta), disagg_request_id=1)
+    else:
+        request = generation_pb2.GenerateRequest(request_id="1", model="qwen")
+        request.token_ids.ids.extend(prompt)
+        state = processor.export_decode_state(
+            {
+                "mrope_config": {
+                    "mrope_position_ids": torch.tensor(positions).expand(3, 1, 4),
+                    "mrope_position_deltas": torch.tensor([[delta]]),
+                }
+            }
+        )
+        payload = _decode_preparation(request, llm, {"prompt_token_ids": prompt, "state": state})
+        session = kv_pb2.KvSessionRef(session_id="1")
+        session.attributes_struct.update({_DECODE_PREPARATION_KEY: payload})
+        request.kv.session.CopyFrom(session)
+        inputs = _prepared_decode_from_request(request, llm)
+    submit(llm, inputs, disagg, max_tokens=None)
+    submitted = llm._executor.requests[-1]
+
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.max_seq_len = llm.args.max_seq_len
+    model = SimpleNamespace(model_config=SimpleNamespace(pretrained_config=processor.config))
+    worker.engine = SimpleNamespace(
+        is_generation_model=True,
+        kv_cache_transceiver=object(),
+        model_engine=SimpleNamespace(model=model, original_max_total_draft_tokens=0),
+        enqueue_request=Mock(return_value=1),
+    )
+    worker._enqueue_request(
+        GenerationRequest(
+            prompt,
+            sampling_params=submitted["sampling_params"],
+            disaggregated_params=submitted["disaggregated_params"],
+            multimodal_params=submitted["multimodal_params"],
+        ).set_id(1)
+    )
+    # Decode forwards positions 10 through 15, the end of the 16-position table.
+    assert worker.engine.enqueue_request.call_args.args[0].max_tokens == 7
 
 
 @pytest.mark.parametrize(

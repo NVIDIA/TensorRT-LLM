@@ -271,7 +271,11 @@ class BaseMultimodalInputProcessor(ABC):
             state: Dict[str, Any],
             prompt_length: int,
             max_length: Optional[int] = None) -> Dict[str, Any]:
-        """Restore metadata, validating positions through max_length tokens if set."""
+        """Restore metadata for a prompt of at most max_length tokens if set.
+
+        Decode positions are not checked here: the worker stops decoding at
+        the end of the model's rotary table.
+        """
         raise ValueError(
             "This processor does not support prepared decode inputs")
 

@@ -36,8 +36,7 @@ from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
-    MultimodalItemPartition, MultimodalParams, last_mrope_decode_position,
-    split_multimodal_embedding_items)
+    MultimodalItemPartition, MultimodalParams, split_multimodal_embedding_items)
 
 from ..._utils import async_tensor_h2d, nvtx_range
 from ...inputs import (BaseMultimodalDummyInputsBuilder,
@@ -422,7 +421,11 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                               delta: int,
                               prompt_length: int,
                               max_length: Optional[int] = None) -> None:
-        """Check prefill positions and the decode range shared by worker configurations."""
+        """Check the prompt's positions and delta for a handed-off prompt.
+
+        The delta places the first decode position right after the highest
+        prompt position. The worker stops decoding at the rotary table's end.
+        """
         text_config = getattr(self.config, "text_config", self.config)
         max_positions = getattr(text_config, "max_position_embeddings", None)
         if type(max_positions) is not int or not 0 < max_positions <= 2**31:
@@ -435,12 +438,6 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             raise ValueError("Qwen mRoPE positions exceed model bounds")
         if delta != int(positions.max()) + 1 - prompt_length:
             raise ValueError("inconsistent Qwen mRoPE position delta")
-        # The worker checks its final token budget, including longer configured sequences.
-        last_position = last_mrope_decode_position(
-            prompt_length,
-            min(max_length, max_positions) - prompt_length, delta)
-        if last_position >= max_positions:
-            raise ValueError("Qwen mRoPE decode positions exceed model bounds")
 
     def __init__(self,
                  model_path: str,
