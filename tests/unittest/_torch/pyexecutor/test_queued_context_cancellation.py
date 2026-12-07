@@ -11,6 +11,7 @@ import datetime
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from queue import Empty
 from types import SimpleNamespace
 from typing import Callable
 from unittest.mock import Mock, patch
@@ -770,6 +771,17 @@ def test_adp_held_lane_shares_idle_decision_before_transfer_poll() -> None:
 
 @pytest.mark.parametrize("cp_size,pp_size", [(1, 2), (2, 1)])
 def test_adp_held_lane_skips_batch_fill_without_owner_vote(cp_size: int, pp_size: int) -> None:
+    _assert_adp_held_lane_batch_fill_choice(cp_size, pp_size, waiting_requests=False)
+
+
+@pytest.mark.parametrize("cp_size,pp_size", [(1, 2), (2, 1)])
+def test_adp_held_lane_waits_to_fill_with_queued_requests(cp_size: int, pp_size: int) -> None:
+    _assert_adp_held_lane_batch_fill_choice(cp_size, pp_size, waiting_requests=True)
+
+
+def _assert_adp_held_lane_batch_fill_choice(
+    cp_size: int, pp_size: int, waiting_requests: bool
+) -> None:
     tp_size = 2
     engines = [_make_executor() for _ in range(tp_size * cp_size)]
     root = engines[0]
@@ -783,6 +795,9 @@ def test_adp_held_lane_skips_batch_fill_without_owner_vote(cp_size: int, pp_size
     batch = ScheduledRequests()
     batch.append_context_request(held_request)
     engines[-1]._hold_overlap_request_ids(batch)
+    if waiting_requests:
+        for engine in engines:
+            engine.waiting_queue.add_requests([RequestQueueItem(88, request=_request())])
 
     def group_gather(ranks: list[int]) -> Callable[[int, list[int]], np.ndarray]:
         barrier = threading.Barrier(len(ranks))
@@ -860,16 +875,21 @@ def test_adp_held_lane_skips_batch_fill_without_owner_vote(cp_size: int, pp_size
     root.executor_request_queue.max_batch_size = 1
     request_queue = root.executor_request_queue.request_queue
     original_get = request_queue.get
+    blocking_gets = []
 
-    def reject_blocking_get(block: bool = True, timeout: float | None = None) -> RequestQueueItem:
-        assert not block, f"held-only fetch blocked on the intake queue: {timeout}"
+    def observe_get(block: bool = True, timeout: float | None = None) -> RequestQueueItem:
+        if block:
+            blocking_gets.append(timeout)
+            raise Empty
         return original_get(block=block, timeout=timeout)
 
-    with patch.object(request_queue, "get", side_effect=reject_blocking_get):
+    with patch.object(request_queue, "get", side_effect=observe_get):
         with ThreadPoolExecutor(max_workers=len(engines)) as pool:
             results = [pool.submit(fetch, engine) for engine in engines]
             assert [result.result(timeout=12) for result in results] == [[]] * len(engines)
 
+    assert bool(blocking_gets) is waiting_requests
+    assert all(timeout is not None and timeout > 0 for timeout in blocking_gets)
     for engine in engines:
         engine.dist.tp_allreduce.assert_not_called()
         engine.dist.pp_allgather.assert_not_called()

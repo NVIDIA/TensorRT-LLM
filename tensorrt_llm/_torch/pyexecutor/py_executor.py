@@ -10390,8 +10390,8 @@ class PyExecutor:
                 additional executor pass before an otherwise idle fetch.
             request_id_vote_needed: Whether rank zero requests a retirement
                 exchange in this broadcast slot.
-            skip_batch_fill: Whether retiring-only work must progress without
-                waiting for another request to fill the intake batch.
+            skip_batch_fill: Whether retiring-only work may bypass batch filling
+                when no requests are already waiting for admission.
         """
         if (not self.enable_attention_dp
                 and getattr(self, "enable_iter_perf_stats", False)
@@ -11407,7 +11407,7 @@ class PyExecutor:
             new_requests_hint=new_requests_hint,
             pending_request_id_releases=pending_request_id_releases,
             request_id_vote_needed=request_id_vote_needed,
-            skip_batch_fill=retiring_only)
+            skip_batch_fill=retiring_only and not waiting_queue)
         self._cancel_queued_requests(waiting_queue)
 
         # 2b. GEN slot preemption: resume paused requests, then pause running
