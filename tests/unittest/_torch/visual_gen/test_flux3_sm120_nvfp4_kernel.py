@@ -17,8 +17,8 @@
 
 The boundary is the GEMM output (or packed output and scales). The reference
 is eager FP32 math on the same decoded NVFP4 operands. The BF16 linear and qkv
-modes are T1; the requantized packed mode is T2. CPU cases check which GEMM
-``Sm120NVFP4LinearMethod`` dispatches to.
+modes are T1; the requantized packed mode is T2. CPU cases check the packed
+reference's rounding and which GEMM ``Sm120NVFP4LinearMethod`` dispatches to.
 """
 
 import pytest
@@ -50,14 +50,24 @@ def _decode(data, scales, global_scale):
     return values * scale.repeat_interleave(16, dim=1) * global_scale
 
 
+def _e2m1_codes(values):
+    """E2M1 codes as cvt.rn.satfinite makes them: the nearest level, ties to the even code."""
+    magnitude = values.abs()
+    # Levels are 0.5 apart below 2, 1 apart below 4 and 2 apart above; torch.round sends halves
+    # to even, which is the even code.
+    step = torch.where(magnitude < 2, 0.5, torch.where(magnitude < 4, 1.0, 2.0))
+    rounded = (torch.round(magnitude / step) * step).clamp_max(6)
+    levels = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=values.device)
+    codes = (rounded[..., None] == levels).int().argmax(-1).to(torch.uint8)
+    return codes | ((values < 0).to(torch.uint8) << 3)
+
+
 def _packed_reference(values, inverse_scale):
     rows, columns = values.shape
     shaped = values.reshape(rows, columns // 16, 16)
     scales = (shaped.abs().amax(-1) * inverse_scale / 6.0).to(torch.float8_e4m3fn)
     scaled = shaped * (inverse_scale / scales.float().clamp_min(1e-12)).unsqueeze(-1)
-    levels = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=values.device)
-    nearest = (scaled.abs()[..., None] - levels).abs().argmin(-1).to(torch.uint8)
-    signed = nearest | ((scaled < 0).to(torch.uint8) << 3)
+    signed = _e2m1_codes(scaled)
     packed = (signed[..., 0::2] | (signed[..., 1::2] << 4)).reshape(rows, columns // 2)
     return packed, torch.ops.trtllm.block_scale_interleave(scales.view(torch.uint8))
 
@@ -150,6 +160,13 @@ def test_flux3_sm120_nvfp4_epilogue(mode, shape):
         )
 
     assert_parity(actual, expected, relative_l2=1e-2, cosine=0.9999)
+
+
+@pytest.mark.cpu_only
+def test_packed_reference_rounds_ties_to_even():
+    """Midpoints between E2M1 levels take the even code, as cvt.rn does; past 6 saturates."""
+    values = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 7.0, -0.75])
+    assert _e2m1_codes(values).tolist() == [0, 2, 2, 4, 4, 6, 6, 7, 10]
 
 
 def _sm120_linear(out_features=128, in_features=256, bias=False):
