@@ -1589,13 +1589,21 @@ class HarmonyAdapter:
         self._stream_states[request_id] = stream_state
         return stream_state
 
-    def cleanup_stream_state(self, request_id: str) -> None:
+    def cleanup_stream_state(self,
+                             request_id: str,
+                             stop_reason: int | str | None = None) -> None:
         """
         Clean up stream state for a completed/aborted request.
         Call this when a request finishes to free memory.
+        Pass stop_reason only for a terminal stop reported by the executor.
         """
         if request_id in self._stream_states:
             state = self._stream_states[request_id]
+            if stop_reason in (self._harmony_special_tokens["<|call|>"],
+                               "<|call|>"):
+                # The executor may omit the matched stop token from the output.
+                state._mark_tool_call_inactive(state.parser.current_channel,
+                                               state.parser.current_recipient)
             incomplete = state.active_tool_call_names()
             if incomplete:
                 logger.warning(
@@ -1702,9 +1710,13 @@ def handle_streaming_response(tools: List[ChatCompletionToolsParam],
     if stream_options is not None:
         include_usage = stream_options.include_usage
 
-    def end_streaming(res):
+    def end_streaming(res, stop_reason=None):
         # Clean up state
-        harmony_adapter.cleanup_stream_state(request_id)
+        if stop_reason is None:
+            harmony_adapter.cleanup_stream_state(request_id)
+        else:
+            harmony_adapter.cleanup_stream_state(request_id,
+                                                 stop_reason=stop_reason)
 
         if not include_usage:
             return
@@ -1770,7 +1782,9 @@ def handle_streaming_response(tools: List[ChatCompletionToolsParam],
             final_response_json = final_response.model_dump_json(
                 exclude_none=True)
             res.append(f"data: {final_response_json}\n\n")
-            end_streaming(res)
+            end_streaming(
+                res,
+                output.stop_reason if output.finish_reason == "stop" else None)
         else:
             responses, should_stop = harmony_adapter.create_openai_streaming_response(
                 request_id=request_id,

@@ -1401,6 +1401,100 @@ class TestIncompleteToolCallGuard:
         finally:
             adapter.cleanup_stream_state(request_id)
 
+    @pytest.mark.parametrize(
+        ("finish_reason", "stop_reason", "warns"),
+        [
+            ("stop", 200012, False),
+            ("stop", "<|call|>", False),
+            ("stop", 200002, True),
+            ("stop", None, True),
+            ("length", None, True),
+            ("length", 200012, True),
+            ("cancelled", 200012, True),
+        ],
+    )
+    @pytest.mark.parametrize("final_tokens", [False, True])
+    def test_terminal_stop_reason_at_stream_cleanup(
+        self, finish_reason, stop_reason, warns, final_tokens
+    ):
+        adapter, request_id, state = self._make_adapter_state()
+        args = '{"q":' if final_tokens else '{"q":"x"}'
+        prefix = f" to=functions.search<|channel|>analysis<|message|>{args}"
+        state.process_token_batch(adapter.encoding.encode(prefix, allowed_special="all"))
+        remaining = adapter.encoding.encode('"x"}') if final_tokens else []
+        result = _make_mock_result(
+            token_ids_diff=remaining, finish_reason=finish_reason, stop_reason=stop_reason
+        )
+        with (
+            patch("tensorrt_llm.serve.harmony_adapter.get_harmony_adapter", return_value=adapter),
+            patch("tensorrt_llm.serve.harmony_adapter.logger.warning") as mock_warn,
+        ):
+            handle_streaming_response(
+                tools=[],
+                tool_choice="auto",
+                result=result,
+                model="test",
+                request_id=request_id,
+                done=True,
+                num_prompt_tokens=0,
+                first_iteration=False,
+                stream_options=Mock(include_usage=False),
+            )
+        assert mock_warn.call_count == int(warns)
+        assert request_id not in adapter._stream_states
+
+    def test_early_parser_stop_does_not_use_terminal_reason(self):
+        adapter, request_id, state = self._make_adapter_state()
+        prefix = ' to=functions.search<|channel|>analysis<|message|>{"q":'
+        state.process_token_batch(adapter.encoding.encode(prefix, allowed_special="all"))
+        result = _make_mock_result(token_ids_diff=[1], finish_reason="stop", stop_reason=200012)
+        with (
+            patch("tensorrt_llm.serve.harmony_adapter.get_harmony_adapter", return_value=adapter),
+            patch("tensorrt_llm.serve.harmony_adapter.logger.warning") as mock_warn,
+            patch.object(adapter, "create_openai_streaming_response", return_value=([], True)),
+        ):
+            handle_streaming_response(
+                tools=[],
+                tool_choice="auto",
+                result=result,
+                model="test",
+                request_id=request_id,
+                done=False,
+                num_prompt_tokens=0,
+                first_iteration=False,
+                stream_options=Mock(include_usage=False),
+            )
+        mock_warn.assert_called_once()
+        result.abort.assert_called_once()
+
+    def test_matched_call_stop_does_not_hide_other_active_calls(self):
+        adapter, request_id, state = self._make_adapter_state()
+        state.process_token_batch(
+            adapter.encoding.encode(
+                " to=functions.search<|channel|>analysis<|message|>{}", allowed_special="all"
+            )
+        )
+        state.tool_calls["other"] = {"name": "other", "active": True}
+        result = _make_mock_result(finish_reason="stop", stop_reason=200012)
+        with (
+            patch("tensorrt_llm.serve.harmony_adapter.get_harmony_adapter", return_value=adapter),
+            patch("tensorrt_llm.serve.harmony_adapter.logger.warning") as mock_warn,
+        ):
+            handle_streaming_response(
+                tools=[],
+                tool_choice="auto",
+                result=result,
+                model="test",
+                request_id=request_id,
+                done=True,
+                num_prompt_tokens=0,
+                first_iteration=False,
+                stream_options=Mock(include_usage=False),
+            )
+        mock_warn.assert_called_once()
+        assert "other" in mock_warn.call_args.args[0]
+        assert "search" not in mock_warn.call_args.args[0]
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
