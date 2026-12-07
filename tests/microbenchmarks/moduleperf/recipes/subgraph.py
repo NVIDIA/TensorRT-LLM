@@ -84,7 +84,7 @@ RECIPE_MODULES: Mapping[str, str] = {
     "beam_router_experts_nvfp4": "v2_beam_moe",
     "glm5_next_router_experts_fp8": "v2_glm5_next_moe",
     "minimax_m3_1_flash_router_experts_nvfp4": "v2_minimax_m3_1_flash_moe",
-    "kimi_k31_router_experts_mxfp4": "v2_kimi_k31_moe",
+    "kimi_k31_router_experts_nvfp4": "v2_kimi_k31_moe",
     "inkling2_prologue_paged_attention": "v2_inkling2_attention",
     "glm5_next_sparse_mla_decode": "v2_glm5_next_attention",
     "minimax_m3_sparse_decode": "v2_minimax_m3_attention",
