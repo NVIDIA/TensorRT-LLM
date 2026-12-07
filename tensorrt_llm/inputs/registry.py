@@ -382,8 +382,20 @@ class BaseMultimodalInputProcessor(ABC):
             ids, mm, embed, special = prompt_masks
         if embeddings_only:
             mm, special = embed, None
-        positions = torch.where(mm)[0]
-        if not positions.numel():
+        # Scan NumPy views of the CPU tensors. Concurrent callers share the GIL,
+        # and every small torch call releases and retakes it.
+        try:
+            values = ids.numpy()
+        except TypeError:
+            if not ids.is_floating_point():
+                raise
+            # NumPy lacks bfloat16 and float8, which cannot hold token IDs.
+            raise TypeError(
+                "prompt_token_ids must contain only integers") from None
+        mm, embed = mm.numpy(), embed.numpy()
+        special = special.numpy() if special is not None else None
+        positions = np.flatnonzero(mm)
+        if not positions.size:
             return None
 
         # Distinct tokens identify modalities even when the caller grouped the
@@ -401,12 +413,13 @@ class BaseMultimodalInputProcessor(ABC):
         distinguishable = all(token in declared
                               for token in token_groups.values())
         if distinguishable:
-            owned_ids = ids.new_tensor(list(token_groups.values()))
-            if torch.any(embed & ~torch.isin(ids, owned_ids)):
+            owned_ids = np.asarray(list(token_groups.values()),
+                                   dtype=values.dtype)
+            if np.any(embed & ~np.isin(values, owned_ids)):
                 return None
         declared_groups = token_groups.copy()
         # Framing tokens are the multimodal tokens outside the embedding slots.
-        framed = special is not None and torch.any(special)
+        framed = special is not None and special.any()
         if not distinguishable or framed or item_run_cu_offsets is not None:
             if len(modalities) > 1 and not ordered:
                 return None
@@ -427,32 +440,32 @@ class BaseMultimodalInputProcessor(ABC):
         for token, refs in groups.items():
             if not ordered and len({ref[0] for ref in refs}) > 1:
                 return None
-            group_pos = positions if token is None else positions[ids[positions]
-                                                                  == token]
-            if not group_pos.numel():
+            group_pos = positions if token is None else positions[
+                values[positions] == token]
+            if not group_pos.size:
                 return None
             cuts = []
             if item_run_cu_offsets is not None:
                 # A run containing only framing has no embedding slot to identify
                 # its owner. The producer can state how many runs each item emitted.
-                gaps = torch.where(group_pos.diff() != 1)[0] + 1
+                gaps = np.flatnonzero(np.diff(group_pos) != 1) + 1
                 offsets = item_run_cu_offsets
                 if (len(offsets) != len(refs) + 1 or offsets[0] != 0
-                        or offsets[-1] != gaps.numel() + 1
+                        or offsets[-1] != gaps.size + 1
                         or any(a >= b for a, b in zip(offsets, offsets[1:]))):
                     return None
                 cuts = [int(gaps[n - 1]) for n in offsets[1:-1]]
             elif len(refs) > 1:
                 if expected:
                     counts = [expected[ref] for ref in refs]
-                elif group_pos.numel() == len(refs):
+                elif group_pos.size == len(refs):
                     counts = [1] * len(refs)
                 else:
                     # An item may span several runs while its neighbor is adjacent.
                     # Separators alone cannot prove which item owns each token.
                     return None
-                indices = torch.where(embed[group_pos])[0]
-                if sum(counts) != indices.numel() or min(counts) <= 0:
+                indices = np.flatnonzero(embed[group_pos])
+                if sum(counts) != indices.size or min(counts) <= 0:
                     return None
                 ends = list(accumulate(counts))
                 checked_closing = False
@@ -462,61 +475,61 @@ class BaseMultimodalInputProcessor(ABC):
                     if right > left + 1:
                         # Framing tokens between embedding slots belong to the
                         # occurrences on either side of the intervening text.
-                        gaps = torch.where(group_pos[left:right +
-                                                     1].diff() != 1)[0]
-                        if gaps.numel() == 1:
+                        gaps = np.flatnonzero(
+                            np.diff(group_pos[left:right + 1]) != 1)
+                        if gaps.size == 1:
                             cut = left + int(gaps[0]) + 1
-                        elif not gaps.numel() and (len(modalities) == 1
-                                                   or distinguishable):
-                            opening = ids[group_pos[:indices[0]]]
-                            closing = ids[group_pos[indices[-1] + 1:]]
-                            boundary = ids[group_pos[left + 1:right]]
-                            if torch.isin(opening, closing).any():
+                        elif not gaps.size and (len(modalities) == 1
+                                                or distinguishable):
+                            opening = values[group_pos[:indices[0]]]
+                            closing = values[group_pos[indices[-1] + 1:]]
+                            boundary = values[group_pos[left + 1:right]]
+                            if np.isin(opening, closing).any():
                                 return None
-                            if not torch.equal(boundary,
-                                               torch.cat((closing, opening))):
+                            if not np.array_equal(
+                                    boundary, np.concatenate(
+                                        (closing, opening))):
                                 if len(modalities) > 1:
                                     return None
                                 # An optional patch block can change the next item's opening.
                                 # Accept a common terminator only if every item ends with it
                                 # immediately after its final embedding and it occurs nowhere else.
-                                width = closing.numel()
+                                width = closing.size
                                 next_opening = boundary[width:]
-                                if (not width or not opening.numel()
-                                        or not next_opening.numel()
-                                        or torch.isin(next_opening,
-                                                      closing).any()):
+                                if (not width or not opening.size
+                                        or not next_opening.size or np.isin(
+                                            next_opening, closing).any()):
                                     return None
                                 if not checked_closing:
-                                    close_starts = indices[
-                                        indices.new_tensor(ends) - 1] + 1
-                                    owned = ids[group_pos]
-                                    if not torch.equal(
-                                            torch.where(owned == closing[0])[0],
+                                    close_starts = indices[np.asarray(ends) -
+                                                           1] + 1
+                                    owned = values[group_pos]
+                                    if not np.array_equal(
+                                            np.flatnonzero(owned == closing[0]),
                                             close_starts):
                                         return None
-                                    if not torch.all(group_pos[close_starts +
-                                                               width - 1] -
-                                                     group_pos[close_starts -
-                                                               1] == width):
+                                    if not np.all(group_pos[close_starts +
+                                                            width - 1] -
+                                                  group_pos[close_starts -
+                                                            1] == width):
                                         return None
-                                    if any(not torch.equal(
+                                    if any(not np.array_equal(
                                             owned[s:s + width], closing)
                                            for s in close_starts.tolist()):
                                         return None
                                     checked_closing = True
-                            cut = left + 1 + closing.numel()
+                            cut = left + 1 + closing.size
                         else:
                             return None
                     cuts.append(cut)
-            chunks = group_pos.tensor_split(cuts)
+            chunks = np.split(group_pos, cuts)
             for ref, chunk in zip(refs, chunks):
                 slots = chunk[embed[chunk]]
                 # Runs selected by their modality token hold only that token.
-                if token is None and distinguishable and torch.any(
-                        ids[slots] != declared_groups[ref[0]]):
+                if token is None and distinguishable and np.any(
+                        values[slots] != declared_groups[ref[0]]):
                     return None
-                embedding_length = slots.numel()
+                embedding_length = slots.size
                 if not embedding_length or expected.get(
                         ref, embedding_length) != embedding_length:
                     return None
@@ -533,14 +546,12 @@ class BaseMultimodalInputProcessor(ABC):
         for start, _, chunk, _ in items:
             if start <= last:
                 return None
-            cuts = torch.where(chunk.diff() != 1)[0] + 1
+            cuts = np.flatnonzero(np.diff(chunk) != 1) + 1
             if (item_run_cu_offsets is None and special is not None
-                    and cuts.numel() and len(refs) == 1
-                    and refs[0][0] == "image"):
+                    and cuts.size and len(refs) == 1 and refs[0][0] == "image"):
                 # A detached delimiter may be literal text. Only the producer
                 # can assign a run containing no embedding slots to this item.
-                if any(not embed[run].any()
-                       for run in chunk.tensor_split(cuts)):
+                if any(not embed[run].any() for run in np.split(chunk, cuts)):
                     return None
             bounds = [0, *cuts.tolist(), len(chunk)]
             starts.extend(chunk[bounds[:-1]].tolist())
@@ -560,7 +571,7 @@ class BaseMultimodalInputProcessor(ABC):
             multimodal_item_run_cu_offsets=offsets,
             multimodal_run_positions=starts,
             multimodal_run_lengths=lengths,
-            special_token_offsets=(torch.where(special[positions])[0].tolist()
+            special_token_offsets=(np.flatnonzero(special[positions]).tolist()
                                    if special is not None else None),
         )
 
