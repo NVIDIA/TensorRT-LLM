@@ -160,6 +160,15 @@ def fused_input_ok(x: Tensor, cos: Tensor, width: int, device: torch.device) -> 
     )
 
 
+def fused_input_report(x: Tensor, cos: Tensor, width: int, device: torch.device) -> str:
+    """What ``fused_input_ok`` checked, for the error raised when it refuses ``x``."""
+    return (
+        f"autograd {'on' if torch.is_grad_enabled() else 'off'}, x {x.dtype} {tuple(x.shape)} "
+        f"on {x.device} (needs torch.bfloat16 [..., {width}] on {device}), cos "
+        f"{tuple(cos.shape)} (needs one {HEAD_DIM}-wide row per token)"
+    )
+
+
 def rope_table(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
     """FP32 [rows, 128] table of half cos | half sin for the fused epilogues.
 

@@ -46,7 +46,7 @@ from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.kernels.blackwell import pertoken_adaln
 from tensorrt_llm._torch.visual_gen.models.flux.pos_embed_flux import FluxPosEmbed
 from tensorrt_llm._torch.visual_gen.models.flux.transformer_flux2 import _split_linear_in_weights
-from tensorrt_llm._torch.visual_gen.models.flux3 import fused_gemm_common
+from tensorrt_llm._torch.visual_gen.models.flux3 import fused_gemm_common, sm120_nvfp4
 from tensorrt_llm._torch.visual_gen.models.flux3.packed import (
     NUM_POSITION_AXES,
     Bounds,
@@ -790,9 +790,15 @@ class _Flux3Block(nn.Module):
         if fused is not None:
             # The gate/up weight is repacked for the fused SwiGLU, so GatedMLP cannot take over.
             if not fused.can_run(norm_hidden_states, image_rotary_emb[0]):
+                report = fused_gemm_common.fused_input_report(
+                    norm_hidden_states,
+                    image_rotary_emb[0],
+                    fused.hidden,
+                    self.ff.gate_up_proj.weight.device,
+                )
                 raise RuntimeError(
                     "FLUX 3 fused block GEMMs need CUDA BF16 inputs without autograd and a RoPE "
-                    "table that matches the packed tokens."
+                    f"table that matches the packed tokens; got {report}."
                 )
             output = fused(
                 norm_hidden_states, image_rotary_emb, sample_bounds, timestep, grouped_lengths
@@ -959,6 +965,32 @@ def _has_quantized_blocks(blocks: Iterable[nn.Module]) -> bool:
         for block in blocks
         for m in block.modules()
     )
+
+
+def _count_quantized(layers: Iterable[Optional[nn.Module]], method: type) -> int:
+    return sum(isinstance(getattr(layer, "quant_method", None), method) for layer in layers)
+
+
+def _fused_gemm_status(blocks: List[nn.Module]) -> str:
+    """The device, tp_size and kernels the fused GEMMs were checked against, for the warning."""
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+    device = blocks[0].ff.gate_up_proj.weight.device
+    if device.type == "cuda":
+        major, minor = torch.cuda.get_device_capability(device)
+        found = [f"SM{major}{minor}"]
+    else:
+        found = [f"device {device.type}"]
+    found.append(f"tp_size {getattr(blocks[0].attn, 'tp_size', 1)}")
+    if prims_ts.device_supported(device):
+        fp8 = "present" if prims_ts.fp8_gemm_available() else "missing"
+        qkv = "present" if prims_ts.nvfp4_qkv_available() else "missing"
+        found.append(f"flashinfer.prims_ts.gemm FP8 GEMMs {fp8}, NVFP4 QKV GEMM {qkv}")
+        found.append(f"TRTLLM_ENABLE_PDL={int(get_env_enable_pdl())}")
+    elif sm120_nvfp4.sm120_device(device):
+        kernels = "present" if sm120_nvfp4.sm120_kernels_available() else "missing"
+        found.append(f"SM120 CuTe DSL kernels {kernels}")
+    return ", ".join(found)
 
 
 class Flux3Transformer2DModel(BaseDiffusionModel):
@@ -1401,17 +1433,27 @@ class Flux3Transformer2DModel(BaseDiffusionModel):
             block.share_fp8_quant = _shares_fp8_quant(block)
         shared = sum(block.share_nvfp4_quant for block in blocks)
         if fp8 or sm120 or qkv:
-            logger.info(
-                f"FLUX 3 fused GEMMs: {fp8}/{len(blocks)} Prims-TS FP8 blocks, "
-                f"{sm120}/{len(blocks)} SM120 NVFP4 blocks, {qkv}/{len(attentions)} Prims-TS "
-                f"NVFP4 QKV ({shared} sharing one quantize with gate/up)."
+            # Out of the layers each kernel could take, so BF16 blocks don't read as fallbacks.
+            gate_ups = [block.ff.gate_up_proj for block in blocks]
+            to_qs = [getattr(attn, "to_q", None) for attn in attentions]
+            counts = (
+                (fp8, _count_quantized(gate_ups, FP8RowwiseLinearMethod), "Prims-TS FP8 blocks"),
+                (sm120, _count_quantized(gate_ups, NVFP4LinearMethod), "SM120 NVFP4 blocks"),
+                (
+                    qkv,
+                    _count_quantized(to_qs, NVFP4LinearMethod),
+                    f"Prims-TS NVFP4 QKV ({shared} sharing one quantize with gate/up)",
+                ),
             )
+            fused_counts = ", ".join(f"{n}/{total} {what}" for n, total, what in counts if n)
+            logger.info(f"FLUX 3 fused GEMMs: {fused_counts}.")
         elif enabled and _has_quantized_blocks(blocks):
             logger.warning_once(
-                "FLUX 3: no quantized block GEMM runs on a fused kernel. Fused GEMMs need "
-                "an nvfp4 or fp8r checkpoint (static scales, plain SwiGLU) whose per-rank "
-                "projection shapes fit the kernels, and SM100/SM103/SM107 with "
-                "flashinfer.prims_ts.gemm and TRTLLM_ENABLE_PDL=1, or SM120/SM121 for nvfp4. "
-                "TRT-LLM's GEMMs run instead.",
+                "FLUX 3: no quantized block GEMM runs on a fused kernel, so TRT-LLM's GEMMs run "
+                "instead. Fused GEMMs need FP8-rowwise blocks (fp8r, or load-time "
+                "FP8_PER_CHANNEL_PER_TOKEN) or static NVFP4 blocks (nvfp4) with plain SwiGLU and "
+                "per-rank projection shapes the kernels fit, on SM100/SM103/SM107 with "
+                "flashinfer.prims_ts.gemm and TRTLLM_ENABLE_PDL=1, or for nvfp4 on SM120/SM121 at "
+                f"tp_size 1. Found: {_fused_gemm_status(blocks)}.",
                 key="flux3_no_fused_gemm",
             )

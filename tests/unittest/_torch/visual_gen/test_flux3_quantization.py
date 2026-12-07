@@ -1079,6 +1079,13 @@ def test_fused_gemms_follow_local_shards_under_tensor_parallelism(
             for layer in (block.attn.to_q, block.attn.to_k, block.attn.to_v, block.ff.gate_up_proj):
                 layer.input_scale = torch.nn.Parameter(torch.ones(1), requires_grad=False)
     (gathered.attn.qkv_proj if variant == "fp8r" else gathered.attn.to_k).gather_output = True
+    messages = []
+    for level in ("info", "warning_once"):
+        monkeypatch.setattr(
+            prims_ts.common.logger,
+            level,
+            lambda message, *args, level=level, **kwargs: messages.append((level, message)),
+        )
     transformer._prepare_fused_gemms()
 
     fp8, qkv, sm120 = FUSED_AT_TP_SIZE[tp_size]
@@ -1098,6 +1105,40 @@ def test_fused_gemms_follow_local_shards_under_tensor_parallelism(
     for block in quantized:
         assert block.share_fp8_quant == (variant == "fp8r" and not expected[0])
         assert block.share_nvfp4_quant == expected[1]
+    # The summary counts only quantized blocks, so the BF16 ones don't read as fallbacks; the
+    # gathered block is quantized but stays on TRT-LLM's GEMMs.
+    reports = [(level, message) for level, message in messages if message.startswith("FLUX 3")]
+    n = len(quantized)
+    if any(expected):
+        kinds = (
+            "Prims-TS FP8 blocks",
+            f"Prims-TS NVFP4 QKV ({n} sharing one quantize with gate/up)",
+            "SM120 NVFP4 blocks",
+        )
+        what = kinds[expected.index(True)]
+        assert reports == [("info", f"FLUX 3 fused GEMMs: {n}/{n + 1} {what}.")]
+    else:
+        found = f"device meta, tp_size {tp_size}, " + (
+            "flashinfer.prims_ts.gemm FP8 GEMMs present, NVFP4 QKV GEMM present, "
+            f"TRTLLM_ENABLE_PDL={int(pdl)}"
+            if sm100
+            else "SM120 CuTe DSL kernels present"
+        )
+        [(level, warning)] = reports
+        assert level == "warning_once" and warning.endswith(f"Found: {found}.")
+
+
+@pytest.mark.cpu_only
+def test_fused_input_report_names_what_the_check_saw():
+    x = torch.zeros(2, 3, 64)
+    cos = torch.zeros(5, 128)
+    report = fused_gemm_common.fused_input_report(x, cos, 3072, torch.device("cuda", 0))
+    assert report == (
+        "autograd on, x torch.float32 (2, 3, 64) on cpu (needs torch.bfloat16 [..., 3072] on "
+        "cuda:0), cos (5, 128) (needs one 128-wide row per token)"
+    )
+    with torch.no_grad():
+        assert fused_gemm_common.fused_input_report(x, cos, 64, x.device).startswith("autograd off")
 
 
 @requires_prims_ts
