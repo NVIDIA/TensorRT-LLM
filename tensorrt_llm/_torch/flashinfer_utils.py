@@ -28,5 +28,7 @@ if platform.system() != "Windows":
 
 if IS_FLASHINFER_AVAILABLE:
     from .flashinfer_cubin_pool import install_shared_cubin_pool
+    from .flashinfer_jit_pool import install_shared_jit_pool
 
     install_shared_cubin_pool()
+    install_shared_jit_pool()
