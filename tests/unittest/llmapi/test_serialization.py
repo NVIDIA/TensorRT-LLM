@@ -122,17 +122,24 @@ def test_moved_classes_use_restricted_serialization(old_module: str,
     # Protocol 4 GLOBAL references can contain a qualified class name.
     legacy_global = b"\x80\x04c" + f"{old_module}\n{name}\n.".encode("ascii")
     current_payload = serialization.dumps(expected)
+    old_pattern = [f"^{re.escape(old_module)}$"]
     new_pattern = [f"^{re.escape(new_module)}$"]
+    unmatched_pattern = [r"^tensorrt_llm\.nonexistent_module$"]
     assert serialization.loads(legacy_global,
                                approved_imports=approved) is expected
     assert serialization.loads(current_payload,
                                approved_imports=approved) is expected
+    assert serialization.loads(legacy_global,
+                               approved_module_patterns=old_pattern) is expected
     assert serialization.loads(legacy_global,
                                approved_module_patterns=new_pattern) is expected
 
     with pytest.raises(ValueError, match="is not allowed"):
         serialization.loads(legacy_global,
                             approved_imports={new_module: [name]})
+    with pytest.raises(ValueError, match="is not allowed"):
+        serialization.loads(legacy_global,
+                            approved_module_patterns=unmatched_pattern)
     with pytest.raises(ValueError, match="is not allowed"):
         serialization.loads(legacy_global,
                             approved_imports=approved,
