@@ -38,8 +38,7 @@ import tensorrt_llm.bindings as bindings
 
 flag = bindings.BuildInfo.ENABLE_NANOBIND_PROFILING
 assert type(flag) is bool
-if flag:
-    assert bindings.QuantMode.value.fget.__name__ == "value"
+assert bindings.QuantMode.value.fget.__name__ == ("value" if flag else "")
 
 class TensorSubclass(torch.Tensor):
     pass
