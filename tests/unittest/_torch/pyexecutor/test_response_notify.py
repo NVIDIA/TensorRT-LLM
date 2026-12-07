@@ -1,0 +1,310 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""CPU-only tests: _enqueue_responses wakes the response waiters only when it delivers responses."""
+
+import contextlib
+import threading
+import time
+from types import MethodType, SimpleNamespace
+
+import pytest
+
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
+
+pytestmark = pytest.mark.cpu_only
+
+
+class _CountingCondition:
+    """The response channel's condition, counting the wake-ups it sends."""
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self.notifies = 0
+
+    def __enter__(self):
+        return self._cond.__enter__()
+
+    def __exit__(self, *exc):
+        return self._cond.__exit__(*exc)
+
+    def notify_all(self):
+        self.notifies += 1
+        self._cond.notify_all()
+
+    def wait_for(self, predicate, timeout=None):
+        return self._cond.wait_for(predicate, timeout)
+
+
+def _executor(attention_dp=False, gathered=None, stage=False, rank=0, gather_all=False):
+    channel = ResponseChannel()
+    channel.response_cv = _CountingCondition()
+    gathers = []
+    phases = []
+
+    def gather(responses):
+        gathers.append(responses)
+        return gathered
+
+    executor = SimpleNamespace(
+        dist=SimpleNamespace(
+            rank=rank,
+            world_size=4,
+            mapping=SimpleNamespace(tp_group=[0, 1, 2, 3]),
+            tp_gather=gather,
+            allgather=gather,
+        ),
+        gather_all_responses=gather_all,
+        enable_attention_dp=attention_dp,
+        _response_channel=channel,
+        _maybe_record_hang_diagnostic_phase=phases.append,
+        _merged_transfer_flush=None,
+        _stage_responses=stage,
+        _staged_responses=[],
+        _staged_at=0,
+        _loop_iteration=7,
+        gathers=gathers,
+        phases=phases,
+        terminated=[],
+        is_shutdown=False,
+    )
+    executor._terminate_request = executor.terminated.append
+    for name in (
+        "_enqueue_responses",
+        "_gather_and_publish_responses",
+        "_flush_staged_responses",
+        "_handle_special_queue_items",
+    ):
+        setattr(executor, name, MethodType(getattr(PyExecutor, name), executor))
+    return executor
+
+
+@pytest.mark.parametrize("empty", [[], (), iter([])], ids=["list", "tuple", "iterator"])
+def test_an_empty_batch_wakes_nobody(empty):
+    """Fail-before: the empty batch was delivered, which woke every waiter."""
+    executor = _executor()
+    executor._enqueue_responses(empty)
+    assert executor._response_channel.response_cv.notifies == 0
+    assert executor._response_channel.responses == {}
+
+
+def test_a_batch_is_stored_then_its_waiters_woken_once():
+    executor = _executor()
+    first, second = object(), object()
+    executor._enqueue_responses([(1, first), (1, second), (2, first)])
+    assert executor._response_channel.response_cv.notifies == 1
+    assert executor._response_channel.responses == {1: [first, second], 2: [first]}
+
+
+@pytest.mark.parametrize(
+    "rank, gather_all, gathered, notifies",
+    [
+        (0, False, [[], [], None, []], 0),
+        (0, False, [[], [(3, "r")], None, []], 1),
+        (1, True, [[], [], None, []], 0),
+        (1, True, [[], [(3, "r")], None, []], 1),
+    ],
+    ids=[
+        "all_ranks_empty",
+        "one_rank_responds",
+        "gather_all_rank1_empty",
+        "gather_all_rank1_responds",
+    ],
+)
+def test_attention_dp_still_gathers_and_wakes_only_for_gathered_responses(
+    rank, gather_all, gathered, notifies
+):
+    """The gather is a collective that every rank enters, so an empty batch still joins it."""
+    executor = _executor(attention_dp=True, gathered=gathered, rank=rank, gather_all=gather_all)
+    executor._enqueue_responses([])
+    assert executor.gathers == [[]]
+    assert executor._response_channel.response_cv.notifies == notifies
+
+
+def test_an_empty_batch_stages_nothing_and_the_flush_wakes_once():
+    executor = _executor(stage=True)
+    executor._enqueue_responses([])
+    assert executor._staged_responses == []
+    response = object()
+    executor._loop_iteration = 8
+    executor._enqueue_responses([(5, response)])
+    assert executor._staged_at == 8
+    assert executor._response_channel.response_cv.notifies == 0
+    executor._flush_staged_responses()
+    assert executor._response_channel.responses == {5: [response]}
+    assert executor._response_channel.response_cv.notifies == 1
+
+
+def test_an_empty_staged_batch_leaves_staging_unchanged_and_says_so():
+    """While responses are staged, an empty batch stages nothing, and the hang
+    diagnostics record that it was enqueued, not staged."""
+    executor = _executor(stage=True)
+    executor._enqueue_responses([])
+    assert executor._staged_responses == [] and executor._staged_at == 0
+    assert executor.phases == ["enqueueing_responses", "responses_enqueued"]
+
+
+def test_a_merged_transfer_flush_without_responses_still_terminates_its_requests():
+    executor = _executor()
+    executor._merged_transfer_flush = ([], ["request"])
+    executor._enqueue_responses([])
+    assert executor.terminated == ["request"]
+    assert executor._merged_transfer_flush is None
+    assert executor._response_channel.response_cv.notifies == 0
+
+
+def test_a_waiter_sleeps_through_an_empty_batch_and_wakes_for_a_response():
+    """1000 empty batches leave a waiter asleep; a response wakes it. Fail-before:
+    each empty batch woke the waiter, which found nothing and slept again."""
+    executor = _executor()
+    channel = executor._response_channel
+    empty_checks = []
+    parked, checked_again = threading.Event(), threading.Event()
+
+    def is_shutdown():
+        # The waiter asks this each time it checks and finds no response.
+        empty_checks.append(None)
+        (checked_again if len(empty_checks) > 1 else parked).set()
+        return False
+
+    response = object()
+    taken = []
+    waiter = threading.Thread(
+        target=lambda: taken.extend(channel.await_any(10, is_shutdown=is_shutdown))
+    )
+    waiter.start()
+    assert parked.wait(timeout=5)
+    with channel.response_cv:  # the waiter released the condition: it sleeps in wait()
+        pass
+    for _ in range(1000):
+        executor._enqueue_responses([])
+    checked_again.wait(timeout=0.2)  # a woken waiter checks again before the response arrives
+    executor._enqueue_responses([(9, response)])
+    waiter.join(timeout=5)
+    assert taken == [response]
+    assert len(empty_checks) == 1
+
+
+def test_a_shutdown_request_wakes_a_waiter_while_the_loop_keeps_running():
+    """The loop takes a shutdown request while an active request keeps it
+    running and nothing is delivered. A waiter for that request's response
+    learns of the shutdown at once, not at its own timeout or the loop's exit.
+    Fail-before: only an empty response batch woke it."""
+    executor = _executor()
+    channel = executor._response_channel
+    checked = threading.Event()
+    raised = []
+
+    def is_shutdown():
+        checked.set()
+        return executor.is_shutdown
+
+    def waiter():
+        try:
+            channel.await_single(
+                7,
+                3.0,
+                is_shutdown=is_shutdown,
+                read_error=lambda: None,
+                mark_error_delivered=lambda: None,
+            )
+        except RuntimeError:
+            raised.append(time.monotonic())
+
+    thread = threading.Thread(target=waiter)
+    thread.start()
+    assert checked.wait(timeout=5)
+    with channel.response_cv:  # the waiter released the condition: it sleeps in wait()
+        pass
+    start = time.monotonic()
+    shutdown = SimpleNamespace(is_prefix_load_completion_request=False, is_shutdown_request=True)
+    assert executor._handle_special_queue_items([shutdown]) == []
+    thread.join(timeout=5)
+    assert executor.is_shutdown
+    assert raised and raised[0] - start < 1.0
+
+
+def _encoder(rank=0):
+    """A scheduled encoder executor as its _receive and _fail read it, with a real response channel."""
+    from tensorrt_llm._torch.pyexecutor.scheduled_encoder_executor import ScheduledEncoderExecutor
+
+    fetched = []
+    executor = SimpleNamespace(
+        dist=SimpleNamespace(rank=rank, world_size=1),
+        is_shutdown=False,
+        _response_channel=ResponseChannel(),
+        _waiting_queue=[],
+        _hang_detector=SimpleNamespace(pause=contextlib.nullcontext),
+        _request_queue=SimpleNamespace(
+            get_from_request_queue=lambda timeout: fetched.pop(0) if fetched else [],
+            enqueue_shutdown_request=lambda: None,
+        ),
+        _broadcaster=SimpleNamespace(broadcast=lambda items, prefer_cpu: items, sync_clock=False),
+        _respond_with_errors=lambda rejected: None,
+        _error_budget=SimpleNamespace(consume=lambda message: True),
+        _publish=lambda responses, released: None,
+        fetched=fetched,
+    )
+    for name in ("_receive", "_fail"):
+        setattr(executor, name, MethodType(getattr(ScheduledEncoderExecutor, name), executor))
+    return executor
+
+
+def _sleeping_waiter(executor):
+    """A waiter in await_single for request 7, asleep on the condition; returns it and the times it raised."""
+    channel = executor._response_channel
+    checked = threading.Event()
+    raised = []
+
+    def is_shutdown():
+        checked.set()
+        return executor.is_shutdown
+
+    def waiter():
+        try:
+            channel.await_single(
+                7,
+                3.0,
+                is_shutdown=is_shutdown,
+                read_error=lambda: None,
+                mark_error_delivered=lambda: None,
+            )
+        except RuntimeError:
+            raised.append(time.monotonic())
+
+    thread = threading.Thread(target=waiter)
+    thread.start()
+    assert checked.wait(timeout=5)
+    with channel.response_cv:  # the waiter released the condition: it sleeps in wait()
+        pass
+    return thread, raised
+
+
+def test_a_shutdown_request_wakes_an_encoder_waiter_before_the_loops_cleanup():
+    """The encoder executor's loop takes a shutdown request while it still drains. A waiter for a
+    response learns of the shutdown at once, not at its own timeout or the loop's cleanup.
+    Fail-before: only the cleanup woke it."""
+    executor = _encoder()
+    thread, raised = _sleeping_waiter(executor)
+    start = time.monotonic()
+    executor.fetched.append([SimpleNamespace(is_shutdown_request=True)])
+    executor._receive()
+    thread.join(timeout=5)
+    assert executor.is_shutdown
+    assert raised and raised[0] - start < 1.0
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_a_fatal_error_wakes_an_encoder_waiter_before_the_loops_cleanup(monkeypatch, rank):
+    """A fatal error shuts the encoder executor down. A waiter whose request was not in the failed
+    batch learns of it at once, on every rank. Fail-before: only the cleanup woke it."""
+    from tensorrt_llm._torch.pyexecutor import scheduled_encoder_executor
+
+    monkeypatch.setattr(scheduled_encoder_executor, "drain_queued_items", lambda *queues: [])
+    executor = _encoder(rank)
+    thread, raised = _sleeping_waiter(executor)
+    start = time.monotonic()
+    executor._fail([], RuntimeError("the device was lost"))
+    thread.join(timeout=5)
+    assert executor.is_shutdown
+    assert raised and raised[0] - start < 1.0

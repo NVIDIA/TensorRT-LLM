@@ -12,7 +12,7 @@ from .llm_request import LlmResponse
 if TYPE_CHECKING:
     from ray.actor import ActorHandle
 
-__all__ = ["ResponseChannel"]
+__all__ = ["ResponseChannel", "mark_shutdown"]
 
 
 class ResponseChannel:
@@ -171,3 +171,25 @@ class ResponseChannel:
                 )
             # Timed out without shutdown: return [] like the other timeouts.
             return []
+
+
+def mark_shutdown(executor, channel: ResponseChannel | None) -> None:
+    """Set ``executor.is_shutdown`` and wake every waiter of its response channel.
+
+    The waiters (``ResponseChannel.await_any`` and ``await_single``) wait for a
+    response or for shutdown, and an empty response batch is not delivered, so
+    whatever shuts an executor down wakes them itself. The flag is set under the
+    response condition, then every waiter is woken: one woken alone may be
+    waiting for another request. An executor without a response channel has no
+    waiters.
+
+    Args:
+        executor: The executor whose ``is_shutdown`` is set.
+        channel: Its response channel, or None.
+    """
+    if channel is None:
+        executor.is_shutdown = True
+        return
+    with channel.response_cv:
+        executor.is_shutdown = True
+        channel.response_cv.notify_all()

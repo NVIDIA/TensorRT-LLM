@@ -46,7 +46,7 @@ from .hang_detector import (
 from .llm_request import LlmRequest, LlmRequestState, LlmResponse
 from .perf_metrics_manager import PerfMetricsManager
 from .profiling import ProfileController
-from .request_delivery import ResponseChannel
+from .request_delivery import ResponseChannel, mark_shutdown
 from .request_utils import RequestBroadcaster, drain_queued_items, merge_requests_to_llm_requests
 from .scheduler import ScheduledRequests
 from .scheduler.waiting_queue import create_waiting_queue
@@ -558,9 +558,7 @@ class ScheduledEncoderExecutor:
                 if crashed and completion_thread is not None and completion_thread.is_alive():
                     completion_thread.join(timeout=_CRASH_DRAIN_TIMEOUT_S)
                 self._response_channel.close()
-                with self._response_channel.response_cv:
-                    self.is_shutdown = True
-                    self._response_channel.response_cv.notify_all()
+                mark_shutdown(self, self._response_channel)
                 self.shutdown_event.set()
             finally:
                 if crashed:
@@ -643,7 +641,8 @@ class ScheduledEncoderExecutor:
         rejected = []
         for item in items:
             if item.is_shutdown_request:
-                self.is_shutdown = True
+                # The response waiters learn of it now, not at the loop's cleanup.
+                mark_shutdown(self, self._response_channel)
                 break
             if item.is_canceled_request:
                 canceled_ids.add(item.id)
@@ -904,7 +903,7 @@ class ScheduledEncoderExecutor:
         if fatal:
             logger.error(f"Fatal error detected, initiating shutdown: {error_msg}")
             self._fatal_error = error
-            self.is_shutdown = True
+            mark_shutdown(self, self._response_channel)
             drained = [
                 item
                 for item in drain_queued_items(self._waiting_queue, self._request_queue)
