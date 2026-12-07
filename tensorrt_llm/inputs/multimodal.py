@@ -722,7 +722,9 @@ class MultimodalInput:
 
     Current consumers overload this value: encoder-only split paths use it
     as an encoder-output embedding count, and the C++ KV hasher treats
-    `start + length` as a contiguous prompt span.
+    `start + length` as a contiguous prompt span. A sparse item must also
+    send the run fields below; without them, admission checks each item
+    as one contiguous span.
     """
     # TODO(TRTLLM-12175): split this into explicit layout fields — per-item
     # MM-token offsets/lengths, per-item encoder-output embedding counts, and

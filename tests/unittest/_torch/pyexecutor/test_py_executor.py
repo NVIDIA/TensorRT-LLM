@@ -1091,6 +1091,17 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
         },
     )
     missing_runs = request(10, **{**record, "multimodal_run_lengths": None})
+    # One item that ends past the 5-token prompt, with and without runs.
+    one_run = {"multimodal_item_run_cu_offsets": [0, 1], "multimodal_run_lengths": [2]}
+    past_prompt = request(
+        20, **{**record, **one_run, "multimodal_positions": [4], "multimodal_run_positions": [4]}
+    )
+    in_prompt = request(
+        21, **{**record, **one_run, "multimodal_positions": [3], "multimodal_run_positions": [3]}
+    )
+    legacy = request(
+        22, multimodal_hashes=[[1] * 8], multimodal_positions=[4], multimodal_lengths=[2]
+    )
     requests = [
         sparse,
         missing,
@@ -1101,19 +1112,24 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
         framed,
         text,
         missing_runs,
+        past_prompt,
+        in_prompt,
+        legacy,
     ]
     executor = _make_admission_executor(None, requests)
     executor.enable_kv_cache_reuse = reuse
 
     admitted = PyExecutor._fetch_and_activate_new_requests(executor)
-    errors = {
-        call.kwargs["requests"][0].request_id: call.args[0]
-        for call in executor._handle_errors.call_args_list
-    }
-    rejected = [wrong_runs, keyed_conflict]
+    calls = executor._handle_errors.call_args_list
+    errors = {call.kwargs["requests"][0].request_id: call.args[0] for call in calls}
+    rejected = [wrong_runs, keyed_conflict, past_prompt, legacy]
     assert admitted == [req for req in requests if req not in rejected], errors
+    assert [call.kwargs for call in calls] == [
+        {"requests": [req], "charge_budget": False} for req in rejected
+    ]
     assert "embedding slots" in errors[wrong_runs.request_id]
     assert "multimodal_hashes" in errors[keyed_conflict.request_id]
+    assert all("within the prompt" in errors[req.request_id] for req in (past_prompt, legacy))
     # Requests without complete item identities are admitted as before.
     assert all(req.cache_salt is None for req in admitted)
 
@@ -1163,6 +1179,10 @@ def test_helix_generation_ranks_admit_full_prompt_media_runs() -> None:
         )
         assert len(requests) == 2
         assert all(req.multimodal_hashes == [[1] * 8] for req in requests)
+        assert all(
+            req.multimodal_run_positions == [10] and req.multimodal_run_lengths == [4]
+            for req in requests
+        )
         assert all(req.total_input_len_cp == len(tokens) for req in requests)
         executor = _make_admission_executor(None, requests)
         assert PyExecutor._fetch_and_activate_new_requests(executor) == requests

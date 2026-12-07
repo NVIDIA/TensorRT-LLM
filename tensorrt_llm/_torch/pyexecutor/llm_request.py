@@ -2049,6 +2049,11 @@ def _check_mm_identity(req: LlmRequest, prompt_len: int) -> None:
     positions, lengths, offsets, starts, sizes = (
         getattr(req, name) if getattr(req, name) is not None or layout is None
         else getattr(layout, name) for name in _MM_OCCURRENCE_FIELDS)
+    if (positions and lengths is not None and offsets is None and starts is None
+            and sizes is None):
+        # Without runs, the KV key reads each item span as one run.
+        offsets = list(range(len(positions) + 1))
+        starts, sizes = positions, lengths
     if positions is not None and lengths is not None:
         _validate_multimodal_positions_and_lengths(
             positions, lengths,
