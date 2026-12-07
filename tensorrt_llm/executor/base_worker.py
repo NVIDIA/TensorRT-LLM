@@ -61,6 +61,7 @@ from .ipc import IpcQueue
 from .logprobs import (LogProbsResult, compute_prompt_logprobs,
                        prompt_logprobs_from_reduced, reduce_prompt_logprobs)
 from .request import GenerationRequest, LoRARequest, PostprocParams
+from .shm_postproc_relay import RelayLaneFaultError, handle_relay_lane_fault
 from .startup_checks import no_visible_gpu_error
 from .utils import (ErrorResponse, PackedResponses, PostprocWorkerConfig,
                     RequestError, ResponseWrapper, bucket_responses_by_frontend,
@@ -2082,9 +2083,26 @@ class AwaitResponseHelper:
                 self.worker._pop_result(client_id)
 
         if postproc_batches:
+            pp_queues = self.worker.postproc_queues
+            relay = getattr(pp_queues[0], "relay", None) if pp_queues else None
             for wid, batch in enumerate(postproc_batches):
-                if batch:
-                    self.worker.postproc_queues[wid].put(batch)
+                if not batch:
+                    continue
+                try:
+                    pp_queues[wid].put(batch)
+                except RelayLaneFaultError as exc:
+                    batch_pairs = [
+                        (inp.rsp.client_id, getattr(inp.rsp, "request_id", -1))
+                        for inp in batch if hasattr(inp, "rsp")
+                        and getattr(inp.rsp, "client_id", None) is not None
+                    ]
+                    handle_relay_lane_fault(
+                        self.worker, relay, wid,
+                        (*batch_pairs, *exc.failed_requests), rsp_batch)
+            if relay is not None:
+                for wid, failed_reqs in relay.poll_new_faults():
+                    handle_relay_lane_fault(self.worker, relay, wid,
+                                            failed_reqs, rsp_batch)
 
         if rsp_batch:
             if (lanes := self.worker.frontend_result_queues) is not None:
