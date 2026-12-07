@@ -4740,16 +4740,18 @@ class KvCacheCreator:
         token capacity requires more draft GPU bytes than the pre-build split
         assigned, keeping ``target + draft`` within the combined GPU budget.
         """
-        if (draft_kv_cache_config is None
-                or not target_kv_cache_config.max_gpu_total_bytes
-                or not draft_kv_cache_config.max_gpu_total_bytes
+        target_budget = getattr(target_kv_cache_config, "max_gpu_total_bytes",
+                                None)
+        draft_budget_bytes = getattr(draft_kv_cache_config,
+                                     "max_gpu_total_bytes", None)
+        if (not target_budget or not draft_budget_bytes
                 or os.environ.get("TLLM_DRAFT_KV_GPU_BUDGET_GIB")):
             return None
         draft_cost = self._get_draft_cache_cost(
             target_kv_cache_config, use_separate_draft_kv_cache=True)
         if draft_cost is None or draft_cost.slope <= 0:
             return None
-        draft_budget = int(draft_kv_cache_config.max_gpu_total_bytes)
+        draft_budget = int(draft_budget_bytes)
 
         def _reserve_for_draft(target_tokens: int) -> int:
             _, needed = self._draft_gpu_bytes_for_target_tokens(
@@ -4775,8 +4777,9 @@ class KvCacheCreator:
         (``max_batch_size * max_seq_len``) so small-batch or short-sequence
         configs do not over-allocate draft memory.
         """
-        if (draft_kv_cache_config is None
-                or not draft_kv_cache_config.max_gpu_total_bytes
+        draft_budget_bytes = getattr(draft_kv_cache_config,
+                                     "max_gpu_total_bytes", None)
+        if (not draft_budget_bytes
                 or not isinstance(kv_cache_manager, KVCacheManagerV2)
                 or os.environ.get("TLLM_DRAFT_KV_GPU_BUDGET_GIB")):
             return draft_kv_cache_config
@@ -4797,13 +4800,14 @@ class KvCacheCreator:
             return draft_kv_cache_config
         tokens_to_cover, needed = self._draft_gpu_bytes_for_target_tokens(
             target_tokens, draft_cost)
-        budget = int(draft_kv_cache_config.max_gpu_total_bytes)
+        budget = int(draft_budget_bytes)
         if needed <= budget:
             return draft_kv_cache_config
         raised = needed
-        if target_kv_cache_config.max_gpu_total_bytes:
-            total_budget = int(
-                target_kv_cache_config.max_gpu_total_bytes) + budget
+        target_budget_bytes = getattr(target_kv_cache_config,
+                                      "max_gpu_total_bytes", None)
+        if target_budget_bytes:
+            total_budget = int(target_budget_bytes) + budget
             target_used = int(kv_cache_manager.get_gpu_cache_bytes())
             available_for_draft = max(budget, total_budget - target_used)
             if needed > available_for_draft:

@@ -934,14 +934,21 @@ class TestDraftBudgetCoversTheTargetPool:
             (Mock(spec=KVCacheManager), KvCacheConfig(max_gpu_total_bytes=GB)),
             (None, None),
             (None, KvCacheConfig(max_gpu_total_bytes=0)),
+            (None, object()),
         ],
-        ids=["v1-manager", "no-draft-config", "zero-draft-budget"],
+        ids=["v1-manager", "no-draft-config", "zero-draft-budget", "sentinel-config"],
     )
     def test_non_v2_or_unset_draft_budget_is_noop(self, target, draft) -> None:
         c = _make_creator(max_gpu_total_bytes=10 * GB)
         c._get_draft_cache_cost = Mock()
         mgr = self._target(900_000) if target is None else target
         assert c._cover_target_tokens_with_draft_budget(mgr, c._kv_cache_config, draft) is draft
+        c._get_draft_cache_cost.assert_not_called()
+
+    def test_reservation_fn_ignores_sentinel_configs(self) -> None:
+        c = _make_creator(max_gpu_total_bytes=10 * GB)
+        c._get_draft_cache_cost = Mock()
+        assert c._build_draft_gpu_reservation_fn(object(), object()) is None
         c._get_draft_cache_cost.assert_not_called()
 
     @pytest.mark.parametrize("estimating", [False, True], ids=["build", "estimation"])
