@@ -568,10 +568,6 @@ def fail_stop(reason: str) -> None:
     threading.Event().wait()  # a hook that returns must still never release the request
 
 
-def is_fabric_job(request) -> bool:
-    return isinstance(request, FabricJob)
-
-
 def coalesce(src: np.ndarray, dst: np.ndarray, sizes: np.ndarray, cap: int):
     """Sort by source and merge fragments contiguous on BOTH sides into copies of at most ``cap``."""
     if src.size <= 1:
@@ -866,6 +862,10 @@ class FabricWriter:
         with self._lock:
             peer.inflight -= 1
         self._release_retired()
+
+    def discard(self, job: FabricJob) -> None:
+        """Drop a prepared job that will never be submitted, unpinning its peer mapping."""
+        self._unpin(job.peer)
 
     def submit(self, job: FabricJob) -> FabricStatus:
         with self._cv:

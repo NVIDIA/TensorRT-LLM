@@ -27,8 +27,6 @@ M31_ENGINE_FEATURES = dict(
     ctx_srpt_aging=True,
     ctx_oop_retry_gate=True,
     kv_cache_gil_fast_path=True,
-    # Inert unless attention DP runs with a KV connector whose probe renews the store's leases.
-    store_lease_touch=True,
 )
 
 #: The disaggregated generation workers' features (the TP2, TP4 and TP8 targets): the windowed draft pool's sizing and

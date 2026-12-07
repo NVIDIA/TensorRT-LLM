@@ -319,8 +319,12 @@ def _plan_executor_pin(ncores: int, reserve_tail: int) -> tuple:
     node_numa, own_gpu = _node_gpu_numa(own_dev)
     src = "nvml"
     if not node_numa:
-        own_gpu = own_dev
         ndev = torch.cuda.device_count()
+        if ndev == 1 and online and len(allowed) >= 0.75 * len(online):
+            # Without a node-unique GPU identity every process that sees one GPU is device 0,
+            # so processes sharing this CPU mask would all plan the same slot.
+            return set(), set(), allowed, "skipped (no node-unique GPU identity)"
+        own_gpu = own_dev
         node_numa, src = {}, "pci"
         for r in range(ndev):
             n = _gpu_numa(r)

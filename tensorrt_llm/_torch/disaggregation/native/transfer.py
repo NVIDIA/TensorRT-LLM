@@ -1375,15 +1375,6 @@ class Sender(SenderBase):
             return self._get_or_connect_dealer(endpoint)
         return self._get_or_connect_thread_dealer(endpoint)
 
-    def _check_write_descs(self, requests) -> None:
-        """Raise unless the peer's descriptors of every WRITE in *requests* are available (the
-        same check ``_submit_transfer`` runs, for a fabric job's transfer-agent retry)."""
-        for member in requests:
-            if member.op == TransferOp.WRITE and not self._agent.check_remote_descs(
-                member.remote_name, member.dst_descs
-            ):
-                raise RuntimeError("NIXL WRITE remote descriptors unavailable")
-
     def _load_deferred_peer_locked(self, name: str) -> None:
         pending = self._deferred_remote_agents.get(name)
         if pending is None or self._agent_failed or self._shutdown_requested:
@@ -1594,25 +1585,24 @@ class Sender(SenderBase):
         self,
         task: SendTaskBase,
         peer_rank: int,
-        request: TransferRequest | _TransferRequestGroup,
+        request: TransferRequest | _TransferRequestGroup | fabric_writer.FabricJob,
         on_submitted: Optional[Callable[[], None]] = None,
         *,
         agent_generation: Optional[int] = None,
         session: Optional["TxSession"] = None,
     ) -> tuple[bool, Optional[str]]:
-        if fabric_writer.is_fabric_job(request):
-            if getattr(self, "_recover_agent", None) is not None:
-                # Agent recovery may replace the transfer agent the writer holds: a failed fabric
-                # write re-enters this path with its transfer-agent request, so the fallback takes the
-                # same agent generation check and recovery fencing as any write.
-                request.resubmit = lambda fallback: self._submit_transfer(
-                    task,
-                    peer_rank,
-                    fallback,
-                    agent_generation=agent_generation,
-                    session=session,
-                )
-            return self._submit_fabric_job(task, request, on_submitted)
+        if isinstance(request, fabric_writer.FabricJob):
+            # A failed fabric write re-enters this path with its transfer-agent request, so the
+            # retry takes the same admission, agent generation check, recovery fencing and bounce
+            # drain settlement as any write.
+            request.resubmit = lambda fallback: self._submit_transfer(
+                task,
+                peer_rank,
+                fallback,
+                agent_generation=agent_generation,
+                session=session,
+            )
+            return self._submit_fabric_job(task, peer_rank, request, on_submitted, session)
         requests = request.requests if isinstance(request, _TransferRequestGroup) else (request,)
         owned = self._owns_task(task)
         if not owned and getattr(self, "_recover_agent", None) is not None:
@@ -1758,33 +1748,74 @@ class Sender(SenderBase):
     def _submit_fabric_job(
         self,
         task: SendTaskBase,
-        job: "fabric_writer.FabricJob",
-        on_submitted: Optional[Callable[[], None]] = None,
+        peer_rank: int,
+        job: fabric_writer.FabricJob,
+        on_submitted: Optional[Callable[[], None]],
+        session: Optional["TxSession"],
     ) -> tuple[bool, Optional[str]]:
-        """Run a fabric job (built only for tasks without physical ownership) to completion."""
+        """Run a fabric job (built only for tasks without physical ownership) to completion.
+
+        The job takes the same session admission and in-flight reservation as a transfer-agent
+        write and holds them until its copies and any retry end, so a cancellation never sees its
+        pages as free while a copy may still land in them.
+        """
         threads = self._fabric_job_threads
         ident = threading.get_ident()
+        # Register before the shutdown check: shutdown sets the flag before it waits for the
+        # registered threads, so this job is either refused here or drained by shutdown.
         threads.add(ident)
         try:
-            status = self._fabric.submit(job)
-            if on_submitted is not None:
-                with disagg_diagnostics.suppress_diagnostic_errors():
-                    on_submitted()
             try:
-                completed = status.wait()
-            except Exception as error:
-                # Only a quiesced job retries through the transfer agent, so no copy is in flight.
-                raise _TransferNotSubmittedError(
-                    "NIXL fabric retry rejected before backend submission"
-                ) from error
-            detail = None if completed else status.last_status_str()
-            if not completed and status.unquiesced:
-                # Without physical ownership a failed result lets both sides release the request's
-                # pages while a copy may still land in them: stop instead.
-                fabric_writer.fail_stop(
-                    f"unquiesced write for request {getattr(task, '_unique_rid', '?')}: {detail}"
-                )
-            return completed, detail
+                if self._shutdown_requested:
+                    raise _TransferNotSubmittedError("NIXL transfer admission is closed")
+                with session.lock if session is not None else nullcontext():
+                    if session is not None and (
+                        getattr(session, "_closed", False) is True
+                        or getattr(session, "_routed_cancelled", False) is True
+                    ):
+                        raise _TransferNotSubmittedError(
+                            "NIXL transfer session is closed or fenced"
+                        )
+                    _admit_kv_write_locked(session, task, peer_rank)
+                    with task.lock:
+                        task._native_inflight += 1
+            except BaseException:
+                self._fabric.discard(job)
+                raise
+            try:
+                status = self._fabric.submit(job)
+                if on_submitted is not None:
+                    with disagg_diagnostics.suppress_diagnostic_errors():
+                        on_submitted()
+                try:
+                    completed = status.wait()
+                except (_DestinationDrainUnproven, _TransferNotSubmittedError):
+                    raise
+                except Exception as error:
+                    if job.fallback_started:
+                        # The transfer-agent retry may have posted a write: not a rejection.
+                        raise
+                    # Only a quiesced job retries through the transfer agent, so no copy is in
+                    # flight.
+                    raise _TransferNotSubmittedError(
+                        "NIXL fabric retry rejected before backend submission"
+                    ) from error
+                detail = None if completed else status.last_status_str()
+                if not completed and status.unquiesced:
+                    # Without physical ownership a failed result lets both sides release the
+                    # request's pages while a copy may still land in them: stop instead.
+                    fabric_writer.fail_stop(
+                        f"unquiesced write for request {getattr(task, '_unique_rid', '?')}: {detail}"
+                    )
+                return completed, detail
+            except _TransferNotSubmittedError:
+                # No copy and no retry write is in flight, so the peer may be settled.
+                with session.lock if session is not None else nullcontext():
+                    _withdraw_kv_write_locked(session, task, peer_rank)
+                raise
+            finally:
+                with task.lock:
+                    task._native_inflight -= 1
         finally:
             threads.discard(ident)
 
@@ -2001,14 +2032,6 @@ class Sender(SenderBase):
         def make_agent_request():
             return Sender._make_agent_request(write_meta, device_id=self._device_id)
 
-        def make_fabric_retry():
-            # The retry submits without _submit_transfer, so it runs the same descriptor check.
-            request = make_agent_request()
-            self._check_write_descs(
-                request.requests if isinstance(request, _TransferRequestGroup) else (request,)
-            )
-            return request
-
         if (
             self._fabric is not None
             and not owned
@@ -2018,7 +2041,7 @@ class Sender(SenderBase):
                 for group in write_meta.transfer_groups
             )
         ):
-            job = self._fabric.prepare(write_meta, make_fabric_retry)
+            job = self._fabric.prepare(write_meta, make_agent_request)
             if job is not None:
                 return job
         return make_agent_request()

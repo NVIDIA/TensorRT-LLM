@@ -11,14 +11,12 @@ minimax_m31_dspark_qk_norm_rope (no Triton)."""
 import pytest
 import torch
 
-from tensorrt_llm._torch.custom_ops import (
-    flashinfer_apply_rope_with_cos_sin_cache_inplace as fi_rope,
-)
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark.dspark_qk_norm_rope import (
     append_supported,
     qk_norm_rope,
     qk_norm_rope_append,
 )
+from tensorrt_llm._torch.models.modeling_dflash import dflash_qk_norm_rope
 from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 
 pytestmark = pytest.mark.skipif(
@@ -73,18 +71,41 @@ def _qkv(T, hq, hkv, seed):
 
 
 def _stock(qkv, hq, hkv, qn, kn, pos):
-    qs, ks = hq * HD, hkv * HD
-    q = qn(qkv[:, :qs].reshape(-1, HD)).view(-1, qs)
-    k = kn(qkv[:, qs : qs + ks].reshape(-1, HD)).view(-1, ks)
-    fi_rope(pos, q, k, HD, _cs(), True)
-    return q, k
+    return dflash_qk_norm_rope(qkv, hq * HD, hkv * HD, HD, qn, kn, pos, _cs(), True)
 
 
-# Within one bf16 rounding of the stock lines (rtol = 2**-8, one bf16 step relative). The op repeats flashinfer's
-# arithmetic in the same order, so it is expected to match bit for bit; the bound only admits one rounding of slack.
-# The normed and rotated outputs are O(0.1..10) per element; atol = 1e-4 covers only the near-zero elements (the
-# all-zero heads and rotation cancellations), where a relative bound is meaningless.
-TOL = dict(rtol=2**-8, atol=1e-4)
+# Within one bf16 rounding of the stock lines: at most one bf16 step (unit in the last place) apart, wherever the value
+# sits, zeros and signs included. The op repeats flashinfer's arithmetic in the same order, so it is expected to match
+# bit for bit; the bound only admits one rounding of slack.
+MAX_ULPS = 1
+
+
+def _bf16_ordinal(x):
+    """bf16 values as integers that step by one per representable value (-0.0 and +0.0 both map to 0)."""
+    bits = x.contiguous().view(torch.int16).to(torch.int32)
+    return torch.where(bits < 0, -(bits & 0x7FFF), bits)
+
+
+def _assert_within_ulps(got, ref, what=""):
+    assert got.dtype == ref.dtype == torch.bfloat16 and got.shape == ref.shape, what
+    assert not got.isnan().any() and not ref.isnan().any(), what
+    dist = (_bf16_ordinal(got) - _bf16_ordinal(ref)).abs()
+    assert int(dist.max()) <= MAX_ULPS, (
+        f"{what}: {int(dist.max())} bf16 steps apart (max {MAX_ULPS})"
+    )
+
+
+def test_the_ulp_bound_rejects_a_near_zero_eight_step_error():
+    """An absolute tolerance near zero would let this pass; the bf16 step count does not."""
+    ref = torch.tensor([2.0**-10], dtype=torch.bfloat16)
+    got = torch.tensor([2.0**-10 + 8 * 2.0**-17], dtype=torch.bfloat16)
+    assert int((_bf16_ordinal(got) - _bf16_ordinal(ref)).abs().max()) == 8
+    with pytest.raises(AssertionError, match="8 bf16 steps"):
+        _assert_within_ulps(got, ref)
+    _assert_within_ulps(
+        torch.tensor([-0.0, 1.0], dtype=torch.bfloat16),
+        torch.tensor([0.0, 1.0], dtype=torch.bfloat16),
+    )
 
 
 def _eager(hq, hkv):
@@ -95,8 +116,8 @@ def _eager(hq, hkv):
             rq, rk = _stock(qkv, hq, hkv, qn, kn, pos)
             got = qk_norm_rope(qkv, hq * HD, hkv * HD, HD, qn, kn, pos, _cs(), True)
             assert got is not None
-            torch.testing.assert_close(got[0], rq, **TOL, msg=lambda m: f"q {seed} {T}: {m}")
-            torch.testing.assert_close(got[1], rk, **TOL, msg=lambda m: f"k {seed} {T}: {m}")
+            _assert_within_ulps(got[0], rq, f"q {seed} {T}")
+            _assert_within_ulps(got[1], rk, f"k {seed} {T}")
 
 
 def _in_a_cuda_graph(hq, hkv):
@@ -115,8 +136,8 @@ def _in_a_cuda_graph(hq, hkv):
     g.replay()
     rq, rk = _stock(qkv, hq, hkv, qn, kn, pos)
     torch.cuda.synchronize()
-    torch.testing.assert_close(got[0], rq, **TOL)
-    torch.testing.assert_close(got[1], rk, **TOL)
+    _assert_within_ulps(got[0], rq, "q")
+    _assert_within_ulps(got[1], rk, "k")
 
 
 # The drafter's per-rank head counts eagerly over 16 seeds and rows 3..56, and one CUDA-graph replay on new values.

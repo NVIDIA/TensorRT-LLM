@@ -152,6 +152,16 @@ class DecoderMetadata:
             draft_kv_cache_manager, "skip_unchanged_draft_block_offsets"
         ):
             return
+        if draft_kv_cache_manager.mixed_precision_high_layers and getattr(
+            self.attn_metadata, "mixed_precision_block_offsets_redirect", False
+        ):
+            # The cold-page window rewrites the draft block offsets in place, so a skipped copy
+            # would leave redirected offsets behind.
+            logger.warning(
+                "The unchanged draft block-offset skip stays off: mixed-precision attention "
+                "redirects the draft block offsets in place."
+            )
+            return
         draft_kv_cache_manager.skip_unchanged_draft_block_offsets = True
         if self.runtime_hooks.patch_unchanged_draft_block_offsets:
             draft_kv_cache_manager.patch_unchanged_draft_block_offsets = True

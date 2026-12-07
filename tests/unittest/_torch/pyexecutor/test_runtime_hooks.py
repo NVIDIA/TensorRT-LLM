@@ -1026,6 +1026,30 @@ def test_extra_prefill_capture_buckets_extend_a_breakable_list():
     assert 8192 not in added and max(added) == 12288
 
 
+def test_extra_prefill_capture_buckets_need_the_min_top_and_obey_the_cap():
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import apply_prefill_capture_hooks
+
+    short = [256, 512, 1024]
+    hooks = RuntimeHooks(
+        prefill_capture_extra_num_tokens=(4096, 8192), prefill_capture_extra_min_top=2048
+    )
+    # A list that tops out below the minimum top gets no extra bucket.
+    final, added, dropped = apply_prefill_capture_hooks(
+        short, hooks, max_num_tokens=16384, breakable=True
+    )
+    assert (final, added, dropped) == (short, [], [])
+    # The cap removes configured and added buckets alike.
+    capped = RuntimeHooks(
+        prefill_capture_extra_num_tokens=(4096, 8192), prefill_capture_max_num_tokens=4096
+    )
+    final, added, dropped = apply_prefill_capture_hooks(
+        [1024, 2048, 6144], capped, max_num_tokens=16384, breakable=True
+    )
+    assert final == [1024, 2048, 4096]
+    assert added == [4096]
+    assert dropped == [6144, 8192]
+
+
 def test_releasing_the_graphs_calls_the_release_hook_after_clearing_them():
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import DecoderCudaGraphs
 

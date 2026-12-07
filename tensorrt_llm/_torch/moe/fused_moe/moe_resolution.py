@@ -194,20 +194,29 @@ def register_impl_ahead_of(impl_cls: MoEImplClass, *, ahead_of: MoEImplClass, fa
 
     For a model-specific variant of a stock leaf (Modeling V2 targets keep such leaves in their
     family). The variant's ``can_implement`` declines whatever it cannot serve, so the stock leaf
-    behind it keeps every other layer. Idempotent; raises when ``ahead_of`` is not a ranked member
-    of ``family``.
+    behind it keeps every other layer. Repeating the same registration is a no-op; raises when
+    ``ahead_of`` is not a ranked member of ``family``, or when ``impl_cls`` is already ranked
+    elsewhere.
 
     ``IMPL_PRIORITY`` is rebound, not mutated, so read it as ``moe_resolution.IMPL_PRIORITY`` at
     call time; a name imported from this module keeps the tuple of the import.
     """
     global IMPL_PRIORITY
-    if impl_cls in IMPL_PRIORITY:
-        return
     members = BACKEND_FAMILY.get(family)
     if members is None or ahead_of not in members or ahead_of not in IMPL_PRIORITY:
         raise ValueError(
             f"{ahead_of.__name__} is not a ranked member of the {family!r} MoE backend family"
         )
+    if impl_cls in IMPL_PRIORITY:
+        # Only the same registration repeats as a no-op.
+        if impl_cls not in members or IMPL_PRIORITY.index(impl_cls) + 1 != IMPL_PRIORITY.index(
+            ahead_of
+        ):
+            raise ValueError(
+                f"{impl_cls.__name__} is already ranked, but not immediately ahead of "
+                f"{ahead_of.__name__} in the {family!r} MoE backend family"
+            )
+        return
     existing = MOE_IMPL_REGISTRY.lookup(impl_cls.descriptor.identity)
     if existing is None:
         MOE_IMPL_REGISTRY.register(impl_cls)

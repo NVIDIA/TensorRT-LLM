@@ -18,12 +18,15 @@ The CUDA runtime is replaced by a recorder that tracks which streams still hold 
 """
 
 import os
+import threading
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from tensorrt_llm._torch.disaggregation.native import fabric_writer
+from tensorrt_llm._torch.disaggregation.native import transfer as transfer_mod
+from tensorrt_llm.disaggregated_params import DisaggregatedParams
 
 pytestmark = pytest.mark.cpu_only
 
@@ -220,4 +223,206 @@ def test_prepare_retire_race_keeps_the_mapping_pinned(fw):
         assert len(old.released_calls) == 1, old.released_calls
     finally:
         # The re-registration started the writer's threads.
+        w.shutdown()
+
+
+def test_unmap_keeps_only_healthy_peers_dormant(fw):
+    """A peer disabled by a copy error stays on NIXL instead of re-importing on its next write."""
+    w, _, peer, _ = _writer(fw, _Cuda(), prepare=False)
+    peer.blob = b"export"
+    peer.disabled = "copy error: boom"
+    w.unmap_peer("p0", "had a write fail")
+    assert "p0" not in w._dormant and "p0" not in w._peers
+    assert len(peer.released_calls) == 1
+
+    w2, _, healthy, _ = _writer(fw, _Cuda(), prepare=False)
+    healthy.blob = b"export"
+    w2.unmap_peer("p0", "idle")
+    assert w2._dormant["p0"] == (healthy.digest, b"export")
+
+
+def test_retired_map_released_by_the_importer_is_reaped(fw):
+    """A map the importer already released (retired while importing) leaves the retired list."""
+    w, _, peer, _ = _writer(fw, _Cuda(), prepare=False)
+    peer.ready = False
+    peer.released = True
+    w.remove_peer("p0")
+    assert peer not in w._retired and "p0" not in w._peers
+
+
+def test_remove_peer_releases_an_idle_mapping_and_its_export(fw):
+    """A peer that leaves is unmapped at once when no job uses it, and is never re-imported."""
+    w, _, peer, _ = _writer(fw, _Cuda(), prepare=False)
+    peer.blob = b"export"
+    w._dormant["p0"] = ("digest-old", b"export")
+    w.remove_peer("p0")
+    assert len(peer.released_calls) == 1
+    assert "p0" not in w._peers and "p0" not in w._dormant and not w._retired
+    w.remove_peer("p0")  # unknown names are a no-op
+    assert len(peer.released_calls) == 1
+
+
+class _GatedCuda(_Cuda):
+    """Holds the first copy until the test releases it."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.entered = threading.Event()
+        self.gate = threading.Event()
+
+    def cudaMemcpyBatchAsync(self, *args):  # noqa: N802
+        self.entered.set()
+        assert self.gate.wait(30), "test never released the copy"
+        return super().cudaMemcpyBatchAsync(*args)
+
+
+class _BounceAgent:
+    """Transfer agent of a bounce destination whose write fails without drain evidence."""
+
+    bounce_enabled = True
+
+    def __init__(self, error=None):
+        self.error = error
+        self.submitted = []
+        self.status = SimpleNamespace(
+            wait=lambda *a, **k: False,
+            last_status_str=lambda: "ERROR",
+            wait_for_bounce_scatter_drain=lambda timeout: False,
+        )
+
+    def check_remote_descs(self, name, descs):
+        return True
+
+    def submit_transfer_requests(self, request):
+        self.submitted.append(request)
+        if self.error is not None:
+            raise self.error
+        return self.status
+
+
+def _sender(w, agent=None):
+    sender = object.__new__(transfer_mod.Sender)
+    sender._shutdown = True  # No worker threads or transport were created here.
+    sender._sessions_lock = threading.Lock()
+    sender._fabric = w
+    sender._fabric_job_threads = set()
+    sender._shutdown_requested = False
+    sender._agent = agent
+    return sender
+
+
+def _session():
+    return SimpleNamespace(
+        lock=threading.Lock(),
+        _closed=False,
+        _routed_cancelled=False,
+        _kv_writing_peer_ranks=set(),
+        _kv_settled_peer_ranks=set(),
+    )
+
+
+def _task():
+    task = transfer_mod.KVSendTask(None, DisaggregatedParams(disagg_request_id=1), 0)
+    task._enforce_physical_ownership = False
+    return task
+
+
+def _agent_request():
+    return SimpleNamespace(op=transfer_mod.TransferOp.WRITE, remote_name="p0", dst_descs=None)
+
+
+def test_fabric_write_holds_admission_until_its_copy_ends(fw):
+    """A cancellation during a fabric copy sees the peer as writing and the task as in flight."""
+    cuda = _GatedCuda()
+    w, _, peer, job = _writer(fw, cuda)
+    sender, session, task = _sender(w), _session(), _task()
+    result = {}
+
+    def run():
+        result["value"] = sender._submit_transfer(task, 3, job, session=session)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        assert cuda.entered.wait(30), "fabric dispatcher never issued the copy"
+        with session.lock:
+            assert 3 in session._kv_writing_peer_ranks
+        assert task._native_inflight == 1 and sender._fabric_job_threads
+    finally:
+        cuda.gate.set()
+        worker.join(30)
+    try:
+        assert result["value"] == (True, None)
+        assert task._native_inflight == 0 and not sender._fabric_job_threads
+        assert peer.inflight == 0
+        # The worker retires the admission once it reports the result.
+        assert session._kv_writing_peer_ranks == {3}
+    finally:
+        w.shutdown()
+
+
+@pytest.mark.parametrize("refusal", ["shutdown", "routed_cancel", "settled"])
+def test_refused_fabric_write_never_issues_and_unpins(fw, refusal):
+    """A fabric job refused at admission issues no copy and leaves nothing pinned or reserved."""
+    cuda = _Cuda()
+    w, _, peer, job = _writer(fw, cuda)
+    sender, session, task = _sender(w), _session(), _task()
+    if refusal == "shutdown":
+        sender._shutdown_requested = True
+    elif refusal == "routed_cancel":
+        session._routed_cancelled = True
+    else:
+        session._kv_settled_peer_ranks.add(3)
+    with pytest.raises(transfer_mod._TransferNotSubmittedError):
+        sender._submit_transfer(task, 3, job, session=session)
+    assert cuda.copies == 0 and peer.inflight == 0
+    assert task._native_inflight == 0 and not sender._fabric_job_threads
+    assert not session._kv_writing_peer_ranks
+
+
+def test_fabric_retry_keeps_bounce_status_without_drain_proof(fw):
+    """A failed fabric write retries through the sender's bounce settlement, which keeps the
+    status of a NIXL failure whose receiver scatter is not proven drained."""
+    cuda = _Cuda(fail_record=True)
+    w, _, peer, _ = _writer(fw, cuda, prepare=False)
+    job = w.prepare(_meta(), _agent_request)
+    agent = _BounceAgent()
+    sender, session, task = _sender(w, agent), _session(), _task()
+    try:
+        with pytest.raises(transfer_mod._DestinationDrainUnproven) as raised:
+            sender._submit_transfer(task, 3, job, session=session)
+        assert raised.value.status is agent.status
+        assert len(agent.submitted) == 1 and job.fallback_started
+        # The retry may still write: the peer stays admitted.
+        assert session._kv_writing_peer_ranks == {3}
+        assert task._native_inflight == 0 and peer.inflight == 0
+    finally:
+        w.shutdown()
+
+
+@pytest.mark.parametrize("started", [False, True], ids=["before_retry", "after_retry_started"])
+def test_fabric_retry_error_is_a_rejection_only_before_the_retry_starts(fw, started):
+    """An error before the transfer-agent retry starts is a rejection; one after it is not."""
+    cuda = _Cuda(fail_record=True)
+    w, _, _, _ = _writer(fw, cuda, prepare=False)
+    agent = _BounceAgent(error=RuntimeError("posted then failed"))
+    agent.bounce_enabled = False
+
+    def fallback():
+        if not started:
+            raise RuntimeError("could not build the retry")
+        return _agent_request()
+
+    job = w.prepare(_meta(), fallback)
+    sender, session, task = _sender(w, agent), _session(), _task()
+    try:
+        with pytest.raises(RuntimeError) as raised:
+            sender._submit_transfer(task, 3, job, session=session)
+        rejected = isinstance(raised.value, transfer_mod._TransferNotSubmittedError)
+        assert rejected is not started
+        assert job.fallback_started is started
+        # Only a rejection lets the peer be settled as never written.
+        assert session._kv_writing_peer_ranks == ({3} if started else set())
+        assert task._native_inflight == 0
+    finally:
         w.shutdown()

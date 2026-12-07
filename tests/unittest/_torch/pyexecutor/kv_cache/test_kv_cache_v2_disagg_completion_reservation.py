@@ -25,9 +25,9 @@ from tensorrt_llm.mapping import Mapping
 gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
-def _real_manager() -> KVCacheManagerV2:
-    """A one-layer manager whose tiny GPU pool makes page pressure reachable; it opts in to the
-    generation-init reservation."""
+def _real_manager(gen_completion_reservation: bool = True) -> KVCacheManagerV2:
+    """A one-layer manager whose tiny GPU pool makes page pressure reachable; by default it opts
+    in to the generation-init reservation."""
     torch.cuda.init()
     return KVCacheManagerV2(
         KvCacheConfig(
@@ -48,7 +48,7 @@ def _real_manager() -> KVCacheManagerV2:
         dtype=DataType.HALF,
         vocab_size=4096,
         is_disagg=True,
-        gen_completion_reservation=True,
+        gen_completion_reservation=gen_completion_reservation,
     )
 
 
@@ -114,5 +114,35 @@ def test_disagg_generation_progress_under_real_gpu_page_pressure(
                     break
             else:
                 pytest.fail("The unguarded control did not exhaust its GPU KV pool")
+    finally:
+        manager.shutdown()
+
+
+@gpu
+@pytest.mark.parametrize(
+    ("opt_in", "env"), [(False, None), (True, "0")], ids=["default_off", "env_opt_out"]
+)
+def test_disagg_completion_reservation_stays_off_without_its_opt_in(
+    opt_in: bool, env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without the model's opt-in, or with the variable set to 0, admission reserves nothing:
+    no completion bound is recorded and a second long prompt is admitted under the same page
+    pressure that defers it when the reservation is on."""
+    if env is None:
+        monkeypatch.delenv(GEN_COMPLETION_RESERVATION_ENV, raising=False)
+    else:
+        monkeypatch.setenv(GEN_COMPLETION_RESERVATION_ENV, env)
+    manager = _real_manager(gen_completion_reservation=opt_in)
+    try:
+        assert manager._disagg_completion_pool_counts == {}
+        total_blocks = manager.get_kv_cache_stats().max_num_blocks
+        prompt_len = total_blocks // 3 * manager.tokens_per_block
+        first = _gen_init_request(1, prompt_len, prompt_len)
+        second = _gen_init_request(2, prompt_len, prompt_len)
+        assert manager.prepare_disagg_gen_init(first)
+        assert manager.prepare_disagg_gen_init(second)
+        assert not manager._disagg_completion_limits
+        manager.free_resources(first)
+        manager.free_resources(second)
     finally:
         manager.shutdown()

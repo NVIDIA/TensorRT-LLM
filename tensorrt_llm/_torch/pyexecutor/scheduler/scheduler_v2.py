@@ -1746,13 +1746,15 @@ class KVCacheV2Scheduler(RequestScheduler):
 
     # ---- Shortest-uncached-first context order ----
 
-    def _uncached_tokens(self, req: LlmRequest) -> int:
+    def _uncached_tokens(self, req: LlmRequest, *, local_only: bool = False) -> int:
         """Prompt tokens *req* still has to compute, net of reusable cached blocks.
 
         A first-chunk request has not claimed its reusable prefix yet, so its
         remaining length still counts it; the prefix is probed once per
         scheduling pass, without claiming pages, and capped like the claim
-        (``context_reuse_claim_limit``).
+        (``context_reuse_claim_limit``). With ``local_only`` the KV connector's
+        store estimate is left out: it orders requests, but only the local
+        prefix is known to be served before the chunk runs.
         """
         remaining = req.context_remaining_length
         if not req.is_first_context_chunk:
@@ -1760,7 +1762,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         if req.py_request_id not in self._reuse_probes:
             self._reuse_probes[req.py_request_id] = self.kv_cache_manager.probe_context_reuse(req)
         reusable = self._reuse_probes[req.py_request_id]
-        if self._ctx_store_aware:
+        if self._ctx_store_aware and not local_only:
             store_end = self._store_prefix_end(req, reusable)
             if store_end is not None and (reusable is None or store_end > reusable):
                 reusable = store_end
@@ -1844,6 +1846,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                     local_end = max(reusable or 0, req.context_current_position)
                 offered = manager.probe_connector_prefix(req, local_end)
                 if offered is None:
+                    # The renewal could not confirm the prefix: rank and fill from the local cache.
+                    if request_id in self._store_probes:
+                        self._store_probes[request_id] = None
                     continue
                 # A stored prefix shorter than the ranking probe saw was lost while queued.
                 ranked_end = self._store_probes.get(request_id)
@@ -2030,7 +2035,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         shares = []
         left = budget.remaining_tokens
         for req in starved_ctx:
-            uncached = self._uncached_tokens(req)
+            # The store estimate may cover all but a token, which would leave a share too
+            # small to run a chunk.
+            uncached = self._uncached_tokens(req, local_only=True)
             share = max(0, min(uncached, cap, left))
             if share < uncached:
                 share = share // unit * unit
@@ -2536,6 +2543,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             remaining_budget -= replay_tokens
             if remaining_budget <= 0:
                 return ScheduleAction.SKIP, 0, False
+        # KV tokens an asynchronously filled first chunk keeps allocated (see _ctx_fill_chunk).
+        fill_alloc_tokens = 0
         if force_chunk:
             # Snapshot boundaries can be shorter than chunk_unit_size.
             assert isinstance(req.expect_snapshot_points, list)
@@ -2560,7 +2569,16 @@ class KVCacheV2Scheduler(RequestScheduler):
             if self._ctx_chunk_cap_this_pass is not None and self._ctx_chunk_cap_applies(req):
                 chunk_size = min(chunk_size, self._ctx_chunk_cap_this_pass)
             if self._ctx_fill and req.is_first_context_chunk and not has_recovery:
-                chunk_size = self._ctx_fill_chunk(req, chunk_size)
+                fill = self._ctx_fill_chunk(req, chunk_size)
+                if (
+                    fill < chunk_size
+                    and self.kv_cache_manager.connector_loads_prefix_async() is True
+                ):
+                    # Only the budget charge shrinks: the connector resizes this allocation to
+                    # fit its hit after scheduling, so the pages of the unshrunk chunk stay
+                    # reserved for it and no later request can take them first.
+                    fill_alloc_tokens = min(chunk_size, budget_context_remaining)
+                chunk_size = fill
 
         if self.max_context_length is not None:
             chunk_size = min(chunk_size, self.max_context_length - replay_tokens)
@@ -2618,6 +2636,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Draft tokens only matter for last chunk (budget + resize)
         chunk_tokens = budget_chunk_size + replay_tokens
         resize_tokens = req.context_chunk_size
+        if pregrown == 0:
+            resize_tokens = max(resize_tokens, min(fill_alloc_tokens, context_remaining))
         if req.is_last_context_chunk:
             draft_len = get_draft_token_length(req)
             if draft_len > 0:

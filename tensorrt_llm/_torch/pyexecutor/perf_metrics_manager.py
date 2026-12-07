@@ -70,9 +70,15 @@ def _return_follower(index: int, handle: int) -> None:
 
 def timing_event() -> Union[torch.cuda.Event, "GpuTimestamp"]:
     """A GPU timing event for the executor: a GpuTimestamp when armed, else a timed CUDA event."""
+    return timing_events(1)[0]
+
+
+def timing_events(count: int) -> tuple:
+    """``count`` GPU timing events of one kind, from a single read of the armed flag, so the endpoints of a pair
+    or triple never mix GpuTimestamp with timed CUDA events when another executor arms or disarms meanwhile."""
     if _GPU_TIMESTAMPS:
-        return GpuTimestamp()
-    return torch.cuda.Event(enable_timing=True)
+        return tuple(GpuTimestamp() for _ in range(count))
+    return tuple(torch.cuda.Event(enable_timing=True) for _ in range(count))
 
 
 class GpuTimestamp:
@@ -206,8 +212,8 @@ class PerfMetricsManager:
             return None, None, None
         if self._perf_events is None:
             self._perf_events = [
-                tuple(timing_event() for _ in range(3)),
-                tuple(timing_event() for _ in range(3)),
+                timing_events(3),
+                timing_events(3),
             ]
             self._perf_event_idx = 0
         events = self._perf_events[self._perf_event_idx % 2]
@@ -218,7 +224,7 @@ class PerfMetricsManager:
         """Borrow a forward-only pair when the ping-pong perf events are unavailable."""
         if self._forward_event_pool:
             return self._forward_event_pool.pop()
-        return (timing_event(), timing_event())
+        return timing_events(2)
 
     def release_forward_timing_events(self, start_event, end_event) -> None:
         if start_event is not None and end_event is not None:

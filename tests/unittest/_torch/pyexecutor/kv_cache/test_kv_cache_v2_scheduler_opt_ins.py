@@ -4,6 +4,7 @@
 the disaggregated generation prefetch forward batch."""
 
 import itertools
+from types import SimpleNamespace
 
 import pytest
 from _torch.pyexecutor.kv_cache.test_kv_cache_v2_scheduler import (
@@ -19,6 +20,7 @@ from _torch.pyexecutor.kv_cache.test_kv_cache_v2_scheduler import (
 )
 
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import _StoreLeaseTouch
 from tensorrt_llm.llmapi.llm_args import ContextSchedulingPolicy
 
 pytestmark = pytest.mark.cpu_only
@@ -159,6 +161,63 @@ def test_a_store_served_first_chunk_is_charged_one_unit(monkeypatch):
     assert warm.context_chunk_size == UNIT
 
 
+def test_a_store_served_first_chunk_keeps_its_unshrunk_allocation(monkeypatch):
+    """Only the budget charge shrinks: the first chunk still allocates the pages of the chunk it
+    was charged down from, so the connector can resize into its async hit after scheduling even
+    when the other requests take the rest of the step."""
+    sched, mgr = _store_sched(monkeypatch, {0: 399_000})
+    warm, a, b = _req(0, 400_000), _req(1, LONG), _req(2, LONG)
+    sched.schedule_request([a, b, warm], set())
+    allocated = [c.args[1] for c in mgr.resize_context.call_args_list if c.args[0] is warm]
+    assert warm.context_chunk_size == UNIT
+    assert allocated and max(allocated) == CAP
+
+
+def test_a_starved_share_ignores_the_store_estimate(monkeypatch):
+    """A starved request whose store offers all but its last token still ranks by the store
+    estimate, but its guaranteed share is sized from its local prefix, so it gets a runnable
+    chunk instead of a single token a fresh arrival could crowd out."""
+    unit, step = 32, 128
+    _set_env(monkeypatch, TLLM_CTX_SRPT_STORE_AWARE=1)
+    mgr = make_kv_cache_manager(enable_block_reuse=True, tokens_per_block=unit)
+    mgr.probe_context_reuse.side_effect = lambda req: 0
+    mgr.probe_connector_prefix.side_effect = lambda req, n: {0: step - 1}.get(req.py_request_id, 0)
+    mgr.connector_loads_prefix_async.return_value = True
+    sched = make_scheduler(
+        mgr,
+        max_num_tokens=step,
+        ctx_chunk_config=(None, unit),
+        context_scheduling_policy=SRPT,
+        context_starvation_iterations=1,
+    )
+    old, fresh = _req(0, step), _req(1, step - 1)
+    assert sched._uncached_tokens(old) == 1
+    shares = sched._starved_ctx_shares([old], SimpleNamespace(remaining_tokens=step))
+    assert shares == [unit]
+    assert sched._uncached_tokens(fresh) == step - 1
+
+
+@pytest.mark.parametrize(("renewed", "kept"), [(None, None), (399_998, 399_000)])
+def test_a_lease_renewal_that_cannot_confirm_the_prefix_drops_its_estimate(
+    monkeypatch, renewed, kept
+):
+    """A renewal probe that cannot answer (None) leaves no stale store estimate behind, so
+    ranking and fill fall back to the local cache; an answer that still covers the ranked
+    prefix keeps it."""
+    sched, mgr = _store_sched(monkeypatch, {0: 399_000})
+    mgr.kv_connector_manager = SimpleNamespace(capacity_only=False, enable_attention_dp=True)
+    warm = _req(0, 400_000)
+    assert sched._uncached_tokens(warm) == 1000
+    sched._lease_touch = _StoreLeaseTouch(clock=lambda: 100.0)
+    sched._lease_touch.last[0] = 0.0
+    mgr.probe_connector_prefix.side_effect = lambda req, n: renewed
+
+    sched._lease_touch_pass([warm], [])
+
+    assert sched._store_probes[0] == kept
+    assert sched._uncached_tokens(warm) == (400_000 if kept is None else 1000)
+
+
 # ---- disaggregated generation prefetch: the forward batch ----
 
 
@@ -186,3 +245,6 @@ def test_prefetch_forward_batch_never_exceeds_max_batch_size():
         sched = make_scheduler(make_kv_cache_manager(), max_batch_size=mbs, max_num_tokens=120)
         out = sched.schedule_request(reqs, set())
         assert len(out.context_requests) + len(out.generation_requests) <= mbs, combo
+        if all(k == 0 for k in combo):
+            # Only decoding requests: the batch is full, not merely bounded.
+            assert len(out.generation_requests) == mbs, combo

@@ -3677,8 +3677,9 @@ class KvCacheConnectorConfig(StrictBaseModel):
         "disaggregated context server. A connector that transfers KV is then "
         "allowed with speculative decoding: drafts are verified, and rejected, "
         "only on the generation server, so the page lists this connector "
-        "tracks never shrink. A generation request that reaches the connector "
-        "fails the server.")
+        "tracks never shrink. Admission rejects, with a per-request error, any "
+        "request that needs decode; context-only requests and beam-width-one "
+        "requests with max_tokens=1 are accepted.")
 
     @model_validator(mode="after")
     def _resolve_preset(self) -> "KvCacheConnectorConfig":

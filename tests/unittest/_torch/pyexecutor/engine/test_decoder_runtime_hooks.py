@@ -130,6 +130,24 @@ def test_an_msa_policy_reaches_the_metadata_and_the_cache():
     assert manager.skip_unchanged_draft_block_offsets is False
 
 
+@pytest.mark.parametrize("high_layers", [{}, {0: 1}], ids=["uniform", "mixed_precision"])
+def test_the_draft_block_offset_skip_stays_off_when_offsets_are_redirected(high_layers):
+    """Dense attention rewrites a mixed-precision drafter's block offsets in place (the cold-page
+    window), so the unchanged-offset skip is armed only for a drafter without high layers."""
+    hooks = RuntimeHooks(
+        skip_unchanged_draft_block_offsets=True, patch_unchanged_draft_block_offsets=True
+    )
+    metadata = _metadata(hooks, object.__new__(TrtllmAttentionMetadata))
+    manager = object.__new__(MiniMaxM3KVCacheManagerV2)
+    manager.mixed_precision_high_layers = high_layers
+
+    metadata._arm_draft_block_offset_guard(manager)
+
+    armed = not high_layers
+    assert manager.skip_unchanged_draft_block_offsets is armed
+    assert manager.patch_unchanged_draft_block_offsets is armed
+
+
 # -- MsaRuntimePolicy.kv_update_tail ----------------------------------------------------------
 
 

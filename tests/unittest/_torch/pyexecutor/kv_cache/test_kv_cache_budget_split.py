@@ -2795,3 +2795,27 @@ def test_standalone_draft_mirror_window_counts_the_slot_trail(monkeypatch):
     # A window the trail pushes to max_seq_len is a full-context layer.
     creator._max_seq_len = 4096 + 64 + 7
     assert creator._standalone_draft_mirror_window(config, 64) is None
+
+
+def test_standalone_draft_per_token_cost_keeps_the_quota_floor():
+    """The standalone drafter's slope is costed without windows and with the per-request
+    estimates, so the allocator's one-request quota floor still bounds the draft share; the
+    per-request spend estimate is dropped, as the pool is funded from the slope alone."""
+    creator = object.__new__(KvCacheCreator)
+    calls = []
+
+    def _cost(manager_cls, model_config, kv_cache_config, **kwargs):
+        calls.append((kv_cache_config, kwargs))
+        return CacheCost(slope=10, bytes_per_request=5, quota_per_request=77)
+
+    creator._per_manager_cache_cost = _cost
+    config = KvCacheConfig(enable_block_reuse=False, max_attention_window=[4096])
+    cost = creator._standalone_draft_per_token_cost(
+        KVCacheManagerV2, object(), config, mapping=None, tokens_per_block=32
+    )
+    assert cost == CacheCost(slope=10, quota_per_request=77)
+    ((costed_config, kwargs),) = calls
+    assert costed_config.max_attention_window is None
+    assert kwargs == dict(
+        mapping=None, tokens_per_block=32, is_draft=True, include_request_cost=True
+    )

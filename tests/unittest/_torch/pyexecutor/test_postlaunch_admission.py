@@ -157,3 +157,30 @@ def test_postlaunch_builds_then_waits_then_prepares_without_collectives(monkeypa
     ex.disagg.receive_gen_init.assert_called_once_with(gen_init)
     assert ex._postlaunch_items == [] and ex._postlaunch_gen_init == []
     assert ex.dist.calls == []
+
+
+def test_postlaunch_after_a_fatal_error_builds_and_receives_nothing(monkeypatch):
+    """After a fatal error the staged items and parked gen-init requests are dropped (the fatal
+    drain already failed them): nothing is built, activated or received."""
+    ex = _executor()
+    ex.disagg.receive_gen_init = Mock()
+    ex._stage_postlaunch_items([_item(1)])
+    ex._postlaunch_gen_init.append(
+        types.SimpleNamespace(
+            py_request_id=101,
+            prompt_len=5,
+            state=LlmRequestState.DISAGG_GENERATION_INIT,
+            is_finished=False,
+        )
+    )
+    merge = Mock()
+    monkeypatch.setattr(py_executor_module, "merge_requests", merge)
+    ex._fatal_error = RuntimeError("fatal")
+
+    ex._run_postlaunch_admission()
+
+    assert ex._postlaunch_items == [] and ex._postlaunch_gen_init == []
+    assert ex.active_requests == []
+    merge.assert_not_called()
+    ex.disagg.receive_gen_init.assert_not_called()
+    assert ex.dist.calls == []
