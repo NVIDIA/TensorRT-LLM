@@ -69,8 +69,10 @@ l0_h100:
   # ------------- MoE: test_moe_backend (by backend) ---------------
   # Any CUDA GPU: MegaMoE CuteDSL's input staging captured in a CUDA graph.
   - unittest/_torch/moe/test_moe_backend.py::test_megamoe_staging_cuda_graph_replay_resets_rows_an_eager_launch_wrote
-  # ------------- MoE: test_single_gpu (by backend) ---------------
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "CUTLASS and not None"
+  - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_without_pre_quant_scale
+  - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_undeclared_pre_quant_scale
+  - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_sharded_vanilla_scales
+  - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_sm89_without_pre_quant_scale
   # ------------- Kimi K3 MoE unit tests ---------------
   # Any-CUDA (Triton trtllm::situ_and_mul op + torch reference, requires_cuda
   # only; not SM100/SM103-gated), so they run on Hopper rather than consuming
@@ -321,6 +323,7 @@ l0_h100:
       orchestrator: mpi
   tests:
   # ------------- PyTorch tests ---------------
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "CUTLASS and not None"
   # Encoder-decoder full matrix (dtype, model-size, kv-v2, overlap variants);
   # the representative pre-merge subset runs on L40S (l0_l40s.yml).
   - llmapi/test_llm_api_pytorch_bart.py::test_bart_pytorch_generate_encoder_decoder_end_to_end[fp16-kv-v2-cuda-graph-on-greedy-bart-large-cnn]

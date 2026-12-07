@@ -14,9 +14,11 @@
 # limitations under the License.
 """GSM8K accuracy for Muse Spark Open (NVFP4, TP4/EP4) on its documented serving recipe.
 
-The recipe is the one in `examples/musespark_open/serve_config.yaml`, with a shorter
-`max_seq_len`, which GSM8K prompts do not need. Thresholds live in
-`references/gsm8k.yaml` under `MODEL_NAME`.
+The tests use the engine settings of `examples/configs/curated/musespark-open.yaml` with
+two changes that GSM8K does not need: a shorter `max_seq_len`, and no guided decoding
+(the recipe sets `guided_decoding_backend: xgrammar`). The eager case also turns off CUDA
+graphs and the overlap scheduler. Thresholds live in `references/gsm8k.yaml` under
+`MODEL_NAME`.
 """
 
 import pytest

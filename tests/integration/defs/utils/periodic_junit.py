@@ -319,6 +319,14 @@ class PeriodicJUnitXML:
         self.logxml: Optional[LogXML] = None
         self.config = None
 
+        # Seconds spent on per-test report files, summarized at session end.
+        self._file_io_seconds = {
+            "unfinished_start": 0.0,
+            "report_serialize": 0.0,
+            "report_write": 0.0,
+            "unfinished_clear": 0.0,
+        }
+
     def _log_info(self, message):
         """Log info message."""
         if 'info' in self.logger:
@@ -384,16 +392,30 @@ class PeriodicJUnitXML:
         self._completed_unfinished_tests.discard(nodeid)
         unfinished_test_path = self.unfinished_test_path or os.path.join(
             os.path.dirname(self.xmlpath), "unfinished_test.txt")
+        start = time.perf_counter()
         try:
-            os.makedirs(os.path.dirname(unfinished_test_path), exist_ok=True)
-            # Close the file before setup: thread-mode timeouts use os._exit(),
+            # Bytes keep lines written by other processes as they are, even if
+            # they are not valid UTF-8.
+            try:
+                with open(unfinished_test_path, "rb") as f:
+                    recorded = f.read()
+            except FileNotFoundError:
+                os.makedirs(os.path.dirname(unfinished_test_path),
+                            exist_ok=True)
+                recorded = b""
+            # Replace the file before setup: thread-mode timeouts use os._exit(),
             # which cannot flush Python buffers or run reporting hooks.
-            with open(unfinished_test_path, "a", encoding="utf-8") as f:
-                f.write(nodeid + "\n")
+            started = f"{nodeid}\n".encode("utf-8")
+            self._replace_unfinished_tests(unfinished_test_path,
+                                           recorded + started,
+                                           temp_suffix=".start.tmp")
         except OSError as e:
             self._log_warning(
                 f"Error writing unfinished test {nodeid} to {unfinished_test_path}: {e}"
             )
+        finally:
+            self._file_io_seconds["unfinished_start"] += (time.perf_counter() -
+                                                          start)
 
     def pytest_runtest_logreport(self, report: TestReport):
         """Handle test reports and trigger periodic saving."""
@@ -440,6 +462,15 @@ class PeriodicJUnitXML:
             self._generate_report(is_final=True)
         except Exception as e:
             self._log_warning(f"Error generating final report: {e}")
+        num_tests = len(
+            self.logxml.node_reporters_ordered) if self.logxml else 0
+        io_seconds = self._file_io_seconds
+        self._log_info(
+            f"Report file I/O over {num_tests} tests: "
+            f"unfinished-list starts {io_seconds['unfinished_start']:.1f}s, "
+            f"report writes {io_seconds['report_write']:.1f}s "
+            f"(XML serialization {io_seconds['report_serialize']:.1f}s), "
+            f"unfinished-list clears {io_seconds['unfinished_clear']:.1f}s")
 
     def _process_pending_reports(self):
         """Process all pending reports through LogXML (lightweight mode only)."""
@@ -491,6 +522,7 @@ class PeriodicJUnitXML:
             return
 
         temp_file = None
+        write_start = time.perf_counter()
         try:
             # Always use the same output file
             output_file = self.xmlpath
@@ -510,6 +542,7 @@ class PeriodicJUnitXML:
 
                 # Build XML structure
                 logfile.write('<?xml version="1.0" encoding="utf-8"?>')
+                serialize_start = time.perf_counter()
                 suite_node = ET.Element(
                     "testsuite",
                     name="pytest",
@@ -529,10 +562,15 @@ class PeriodicJUnitXML:
 
                 testsuites = ET.Element("testsuites")
                 testsuites.append(suite_node)
-                logfile.write(ET.tostring(testsuites, encoding="unicode"))
+                xml_text = ET.tostring(testsuites, encoding="unicode")
+                self._file_io_seconds["report_serialize"] += (
+                    time.perf_counter() - serialize_start)
+                logfile.write(xml_text)
 
             # Atomic rename to final location
             os.replace(temp_file, output_file)
+            self._file_io_seconds["report_write"] += (time.perf_counter() -
+                                                      write_start)
 
             self._log_info(
                 f"{'Final report' if is_final else 'Periodic report'} generated with {numtests} tests: {output_file}"
@@ -548,7 +586,10 @@ class PeriodicJUnitXML:
                     pass
             raise
 
+        clear_start = time.perf_counter()
         self._clear_saved_unfinished_tests()
+        self._file_io_seconds["unfinished_clear"] += (time.perf_counter() -
+                                                      clear_start)
 
     def _clear_saved_unfinished_tests(self) -> None:
         """Clear completed records only after their XML has been published."""
@@ -556,26 +597,44 @@ class PeriodicJUnitXML:
             return
         unfinished_test_path = self.unfinished_test_path or os.path.join(
             os.path.dirname(self.xmlpath), "unfinished_test.txt")
-        temp_path = unfinished_test_path + ".tmp"
         try:
             with open(unfinished_test_path, encoding="utf-8") as f:
                 lines = f.readlines()
             # Preserve active tests if interrupted during setup/call/teardown.
             # Atomic replacement avoids losing them if cleanup is interrupted.
-            with open(temp_path, "w", encoding="utf-8") as f:
-                f.writelines(
-                    line for line in lines
-                    if line.strip() not in self._completed_unfinished_tests)
-            os.replace(temp_path, unfinished_test_path)
+            remaining = "".join(
+                line for line in lines
+                if line.strip() not in self._completed_unfinished_tests)
+            self._replace_unfinished_tests(unfinished_test_path,
+                                           remaining.encode("utf-8"),
+                                           temp_suffix=".tmp")
             self._completed_unfinished_tests.clear()
         except (OSError, UnicodeDecodeError) as e:
             self._log_warning(
                 f"Error clearing saved tests from {unfinished_test_path}: {e}")
             # Keep completed nodeids so the next successful save retries cleanup.
+
+    @staticmethod
+    def _replace_unfinished_tests(path: str, content: bytes,
+                                  temp_suffix: str) -> None:
+        """Write ``content`` to a new file and rename it over ``path``.
+
+        Readers never see a partial file. On some shared filesystems, writing a
+        new file and renaming it also costs far less than appending to the
+        existing one. Separate temporary suffixes keep a test-start update and a
+        cleanup from overwriting each other's temporary file.
+        """
+        temp_path = path + temp_suffix
+        try:
+            with open(temp_path, "wb") as f:
+                f.write(content)
+            os.replace(temp_path, path)
+        except OSError:
             try:
                 os.remove(temp_path)
             except OSError:
                 pass
+            raise
 
     def _hang_traceback_path(self) -> str:
         """Path of the sidecar file that captures thread stacks on a hang."""

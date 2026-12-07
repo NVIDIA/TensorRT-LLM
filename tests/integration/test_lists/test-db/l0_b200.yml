@@ -135,7 +135,6 @@ l0_b200:
   - unittest/_torch/modules/test_mhc.py
   - unittest/_torch/modules/test_mega_mhc_pipeline.py::test_mega_mhc_pipeline_changed_input_graph[bf16-shifted-many-task-waves]
   - unittest/_torch/modules/test_engram.py
-  - unittest/_torch/modules/test_gate_up_swiglu_quack.py
   - unittest/_torch/modules/test_multi_stream_utils.py
   - unittest/_torch/modules/test_megamoe_shared_mlp_scales.py
   - unittest/_torch/modules/test_logits_cast.py
@@ -257,7 +256,6 @@ l0_b200:
   # ------------- MoE components tests ---------------
   - unittest/_torch/moe/test_cutedsl_fc1_weight_layout.py
   - unittest/_torch/moe/test_trtllm_gen_bf16_moe_inplace_refit.py
-  - unittest/_torch/moe/test_mxfp8_moe_partial_refit.py
   - unittest/_torch/modules/test_mxfp8_linear_partial_loading.py
   # Pre-merge runs the SM-agnostic MoE checks on one GPU type each: the load balancer and
   # the fused DeepGEMM helpers here; test_moe_routing.py, the test_cutlass_moe_* checks and
@@ -299,15 +297,9 @@ l0_b200:
   - unittest/_torch/moe/test_moe_backend.py::test_cutedsl_mxfp8_fused_fc12_accuracy_ab
   - unittest/_torch/moe/test_mxfp8_moe_partial_refit.py
   # ------------- MoE: test_single_gpu (by backend) ---------------
-  # The paths SM103 runs differently: CUTLASS (NVFP4 picks the Ultra kernels on SM103),
-  # MegaMoE CuteDSL (K=96 variant on SM103) and TRTLLM W4A8_NVFP4_FP8 (separate sm_100a and
-  # sm_103a cubins; B300 runs the sm_103a ones). The other single-GPU module cases share
-  # their sm_100f kernels with SM103; they run on B300 (l0_b300) before merge and here
-  # post-merge.
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "CUTLASS and not None"
+  # MegaMoE CuteDSL and TRTLLM W4A8_NVFP4_FP8 use separate SM100 and SM103 kernels.
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "TRTLLM and W4A8_NVFP4_FP8"
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "MEGAMOE_CUTEDSL"
-  - unittest/_torch/moe/test_moe_module.py::test_a_tactic_builds_the_implementation_it_names
   # ------------- MoE: FlashInfer & TRTLLM symbol collision tests ---------------
   - unittest/_torch/flashinfer/test_trtllm_flashinfer_symbol_collision.py
   # --- MoE end
@@ -461,6 +453,7 @@ l0_b200:
   - unittest/_torch/visual_gen/modeling_v2/catalog/activation/test_swiglu_block_fp8.py
   - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_cudnn_sdpa.py
   - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_sol_attention.py
+  - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_deco_attention.py
   - unittest/_torch/visual_gen/modeling_v2/catalog/quantization/test_fp8_block_weight_layout.py
   - unittest/_torch/visual_gen/modeling_v2/catalog/quantization/test_fp8_quantize.py
   - unittest/_torch/visual_gen/modeling_v2/catalog/quantization/test_fp8_static_quantize.py
@@ -570,15 +563,6 @@ l0_b200:
   - unittest/_torch/visual_gen/test_cosmos3_edge.py
   - unittest/_torch/visual_gen/test_glm_image_transformer.py
   - unittest/_torch/visual_gen/test_glm_image_pipeline.py
-  - unittest/_torch/visual_gen/test_minimax_h3_transformer.py
-  - unittest/_torch/visual_gen/test_minimax_h3_vsa.py
-  - unittest/_torch/visual_gen/test_minimax_h3_fused_rope.py
-  - unittest/_torch/visual_gen/test_minimax_h3_fused_adaln.py
-  - unittest/_torch/visual_gen/test_minimax_h3_vae_decode.py
-  - examples/visual_gen/test_minimax_h3_e2e.py::test_minimax_h3_public_visual_gen_api_smoke TIMEOUT (60)
-  - examples/visual_gen/test_minimax_h3_e2e.py::test_minimax_h3_diffusers_lpips_and_audio_reference[t2va] TIMEOUT (60)
-  - examples/visual_gen/test_minimax_h3_e2e.py::test_minimax_h3_diffusers_lpips_and_audio_reference[fl2va] TIMEOUT (60)
-  - examples/visual_gen/test_minimax_h3_e2e.py::test_minimax_h3_diffusers_lpips_and_audio_reference[ref2va] TIMEOUT (30)
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_minimax_h3_transformer.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_dense_attention.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_projection.py
@@ -592,7 +576,10 @@ l0_b200:
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/kernels/test_minimax_h3_fused_rope.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/kernels/test_minimax_h3_fused_adaln.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_minimax_h3_vae_decode.py
-  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[t2va]
+  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_loading.py::test_minimax_h3_public_visual_gen_api_smoke TIMEOUT (60)
+  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[t2va] TIMEOUT (60)
+  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[fl2va] TIMEOUT (60)
+  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[ref2va] TIMEOUT (30)
 - condition:
     ranges:
       system_gpu_count:
@@ -723,15 +710,6 @@ l0_b200:
   - examples/visual_gen/test_visual_gen_wan.py::test_wan21_t2v_lpips_against_golden
   - examples/visual_gen/test_visual_gen_wan.py::test_wan22_t2v_lpips_against_golden
   # Real-checkpoint cases; the weights come from the shared CI model store.
-  - examples/visual_gen/test_minimax_h3_e2e.py::test_minimax_h3_released_transformer_loads_and_runs TIMEOUT (30)
-  - examples/visual_gen/test_minimax_h3_e2e.py::test_minimax_h3_released_transformer_dynamic_quant_compile_smoke[FP8] TIMEOUT (30)
-  - examples/visual_gen/test_minimax_h3_e2e.py::test_minimax_h3_released_transformer_dynamic_quant_compile_smoke[FP8_BLOCK_SCALES] TIMEOUT (30)
-  - examples/visual_gen/test_minimax_h3_e2e.py::test_minimax_h3_released_transformer_dynamic_quant_compile_smoke[NVFP4] TIMEOUT (30)
-  - examples/visual_gen/test_minimax_h3_e2e.py::test_minimax_h3_released_pipeline_smoke TIMEOUT (30)
-  - examples/visual_gen/test_minimax_h3_e2e.py::test_minimax_h3_diffusers_lpips_and_audio_reference[t2va-fp8-blockwise] TIMEOUT (30)
-  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_loading.py::test_minimax_h3_public_visual_gen_api_smoke
-  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[fl2va]
-  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[ref2va] TIMEOUT (30)
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_loading.py::test_minimax_h3_released_transformer_loads_and_runs TIMEOUT (30)
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_loading.py::test_minimax_h3_released_transformer_dynamic_quant_compile_smoke[FP8] TIMEOUT (30)
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_loading.py::test_minimax_h3_released_transformer_dynamic_quant_compile_smoke[FP8_BLOCK_SCALES] TIMEOUT (30)
@@ -756,7 +734,6 @@ l0_b200:
   - unittest/_torch/visual_gen/test_wan22_t2v_offload.py::TestWan22_A14B_Offload::test_wan22_offload_matches_baseline
   - unittest/_torch/visual_gen/test_wan22_t2v_offload.py::TestWan22_A14B_Offload::test_wan22_fp8_offload_matches_baseline
   - unittest/_torch/visual_gen/test_cosmos3_t2v_offload.py::TestCosmos3Offload::test_cosmos3_offload_matches_baseline
-  - visual_gen/test_minimax_h3_offload.py::test_minimax_h3_offload_memory_and_parity TIMEOUT (30)
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_minimax_h3_offload.py::test_minimax_h3_offload_memory_and_parity TIMEOUT (30)
   - examples/visual_gen/test_visual_gen_hunyuan.py::test_hunyuan_t2v_lpips_against_golden TIMEOUT (10)
   - visual_gen/test_visual_gen_benchmark.py::test_offline_benchmark
@@ -791,6 +768,8 @@ l0_b200:
   - unittest/_torch/moe/test_moe_backend.py::test_moe_backend -k "MEGAMOE_DEEPGEMM"
   # SM100 runs of the MoE tests that pre-merge runs on B300 (shared sm_100f kernels) or
   # H100 (SM-agnostic), and the cases pre-merge trims.
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "CUTLASS and not None"
+  - unittest/_torch/moe/test_moe_module.py::test_a_tactic_builds_the_implementation_it_names
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "TRTLLM and not W4A8_NVFP4_FP8"
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "CUTEDSL and not MEGAMOE_CUTEDSL"
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "DEEPGEMM and not MEGAMOE_DEEPGEMM"
