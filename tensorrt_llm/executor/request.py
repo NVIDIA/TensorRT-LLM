@@ -310,7 +310,8 @@ class GenerationRequest:
                 ptids = buf.tolist()
                 self._prompt_token_ids = ptids  # cache
         # Callers that mutate this returned list in place must clear
-        # `_prompt_token_ids_i32`; base_worker assumes both forms stay synced.
+        # `_prompt_token_ids_i32` and `_prompt_token_ids_wire`; base_worker
+        # assumes both forms stay synced.
         return ptids
 
     @prompt_token_ids.setter
@@ -319,6 +320,7 @@ class GenerationRequest:
         # base_worker hands the int32 buffer to the engine when it exists, so a
         # replaced prompt must not leave the old tokens behind in it.
         self._prompt_token_ids_i32 = None
+        self.__dict__.pop("_prompt_token_ids_wire", None)
 
     @property
     def num_prompt_tokens(self) -> int:
@@ -333,13 +335,40 @@ class GenerationRequest:
         buf = self.__dict__.get("_prompt_token_ids_i32")
         return self._prompt_trimmed_prefix + (0 if buf is None else len(buf))
 
+    def prompt_token_ids_int32(self) -> Optional[np.ndarray]:
+        """The flat prompt as an int32 array, converted from Python ints at most once.
+
+        A disaggregated context server relays the prompt to the generation
+        server as these bytes (``prompt_token_ids_b64``). This returns the int32
+        buffer the request holds, or the array the pickle path already encoded
+        for the worker, so the relay does not convert the prompt a second time.
+        Returns None when the prompt is not a flat token list.
+        """
+        buf = self.__dict__.get("_prompt_token_ids_i32")
+        if buf is not None:
+            return buf
+        wire = self.__dict__.get("_prompt_token_ids_wire")
+        if wire is None:
+            wire = GenerationRequest._flat_int32(
+                self.__dict__.get("_prompt_token_ids"))
+            if wire is not None:
+                self._prompt_token_ids_wire = wire
+        return wire
+
+    @staticmethod
+    def _flat_int32(v) -> Optional[np.ndarray]:
+        # flat list[int] -> int32 array; None for None / list[list[int]] / other.
+        if type(v) is list and (len(v) == 0 or type(v[0]) is int):
+            return np.asarray(v, dtype=np.int32)
+        return None
+
     @staticmethod
     def _enc_tokens(v):
         # flat list[int] -> (_I32, int32 bytes); leave None / list[list[int]] /
         # ndarray untouched.
-        if type(v) is list and (len(v) == 0 or type(v[0]) is int):
-            return (GenerationRequest._I32,
-                    np.asarray(v, dtype=np.int32).tobytes())
+        arr = GenerationRequest._flat_int32(v)
+        if arr is not None:
+            return (GenerationRequest._I32, arr.tobytes())
         return v
 
     def __copy__(self) -> "GenerationRequest":
@@ -352,6 +381,7 @@ class GenerationRequest:
     def __getstate__(self):
         state = self.__dict__.copy()
         buf = state.pop("_prompt_token_ids_i32", None)
+        state.pop("_prompt_token_ids_wire", None)
         tail = state.pop("_prompt_tail_tokens", 0)
         ptids = state.get("_prompt_token_ids")
         if tail:
@@ -362,7 +392,18 @@ class GenerationRequest:
                                           tail_ids.tobytes())
             state["_prompt_trimmed_prefix"] = len(ids) - tail
         elif ptids is not None:
-            state["_prompt_token_ids"] = GenerationRequest._enc_tokens(ptids)
+            wire = GenerationRequest._flat_int32(ptids)
+            if wire is None:
+                state["_prompt_token_ids"] = ptids
+            else:
+                state["_prompt_token_ids"] = (GenerationRequest._I32,
+                                              wire.tobytes())
+                # A context-only request may relay its prompt back to the
+                # orchestrator (prompt_token_ids_int32): keep this array so
+                # that relay sends the same bytes without a second conversion.
+                params = self.__dict__.get("disaggregated_params")
+                if getattr(params, "request_type", None) == "context_only":
+                    self._prompt_token_ids_wire = wire
         elif buf is not None:
             # not yet materialized -> encode the buffer's bytes directly
             state["_prompt_token_ids"] = (GenerationRequest._I32, buf.tobytes())

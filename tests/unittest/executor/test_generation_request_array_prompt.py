@@ -1,4 +1,6 @@
+import base64
 import pickle
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -134,6 +136,8 @@ def test_do_tracing_reports_prompt_tokens_without_building_the_list(monkeypatch)
 
     tracer = _Tracer()
     monkeypatch.setattr(tracing, "global_otlp_tracer", lambda: tracer)
+    # Without OpenTelemetry (a dev-only dependency), tracing's fallback SpanKind has no SERVER.
+    monkeypatch.setattr(tracing, "SpanKind", SimpleNamespace(SERVER="server"))
     ids = _ids()
     req = GenerationRequest(prompt_token_ids=ids, sampling_params=SamplingParams(max_tokens=4))
     result = GenerationResult(req)
@@ -143,3 +147,101 @@ def test_do_tracing_reports_prompt_tokens_without_building_the_list(monkeypatch)
     result.do_tracing(output, stats)
     assert tracer.span.attributes[tracing.SpanAttributes.GEN_AI_USAGE_PROMPT_TOKENS] == len(ids)
     assert req.__dict__["_prompt_token_ids"] is None
+
+
+def _relay(ids):
+    """The generation server's view of a prompt the orchestrator relayed as base64 int32."""
+    from tensorrt_llm.serve.openai_server import _decode_prompt_token_ids_b64
+
+    return _decode_prompt_token_ids_b64(base64.b64encode(ids.tobytes()).decode("ascii"))
+
+
+def test_relayed_prompt_reaches_the_wire_without_a_list():
+    from tensorrt_llm.inputs.data import prompt_inputs
+
+    ids = _ids()
+    relayed = _relay(ids)
+    assert relayed.dtype == np.int32
+    prompt = prompt_inputs(relayed)
+    assert prompt["prompt_token_ids"] is relayed
+    req = GenerationRequest(
+        prompt_token_ids=prompt["prompt_token_ids"], sampling_params=SamplingParams(max_tokens=1)
+    )
+    tag, raw = req.__getstate__()["_prompt_token_ids"]
+    assert tag == GenerationRequest._I32
+    assert raw == ids.tobytes()
+    assert req.__dict__["_prompt_token_ids"] is None
+
+
+def test_list_and_relayed_prompts_reach_the_worker_as_the_same_bytes():
+    ids = _ids()
+    sampling_params = SamplingParams(max_tokens=1)
+    from_list = GenerationRequest(prompt_token_ids=ids.tolist(), sampling_params=sampling_params)
+    from_relay = GenerationRequest(prompt_token_ids=_relay(ids), sampling_params=sampling_params)
+    assert pickle.dumps(from_list) == pickle.dumps(from_relay)
+    clone = pickle.loads(pickle.dumps(from_relay))
+    np.testing.assert_array_equal(clone.__dict__["_prompt_token_ids_i32"], ids)
+
+
+def test_server_prompt_length_does_not_build_the_list():
+    from tensorrt_llm.executor.result import GenerationResult
+    from tensorrt_llm.serve.openai_server import _num_prompt_tokens
+
+    ids = _ids()
+    req = GenerationRequest(
+        prompt_token_ids=_relay(ids), sampling_params=SamplingParams(max_tokens=1)
+    )
+    result = GenerationResult(req)
+    assert result.num_prompt_tokens == len(ids)
+    assert _num_prompt_tokens(result) == len(ids)
+    assert req.__dict__["_prompt_token_ids"] is None
+    assert _num_prompt_tokens(SimpleNamespace(prompt_token_ids=[3, 4, 5])) == 3
+
+
+def test_prompt_logprobs_read_the_relayed_ids():
+    from tensorrt_llm.executor.result import GenerationResult
+
+    ids = _ids()
+    req = GenerationRequest(
+        prompt_token_ids=_relay(ids), sampling_params=SamplingParams(max_tokens=1)
+    )
+    result = GenerationResult(req)
+    # Prompt logprobs pair each prompt position with its id: the list is built
+    # on that first read, from the relayed int32 buffer, and kept.
+    assert result.prompt_token_ids == ids.tolist()
+    assert req.__dict__["_prompt_token_ids"] == ids.tolist()
+
+
+def test_context_relay_reuses_the_wire_encoding():
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.executor.result import GenerationResult
+    from tensorrt_llm.serve.openai_server import _encode_prompt_token_ids_b64
+
+    ids = _ids().tolist()
+    req = GenerationRequest(
+        prompt_token_ids=ids,
+        sampling_params=SamplingParams(max_tokens=1),
+        disaggregated_params=DisaggregatedParams(request_type="context_only"),
+    )
+    _, raw = req.__getstate__()["_prompt_token_ids"]  # submitting pickles it once
+    wire = req.__dict__["_prompt_token_ids_wire"]
+    assert wire.tobytes() == raw
+    result = GenerationResult(req)
+    assert result.prompt_token_ids_int32() is wire
+    expected = base64.b64encode(np.asarray(ids, dtype=np.int32).tobytes()).decode("ascii")
+    assert _encode_prompt_token_ids_b64(result, result.prompt_token_ids) == expected
+    assert "_prompt_token_ids_wire" not in req.__getstate__()
+    # Without a request to reuse, the relay encodes the response's own ids.
+    assert _encode_prompt_token_ids_b64(SimpleNamespace(), ids) == expected
+
+
+def test_only_context_requests_keep_the_wire_encoding():
+    req = GenerationRequest(
+        prompt_token_ids=_ids().tolist(), sampling_params=SamplingParams(max_tokens=1)
+    )
+    req.__getstate__()
+    assert "_prompt_token_ids_wire" not in req.__dict__
+    assert req.prompt_token_ids_int32().tobytes() == _ids().tobytes()
+    req.prompt_token_ids = [6, 7, 8]
+    assert "_prompt_token_ids_wire" not in req.__dict__
+    np.testing.assert_array_equal(req.prompt_token_ids_int32(), np.array([6, 7, 8], dtype=np.int32))

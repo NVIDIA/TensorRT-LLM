@@ -523,6 +523,36 @@ def _parser_extracts_forced_tool_calls(tool_parser_name) -> bool:
                 and getattr(parser_cls, "extracts_forced_tool_calls", False))
 
 
+def _decode_prompt_token_ids_b64(prompt_token_ids_b64: str):
+    """The orchestrator's relayed prompt (``prompt_token_ids_b64``) as int32.
+
+    Returns a read-only int32 array over the decoded bytes, with no Python int
+    per token.
+    """
+    import numpy as np
+    return np.frombuffer(base64.b64decode(prompt_token_ids_b64), dtype=np.int32)
+
+
+def _encode_prompt_token_ids_b64(promise, prompt_token_ids) -> str:
+    """Base64 of the prompt as int32, for the disaggregated orchestrator.
+
+    Reuses the int32 array the request already encoded for its worker, so a
+    context server converts its prompt from Python ints once, not twice.
+    """
+    import numpy as np
+    to_int32 = getattr(promise, "prompt_token_ids_int32", None)
+    ids = to_int32() if to_int32 is not None else None
+    if ids is None:
+        ids = np.asarray(prompt_token_ids, dtype=np.int32)
+    return base64.b64encode(ids.tobytes()).decode("ascii")
+
+
+def _num_prompt_tokens(promise) -> int:
+    """Prompt length, without building the list of an int32-buffer prompt."""
+    num = getattr(promise, "num_prompt_tokens", None)
+    return num if isinstance(num, int) else len(promise.prompt_token_ids)
+
+
 def _build_forced_tool_call_decoding(tools, tool_parser_name, forced_tool_name):
     r"""Build the begin-prefix and guided-decoding params for a named tool_choice.
 
@@ -3018,11 +3048,12 @@ class OpenAIServer(_VideoRoutesMixin):
                     raise
 
             # Decode base64 int32 prompt_token_ids relayed by the orchestrator.
+            # Keep them as the int32 array: the request takes a flat array
+            # straight into its int32 wire buffer, so neither this process nor
+            # the pickle to the worker builds one Python int per token.
             if request.prompt_token_ids is None and request.prompt_token_ids_b64:
-                import numpy as np
-                request.prompt_token_ids = np.frombuffer(
-                    base64.b64decode(request.prompt_token_ids_b64),
-                    dtype=np.int32).tolist()
+                request.prompt_token_ids = _decode_prompt_token_ids_b64(
+                    request.prompt_token_ids_b64)
 
             rendered_prompt = None
             if request.prompt_token_ids is not None:
@@ -3235,7 +3266,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 raw_request.state.executor_client_id = promise.request_id
             if not self.postproc_worker_enabled:
                 postproc_args.tokenizer = self.tokenizer
-                postproc_args.num_prompt_tokens = len(promise.prompt_token_ids)
+                postproc_args.num_prompt_tokens = _num_prompt_tokens(promise)
 
             if request.stream:
                 response_generator = chat_stream_generator(
@@ -3252,10 +3283,8 @@ class OpenAIServer(_VideoRoutesMixin):
                 if (request.disaggregated_params is not None and
                         request.disaggregated_params.return_prompt_token_ids_b64
                         and response.prompt_token_ids is not None):
-                    import numpy as np
-                    response.prompt_token_ids_b64 = base64.b64encode(
-                        np.asarray(response.prompt_token_ids,
-                                   dtype=np.int32).tobytes()).decode("ascii")
+                    response.prompt_token_ids_b64 = _encode_prompt_token_ids_b64(
+                        promise, response.prompt_token_ids)
                     response.prompt_token_ids = None
                 return JSONResponse(content=response.model_dump())
         except CppExecutorError:
@@ -3938,8 +3967,8 @@ class OpenAIServer(_VideoRoutesMixin):
                     self.await_disconnected(raw_request, promise))
                 if not self.postproc_worker_enabled:
                     postproc_args.tokenizer = self.tokenizer
-                    postproc_args.num_prompt_tokens = len(
-                        promise.prompt_token_ids)
+                    postproc_args.num_prompt_tokens = _num_prompt_tokens(
+                        promise)
                 promises.append(promise)
                 postproc_params_collection.append(
                     None if self.postproc_worker_enabled else postproc_params)
@@ -4123,7 +4152,7 @@ class OpenAIServer(_VideoRoutesMixin):
             input_started = None
 
             if not self.postproc_worker_enabled:
-                postproc_args.num_prompt_tokens = len(promise.prompt_token_ids)
+                postproc_args.num_prompt_tokens = _num_prompt_tokens(promise)
 
             # Disconnect cancellation
             asyncio.create_task(self.await_disconnected(raw_request, promise))
@@ -4443,7 +4472,7 @@ class OpenAIServer(_VideoRoutesMixin):
 
             if not self.postproc_worker_enabled:
                 # Set by the executor only for postprocessing it runs itself.
-                postproc_args.num_prompt_tokens = len(promise.prompt_token_ids)
+                postproc_args.num_prompt_tokens = _num_prompt_tokens(promise)
                 postproc_args.tokenizer = self.tokenizer
 
             if self.postproc_worker_enabled and request.store:
@@ -4468,10 +4497,8 @@ class OpenAIServer(_VideoRoutesMixin):
                 if (request.disaggregated_params is not None and
                         request.disaggregated_params.return_prompt_token_ids_b64
                         and response.prompt_token_ids is not None):
-                    import numpy as np
-                    response.prompt_token_ids_b64 = base64.b64encode(
-                        np.asarray(response.prompt_token_ids,
-                                   dtype=np.int32).tobytes()).decode("ascii")
+                    response.prompt_token_ids_b64 = _encode_prompt_token_ids_b64(
+                        promise, response.prompt_token_ids)
                     response.prompt_token_ids = None
                 # by_alias: e.g. text.format.schema goes out under its wire name.
                 return JSONResponse(content=response.model_dump(by_alias=True))
