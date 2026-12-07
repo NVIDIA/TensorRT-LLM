@@ -1661,11 +1661,12 @@ TEP_PROJ_ENV = "TRTLLM_QWEN4_EXP_TEP_PROJ_SPLITK"
 _TEP_PLE_WIDE_MIN_ROWS = 9  # capacity: fixed: a dispatch threshold
 
 
-#: On by default (opt-out with =0; same-precision e4m3 decode GQA kernel on SM103). At a tep4 rank with its fast forms on SM103, the
-#: gated sparse GQA of a decode or verify step of up to `_TEP_SPLITK_MAX_ROWS`' rows over the
-#: e4m3 pool -- the trunk's and the draft layer's -- runs `qsa_paged_sparse_gqa_e4m3_decode`
-#: instead of `qsa_sparse_gqa_splitk_cute`: half-height warp MMAs (the shard's 6 query heads fill
-#: rows 0..7), K and V fragments built from the raw e4m3 rows with an exact widen, q and P in
+#: On by default (opt-out with =0; same-precision e4m3 decode GQA kernel on SM103). At a tep4
+#: rank with its fast forms on SM103, the gated sparse GQA of a decode or verify step of up to
+#: `_TEP_SPLITK_MAX_ROWS`' rows over the e4m3 pool -- the trunk's and the draft layer's -- runs
+#: `qsa_paged_sparse_gqa_e4m3_decode` instead of `qsa_sparse_gqa_splitk_cute`: half-height warp
+#: MMAs (the shard's 6 query heads fill rows 0..7), K and V fragments built from the raw e4m3
+#: rows with an exact widen, q and P in
 #: bf16, fp32 accumulation, an online softmax over a split's 64-token tiles, then the bf16 decode
 #: entry's merge with the output gate. The output moves by an ulp on some elements against the
 #: split-K kernel. Read once, when the target is built; set where it cannot apply it warns and
