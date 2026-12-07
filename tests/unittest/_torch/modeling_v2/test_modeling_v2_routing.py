@@ -1509,8 +1509,8 @@ def _m3_resolve_config(sparse, kv_checkpoint, tp=4, layout=None):
     )
 
 
-def _m3_llm_args(mode, kv_dtype):
-    return _llm_args(mode, kv_cache_config=dict(dtype=kv_dtype))
+def _m3_llm_args(mode, kv_dtype, **kwargs):
+    return _llm_args(mode, kv_cache_config=dict(dtype=kv_dtype), **kwargs)
 
 
 @pytest.mark.parametrize("tp", [4, 8])
@@ -1646,6 +1646,33 @@ def test_minimax_m3_honors_a_draft_moe_tactic_only(monkeypatch, tp):
     assert modeling_v2_resolve(trunk, _m3_llm_args("auto", "nvfp4")) is None
     with pytest.raises(ValueError, match=rf"moe_config.tactic='cutlass' .*{target.__name__}"):
         modeling_v2_resolve(trunk, _m3_llm_args("require", "nvfp4"))
+
+
+def test_minimax_m3_sm107_tp2_breakable_requires_fused_projection(monkeypatch):
+    """The sm107 tp2 target declares breakable prefill CUDA graphs, which its sparse layers need
+    ``fuse_qkv_index_projection`` for; without it ``breakable`` is refused in ``route`` while
+    ``disabled`` still matches."""
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import routing
+
+    monkeypatch.setattr(routing, "_quant_algo", lambda cfg: QuantAlgo.MIXED_PRECISION)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
+    unfused = _m3_resolve_config(_m3_sparse(fuse_qkv_index_projection=False), None, tp=2)
+    breakable = dict(prefill_cuda_graph_backend="breakable")
+    assert modeling_v2_resolve(unfused, _m3_llm_args("auto", "nvfp4", **breakable)) is None
+    with pytest.raises(ValueError, match="fuse_qkv_index_projection"):
+        modeling_v2_resolve(unfused, _m3_llm_args("require", "nvfp4", **breakable))
+
+    warnings = _warnings(monkeypatch)
+    assert (
+        modeling_v2_resolve(unfused, _m3_llm_args("require", "nvfp4")).__name__
+        == "ModelingV2MiniMaxM3Nvfp4Sm107Tp2"
+    )
+    fused = _m3_resolve_config(_m3_sparse(fuse_qkv_index_projection=True), None, tp=2)
+    assert (
+        modeling_v2_resolve(fused, _m3_llm_args("require", "nvfp4", **breakable)).__name__
+        == "ModelingV2MiniMaxM3Nvfp4Sm107Tp2"
+    )
+    assert warnings == []
 
 
 # --- qwen4_exp: one-model MTP-Eagle over a linear chain, one rank ---------------

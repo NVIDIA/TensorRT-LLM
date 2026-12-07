@@ -201,9 +201,12 @@ example that uses no Modeling V1 model code.
    until it is validated, decorate its class with `@disable_v2_by_default`
    (from `tensorrt_llm._torch.modeling_v2`). Deployments then use
    it only when they set `modeling_v2` to `auto` or `require` explicitly.
-   A ModelCore with MoE layers also declares the MoE tactics it honors, and a
+   A ModelCore with MoE layers also declares the MoE tactics it honors, a
    ModelCore that implements expert load balancing declares its modes with
-   `@MoeLoadBalancer.supported`. See [Routing](#routing).
+   `@MoeLoadBalancer.supported`, and a ModelCore whose core dispatches steps to
+   separate prefill and decode step targets lists `(PrefillTarget, DecodeTarget)`
+   in `step_targets` and declares engine features such as `@PrefillCudaGraph.supported`
+   on each step target. See [Routing](#routing) and [Engine features](FEATURES.md).
 4. Use catalog operations where they fit. Add new operations as `OpWrapper`s
    with tests. See [Writing operations](#writing-operations).
 5. For C++/CUDA code, follow the [native code guide](../../../cpp/tensorrt_llm/modeling_v2/README.md).
@@ -267,8 +270,9 @@ returns a ModelCore, the resolver checks the deployment's EPLB mode (`static`,
 `online` or `per_layer_dynamic`) as the advanced functional feature
 `MoeLoadBalancer` (see [Engine features](FEATURES.md)): a ModelCore class that
 does not declare the mode with `@MoeLoadBalancer.supported(when=...)` is
-`NoTarget`, so `auto` keeps Modeling V1 for that deployment and `require` raises
-with the reason. A ModelCore declares no mode unless it says so.
+declined with `NoTarget` (falling back to a built-in implementation under `auto`
+if one exists, or raising under `require` and for V2-only architectures). A
+ModelCore declares no mode unless it says so.
 
 `route` reads no MoE tactic (`moe_config.tactic`, `speculative_config.moe_tactic`),
 so a ModelCore with MoE layers declares the MoE implementation ids it runs.
@@ -278,13 +282,19 @@ ModelCore's experts, and `draft_moe_impls_honored` those a
 `ANY_MOE_IMPL` from `_router_index.py` when `create_moe` builds the experts and
 only that module runs them, and only the id whose buffers they read when the
 ModelCore's own kernels run the experts. A ModelCore that declares neither honors no
-tactic: under one, `modeling_v2="auto"` builds the built-in model instead and
+tactic: under one, `modeling_v2="auto"` falls back when a built-in model exists and
 `"require"` fails. The [Kimi K3 ModelCores](models/kimi_k3_vl/) declare both.
 
-Step targets also declare the engine features they serve, such as the prefill
-CUDA graph. [Engine features](FEATURES.md) describes the three kinds of feature
-and how each is checked once `route` has returned a target, and lists the
-features with what every target does with them.
+Step targets also declare the engine features they serve, such as `PrefillCudaGraph`
+(`@PrefillCudaGraph.supported(when=...)`), `MoeLoadBalancer`, and any unsupported
+basic feature (`@KvCacheBlockReuse.unsupported(when=...)`). A ModelCore whose core
+dispatches steps to separate prefill and decode classes lists them in
+`step_targets = (PrefillTarget, DecodeTarget)` so each step target declares only the
+features and conditions (e.g. `feature.backend == PrefillCudaGraphBackend.BREAKABLE`
+for `PrefillTarget` and `not feature.compiles_decode` for `DecodeTarget`) that hold for
+its own steps; a class without `step_targets` is treated as its own step target. See
+[Engine features](FEATURES.md) for the three feature kinds, how each is checked once
+`route` returns, and what every target declares today.
 
 How the model loader resolves a ModelCore:
 

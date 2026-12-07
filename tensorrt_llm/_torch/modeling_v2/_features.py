@@ -2,32 +2,38 @@
 # SPDX-License-Identifier: Apache-2.0
 """Engine features and the step targets that serve them.
 
-A deployment's core hands each step to one of its step targets (``_select_target``): every
-step with context rows to ``PrefillTarget``, every step without to ``DecodeTarget``. A
-deployment class whose step targets declare features names them in ``step_targets``; a
-deployment class without it runs every step itself and is its own step target.
+A deployment's model core dispatches each step to one of its step targets
+(``_select_target``): steps containing context tokens go to ``PrefillTarget``,
+and generation-only steps go to ``DecodeTarget``. A deployment class whose step
+targets declare feature support lists them in ``step_targets``; otherwise, the
+deployment class acts as its own single step target.
 
-Each feature is a class whose instance holds the facts that decide support, read from the
-engine arguments by :meth:`Feature.from_args`, which returns None while the feature is off.
-A step target declares itself with the feature's class decorator, optionally with ``when``,
-which sees only the feature instance and limits the declaration to the settings it holds
-for. A step target serves a feature when it runs correctly with the feature on, including
-when the feature leaves its steps alone: a ``DecodeTarget`` serves a breakable prefill CUDA
-graph, which captures only the steps with context rows.
+Each feature is represented by a class whose :meth:`Feature.from_args` method
+extracts the relevant engine settings into an instance (or returns ``None``
+when the feature is disabled). A step target declares support—or lack of it—via
+the feature's class decorator, optionally taking a ``when(feature)`` predicate
+to restrict the declaration to specific settings. A step target serves a feature
+whenever it executes correctly with that feature enabled, including when the
+feature does not affect its steps (for example, ``DecodeTarget`` serves a
+breakable prefill CUDA graph, which only captures steps with context rows).
 
-Features come in three kinds, and ``modeling_v2_resolve`` treats a step target that does not
-serve one the deployment turns on by its kind:
+Features fall into three kinds, determining how ``modeling_v2_resolve`` acts
+when any step target does not serve an enabled feature:
 
-- :class:`BasicFeature`: every step target serves it unless it declares otherwise with
-  ``@Feature.unsupported(when=...)``. The deployment is an error, in every mode.
-- :class:`AdvancedFunctionalFeature`: a step target serves it only once it declares
-  ``@Feature.supported(when=...)``. The route's target is refused: ``auto`` builds the
-  built-in implementation and ``require`` raises.
-- :class:`AdvancedPerfFeature`: declared like a functional feature, but the route's target
-  is built anyway, with a warning that it does not declare the feature.
+- :class:`BasicFeature`: assumed supported by every step target unless it
+  opts out with ``@Feature.unsupported(when=...)``. An unserved basic feature
+  raises ``ValueError`` in every mode.
+- :class:`AdvancedFunctionalFeature`: deny-by-default; a step target serves
+  it only when decorated with ``@Feature.supported(when=...)``. Otherwise, the
+  target is declined with ``NoTarget`` (``auto`` falls back to a built-in
+  implementation if one exists, or fails when none does; ``require`` raises
+  ``ValueError``).
+- :class:`AdvancedPerfFeature`: also requires ``@Feature.supported(when=...)``
+  to claim support, but an undeclared target is still built with a one-time
+  warning instead of being declined.
 
-Picking a different step target when a feature is on is the core's decision, made with an
-ordinary branch on ``Feature.from_args`` in ``_select_target``.
+Choosing between step targets based on an active feature is the model core's
+responsibility inside ``_select_target`` via ``Feature.from_args``.
 """
 
 from __future__ import annotations

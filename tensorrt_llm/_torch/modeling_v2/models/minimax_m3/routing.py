@@ -476,7 +476,7 @@ def route(
             )
         # Its sparse layers run under a breakable prefill CUDA graph only with the five-way projection.
         if llm_args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE and not getattr(
-            model_config.sparse_attention_config, "fuse_qkv_index_projection", False
+            sparse, "fuse_qkv_index_projection", False
         ):
             raise NoTarget(
                 "MiniMax-M3 sm107 tp2 supports prefill_cuda_graph_backend='breakable' only with "

@@ -27,10 +27,15 @@ Two levels, on purpose:
   reason in words. Reading that one file tells you where any configuration
   lands.
 
-Tuning knobs -- ``max_batch_size``, ``max_num_tokens``, CUDA graph settings --
-are deliberately not routing inputs. They do not change which code runs, so a
-target claims a configuration regardless of them; ``require`` promises that the
-target ran, not that a particular knob setting was measured.
+Sizing and batching knobs -- ``max_batch_size``, ``max_num_tokens``, and decode
+CUDA graph sizing (``cuda_graph_config``) -- are deliberately not routing inputs:
+they do not change which code runs, so a target claims a configuration
+regardless of them (``require`` promises that the target ran, not that a
+particular knob setting was measured). Engine features that change what the
+engine computes or whether a step target runs properly (such as
+``PrefillCudaGraph``, ``MoeLoadBalancer``, and ``KvCacheBlockReuse``) are
+declared on each step target via ``_features`` decorators and ``step_targets``,
+and checked by ``modeling_v2_resolve`` once ``route`` returns.
 
 Routing modules are imported on the first resolve, all of them, and hold no
 modeling code: a target's modeling code is imported only on the ``route``
