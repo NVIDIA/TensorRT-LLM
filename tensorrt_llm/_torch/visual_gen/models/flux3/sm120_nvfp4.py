@@ -213,12 +213,13 @@ def repack_swiglu_rows(gate_up: nn.Module) -> None:
     weight = gate_up.weight.detach()
     rows = weight.shape[0]
     scales = unswizzle_sf(gate_up.weight_scale.detach(), rows, weight.shape[1] * 2)[:rows]
-    gate_up.weight.data = swiglu_pairs(weight)
-    gate_up.weight_scale.data = (
+    # Both repacks finish before either is stored, so a failure leaves the layer unchanged.
+    weight_scale = (
         torch.ops.trtllm.block_scale_interleave(swiglu_pairs(scales))
         .view(gate_up.weight_scale.dtype)
         .reshape(gate_up.weight_scale.shape)
     )
+    gate_up.weight.data, gate_up.weight_scale.data = swiglu_pairs(weight), weight_scale
     setattr(gate_up, SWIGLU_PAIR_LAYOUT, True)
 
 

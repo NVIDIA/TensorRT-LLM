@@ -57,8 +57,10 @@ class PrimsTsFP8Block(nn.Module):
         self.hidden = attn.hidden_size
         gate_up = ff.gate_up_proj
         if not getattr(gate_up, SWIGLU_PAIR_LAYOUT, False):
-            gate_up.weight.data = swiglu_pairs(gate_up.weight.detach())
-            gate_up.weight_scale.data = swiglu_pairs(gate_up.weight_scale.detach()).float()
+            # Both repacks finish before either is stored, so a failure leaves the layer unchanged.
+            weight = swiglu_pairs(gate_up.weight.detach())
+            weight_scale = swiglu_pairs(gate_up.weight_scale.detach()).float()
+            gate_up.weight.data, gate_up.weight_scale.data = weight, weight_scale
             setattr(gate_up, SWIGLU_PAIR_LAYOUT, True)
         self._layers = [attn.qkv_proj, attn.to_out[0], gate_up, ff.down_proj]
 
