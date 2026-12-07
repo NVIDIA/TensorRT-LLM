@@ -179,7 +179,7 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
         self._model_scales = _load_modelopt_nvfp4_scales(config.scale_checkpoint_path)
         self._nvfp4_residual_dim = config.nvfp4_residual_dim
 
-    def cold_page_codec_settings(self) -> dict:
+    def cold_page_fingerprint_settings(self) -> dict:
         """The config, adjusted to what the encoded bytes actually depend on.
 
         The scales are the loaded values rather than the checkpoint path: the
@@ -189,7 +189,7 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
         model ignores are left out, so servers writing the same bytes share
         pages: `nvfp4_residual_dim` shapes only the DeepSeek-V4 layout.
         """
-        settings = super().cold_page_codec_settings()
+        settings = super().cold_page_fingerprint_settings()
         settings.pop("scale_checkpoint_path", None)
         if settings["model_type"] != "deepseek_v4":
             settings.pop("nvfp4_residual_dim", None)

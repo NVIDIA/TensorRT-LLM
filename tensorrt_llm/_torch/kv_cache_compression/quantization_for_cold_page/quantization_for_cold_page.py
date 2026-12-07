@@ -138,13 +138,13 @@ class ColdPageQuantizationCompression(KVCacheCompressionManager):
         """``(first_n, last_n)`` from the config, else None."""
         return getattr(self.config, "mixed_precision_high_window", None)
 
-    def cold_page_codec_settings(self) -> dict:
+    def cold_page_fingerprint_settings(self) -> dict:
         """The config (only the selected format's options) plus what this server derived from it.
 
         `skip_rope_quantization` is the value in effect, since a model it does not apply to
         ignores it, and the model type decides layouts such as DeepSeek-V4's.
         """
-        settings = super().cold_page_codec_settings()
+        settings = super().cold_page_fingerprint_settings()
         settings.update(
             skip_rope_quantization=self._skip_rope_quantization,
             model_type=getattr(self.pretrained_config, "model_type", None),

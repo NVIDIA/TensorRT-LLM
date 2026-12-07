@@ -138,7 +138,7 @@ class KvCachePageCodec:
             num_slots: GPU page slots of each layer group, bounding the hot
                 page indices a call may pass.
         """
-        identity = getattr(manager, "cold_page_codec_identity", None)
+        identity = getattr(manager, "cold_page_encoding_fingerprint", None)
         if identity is None:
             return None
         return cls(

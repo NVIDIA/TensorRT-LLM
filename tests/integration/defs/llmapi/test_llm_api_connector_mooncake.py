@@ -347,7 +347,7 @@ def lossless_page_codec(monkeypatch):
 
     monkeypatch.setattr(
         KVCacheManagerV2,
-        "cold_page_codec_identity",
+        "cold_page_encoding_fingerprint",
         property(lambda self: None if self.is_estimating_kv_cache else "lossless-default"),
     )
 

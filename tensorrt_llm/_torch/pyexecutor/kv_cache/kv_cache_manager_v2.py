@@ -2739,7 +2739,7 @@ class KVCacheManagerV2(BaseResourceManager):
         self._has_lossy_cold_page_codec = (
             getattr(codec_config, "algorithm", None) == "quantization_for_cold_page"
         )
-        # The method whose codec this manager's cold pages go through; see cold_page_codec_identity.
+        # The method whose codec this manager's cold pages go through; see cold_page_encoding_fingerprint.
         self._cold_page_codec_provider = (
             cold_page_codec_provider
             if getattr(cold_page_codec_provider, "provides_cold_page_codec", False)
@@ -10813,25 +10813,25 @@ class KVCacheManagerV2(BaseResourceManager):
         return bool(has_invalid_values)
 
     @property
-    def cold_page_codec_identity(self) -> Optional[str]:
-        """Name of the encoding a `kv_cache_compression_config` codec gives this manager's cold pages.
+    def cold_page_encoding_fingerprint(self) -> Optional[str]:
+        """Fingerprint of the encoding a `kv_cache_compression_config` codec gives cold pages.
 
         None when the manager keeps the lossless default codec, or when it is the estimation build,
         which builds no codec. A KV connector that stores pages outside the manager encodes them
         through `impl.encode_cold_pages` when this is set, and keys them by it.
 
-        Also None, with a warning, for a codec that cannot name its encoding (no
+        Also None, with a warning, for a codec that cannot fingerprint its encoding (no
         `cold_page_format_version`): such a store then holds raw pages, which every server reads
         the same way, rather than encoded pages a later release might decode differently.
         """
         provider = getattr(self, "_cold_page_codec_provider", None)
         if provider is None or self.is_estimating_kv_cache:
             return None
-        identify = getattr(provider, "cold_page_codec_identity", None)
-        reason = f"{type(provider).__name__} provides no cold_page_codec_identity"
-        if identify is not None:
+        fingerprint = getattr(provider, "cold_page_encoding_fingerprint", None)
+        reason = f"{type(provider).__name__} provides no cold_page_encoding_fingerprint"
+        if fingerprint is not None:
             try:
-                return identify()
+                return fingerprint()
             except NotImplementedError as exc:
                 reason = str(exc)
         logger.warning_once(

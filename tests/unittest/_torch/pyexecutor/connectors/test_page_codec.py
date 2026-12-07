@@ -171,13 +171,13 @@ def test_the_encoding_names_the_codec_and_the_raw_page():
 
 
 def test_from_manager_returns_none_for_the_lossless_default():
-    manager = SimpleNamespace(cold_page_codec_identity=None, impl=FakeCache({0: 96}))
+    manager = SimpleNamespace(cold_page_encoding_fingerprint=None, impl=FakeCache({0: 96}))
     assert KvCachePageCodec.from_manager(manager, {0: 512}) is None
 
 
 def test_from_manager_binds_the_managers_native_handle():
     cache = FakeCache({0: 96})
-    manager = SimpleNamespace(cold_page_codec_identity="nvfp4-abc", impl=cache)
+    manager = SimpleNamespace(cold_page_encoding_fingerprint="nvfp4-abc", impl=cache)
     codec = KvCachePageCodec.from_manager(manager, {0: 512})
     assert codec.identity == "nvfp4-abc"
     assert codec.encoding(0) == "nvfp4-abc.r512"
@@ -196,7 +196,7 @@ def test_the_encoding_names_the_hot_element_type():
 
 def test_from_manager_folds_in_the_managers_element_type():
     manager = SimpleNamespace(
-        cold_page_codec_identity="nvfp4-abc",
+        cold_page_encoding_fingerprint="nvfp4-abc",
         impl=FakeCache({0: 96}),
         dtype=SimpleNamespace(name="BF16"),
     )

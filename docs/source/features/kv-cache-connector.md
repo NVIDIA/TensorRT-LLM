@@ -704,7 +704,7 @@ kv_connector_config:
 
 - The codec is the manager's own instance, reached through `KvCacheLayout.page_codec`, so any
   compression method that gives the manager a cold-page codec with a named format
-  (`cold_page_format_version` / `cold_page_codec_identity`) applies to the pool with no connector
+  (`cold_page_format_version` / `cold_page_encoding_fingerprint`) applies to the pool with no connector
   change; a codec whose format is unnamed falls back to storing raw pages with a warning.
 - Pages pass through registered pinned staging: encoded on the GPU into it before a write, decoded
   from it after a read. The KV pools are not registered with Mooncake, so this needs no GPUDirect

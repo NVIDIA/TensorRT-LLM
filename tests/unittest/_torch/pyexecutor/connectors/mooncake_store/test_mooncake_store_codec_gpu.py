@@ -440,7 +440,7 @@ def test_every_layer_group_of_a_windowed_cache_round_trips(quant):
 def test_the_codec_identity_reaches_the_keys(memory_store, quant):
     with make_cache(DataType.BF16, quant=quant) as manager:
         layout = build_kv_cache_layout_v2(manager)
-        identity = manager.cold_page_codec_identity
+        identity = manager.cold_page_encoding_fingerprint
         assert identity.startswith("quantization_for_cold_page-")
         with make_worker(memory_store, layout) as worker:
             key = worker._namespaces[0].key(b"\x00" * 16)
@@ -645,7 +645,7 @@ def test_one_page_batches_alternate_the_arena_halves_in_both_directions(
 
 def test_a_cache_without_compression_offers_no_codec():
     with make_cache(DataType.BF16, compression=False) as manager:
-        assert manager.cold_page_codec_identity is None
+        assert manager.cold_page_encoding_fingerprint is None
         assert build_kv_cache_layout_v2(manager).page_codec is None
 
 

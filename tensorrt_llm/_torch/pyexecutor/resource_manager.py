@@ -3152,8 +3152,8 @@ class KVCacheCompressionManager(BaseResourceManager):
         """Decode one complete KVCM migration batch from cold storage."""
         raise NotImplementedError
 
-    def cold_page_codec_settings(self) -> dict:
-        """Everything that decides the bytes this method's cold-page codec writes.
+    def cold_page_fingerprint_settings(self) -> dict:
+        """Settings that decide the bytes this method's cold-page codec writes, for fingerprinting.
 
         The default is every field of the method's config. A method whose
         encoding also depends on what it derives at runtime (calibration
@@ -3162,14 +3162,15 @@ class KVCacheCompressionManager(BaseResourceManager):
         """
         return self.config.model_dump(mode="json")
 
-    def cold_page_codec_identity(self) -> str:
-        """Name the encoded representation this method's cold-page codec writes.
+    def cold_page_encoding_fingerprint(self) -> str:
+        """Fingerprint of the encoded representation this method's cold-page codec writes.
 
         A store that outlives one server, or is shared by several (the
-        `mooncake-store` connector's pool), keys its pages by this name, so
-        servers whose codecs would decode a page differently never read each
-        other's pages. It is the algorithm plus a digest of
-        :attr:`cold_page_format_version` and :meth:`cold_page_codec_settings`.
+        `mooncake-store` connector's pool), includes this fingerprint in its
+        lookup key so servers whose codecs would decode a page differently never
+        read each other's pages. It is the algorithm plus a digest of
+        :attr:`cold_page_format_version` and
+        :meth:`cold_page_fingerprint_settings`.
         """
         version = self.cold_page_format_version
         if version is None:
@@ -3181,7 +3182,7 @@ class KVCacheCompressionManager(BaseResourceManager):
         payload = json.dumps(
             {
                 "format_version": version,
-                "settings": self.cold_page_codec_settings()
+                "settings": self.cold_page_fingerprint_settings()
             },
             sort_keys=True)
         digest = hashlib.blake2b(payload.encode("utf-8"),
