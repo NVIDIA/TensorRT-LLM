@@ -43,6 +43,7 @@ unittest/trt/quantization/test_weight_only_groupwise_quant_matmul.py,NVIDIA H100
 unittest/trt/attention/test_gpt_attention_IFB.py,NVIDIA H100 80GB HBM3,11,
 unittest/trt/attention/test_gpt_attention_no_cache.py,NVIDIA H100 80GB HBM3,13,
 unittest/trt/model/test_mamba.py,NVIDIA H100 80GB HBM3,10,
+unittest/_torch/modules/mamba,NVIDIA H100 80GB HBM3,8,
 unittest/kv_cache_manager_v2_tests,NVIDIA H100 80GB HBM3,8,
 "unittest/trt/attention/test_gpt_attention.py -k ""partition0""",NVIDIA L40S,14,
 "unittest/trt/attention/test_gpt_attention.py -k ""partition1""",NVIDIA L40S,10,
