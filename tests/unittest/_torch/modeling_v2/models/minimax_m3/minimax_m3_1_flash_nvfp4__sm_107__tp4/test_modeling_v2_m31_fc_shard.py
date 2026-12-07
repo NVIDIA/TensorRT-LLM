@@ -251,8 +251,16 @@ def test_probes_are_seeded_and_cover_both_kinds() -> None:
     again = m31_fc_shard.probe_inputs(3, 256, torch.device("cpu"))
     assert all(torch.equal(a, b) for a, b in zip(probes, again))
     assert not torch.equal(probes[0], m31_fc_shard.probe_inputs(4, 256, torch.device("cpu"))[0][:3])
-    real, scaled = probes[0].float(), probes[m31_fc_shard.PROBES_PER_KIND].float()
-    assert real.abs().max() < 16 and scaled.abs().max() > 64
+    per_kind = m31_fc_shard.PROBES_PER_KIND
+    real = torch.stack(probes[:per_kind]).float()
+    scaled = torch.stack(probes[per_kind:]).float()
+    assert real.abs().max() < 16
+    # Each scaled probe is its real probe times one power of two per 128-column block, within 2^+-12.
+    exps = torch.log2(scaled / real)
+    assert torch.equal(exps, exps.round()) and exps.abs().max() <= 12
+    blocks = exps.view(per_kind, 3, 2, 128)
+    assert torch.equal(blocks, blocks[..., :1].expand_as(blocks))
+    assert exps.min() <= -8 and exps.max() >= 8
 
 
 def test_the_setup_line_lists_the_configs_by_row_count() -> None:
