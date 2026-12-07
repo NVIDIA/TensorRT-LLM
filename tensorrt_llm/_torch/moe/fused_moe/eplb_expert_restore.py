@@ -95,65 +95,76 @@ def plan_layer_placement(
     placement[active, :active_slot_count] = current[active, :active_slot_count]
     active_ranks = np.flatnonzero(active)
     rejoining = np.zeros_like(active) if rejoining is None else np.asarray(rejoining, dtype=bool)
+    rejoins = rejoining[active_ranks]
+    # The first slot of an expert in rank and slot order, with the rejoining ranks last, keeps it.
+    keep_order = np.concatenate([active_ranks[~rejoins], active_ranks[rejoins]])
+    experts = placement[keep_order, :active_slot_count].ravel()
+    held = np.flatnonzero(experts >= 0)
+    kept = np.zeros(experts.size, dtype=bool)
+    kept[held[np.unique(experts[held], return_index=True)[1]]] = True
+    empty = np.zeros((current.shape[0], active_slot_count), dtype=bool)
+    extra = np.zeros_like(empty)
+    empty[keep_order] = (experts < 0).reshape(keep_order.size, active_slot_count)
+    extra[keep_order] = ((experts >= 0) & ~kept).reshape(keep_order.size, active_slot_count)
     # The empty active slots and the active slots of extra replicas, in rank and slot order with the
     # rejoining ranks first.
-    empty_slots, extra_slots = [], []
-    kept = np.zeros(expert_count, dtype=bool)
-    for rank in sorted(active_ranks, key=lambda rank: rejoining[rank]):
-        for slot in range(active_slot_count):
-            expert_id = placement[rank, slot]
-            if expert_id < 0:
-                empty_slots.append((rank, slot))
-            elif kept[expert_id]:
-                extra_slots.append((rank, slot))
-            else:
-                kept[expert_id] = True
+    slot_order = np.concatenate([active_ranks[rejoins], active_ranks[~rejoins]])
     empty_slots, extra_slots = (
-        collections.deque(sorted(slots, key=lambda rank_slot: not rejoining[rank_slot[0]]))
-        for slots in (empty_slots, extra_slots)
+        (slot_order[rows], slots)
+        for rows, slots in (np.nonzero(empty[slot_order]), np.nonzero(extra[slot_order]))
     )
     single_replica = active_slot_count * current.shape[0] == expert_count
     if single_replica:
-        for rank, slot in extra_slots:
-            placement[rank, slot] = -1
+        placement[extra_slots] = -1
     # With every rank active, the empty and extra replicas' active slots outnumber the lost
     # experts, so every spare slot empties.
     all_active = bool(active.all())
     replicas = np.bincount(placement[placement >= 0], minlength=expert_count)
-    spare_slots = range(active_slot_count, current.shape[1])
-    if not all_active:
-        for rank in active_ranks:
-            for slot in spare_slots:
-                expert_id = current[rank, slot]
-                if expert_id >= 0 and replicas[expert_id] == 0:
-                    placement[rank, slot] = expert_id
-                    replicas[expert_id] = 1
+    spare = current[active_ranks, active_slot_count:]
+    if not all_active and spare.size:
+        # An active rank's spare slot keeps an expert that no active slot holds, the first such
+        # slot in rank and slot order.
+        spare_experts = spare.ravel()
+        restored = np.flatnonzero(spare_experts >= 0)
+        restored = restored[replicas[spare_experts[restored]] == 0]
+        restored = restored[np.unique(spare_experts[restored], return_index=True)[1]]
+        rows, slots = np.divmod(restored, spare.shape[1])
+        placement[active_ranks[rows], active_slot_count + slots] = spare_experts[restored]
+        replicas[spare_experts[restored]] = 1
+    lost = np.flatnonzero(replicas == 0)
+    taken = min(lost.size, empty_slots[0].size)
+    placement[empty_slots[0][:taken], empty_slots[1][:taken]] = lost[:taken]
+    if taken == lost.size:
+        return placement
+    # The other lost experts take the extra replicas' slots and the free spare slots in turn: the
+    # extra replicas' slots first if routing uses one replica per expert or every rank is active.
     rank_order = np.roll(active_ranks, -layer_idx)
-    for expert_id in np.flatnonzero(replicas == 0):
-        replicas[expert_id] = 1
-        if empty_slots:
-            placement[empty_slots.popleft()] = expert_id
-            continue
-        # Prefer a rank whose node has no host weights for the expert, then the fewest filled spare
-        # slots, then the rank order, then a slot that held an expert in ``current`` (its memory
-        # may still be backed), then the lowest slot.
-        candidates = [
-            (
-                has_host_weights[rank, expert_id],
-                np.count_nonzero(placement[rank, active_slot_count:] >= 0),
-                order,
-                current[rank, slot] < 0,
-                slot,
-            )
-            for order, rank in enumerate(rank_order)
-            for slot in spare_slots
-            if placement[rank, slot] < 0
-        ]
-        if extra_slots and (single_replica or all_active or not candidates):
-            placement[extra_slots.popleft()] = expert_id
-        elif candidates:
-            _, _, order, _, slot = min(candidates)
+    spare = placement[rank_order, active_slot_count:]
+    free_count = np.count_nonzero(spare < 0, axis=1)
+    filled_count = spare.shape[1] - free_count
+    # Each rank's free spare slots, those that held an expert in ``current`` (their memory may
+    # still be backed) first, then by slot.
+    free_slots = np.argsort(
+        2 * (spare >= 0) + (current[rank_order, active_slot_count:] < 0), axis=1, kind="stable"
+    )
+    taken_count = np.zeros_like(free_count)
+    extra_count = extra_slots[0].size
+    extra_taken = 0
+    for expert_id in lost[taken:]:
+        free = taken_count < free_count
+        if extra_taken < extra_count and (single_replica or all_active or not free.any()):
+            placement[extra_slots[0][extra_taken], extra_slots[1][extra_taken]] = expert_id
+            extra_taken += 1
+        elif free.any():
+            # Prefer a rank whose node has no host weights for the expert, then the fewest filled
+            # spare slots, then the rank order.
+            key = (has_host_weights[rank_order, expert_id] * (spare.shape[1] + 1) + filled_count)
+            key = key * rank_order.size + np.arange(rank_order.size)
+            order = int(np.argmin(np.where(free, key, np.iinfo(key.dtype).max)))
+            slot = active_slot_count + free_slots[order, taken_count[order]]
             placement[rank_order[order], slot] = expert_id
+            taken_count[order] += 1
+            filled_count[order] += 1
         else:
             raise ValueError(
                 f"The spare slots of active ranks {active_ranks.tolist()} cannot hold expert "

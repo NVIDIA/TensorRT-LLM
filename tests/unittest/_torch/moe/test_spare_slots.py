@@ -14,8 +14,10 @@
 # limitations under the License.
 """Tests for the spare EPLB slots that hold a failed rank's experts on the active ranks."""
 
+import collections
 import functools
 import os
+import re
 import secrets
 import signal
 import subprocess  # nosec B404
@@ -312,6 +314,127 @@ def test_multi_replica_layer_restores_experts_into_extra_replicas():
     np.testing.assert_array_equal(
         placement, _placement([0, 1, 4, 2], [3, 8, 5, 6], [0, 3, 1, 7], [-1] * 4)
     )
+
+
+def _plan_layer_placement_one_slot_at_a_time(
+    current, active, active_slot_count, expert_count, has_host_weights, layer_idx, rejoining=None
+):
+    """Plan like ``plan_layer_placement``, visiting one slot at a time."""
+    placement = np.full_like(current, -1)
+    placement[active, :active_slot_count] = current[active, :active_slot_count]
+    active_ranks = np.flatnonzero(active)
+    rejoining = np.zeros_like(active) if rejoining is None else np.asarray(rejoining, dtype=bool)
+    empty_slots, extra_slots = [], []
+    kept = np.zeros(expert_count, dtype=bool)
+    for rank in sorted(active_ranks, key=lambda rank: rejoining[rank]):
+        for slot in range(active_slot_count):
+            expert_id = placement[rank, slot]
+            if expert_id < 0:
+                empty_slots.append((rank, slot))
+            elif kept[expert_id]:
+                extra_slots.append((rank, slot))
+            else:
+                kept[expert_id] = True
+    empty_slots, extra_slots = (
+        collections.deque(sorted(slots, key=lambda rank_slot: not rejoining[rank_slot[0]]))
+        for slots in (empty_slots, extra_slots)
+    )
+    single_replica = active_slot_count * current.shape[0] == expert_count
+    if single_replica:
+        for rank, slot in extra_slots:
+            placement[rank, slot] = -1
+    all_active = bool(active.all())
+    replicas = np.bincount(placement[placement >= 0], minlength=expert_count)
+    spare_slots = range(active_slot_count, current.shape[1])
+    if not all_active:
+        for rank in active_ranks:
+            for slot in spare_slots:
+                expert_id = current[rank, slot]
+                if expert_id >= 0 and replicas[expert_id] == 0:
+                    placement[rank, slot] = expert_id
+                    replicas[expert_id] = 1
+    rank_order = np.roll(active_ranks, -layer_idx)
+    for expert_id in np.flatnonzero(replicas == 0):
+        replicas[expert_id] = 1
+        if empty_slots:
+            placement[empty_slots.popleft()] = expert_id
+            continue
+        candidates = [
+            (
+                has_host_weights[rank, expert_id],
+                np.count_nonzero(placement[rank, active_slot_count:] >= 0),
+                order,
+                current[rank, slot] < 0,
+                slot,
+            )
+            for order, rank in enumerate(rank_order)
+            for slot in spare_slots
+            if placement[rank, slot] < 0
+        ]
+        if extra_slots and (single_replica or all_active or not candidates):
+            placement[extra_slots.popleft()] = expert_id
+        elif candidates:
+            _, _, order, _, slot = min(candidates)
+            placement[rank_order[order], slot] = expert_id
+        else:
+            raise ValueError(
+                f"The spare slots of active ranks {active_ranks.tolist()} cannot hold expert "
+                f"{expert_id}"
+            )
+    return placement
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_layer_placement_matches_one_slot_at_a_time(seed):
+    """Plan the same placement, or raise the same error, as a planner visiting one slot at a time.
+
+    Each case fails, rejoins and perturbs ranks of a random placement in turn, so that lost experts
+    reach empty slots, extra replicas and spare slots in every order.
+    """
+    rng = np.random.default_rng(seed)
+
+    def same_plan(*args):
+        try:
+            expected = _plan_layer_placement_one_slot_at_a_time(*args)
+        except ValueError as error:
+            with pytest.raises(ValueError, match=re.escape(str(error))):
+                plan_layer_placement(*args)
+            return None
+        placement = plan_layer_placement(*args)
+        assert placement.dtype == expected.dtype
+        np.testing.assert_array_equal(placement, expected)
+        return placement
+
+    for _ in range(1000):
+        ranks, active_slots, spare_slots = (int(n) for n in rng.integers((1, 1, 0), (9, 5, 4)))
+        slot_count = ranks * active_slots
+        expert_count = slot_count if rng.random() < 0.5 else int(rng.integers(1, slot_count + 1))
+        experts = np.concatenate(
+            [np.arange(expert_count), rng.integers(0, expert_count, slot_count - expert_count)]
+        )
+        initial = np.full((ranks, active_slots + spare_slots), -1, dtype=np.int32)
+        initial[:, :active_slots] = rng.permutation(experts).reshape(ranks, active_slots)
+        has_host_weights = rng.random((ranks, expert_count)) < rng.random()
+        current, active = initial, np.ones(ranks, bool)
+        for _ in range(4):
+            rejoining = None
+            if active.all() or rng.random() < 0.3:
+                active = active & (rng.random(ranks) > 0.4)
+            else:
+                rejoining = ~active & (rng.random(ranks) < 0.7)
+                current = np.where(rejoining[:, None], initial, current)
+                active = active | rejoining
+            if rng.random() < 0.3:
+                # An interrupted online EPLB update or restore leaves slots empty or mixed.
+                noise = rng.random(current.shape) < 0.15
+                current = np.where(noise, rng.integers(-1, expert_count, current.shape), current)
+                current = current.astype(np.int32)
+            layer_idx = int(rng.integers(0, 64))
+            current = same_plan(
+                current, active, active_slots, expert_count, has_host_weights, layer_idx, rejoining
+            )
+            if current is None:
+                break
 
 
 @pytest.mark.parametrize(
