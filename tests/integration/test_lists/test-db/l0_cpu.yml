@@ -598,3 +598,5 @@ l0_cpu:
   - unittest/utils/test_llm_data.py
   - unittest/utils/test_frame_stack_reserve.py
   - unittest/visual_gen/test_output.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_nvfp4_producers.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_fp8_qkv.py

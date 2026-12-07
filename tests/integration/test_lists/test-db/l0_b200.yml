@@ -783,3 +783,20 @@ l0_b200:
   - unittest/_torch/moe/test_moe_backend.py::test_cutlass_moe_routing_round_trip
   - unittest/_torch/moe/test_moe_backend.py::test_cutlass_moe_public_activation_ids
   - unittest/_torch/moe/test_moe_backend.py::test_trtllm_bf16_unquantized_moe
+- condition:
+    ranges:
+      system_gpu_count:
+        gte: 1
+        lte: 1
+    wildcards:
+      gpu:
+      - '*b100*'
+      - '*b200*'
+      linux_distribution_name: ubuntu*
+    terms:
+      stage: pre_merge
+      backend: pytorch
+  tests:
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_nvfp4_producers.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_fp8_qkv.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_cudnn_fp8_attention.py
