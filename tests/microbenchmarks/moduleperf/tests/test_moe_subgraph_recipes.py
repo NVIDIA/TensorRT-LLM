@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 from moduleperf.adapters.moe_subgraph import MoeV2SubgraphAdapter, _impl
-from moduleperf.recipes import v2_beam_moe, v2_glm5_next_moe
+from moduleperf.recipes import v2_beam_moe, v2_glm5_next_moe, v2_mistral_large4_moe
 from moduleperf.recipes.subgraph import ChainStage, get_recipe, recipes
 
 torch = pytest.importorskip("torch", reason="moduleperf recipe construction requires CPU torch")
@@ -560,3 +560,252 @@ def test_every_recipe_weight_provenance_passes_raw_row_contract(name):
     errors = report.success_reproducibility_errors(row)
     assert not [e for e in errors if e.startswith("weight_provenance")]
     assert "checkpoint" in provenance
+
+
+# --------------------------------------------------------------------------- Mistral Large 4
+
+_ML4_ROUTING = _REPO / "tensorrt_llm/_torch/modeling_v2/models/mistral_large4/routing.py"
+
+
+def _small_mistral_large4(monkeypatch):
+    geometry = v2_mistral_large4_moe.MistralLarge4MoeGeometry(
+        key="ml4_cpu_h256_i256_e8_k2",
+        hidden_size=256,
+        intermediate_size=256,
+        num_experts=8,
+        top_k=2,
+        n_shared_experts=1,
+        shared_intermediate_size=256,
+        dense_intermediate_size=512,
+        geometry_source="CPU regression geometry",
+    )
+    monkeypatch.setitem(
+        v2_mistral_large4_moe.MISTRAL_LARGE4_MODEL_GEOMETRIES, geometry.key, geometry
+    )
+    return geometry
+
+
+def _install_fake_mistral_large4_ops(monkeypatch, events: list) -> None:
+    """Fake the seven production ops the Mistral Large 4 chain composes."""
+
+    def cublas_mm(mat_a, mat_b, bias, out_dtype, *args):
+        events.append(("cublas_mm", mat_a, mat_b, out_dtype))
+        return torch.zeros(mat_a.shape[0], mat_b.shape[1], dtype=out_dtype)
+
+    def renorm_moe_routing_op(logits, topk, output_dtype):
+        events.append(("routing", logits, topk, output_dtype))
+        return (
+            torch.zeros(logits.shape[0], topk, dtype=torch.int32),
+            torch.full((logits.shape[0], topk), 0.5, dtype=output_dtype),
+        )
+
+    def fp4_quantize(input, global_scale, sf_vec_size, sf_use_ue8m0, is_sf_swizzled_layout):
+        events.append(("fp4_quantize", input, global_scale, sf_vec_size))
+        return (
+            torch.zeros(input.shape[0], input.shape[1] // 2, dtype=torch.uint8),
+            torch.zeros(input.shape[0] * input.shape[1] // 16, dtype=torch.uint8),
+        )
+
+    def fp4_block_scale_moe_runner(
+        *args, topk_weights=None, topk_ids=None, tune_max_num_tokens=None
+    ):
+        events.append(("fp4_runner", args, topk_ids, topk_weights, tune_max_num_tokens))
+        hidden = args[10].shape[1]  # gemm2_weights is [E, H, I/2]
+        return [torch.zeros(args[2].shape[0], hidden, dtype=torch.bfloat16)]
+
+    def flashinfer_silu_and_mul(x):
+        events.append(("silu_mul", x))
+        return torch.zeros(x.shape[0], x.shape[1] // 2, dtype=torch.bfloat16)
+
+    def fp8_quantize_1x128_packed_ue8m0(x):
+        events.append(("fp8_quantize", x))
+        words = -(-(x.shape[1] // 128) // 4)
+        return (
+            torch.zeros(x.shape, dtype=torch.float8_e4m3fn),
+            torch.zeros(x.shape[0], words, dtype=torch.int32),
+        )
+
+    def fp8_prequantized_swap_ab_gemm(
+        activation, activation_scale, weight, weight_scale, output_dtype, disable_ue8m0_cast
+    ):
+        events.append(("fp8_gemm", activation, weight))
+        return torch.zeros(activation.shape[0], weight.shape[0], dtype=output_dtype)
+
+    _install(monkeypatch, v2_mistral_large4_moe._CUBLAS_MODULE, cublas_mm=cublas_mm)
+    _install(
+        monkeypatch,
+        v2_mistral_large4_moe._ROUTING_MODULE,
+        renorm_moe_routing_op=renorm_moe_routing_op,
+    )
+    _install(monkeypatch, v2_mistral_large4_moe._FP4_QUANT_MODULE, fp4_quantize=fp4_quantize)
+    _install(
+        monkeypatch,
+        v2_mistral_large4_moe._FP4_RUNNER_MODULE,
+        fp4_block_scale_moe_runner=fp4_block_scale_moe_runner,
+    )
+    _install(
+        monkeypatch,
+        v2_mistral_large4_moe._SILU_MODULE,
+        flashinfer_silu_and_mul=flashinfer_silu_and_mul,
+    )
+    _install(
+        monkeypatch,
+        v2_mistral_large4_moe._FP8_QUANT_MODULE,
+        fp8_quantize_1x128_packed_ue8m0=fp8_quantize_1x128_packed_ue8m0,
+    )
+    _install(
+        monkeypatch,
+        v2_mistral_large4_moe._FP8_GEMM_MODULE,
+        fp8_prequantized_swap_ab_gemm=fp8_prequantized_swap_ab_gemm,
+    )
+
+
+def test_mistral_large4_production_geometry_matches_routing():
+    namespace: dict = {}
+    tree = ast.parse(_ML4_ROUTING.read_text())
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and node.targets[0].id == "_SHAPE":
+            exec(compile(ast.Module(body=[node], type_ignores=[]), "r", "exec"), namespace)
+    shape = namespace["_SHAPE"]
+    geometry = v2_mistral_large4_moe.get_geometry("mistral_large4")
+    assert geometry.hidden_size == shape[1] == 6144
+    assert geometry.num_experts == shape[8] == 128
+    assert geometry.top_k == shape[9] == 4
+    assert geometry.n_shared_experts == shape[10] == 1
+    assert geometry.intermediate_size == shape[11] == 6144
+    assert geometry.dense_intermediate_size == shape[12] == 24576
+
+
+def test_mistral_large4_ue8m0_packing_matches_reference():
+    # [N/128, K/128] biased exponents for N=256, K=640 (words=ceil(5/4)=2).
+    exponents = torch.tensor(
+        [[118, 119, 120, 121, 118], [119, 120, 121, 118, 119]], dtype=torch.int32
+    )
+    packed = v2_mistral_large4_moe._pack_ue8m0(exponents)
+    assert packed.shape == (256, 2) and packed.dtype == torch.int32
+    for row in range(256):
+        for col in range(2):
+            word = int(packed[row, col])
+            for byte in range(4):
+                block = 4 * col + byte
+                if block >= 5:
+                    assert ((word >> (8 * byte)) & 0xFF) == 0
+                else:
+                    assert ((word >> (8 * byte)) & 0xFF) == int(exponents[row // 128, block])
+
+
+def test_mistral_large4_weight_shapes_and_scalars(monkeypatch):
+    geometry = _small_mistral_large4(monkeypatch)
+    router = v2_mistral_large4_moe.build_router_weights(geometry=geometry, seed=1, device="cpu")
+    assert router.shape == (8, 256) and router.dtype == torch.bfloat16
+
+    routed = v2_mistral_large4_moe.build_routed_experts(
+        geometry=geometry,
+        local_num_experts=2,
+        local_expert_offset=0,
+        moe_tp_size=2,
+        tp_rank=0,
+        seed=2,
+        device="cpu",
+    )
+    assert routed["fc1_w"].shape == (2, 256, 128) and routed["fc1_w"].dtype == torch.uint8
+    assert routed["fc1_s"].shape == (2, 256, 16) and routed["fc1_s"].dtype == torch.float8_e4m3fn
+    assert routed["fc2_w"].shape == (2, 256, 64) and routed["fc2_w"].dtype == torch.uint8
+    assert routed["fc2_s"].shape == (2, 256, 8) and routed["fc2_s"].dtype == torch.float8_e4m3fn
+    assert routed["intermediate_size"] == 128
+
+    shared = v2_mistral_large4_moe.build_shared_expert(
+        geometry=geometry, shared_intermediate_size=128, tp_rank=0, seed=3, device="cpu"
+    )
+    assert shared["mlp_gu"].shape == (256, 256) and shared["mlp_gu"].dtype == torch.float8_e4m3fn
+    assert shared["mlp_gu_s"].shape == (256, 1) and shared["mlp_gu_s"].dtype == torch.int32
+    assert shared["mlp_dn"].shape == (256, 128) and shared["mlp_dn"].dtype == torch.float8_e4m3fn
+    assert shared["mlp_dn_s"].shape == (256, 1) and shared["mlp_dn_s"].dtype == torch.int32
+
+    scalars = v2_mistral_large4_moe.build_moe_scalars(
+        geometry=geometry, local_num_experts=2, seed=4, device="cpu"
+    )
+    isc1, ws2_13 = v2_mistral_large4_moe.PROJECTION_SCALARS["fc1"]
+    isc2, ws2_2 = v2_mistral_large4_moe.PROJECTION_SCALARS["fc2"]
+    assert scalars["gscale"].shape == (1,) and scalars["gscale"].dtype == torch.float32
+    assert float(scalars["gscale"][0]) == pytest.approx(1.0 / isc1)
+    assert scalars["out1"].shape == (2,) and scalars["out1_gate"].shape == (2,)
+    assert scalars["out2"].shape == (2,)
+    assert float(scalars["out1"][0]) == pytest.approx((isc1 * ws2_13) / isc2)
+    assert float(scalars["out1_gate"][0]) == pytest.approx(isc1 * ws2_13)
+    assert float(scalars["out2"][0]) == pytest.approx(isc2 * ws2_2)
+
+
+def test_mistral_large4_chain_and_stages_follow_production_order(monkeypatch):
+    geometry = _small_mistral_large4(monkeypatch)
+    events: list = []
+    _install_fake_mistral_large4_ops(monkeypatch, events)
+    row = _row(
+        "mistral_large4_router_experts_nvfp4",
+        model=geometry.key,
+        num_tokens="4",
+        world_size="1",
+        simulated_parallel="true",
+        moe_tp_size="2",
+    )
+    adapter, case, run = _expand(row)
+    assert case.config["local_intermediate_size"] == 128
+    assert case.config["shared_intermediate_size"] == 128
+    assert case.config["local_num_experts"] == 8
+    handle = adapter.build(run, _ctx())
+    inputs = adapter.make_inputs(run, handle, _ctx())
+
+    out = adapter.run(handle, inputs)()
+    # Production `_mlp` order: shared expert, router, routed experts, combine.
+    assert [e[0] for e in events] == [
+        "fp8_quantize",
+        "fp8_gemm",
+        "silu_mul",
+        "fp8_quantize",
+        "fp8_gemm",
+        "cublas_mm",
+        "routing",
+        "fp4_quantize",
+        "fp4_runner",
+    ]
+    assert out.shape == (4, 256)
+
+    # The router GEMM reads the transposed gate weight [H, E] and emits fp32 logits.
+    cublas = events[5]
+    assert cublas[1] is inputs.tensors["x"]
+    assert cublas[2].shape == (256, 8)
+    assert cublas[3] == torch.float32
+    routing = events[6]
+    assert routing[2] == 2 and routing[3] == torch.bfloat16
+
+    # The runner call mirrors production `_mlp` (modeling.py:835-840).
+    runner = events[8]
+    args = runner[1]
+    assert args[2] is not None  # hidden_states (xq)
+    assert args[16] == 8 and args[17] == 2  # num_experts, top_k
+    assert args[20] == 128  # intermediate_size (moe_inter)
+    assert args[21] == 0 and args[22] == 8  # local_expert_offset, local_num_experts
+    assert args[24] == 1 and args[25] is True and args[26] == 0  # routing method, finalize, act
+    assert runner[2] is not None and runner[2].dtype == torch.int32  # topk_ids
+    assert runner[3] is not None and runner[3].dtype == torch.bfloat16  # topk_weights
+
+    events.clear()
+    stages = adapter.stage_callables(handle, inputs)
+    assert [s.name for s in stages] == ["router", "experts"]
+    # Materializing the stages runs the router once, not the experts.
+    assert [e[0] for e in events] == ["cublas_mm", "routing"]
+    events.clear()
+    stages[0].call()
+    assert [e[0] for e in events] == ["cublas_mm", "routing"]
+    events.clear()
+    stage_out = stages[1].call()
+    assert [e[0] for e in events] == [
+        "fp8_quantize",
+        "fp8_gemm",
+        "silu_mul",
+        "fp8_quantize",
+        "fp8_gemm",
+        "fp4_quantize",
+        "fp4_runner",
+    ]
+    assert torch.equal(stage_out, out)
