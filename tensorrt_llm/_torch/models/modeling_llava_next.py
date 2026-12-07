@@ -383,10 +383,6 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
             multimodal_hashes=mm_hashes,
             multimodal_lengths=mm_token_length,
             multimodal_positions=mm_token_offsets,
-            multimodal_item_run_cu_offsets=list(range(len(mm_token_length) +
-                                                      1)),
-            multimodal_run_positions=mm_token_offsets,
-            multimodal_run_lengths=mm_token_length,
         )
 
     def _attach_multimodal_embeddings_impl(
@@ -457,9 +453,11 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
         # Preprocess
         images = mm_data.get('image', [])
         if not images:
-            return self.processor.tokenizer(
-                text_prompt,
-                return_tensors="pt").input_ids[0].to(torch.int32).tolist(), {}
+            processor = self.processor
+            assert hasattr(processor, "tokenizer")
+            return processor.tokenizer(text_prompt,
+                                       return_tensors="pt").input_ids[0].to(
+                                           torch.int32).tolist(), {}
 
         processed_values = self.processor(
             text=text_prompt,
@@ -475,6 +473,20 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
             "pixel_values": processed_values['pixel_values'],
             "image_sizes": processed_values['image_sizes'],
         }
+        if len(images) > 1:
+            # The HF expansion uses the original image sizes and the actual
+            # processed tile dimensions for each item's feature count.
+            height, width = processed_values["pixel_values"][0][0].shape[-2:]
+            drop_cls = int(
+                self.processor.vision_feature_select_strategy == "default")
+            counts = [
+                self.processor._get_number_of_features(h, w, height, width) -
+                drop_cls for h, w in processed_values["image_sizes"].tolist()
+            ]
+            multimodal_data[
+                MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+                    [("image", i) for i in range(len(images))],
+                    output_embedding_lengths=counts)
         return fused_input_ids.to(torch.int32).tolist(), {
             "multimodal_data": multimodal_data
         }

@@ -79,7 +79,6 @@ from .musespark_open_audio import (
     MuseSparkOpenAudioEncoder,
     audio_placeholder_ids,
     num_audio_tokens,
-    resampled_num_samples,
     to_mono_24k,
     tokenizer_vocab,
     verify_audio_token_ids,
@@ -89,11 +88,9 @@ from .musespark_open_vision_processing import (
     VISION_TOKEN_IDS,
     MuseSparkOpenPreprocessConfig,
     image_placeholder_ids,
-    least_distortion_fit,
     num_placeholder_rows,
     preprocess_image,
     preprocess_video,
-    video_grid_thw,
     video_placeholder_ids,
     with_processor_config,
 )
@@ -251,15 +248,8 @@ class MuseSparkInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyI
 
         No framing token is included because none sits *inside* an image unit:
         an image expands to one unbroken run of `<|patch|>` between its start
-        and end markers, so the run is already one span. A video genuinely is
-        several spans -- its per-clip timestamp text is ordinary text between
-        the `<|video|>` runs and cannot be enumerated as ids -- and the
-        runtime's per-item run offsets handle that; adding `<|vid_start|>`
-        and friends here would not merge the runs, it would only inflate the
-        count this class is required to keep in step with
-        `get_num_tokens_per_*`. The audio delimiters
-        (`<|soft_audio_start|>` / `<|soft_audio_end|>`) are likewise
-        excluded: only the interior `<|audio|>` run carries encoder rows.
+        and end markers. Video timestamp text separates successive runs of
+        `<|video|>`. The audio delimiters also fall outside the embedding spans.
         """
         return torch.tensor(
             [VISION_TOKEN_IDS["patch"], VISION_TOKEN_IDS["video"], AUDIO_TOKEN_IDS["audio"]],
@@ -269,107 +259,6 @@ class MuseSparkInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyI
     def get_mm_special_token_ids(self) -> None:
         """None: every id in :meth:`get_mm_token_ids` carries an embedding."""
         return None
-
-    def get_num_tokens_per_image(self, *, image: Any, **kwargs) -> int:
-        """How many decoder rows this image will occupy.
-
-        Signature is the framework's, which hands over the image itself -- a
-        PIL image, a CHW tensor, or an HWC uint8 array, depending on which
-        media loader produced it. Only its size is read; the canvas fit decides
-        the row count, so this answers without touching pixels.
-
-        The temporal extent is one. `patch_temporal` is how many frames are
-        packed into a clip, and a still image is duplicated to fill one clip;
-        it is not a second clip, so the grid is `(1, h, w)` as in
-        `preprocess_image`.
-        """
-        cfg = self._vision_config
-        image_width, image_height = _image_size(image)
-        width, height = least_distortion_fit(
-            image_width,
-            image_height,
-            patch_size=cfg.patch_size,
-            downsample_factor=cfg.downsample_factor,
-            min_tokens=cfg.min_num_image_tokens,
-            max_tokens=cfg.max_num_image_tokens,
-        )
-        grid = (1, height // cfg.patch_size, width // cfg.patch_size)
-        return num_placeholder_rows(grid, cfg)
-
-    def get_num_tokens_per_video(
-        self,
-        *,
-        video: Any,
-        video_metadata: Optional[Dict[str, Any]] = None,
-        video_audio: Any = None,
-        **kwargs,
-    ) -> int:
-        """How many decoder rows this video will occupy.
-
-        Sampling is what makes this more than a per-frame multiply: 2 fps out
-        of the source rate decides how many frames survive, so the source frame
-        rate is required. It arrives in `video_metadata['fps']` when a media
-        loader decoded the video, which is the normal serving path; a caller
-        handing over bare frames must pass it as `mm_processor_kwargs`.
-        """
-        del video_audio
-        frames = list(video)
-        metadata = video_metadata or {}
-        fps = metadata.get("fps", kwargs.get("fps"))
-        if fps is None:
-            raise ValueError(
-                "MuseSparkOpen cannot count a video's tokens without the source "
-                "frame rate: sampling is 2 fps out of it, so the frame count "
-                "and therefore the token count depend on it."
-            )
-        width, height = _image_size(frames[0])
-        grid = video_grid_thw(
-            len(frames),
-            float(fps),
-            width,
-            height,
-            self._vision_config,
-            total_num_frames=metadata.get("total_num_frames"),
-        )
-        return num_placeholder_rows(grid, self._vision_config)
-
-    def get_num_tokens_per_audio(
-        self,
-        *,
-        audio: Any,
-        **kwargs,
-    ) -> int:
-        """How many decoder rows this audio clip will occupy.
-
-        `ceil(samples_at_24kHz / 1920)`, computed post-resample and
-        post-mono-downmix, exclusive of the two delimiter tokens (which keep
-        their own text embeddings and are not in :meth:`get_mm_token_ids`).
-        The resample itself is not run here: `resampled_num_samples` is
-        exactly the length `librosa.resample(fix=True)` produces, so the
-        count matches the real path without touching the samples. The rate
-        comes from the item alone, an `(array, rate)` pair or a dict with
-        `sampling_rate`; a bare array is taken to be 24 kHz already. The
-        framework counts items without the request's processor kwargs, which
-        is why preprocessing does not read a rate from them either.
-        """
-        del kwargs
-        if not self._audio_enabled:
-            raise ValueError(
-                "audio input arrived but this checkpoint's config does not "
-                "enable the waveform encoder (audio_perception_modality_args."
-                "input_mode != 'wav')"
-            )
-        sample_rate = AUDIO_TARGET_SAMPLE_RATE
-        if isinstance(audio, tuple) and len(audio) == 2:
-            audio, sample_rate = audio
-        elif isinstance(audio, dict):
-            sample_rate = audio.get("sampling_rate", audio.get("sample_rate", sample_rate))
-            audio = audio.get("array", audio.get("audio", audio.get("waveform")))
-        shape = getattr(audio, "shape", None) or (len(audio),)
-        # 2-D input: the time axis is the longer one -- the same
-        # shorter-axis-is-channels rule the downmix in to_mono_24k applies.
-        length = int(max(shape)) if len(shape) == 2 else int(shape[0])
-        return num_audio_tokens(resampled_num_samples(length, int(sample_rate)))
 
     def get_mm_max_tokens_per_item(self, max_num_encoder_tokens: Optional[int] = None):
         """Largest legal item per modality, bounded by the runtime budget.
@@ -570,7 +459,7 @@ class MuseSparkInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyI
                 # 24 kHz mono float32; the token count is defined on this
                 # waveform (post-resample, post-downmix), and the encoder
                 # emits exactly ceil(N/1920) rows for it by construction. The
-                # rate comes from the item alone, as in get_num_tokens_per_audio.
+                # rate comes from the item alone.
                 waveform = to_mono_24k(audio)
                 waveforms.append(torch.from_numpy(waveform))
                 expansions.append(("audio", audio_placeholder_ids(num_audio_tokens(len(waveform)))))
@@ -665,25 +554,6 @@ class MuseSparkInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyI
     def _encode(self, text: str) -> List[int]:
         """Tokenize a text segment, through the lazily-built tokenizer."""
         return self.tokenizer.encode(text, add_special_tokens=False) if text else []
-
-
-def _image_size(image: Any) -> Tuple[int, int]:
-    """`(width, height)` of whichever image representation arrived.
-
-    The media loaders disagree on purpose -- the hashing path feeds CHW tensors
-    to avoid a ToPIL round-trip, the "np" format yields HWC uint8, and direct
-    callers still pass PIL -- so the size, which is all this module wants, is
-    read from whichever came.
-    """
-    size = getattr(image, "size", None)
-    if isinstance(size, tuple) and len(size) == 2:  # PIL: (width, height)
-        return int(size[0]), int(size[1])
-    shape = getattr(image, "shape", None)
-    if shape is None:
-        raise TypeError(f"cannot read an image size from {type(image).__name__}")
-    if len(shape) == 3 and int(shape[0]) in (1, 3, 4):  # CHW tensor
-        return int(shape[2]), int(shape[1])
-    return int(shape[1]), int(shape[0])  # HWC array
 
 
 def _to_pil(image: Any) -> Any:
