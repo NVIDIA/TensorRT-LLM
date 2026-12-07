@@ -840,11 +840,14 @@ def build(
     shape = (SLOTS, world, max_rows * HIDDEN)
     buffer, peer_buffers, peers, mnnvl_mem = _alloc_symmetric(shape, world, rank, dev, mapping)
     group = dist.group.WORLD
-    state = torch.zeros(4, dtype=torch.int32, device=dev)
     err = None
+    state = None
+    empty_fc2 = None
     fn = None
     fn_shared = None
     try:
+        state = torch.zeros(4, dtype=torch.int32, device=dev)
+        empty_fc2 = torch.zeros((1, HIDDEN), dtype=torch.bfloat16, device=dev)
         fn = _compile(rank, chunk, use_pdl, early, max_rows=max_rows, world=world)
         fn_shared = (
             _compile(rank, chunk, use_pdl, early, True, max_rows=max_rows, world=world)
@@ -862,8 +865,8 @@ def build(
         raise err
     if not int(ok.item()):
         raise RuntimeError("tep_finalize_allreduce.build failed on a peer rank")
+    assert state is not None and empty_fc2 is not None
     early = bool(use_pdl) and bool(early)
-    empty_fc2 = torch.zeros((1, HIDDEN), dtype=torch.bfloat16, device=dev)
     return TepFinar(
         rank,
         int(chunk),
@@ -979,12 +982,14 @@ def build_tp_sum(
     shape = (SLOTS, world, TP_SUM_MAX_ROWS * HIDDEN)
     buffer, peer_buffers, peers, mnnvl_mem = _alloc_symmetric(shape, world, rank, dev, mapping)
     group = dist.group.WORLD
-    state = torch.zeros(4, dtype=torch.int32, device=dev)
-    # Every region starts at slot 0 on every rank.
-    counters = torch.zeros((TP_SUM_MAX_ROWS, HIDDEN // chunk), dtype=torch.int32, device=dev)
     err = None
+    state = None
+    counters = None
     fn = None
     try:
+        state = torch.zeros(4, dtype=torch.int32, device=dev)
+        # Every region starts at slot 0 on every rank.
+        counters = torch.zeros((TP_SUM_MAX_ROWS, HIDDEN // chunk), dtype=torch.int32, device=dev)
         fn = _compile(
             rank, chunk, use_pdl, early, plain=True, max_rows=TP_SUM_MAX_ROWS, world=world
         )
@@ -998,6 +1003,7 @@ def build_tp_sum(
         raise err
     if not int(ok.item()):
         raise RuntimeError("tep_finalize_allreduce.build_tp_sum failed on a peer rank")
+    assert state is not None and counters is not None
     return TepTpSum(
         rank,
         bool(use_pdl),

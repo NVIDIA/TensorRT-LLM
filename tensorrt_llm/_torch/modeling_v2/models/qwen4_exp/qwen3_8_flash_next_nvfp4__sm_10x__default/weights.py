@@ -1637,6 +1637,11 @@ class Qwen4ExpDefaultWeights:
         if core.w["ple_table"].dtype == torch.bfloat16:
             core.w["ple_tscale"].fill_(1)
             manifest["ple_tscale"] = []
+        in_proj_width = sum(d.in_proj_split)
+        for i in _gdn_layers(d):
+            in_proj_param = core.w[f"l{i}_in_proj_w"]
+            if in_proj_param.shape[0] > in_proj_width and not in_proj_param.is_meta:
+                in_proj_param.data[in_proj_width:].zero_()
         consumed: set = set()
 
         def fill(param: nn.Parameter, ckpt_key, index, cut, transform) -> None:
