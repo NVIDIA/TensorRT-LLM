@@ -33,6 +33,7 @@ import yaml
 from defs.common import get_free_port_in_ci as get_free_port
 from defs.common import single_host_ucx_env
 from defs.trt_test_alternative import cleanup_process_tree
+from test_common.disagg_timeout import ReadinessBudget
 
 from tensorrt_llm.logger import logger
 
@@ -117,6 +118,8 @@ def _run_worker(
     save_log=False,
     env=None,
     worker_index=0,
+    *,
+    startup_budget: ReadinessBudget | None = None,
 ):
     """Run a worker process (context or generation).
 
@@ -132,6 +135,7 @@ def _run_worker(
             replaces its UCX_TLS and UCX_NET_DEVICES.
         worker_index: Index used for log/config filenames (avoids collisions when
             multiple workers share port=0)
+        startup_budget: Loading deadline for the optional worker startup probe.
 
     Returns:
         ProcessWrapper: Wrapped subprocess
@@ -167,6 +171,10 @@ def _run_worker(
         # Every worker started here serves on localhost, so its UCX peers all
         # run on this host.
         env.update(single_host_ucx_env())
+        if device != -1:
+            env["CUDA_VISIBLE_DEVICES"] = str(device)
+        if startup_budget is not None:
+            startup_budget.require_worker_startup_events(env)
         log_file = None
         log_path = None
         # WAR for QA env (pytest --capture=tee-sys): sys.stdout/sys.stderr lack
@@ -179,8 +187,6 @@ def _run_worker(
             log_file = open(log_path, "w+")
             stdout = log_file
             stderr = log_file
-        if device != -1:
-            env["CUDA_VISIBLE_DEVICES"] = str(device)
         return ProcessWrapper(
             subprocess.Popen(cmd, env=env, stdout=stdout, stderr=stderr, start_new_session=True),
             log_file=log_file,
@@ -198,6 +204,8 @@ def run_ctx_worker(
     env=None,
     save_log=False,
     worker_index=0,
+    *,
+    startup_budget: ReadinessBudget | None = None,
 ):
     """Launch a context worker with service discovery.
 
@@ -213,6 +221,7 @@ def run_ctx_worker(
         save_log=save_log,
         env=env,
         worker_index=worker_index,
+        startup_budget=startup_budget,
     )
 
 
@@ -225,6 +234,8 @@ def run_gen_worker(
     env=None,
     save_log=False,
     worker_index=0,
+    *,
+    startup_budget: ReadinessBudget | None = None,
 ):
     """Launch a generation worker with service discovery.
 
@@ -240,6 +251,7 @@ def run_gen_worker(
         save_log=save_log,
         env=env,
         worker_index=worker_index,
+        startup_budget=startup_budget,
     )
 
 
