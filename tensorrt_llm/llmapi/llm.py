@@ -1226,6 +1226,7 @@ class BaseLLM:
                                             mrope_config
                                         })
 
+        dropped_exports = None
         if (is_gen_only and multimodal_params is not None
                 and not isinstance(prepared, _PreparedDecode) and
                 not _multimodal_params_have_encoder_features(multimodal_params)
@@ -1234,14 +1235,14 @@ class BaseLLM:
             assert multimodal_params.multimodal_data is not None
             mrope = multimodal_params.multimodal_data.get("mrope_config")
             if prepared is not None and prepared.multimodal_params is not None:
-                # Reclaim the prepared exports that decode does not submit.
+                # Decode does not submit these prepared exports.
                 exports = prepared.multimodal_params.multimodal_data or {}
-                MultimodalParams(
+                dropped_exports = MultimodalParams(
                     multimodal_data={
                         key: value
                         for key, value in exports.items()
                         if key != "mrope_config" or value != mrope
-                    }).release_handles()
+                    })
             multimodal_params = MultimodalParams(
                 multimodal_data={"mrope_config": mrope} if mrope else {})
         if disaggregated_params is not None and layout is not None:
@@ -1278,6 +1279,10 @@ class BaseLLM:
                 multimodal_params = replace(
                     multimodal_params or MultimodalParams(),
                     multimodal_input=copy.deepcopy(supplied))
+        if dropped_exports is not None:
+            # Reclaim them once the handoff is accepted. A rejected request
+            # leaves the caller's prepared inputs whole, as other checks do.
+            dropped_exports.release_handles()
 
         if export_handles:
             assert multimodal_params is not None

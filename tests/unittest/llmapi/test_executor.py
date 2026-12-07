@@ -466,9 +466,18 @@ def test_decode_cannot_bind_a_local_identity_to_an_unkeyed_handoff():
         })
     media.to_handle("multimodal_data")
     exported = media.multimodal_data
+    stale = replace(params,
+                    multimodal_input_layout=replace(layout,
+                                                    prompt_token_ids=[1, 7, 3]))
     with patch.object(RequestOutput, "_from_generation_result"), \
             patch.object(SharedTensorContainer, "release_dict",
                          wraps=SharedTensorContainer.release_dict) as release:
+        # A rejected handoff leaves the caller's exports whole.
+        with pytest.raises(ValueError, match="processed prompt"):
+            llm.generate_async(PreprocessedInputs(ids, media),
+                               sampling,
+                               disaggregated_params=stale)
+        release.assert_not_called()
         llm.generate_async(PreprocessedInputs(ids, media),
                            sampling,
                            disaggregated_params=params)
