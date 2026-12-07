@@ -6183,7 +6183,7 @@ class TestRetention(TestKVCacheManagerV2):
     def test_unconfigured_claim_preserves_priority_and_clears_expiry(self) -> None:
         self._prepare_retention()
         tokens = list(range(12))
-        duration = timedelta(milliseconds=200)
+        duration = timedelta(seconds=1)
         config = KvCacheRetentionConfig(
             [KvCacheRetentionConfig.TokenRangeRetentionConfig(1, None, 80, duration)],
             decode_retention_priority=10,
@@ -6193,7 +6193,7 @@ class TestRetention(TestKVCacheManagerV2):
         timed.close()
         untimed = self._cache(tokens)
         untimed.close()
-        time.sleep(0.25)
+        time.sleep(duration.total_seconds() + 0.05)
         self.manager.refresh_retention()
         self.assertEqual(self._cache(tokens).get_page_priorities(0), [35, 80, 10])
 
@@ -6313,12 +6313,13 @@ class TestRetention(TestKVCacheManagerV2):
     def test_eviction_offload_preserves_priority_and_clears_expiry(self) -> None:
         self._prepare_retention(host_quota=2 << 20, offload_threshold=50)
         tokens = [1, 2, 3, 4]
-        self._cache(tokens, self._config(80, timedelta(milliseconds=200))).close()
+        window = timedelta(seconds=1)
+        self._cache(tokens, self._config(80, window)).close()
         pressure = self._apply_memory_pressure()
         self.assertEqual(self.manager.probe_reuse(input_tokens=tokens), 4)
         self.assertEqual(self.manager.get_storage_statistics(CacheLevel(1))[0].evictable, 1)
         pressure.close()
-        time.sleep(0.25)
+        time.sleep(window.total_seconds() + 0.05)
         self.manager.refresh_retention()
         # GPU eviction-driven offload clears the old duration, retaining the priority.
         self.assertEqual(self._cache(tokens).get_page_priorities(0), [80])
