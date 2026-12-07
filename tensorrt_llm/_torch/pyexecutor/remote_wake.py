@@ -1522,10 +1522,18 @@ class Channel:
 
         The transport, device, vector, its IRQ's CPU and the park CPU (RDMA);
         ``tcp_pin`` (1 pinned, 0 not asked, -1 asked but on the plain path),
-        its reason (``tcp_pin_why``, NIQL's name) and device (``tcp_dev``).
+        its reason when a pin was asked (``tcp_pin_why``: NIQL's name, or its
+        number when this helper's pair library is refused; else ``""``) and
+        device (``tcp_dev``).
         """
         info = _Info(size=ctypes.sizeof(_Info))
         self._lib.info_get(self._ep, ctypes.byref(info))
+        why = ""
+        if info.tcp_pin:
+            try:
+                why = pair_library().pair_pin_why_name(info.tcp_pin_why).decode()
+            except OSError:
+                why = str(info.tcp_pin_why)
         return {
             "transport": self._lib.transport_name(info.transport).decode(),
             "device": info.device.decode(),
@@ -1540,7 +1548,7 @@ class Channel:
             "cpu_numa": info.cpu_numa,
             "fabric_tier": info.fabric_tier,
             "tcp_pin": info.tcp_pin,
-            "tcp_pin_why": pair_library().pair_pin_why_name(info.tcp_pin_why).decode(),
+            "tcp_pin_why": why,
             "tcp_dev": info.tcp_dev.decode(),
         }
 

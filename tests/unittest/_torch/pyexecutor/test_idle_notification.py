@@ -5397,6 +5397,55 @@ def test_the_send_keeps_the_gil_and_what_finishes_it_releases_it() -> None:
     assert releases["niql_remote_send_complete"] is True
 
 
+class _InfoLib:
+    """NIQL's ``niql_remote_info`` for one channel: an RDMA endpoint when ``tcp_pin`` is 0, else a
+    TCP endpoint whose pin is ``tcp_pin`` for the reason ``why``."""
+
+    def __init__(self, tcp_pin: int, why: int) -> None:
+        self.tcp_pin, self.why = tcp_pin, why
+
+    def info_get(self, ep, out) -> int:
+        info = out._obj
+        info.transport = 2 if self.tcp_pin else 1
+        info.tcp_pin, info.tcp_pin_why = self.tcp_pin, self.why
+        return 0
+
+    def transport_name(self, transport: int) -> bytes:
+        return {1: b"verbs", 2: b"tcp"}[transport]
+
+
+@pytest.mark.parametrize("pair", ["loads", "refused"])
+@pytest.mark.parametrize(
+    "tcp_pin, why, name",
+    [(0, 0, ""), (1, 0, "ok"), (-1, 10, "connect")],
+    ids=["rdma", "pinned", "fell_back"],
+)
+def test_channel_info_reads_the_pin_reason_only_when_a_pin_was_asked(
+    monkeypatch, pair, tcp_pin, why, name
+) -> None:
+    """An endpoint that asked for no pin, every RDMA endpoint among them, never loads the pair
+    library, so a helper whose pair library this build refuses still opens RDMA followers. An
+    asked pin's reason is best-effort: its number when the pair library is refused."""
+    from tensorrt_llm._torch.pyexecutor import remote_wake
+
+    names = {0: b"ok", 10: b"connect"}
+    library = (
+        Mock(return_value=SimpleNamespace(pair_pin_why_name=names.__getitem__))
+        if pair == "loads"
+        else Mock(side_effect=OSError("the helper's pair library is refused"))
+    )
+    monkeypatch.setattr(remote_wake, "pair_library", library)
+
+    info = _channel_on(_InfoLib(tcp_pin, why)).info()
+
+    assert info["transport"] == ("tcp" if tcp_pin else "verbs")
+    assert info["tcp_pin"] == tcp_pin
+    if tcp_pin:
+        assert info["tcp_pin_why"] == (name if pair == "loads" else str(why))
+    else:
+        assert info["tcp_pin_why"] == "" and library.call_count == 0
+
+
 # ---------------------------------------------------------------------------
 # The leader's notices sealed ahead and sent in one wake group call.
 
