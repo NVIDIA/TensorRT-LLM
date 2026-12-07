@@ -270,34 +270,53 @@ def test_completion_bound_covers_a_prompt_longer_than_max_seq_len() -> None:
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "draft_tokens, required",
+    "draft_tokens, disabled, is_draft, required",
     [
         # 13 prompt + 1 output tokens fit 4 blocks, but the resize asks for 13 + 3 + 1 = 17.
-        ([1, 2, 3], 5),
-        # Speculation disabled or above the drafter's cutoff: the resize asks for 14 only.
-        ([], 4),
-        (None, 4),
+        ([1, 2, 3], False, False, 5),
+        # Above a drafter's cutoff a request carries no drafts, but it is widened to the
+        # configured 3 once concurrency falls, so it is charged that width.
+        ([], False, False, 5),
+        (None, False, False, 5),
+        # Speculation is off for this request for good: only the 14 tokens it needs.
+        ([], True, False, 4),
+        (None, True, False, 4),
+        # Carried drafts still count when speculation is off.
+        ([1, 2, 3], True, False, 5),
+        # A draft manager is never widened to the target's configured width.
+        ([], False, True, 4),
     ],
-    ids=["full_width", "no_drafts", "drafts_unset"],
+    ids=[
+        "full_width",
+        "no_drafts_above_cutoff",
+        "drafts_unset_above_cutoff",
+        "no_drafts_disabled",
+        "drafts_unset_disabled",
+        "carried_drafts_disabled",
+        "draft_manager",
+    ],
 )
-def test_gen_init_completion_covers_its_initial_resize(
-    draft_tokens: list[int] | None, required: int
+def test_gen_init_completion_covers_its_draft_width(
+    draft_tokens: list[int] | None, disabled: bool, is_draft: bool, required: int
 ) -> None:
-    """The draft and extra KV tokens the first resize allocates count, and nothing more.
+    """The draft width a request can reach and the extra KV tokens count, and nothing more.
 
-    Charging the configured draft width for a request that carries no drafts would
-    reject a request whose resize and completion both fit.
+    A request that may still speculate is charged the configured width, since its
+    generation resize will need it. One whose speculation is off for good is charged
+    only the drafts it carries, so a request whose resize and completion fit is admitted.
     """
     manager = _context_reservation_manager(available=100)
     manager._disagg_completion_capacity = 4
     manager._completion_dummy_ids = set()
     manager.max_total_draft_tokens = 3
     manager.num_extra_kv_tokens = 1
+    manager.is_draft = is_draft
     request = _first_chunk(
         is_context_only_request=False,
         prompt_len=13,
         max_new_tokens=1,
         py_draft_tokens=draft_tokens,
+        py_disable_speculative_decoding=disabled,
     )
     assert manager._completion_blocks_required(request) == required
     if required > 4:
@@ -560,14 +579,20 @@ def test_unexecuted_first_chunk_returns_its_bound(
 
 
 @pytest.mark.cpu_only
-def test_gen_init_resize_failure_frees_the_matched_prefix() -> None:
-    """Suspension cannot reclaim a matched prefix without a lower tier, so free it."""
-    manager = _context_reservation_manager(available=100)
+@pytest.mark.parametrize("reservable", [True, False], ids=["resize_fails", "bound_unavailable"])
+def test_gen_init_failure_drops_and_rewinds_the_matched_prefix(reservable: bool) -> None:
+    """Suspension cannot reclaim a matched prefix without a lower tier, so drop it.
+
+    Dropping also rewinds the cursor that matching settled on the freed prefix, so
+    a retry that matches less still starts as a first chunk.
+    """
+    manager = _context_reservation_manager(available=100 if reservable else 0)
     manager._disagg_completion_capacity = 100
     manager._completion_dummy_ids = set()
     manager._completion_waiter = None
     manager.prepare_context_cache = Mock(return_value=0)
     manager.free_resources = Mock()
+    manager.drop_context_allocation = Mock()
     kv_cache = Mock(num_blocks=0, capacity=0, resize=Mock(return_value=False))
     manager.kv_cache_map = {7: kv_cache}
     request = _first_chunk(
@@ -581,9 +606,15 @@ def test_gen_init_resize_failure_frees_the_matched_prefix() -> None:
 
     assert manager._prepare_disagg_gen_init_cache(request) is False
 
-    manager.free_resources.assert_called_once_with(request)
+    manager.drop_context_allocation.assert_called_once_with(request)
+    manager.free_resources.assert_not_called()
     kv_cache.suspend.assert_not_called()
     assert manager._disagg_completion_limits == {}
+    if reservable:
+        kv_cache.resize.assert_called_once()
+    else:
+        kv_cache.resize.assert_not_called()
+        assert manager._completion_waiter == 7
 
 
 def _attention_layer(sliding_window_size: int | None) -> AttentionLayerConfig:

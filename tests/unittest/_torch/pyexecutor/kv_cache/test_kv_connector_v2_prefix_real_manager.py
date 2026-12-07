@@ -1101,6 +1101,11 @@ def test_connector_prefill_admission_preserves_full_restore_under_pressure(
         assert connector.commits[-1] == (second.py_request_id, connector.num_matched, False)
         assert second.context_current_position == connector.num_matched
         slots = manager.get_page_indices_by_layer_group(second)
+        # Every group holds a page for each restored block, so the index check
+        # below cannot pass over an empty or truncated page list.
+        assert len(slots) == len(manager.impl.layer_grouping)
+        restored_blocks = connector.num_matched // TOKENS_PER_BLOCK
+        assert all(len(group) >= restored_blocks for group in slots)
         assert all(index != BAD_PAGE_INDEX for group in slots for index in group)
         manager.free_resources(second)
         assert schedule_reserving(manager, short, TOKENS_PER_BLOCK)

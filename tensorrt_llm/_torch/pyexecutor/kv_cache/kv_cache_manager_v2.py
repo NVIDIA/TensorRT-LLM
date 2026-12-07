@@ -8084,11 +8084,10 @@ class KVCacheManagerV2(BaseResourceManager):
         """Ledger blocks `req` needs to complete, excluding headroom and tail-copy extras.
 
         A generation request also needs its generation-init resize to fit: the
-        prompt plus the request's own draft tokens and the extra KV tokens, which a
+        prompt plus the request's draft width and the extra KV tokens, which a
         short output can exceed. Checking less would admit a request whose resize
-        can never succeed, so it would retry instead of being rejected. Only the
-        draft tokens the request carries count: with speculation disabled, or above
-        a drafter's concurrency cutoff, the resize allocates no draft slots.
+        can never succeed, so it would retry instead of being rejected. See
+        `_completion_draft_tokens` for the width charged.
         """
         prompt_len = self._completion_prompt_len(req)
         if req.is_context_only_request:
@@ -8096,11 +8095,25 @@ class KVCacheManagerV2(BaseResourceManager):
         else:
             end = max(
                 self._generation_completion_end(req, prompt_len),
-                prompt_len
-                + len(getattr(req, "py_draft_tokens", None) or ())
-                + self._kv_alloc_extra_tokens,
+                prompt_len + self._completion_draft_tokens(req) + self._kv_alloc_extra_tokens,
             )
         return ceil_div(end, self._ledger_tokens_per_block)
+
+    def _completion_draft_tokens(self, req: LlmRequest) -> int:
+        """Draft width a generation request can reach before it completes.
+
+        The drafts it carries always count. Unless speculation is off for it for
+        good, the configured width counts too: a request admitted above a
+        drafter's concurrency cutoff carries none, but `_prepare_draft_requests`
+        widens it to `max_total_draft_tokens` once concurrency falls, and its
+        generation resize then needs that width. `py_disable_speculative_decoding`
+        is never cleared once set, so a disabled request is charged only what it
+        carries. This is the policy `_effective_draft_len` sizes the first step with.
+        """
+        draft_len = len(getattr(req, "py_draft_tokens", None) or ())
+        if not self.is_draft and not getattr(req, "py_disable_speculative_decoding", False):
+            draft_len = max(draft_len, self.max_total_draft_tokens)
+        return draft_len
 
     def validate_completion_capacity(self, req: LlmRequest) -> None:
         """Reject an impossible completion before it can become a waiter.
@@ -8268,7 +8281,9 @@ class KVCacheManagerV2(BaseResourceManager):
             if not self._can_reserve_disagg_completion(req.py_request_id, limit):
                 # No transfer has started. Release a newly matched prefix too:
                 # suspension alone cannot reclaim uncommitted KV without a tier.
-                self.free_resources(req)
+                # Rewind with it: `_settle_context_cursor` moved the cursor and
+                # prepopulated length onto the prefix this frees.
+                self.drop_context_allocation(req)
                 self._completion_waiter = req.py_request_id
                 return False
         target = prompt_len + get_draft_token_length(req) + self._kv_alloc_extra_tokens
@@ -8279,8 +8294,8 @@ class KVCacheManagerV2(BaseResourceManager):
         if not success:
             if self._reserves_disagg_completion:
                 # As above: without a lower tier, suspension cannot reclaim the
-                # matched prefix, so free it before the request retries.
-                self.free_resources(req)
+                # matched prefix, so free it and rewind before the request retries.
+                self.drop_context_allocation(req)
             elif req.is_first_context_chunk:
                 kv_cache.suspend()
             return False
