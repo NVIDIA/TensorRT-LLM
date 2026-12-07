@@ -5,29 +5,47 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import math
 import struct
+import sys
 import types
 from collections.abc import AsyncIterator
 from datetime import timedelta
+from pathlib import Path
+from types import ModuleType
 
 import grpc
 import pytest
-from conftest import (
-    FakeAsyncLLM,
-    FakeLLM,
-    FakeOutput,
-    FakeRequestHandle,
-    FakeResult,
-    make_basic_request,
-    make_raw_tensor_dict,
-    run_async,
-)
 from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
-from tensorrt_llm.grpc.engine import EngineGrpcServer
+from tensorrt_llm.executor.grpc import EngineGrpcServer
+
+
+def _load_local_conftest() -> ModuleType:
+    name = "_trtllm_executor_grpc_conftest"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().with_name("conftest.py")
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_local_conftest = _load_local_conftest()
+FakeAsyncLLM = _local_conftest.FakeAsyncLLM
+FakeLLM = _local_conftest.FakeLLM
+FakeOutput = _local_conftest.FakeOutput
+FakeRequestHandle = _local_conftest.FakeRequestHandle
+FakeResult = _local_conftest.FakeResult
+make_basic_request = _local_conftest.make_basic_request
+make_raw_tensor_dict = _local_conftest.make_raw_tensor_dict
+run_async = _local_conftest.run_async
 
 # grpc.aio's CyGRPC poller thread (_poll_wrapper) outlives individual asyncio.run() loops.
 pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
@@ -2088,7 +2106,7 @@ def test_media_decode_ssrf_rejection_maps_to_invalid_argument_without_ip_echo(
     """media_io SSRF RuntimeError maps to ERROR_CODE_INVALID_ARGUMENT without echoing internal IP."""
 
     async def _run() -> None:
-        from tensorrt_llm.grpc.engine.session_servicer import (
+        from tensorrt_llm.executor.grpc.session_servicer import (
             _decode_media_items_for_llm,
             _MediaDecodeClientError,
         )
@@ -2157,8 +2175,8 @@ def test_build_engine_inputs_enc_dec_and_preprocessed_mm_for_real_base_llm(
     import dataclasses as _dc
     import sys
 
-    from tensorrt_llm.grpc.engine.request_mapper import MappedMultimodalInput, MappedRequest
-    from tensorrt_llm.grpc.engine.session_servicer import _build_engine_inputs
+    from tensorrt_llm.executor.grpc.request_mapper import MappedMultimodalInput, MappedRequest
+    from tensorrt_llm.executor.grpc.session_servicer import _build_engine_inputs
 
     @_dc.dataclass
     class _StubPreprocessedInputs:
@@ -2232,6 +2250,7 @@ def test_build_engine_inputs_enc_dec_and_preprocessed_mm_for_real_base_llm(
         cumsum_calls.append((list(prompt_ids), dict(payload)))
 
     stub_llm_mod = types.ModuleType("tensorrt_llm.llmapi.llm")
+    _StubBaseLLM.__module__ = "tensorrt_llm.llmapi.llm"
     stub_llm_mod.BaseLLM = _StubBaseLLM  # type: ignore[attr-defined]
     stub_llm_mod.PreprocessedInputs = _StubPreprocessedInputs  # type: ignore[attr-defined]
     stub_mm_mod = types.ModuleType("tensorrt_llm.inputs.multimodal")
@@ -2903,7 +2922,7 @@ def test_engine_dead_error_in_run_request_marks_engine_dead_and_bypasses_hard_ba
 
                 # Verify pop_next_server_message_bytes raw-bytes fast path also bypasses hard
                 # backpressure once is_engine_dead is True.
-                from tensorrt_llm.grpc.engine import session_servicer as ss
+                from tensorrt_llm.executor.grpc import session_servicer as ss
 
                 raw_sess = ss._SessionState(
                     server.session_servicer,
@@ -2975,7 +2994,7 @@ def test_corrupt_media_decode_errors_map_to_client_error(
     """Corrupt image/audio payloads and URL client errors map to _MediaDecodeClientError."""
 
     async def _run() -> None:
-        from tensorrt_llm.grpc.engine.session_servicer import (
+        from tensorrt_llm.executor.grpc.session_servicer import (
             _decode_media_items_for_llm,
             _MediaDecodeClientError,
         )
@@ -3136,7 +3155,7 @@ def test_session_accepted_overlays_live_loras_and_mapper_failure_does_not_mutate
 
                 # Force RequestMapper.map() to fail for a request carrying an on-demand LoRA path:
                 # LoraRegistry must NOT be mutated and no LoraSetChanged may be emitted.
-                from tensorrt_llm.grpc.engine.request_mapper import RequestMapper
+                from tensorrt_llm.executor.grpc.request_mapper import RequestMapper
 
                 orig_map = RequestMapper.map
 
@@ -3186,7 +3205,7 @@ def test_session_accepted_overlays_live_loras_and_mapper_failure_does_not_mutate
 
 def test_output_builder_spec_stats_timing_and_signed_handoff_regressions() -> None:
     """Cover R1-C071 (all-zero spec stats), R1-C073 (arrival_us==0 timing), R1-C074 (handoff max_tokens & topk)."""
-    from tensorrt_llm.grpc.engine._output_builder import (
+    from tensorrt_llm.executor.grpc._output_builder import (
         build_request_timing,
         build_signed_handoff,
         build_spec_stats,
@@ -3327,11 +3346,11 @@ def test_output_builder_spec_stats_timing_and_signed_handoff_regressions() -> No
 
     # 4) R1-C078: append_streaming_tensor_slice validates shapes/token_range and writes non-contiguous
     # slices at token_begin * bytes_per_token instead of corrupting offsets.
-    from tensorrt_llm.grpc.engine._output_builder import (
+    from tensorrt_llm.executor.grpc._output_builder import (
         StreamingTensorSegment,
         append_streaming_tensor_slice,
     )
-    from tensorrt_llm.grpc.engine.blob_store import BlobStore
+    from tensorrt_llm.executor.grpc.blob_store import BlobStore
 
     bs = BlobStore()
     segs: dict[tuple[int, int, int, str], StreamingTensorSegment] = {}
@@ -3418,7 +3437,7 @@ def test_output_builder_spec_stats_timing_and_signed_handoff_regressions() -> No
 
 def test_streaming_delta_avoids_full_token_copy_and_stop_prefilter() -> None:
     """Verify O-2: streaming only slices delta tokens and stop_sequence matching prefilters by tail."""
-    from tensorrt_llm.grpc.engine._output_builder import match_stop_sequence_index
+    from tensorrt_llm.executor.grpc._output_builder import match_stop_sequence_index
 
     # 1) Direct stop-sequence matcher tests (tail prefilter, multi-token, numpy-like ints, min index).
     class _IntLike:
@@ -3563,7 +3582,7 @@ def test_outbox_o1_row_count_slots_and_fast_path_batch_pop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify O-4: slots=True, O(1) outbox row/notice counters, and non-backlog direct batch pop."""
-    from tensorrt_llm.grpc.engine import session_servicer as ss
+    from tensorrt_llm.executor.grpc import session_servicer as ss
 
     # 1) _InflightRequest and _OutboxItem use __slots__ (no __dict__).
     assert not hasattr(ss._OutboxItem(kind="rows", payload=[]), "__dict__")
@@ -3685,7 +3704,7 @@ def test_raw_bytes_fast_path_parity_and_raw_stub_responses(
     """Verify O-5: raw-bytes ServerMessage encoding avoids Frame.FromString and works with raw stub."""
     import time as time_mod
 
-    from tensorrt_llm.grpc.engine import session_servicer as ss
+    from tensorrt_llm.executor.grpc import session_servicer as ss
 
     async def _run() -> None:
         llm = FakeLLM()
@@ -4153,8 +4172,8 @@ def test_preprocessed_mm_handles_released_on_generate_async_or_build_failure(
     import dataclasses as _dc
     import sys
 
-    from tensorrt_llm.grpc.engine import session_servicer as ss
-    from tensorrt_llm.grpc.engine.request_mapper import MappedMultimodalInput, MappedRequest
+    from tensorrt_llm.executor.grpc import session_servicer as ss
+    from tensorrt_llm.executor.grpc.request_mapper import MappedMultimodalInput, MappedRequest
 
     @_dc.dataclass
     class _StubPreprocessedInputs:
@@ -4231,6 +4250,7 @@ def test_preprocessed_mm_handles_released_on_generate_async_or_build_failure(
         pass
 
     stub_llm_mod = types.ModuleType("tensorrt_llm.llmapi.llm")
+    _StubBaseLLM.__module__ = "tensorrt_llm.llmapi.llm"
     stub_llm_mod.BaseLLM = _StubBaseLLM  # type: ignore[attr-defined]
     stub_llm_mod.PreprocessedInputs = _StubPreprocessedInputs  # type: ignore[attr-defined]
     stub_mm_mod = types.ModuleType("tensorrt_llm.inputs.multimodal")
@@ -4329,7 +4349,7 @@ def test_cancel_unstarted_run_request_task_emits_terminal_and_cleans_up_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Cancelling a newly spawned _run_request before its first step emits CANCELLED and cleans up."""
-    from tensorrt_llm.grpc.engine import session_servicer as ss
+    from tensorrt_llm.executor.grpc import session_servicer as ss
 
     async def _run() -> None:
         mrope_releases: list[object] = []
@@ -4619,7 +4639,7 @@ def test_context_only_finally_releases_handoff_on_suspended_cancel_and_post_hand
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """CONTEXT_ONLY releases fallback or observed KV handoffs in finally on cancel and encode error."""
-    import tensorrt_llm.grpc.engine.session_servicer as ss
+    import tensorrt_llm.executor.grpc.session_servicer as ss
 
     async def _run() -> None:
         released_calls: list[list[tuple[str, int]]] = []

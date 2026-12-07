@@ -18,7 +18,7 @@ from .control_servicer import ControlServiceServicer, LoraRegistry
 from .health import EngineHealthServicer, health_state_to_grpc_status
 from .native_server import NativeEngineTransport, is_native_available, load_native_module
 from .request_mapper import MappedRequest, RequestMapper, map_request
-from .server import EngineGrpcServer, launch_engine_grpc_server
+from .server import EngineGrpcServer
 from .session_servicer import SessionServiceServicer
 
 __all__ = [
@@ -41,7 +41,6 @@ __all__ = [
     "filter_capabilities_for_minor",
     "health_state_to_grpc_status",
     "is_native_available",
-    "launch_engine_grpc_server",
     "load_native_module",
     "map_request",
     "validate_request",

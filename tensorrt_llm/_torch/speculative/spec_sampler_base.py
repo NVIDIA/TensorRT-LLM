@@ -218,14 +218,20 @@ def one_model_sampling_rejection_reason(
         return UNSUPPORTED_MIN_LENGTH_MSG
     # Either form populates py_bad_words; the string form needs a tokenizer to
     # resolve, so test the raw fields rather than _get_bad_words().
-    has_bad_words = bool(sampling_params.bad or sampling_params.bad_token_ids)
+    has_bad_words = bool(
+        sampling_params.bad
+        or sampling_params.bad_token_ids
+        or sampling_params._explicit_bad_word_ids
+    )
     if has_bad_words or sampling_params.embedding_bias is not None:
         if logit_edits_unsupported is not None:
             return logit_edits_unsupported
         # The string form counts once it is tokenized; the executor-side check sees
         # every word either way.
         bad_words = [[token] for token in sampling_params.bad_token_ids or ()]
-        bad_words += sampling_params._bad_word_ids or []
+        if sampling_params.bad is not None:
+            bad_words += sampling_params._bad_word_ids or []
+        bad_words += sampling_params._explicit_bad_word_ids or []
         reason = logit_edits.rejection_reason(sampling_params.embedding_bias, bad_words)
         if reason is not None:
             return reason

@@ -6,29 +6,47 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import importlib.util
 import math
 import signal
 import sys
 import threading
 import time
 from collections.abc import AsyncIterator
+from pathlib import Path
+from types import ModuleType
 
 import grpc
 import pytest
-from conftest import FakeLLM, FakeOutput, FakeRequestHandle, FakeResult
 from google.protobuf.message import Message as ProtoMessage
 from grpc_health.v1 import health_pb2, health_pb2_grpc
 
+from tensorrt_llm.commands.serve_cli._engine_grpc import launch_engine_grpc_server
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
-from tensorrt_llm.grpc.engine import (
-    EngineGrpcServer,
-    NativeEngineTransport,
-    is_native_available,
-    launch_engine_grpc_server,
-)
-from tensorrt_llm.grpc.engine.blob_store import BlobServiceServicer, BlobStore
-from tensorrt_llm.grpc.engine.session_servicer import _SessionState
+from tensorrt_llm.executor.grpc import EngineGrpcServer, NativeEngineTransport, is_native_available
+from tensorrt_llm.executor.grpc.blob_store import BlobServiceServicer, BlobStore
+from tensorrt_llm.executor.grpc.session_servicer import _SessionState
+
+
+def _load_local_conftest() -> ModuleType:
+    name = "_trtllm_executor_grpc_conftest"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().with_name("conftest.py")
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_local_conftest = _load_local_conftest()
+FakeLLM = _local_conftest.FakeLLM
+FakeOutput = _local_conftest.FakeOutput
+FakeRequestHandle = _local_conftest.FakeRequestHandle
+FakeResult = _local_conftest.FakeResult
 
 # grpc.aio's CyGRPC poller thread (_poll_wrapper) outlives individual asyncio.run() loops.
 pytestmark = [
@@ -441,7 +459,7 @@ def _make_stub_transport(
 ) -> tuple[NativeEngineTransport, _FakeNativeMod]:
     fake_mod = _FakeNativeMod()
     monkeypatch.setattr(
-        "tensorrt_llm.grpc.engine.native_server.load_native_module",
+        "tensorrt_llm.executor.grpc.native_server.load_native_module",
         lambda: fake_mod,
     )
 
@@ -1545,7 +1563,7 @@ def test_native_bridge_closes_generators_on_break_and_reports_cancelled_server_s
         await asyncio.wait_for(entry[2], timeout=2.0)
         assert session_finally_ran is True
 
-        from tensorrt_llm.grpc.engine.native_server import _NativeServicerContext
+        from tensorrt_llm.executor.grpc.native_server import _NativeServicerContext
 
         fake_mod.send_server_stream = lambda *_a: False  # type: ignore[method-assign]
         await transport._run_server_stream(
@@ -1628,7 +1646,7 @@ def test_native_cpp_health_sticky_dead_draining_checks_and_parse_cpu_list_edges(
 @_requires_native
 def test_native_cpp_concurrent_stop_safe() -> None:
     """Concurrent NativeEngineGrpcServer.stop() calls wait for Shutdown/Wait instead of racing teardown."""
-    from tensorrt_llm.grpc.engine.native_server import load_native_module
+    from tensorrt_llm.executor.grpc.native_server import load_native_module
 
     mod = load_native_module()
     assert mod is not None
@@ -1987,11 +2005,11 @@ def test_health_check_bounded_timeout_and_non_blocking_sync_native_health_state(
     async def _run() -> None:
         fake_mod = _FakeNativeMod()
         monkeypatch.setattr(
-            "tensorrt_llm.grpc.engine.native_server.load_native_module",
+            "tensorrt_llm.executor.grpc.native_server.load_native_module",
             lambda: fake_mod,
         )
-        monkeypatch.setattr("tensorrt_llm.grpc.engine.server.is_native_available", lambda: True)
-        monkeypatch.setattr("tensorrt_llm.grpc.engine.server._HEALTH_CHECK_TIMEOUT_SECONDS", 0.08)
+        monkeypatch.setattr("tensorrt_llm.executor.grpc.server.is_native_available", lambda: True)
+        monkeypatch.setattr("tensorrt_llm.executor.grpc.server._HEALTH_CHECK_TIMEOUT_SECONDS", 0.08)
 
         probe_release = threading.Event()
         probe_entered = threading.Event()
@@ -2112,7 +2130,9 @@ def test_launch_engine_grpc_server_signal_during_sync_init_and_running_restores_
             events_a.append("server_stop")
 
     monkeypatch.setattr(sys.modules["tensorrt_llm"], "LLM", _InterruptingInitLLM, raising=False)
-    monkeypatch.setattr("tensorrt_llm.grpc.engine.server.EngineGrpcServer", _NeverStartedServer)
+    monkeypatch.setattr(
+        "tensorrt_llm.commands.serve_cli._engine_grpc.EngineGrpcServer", _NeverStartedServer
+    )
     monkeypatch.setenv("TRTLLM_SERVER_DISABLE_GC", "1")
     gc.enable()
 
@@ -2154,7 +2174,9 @@ def test_launch_engine_grpc_server_signal_during_sync_init_and_running_restores_
             events_b.append("server_stop")
 
     monkeypatch.setattr(sys.modules["tensorrt_llm"], "LLM", _NormalInitLLM, raising=False)
-    monkeypatch.setattr("tensorrt_llm.grpc.engine.server.EngineGrpcServer", _SignalOnStartServer)
+    monkeypatch.setattr(
+        "tensorrt_llm.commands.serve_cli._engine_grpc.EngineGrpcServer", _SignalOnStartServer
+    )
     monkeypatch.setenv("TRTLLM_SERVER_DISABLE_GC", "1")
     gc.enable()
 
@@ -2194,7 +2216,7 @@ def _encode_len_delim(field_num: int, body: bytes) -> bytes:
 @_requires_native
 def test_native_cpp_peek_client_consumed_frame_seq_wire_all_variants_and_malformed() -> None:
     """Zero-allocation wire peeker matches protobuf across all ClientMessage payloads and bad bytes."""
-    from tensorrt_llm.grpc.engine.native_server import load_native_module
+    from tensorrt_llm.executor.grpc.native_server import load_native_module
 
     mod = load_native_module()
     assert mod is not None
@@ -2562,7 +2584,7 @@ def test_native_cpp_coalesce_backpressure_hard_limit_and_zero_leaked_encoding_by
 @_requires_native
 def test_native_cpp_coalesce_in_row_pure_decode_folding_and_sparse_indices() -> None:
     """In-row folding merges pure-decode rows while keeping extra/logprobs/replace_from/FIRST_ROW intact."""
-    from tensorrt_llm.grpc.engine.native_server import load_native_module
+    from tensorrt_llm.executor.grpc.native_server import load_native_module
 
     mod = load_native_module()
     assert mod is not None
@@ -2985,7 +3007,7 @@ def test_native_cpp_multi_session_concurrent_send_and_drain() -> None:
 @_requires_native
 def test_native_cpp_coalesce_preserves_request_done_ordering_and_unknown_row_flags() -> None:
     """CoalesceFrameInto never reorders REQUEST_DONE ahead of sibling rows and preserves unknown flags."""
-    from tensorrt_llm.grpc.engine.native_server import load_native_module
+    from tensorrt_llm.executor.grpc.native_server import load_native_module
 
     mod = load_native_module()
     assert mod is not None

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import signal
 import sys
@@ -12,16 +13,37 @@ import threading
 import time
 import types
 from pathlib import Path
+from types import ModuleType
 
 import grpc
 import pytest
-from conftest import FakeAsyncLLM, FakeLLM, FakeRequestHandle, FakeResult, run_async
 from grpc_health.v1 import health_pb2, health_pb2_grpc
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs
-from tensorrt_llm.grpc.engine import EngineGrpcServer
-from tensorrt_llm.grpc.engine.control_servicer import _convert_iteration_stat, _convert_kv_event
+from tensorrt_llm.executor.grpc import EngineGrpcServer
+from tensorrt_llm.executor.grpc.control_servicer import _convert_iteration_stat, _convert_kv_event
+
+
+def _load_local_conftest() -> ModuleType:
+    name = "_trtllm_executor_grpc_conftest"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().with_name("conftest.py")
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_local_conftest = _load_local_conftest()
+FakeAsyncLLM = _local_conftest.FakeAsyncLLM
+FakeLLM = _local_conftest.FakeLLM
+FakeRequestHandle = _local_conftest.FakeRequestHandle
+FakeResult = _local_conftest.FakeResult
+run_async = _local_conftest.run_async
 
 # grpc.aio's CyGRPC poller thread (_poll_wrapper) outlives individual asyncio.run() loops.
 pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
@@ -832,7 +854,7 @@ def test_admin_default_disabled_and_start_profile_output_dir_allowlist(
 
 def test_enable_shm_defaults_by_loopback_and_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
     """enable_shm defaults True on loopback, False on non-loopback, with env and explicit override."""
-    from tensorrt_llm.grpc.engine.server import _is_loopback_host
+    from tensorrt_llm.executor.grpc.server import _is_loopback_host
 
     assert _is_loopback_host("127.0.0.1") is True
     assert _is_loopback_host("127.0.1.1") is True
@@ -1844,7 +1866,7 @@ def test_engine_health_monitor_timeout_single_flight_and_cached_sync(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """EngineGrpcServer._check_engine_health times out wedged checks, avoids overlap, and caches _last_engine_ok."""
-    import tensorrt_llm.grpc.engine.server as server_mod
+    import tensorrt_llm.executor.grpc.server as server_mod
 
     async def _run() -> None:
         release_evt = threading.Event()
@@ -1899,7 +1921,7 @@ def test_launch_engine_grpc_server_sigterm_during_model_init_cancels_cleanly(
 ) -> None:
     """launch_engine_grpc_server observes SIGTERM during synchronous PyTorchLLM init and shuts down cleanly."""
     import tensorrt_llm
-    from tensorrt_llm.grpc.engine.server import launch_engine_grpc_server
+    from tensorrt_llm.commands.serve_cli._engine_grpc import launch_engine_grpc_server
 
     shutdown_called = False
     start_called = False
@@ -1939,8 +1961,8 @@ def test_lazy_iteration_stats_conversion_and_http2_server_options(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify O-4 lazy IterationStats conversion and O-6 HTTP/2 server options."""
-    from tensorrt_llm.grpc.engine import control_servicer as cs
-    from tensorrt_llm.grpc.engine.server import _SERVER_OPTIONS
+    from tensorrt_llm.executor.grpc import control_servicer as cs
+    from tensorrt_llm.executor.grpc.server import _SERVER_OPTIONS
 
     # Verify O-6 HTTP/2 options align with native C++ EngineGrpcServer.
     opts = dict(_SERVER_OPTIONS)

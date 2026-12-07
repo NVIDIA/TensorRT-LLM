@@ -6,27 +6,47 @@ from __future__ import annotations
 
 import enum
 import importlib
+import importlib.util
 import json
 import logging
 import sys
 import types
 from pathlib import Path
+from types import ModuleType
 
 import pytest
-from conftest import FakeLLM, make_basic_request, run_async
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec
-from tensorrt_llm.grpc.engine.blob_store import BlobStore
-from tensorrt_llm.grpc.engine.capabilities import (
+from tensorrt_llm.executor.grpc.blob_store import BlobStore
+from tensorrt_llm.executor.grpc.capabilities import (
     CapabilitiesBuilder,
     build_capabilities,
     build_session_limits,
     filter_capabilities_for_minor,
     validate_request,
 )
-from tensorrt_llm.grpc.engine.control_servicer import LoraRegistry
-from tensorrt_llm.grpc.engine.request_mapper import map_request
+from tensorrt_llm.executor.grpc.control_servicer import LoraRegistry
+from tensorrt_llm.executor.grpc.request_mapper import map_request
+
+
+def _load_local_conftest() -> ModuleType:
+    name = "_trtllm_executor_grpc_conftest"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().with_name("conftest.py")
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_local_conftest = _load_local_conftest()
+FakeLLM = _local_conftest.FakeLLM
+make_basic_request = _local_conftest.make_basic_request
+run_async = _local_conftest.run_async
 
 pytestmark = pytest.mark.cpu_only
 
@@ -726,8 +746,8 @@ def test_security_and_correctness_validation_gates(tmp_path: Path) -> None:
 
 def test_multimodal_mode_isolation_and_engine_url_scheme_rejection() -> None:
     """PREPROCESSED rejects mm.media, MEDIA rejects preprocessed fields, and engine rejects non-http(s) URLs."""
-    from tensorrt_llm.grpc.engine.request_mapper import MappedMultimodalInput
-    from tensorrt_llm.grpc.engine.session_servicer import _decode_media_items_for_llm
+    from tensorrt_llm.executor.grpc.request_mapper import MappedMultimodalInput
+    from tensorrt_llm.executor.grpc.session_servicer import _decode_media_items_for_llm
 
     llm = FakeLLM(modalities=("image", "video"))
     caps = CapabilitiesBuilder(llm, model_name="m-mm").build()
@@ -905,11 +925,24 @@ def test_multi_token_stop_and_bad_words_produce_native_sampling_params(
     assert isinstance(sp, real_sp_cls)
     assert sp.stop is None
     assert sp.bad is None
+    assert sp._stop_word_ids is None
+    assert sp._bad_word_ids is None
+    assert sp._explicit_stop_word_ids == [[10, 11], [12, 13, 14]]
+    assert sp._explicit_bad_word_ids == [[21, 22]]
     assert sp._get_stop_words() == [[9], [10, 11], [12, 13, 14]]
     assert sp._get_bad_words() == [[20], [21, 22]]
 
+    # Stale string caches must not leak when stop/bad are cleared back to None.
+    sp_reuse = real_sp_cls(stop="END", bad="BAD")
+    sp_reuse._stop_word_ids = [[99, 100]]
+    sp_reuse._bad_word_ids = [[77, 78]]
+    sp_reuse.stop = None
+    sp_reuse.bad = None
+    assert sp_reuse._get_stop_words() == []
+    assert sp_reuse._get_bad_words() == []
+
     # Genuine validation error in SamplingParams must propagate instead of silently falling back.
-    from tensorrt_llm.grpc.engine.request_mapper import _try_make_native_sampling_params
+    from tensorrt_llm.executor.grpc.request_mapper import _try_make_native_sampling_params
 
     with pytest.raises(ValueError, match="temperature"):
         _try_make_native_sampling_params(max_tokens=8, temperature=-1.0)
@@ -1014,7 +1047,8 @@ def test_ignore_eos_with_stop_sequences_preserves_stop_words_and_pad_id() -> Non
     assert mapped.sampling_params.pad_id == 2
     assert mapped.sampling_params.ignore_eos is False
     assert mapped.sampling_params.stop_token_ids == [9]
-    assert mapped.sampling_params._stop_word_ids == [[10, 11]]
+    assert mapped.sampling_params._explicit_stop_word_ids == [[10, 11]]
+    assert mapped.sampling_params._stop_word_ids is None
 
     # Case 2: ignore_eos=True WITHOUT stop.sequences keeps end_id and ignore_eos=True.
     req_only_ignore = make_basic_request(
@@ -1114,7 +1148,7 @@ def test_default_admin_capabilities_all_false_and_time_breakdown_gated() -> None
     assert err.field == "output.metrics.time_breakdown"
 
     # video.fps in CAP-20 mm.io is F64 so both float (2.0 / 0.5) and int (2) fps pass.
-    from tensorrt_llm.grpc.engine.capabilities import _DEFAULT_MM_IO_KEYS
+    from tensorrt_llm.executor.grpc.capabilities import _DEFAULT_MM_IO_KEYS
 
     mm_io_kinds = {key: kind for _mod, key, kind in _DEFAULT_MM_IO_KEYS}
     assert mm_io_kinds["video.fps"] == pb.common_pb2.TYPED_VALUE_KIND_F64
@@ -1168,7 +1202,7 @@ def test_timedelta_to_us_float_seconds_precision() -> None:
     """_timedelta_to_us converts float seconds to exact microseconds without truncating to int seconds."""
     from datetime import timedelta
 
-    from tensorrt_llm.grpc.engine._output_builder import _timedelta_to_us
+    from tensorrt_llm.executor.grpc._output_builder import _timedelta_to_us
 
     assert _timedelta_to_us(0.00125) == 1250
     assert _timedelta_to_us(1.5) == 1_500_000
@@ -2054,7 +2088,7 @@ def test_request_mapper_r1_fixes_disagg_kv_hints_logits_proc_cuda_ipc_and_output
     assert mapped_batched.sampling_params.apply_batched_logits_processor is True
 
     # 5) CUDA IPC zero-copy short-circuits before BlobStore.resolve_tensor_ref_bytes.
-    import tensorrt_llm.grpc.engine.request_mapper as rm_mod
+    import tensorrt_llm.executor.grpc.request_mapper as rm_mod
 
     sentinel_gpu_tensor = object()
     ipc_calls: list[int] = []
@@ -2840,8 +2874,8 @@ def test_disagg_first_gen_logprobs_simple_format_and_topk_ranks() -> None:
 
 def test_disagg_first_gen_logprobs_unranked_single_entry_and_output_builder_roundtrip() -> None:
     """Unranked single-entry handoff keeps rank=None and omits synthetic 1-entry topk."""
-    from tensorrt_llm.grpc.engine._output_builder import build_signed_handoff
-    from tensorrt_llm.grpc.engine.request_mapper import _decode_first_gen_logprobs
+    from tensorrt_llm.executor.grpc._output_builder import build_signed_handoff
+    from tensorrt_llm.executor.grpc.request_mapper import _decode_first_gen_logprobs
 
     def _lp_rank(val: object) -> tuple[float, int | None]:
         if isinstance(val, dict):
@@ -2961,7 +2995,7 @@ def test_disagg_first_gen_logprobs_unranked_single_entry_and_output_builder_roun
 def test_prompt_tail_request_trim_blocker_blocks_pretokenized_bad_word_ids(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """request_trim_blocker blocks trimming when only _bad_word_ids is populated."""
+    """request_trim_blocker blocks trimming for explicit token sequences, not stale string caches."""
     real_sp_cls = _import_real_sampling_params(monkeypatch)
     # Import prompt_tail cleanly even on CPU runners without compiled bindings.
     if "tensorrt_llm.disaggregated_params" not in sys.modules:
@@ -2981,7 +3015,7 @@ def test_prompt_tail_request_trim_blocker_blocks_pretokenized_bad_word_ids(
     prompt_tail_mod = importlib.import_module("tensorrt_llm.executor.prompt_tail")
 
     sp = real_sp_cls()
-    sp._bad_word_ids = [[1, 2]]
+    sp._explicit_bad_word_ids = [[1, 2]]
     assert sp.bad is None
     assert sp.bad_token_ids is None
 
@@ -3001,6 +3035,18 @@ def test_prompt_tail_request_trim_blocker_blocks_pretokenized_bad_word_ids(
     blocker = prompt_tail_mod.request_trim_blocker(req, tail=8)
     assert blocker is not None
     assert "bad" in blocker.lower()
+
+    # Stale string-derived _bad_word_ids after clearing bad=None must NOT block trimming.
+    sp_cleared = real_sp_cls()
+    sp_cleared._bad_word_ids = [[1, 2]]
+    assert sp_cleared.bad is None
+    req_cleared = types.SimpleNamespace(
+        disaggregated_params=req.disaggregated_params,
+        multimodal_params=None,
+        encoder_input_token_ids=None,
+        sampling_params=sp_cleared,
+    )
+    assert prompt_tail_mod.request_trim_blocker(req_cleared, tail=8) is None
 
 
 def test_streaming_beam_generation_logits_rejected() -> None:

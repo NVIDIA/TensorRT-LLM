@@ -418,19 +418,11 @@ def _resolve_kv_cache_hash_algo(raw_algo: object) -> str:
     return algo
 
 
-def _is_engine_tracing_active(args: object) -> bool:
+def _is_engine_tracing_active(args: object, *, tracing_enabled: bool | None = None) -> bool:
     """Return whether OpenTelemetry engine span emission is enabled."""
-    if bool(getattr(args, "otlp_traces_endpoint", None)):
-        return True
-    try:
-        from tensorrt_llm.llmapi import tracing as _tracing
-
-        is_enabled = getattr(_tracing, "is_tracing_enabled", None)
-        if callable(is_enabled):
-            return bool(is_enabled())
-    except Exception:
-        pass
-    return False
+    if tracing_enabled is not None:
+        return bool(tracing_enabled)
+    return bool(getattr(args, "otlp_traces_endpoint", None))
 
 
 def _is_valid_token_id(tid: int, vocab_size: int) -> bool:
@@ -642,6 +634,7 @@ class CapabilitiesBuilder:
         enable_cuda_ipc: bool = False,
         admin_capabilities: Mapping[str, bool] | None = None,
         server_role: object | None = None,
+        tracing_enabled: bool | None = None,
     ) -> None:
         self._llm = llm
         self._model_name = model_name
@@ -659,6 +652,7 @@ class CapabilitiesBuilder:
         self._enable_cuda_ipc = enable_cuda_ipc
         self._admin_capabilities = dict(admin_capabilities) if admin_capabilities else {}
         self._server_role = server_role
+        self._tracing_enabled = tracing_enabled
 
     def build(self) -> ProtoMessage:
         llm = self._llm
@@ -1422,7 +1416,7 @@ class CapabilitiesBuilder:
 
         # CAP-18 TraceCapabilities
         cap_trace = pb.capabilities_pb2.TraceCapabilities(
-            engine_spans=_is_engine_tracing_active(args),
+            engine_spans=_is_engine_tracing_active(args, tracing_enabled=self._tracing_enabled),
         )
 
         # CAP-19 AdminCapabilities (explicit opt-in only; default ALL False).

@@ -29,6 +29,7 @@ import math
 import os
 import secrets
 import struct
+import sys
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -370,15 +371,25 @@ def _is_lora_conflict_error(exc: BaseException) -> bool:
 
 
 def _is_real_base_llm(llm: object) -> bool:
-    """Return True when ``llm`` is a real ``BaseLLM`` (or exposes ``BaseLLM._preprocess``)."""
-    try:
-        from tensorrt_llm.llmapi.llm import BaseLLM
-
-        if isinstance(llm, BaseLLM):
-            return True
-    except (ImportError, ModuleNotFoundError):
-        pass
+    """Return True when ``llm`` exposes the ``BaseLLM`` preprocessing interface."""
     return callable(getattr(llm, "_preprocess", None))
+
+
+def _resolve_preprocessed_inputs_factory(
+    llm: object,
+    explicit_factory: Callable[..., object] | None = None,
+) -> Callable[..., object] | None:
+    """Resolve a ``PreprocessedInputs`` constructor without importing ``tensorrt_llm.llmapi``."""
+    if explicit_factory is not None:
+        return explicit_factory
+    for cls in type(llm).__mro__:
+        mod = sys.modules.get(cls.__module__)
+        if mod is None:
+            continue
+        factory = getattr(mod, "PreprocessedInputs", None)
+        if callable(factory):
+            return factory
+    return None
 
 
 def _resolve_generate_async_accepted_params(llm: object) -> frozenset[str] | None:
@@ -828,6 +839,7 @@ def _build_engine_inputs(
     decoded_media: tuple[dict[str, list[object]], dict[str, list[object]], list[dict[str, object]]]
     | None = None,
     llm: object | None = None,
+    preprocessed_inputs_factory: Callable[..., object] | None = None,
 ) -> object:
     """Build ``PreprocessedInputs`` (for real ``BaseLLM`` enc-dec/preprocessed MM) or ``TokensPrompt`` dict."""
     mm = mapped.multimodal_input
@@ -835,7 +847,14 @@ def _build_engine_inputs(
     use_real_base_llm = llm is not None and _is_real_base_llm(llm)
 
     if use_real_base_llm and (mapped.encoder_input_tokens is not None or is_preprocessed_mm):
-        from tensorrt_llm.llmapi.llm import PreprocessedInputs
+        assert llm is not None
+        preprocessed_cls = _resolve_preprocessed_inputs_factory(llm, preprocessed_inputs_factory)
+        if preprocessed_cls is None:
+            raise RuntimeError(
+                "PreprocessedInputs factory is required to submit preprocessed multimodal or "
+                "encoder-decoder inputs to a BaseLLM instance; pass preprocessed_inputs_factory "
+                "to EngineGrpcServer / SessionServiceServicer."
+            )
 
         mm_params = None
         if is_preprocessed_mm:
@@ -854,7 +873,7 @@ def _build_engine_inputs(
                     disaggregated_params=mapped.disaggregated_params,
                 )
                 try:
-                    return PreprocessedInputs(
+                    return preprocessed_cls(
                         prompt_token_ids=list(prep.prompt_token_ids),
                         multimodal_params=prep.multimodal_params,
                         encoder_input_token_ids=list(mapped.encoder_input_tokens),
@@ -885,7 +904,7 @@ def _build_engine_inputs(
                     }
                 )
         try:
-            return PreprocessedInputs(
+            return preprocessed_cls(
                 prompt_token_ids=list(mapped.prompt_tokens),
                 multimodal_params=mm_params,
                 encoder_input_token_ids=(
@@ -1487,6 +1506,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         on_counters_changed: Callable[[], None] | None = None,
         allowed_kv_offload_dir: str | None = None,
         allowed_lora_dir: str | None = None,
+        preprocessed_inputs_factory: Callable[..., object] | None = None,
     ) -> None:
         self._llm = llm
         self._capabilities = capabilities
@@ -1498,6 +1518,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         self._on_counters_changed = on_counters_changed
         self._allowed_kv_offload_dir = _normalize_optional_dir(allowed_kv_offload_dir)
         self._allowed_lora_dir = _normalize_optional_dir(allowed_lora_dir)
+        self._preprocessed_inputs_factory = preprocessed_inputs_factory
 
         self._next_engine_req_id = 1
         self._iter_counter = 0
@@ -1819,7 +1840,12 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         | None = None,
     ) -> object:
         """Invoke ``llm.generate_async`` adapting to real TRT-LLM or FakeLLM signatures."""
-        inputs = _build_engine_inputs(mapped, decoded_media=decoded_media, llm=self._llm)
+        inputs = _build_engine_inputs(
+            mapped,
+            decoded_media=decoded_media,
+            llm=self._llm,
+            preprocessed_inputs_factory=self._preprocessed_inputs_factory,
+        )
         try:
             kwargs: dict[str, object] = {
                 "sampling_params": mapped.sampling_params,

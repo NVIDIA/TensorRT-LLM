@@ -150,6 +150,8 @@ class MappedSamplingParams:
     bad: list[str] | None = None
     _stop_word_ids: list[list[int]] | None = None
     _bad_word_ids: list[list[int]] | None = None
+    _explicit_stop_word_ids: list[list[int]] | None = None
+    _explicit_bad_word_ids: list[list[int]] | None = None
     stop_token_ids: list[int] | None = None
     bad_token_ids: list[int] | None = None
     _request_provided_fields: frozenset[str] | None = None
@@ -307,8 +309,8 @@ def _try_make_native_sampling_params(**kwargs: object) -> object:
         return MappedSamplingParams(**kwargs)  # type: ignore[arg-type]
 
     native_kw = dict(kwargs)
-    stop_seqs = native_kw.pop("_stop_word_ids", None)
-    bad_seqs = native_kw.pop("_bad_word_ids", None)
+    stop_seqs = native_kw.pop("_explicit_stop_word_ids", None)
+    bad_seqs = native_kw.pop("_explicit_bad_word_ids", None)
     native_kw.pop("logit_bias_sparse", None)
     native_kw.pop("registered_logits_processors", None)
     mode_str = native_kw.get("logprobs_mode", "raw")
@@ -317,9 +319,9 @@ def _try_make_native_sampling_params(**kwargs: object) -> object:
     )
     sp = SamplingParams(**native_kw)  # type: ignore[arg-type]
     if stop_seqs:
-        sp._stop_word_ids = stop_seqs  # type: ignore[assignment]
+        sp._explicit_stop_word_ids = stop_seqs  # type: ignore[assignment]
     if bad_seqs:
-        sp._bad_word_ids = bad_seqs  # type: ignore[assignment]
+        sp._explicit_bad_word_ids = bad_seqs  # type: ignore[assignment]
     return sp
 
 
@@ -1177,14 +1179,14 @@ class RequestMapper:
             if single_stops:
                 sp_kwargs["stop_token_ids"] = single_stops
             if multi_stops:
-                sp_kwargs["_stop_word_ids"] = multi_stops
+                sp_kwargs["_explicit_stop_word_ids"] = multi_stops
         if bad_sequences:
             single_bads = [s[0] for s in bad_sequences if len(s) == 1]
             multi_bads = [s for s in bad_sequences if len(s) > 1]
             if single_bads:
                 sp_kwargs["bad_token_ids"] = single_bads
             if multi_bads:
-                sp_kwargs["_bad_word_ids"] = multi_bads
+                sp_kwargs["_explicit_bad_word_ids"] = multi_bads
 
         num_sequences = 1
         beam_width = 1

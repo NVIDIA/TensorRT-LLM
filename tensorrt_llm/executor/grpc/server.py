@@ -1,20 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""EngineGrpcServer (grpc.aio / native C++) and launch_engine_grpc_server entry point for trtllm.engine.v1 (v1.1)."""
+"""EngineGrpcServer (grpc.aio / native C++) for trtllm.engine.v1 (v1.1)."""
 
 from __future__ import annotations
 
 import asyncio
-import gc
 import ipaddress
 import logging
 import os
-import signal
-import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from types import FrameType
 
 import grpc
 from google.protobuf.message import Message as ProtoMessage
@@ -178,6 +174,8 @@ class EngineGrpcServer:
         allowed_lora_dir: str | None = None,
         server_impl: str | None = None,
         grpc_core_affinity: str | None = None,
+        tracing_enabled: bool | None = None,
+        preprocessed_inputs_factory: Callable[..., object] | None = None,
     ) -> None:
         self.host = host
         self.port = int(port)
@@ -302,6 +300,7 @@ class EngineGrpcServer:
             enable_cuda_ipc=enable_cuda_ipc,
             admin_capabilities=effective_admin_caps,
             server_role=server_role,
+            tracing_enabled=tracing_enabled,
         ).build()
 
         # Servicers
@@ -320,6 +319,7 @@ class EngineGrpcServer:
             on_counters_changed=self._sync_native_load_counters,
             allowed_kv_offload_dir=self._allowed_kv_offload_dir,
             allowed_lora_dir=self._allowed_lora_dir,
+            preprocessed_inputs_factory=preprocessed_inputs_factory,
         )
         self._control = ControlServiceServicer(
             llm,
@@ -665,122 +665,6 @@ class EngineGrpcServer:
             await self._server.wait_for_termination()
 
 
-def launch_engine_grpc_server(
-    host: str,
-    port: int,
-    llm_args: dict[str, object],
-    served_model_name: str | None = None,
-    *,
-    instance_id: str | None = None,
-    limits_overrides: Mapping[str, int] | None = None,
-    server_role: object | None = None,
-    enable_shm: bool | None = None,
-    admin_capabilities: Mapping[str, bool] | None = None,
-    allowed_kv_offload_dir: str | None = None,
-    allowed_profile_dir: str | None = None,
-    allowed_lora_dir: str | None = None,
-) -> None:
-    """Blocking entry point for ``trtllm-serve ... --grpc --grpc-protocol engine``.
-
-    Constructs the TRT-LLM ``LLM`` instance from ``llm_args``, starts
-    :class:`EngineGrpcServer`, handles SIGTERM/SIGINT cleanly, and shuts down.
-    """
-    try:
-        from tensorrt_llm.grpc._protobuf import _warn_if_python_protobuf
-
-        _warn_if_python_protobuf()
-    except Exception:
-        pass
-
-    async def _serve() -> None:
-        from tensorrt_llm import LLM as PyTorchLLM
-
-        args_copy = dict(llm_args)
-        args_copy.pop("build_config", None)
-        model = served_model_name or str(args_copy.get("model", ""))
-
-        stop_event = asyncio.Event()
-        startup_cancelled = threading.Event()
-        loop = asyncio.get_running_loop()
-
-        def _on_signal(_signum: int, _frame: FrameType | None) -> None:
-            # A Python signal handler observes SIGTERM/SIGINT even while synchronous
-            # model initialization is running on the main thread; loop.call_soon_threadsafe
-            # ensures an idle stop_event.wait() wakes immediately.
-            startup_cancelled.set()
-            try:
-                loop.call_soon_threadsafe(stop_event.set)
-            except RuntimeError:
-                pass
-
-        previous_handlers: dict[
-            signal.Signals, Callable[[int, FrameType | None], object] | int | None
-        ] = {}
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            try:
-                previous_handlers[sig] = signal.signal(sig, _on_signal)
-            except ValueError:
-                pass
-
-        llm = None
-        server = None
-        gc_disabled = False
-        try:
-            if startup_cancelled.is_set() or stop_event.is_set():
-                return
-            llm = PyTorchLLM(**args_copy)  # type: ignore[arg-type]
-            if startup_cancelled.is_set() or stop_event.is_set():
-                return
-            server = EngineGrpcServer(
-                host=host,
-                port=port,
-                llm=llm,
-                model=model,
-                instance_id=instance_id,
-                limits_overrides=limits_overrides,
-                server_role=server_role,
-                enable_shm=enable_shm,
-                admin_capabilities=admin_capabilities,
-                allowed_kv_offload_dir=allowed_kv_offload_dir,
-                allowed_profile_dir=allowed_profile_dir,
-                allowed_lora_dir=allowed_lora_dir,
-            )
-            if startup_cancelled.is_set() or stop_event.is_set():
-                return
-            if os.getenv("TRTLLM_SERVER_DISABLE_GC", "0") == "1" and gc.isenabled():
-                gc.disable()
-                gc_disabled = True
-            await server.start()
-            await stop_event.wait()
-        finally:
-            startup_cancelled.set()
-            try:
-                if server is not None:
-                    await server.stop()
-            finally:
-                try:
-                    if llm is not None:
-                        shutdown = getattr(llm, "shutdown", None)
-                        if callable(shutdown):
-                            await asyncio.to_thread(shutdown)
-                finally:
-                    if gc_disabled:
-                        gc.enable()
-                    for sig, previous in previous_handlers.items():
-                        try:
-                            signal.signal(sig, previous)
-                        except (TypeError, ValueError):
-                            pass
-
-    try:
-        import uvloop
-
-        uvloop.run(_serve())
-    except ImportError:
-        asyncio.run(_serve())
-
-
 __all__ = [
     "EngineGrpcServer",
-    "launch_engine_grpc_server",
 ]

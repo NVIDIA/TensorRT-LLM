@@ -6,23 +6,43 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib.util
 import os
+import sys
 import threading
 import time as _time
 import tracemalloc
 import types
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
+from types import ModuleType
 from unittest import mock
 
 import grpc
 import pytest
-from conftest import FakeLLM, run_async
 from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
-from tensorrt_llm.grpc.engine import EngineGrpcServer
+from tensorrt_llm.executor.grpc import EngineGrpcServer
+
+
+def _load_local_conftest() -> ModuleType:
+    name = "_trtllm_executor_grpc_conftest"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().with_name("conftest.py")
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_local_conftest = _load_local_conftest()
+FakeLLM = _local_conftest.FakeLLM
+run_async = _local_conftest.run_async
 
 # grpc.aio's CyGRPC poller thread (_poll_wrapper) outlives individual asyncio.run() loops.
 pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
@@ -267,7 +287,7 @@ def test_security_shm_traversal_cuda_ipc_gating_blob_isolation_and_bounds(tmp_pa
         )
         await server.start()
         try:
-            from tensorrt_llm.grpc.engine.blob_store import BlobNotFoundError
+            from tensorrt_llm.executor.grpc.blob_store import BlobNotFoundError
 
             # blob_id is randomized (not sequential 1, 2, 3) and session_id=0 cannot bypass.
             loc1 = server.blob_store.put_blob(10, b"secret-10")
@@ -336,8 +356,8 @@ def test_shm_prefix_max_bytes_sanitized_errors_and_write_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """SHM enforces trtllm_se_ prefix, max_bytes cap, sanitized errors, and write-failure unlink."""
-    from tensorrt_llm.grpc.engine.blob_store import BlobStore
-    from tensorrt_llm.grpc.engine.capabilities import _validate_tensor_ref_location
+    from tensorrt_llm.executor.grpc.blob_store import BlobStore
+    from tensorrt_llm.executor.grpc.capabilities import _validate_tensor_ref_location
 
     monkeypatch.setattr(wire_codec, "_shm_root_dir", lambda: tmp_path)
 
@@ -563,7 +583,7 @@ def test_blob_upload_inflight_quota_reservation_and_abort_release() -> None:
 
 def test_streaming_append_blob_pinned_and_activity_refresh_prevents_ttl_eviction() -> None:
     """Streaming append blobs are pinned while active and refresh activity on append/write_at/read."""
-    from tensorrt_llm.grpc.engine.blob_store import BlobNotFoundError, BlobStore
+    from tensorrt_llm.executor.grpc.blob_store import BlobNotFoundError, BlobStore
 
     store = BlobStore(blob_ttl_ms=50)
     loc = store.create_append_blob(session_id=1, handle=10, initial_data=b"aaaa")
@@ -596,11 +616,11 @@ def test_encode_tensor_ref_and_output_builder_reject_unnegotiated_delivery_and_e
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """encode_tensor_ref & _output_builder never fall back to unchecked inline or unnegotiated blob."""
-    from tensorrt_llm.grpc.engine._output_builder import (
+    from tensorrt_llm.executor.grpc._output_builder import (
         build_prompt_logprobs_chunks,
         encode_output_tensor,
     )
-    from tensorrt_llm.grpc.engine.blob_store import (
+    from tensorrt_llm.executor.grpc.blob_store import (
         BlobQuotaExceededError,
         BlobStore,
         TensorDeliveryError,
@@ -699,7 +719,7 @@ def test_encode_tensor_ref_and_output_builder_reject_unnegotiated_delivery_and_e
 
 def test_blob_store_explicitly_closes_cuda_ipc_event_keepalive_on_quota_error_and_drop() -> None:
     """BlobStore explicitly closes _CudaIpcEventKeepalive on quota rejection and record release."""
-    from tensorrt_llm.grpc.engine.blob_store import BlobQuotaExceededError, BlobStore
+    from tensorrt_llm.executor.grpc.blob_store import BlobQuotaExceededError, BlobStore
 
     destroyed: list[object] = []
     ev1 = wire_codec._CudaIpcEventKeepalive(destroyed.append, "ev-quota", device_index=None)
@@ -748,8 +768,8 @@ def test_blob_store_explicitly_closes_cuda_ipc_event_keepalive_on_quota_error_an
 
 def test_encode_tensor_ref_inline_then_cuda_ipc_and_streaming_delivery_negotiation() -> None:
     """[INLINE, CUDA_IPC] uses CUDA_IPC for oversized tensors; streaming slices require BLOB_FETCH."""
-    from tensorrt_llm.grpc.engine._output_builder import append_streaming_tensor_slice
-    from tensorrt_llm.grpc.engine.blob_store import BlobStore, TensorDeliveryError
+    from tensorrt_llm.executor.grpc._output_builder import append_streaming_tensor_slice
+    from tensorrt_llm.executor.grpc.blob_store import BlobStore, TensorDeliveryError
 
     store = BlobStore(session_quota_bytes=1024, host_quota_bytes=1024, enable_cuda_ipc=True)
     destroyed: list[object] = []
@@ -798,11 +818,11 @@ def test_encode_tensor_ref_inline_then_cuda_ipc_and_streaming_delivery_negotiati
 
 def test_streaming_tensor_slice_replace_from_truncates_stale_tail_and_preserves_1d_shape() -> None:
     """Short replace_from overwrites truncate trailing bytes/quota; 1D per-step slices keep [1, D] shape."""
-    from tensorrt_llm.grpc.engine._output_builder import (
+    from tensorrt_llm.executor.grpc._output_builder import (
         StreamingTensorSegment,
         append_streaming_tensor_slice,
     )
-    from tensorrt_llm.grpc.engine.blob_store import BlobStore
+    from tensorrt_llm.executor.grpc.blob_store import BlobStore
 
     store = BlobStore(session_quota_bytes=4096, host_quota_bytes=4096)
     segments: dict[tuple[int, int, int, str], StreamingTensorSegment] = {}
@@ -930,8 +950,8 @@ def test_blob_store_get_blob_meta_no_copy_ownership_and_ttl(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """get_blob_meta returns (size, digest_hex) without copying bytes or reading SHM."""
-    from tensorrt_llm.grpc.engine import blob_store as blob_store_mod
-    from tensorrt_llm.grpc.engine.blob_store import BlobNotFoundError, BlobStore
+    from tensorrt_llm.executor.grpc import blob_store as blob_store_mod
+    from tensorrt_llm.executor.grpc.blob_store import BlobNotFoundError, BlobStore
 
     monkeypatch.setattr(wire_codec, "_shm_root_dir", lambda: tmp_path)
 
@@ -1017,8 +1037,8 @@ def test_blob_store_read_range_o_range_slicing_cached_digest_and_shm_outside_loc
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """read_range slices O(range) without full copy, reuses digest, and reads SHM outside _lock."""
-    from tensorrt_llm.grpc.engine import blob_store as blob_store_mod
-    from tensorrt_llm.grpc.engine.blob_store import BlobStore
+    from tensorrt_llm.executor.grpc import blob_store as blob_store_mod
+    from tensorrt_llm.executor.grpc.blob_store import BlobStore
 
     monkeypatch.setattr(wire_codec, "_shm_root_dir", lambda: tmp_path)
 
@@ -1163,7 +1183,7 @@ def test_blob_service_offloads_large_and_shm_fetch_and_single_hashes_large_uploa
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """UploadBlob/FetchBlob offload >64 KiB and SHM work via to_thread without double-hashing."""
-    from tensorrt_llm.grpc.engine import blob_store as blob_store_mod
+    from tensorrt_llm.executor.grpc import blob_store as blob_store_mod
 
     monkeypatch.setattr(wire_codec, "_shm_root_dir", lambda: tmp_path)
 
@@ -1340,7 +1360,7 @@ def test_blob_store_append_write_at_truncate_evict_expired_and_reject_external_s
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """append_blob/write_at_blob/truncate_blob evict expired blobs and reject external storage."""
-    from tensorrt_llm.grpc.engine.blob_store import BlobNotFoundError, BlobStore
+    from tensorrt_llm.executor.grpc.blob_store import BlobNotFoundError, BlobStore
 
     monkeypatch.setattr(wire_codec, "_shm_root_dir", lambda: tmp_path)
 
@@ -1417,11 +1437,11 @@ def test_blob_store_append_write_at_truncate_evict_expired_and_reject_external_s
 
 def test_append_streaming_tensor_slice_validation_and_non_contiguous_offsets() -> None:
     """append_streaming_tensor_slice validates shapes/ranges/metadata and preserves byte offsets."""
-    from tensorrt_llm.grpc.engine._output_builder import (
+    from tensorrt_llm.executor.grpc._output_builder import (
         StreamingTensorSegment,
         append_streaming_tensor_slice,
     )
-    from tensorrt_llm.grpc.engine.blob_store import BlobStore
+    from tensorrt_llm.executor.grpc.blob_store import BlobStore
 
     store = BlobStore(session_quota_bytes=4096, host_quota_bytes=4096)
     segments: dict[tuple[int, int, int, str], StreamingTensorSegment] = {}
@@ -1786,8 +1806,8 @@ def test_blob_store_sanitized_shm_errors_and_cuda_ipc_read_rejection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """SHM open/fstat/read failures return sanitized errors; CUDA IPC rejects host byte reads."""
-    from tensorrt_llm.grpc.engine import blob_store as blob_store_mod
-    from tensorrt_llm.grpc.engine.blob_store import BlobStore
+    from tensorrt_llm.executor.grpc import blob_store as blob_store_mod
+    from tensorrt_llm.executor.grpc.blob_store import BlobStore
 
     monkeypatch.setattr(wire_codec, "_shm_root_dir", lambda: tmp_path)
 
