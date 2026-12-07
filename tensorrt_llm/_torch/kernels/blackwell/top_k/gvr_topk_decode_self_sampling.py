@@ -18723,6 +18723,16 @@ class GvrClusKernel:
             else:
                 out_row = out[row, None]
 
+            if cutlass.const_expr(self.fp16_tie_prefix and self.cs == 2):
+                required_prefix = max(k, n - (Int32(self.cbuf_bytes // 8) - k))
+                if tidx == Int32(0):
+                    # Publish the probe during sampling so it is ready before the prefix scan.
+                    mismatch = Uint32(1)
+                    if required_prefix <= n:
+                        last_addr = x_addr + Int64(required_prefix - 1) * Int64(2)
+                        mismatch = _ld_g_nc_u16(x_addr) ^ _ld_g_nc_u16(last_addr)
+                    s_kmm[1] = mismatch
+
             # ---- interleaved chunk ownership ----
             if cutlass.const_expr(self.dtype == cutlass.Float32):
                 n4 = n >> cutlass.Int32(2)
@@ -19036,13 +19046,13 @@ class GvrClusKernel:
                 # Each CTA sees the same row. Skip streaming only after the prefix has
                 # been checked exactly and the K representatives plus the suffix fit.
                 prefix16 = Int32(0)
-                if s_wmn[0] == s_wmx[0]:
+                if s_wmn[0] == s_wmx[0] and s_kmm[1] == Uint32(0):
                     # The prefix reduction reuses the sample minima after every warp reads the guard.
                     cute.arch.barrier()
                     prefix = _tie_prefix_length(
                         x_addr, n, s_wmn, s_ws, tidx, lane, Int32(0), BLK, 1, True
                     )
-                    if prefix >= k and n - prefix + k <= Int32(self.cbuf_bytes // 8):
+                    if prefix >= required_prefix:
                         prefix16 = prefix
                         nCh = Int32(0)
                         T = GMIN
@@ -19060,6 +19070,10 @@ class GvrClusKernel:
                         if tot0 >= TGT:
                             if s_res[C.RES_M] * cutlass.Int32(2) >= tot0:
                                 running = cutlass.Int32(0)
+                if cutlass.const_expr(self.push_merge):
+                    if running == cutlass.Int32(0):
+                        # Skipping the first merge also skips its wait for the prologue arrival.
+                        C._cluster_wait_aligned()
             while running != Int32(0):
                 if att > Int32(0):  # retry preamble
                     # exactness: re-prime pf[] (holds stale roll data)
@@ -20237,10 +20251,10 @@ class GvrClusKernel:
                                     mm = s_res[C.RES_M]
                                     sB = s_res[C.RES_B]
                                     nlo = cutlass.Uint32(rlo) + (cutlass.Uint32(sB) << sh2u)
-                                    if sB != cutlass.Int32(NBS - 1):
-                                        rhi = nlo + (
-                                            (cutlass.Uint32(1) << sh2u) - cutlass.Uint32(1)
-                                        )
+                                    span = (cutlass.Uint32(1) << sh2u) - cutlass.Uint32(1)
+                                    # The top occupied bin can be partial at any bin index.
+                                    if cutlass.Uint32(rhi) - nlo > span:
+                                        rhi = nlo + span
                                     rlo = nlo
                                     lev = lev + cutlass.Int32(1)
                             if tidx == cutlass.Int32(0):

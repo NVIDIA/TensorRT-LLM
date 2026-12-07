@@ -80,6 +80,20 @@ def test_tie_heavy_rows(kv, next_n, cr, k, pattern):
         assert torch.equal(torch.sort(got).values, torch.sort(ref).values), f"row {r}"
 
 
+def test_tie_probe_above_kth():
+    """Every probe sees a high score, but all highs combined fill only half the output."""
+    rows, n, k, envelope = 40, 32768, 2048, 180000
+    width = (envelope + 63) // 64 * 64
+    logits = torch.full((rows, width), 3e38, dtype=torch.float32, device="cuda")
+    logits[:, :n] = 0
+    logits[:, :n:32] = 1
+    lengths = torch.full((rows,), n, dtype=torch.int32, device="cuda")
+    out = torch.full((rows, k), -7, dtype=torch.int32, device="cuda")
+    gvr.run_varlen(logits, lengths, out, envelope, compress_ratio=1)
+    expected = logits[0, :n].argsort(descending=True, stable=True)[:k].sort().values
+    assert torch.equal(out.sort(dim=1).values, expected.expand_as(out))
+
+
 def test_split_bitmap_replay_and_remap():
     """The envelope fixes the bitmap width while device row lengths vary on replay."""
     k, envelope, width = 2048, 131087, 131136

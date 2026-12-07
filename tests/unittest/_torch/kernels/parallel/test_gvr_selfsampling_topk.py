@@ -546,6 +546,51 @@ def test_selfsampling_topk_varlen_tie_heavy_rows(kv, next_n, cr, top_k, pattern,
             assert torch.equal(got, want), f"row {r} inexact"
 
 
+def test_selfsampling_topk_varlen_det_tie_probe_ranges():
+    """Keep deterministic ties when narrowing on either side of the probed key."""
+    rows, k, envelope = 40, 2048, 180000
+    short, long = 32768, 131072
+    width = (envelope + 63) // 64 * 64
+    logits = torch.full((rows, width), 3e38, dtype=torch.float32, device=_DEV)
+    logits[::2, :short] = 0
+    logits[::2, :short:32] = 1  # All 1024 probe lanes see a winner, fewer than K in total.
+    logits[1::2, :long] = 0
+    logits[1::2, 1:long:2] = 1  # The zero probes miss 65536 winners that exceed staging.
+    limits = torch.tensor([short, long] * (rows // 2), dtype=torch.int32, device=_DEV)
+    out = torch.full((rows, k), -7, dtype=torch.int32, device=_DEV)
+    ss_host.run_varlen(logits, limits, out, max_seq_len=envelope, deterministic=True)
+    for offset, n in enumerate((short, long)):
+        ref = logits[offset, :n].argsort(descending=True, stable=True)[:k].sort().values
+        got = out[offset::2].sort(dim=1).values
+        assert torch.equal(got, ref.expand_as(got))
+
+
+def test_selfsampling_topk_varlen_det_cluster_partial_score_bin():
+    """The last occupied score bin in P6 can be partial even when its index is below 255."""
+    rows, n, k = 64, 131072, 512
+    logits = torch.full((rows, n), -2.0, dtype=torch.float32, device=_DEV)
+    logits[:, 16] = -1.125
+    logits[:, 32 : 32 + k + 1] = torch.finfo(logits.dtype).max
+    limits = torch.full((rows,), n, dtype=torch.int32, device=_DEV)
+    out = torch.full((rows, k), -7, dtype=torch.int32, device=_DEV)
+    ss_host.run_varlen(logits, limits, out, max_seq_len=n, deterministic=True)
+    expected = torch.arange(32, 32 + k, dtype=out.dtype, device=_DEV).expand_as(out)
+    assert torch.equal(out.sort(dim=1).values, expected)
+
+
+def test_selfsampling_topk_varlen_fp16_cluster_prefix_probe():
+    """A matching capacity probe must still verify the prefix before discarding any scores."""
+    rows, n, k = 64, 131072, 512
+    logits = torch.zeros((rows, n), dtype=torch.float16, device=_DEV)
+    logits[:, -1500:] = 1.0
+    # All rows match at the probe. Odd rows also have K higher scores inside the proposed prefix.
+    logits[1::2, n // 2 : n // 2 + k] = 2.0
+    limits = torch.full((rows,), n, dtype=torch.int32, device=_DEV)
+    out = torch.full((rows, k), -7, dtype=torch.int32, device=_DEV)
+    ss_host.run_varlen(logits, limits, out, max_seq_len=n)
+    _check_exact(logits, out, n, logits.topk(k, dim=1).values)
+
+
 @pytest.mark.parametrize("rest", ["distinct", "ties"])
 @pytest.mark.parametrize(
     "rows,top_k",
@@ -5151,7 +5196,8 @@ def test_selfsampling_long_isl_clus_push_fused_exactness_and_graph(
             r_cap=r_cap,
             finalize=fin_graph,
         )
-    logits[1, : row_lens[1]].neg_()
+    # A long all-zero row bypasses the first merge and must still wait for the prologue arrival.
+    logits[1, : row_lens[1]].zero_()
     indices.fill_(-9)
     graph.replay()
     torch.cuda.synchronize()
