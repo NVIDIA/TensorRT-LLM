@@ -15151,9 +15151,9 @@ class PyExecutor:
             read_error=lambda: self.execution_error,
             mark_error_delivered=self._mark_loop_error_delivered)
 
-    def _mark_loop_error_delivered(self) -> None:
+    def _mark_loop_error_delivered(self, error: BaseException) -> None:
         # The mark lets the rank-crash kill stand down, so only the loop's recorded error may set it.
-        if self._event_loop_error is not None:
+        if error is self._event_loop_error:
             self._event_loop_error_delivered.set()
 
     def _terminate_requests(

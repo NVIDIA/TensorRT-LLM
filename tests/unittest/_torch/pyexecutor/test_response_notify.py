@@ -217,7 +217,7 @@ def test_a_shutdown_request_wakes_a_waiter_while_the_loop_keeps_running():
                 3.0,
                 is_shutdown=is_shutdown,
                 read_error=lambda: None,
-                mark_error_delivered=lambda: None,
+                mark_error_delivered=lambda error: None,
             )
         except RuntimeError:
             raised.append(time.monotonic())
@@ -285,7 +285,7 @@ def _sleeping_waiter(executor):
                 3.0,
                 is_shutdown=is_shutdown,
                 read_error=lambda: None,
-                mark_error_delivered=lambda: None,
+                mark_error_delivered=lambda error: None,
             )
         except RuntimeError:
             raised.append(time.monotonic())
@@ -441,3 +441,51 @@ def test_a_waiter_marks_the_loops_recorded_error_delivered():
     thread.join(timeout=5)
     assert raised == ["Event loop terminated with error: the loop crashed"]
     assert executor._event_loop_error_delivered.is_set()
+
+
+def test_a_crash_recorded_after_a_waiter_reads_the_fatal_error_leaves_the_mark_clear():
+    """The loop records its crash, outside the response condition, between a woken waiter's read of the fatal error
+    and its mark. The waiter raises the fatal error it read and leaves the mark clear, so the rank-crash kill still
+    fires for the crash. Fail-before: the mark checked only that some loop error was recorded."""
+    executor = _executor()
+    executor._fatal_error = RuntimeError("Fatal error: the device was lost")
+
+    def read_error():
+        error = executor.execution_error
+        executor._event_loop_error = RuntimeError("the loop crashed")
+        return error
+
+    with pytest.raises(RuntimeError, match="Fatal error: the device was lost"):
+        executor._response_channel.await_single(
+            7,
+            0,
+            is_shutdown=lambda: True,
+            read_error=read_error,
+            mark_error_delivered=executor._mark_loop_error_delivered,
+        )
+    assert not executor._event_loop_error_delivered.is_set()
+
+
+def test_a_crash_recorded_after_an_encoder_waiter_reads_its_error_leaves_the_mark_clear():
+    """As above for the encoder executor: a device error read by a woken waiter, then the loop's crash recorded before
+    the mark. The waiter raises the device error and leaves the mark clear.
+    Fail-before: the mark checked only that some loop error was recorded."""
+    executor = _encoder()
+    executor._completion_error = RuntimeError("the device was lost")
+
+    def read_error():
+        error = executor.execution_error
+        executor._event_loop_error = RuntimeError(
+            "A forward failed on the device: the device was lost"
+        )
+        return error
+
+    with pytest.raises(RuntimeError, match="with error: the device was lost"):
+        executor._response_channel.await_single(
+            7,
+            0,
+            is_shutdown=lambda: True,
+            read_error=read_error,
+            mark_error_delivered=executor._mark_loop_error_delivered,
+        )
+    assert not executor._event_loop_error_delivered.is_set()

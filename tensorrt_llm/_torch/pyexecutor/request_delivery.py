@@ -128,7 +128,7 @@ class ResponseChannel:
         *,
         is_shutdown: Callable[[], bool],
         read_error: Callable[[], BaseException | None],
-        mark_error_delivered: Callable[[], None],
+        mark_error_delivered: Callable[[BaseException], None],
     ) -> list[LlmResponse]:
         """Wait for one request's responses and take them.
 
@@ -138,7 +138,7 @@ class ResponseChannel:
             is_shutdown: Whether the executor has shut down, which ends the wait early.
             read_error: The executor's terminal error, if any. It can be known
                 before the loop ends.
-            mark_error_delivered: Called once that error is raised to this caller.
+            mark_error_delivered: Called with that error once it is raised to this caller.
 
         Returns:
             The request's stored responses, or an empty list on timeout.
@@ -165,7 +165,7 @@ class ResponseChannel:
                 if error is not None:
                     # The caller is about to see the original exception, so
                     # the crash is reportable without killing the world.
-                    mark_error_delivered()
+                    mark_error_delivered(error)
                     raise RuntimeError(f"Event loop terminated with error: {error}") from error
                 raise RuntimeError(
                     f"Event loop shut down before a response was received for request {request_id}."
