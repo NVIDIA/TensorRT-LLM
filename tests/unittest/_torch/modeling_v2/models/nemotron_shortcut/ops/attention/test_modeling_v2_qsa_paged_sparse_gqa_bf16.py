@@ -1,0 +1,96 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""GPU test for `qsa_paged_sparse_gqa_bf16`, including batch-invariance checks."""
+
+from __future__ import annotations
+
+import zlib
+
+import pytest
+import torch
+
+from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_paged_sparse_gqa_bf16 import (
+    qsa_paged_sparse_gqa_bf16,
+)
+
+__extra_import_path__ = ["../../../.."]
+from _validating import certifying  # noqa: E402,F401
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((9, 0), (10, 0), (10, 3)),
+    reason="requires Hopper or Blackwell GPU",
+)
+
+
+def _make_inputs(spec: dict, seed: int):
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    rows, heads_q, hkv, head_dim = spec["rows"], spec["heads_q"], spec["hkv"], spec["head_dim"]
+    tpb, pages, topk = spec["tokens_per_block"], spec["pages"], spec["topk"]
+    slot_pages, layer = spec.get("slot_pages", 2), spec.get("layer", 0)
+
+    pool = (
+        torch.randn(
+            (pages, slot_pages, hkv, tpb, head_dim),
+            generator=gen,
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        * 0.25
+    )
+    k_cache, v_cache = pool[:, 2 * layer], pool[:, 2 * layer + 1]
+    q = (
+        torch.randn((rows, heads_q, head_dim), generator=gen, dtype=torch.bfloat16, device="cuda")
+        * 0.25
+    )
+
+    num_reqs = max(2, rows)
+    table_width = 8
+    block_table = torch.randint(
+        0, pages, (num_reqs, table_width), generator=gen, dtype=torch.int32, device="cuda"
+    )
+    request_indices = torch.arange(rows, dtype=torch.int32, device="cuda") % num_reqs
+    selected = torch.full((rows, topk), -1, dtype=torch.int32, device="cuda")
+    max_pos = table_width * tpb
+    for r in range(rows):
+        n_valid = max(1, min(topk, 17 + 29 * r))
+        selected[r, :n_valid] = torch.randint(
+            0, max_pos, (n_valid,), generator=gen, dtype=torch.int32, device="cuda"
+        )
+    return dict(
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        block_table=block_table,
+        selected_tokens=selected,
+        request_indices=request_indices,
+        tokens_per_block=tpb,
+        softmax_scale=head_dim**-0.5,
+        batch_invariant=spec["batch_invariant"],
+    )
+
+
+@pytest.mark.parametrize("cell", qsa_paged_sparse_gqa_bf16.CELLS, ids=lambda c: c.why)
+def test_certified_cells(cell, certifying):  # noqa: F811
+    certifying(qsa_paged_sparse_gqa_bf16)
+    args = _make_inputs(cell.spec, zlib.crc32(cell.why.encode()))
+    with true_fp32_matmul():
+        actual = qsa_paged_sparse_gqa_bf16(**args)
+        expected = qsa_paged_sparse_gqa_bf16.reference(**args)
+    torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+
+
+def test_batch_invariant_matches_single_row_bitwise():
+    args = _make_inputs(qsa_paged_sparse_gqa_bf16.CELLS[1].spec, seed=42)
+    batched = qsa_paged_sparse_gqa_bf16(**args)
+    for r in range(args["q"].shape[0]):
+        single = qsa_paged_sparse_gqa_bf16(
+            **{
+                **args,
+                "q": args["q"][r : r + 1],
+                "selected_tokens": args["selected_tokens"][r : r + 1],
+                "request_indices": args["request_indices"][r : r + 1],
+            }
+        )
+        assert torch.equal(batched[r : r + 1], single)

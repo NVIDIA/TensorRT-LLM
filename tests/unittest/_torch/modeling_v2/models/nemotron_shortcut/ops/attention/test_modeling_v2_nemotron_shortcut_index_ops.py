@@ -36,8 +36,9 @@ __extra_import_path__ = ["../../../.."]
 from _validating import certifying  # noqa: E402,F401
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="requires the Blackwell sparse indexer",
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((9, 0), (10, 0), (10, 3)),
+    reason="requires Hopper or Blackwell sparse indexer",
 )
 
 DEV = "cuda"

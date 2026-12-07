@@ -98,17 +98,37 @@ def _rcp_approx(x):
 
 
 @triton.jit
-def _e2m1x2(lo, hi):
-    """One byte of two e2m1 codes, `lo` in the low nibble (`cvt.rn.satfinite`)."""
-    return tl.inline_asm_elementwise(
-        "{ .reg .b8 t; .reg .b16 s; cvt.rn.satfinite.e2m1x2.f32 t, $2, $1; "
-        "mov.b16 s, {t, t}; cvt.u32.u16 $0, s; }",
-        "=r,f,f",
-        [lo, hi],
-        dtype=tl.int32,
-        is_pure=True,
-        pack=1,
+def _e2m1_code_sw(x):
+    """Software fp32 -> e2m1 code (0..15), bitwise equal to `cvt.rn.satfinite.e2m1x2.f32`."""
+    mag = tl.abs(x)
+    code = (
+        (mag > 0.25).to(tl.int32)
+        + (mag >= 0.75).to(tl.int32)
+        + (mag > 1.25).to(tl.int32)
+        + (mag >= 1.75).to(tl.int32)
+        + (mag > 2.5).to(tl.int32)
+        + (mag >= 3.5).to(tl.int32)
+        + (mag > 5.0).to(tl.int32)
     )
+    sign = ((x.to(tl.uint32, bitcast=True) >> 28) & 0x8).to(tl.int32)
+    code = code | sign
+    return tl.where(x != x, 7, code)
+
+
+@triton.jit
+def _e2m1x2(lo, hi, HAS_FP4_CVT: tl.constexpr):
+    """One byte of two e2m1 codes, `lo` in the low nibble (`cvt.rn.satfinite`)."""
+    if HAS_FP4_CVT:
+        return tl.inline_asm_elementwise(
+            "{ .reg .b8 t; .reg .b16 s; cvt.rn.satfinite.e2m1x2.f32 t, $2, $1; "
+            "mov.b16 s, {t, t}; cvt.u32.u16 $0, s; }",
+            "=r,f,f",
+            [lo, hi],
+            dtype=tl.int32,
+            is_pure=True,
+            pack=1,
+        )
+    return _e2m1_code_sw(lo) | (_e2m1_code_sw(hi) << 4)
 
 
 @triton.jit
@@ -117,6 +137,7 @@ def _quantize_row(
     stride_dim,
     global_scale,
     HEAD_DIM: tl.constexpr,
+    HAS_FP4_CVT: tl.constexpr,
 ):
     """One head row: (packed e2m1 bytes [D/2], e4m3 scale bytes [D/16])."""
     pairs = tl.arange(0, HEAD_DIM // 2)
@@ -138,7 +159,7 @@ def _quantize_row(
     hi_scaled = tl.reshape(
         tl.reshape(hi, [HEAD_DIM // 16, 8]) * out_scale[:, None], [HEAD_DIM // 2]
     )
-    packed = (_e2m1x2(lo_scaled, hi_scaled) & 0xFF).to(tl.uint8)
+    packed = (_e2m1x2(lo_scaled, hi_scaled, HAS_FP4_CVT) & 0xFF).to(tl.uint8)
     return packed, sf_code.to(tl.uint8, bitcast=True)
 
 
@@ -177,6 +198,7 @@ def _qsa_paged_kv_store_nvfp4_kernel(
     bt_stride_page,
     HEAD_DIM: tl.constexpr,
     TOKENS_PER_BLOCK: tl.constexpr,
+    HAS_FP4_CVT: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1).to(tl.int64)
@@ -196,12 +218,14 @@ def _qsa_paged_kv_store_nvfp4_kernel(
         k_stride_dim,
         tl.load(kv_scale_orig_quant + 1),
         HEAD_DIM,
+        HAS_FP4_CVT,
     )
     v_data, v_sf = _quantize_row(
         v + row * v_stride_row + head * v_stride_head,
         v_stride_dim,
         tl.load(kv_scale_orig_quant + 2),
         HEAD_DIM,
+        HAS_FP4_CVT,
     )
     pairs = tl.arange(0, HEAD_DIM // 2)
     blocks = tl.arange(0, HEAD_DIM // 16)
@@ -301,6 +325,7 @@ def _store_nvfp4(
         raise ValueError("NVFP4 K/V store: every operand must be on k's CUDA device")
     if rows == 0:
         return
+    has_fp4_cvt = torch.cuda.get_device_capability(k.device)[0] >= 10
     _qsa_paged_kv_store_nvfp4_kernel[(rows, heads)](
         k,
         v,
@@ -335,6 +360,7 @@ def _store_nvfp4(
         block_table.stride(1),
         HEAD_DIM=head_dim,
         TOKENS_PER_BLOCK=tokens_per_block,
+        HAS_FP4_CVT=has_fp4_cvt,
         num_warps=4,
     )
 
@@ -395,7 +421,7 @@ class QsaPagedKvStoreNvfp4(OpWrapper):
     of K are the caller's; the QSA index plane is not touched.
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_90, Arch.SM_100, Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(

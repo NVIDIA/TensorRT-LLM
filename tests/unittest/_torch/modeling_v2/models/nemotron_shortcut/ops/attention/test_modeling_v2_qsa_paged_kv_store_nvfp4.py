@@ -304,6 +304,8 @@ _CELL_PARAMS = [
 
 @pytest.mark.parametrize("cell", _CELL_PARAMS, ids=[c.why[:44] for c in op.CELLS])
 def test_certified_cells(cell, certifying):  # noqa: F811
+    if cell.spec["thop_append"] and torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("thop_attention NVFP4 append requires SM100+")
     certifying(op)
     seed = zlib.crc32(cell.why.encode())
     if cell.spec["thop_append"]:

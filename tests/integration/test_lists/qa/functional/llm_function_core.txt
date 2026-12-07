@@ -624,6 +624,11 @@ accuracy/modeling_v2/nemotron_shortcut/bf16__sm_103__default/test_accuracy.py::T
 accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_10x__default/test_accuracy.py::TestShortcutNvfp4::test_gsm8k
 accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_10x__default/test_accuracy.py::test_mtp_greedy_matches_ordinary_decode
 accuracy/modeling_v2/nemotron_shortcut/mxfp8__sm_10x__default/test_accuracy.py::TestShortcutMxfp8::test_gsm8k
+# Hopper (SM90) Nemotron Shortcut targets: BF16 on 8xH200, MXFP8 and NVFP4 on 4xH200 or 8xH100.
+accuracy/modeling_v2/nemotron_shortcut/bf16__sm_90__default/test_accuracy.py::TestShortcutBf16Sm90::test_gsm8k
+accuracy/modeling_v2/nemotron_shortcut/mxfp8__sm_90__default/test_accuracy.py::TestShortcutMxfp8Sm90::test_gsm8k
+accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_90__default/test_accuracy.py::TestShortcutNvfp4Sm90::test_gsm8k
+accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_90__default/test_accuracy.py::test_mtp_greedy_matches_ordinary_decode
 accuracy/modeling_v2/nemotron_shortcut/test_video.py::test_decoded_video_frames[nvfp4]
 accuracy/modeling_v2/nemotron_shortcut/test_video.py::test_evs_conditioned_video[unpruned-nvfp4]
 accuracy/modeling_v2/nemotron_shortcut/test_video.py::test_evs_conditioned_video[evs-nvfp4]

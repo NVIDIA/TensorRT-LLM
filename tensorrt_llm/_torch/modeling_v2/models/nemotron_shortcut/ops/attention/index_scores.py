@@ -93,7 +93,7 @@ class IndexScores(OpWrapper):
     with `ld` at least every row's length. `splits` programs share a row tile's keys.
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_90, Arch.SM_100, Arch.SM_103})
 
     CELLS: tuple[Cell, ...] = (
         Cell(

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 
 import pytest
+import torch
 from PIL import Image
 from test_common.llm_data import llm_models_root
 
@@ -20,13 +21,26 @@ PRECISIONS = ("nvfp4",)
 LABEL_PROMPT = 'Return the label "violet" as a compact JSON object with the key "label".'
 
 
+def _serving_layout(precision: str) -> tuple[int, int, int]:
+    if get_sm_version() == 90:
+        if precision == "bf16":
+            return 8, 2, 4
+        if torch.cuda.get_device_properties(0).total_memory / (1024**3) < 100:
+            return 8, 2, 4
+    return 4, 2, 2
+
+
 @pytest.fixture(scope="class")
 def server(request):
     precision, _, mode = request.param.partition("-")
-    # Only the quantized Super checkpoints fit on four GB200 GPUs.
-    supported_sms = (103,) if precision == "bf16" else (100, 103)
-    if get_sm_version() not in supported_sms:
+    # Only the quantized checkpoints fit on four GB200/H200 GPUs.
+    supported_sms = (90, 103) if precision == "bf16" else (90, 100, 103)
+    sm = get_sm_version()
+    if sm not in supported_sms:
         pytest.skip(f"{precision} serving requires SM {supported_sms}")
+    tp, moe_tp, moe_ep = _serving_layout(precision)
+    if torch.cuda.device_count() < tp:
+        pytest.skip(f"{precision} serving requires {tp} GPUs")
     root = llm_models_root()
     if root is None or not (root / "nemotron_shortcut" / precision).is_dir():
         pytest.skip(f"Missing nemotron_shortcut/{precision} under LLM_MODELS_ROOT")
@@ -36,9 +50,9 @@ def server(request):
         "modeling_v2": "require",
         "env_overrides": {MODELING_V2_VALIDATE_ENV: "1"},
         "trust_remote_code": True,
-        "tensor_parallel_size": 4,
-        "moe_tensor_parallel_size": 2,
-        "moe_expert_parallel_size": 2,
+        "tensor_parallel_size": tp,
+        "moe_tensor_parallel_size": moe_tp,
+        "moe_expert_parallel_size": moe_ep,
         "max_seq_len": 1024,
         "max_num_tokens": 1024,
         "max_batch_size": 4,

@@ -41,13 +41,15 @@ class ShortcutMedia:
         super().__init__(model_config)
         media = model_config.pretrained_config.get_media_config()
         self._disable_mm_encoder = bool(getattr(model_config, "disable_mm_encoder", False))
+        mapping = getattr(model_config, "mapping", None)
+        is_first_pp = True if mapping is None else mapping.is_first_pp_rank()
         self.vision = (
             None
-            if self._disable_mm_encoder
+            if (self._disable_mm_encoder or not is_first_pp)
             else ShortcutVisionFrontend(model_config.copy_with(pretrained_config=media))
         )
-        self.dtype = self.model.w["embed"].dtype
-        self._token_embeddings = _TokenEmbeddings(self.model)
+        self.dtype = getattr(model_config, "torch_dtype", None) or self.model.w["embed"].dtype
+        self._token_embeddings = _TokenEmbeddings(self.model) if is_first_pp else None
         self._image_token_ids = torch.tensor([media.image_token_id], dtype=torch.int, device="cpu")
 
     @property
@@ -68,7 +70,11 @@ class ShortcutMedia:
 
     def validate_request(self, request: Any) -> None:
         """Reject media at admission when this deployment has no vision encoder."""
-        if self.vision is not None or getattr(request, "is_generation_only_request", False):
+        if (
+            self.vision is not None
+            or not getattr(self.model, "is_first_pp", True)
+            or getattr(request, "is_generation_only_request", False)
+        ):
             return
         data = getattr(request, "py_multimodal_data", None) or {}
         media = [kind for kind in ("image", "video") if data.get(kind) is not None]
@@ -108,7 +114,7 @@ class ShortcutMedia:
         **kwargs: Any,
     ) -> Any:
         params = kwargs.pop("multimodal_params", None)
-        if params:
+        if params and getattr(self.model, "is_first_pp", True):
             if self.vision is None:
                 raise ValueError("Visual inputs are not supported with disable_mm_encoder=True.")
             prepared = self.prepare_multimodal_inputs(

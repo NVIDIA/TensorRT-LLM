@@ -10,7 +10,7 @@ from tensorrt_llm import SamplingParams
 from tensorrt_llm.llmapi import KvCacheConfig
 from tensorrt_llm.llmapi.llm_args import MoeConfig, MoeLoadBalancerConfig
 
-from ._engine import shortcut_text_engine
+from ._engine import default_parallel_layout, shortcut_text_engine
 
 _PROMPTS = ("The capital of France is", "Continue this sequence: one, two, three,")
 
@@ -57,8 +57,9 @@ def test_expert_placement_preserves_generation(checkpoint, baseline_tokens):
         pytest.skip(f"Checkpoint unavailable: {checkpoint}")
     cfg = json.loads((checkpoint / "config.json").read_text())["text_config"]
     experts = cfg["n_routed_experts"]
-    # Reverse the rank ownership and give each rank a replicated slot.
-    placement = list(reversed(range(experts))) + [0, 1]
+    # Reverse the rank ownership and give each EP rank one replicated slot.
+    _, _, moe_ep = default_parallel_layout(checkpoint.name)
+    placement = list(reversed(range(experts))) + list(range(moe_ep))
     assignments = {
         i: placement for i, kind in enumerate(cfg["layer_types"]) if kind.startswith("shortcut_moe")
     }

@@ -12,7 +12,7 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 class IndexTopkRows(OpWrapper):
     """Keep the best causal positions, sorted by position; cutoff ties prefer earlier keys."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_90, Arch.SM_100, Arch.SM_103})
     CELLS = (
         Cell(
             why="long and short rows sharing a padded score buffer",

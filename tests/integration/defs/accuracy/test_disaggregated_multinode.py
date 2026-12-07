@@ -425,11 +425,15 @@ def _check_shortcut_handoff(record_property, precision: str, *, use_mtp: bool) -
     from tensorrt_llm.llmapi.disagg_utils import ServerRole
     from tensorrt_llm.serve.perf_metrics import build_metrics_record_from_headers
 
-    from .modeling_v2.nemotron_shortcut._engine import require_four_rank_platform
+    from .modeling_v2.nemotron_shortcut._engine import (
+        default_parallel_layout,
+        require_four_rank_platform,
+    )
 
     _require_two_node_allocation()
-    # Each role holds a complete four-rank copy of the checkpoint.
+    # Each role holds a complete copy of the checkpoint.
     require_four_rank_platform(precision)
+    tp, moe_tp, moe_ep = default_parallel_layout(precision)
     model = str(Path(llm_models_root()) / "nemotron_shortcut" / precision)
     index_topk = json.loads((Path(model) / "config.json").read_text())["text_config"]["index_topk"]
     env = {**_worker_env(), MODELING_V2_VALIDATE_ENV: "1"}
@@ -437,9 +441,9 @@ def _check_shortcut_handoff(record_property, precision: str, *, use_mtp: bool) -
         "modeling_v2": "require",
         "disable_mm_encoder": True,
         "trust_remote_code": True,
-        "tensor_parallel_size": 4,
-        "moe_tensor_parallel_size": 2,
-        "moe_expert_parallel_size": 2,
+        "tensor_parallel_size": tp,
+        "moe_tensor_parallel_size": moe_tp,
+        "moe_expert_parallel_size": moe_ep,
         "enable_attention_dp": False,
         "disable_overlap_scheduler": False,
         "max_num_tokens": 4096,
