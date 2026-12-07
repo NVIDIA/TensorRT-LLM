@@ -267,14 +267,17 @@ function configure_flashinfer_workspace {
 
     local preferred_slot=
     local slot_record=
+    local slot_record_update
     if [ -n "$TLLM_FAULT_TOLERANCE_RANK" ]; then
         # The node supervisor (the parent) restarts a failed rank. The replacement first tries the
         # slot of the rank's earlier process, whose JIT cache holds this deployment's kernels.
         slot_record="${TMPDIR:-/tmp}/trtllm-flashinfer-rank-${mpi_rank}.supervisor-${PPID}.slot"
-        if [ -O "$slot_record" ] && [ ! -L "$slot_record" ]; then
+        if [ "${TLLM_FAULT_TOLERANCE_RANK##*,}" = "1" ] && [ -O "$slot_record" ] && [ ! -L "$slot_record" ]; then
             read -r preferred_slot < "$slot_record" || true
         fi
-        [[ "$preferred_slot" =~ ^[0-9]+$ ]] || preferred_slot=
+        if [[ ! "$preferred_slot" =~ ^(0|[1-9][0-9]*)$ ]] || [ "${#preferred_slot}" -gt 9 ]; then
+            preferred_slot=
+        fi
     fi
 
     local workspace_slot="${preferred_slot:-$mpi_rank}"
@@ -296,7 +299,10 @@ function configure_flashinfer_workspace {
             export FLASHINFER_WORKSPACE_BASE="$workspace"
             export TRTLLM_FLASHINFER_WORKSPACE_MANAGED=1
             log_stderr "FlashInfer JIT workspace: $FLASHINFER_WORKSPACE_BASE"
-            if [ -n "$slot_record" ] && ! printf '%s\n' "$workspace_slot" 2>/dev/null > "$slot_record"; then
+            # Renaming a new file over the record replaces a planted link instead of writing through it.
+            if [ -n "$slot_record" ] && ! { slot_record_update=$(mktemp "$slot_record.XXXXXX") \
+                && printf '%s\n' "$workspace_slot" > "$slot_record_update" \
+                && mv -f -- "$slot_record_update" "$slot_record"; } 2>/dev/null; then
                 log_stderr "Failed to record the FlashInfer JIT workspace slot in $slot_record"
             fi
             return

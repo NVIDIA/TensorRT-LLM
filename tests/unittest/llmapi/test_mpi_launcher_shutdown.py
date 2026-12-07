@@ -605,8 +605,10 @@ def test_fault_tolerant_replacement_reuses_its_predecessors_flashinfer_workspace
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         launch(replacement=0)
     launch(replacement=1)
+    # A first start, as after the supervisor's PID is reused, ignores the record.
+    launch(replacement=0)
     workspaces = (tmp_path / "workspaces").read_text().splitlines()
-    assert workspaces == [str(workspace_root / "rank-3")] * 2
+    assert workspaces == [str(workspace_root / f"rank-{slot}") for slot in (3, 3, 1)]
 
 
 @pytest.mark.parametrize("server_status", [0, 17])
