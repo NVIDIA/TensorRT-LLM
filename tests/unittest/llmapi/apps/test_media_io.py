@@ -344,11 +344,14 @@ class TestAudioDecodedSizeLimit:
         reservation.commit.assert_not_called()
         reservation.release.assert_called_once()
 
-    def test_audio_base64_over_encoded_limit_is_rejected(self, monkeypatch):
+    def test_audio_base64_over_encoded_limit_is_rejected(self, monkeypatch, audio_reads):
         encoded = _flac_bytes(frames=self.LIMIT // 2, channels=2)
         monkeypatch.setattr(media_io_module, "_MAX_RESPONSE_BYTES", len(encoded) // 2)
         with pytest.raises(ValueError, match="Base64 media input exceeds"):
             AudioMediaIO().load_base64("audio/flac", base64.b64encode(encoded).decode())
+        with pytest.raises(ValueError, match="Media input exceeds"):
+            AudioMediaIO().load_bytes(encoded)
+        assert audio_reads == []
 
     @pytest.mark.asyncio
     async def test_chat_audio_part_over_limit_is_rejected(self):
@@ -360,3 +363,14 @@ class TestAudioDecodedSizeLimit:
         result = parse_chat_message_content_part(part, MultimodalDataTracker(model_type="dummy"))
         with pytest.raises(ValueError, match="more than 4000 samples"):
             await result["data"]
+
+
+def test_image_bytes_over_encoded_limit_are_rejected(monkeypatch):
+    buffer = BytesIO()
+    Image.new("RGB", (4, 3)).save(buffer, format="PNG")
+    png = buffer.getvalue()
+    monkeypatch.setattr(media_io_module, "_MAX_RESPONSE_BYTES", len(png) - 1)
+    with pytest.raises(ValueError, match="Media input exceeds"):
+        ImageMediaIO().load_bytes(png)
+    monkeypatch.setattr(media_io_module, "_MAX_RESPONSE_BYTES", len(png))
+    assert ImageMediaIO().load_bytes(png).size == (4, 3)

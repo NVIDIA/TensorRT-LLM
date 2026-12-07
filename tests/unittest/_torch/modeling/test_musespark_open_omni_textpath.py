@@ -750,6 +750,7 @@ def test_counting_an_audio_item_matches_its_expansion(kind):
     assert extra is not None
     metadata = processor.get_mm_item_metadata(ids, extra["multimodal_data"])
     assert metadata is not None
+    assert ids.count(AUDIO_TOKEN_IDS["audio"]) > 0
     assert metadata.output_embedding_lengths == (ids.count(AUDIO_TOKEN_IDS["audio"]),)
 
 

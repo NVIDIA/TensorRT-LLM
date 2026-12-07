@@ -380,6 +380,14 @@ def test_llava_next_attached_embeddings_are_keyed_per_image() -> None:
             multimodal_input.multimodal_hashes[0])
     assert (changed["multimodal_input"].multimodal_hashes[1]
             != multimodal_input.multimodal_hashes[1])
+    # Each image is keyed with its own UUID.
+    renamed = _attach(processor, {
+        **inputs, "multi_modal_uuids": {
+            "image": ["first", "other"]
+        }
+    }, [first, second])[1]["multimodal_input"]
+    assert renamed.multimodal_hashes[0] == multimodal_input.multimodal_hashes[0]
+    assert renamed.multimodal_hashes[1] != multimodal_input.multimodal_hashes[1]
     # Images of different sizes keep their own row counts.
     uneven = _attach(processor, inputs,
                      [first[:2], second])[1]["multimodal_input"]
