@@ -7,6 +7,11 @@
 # The accepted draft length is pinned to 2.51 of 5, as in the aggregated
 # DeepSeek-V4.1-Flash NVFP4 perf-sanity configs.
 metadata:
+  # Cache-transceiver precheck hint: selects the model class only when no checkpoint
+  # is staged (a staged checkpoint's own DeepseekV41ForCausalLM takes precedence).
+  # DeepseekV41ForCausalLM inherits the KV-cache-manager and transceiver preferences
+  # of this base class.
+  architecture: DeepseekV4ForCausalLM
   model_name: deepseek_v41_flash_nvfp4_dspark
   precision: fp4
   supported_gpus:

@@ -1442,6 +1442,7 @@ class ExternalCommMoEScheduler(MoEScheduler):
             recv_expert_count=recv_expert_count,
             deep_ep_expert_capacity=deep_ep_expert_capacity,
             use_deep_ep_direct_metadata=use_deep_ep_direct_metadata,
+            compact_dispatch_output=moe.comm is not None and moe.comm.dispatch_output_is_compact(),
         )
 
 
