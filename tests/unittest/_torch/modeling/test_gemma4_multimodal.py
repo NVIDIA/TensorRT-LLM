@@ -510,6 +510,26 @@ def test_gemma4_complete_video_uses_checkpoint_frame_count(metadata: dict) -> No
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("io_frames", [10, 40])
+def test_gemma4_selector_follows_checkpoint_disabled_sampling(io_frames: int) -> None:
+    from tensorrt_llm.inputs.media_io import _select_video_frame_indices
+    from tensorrt_llm.inputs.registry import INPUT_PROCESSOR_REGISTRY
+
+    processor = _make_normalization_processor(None)
+    processor._processor = SimpleNamespace(
+        video_processor=Gemma4VideoProcessor(do_sample_frames=False, num_frames=32)
+    )
+
+    def loaded_indices(mm_processor_kwargs: dict | None) -> list[int]:
+        selector = INPUT_PROCESSOR_REGISTRY.video_frame_selector(processor, mm_processor_kwargs)
+        # A 40-frame source at 10 FPS, loaded with an I/O cap of io_frames frames.
+        return _select_video_frame_indices(40, 10.0, io_frames, 0, selector)
+
+    # Without a request override, the checkpoint's disabled sampling keeps the loader schedule.
+    assert loaded_indices(None) == loaded_indices({"do_sample_frames": False})
+
+
+@pytest.mark.cpu_only
 def test_gemma4_video_requires_frame_counts():
     data = _processed_video_data(Gemma4VideoProcessor(max_soft_tokens=70, do_resize=False))
     _with_item_metadata(data, _make_item_input_processor())
