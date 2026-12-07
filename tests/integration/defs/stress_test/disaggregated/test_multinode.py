@@ -26,16 +26,17 @@ import socket
 import time
 from collections import deque
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import pytest
 import yaml
 from defs.common import enforce_aiperf_error_rate
-from defs.conftest import skip_pre_blackwell, skip_x86
+from defs.conftest import get_sm_version, skip_pre_blackwell, skip_x86
 from defs.deepseek_v41_gsm8k import evaluate_gsm8k_server
 from defs.deepseek_v41_serving import baseline_env, model_kwargs
 from multinode_utils import (
@@ -48,7 +49,11 @@ from multinode_utils import (
 )
 
 if TYPE_CHECKING:
+    from concurrent.futures import Future
+
     from openai_server import RemoteDisaggOpenAIServer, RemoteOpenAIServer
+
+    from tensorrt_llm.llmapi import RequestOutput, SamplingParams
 
 __extra_import_path__ = ["~/tests/unittest/llmapi/apps"]
 
@@ -98,6 +103,7 @@ class _StressConfig:
     generation_config: dict[str, object]
     env: dict[str, str]
     stress: _Workload
+    model_family: Literal["deepseek_v41", "kimi_k31"] = "deepseek_v41"
 
     @classmethod
     def from_yaml(cls, path: Path) -> "_StressConfig":
@@ -107,6 +113,8 @@ class _StressConfig:
             raise ValueError(f"Stress config must be a YAML mapping: {path}")
         data["stress"] = _Workload(**data["stress"])
         config = cls(**data)
+        if config.model_family not in ("deepseek_v41", "kimi_k31"):
+            raise ValueError(f"Unsupported stress model family: {config.model_family}")
         phases = {
             "case",
             "pytest",
@@ -167,7 +175,19 @@ def stress_config(request: pytest.FixtureRequest) -> _StressConfig:
 
 def _worker_config(config: _StressConfig, generation: bool) -> dict[str, object]:
     overrides = config.generation_config if generation else config.context_config
-    baseline = model_kwargs(attention_dp=True)
+    if config.model_family == "kimi_k31":
+        from defs.accuracy.modeling_v2.kimi_k31._common import _K31Target
+        from pydantic import BaseModel
+
+        baseline = _K31Target()._llm_kwargs("tep8", 10240, {})
+        baseline = {
+            key: value.model_dump(mode="json", exclude_none=True, exclude_unset=True)
+            if isinstance(value, BaseModel)
+            else value
+            for key, value in baseline.items()
+        }
+    else:
+        baseline = model_kwargs(attention_dp=True)
     common = deepcopy(config.worker_config)
     common["kv_cache_config"] = {**baseline["kv_cache_config"], **common["kv_cache_config"]}
     return deepcopy({**baseline, **common, **overrides})
@@ -278,6 +298,88 @@ class _Cluster:
         assert self.worker.log_path is not None
         with Path(self.worker.log_path).open(errors="replace") as log:
             assert any("Using KvCacheTransceiverV2" in line for line in log), self.worker.log_path
+
+
+def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
+    if cluster.config.model_family == "deepseek_v41":
+        from tensorrt_llm.tokenizer import load_custom_tokenizer
+
+        tokenizer = load_custom_tokenizer("deepseek_v41", cluster.model_path, local_files_only=True)
+        assert tokenizer is not None
+        evaluate_gsm8k_server(
+            server_url,
+            cluster.model_path,
+            tokenizer,
+            cluster.artifacts / "gsm8k",
+            timeout=cluster.budget.timeout("accuracy"),
+        )
+        return
+
+    from defs.accuracy.accuracy_core import GSM8K
+    from defs.accuracy.test_disaggregated_serving import DuckLLM, Result
+    from openai import OpenAI
+
+    from tensorrt_llm.llmapi import CompletionOutput, RequestOutput
+    from tensorrt_llm.llmapi.llm_args import LlmArgs
+    from tensorrt_llm.llmapi.tokenizer import load_hf_tokenizer
+
+    deadline = time.monotonic() + cluster.budget.timeout("accuracy")
+    pool = ThreadPoolExecutor(max_workers=8)
+    try:
+        with (
+            OpenAI(api_key="unused", base_url=f"{server_url}/v1", max_retries=0) as client,
+            pytest.MonkeyPatch.context() as monkeypatch,
+        ):
+            monkeypatch.setenv("INTEGRATION_TEST", "0")
+            monkeypatch.delenv("TRTLLM_ACCURACY_NO_REFERENCE", raising=False)
+
+            def complete(prompt: str, sampling_params: "SamplingParams") -> RequestOutput:
+                cluster.check()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Kimi GSM8K exceeded its accuracy budget")
+                response = client.completions.create(
+                    model=cluster.model_path,
+                    prompt=prompt,
+                    max_tokens=sampling_params.max_tokens,
+                    temperature=sampling_params.temperature,
+                    top_p=sampling_params.top_p,
+                    stop=sampling_params.stop,
+                    seed=sampling_params.seed,
+                    stream=False,
+                    extra_body={"add_special_tokens": sampling_params.add_special_tokens},
+                    timeout=min(600, remaining),
+                )
+                assert len(response.choices) == 1
+                assert response.choices[0].finish_reason in ("stop", "length")
+                result = Result(
+                    id=0,
+                    sampling_params=sampling_params,
+                    outputs=[CompletionOutput(text=response.choices[0].text, index=0)],
+                )
+                output = RequestOutput._from_generation_result(result, prompt=prompt)
+                output.result = result.result
+                return output
+
+            def generate_async(
+                prompt: str, sampling_params: "SamplingParams", streaming: bool = False
+            ) -> "Future[RequestOutput]":
+                assert not streaming
+                return pool.submit(complete, prompt, sampling_params)
+
+            args = LlmArgs(model=cluster.model_path)
+            args.quant_config.kv_cache_quant_algo = "FP8"
+            llm = DuckLLM(args, load_hf_tokenizer(cluster.model_path), generate_async, server_url)
+            GSM8K("moonshotai/Kimi-K3.1-Pro").evaluate(
+                llm,
+                extra_evaluator_kwargs=dict(
+                    log_samples=True, output_path=str(cluster.artifacts / "gsm8k")
+                ),
+            )
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Kimi GSM8K exceeded its accuracy budget")
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 @pytest.fixture
@@ -450,17 +552,7 @@ def _run_stress_test(cluster: _Cluster) -> None:
     )
     cluster.check()
     cluster.check_logs()
-    from tensorrt_llm.tokenizer import load_custom_tokenizer
-
-    tokenizer = load_custom_tokenizer("deepseek_v41", cluster.model_path, local_files_only=True)
-    assert tokenizer is not None
-    evaluate_gsm8k_server(
-        server.url,
-        cluster.model_path,
-        tokenizer,
-        cluster.artifacts / "gsm8k",
-        timeout=budget.timeout("accuracy"),
-    )
+    _check_accuracy(cluster, server.url)
     assert warmup_inference(
         server.url,
         cluster.model_path,
@@ -480,5 +572,15 @@ def _run_stress_test(cluster: _Cluster) -> None:
 @pytest.mark.skip_less_device_memory(140000)
 def test_deepseek_v41_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
     """Gate cross-node KV-transfer stability under 8k/1k load and post-stress accuracy."""
+    _run_stress_test(disagg_cluster)
+    disagg_cluster.succeeded = True
+
+
+@pytest.mark.timeout(_load_stress_config("test_kimi_k31_pro_1p1d_tep4").test_timeout)
+@pytest.mark.skip_less_device(4)
+@pytest.mark.skip_less_device_memory(250000)
+@pytest.mark.skipif(get_sm_version() != 103, reason="Kimi K3.1 Pro stress is configured for GB300")
+def test_kimi_k31_pro_1p1d_tep4(disagg_cluster: _Cluster) -> None:
+    """Stress Kimi context and generation workers on separate four-GPU nodes."""
     _run_stress_test(disagg_cluster)
     disagg_cluster.succeeded = True

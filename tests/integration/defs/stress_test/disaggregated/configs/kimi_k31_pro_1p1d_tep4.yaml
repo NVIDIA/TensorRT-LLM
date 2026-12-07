@@ -1,0 +1,71 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+model: Kimi-K3.1-Pro
+model_family: kimi_k31
+
+timeouts:
+  case: 10800
+  pytest: 12600
+  cleanup: 600
+  coordination: 300
+  worker_startup: 7200
+  frontend_startup: 300
+  stress: 10200
+  accuracy: 7200
+  warmup: 600
+  post_stress_warmup: 30
+  peer_completion: 300
+
+# Overrides of the shared MXFP4 Kimi baseline; each node owns one TEP4 worker.
+worker_config:
+  tensor_parallel_size: 4
+  moe_expert_parallel_size: 4
+  enable_attention_dp: false
+  max_batch_size: 128
+  max_num_tokens: 10240
+  max_seq_len: 10240
+  enable_chunked_prefill: true
+  enable_iter_perf_stats: true
+  print_iter_log: true
+  cache_transceiver_config:
+    backend: NIXL
+    transceiver_runtime: PYTHON
+  kv_cache_config:
+    mamba_ssm_cache_dtype: float32
+  cuda_graph_config:
+    enable_padding: true
+    batch_sizes: [1, 2, 4, 8, 16, 32, 64, 128]
+
+context_config:
+  max_num_tokens: 16640
+  cuda_graph_config: null
+  disable_overlap_scheduler: true
+
+generation_config: {}
+
+env:
+  OMPI_ALLOW_RUN_AS_ROOT: "1"
+  OMPI_ALLOW_RUN_AS_ROOT_CONFIRM: "1"
+  TRTLLM_NIXL_KVCACHE_BACKEND: UCX
+  TRTLLM_MODELING_V2_VALIDATE: "1"
+  TRTLLM_USE_PY_MAMBA: "0"
+
+stress:
+  request_count: 50000
+  concurrency: 512
+  input_len_mean: 8192
+  input_len_std: 0
+  output_len_mean: 1024
+  output_len_std: 102
+  max_error_rate: 0.01
+  min_cancelled_requests: 2500
+  min_successful_requests: 40000
+  extra_args:
+    - --tokenizer-trust-remote-code
+    - --extra-inputs
+    - ignore_eos:true
+    - --request-cancellation-rate
+    - "10"
+    - --request-cancellation-delay
+    - "0.5"
