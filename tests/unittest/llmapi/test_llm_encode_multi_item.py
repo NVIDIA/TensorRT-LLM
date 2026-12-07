@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from contextlib import nullcontext
-from typing import Generator, Optional, TypeVar, cast
+from typing import Generator, Literal, Optional, TypeVar, cast
 
 import pytest
 import torch
@@ -24,9 +24,10 @@ import tensorrt_llm._torch.attention.backends.flashinfer as trtllm_flashinfer
 from tensorrt_llm import LLM
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.distributed import AllReduceParams
-from tensorrt_llm._torch.models.modeling_qwen3 import Qwen3Model
+from tensorrt_llm._torch.models.modeling_qwen3 import Qwen3ForCausalLM, Qwen3Model
 from tensorrt_llm._torch.speculative import SpecMetadata
-from tensorrt_llm.llmapi import EncodeCudaGraphConfig
+from tensorrt_llm.inputs.data import TokensPrompt
+from tensorrt_llm.llmapi import EncodeCudaGraphConfig, EncodeExtraInputSpec
 from tensorrt_llm.llmapi.llm import EncoderOutput, PromptInputs
 
 from .model_paths import get_model_path
@@ -319,16 +320,46 @@ def test_multi_item_and_single_item_agreement(
             )
 
 
-def test_multi_item_cuda_graph_replays_and_falls_back(llm: LLM, monkeypatch: pytest.MonkeyPatch):
-    inputs: list[PromptInputs] = [
+@pytest.mark.parametrize("extra_dim", [None, "batch_size", "num_tokens"])
+def test_multi_item_cuda_graph_replays_and_falls_back(
+    llm: LLM,
+    monkeypatch: pytest.MonkeyPatch,
+    extra_dim: Literal["batch_size", "num_tokens"] | None,
+):
+    inputs: list[TokensPrompt] = [
         {"prompt_token_ids": list(range(100, 119)), "multi_item_part_lens": [3, 5, 8]},
         {"prompt_token_ids": list(range(200, 220)), "multi_item_part_lens": [6, 12]},
     ]
-    padded_inputs: list[PromptInputs] = [
+    padded_inputs: list[TokensPrompt] = [
         {"prompt_token_ids": list(range(300, 318)), "multi_item_part_lens": [4, 6, 5]},
         inputs[1],
     ]
-    config = EncodeCudaGraphConfig(multi_item_sequence_lengths=[[19, 20]], enable_padding=True)
+    extra_specs = []
+    eager_lengths = None
+    if extra_dim is not None:
+        extra_specs = [EncodeExtraInputSpec(name="score_bias", shape=(extra_dim,), dtype="float32")]
+        forward = Qwen3ForCausalLM.forward
+
+        def forward_with_bias(self, attn_metadata, *, score_bias=None, **kwargs):
+            nonlocal eager_lengths
+            logits = forward(self, attn_metadata, **kwargs)
+            if score_bias is None or not kwargs.get("return_context_logits", False):
+                return logits
+            if extra_dim == "batch_size":
+                score_bias = torch.repeat_interleave(
+                    score_bias, attn_metadata.seq_lens_cuda, output_size=logits.shape[0]
+                )
+            else:
+                eager_lengths = attn_metadata.seq_lens.tolist()
+            return logits + score_bias[:, None]
+
+        monkeypatch.setattr(Qwen3ForCausalLM, "forward", forward_with_bias)
+
+    config = EncodeCudaGraphConfig(
+        multi_item_seq_lens=[[19, 20]],
+        enable_padding=True,
+        extra_model_inputs=extra_specs,
+    )
     with LLM(
         model=_QWEN3_PATH,
         encode_only=True,
@@ -347,11 +378,30 @@ def test_multi_item_cuda_graph_replays_and_falls_back(llm: LLM, monkeypatch: pyt
 
         monkeypatch.setattr(torch.cuda.CUDAGraph, "replay", count_replay)
         results = []
-        for prompts, expected_replays in ((inputs, 1), (padded_inputs, 2), (inputs[::-1], 2)):
+        cases = [(inputs, True)]
+        if extra_dim == "num_tokens":
+            cases.append((inputs, True))
+        cases.append((padded_inputs, extra_dim != "num_tokens"))
+        if extra_dim is None:
+            cases.append((inputs[::-1], False))
+        for index, (prompts, should_replay) in enumerate(cases):
+            model_inputs = {}
+            lengths = [len(prompt["prompt_token_ids"]) for prompt in prompts]
+            if extra_dim is not None:
+                bias_size = len(lengths) if extra_dim == "batch_size" else sum(lengths)
+                bias = (torch.arange(bias_size, dtype=torch.float32) + 4) * (-1) ** index
+                model_inputs["score_bias"] = bias.cuda() if index == 1 else bias
             expected = cast(
                 torch.Tensor,
-                llm.encode(prompts, batch_indexed_model_output=False, return_raw_logits=True),
+                llm.encode(
+                    prompts,
+                    batch_indexed_model_output=False,
+                    return_raw_logits=True,
+                    **model_inputs,
+                ),
             )
+            previous_replays = replays
+            eager_lengths = None
             actual = cast(
                 torch.Tensor,
                 graph_llm.encode(
@@ -359,13 +409,16 @@ def test_multi_item_cuda_graph_replays_and_falls_back(llm: LLM, monkeypatch: pyt
                     batch_indexed_model_output=False,
                     copy_logits_to_host=False,
                     return_raw_logits=True,
+                    **model_inputs,
                 ),
             )
-            assert replays == expected_replays
+            assert replays == previous_replays + should_replay
+            if extra_dim == "num_tokens" and not should_replay:
+                assert eager_lengths == lengths
             assert actual.is_cuda
             results.append((actual, expected))
 
-        # Retain the exact replay's device logits across the next replay of its graph.
+        # Retain the exact replay's device logits across subsequent calls.
         for actual, expected in results:
             torch.testing.assert_close(actual.cpu(), expected, rtol=2e-2, atol=0.125)
 
