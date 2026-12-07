@@ -314,3 +314,21 @@ def test_is_lustre_path_uses_longest_mount_and_resolves_symlinks(
     assert is_lustre_path(str(symlink / "models" / "ckpt")) is True
     assert is_lustre_path(str(submount_dir)) is False
     assert is_lustre_path(str(local_dir)) is False
+
+
+def test_is_lustre_path_prefers_later_overmount_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shared_root = tmp_path / "shared"
+    model_dir = shared_root / "ckpt"
+    model_dir.mkdir(parents=True)
+
+    mounts = tmp_path / "mounts"
+    mounts.write_text(
+        f"dev / ext4 rw 0 0\n"
+        f"/dev/nvme0n1 {shared_root} ext4 rw 0 0\n"
+        f"lustre-src {shared_root} lustre rw 0 0\n"
+    )
+    monkeypatch.setattr(mmap_utils, "_MOUNTS_PATH", str(mounts))
+
+    assert is_lustre_path(str(model_dir)) is True

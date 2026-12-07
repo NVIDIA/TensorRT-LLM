@@ -67,9 +67,10 @@ def _run_launch_server(
 ) -> tuple[Mock, dict]:
     llm = Mock(side_effect=_LlmBuilt)
     monkeypatch.setattr(serve, "PyTorchLLM", llm)
-    args = {"backend": "pytorch", "model": "dummy", "num_serve_frontends": 1, **llm_args}
+    for key, default in (("backend", "pytorch"), ("model", "dummy"), ("num_serve_frontends", 1)):
+        llm_args.setdefault(key, default)
     with pytest.raises(_LlmBuilt):
-        serve.launch_server("127.0.0.1", 0, args, report_addr=str(tmp_path / "addr"))
+        serve.launch_server("127.0.0.1", 0, llm_args, report_addr=str(tmp_path / "addr"))
     llm.assert_called_once()
     return llm, llm.call_args.kwargs
 

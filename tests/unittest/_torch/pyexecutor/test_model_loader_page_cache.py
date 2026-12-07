@@ -30,10 +30,18 @@ _ENV = "TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE"
 class _FakeNodeComm:
     """A node communicator whose collectives record the order they are called in."""
 
-    def __init__(self, rank: int, others: list[list[str]], calls: list[str]) -> None:
+    def __init__(
+        self,
+        rank: int,
+        others: list[list[str]],
+        calls: list[str],
+        *,
+        bcast_result: bool | None = None,
+    ) -> None:
         self.rank = rank
         self.others = others
         self.calls = calls
+        self._bcast_result = bcast_result
 
     def allgather(self, dirs: list[str]) -> list[list[str]]:
         self.calls.append("allgather")
@@ -47,7 +55,7 @@ class _FakeNodeComm:
 
     def bcast(self, value: bool, root: int = 0) -> bool:
         self.calls.append("bcast")
-        return value
+        return value if self._bcast_result is None else self._bcast_result
 
 
 def _unexpected() -> None:
@@ -248,6 +256,56 @@ def test_auto_mode_bcast_runs_when_the_drop_fails(
         model_loader._release_checkpoint_page_cache([str(ckpt_dir)])
 
     assert calls == ["allgather", "barrier", "bcast"]
+
+
+def test_auto_mode_multi_rank_joins_local_comm_on_mixed_lustre_hosts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[str]
+) -> None:
+    monkeypatch.setenv(_ENV, "auto")
+    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=None)
+    monkeypatch.setattr(model_loader, "mpi_world_size", lambda: 2)
+    monkeypatch.setattr(model_loader, "mpi_allgather", lambda local: [local, True])
+
+    comm = _FakeNodeComm(0, [], calls)
+    monkeypatch.setattr(model_loader, "local_mpi_comm", lambda: comm)
+
+    assert model_loader._release_checkpoint_page_cache([str(tmp_path)]) is None
+    assert calls == ["allgather", "barrier", "bcast"]
+
+
+def test_auto_mode_multi_rank_skips_local_comm_when_no_host_has_lustre(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[str]
+) -> None:
+    monkeypatch.setenv(_ENV, "auto")
+    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=None)
+    monkeypatch.setattr(model_loader, "mpi_world_size", lambda: 2)
+    monkeypatch.setattr(model_loader, "mpi_allgather", lambda local: [local, False])
+    monkeypatch.setattr(model_loader, "local_mpi_comm", _unexpected)
+
+    assert model_loader._release_checkpoint_page_cache([str(tmp_path)]) is None
+    assert calls == []
+
+
+@pytest.mark.parametrize("root_dropped", [True, False])
+def test_auto_mode_non_dropper_rank_uses_broadcast_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[str], root_dropped: bool
+) -> None:
+    monkeypatch.setenv(_ENV, "auto")
+    lustre_root = tmp_path / "shared_fs"
+    ckpt_dir = lustre_root / "ckpt"
+    ckpt_dir.mkdir(parents=True)
+    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000, lustre_root=lustre_root)
+
+    comm = _FakeNodeComm(1, [[str(ckpt_dir)]], calls, bcast_result=root_dropped)
+    monkeypatch.setattr(model_loader, "local_mpi_comm", lambda: comm)
+
+    seconds = model_loader._release_checkpoint_page_cache([str(ckpt_dir)])
+
+    assert calls == ["allgather", "barrier", "bcast"]
+    if root_dropped:
+        assert seconds is not None and seconds >= 0
+    else:
+        assert seconds is None
 
 
 def test_off_when_mpi_is_disabled(monkeypatch: pytest.MonkeyPatch, calls: list[str]) -> None:

@@ -23,8 +23,8 @@ from tensorrt_llm._torch.weight_sharing import (
     ArtifactIdentity, PostTransformConfigIdentity,
     PostTransformQualificationDecision, SourceIdentity)
 from tensorrt_llm._utils import (ENABLE_MULTI_DEVICE, get_sm_version,
-                                 local_mpi_comm, mpi_disabled,
-                                 str_dtype_to_torch)
+                                 local_mpi_comm, mpi_allgather, mpi_disabled,
+                                 mpi_world_size, str_dtype_to_torch)
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
                                           ExecutorMemoryType,
@@ -1271,8 +1271,12 @@ def _release_checkpoint_page_cache(
                 "tells when every rank on the node has finished reading.",
                 key=_RELEASE_CHECKPOINT_PAGE_CACHE_ENV)
         return None
-    if auto_mode and not has_lustre_client():
-        return None
+    if auto_mode:
+        has_lustre = has_lustre_client()
+        if ENABLE_MULTI_DEVICE and mpi_world_size() > 1:
+            has_lustre = any(mpi_allgather(has_lustre))
+        if not has_lustre:
+            return None
 
     start = time.monotonic()
     checkpoint_dirs = sorted(

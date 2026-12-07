@@ -426,7 +426,7 @@ def is_lustre_path(path: str) -> bool:
             trimmed = mount_point.rstrip("/")
             matches = resolved == trimmed or resolved.startswith(trimmed + "/")
             mount_point = trimmed
-        if matches and len(mount_point) > best_len:
+        if matches and len(mount_point) >= best_len:
             best_len = len(mount_point)
             best_fstype = fstype
     return best_fstype == "lustre"
