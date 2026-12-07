@@ -196,6 +196,7 @@ class ModelEngine:
         self._cleanup_done = False
         self.model_loader: ModelLoader | None = None
         self._runner: ModelRunner | None = None
+        self._prefill_graphs_selected_by_default = False
         self._torch_compile_backend: Backend | None = None
         configured_encoder_max_num_tokens = self._init_from_args(
             model_path=model_path,
@@ -977,7 +978,16 @@ class ModelEngine:
         self._configure_allreduce_tuning()
         assert resource_manager is not None, "scheduled warmup requires a resource manager"
         assert isinstance(self._runner, ScheduledModelRunner)
-        self._runner.warmup(resource_manager)
+        try:
+            self._runner.warmup(resource_manager)
+        except torch.OutOfMemoryError:
+            if self._prefill_graphs_selected_by_default:
+                logger.error(
+                    "Out of memory during warmup, which captures the breakable prefill CUDA "
+                    "graphs that speculative decoding selected by default. Set "
+                    "prefill_cuda_graph_backend='disabled' to run prefill steps eagerly."
+                )
+            raise
 
     ### Helper methods promoted from the original warmup method ###
 
@@ -1014,6 +1024,7 @@ class ModelEngine:
             self.llm_args = requested_args
             logger.info(f"Speculative decoding keeps eager prefill steps: {error}")
             return
+        self._prefill_graphs_selected_by_default = True
         logger.info(
             "Speculative decoding captures prefill steps with breakable CUDA graphs. "
             "Set prefill_cuda_graph_backend='disabled' to run them eagerly."
