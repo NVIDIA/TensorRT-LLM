@@ -180,6 +180,19 @@ def test_completion_byte_limit_counts_whole_storage(serve_env: ServeTestEnv, mon
     assert len(server.generator.generate_calls) == 1
 
 
+def test_completion_byte_limit_counts_whole_archive(serve_env: ServeTestEnv, monkeypatch) -> None:
+    """Each payload's whole decoded archive, not only its storage, is charged."""
+    payload = _b64(torch.zeros(16, HIDDEN))
+    archive = len(base64.b64decode(payload))
+    assert archive > torch.zeros(16, HIDDEN).untyped_storage().nbytes()
+    server, client = _client(serve_env)
+    with client:
+        for limit, status in ((2 * archive - 1, 400), (2 * archive, 200)):
+            monkeypatch.setenv(PROMPT_EMBEDS_MAX_BYTES_ENV, str(limit))
+            assert _completion(client, prompt_embeds=[payload, payload]).status_code == status
+    assert len(server.generator.generate_calls) == 2
+
+
 def test_completion_line_wrapped_payload_near_limit(serve_env: ServeTestEnv, monkeypatch) -> None:
     """Line breaks in a payload do not count toward the request byte limit."""
     payload = _b64(torch.zeros(16, HIDDEN))

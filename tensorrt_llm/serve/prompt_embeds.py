@@ -104,9 +104,16 @@ def decode_prompt_embeds(
     tensors = []
     remaining = max_bytes
     for index, payload in enumerate(payloads):
+        if remaining <= 0:
+            raise ValueError(
+                f"prompt_embeds payloads exceed the {max_bytes}-byte request limit "
+                f"({PROMPT_EMBEDS_MAX_BYTES_ENV})."
+            )
         tensor = load_base64_tensor(payload, max_bytes=remaining)
-        # The whole storage is held, even under a smaller view of it.
-        remaining -= tensor.untyped_storage().nbytes()
+        # Charge the whole decoded archive, which holds the whole storage even
+        # under a smaller view of it.
+        data_chars = len(payload) - sum(payload.count(c) for c in " \t\r\n=")
+        remaining -= data_chars * 3 // 4
         if tensor.dim() != 2:
             raise ValueError(
                 f"prompt_embeds[{index}] must have shape [num_tokens, hidden_size], "
