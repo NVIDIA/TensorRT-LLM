@@ -162,7 +162,7 @@ def gate_up_bf16(
             return output
     projected = F.linear(activation, weight)
     gate, up = projected.float().chunk(2, dim=-1)
-    if swiglu_limit is not None:
+    if swiglu_limit is not None and swiglu_limit > 0.0:
         gate = gate.clamp(max=swiglu_limit)
         up = up.clamp(-swiglu_limit, swiglu_limit)
     alpha = 1.0 if swiglu_alpha is None else swiglu_alpha

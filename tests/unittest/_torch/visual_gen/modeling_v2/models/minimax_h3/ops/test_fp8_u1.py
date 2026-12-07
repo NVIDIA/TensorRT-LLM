@@ -282,16 +282,20 @@ def _misaligned(tensor):
     return view
 
 
-@pytest.mark.parametrize("case", ("other_shape", "custom_swiglu", "not_precompiled"))
+@pytest.mark.parametrize(
+    "case", ("other_shape", "custom_swiglu", "not_precompiled", "zero_limit", "negative_limit")
+)
 def test_bf16_gate_up_preserves_framework_fallback(scenario, monkeypatch, case):
     ops, _, gate_up_swiglu, _ = scenario
-    if case == "other_shape":
+    if case in ("other_shape", "zero_limit", "negative_limit"):
         activation = torch.ones((3, 16), dtype=BF16, device="cuda")
         weight = torch.full((32, 16), 0.25, dtype=BF16, device="cuda")
     else:
         activation = torch.ones((1, D), dtype=BF16, device="cuda")
         weight = torch.full((2 * UP, D), 0.002, dtype=BF16, device="cuda")
     settings = (2.0, 1.5, 0.25) if case == "custom_swiglu" else (None, None, None)
+    if case in ("zero_limit", "negative_limit"):
+        settings = (0.0 if case == "zero_limit" else -1.0, None, None)
 
     def unexpected_launch(*_):
         pytest.fail("A BF16 kernel was launched outside its contract")
