@@ -4732,6 +4732,14 @@ class KvCacheCreator:
         if (remote_config is None or remote_config.donor is None
                 or self._remote_donor is not None):
             return
+        from .kv_cache.kv_cache_manager_v2 import (_donor_skipped_for_rank,
+                                                   _remote_donor_min_rank)
+        if _donor_skipped_for_rank(self._mapping):
+            logger.info(
+                f"KVCM2 remote donor: skipping early donation on rank "
+                f"{getattr(self._mapping, 'rank', 0)} (< min_rank={_remote_donor_min_rank()})"
+            )
+            return
         from .kv_cache.remote_donor import start_donation
         self._remote_donor = start_donation(remote_config,
                                             torch.cuda.current_device())

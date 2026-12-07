@@ -276,6 +276,10 @@ public:
         return mUniqLock != nullptr;
     }
 
+    static constexpr int kReleasePrefetchStages = 5;
+
+    void prefetchForRelease(int stage) const noexcept;
+
 private:
     // Internal helpers that update KvCache page index tables.
     void acquirePageIndex();

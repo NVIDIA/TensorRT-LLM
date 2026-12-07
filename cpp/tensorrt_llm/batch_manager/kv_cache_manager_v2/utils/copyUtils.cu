@@ -17,6 +17,7 @@
 
 #include "kv_cache_manager_v2/utils/copyUtils.h"
 #include "tensorrt_llm/common/assert.h"
+#include "tensorrt_llm/common/cudaDriverWrapper.h"
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/common/memoryUtils.h"
 
@@ -24,6 +25,7 @@
 #include <array>
 #include <cassert>
 #include <cuda_runtime.h>
+#include <memory>
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
@@ -125,8 +127,10 @@ CUresult launchBatchedCopyImpl(
         TLLM_CUDA_CHECK(cudaGetKernel(&kernel, reinterpret_cast<void const*>(&batchedCopy<N>)));
         return kernel;
     }();
-    return common::CUDADriverWrapper::getInstance()->cuLaunchKernel(reinterpret_cast<CUfunction>(kernel), nbSplits,
-        nbTasks, 1,    // gridDimX, gridDimY, gridDimZ
+    static common::CUDADriverWrapper* const driver
+        = (new std::shared_ptr<common::CUDADriverWrapper>(common::CUDADriverWrapper::getInstance()))->get();
+    return driver->cuLaunchKernel(reinterpret_cast<CUfunction>(kernel), nbSplits, nbTasks,
+        1,             // gridDimX, gridDimY, gridDimZ
         ctaSize, 1, 1, // blockDimX, blockDimY, blockDimZ
         0,             // sharedMemBytes
         stream, args, nullptr);

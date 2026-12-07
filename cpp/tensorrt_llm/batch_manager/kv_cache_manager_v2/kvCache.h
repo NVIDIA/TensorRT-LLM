@@ -620,7 +620,7 @@ public:
         }
         else
         {
-            TLLM_CHECK_DEBUG(mStatus == Status::SUSPENDED && !mFinishEvent.has_value());
+            KVCM2_CHECK_DEBUG(mStatus == Status::SUSPENDED && !mFinishEvent.has_value());
         }
         mCudaStream = stream;
     }
@@ -631,7 +631,7 @@ public:
     // Sets mFinishEvent on construction, clears it on destruction (= Python's finally).
     [[nodiscard]] auto recordEventScope()
     {
-        TLLM_CHECK_DEBUG(!mFinishEvent.has_value());
+        KVCM2_CHECK_DEBUG(!mFinishEvent.has_value());
         // When mCudaStream is nullopt the cache was never resumed — no GPU work
         // was performed, so no CUDA event synchronization is needed.  Blocks only
         // contain PageHolders (not SharedPageLocks) whose destructors do not read
@@ -639,8 +639,14 @@ public:
         if (mCudaStream.has_value())
         {
             mFinishEvent = CachedCudaEvent(reinterpret_cast<CudaStream>(*mCudaStream));
+            mFinishEventStream = *mCudaStream;
         }
-        return FuncGuard([this]() { mFinishEvent.reset(); });
+        return FuncGuard(
+            [this]()
+            {
+                mFinishEvent.reset();
+                mFinishEventStream = nullptr;
+            });
     }
 
     // Priority for (blockOrdinal, lifeCycleId) based on the callback.
@@ -742,6 +748,7 @@ private:
     std::vector<TokenIdExt> _getMatchedTokens(BlockRadixTree::ReuseMatch const& match) const;
     // keepPageIndices leaves the released locks' page indices for the caller to invalidate.
     void _clearBlocks(bool keepPageIndices);
+    void _prefetchBlocksForRelease(size_t beg, size_t end) const noexcept;
     // Copy `srcPage` into a new committed page attached to `treeBlock` for lifecycle
     // `lcIdx`, recording `numTokensInBlock` as the page's token count. Returns the page
     // now in the slot, or nullptr on OOM in all levels. No-op (returning the existing
@@ -828,6 +835,8 @@ private:
     // snapshot from the pending SSM snapshot page instead of the live page.
     // Mirrors Python's _commit_block.
     void _commitBlock(int ord, bool isLast, bool commitSsm = false, bool moveSsm = false, bool ssmFromPending = false);
+
+    SharedPageLock _lockCommittedPage(SharedPtr<CommittedPage> const& committed, BlockOrdinal ordinal, LifeCycleId lc);
 
     // Body of commit(); `ssmFromPending` is forwarded to the SSM snapshot of this commit.
     // The caller holds the API lock.
@@ -949,6 +958,7 @@ private:
     bool mEnableRequestStats = false;
     int mNumCommittedBlocks;
     std::optional<CachedCudaEvent> mFinishEvent;
+    CUstream mFinishEventStream{nullptr};
     int mTokensPerBlock;
     Average mAvgHistoryLength;
     Average mAvgCapacity;

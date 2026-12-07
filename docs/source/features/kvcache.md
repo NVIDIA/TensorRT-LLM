@@ -385,6 +385,13 @@ When offloading is enabled, `KvCacheConfig.cold_tier_offload_min_priority` contr
 
 With the V2 KV cache manager, `host_cache_bind_to_gpu_numa_node: true` (prototype) allocates the host tier only on the GPU's host NUMA node, reclaiming page cache there instead of spilling to another node. When the binding cannot be honored, startup fails instead of falling back, for example when a GPU reports no host NUMA node or a node cannot hold the host tiers of all the ranks bound to it.
 
+The V2 KV cache manager also provides opt-in (default-off) environment controls for host-side placement and decode scheduling:
+
+- `TRTLLM_KV2_HOST_NUMA_FALLBACK=1`: uses elastic `MPOL_PREFERRED` placement on the GPU's host NUMA node (`allow_remote_numa_fallback=True`) instead of strict `MPOL_BIND`, allowing spillover to remote NUMA sockets and falling back gracefully to fill-worker first-touch placement in unprivileged containers where `mbind` returns `ENOSYS` or `EPERM`.
+- `TRTLLM_REMOTE_KV_DONOR_MIN_RANK=<N>`: skips remote KV cache donation (`remote_cache_config.donor`) on ranks below `<N>` (default `0`, all ranks donate).
+- `TRTLLM_KV2_SWA_LAZY_SYNC=1`: defers per-step KV cache history synchronization and rounds decode capacity growth to block boundaries when block reuse and cold tiers are off, fusing deferred history updates atomically into block-crossing resizes while preserving SWA window reclamation.
+- `TRTLLM_KV2_DISAGG_PREALLOC_TOKENS=<N>`: preallocates `<N>` extra tokens on disaggregated generation admission (default `0`) and consumes that credit across early decode steps to avoid immediate block-allocation resizes, falling back to the base target under tight GPU memory.
+
 Here is an [example](../../../examples/llm-api/llm_kv_cache_offloading.py) to show how to enable host offloading.
 
 ### Offloading to Disk (KV Cache Manager V2)

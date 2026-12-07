@@ -213,7 +213,7 @@ TypedVec<LifeCycleId, TypedVec<PoolIndex, int>> computeSlotToPageIndices(Storage
 
 SlotId toSlotId(int32_t pageIndex)
 {
-    TLLM_CHECK_DEBUG(pageIndex >= 0);
+    KVCM2_CHECK_DEBUG(pageIndex >= 0);
     return SlotId{pageIndex};
 }
 
@@ -230,10 +230,13 @@ void trimRetainedPageIndices(std::vector<PageIndexPair>& pageIndices)
 void sortFallenPagesByPriority(
     TypedVec<LifeCycleId, std::deque<SharedPtr<Page>, PoolAllocator<SharedPtr<Page>>>>& fallenPages)
 {
+    auto const byPriority = [](auto const& lhs, auto const& rhs) { return lhs->priority() < rhs->priority(); };
     for (auto& pages : fallenPages)
     {
-        std::stable_sort(pages.begin(), pages.end(),
-            [](auto const& lhs, auto const& rhs) { return lhs->priority() < rhs->priority(); });
+        if (!std::is_sorted(pages.begin(), pages.end(), byPriority))
+        {
+            std::stable_sort(pages.begin(), pages.end(), byPriority);
+        }
     }
 }
 
@@ -273,7 +276,7 @@ bool StorageManager::submitColdPageCodec(
         auto device = mIndexStagingManager->acquire(sizeof(PageIndexPair),
             std::min(remainingBytes, kMaxIndexBatchBytes), sizeof(PageIndexPair), alignof(PageIndexPair), stream);
         size_t const chunkPages = std::min(numPages - offset, device.size() / sizeof(PageIndexPair));
-        TLLM_CHECK_DEBUG(chunkPages > 0);
+        KVCM2_CHECK_DEBUG(chunkPages > 0);
         // The index vector is ephemeral. The helper captures it before returning while the device update remains
         // asynchronous.
         copyToDeviceSyncSource(static_cast<CUdeviceptr>(device.address()), pageIndices + offset, chunkPages, stream);
@@ -342,18 +345,18 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
 
     auto const& hotLifeCycleGrouping = lifeCycleGrouping(kHotLevel);
     auto const& hotSlotDescList = slotDescList(kHotLevel);
-    TLLM_CHECK_DEBUG(std::all_of(hotLifeCycleGrouping.begin(), hotLifeCycleGrouping.end(),
+    KVCM2_CHECK_DEBUG(std::all_of(hotLifeCycleGrouping.begin(), hotLifeCycleGrouping.end(),
         [this](PoolGroupIndex pg) { return pg < numPoolGroups(); }));
-    TLLM_CHECK_DEBUG(numPoolGroups()
+    KVCM2_CHECK_DEBUG(numPoolGroups()
         == PoolGroupIndex{static_cast<int>(
             std::set<PoolGroupIndex>(hotLifeCycleGrouping.begin(), hotLifeCycleGrouping.end()).size())});
 
     // Build one CacheLevelManager per tier.
-    TLLM_CHECK_DEBUG(!config.cacheTiers.empty());
+    KVCM2_CHECK_DEBUG(!config.cacheTiers.empty());
     bool const needsPageStaging = config.cacheTiers.size() > CacheLevel{1}
         && std::any_of(config.cacheTiers.begin() + 1, config.cacheTiers.end(),
             [](CacheTierConfig const& tierConfig) { return !isGpuAccessibleMemory(cacheTierOf(tierConfig)); });
-    TLLM_CHECK_DEBUG_WITH_INFO(
+    KVCM2_CHECK_DEBUG_WITH_INFO(
         std::holds_alternative<GpuCacheTierConfig>(config.cacheTiers[kHotLevel]), "First cache tier must be GPU");
 
     // Every pool's size, and which of them are sparse. One array of sizes, so the two budgets
@@ -668,8 +671,8 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
 
     for (CacheLevel level{0}; level < mLevels.size(); ++level)
     {
-        TLLM_CHECK_DEBUG(numPoolGroups(level) == mLevels[level].storage->numPoolGroups());
-        TLLM_CHECK_DEBUG(numPoolGroups(level) == poolGroupMapping(level).numPoolGroups());
+        KVCM2_CHECK_DEBUG(numPoolGroups(level) == mLevels[level].storage->numPoolGroups());
+        KVCM2_CHECK_DEBUG(numPoolGroups(level) == poolGroupMapping(level).numPoolGroups());
     }
 
     if (needsPageStaging)
@@ -891,7 +894,7 @@ void StorageManager::destroy()
     releaseAllRetainedCopies(/*level=*/std::nullopt);
     for (auto& lvl : mLevels)
     {
-        TLLM_CHECK_DEBUG(lvl.storage);
+        KVCM2_CHECK_DEBUG(lvl.storage);
         lvl.storage->destroy();
     }
     mLevels.clear();
@@ -1019,7 +1022,7 @@ TypedVec<LifeCycleId, std::vector<Slot>> StorageManager::newSlots(CacheLevel lev
     DropRecorder const& dropRecorder, std::optional<LocalityDomainId> localityDomainId)
 {
     auto const& grouping = lifeCycleGrouping(level);
-    TLLM_CHECK_DEBUG(numSlotsPerLc.size() == numLifeCycles());
+    KVCM2_CHECK_DEBUG(numSlotsPerLc.size() == numLifeCycles());
     auto& storage = *mLevels.at(level).storage;
     LocalityDomainId const domain = resolveLocalityDomain(level, localityDomainId);
 
@@ -1054,7 +1057,7 @@ TypedVec<LifeCycleId, std::vector<Slot>> StorageManager::newSlots(CacheLevel lev
     // A14: post-condition — free-slot counts satisfy requirements.
     for (PoolGroupIndex pgIdx{0}; pgIdx < pgNumSlots.size(); ++pgIdx)
     {
-        TLLM_CHECK_DEBUG_WITH_INFO(pgNumSlots[pgIdx] <= allocatableSlots(level, poolGroup(level, pgIdx), domain),
+        KVCM2_CHECK_DEBUG_WITH_INFO(pgNumSlots[pgIdx] <= allocatableSlots(level, poolGroup(level, pgIdx), domain),
             "Free slot count does not satisfy requirement after prepareFreeSlots");
     }
 
@@ -1104,7 +1107,7 @@ std::vector<Slot> StorageManager::newSlotsForPoolGroup(CacheLevel level, PoolGro
         requirements.at(pgIdx) = numSlots;
         prepareFreeSlots(level, requirements, migrationRecorder, dropRecorder, localityDomainId);
     }
-    TLLM_CHECK_DEBUG(numSlots <= allocatableSlots(level, poolGroup(level, pgIdx), domain));
+    KVCM2_CHECK_DEBUG(numSlots <= allocatableSlots(level, poolGroup(level, pgIdx), domain));
     return allocatePreferring(level, poolGroup(level, pgIdx), numSlots, domain);
 }
 
@@ -1138,7 +1141,7 @@ bool StorageManager::decodeColdPages(
 void StorageManager::submitMigrationBatch(CacheLevel dstLevel, CacheLevel srcLevel, LayerGroupId batchingLayerGroupId,
     PageIndexPair const* pageIndices, size_t numPages, CUstream stream)
 {
-    TLLM_CHECK_DEBUG(pageIndices != nullptr && numPages > 0);
+    KVCM2_CHECK_DEBUG(pageIndices != nullptr && numPages > 0);
     PoolGroupIndex const srcPgIdx = getPoolGroupIndex(srcLevel, batchingLayerGroupId);
     PoolGroupIndex const dstPgIdx = getPoolGroupIndex(dstLevel, batchingLayerGroupId);
     bool const srcIsHot = srcLevel == kHotLevel;
@@ -1154,7 +1157,7 @@ void StorageManager::submitMigrationBatch(CacheLevel dstLevel, CacheLevel srcLev
             return;
         }
         auto const srcSizes = slotSize(srcLevel, srcPgIdx);
-        TLLM_CHECK_DEBUG(srcSizes == slotSize(dstLevel, dstPgIdx));
+        KVCM2_CHECK_DEBUG(srcSizes == slotSize(dstLevel, dstPgIdx));
         for (PoolIndex poolIdx{0}; poolIdx < srcSizes.size(); ++poolIdx)
         {
             std::vector<CopyTask> tasks;
@@ -1371,7 +1374,7 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
     auto* const srcRemote = remoteLevel(srcLevel);
     auto* const dstRemote = remoteLevel(dstLevel);
     auto const sizes = slotSize(srcLevel, srcPgIdx);
-    TLLM_CHECK_DEBUG(sizes == slotSize(dstLevel, dstPgIdx));
+    KVCM2_CHECK_DEBUG(sizes == slotSize(dstLevel, dstPgIdx));
     auto& srcGroup = poolGroup(srcLevel, srcPgIdx);
     auto& dstGroup = poolGroup(dstLevel, dstPgIdx);
     // Cold levels hold one pool per group (the codec's single cold page), but nothing here depends on it.
@@ -1497,7 +1500,7 @@ void StorageManager::recordDroppedPages(std::vector<SharedPtr<Page>> const& page
     // These batches are already grouped by physical pool (or a single lifecycle).
     auto const level = pages.front()->cacheLevel;
     auto const poolGroup = getPoolGroupIndex(level, pages.front()->lifeCycle);
-    TLLM_CHECK_DEBUG(std::all_of(pages.begin(), pages.end(),
+    KVCM2_CHECK_DEBUG(std::all_of(pages.begin(), pages.end(),
         [&](auto const& page)
         { return page->cacheLevel == level && getPoolGroupIndex(level, page->lifeCycle) == poolGroup; }));
     auto& stats = mMovementStats[{level, poolGroup}];
@@ -1987,7 +1990,7 @@ void StorageManager::refreshRetention()
 
 void StorageManager::excludeFromEviction(Page& page)
 {
-    TLLM_CHECK_DEBUG(page.nodeRef.has_value());
+    KVCM2_CHECK_DEBUG(page.nodeRef.has_value());
     mLevels.at(page.cacheLevel).controller.remove(*page.nodeRef);
 }
 
@@ -2129,7 +2132,7 @@ void StorageManager::forceEvict(CacheLevel level, TypedVec<PoolGroupIndex, SlotC
         {
             for (auto const& page : pages)
             {
-                TLLM_CHECK_DEBUG_WITH_INFO(page->status() == PageStatus::DROPPABLE, "Corrupted eviction controller");
+                KVCM2_CHECK_DEBUG_WITH_INFO(page->status() == PageStatus::DROPPABLE, "Corrupted eviction controller");
             }
         }
         if (dropRecorder)
@@ -2215,23 +2218,23 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
         TLLM_CHECK_WITH_INFO(goals.size() == numCacheLevels(), "goals.rows must equal numCacheLevels");
         for (CacheLevel level{0}; level < goals.size(); ++level)
         {
-            TLLM_CHECK_DEBUG_WITH_INFO(
+            KVCM2_CHECK_DEBUG_WITH_INFO(
                 goals[level].size() == numPoolGroups(level), "goals row must match the level's pool groups");
         }
-        TLLM_CHECK_DEBUG_WITH_INFO(fallenPages.size() == numLifeCycles(), "fallenPages must be lifecycle-keyed");
+        KVCM2_CHECK_DEBUG_WITH_INFO(fallenPages.size() == numLifeCycles(), "fallenPages must be lifecycle-keyed");
         for (LifeCycleId lifeCycle{0}; lifeCycle < fallenPages.size(); ++lifeCycle)
         {
-            TLLM_CHECK_DEBUG_WITH_INFO(std::all_of(fallenPages[lifeCycle].begin(), fallenPages[lifeCycle].end(),
-                                           [lifeCycle](auto const& page) { return page->lifeCycle == lifeCycle; }),
+            KVCM2_CHECK_DEBUG_WITH_INFO(std::all_of(fallenPages[lifeCycle].begin(), fallenPages[lifeCycle].end(),
+                                            [lifeCycle](auto const& page) { return page->lifeCycle == lifeCycle; }),
                 "Fallen page stored under the wrong lifecycle");
         }
     }
 
-    TLLM_CHECK_DEBUG_WITH_INFO(std::all_of(fallenPages.begin(), fallenPages.end(),
-                                   [lvlId](auto const& pages) {
-                                       return std::all_of(pages.begin(), pages.end(),
-                                           [lvlId](auto const& p) { return p->cacheLevel < lvlId; });
-                                   }),
+    KVCM2_CHECK_DEBUG_WITH_INFO(std::all_of(fallenPages.begin(), fallenPages.end(),
+                                    [lvlId](auto const& pages) {
+                                        return std::all_of(pages.begin(), pages.end(),
+                                            [lvlId](auto const& p) { return p->cacheLevel < lvlId; });
+                                    }),
         "Fallen pages must come from upper cache levels");
 
     auto& lvl = mLevels.at(lvlId);
@@ -2443,7 +2446,7 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
         {
             auto const bestLifeCycle = std::max_element(lifeCycles.begin(), lifeCycles.end(),
                 [&](LifeCycleId lhs, LifeCycleId rhs) { return backPriority(lhs) < backPriority(rhs); });
-            TLLM_CHECK_DEBUG(bestLifeCycle != lifeCycles.end() && backPriority(*bestLifeCycle).has_value());
+            KVCM2_CHECK_DEBUG(bestLifeCycle != lifeCycles.end() && backPriority(*bestLifeCycle).has_value());
             Priority const bestPriority = *backPriority(*bestLifeCycle);
             for (LifeCycleId lifeCycle : lifeCycles)
             {
@@ -2475,7 +2478,7 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
 
         if (isLast)
         {
-            TLLM_CHECK_DEBUG_WITH_INFO(
+            KVCM2_CHECK_DEBUG_WITH_INFO(
                 std::all_of(ev.begin(), ev.end(), [](auto const& p) { return p->status() == PageStatus::DROPPABLE; }),
                 "Evicted page at last level must be DROPPABLE");
             if (dropRecorder && !ev.empty())
@@ -2486,8 +2489,8 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
             ev.clear();
 
             freeAfterEviction = isFailed ? 0 : freeSlots(pgIdx);
-            TLLM_CHECK_DEBUG(freeAfterEviction >= numEvicted + oldFree);
-            TLLM_CHECK_DEBUG_WITH_INFO(
+            KVCM2_CHECK_DEBUG(freeAfterEviction >= numEvicted + oldFree);
+            KVCM2_CHECK_DEBUG_WITH_INFO(
                 countPages(pgIdx, heldPages) <= freeAfterEviction, "held_pages count exceeds new free slot count");
         }
         else
@@ -2498,7 +2501,7 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
         SlotCount const goal = goals.at(lvlId).at(pgIdx);
         SlotCount const availableAfterGoal = freeAfterEviction > goal ? freeAfterEviction - goal : 0;
         SlotCount const numHeld = isLast ? countPages(pgIdx, heldPages) : SlotCount{0};
-        TLLM_CHECK_DEBUG(numHeld <= availableAfterGoal);
+        KVCM2_CHECK_DEBUG(numHeld <= availableAfterGoal);
         SlotCount const numAccepted = std::min(availableAfterGoal - numHeld, countPages(pgIdx, fallenPages));
         acceptFallenPages(pgIdx, numAccepted);
 
@@ -2558,7 +2561,7 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
         _prepareFreeSlots(goals, lvlId + 1, fallenPages, keepAlive, migrationRecorder, dropRecorder, localityDomainId);
     }
 
-    TLLM_CHECK_DEBUG_WITH_INFO(
+    KVCM2_CHECK_DEBUG_WITH_INFO(
         std::all_of(fallenPages.begin(), fallenPages.end(), [](auto const& fp) { return fp.empty(); }),
         "All fallen pages must be consumed after level loop");
 
@@ -2577,7 +2580,7 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
             auto& pages = acceptedPages.at(lifeCycle);
             for (auto& page : pages)
             {
-                TLLM_CHECK_DEBUG(page->lifeCycle == lifeCycle);
+                KVCM2_CHECK_DEBUG(page->lifeCycle == lifeCycle);
                 LayerGroupId const batchingLayerGroupId
                     = getMigrationBatchingLayerGroupId(lvlId, page->cacheLevel, lifeCycle);
                 migrationBatches[{page->cacheLevel, batchingLayerGroupId}].push_back(std::move(page));
@@ -2632,9 +2635,9 @@ LayerGroupId StorageManager::getMigrationBatchingLayerGroupId(
 
     auto const& srcGrouping = poolGroupMapping(srcLevel);
     auto const lifeCycles = srcGrouping.lifeCycles(srcGrouping.poolGroup(lifeCycle));
-    TLLM_CHECK_DEBUG(lifeCycles.size() > 0);
+    KVCM2_CHECK_DEBUG(lifeCycles.size() > 0);
     LayerGroupId const batchingLayerGroupId = lifeCycles[0];
-    TLLM_CHECK_DEBUG(getPoolGroupIndex(dstLevel, batchingLayerGroupId) == getPoolGroupIndex(dstLevel, lifeCycle));
+    KVCM2_CHECK_DEBUG(getPoolGroupIndex(dstLevel, batchingLayerGroupId) == getPoolGroupIndex(dstLevel, lifeCycle));
     return batchingLayerGroupId;
 }
 
@@ -2642,7 +2645,7 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
     std::vector<SharedPtr<Page>> const& srcPages, bool updateSrc, MigrationRecorder const& migrationRecorder,
     bool defrag, std::optional<LocalityDomainId> dstLocalityDomainId)
 {
-    TLLM_CHECK_DEBUG(defrag || dstLevel != srcLevel);
+    KVCM2_CHECK_DEBUG(defrag || dstLevel != srcLevel);
     if (srcPages.empty())
     {
         if (migrationRecorder && !defrag)
@@ -2662,7 +2665,7 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
     LayerGroupId const batchingLayerGroupId = getMigrationBatchingLayerGroupId(dstLevel, srcLevel, firstLifeCycle);
     PoolGroupIndex const srcPgIdx = getPoolGroupIndex(srcLevel, batchingLayerGroupId);
     PoolGroupIndex const dstPgIdx = getPoolGroupIndex(dstLevel, batchingLayerGroupId);
-    TLLM_CHECK_DEBUG(std::all_of(srcPages.begin(), srcPages.end(),
+    KVCM2_CHECK_DEBUG(std::all_of(srcPages.begin(), srcPages.end(),
         [this, srcLevel, dstLevel, srcPgIdx, dstPgIdx, batchingLayerGroupId](auto const& page)
         {
             return getPoolGroupIndex(srcLevel, page->lifeCycle) == srcPgIdx
@@ -2712,7 +2715,8 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
         }
         auto freshSlots = allocatePreferring(dstLevel, dstPoolGroup, numNewSlots, dstDomain);
         // A15: allocated slot count must match the request.
-        TLLM_CHECK_DEBUG_WITH_INFO(slotCountValueFromSize(freshSlots.size()) == numNewSlots, "dst_slots size mismatch");
+        KVCM2_CHECK_DEBUG_WITH_INFO(
+            slotCountValueFromSize(freshSlots.size()) == numNewSlots, "dst_slots size mismatch");
         std::size_t nextFresh = 0;
         for (std::size_t i = 0; i < srcPages.size(); ++i)
         {
@@ -2728,7 +2732,7 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
         pageIndices.reserve(srcPages.size());
         for (std::size_t i = 0; i < srcPages.size(); ++i)
         {
-            TLLM_CHECK_DEBUG(defrag || !srcPages.at(i)->scheduledForEviction());
+            KVCM2_CHECK_DEBUG(defrag || !srcPages.at(i)->scheduledForEviction());
             if (reusedCopy.at(i))
             {
                 continue;
@@ -2869,17 +2873,33 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
 // ---------------------------------------------------------------------------
 
 void StorageManager::batchedMigrate(CacheLevel dstLevel, std::vector<SharedPtr<Page>> const& pages,
-    MigrationRecorder const& migrationRecorder, std::optional<LocalityDomainId> dstLocalityDomainId)
+    MigrationRecorder const& migrationRecorder, std::optional<LocalityDomainId> dstLocalityDomainId,
+    bool pagesAreUnique)
 {
+    if (TLLM_UNLIKELY(gDebug) && pagesAreUnique)
+    {
+        std::vector<Page const*> sorted;
+        sorted.reserve(pages.size());
+        for (auto const& page : pages)
+        {
+            sorted.push_back(page.get());
+        }
+        std::sort(sorted.begin(), sorted.end());
+        KVCM2_CHECK_DEBUG_WITH_INFO(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end(),
+            "batchedMigrate: pagesAreUnique but a page is listed twice");
+    }
     std::map<MigrationBatchKey, std::vector<SharedPtr<Page>>> groups;
-    uint64_t const visit = nextVisitStamp();
+    uint64_t const visit = pagesAreUnique ? 0 : nextVisitStamp();
     for (auto const& page : pages)
     {
-        if (page->cacheLevel == dstLevel || page->visitStamp == visit)
+        if (page->cacheLevel == dstLevel || (!pagesAreUnique && page->visitStamp == visit))
         {
             continue;
         }
-        page->visitStamp = visit;
+        if (!pagesAreUnique)
+        {
+            page->visitStamp = visit;
+        }
         CacheLevel const srcLevel = page->cacheLevel;
         groups[{srcLevel, getMigrationBatchingLayerGroupId(dstLevel, srcLevel, page->lifeCycle)}].push_back(page);
     }
@@ -2914,8 +2934,8 @@ int64_t StorageManager::prefetch(CacheLevel dstLevel,
         for (CacheLevel level{0}; level < lifeCyclePages.size(); ++level)
         {
             auto const& levelPages = lifeCyclePages.at(level);
-            TLLM_CHECK_DEBUG(level >= dstLevel || levelPages.empty());
-            TLLM_CHECK_DEBUG(std::all_of(levelPages.begin(), levelPages.end(),
+            KVCM2_CHECK_DEBUG(level >= dstLevel || levelPages.empty());
+            KVCM2_CHECK_DEBUG(std::all_of(levelPages.begin(), levelPages.end(),
                 [lifeCycle](auto const& page) { return page->lifeCycle == lifeCycle; }));
             for (auto const& page : levelPages)
             {
@@ -3011,7 +3031,7 @@ CacheLevel StorageManager::appendLevelSlotDescList(TypedVec<PoolGroupIndex, Slot
     }
     mSlotSizes.push_back(std::move(sizes));
 
-    TLLM_CHECK_DEBUG(mSlotSizes.size() == mSlotDescLists.size());
+    KVCM2_CHECK_DEBUG(mSlotSizes.size() == mSlotDescLists.size());
     return level;
 }
 
@@ -3129,7 +3149,7 @@ float StorageManager::getOverallUtilization(CacheLevel level) const
         num += sz * static_cast<float>(s.unavailable());
         den += sz * static_cast<float>(s.total);
     }
-    TLLM_CHECK_DEBUG(den > 0.f);
+    KVCM2_CHECK_DEBUG(den > 0.f);
     return num / den;
 }
 
@@ -3188,7 +3208,7 @@ StorageManager::SleepOffloadPlan StorageManager::_planSleepOffload(
     {
         pages.erase(page);
         // Held/locked primary slots are distinct from both droppable pages and retained disk copies.
-        TLLM_CHECK_DEBUG(page->status() != PageStatus::DROPPABLE);
+        KVCM2_CHECK_DEBUG(page->status() != PageStatus::DROPPABLE);
         if (page->hasValidSlot() && cacheTier(page->cacheLevel) != CacheTier::GPU_MEM)
         {
             ++reclaimable[{page->cacheLevel, getPoolGroupIndex(page->cacheLevel, page->lifeCycle)}];
@@ -3455,12 +3475,12 @@ void StorageManager::shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, Slo
     auto const overflows = [&](Page const& page)
     {
         auto const local = allocator.localIndexOf(page.slotId());
-        TLLM_CHECK_DEBUG(local.has_value());
+        KVCM2_CHECK_DEBUG(local.has_value());
         return local.value_or(LocalSlotIndex{0}) >= newNumSlots;
     };
 
     // A16: persistent_pages preconditions.
-    TLLM_CHECK_DEBUG_WITH_INFO(
+    KVCM2_CHECK_DEBUG_WITH_INFO(
         persistentPages.size() <= slotCountToSizeT(newNumSlots), "Not enough slots to hold all persistent pages");
     TLLM_CHECK_WITH_INFO(std::all_of(persistentPages.begin(), persistentPages.end(),
                              [this, level, pgIdx](auto const& p)
@@ -3545,8 +3565,8 @@ void StorageManager::shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, Slo
     _prepareFreeSlots(level, reqs, MigrationRecorder{}, DropRecorder{}, domainFilter);
 
     // A17: all overflow pages must be at the expected cache level.
-    TLLM_CHECK_DEBUG_WITH_INFO(std::all_of(overflowPages.begin(), overflowPages.end(),
-                                   [level](auto const& p) { return p->cacheLevel == level; }),
+    KVCM2_CHECK_DEBUG_WITH_INFO(std::all_of(overflowPages.begin(), overflowPages.end(),
+                                    [level](auto const& p) { return p->cacheLevel == level; }),
         "Overflow page cache level mismatch");
 
     // Defragment: migrate overflow pages to free slots within the same level and domain.
@@ -3554,7 +3574,7 @@ void StorageManager::shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, Slo
         level, level, overflowPages, /*updateSrc=*/true, MigrationRecorder{}, /*defrag=*/true, domainFilter);
 
     // A18: post-defrag overflow assertion — overflow slot count matches expectations.
-    TLLM_CHECK_DEBUG_WITH_INFO(allocator.numOverflowSlots() == allocator.numActiveSlots() - allocator.targetCapacity(),
+    KVCM2_CHECK_DEBUG_WITH_INFO(allocator.numOverflowSlots() == allocator.numActiveSlots() - allocator.targetCapacity(),
         "Post-defrag overflow slot count mismatch");
 
     // Finalize shrink and resize pools.
@@ -3608,11 +3628,12 @@ void StorageManager::adjustCacheLevel(CacheLevel level, std::optional<size_t> ne
     {
         for (LocalityDomainId localityDomainId{0}; localityDomainId < numDomains; ++localityDomainId)
         {
-            TLLM_CHECK_DEBUG(!mFixedSlots[pgIdx] || newNumSlots[pgIdx] == lvlStorage.numSlots(pgIdx, localityDomainId));
+            KVCM2_CHECK_DEBUG(
+                !mFixedSlots[pgIdx] || newNumSlots[pgIdx] == lvlStorage.numSlots(pgIdx, localityDomainId));
         }
     }
 
-    TLLM_CHECK_DEBUG(isLastLevel(level) || persistentPages == nullptr);
+    KVCM2_CHECK_DEBUG(isLastLevel(level) || persistentPages == nullptr);
 
     // Domains are resized one at a time and a failure leaves the already resized ones at the new
     // capacity, so each (pool group, domain) pair is compared against its own current capacity:
@@ -3664,7 +3685,7 @@ void StorageManager::adjustCacheLevel(CacheLevel level, std::optional<size_t> ne
     }
     if (lvlStorage.cacheTier() == CacheTier::GPU_MEM)
     {
-        TLLM_CHECK_DEBUG(mGpuPhysMemAllocator);
+        KVCM2_CHECK_DEBUG(mGpuPhysMemAllocator);
         mGpuPhysMemAllocator->clear();
     }
 }
