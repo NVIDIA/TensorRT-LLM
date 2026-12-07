@@ -31,7 +31,7 @@ MegaMoE quant method builds); the block scales are viewed flat per expert.
 from __future__ import annotations
 
 import time
-from typing import Any, NamedTuple, Optional, Sequence
+from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 import torch
 
@@ -58,6 +58,7 @@ class MegaMoeBucket(NamedTuple):
     peer_offsets: list  # every rank's buffer minus this rank's; [0] on one rank
     topk_idx: torch.Tensor  # [max_tokens, top_k] int32, local memory: ids, -1 past the rows
     direct_inputs: bool  # the kernel reads its inputs where they are when the bucket is full
+    precomputed_tactic: str | None = None  # explicit tactic used to size this bucket
 
 
 class MegaMoeWorkspace(NamedTuple):
@@ -159,6 +160,7 @@ def build_workspace(
     situ: tuple,
     rungs: Sequence[int] = SM107_RUNGS,
     pusher_ctas: int | None = None,
+    tactics: Mapping[int, tuple] | None = None,
 ) -> MegaMoeWorkspace:
     """Allocate every bucket's buffers; collective over ``group`` when ``ep_size`` > 1.
 
@@ -170,6 +172,7 @@ def build_workspace(
     after FC2.
     ``pusher_ctas`` (None: the kernel's default) binds the generation kernel's token-exchange
     pusher CTAs for the process before the first query (``_bind_pusher_ctas``).
+    ``tactics`` overrides workspace sizing and launch for the named bucket capacities.
     """
     from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
         get_megamoe_symm_provider,
@@ -180,7 +183,9 @@ def build_workspace(
     _bind_pusher_ctas(pusher_ctas)
     buckets = []
     for max_t in ladder(min(chunk_tokens, max_num_tokens), rungs):
-        shared_bytes, direct = query_megamoe_kernel_properties(
+        tactic = tactics.get(max_t) if tactics is not None else None
+        precomputed_tactic = repr(tactic) if tactic is not None else None
+        properties = query_megamoe_kernel_properties(
             world_size=ep_size,
             num_topk=top_k,
             num_experts_per_rank=num_local_experts,
@@ -188,6 +193,7 @@ def build_workspace(
             intermediate_size_per_partition=intermediate,
             expand_intermediate_size_per_partition=2 * intermediate,
             max_tokens_per_rank=max_t,
+            tactic=tactic,
             apply_topk_in_fc1=False,
             gate_up_clamp=None,
             situ_beta=situ[0],
@@ -206,10 +212,11 @@ def build_workspace(
                 torch.zeros(max_t, top_k, dtype=torch.float32, device=device),
                 torch.empty(max_t, 1, hidden, dtype=torch.bfloat16, device=device),
                 # Zeroed: its leading counters are atomic-add targets the first launch reads.
-                torch.zeros(shared_bytes, **u8),
+                torch.zeros(properties.shared_workspace_bytes, **u8),
                 [0],
                 topk_idx,
                 False,
+                precomputed_tactic,
             )
         else:
             regions = get_megamoe_symm_provider(
@@ -221,7 +228,7 @@ def build_workspace(
                 num_topk=top_k,
                 output_dtype=torch.bfloat16,
                 combine_format="bf16",
-                shared_workspace_bytes=shared_bytes,
+                shared_workspace_bytes=properties.shared_workspace_bytes,
             ).get_regions()
             bucket = MegaMoeBucket(
                 max_t,
@@ -232,7 +239,8 @@ def build_workspace(
                 regions.shared_workspace,
                 list(regions.peer_offsets),
                 topk_idx,
-                bool(direct),
+                properties.supports_direct_inputs,
+                precomputed_tactic,
             )
         buckets.append(bucket)
     if ep_rank == 0:
@@ -328,6 +336,7 @@ def _launch(
         combine_format="bf16",
         tactic_autotune=False,
         num_tokens=num_tokens,
+        precomputed_tactic=bucket.precomputed_tactic,
     )
     return bucket.combine_output[:num_tokens].squeeze(1)
 

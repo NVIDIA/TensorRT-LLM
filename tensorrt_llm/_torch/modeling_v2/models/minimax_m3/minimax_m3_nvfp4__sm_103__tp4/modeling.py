@@ -17,8 +17,8 @@ at that precision (``M3Eagle3Worker``).
 
 **The core** (``MiniMaxM3Tp4ModelingV2``) holds the weights (``weights.MODEL_WEIGHTS``) and the runtime resources the
 steps use -- one MSA attention backend per layer, the TP all-reduce communicator, the RoPE table, the MXFP8 GEMM
-dispatch state the engine tunes -- and dispatches each step, on the host, from its context count alone
-(``_select_target``):
+dispatch state the engine tunes. The shell passes the step's phase as ``has_context``; direct core calls can derive
+it from the attention metadata (``_select_target``):
 
 * ``DecodeTarget`` takes every pure generation step. Up to ``DECODE_MAX_TOKENS`` tokens (up to 8 requests, each one
   token or a draft verify of 1 + 3 rows) with 1-D input ids it runs the decode-step kernels and picks each layer
@@ -46,9 +46,12 @@ push targets (the o_proj / shared-expert GEMVs and the MoE engine writing straig
 exchange) are passed explicitly from the layer to the producer and back.
 
 **What this target asserts rather than adapts**: SM 10.3, the topology and checkpoint (``routing.py``); the
-MiniMax-M3 MSA sparse attention runtime with the fused five-way QKV/index projection, an FP8 indexer and an FP8 or
-NVFP4 KV cache, no torch.compile and no piecewise prefill graphs (``_validate_runtime``); text-only input (the vision
-tower is not built and a step carrying image input raises).
+MiniMax-M3 MSA sparse attention runtime, an FP8 indexer and an FP8 or NVFP4 KV cache (``_validate_runtime``);
+text-only input (the vision tower is not built and a step carrying image
+input raises). ``torch.compile`` is supported only with ``prefill_cuda_graph_backend='piecewise'``: eligible prefill
+and mixed batches compile; decode and above-ceiling prefill retain their eager paths. Breakable prefill CUDA graphs
+are not supported.
+For the covered NVFP4 sparse producer configuration, require mode rejects disabled QKV/index fusion at construction.
 """
 
 from __future__ import annotations
@@ -106,7 +109,18 @@ from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm i
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import modeling_support as _modeling_support
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm.mxfp8_state import (
+    MxMode,
+    _mx_mode,
+    _Mxfp8GemmState,
+)
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.prefill_ops import (
+    prefill_attention,
+    prefill_routed_experts,
+    register_prefill_core,
+)
 from tensorrt_llm._torch.models.modeling_speculative import (
     _draft_loader_moe_kwargs,
     _draft_moe_selection,
@@ -117,7 +131,6 @@ from tensorrt_llm._torch.models.modeling_speculative import (
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.modules.embedding import LMHead
 from tensorrt_llm._torch.modules.linear import (
-    MXFP8LinearMethod,
     TensorParallelMode,
     flashinfer_mxfp8_autotune_active,
     flashinfer_mxfp8_decode_graph_capture_active,
@@ -136,7 +149,7 @@ from tensorrt_llm._torch.speculative.interface import (
     _FORCE_ACCEPT_RNG_SLOT_STRIDE,
     should_use_separate_draft_kv_cache,
 )
-from tensorrt_llm._torch.utils import ActType_TrtllmGen
+from tensorrt_llm._torch.utils import ActType_TrtllmGen, is_torch_compiling
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -664,6 +677,8 @@ def require_mode() -> bool:
 
 
 def _log_once(level: Callable[[str], None], path: str, reason: str, message: str) -> None:
+    if torch.compiler.is_compiling():
+        return
     key = (path, reason)
     with _lock:
         if key in _logged:
@@ -732,7 +747,7 @@ _VALUES: set = set()
 
 
 def _record(*meta: Hashable) -> None:
-    if _VALUE_DUMP:
+    if _VALUE_DUMP and not torch.compiler.is_compiling():
         _VALUES.add(meta)
 
 
@@ -829,52 +844,6 @@ def _moe_layer_ids(cfg: PretrainedConfig) -> List[int]:
     if freq is None:
         return list(range(cfg.num_hidden_layers))
     return [i for i, f in enumerate(freq) if int(f) != 0]
-
-
-class _Mxfp8GemmState(nn.Module):
-    """The MXFP8 GEMM backend state the engine's warmup drives.
-
-    The engine finds MXFP8 projections by a module's ``quant_method`` and, for every one, opts it into native GEMM
-    tuning and (on decode CUDA graphs) the auto-dispatched FlashInfer GEMM, then marks each tuned. Every projection of
-    this target dispatches identically, so one method object carries that state for all of them; the forward reads it
-    at each call (``_mx_mode``) and passes the resolved backend to the GEMM entries.
-    """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.quant_method = MXFP8LinearMethod()
-
-
-@dataclass(frozen=True)
-class MxMode:
-    """The MXFP8 GEMM dispatch of one call, resolved from ``_Mxfp8GemmState`` and the engine's contexts."""
-
-    decode_graph: bool  # inside a decode CUDA-graph warmup or capture
-    autotune: bool  # inside the engine's FlashInfer MXFP8 tuning pass
-    tuned_quantize_gemm: (
-        bool  # per-bucket tuned quantize + GEMM (decode graphs, tune_mxfp8_backends)
-    )
-    flashinfer: bool  # FlashInfer's MXFP8 GEMM on the quantized activation
-    native_tuning: (
-        bool  # the native GEMM through the autotuner (warmup, before its tactics are registered)
-    )
-
-
-def _mx_mode(state: _Mxfp8GemmState) -> MxMode:
-    method = state.quant_method
-    decode_graph = flashinfer_mxfp8_decode_graph_capture_active()
-    autotune = flashinfer_mxfp8_autotune_active()
-    return MxMode(
-        decode_graph=decode_graph,
-        autotune=autotune,
-        tuned_quantize_gemm=method.tune_mxfp8_backends and decode_graph,
-        flashinfer=method.backend == "flashinfer"
-        or (
-            method.backend == "auto"
-            and (autotune or (method._flashinfer_autotuned and decode_graph))
-        ),
-        native_tuning=method.needs_native_autotune,
-    )
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -1027,7 +996,8 @@ def _linear(
 def _can_mc(x, folded: bool = False) -> bool:
     """Whether the generic boundary takes the multicast all-reduce + residual + RMSNorm."""
     return (
-        isinstance(x, torch.Tensor)
+        not is_torch_compiling()
+        and isinstance(x, torch.Tensor)
         and x.dim() == 2
         and x.shape[0] <= (m3_mc_allreduce.MAX_TOKENS if folded else MC_AR_MAX_TOKENS)
         and x.dtype == torch.bfloat16
@@ -1700,6 +1670,8 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         self.fused_projection = bool(
             getattr(model_config.sparse_attention_config, "fuse_qkv_index_projection", False)
         )
+        if require_mode() and not self.fused_projection and _producer_covered(self):
+            missed(PRODUCER.path, None, "fuse_qkv_index_projection is disabled")
 
         self.w = _weights.MODEL_WEIGHTS.declare(d)
 
@@ -2171,13 +2143,19 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         inputs_embeds: Optional[torch.FloatTensor] = None,
         spec_metadata: Optional[SpecMetadata] = None,
         capture: Callable[..., None] = _plain_capture,
+        *,
+        has_context: Optional[bool] = None,
         **kwargs,
     ) -> torch.Tensor:
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
         if kwargs.get("lora_params") is not None:
             raise ValueError("this MiniMax-M3 target serves no LoRA adapters")
-        return self._select_target(attn_metadata).forward(
+        if has_context is None:
+            target = self._select_target(attn_metadata)
+        else:
+            target = self._prefill if has_context else self._decode
+        return target.forward(
             attn_metadata, input_ids, position_ids, inputs_embeds, spec_metadata, capture
         )
 
@@ -2187,19 +2165,95 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
 # --------------------------------------------------------------------------------------------------------------------
 
 
+def _msa_attention_live(
+    core: MiniMaxM3Tp4ModelingV2,
+    layer: int,
+    query: torch.Tensor,
+    key: Optional[torch.Tensor],
+    value: Optional[torch.Tensor],
+    index_query: Optional[torch.Tensor],
+    metadata: AttentionMetadata,
+    output: torch.Tensor,
+) -> None:
+    """Run the MSA backend over the current step's live rows."""
+    live = int(metadata.num_tokens)
+    sparse = layer in core.sparse_layers
+    nvfp4 = core.main_kv_is_nvfp4
+    _record("m3_msa_attention", sparse, key is not None)
+    m3_msa_attention(
+        core.attn[layer],
+        query[:live],
+        key[:live] if key is not None else None,
+        value[:live] if value is not None else None,
+        index_query[:live] if index_query is not None else None,
+        metadata,
+        output[:live],
+        sparse,
+        core.inv_kv_scales[layer] if nvfp4 else None,
+        core.kv_scales[layer] if nvfp4 else None,
+    )
+
+
+def _run_routed_chunks(
+    core: MiniMaxM3Tp4ModelingV2,
+    layer: int,
+    hidden: torch.Tensor,
+    router_logits: torch.Tensor,
+) -> torch.Tensor:
+    """Run finalized routed experts in balanced chunks on their configured streams."""
+    rows = hidden.shape[0]
+    num_chunks = (rows + core.moe_max_num_tokens - 1) // core.moe_max_num_tokens
+    if num_chunks <= 1:
+        return _routed_experts(core, layer, hidden, None, router_logits, True)
+    sizes = _split_chunk(rows, num_chunks)
+    hidden_chunks = hidden.split(sizes)
+    logits_chunks = router_logits.split(sizes)
+    auxiliary = core.aux_stream_moe_chunk
+    main_event, overlap_event = core.moe_chunk_events[layer]
+    if auxiliary is not None:
+        main_event.record()
+        with torch.cuda.stream(auxiliary):
+            main_event.wait()
+    outputs: List[torch.Tensor] = []
+    for chunk in range(num_chunks):
+        if auxiliary is not None and chunk % 2 == 0:
+            with torch.cuda.stream(auxiliary):
+                outputs.append(
+                    _routed_experts(
+                        core, layer, hidden_chunks[chunk], None, logits_chunks[chunk], True
+                    )
+                )
+        else:
+            outputs.append(
+                _routed_experts(core, layer, hidden_chunks[chunk], None, logits_chunks[chunk], True)
+            )
+    if auxiliary is not None:
+        with torch.cuda.stream(auxiliary):
+            overlap_event.record()
+        overlap_event.wait()
+    return torch.cat(outputs)
+
+
 class PrefillTarget:
     """A step with context rows: prefill chunks, and the mixed steps that carry generation rows beside them. Every
     layer runs in its generic form; the attention core is the MSA backend's for every row."""
 
     def __init__(self, core: MiniMaxM3Tp4ModelingV2) -> None:
         self.core = core
+        self._core_key = register_prefill_core(
+            core,
+            _sparse_qkv_producer,
+            _msa_attention_live,
+            _fp8_index_qk_norm_rope,
+            _run_routed_chunks,
+        )
         # Off unless TRTLLM_MODELING_V2_VALIDATE asks for it; read once here rather than per forward.
         self._contract_pending = step_contract_enabled()
 
     def _check_step_contract(self, md) -> None:
         """Opt-in first-forward fail-fast (TRTLLM_MODELING_V2_VALIDATE): the metadata fields this target consumes
         must exist (they are private trtllm surface). Calling ``step_args`` is the check; once per target instance."""
-        if not self._contract_pending:
+        if torch.compiler.is_compiling() or not self._contract_pending:
             return
         try:
             self.step_args(md)
@@ -2208,16 +2262,8 @@ class PrefillTarget:
         self._contract_pending = False
 
     def step_args(self, md) -> dict:
-        """The one projection of the MSA metadata this target's forward reads, computed once per step.
-
-        Counts and per-step host scalars are read here; device tensors are the metadata's persistent buffers, held
-        by reference; ``msa_idx_k_cache`` is the metadata's per-layer index-K cache getter. ``metadata`` is the
-        prepared object itself: the MSA backend's step (``m3_msa_attention``) takes it as its argument.
-        """
+        """Borrow the metadata and cache handles used by eager prefill attention."""
         return dict(
-            num_contexts=md.num_contexts,
-            num_ctx_tokens=md.num_ctx_tokens,
-            num_tokens=md.num_tokens,
             kv_cache_manager=md.kv_cache_manager,
             msa_idx_k_cache=md.msa_idx_k_cache,
             msa_out_cache_loc=md.msa_out_cache_loc,
@@ -2228,13 +2274,15 @@ class PrefillTarget:
         self, attn_metadata, input_ids, position_ids, inputs_embeds, spec_metadata, capture
     ):
         core = self.core
-        if is_in_breakable_cuda_graph():
+        if not is_torch_compiling() and is_in_breakable_cuda_graph():
             raise RuntimeError(
-                "this MiniMax-M3 target does not run under piecewise (breakable) prefill CUDA graphs"
+                "This MiniMax-M3 target does not support prefill_cuda_graph_backend='breakable'. "
+                "Use prefill_cuda_graph_backend='piecewise'."
             )
         self._check_step_contract(attn_metadata)
         step = self.step_args(attn_metadata)
-        _record("prefill", int(step["num_tokens"]), int(step["num_contexts"]))
+        if _VALUE_DUMP and not torch.compiler.is_compiling():
+            _record("prefill", int(attn_metadata.num_tokens), int(attn_metadata.num_contexts))
         hidden = (
             m3_embedding(input_ids, core.w["embed"]) if inputs_embeds is None else inputs_embeds
         )
@@ -2254,38 +2302,19 @@ class PrefillTarget:
         return out
 
     def _routed_chunks(self, i: int, x, router_logits):
-        """The routed experts from the bf16 activation over at most ``moe_max_num_tokens`` rows per runner call:
-        the MoE scheduler's even split, even chunks on the MoE chunking stream."""
+        """Run routed experts, keeping the chunk loop outside the compiled graph."""
         core = self.core
-        rows = x.shape[0]
-        num_chunks = (rows + core.moe_max_num_tokens - 1) // core.moe_max_num_tokens
-        if num_chunks <= 1:
-            return _routed_experts(core, i, x, None, router_logits, True)
-        sizes = _split_chunk(rows, num_chunks)
-        xs, logits = x.split(sizes), router_logits.split(sizes)
-        aux = core.aux_stream_moe_chunk
-        ev_main, ev_overlap = core.moe_chunk_events[i]
-        if aux is not None:
-            ev_main.record()
-            with torch.cuda.stream(aux):
-                ev_main.wait()
-        outs: List[torch.Tensor] = []
-        for c in range(num_chunks):
-            if aux is not None and c % 2 == 0:
-                with torch.cuda.stream(aux):
-                    outs.append(_routed_experts(core, i, xs[c], None, logits[c], True))
-            else:
-                outs.append(_routed_experts(core, i, xs[c], None, logits[c], True))
-        if aux is not None:
-            with torch.cuda.stream(aux):
-                ev_overlap.record()
-            ev_overlap.wait()
-        return torch.cat(outs)
+        if is_torch_compiling() and core.moe_max_num_tokens < core.max_num_tokens:
+            return prefill_routed_experts(x, router_logits, self._core_key, i)
+        return _run_routed_chunks(core, i, x, router_logits)
 
     def _routed(self, i: int, h: torch.Tensor):
-        """Router + routed experts, finalized: the fused router with the NVFP4 activation up to 48 rows, else the
-        router logits and the experts quantizing their bf16 input (chunked)."""
+        """Router + finalized routed experts. Compiled prefill always uses the fp32 router and the experts quantize
+        their bf16 input (chunked). Eager prefill fuses the router and NVFP4 activation up to 48 rows."""
         core = self.core
+        if is_torch_compiling():
+            router_logits = m3_fp32_linear(h, core.w[f"l{i}_router"])
+            return self._routed_chunks(i, h, router_logits)
         fused = _router_fp4(core, i, h)
         if fused is not None:
             router_logits, x_fp4, x_sf = fused
@@ -2300,7 +2329,8 @@ class PrefillTarget:
         core = self.core
         rows = h.shape[0] if h.dim() == 2 else 0
         if (
-            h.dim() == 2
+            not is_torch_compiling()
+            and h.dim() == 2
             and h.dtype == torch.bfloat16
             and 1 <= rows <= MOE_ENGINE_MAX_TOKENS
             and rows >= MOE_FOLD_MIN_TOKENS
@@ -2317,7 +2347,9 @@ class PrefillTarget:
             core.moe_events[i][1],
             # The warmup tuning pass profiles the shared expert's GEMMs: keep it on the main stream, between the
             # same collectives on every rank (the capture pass and serving still overlap it on the aux stream).
-            None if flashinfer_mxfp8_autotune_active() else core.aux_stream_moe,
+            None
+            if is_torch_compiling() or flashinfer_mxfp8_autotune_active()
+            else core.aux_stream_moe,
             disable_on_compile=True,
         )
         if return_parts:
@@ -2383,6 +2415,22 @@ class PrefillTarget:
         if not core.fused_projection:
             return self._unfused_sparse_attention(i, position_ids, hidden, step)
         packed, _ = _linear(core, hidden, f"l{i}_qkv_w", f"l{i}_qkv_s", True)
+        if is_torch_compiling():
+            output = packed.new_empty(
+                (packed.shape[0], core.heads * core.head_dim), dtype=torch.bfloat16
+            )
+            prefill_attention(
+                packed,
+                position_ids,
+                None,
+                None,
+                None,
+                None,
+                output,
+                self._core_key,
+                i,
+            )
+            return _linear(core, output, f"l{i}_o_w", f"l{i}_o_s", True)
         horizontal = _sparse_qkv_producer(
             core,
             i,
@@ -2421,43 +2469,46 @@ class PrefillTarget:
                 core, i, idx_qk, position_ids, step["msa_idx_k_cache"], step["msa_out_cache_loc"]
             )
 
-        (q, k, v), idx_q = maybe_execute_in_parallel(
-            _main,
-            _index,
-            core.attn_events[i][0],
-            core.attn_events[i][1],
-            core.aux_stream_attn,
-            disable_on_compile=True,
-        )
-        o = self._attention_core(i, q, k, v, idx_q, step)
+        if is_torch_compiling():
+            q, k, v = _main()
+            idx_qk = m3_bf16_linear(hidden, core.w[f"l{i}_idx_w"])
+            o = self._attention_core(
+                i, q, k, v, None, step, idx_qk=idx_qk, position_ids=position_ids
+            )
+        else:
+            (q, k, v), idx_q = maybe_execute_in_parallel(
+                _main,
+                _index,
+                core.attn_events[i][0],
+                core.attn_events[i][1],
+                core.aux_stream_attn,
+                disable_on_compile=True,
+            )
+            o = self._attention_core(i, q, k, v, idx_q, step)
         return _linear(core, o, f"l{i}_o_w", f"l{i}_o_s", True)
 
-    def _attention_core(self, i: int, q, k, v, idx_q, step) -> torch.Tensor:
+    def _attention_core(
+        self,
+        i: int,
+        q,
+        k,
+        v,
+        idx_q,
+        step,
+        *,
+        idx_qk: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """The attention core over the step's live tokens (a padded step's pad rows are left as allocated): the MSA
         backend (``m3_msa_attention``: the KV write unless a producer wrote the caches, the sparse layers' top-k block
-        selection, the FMHA over the context rows and any generation rows beside them)."""
+        selection, the FMHA over the context rows and any generation rows beside them). Compiled attention takes
+        ``idx_qk`` and ``position_ids`` for its prefill boundary; eager attention uses ``idx_q`` instead."""
         core = self.core
         output = q.new_empty((q.shape[0], core.heads * core.head_dim), dtype=torch.bfloat16)
-        live = int(step["num_tokens"])
-        q_live, out_live = q[:live], output[:live]
-        k_live = k[:live] if k is not None else None
-        v_live = v[:live] if v is not None else None
-        idx_q_live = idx_q[:live] if idx_q is not None else None
-        sparse = i in core.sparse_layers
-        nvfp4 = core.main_kv_is_nvfp4
-        _record("m3_msa_attention", sparse, k_live is not None)
-        m3_msa_attention(
-            core.attn[i],
-            q_live,
-            k_live,
-            v_live,
-            idx_q_live,
-            step["metadata"],
-            out_live,
-            sparse,
-            core.inv_kv_scales[i] if nvfp4 else None,
-            core.kv_scales[i] if nvfp4 else None,
-        )
+        if is_torch_compiling():
+            prefill_attention(None, position_ids, q, k, v, idx_qk, output, self._core_key, i)
+        else:
+            _msa_attention_live(core, i, q, k, v, idx_q, step["metadata"], output)
         return output
 
 
@@ -2526,6 +2577,11 @@ class DecodeTarget:
     def forward(
         self, attn_metadata, input_ids, position_ids, inputs_embeds, spec_metadata, capture
     ):
+        if torch.compiler.is_compiling() or is_torch_compiling():
+            raise RuntimeError(
+                "This MiniMax-M3 target requires prefill_cuda_graph_backend='piecewise' for torch.compile; "
+                "decode must run eagerly."
+            )
         core = self.core
         self._check_step_contract(attn_metadata)
         step = self.step_args(attn_metadata)
@@ -2541,7 +2597,8 @@ class DecodeTarget:
         else:
             if is_in_breakable_cuda_graph():
                 raise RuntimeError(
-                    "this MiniMax-M3 target does not run under piecewise (breakable) CUDA graphs"
+                    "This MiniMax-M3 target does not support prefill_cuda_graph_backend='breakable'. "
+                    "Use prefill_cuda_graph_backend='piecewise'."
                 )
             plan = None
             _record("decode", int(step["num_tokens"]), "generic")
@@ -4518,6 +4575,8 @@ class ModelingV2MiniMaxM3Nvfp4Sm103Tp4(
     ``load_draft_weights``) and the worker (``M3Eagle3Worker``) that verifies and drafts each step.
     """
 
+    use_fx_for_pcg_fallback = False
+
     # The drafter config loads through _draft_loader_moe_kwargs, so speculative_config.moe_tactic
     # selects the drafter as it does built-in. The trunk runs its own expert kernels, which no
     # moe_config.tactic names, so it declares no moe_impls_honored.
@@ -4607,6 +4666,7 @@ class ModelingV2MiniMaxM3Nvfp4Sm103Tp4(
             raise ValueError(
                 "this MiniMax-M3 target is text only; the request carries multimodal input"
             )
+        has_context = attn_metadata.num_contexts != 0
         worker = self.spec_worker
         capture = _plain_capture
         if worker is not None:
@@ -4615,13 +4675,22 @@ class ModelingV2MiniMaxM3Nvfp4Sm103Tp4(
                 worker.arm_capture_norm(
                     attn_metadata, spec_metadata, self.lm_head, self.draft_model
                 )
+        capture_for_core = capture
+        if (
+            worker is not None
+            and spec_metadata is not None
+            and has_context
+            and is_torch_compiling()
+        ):
+            capture_for_core = _modeling_support._prepare_prefill_eagle3_capture(spec_metadata)
         hidden_states = self.model(
             attn_metadata=attn_metadata,
+            has_context=has_context,
             input_ids=input_ids,
             position_ids=position_ids,
             inputs_embeds=inputs_embeds,
             spec_metadata=spec_metadata,
-            capture=capture,
+            capture=capture_for_core,
             **kwargs,
         )
         if getattr(attn_metadata, "csa2_remote_tail_mode", None) == "source":

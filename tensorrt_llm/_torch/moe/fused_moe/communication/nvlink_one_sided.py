@@ -296,6 +296,8 @@ class NVLinkOneSided(Communication):
     scale well for very large-scale parallelization.
     """
 
+    supports_graph_padding_trim = True
+
     # Constants from C++ (must match moeAlltoAllKernels.h)
     MAX_RANKS = int(_tllm_internal.thop.MOE_A2A_MAX_RANKS)
     MAX_TOP_K = int(_tllm_internal.thop.MOE_A2A_MAX_TOP_K)
