@@ -26,7 +26,11 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.distributed import Distributed
-from tensorrt_llm._torch.distributed.membership import HANG_TIMEOUT_S, host_weights_prefix
+from tensorrt_llm._torch.distributed.membership import (
+    HANG_TIMEOUT_S,
+    HOST_WEIGHTS_LOCK_SUFFIX,
+    host_weights_prefix,
+)
 from tensorrt_llm._torch.moe.fused_moe import ConfigurableMoE
 from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import (
     SYNC_PROTOCOL_ENV,
@@ -232,5 +236,15 @@ def test_leftover_unlinked_during_scan_is_skipped(monkeypatch):
         raise FileNotFoundError
 
     entry = SimpleNamespace(name=f"{host_weights_prefix()}unlinked", stat=unlinked)
+    monkeypatch.setattr(os, "scandir", lambda path: contextlib.nullcontext([entry]))
+    assert rank_failure_model_load._leftover_entries() == ""
+
+
+def test_host_weights_lock_file_is_not_a_leftover(monkeypatch):
+    """Check that the node supervisors' lock files are not named as leftover host weights."""
+    stat = SimpleNamespace(st_uid=os.getuid(), st_blocks=0)
+    entry = SimpleNamespace(
+        name=f"{host_weights_prefix()}node0{HOST_WEIGHTS_LOCK_SUFFIX}", stat=lambda: stat
+    )
     monkeypatch.setattr(os, "scandir", lambda path: contextlib.nullcontext([entry]))
     assert rank_failure_model_load._leftover_entries() == ""

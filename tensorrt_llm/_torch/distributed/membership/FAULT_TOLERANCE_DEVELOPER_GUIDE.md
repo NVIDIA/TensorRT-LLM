@@ -456,8 +456,13 @@ Rules for new tests:
   are not bounded by the batch; on rank 0 a false hang ends the deployment.
 - KV cache manager V2 regions with a fixed slot count are not shrinkable. DeepSeek-V3 declares none; a model that
   does must take them out of the restore headroom.
-- A node supervisor killed with SIGKILL leaves its node's host weights in `/dev/shm` until they are removed by hand.
-  A startup that finds `/dev/shm` too small lists the same user's leftover segments (`_leftover_entries`).
+- A node supervisor killed with SIGKILL leaves its node's host weights and pause words in `/dev/shm` until the next
+  node supervisor of the same user, with the same `TRTLLM_EPLB_SHM_NAME`, on that host starts. That one unlinks those
+  of every lock file that no process holds (`reclaim_unheld_host_weights` in `host_weights.py`); each supervisor holds
+  a shared lock on its node's lock file while it runs, taken before the reclaim, so a rejoining node keeps the host
+  weights its replacements reattach, unless another supervisor started on the host in between (the replacements
+  then load them again). Segments without a lock file are not reclaimed. A startup that finds `/dev/shm` too small lists the same user's
+  leftover segments (`_leftover_entries`).
 - The control plane assumes a trusted cluster network. The rendezvous store (torch's TCPStore) and the liveness
   listener use plaintext TCP and accept any process that reaches their ports. The shared secret comes from
   `TLLM_FAULT_TOLERANCE_SHARED_SECRET`, so the launcher and the same user's processes can read it. It keys an

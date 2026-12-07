@@ -35,7 +35,12 @@ from tensorrt_llm._wide_ep_fault_tolerance import (
 )
 
 from ..distributed import Distributed
-from ..distributed.membership import HANG_TIMEOUT_S, host_weights_name, host_weights_prefix
+from ..distributed.membership import (
+    HANG_TIMEOUT_S,
+    HOST_WEIGHTS_LOCK_SUFFIX,
+    host_weights_name,
+    host_weights_prefix,
+)
 from ..distributed.membership.startup import wait_for_node_host_weights
 from ..moe.fused_moe.communication.execution_state import MoeExecutionState
 from ..moe.fused_moe.communication.nvlink_one_sided import (
@@ -254,7 +259,9 @@ def _leftover_entries() -> str:
     leftovers = []
     with os.scandir(SHARED_MEMORY_DIR) as entries:
         for entry in entries:
-            if not entry.name.startswith(host_weights_prefix()):
+            if not entry.name.startswith(host_weights_prefix()) or entry.name.endswith(
+                HOST_WEIGHTS_LOCK_SUFFIX
+            ):
                 continue
             try:
                 stat = entry.stat()

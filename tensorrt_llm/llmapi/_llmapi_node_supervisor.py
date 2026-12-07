@@ -203,10 +203,21 @@ class NodeSupervisor:
             self._wake_write.send(b"\0")
 
     def run(self) -> int:
+        # Held first, so that the reclaim skips this node's host weights, which a rejoining node's
+        # replacements reattach.
+        host_weights_lock = self._membership.hold_host_weights(
+            self._node, self._pause_word_paths.values()
+        )
         try:
             self._watch_parent()
             self._selector.register(self._wake_read, selectors.EVENT_READ, _WAKE)
             self._connect()
+            # While the connect runs, since freeing the pages of large segments takes seconds.
+            reclaimed = self._membership.reclaim_unheld_host_weights()
+            if reclaimed:
+                self._logger.info(
+                    f"Unlinked {reclaimed} shared-memory segments of killed node supervisors"
+                )
             # The first view tells whether the node starts its ranks. A rejoining node connects again
             # until it has one, for up to DEAD_TIMEOUT_S: within that time the authority drops the
             # connection of the node's previous supervisor once it ended (at once on a close, else
@@ -283,6 +294,9 @@ class NodeSupervisor:
                     key.fileobj.close()
             self._selector.close()
             self._wake_write.close()
+            self._membership.release_host_weights(
+                host_weights_lock, self._node, self._pause_word_paths.values()
+            )
 
     def _start_first_processes(self) -> None:
         """Start every rank's first process, unless the deployment has started."""

@@ -324,6 +324,9 @@ def deployment(tmp_path, monkeypatch):
     """
     secret = secrets.token_hex(32)
     monkeypatch.setenv(SHARED_SECRET_ENV, secret)
+    # A start reclaims the host weights of unheld lock files under this prefix, so tests running at
+    # the same time on the host keep theirs.
+    monkeypatch.setenv("TRTLLM_EPLB_SHM_NAME", f"moe_test_{secrets.token_hex(8)}")
     authority = FakeAuthority(tmp_path)
     monkeypatch.setenv(RENDEZVOUS_ENV, authority.address)
     connectors = []
@@ -351,6 +354,9 @@ def deployment(tmp_path, monkeypatch):
             assert not thread.is_alive(), f"{thread.name} still connects"
     finally:
         authority.close()
+        for entry in Path("/dev/shm").glob(f"{membership.host_weights_prefix()}*"):
+            with contextlib.suppress(FileNotFoundError):
+                entry.unlink()
 
 
 @pytest.fixture
@@ -424,6 +430,13 @@ def pause_words():
 def _write(segments):
     for segment in segments:
         segment.write_bytes(b"host weights")
+
+
+def _lock_file(node):
+    """Return the lock file of ``node``'s host weights, which its supervisors hold while they run."""
+    return Path(
+        "/dev/shm", f"{membership.host_weights_name(node)}{membership.HOST_WEIGHTS_LOCK_SUFFIX}"
+    )
 
 
 def _read(tmp_path, rank, incarnation):
@@ -1854,6 +1867,97 @@ def test_refused_supervisor_keeps_host_weights(tmp_path, deployment, host_weight
     assert running.wait() == 128 + signal.SIGTERM
     assert all(segment.exists() for segment in segments)
     assert not list(tmp_path.glob("rank-*.json"))
+
+
+def test_killed_supervisor_host_weights_reclaimed(
+    tmp_path, deployment, supervisor_process, host_weights, pause_words, monkeypatch
+):
+    """Unlink the host weights and pause words that a killed supervisor left, at the next start.
+
+    The next supervisor on the host may belong to another deployment, with another shared secret.
+    """
+    authority, environ = deployment
+    segments = host_weights(RANKS)
+    _write(segments)
+    pause_words(RANKS)
+    left = [*segments, *(Path(membership.pause_word_path(rank)) for rank in RANKS)]
+    lock = _lock_file(NODE)
+    supervisor = supervisor_process(environ, serving=True)
+    supervisor.kill()
+    supervisor.wait()
+    _until(lambda: not any(_alive(_read(tmp_path, rank, 0)["pid"]) for rank in RANKS))
+    assert lock.exists()
+    assert all(path.exists() for path in left)
+    monkeypatch.setenv(SHARED_SECRET_ENV, secrets.token_hex(32))
+    running = Running(tmp_path, environ)
+    _until(lambda: not lock.exists())
+    assert not any(path.exists() for path in left)
+    running.stop()
+
+
+def test_running_supervisor_host_weights_kept(tmp_path, deployment, host_weights, pause_words):
+    """Keep the host weights and pause words of a running supervisor, which holds its lock file.
+
+    The supervisor unlinks the lock file once the deployment shut down and nothing is left.
+    """
+    authority, environ = deployment
+    segments = host_weights(RANKS)
+    _write(segments)
+    pause_words(RANKS)
+    left = [*segments, *(Path(membership.pause_word_path(rank)) for rank in RANKS)]
+    running = _serving(tmp_path, authority, environ)
+    membership.reclaim_unheld_host_weights()
+    assert all(path.exists() for path in left)
+    assert _lock_file(NODE).exists()
+    _shut_down(running, authority)
+    assert not any(path.exists() for path in left)
+    assert not _lock_file(NODE).exists()
+
+
+def test_rejoining_supervisor_keeps_host_weights(
+    tmp_path, deployment, supervisor_process, host_weights, monkeypatch
+):
+    """Keep the host weights that a killed supervisor left for its node's rejoining supervisor.
+
+    The rejoining node's replacements reattach them.
+    """
+    authority, environ = deployment
+    segments = host_weights(RANKS)
+    _write(segments)
+    supervisor = supervisor_process(environ, serving=True)
+    supervisor.kill()
+    supervisor.wait()
+    reclaims = []
+    reclaim = membership.reclaim_unheld_host_weights
+    monkeypatch.setattr(
+        membership, "reclaim_unheld_host_weights", lambda: reclaims.append(reclaim()) or 0
+    )
+    running = Running(tmp_path, environ, rejoin=True)
+    _until(lambda: reclaims)
+    assert all(segment.exists() for segment in segments)
+    running.stop()
+
+
+def test_reclaim_skips_entries_it_cannot_unlink(deployment, host_weights, monkeypatch):
+    """Reclaim the other entries of an unheld lock file when one cannot be unlinked.
+
+    Such as another user's segment of the same name, in the sticky /dev/shm.
+    """
+    segments = host_weights(RANKS)
+    _write(segments)
+    os.close(membership.hold_host_weights(NODE, []))
+    unlink = os.unlink
+
+    def refuse_first(path, *args, **kwargs):
+        if path == str(segments[0]):
+            raise PermissionError(path)
+        unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", refuse_first)
+    assert membership.reclaim_unheld_host_weights() == 1
+    assert segments[0].exists()
+    assert not segments[1].exists()
+    assert not _lock_file(NODE).exists()
 
 
 def test_exit_skips_connect_in_flight(deployment, monkeypatch, supervisor_process):

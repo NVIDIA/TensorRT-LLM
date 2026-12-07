@@ -256,6 +256,8 @@ record was read, and `last_change_pause_seconds` once a membership change ended.
 - Each node supervisor removes its node's host weights when the deployment shuts down, or at once when SIGTERM or
   SIGINT stops it, before its ranks end within 10 s. After a SIGKILL of a node supervisor, its host weights stay in
   `/dev/shm/moe_shared_*` (`<TRTLLM_EPLB_SHM_NAME>_*` when set), and its ranks' 4-byte pause words in
-  `/dev/shm/trtllm_pause_*`, until removed by hand. Remove them before the next
-  job, or give each job its own `/dev/shm`. When `/dev/shm` is too small, the startup refusal lists such segments of
-  the same user.
+  `/dev/shm/trtllm_pause_*`, until the next node supervisor of the same user, with the same `TRTLLM_EPLB_SHM_NAME`,
+  starts on that host and removes them. Each node supervisor holds a lock file next to its host weights while it
+  runs, so the ones in use stay. A node that rejoins keeps its own, which its replacements reuse, unless another
+  node supervisor starts on that host first; the replacements then load them again. When `/dev/shm` is too small, the startup refusal lists the
+  same user's remaining segments.

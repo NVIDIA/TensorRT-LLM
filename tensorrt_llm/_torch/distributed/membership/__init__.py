@@ -24,7 +24,14 @@ from tensorrt_llm._wide_ep_fault_tolerance import RENDEZVOUS_ENV, SHARED_SECRET_
 from ..startup_record import REPLACEMENT_CANNOT_START, ReplacementCannotStart
 from .authority import Authority
 from .authority_process import AuthorityProcess
-from .host_weights import host_weights_name, host_weights_prefix
+from .host_weights import (
+    HOST_WEIGHTS_LOCK_SUFFIX,
+    hold_host_weights,
+    host_weights_name,
+    host_weights_prefix,
+    reclaim_unheld_host_weights,
+    release_host_weights,
+)
 from .liveness import (
     MembershipClient,
     open_liveness_connection,
@@ -75,6 +82,7 @@ __all__ = [
     "DEAD_TIMEOUT_S",
     "HANG_TIMEOUT_S",
     "HELLO_TIMEOUT_S",
+    "HOST_WEIGHTS_LOCK_SUFFIX",
     "LIVENESS_KEY",
     "MembershipClient",
     "MembershipRecord",
@@ -100,6 +108,7 @@ __all__ = [
     "UnsignedValueError",
     "all_ranks",
     "has_rank",
+    "hold_host_weights",
     "host_weights_name",
     "host_weights_prefix",
     "latest_epoch",
@@ -113,6 +122,8 @@ __all__ = [
     "rank_env",
     "rank_mask",
     "read_pause_word",
+    "reclaim_unheld_host_weights",
+    "release_host_weights",
     "remove_cpu_affinity_constraints",
     "rendezvous_host_port",
     "rendezvous_store",

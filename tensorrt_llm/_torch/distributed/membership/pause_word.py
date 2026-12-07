@@ -30,12 +30,13 @@ _SHM_DIR = "/dev/shm"  # nosec B108 - the POSIX shared-memory directory, not a t
 # One native int, which holds any PID.
 _FORMAT = "i"
 _SIZE = struct.calcsize(_FORMAT)
+PAUSE_WORD_PREFIX = "trtllm_pause_"
 
 
 def pause_word_path(rank: int) -> str:
     """Return the /dev/shm path of ``rank``'s pause word in this deployment."""
     digest = shared_secret_digest(b"hang detector pause word")[:16]
-    return os.path.join(_SHM_DIR, f"trtllm_pause_{digest}_rank{rank}")
+    return os.path.join(_SHM_DIR, f"{PAUSE_WORD_PREFIX}{digest}_rank{rank}")
 
 
 def open_pause_word(path: str) -> memoryview:
