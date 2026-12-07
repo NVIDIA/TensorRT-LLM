@@ -355,7 +355,14 @@ __launch_bounds__(32, 1) __global__ void ep2P2pWaitKernel(uint8_t* __restrict__ 
         if (mode == 2)
         {
             auto* const relPtr = reinterpret_cast<uint32_t*>(ctrlBase + kOffRelEpoch);
-            uint32_t const epoch = detail::ldRlxGpuU32(relPtr) + 1U;
+            uint32_t const nextRel = detail::ldRlxGpuU32(relPtr) + 1U;
+            if (expectedEpoch >= 0 && nextRel != static_cast<uint32_t>(expectedEpoch))
+            {
+                // Release epoch mismatch (e.g., duplicate or out-of-order release); trap loudly
+                // rather than publishing credit for an unconsumed epoch.
+                __trap();
+            }
+            uint32_t const epoch = (expectedEpoch >= 0) ? static_cast<uint32_t>(expectedEpoch) : nextRel;
             __threadfence_system();
             detail::stRelGpuU32(relPtr, epoch);
             uint8_t* pbase = peerBase;
@@ -591,7 +598,8 @@ void runEp2P2pWait(Ep2P2pWaitParams const& params, cudaStream_t stream)
 void runEp2P2pRelease(Ep2P2pReleaseParams const& params, cudaStream_t stream)
 {
     TLLM_CHECK_WITH_INFO(isSm103Supported(), "SM103 EP=2 P2P release requires SM103");
-    ep2P2pWaitKernel<<<1, 32, 0, stream>>>(params.localBase, params.peerBase, params.slotBytes, 0, 2, -1);
+    ep2P2pWaitKernel<<<1, 32, 0, stream>>>(
+        params.localBase, params.peerBase, params.slotBytes, 0, 2, params.expectedEpoch);
     TLLM_CUDA_CHECK(cudaGetLastError());
 }
 

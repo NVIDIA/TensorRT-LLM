@@ -173,6 +173,8 @@ struct Ep2P2pReleaseParams
     uint8_t* localBase = nullptr;
     uint8_t* peerBase = nullptr;
     int64_t slotBytes = 0;
+    //! Expected uint32 epoch when >= 0 (traps if mismatched with rel_epoch + 1); -1 uses auto-increment.
+    int64_t expectedEpoch = -1;
 };
 
 //! Parameters for SM103 lock-free 256-bit EP=2 NVLink-5 P2P exchange (AllGather / 1-way SendRecv).
