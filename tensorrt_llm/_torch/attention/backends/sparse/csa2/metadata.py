@@ -1699,7 +1699,11 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     def _swa_write_intervals(
         starts, lengths, floors, allocated, block: int, table_shape: tuple[int, int]
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Per-request SWA page column intervals ``(begin, counts)`` written by the queries."""
+        """Per-request SWA page column intervals ``(begin, counts)`` written by the queries.
+
+        Keep interval/clipping/floor rules in lockstep with ``csa2HostPrep.cpp:pageCheck``
+        (invoked via ``CSA2CacheManager.batch_step_pages_mapped``).
+        """
         starts = np.asarray(starts, dtype=np.int64)
         lengths = np.asarray(lengths, dtype=np.int64)
         if np.any(lengths < 0):
@@ -1751,7 +1755,11 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     ):
         """Raise unless the GLOBAL output groups and compressor state rows inside
         the allocated capacity are mapped for ``owners``, which all read the same
-        source rows. ``rows`` is as in ``_check_swa_write_pages``."""
+        source rows. ``rows`` is as in ``_check_swa_write_pages``.
+
+        Keep ratio/group/compressor-state interval rules in lockstep with
+        ``csa2HostPrep.cpp:pageCheck`` and ``CSA2CacheManager.batch_step_pages_mapped``.
+        """
         from .cache_manager import CSA2CacheRole
 
         manager = cast("CSA2CacheManager", self.kv_cache_manager)

@@ -651,6 +651,11 @@ def test_trtllm_metadata_native_host_lengths_wiring(monkeypatch) -> None:
     )
     assert aliased_seq.tolist() == [1, 2, 3]
 
+    # Non-1D numpy arrays (including 0-D scalars) must decline cleanly to None rather than raising.
+    native_out.meta.prompt_lens = np.array(32, dtype=np.int64)
+    assert native_out.meta._try_native_host_lengths() is None
+    native_out.meta.prompt_lens = [32, 10, 64]
+
     # When helix is enabled, native fast path must decline cleanly.
     native_out.meta.enable_helix = True
     assert native_out.meta._try_native_host_lengths() is None
@@ -943,3 +948,119 @@ def test_csa2_metadata_native_page_wiring() -> None:
         )
     assert torch.all(swa_target == -9)
     host[2, 0, 0, 1] = 0
+
+
+def test_batch_step_pages_mapped_matches_python_checks(monkeypatch) -> None:
+    """Directly cross-check native batch_step_pages_mapped against real Python checks."""
+    _require_native()
+    block = 128
+    page_count = 6
+    # 3 owners with ratios (2, 1, 4): SWA(0), GLOBAL(0..2), COMP_KV(0), COMP_SCORE(0).
+    spec_to_pool = {
+        (0, CSA2CacheRole.SWA): 0,
+        (0, CSA2CacheRole.GLOBAL): 1,
+        (0, CSA2CacheRole.COMPRESSOR_KV): 2,
+        (0, CSA2CacheRole.COMPRESSOR_SCORE): 3,
+        (1, CSA2CacheRole.GLOBAL): 4,
+        (2, CSA2CacheRole.GLOBAL): 5,
+    }
+    compact_to_host = np.array([3, 5, 1, 4, 0, 2], dtype=np.int64)
+    owners = (0, 1, 2)
+
+    class _ParityManager(CSA2CacheManager):
+        def __init__(self, host_table: torch.Tensor, batch_rows: np.ndarray) -> None:
+            self.tokens_per_block = block
+            self.host_kv_cache_block_offsets = host_table
+            self._batch_rows = batch_rows
+            self._scratch_pools = compact_to_host
+            self._batch_scratch = None
+            self.layout = SimpleNamespace(compress_ratios=(2, 1, 4), kv_source_layer_ids=owners)
+
+        def _batch_pools(self, specs):
+            raw = np.array([spec_to_pool[s] for s in specs], dtype=np.int64)
+            pools, inverse = np.unique(raw, return_inverse=True)
+            return pools, inverse
+
+    def _python_accepts(
+        meta: CSA2TrtllmMetadata,
+        starts: np.ndarray,
+        lengths: np.ndarray,
+        floors: np.ndarray,
+        allocated: np.ndarray,
+        rows: np.ndarray | None,
+    ) -> bool:
+        with monkeypatch.context() as mp:
+            mp.setattr(host_prep, "available", lambda: False)
+            try:
+                meta._check_swa_write_pages(starts, lengths, floors, allocated, page_count, rows)
+                meta._check_owner_pages(
+                    owners, starts, starts + lengths, allocated, page_count, rows
+                )
+            except ValueError:
+                return False
+            return True
+
+    rng = np.random.default_rng(2026)
+    host_full = torch.arange(6 * 6 * 2 * page_count, dtype=torch.int32).reshape(6, 6, 2, page_count)
+    host_full[:, :, 1, :] = BAD_PAGE_INDEX
+    batch_rows = np.array([4, 1, 5, 0], dtype=np.int32)
+
+    # Boundary cases: zero lengths, overlap-clipped tail, floor violation, negative length,
+    # end > page_count, and non-leading row subset.
+    boundary_cases = [
+        ([0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [256, 256, 256, 256], None),
+        ([120, 250, 0, 600], [32, 64, 10, 200], [0, 128, 0, 0], [128, 256, 0, 640], None),
+        ([64, 128, 0, 0], [64, 64, 0, 0], [128, 0, 0, 0], [256, 256, 256, 256], None),
+        ([0, 64, 0, 0], [-1, 32, 0, 0], [0, 0, 0, 0], [256, 256, 256, 256], None),
+        ([0, block * page_count - 16, 0, 0], [16, 32, 0, 0], [0, 0, 0, 0], [2048] * 4, None),
+        ([128, 256], [64, 128], [64, 128], [256, 512], np.array([1, 3], dtype=np.int64)),
+    ]
+    for starts_l, lengths_l, floors_l, alloc_l, rows in boundary_cases:
+        manager = _ParityManager(host_full.clone(), batch_rows)
+        meta = object.__new__(CSA2TrtllmMetadata)
+        meta.kv_cache_manager = manager
+        meta._csa2_swa_specs = [(0, CSA2CacheRole.SWA)]
+        s = np.array(starts_l, dtype=np.int64)
+        l_arr = np.array(lengths_l, dtype=np.int64)
+        f = np.array(floors_l, dtype=np.int64)
+        a = np.array(alloc_l, dtype=np.int64)
+        native_ok = manager.batch_step_pages_mapped(
+            meta._csa2_swa_specs, owners, s, l_arr, f, a, s, s + l_arr, page_count, rows
+        )
+        py_ok = _python_accepts(meta, s, l_arr, f, a, rows)
+        assert native_ok == py_ok
+
+    # Randomized cases with optional random holes across all 6 host pools and row subsets.
+    seen_accept = 0
+    seen_reject = 0
+    for step in range(60):
+        host = host_full.clone()
+        if step % 3 != 0:
+            for _ in range(int(rng.integers(1, 5))):
+                hp = int(rng.integers(0, 6))
+                hr = int(rng.integers(0, 6))
+                hc = int(rng.integers(0, page_count))
+                host[hp, hr, 0, hc] = BAD_PAGE_INDEX
+        use_subset = step % 2 == 1
+        rows = (
+            np.sort(rng.choice(batch_rows.size, size=int(rng.integers(1, 4)), replace=False))
+            if use_subset
+            else None
+        )
+        k = batch_rows.size if rows is None else rows.size
+        s = rng.integers(0, block * (page_count - 1), size=k, dtype=np.int64)
+        l_arr = rng.integers(0, block * 2, size=k, dtype=np.int64)
+        f = np.where(rng.random(k) < 0.15, s + rng.integers(1, 32, size=k), np.maximum(0, s - 64))
+        a = s + rng.integers(0, block * 2 + 16, size=k, dtype=np.int64)
+        manager = _ParityManager(host, batch_rows)
+        meta = object.__new__(CSA2TrtllmMetadata)
+        meta.kv_cache_manager = manager
+        meta._csa2_swa_specs = [(0, CSA2CacheRole.SWA)]
+        native_ok = manager.batch_step_pages_mapped(
+            meta._csa2_swa_specs, owners, s, l_arr, f, a, s, s + l_arr, page_count, rows
+        )
+        py_ok = _python_accepts(meta, s, l_arr, f, a, rows)
+        assert native_ok == py_ok, f"drift at step {step}: native={native_ok}, py={py_ok}"
+        seen_accept += int(py_ok)
+        seen_reject += int(not py_ok)
+    assert seen_accept > 0 and seen_reject > 0

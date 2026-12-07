@@ -72,7 +72,7 @@ def intervals_mapped(
         scratch: Optional contiguous CPU ``int32`` array of shape ``[scratch_pools, rows, 2]``
             holding ``[begin, end)`` SWA scratch ranges, or ``None``.
     """
-    module = _module if _available else _resolve_module()
+    module = _resolve_module() if _available is None else _module
     if module is None:
         return False
     try:
@@ -129,7 +129,7 @@ def page_check(
         block: Tokens per cache block.
         bad: Sentinel page index representing an unmapped page.
     """
-    module = _module if _available else _resolve_module()
+    module = _resolve_module() if _available is None else _module
     if module is None:
         return 0
     try:
@@ -183,7 +183,7 @@ def host_lengths(
         out_request_types: Contiguous CPU ``int32`` 1-D output buffer (length ``>= n``) receiving
             ``0`` for context rows and ``1`` for generation rows.
     """
-    module = _module if _available else _resolve_module()
+    module = _resolve_module() if _available is None else _module
     if module is None:
         return None
     try:

@@ -2032,7 +2032,9 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                 return None
             cached = cached.numpy()
         if (not isinstance(prompt_lens, (list, tuple, np.ndarray))
-                or not isinstance(cached, (list, tuple, np.ndarray))
+                or not isinstance(cached, (list, tuple, np.ndarray)) or
+            (isinstance(prompt_lens, np.ndarray) and prompt_lens.ndim != 1)
+                or (isinstance(cached, np.ndarray) and cached.ndim != 1)
                 or len(prompt_lens) != num_seqs or len(cached) != num_seqs):
             return None
         out_prompt, out_host_kv, out_totals, out_request_types = views

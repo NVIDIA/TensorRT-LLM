@@ -314,8 +314,9 @@ private:
 
 // One-gather equivalent of CSA2 step-page checks (SWA write pages, GLOBAL output groups per
 // compression ratio, ratio-2 compressor state rows, and host page-table lookups without SWA
-// scratch ranges). Returns 1 when every page of every group's per-row interval is mapped, or 0
-// when any page is unmapped or the Python path must decide.
+// scratch ranges). Mirrors CSA2TrtllmMetadata._swa_write_intervals and _check_owner_pages
+// (keep interval/clipping/floor/compressor-state rules in lockstep). Returns 1 when every page of
+// every group's per-row interval is mapped, or 0 when any page is unmapped or Python must decide.
 int pageCheck(nb::handle startsObj, nb::handle lengthsObj, nb::handle floorsObj, nb::handle allocatedObj,
     nb::handle ownerStartsObj, nb::handle ownerEndsObj, I64Array ratiosArr, I64Array groupPoolsArr, I64Array groupOfArr,
     nb::handle batchRowsObj, HostTable host, int64_t pageCount, int64_t block, int64_t bad)
