@@ -133,6 +133,7 @@ scales, sliding-window attention and hybrid models without any of them being a s
 | `layout.groups` | The layer groups, as `KvCacheLayerGroupLayout`. |
 | `layout.group(layer_group_id)` | One group by id. Raises `KeyError` if absent. |
 | `layout.group_of_layer(layer_id)` | The group owning a model layer — what the per-layer hooks route on. |
+| `layout.page_codec` | The cache manager's `KvCachePageCodec` when compression provides a named cold-page format and the manager runs no local cold tier, else `None`. Callers serialize calls, pass created CUDA streams only, include `page_codec.encoding(group_id)` in pool keys, and call `close()` before the manager shuts down. |
 | `layout.as_single_pool_tensor()` | The `[num_blocks, num_layers, kv_factor, block_size]` view a single-pool cache hands `register_kv_caches`, or `None` when the cache cannot be described that way. This is what the default `register_kv_cache_layout` calls. |
 
 Each `KvCacheLayerGroupLayout`:
@@ -691,6 +692,7 @@ kv_cache_config:
   enable_block_reuse: true
 kv_cache_compression_config:
   algorithm: quantization_for_cold_page
+  quant: nvfp4                       # nvfp4 (SM100-family GPUs) or turboquant (SM80+, SM89+ for FP8 KV)
 kv_connector_config:
   connector: mooncake-store
   mooncake_store:
@@ -700,9 +702,10 @@ kv_connector_config:
     model_key: qwen2-1.5b-instruct
 ```
 
-- The codec is the manager's own instance, reached through `KvCacheLayout.page_codec`, so a
-  compression method that gives the manager a cold-page codec applies to the pool with no connector
-  change.
+- The codec is the manager's own instance, reached through `KvCacheLayout.page_codec`, so any
+  compression method that gives the manager a cold-page codec with a named format
+  (`cold_page_format_version` / `cold_page_codec_identity`) applies to the pool with no connector
+  change; a codec whose format is unnamed falls back to storing raw pages with a warning.
 - Pages pass through registered pinned staging: encoded on the GPU into it before a write, decoded
   from it after a read. The KV pools are not registered with Mooncake, so this needs no GPUDirect
   RDMA, and `stage_through_host` has no effect.
@@ -711,7 +714,8 @@ kv_connector_config:
   raw pages, share nothing rather than misread each other's pages.
 - The staging takes at most 1 GiB of pinned memory per direction per rank, the ceiling of
   `stage_through_host`'s buffers, and the node memory check counts it whenever
-  `kv_cache_compression_config` is set.
+  `kv_cache_compression_config` selects a method that may supply a cold-page codec (i.e. not
+  `triattention`).
 - `mixed_precision_first_n` and `mixed_precision_last_n` stay rejected with any connector.
 
 ### Restrictions

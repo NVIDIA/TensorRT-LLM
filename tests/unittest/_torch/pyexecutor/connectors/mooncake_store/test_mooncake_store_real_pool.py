@@ -662,8 +662,9 @@ def test_an_encoded_page_written_by_one_cache_decodes_in_another(mooncake_pool, 
         _fill_runtime_values(writer_layout, writer_page, dtype)
 
         codec = writer_layout.page_codec
-        # Codecs may refuse the legacy default stream.
+        # Codecs may refuse the legacy default stream; wait for `_fill_runtime_values` first.
         side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):
             for group_id in group_ids:
                 scratch = torch.empty(codec.page_bytes(group_id), dtype=torch.uint8, device="cuda")

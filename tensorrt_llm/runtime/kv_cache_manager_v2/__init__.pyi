@@ -2218,8 +2218,12 @@ class KVCacheManager:
         """Encode hot pages with the cold-page codec into caller-owned memory.
 
         ``page_indices`` addresses ``num_pages`` int32 ``(dst, src)`` pairs in the memory
-        ``cold_page_index_location`` names: ``src`` is a hot page slot, ``dst`` a slot at ``dst_base``,
-        ``cold_page_bytes`` wide. Takes no API lock and touches no cache level.
+        ``cold_page_index_location`` names: ``src`` is a hot page slot, ``dst`` a slot at
+        ``dst_base``, ``cold_page_bytes`` wide. Lock-free (takes no API lock and touches no cache
+        level). Caller contract: serialize calls (codec is not reentrant), use only while the
+        manager has no cold tier of its own and never after ``shutdown()``, keep device index
+        arrays alive until ``cuda_stream`` completes, and pass only in-range indices (out-of-range
+        indices are undefined behavior).
         """
         ...
     def decode_cold_pages(
@@ -2230,7 +2234,10 @@ class KVCacheManager:
         num_pages: int,
         cuda_stream: int,
     ) -> bool:
-        """Decode pages at ``src_base`` (``src`` slots) into hot page slots (``dst``)."""
+        """Decode pages at ``src_base`` (``src`` slots) into hot page slots (``dst``).
+
+        Shares the same lock-free caller contract as ``encode_cold_pages``.
+        """
         ...
     def clamp_max_seq_len_for_mem(self, batch_size: int, token_num_upper_bound: int) -> int: ...
     def adjust(self) -> None: ...

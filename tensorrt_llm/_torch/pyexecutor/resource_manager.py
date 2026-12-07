@@ -3183,8 +3183,7 @@ class KVCacheCompressionManager(BaseResourceManager):
                 "format_version": version,
                 "settings": self.cold_page_codec_settings()
             },
-            sort_keys=True,
-            default=str)
+            sort_keys=True)
         digest = hashlib.blake2b(payload.encode("utf-8"),
                                  digest_size=8).hexdigest()
         return f"{self.config.algorithm}-{digest}"

@@ -950,13 +950,17 @@ def test_worker_zero_copy_load_refuses_to_run_unordered(store_config, fake_store
 class AllocationFence:
     """Stands in for the KV cache manager's fence, noting each wait."""
 
-    def __init__(self, store):
+    def __init__(self, store, codec=None):
         self._store = store
+        self._codec = codec
         self.reads_before_wait = []
+        self.decodes_before_wait = []
         self.waited_for = []
 
     def __call__(self, request_ids):
         self.reads_before_wait.append(len(self._store.get_calls))
+        if self._codec is not None:
+            self.decodes_before_wait.append(len(self._codec.calls))
         self.waited_for.append(set(request_ids))
 
 
@@ -1611,7 +1615,7 @@ def test_codec_keys_name_the_encoding_and_the_encoded_size(store_config, fake_st
         raw_key = worker._namespaces[0].key(b"\x01" * 16)
 
     assert f"/t{TOKENS_PER_BLOCK}b24/efake-0123.r0/" in encoded_key
-    # A raw page keeps the key it always had.
+    # Uncompressed pages carry no `/e` encoding segment.
     assert "/e" not in raw_key
     assert f"/t{TOKENS_PER_BLOCK}b64/" in raw_key
 
@@ -1733,7 +1737,8 @@ def test_codec_arena_covers_a_full_batch_of_the_largest_page(store_config, fake_
     codec = FakeCodec({0: 24, 1: 40})
     with make_worker(fake_store, layout=codec_layout(codec, num_groups=2)) as worker:
         batch = worker._config.transfer_batch_size
-        assert worker._save_arena.capacity >= batch * 40
+        assert worker._save_arena.capacity // 2 >= batch * 40
+        assert worker._load_arena.capacity // 2 >= batch * 40
         assert worker._load_arena.capacity == worker._save_arena.capacity
 
 
@@ -1782,7 +1787,7 @@ def test_codec_load_waits_for_the_allocation_then_alternates_halves(store_config
         hashes = [bytes([index + 9]) * 16 for index in range(3)]
         for block_hash in hashes:
             fake_store.objects.add(worker._namespaces[0].key(block_hash))
-        fence = AllocationFence(fake_store)
+        fence = AllocationFence(fake_store, codec=codec)
         worker.bind_allocation_fence(fence)
         worker.bind_connector_meta(
             SimpleNamespace(
@@ -1797,9 +1802,10 @@ def test_codec_load_waits_for_the_allocation_then_alternates_halves(store_config
         worker.start_load_kv(None)
         arena, half = worker._load_arena.base, worker._load_arena.capacity // 2
 
-    # Once, after the first read: the read only writes the arena, and the
-    # fence wait overlaps it.
+    # Once, after the first read and before the first decode: the read only
+    # writes the arena, and the fence wait overlaps it.
     assert fence.reads_before_wait == [1]
+    assert fence.decodes_before_wait == [0]
     assert fence.waited_for == [{7}]
     assert [addresses for _, addresses, _ in fake_store.get_calls] == [
         [[arena]],
@@ -1898,9 +1904,59 @@ def test_codec_is_closed_when_a_worker_without_a_save_thread_shuts_down(store_co
     assert codec.closed
 
 
-@pytest.mark.parametrize("compression", [None, "configured"], ids=["plain", "compressed"])
+def test_codec_save_drains_save_stream_when_store_put_raises(store_config, fake_store, monkeypatch):
+    """If the previous batch's store put raises after the next encode is queued, the save stream
+    must be synchronized before the request's outstanding-save count drops to zero."""
+    set_pool_setting(store_config, transfer_batch_size=1)
+    codec = FakeCodec({0: 24})
+    events: list[tuple[str, int]] = []
+    monkeypatch.setattr(worker_module, "_record_event", lambda _stream: None)
+    monkeypatch.setattr(worker_module, "_wait_event", lambda _event: None)
+
+    class RecordingStream:
+        cuda_stream = 17
+
+        def synchronize(self):
+            events.append(("sync", worker._outstanding_saves.get(1, 0)))
+
+    with make_worker(fake_store, layout=codec_layout(codec)) as worker:
+        # Stop the background thread so we can drive the exact save-loop path synchronously.
+        worker._save_queue.put(None)
+        worker._save_thread.join(timeout=5)
+        worker._save_thread = None
+        worker._save_stream = RecordingStream()
+
+        def failing_put(*_args, **_kwargs):
+            events.append(("put_raise", worker._outstanding_saves.get(1, 0)))
+            raise RuntimeError("store put exploded")
+
+        monkeypatch.setattr(fake_store, "batch_put_from_multi_buffers", failing_put)
+        hashes = [b"\x21" * 16, b"\x22" * 16]
+        transfer = RequestTransfers(1, [PageTransfer(h, 0, p) for h, p in zip(hashes, [4, 5])])
+        worker._outstanding_saves[1] = 1
+        try:
+            with pytest.raises(RuntimeError, match="store put exploded"):
+                worker._put([transfer])
+        finally:
+            worker._outstanding_saves[1] -= 1
+            events.append(("retired", worker._outstanding_saves[1]))
+
+        assert len(codec.calls) == 2
+        assert events == [("put_raise", 1), ("sync", 1), ("retired", 0)]
+
+
+@pytest.mark.parametrize(
+    ("compression", "expected"),
+    [
+        (None, False),
+        (SimpleNamespace(algorithm="triattention"), False),
+        (SimpleNamespace(algorithm="quantization_for_cold_page"), True),
+        ("configured", True),
+    ],
+    ids=["plain", "triattention", "cold_page", "unknown"],
+)
 def test_the_worker_tells_the_node_check_whether_pages_may_be_encoded(
-    store_config, fake_store, monkeypatch, compression
+    store_config, fake_store, monkeypatch, compression, expected
 ):
     """The codec's arenas count against the node's memory only when compression can supply a codec."""
     seen = []
@@ -1912,7 +1968,7 @@ def test_the_worker_tells_the_node_check_whether_pages_may_be_encoded(
     worker = MooncakeStoreConnectorWorker(llm_args)
     fake_store.workers.append(worker)
     worker.shutdown()
-    assert seen == [{"may_encode_pages": compression is not None}]
+    assert seen == [{"may_encode_pages": expected}]
 
 
 def test_node_budget_counts_codec_arenas_without_stage_through_host():

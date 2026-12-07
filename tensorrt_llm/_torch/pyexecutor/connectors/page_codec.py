@@ -16,11 +16,11 @@
 
 `KVCacheManagerV2` encodes a page when it leaves the GPU for a host, disk or
 remote level, through the codec a `kv_cache_compression_config` method provides
-(NVFP4 for `quantization_for_cold_page`). A connector whose store takes the place
-of those levels, such as `mooncake-store`, can hold its pages in the same
-representation through :class:`KvCachePageCodec`. The codec is the manager's own
-instance, so a compression method plugged into the manager applies to the
-connector's store as well, with nothing connector-specific to add.
+(NVFP4 or TurboQuant for `quantization_for_cold_page`). A connector whose store
+takes the place of those levels, such as `mooncake-store`, can hold its pages in
+the same representation through :class:`KvCachePageCodec`. The codec is the
+manager's own instance, so a compression method plugged into the manager applies
+to the connector's store as well, with nothing connector-specific to add.
 
 One encoded page holds every buffer of one layer group's page slot and is
 :meth:`KvCachePageCodec.page_bytes` long. Encoding reads hot pages by their page
@@ -30,7 +30,7 @@ as a registered pinned buffer. Decoding is the reverse.
 """
 
 import threading
-from typing import TYPE_CHECKING, Dict, Iterable, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Dict, Iterable, Optional, Sequence
 
 import numpy as np
 import torch
@@ -57,7 +57,7 @@ class KvCachePageCodec:
 
     def __init__(
         self,
-        cache,
+        cache: Any,
         *,
         identity: str,
         layer_group_ids: Iterable[int],
@@ -256,7 +256,7 @@ class KvCachePageCodec:
     ) -> None:
         if len(dst) != len(src):
             raise ValueError(f"{len(dst)} destination slots for {len(src)} source pages")
-        if not dst:
+        if len(dst) == 0:
             return
         if not stream:
             # The default codec copies with cuMemcpyBatchAsync, which refuses the
@@ -305,6 +305,6 @@ class KvCachePageCodec:
         del keepalive
         if not ok:
             raise RuntimeError(
-                f"the cold-page codec rejected {'encoding' if encode else 'decoding'} "
+                f"the cold-page codec failed while {'encoding' if encode else 'decoding'} "
                 f"{len(dst)} pages of layer group {layer_group_id}"
             )

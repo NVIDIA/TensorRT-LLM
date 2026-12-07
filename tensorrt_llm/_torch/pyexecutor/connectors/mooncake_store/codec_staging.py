@@ -27,7 +27,7 @@ group's encoded size from an aligned base. The store sees one buffer per page.
 import ctypes
 import mmap
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -39,6 +39,7 @@ except ImportError:
     from cuda import cudart
 
 from tensorrt_llm.logger import logger
+from tensorrt_llm.math_utils import pad_up
 
 from ...kv_cache.host_memory import MADV_HUGEPAGE, bind_to_numa_node, populate
 
@@ -47,7 +48,10 @@ __all__ = [
     "EncodedBatch",
     "EncodedGroup",
     "EncodedStagingArena",
+    "PinnedHostBuffer",
+    "gpu_host_numa_node",
     "plan_encoded_batches",
+    "resident_numa_nodes",
 ]
 
 #: Alignment of each layer group's region in a batch. Codecs write in wide
@@ -56,16 +60,13 @@ __all__ = [
 ENCODED_GROUP_ALIGNMENT = 256
 
 
-def _align(value: int, alignment: int = ENCODED_GROUP_ALIGNMENT) -> int:
-    return (value + alignment - 1) // alignment * alignment
-
-
 @dataclass
 class EncodedGroup:
     """One layer group's pages in a batch: what the codec is called with."""
 
     layer_group_id: int
-    #: Address of the group's first slot in the arena.
+    #: Byte offset of the group's first slot relative to `arena_base` (an address when
+    #: `arena_base` is an arena address, or an offset when `arena_base` is 0).
     base: int
     #: Arena slot of each page, counted from `base` in units of the encoded size.
     slots: List[int] = field(default_factory=list)
@@ -78,7 +79,7 @@ class EncodedBatch:
     """Pages moved by one store call, in the order the caller listed them."""
 
     keys: List[str] = field(default_factory=list)
-    #: Arena address and encoded size of each page, matching `keys`.
+    #: Byte offset (relative to `arena_base`) and encoded size of each page, matching `keys`.
     addresses: List[int] = field(default_factory=list)
     sizes: List[int] = field(default_factory=list)
     groups: List[EncodedGroup] = field(default_factory=list)
@@ -111,11 +112,11 @@ def plan_encoded_batches(
     group_bytes: Dict[int, int] = {}
 
     def footprint(groups: Dict[int, int]) -> int:
-        return sum(_align(size) for size in groups.values())
+        return sum(pad_up(size, ENCODED_GROUP_ALIGNMENT) for size in groups.values())
 
     for key, layer_group_id, page in items:
         size = page_bytes(layer_group_id)
-        if _align(size) > arena_bytes:
+        if pad_up(size, ENCODED_GROUP_ALIGNMENT) > arena_bytes:
             raise ValueError(
                 f"an encoded page of layer group {layer_group_id} is {size} B, more "
                 f"than the {arena_bytes} B staging arena"
@@ -143,7 +144,7 @@ def _lay_out(
     cursor = arena_base
     for layer_group_id, count in counts.items():
         groups[layer_group_id] = EncodedGroup(layer_group_id=layer_group_id, base=cursor)
-        cursor += _align(count * page_bytes(layer_group_id))
+        cursor += pad_up(count * page_bytes(layer_group_id), ENCODED_GROUP_ALIGNMENT)
     batch = EncodedBatch(groups=list(groups.values()))
     for key, layer_group_id, page in pending:
         group = groups[layer_group_id]
@@ -201,7 +202,12 @@ class PinnedHostBuffer:
     falls back to torch's pinned memory, and without a GPU to plain memory.
     """
 
-    def __init__(self, nbytes: int):
+    def __init__(self, nbytes: int) -> None:
+        """Allocate a page-locked buffer on the current GPU's NUMA node.
+
+        Args:
+            nbytes: Requested buffer capacity in bytes (must be positive).
+        """
         if nbytes <= 0:
             raise ValueError(f"nbytes must be > 0, got {nbytes}")
         self.nbytes = int(nbytes)
@@ -227,7 +233,7 @@ class PinnedHostBuffer:
         self.address = int(self._tensor.data_ptr())
 
     def _map_on_gpu_node(self) -> None:
-        size = -(-self.nbytes // _HUGE_PAGE_BYTES) * _HUGE_PAGE_BYTES
+        size = pad_up(self.nbytes, _HUGE_PAGE_BYTES)
         # Without the driver's answer the pages are left to first touch: a
         # guessed node can be the far socket.
         node = gpu_host_numa_node(torch.cuda.current_device())
@@ -283,7 +289,14 @@ class EncodedStagingArena:
     thread, so each direction owns an arena and neither takes a lock.
     """
 
-    def __init__(self, *, capacity_bytes: int, store, label: str):
+    def __init__(self, *, capacity_bytes: int, store: Any, label: str) -> None:
+        """Allocate and register a pinned staging arena with Mooncake.
+
+        Args:
+            capacity_bytes: Total arena capacity in bytes (must be positive).
+            store: Live `MooncakeDistributedStore` handle used to register the arena.
+            label: Direction label (``"load"`` or ``"save"``) for log and error messages.
+        """
         if capacity_bytes <= 0:
             raise ValueError(f"capacity_bytes must be > 0, got {capacity_bytes}")
         # Pinned so the store can register it and the codec reach it from the

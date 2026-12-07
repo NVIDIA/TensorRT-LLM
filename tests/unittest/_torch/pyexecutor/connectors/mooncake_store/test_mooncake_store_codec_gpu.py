@@ -26,6 +26,7 @@ import contextlib
 import ctypes
 import json
 import os
+import threading
 from types import SimpleNamespace
 
 import numpy as np
@@ -60,8 +61,43 @@ needs_nvfp4 = pytest.mark.skipif(
 
 #: Every cold-page format, each where its kernels run. TurboQuant's are Triton kernels.
 QUANTS = [pytest.param("nvfp4", marks=needs_nvfp4), "turboquant"]
-#: Least cosine similarity a decoded random page keeps: NVFP4, and TurboQuant at its default 3 bits.
+#: Least cosine similarity a decoded random page keeps: NVFP4, and TurboQuant at its default 4 bits.
 MIN_COSINE = {"nvfp4": 0.98, "turboquant": 0.97}
+
+
+class _StreamGate:
+    """Hold a CUDA stream on a pinned host flag until released, with a protective timeout."""
+
+    def __init__(self, stream_handle: int, watchdog_seconds: float = 30.0) -> None:
+        from cuda.bindings import driver
+
+        self._flag = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+        self.tripped = False
+        (error,) = driver.cuStreamWaitValue32(
+            driver.CUstream(stream_handle),
+            driver.CUdeviceptr(self._flag.data_ptr()),
+            1,
+            driver.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_GEQ,
+        )
+        if error == driver.CUresult.CUDA_ERROR_NOT_SUPPORTED:
+            pytest.skip("this device cannot hold a stream on a host flag")
+        assert error == driver.CUresult.CUDA_SUCCESS, error
+        self._watchdog = threading.Timer(watchdog_seconds, self._on_timeout)
+        self._watchdog.start()
+
+    def _on_timeout(self) -> None:
+        self.tripped = True
+        self._flag.numpy()[0] = 1
+
+    def release(self) -> None:
+        self._flag.numpy()[0] = 1
+        self._watchdog.cancel()
+
+    def close(self) -> None:
+        self.release()
+        self._watchdog.join()
+        assert not self.tripped, "stream gate watchdog expired before release"
+
 
 TOKENS_PER_BLOCK = 32
 NUM_LAYERS = 3
@@ -445,11 +481,11 @@ def test_the_forward_stream_waits_for_the_decodes_on_the_device(memory_store, qu
             torch.cuda.synchronize()
 
             fenced = []
+            gates: list[_StreamGate] = []
 
             def fence(request_ids):
                 fenced.append(set(request_ids))
-                with torch.cuda.stream(worker._load_stream):
-                    torch.cuda._sleep(200_000_000)
+                gates.append(_StreamGate(worker._load_stream.cuda_stream))
 
             worker.bind_allocation_fence(fence)
             worker.bind_connector_meta(
@@ -468,14 +504,23 @@ def test_the_forward_stream_waits_for_the_decodes_on_the_device(memory_store, qu
                 )
             )
             forward = torch.cuda.current_stream()
-            worker.start_load_kv(forward)
-            # Copied on the forward stream with no host wait in between.
-            seen = {
-                (group.layer_group_id, target): page_bytes(layout, group, target)
-                for group in layout.groups
-                for target in targets
-            }
+            try:
+                worker.start_load_kv(forward)
+                # Copied on the forward stream with no host wait in between; the
+                # decode stream is still held behind the gate so a missing
+                # device-side wait would read zeros immediately.
+                seen = {
+                    (group.layer_group_id, target): page_bytes(layout, group, target)
+                    for group in layout.groups
+                    for target in targets
+                }
+                assert gates and not worker._load_stream.query()
+            finally:
+                for gate in gates:
+                    gate.release()
             torch.cuda.synchronize()
+            for gate in gates:
+                gate.close()
 
         assert fenced == [{2}]
         for group in layout.groups:
@@ -525,51 +570,71 @@ def test_one_page_batches_alternate_the_arena_halves_in_both_directions(
         reference_round_trip(manager, layout, sources, references)
 
         codec = layout.page_codec
+        all_gates: list[_StreamGate] = []
+        pending_gates: list[_StreamGate] = []
+        real_wait = worker_module._wait_event
 
         def held_back(call):
             def run(layer_group_id, base, first, second, stream):
-                with torch.cuda.stream(torch.cuda.ExternalStream(stream)):
-                    torch.cuda._sleep(50_000_000)
+                gate = _StreamGate(stream)
+                all_gates.append(gate)
+                pending_gates.append(gate)
                 return call(layer_group_id, base, first, second, stream)
 
             return run
 
+        def releasing_wait(event):
+            if event is not None and pending_gates:
+                assert not event.query(), "stream finished before the worker waited on its event"
+                pending_gates.pop(0).release()
+            real_wait(event)
+
         monkeypatch.setattr(codec, "encode", held_back(codec.encode))
         monkeypatch.setattr(codec, "decode", held_back(codec.decode))
+        monkeypatch.setattr(worker_module, "_wait_event", releasing_wait)
 
-        with make_worker(memory_store, layout) as worker:
-            worker._put(
-                [
-                    RequestTransfers(
-                        1,
-                        [
-                            PageTransfer(block_hash, group.layer_group_id, page)
-                            for block_hash, page in zip(hashes, sources)
-                            for group in layout.groups
-                        ],
-                    )
-                ]
-            )
-            assert store_calls["put"] == len(sources) * len(layout.groups)
-            worker.bind_connector_meta(
-                SimpleNamespace(
-                    loads=[
+        try:
+            with make_worker(memory_store, layout) as worker:
+                worker._put(
+                    [
                         RequestTransfers(
-                            2,
+                            1,
                             [
                                 PageTransfer(block_hash, group.layer_group_id, page)
-                                for block_hash, page in zip(hashes, targets)
+                                for block_hash, page in zip(hashes, sources)
                                 for group in layout.groups
                             ],
                         )
-                    ],
-                    saves=[],
+                    ]
                 )
-            )
-            worker.bind_allocation_fence(lambda _request_ids: None)
-            worker.start_load_kv(torch.cuda.current_stream())
-            torch.cuda.synchronize()
-            assert store_calls["get"] == len(targets) * len(layout.groups)
+                assert store_calls["put"] == len(sources) * len(layout.groups)
+                worker.bind_connector_meta(
+                    SimpleNamespace(
+                        loads=[
+                            RequestTransfers(
+                                2,
+                                [
+                                    PageTransfer(block_hash, group.layer_group_id, page)
+                                    for block_hash, page in zip(hashes, targets)
+                                    for group in layout.groups
+                                ],
+                            )
+                        ],
+                        saves=[],
+                    )
+                )
+                worker.bind_allocation_fence(lambda _request_ids: None)
+                worker.start_load_kv(torch.cuda.current_stream())
+                assert pending_gates and not worker._load_stream.query()
+                while pending_gates:
+                    pending_gates.pop(0).release()
+                torch.cuda.synchronize()
+                assert store_calls["get"] == len(targets) * len(layout.groups)
+        finally:
+            for gate in all_gates:
+                gate.release()
+        for gate in all_gates:
+            gate.close()
 
         for group in layout.groups:
             for target, reference in zip(targets, references):
@@ -678,16 +743,29 @@ def test_staging_falls_back_to_pinned_memory_when_registration_fails(monkeypatch
 
     from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import codec_staging
 
-    monkeypatch.setattr(
-        codec_staging.cudart,
-        "cudaHostRegister",
-        lambda *_args: (cudart.cudaError_t.cudaErrorMemoryAllocation,),
-    )
+    pending_error = [cudart.cudaError_t.cudaSuccess]
+    clear_calls = []
+
+    def failing_register(*_args):
+        pending_error[0] = cudart.cudaError_t.cudaErrorMemoryAllocation
+        return (pending_error[0],)
+
+    def stateful_get_last_error():
+        err = pending_error[0]
+        pending_error[0] = cudart.cudaError_t.cudaSuccess
+        clear_calls.append(err)
+        return (err,)
+
+    monkeypatch.setattr(codec_staging.cudart, "cudaHostRegister", failing_register)
+    monkeypatch.setattr(codec_staging.cudart, "cudaGetLastError", stateful_get_last_error)
     buffer = codec_staging.PinnedHostBuffer(4 << 20)
     try:
         assert buffer.numa_node is None
         assert buffer._map is None, "the mapping is released with the failed registration"
+        assert clear_calls == [cudart.cudaError_t.cudaErrorMemoryAllocation]
+        assert pending_error[0] == cudart.cudaError_t.cudaSuccess
         values = torch.arange(1024, dtype=torch.int32, device="cuda")
+        torch.cuda.synchronize()
         cudart.cudaMemcpy(
             buffer.address, values.data_ptr(), 4096, cudart.cudaMemcpyKind.cudaMemcpyDefault
         )
@@ -695,6 +773,5 @@ def test_staging_falls_back_to_pinned_memory_when_registration_fails(monkeypatch
             np.ctypeslib.as_array((ctypes.c_int32 * 1024).from_address(buffer.address))
         )
         assert torch.equal(host, values.cpu())
-        assert cudart.cudaGetLastError()[0] == cudart.cudaError_t.cudaSuccess
     finally:
         buffer.close()

@@ -48,7 +48,7 @@ import threading
 import traceback
 from collections import defaultdict
 from queue import Queue
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import torch
 
@@ -60,7 +60,12 @@ from ..kv_cache_connector import KvCacheConnectorWorker
 from ..kv_cache_layout import KvCacheLayout
 from ..page_codec import KvCachePageCodec
 from .addressing import PageAddressing
-from .codec_staging import ENCODED_GROUP_ALIGNMENT, EncodedStagingArena, plan_encoded_batches
+from .codec_staging import (
+    ENCODED_GROUP_ALIGNMENT,
+    EncodedBatch,
+    EncodedStagingArena,
+    plan_encoded_batches,
+)
 from .config import CONFIG_PATH_ENV, MooncakeStoreConnectorConfig, local_address, pool_config
 from .gpudirect import PEERMEM_ENV, allocation_range, format_diagnosis, select_registration_path
 from .keys import KeyNamespace
@@ -116,17 +121,6 @@ def _open_store(config: MooncakeStoreConnectorConfig):
     Returns:
         The store handle, and the host the segment is registered under.
     """
-    # Every role selects, since the first client in the process fixes the path
-    # for all of them.
-    if select_registration_path(
-        config.protocol,
-        registers_device_memory=not (config.capacity_only or config.stage_through_host),
-    ):
-        logger.warning(
-            "mooncake-store: no peer-memory module is loaded and every visible "
-            f"device supports dma-buf, so {PEERMEM_ENV}=0 is set to register the "
-            "KV pools through dma-buf. Set it explicitly to choose otherwise."
-        )
     try:
         from mooncake.store import MooncakeDistributedStore
     except ImportError as exc:
@@ -193,9 +187,11 @@ def _record_event(stream: Optional[torch.cuda.Stream]) -> Optional[torch.cuda.Ev
 
 
 def _wait_event(event: Optional[torch.cuda.Event]) -> None:
-    """Block the calling thread until `event` has completed."""
+    """Block the calling thread until `event` has completed, skipping finished events."""
     if event is not None:
-        event.synchronize()
+        from tensorrt_llm._utils import wait_event
+
+        wait_event(event)
 
 
 class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
@@ -224,13 +220,31 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
         # Checked before the segment is mounted, since the kernel answers an
         # unaffordable total by killing the process rather than by failing the
-        # allocation.
+        # allocation. TriAttention never supplies a cold-page codec.
+        compression = getattr(llm_args, "kv_cache_compression_config", None)
+        may_encode_pages = (
+            compression is not None and getattr(compression, "algorithm", None) != "triattention"
+        )
         validate_node_budget(
             self._config,
-            # A compression method may give the cache a cold-page codec, which
-            # pages then pass through pinned arenas for (see _open_encoded_staging).
-            may_encode_pages=getattr(llm_args, "kv_cache_compression_config", None) is not None,
+            may_encode_pages=may_encode_pages,
         )
+
+        # Every role selects, since the first client in the process fixes the
+        # path for all of them.
+        if select_registration_path(
+            self._config.protocol,
+            registers_device_memory=not (
+                self._config.capacity_only
+                or self._config.stage_through_host
+                or may_encode_pages
+            ),
+        ):
+            logger.warning(
+                "mooncake-store: no peer-memory module is loaded and every visible "
+                f"device supports dma-buf, so {PEERMEM_ENV}=0 is set to register the "
+                "KV pools through dma-buf. Set it explicitly to choose otherwise."
+            )
 
         self._store, self._segment_host = _open_store(self._config)
         record_segment(
@@ -260,8 +274,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._codec: Optional[KvCachePageCodec] = None
         self._load_arena: Optional[EncodedStagingArena] = None
         self._save_arena: Optional[EncodedStagingArena] = None
-        # Decodes run here when the cache offers an allocation fence, so a
-        # load never waits for the forward pass already queued before it.
+        # Decodes run on this stream after the cache's allocation fence clears
+        # target pages, and the forward stream waits for it on the device.
         self._load_stream: Optional[torch.cuda.Stream] = None
         # Per half of the load arena: the event after the last decode that
         # read it, which the next get into that half must wait for.
@@ -328,7 +342,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         )
 
     def register_kv_cache_layout(self, layout: KvCacheLayout) -> None:
-        """Register the KV pools with Mooncake and start the save thread."""
+        """Bind the KV cache layout (registering KV pools or opening staging) and start saves."""
         if self._addressing is not None:
             raise RuntimeError("KV cache layout already registered")
 
@@ -518,15 +532,17 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         moves the other; both within the same pinned-memory ceiling as raw
         staging. Only the directions this role drives get an arena.
         """
+        from tensorrt_llm.math_utils import pad_up
+
         codec = self._codec
         layer_group_ids = addressing.layer_group_ids
         largest = max(codec.page_bytes(layer_group_id) for layer_group_id in layer_group_ids)
-        aligned = -(-largest // ENCODED_GROUP_ALIGNMENT) * ENCODED_GROUP_ALIGNMENT
+        aligned = pad_up(largest, ENCODED_GROUP_ALIGNMENT)
         wanted_half = self._config.transfer_batch_size * largest + ENCODED_GROUP_ALIGNMENT * len(
             layer_group_ids
         )
         half = max(aligned, min(wanted_half, MAX_STAGING_BUFFER_BYTES // 2))
-        half = -(-half // ENCODED_GROUP_ALIGNMENT) * ENCODED_GROUP_ALIGNMENT
+        half = pad_up(half, ENCODED_GROUP_ALIGNMENT)
         if half < wanted_half:
             logger.warning(
                 f"mooncake-store rank {self._rank} stages fewer than "
@@ -692,15 +708,14 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
         logger.debug(f"mooncake-store rank {self._rank} loaded {total_pages} pages")
 
-    def _load_encoded(self, transfers: Sequence[RequestTransfers], stream) -> None:
+    def _load_encoded(self, transfers: Sequence[RequestTransfers], stream: Any) -> None:
         """Read encoded pages into the arena, then decode them into their GPU slots.
 
         Decoding runs on this worker's load stream once the cache's allocation
-        fence says the target pages are free of earlier GPU work, and the
-        forward stream waits for it on the device: the executor thread never
-        blocks on the pass queued before this one. The fence is waited for only
-        before the first decode, so it overlaps the first read from the store,
-        which writes nothing but the arena.
+        fence confirms earlier GPU work on the target pages has completed, and
+        the forward stream waits for the decode on the device. The fence is
+        waited for only before the first decode, so it overlaps the first read
+        from the store, which writes nothing but the arena.
 
         The arena's two halves alternate, so the store reads a batch into one
         while the GPU decodes the previous batch out of the other. A half is
@@ -970,24 +985,31 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         half = arena.capacity // 2
         handle = _stream_handle(self._save_stream)
         written = None
-        for index, batch in enumerate(
-            plan_encoded_batches(pending, self._codec.page_bytes, 0, half, self._batch_size)
-        ):
-            base = arena.base + (index % 2) * half
-            for group in batch.groups:
-                self._codec.encode(
-                    group.layer_group_id, base + group.base, group.slots, group.pages, handle
-                )
-            encoded = _record_event(self._save_stream)
-            if written is not None:
-                # Overlaps the encode above, which fills the other half.
-                self._put_staged(*written)
-            # The store reads the arena on this thread, so the encode must be done.
-            _wait_event(encoded)
-            written = (batch, base)
-        self._put_staged(*written)
+        try:
+            for index, batch in enumerate(
+                plan_encoded_batches(pending, self._codec.page_bytes, 0, half, self._batch_size)
+            ):
+                base = arena.base + (index % 2) * half
+                for group in batch.groups:
+                    self._codec.encode(
+                        group.layer_group_id, base + group.base, group.slots, group.pages, handle
+                    )
+                encoded = _record_event(self._save_stream)
+                if written is not None:
+                    # Overlaps the encode above, which fills the other half.
+                    self._put_staged(*written)
+                # The store reads the arena on this thread, so the encode must be done.
+                _wait_event(encoded)
+                written = (batch, base)
+            self._put_staged(*written)
+        finally:
+            # If `_put_staged` raised on the previous batch, the encode queued
+            # for the next batch may still be reading this request's GPU pages;
+            # drain it before the caller retires the request.
+            if self._save_stream is not None:
+                self._save_stream.synchronize()
 
-    def _put_staged(self, batch, base: int) -> None:
+    def _put_staged(self, batch: EncodedBatch, base: int) -> None:
         """Write one encoded batch from the arena; a failed write is only a future miss."""
         results = self._store.batch_put_from_multi_buffers(
             batch.keys,
@@ -1101,7 +1123,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # against this memory, and after the GPU is done coding through it.
         for stream in (self._load_stream, self._save_stream):
             if stream is not None:
-                stream.synchronize()
+                try:
+                    stream.synchronize()
+                except Exception as exc:
+                    logger.warning(
+                        f"mooncake-store stream synchronize failed during shutdown: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
         self._load_staging = None
         self._save_staging = None
         for arena in (self._load_arena, self._save_arena):

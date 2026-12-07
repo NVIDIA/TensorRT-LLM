@@ -127,8 +127,17 @@ def test_mismatched_lists_are_refused():
 
 def test_a_rejected_batch_raises():
     cache = FakeCache({0: 96}, result=False)
-    with pytest.raises(RuntimeError, match="rejected encoding 1 pages of layer group 0"):
+    with pytest.raises(RuntimeError, match="failed while encoding 1 pages of layer group 0"):
         make_codec(cache).encode(0, 0x1000, [0], [4], stream=1)
+
+
+def test_numpy_array_indices_encode_one_or_more_pages():
+    cache = FakeCache({0: 96})
+    codec = make_codec(cache)
+    codec.encode(0, 0x1000, np.array([0]), np.array([4]), stream=1)
+    codec.encode(0, 0x1000, np.array([0, 1]), np.array([4, 5]), stream=1)
+    codec.encode(0, 0x1000, np.array([], dtype=np.int32), np.array([], dtype=np.int32), stream=1)
+    assert [len(call[3]) for call in cache.calls] == [1, 2]
 
 
 def test_bindings_from_an_older_build_are_named_as_the_problem():

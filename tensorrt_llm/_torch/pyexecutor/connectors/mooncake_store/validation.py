@@ -184,7 +184,7 @@ def validate_node_budget(
                 else "."
             )
         )
-    if may_encode_pages:
+    if may_encode_pages and staging_claim:
         remedy += (
             " The staging is counted because kv_cache_compression_config is set: its "
             "method may give the cache a cold-page codec, whose pages pass through "

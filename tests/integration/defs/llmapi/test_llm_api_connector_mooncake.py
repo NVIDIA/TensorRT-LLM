@@ -31,6 +31,7 @@ import json
 import math
 import os
 import socket
+import uuid
 from types import SimpleNamespace
 
 import pytest
@@ -213,9 +214,13 @@ def mooncake_pool(_mooncake_pool_for_module, request):
 
     Keys begin with `<namespace>/<model key>`, so the namespace is what keeps
     the tests apart. Rewritten in the shared config rather than rendered per
-    test, so a worker reading the path late still gets the current test's.
+    test, so a worker reading the path late still gets the current test's. The
+    random suffix gives each invocation its own namespace so in-session retries
+    (`pytest --reruns`) never collide with pages a failed attempt published.
     """
-    _set_namespace(_mooncake_pool_for_module.config_path, f"trtllm-{request.node.name}")
+    _set_namespace(
+        _mooncake_pool_for_module.config_path, f"trtllm-{request.node.name}-{uuid.uuid4().hex[:8]}"
+    )
     yield _mooncake_pool_for_module
 
 
