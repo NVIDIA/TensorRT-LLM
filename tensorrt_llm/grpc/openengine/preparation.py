@@ -52,12 +52,15 @@ def _decode_preparation(
         tokens = preprocessed.prompt_token_ids
     else:
         return None
+    state = capture.get("state", {})
     payload = {
-        "version": 1,
+        # Older decode workers restore model state from every version-1 record
+        # and load the media for other versions.
+        "version": 1 if state else 2,
         "model_type": _loaded_model_type(llm),
         "input_digest": _decode_input_digest(request),
         "config_digest": _config_digest(llm),
-        "state": capture.get("state", {}),
+        "state": state,
         "prompt_token_ids_u32le": base64.b64encode(
             np.asarray(tokens, dtype="<u4").tobytes()
         ).decode("ascii"),
@@ -92,7 +95,7 @@ def _prepared_decode_from_request(request: Any, llm: Any) -> PreprocessedInputs 
     version = payload.get("version")
     if type(version) not in (int, float):
         raise ValueError("prepared decode metadata version must be a number")
-    if version != 1:
+    if version not in (1, 2):
         return None  # An unknown version retains the ordinary media preparation path.
     if payload.get("model_type") != _loaded_model_type(llm):
         raise ValueError("prepared decode metadata belongs to another model type")
