@@ -384,6 +384,17 @@ def test_generation_only_rows_must_match_the_context_identity(gen_rows: str) -> 
     assert (submitted.embeds is not None) == (gen_rows == "matching")
 
 
+@pytest.mark.parametrize("field", ["prompt_embeds", "prompt_embeds_mask"])
+def test_preprocess_rejects_prompt_embeds(field: str) -> None:
+    """preprocess() refuses rows or a mask before tokenizing, since its output would drop them."""
+    from tensorrt_llm.llmapi.llm import BaseLLM
+
+    llm = SimpleNamespace(_copy_prompt_inputs=BaseLLM._copy_prompt_inputs)
+    value = _rows(2) if field == "prompt_embeds" else [True, False]
+    with pytest.raises(ValueError, match="cannot be preprocessed separately"):
+        BaseLLM._preprocess(llm, {"prompt_token_ids": [1, 2], field: value}, SimpleNamespace())
+
+
 def test_llm_takes_prebuilt_snapshot() -> None:
     """The LLM API takes a prebuilt snapshot as is and refuses one that does not fit its prompt."""
     ids, snapshot = prebuild_prompt_embeds(
