@@ -321,8 +321,8 @@ class TestFromConfigDuplicateData:
 
 @pytest.mark.cpu_only
 class TestFromConfigPerLayerType:
-    """RopeParams.from_config on a config whose rope_parameters is keyed by
-    layer type (transformers 5.x Gemma 3)."""
+    """RopeParams.from_config on Gemma 3, whose rope_parameters is keyed by
+    layer type on transformers 5.x and flat on 4.x."""
 
     @staticmethod
     def _gemma3_4b_text_config():
@@ -345,11 +345,7 @@ class TestFromConfigPerLayerType:
         )
 
     def test_full_attention_keeps_linear_scaling(self):
-        config = self._gemma3_4b_text_config()
-        if "full_attention" not in (getattr(config, "rope_parameters", None)
-                                    or {}):
-            pytest.skip("transformers 4.x has no per-layer-type RoPE config")
-        rp = RopeParams.from_config(config)
+        rp = RopeParams.from_config(self._gemma3_4b_text_config())
         assert rp.theta == 1000000.0
         assert rp.scale_type == RotaryScalingType.linear
         assert rp.scale == 8.0
