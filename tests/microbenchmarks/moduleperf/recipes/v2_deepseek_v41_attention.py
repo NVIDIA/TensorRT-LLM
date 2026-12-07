@@ -220,7 +220,7 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
     swa_pool = torch.randint(
         0, 100, (plan["num_swa_pages"], 128, 528), dtype=torch.uint8, device=device, generator=g
     )
-    swa_pool[..., 512:] = 120  # UE8M0 scale footer (2^0)
+    swa_pool[..., 512:] = 127  # UE8M0 scale footer (2^0)
     swa_table = (
         torch.arange(batch * plan["nblk"], dtype=torch.int32, device=device)
         .reshape(batch, plan["nblk"])
@@ -318,7 +318,9 @@ def _indexer(handle: Any, inputs: Any) -> Any:
             topk=geo["index_topk"],
             max_positions=plan["max_positions"],
             desc=x["desc"],
-            heuristic=True,
+            # the engine's decode top-k is the exact radix (`enable_heuristic_topk` defaults
+            # false), not the hint-free self-sampling GVR
+            heuristic=False,
             rows_per_request=1,
             mask_unmapped=True,
         )
