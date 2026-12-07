@@ -215,6 +215,36 @@ def _route(
             (10, 7),
             "nvfp4__sm_10x__default",
         ),
+        (None, None, "auto", 8, 2, (9, 0), "bf16__sm_90__default"),
+        (QuantAlgo.MXFP8, None, "auto", 4, 2, (9, 0), "mxfp8__sm_90__default"),
+        (QuantAlgo.MXFP8, None, "auto", 8, 2, (9, 0), "mxfp8__sm_90__default"),
+        (
+            QuantAlgo.MIXED_PRECISION,
+            QuantAlgo.NVFP4,
+            "float32",
+            4,
+            2,
+            (9, 0),
+            "nvfp4__sm_90__default",
+        ),
+        (
+            QuantAlgo.MIXED_PRECISION,
+            QuantAlgo.NVFP4,
+            "float32",
+            8,
+            2,
+            (9, 0),
+            "nvfp4__sm_90__default",
+        ),
+        (
+            QuantAlgo.MIXED_PRECISION,
+            None,
+            "float32",
+            4,
+            2,
+            (9, 0),
+            "nvfp4__sm_90__default",
+        ),
     ],
 )
 def test_qualified_mapping_uses_default(quant, kv, state, world, moe_tp, capability, target):
@@ -404,8 +434,64 @@ def test_requires_fp32_recurrent_state(state, stochastic):
 
 
 def test_requires_qualified_gpu():
-    with pytest.raises(NoTarget, match="SM100, SM103 or SM107"):
-        _route(QuantAlgo.MIXED_PRECISION, 4, 2, capability=(9, 0))
+    with pytest.raises(NoTarget, match="SM90, SM100, SM103 or SM107"):
+        _route(QuantAlgo.MIXED_PRECISION, 4, 2, capability=(8, 9))
+
+
+@pytest.mark.parametrize(
+    "quant,world", [(None, 4), (QuantAlgo.MXFP8, 2), (QuantAlgo.MIXED_PRECISION, 2)]
+)
+def test_sm90_rejects_weights_that_exceed_hbm(quant, world):
+    with pytest.raises(NoTarget, match="checkpoint requires"):
+        _route(quant, world, 1, capability=(9, 0))
+
+
+def test_sm90_bf16_accepts_16gpu_pp2_tp8():
+    text = NemotronShortcutTextConfig(
+        architectures=[NemotronShortcutTextConfig.causal_lm_architecture],
+        dtype=torch.bfloat16,
+        num_attention_heads=8,
+        index_topk=2048,
+        residual_in_fp32=True,
+        moe_router_bias_space="logit",
+        gdp_g_clamp_value=20.0,
+    )
+    model = ModelConfig(
+        pretrained_config=text,
+        mapping=Mapping(
+            world_size=16,
+            tp_size=8,
+            pp_size=2,
+            gpus_per_node=8,
+            moe_tp_size=2,
+            moe_ep_size=4,
+            enable_attention_dp=False,
+        ),
+        quant_config=QuantConfig(quant_algo=None),
+    )
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        modeling_v2="require",
+        kv_cache_config=KvCacheConfig(mamba_ssm_cache_dtype="auto"),
+    )
+    cls = route(model, args, (9, 0))
+    assert cls.__module__.split(".")[-2] == "bf16__sm_90__default"
+
+    cross_node_tp = ModelConfig(
+        pretrained_config=text,
+        mapping=Mapping(
+            world_size=16,
+            tp_size=8,
+            pp_size=2,
+            gpus_per_node=4,
+            moe_tp_size=2,
+            moe_ep_size=4,
+            enable_attention_dp=False,
+        ),
+        quant_config=QuantConfig(quant_algo=None),
+    )
+    with pytest.raises(NoTarget, match="single-node"):
+        route(cross_node_tp, args, (9, 0))
 
 
 @pytest.mark.parametrize(
@@ -826,9 +912,14 @@ def test_rejects_incompatible_vision_before_encoder_construction():
 def test_served_archs_sets_agree() -> None:
     assert {f"sm_{a}{b}" for a, b in archs.SERVED} == {arch.value for arch in archs.SERVED_ARCHS}
     assert archs.SERVED_SMS == tuple(a * 10 + b for a, b in sorted(archs.SERVED))
-    assert set(archs.BF16_FOUR_RANK_SMS) <= set(archs.SERVED_SMS)
-    assert archs.served(archs.SM_107) and not archs.served((9, 0))
-    assert archs.served_names() == "SM100, SM103 or SM107"
+    assert {f"sm_{a}{b}" for a, b in archs.SM10X} == {arch.value for arch in archs.SM10X_ARCHS}
+    assert archs.SM10X_SMS == tuple(a * 10 + b for a, b in sorted(archs.SM10X))
+    assert set(archs.SM10X_SMS) <= set(archs.SERVED_SMS)
+    assert set(archs.BF16_FOUR_RANK_SMS) <= set(archs.SM10X_SMS)
+    assert archs.served(archs.SM_90) and archs.served(archs.SM_107) and not archs.served((8, 9))
+    assert archs.sm10x_served(archs.SM_107) and not archs.sm10x_served(archs.SM_90)
+    assert archs.served_names() == "SM90, SM100, SM103 or SM107"
+    assert archs.sm10x_names() == "SM100, SM103 or SM107"
 
 
 def test_shortcut_text_config_defaults_architectures() -> None:
