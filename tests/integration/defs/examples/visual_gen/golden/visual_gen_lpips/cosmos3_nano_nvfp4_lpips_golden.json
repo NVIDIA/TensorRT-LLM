@@ -19,10 +19,10 @@
   "lpips_net": "alex",
   "lpips_threshold": 0.15,
   "diffusers_version": "0.40.0",
-  "torch_version": "2.14.0a0+b2c75dd062.nv26.9.68203377",
-  "tensorrt_llm_version": "1.4.0rc5",
-  "tensorrt_llm_commit": "243fed7f5974658d31a27c5c3b56e0f6c5ba0987",
-  "container_image": "artifactory.nvidia.com/sw-tensorrt-llm-docker-local/tensorrt-llm@sha256:ef926f9d8dbec0945e0fe91269ab82ab0d1c056f3559a5675a6374c9ce7bce87",
-  "sha256": "ccd49dc1356ac6b33db38ca31720a5d60417c2d4296b0f119f823c7645244b68",
-  "environment": "Local NVIDIA B200, SM100, single GPU, driver 615.71.10; native VisualGen feature accuracy testcase."
+  "torch_version": "2.15.0a0+fd23299d96.nv26.11",
+  "tensorrt_llm_version": "1.4.0rc6",
+  "tensorrt_llm_commit": "1cebe64b248006ae552b5647afd28d935dcc17ca",
+  "container_image": "artifactory.nvidia.com/sw-tensorrt-llm-docker-local/tensorrt-llm:pytorch-x86_64-ubuntu24.04-skip-tritondevel-202611201950-22642",
+  "sha256": "f33b57c543c2cd7d86ce72f219bde1be7d120d84171d04855cba821d0a0f1c1b",
+  "environment": "NVIDIA B200, SM100, single GPU, driver 580.82.07; L0 post-merge CI test image for commit 1cebe64b; native VisualGen feature accuracy testcase."
 }
