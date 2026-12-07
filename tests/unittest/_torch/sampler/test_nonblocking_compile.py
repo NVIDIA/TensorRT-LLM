@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import sys
 import threading
+import time
+import weakref
 
 import pytest
 import torch
@@ -21,6 +24,8 @@ import torch._dynamo
 from tensorrt_llm._torch.pyexecutor.sampler.ops import nonblocking_compile as nbc
 
 TIMEOUT_S = 120.0
+# Inductor with max-autotune is slower to compile than the test backends.
+CUDA_TIMEOUT_S = 600.0
 
 
 class GatedBackend:
@@ -69,6 +74,25 @@ def enabled(monkeypatch):
     monkeypatch.setenv(nbc.ENABLE_ENV, "1")
 
 
+@pytest.fixture
+def gated():
+    """Makes GatedBackends and releases them all at teardown.
+
+    The worker thread is shared by all tests, so a test that fails before releasing its compile
+    would otherwise leave it blocked for the tests after it.
+    """
+    backends = []
+
+    def make(fail: bool = False) -> GatedBackend:
+        backend = GatedBackend(fail)
+        backends.append(backend)
+        return backend
+
+    yield make
+    for backend in backends:
+        backend.release.set()
+
+
 def _make(backend, fn, **compile_kwargs):
     wrapped = nbc.nonblocking_compile(backend=backend, fullgraph=True, **compile_kwargs)(fn)
     wrapped._eager = EagerCounter(wrapped._eager)
@@ -83,9 +107,13 @@ def _accumulate(x: torch.Tensor, out: torch.Tensor) -> None:
     out.add_(x)
 
 
+def _sum3(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+    return a + b + c
+
+
 @pytest.mark.cpu_only
-def test_miss_runs_eagerly_while_compiling_in_background(enabled):
-    backend = GatedBackend()
+def test_miss_runs_eagerly_while_compiling_in_background(enabled, gated):
+    backend = gated()
     f = _make(backend, _affine)
     x = torch.arange(6.0)
 
@@ -108,8 +136,8 @@ def test_miss_runs_eagerly_while_compiling_in_background(enabled):
 
 
 @pytest.mark.cpu_only
-def test_background_compile_does_not_touch_caller_tensors(enabled):
-    backend = GatedBackend()
+def test_background_compile_does_not_touch_caller_tensors(enabled, gated):
+    backend = gated()
     backend.release.set()
     f = _make(backend, _accumulate)
     x = torch.arange(4.0)
@@ -126,8 +154,8 @@ def test_background_compile_does_not_touch_caller_tensors(enabled):
 
 
 @pytest.mark.cpu_only
-def test_dynamic_dim_size_classes(enabled):
-    backend = GatedBackend()
+def test_dynamic_dim_size_classes(enabled, gated):
+    backend = gated()
     backend.release.set()
     f = _make(backend, _affine)
 
@@ -148,8 +176,8 @@ def test_dynamic_dim_size_classes(enabled):
 
 
 @pytest.mark.cpu_only
-def test_static_shape_change_is_a_new_specialization(enabled):
-    backend = GatedBackend()
+def test_static_shape_change_is_a_new_specialization(enabled, gated):
+    backend = gated()
     backend.release.set()
     f = _make(backend, _affine, dynamic=False)
 
@@ -161,8 +189,8 @@ def test_static_shape_change_is_a_new_specialization(enabled):
 
 
 @pytest.mark.cpu_only
-def test_failed_background_compile_raises_on_next_call(enabled):
-    backend = GatedBackend(fail=True)
+def test_failed_background_compile_raises_on_next_call(enabled, gated):
+    backend = gated(fail=True)
     backend.release.set()
     f = _make(backend, _affine)
     x = torch.arange(3.0)
@@ -176,9 +204,9 @@ def test_failed_background_compile_raises_on_next_call(enabled):
 
 
 @pytest.mark.cpu_only
-def test_disabled_compiles_on_the_caller(monkeypatch):
+def test_disabled_compiles_on_the_caller(monkeypatch, gated):
     monkeypatch.delenv(nbc.ENABLE_ENV, raising=False)
-    backend = GatedBackend()
+    backend = gated()
     backend.release.set()
     f = _make(backend, _affine)
     x = torch.arange(3.0)
@@ -206,8 +234,8 @@ def test_clone_keeps_inference_flag_and_dynamo_marks(make_in_inference_mode):
 
 
 @pytest.mark.cpu_only
-def test_inference_mode_call_reuses_background_graph(enabled):
-    backend = GatedBackend()
+def test_inference_mode_call_reuses_background_graph(enabled, gated):
+    backend = gated()
     backend.release.set()
     f = _make(backend, _affine)
     x = torch.arange(5.0)  # normal tensor, called under inference mode like the sampler does
@@ -220,18 +248,257 @@ def test_inference_mode_call_reuses_background_graph(enabled):
     assert len(backend.compile_threads) == 1
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("view", ["gap", "permuted", "expanded"])
+def test_clone_keeps_strides(view):
+    base = torch.arange(24.0).reshape(4, 3, 2)
+    if view == "gap":
+        x = base[1, :, 1]
+    elif view == "permuted":
+        x = base.permute(2, 0, 1)
+    else:
+        x = base[:, :1, 1].expand(4, 5)
+
+    clone = nbc._clone_arg(x)
+
+    assert clone.stride() == x.stride()
+    torch.testing.assert_close(clone, x)
+    expected = x.clone()
+    base.zero_()
+    torch.testing.assert_close(clone, expected)
+
+
+@pytest.mark.cpu_only
+def test_strided_view_reuses_background_graph(enabled, gated):
+    backend = gated()
+    backend.release.set()
+    f = _make(backend, _affine, dynamic=False)
+    tokens = torch.arange(24.0).reshape(4, 3, 2)
+
+    # Like new_tokens[step, :, beam]: a 1-D view with stride 2.
+    torch.testing.assert_close(f(tokens[1, :, 1]), _affine(tokens[1, :, 1]))
+    assert f.wait_for_compiles(TIMEOUT_S)
+    torch.testing.assert_close(f(tokens[2, :, 0]), _affine(tokens[2, :, 0]))
+    assert f._eager.calls == 1
+    assert threading.current_thread() not in backend.compile_threads
+
+    # A contiguous tensor of the same shape is a different specialization.
+    x = torch.arange(3.0)
+    torch.testing.assert_close(f(x), _affine(x))
+    assert f._eager.calls == 2
+
+
+@pytest.mark.cpu_only
+def test_repeated_tensor_argument_reuses_background_graph(enabled, gated):
+    backend = gated()
+    backend.release.set()
+    f = _make(backend, _sum3, dynamic=False)
+    x, y = torch.arange(4.0), torch.ones(4)
+
+    torch.testing.assert_close(f(x, x, y), _sum3(x, x, y))
+    assert f.wait_for_compiles(TIMEOUT_S)
+    torch.testing.assert_close(f(x, x, y), _sum3(x, x, y))
+    assert f._eager.calls == 1
+    assert threading.current_thread() not in backend.compile_threads
+
+    # Three distinct tensors are a different specialization.
+    torch.testing.assert_close(f(x, y, y + 1), _sum3(x, y, y + 1))
+    assert f._eager.calls == 2
+
+
+@pytest.mark.cpu_only
+def test_capture_compiles_on_the_caller(enabled, gated, monkeypatch):
+    monkeypatch.setattr(nbc, "_capturing", lambda: True)
+    backend = gated()
+    backend.release.set()
+    f = _make(backend, _affine)
+    x = torch.arange(3.0)
+
+    torch.testing.assert_close(f(x), _affine(x))
+    assert backend.compile_threads == [threading.current_thread()]
+    assert f._eager.calls == 0
+    assert not f._pending and not f._ready
+
+
+@pytest.mark.cpu_only
+def test_submit_failure_does_not_leave_the_key_pending(enabled, gated, monkeypatch):
+    backend = gated()
+    backend.release.set()
+    f = _make(backend, _affine)
+    x = torch.arange(3.0)
+
+    def fail():
+        raise RuntimeError("injected submit failure")
+
+    with monkeypatch.context() as m:
+        m.setattr(nbc, "_get_worker", fail)
+        with pytest.raises(RuntimeError, match="injected submit failure"):
+            f(x)
+    assert f.wait_for_compiles(0)
+    assert f._eager.calls == 0
+
+    # The next call submits the same specialization again.
+    torch.testing.assert_close(f(x), _affine(x))
+    assert f.wait_for_compiles(TIMEOUT_S)
+    assert f._eager.calls == 1
+    assert len(backend.compile_threads) == 1
+
+
+@pytest.mark.cpu_only
+def test_invalid_switch_interval_uses_the_default(enabled, gated, monkeypatch):
+    monkeypatch.setenv(nbc.SWITCH_INTERVAL_ENV, "fast")
+    assert nbc._switch_interval_s() == nbc._DEFAULT_SWITCH_INTERVAL_US * 1e-6
+    backend = gated()
+    backend.release.set()
+    f = _make(backend, _affine)
+    x = torch.arange(3.0)
+    interval = sys.getswitchinterval()
+
+    torch.testing.assert_close(f(x), _affine(x))
+    assert f.wait_for_compiles(TIMEOUT_S)
+    assert nbc._worker.thread.is_alive()
+    assert sys.getswitchinterval() == interval
+    f(x)
+    assert f._eager.calls == 1
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("fail", [False, True])
+def test_worker_frees_the_clones(enabled, gated, monkeypatch, fail):
+    clones = []
+    clone_arg = nbc._clone_arg
+
+    def recording_clone_arg(x):
+        clone = clone_arg(x)
+        clones.append(weakref.ref(clone))
+        return clone
+
+    monkeypatch.setattr(nbc, "_clone_arg", recording_clone_arg)
+    backend = gated(fail=fail)
+    backend.release.set()
+    f = _make(backend, _affine)
+
+    f(torch.arange(4.0))
+    assert f.wait_for_compiles(TIMEOUT_S)
+    assert clones
+    # The worker drops its references just after it reports the result.
+    deadline = time.monotonic() + TIMEOUT_S
+    while any(ref() is not None for ref in clones) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert all(ref() is None for ref in clones)
+
+
+def _enable_fusion(monkeypatch, fusion):
+    # The flag is read at import time; turn it on for this function only, with no compiles
+    # recorded by earlier tests.
+    monkeypatch.setattr(fusion, "_enabled", True)
+    monkeypatch.setattr(fusion, "_ready", set())
+    monkeypatch.setattr(fusion, "_pending", set())
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_fusion_on_cuda_matches_reference(monkeypatch):
     from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import Fusions
 
     impl = Fusions._determine_sampled_rank_impl
-    # The flag is read at import time; turn it on for this function only.
-    monkeypatch.setattr(impl, "_enabled", True)
+    _enable_fusion(monkeypatch, impl)
     torch.manual_seed(0)
     group = torch.randn(8, 16, device="cuda")
     sampled = group[:, 3:4].clone()
     expected = (group > sampled).count_nonzero(dim=-1).to(torch.int32)
 
     torch.testing.assert_close(Fusions.determine_sampled_rank(group, sampled), expected)
-    assert impl.wait_for_compiles(TIMEOUT_S)
+    assert impl.wait_for_compiles(CUDA_TIMEOUT_S)
     torch.testing.assert_close(Fusions.determine_sampled_rank(group, sampled), expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_fusion_with_persistent_state_on_cuda_matches_eager(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import Fusions
+
+    impl = Fusions._update_beam_occurrence_counts_impl
+    _enable_fusion(monkeypatch, impl)
+    torch.manual_seed(0)
+    num_slots, beams, vocab = 4, 2, 32
+    counts = torch.zeros(num_slots * beams, vocab, dtype=torch.int32, device="cuda")
+    expected = counts.clone()
+    active, has_previous_token, beam_slot = (
+        torch.ones(num_slots, dtype=torch.bool, device="cuda") for _ in range(3)
+    )
+    seq_slots = torch.tensor([0, 2, 3], device="cuda")
+    request_num_beams = torch.full((3,), beams, dtype=torch.int32, device="cuda")
+
+    for step in range(4):
+        new_tokens = torch.randint(
+            0, vocab, (1, num_slots, beams), dtype=torch.int32, device="cuda"
+        )
+        predecessor_beams = torch.randint(
+            0, beams, (num_slots, beams), dtype=torch.int32, device="cuda"
+        )
+        args = (
+            active,
+            has_previous_token,
+            beam_slot,
+            new_tokens,
+            predecessor_beams,
+            seq_slots,
+            request_num_beams,
+            beams,
+        )
+        Fusions.update_beam_occurrence_counts(counts, *args)
+        if step == 0:
+            # The background run on the clones must leave ``counts`` alone.
+            assert impl.wait_for_compiles(CUDA_TIMEOUT_S)
+        impl._eager(expected, *args)
+        torch.testing.assert_close(counts, expected)
+    assert impl._ready
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_strided_fusion_input_on_cuda_reuses_background_graph(monkeypatch):
+    from torch._dynamo.utils import counters
+
+    from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import Fusions
+
+    impl = Fusions._top_p_decay_update_impl
+    _enable_fusion(monkeypatch, impl)
+    torch.manual_seed(0)
+    num_slots, beams = 8, 2
+
+    def per_slot(value, dtype=torch.float32):
+        return torch.full((num_slots,), value, dtype=dtype, device="cuda")
+
+    runtime_top_p = per_slot(0.9)
+    expected = runtime_top_p.clone()
+    state = (
+        per_slot(0.9),  # initial_top_p
+        per_slot(0.5),  # top_p_decay
+        per_slot(0.1),  # top_p_min
+        per_slot(3, torch.int32),  # reset_ids
+        per_slot(True, torch.bool),  # is_decay_slot
+    )
+    sampled_slots = torch.tensor([0, 3, 5], device="cuda")
+
+    for step in range(3):
+        new_tokens = torch.randint(0, 5, (1, num_slots, beams), dtype=torch.int32, device="cuda")
+        # The sampler passes new_tokens[0, :, 0], which has stride ``beams``.
+        step_tokens = new_tokens[0, :, 0]
+        graphs = counters["stats"]["unique_graphs"]
+        Fusions.top_p_decay_update(
+            runtime_top_p=runtime_top_p,
+            initial_top_p=state[0],
+            top_p_decay=state[1],
+            top_p_min=state[2],
+            reset_ids=state[3],
+            is_decay_slot=state[4],
+            step_tokens=step_tokens,
+            sampled_slots=sampled_slots,
+        )
+        if step == 0:
+            assert impl.wait_for_compiles(CUDA_TIMEOUT_S)
+        else:
+            # Nothing was compiled on this thread.
+            assert counters["stats"]["unique_graphs"] == graphs
+        impl._eager(expected, *state, step_tokens, sampled_slots)
+        torch.testing.assert_close(runtime_top_p, expected)
+    assert impl._ready
