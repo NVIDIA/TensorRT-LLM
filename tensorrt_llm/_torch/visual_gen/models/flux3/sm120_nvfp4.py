@@ -24,7 +24,7 @@ plain BF16 epilogue through ``Sm120NVFP4LinearMethod``, so they stay on ``Linear
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 
 import torch
 from torch import Tensor, nn
@@ -66,10 +66,12 @@ def sm120_kernels_available() -> bool:
     return True
 
 
-def _run(*args, **kwargs):
+def _run(
+    mode: str, *args: Tensor, **kwargs: Optional[Tensor]
+) -> Union[Tensor, Tuple[Tensor, Tensor]]:
     from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.sm120 import flux3_sm120_nvfp4
 
-    return flux3_sm120_nvfp4.run(*args, **kwargs)
+    return flux3_sm120_nvfp4.run(mode, *args, **kwargs)
 
 
 @torch.library.custom_op("trtllm::flux3_sm120_nvfp4_qkv", mutates_args=(), device_types="cuda")
@@ -101,7 +103,16 @@ def _qkv(
 
 
 @_qkv.register_fake
-def _qkv_fake(data, scales, weight, weight_scale, qkv_scale, q_norm, k_norm, cos_sin):
+def _qkv_fake(
+    data: Tensor,
+    scales: Tensor,
+    weight: Tensor,
+    weight_scale: Tensor,
+    qkv_scale: Tensor,
+    q_norm: Tensor,
+    k_norm: Tensor,
+    cos_sin: Tensor,
+) -> Tensor:
     return data.new_empty((data.shape[0], weight.shape[0]), dtype=torch.bfloat16)
 
 
@@ -129,7 +140,14 @@ def _swiglu_fp4(
 
 
 @_swiglu_fp4.register_fake
-def _swiglu_fp4_fake(data, scales, weight, weight_scale, alpha, output_inverse_scale):
+def _swiglu_fp4_fake(
+    data: Tensor,
+    scales: Tensor,
+    weight: Tensor,
+    weight_scale: Tensor,
+    alpha: Tensor,
+    output_inverse_scale: Tensor,
+) -> Tuple[Tensor, Tensor]:
     rows, columns = data.shape[0], weight.shape[0] // 2
     return (
         data.new_empty((rows, columns // 2), dtype=torch.uint8),
@@ -146,7 +164,9 @@ def _linear(
 
 
 @_linear.register_fake
-def _linear_fake(data, scales, weight, weight_scale, alpha):
+def _linear_fake(
+    data: Tensor, scales: Tensor, weight: Tensor, weight_scale: Tensor, alpha: Tensor
+) -> Tensor:
     return data.new_empty((data.shape[0], weight.shape[0]), dtype=torch.bfloat16)
 
 
@@ -157,7 +177,9 @@ class Sm120NVFP4LinearMethod(NVFP4LinearMethod):
     ``Fp4QuantizedTensor`` with padded 128x4-swizzled scales.
     """
 
-    def apply(self, module: Linear, input, bias: Optional[Tensor]):
+    def apply(
+        self, module: Linear, input: Union[Tensor, Fp4QuantizedTensor], bias: Optional[Tensor]
+    ) -> Tensor:
         if not self._can_run(module, input, bias):
             return super().apply(module, input, bias)
         if isinstance(input, Fp4QuantizedTensor):
@@ -171,7 +193,9 @@ class Sm120NVFP4LinearMethod(NVFP4LinearMethod):
         )
         return output.view(*leading, output.shape[-1])
 
-    def _can_run(self, module: Linear, input, bias: Optional[Tensor]) -> bool:
+    def _can_run(
+        self, module: Linear, input: Union[Tensor, Fp4QuantizedTensor], bias: Optional[Tensor]
+    ) -> bool:
         if bias is not None or torch.is_grad_enabled():
             return False
         if (

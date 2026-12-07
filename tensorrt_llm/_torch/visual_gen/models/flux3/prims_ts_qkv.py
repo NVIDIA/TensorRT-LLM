@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import math
 import weakref
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
 import torch
 from torch import Tensor, nn
@@ -88,7 +88,7 @@ class PrimsTsQKV(nn.Module):
         _INSTANCES.add(self)
         _BY_STORAGE[self.weight.data_ptr()] = self
 
-    def _apply(self, fn, recurse=True):
+    def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> "PrimsTsQKV":
         # Launchers hold the old storage; rebuild them after .to()/.cuda().
         self._launchers.clear()
         return super()._apply(fn, recurse=recurse)

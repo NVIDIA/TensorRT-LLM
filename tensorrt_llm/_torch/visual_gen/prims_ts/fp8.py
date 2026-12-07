@@ -43,7 +43,9 @@ def _fp8_linear_swiglu(
 
 
 @_fp8_linear_swiglu.register_fake
-def _fp8_linear_swiglu_fake(data, weight, scales, weight_scale):
+def _fp8_linear_swiglu_fake(
+    data: Tensor, weight: Tensor, scales: Tensor, weight_scale: Tensor
+) -> Tensor:
     return data.new_empty((data.shape[0], weight.shape[0] // 2), dtype=torch.bfloat16)
 
 
@@ -87,7 +89,15 @@ def _fp8_qkv_qknorm_rope(
 
 
 @_fp8_qkv_qknorm_rope.register_fake
-def _fp8_qkv_qknorm_rope_fake(data, weight, scales, weight_scale, q_norm, k_norm, cos_sin):
+def _fp8_qkv_qknorm_rope_fake(
+    data: Tensor,
+    weight: Tensor,
+    scales: Tensor,
+    weight_scale: Tensor,
+    q_norm: Tensor,
+    k_norm: Tensor,
+    cos_sin: Tensor,
+) -> Tensor:
     return data.new_empty((data.shape[0], weight.shape[0]), dtype=torch.bfloat16)
 
 
