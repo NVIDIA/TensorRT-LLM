@@ -71,6 +71,7 @@ from ..moe.fused_moe.eplb_expert_restore import ExpertRestorePlan, ExpertRestore
 from ..moe.fused_moe.moe_load_balancer import MoeLoadBalancer
 from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from .rank_failure_memory import (
+    DeviceMemory,
     KvCacheShrinkError,
     RecoveryMemory,
     StartupMemory,
@@ -869,6 +870,7 @@ class RankFailureRecovery:
         if self._record != record:
             raise _MembershipRestarted
         started_s = time.perf_counter()
+        memory_before = DeviceMemory.read()
         balancer = _moe_load_balancer_of(self._executor)
         # The plan, the KV cache shrink and the restore read and change the spare slots' memory.
         self._memory.wait_for_release()
@@ -929,7 +931,8 @@ class RankFailureRecovery:
             f"Rank {self.rank} restored membership generation {record.generation} in "
             f"{(time.perf_counter() - started_s) * 1e3:.0f} ms. Loaded {loaded_experts} experts "
             f"({0 if plan is None else plan.device_bytes} bytes), KV cache quota {kv_cache_quota}. "
-            f"Phases: {timer.summary()}"
+            f"Phases: {timer.summary()}. Device memory: {memory_before} before, "
+            f"{DeviceMemory.read()} after"
         )
 
     def _plan_expert_restore(

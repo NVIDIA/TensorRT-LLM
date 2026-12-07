@@ -69,6 +69,25 @@ def _free_plus_reserved_memory() -> int:
     return torch.cuda.mem_get_info()[0] + torch.cuda.memory_reserved()
 
 
+class DeviceMemory(NamedTuple):
+    """This rank's device memory: PyTorch's allocated and reserved bytes, and the free bytes."""
+
+    allocated: int
+    reserved: int
+    free: int
+
+    @classmethod
+    def read(cls) -> DeviceMemory:
+        return cls(
+            torch.cuda.memory_allocated(),
+            torch.cuda.memory_reserved(),
+            torch.cuda.mem_get_info()[0],
+        )
+
+    def __str__(self) -> str:
+        return f"{self.allocated} allocated, {self.reserved} reserved, {self.free} free bytes"
+
+
 class StartupMemory(NamedTuple):
     """This rank's KV cache quota at startup, the base of every membership change's resize."""
 
@@ -483,7 +502,8 @@ class RecoveryMemory:
             f"{generation}: released {report.released} bytes of empty spare slots in "
             f"{report.release_s * 1e3:.0f} ms on a worker thread, grew the KV cache quota by "
             f"{report.grown} to {quota} bytes in {report.grow_steps} steps and "
-            f"{report.grow_s * 1e3:.0f} ms, {short} bytes short until device memory is freed"
+            f"{report.grow_s * 1e3:.0f} ms, {short} bytes short until device memory is freed. "
+            f"Device memory: {DeviceMemory.read()}"
         )
 
     def _release_retry_due(self) -> bool:

@@ -1100,6 +1100,7 @@ class _Device:
         monkeypatch.setattr(
             memory_module.torch.cuda, "memory_reserved", lambda: self.cached + self.allocated
         )
+        monkeypatch.setattr(memory_module.torch.cuda, "memory_allocated", lambda: self.allocated)
         monkeypatch.setattr(
             memory_module.torch.cuda, "empty_cache", lambda: self.cache(-self.cached)
         )
@@ -1605,7 +1606,8 @@ def test_rejoin_releases_memory_after_resume(monkeypatch):
         "Rank 0 returned memory to the KV cache pool after membership generation 1: released "
         rf"{6 * MIB} bytes of empty spare slots in \d+ ms on a worker thread, grew the KV cache "
         rf"quota by {10 * MIB} to {STARTUP_MEMORY.kv_cache_quota} bytes in 1 steps and \d+ ms, "
-        "0 bytes short until device memory is freed",
+        "0 bytes short until device memory is freed. "
+        r"Device memory: \d+ allocated, \d+ reserved, \d+ free bytes",
         released,
     )
 
@@ -1767,7 +1769,7 @@ def test_chunk_the_device_cannot_back_leaves_the_owed_quota_short(monkeypatch):
     r.recovery.before_iteration()
     assert device.gpu_quota == 54 * MIB
     (released,) = [c.args[0] for c in info.call_args_list if "returned memory" in c.args[0]]
-    assert released.endswith(f", {10 * MIB} bytes short until device memory is freed")
+    assert f", {10 * MIB} bytes short until device memory is freed. Device memory: " in released
 
 
 def test_change_between_grow_chunks_stops_them(monkeypatch):
