@@ -381,7 +381,8 @@ def test_generation_only_rows_must_match_the_context_identity(gen_rows: str) -> 
         BaseLLM.generate_async(llm, inputs, disaggregated_params=params)
     submitted = llm._executor.generate_async.call_args.kwargs["prompt_embeds"]
     assert submitted.digest == context.digest
-    assert (submitted.embeds is not None) == (gen_rows == "matching")
+    # Matching rows are not resent: the generation worker reads only the identity.
+    assert submitted.embeds is None and not submitted.prefillable
 
 
 @pytest.mark.parametrize("field", ["prompt_embeds", "prompt_embeds_mask"])
