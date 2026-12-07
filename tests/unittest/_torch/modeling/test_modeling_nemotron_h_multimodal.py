@@ -682,6 +682,116 @@ def test_nemotron_nano_v2_vl_set_guided_decoder_reaches_inner_lm():
 
 
 @pytest.mark.cpu_only
+def test_nemotron_nano_language_model_shares_attention_registry(monkeypatch):
+    """The language model registers its attention and Mamba layers where the engine looks them up."""
+    from tensorrt_llm._torch.model_config import ModelConfig
+
+    built = []
+
+    def from_config(config):
+        built.append(config)
+        return SimpleNamespace(config=config.pretrained_config)
+
+    monkeypatch.setattr(nemotron_h_multimodal.AutoModelForCausalLM, "from_config", from_config)
+    config = transformers.PretrainedConfig(
+        llm_config=transformers.PretrainedConfig(vocab_size=128),
+        img_context_token_id=20,
+        torch_dtype=torch.bfloat16,
+    )
+    model_config = ModelConfig(pretrained_config=config)
+
+    NemotronHMultimodalModel(model_config)
+
+    (llm_model_config,) = built
+    assert llm_model_config.extra_attrs is model_config.extra_attrs
+
+
+@pytest.mark.cpu_only
+def test_nemotron_nano_breakable_inputs_embed_text_with_language_model_tokens():
+    model = object.__new__(NemotronHMultimodalModel)
+    torch.nn.Module.__init__(model)
+    embedding = torch.nn.Embedding(16, 4)
+    model.llm = SimpleNamespace(model=SimpleNamespace(embed_tokens=embedding))
+    input_ids = torch.tensor([1, 7, 2])
+    inputs = {"input_ids": input_ids, "inputs_embeds": None, "orig_input_ids": input_ids}
+
+    prepared = model.prepare_breakable_cuda_graph_inputs(inputs)
+
+    assert prepared["input_ids"] is None
+    assert prepared["orig_input_ids"] is input_ids
+    torch.testing.assert_close(prepared["inputs_embeds"], embedding(input_ids), atol=0, rtol=0)
+
+
+@pytest.mark.cpu_only
+def test_nemotron_nano_breakable_startup_accepts_language_model():
+    from _torch.helpers import check_breakable_prefill_startup, make_stand_in_multimodal_model
+
+    check_breakable_prefill_startup(
+        make_stand_in_multimodal_model(
+            NemotronHMultimodalModel, NemotronHForCausalLM, torch.nn.Module()
+        )
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_nemotron_nano_opted_in_decoder_captures_and_refreshes():
+    """Image and text prefill replay one captured body on staged embeddings."""
+    from _torch.helpers import (
+        check_breakable_prefill_startup,
+        check_stand_in_body_replay,
+        make_breakable_prefill_runner,
+        make_stand_in_multimodal_model,
+    )
+
+    class Body(torch.nn.Module):
+        """Stand-in for NemotronHModel, with its forward signature."""
+
+        def __init__(self):
+            super().__init__()
+            self.forward_calls = 0
+            self.embed_tokens = torch.nn.Embedding(8, 4, device="cuda")
+
+        def forward(
+            self,
+            attn_metadata,
+            input_ids=None,
+            position_ids=None,
+            inputs_embeds=None,
+            spec_metadata=None,
+            lora_params=None,
+            **kwargs,
+        ):
+            self.forward_calls += 1
+            return inputs_embeds + 1
+
+    body = Body()
+    model = make_stand_in_multimodal_model(NemotronHMultimodalModel, NemotronHForCausalLM, body)
+    check_breakable_prefill_startup(model)
+    runner = make_breakable_prefill_runner(model, 4)
+    assert runner.stages_inputs
+
+    def image_step(inputs):
+        inputs["inputs_embeds"] = torch.full((4, 4), 3.0, device="cuda")
+        return torch.full((4, 4), 4.0, device="cuda")
+
+    def text_step(inputs):
+        # A text batch replays the same graph on the language model's token embeddings.
+        input_ids = torch.tensor([1, 5, 2, 7], device="cuda")
+        inputs.update(input_ids=input_ids, inputs_embeds=None, orig_input_ids=input_ids)
+        return body.embed_tokens(input_ids) + 1
+
+    # The wrapper passes fused embeddings plus the pre-fusion ids for the drafter.
+    inputs = {
+        "attn_metadata": None,
+        "position_ids": torch.arange(4, device="cuda").view(1, -1),
+        "inputs_embeds": torch.zeros((4, 4), device="cuda"),
+        "orig_input_ids": torch.tensor([3, 6, 6, 4], device="cuda"),
+    }
+    check_stand_in_body_replay(runner, body, inputs, [image_step, text_step], num_tokens=4)
+
+
+@pytest.mark.cpu_only
 class TestSoundPlaceholderInjection:
     """Test the sound placeholder token's injection points.
 
@@ -1100,15 +1210,42 @@ class TestChunkedPrefillCaching:
         )
         assert torch.equal(result2[0], result[0])
 
-    def test_multi_request_batch_caching(self):
-        """Two image requests in one batch: both cached after a single batched call."""
+    @pytest.mark.parametrize("layout", ["fixed", "dynamic", "unknown"])
+    def test_multi_request_batch_caching(self, layout):
+        """Only images with known attention-token counts share the first encoder call."""
         model = self._make_mock_model()
         emb_a = torch.randn(5, self.HIDDEN)
         emb_b = torch.randn(3, self.HIDDEN)
-        model.vision_encoder.return_value = ([emb_a, emb_b], [None, None])
-
+        processor = object.__new__(NemotronHMultimodalInputProcessor)
+        processor.patch_size = 2
+        processor.spatial_merge_size = 4
+        processor._image_prefix_tokens = 4
         param_a = self._make_param_with_runtime("image", 5)
         param_b = self._make_param_with_runtime("image", 3)
+        for param, lengths in ((param_a, (2, 3)), (param_b, (3,))):
+            image = param.multimodal_data["image"]
+            param.multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+                [("image", i) for i in range(len(lengths))], output_embedding_lengths=lengths
+            )
+            expected_costs = None
+            if layout == "fixed":
+                image["pixel_values"] = torch.zeros(sum(lengths), 3, 4, 4)
+                expected_costs = tuple(length * 8 for length in lengths)
+            elif layout == "dynamic":
+                sizes = [(4, length * 4) for length in lengths]
+                image.update(
+                    pixel_values=[torch.zeros(3, h, w) for h, w in sizes], image_sizes=sizes
+                )
+                expected_costs = tuple(length * 4 + 4 for length in lengths)
+            metadata = processor.get_mm_item_metadata([], param.multimodal_data)
+            assert metadata.encoder_token_lengths == expected_costs
+            param.multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = metadata
+        expected_calls = 2 if layout == "unknown" else 1
+        model.vision_encoder.side_effect = (
+            [([emb_a], [None]), ([emb_b], [None])]
+            if layout == "unknown"
+            else [([emb_a, emb_b], None)]
+        )
         encoder_fn = self._make_encoder_fn(model)
 
         result = get_multimodal_embeddings(
@@ -1116,10 +1253,12 @@ class TestChunkedPrefillCaching:
             multimodal_params=[param_a, param_b],
         )
         assert len(result) == 1
-        assert result[0].shape == (8, self.HIDDEN)
-        assert model.vision_encoder.call_count == 1, (
-            "image params should be encoded in a single batched vision_encoder call"
-        )
+        assert torch.equal(result[0], torch.cat([emb_a, emb_b]))
+        assert model._vision_view.call_args_list == [
+            mock.call(param_a, "image"),
+            mock.call(param_b, "image"),
+        ]
+        assert model.vision_encoder.call_count == expected_calls
         assert "multimodal_embedding" in param_a.multimodal_data
         assert "multimodal_embedding" in param_b.multimodal_data
 
@@ -1127,7 +1266,7 @@ class TestChunkedPrefillCaching:
             encoder_forward_fn=encoder_fn,
             multimodal_params=[param_a, param_b],
         )
-        assert model.vision_encoder.call_count == 1, (
+        assert model.vision_encoder.call_count == expected_calls, (
             "`vision_encoder` was called again on the second chunk. Caching is broken."
         )
         assert torch.equal(result2[0], result[0])

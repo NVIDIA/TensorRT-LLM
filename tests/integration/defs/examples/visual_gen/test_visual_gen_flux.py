@@ -17,6 +17,8 @@
 import os
 from dataclasses import dataclass
 
+import numpy as np
+import PIL.Image
 import pytest
 import torch
 from defs.common import venv_check_call
@@ -155,7 +157,7 @@ def _build_flux_accuracy_cases():
 FLUX_ACCURACY_CASES = _build_flux_accuracy_cases()
 
 
-def _generate_flux_lpips_image(model_path, output_path):
+def _generate_flux_lpips_image(model_path, output_path, guidance_scale=FLUX_LPIPS_GUIDANCE_SCALE):
     from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
     from tensorrt_llm.media.encoding import save_image
     from tensorrt_llm.visual_gen.args import TorchCompileConfig, VisualGenArgs
@@ -168,13 +170,15 @@ def _generate_flux_lpips_image(model_path, output_path):
         )
         pipeline = PipelineLoader(args).load(skip_warmup=True)
         try:
+            # Distilled models such as FLUX 3 Klein take no guidance_scale.
+            guidance = {} if guidance_scale is None else {"guidance_scale": guidance_scale}
             result = pipeline.forward(
                 prompt=FLUX_LPIPS_PROMPT,
                 height=FLUX_LPIPS_HEIGHT,
                 width=FLUX_LPIPS_WIDTH,
                 num_inference_steps=FLUX_LPIPS_NUM_INFERENCE_STEPS,
-                guidance_scale=FLUX_LPIPS_GUIDANCE_SCALE,
                 seed=FLUX_LPIPS_SEED,
+                **guidance,
             )
             generated_image = result.image[0].detach().cpu()
         finally:
@@ -256,6 +260,35 @@ def test_flux2_lpips_against_golden(tmp_path):
     score = _run_lpips_eval(
         tmp_path,
         "flux2",
+        "image",
+        FLUX_LPIPS_PROMPT,
+        golden_path,
+        generated_path,
+    )
+    _assert_lpips_below_threshold(score, FLUX_LPIPS_THRESHOLD)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize(
+    "checkpoint, golden, guidance_scale",
+    [
+        pytest.param("flux-3-image-klein", "flux3_klein_lpips_golden.png", None, id="klein"),
+        pytest.param(
+            "flux-3-image-klein-base",
+            "flux3_klein_base_lpips_golden.png",
+            FLUX_LPIPS_GUIDANCE_SCALE,
+            id="klein-base",
+        ),
+    ],
+)
+def test_flux3_lpips_against_golden(tmp_path, checkpoint, golden, guidance_scale):
+    """Compare FLUX 3 against a Diffusers-generated golden from the same initial noise."""
+    generated_path = tmp_path / "flux3_generated.png"
+    golden_path = _golden_media_path(tmp_path, golden, "FLUX 3 Diffusers LPIPS golden image")
+    _generate_flux_lpips_image(get_checkpoint(checkpoint), generated_path, guidance_scale)
+    score = _run_lpips_eval(
+        tmp_path,
+        "flux3",
         "image",
         FLUX_LPIPS_PROMPT,
         golden_path,
@@ -387,3 +420,79 @@ def test_flux2_reference_image_example(_visual_gen_deps, llm_root, llm_venv, tmp
         ],
     )
     assert os.path.isfile(output_path), f"Example did not produce output at {output_path}"
+
+
+def test_flux3_example(_visual_gen_deps, llm_root, llm_venv):
+    """Run the FLUX 3 Klein example with the supported single-GPU NVFP4 config."""
+    model_path = get_checkpoint("flux-3-image-klein")
+
+    out_dir = os.path.join(llm_venv.get_working_directory(), "visual_gen_output", "flux3_example")
+    os.makedirs(out_dir, exist_ok=True)
+    output_path = os.path.join(out_dir, "flux3_output.png")
+    script_path = os.path.join(llm_root, "examples", "visual_gen", "models", "flux3.py")
+    config_path = os.path.join(llm_root, "examples", "visual_gen", "configs", "flux3-fp4-1gpu.yaml")
+    assert os.path.isfile(script_path), f"Example script not found: {script_path}"
+    assert os.path.isfile(config_path), f"Config not found: {config_path}"
+
+    venv_check_call(
+        llm_venv,
+        [
+            script_path,
+            "--model",
+            model_path,
+            "--visual_gen_args",
+            config_path,
+            "--num_inference_steps",
+            "4",
+            "--seed",
+            "42",
+            "--output_path",
+            output_path,
+        ],
+    )
+    assert os.path.isfile(output_path), f"Example did not produce output at {output_path}"
+    with PIL.Image.open(output_path) as image:
+        assert image.size == (1024, 1024), f"Unexpected FLUX 3 output size {image.size}"
+        pixels = np.asarray(image.convert("RGB"), dtype=np.float32)
+    assert pixels.std() > 5.0, "FLUX 3 example produced a blank image"
+
+
+def test_flux3_reference_image_example(_visual_gen_deps, llm_root, llm_venv, tmp_path):
+    """Run the FLUX 3 Klein example with a reference image that is padded and cropped back."""
+    model_path = get_checkpoint("flux-3-image-klein")
+    # A 600 x 400 reference pads to a 608 x 400 canvas, and the output is cropped back to it.
+    pixels = np.random.default_rng(0).integers(0, 256, (400, 600, 3), dtype=np.uint8)
+    reference_path = tmp_path / "flux3_reference.png"
+    PIL.Image.fromarray(pixels).save(reference_path)
+
+    out_dir = os.path.join(
+        llm_venv.get_working_directory(), "visual_gen_output", "flux3_reference_image_example"
+    )
+    os.makedirs(out_dir, exist_ok=True)
+    output_path = os.path.join(out_dir, "flux3_reference_image_output.png")
+    script_path = os.path.join(llm_root, "examples", "visual_gen", "models", "flux3.py")
+    config_path = os.path.join(llm_root, "examples", "visual_gen", "configs", "flux3-fp4-1gpu.yaml")
+
+    venv_check_call(
+        llm_venv,
+        [
+            script_path,
+            "--model",
+            model_path,
+            "--visual_gen_args",
+            config_path,
+            "--image",
+            str(reference_path),
+            "--num_inference_steps",
+            "4",
+            "--seed",
+            "42",
+            "--output_path",
+            output_path,
+        ],
+    )
+    assert os.path.isfile(output_path), f"Example did not produce output at {output_path}"
+    with PIL.Image.open(output_path) as image:
+        assert image.size == (600, 400), f"Unexpected FLUX 3 edit size {image.size}"
+        output = np.asarray(image.convert("RGB"), dtype=np.float32)
+    assert output.std() > 5.0, "FLUX 3 reference-image example produced a blank image"

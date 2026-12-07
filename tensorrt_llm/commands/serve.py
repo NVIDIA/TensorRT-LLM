@@ -16,8 +16,6 @@ import asyncio
 import atexit
 import contextlib
 import gc
-import importlib
-import inspect
 import json
 import os
 import secrets
@@ -32,7 +30,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from types import FrameType
 from typing import (TYPE_CHECKING, Any, Dict, Iterator, Literal, NoReturn,
-                    Optional, Sequence, Set, Tuple)
+                    Optional, Sequence, Set)
 
 import click
 import pydantic
@@ -45,7 +43,9 @@ from torch.cuda import device_count
 from tensorrt_llm import LLM as PyTorchLLM
 from tensorrt_llm import MultimodalEncoder
 from tensorrt_llm._errors import ConfigInputError
-from tensorrt_llm._utils import mpi_rank, set_prometheus_multiproc_dir
+from tensorrt_llm._utils import mpi_rank
+from tensorrt_llm._utils import normalize_disagg_role as _serving_role
+from tensorrt_llm._utils import set_prometheus_multiproc_dir
 from tensorrt_llm.commands import _telemetry as _command_telemetry
 from tensorrt_llm.commands._config_overrides import (ConfigOverride,
                                                      ConfigOverrideError,
@@ -53,6 +53,10 @@ from tensorrt_llm.commands._config_overrides import (ConfigOverride,
                                                      parse_config_overrides)
 from tensorrt_llm.commands._serve_stability import stability_option
 from tensorrt_llm.commands.mooncake import mooncake_master, mooncake_pool_report
+from tensorrt_llm.commands.serve_cli._net import (_bind_listener,
+                                                  _diagnose_port_in_use,
+                                                  _listener_address_family,
+                                                  _publish_bound_address)
 from tensorrt_llm.commands.utils import (collect_explicit_cli_keys,
                                          get_is_diffusion_only_model)
 from tensorrt_llm.executor.utils import MAX_NUM_FRONTENDS, LlmLauncherEnvs
@@ -63,13 +67,15 @@ from tensorrt_llm.llmapi.disagg_utils import (
     parse_disagg_config_file, parse_metadata_server_config_file,
     validate_config_bool, validate_internal_request_auth_key)
 from tensorrt_llm.llmapi.llm_args import (SERVE_CLI_CONFIG_FIELDS,
+                                          BaseCudaGraphConfig,
                                           CacheTransceiverConfig,
                                           KvCacheConnectorConfig, SleepConfig,
                                           TorchLlmArgs, build_cli_config)
 from tensorrt_llm.llmapi.llm_utils import update_llm_args_with_extra_dict
 from tensorrt_llm.llmapi.mpi_session import find_free_ipc_addr
-from tensorrt_llm.llmapi.reasoning_parser import (ReasoningParserFactory,
-                                                  resolve_auto_reasoning_parser)
+from tensorrt_llm.llmapi.reasoning_parser import (
+    DEEPSEEK_R1_ONLY_MODEL_TYPES, MODEL_TYPE_TO_REASONING_PARSER,
+    ReasoningParserFactory, detect_auto_reasoning_parser)
 from tensorrt_llm.llmapi.startup_checks import no_visible_gpu_error
 from tensorrt_llm.logger import logger, severity_map
 from tensorrt_llm.mapping import CpType
@@ -78,6 +84,8 @@ from tensorrt_llm.serve._frontend_processes import (
     _frontend_affinity_sockets, _init_multi_frontend_mode,
     _signal_frontend_ready, _spawn_attached_frontends,
     _terminate_attached_frontends, _watch_attached_frontends)
+from tensorrt_llm.serve.middleware.user_middleware import \
+    _apply_fastapi_middlewares
 from tensorrt_llm.serve.multi_frontend import (LAUNCHER_UDS_ENV,
                                                LAUNCHER_UDS_NAME,
                                                MultiFrontendServing)
@@ -144,43 +152,29 @@ def _report_observed_child_failure(return_code: int, component: str,
 def _apply_effective_telemetry_config(llm_args: dict,
                                       *,
                                       telemetry: bool,
-                                      component: str = "server") -> None:
-    """Apply a parsed config opt-out before later setup can fail."""
+                                      component: str = "server") -> dict:
+    """Apply a parsed config opt-out before later setup can fail.
+
+    Returns the mapping to use; never modifies ``llm_args``. The caller
+    rebinds its name to the result.
+    """
     telemetry_config = llm_args.get("telemetry_config")
     if telemetry_config is not None:
         if not telemetry:
             telemetry_config = telemetry_config.model_copy(
                 update={"disabled": True})
-            llm_args["telemetry_config"] = telemetry_config
+            llm_args = {**llm_args, "telemetry_config": telemetry_config}
         apply_usage_session_config(
             telemetry_config,
             default_usage_context="cli_serve",
             component=component,
             lifecycle_phase="config_validation",
         )
+    return llm_args
 
 
 def _pop_bool_config_option(config: dict[str, Any], key: str) -> bool:
     return validate_config_bool(config.pop(key, False), key)
-
-
-def _apply_fastapi_middlewares(app, middlewares: Sequence[str]) -> None:
-    """Import and register middleware objects on a FastAPI app."""
-    for middleware in middlewares:
-        try:
-            module_path, object_name = middleware.rsplit(".", 1)
-        except ValueError as e:
-            raise ValueError(f"Invalid middleware import path '{middleware}'. "
-                             "Expected format: <module>.<object>.") from e
-
-        imported = getattr(importlib.import_module(module_path), object_name)
-        if inspect.isclass(imported):
-            app.add_middleware(imported)
-        elif inspect.iscoroutinefunction(imported):
-            app.middleware("http")(imported)
-        else:
-            raise ValueError(f"Invalid middleware {middleware}. "
-                             "Must be a class or an async function.")
 
 
 def is_non_default_or_required(param_name, value, explicit_cli_keys):
@@ -413,120 +407,6 @@ def _build_llm_args_from_disagg_server_cfg(other_args: Dict) -> Dict:
     return update_llm_args_with_extra_dict(llm_args, llm_args_extra_dict)
 
 
-def _publish_bound_address(report_addr: Optional[str], host: str,
-                           port: int) -> None:
-    """Write the address this server actually bound to ``report_addr``.
-
-    Lets a launcher pass ``--port 0`` and learn the kernel-assigned port
-    afterwards, instead of picking a port up front and racing whoever grabs it
-    before this process binds. The write is atomic (temp file in the same
-    directory, then rename) so a reader never observes a partial line, which
-    matters on the shared filesystems multi-node tests coordinate through.
-
-    The caller is responsible for making the path unique per run: a stale file
-    from an earlier run points at a dead server, which fails far less obviously
-    than a port conflict.
-
-    A wildcard bind host is replaced by this machine's hostname, since readers
-    use the published value as a URL authority and cannot dial 0.0.0.0 or ::.
-    """
-    if not report_addr:
-        return
-    if host in ("0.0.0.0", "::", ""):  # nosec B104 - reporting, not binding
-        resolved = socket.gethostname()
-        logger.info(f"Reporting hostname {resolved} instead of wildcard bind "
-                    f"address {host!r}, which a reader cannot dial")
-        host = resolved
-    report_addr = os.path.abspath(report_addr)
-    parent = os.path.dirname(report_addr)
-    os.makedirs(parent, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=parent,
-                                    prefix=os.path.basename(report_addr) + ".",
-                                    suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w") as f:
-            # Bracket IPv6 literals so the value is a usable URL authority:
-            # readers build "http://<reported>/..." from it verbatim.
-            reported_host = f"[{host}]" if ":" in host else host
-            f.write(f"{reported_host}:{port}\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, report_addr)
-    finally:
-        # A successful replace already consumed tmp_path; this only cleans up
-        # after a failed write so a partial file is not left behind.
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_path)
-    logger.info(f"Reported bound address {host}:{port} to {report_addr}")
-
-
-def _diagnose_port_in_use(port: int) -> str:
-    """Describe which process currently holds the given port, best effort."""
-    try:
-        import psutil
-    except ImportError:
-        return "psutil unavailable; cannot identify the process holding the port"
-
-    details = []
-    try:
-        for conn in psutil.net_connections(kind="inet"):
-            if conn.laddr and conn.laddr.port == port:
-                holder = ""
-                if conn.pid is not None:
-                    try:
-                        proc = psutil.Process(conn.pid)
-                        holder = (f" pid={conn.pid} name={proc.name()} "
-                                  f"cmdline={' '.join(proc.cmdline())}")
-                    except (psutil.NoSuchProcess, psutil.AccessDenied):
-                        holder = f" pid={conn.pid}"
-                details.append(
-                    f"{conn.laddr.ip}:{conn.laddr.port} status={conn.status}{holder}"
-                )
-    except (psutil.Error, OSError) as e:
-        return f"failed to inspect port holders: {e}"
-
-    if not details:
-        return ("no listening socket found for this port; it may have already "
-                "been released, indicating a transient race")
-    return "; ".join(details)
-
-
-def _bind_failure(kind: str, host: str, port: int,
-                  error: OSError) -> RuntimeError:
-    """Log a failed listener bind and return the exception to raise.
-
-    An address lookup failure (``socket.gaierror``) is an ``OSError`` too, but
-    no port was ever tried, so it is reported as such instead of being
-    diagnosed as a port conflict. It covers both a name that does not resolve
-    and an address of a family the socket cannot use, such as an IPv6 literal
-    on an IPv4-only listener.
-    """
-    if isinstance(error, socket.gaierror):
-        reason = f"address lookup failed for host {host!r}: {error}"
-        logger.error(f"Failed to bind {kind} socket to {host}:{port} "
-                     f"(pid={os.getpid()}): {reason}")
-        return RuntimeError(f"Failed to bind socket to {host}:{port}: {reason}")
-    holder = _diagnose_port_in_use(port)
-    logger.error(
-        f"Failed to bind {kind} socket to {host}:{port} (pid={os.getpid()}): "
-        f"{error}. Current port holder(s): {holder}")
-    return RuntimeError(f"Failed to bind socket to {host}:{port}: {error}. "
-                        f"Port holder(s): {holder}")
-
-
-def _listener_address_family(kind: str, host: str,
-                             port: int) -> socket.AddressFamily:
-    """The family to bind ``host`` with: IPv6 only if it resolves to nothing else."""
-    try:
-        addr_info = socket.getaddrinfo(host, port, socket.AF_UNSPEC,
-                                       socket.SOCK_STREAM)
-    except socket.gaierror as e:
-        raise _bind_failure(kind, host, port, e) from e
-    if all(info[0] == socket.AF_INET6 for info in addr_info):
-        return socket.AF_INET6
-    return socket.AF_INET
-
-
 def _reserve_multi_frontend_port(host: str, port: int,
                                  family: socket.AddressFamily) -> socket.socket:
     """Refuse a port another server uses; return a lock to hold while serving.
@@ -557,7 +437,7 @@ def _reserve_multi_frontend_port(host: str, port: int,
 
 @contextlib.contextmanager
 def _provision_kv_cache_pool(llm_args: dict,
-                             owns_engine: bool = True) -> Iterator[None]:
+                             owns_engine: bool = True) -> Iterator[dict]:
     """Bring up the shared cache this server joins, for its lifetime.
 
     A connector backed by a cluster-wide pool needs that pool reachable before
@@ -568,9 +448,12 @@ def _provision_kv_cache_pool(llm_args: dict,
     Only the process that owns the engine does this. An attached frontend
     re-execs this command line but shares the launcher's executor, so it would
     otherwise render a second client config over the first.
+
+    Yields the mapping to pass to the LLM constructor; never modifies
+    ``llm_args``. The caller binds the yielded mapping (``as llm_args``).
     """
     if not owns_engine:
-        yield
+        yield llm_args
         return
 
     from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import \
@@ -582,14 +465,17 @@ def _provision_kv_cache_pool(llm_args: dict,
         # before the LLM constructor would coerce it. The validated model is
         # handed on so it is not parsed twice.
         connector_config = KvCacheConnectorConfig(**connector_config)
-        llm_args["kv_connector_config"] = connector_config
+        llm_args = {**llm_args, "kv_connector_config": connector_config}
 
     with maybe_provision_pool(connector_config):
-        yield
+        yield llm_args
 
 
-def _bind_launcher_uds(llm) -> Tuple[socket.socket, str]:
-    """Bind the Unix socket attached frontends forward launcher-owned routes to.
+def _listen_on_launcher_uds(llm: PyTorchLLM) -> tuple[socket.socket, str]:
+    """Bind and listen on the Unix socket for launcher-owned forwarded routes.
+
+    Queued startup probes are answered as soon as uvicorn accepts, instead of
+    waiting for the next connection-refusal retry in an attached frontend.
 
     It lives in the multi-frontend ipc dir, which is private to the user and
     removed, socket file included, when the executor proxy shuts down.
@@ -604,6 +490,7 @@ def _bind_launcher_uds(llm) -> Tuple[socket.socket, str]:
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         sock.bind(path)
+        sock.listen(socket.SOMAXCONN)
     except OSError:
         sock.close()
         raise
@@ -625,18 +512,26 @@ def _share_prometheus_multiproc_dir(llm, ipc_dir: str) -> None:
             f"Shared PROMETHEUS_MULTIPROC_DIR for all frontends: {path}")
 
 
-def _resolve_default_num_serve_frontends(llm_args: dict, *, requested: bool,
-                                         port: int, grpc: bool,
-                                         report_addr: Optional[str],
-                                         enable_sleep_mode: bool) -> None:
+def _resolve_default_num_serve_frontends(
+        llm_args: dict,
+        *,
+        requested: bool,
+        port: int,
+        grpc: bool,
+        report_addr: Optional[str],
+        enable_sleep_mode: bool,
+        enable_checkpoint_mode: bool = False) -> dict:
     """Fall back to one frontend where the default count cannot run.
 
     An explicit count (CLI, --config YAML or --set) is left alone, so the
     guard that owns the conflict still rejects it.
+
+    Returns the mapping to use; never modifies ``llm_args``. The caller
+    rebinds its name to the result.
     """
     num_frontends = llm_args.get("num_serve_frontends", 1)
     if requested or num_frontends <= 1:
-        return
+        return llm_args
     if grpc:
         # OpenEngine supports several frontends, but only when asked to.
         reason = "--grpc"
@@ -648,13 +543,15 @@ def _resolve_default_num_serve_frontends(llm_args: dict, *, requested: bool,
         reason = "enable_resource_governor"
     elif enable_sleep_mode:
         reason = "--enable_sleep_mode"
+    elif enable_checkpoint_mode:
+        reason = "--enable_checkpoint_mode"
     else:
-        return
+        return llm_args
     logger.info(
         f"num_serve_frontends defaults to {num_frontends} for the OpenAI HTTP "
         f"server only; running 1 frontend because of {reason}. Pass "
         "--num_serve_frontends explicitly to override.")
-    llm_args["num_serve_frontends"] = 1
+    return {**llm_args, "num_serve_frontends": 1}
 
 
 def _bool_setting(value: object) -> bool:
@@ -687,21 +584,6 @@ _DENSE_DWDP_FOR_CONTEXT_ONLY = (
     "dwdp_config.enable_dense is for context servers only: dense DWDP gathers "
     "the dense weights of every covered layer in every forward, decode steps "
     "included.")
-
-
-def _serving_role(role: Optional[str]) -> Optional[str]:
-    """``"context"`` or ``"generation"`` for a ``TRTLLM_DISAGG_ROLE`` value.
-
-    Matched as the usage telemetry matches it: case-insensitive, with the
-    compatible legacy values that start with ``ctx`` or ``gen`` (``ctx0``,
-    ``gen0``). None for any other value.
-    """
-    normalized = (role or "").lower()
-    if normalized == "context" or normalized.startswith("ctx"):
-        return "context"
-    if normalized.startswith("gen"):
-        return "generation"
-    return None
 
 
 def _check_context_only_settings(llm_args: dict, *, warn: bool) -> None:
@@ -797,7 +679,15 @@ def launch_server(
         report_addr: Optional[str] = None,
         enable_runtime_control_endpoints: bool = False,
         runtime_control_api_key: Optional[str] = None,
+        enable_checkpoint_mode: bool = False,
         enable_prompt_embeds: bool = False) -> None:
+
+    # Model validation normalizes graph settings; keep those changes local to
+    # this launch as well as edits to the outer mapping.
+    llm_args = dict(llm_args)
+    cuda_graph_config = llm_args.get("cuda_graph_config")
+    if isinstance(cuda_graph_config, BaseCudaGraphConfig):
+        llm_args["cuda_graph_config"] = cuda_graph_config.model_copy(deep=True)
 
     # Publish an explicit serving role before constructing/spawning the model.
     # Remote-tail context workers use it to omit generation-only weights.
@@ -820,6 +710,10 @@ def launch_server(
                                 internal_disagg_auth_key.encode("utf-8"))
 
     multi_frontend = _init_multi_frontend_mode(llm_args, multi_frontend_enabled)
+    if not multi_frontend_enabled:
+        # Entry points that disable multi-frontend mode must not hand the knob
+        # to the LLM constructor, which rejects unknown keys.
+        llm_args.pop("num_serve_frontends", None)
     _check_context_only_settings(llm_args,
                                  warn=not multi_frontend.is_attached_frontend)
     # An attached frontend gets the launcher's socket from its spawn env; the
@@ -862,30 +756,23 @@ def launch_server(
         os.environ["TRTLLM_RESPONSES_API_DISABLE_STORE"] = "1"
 
     address_family = _listener_address_family("server", host, port)
+    # port == 0 lets the kernel pick the port; the caller then needs a way
+    # to learn it, either by service discovery or by report_addr.
+    assert port > 0 or disagg_cluster_config is not None or report_addr, (
+        "Port must be specified unless disagg cluster config or "
+        "--report_addr is provided")
     port_lock = (_reserve_multi_frontend_port(host, port, address_family)
                  if multi_frontend.is_launcher else contextlib.nullcontext())
-    with port_lock, socket.socket(address_family, socket.SOCK_STREAM) as s:
-        # port == 0 lets the kernel pick the port; the caller then needs a way
-        # to learn it, either by service discovery or by report_addr.
-        assert port > 0 or disagg_cluster_config is not None or report_addr, (
-            "Port must be specified unless disagg cluster config or "
-            "--report_addr is provided")
-        # Without SO_REUSEADDR a restart is refused for the whole TIME_WAIT
-        # window (~60s) by the tombstones of connections this server accepted.
-        # The flag has to be set on the socket that owns the port first, since
-        # the TIME_WAIT entry inherits it -- setting it only on the later bind
-        # is not enough.
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        if multi_frontend.is_launcher or multi_frontend.is_attached_frontend:
-            # Every frontend process binds its own listening socket on the
-            # same port; the kernel load-balances accepts across them.
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-        try:
-            s.bind((host, port))
-            if port == 0:
-                port = s.getsockname()[1]
-        except OSError as e:
-            raise _bind_failure("server", host, port, e) from e
+    # Every frontend process binds its own listening socket on the same port;
+    # the kernel load-balances accepts across them.
+    reuse_port = multi_frontend.is_launcher or multi_frontend.is_attached_frontend
+    with port_lock, _bind_listener("server",
+                                   host,
+                                   port,
+                                   family=address_family,
+                                   reuse_port=reuse_port) as s:
+        if port == 0:
+            port = s.getsockname()[1]
 
         # Only now is the address final, and the socket stays bound from here
         # until uvicorn takes it over, so no one can steal the port in between.
@@ -899,8 +786,8 @@ def launch_server(
                 _diagnose_port_in_use) as
               (affinity_socket, attached_affinity_sockets),
               _provision_kv_cache_pool(
-                  llm_args,
-                  owns_engine=not multi_frontend.is_attached_frontend)):
+                  llm_args, owns_engine=not multi_frontend.is_attached_frontend)
+              as llm_args):
             if backend == 'pytorch':
                 llm_args.pop("build_config", None)
                 llm = PyTorchLLM(**llm_args)
@@ -921,7 +808,7 @@ def launch_server(
             launcher_uds_sock = None
             try:
                 if multi_frontend.is_launcher:
-                    launcher_uds_sock, launcher_uds_path = _bind_launcher_uds(
+                    launcher_uds_sock, launcher_uds_path = _listen_on_launcher_uds(
                         llm)
                     _share_prometheus_multiproc_dir(
                         llm, os.path.dirname(launcher_uds_path))
@@ -955,6 +842,7 @@ def launch_server(
                     enable_runtime_control_endpoints=
                     enable_runtime_control_endpoints,
                     runtime_control_api_key=runtime_control_api_key,
+                    enable_checkpoint_mode=enable_checkpoint_mode,
                     multi_frontend_serving=multi_frontend_serving,
                     graceful_shutdown_timeout=llm.args.
                     serve_graceful_shutdown_timeout_s,
@@ -973,7 +861,7 @@ def launch_server(
                 if frontend_children:
                     _terminate_attached_frontends(frontend_children)
                 if launcher_uds_sock is not None:
-                    # Its file goes with the ipc dir (see _bind_launcher_uds).
+                    # Its file goes with the ipc dir (see _listen_on_launcher_uds).
                     launcher_uds_sock.close()
 
 
@@ -984,6 +872,8 @@ def launch_mm_encoder_server(
     metadata_server_cfg: Optional[MetadataServerConfig] = None,
     allow_request_chat_template: bool = False,
 ) -> None:
+    # Never write into the caller's mapping; every edit below is on this copy.
+    encoder_args = dict(encoder_args)
     model = encoder_args["model"]
     encoder_args.pop("build_config", None)
     mm_encoder = MultimodalEncoder(**encoder_args)
@@ -1182,6 +1072,8 @@ def launch_embedding_server(
     max_queue_size: int,
     metadata_server_cfg: Optional[MetadataServerConfig] = None,
 ) -> None:
+    # Never write into the caller's mapping; every edit below is on this copy.
+    llm_args = dict(llm_args)
     model = llm_args["model"]
     llm_args.pop("build_config", None)
     # encode_only is forced on below; drop any value coming from --config to avoid
@@ -1231,6 +1123,8 @@ def launch_rerank_server(
     max_queue_size: int,
     metadata_server_cfg: Optional[MetadataServerConfig] = None,
 ) -> None:
+    # Never write into the caller's mapping; every edit below is on this copy.
+    llm_args = dict(llm_args)
     model = llm_args["model"]
     llm_args.pop("build_config", None)
     llm_args.pop("encode_only", None)
@@ -1307,15 +1201,8 @@ def launch_visual_gen_server(
     # the bind until uvicorn started, anything else on the host could grab the
     # port in that window and trtllm-serve would die at bind() time.
     address_family = _listener_address_family("VisualGen server", host, port)
-    with socket.socket(address_family, socket.SOCK_STREAM) as s:
-        # See launch_server: without this, TIME_WAIT tombstones from the
-        # connections this server accepted refuse a restart for ~60s.
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            s.bind((host, port))
-        except OSError as e:
-            raise _bind_failure("VisualGen server", host, port, e) from e
-
+    with _bind_listener("VisualGen server", host, port,
+                        family=address_family) as s:
         logger.info(f"Initializing VisualGen ({model})")
 
         previous_sigterm_handler = signal.signal(signal.SIGTERM,
@@ -1744,6 +1631,13 @@ def launch_visual_gen_server(
     "front.",
     status="prototype")
 @stability_option(
+    "--enable_checkpoint_mode",
+    is_flag=True,
+    default=False,
+    help=
+    "Enable experimental resident checkpoint lifecycle and authenticated control endpoints.",
+    status="prototype")
+@stability_option(
     "--enable_sleep_mode",
     is_flag=True,
     default=False,
@@ -1809,6 +1703,7 @@ def serve(
     report_addr: Optional[str],
     enable_locality_domains: bool,
     enable_sleep_mode: bool,
+    enable_checkpoint_mode: bool,
 ) -> None:
     """Running an OpenAI API compatible server
 
@@ -1819,6 +1714,19 @@ def serve(
         # VisualGen reports no startup error category or startup state.
         _mark_visual_gen()
     logger.set_level(log_level)
+    if enable_checkpoint_mode and enable_sleep_mode:
+        raise click.UsageError(
+            "--enable_checkpoint_mode and --enable_sleep_mode cannot be combined. "
+            "Resident checkpoint mode does not release memory.")
+    if enable_checkpoint_mode and grpc:
+        raise click.UsageError(
+            "--enable_checkpoint_mode requires the PyTorch HTTP server.")
+    if enable_checkpoint_mode and any(
+            value is not None for value in (server_role, disagg_cluster_uri,
+                                            metadata_server_config_file)):
+        raise click.UsageError(
+            "Checkpoint mode does not support --server_role, "
+            "--disagg_cluster_uri or --metadata_server_config_file.")
     if enable_sleep_mode and backend != "pytorch":
         raise click.UsageError(
             "--enable_sleep_mode is only supported by the PyTorch backend.")
@@ -1826,11 +1734,11 @@ def serve(
         raise click.UsageError(
             "--enable_sleep_mode is only supported by the HTTP server.")
     runtime_control_api_key = None
-    if enable_sleep_mode:
+    if enable_sleep_mode or enable_checkpoint_mode:
         runtime_control_api_key = os.getenv("TRTLLM_RUNTIME_CONTROL_API_KEY")
         if not runtime_control_api_key:
             raise click.UsageError(
-                "--enable_sleep_mode requires TRTLLM_RUNTIME_CONTROL_API_KEY.")
+                "Runtime controls require TRTLLM_RUNTIME_CONTROL_API_KEY.")
 
     if not grpc and grpc_protocol != "smg":
         raise click.UsageError("--grpc-protocol requires --grpc")
@@ -1874,19 +1782,25 @@ def serve(
         tool_parser = resolved
 
     if reasoning_parser == "auto":
-        resolved = resolve_auto_reasoning_parser(model)
-        if resolved is None:
+        detected = detect_auto_reasoning_parser(model)
+        if detected.parser is not None:
+            logger.info(f"Auto-detected reasoning parser: {detected.parser}")
+        elif detected.no_parser_needed:
+            logger.info(f"The chat template of model '{model}' never opens a "
+                        f"reasoning block; serving without a reasoning parser.")
+        else:
+            supported_model_types = ", ".join(
+                f"{model_type} (R1 only)" if model_type in
+                DEEPSEEK_R1_ONLY_MODEL_TYPES else model_type
+                for model_type in sorted(MODEL_TYPE_TO_REASONING_PARSER))
             raise click.BadParameter(
                 f"Cannot auto-detect reasoning parser for model '{model}'. "
-                f"Supported model types for auto-detection: qwen3, qwen3_moe, "
-                f"qwen3_5, qwen3_5_moe, qwen3_next, deepseek_v3 (R1 only), "
-                f"deepseek_v32 (R1 only), deepseek_v4, nemotron_h, gemma4, "
-                f"kimi_k2, kimi_k25. "
+                f"Supported model types for auto-detection: "
+                f"{supported_model_types}. "
                 f"Please specify a parser explicitly: "
                 f"{list(ReasoningParserFactory.keys())}",
                 param_hint="--reasoning_parser")
-        logger.info(f"Auto-detected reasoning parser: {resolved}")
-        reasoning_parser = resolved
+        reasoning_parser = detected.parser
     if "--revision" in sys.argv:
         logger.warning("--revision is deprecated, use --hf_revision instead.")
 
@@ -1926,9 +1840,9 @@ def serve(
             param_hint="--set")
     parsed_config_overrides = _parse_config_overrides(config_overrides)
 
-    if enable_sleep_mode and is_visual_gen:
+    if (enable_sleep_mode or enable_checkpoint_mode) and is_visual_gen:
         raise click.UsageError(
-            "--enable_sleep_mode is only supported by the HTTP "
+            "Runtime controls are only supported by the HTTP "
             "text-generation server.")
 
     try:
@@ -2008,18 +1922,51 @@ def serve(
         # even when an explicit convenience flag targets the same nested field.
         llm_args = _apply_config_overrides(llm_args, parsed_config_overrides)
         if enable_sleep_mode and llm_args.get("sleep_config") is None:
-            llm_args["sleep_config"] = SleepConfig()
+            llm_args = {**llm_args, "sleep_config": SleepConfig()}
+        if enable_checkpoint_mode:
+            from tensorrt_llm.executor.checkpoint import (
+                CHECKPOINT_ENABLE_ENV, CHECKPOINT_REQUIRED_ENV)
+            if llm_args.get("kv_connector_config") is not None:
+                raise click.UsageError(
+                    "Checkpoint mode does not support KV connectors.")
+            explicit_frontends = (
+                "num_serve_frontends" in explicit_cli_keys
+                or "num_serve_frontends" in llm_args_extra_dict
+                or "num_serve_frontends" in set_top_level_fields)
+            if explicit_frontends and llm_args.get("num_serve_frontends",
+                                                   1) != 1:
+                raise click.UsageError(
+                    "Checkpoint mode requires num_serve_frontends=1.")
+            overrides = dict(llm_args.get("env_overrides") or {})
+            overrides[CHECKPOINT_ENABLE_ENV] = "1"
+            for key, value in CHECKPOINT_REQUIRED_ENV.items():
+                previous = overrides.get(key, os.environ.get(key))
+                if previous is not None and previous != value:
+                    logger.warning(
+                        f"Checkpoint mode overrides {key}: {previous} -> {value}."
+                    )
+                overrides[key] = value
+            llm_args["env_overrides"] = overrides
+        else:
+            from tensorrt_llm.executor.checkpoint import checkpoint_enabled
+            if checkpoint_enabled(llm_args.get("env_overrides")):
+                raise click.UsageError(
+                    "Native checkpoint controls require --enable_checkpoint_mode."
+                )
 
-        _resolve_default_num_serve_frontends(
+        llm_args = _resolve_default_num_serve_frontends(
             llm_args,
             requested=("num_serve_frontends" in explicit_cli_keys
-                       or "num_serve_frontends" in llm_args_extra_dict),
+                       or "num_serve_frontends" in llm_args_extra_dict
+                       or "num_serve_frontends" in set_top_level_fields),
             port=port,
             grpc=grpc,
             report_addr=report_addr,
-            enable_sleep_mode=enable_sleep_mode)
+            enable_sleep_mode=enable_sleep_mode,
+            enable_checkpoint_mode=enable_checkpoint_mode)
 
-        _apply_effective_telemetry_config(llm_args, telemetry=telemetry)
+        llm_args = _apply_effective_telemetry_config(llm_args,
+                                                     telemetry=telemetry)
         # Preserve requested settings for failures before entering the LLM constructor.
         try:
             from tensorrt_llm.usage.usage_lib import _capture_startup_context
@@ -2032,7 +1979,8 @@ def serve(
 
         # Specify disagg_cluster_config in config file or through command line "--disagg_cluster_uri",
         # but disagg_cluster_uri takes precedence over cluster uri in config file
-        disagg_cluster_config = llm_args.pop("disagg_cluster", None)
+        disagg_cluster_config = llm_args.get("disagg_cluster")
+        llm_args = {k: v for k, v in llm_args.items() if k != "disagg_cluster"}
         if disagg_cluster_config:
             disagg_cluster_config = extract_disagg_cluster_config(
                 disagg_cluster_config, disagg_cluster_uri)
@@ -2098,9 +2046,9 @@ def serve(
                 from tensorrt_llm.grpc.smg.server import launch_smg_server
 
                 _check_context_only_settings(llm_args, warn=True)
-                launch_smg_server(host,
-                                  port,
-                                  llm_args,
+                launch_smg_server(host=host,
+                                  port=port,
+                                  llm_args=llm_args,
                                   served_model_name=served_model_name)
             else:
                 try:
@@ -2120,11 +2068,11 @@ def serve(
                 with _provision_kv_cache_pool(
                         llm_args,
                         owns_engine=not grpc_multi_frontend.is_attached_frontend
-                ):
+                ) as llm_args:
                     launch_grpc_server(
-                        host,
-                        port,
-                        llm_args,
+                        host=host,
+                        port=port,
+                        llm_args=llm_args,
                         served_model_name=served_model_name,
                         report_failure=_report_observed_child_failure,
                         enable_load_metrics=openengine_enable_load_metrics,
@@ -2135,16 +2083,16 @@ def serve(
         else:
             # Default: launch OpenAI HTTP server
             launch_server(
-                host,
-                port,
-                llm_args,
-                tool_parser,
-                middleware,
-                chat_template,
-                metadata_server_cfg,
-                server_role,
-                disagg_cluster_config,
-                multimodal_server_config,
+                host=host,
+                port=port,
+                llm_args=llm_args,
+                tool_parser=tool_parser,
+                middleware=middleware,
+                chat_template=chat_template,
+                metadata_server_cfg=metadata_server_cfg,
+                server_role=server_role,
+                disagg_cluster_config=disagg_cluster_config,
+                multimodal_server_config=multimodal_server_config,
                 served_model_name=served_model_name,
                 allow_request_chat_template=allow_request_chat_template,
                 num_input_processor_workers=num_input_processor_workers,
@@ -2153,6 +2101,7 @@ def serve(
                 report_addr=report_addr,
                 enable_prompt_embeds=enable_prompt_embeds,
                 enable_runtime_control_endpoints=enable_sleep_mode,
+                enable_checkpoint_mode=enable_checkpoint_mode,
                 runtime_control_api_key=runtime_control_api_key)
 
     def _serve_visual_gen():
@@ -2164,12 +2113,12 @@ def serve(
         metadata_server_cfg = parse_metadata_server_config_file(
             metadata_server_config_file)
 
-        launch_visual_gen_server(host,
-                                 port,
-                                 model,
-                                 parsed_visual_gen_args,
-                                 metadata_server_cfg,
-                                 middleware,
+        launch_visual_gen_server(host=host,
+                                 port=port,
+                                 model=model,
+                                 visual_gen_args=parsed_visual_gen_args,
+                                 metadata_server_cfg=metadata_server_cfg,
+                                 middleware=middleware,
                                  media_load_workers=num_media_load_workers)
 
     # Only the OpenAI HTTP path publishes the bound address. Fail loudly rather
@@ -2338,16 +2287,17 @@ def serve_encoder(
     encoder_args = update_llm_args_with_extra_dict(
         llm_args, encoder_args_extra_dict, explicit_cli_keys=explicit_cli_keys)
 
-    _apply_effective_telemetry_config(encoder_args, telemetry=telemetry)
+    encoder_args = _apply_effective_telemetry_config(encoder_args,
+                                                     telemetry=telemetry)
 
     metadata_server_cfg = parse_metadata_server_config_file(
         metadata_server_config_file)
 
     launch_mm_encoder_server(
-        host,
-        port,
-        encoder_args,
-        metadata_server_cfg,
+        host=host,
+        port=port,
+        encoder_args=encoder_args,
+        metadata_server_cfg=metadata_server_cfg,
         allow_request_chat_template=allow_request_chat_template)
 
 
@@ -2392,7 +2342,7 @@ def _prepare_encode_only_llm_args(
     )
     llm_args = update_llm_args_with_extra_dict(
         llm_args, extra_dict, explicit_cli_keys=explicit_cli_keys)
-    _apply_effective_telemetry_config(llm_args, telemetry=telemetry)
+    llm_args = _apply_effective_telemetry_config(llm_args, telemetry=telemetry)
 
     effective_tp = llm_args.get("tensor_parallel_size") or 1
     effective_pp = llm_args.get("pipeline_parallel_size") or 1
@@ -2414,63 +2364,80 @@ def _prepare_encode_only_llm_args(
 
 @click.command("embeddings")
 @click.argument("model", type=str)
-@click.option("--host",
-              type=str,
-              default="localhost",
-              help="Hostname of the server.")
-@click.option("--port", type=int, default=8000, help="Port of the server.")
-@click.option('--log_level',
-              type=click.Choice(severity_map.keys()),
-              default='info',
-              help="The logging level.")
-@click.option("--max_batch_size",
-              type=int,
-              default=_LLM_ARGS_FIELDS["max_batch_size"].default,
-              help="Maximum batch size coalesced into a single encode() call.")
-@click.option(
+@stability_option("--host",
+                  type=str,
+                  default="localhost",
+                  help="Hostname of the server.",
+                  status="beta")
+@stability_option("--port",
+                  type=int,
+                  default=8000,
+                  help="Port of the server.",
+                  status="beta")
+@stability_option('--log_level',
+                  type=click.Choice(severity_map.keys()),
+                  default='info',
+                  help="The logging level.",
+                  status="beta")
+@stability_option(
+    "--max_batch_size",
+    type=int,
+    default=_LLM_ARGS_FIELDS["max_batch_size"].default,
+    help="Maximum batch size coalesced into a single encode() call.",
+    status="beta")
+@stability_option(
     "--max_num_tokens",
     type=int,
     default=8192,
-    help="Maximum number of batched input tokens in each encode() call.")
-@click.option(
+    help="Maximum number of batched input tokens in each encode() call.",
+    status="beta")
+@stability_option(
     "--max_queue_delay",
     type=click.FloatRange(min=0.0),
     default=0.005,
     help="Dynamic-batching hold window in seconds: how long an incoming request "
     "waits for others to join its batch before being dispatched (mirrors Triton's "
-    "max_queue_delay_microseconds).")
-@click.option(
+    "max_queue_delay_microseconds).",
+    status="prototype")
+@stability_option(
     "--max_queue_size",
     type=click.IntRange(min=1),
     default=2048,
     help="Maximum number of in-flight queued requests; further requests are "
-    "rejected with HTTP 429 (mirrors Triton's max_queue_size).")
-@click.option("--trust_remote_code",
-              is_flag=True,
-              default=False,
-              help="Flag for HF transformers.")
-@click.option(
+    "rejected with HTTP 429 (mirrors Triton's max_queue_size).",
+    status="prototype")
+@stability_option("--trust_remote_code",
+                  is_flag=True,
+                  default=False,
+                  help="Flag for HF transformers.",
+                  status="beta")
+@stability_option(
     "--config",
     "--extra_llm_api_options",
     "extra_llm_api_options",
     type=str,
     default=None,
     help="Path to a YAML configuration file. Explicit CLI flags take precedence "
-    "over values in this file.")
-@click.option("--hf_revision",
-              "--revision",
-              "revision",
-              type=str,
-              default=None,
-              help="The revision to use for the HuggingFace model "
-              "(branch name, tag name, or commit id).")
-@click.option("--metadata_server_config_file",
-              type=str,
-              default=None,
-              help="Path to metadata server config file")
-@click.option("--telemetry/--no-telemetry",
-              default=True,
-              help="Enable or disable anonymous usage telemetry collection.")
+    "over values in this file.",
+    status="prototype")
+@stability_option("--hf_revision",
+                  "--revision",
+                  "revision",
+                  type=str,
+                  default=None,
+                  help="The revision to use for the HuggingFace model "
+                  "(branch name, tag name, or commit id).",
+                  status="beta")
+@stability_option("--metadata_server_config_file",
+                  type=str,
+                  default=None,
+                  help="Path to metadata server config file",
+                  status="prototype")
+@stability_option(
+    "--telemetry/--no-telemetry",
+    default=True,
+    help="Enable or disable anonymous usage telemetry collection.",
+    status="beta")
 def serve_embedding(
     model: str,
     host: str,
@@ -2510,8 +2477,12 @@ def serve_embedding(
     metadata_server_cfg = parse_metadata_server_config_file(
         metadata_server_config_file)
 
-    launch_embedding_server(host, port, llm_args, max_queue_delay,
-                            max_queue_size, metadata_server_cfg)
+    launch_embedding_server(host=host,
+                            port=port,
+                            llm_args=llm_args,
+                            max_queue_delay=max_queue_delay,
+                            max_queue_size=max_queue_size,
+                            metadata_server_cfg=metadata_server_cfg)
 
 
 @click.command("rerank")
@@ -2635,7 +2606,9 @@ def serve_rerank(
                   "--request_timeout",
                   type=int,
                   default=180,
-                  help="Request timeout",
+                  help="Request timeout in seconds. A streamed response "
+                  "from a worker may run longer: it times out only after "
+                  "this many seconds without data.",
                   status="beta")
 @stability_option("-l",
                   '--log_level',
@@ -2753,17 +2726,16 @@ def disaggregated(
     # (c) num_workers==1, no external coordinator: a single disagg server with an
     # in-process (local) coordinator. Pre-bind the socket (validates port), serve.
     os.environ[DisaggLauncherEnvs.TLLM_DISAGG_ROLE] = "server_coordinator"
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        # See launch_server: without this, TIME_WAIT tombstones from the
-        # connections this server accepted refuse a restart for ~60s.
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            s.bind((disagg_cfg.hostname, disagg_cfg.port))
-            if disagg_cfg.port == 0:
-                disagg_cfg.port = s.getsockname()[1]
-        except OSError as e:
-            raise _bind_failure("disaggregated server", disagg_cfg.hostname,
-                                disagg_cfg.port, e) from e
+    address_family = _listener_address_family("disaggregated server",
+                                              disagg_cfg.hostname,
+                                              disagg_cfg.port,
+                                              policy="ipv4")
+    with _bind_listener("disaggregated server",
+                        disagg_cfg.hostname,
+                        disagg_cfg.port,
+                        family=address_family) as s:
+        if disagg_cfg.port == 0:
+            disagg_cfg.port = s.getsockname()[1]
 
         _publish_bound_address(report_addr, disagg_cfg.hostname,
                                disagg_cfg.port)
@@ -2978,14 +2950,14 @@ def _serve_coordinator_and_fleet(disagg_cfg, config_file,
         # the kernel always rejects with "invalid argument", because the scope id can
         # only be derived from an interface name. Binding AF_INET here also surfaces a
         # port conflict with the same diagnostics as the other two listeners.
-        coord_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        coord_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            coord_socket.bind((public_host, coord_port))
-        except OSError as e:
-            coord_socket.close()
-            raise _bind_failure("coordinator", public_host, coord_port,
-                                e) from e
+        coord_socket = _bind_listener("coordinator",
+                                      public_host,
+                                      coord_port,
+                                      family=_listener_address_family(
+                                          "coordinator",
+                                          public_host,
+                                          coord_port,
+                                          policy="ipv4"))
 
         # 1. Launch the delegating fleet pointed at the implicit coordinator we start
         #    below (port-1 for TCP; UDS for the hot path). Workers hold
@@ -3154,7 +3126,9 @@ def _run_fleet_worker_impl():
     server = _build_disagg_server_from_env()
     host, port = server._config.hostname, server._config.port
 
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s = socket.socket(
+        _listener_address_family("fleet worker", host, port, policy="ipv4"),
+        socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     # SO_REUSEPORT: every worker binds the same (host, port); the kernel spreads
     # connections across the workers' accept queues by 4-tuple hash.
@@ -3405,7 +3379,7 @@ def disaggregated_mpi_worker(config_file: Optional[str], log_level: str,
         llm_args = _build_llm_args_from_disagg_server_cfg(server_cfg.other_args)
 
         # Ignore the non-LLM args
-        llm_args.pop("router", None)
+        llm_args = {k: v for k, v in llm_args.items() if k != "router"}
         _launch_disaggregated_server(config_file, llm_args)
         return
 

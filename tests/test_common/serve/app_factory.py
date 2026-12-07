@@ -68,6 +68,7 @@ from tensorrt_llm.serve.openai_server import OpenAIServer
 from tensorrt_llm.usage import usage_lib
 from test_common.serve.fakes import (
     FakeAsyncLLM,
+    FakeCheckpointExecutor,
     FakeEncodeOnlyLLM,
     FakeLLM,
     FakeLlmArgs,
@@ -111,6 +112,7 @@ class AggConfig:
     # memory_monitor_config.mode="full" + a runtime-control key: registers GET /memory_report
     memory_report: bool = False
     num_serve_frontends: int = 1  # FakeLlmArgs.num_serve_frontends
+    checkpoint: bool = False  # authenticated resident checkpoint lifecycle
     return_perf_metrics: bool = False
     perf_metrics_output_dir: bool = False  # sets args.perf_metrics_output_dir=<tmp>/perf
     env: tuple = ()  # (name, value) pairs applied before construction
@@ -196,6 +198,7 @@ class ServeTestEnv:
         model_dir = self.tmp_dir / f"model-{model_type}"
         model_dir.mkdir(parents=True, exist_ok=True)
         architectures = {
+            "beam": ["BeamForCausalLM"],
             "llama": ["LlamaForCausalLM"],
             "gpt_oss": ["GptOssForCausalLM"],
             "qwen2_vl": ["Qwen2VLForConditionalGeneration"],
@@ -227,8 +230,13 @@ class ServeTestEnv:
             memory_monitor_config=resolve_memory_monitor_environment(
                 MemoryMonitorConfig(mode="full") if config.memory_report else None
             ),
+            env_overrides={"TRTLLM_ENABLE_CHECKPOINT_LIFECYCLE": "1"}
+            if config.checkpoint
+            else None,
         )
         executor = FakeExecutor(resource_governor_queue=object() if config.governor_queue else None)
+        if config.checkpoint:
+            executor = FakeCheckpointExecutor()
         if config.role is ServerRole.VISUAL_GEN:
             # Lazy import: only VisualGen tests pay the visual_gen import cost,
             # and importing it is what lets _is_visual_gen_instance say yes.
@@ -251,7 +259,9 @@ class ServeTestEnv:
             ipc_dir = self.tmp_dir / "multi_frontend_ipc"
             ipc_dir.mkdir(parents=True, exist_ok=True)
             multi_frontend_serving = MultiFrontendServing(
-                launcher_uds=str(ipc_dir / "launcher.sock"), is_launcher=False
+                launcher_uds=str(ipc_dir / "launcher.sock"),
+                is_launcher=False,
+                launcher_pid=os.getppid(),
             )
 
         server = OpenAIServer(
@@ -264,8 +274,11 @@ class ServeTestEnv:
             rl_control_api_key="test-key" if config.rl_control else None,
             enable_runtime_control_endpoints=config.runtime_control,
             runtime_control_api_key=(
-                "test-key" if config.runtime_control or config.memory_report else None
+                "test-key"
+                if config.runtime_control or config.memory_report or config.checkpoint
+                else None
             ),
+            enable_checkpoint_mode=config.checkpoint,
             multi_frontend_serving=multi_frontend_serving,
             enable_prompt_embeds=config.enable_prompt_embeds,
         )

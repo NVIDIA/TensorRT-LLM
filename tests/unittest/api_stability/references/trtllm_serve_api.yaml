@@ -820,6 +820,12 @@ models:
         default: true
         status: stable
         required: false
+      continue_final_message:
+        kind: extension
+        type: bool
+        default: false
+        status: prototype
+        required: false
       add_special_tokens:
         kind: extension
         type: bool
@@ -1162,7 +1168,7 @@ models:
       parallel_tool_calls:
         kind: openai
         type: Optional[bool]
-        default: false
+        default: true
         status: stable
         required: false
       previous_response_id:

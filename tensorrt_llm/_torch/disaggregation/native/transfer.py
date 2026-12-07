@@ -434,6 +434,7 @@ class _LogicalOutcome:
     status: SessionStatus
     reason: str = ""
     by_peer: bool = False
+    timed_out: bool = False
 
 
 class _LogicalOutcomes:
@@ -455,7 +456,9 @@ class _LogicalOutcomes:
 
     def _timeout_locked(self) -> None:
         """Commit timeout metadata without entering session, backend or CUDA code."""
-        self._end_locked(_LogicalOutcome(SessionStatus.ERROR, reason="KV transfer timed out"))
+        self._end_locked(
+            _LogicalOutcome(SessionStatus.ERROR, reason="KV transfer timed out", timed_out=True)
+        )
 
     def _end_locked(self, outcome: _LogicalOutcome) -> None:
         """End pending results once, preserving every previously committed outcome."""
@@ -515,6 +518,12 @@ class _LogicalOutcomes:
 
     def fail(self, error: Exception) -> None:
         self._end(_LogicalOutcome(SessionStatus.ERROR, reason=str(error)))
+
+    def timeout(self) -> None:
+        """Commit an expired blocking wait without changing physical ownership."""
+        self._end(
+            _LogicalOutcome(SessionStatus.ERROR, reason="KV transfer timed out", timed_out=True)
+        )
 
     def cancel(self, by_peer: bool) -> None:
         self._end(_LogicalOutcome(SessionStatus.CANCELLED, by_peer=by_peer))
@@ -3633,6 +3642,21 @@ class TxSession(TxSessionBase):
             not getattr(self, "_enforce_physical_ownership", False) or self.resources_drained()
         )
 
+    @property
+    def timed_out(self) -> bool:
+        """Whether the whole-session deadline committed the terminal outcome."""
+        terminal = self._logical_outcomes.terminal
+        return terminal is not None and terminal.timed_out
+
+    @property
+    def committed_failure(self) -> bool:
+        """Whether a failure, including a timeout, committed before any cancellation.
+
+        Unlike ``status``, a later cancellation does not hide it, and reading it
+        polls neither the session nor its deadline.
+        """
+        return self._logical_outcomes.failed
+
     def has_failed(self) -> bool:
         """Non-blocking check: has the transfer failed or been cancelled?"""
         if self.status in (SessionStatus.ERROR, SessionStatus.CANCELLED):
@@ -4702,8 +4726,16 @@ class Receiver(ReceiverBase):
         else:
             return self._sender_ep_instance_map[info_endpoint]
 
-    def send_cancel_to_senders(self, unique_rid: int, sender_endpoints: set[str]) -> set[str]:
-        """Notify senders and return the endpoints whose cancel message was sent."""
+    def send_cancel_to_senders(
+        self, unique_rid: int, sender_endpoints: set[str], *, nonblocking: bool = False
+    ) -> set[str]:
+        """Notify senders and return only successfully queued endpoints.
+
+        Args:
+            unique_rid: Immutable receive identity.
+            sender_endpoints: Writers that still need cancellation notification.
+            nonblocking: Leave backpressured endpoints unsent for later progress.
+        """
         if not sender_endpoints:
             return set()
         message = [MessageType.CANCEL_SESSION, str(unique_rid).encode("ascii")]
@@ -4716,7 +4748,12 @@ class Receiver(ReceiverBase):
         sent = set()
         for endpoint in sender_endpoints:
             try:
-                self._get_or_connect_dealer(endpoint).send(message)
+                dealer = self._get_or_connect_dealer(endpoint)
+                if nonblocking:
+                    if not dealer.try_send(message):
+                        continue
+                else:
+                    dealer.send(message)
                 sent.add(endpoint)
             except Exception as e:
                 logger.warning(f"send_cancel_to_senders: failed for rid={unique_rid}: {e}")
@@ -5584,6 +5621,12 @@ class RxSession(RxSessionBase):
             not self._enforce_physical_ownership or self.resources_drained()
         )
 
+    @property
+    def timed_out(self) -> bool:
+        """Whether a deadline or blocking wait committed a timeout outcome."""
+        terminal = self._logical_outcomes.terminal
+        return terminal is not None and terminal.timed_out
+
     def has_failed(self) -> bool:
         """Non-blocking check: has the transfer failed or been cancelled?"""
         return self.status in (SessionStatus.ERROR, SessionStatus.CANCELLED)
@@ -5695,17 +5738,36 @@ class RxSession(RxSessionBase):
         with self.lock:
             return set(self._sender_endpoints)
 
-    def notify_cancel(self, sender_endpoints: Optional[set[str]] = None) -> None:
-        with self._publication_lock:
+    def notify_cancel(
+        self, sender_endpoints: Optional[set[str]] = None, *, nonblocking: bool = False
+    ) -> None:
+        """Notify writers after publication, retaining unsent endpoints for retry.
+
+        Args:
+            sender_endpoints: Explicit targets or the session's published writers.
+            nonblocking: Do not wait for publication serialization or socket capacity.
+        """
+        if not self._publication_lock.acquire(blocking=not nonblocking):
+            return
+        try:
             if sender_endpoints is None:
                 sender_endpoints = self.capture_cancel_targets()
             with self.lock:
                 self._cancel_notification_started = True
             if self._enforce_physical_ownership:
                 sender_endpoints = sender_endpoints - self._cancelled_sender_endpoints
-            sent = self._receiver.send_cancel_to_senders(self.disagg_request_id, sender_endpoints)
+            if nonblocking:
+                sent = self._receiver.send_cancel_to_senders(
+                    self.disagg_request_id, sender_endpoints, nonblocking=True
+                )
+            else:
+                sent = self._receiver.send_cancel_to_senders(
+                    self.disagg_request_id, sender_endpoints
+                )
             if self._enforce_physical_ownership and sent:
                 self._cancelled_sender_endpoints.update(sent)
+        finally:
+            self._publication_lock.release()
 
     def process_session_quiesced(self, peer_rank: int) -> None:
         """Settle missing pieces only after every published candidate fences writes."""
@@ -5834,6 +5896,7 @@ class RxSession(RxSessionBase):
             for task in self._kv_tasks:
                 done = task.wait(timeout=timeout)
                 if not done:
+                    self._logical_outcomes.timeout()
                     return self._failed_wait_result()
                 if task.status == TaskStatus.ERROR:
                     return self._failed_wait_result()
@@ -6156,7 +6219,7 @@ class TransferWorker:
         """Forward fatal evidence while rooting all worker-owned resources.
 
         Args:
-            event: Immutable deadline decision; never authorizes resource release.
+            event: Immutable physical-retirement failure; never authorizes resource release.
         """
         callback = self._config.quiescence_fatal_callback
         assert callback is not None
@@ -6227,6 +6290,16 @@ class TransferWorker:
         """Authenticate and cache the context peer without publishing receive buffers."""
         self._receiver._get_sender_info(request.py_disaggregated_params)
 
+    def fail_receive_retirement(self, request_id: int, reason: str) -> None:
+        """Contain a retained receive that cannot enroll in physical ownership.
+
+        Args:
+            request_id: Exact destination request retained by the transceiver.
+            reason: Description of the failed ownership handoff.
+        """
+        assert self._retirement_watchdog is not None
+        self._retirement_watchdog.fail_closed(request_id, "receive", reason)
+
     def create_rx_session(self, request: LlmRequest) -> RxSession:
         params = request.py_disaggregated_params
         assert params is not None
@@ -6254,7 +6327,13 @@ class TransferWorker:
             else None
         )
         self._kv_extractor = KVRegionExtractorV1(kvm)
-        self._peer_registrar = PeerRegistrar(self._rank_info, self._kv_extractor)
+        self._peer_registrar = PeerRegistrar(
+            self._rank_info,
+            self._kv_extractor,
+            requires_embedded_dspark_kv_match=getattr(
+                type(kvm), "requires_embedded_dspark_kv_match", False
+            ),
+        )
 
     def _new_agent(self):
         mapping = self._config.kv_cache_manager.mapping

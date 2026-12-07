@@ -29,7 +29,7 @@ from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
     ExecutorRequestQueue,
     RequestQueueItem,
 )
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState, LlmRequestType
 from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest, PythonRequestInputs
 from tensorrt_llm._torch.pyexecutor.request_utils import (
     RequestBroadcaster,
@@ -494,6 +494,45 @@ def test_child_factory_shares_only_sequence_group_completion(streaming) -> None:
         assert response.result.is_final is expected_final
     assert child.is_finished
     assert sibling.is_finished
+
+
+@pytest.mark.parametrize(
+    ("request_type", "decoding_iter", "finished", "expected"),
+    [
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION, 1, True, True),
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY, 1, True, True),
+        # Cancelled before its last context chunk was sampled.
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY, 0, True, True),
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION, 1, False, False),
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION, 2, True, False),
+        # Ended by the first token it received: it ran no context pass here.
+        (LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY, 1, True, False),
+    ],
+)
+@pytest.mark.parametrize("return_perf_metrics", [False, True])
+def test_response_says_whether_its_request_ended_after_the_context_pass(
+    request_type, decoding_iter, finished, expected, return_perf_metrics
+) -> None:
+    request = LlmRequest(
+        request_id=42,
+        input_tokens=[1, 2, 3],
+        max_new_tokens=10,
+        sampling_config=trtllm.SamplingConfig(),
+        is_streaming=True,
+        return_perf_metrics=return_perf_metrics,
+    )
+    request.py_llm_request_type = request_type
+    request.py_decoding_iter = decoding_iter
+    if finished:
+        request.finish_by_reason(trtllm.FinishReason.CANCELLED)
+    else:
+        request.state = LlmRequestState.GENERATION_IN_PROGRESS
+        request.add_new_tokens([4])
+    response = request.create_response()
+    assert response is not None
+    assert response.result.is_final is finished
+    assert response.result.ends_after_context is expected
+    assert response.result.return_perf_metrics is return_perf_metrics
 
 
 @pytest.mark.parametrize("input_field", ["py_multimodal_data", "py_disaggregated_params"])
@@ -2190,6 +2229,96 @@ def test_owner_prompt_delivery_matches_full_broadcast(mpi_pool_executor) -> None
     for rank in full:
         for request_id, tokens, prompt_len in rank:
             assert tokens == prompts[request_id] and prompt_len == len(tokens)
+
+
+@pytest.mark.parametrize(
+    "prompt_lengths, payload_lengths",
+    [
+        ((7, 11, 13), (31,)),
+        ((524_288,) * 2, (1_048_576,)),
+        (
+            (524_289,) * 2,
+            (524_289,) * 2,
+        ),
+        (
+            (1_048_577, 3, 5),
+            (1_048_577, 8),
+        ),
+        ((), ()),
+    ],
+    ids=["packed", "exact-capacity", "capacity-boundary", "oversized-prompt", "empty-owner"],
+)
+def test_owner_prompt_delivery_batches_payloads(
+    prompt_lengths: tuple[int, ...], payload_lengths: tuple[int, ...]
+) -> None:
+    wire = {}
+    payloads = []
+    sent_lengths = []
+
+    class PromptDist:
+        world_size = 2
+        pp_size = 1
+        has_pp = False
+        supports_single_round_broadcast = False
+
+        def __init__(self, rank: int) -> None:
+            self.rank = rank
+
+        def broadcast_int64(
+            self, value: list[int], root: int = 0, prefer_cpu: bool = False
+        ) -> list[int]:
+            if self.rank == root:
+                wire["header"] = list(value)
+            return wire["header"]
+
+        def broadcast(self, value: object, root: int = 0) -> object:
+            if self.rank == root:
+                wire["requests"] = pickle.dumps(value)
+                return value
+            return pickle.loads(wire["requests"])
+
+        def isend(self, value: np.ndarray, dest: int, tag: int) -> SimpleNamespace:
+            assert dest == 1
+            payloads.append(value.copy())
+            sent_lengths.append(value.size)
+            return SimpleNamespace(Wait=lambda: None)
+
+        def recv(self, value: np.ndarray, source: int, tag: int) -> None:
+            assert source == 0
+            payload = payloads.pop(0)
+            assert value.shape == payload.shape
+            np.copyto(value, payload)
+
+    prompts = [
+        (np.arange(length, dtype=np.int32) + index) % 129280
+        for index, length in enumerate(prompt_lengths)
+    ]
+    queued = [
+        RequestQueueItem(index, trtllm.Request(input_token_ids=prompt, max_tokens=8))
+        for index, prompt in enumerate(prompts)
+    ]
+    root = RequestBroadcaster(PromptDist(0), MagicMock(), prompts_to_owners=True)
+    peer = RequestBroadcaster(PromptDist(1), MagicMock(), prompts_to_owners=True)
+    root_items = root.broadcast(queued)
+    peer_items = peer.broadcast([])
+    root.deliver_prompts({0: [], 1: root_items})
+    peer.deliver_prompts({0: [], 1: peer_items})
+    assert sent_lengths == list(payload_lengths)
+    assert not payloads
+    assert len(peer_items) == len(prompts)
+    for item, expected in zip(peer_items, prompts):
+        np.testing.assert_array_equal(item.prompt_token_ids, expected)
+    admitted = merge_requests(
+        peer_items,
+        cp_config={},
+        cp_rank=0,
+        cp_size=1,
+        exclude_last_generation_logits=False,
+        is_disagg=False,
+    )
+    assert len(admitted) == len(prompts)
+    for request, expected in zip(admitted, prompts):
+        np.testing.assert_array_equal(request.get_tokens(0), expected)
 
 
 @pytest.mark.parametrize("beam_width", [1, 2])

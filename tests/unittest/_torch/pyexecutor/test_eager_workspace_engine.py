@@ -186,6 +186,7 @@ class TestEagerWorkspaceEngine(unittest.TestCase):
         )
         self.engine._eager_workspace_reclaimer = None
         self.engine._moe_workspace_reclaimer = None
+        self.engine._inputs = SimpleNamespace(moe_graph_padding=None)
         self.engine._config = SimpleNamespace(is_spec_decode=False, torch_compile_enabled=False)
         self.engine._mapping = SimpleNamespace(cp_size=1)
         self.engine._graphs = self.warmup._graphs
