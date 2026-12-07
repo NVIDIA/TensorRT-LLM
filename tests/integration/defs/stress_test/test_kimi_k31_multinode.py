@@ -5,7 +5,7 @@
 
 The Kimi case uses one aggregate TP8/EP8 engine across two four-GPU GB300 nodes.
 Run it through the QA multi-node list, which supplies the eight-rank MPI world
-and trtllm-llmapi-launch. The client queues 64 requests against the validated
+and trtllm-llmapi-launch. The client queues 512 requests against the validated
 eight-sequence engine and runs GSM8K on the same engine after sustained load.
 Request accounting, latency, throughput and GSM8K samples go to --output-dir;
 the QA runner retains the MPI ranks' worker output with the launcher logs.

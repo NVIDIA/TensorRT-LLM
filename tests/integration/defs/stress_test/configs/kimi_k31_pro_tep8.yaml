@@ -9,7 +9,7 @@ gpus_per_node: 4
 max_seq_len: 10240
 stress:
   request_count: 50000
-  concurrency: 64
+  concurrency: 512
   input_tokens: 8192
   output_tokens: 1024
   timeout: 7200
