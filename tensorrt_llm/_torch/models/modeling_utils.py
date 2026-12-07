@@ -7,7 +7,7 @@ import inspect
 import math
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, Generic,
                     Iterator, List, Literal, Optional, Tuple, Type, TypeVar,
@@ -1438,8 +1438,12 @@ def get_model_config_recurrent_state_spec(
     if pretrained_config is None:
         return None
     quant_config = getattr(model_config, 'quant_config', None)
-    return resolve_recurrent_state_spec(pretrained_config,
+    spec = resolve_recurrent_state_spec(pretrained_config,
                                         quant_config=quant_config)
+    pool_geometry = getattr(model_config, 'ssm_state_pool_geometry', None)
+    if spec is not None and pool_geometry is not None:
+        spec = replace(spec, ssm_state_pool_geometry=pool_geometry)
+    return spec
 
 
 def declares_recurrent_state(config: Any) -> bool:

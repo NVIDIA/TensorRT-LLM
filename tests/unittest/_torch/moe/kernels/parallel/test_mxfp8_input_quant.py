@@ -5,12 +5,16 @@
 import pytest
 import torch
 
-from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE
+from tensorrt_llm._torch.cute_dsl_utils import (
+    IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE,
+    MXFP8_FUSED_FC12_RUBIN_SM_VERSIONS,
+)
 from tensorrt_llm._utils import get_sm_version
 
 
 @pytest.mark.skipif(
-    not IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE or get_sm_version() != 107,
+    not IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE
+    or get_sm_version() not in MXFP8_FUSED_FC12_RUBIN_SM_VERSIONS,
     reason="Requires the Rubin fused FC12 CuTe DSL build",
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -100,7 +104,8 @@ def test_fc12_quantize_reset(
 
 
 @pytest.mark.skipif(
-    not IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE or get_sm_version() != 107,
+    not IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE
+    or get_sm_version() not in MXFP8_FUSED_FC12_RUBIN_SM_VERSIONS,
     reason="Requires the Rubin fused FC12 CuTe DSL build",
 )
 @pytest.mark.parametrize("num_ready,num_output", [(0, 0), (777, 512), (8193, 65536)])

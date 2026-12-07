@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Literal
 import torch
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams, SSMStatePoolGeometry
     from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole
 
 __all__ = [
@@ -151,9 +151,13 @@ class RecurrentStateSpec:
     Attributes:
         layers: One entry per target-model layer; the position is the layer index. Draft layers
             appended for speculative decoding are not included.
+        ssm_state_pool_geometry: Optional target-declared per-head storage override for the SSM
+            plane (e.g. packed int8 rows with inline scales). ``None`` keeps the declared plane
+            shape and dtype.
     """
 
     layers: tuple[LayerStateSpec, ...]
+    ssm_state_pool_geometry: SSMStatePoolGeometry | None = None
 
     @property
     def recurrent_layer_mask(self) -> tuple[bool, ...]:
@@ -241,7 +245,10 @@ def recurrent_state_spec_from_mamba_params(
         else:
             kind, planes = LayerKind.NONE, ()
         layers.append(LayerStateSpec(kind, planes + tuple(extra_planes.get(layer_idx, ()))))
-    return RecurrentStateSpec(layers=tuple(layers))
+    return RecurrentStateSpec(
+        layers=tuple(layers),
+        ssm_state_pool_geometry=params.ssm_state_pool_geometry,
+    )
 
 
 def mamba_params_from_recurrent_state_spec(
@@ -303,6 +310,7 @@ def mamba_params_from_recurrent_state_spec(
         num_draft_layers=num_draft_layers,
         dtype=conv.dtype,
         mamba_ssm_cache_dtype=ssm.dtype,
+        ssm_state_pool_geometry=spec.ssm_state_pool_geometry,
     )
     if (conv, ssm) not in (
         _mamba_base_planes(params, "x_b_c"),

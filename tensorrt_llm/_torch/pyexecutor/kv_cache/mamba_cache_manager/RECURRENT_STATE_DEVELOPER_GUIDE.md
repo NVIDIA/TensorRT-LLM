@@ -40,9 +40,9 @@ it for these questions:
 
 | Question | Reader |
 |---|---|
-| Cached declaration on a `ModelConfig` | `ModelConfig.get_recurrent_state_spec` / `get_model_config_recurrent_state_spec` (`models/modeling_utils.py`); invalidated automatically when `pretrained_config`, `quant_config`, `mamba_ssm_cache_dtype`, `architectures`, `torch_dtype`, or `num_hidden_layers` changes |
+| Cached declaration on a `ModelConfig` | `ModelConfig.get_recurrent_state_spec` / `get_model_config_recurrent_state_spec` (`models/modeling_utils.py`); carries `ssm_state_pool_geometry` when declared by a target, and invalidates automatically when `pretrained_config`, `quant_config`, `mamba_ssm_cache_dtype`, `ssm_state_pool_geometry`, `architectures`, `torch_dtype`, or `num_hidden_layers` changes |
 | Single-rank V2 base geometry and pre-allocation layout | `resolve_mamba_base_geometry`, `resolve_mamba_layer_masks`, and `resolve_mamba_state_layout` (`mamba_cache_manager/common.py`) |
-| Legacy cache parameters (V1 managers, replay estimation, compatibility) | `extract_mamba_kv_cache_params` (`pyexecutor/config_utils.py`), which reuses `ModelConfig.get_recurrent_state_spec()` when given a `ModelConfig`; see "The cache parameters of a declaration" below |
+| Legacy cache parameters (V1 managers, replay estimation, compatibility) | `extract_mamba_kv_cache_params` (`pyexecutor/config_utils.py`), which reuses `ModelConfig.get_recurrent_state_spec()` when given a `ModelConfig`; see "Single-rank geometry and cache parameters of a declaration" below |
 | Number of attention layers and of recurrent layers | `ModelConfig.get_num_attention_layers` and `ModelConfig.get_num_mamba_layers` |
 | Whether the model is a recurrent architecture | `ModelConfig.declares_recurrent_state` and `declares_recurrent_state` (`models/modeling_utils.py`), called in `pyexecutor/_util.py`, `model_engine.py` and `py_executor_creator.py` |
 | Which V2 manager class holds the state | `get_kv_cache_manager_cls`, which asks the model class (`resolve_recurrent_kv_cache_manager_cls`) |
@@ -66,7 +66,7 @@ decision that depends on a built cache or on the loaded model is asked of that o
 
 | Type | Meaning |
 |---|---|
-| `RecurrentStateSpec` | One `LayerStateSpec` per target-model layer; the position is the layer index |
+| `RecurrentStateSpec` | One `LayerStateSpec` per target-model layer (the position is the layer index), plus optional target-declared `ssm_state_pool_geometry` |
 | `LayerStateSpec` | The layer's `LayerKind` and, for a recurrent layer, its planes |
 | `LayerKind` | `ATTENTION` keeps a KV cache, `RECURRENT` carries state planes, `NONE` keeps neither (an MLP or MoE layer of Nemotron-H) |
 | `StatePlaneSpec` | One plane: buffer role, shape of one slot before any split across ranks, dtype, `PlaneShard` |
@@ -89,7 +89,7 @@ Rules:
   split it. What the numbers mean to the family is not declared, for example which convolution
   section holds which signal. The family's state code takes that from the model's configuration.
   One shared reader uses the section sizes: the conversion to cache parameters takes the group
-  count from the middle section (see "The cache parameters of a declaration").
+  count from the middle section (see "Single-rank geometry and cache parameters of a declaration").
 - **Target-model layers only.** Shared code appends the draft layers of one-model speculative
   decoding, which are attention layers.
 - **A model, not a rank.** Shapes are whole. `StatePlaneSpec.local_shape(num_shards)` and
@@ -274,6 +274,7 @@ The manager itself answers the rest:
 | `get_disagg_ignored_roles()` | Disaggregated transfer | The buffers the receiving worker rebuilds, replay buffers among them |
 | `get_disagg_global_layer_ids()`, `get_disagg_pool_view_partition()` | Disaggregated transfer | The transfer IDs of a layer group's layers, and which layers of one pool form separate transfer views |
 | `on_state_transfer_complete(request_ids)` | `PyExecutor`, after a disaggregated transfer completes with speculative decoding enabled | A family manager rebuilds what was not transferred; Kimi K3 and GLM5Next seed their replay slots |
+| `_state_anchor_role` | Construction, when the pools and the slot capacity are laid out | The buffer role through which the manager reads its state slots: their layer group, page index scale and count. Every recurrent layer declares it in `_get_recurrent_buffer_configs`. The default is `MambaRole.SSM_STATE` |
 
 ### What shared runtime code asks
 
@@ -390,7 +391,10 @@ acceptance themselves does not raise the event either.
 2. Subclass `MambaHybridCacheManagerV2` in the family module and return the subclass from
    `get_recurrent_kv_cache_manager_cls` on the model class. Derive any family-specific attention
    geometry or constructor options from `model_config`, `model` and `sparse_attention_config`
-   in `__init__` before calling `super().__init__`.
+   in `__init__` before calling `super().__init__`. A family whose recurrent layers keep no SSM
+   state declares its buffers in `_get_recurrent_buffer_configs`, names one of them
+   `_state_anchor_role`, and overrides `_setup_states()` to bind its buffers through
+   `_get_state_buffer()`: the inherited `_setup_states()` binds the SSM and convolution state.
 3. In every VLM wrapper around the model, forward `get_recurrent_state_spec` and
    `get_recurrent_kv_cache_manager_cls` with the config the wrapper builds the language model
    from, and accept that config as well as the composite one. Forward

@@ -42,6 +42,7 @@ from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import (
 )
 from tensorrt_llm._torch.pyexecutor._util import _create_kv_cache_manager, get_kv_cache_manager_cls
 from tensorrt_llm._torch.pyexecutor.config_utils import (
+    SSMStatePoolGeometry,
     extract_mamba_kv_cache_params,
     is_hybrid_linear,
     mamba_effective_tp_size,
@@ -1050,3 +1051,152 @@ def test_nemotron_stochastic_rounding_reads_ssm_dtype_from_state_layout(monkeypa
     )
     assert manager._mamba_ssm_stochastic_rounding is True
     assert captured["state_layout"] is layout
+
+
+def test_ssm_state_pool_geometry_flows_through_spec_geometry_and_estimation():
+    config = _text_config("gdn")
+    quant_config = QuantConfig(mamba_ssm_cache_dtype="int8")
+    pool_geometry = SSMStatePoolGeometry(layout="q8_test", dtype=torch.int8, shape=(260, 128))
+    model_config = ModelConfig(
+        pretrained_config=config,
+        quant_config=quant_config,
+        ssm_state_pool_geometry=pool_geometry,
+    )
+    spec = model_config.get_recurrent_state_spec()
+    assert spec is not None
+    assert spec.ssm_state_pool_geometry == pool_geometry
+    mapping = Mapping()
+
+    base_geom = resolve_mamba_base_geometry(spec, mapping)
+    params = extract_mamba_kv_cache_params(model_config)
+    assert params.ssm_state_pool_geometry == pool_geometry
+    assert base_geom.ssm_state_pool_geometry == pool_geometry
+    assert base_geom.ssm_state_shape == (config.linear_num_value_heads, 260, 128)
+    assert base_geom.base_state_bytes_per_layer == params.get_states_bytes_per_layer(mapping)
+
+    mamba_mask, attn_mask = resolve_mamba_layer_masks(spec)
+    layout = resolve_mamba_state_layout(
+        spec,
+        mapping,
+        mamba_layer_mask=mamba_mask,
+        full_attention_layer_mask=attn_mask,
+        max_batch_size=4,
+    )
+    assert layout.ssm_state_pool_geometry == pool_geometry
+    assert layout.ssm_state_shape == (config.linear_num_value_heads, 260, 128)
+    assert layout.base_state_bytes_per_layer == params.get_states_bytes_per_layer(mapping)
+
+    # Round-trip through mamba_params preserves ssm_state_pool_geometry.
+    round_tripped_spec = recurrent_state_spec_from_mamba_params(params, conv_sections="q_k_v")
+    assert round_tripped_spec.ssm_state_pool_geometry == pool_geometry
+    assert (
+        mamba_params_from_recurrent_state_spec(round_tripped_spec).ssm_state_pool_geometry
+        == pool_geometry
+    )
+
+    # Mutating model_config.ssm_state_pool_geometry invalidates the cached spec.
+    updated_geometry = SSMStatePoolGeometry(layout="q8_alt", dtype=torch.int8, shape=(264, 128))
+    model_config.ssm_state_pool_geometry = updated_geometry
+    updated_spec = model_config.get_recurrent_state_spec()
+    assert updated_spec is not None and updated_spec is not spec
+    assert updated_spec.ssm_state_pool_geometry == updated_geometry
+    model_config.ssm_state_pool_geometry = pool_geometry
+
+    # Stub config carrying ssm_state_pool_geometry flows through get_model_config_recurrent_state_spec.
+    stub = SimpleNamespace(
+        pretrained_config=config,
+        quant_config=quant_config,
+        ssm_state_pool_geometry=pool_geometry,
+    )
+    stub_spec = get_model_config_recurrent_state_spec(stub)
+    assert stub_spec is not None and stub_spec.ssm_state_pool_geometry == pool_geometry
+
+    wrong_geometry = SSMStatePoolGeometry(layout="q8_test", dtype=torch.float32, shape=(260, 128))
+    with pytest.raises(ValueError, match="geometry dtype"):
+        resolve_mamba_base_geometry(replace(spec, ssm_state_pool_geometry=wrong_geometry), mapping)
+
+    kv_cfg = KvCacheConfig(max_tokens=1024, enable_block_reuse=False)
+    slope_with_geom, intercept_with_geom = Qwen35HybridCacheManager.get_cache_size_per_token(
+        model_config,
+        mapping,
+        max_batch_size=2,
+        kv_cache_config=kv_cfg,
+        tokens_per_block=64,
+        max_seq_len=512,
+        spec_config=None,
+    )
+    default_model_config = ModelConfig(
+        pretrained_config=config,
+        quant_config=QuantConfig(mamba_ssm_cache_dtype="int8"),
+    )
+    slope_no_geom, intercept_no_geom = Qwen35HybridCacheManager.get_cache_size_per_token(
+        default_model_config,
+        mapping,
+        max_batch_size=2,
+        kv_cache_config=kv_cfg,
+        tokens_per_block=64,
+        max_seq_len=512,
+        spec_config=None,
+    )
+    assert slope_with_geom == slope_no_geom
+    assert intercept_with_geom > intercept_no_geom
+
+
+@skip_no_cuda
+def test_v2_state_layout_preserves_int8_ssm_state_pool_geometry_and_guards():
+    config = _text_config("gdn")
+    quant_config = QuantConfig(mamba_ssm_cache_dtype="int8")
+    pool_geometry = SSMStatePoolGeometry(layout="q8_test", dtype=torch.int8, shape=(260, 128))
+    model_config = ModelConfig(
+        pretrained_config=config,
+        quant_config=quant_config,
+        ssm_state_pool_geometry=pool_geometry,
+    )
+    spec = model_config.get_recurrent_state_spec()
+    mapping = Mapping()
+    mamba_mask, attn_mask = resolve_mamba_layer_masks(spec)
+    layout = resolve_mamba_state_layout(
+        spec,
+        mapping,
+        mamba_layer_mask=mamba_mask,
+        full_attention_layer_mask=attn_mask,
+        max_batch_size=2,
+    )
+    params = extract_mamba_kv_cache_params(model_config)
+    common_kwargs = dict(
+        kv_cache_config=_kv_cache_config(),
+        kv_cache_type=CacheTypeCpp.SELF,
+        num_kv_heads=4,
+        head_dim=16,
+        tokens_per_block=64,
+        max_seq_len=512,
+        max_batch_size=2,
+        mapping=mapping,
+        dtype=DataType.BF16,
+        layer_mask=attn_mask,
+        model_config=model_config,
+    )
+    mgr_from_layout = Qwen35HybridCacheManager(state_layout=layout, **common_kwargs)
+    mgr_from_params = Qwen35HybridCacheManager(mamba_params=params, **common_kwargs)
+    try:
+        assert mgr_from_layout.ssm_state_pool_geometry == pool_geometry
+        assert mgr_from_params.ssm_state_pool_geometry == pool_geometry
+        assert mgr_from_layout.ssm_state_shape == [config.linear_num_value_heads, 260, 128]
+        assert mgr_from_layout.ssm_state_shape == mgr_from_params.ssm_state_shape
+        assert mgr_from_layout.ssm_bytes == mgr_from_params.ssm_bytes
+    finally:
+        mgr_from_layout.shutdown()
+        mgr_from_params.shutdown()
+
+    layout_without_geom = resolve_mamba_state_layout(
+        replace(spec, ssm_state_pool_geometry=None),
+        mapping,
+        mamba_layer_mask=mamba_mask,
+        full_attention_layer_mask=attn_mask,
+        max_batch_size=2,
+    )
+    with pytest.raises(ValueError, match="target-declared state-pool geometry"):
+        Qwen35HybridCacheManager(state_layout=layout_without_geom, **common_kwargs)
+
+    with pytest.raises(NotImplementedError, match="mamba_ssm_cache_dtype=int8"):
+        Qwen35HybridCacheManager(state_layout=layout, is_disagg=True, **common_kwargs)

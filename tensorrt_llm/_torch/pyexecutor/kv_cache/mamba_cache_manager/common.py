@@ -47,7 +47,7 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams, SSMStatePoolGeometry
     from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec, StatePlaneSpec
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
 
@@ -89,6 +89,7 @@ class MambaBaseGeometry:
     n_groups_per_rank: int
     conv_bytes: int
     ssm_bytes: int
+    ssm_state_pool_geometry: "SSMStatePoolGeometry | None" = None
 
     @property
     def base_state_bytes_per_layer(self) -> int:
@@ -115,6 +116,7 @@ class MambaStateLayout:
     conv_section_dims: tuple[int, ...] = field(default_factory=tuple)
     conv_state_layout: Literal["x_b_c", "q_k_v"] | None = "x_b_c"
     global_n_groups: int | None = None
+    ssm_state_pool_geometry: "SSMStatePoolGeometry | None" = None
 
     @property
     def conv_bytes(self) -> int:
@@ -623,11 +625,16 @@ def _resolve_base_geometry_from_planes(
     mapping: Mapping,
     *,
     is_disagg: bool = False,
+    ssm_state_pool_geometry: Optional["SSMStatePoolGeometry"] = None,
 ) -> MambaBaseGeometry:
     """Compute single-rank per-layer base geometry from convolution and SSM planes."""
     tp_size = _mamba_effective_tp_size(mapping)
     conv_local_shape = conv.local_shape(tp_size)
     ssm_local_shape = ssm.local_shape(tp_size)
+    if ssm_state_pool_geometry is not None:
+        if ssm_state_pool_geometry.dtype != ssm.dtype:
+            raise ValueError("SSM state geometry dtype differs from the cache dtype")
+        ssm_local_shape = (ssm_local_shape[0], *ssm_state_pool_geometry.shape)
     if is_disagg and any(section % tp_size != 0 for section in conv.shard.sections):
         raise ValueError(
             "Disaggregated Mamba transfer requires each convolution "
@@ -655,6 +662,7 @@ def _resolve_base_geometry_from_planes(
         n_groups_per_rank=n_groups_per_rank,
         conv_bytes=conv_bytes,
         ssm_bytes=ssm_bytes,
+        ssm_state_pool_geometry=ssm_state_pool_geometry,
     )
 
 
@@ -666,7 +674,13 @@ def resolve_mamba_base_geometry(
 ) -> MambaBaseGeometry:
     """Compute single-rank per-layer base state geometry from ``spec``."""
     conv, ssm = _extract_standard_base_planes(spec)
-    return _resolve_base_geometry_from_planes(conv, ssm, mapping, is_disagg=is_disagg)
+    return _resolve_base_geometry_from_planes(
+        conv,
+        ssm,
+        mapping,
+        is_disagg=is_disagg,
+        ssm_state_pool_geometry=spec.ssm_state_pool_geometry,
+    )
 
 
 def resolve_mamba_layer_masks(
@@ -713,6 +727,7 @@ def _resolve_layout_from_base_planes(
     num_reserved_index_slots: int = 0,
     conv_state_layout: Optional[Literal["x_b_c", "q_k_v"]] = None,
     is_disagg: bool = False,
+    ssm_state_pool_geometry: Optional["SSMStatePoolGeometry"] = None,
 ) -> MambaStateLayout:
     """Build a pre-allocation :class:`MambaStateLayout` from standard base planes."""
     inferred_conv_layout = _conv_state_layout_from_plane(conv, ssm)
@@ -757,7 +772,13 @@ def _resolve_layout_from_base_planes(
         )
     global_n_groups = grouped_dim // state_size
     if mamba_pp_layers:
-        geometry = _resolve_base_geometry_from_planes(conv, ssm, mapping, is_disagg=is_disagg)
+        geometry = _resolve_base_geometry_from_planes(
+            conv,
+            ssm,
+            mapping,
+            is_disagg=is_disagg,
+            ssm_state_pool_geometry=ssm_state_pool_geometry,
+        )
         conv_state_shape = geometry.conv_state_shape
         ssm_state_shape = geometry.ssm_state_shape
         conv_section_dims = geometry.conv_section_dims
@@ -790,6 +811,7 @@ def _resolve_layout_from_base_planes(
         conv_section_dims=conv_section_dims,
         conv_state_layout=resolved_conv_layout,
         global_n_groups=global_n_groups,
+        ssm_state_pool_geometry=ssm_state_pool_geometry,
     )
 
 
@@ -818,6 +840,7 @@ def resolve_mamba_state_layout(
         num_reserved_index_slots=num_reserved_index_slots,
         conv_state_layout=conv_state_layout,
         is_disagg=is_disagg,
+        ssm_state_pool_geometry=spec.ssm_state_pool_geometry,
     )
 
 
@@ -832,7 +855,13 @@ def _resolve_base_geometry_from_params(
     from tensorrt_llm._torch.recurrent_state_spec import _mamba_base_planes
 
     conv, ssm = _mamba_base_planes(params, conv_state_layout)
-    return _resolve_base_geometry_from_planes(conv, ssm, mapping, is_disagg=is_disagg)
+    return _resolve_base_geometry_from_planes(
+        conv,
+        ssm,
+        mapping,
+        is_disagg=is_disagg,
+        ssm_state_pool_geometry=params.ssm_state_pool_geometry,
+    )
 
 
 def _get_local_mamba_cache_layout(
@@ -861,6 +890,7 @@ def _get_local_mamba_cache_layout(
             model_config.pretrained_config,
             spec_config=spec_config,
             quant_config=model_config.quant_config,
+            ssm_state_pool_geometry=getattr(model_config, "ssm_state_pool_geometry", None),
         )
     mamba_layer_mask, full_attention_layer_mask = params.get_layer_masks(
         is_draft=is_draft,

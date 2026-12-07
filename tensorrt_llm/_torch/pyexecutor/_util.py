@@ -5154,12 +5154,14 @@ def _create_kv_cache_manager(
         else:
             mamba_params = (extract_mamba_kv_cache_params(
                 _model_config, spec_config=spec_config) if isinstance(
-                    _model_config, ModelConfig) else
-                            extract_mamba_kv_cache_params(
-                                config,
-                                spec_config=spec_config,
-                                quant_config=quant_config,
-                            ))
+                    _model_config,
+                    ModelConfig) else extract_mamba_kv_cache_params(
+                        config,
+                        spec_config=spec_config,
+                        quant_config=quant_config,
+                        ssm_state_pool_geometry=getattr(
+                            _model_config, "ssm_state_pool_geometry", None),
+                    ))
             mamba_layer_mask, full_attention_layer_mask = (
                 _get_mamba_cache_layer_masks(
                     mamba_params,
