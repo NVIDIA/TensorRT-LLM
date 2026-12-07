@@ -947,7 +947,7 @@ class ModelEngine:
         if model_config is not None:
             for layer_ref in model_config.extra_attrs.get("kda_layers", {}).values():
                 layer = layer_ref()
-                if layer is not None:
+                if layer is not None and hasattr(layer, "validate_breakable_cuda_graph"):
                     layer.validate_breakable_cuda_graph()
 
         if keeps_text_prefill_body(self.model, self.llm_args.disable_mm_encoder):
