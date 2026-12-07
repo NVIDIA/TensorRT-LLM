@@ -174,7 +174,8 @@ def test_a_request_queued_before_the_proposal_takes_the_ordinary_count() -> None
 
     assert (requests, count) == ([request], 1)
     assert operations == [("ready",), ("fetch",), ("count", 1)]
-    assert leader.epoch == 1
+    # No notice went out, so the epoch the next notice carries stays.
+    assert leader.epoch == 0
     # A follower takes the count the leader broadcast and never waits for a notice.
     receive = Mock()
     follower = IdleRequestNotification(Mock(), receive, 10)
@@ -1284,6 +1285,26 @@ def test_unsupported_progress_modes_are_rejected_without_disabling_them(field, v
     assert getattr(executor, field) is value
 
 
+@pytest.mark.parametrize("attention_dp", [False, True])
+def test_a_benchmark_schedule_without_attention_dp_keeps_the_existing_wait(attention_dp) -> None:
+    """A staged benchmark schedule without attention DP keeps the existing wait.
+
+    There one rank can reach the idle fetch first (a rank that retires a timed-out request
+    alone), so the ranks would not enter the idle vote together. With attention DP the vote
+    already covers every rank. Fail-before: the mode was admitted.
+    """
+    executor = _ordinary_executor()
+    executor._benchmark_sweep = True
+    executor.is_benchmark_disagg = True
+    executor.enable_attention_dp = attention_dp
+
+    if attention_dp:
+        _validate_progress_modes(executor)
+    else:
+        with pytest.raises(ValueError, match="benchmark request schedule"):
+            _validate_progress_modes(executor)
+
+
 @pytest.mark.parametrize("clean", [False, True])
 def test_worker_owns_transport_and_never_frees_communicator_on_failure(monkeypatch, clean) -> None:
     import zmq
@@ -1898,8 +1919,14 @@ def test_leader_sends_socket_notices_then_one_node_wake(monkeypatch) -> None:
 
     monkeypatch.setattr(ipc, "ZeroMqQueue", Queue)
     node_tier, remote = runtime.WakeTier.NODE, runtime.WakeTier.REMOTE
+    # The leader gathers the remote followers' addresses for its route screen, then the
+    # endpoints; the screen's verdict is broadcast.
     comm = SimpleNamespace(
-        gather=Mock(return_value=[None, None, ("tcp://192.0.2.2:1234", b"key")]), Free=Mock()
+        gather=Mock(
+            side_effect=[[None, None, "192.0.2.2"], [None, None, ("tcp://192.0.2.2:1234", b"key")]]
+        ),
+        bcast=lambda value, root=0: value,
+        Free=Mock(),
     )
     executor = SimpleNamespace(
         dist=SimpleNamespace(rank=0),
@@ -1959,6 +1986,71 @@ def test_node_follower_checks_each_notice_epoch() -> None:
         notification = executor.request_broadcaster.idle_notification
         with pytest.raises(ValueError, match="Out-of-order"):
             notification.count(1, [], Mock(side_effect=[-1]), None)
+
+
+class _SharedNodeWord(_FakeNodeGroup):
+    """One same-node word that the leader publishes and its follower waits on. A follower
+    sleeps until the word differs from the last value it read, so an unchanged word here
+    is a follower that stays parked."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.value = 0
+
+    def publish(self, value: int) -> None:
+        self.value = value
+
+    def wait(self, last: int) -> int:
+        if self.value == last:
+            raise TimeoutError("the same-node word did not change: the follower stays parked")
+        return self.value
+
+
+def test_equal_notices_with_ordinary_counts_between_still_wake_node_followers() -> None:
+    """A notice, 255 ordinary counts, then a notice with the same count.
+
+    The same-node word keeps the epoch modulo 256, so the second notice's word differs from
+    the first only if the epoch advances once per notice. Fail-before: it advanced on every
+    count, the second notice repeated the first word, and same-node followers stayed parked.
+    """
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+
+    word = _SharedNodeWord()
+    tiers = [runtime.WakeTier.REMOTE, runtime.WakeTier.NODE]
+
+    def executor(rank: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            dist=SimpleNamespace(rank=rank),
+            request_broadcaster=SimpleNamespace(idle_notification=None),
+            _event_loop_completed=False,
+        )
+
+    lead, follow = executor(0), executor(1)
+    leader_comm = SimpleNamespace(gather=Mock(return_value=[None, None]), Free=Mock())
+    follower_comm = SimpleNamespace(gather=Mock(return_value=None), Free=Mock())
+    request = object()
+
+    with (
+        IdleNotificationRuntime(leader_comm, None, tiers, word).worker(lead),
+        IdleNotificationRuntime(follower_comm, None, tiers, word).worker(follow),
+    ):
+        leader = lead.request_broadcaster.idle_notification
+        follower = follow.request_broadcaster.idle_notification
+
+        def notice() -> None:
+            # The leader proposes the wait, fetches one request and publishes its notice;
+            # the follower takes the same broadcast and reads the notice from the word.
+            assert leader.count(0, [], lambda count: count, lambda: [request]) == ([request], 1)
+            assert follower.count(1, [], Mock(side_effect=[-1]), None) == ([], 1)
+
+        notice()
+        for _ in range(runtime._NODE_NOTICE_EPOCHS - 1):
+            # An ordinary count: the leader holds a request, so no rank waits for a notice.
+            assert leader.count(0, [request], lambda count: count, None) == ([request], 1)
+            assert follower.count(1, [], Mock(return_value=1), None) == ([], 1)
+        notice()
+
+    assert leader.epoch == follower.epoch == 2
 
 
 def test_leader_rejects_tiers_that_disagree_with_endpoints() -> None:
@@ -2601,6 +2693,47 @@ def test_last_notice_reaches_a_same_node_follower_after_the_leader_closes(
     assert world.kinds == [setup + ["bcast"]] * len(tiers)
 
 
+def test_zeromq_queue_screens_the_leaders_route_before_any_queue_opens(monkeypatch) -> None:
+    """ZeroMqQueue's leader dials each remote follower by the main table, so the fallback
+    screens that route as the TCP path does. A refused route leaves every rank on the
+    existing wait before any queue opens. Fail-before: the leader dialled it unscreened."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm.executor import ipc
+    from tensorrt_llm.logger import logger
+
+    monkeypatch.setattr(ipc, "ZeroMqQueue", Mock(side_effect=AssertionError("ZeroMqQueue used")))
+    info = Mock()
+    monkeypatch.setattr(logger, "info", info)
+    screened = []
+
+    def egress(peer, local=None, allow_frontend=False, *args, **kwargs):
+        screened.append((peer, local, allow_frontend))
+        return "default-route on front0" if peer == "127.0.0.3" else None
+
+    monkeypatch.setattr(runtime.remote_wake, "refused_egress", egress)
+    world = _ThreadWorld(3)
+    tiers = [runtime.WakeTier.REMOTE] * 3
+    addresses = [None, "127.0.0.2", "127.0.0.3"]
+
+    def run(rank):
+        _RANK.value = rank
+        executor = _remote_executor(rank)
+        # ZeroMqQueue alone (TLLM_MPI_IDLE_NOTIFICATION_REMOTE=zmq): no TCP setup screens first.
+        worker = IdleNotificationRuntime(world.comm(rank), addresses[rank], tiers, None, remote=())
+        with worker.worker(executor):
+            installed = executor.request_broadcaster.idle_notification
+        return worker.remote_transport, installed, executor._idle_notification_runtime
+
+    assert _run_ranks(3, run) == [(None, None, None)] * 3
+    assert screened == [("127.0.0.2", None, False), ("127.0.0.3", None, False)]
+    line = (
+        "MPI idle notification inactive (auto): remote follower 2 has no socket path for "
+        "ZeroMqQueue (the leader's path to it is a never path: default-route on front0); "
+        "keeping existing wait"
+    )
+    assert [call.args[0] for call in info.call_args_list].count(line) == 3
+
+
 @pytest.mark.parametrize("failure", ["listen", "connect"])
 def test_one_remote_setup_failure_keeps_zeromq_queue_on_every_rank(monkeypatch, failure) -> None:
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
@@ -2734,7 +2867,11 @@ def test_remote_zmq_selection_keeps_zeromq_queue(monkeypatch) -> None:
     from tensorrt_llm.executor import ipc
 
     monkeypatch.setattr(ipc, "ZeroMqQueue", Queue)
-    comm = SimpleNamespace(gather=Mock(return_value=[None, endpoint]), Free=Mock())
+    comm = SimpleNamespace(
+        gather=Mock(side_effect=[[None, "192.0.2.2"], [None, endpoint]]),
+        bcast=lambda value, root=0: value,
+        Free=Mock(),
+    )
     worker = IdleNotificationRuntime(comm, None, [runtime.WakeTier.REMOTE] * 2, None, remote=())
     executor = _remote_executor(0)
     with worker.worker(executor):
