@@ -31,6 +31,9 @@ from .conftest import (get_sm_version, llm_models_root, skip_post_blackwell,
 _MEM_FRACTION_50 = 0.5
 _MEM_FRACTION_80 = 0.8
 _MEM_FRACTION_95 = 0.95
+# DeepSeek-V3-Lite BF16 weights take 52 GiB. At the default KV cache fraction
+# (0.9), an 80 GB GPU has no memory left for the cuBLAS handles created later.
+_DEEPSEEK_V3_LITE_BF16_KV_FRACTION = 0.75
 
 _MINIMAX_M3_EVAL_CONFIG = {
     # This is required for minimax M3.
@@ -810,6 +813,7 @@ def test_ptp_quickstart_advanced_mtp(llm_root, llm_venv, model_name,
         "1",  # test 1 MTP module
         "--spec_decode_algo",
         "MTP",
+        f"--kv_cache_fraction={_DEEPSEEK_V3_LITE_BF16_KV_FRACTION}",
         "--model_dir",
         f"{llm_models_root()}/{model_path}",
     ])
@@ -829,6 +833,7 @@ def test_ptp_quickstart_advanced_mtp_eagle(llm_root, llm_venv, model_name,
         "3",
         "--spec_decode_algo",
         "MTP",
+        f"--kv_cache_fraction={_DEEPSEEK_V3_LITE_BF16_KV_FRACTION}",
         "--model_dir",
         f"{llm_models_root()}/{model_path}",
     ])
