@@ -88,10 +88,10 @@ class ResponseChannel:
             if self._closed:
                 return
             for req_id, resp, result_wait_queue in routed:
-                if req_id in self.responses.keys():
-                    self.responses[req_id].append(resp)
-                else:
-                    self.responses.update({req_id: [resp]})
+                # A sequence group's responses all carry its parent's id; one
+                # bucket keeps them in delivery order, ahead of its error.
+                key = resp.request_id if type(resp) is LlmResponse else req_id
+                self.responses.setdefault(key, []).append(resp)
                 if type(resp) is LlmResponse and result_wait_queue is not None:
                     result_wait_queue.put_response.remote(resp.client_id, resp)
             self.response_cv.notify_all()

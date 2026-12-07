@@ -86,6 +86,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
 )
 from tensorrt_llm.bindings.executor import KvCacheRetentionConfig, RequestType
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
+from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
 from tensorrt_llm.llmapi import DisaggScheduleStyle
 from tensorrt_llm.llmapi.llm_args import (
     EncodeCudaGraphConfig,
@@ -1074,6 +1075,73 @@ def test_failed_sequence_group_gets_one_error_response(
     assert responses == [(1, 1, True, "over budget")]
     assert executor.active_requests == []
     assert [call.args[0] for call in executor._terminate_request.call_args_list] == failed
+
+
+def test_sequence_group_drains_in_publication_order() -> None:
+    """A child's error published after the group's tokens drains after them."""
+    group = SequenceGroupState()
+
+    def sequence(request_id: int, parent_id: int | None) -> types.SimpleNamespace:
+        return types.SimpleNamespace(
+            py_request_id=request_id,
+            is_child=parent_id is not None,
+            parent_request_id=parent_id,
+            py_client_id=7,
+            context_remaining_length=0,
+            py_sequence_group=group,
+            py_decoding_iter=1,
+            py_batch_idx=None,
+        )
+
+    def token(request: types.SimpleNamespace, **_: object) -> LlmResponse:
+        # As LlmRequest.create_response: a child answers under its parent's id.
+        return LlmResponse(
+            request_id=request.parent_request_id if request.is_child else request.py_request_id,
+            result=types.SimpleNamespace(is_final=False, sequence=request.py_request_id),
+            client_id=request.py_client_id,
+        )
+
+    parent, child = sequence(1, None), sequence(10, 1)
+    channel = ResponseChannel()
+    executor = MagicMock(
+        enable_attention_dp=False,
+        kv_connector_manager=None,
+        _fatal_error=None,
+        active_requests=[parent, child],
+        _pending_transfer_responses=[],
+        _pending_response_terminations=[],
+    )
+    executor._transfer_owns_request_blocks.return_value = False
+    executor._held_transfer_failures.return_value = {}
+    executor._enqueue_responses.side_effect = channel.publish
+
+    with patch("tensorrt_llm._torch.pyexecutor.py_executor.prepare_response", side_effect=token):
+        PyExecutor._handle_first_token_response(
+            executor, types.SimpleNamespace(generation_requests=[parent, child])
+        )
+    PyExecutor._handle_errors(executor, "bad grammar", requests=[child], charge_budget=False)
+    drained = channel.await_any(0, is_shutdown=lambda: False)
+
+    assert [(r.request_id, r.error_msg, getattr(r.result, "sequence", None)) for r in drained] == [
+        (1, None, 1),
+        (1, None, 10),
+        (1, "bad grammar", None),
+    ]
+
+    # The single-process worker ends the shared result on the error; every
+    # token before it still finds the result.
+    delivered = []
+    worker = types.SimpleNamespace(
+        result_queue=None,
+        _results={7: types.SimpleNamespace(queue=types.SimpleNamespace(put=delivered.append))},
+        _refused_client_ids=set(),
+    )
+    worker.return_queue = types.MethodType(BaseWorker.return_queue, worker)
+    worker._pop_result = worker._results.pop
+    with patch("tensorrt_llm.executor.base_worker._maybe_wrap_response", lambda _, r: r):
+        AwaitResponseHelper.handle_for_worker(types.SimpleNamespace(worker=worker), drained)
+    assert delivered == drained
+    assert worker._results == {}
 
 
 @pytest.mark.parametrize("replicas", [None, 1, 2])
