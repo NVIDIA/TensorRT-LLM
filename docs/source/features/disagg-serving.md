@@ -730,6 +730,8 @@ TRT-LLM uses some environment variables to control the behavior of disaggregated
 
 * `TRTLLM_SHM_POSTPROC_RELAY_CAPACITY_MB`: Size in MiB of the POSIX `/dev/shm` ring when `TRTLLM_SHM_POSTPROC_RELAY=1` is enabled. Defaults to `64` (valid integer range `1`–`2048`).
 
+* `TRTLLM_CSA2_PEER_OFFLOAD_V2`: Opt-in (default `0`) 4-slot consumer-ack async 1-way NVLink P2P channel for TP=2 attention-DP CSA2 indexer prefill offload (built on `PeerBuffers` over CUDA IPC or unicast MNNVL). When enabled (`1`), imbalanced TP=2 context steps offload heavy ratio-2 indexer groups to the lighter rank with cache-line-isolated ready/ack slots, hardware `%globaltimer` bounded waits (default 5000 ms, never unbounded spin), and unanimous NCCL `allgather` fallback when slots are exceeded or either rank reports a fault. Pre-allocates before KV cache sizing (covering unified target + embedded DSpark draft KV budgets) and accounts for unallocated buffers in `runtime_workspace_fixed_bytes` and `torch_mem_safety_margin`. Optional overrides when enabled: `TRTLLM_CSA2_PEER_OFFLOAD_MIN_GAP_US` (default `500`), `TRTLLM_CSA2_PEER_OFFLOAD_PAY_MB` (default `160`), `TRTLLM_CSA2_PEER_OFFLOAD_RES_MB` (default `64`), `TRTLLM_CSA2_PEER_OFFLOAD_TIMEOUT_MS` (default `5000`), and `TRTLLM_CSA2_PEER_OFFLOAD_OWN_FIRST` (default `1`).
+
 There are some other useful environment variables that may help when encountering failures or performance issues.
 
 * `NCCL_GRAPH_MIXING_SUPPORT`: Controls NCCL support for overlapping CUDA-graph-captured NCCL
