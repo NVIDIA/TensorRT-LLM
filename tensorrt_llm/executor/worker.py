@@ -50,6 +50,9 @@ from .mpi_session import set_mpi_session_cpp
 from .request import (CancellingRequest, GenerationRequest, StartProfileRequest,
                       StopProfileRequest)
 from .rpc_worker_mixin import RpcWorkerMixin
+from .shm_postproc_relay import (ShmPostprocRelay,
+                                 get_shm_postproc_relay_capacity_mb,
+                                 is_shm_postproc_relay_enabled)
 from .utils import (ErrorResponse, IntraProcessQueue, PostprocWorkerConfig,
                     RequestError, RequestRejectedError, SupervisedWorkerConfig,
                     WorkerCommIpcAddrs, _check_collective_rpc_guard)
@@ -782,6 +785,9 @@ def worker_main(
         profile_ack_queue.put((kind, err, request_id))
 
     worker_init_status_queue = request_queue = None
+    shm_relay: Optional[ShmPostprocRelay] = None
+    postproc_worker_pool: Optional[ProcessPoolExecutor] = None
+    proxy_result_addrs: Optional[List[tuple[str, Optional[bytes]]]] = None
     if is_leader:
         # Only set the log level for the leader process, the other processes will
         # inherit the log level from "TLLM_LOG_LEVEL" environment variable
@@ -806,14 +812,32 @@ def worker_main(
             name="worker_resource_governor_queue"
         ) if worker_queues.resource_governor_queue_addr else None
         if postproc_worker_config.enabled:
-            # IPC queues for sending inputs to the postprocess parallel
-            # processes, each one is a PAIR zmq socket
-            result_queues = [
-                FusedIpcQueue(is_server=True,
-                              fuse_message=False,
-                              name=f"postprocess_{i}_feedin_queue")
-                for i in range(postproc_worker_config.num_postprocess_workers)
-            ]
+            proxy_result_addrs = (multi_frontend_addrs
+                                  if multi_frontend_addrs is not None else
+                                  [worker_queues.result_queue_addr])
+            if is_shm_postproc_relay_enabled():
+                try:
+                    shm_relay = ShmPostprocRelay(
+                        postproc_worker_config.num_postprocess_workers,
+                        get_shm_postproc_relay_capacity_mb(),
+                        proxy_result_addrs=proxy_result_addrs,
+                    )
+                    result_queues = shm_relay.proxy_queues
+                    logger.info(
+                        f"Opt-in POSIX SHM postproc relay active (shm={shm_relay.shm_name})"
+                    )
+                except Exception as relay_err:
+                    logger.warning(
+                        f"SHM postproc relay init failed ({relay_err}); falling back to FusedIpcQueue"
+                    )
+                    shm_relay = None
+            if result_queues is None:
+                result_queues = [
+                    FusedIpcQueue(is_server=True,
+                                  fuse_message=False,
+                                  name=f"postprocess_{i}_feedin_queue") for i in
+                    range(postproc_worker_config.num_postprocess_workers)
+                ]
         elif multi_frontend_addrs is not None:
             # One PUSH lane per frontend (see base_worker._send_rsp).
             frontend_result_queues = [
@@ -876,6 +900,34 @@ def worker_main(
                                                       None)
                                     if callable(abandon):
                                         abandon()
+
+    def stop_local_postproc_workers(*, shutdown_pool: bool = False) -> None:
+        nonlocal shm_relay
+        failed_wids = []
+        for wid, q in enumerate(result_queues or ()):
+            try:
+                ok = shm_relay.send_quit(wid) if shm_relay is not None else (
+                    q.put(None) is None)
+                if not ok:
+                    failed_wids.append(wid)
+            except Exception:
+                failed_wids.append(wid)
+        if shm_relay is not None:
+            shm_relay.close()
+            shm_relay = None
+        if postproc_worker_pool is not None and (failed_wids or shutdown_pool):
+            if failed_wids:
+                logger.warning(
+                    f"Failed quit delivery to PostprocWorker(s) {failed_wids}; "
+                    "terminating pool processes.")
+            for p in list((getattr(postproc_worker_pool, "_processes", None)
+                           or {}).values()):
+                try:
+                    p.terminate()
+                except OSError:
+                    pass
+            if shutdown_pool:
+                postproc_worker_pool.shutdown(wait=False, cancel_futures=True)
 
     def notify_proxy_threads_to_quit(raise_on_failure: bool = True) -> None:
         nonlocal notified_proxy_threads, worker_publisher_stopped, all_result_lanes_failed
@@ -988,19 +1040,13 @@ def worker_main(
                 q.put(None)
         else:
             assert result_queues is not None
-            for q in result_queues:
-                q.put(None)
+            stop_local_postproc_workers()
 
     postprocess_worker_futures = []
     if is_leader and postproc_worker_config.enabled:
         logger_debug(f"initiate postprocess workers...", "yellow")
 
-        # Each postproc worker pushes to every frontend result lane (a
-        # single lane in single-frontend mode).
-        proxy_result_addrs = (multi_frontend_addrs
-                              if multi_frontend_addrs is not None else
-                              [worker_queues.result_queue_addr])
-
+        assert proxy_result_addrs is not None
         assert result_queues is not None
         # A reused worker process may still hold cyclic garbage from the LLM it
         # hosted before, including CUDA objects. Collect it here: a forked
@@ -1128,6 +1174,7 @@ def worker_main(
             if not delivered:
                 logger.error("Failed to deliver error message to proxy")
         finally:
+            stop_local_postproc_workers(shutdown_pool=True)
             close_supervised_queues(publisher_stopped=True)
         return
 
@@ -1319,6 +1366,9 @@ def worker_main(
         resp_thread = getattr(worker, "await_response_thread", None)
         publisher_stopped = worker_publisher_stopped or (
             resp_thread is None or not resp_thread.is_alive())
+        if is_leader and shm_relay is not None:
+            shm_relay.close()
+            shm_relay = None
         close_supervised_queues(publisher_stopped=publisher_stopped)
         if is_leader and response_shm_token is not None:
             if publisher_stopped:
