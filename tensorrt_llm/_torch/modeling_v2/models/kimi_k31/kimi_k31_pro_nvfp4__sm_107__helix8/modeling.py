@@ -4311,7 +4311,7 @@ class ModelingV2KimiK31ProNvfp4Sm107Helix8(
         frozen, model_config._frozen = model_config._frozen, False
         model_config.pretrained_config = cfg
         model_config._frozen = frozen
-        # The cache manager the executor builds later reads these (extra_init_kwargs).
+        # The cache manager the executor builds later reads these in __init__.
         bind_kv_cache_args(text, **_CACHE_ARGS[core.role])
         self.spec_config = text.spec_config
         self.draft_config = draft_config_for(text)

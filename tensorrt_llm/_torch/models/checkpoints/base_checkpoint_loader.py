@@ -71,6 +71,10 @@ class BaseCheckpointLoader(ABC):
                                                mapping=mapping,
                                                **kwargs)
 
+    def is_weights_preloaded(self) -> bool:
+        """Whether the last load populated the target model directly."""
+        return False
+
     def build_checkpoint_catalog(self, checkpoint_dir: str,
                                  **kwargs) -> CheckpointCatalog | None:
         """Return source metadata for shadow planning when available."""

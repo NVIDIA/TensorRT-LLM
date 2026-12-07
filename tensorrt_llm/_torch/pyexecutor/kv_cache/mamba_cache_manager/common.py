@@ -188,7 +188,8 @@ def _get_num_cuda_graph_padding_dummy_slots(
     reachable at every batch size, including the zero-length acceptance-rate
     fallback. ``compute_dynamic_draft_len_mapping`` is created
     later and covers only configured CUDA-graph batch sizes, so it cannot size
-    this persistent ID set.
+    this persistent ID set. DSpark confidence scheduling doubles the count: a
+    ragged graph is padded with a second dummy per draft length.
     """
     if spec_config is None:
         return 1
@@ -226,7 +227,9 @@ def _get_num_cuda_graph_padding_dummy_slots(
         getattr(spec_config, "acceptance_rate_threshold", 0) or 0
     ) > 0:
         runtime_draft_lengths.add(0)
-    return len(runtime_draft_lengths)
+    # The second dummy of a ragged graph verifies a window one token longer.
+    variants = 2 if getattr(spec_config, "enable_confidence_scheduling", False) else 1
+    return variants * len(runtime_draft_lengths)
 
 
 class MambaRole:
@@ -543,6 +546,7 @@ def _get_local_mamba_cache_layout(
         model_config.pretrained_config,
         spec_config=spec_config,
         quant_config=model_config.quant_config,
+        ssm_state_pool_geometry=getattr(model_config, "ssm_state_pool_geometry", None),
     )
     mamba_layer_mask, full_attention_layer_mask = params.get_layer_masks(
         is_draft=is_draft,

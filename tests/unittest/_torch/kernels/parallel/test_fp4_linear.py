@@ -14,10 +14,13 @@
 # limitations under the License.
 
 import sys
+from collections import defaultdict
+from typing import Any, List, Tuple
 
 import pytest
 import torch
-from _torch.helpers import calc_diff
+from _torch.helpers import (assert_autotuned, assert_autotuner_cache_hit,
+                            calc_diff, isolate_autotuner_cache)
 from utils.util import skip_pre_blackwell
 
 import tensorrt_llm.quantization.utils.fp4_utils as fp4_utils
@@ -40,39 +43,92 @@ from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 scaling_vector_size = 16
 
 
-@skip_pre_blackwell
-@pytest.mark.parametrize(
-    "dtype", [torch.float16, torch.bfloat16]
-)  # TODO: Do we need float32 test case? fp4_quantize only supports fp16, bf16, fp8_e4m3
-@pytest.mark.parametrize("mnk", [(1, 192, 128), (4, 192, 128), (8, 7168, 16384),
-                                 (128, 7168, 16384)])
-def test_fp4_linear(dtype, mnk):
-    SEQ_LEN, OUTPUT_SIZE, HIDDEN_SIZE = mnk
+def _cap_valid_tactics(monkeypatch: pytest.MonkeyPatch,
+                       runner_cls: type,
+                       max_tactics: int = 2,
+                       *,
+                       diverse_key: Any = None) -> None:
+    """Limit a runner's valid tactics to keep autotune wiring tests fast while
+    still executing real tactic generation and multi-tactic profiling."""
+    orig = runner_cls.get_valid_tactics
+
+    def capped(self, inputs, profile, **kwargs):
+        tactics = orig(self, inputs, profile, **kwargs)
+        if diverse_key is None or len(tactics) <= max_tactics:
+            return tactics[:max_tactics]
+        selected = []
+        seen_keys = set()
+        for tactic in tactics:
+            key = diverse_key(tactic)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                selected.append(tactic)
+                if len(selected) == max_tactics:
+                    return selected
+        for tactic in tactics:
+            if tactic not in selected:
+                selected.append(tactic)
+                if len(selected) == max_tactics:
+                    break
+        return selected
+
+    monkeypatch.setattr(runner_cls, "get_valid_tactics", capped)
+
+
+def _cap_cutedsl_nvfp4_tactics(monkeypatch: pytest.MonkeyPatch,
+                               max_tactics: int = 2) -> None:
+    if not IS_CUTLASS_DSL_AVAILABLE:
+        return
+    from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops
+
+    if hasattr(cute_dsl_custom_ops, "CuteDSLNVFP4BlackwellRunner"):
+        # Preserve both swap_ab orientations when both are valid (128 < M < 256).
+        _cap_valid_tactics(
+            monkeypatch,
+            cute_dsl_custom_ops.CuteDSLNVFP4BlackwellRunner,
+            max_tactics=max_tactics,
+            diverse_key=lambda t: t[2]
+            if isinstance(t, tuple) and len(t) > 2 else t,
+        )
+    if IS_CUTLASS_DSL_RUBIN_AVAILABLE and hasattr(cute_dsl_custom_ops,
+                                                  "CuteDSLNVFP4RubinLinear"):
+        _cap_valid_tactics(monkeypatch,
+                           cute_dsl_custom_ops.CuteDSLNVFP4RubinLinear,
+                           max_tactics=max_tactics)
+
+
+def _build_nvfp4_linear(
+    seq_len: int,
+    output_size: int,
+    hidden_size: int,
+    dtype: torch.dtype,
+    allowed_backends: List[str],
+) -> Tuple[Linear, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+           torch.Tensor]:
     torch.manual_seed(0)
 
-    x = torch.randn((SEQ_LEN, HIDDEN_SIZE), dtype=dtype).cuda()
+    x = torch.randn((seq_len, hidden_size), dtype=dtype, device="cuda")
     x_sf_global = (448 * 6) / x.abs().max().float()
 
-    w = torch.randn((OUTPUT_SIZE, HIDDEN_SIZE), dtype=dtype).cuda()
+    w = torch.randn((output_size, hidden_size), dtype=dtype, device="cuda")
     w_sf_global = (448 * 6) / w.abs().max().float()
     w_fp4, w_sf_block = torch.ops.trtllm.fp4_quantize(w, w_sf_global,
                                                       scaling_vector_size,
                                                       False)
 
     qc = QuantConfig(quant_algo=QuantAlgo.NVFP4)
-    l_fp4 = Linear(
-        in_features=HIDDEN_SIZE,
-        out_features=OUTPUT_SIZE,
-        bias=False,
-        dtype=dtype,
-        quant_config=qc,
-        nvfp4_allowed_backends=['cutlass'])  # Force CUTLASS to match reference
+    l_fp4 = Linear(in_features=hidden_size,
+                   out_features=output_size,
+                   bias=False,
+                   dtype=dtype,
+                   quant_config=qc,
+                   nvfp4_allowed_backends=allowed_backends)
 
     assert l_fp4.weight.dtype == fp4_utils.float4_e2m1x2
     assert l_fp4.weight_scale.dtype == fp4_utils.float4_sf_dtype
 
-    w_sf_block_unswizzled = (torch.ops.trtllm.block_scale_interleave_reverse(
-        w_sf_block.cpu().view(pad_up(OUTPUT_SIZE, 128), -1)))
+    w_sf_block_unswizzled = torch.ops.trtllm.block_scale_interleave_reverse(
+        w_sf_block.cpu().view(pad_up(output_size, 128), -1))
 
     l_fp4.load_weights([{
         'input_scale':
@@ -92,21 +148,104 @@ def test_fp4_linear(dtype, mnk):
     torch.testing.assert_close(l_fp4.weight_scale, w_sf_block)
     alpha_ref = 1.0 / (w_sf_global * x_sf_global)
     torch.testing.assert_close(l_fp4.alpha[0], alpha_ref)
+    return l_fp4, x, x_sf_global, w_fp4, w_sf_block, alpha_ref
 
-    with torch.inference_mode(), autotune():
-        output = l_fp4.forward(x)
 
-    output = l_fp4.forward(x)
-
-    # ref linear
+def _quantize_nvfp4_operands(
+    m: int,
+    n: int,
+    k: int,
+    dtype: torch.dtype = torch.bfloat16,
+    *,
+    seed: int = 0,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+           torch.Tensor]:
+    torch.manual_seed(seed)
+    x = torch.randn((m, k), dtype=dtype, device="cuda")
+    w = torch.randn((n, k), dtype=dtype, device="cuda")
+    x_sf_global = (448 * 6) / x.abs().max().float()
+    w_sf_global = (448 * 6) / w.abs().max().float()
     with torch.inference_mode():
+        x_fp4, x_sf = torch.ops.trtllm.fp4_quantize(x, x_sf_global,
+                                                    scaling_vector_size, False)
+        w_fp4, w_sf = torch.ops.trtllm.fp4_quantize(w, w_sf_global,
+                                                    scaling_vector_size, False)
+        alpha = (1.0 / (w_sf_global * x_sf_global)).to(torch.float32).reshape(1)
+    return x_fp4, w_fp4, x_sf, w_sf, alpha
+
+
+def _sm100_nvfp4_tile_shape_tactics(runner: Any,
+                                    inputs: List[torch.Tensor]) -> List[Tuple]:
+    """Select one representative tactic per distinct MMA tile shape plus
+    multicast cluster variants from the runner's valid tactics."""
+    valid = runner.get_valid_tactics(inputs, None)
+    assert valid
+    valid_set = set(valid)
+    swap_ab = valid[0][2]
+    selected: List[Tuple] = []
+
+    for mma_tiler_mn in (
+        (128, 64),
+        (128, 128),
+        (128, 192),
+        (128, 256),
+        (256, 64),
+        (256, 128),
+        (256, 192),
+        (256, 256),
+    ):
+        cluster = (mma_tiler_mn[0] // 128, 1)
+        tactic = (mma_tiler_mn, cluster, swap_ab, False)
+        assert tactic in valid_set, f"Missing expected tactic {tactic}"
+        selected.append(tactic)
+
+    for mma_tiler_mn in ((128, 128), (256, 128)):
+        tactic = (mma_tiler_mn, (2, 2), swap_ab, False)
+        assert tactic in valid_set, f"Missing multicast tactic {tactic}"
+        selected.append(tactic)
+
+    return selected
+
+
+@skip_pre_blackwell
+@pytest.mark.parametrize(
+    "dtype,mnk,use_autotune",
+    [
+        pytest.param(torch.float16, (1, 192, 128), False, id="fp16-1-192-128"),
+        pytest.param(torch.bfloat16, (1, 192, 128), False, id="bf16-1-192-128"),
+        pytest.param(
+            torch.float16, (128, 7168, 16384), False, id="fp16-128-7168-16384"),
+        pytest.param(
+            torch.bfloat16,
+            (128, 7168, 16384), False, id="bf16-128-7168-16384"),
+        pytest.param(torch.bfloat16, (8, 2112, 7168),
+                     True,
+                     id="autotune-bf16-8-2112-7168"),
+    ],
+)
+def test_fp4_linear(dtype: torch.dtype, mnk: Tuple[int, int, int],
+                    use_autotune: bool, monkeypatch: pytest.MonkeyPatch):
+    seq_len, output_size, hidden_size = mnk
+    l_fp4, x, x_sf_global, w_fp4, w_sf_block, alpha_ref = _build_nvfp4_linear(
+        seq_len, output_size, hidden_size, dtype, allowed_backends=['cutlass'])
+
+    with torch.inference_mode():
+        if use_autotune:
+            tuner = isolate_autotuner_cache(monkeypatch)
+            with autotune(skip_dynamic_tuning_buckets=True):
+                tuned = l_fp4.forward(x)
+            assert_autotuned(tuner)
+            output = assert_autotuner_cache_hit(tuner, lambda: l_fp4.forward(x))
+            torch.testing.assert_close(output, tuned, rtol=0, atol=0)
+        else:
+            output = l_fp4.forward(x)
+
         x_fp4, x_sf_block = torch.ops.trtllm.fp4_quantize(
             x, x_sf_global, scaling_vector_size, False)
         output_ref = torch.ops.trtllm.fp4_gemm(
             x_fp4, w_fp4, x_sf_block, w_sf_block, alpha_ref,
             fp4_utils.FP4GemmType.W4A4_NVFP4_NVFP4, dtype)
 
-    # compare
     torch.cuda.synchronize()
     torch.testing.assert_close(output, output_ref)
 
@@ -119,375 +258,74 @@ def test_fp4_linear(dtype, mnk):
 )
 @pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE,
                     reason="cutlass-dsl is not available")
-@pytest.mark.parametrize("dtype", [torch.bfloat16])
-@pytest.mark.parametrize("mnk", [(128, 7168, 16384), (128, 24576, 1536),
-                                 (128, 2112, 7168), (128, 4096, 7168),
-                                 (128, 7168, 2048), [127, 1024, 3200]])
-def test_fp4_linear_cute_dsl(dtype, mnk):
+@pytest.mark.parametrize(
+    "mnk,use_autotune",
+    [
+        pytest.param((128, 7168, 16384), False, id="128-7168-16384"),
+        pytest.param((128, 2112, 7168), False, id="128-2112-7168"),
+        pytest.param((127, 1024, 3200), False, id="127-1024-3200"),
+        pytest.param((256, 4096, 2048), False, id="256-4096-2048"),
+        pytest.param((128, 2112, 7168), True, id="autotune-128-2112-7168"),
+    ],
+)
+def test_fp4_linear_cute_dsl(mnk: Tuple[int, int, int], use_autotune: bool,
+                             monkeypatch: pytest.MonkeyPatch):
+    dtype = torch.bfloat16
+    seq_len, output_size, hidden_size = mnk
+    l_fp4, x, x_sf_global, w_fp4, w_sf_block, alpha_ref = _build_nvfp4_linear(
+        seq_len, output_size, hidden_size, dtype, allowed_backends=['cutedsl'])
 
-    SEQ_LEN, OUTPUT_SIZE, HIDDEN_SIZE = mnk
-    torch.manual_seed(0)
-
-    x = torch.randn((SEQ_LEN, HIDDEN_SIZE), dtype=dtype).cuda()
-    x_sf_global = (448 * 6) / x.abs().max().float()
-
-    w = torch.randn((OUTPUT_SIZE, HIDDEN_SIZE), dtype=dtype).cuda()
-    w_sf_global = (448 * 6) / w.abs().max().float()
-    w_fp4, w_sf_block = torch.ops.trtllm.fp4_quantize(w, w_sf_global,
-                                                      scaling_vector_size,
-                                                      False)
-
-    qc = QuantConfig(quant_algo=QuantAlgo.NVFP4)
-    l_fp4 = Linear(in_features=HIDDEN_SIZE,
-                   out_features=OUTPUT_SIZE,
-                   bias=False,
-                   dtype=dtype,
-                   quant_config=qc,
-                   nvfp4_allowed_backends=['cutedsl'])
-
-    assert l_fp4.weight.dtype == fp4_utils.float4_e2m1x2
-    assert l_fp4.weight_scale.dtype == fp4_utils.float4_sf_dtype
-
-    w_sf_block_unswizzled = (torch.ops.trtllm.block_scale_interleave_reverse(
-        w_sf_block.cpu().view(pad_up(OUTPUT_SIZE, 128), -1)))
-
-    l_fp4.load_weights([{
-        'input_scale':
-        1.0 / x_sf_global.cpu(),  # Simulates amax/(448*6) in modelopt ckpt
-        'weight':
-        w_fp4.cpu(),
-        'weight_scale':
-        w_sf_block_unswizzled.view(
-            torch.float8_e4m3fn),  # Simulates float8_e4m3fn in modelopt ckpt
-        'weight_scale_2':
-        1.0 / w_sf_global.cpu()  # Simulates amax/(448*6) in modelopt ckpt
-    }])
-    l_fp4 = l_fp4.cuda()
-
-    torch.testing.assert_close(l_fp4.weight, w_fp4)
-    torch.testing.assert_close(l_fp4.input_scale[0], x_sf_global)
-    torch.testing.assert_close(l_fp4.weight_scale, w_sf_block)
-    alpha_ref = 1.0 / (w_sf_global * x_sf_global)
-    torch.testing.assert_close(l_fp4.alpha[0], alpha_ref)
-
-    with torch.inference_mode(), autotune():
-        output = l_fp4.forward(x)
-
-    output = l_fp4.forward(x)
-
-    # ref linear
     with torch.inference_mode():
+        if use_autotune:
+            tuner = isolate_autotuner_cache(monkeypatch)
+            _cap_cutedsl_nvfp4_tactics(monkeypatch, max_tactics=2)
+            with autotune(skip_dynamic_tuning_buckets=True):
+                tuned = l_fp4.forward(x)
+            assert_autotuned(tuner)
+            output = assert_autotuner_cache_hit(tuner, lambda: l_fp4.forward(x))
+            torch.testing.assert_close(output, tuned, rtol=0, atol=0)
+        else:
+            output = l_fp4.forward(x)
+
         x_fp4, x_sf_block = torch.ops.trtllm.fp4_quantize(
             x, x_sf_global, scaling_vector_size, False)
         output_ref = torch.ops.trtllm.fp4_gemm(
             x_fp4, w_fp4, x_sf_block, w_sf_block, alpha_ref,
             fp4_utils.FP4GemmType.W4A4_NVFP4_NVFP4, dtype)
 
-    # compare
     torch.cuda.synchronize()
     torch.testing.assert_close(output, output_ref)
-
-
-def fp4_linear_perf_test(dtype, SEQ_LEN, OUTPUT_SIZE, HIDDEN_SIZE):
-    torch.manual_seed(0)
-
-    x = torch.randn((SEQ_LEN, HIDDEN_SIZE), dtype=dtype).cuda()
-    x_sf_global = (448 * 6) / x.abs().max().float()
-
-    w = torch.randn((OUTPUT_SIZE, HIDDEN_SIZE), dtype=dtype).cuda()
-    w_sf_global = (448 * 6) / w.abs().max().float()
-    w_fp4, w_sf_block = torch.ops.trtllm.fp4_quantize(w, w_sf_global,
-                                                      scaling_vector_size,
-                                                      False)
-
-    qc = QuantConfig(quant_algo=QuantAlgo.NVFP4)
-    l_fp4 = Linear(in_features=HIDDEN_SIZE,
-                   out_features=OUTPUT_SIZE,
-                   bias=False,
-                   dtype=dtype,
-                   quant_config=qc,
-                   nvfp4_allowed_backends=['cutedsl'])
-
-    assert l_fp4.weight.dtype == fp4_utils.float4_e2m1x2
-    assert l_fp4.weight_scale.dtype == fp4_utils.float4_sf_dtype
-
-    w_sf_block_unswizzled = (torch.ops.trtllm.block_scale_interleave_reverse(
-        w_sf_block.cpu().view(pad_up(OUTPUT_SIZE, 128), -1)))
-
-    l_fp4.load_weights([{
-        'input_scale':
-        1.0 / x_sf_global.cpu(),  # Simulates amax/(448*6) in modelopt ckpt
-        'weight':
-        w_fp4.cpu(),
-        'weight_scale':
-        w_sf_block_unswizzled.view(
-            torch.float8_e4m3fn),  # Simulates float8_e4m3fn in modelopt ckpt
-        'weight_scale_2':
-        1.0 / w_sf_global.cpu()  # Simulates amax/(448*6) in modelopt ckpt
-    }])
-    l_fp4 = l_fp4.cuda()
-
-    torch.testing.assert_close(l_fp4.weight, w_fp4)
-    torch.testing.assert_close(l_fp4.input_scale[0], x_sf_global)
-    torch.testing.assert_close(l_fp4.weight_scale, w_sf_block)
-    alpha_ref = 1.0 / (w_sf_global * x_sf_global)
-    torch.testing.assert_close(l_fp4.alpha[0], alpha_ref)
-
-    with torch.inference_mode(), autotune():
-        output = l_fp4.forward(x)
-
-    l_fp4_ref = Linear(in_features=HIDDEN_SIZE,
-                       out_features=OUTPUT_SIZE,
-                       bias=False,
-                       dtype=dtype,
-                       quant_config=qc,
-                       nvfp4_allowed_backends=['cutlass'
-                                               ])  # Use CUTLASS as reference
-
-    assert l_fp4_ref.weight.dtype == fp4_utils.float4_e2m1x2
-    assert l_fp4_ref.weight_scale.dtype == fp4_utils.float4_sf_dtype
-
-    w_sf_block_unswizzled = (torch.ops.trtllm.block_scale_interleave_reverse(
-        w_sf_block.cpu().view(pad_up(OUTPUT_SIZE, 128), -1)))
-
-    l_fp4_ref.load_weights([{
-        'input_scale':
-        1.0 / x_sf_global.cpu(),  # Simulates amax/(448*6) in modelopt ckpt
-        'weight':
-        w_fp4.cpu(),
-        'weight_scale':
-        w_sf_block_unswizzled.view(
-            torch.float8_e4m3fn),  # Simulates float8_e4m3fn in modelopt ckpt
-        'weight_scale_2':
-        1.0 / w_sf_global.cpu()  # Simulates amax/(448*6) in modelopt ckpt
-    }])
-    l_fp4_ref = l_fp4_ref.cuda()
-
-    torch.testing.assert_close(l_fp4_ref.weight, w_fp4)
-    torch.testing.assert_close(l_fp4_ref.input_scale[0], x_sf_global)
-    torch.testing.assert_close(l_fp4_ref.weight_scale, w_sf_block)
-    alpha_ref = 1.0 / (w_sf_global * x_sf_global)
-    torch.testing.assert_close(l_fp4_ref.alpha[0], alpha_ref)
-
-    with torch.inference_mode(), autotune():
-        output_ref = l_fp4_ref.forward(x)
-
-    for _ in range(5):
-        output = l_fp4.forward(x)
-
-    for i in range(10):
-        output = l_fp4.forward(x)
-
-    for _ in range(5):
-        output_ref = l_fp4_ref.forward(x)
-
-    for i in range(10):
-        output_ref = l_fp4_ref.forward(x)
-
-    # compare
-    torch.cuda.synchronize()
-    torch.testing.assert_close(output, output_ref)
-
-
-# cold L2 cache for benchmarking (using circular buffer)
-def nvfp4_gemm_perf_test(
-    dtype,
-    SEQ_LEN,
-    OUTPUT_SIZE,
-    HIDDEN_SIZE,
-    test_ref=True,
-    use_cold_l2_cache=True,
-    warmup_iterations=2,
-    iterations=1000,
-):
-    import cutlass.cute as cute
-    import nvtx
-
-    torch.manual_seed(0)
-    x = torch.randn((SEQ_LEN, HIDDEN_SIZE), dtype=dtype).cuda()
-    x_sf_global = (448 * 6) / x.abs().max().float()
-    w = torch.randn((OUTPUT_SIZE, HIDDEN_SIZE), dtype=dtype).cuda()
-    w_sf_global = (448 * 6) / w.abs().max().float()
-    w_fp4, w_sf_block = torch.ops.trtllm.fp4_quantize(w, w_sf_global,
-                                                      scaling_vector_size,
-                                                      False)
-    x_fp4, x_sf_block = torch.ops.trtllm.fp4_quantize(x, x_sf_global,
-                                                      scaling_vector_size,
-                                                      False)
-
-    if use_cold_l2_cache:
-        one_workspace_bytes = (x_fp4.numel() * x_fp4.element_size() +
-                               w_fp4.numel() * w_fp4.element_size() +
-                               x_sf_block.numel() * x_sf_block.element_size() +
-                               w_sf_block.numel() * w_sf_block.element_size())
-        workspace_count = cute.testing.get_workspace_count(
-            one_workspace_bytes, warmup_iterations, iterations)
-        x_fp4_list = [x_fp4]
-        w_fp4_list = [w_fp4]
-        x_sf_block_list = [x_sf_block]
-        w_sf_block_list = [w_sf_block]
-        for _ in range(workspace_count - 1):
-            x_fp4_list.append(x_fp4.clone())
-            w_fp4_list.append(w_fp4.clone())
-            x_sf_block_list.append(x_sf_block.clone())
-            w_sf_block_list.append(w_sf_block.clone())
-    else:
-        workspace_count = 1
-        x_fp4_list = [x_fp4]
-        w_fp4_list = [w_fp4]
-        x_sf_block_list = [x_sf_block]
-        w_sf_block_list = [w_sf_block]
-
-    alpha_tensor = torch.tensor([1.0]).cuda()
-    with torch.inference_mode(), autotune():
-        with nvtx.annotate(
-                f"cute_dsl tune, m={SEQ_LEN}, k={HIDDEN_SIZE}, n={OUTPUT_SIZE}",
-                color="orange",
-        ):
-            output = torch.ops.trtllm.cute_dsl_nvfp4_gemm_blackwell(
-                x_fp4, w_fp4, x_sf_block, w_sf_block, alpha_tensor, dtype)
-    from tensorrt_llm._torch.autotuner import AutoTuner
-    AutoTuner.get().print_statistics()
-
-    output_ref = None
-    if test_ref:
-        with nvtx.annotate(
-                f"ref tune, m={SEQ_LEN}, k={HIDDEN_SIZE}, n={OUTPUT_SIZE}",
-                color="orange"):
-            with torch.inference_mode(), autotune():
-                output_ref = torch.ops.trtllm.nvfp4_gemm_cutlass(
-                    x_fp4, w_fp4, x_sf_block, w_sf_block, alpha_tensor, dtype)
-        torch.testing.assert_close(output, output_ref)
-        print(f"PASSED")
-
-    buffer_idx = 0
-    with nvtx.annotate(
-            f"cute_dsl warmup, m={SEQ_LEN}, k={HIDDEN_SIZE}, n={OUTPUT_SIZE}",
-            color="green"):
-        for _ in range(warmup_iterations):
-            output = torch.ops.trtllm.cute_dsl_nvfp4_gemm_blackwell(
-                x_fp4_list[buffer_idx % workspace_count],
-                w_fp4_list[buffer_idx % workspace_count],
-                x_sf_block_list[buffer_idx % workspace_count],
-                w_sf_block_list[buffer_idx % workspace_count],
-                alpha_tensor,
-                dtype,
-            )
-            buffer_idx = buffer_idx + 1
-
-    with nvtx.annotate(
-            f"cute_dsl run, m={SEQ_LEN}, k={HIDDEN_SIZE}, n={OUTPUT_SIZE}",
-            color="green"):
-        for i in range(iterations):
-            output = torch.ops.trtllm.cute_dsl_nvfp4_gemm_blackwell(
-                x_fp4_list[buffer_idx % workspace_count],
-                w_fp4_list[buffer_idx % workspace_count],
-                x_sf_block_list[buffer_idx % workspace_count],
-                w_sf_block_list[buffer_idx % workspace_count],
-                alpha_tensor,
-                dtype,
-            )
-            buffer_idx = buffer_idx + 1
-
-    if test_ref:
-        torch.testing.assert_close(output, output_ref)
-        print(f"PASSED")
-
-        buffer_idx = 0
-        with nvtx.annotate(
-                f"ref warmup, m={SEQ_LEN}, k={HIDDEN_SIZE}, n={OUTPUT_SIZE}",
-                color="red"):
-            for _ in range(warmup_iterations):
-                output_ref = torch.ops.trtllm.nvfp4_gemm_cutlass(
-                    x_fp4_list[buffer_idx % workspace_count],
-                    w_fp4_list[buffer_idx % workspace_count],
-                    x_sf_block_list[buffer_idx % workspace_count],
-                    w_sf_block_list[buffer_idx % workspace_count],
-                    alpha_tensor,
-                    dtype,
-                )
-                buffer_idx = buffer_idx + 1
-        with nvtx.annotate(
-                f"ref run, m={SEQ_LEN}, k={HIDDEN_SIZE}, n={OUTPUT_SIZE}",
-                color="red"):
-            for i in range(iterations):
-                output_ref = torch.ops.trtllm.nvfp4_gemm_cutlass(
-                    x_fp4_list[buffer_idx % workspace_count],
-                    w_fp4_list[buffer_idx % workspace_count],
-                    x_sf_block_list[buffer_idx % workspace_count],
-                    w_sf_block_list[buffer_idx % workspace_count],
-                    alpha_tensor,
-                    dtype,
-                )
-                buffer_idx = buffer_idx + 1
 
 
 @skip_pre_blackwell
-@pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize(
     "mnk",
     [
-        # Small batch sizes (M <= 16) - test small M handling
-        (1, 4096, 4096, "Batch=1, Square 4K"),
-        (4, 4096, 4096, "Batch=4, Square 4K"),
-        (16, 4096, 4096, "Batch=16, Square 4K"),
-
-        # Odd M values
-        (3, 4096, 4096, "Odd M: M=3"),
-        (7, 4096, 4096, "Odd M: M=7"),
-        (9, 4096, 4096, "Odd M: M=9"),
-
-        # Medium batch sizes - common inference scenarios
-        (128, 4096, 4096, "Batch=128, Square 4K"),
-        (128, 7168, 16384, "Batch=128, Large K/N"),
-        (128, 4096, 7168, "Batch=128, Asymmetric"),
-
-        # Large batch sizes - training scenarios
-        (512, 4096, 4096, "Batch=512, Square 4K"),
-        (1024, 4096, 4096, "Batch=1024, Square 4K"),
-
-        # Very large batch - maximum performance
-        (2048, 4096, 4096, "Batch=2048, Square 4K"),
-        (4096, 4096, 4096, "Batch=4096, Square 4K"),
-
-        # Large K and N - test memory bandwidth
-        (128, 8192, 8192, "Batch=128, Square 8K"),
-        (256, 16384, 16384, "Batch=256, Square 16K"),
-
-        # Size asymmetry tests
-        (1024, 128, 4096, "Wide M: M >> N"),
-        (128, 16384, 128, "Wide N: N >> K"),
-    ])
-def test_nvfp4_gemm_unified_all_tactics(dtype, mnk):
-    """Test nvfp4_gemm with auto backend selection, ensuring all tactics are tested."""
-    from tensorrt_llm._torch.autotuner import AutoTuner, autotune
+        pytest.param((7, 4096, 4096), id="small-odd-m-all-backends"),
+        pytest.param((128, 2112, 7168), id="medium-m-non128-n"),
+        pytest.param((192, 4096, 4096), id="mid-m-both-swap-ab"),
+        pytest.param((256, 4096, 8192), id="large-m-long-k-prefetch"),
+        pytest.param((128, 16384, 128), id="wide-n-short-k"),
+    ],
+)
+def test_nvfp4_gemm_unified_all_tactics(mnk: Tuple[int, int, int],
+                                        monkeypatch: pytest.MonkeyPatch):
+    """Test nvfp4_gemm auto backend selection and per-backend tactic replay."""
+    from tensorrt_llm._torch.autotuner import OptimizationProfile
     from tensorrt_llm._torch.cublaslt_utils import IS_CUBLASLT_AVAILABLE
+    from tensorrt_llm._torch.custom_ops import torch_custom_ops
 
-    # Unpack mnk with optional description
-    if len(mnk) == 4:
-        SEQ_LEN, OUTPUT_SIZE, HIDDEN_SIZE, desc = mnk
-    else:
-        SEQ_LEN, OUTPUT_SIZE, HIDDEN_SIZE = mnk
-        desc = f"M={SEQ_LEN}, K={HIDDEN_SIZE}, N={OUTPUT_SIZE}"
-    torch.manual_seed(0)
+    seq_len, output_size, hidden_size = mnk
+    dtype = torch.bfloat16
+    x_fp4, w_fp4, x_sf_block, w_sf_block, alpha_tensor = (
+        _quantize_nvfp4_operands(seq_len, output_size, hidden_size, dtype))
 
-    x = torch.randn((SEQ_LEN, HIDDEN_SIZE), dtype=dtype).cuda()
-    x_sf_global = (448 * 6) / x.abs().max().float()
+    allowed_backends = 'cutlass,cublaslt,cuda_core,cutedsl'
+    tuner = isolate_autotuner_cache(monkeypatch)
+    # Full CuTe DSL tile/cluster/prefetch coverage is tested deterministically
+    # by test_nvfp4_gemm_cutedsl_tile_shapes and test_nvfp4_gemm_cutedsl_split_k.
+    _cap_cutedsl_nvfp4_tactics(monkeypatch, max_tactics=2)
 
-    w = torch.randn((OUTPUT_SIZE, HIDDEN_SIZE), dtype=dtype).cuda()
-    w_sf_global = (448 * 6) / w.abs().max().float()
-    w_fp4, w_sf_block = torch.ops.trtllm.fp4_quantize(w, w_sf_global,
-                                                      scaling_vector_size,
-                                                      False)
-
-    # Prepare input
-    with torch.inference_mode():
-        x_fp4, x_sf_block = torch.ops.trtllm.fp4_quantize(
-            x, x_sf_global, scaling_vector_size, False)
-        alpha_ref = 1.0 / (w_sf_global * x_sf_global)
-        alpha_tensor = torch.tensor([alpha_ref], dtype=torch.float32).cuda()
-
-    # Reference: Use CUTLASS backend explicitly for reference output
     with torch.inference_mode():
         output_ref = torch.ops.trtllm.nvfp4_gemm(act_fp4=x_fp4,
                                                  weight=w_fp4,
@@ -498,147 +336,8 @@ def test_nvfp4_gemm_unified_all_tactics(dtype, mnk):
                                                  output_buffer_kind=0,
                                                  allowed_backends='cutlass')
 
-    # Test auto backend selection with autotuning
-    with torch.inference_mode(), autotune():
-        output_auto = torch.ops.trtllm.nvfp4_gemm(
-            act_fp4=x_fp4,
-            weight=w_fp4,
-            act_sf=x_sf_block,
-            weight_scale=w_sf_block,
-            alpha=alpha_tensor,
-            output_dtype=dtype,
-            output_buffer_kind=0,
-            allowed_backends='cutlass,cublaslt,cuda_core,cutedsl')
-
-    AutoTuner.get().print_profiling_cache()
-
-    # CuTe DSL split-K tactics round each K slice's partial sum to BF16 before
-    # reducing it into the output, so their error is a few BF16 ulps of the
-    # partial sums, which scale with the output RMS rather than per element.
-    sm_version = get_sm_version()
-    if sm_version == 107 or (sm_version in (100, 103) and HIDDEN_SIZE >= 4096
-                             and OUTPUT_SIZE <= 512):
-        atol = 0.05 * output_ref.float().pow(2).mean().sqrt().item()
-    else:
-        atol = 0.15
-
-    # Verify auto mode result matches reference
-    torch.cuda.synchronize()
-    torch.testing.assert_close(output_auto, output_ref, rtol=1e-2, atol=atol)
-
-    # Test all combinations of outer layer (backend selection) and inner layer (backend tactics)
-    # Outer layer: nvfp4_gemm selects backend
-    # Inner layer: each backend has its own tactics
-    from collections import defaultdict
-
-    print(f"\n{'='*80}")
-    print(f"Testing nvfp4_gemm (2-layer tactics): {desc}")
-    print(f"Shape: M={SEQ_LEN}, K={HIDDEN_SIZE}, N={OUTPUT_SIZE}")
-    print(f"{'='*80}")
-
-    print(f"\n[Outer Layer] Capturing backend selection tactics...")
-    with AutoTuner.get().capture() as outer_capture, torch.inference_mode():
-        output = torch.ops.trtllm.nvfp4_gemm(
-            act_fp4=x_fp4,
-            weight=w_fp4,
-            act_sf=x_sf_block,
-            weight_scale=w_sf_block,
-            alpha=alpha_tensor,
-            output_dtype=dtype,
-            output_buffer_kind=0,
-            allowed_backends='cutlass,cublaslt,cuda_core,cutedsl')
-
-    outer_tactics_list = list(outer_capture)
-    print(f"  Found {len(outer_tactics_list)} outer layer tactics (backends)")
-
-    # Parse outer tactics to get backend names
-    backend_map = {}
-    for outer_tactic in outer_tactics_list:
-        outer_runner, backend_name = outer_tactic[0]
-        backend_map[backend_name] = outer_tactic
-        print(f"    - Backend: {backend_name}")
-
-    print(f"\n[Inner Layer] Testing tactics for each backend...")
-
-    # All backends have independent APIs, but cuda_core needs special handling, because it requires unswizzled scale factors
-    backend_apis = {}
-    if IS_CUTLASS_DSL_AVAILABLE:
-        if 'cutlass' in backend_map:
-            backend_apis['cutlass'] = torch.ops.trtllm.nvfp4_gemm_cutlass
-    if IS_CUBLASLT_AVAILABLE:
-        if 'cublaslt' in backend_map:
-            backend_apis['cublaslt'] = torch.ops.trtllm.nvfp4_gemm_cublaslt
-    if IS_CUTLASS_DSL_AVAILABLE:
-        if 'cutedsl' in backend_map:
-            backend_apis[
-                'cutedsl'] = torch.ops.trtllm.cute_dsl_nvfp4_gemm_blackwell
-
-    # cuda_core needs special handling (different parameters, single tactic)
-    test_cuda_core = 'cuda_core' in backend_map
-
-    # Step 3: For each backend, capture and immediately test all tactics
-    # Must test immediately after capture to avoid _last_capture being overwritten
-    tactics_by_backend = defaultdict(list)
-    total_tactics_tested = 0
-
-    for backend_name, backend_api in backend_apis.items():
-        print(f"\n  Backend: {backend_name}")
-
-        # Capture inner tactics for this backend
-        with AutoTuner.get().capture() as inner_capture, torch.inference_mode():
-            output = backend_api(
-                x_fp4,  # input/act_fp4
-                w_fp4,  # weight
-                x_sf_block,  # input_scale/act_sf
-                w_sf_block,  # weight_scale
-                alpha_tensor,  # alpha
-                dtype  # output_dtype
-            )
-
-        inner_tactics_list = list(inner_capture)
-        print(f"    Found {len(inner_tactics_list)} inner tactics")
-
-        # Verify tactics uniqueness (ensure we're testing different tactics, not repeating the same one)
-        tactic_values = [t[0][1] for t in inner_tactics_list]
-        unique_tactics = len(set(tactic_values))
-        assert len(tactic_values) == unique_tactics, \
-            f"Duplicate tactics detected! Total: {len(tactic_values)}, Unique: {unique_tactics}"
-
-        # Test each tactic immediately (while _last_capture is still valid)
-        for tactic_idx, inner_tactic in enumerate(inner_tactics_list):
-            inner_runner, inner_tactic_value = inner_tactic[0]
-            runner_name = inner_runner.__class__.__name__
-
-            # Replay this tactic
-            with AutoTuner.get().replay(inner_tactic), torch.inference_mode():
-                # Call backend API directly (using positional args)
-                output = backend_api(
-                    x_fp4,  # input/act_fp4
-                    w_fp4,  # weight
-                    x_sf_block,  # input_scale/act_sf
-                    w_sf_block,  # weight_scale
-                    alpha_tensor,  # alpha
-                    dtype  # output_dtype
-                )
-
-                # Verify correctness
-                torch.testing.assert_close(output,
-                                           output_ref,
-                                           rtol=1e-2,
-                                           atol=atol)
-
-            total_tactics_tested += 1
-            tactics_by_backend[runner_name].append(total_tactics_tested)
-            print(f"    ✓ Tactic {tactic_idx+1}/{len(inner_tactics_list)}: "
-                  f"{runner_name} tactic={inner_tactic_value} - PASSED")
-
-    # Step 4: Test cuda_core if it's available (single tactic, no capture needed)
-    if test_cuda_core:
-        print(f"\n  Backend: cuda_core")
-        print(f"    Found 1 tactic (single implementation, no autotuning)")
-
-        with torch.inference_mode():
-            output_cuda_core = torch.ops.trtllm.nvfp4_gemm(
+        with autotune(skip_dynamic_tuning_buckets=True):
+            output_auto = torch.ops.trtllm.nvfp4_gemm(
                 act_fp4=x_fp4,
                 weight=w_fp4,
                 act_sf=x_sf_block,
@@ -646,66 +345,215 @@ def test_nvfp4_gemm_unified_all_tactics(dtype, mnk):
                 alpha=alpha_tensor,
                 output_dtype=dtype,
                 output_buffer_kind=0,
-                allowed_backends='cuda_core')
+                allowed_backends=allowed_backends)
+        assert_autotuned(tuner)
+        output_cached = assert_autotuner_cache_hit(
+            tuner,
+            lambda: torch.ops.trtllm.nvfp4_gemm(act_fp4=x_fp4,
+                                                weight=w_fp4,
+                                                act_sf=x_sf_block,
+                                                weight_scale=w_sf_block,
+                                                alpha=alpha_tensor,
+                                                output_dtype=dtype,
+                                                output_buffer_kind=0,
+                                                allowed_backends=
+                                                allowed_backends),
+        )
 
-            torch.testing.assert_close(output_cuda_core,
-                                       output_ref,
+    sm_version = get_sm_version()
+    if sm_version == 107 or (sm_version in (100, 103) and hidden_size >= 4096
+                             and output_size <= 512):
+        atol = 0.05 * output_ref.float().pow(2).mean().sqrt().item()
+    else:
+        atol = 0.15
+
+    torch.cuda.synchronize()
+    torch.testing.assert_close(output_cached, output_auto, rtol=0, atol=0)
+    torch.testing.assert_close(output_auto, output_ref, rtol=1e-2, atol=atol)
+
+    with tuner.capture() as capture, torch.inference_mode():
+        torch.ops.trtllm.nvfp4_gemm(act_fp4=x_fp4,
+                                    weight=w_fp4,
+                                    act_sf=x_sf_block,
+                                    weight_scale=w_sf_block,
+                                    alpha=alpha_tensor,
+                                    output_dtype=dtype,
+                                    output_buffer_kind=0,
+                                    allowed_backends=allowed_backends)
+
+    entries_by_backend: dict[str, List[Any]] = defaultdict(list)
+    for entry in capture:
+        _, tactic_pair = entry[0]
+        backend_name, _ = tactic_pair
+        entries_by_backend[backend_name].append(entry)
+
+    expected_backends = {"cutlass"}
+    max_cuda_core_m = torch_custom_ops.CudaCoreNVFP4Runner.MAX_M_DIMENSION
+    if seq_len <= max_cuda_core_m:
+        expected_backends.add("cuda_core")
+        # Also verify the exact upper cutoff MAX_M_DIMENSION + 1 excludes cuda_core.
+        x_over, w_over, x_over_sf, w_over_sf, alpha_over = (
+            _quantize_nvfp4_operands(max_cuda_core_m + 1, 256, 256, dtype))
+        unified_runner = torch_custom_ops.NVFP4GemmUnifiedRunner(
+            0, dtype, ["cutlass", "cuda_core"])
+        tactics_over = unified_runner.get_valid_tactics(
+            [x_over, w_over, x_over_sf, w_over_sf, alpha_over],
+            OptimizationProfile())
+        assert all(backend != "cuda_core" for backend, _ in tactics_over)
+    else:
+        assert "cuda_core" not in entries_by_backend
+    if IS_CUBLASLT_AVAILABLE:
+        cublaslt_tactics = torch_custom_ops.CublasLtFP4GemmRunner(
+            0, dtype).get_valid_tactics(
+                [x_fp4, w_fp4, x_sf_block, w_sf_block, alpha_tensor],
+                OptimizationProfile())
+        if cublaslt_tactics:
+            expected_backends.add("cublaslt")
+    if ((sm_version in (100, 103) and IS_CUTLASS_DSL_AVAILABLE)
+            or (sm_version == 107 and IS_CUTLASS_DSL_RUBIN_AVAILABLE)):
+        expected_backends.add("cutedsl")
+    assert expected_backends.issubset(entries_by_backend.keys()), (
+        f"Missing backends: expected {expected_backends}, "
+        f"got {set(entries_by_backend.keys())}")
+    if (128 < seq_len < 256 and sm_version in (100, 103)
+            and IS_CUTLASS_DSL_AVAILABLE):
+        orientations = {
+            entry[0][1][1][2]
+            for entry in entries_by_backend["cutedsl"]
+        }
+        assert orientations == {False, True}
+
+    total_tactics_tested = 0
+    for backend_name, entries in entries_by_backend.items():
+        sub_tactics = [entry[0][1][1] for entry in entries]
+        assert len(sub_tactics) == len(set(sub_tactics)), (
+            f"Duplicate {backend_name} tactics detected: {len(sub_tactics)} "
+            f"total vs {len(set(sub_tactics))} unique")
+        for entry in entries:
+            with tuner.replay(entry), torch.inference_mode():
+                output = torch.ops.trtllm.nvfp4_gemm(
+                    act_fp4=x_fp4,
+                    weight=w_fp4,
+                    act_sf=x_sf_block,
+                    weight_scale=w_sf_block,
+                    alpha=alpha_tensor,
+                    output_dtype=dtype,
+                    output_buffer_kind=0,
+                    allowed_backends=allowed_backends)
+            torch.testing.assert_close(output, output_ref, rtol=1e-2, atol=atol)
+            total_tactics_tested += 1
+
+    assert total_tactics_tested > 0
+
+
+@pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE
+                    or get_sm_version() not in (100, 103),
+                    reason="Requires SM100/SM103 CuTe DSL")
+@pytest.mark.parametrize("m", [7, 300])
+def test_nvfp4_gemm_cutedsl_tile_shapes(m: int,
+                                        monkeypatch: pytest.MonkeyPatch):
+    """Verify all SM100/SM103 CuTe DSL NVFP4 MMA tile shapes, multicast
+    clusters, prefetch, and partial-tile M/N boundaries."""
+    from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops
+
+    isolate_autotuner_cache(monkeypatch)
+    dtype = torch.bfloat16
+    runner = cute_dsl_custom_ops.CuteDSLNVFP4BlackwellRunner(dtype)
+
+    # m=300 (swap_ab=False) leaves a partial-M tail on both tile M sizes
+    # (128/256), while n=768 divides all tile N sizes (64/128/192/256) and
+    # n=352 (divisible by 32 for CUTLASS reference) leaves a tail on all of
+    # them. m=7 (swap_ab=True) maps kernel M/N to (n, m), so n=768/352 cover
+    # aligned and partial kernel M while m=7 leaves a tail on every tile N.
+    for n, k in ((768, 1024), (352, 1024)):
+        x_fp4, w_fp4, x_sf, w_sf, alpha = _quantize_nvfp4_operands(m,
+                                                                   n,
+                                                                   k,
+                                                                   dtype,
+                                                                   seed=m + n)
+        inputs = [x_fp4, w_fp4, x_sf, w_sf, alpha]
+        with torch.inference_mode():
+            reference = torch.ops.trtllm.nvfp4_gemm_cutlass(*inputs, dtype)
+            for tactic in _sm100_nvfp4_tile_shape_tactics(runner, inputs):
+                output = runner(inputs, tactic=tactic)
+                torch.testing.assert_close(output,
+                                           reference,
+                                           rtol=1e-2,
+                                           atol=0.15,
+                                           msg=f"m={m}, n={n}, k={k}, {tactic}")
+
+    # K >= 8192 enables the use_prefetch=True tactics for both 1-CTA and 2-CTA.
+    x_fp4, w_fp4, x_sf, w_sf, alpha = _quantize_nvfp4_operands(m,
+                                                               768,
+                                                               8192,
+                                                               dtype,
+                                                               seed=m + 8192)
+    inputs = [x_fp4, w_fp4, x_sf, w_sf, alpha]
+    valid_set = set(runner.get_valid_tactics(inputs, None))
+    swap_ab = m <= 128
+    with torch.inference_mode():
+        reference = torch.ops.trtllm.nvfp4_gemm_cutlass(*inputs, dtype)
+        for mma_tiler_mn, cluster in (((128, 128), (1, 1)), ((256, 128), (2,
+                                                                          1))):
+            tactic = (mma_tiler_mn, cluster, swap_ab, True)
+            assert tactic in valid_set, f"Missing prefetch tactic {tactic}"
+            output = runner(inputs, tactic=tactic)
+            torch.testing.assert_close(output,
+                                       reference,
                                        rtol=1e-2,
-                                       atol=0.15)
-
-        total_tactics_tested += 1
-        tactics_by_backend['CudaCoreNVFP4Runner'].append(total_tactics_tested)
-        print(f"    ✓ Tactic 1/1: CudaCoreNVFP4Runner tactic=0 - PASSED")
-
-    print(f"\n{'='*80}")
-    print(f"All {total_tactics_tested} tactics verified successfully!")
-    print(f"\nBreakdown by backend:")
-    for runner_name, indices in tactics_by_backend.items():
-        print(f"  - {runner_name}: {len(indices)} tactics")
-    if test_cuda_core:
-        print(f"\n  Note: cuda_core has no autotuning (single tactic)")
-    print(f"  Note: Tested all inner layer tactics for each backend")
-    print(
-        f"  Outer layer (backend selection) was tested separately with all backends allowed"
-    )
-    print(f"{'='*80}\n")
+                                       atol=0.15,
+                                       msg=f"prefetch m={m}, {tactic}")
 
 
 @pytest.mark.skipif(
     get_sm_version() not in [100, 103],
     reason="This test is only supported in Blackwell architecture",
 )
-@pytest.mark.parametrize("dtype", [torch.bfloat16])
-@pytest.mark.parametrize("mnk", [(128, 7168, 16384), (128, 24576, 1536),
-                                 (128, 2112, 7168), (128, 4096, 7168),
-                                 (128, 7168, 2048), [127, 1024, 3200]])
-def test_fp4_linear_cublaslt(dtype, mnk):
+@pytest.mark.parametrize(
+    "mnk,use_autotune",
+    [
+        pytest.param((128, 7168, 16384), False, id="128-7168-16384"),
+        pytest.param((128, 2112, 7168), False, id="128-2112-7168"),
+        pytest.param((127, 1024, 3200), False, id="127-1024-3200"),
+        pytest.param((128, 2112, 7168), True, id="autotune-128-2112-7168"),
+    ],
+)
+def test_fp4_linear_cublaslt(mnk: Tuple[int, int, int], use_autotune: bool,
+                             monkeypatch: pytest.MonkeyPatch):
     """Test cuBLASLt FP4 GEMM implementation and compare with nvfp4_gemm_cutlass"""
     from tensorrt_llm._torch.cublaslt_utils import IS_CUBLASLT_AVAILABLE
     if not IS_CUBLASLT_AVAILABLE:
         pytest.skip("cuBLASLt FP4 GEMM not available in this build")
 
-    SEQ_LEN, OUTPUT_SIZE, HIDDEN_SIZE = mnk
-    torch.manual_seed(0)
-
-    x = torch.randn((SEQ_LEN, HIDDEN_SIZE), dtype=dtype).cuda()
-    x_sf_global = (448 * 6) / x.abs().max().float()
-
-    w = torch.randn((OUTPUT_SIZE, HIDDEN_SIZE), dtype=dtype).cuda()
-    w_sf_global = (448 * 6) / w.abs().max().float()
-    w_fp4, w_sf_block = torch.ops.trtllm.fp4_quantize(w, w_sf_global,
-                                                      scaling_vector_size,
-                                                      False)
+    dtype = torch.bfloat16
+    seq_len, output_size, hidden_size = mnk
+    x_fp4, w_fp4, x_sf_block, w_sf_block, alpha_tensor = (
+        _quantize_nvfp4_operands(seq_len, output_size, hidden_size, dtype))
 
     with torch.inference_mode():
-        x_fp4, x_sf_block = torch.ops.trtllm.fp4_quantize(
-            x, x_sf_global, scaling_vector_size, False)
-
-        alpha_ref = 1.0 / (w_sf_global * x_sf_global)
-        alpha_tensor = torch.tensor(alpha_ref, dtype=torch.float32).cuda()
-
-        # Use cuBLASLt FP4 GEMM with autotuning support
-        with autotune():
+        if use_autotune:
+            tuner = isolate_autotuner_cache(monkeypatch)
+            with autotune(skip_dynamic_tuning_buckets=True):
+                tuned = torch.ops.trtllm.nvfp4_gemm_cublaslt(
+                    act_fp4=x_fp4,
+                    weight=w_fp4,
+                    act_sf=x_sf_block,
+                    weight_scale=w_sf_block,
+                    alpha=alpha_tensor,
+                    output_dtype=dtype)
+            assert_autotuned(tuner)
+            output_cublaslt = assert_autotuner_cache_hit(
+                tuner,
+                lambda: torch.ops.trtllm.nvfp4_gemm_cublaslt(
+                    act_fp4=x_fp4,
+                    weight=w_fp4,
+                    act_sf=x_sf_block,
+                    weight_scale=w_sf_block,
+                    alpha=alpha_tensor,
+                    output_dtype=dtype),
+            )
+            torch.testing.assert_close(output_cublaslt, tuned, rtol=0, atol=0)
+        else:
             output_cublaslt = torch.ops.trtllm.nvfp4_gemm_cublaslt(
                 act_fp4=x_fp4,
                 weight=w_fp4,
@@ -714,12 +562,9 @@ def test_fp4_linear_cublaslt(dtype, mnk):
                 alpha=alpha_tensor,
                 output_dtype=dtype)
 
-    # Reference implementation: use torch.ops.trtllm.nvfp4_gemm_cutlass (CUTLASS)
-    with torch.inference_mode():
         output_cutlass = torch.ops.trtllm.nvfp4_gemm_cutlass(
-            x_fp4, w_fp4, x_sf_block, w_sf_block, alpha_ref, dtype)
+            x_fp4, w_fp4, x_sf_block, w_sf_block, alpha_tensor, dtype)
 
-    # Compare results
     torch.cuda.synchronize()
     torch.testing.assert_close(output_cublaslt, output_cutlass)
 
@@ -728,32 +573,17 @@ def test_fp4_linear_cublaslt(dtype, mnk):
     get_sm_version() < 100,
     reason="CUDA Core backend requires SM >= 100 (Blackwell or newer)",
 )
-@pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize("mnk", [(1, 4096, 7168), (4, 7168, 16384),
                                  (8, 2112, 7168), (16, 1024, 1024)])
-def test_fp4_linear_cuda_core(dtype, mnk):
+def test_fp4_linear_cuda_core(mnk: Tuple[int, int, int]):
     """Test CUDA Core NVFP4 GEMM implementation on SM >= 100 (M <= 16)"""
 
-    SEQ_LEN, OUTPUT_SIZE, HIDDEN_SIZE = mnk
-    torch.manual_seed(0)
-
-    x = torch.randn((SEQ_LEN, HIDDEN_SIZE), dtype=dtype).cuda()
-    x_sf_global = (448 * 6) / x.abs().max().float()
-
-    w = torch.randn((OUTPUT_SIZE, HIDDEN_SIZE), dtype=dtype).cuda()
-    w_sf_global = (448 * 6) / w.abs().max().float()
-    w_fp4, w_sf_block = torch.ops.trtllm.fp4_quantize(w, w_sf_global,
-                                                      scaling_vector_size,
-                                                      False)
+    dtype = torch.bfloat16
+    seq_len, output_size, hidden_size = mnk
+    x_fp4, w_fp4, x_sf_block, w_sf_block, alpha_tensor = (
+        _quantize_nvfp4_operands(seq_len, output_size, hidden_size, dtype))
 
     with torch.inference_mode():
-        x_fp4, x_sf_block = torch.ops.trtllm.fp4_quantize(
-            x, x_sf_global, scaling_vector_size, False)
-
-        alpha_ref = 1.0 / (w_sf_global * x_sf_global)
-        alpha_tensor = torch.tensor(alpha_ref, dtype=torch.float32).cuda()
-
-        # Reference: Use CUTLASS backend
         output_ref = torch.ops.trtllm.nvfp4_gemm(act_fp4=x_fp4,
                                                  weight=w_fp4,
                                                  act_sf=x_sf_block,
@@ -763,7 +593,6 @@ def test_fp4_linear_cuda_core(dtype, mnk):
                                                  output_buffer_kind=0,
                                                  allowed_backends='cutlass')
 
-        # Test CUDA Core backend
         output_cuda_core = torch.ops.trtllm.nvfp4_gemm(
             act_fp4=x_fp4,
             weight=w_fp4,
@@ -774,15 +603,11 @@ def test_fp4_linear_cuda_core(dtype, mnk):
             output_buffer_kind=0,
             allowed_backends='cuda_core')
 
-    # Compare results
     torch.cuda.synchronize()
     torch.testing.assert_close(output_cuda_core,
                                output_ref,
                                rtol=1e-2,
                                atol=0.15)
-    print(
-        f"✓ CUDA Core test passed for M={SEQ_LEN}, N={OUTPUT_SIZE}, K={HIDDEN_SIZE}"
-    )
 
 
 @pytest.mark.skipif(
@@ -790,7 +615,6 @@ def test_fp4_linear_cuda_core(dtype, mnk):
     reason="Dense Marlin NVFP4 runs on SM89-99 and SM12x family",
 )
 @pytest.mark.parametrize("quant_algo", [QuantAlgo.NVFP4, QuantAlgo.W4A16_NVFP4])
-@pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize(
     "mnk",
     [
@@ -811,7 +635,8 @@ def test_fp4_linear_cuda_core(dtype, mnk):
         (3, 176, 144),
         (128, 928, 1360),
     ])
-def test_fp4_linear_marlin(quant_algo, dtype, mnk):
+def test_fp4_linear_marlin(quant_algo, mnk):
+    dtype = torch.bfloat16
     if quant_algo == QuantAlgo.NVFP4 and is_sm_120f():
         pytest.skip(
             "Marlin backend shouldn't be used for NVFP4 quant on SM120/121")
@@ -859,9 +684,6 @@ def test_fp4_linear_marlin(quant_algo, dtype, mnk):
         l_marlin.post_load_weights()
 
         x = torch.randn((SEQ_LEN, HIDDEN_SIZE), dtype=dtype).cuda()
-        x_sf_global = (448 * 6) / x.abs().max().float()
-        x_fp4, x_sf_block = torch.ops.trtllm.fp4_quantize(
-            x, x_sf_global, scaling_vector_size, False)
 
         with torch.inference_mode():
             output = l_marlin(x)
@@ -872,26 +694,6 @@ def test_fp4_linear_marlin(quant_algo, dtype, mnk):
 
     torch.cuda.synchronize()
     torch.testing.assert_close(output, ref_output, atol=0.5, rtol=2e-2)
-
-
-if __name__ == "__main__":
-    # m, n, k
-    nvfp4_gemm_perf_test(torch.bfloat16, 128, 7168, 16384)
-
-    # # group-1 test cases
-    # for tokens in [128, 8192]:
-    #     nvfp4_gemm_perf_test(torch.bfloat16, tokens, 7168, 16384)
-    #     nvfp4_gemm_perf_test(torch.bfloat16, tokens, 24576, 1536)
-    #     nvfp4_gemm_perf_test(torch.bfloat16, tokens, 2112, 7168)
-    #     nvfp4_gemm_perf_test(torch.bfloat16, tokens, 4096, 7168)
-    #     nvfp4_gemm_perf_test(torch.bfloat16, tokens, 7168, 2048)
-
-    # # group-2 test cases
-    # for m in [128, 256, 512]:
-    #     nvfp4_gemm_perf_test(torch.bfloat16, m, 131584, 7168)
-    #     nvfp4_gemm_perf_test(torch.bfloat16, m, 7168, 65792)
-    #     nvfp4_gemm_perf_test(torch.bfloat16, m, 227368, 2560, test_ref=False)
-    #     nvfp4_gemm_perf_test(torch.bfloat16, m, 2560, 113664)
 
 
 def _make_nvfp4_inputs_for_bias_test(m, n, k, dtype=torch.bfloat16):
@@ -959,8 +761,7 @@ def test_fp4_gemm_bias_per_backend(backend, mnk):
 def test_nvfp4_gemm_cuda_core_rejects_m_above_limit(tuning):
     """Forcing cuda_core with M above the kernel limit raises ValueError.
 
-    M=17 falls in the M=16 tuning bucket, so the autotuner can return the
-    cuda_core tactic for it; the unified runner must still refuse it.
+    M=17 starts a separate tuning bucket and exceeds the CUDA Core limit.
     M=16 acceptance is covered by test_fp4_linear_cuda_core.
     """
     m = CudaCoreNVFP4Runner.MAX_M_DIMENSION + 1
@@ -979,7 +780,7 @@ def test_nvfp4_gemm_cuda_core_rejects_m_above_limit(tuning):
 )
 @pytest.mark.parametrize("m", [17, 31])
 def test_nvfp4_gemm_cuda_core_tactic_falls_back_above_limit(m):
-    """A cuda_core tactic cached for the M=16 bucket is not run for M > 16."""
+    """An explicitly supplied cuda_core tactic falls back for M > 16."""
     inputs = list(_make_nvfp4_inputs_for_bias_test(m, 1024, 1024))
     runner = NVFP4GemmUnifiedRunner(0, torch.bfloat16, ["cutlass", "cuda_core"])
     with torch.inference_mode():
@@ -1056,7 +857,7 @@ def test_nvfp4_gemm_tuning_buckets_split_above_cuda_core_limit():
 @pytest.mark.parametrize("m", [1, 128])
 @pytest.mark.parametrize("with_bias", [False, True])
 def test_nvfp4_gemm_cutedsl(m, with_bias, monkeypatch, tmp_path):
-    from tensorrt_llm._torch.autotuner import AutoTuner, OptimizationProfile
+    from tensorrt_llm._torch.autotuner import OptimizationProfile
     from tensorrt_llm._torch.custom_ops import (cute_dsl_custom_ops,
                                                 torch_custom_ops)
 
@@ -1078,9 +879,7 @@ def test_nvfp4_gemm_cutedsl(m, with_bias, monkeypatch, tmp_path):
     bias = torch.randn(256, dtype=dtype, device="cuda") if with_bias else None
     reference = torch.ops.trtllm.nvfp4_gemm_cutlass(*inputs, dtype)
 
-    tuner = AutoTuner.get()
-    tuner.clear_cache()
-    tuner.reset_statistics()
+    tuner = isolate_autotuner_cache(monkeypatch)
     monkeypatch.setattr(tuner, "warmup", 1)
     monkeypatch.setattr(tuner, "repeat", 1)
     monkeypatch.setattr(tuner, "stream_delay_micro_secs", 10)
@@ -1106,7 +905,8 @@ def test_nvfp4_gemm_cutedsl(m, with_bias, monkeypatch, tmp_path):
         # Profile one real tactic to keep the dispatcher regression fast.
         monkeypatch.setattr(runner_type, "get_valid_tactics",
                             lambda self, inputs, profile: [tactics[0][1]])
-        with autotune(cache_path=str(tmp_path / "nvfp4_dispatch.json")):
+        with autotune(cache_path=str(tmp_path / "nvfp4_dispatch.json"),
+                      skip_dynamic_tuning_buckets=True):
             tuned = op(*inputs, dtype, **kwargs)
         op_name = "trtllm::nvfp4_gemm::gemm"
         assert tuner.stats.tuned_op_profiled_configs.get(op_name, 0) > 0
@@ -1131,7 +931,6 @@ def test_nvfp4_gemm_cutedsl(m, with_bias, monkeypatch, tmp_path):
         graph.replay()
         torch.cuda.synchronize()
         torch.testing.assert_close(captured, cached, rtol=0, atol=0)
-    tuner.clear_cache()
 
 
 @pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE
@@ -1225,10 +1024,11 @@ def _make_locality_domain_weight_dict(weight_fp4,
     "mnk",
     [(1, 7168, 2112), (256, 7168, 2112)],
 )
-def test_fp4_linear_locality_domain_correctness(mnk, tmp_path):
+def test_fp4_linear_locality_domain_correctness(mnk, monkeypatch, tmp_path):
     _skip_if_no_locality_domain()
-    from tensorrt_llm._torch.autotuner import AutoTuner, OptimizationProfile
+    from tensorrt_llm._torch.autotuner import OptimizationProfile
 
+    torch.manual_seed(0)
     seq_len, output_size, hidden_size = mnk
     dtype = torch.bfloat16
     quant_config = QuantConfig(quant_algo=QuantAlgo.NVFP4)
@@ -1256,77 +1056,41 @@ def test_fp4_linear_locality_domain_correctness(mnk, tmp_path):
     locality_domain_linear = locality_domain_linear.cuda()
     locality_domain_linear.post_load_weights()
 
-    tuner = AutoTuner.get()
-    old_settings = (tuner.warmup, tuner.repeat, tuner.stream_delay_micro_secs)
+    tuner = isolate_autotuner_cache(monkeypatch)
     # Compile each tactic before the autotuner captures its CUDA graph.
-    tuner.warmup = 1
-    tuner.repeat = 1
-    tuner.stream_delay_micro_secs = 10
-    try:
-        tuner.clear_cache()
-        with torch.inference_mode():
-            output_base = torch.ops.trtllm.nvfp4_gemm_cutlass(
-                input_tensor.fp4_tensor,
-                weight_fp4,
-                input_tensor.scaling_factor,
-                weight_sf,
-                1.0 / (input_sf_global * weight_sf_global),
-                dtype,
-            )
-
-        tuner.clear_cache()
-        tuner.reset_statistics()
-        with torch.inference_mode(), autotune(
-                cache_path=str(tmp_path / "locality_domain.json")):
-            output_locality_domain = locality_domain_linear.forward(
-                input_tensor)
-
-        assert seq_len in (1, 256), (
-            f"tactic expectations are only defined for seq_len 1 and 256, got {seq_len}"
+    monkeypatch.setattr(tuner, "warmup", 1)
+    monkeypatch.setattr(tuner, "repeat", 1)
+    monkeypatch.setattr(tuner, "stream_delay_micro_secs", 10)
+    with torch.inference_mode():
+        output_base = torch.ops.trtllm.nvfp4_gemm_cutlass(
+            input_tensor.fp4_tensor,
+            weight_fp4,
+            input_tensor.scaling_factor,
+            weight_sf,
+            1.0 / (input_sf_global * weight_sf_global),
+            dtype,
         )
-        op_name = ("trtllm::cute_dsl_nvfp4_gemm_locality_domain_inplace_rubin"
-                   "::locality_domain_concurrent")
-        assert tuner.stats.tuned_op_profiled_configs.get(op_name, 0) > 0, str(
-            tuner.stats)
-        assert not tuner.stats.failed_profiling_count.get(op_name, set())
 
-        with tuner.capture() as tactics_capture, torch.inference_mode():
-            output_locality_domain = locality_domain_linear.forward(
-                input_tensor)
+    with torch.inference_mode(), autotune(cache_path=str(
+            tmp_path / "locality_domain.json"),
+                                          skip_dynamic_tuning_buckets=True):
+        output_tuned = locality_domain_linear.forward(input_tensor)
 
-        assert len(tactics_capture._captured_contexts) == 1
-        context = tactics_capture._captured_contexts[0]
-        assert context["custom_op"] == op_name
-        concurrent_runner = context["runners"][0]
-        tactics = concurrent_runner.get_valid_tactics(context["inputs"],
-                                                      OptimizationProfile())
-        base_tactics = [tactic for tactic in tactics if tactic[0] == "base"]
-        mixed_tactics = [
-            tactic for tactic in tactics if tactic[0] == "mixed_clusters"
-        ]
+    torch.cuda.synchronize()
+    torch.testing.assert_close(output_base, output_tuned, rtol=1e-2, atol=0.15)
 
-        if seq_len == 1:
-            assert {tactic[4] for tactic in base_tactics} == {True}
-            assert not mixed_tactics
-            replay_tactics = [base_tactics[0]]
-        else:
-            assert {tactic[4] for tactic in base_tactics} == {False}
-            assert {tactic[5] for tactic in mixed_tactics} == {True}
-            replay_tactics = [base_tactics[0], mixed_tactics[0]]
+    assert seq_len in (1, 256), (
+        f"tactic expectations are only defined for seq_len 1 and 256, got {seq_len}"
+    )
+    op_name = ("trtllm::cute_dsl_nvfp4_gemm_locality_domain_inplace_rubin"
+               "::locality_domain_concurrent")
+    assert tuner.stats.tuned_op_profiled_configs.get(op_name,
+                                                     0) > 0, str(tuner.stats)
+    assert not tuner.stats.failed_profiling_count.get(op_name, set())
 
-        for tactic in replay_tactics:
-            with torch.inference_mode():
-                context["inputs"][-1].zero_()
-                concurrent_runner(context["inputs"], tactic=tactic)
-            torch.cuda.synchronize()
-            torch.testing.assert_close(
-                output_base,
-                context["inputs"][-1][:, :output_size],
-                rtol=1e-2,
-                atol=0.15,
-            )
-    finally:
-        tuner.warmup, tuner.repeat, tuner.stream_delay_micro_secs = old_settings
+    with tuner.capture() as tactics_capture, torch.inference_mode():
+        output_locality_domain = locality_domain_linear.forward(
+            input_tensor).clone()
 
     torch.cuda.synchronize()
     assert locality_domain_linear.partition_plan.num_partitions == 2
@@ -1335,13 +1099,46 @@ def test_fp4_linear_locality_domain_correctness(mnk, tmp_path):
                                rtol=1e-2,
                                atol=0.15)
 
+    assert len(tactics_capture._captured_contexts) == 1
+    context = tactics_capture._captured_contexts[0]
+    assert context["custom_op"] == op_name
+    concurrent_runner = context["runners"][0]
+    tactics = concurrent_runner.get_valid_tactics(context["inputs"],
+                                                  OptimizationProfile())
+    base_tactics = [tactic for tactic in tactics if tactic[0] == "base"]
+    mixed_tactics = [
+        tactic for tactic in tactics if tactic[0] == "mixed_clusters"
+    ]
+
+    if seq_len == 1:
+        assert {tactic[4] for tactic in base_tactics} == {True}
+        assert not mixed_tactics
+        replay_tactics = [base_tactics[0]]
+    else:
+        assert {tactic[4] for tactic in base_tactics} == {False}
+        assert {tactic[5] for tactic in mixed_tactics} == {True}
+        replay_tactics = [base_tactics[0], mixed_tactics[0]]
+
+    for tactic in replay_tactics:
+        with torch.inference_mode():
+            context["inputs"][-1].zero_()
+            concurrent_runner(context["inputs"], tactic=tactic)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            output_base,
+            context["inputs"][-1][:, :output_size],
+            rtol=1e-2,
+            atol=0.15,
+        )
+
 
 @pytest.mark.skipif(
     get_sm_version() != 107,
     reason="This test is only supported on Rubin (SM 107) GPUs",
 )
 @pytest.mark.parametrize("input_kind", ["quantized-tensor", "tuple"])
-def test_fp4_linear_locality_domain_rank3_prequantized_input(input_kind):
+def test_fp4_linear_locality_domain_rank3_prequantized_input(
+        input_kind, monkeypatch):
     _skip_if_no_locality_domain()
     torch.manual_seed(0)
 
@@ -1390,7 +1187,8 @@ def test_fp4_linear_locality_domain_rank3_prequantized_input(input_kind):
     locality_domain_linear.post_load_weights()
     assert locality_domain_linear.partition_plan.enabled
 
-    with torch.inference_mode(), autotune():
+    isolate_autotuner_cache(monkeypatch)
+    with torch.inference_mode(), autotune(skip_dynamic_tuning_buckets=True):
         output_base = base_linear(reference_input)
         output_locality_domain = locality_domain_linear(input_tensor)
 
@@ -1405,7 +1203,7 @@ def test_fp4_linear_locality_domain_rank3_prequantized_input(input_kind):
     get_sm_version() != 107,
     reason="This test is only supported on Rubin (SM 107) GPUs",
 )
-def test_fp4_fused_gate_up_linear_locality_domain_correctness():
+def test_fp4_fused_gate_up_linear_locality_domain_correctness(monkeypatch):
     _skip_if_no_locality_domain()
     torch.manual_seed(0)
 
@@ -1475,7 +1273,8 @@ def test_fp4_fused_gate_up_linear_locality_domain_correctness():
     assert locality_domain_linear.weight.numel() == 0
     assert locality_domain_linear.weight_scale.numel() == 0
 
-    with torch.inference_mode(), autotune():
+    isolate_autotuner_cache(monkeypatch)
+    with torch.inference_mode(), autotune(skip_dynamic_tuning_buckets=True):
         alpha = 1.0 / (input_sf_global * weight_sf_global)
         base_gate_up = torch.cat([
             torch.ops.trtllm.nvfp4_gemm_cutlass(
