@@ -161,6 +161,16 @@ def test_flux3_sm120_nvfp4_epilogue(mode, shape):
 
     assert_parity(actual, expected, relative_l2=1e-2, cosine=0.9999)
 
+    if mode == "linear":
+        # The kernel reads alpha from device memory, so a replay follows an in-place update.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            replayed = run()
+        alpha.fill_(0.25)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert_parity(replayed, (raw * 0.25).bfloat16(), relative_l2=1e-2, cosine=0.9999)
+
 
 @requires_sm120
 def test_flux3_sm120_qkv_rejects_widths_that_are_not_three_planes():
