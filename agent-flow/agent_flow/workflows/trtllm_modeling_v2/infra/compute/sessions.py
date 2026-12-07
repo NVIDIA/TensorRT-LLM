@@ -80,7 +80,6 @@ class SessionSpec:
     #: ``None`` lets the scheduler discover the devices; 0 makes a GPU-free session.
     gpus_per_node: int | None = None
     time_limit_s: float | None = None
-    time_limit: str | None = None
     handover_lead_s: float = DEFAULT_HANDOVER_LEAD_S
     env: Mapping[str, str] = field(default_factory=dict)
     setup: tuple[str, ...] = ()
@@ -109,7 +108,6 @@ def sessions_from_task(task_data: Mapping[str, Any]) -> tuple[SessionSpec, ...]:
                 nodes=int(raw.get("nodes") or 1),
                 gpus_per_node=None if gpus is None else int(gpus),
                 time_limit_s=parse_duration(str(limit)) if limit else None,
-                time_limit=str(limit) if limit else None,
                 handover_lead_s=parse_duration(str(lead)) if lead else DEFAULT_HANDOVER_LEAD_S,
                 env={str(k): str(v) for k, v in (raw.get("env") or {}).items()},
                 setup=tuple(str(line) for line in raw.get("setup") or ()),
@@ -125,7 +123,6 @@ def sessions_from_task(task_data: Mapping[str, Any]) -> tuple[SessionSpec, ...]:
                 time_limit_s=parse_duration(str(block["time_limit"]))
                 if block.get("time_limit")
                 else None,
-                time_limit=block.get("time_limit"),
             )
         )
     return tuple(out)
