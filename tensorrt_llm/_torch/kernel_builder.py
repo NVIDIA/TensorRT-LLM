@@ -86,12 +86,10 @@ REHEARSAL_ENV = "TLLM_KERNEL_BUILDER_REHEARSAL"
 def triton_cache_scope() -> str:
     """The ``BuildConfig.share_scope`` of Triton kernel builds: this host and the directory Triton
     keeps compiled kernels in, from which a process loads the kernels another process compiled."""
-    cache_dir = os.environ.get("TRITON_CACHE_DIR")
-    if not cache_dir:
-        from triton.runtime.cache import default_cache_dir
+    from triton import knobs
 
-        cache_dir = default_cache_dir()
-    return f"{os.uname().nodename}:{os.path.realpath(cache_dir)}"
+    # Triton's file cache directory: TRITON_CACHE_DIR, else the default under TRITON_HOME.
+    return f"{os.uname().nodename}:{os.path.realpath(knobs.cache.dir)}"
 
 
 class BuildTask(NamedTuple):
