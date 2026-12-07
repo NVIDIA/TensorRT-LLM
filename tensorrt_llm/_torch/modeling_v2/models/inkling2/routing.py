@@ -66,7 +66,7 @@ def _windows(model_config: ModelConfig, llm_args: TorchLlmArgs, text) -> tuple:
     return model, tuple(span(window) for window in cache), tuple(map(span, _SMALL_WINDOWS))
 
 
-@routes("Inkling2ForConditionalGeneration")
+@routes("Inkling2ForConditionalGeneration", has_builtin=False)
 def route(
     model_config: ModelConfig, llm_args: TorchLlmArgs, compute_capability: Tuple[int, int]
 ) -> type:

@@ -291,13 +291,13 @@ The InferenceX protocol sends each problem through the chat template at the defa
 
 ## Troubleshooting Tips
 
-* **Startup fails with `Unknown architecture for AutoModelForCausalLM: Inkling2ForConditionalGeneration`:** the deployment differs from the validated one, so the Modeling V2 target declined it, and TensorRT LLM has no other implementation of this model. An earlier line of the server log names the unmet conditions; without `cuda_graph_config: null`, for example:
+* **Startup fails with `'Inkling2ForConditionalGeneration' has no built-in fallback, and no modeling_v2 target matches this deployment`:** the deployment differs from the validated one, so the Modeling V2 target declined it, and TensorRT LLM has no other implementation of this model. The rest of the message names the unmet conditions; without `cuda_graph_config: null`, for example:
 
   ```text
-  modeling_v2: no target fits 'Inkling2ForConditionalGeneration' (the inkling2 target is Inkling-2-Small on GB300 with attention TP4 and MoE EP4, text only and eager; this deployment lacks: no CUDA graphs (the forward runs eagerly) (...)); using the built-in implementation
+  the inkling2 target is Inkling-2-Small on GB300 with attention TP4 and MoE EP4, text only and eager; this deployment lacks: no CUDA graphs (the forward runs eagerly) (...)
   ```
 
-  With `modeling_v2: require` in the YAML file, the startup error itself states the unmet conditions: `ValueError: modeling_v2='require', but no target fits 'Inkling2ForConditionalGeneration': ...`.
+  With `modeling_v2: require` in the YAML file, the error reads `modeling_v2='require', but no target fits 'Inkling2ForConditionalGeneration': ...`, with the same conditions.
 * **A request fails with `The prompt length (...) should not exceed max_num_tokens (...)`:** raise `max_num_tokens`; chunked prefill is not available.
 * **`content` is empty and `finish_reason` is `length`:** the reasoning used up `max_tokens`. Raise `max_tokens` or lower the reasoning effort.
 * **Reasoning effort has no effect:** pass it as `chat_template_kwargs.reasoning_effort`. The request-level `reasoning_effort` field is accepted but does not reach this model's chat template.

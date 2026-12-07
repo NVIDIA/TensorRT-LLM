@@ -8,6 +8,7 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.configs import Inkling2Config
 from tensorrt_llm._torch.model_config import ModelConfig, _mirror_text_subconfig_attrs
+from tensorrt_llm._torch.modeling_v2 import _router_index
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.models.inkling2 import routing
 from tensorrt_llm.llmapi.llm_args import (
@@ -190,3 +191,21 @@ def test_refuses_a_config_without_the_fields_it_reads():
     foreign = PretrainedConfig(num_hidden_layers=48, hidden_size=4608, num_experts=384)
     message = _refusal(model_config=_model_config(foreign))
     assert "Inkling-2-Small's shape" in message and "shape (48, 4608, None)" in message, message
+
+
+@pytest.mark.parametrize("mode", ["auto", "require"])
+def test_a_declined_deployment_fails_in_auto_and_require(monkeypatch, mode):
+    """No built-in implementation exists, so `auto` raises the refusal too, naming the condition."""
+    monkeypatch.setattr(_router_index, "_device_compute_capability", lambda: _GB300)
+    pretrained = _pretrained()
+    pretrained.architectures = ["Inkling2ForConditionalGeneration"]
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        modeling_v2=mode,
+        **{**_GATED, "cuda_graph_config": CudaGraphConfig()},
+    )
+    with pytest.raises(ValueError, match="no CUDA graphs") as refused:
+        _router_index.modeling_v2_resolve(_model_config(pretrained), args)
+    if mode == "auto":
+        assert isinstance(refused.value, NoTarget)
+        assert "has no built-in fallback" in str(refused.value)
