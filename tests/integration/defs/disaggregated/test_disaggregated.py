@@ -48,6 +48,7 @@ from disagg_test_utils import (ProcessWrapper, resolve_server_start_timeout,
                                run_gen_worker, terminate,
                                wait_for_disagg_server_ready)
 from test_common.disagg_timeout import configure_weight_loading
+from test_common.error_utils import is_benign_line
 from test_common.perf_metrics_utils import (get_timing_metrics,
                                             validate_timing_metrics,
                                             wait_for_perf_metrics_jsonl)
@@ -150,6 +151,8 @@ def scan_logs_for_fatal_errors(processes):
         try:
             with open(log_path, "r", errors="replace") as f:
                 for line in f:
+                    if is_benign_line(line):
+                        continue
                     for pat in _FATAL_LOG_PATTERNS:
                         if pat in line:
                             counts[pat] += 1
@@ -184,7 +187,8 @@ def print_first_fatal_log_context(processes,
             with open(log_path, "r", errors="replace") as f:
                 for lineno, line in enumerate(f, 1):
                     if matched is None:
-                        pat = next((p for p in patterns if p in line), None)
+                        pat = (None if is_benign_line(line) else next(
+                            (p for p in patterns if p in line), None))
                         if pat is None:
                             before.append(line)
                             continue

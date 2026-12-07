@@ -72,6 +72,7 @@ class _Workload:
     extra_args: list[str]
     max_error_rate: float
     min_cancelled_requests: int | None = None
+    min_successful_requests: int = 0
 
     def __post_init__(self) -> None:
         if self.request_count <= 0 or self.concurrency <= 0:
@@ -82,6 +83,10 @@ class _Workload:
             0 <= self.min_cancelled_requests <= self.request_count
         ):
             raise ValueError("Stress min_cancelled_requests must be between 0 and request_count")
+        if not 0 <= self.min_successful_requests <= self.request_count:
+            raise ValueError("Stress min_successful_requests must be between 0 and request_count")
+        if (self.min_cancelled_requests or 0) + self.min_successful_requests > self.request_count:
+            raise ValueError("Stress request count minima must not exceed request_count in total")
 
 
 @dataclass(frozen=True)
@@ -183,15 +188,17 @@ def _worker_env(config: _StressConfig) -> dict[str, str]:
     return env
 
 
-def _check_aiperf_cancellations(artifacts: Path, min_cancelled_requests: int | None) -> None:
-    """Require cancellation coverage after the shared gate validates the export."""
-    if min_cancelled_requests is None:
-        return
-    if min_cancelled_requests < 0:
-        raise ValueError("min_cancelled_requests must be nonnegative")
-    if min_cancelled_requests == 0:
+def _check_aiperf_request_counts(
+    artifacts: Path, min_cancelled_requests: int | None, min_successful_requests: int = 0
+) -> None:
+    """Require cancellation and successful-generation coverage from a validated export."""
+    min_cancelled_requests = min_cancelled_requests or 0
+    if min_cancelled_requests < 0 or min_successful_requests < 0:
+        raise ValueError("Request count minima must be nonnegative")
+    if min_cancelled_requests == 0 and min_successful_requests == 0:
         return
     cancelled = 0
+    successful = 0
     with (artifacts / "profile_export.jsonl").open(errors="replace") as stream:
         for line in stream:
             try:
@@ -208,11 +215,15 @@ def _check_aiperf_cancellations(artifacts: Path, min_cancelled_requests: int | N
                 or metadata.get("was_cancelled")
             ):
                 cancelled += 1
-                if cancelled >= min_cancelled_requests:
-                    return
-    raise AssertionError(
+            elif not error:
+                successful += 1
+    assert cancelled >= min_cancelled_requests, (
         f"aiperf recorded {cancelled} cancelled requests; "
         f"at least {min_cancelled_requests} were required."
+    )
+    assert successful >= min_successful_requests, (
+        f"aiperf recorded {successful} successful requests; "
+        f"at least {min_successful_requests} were required."
     )
 
 
@@ -434,7 +445,9 @@ def _run_stress_test(cluster: _Cluster) -> None:
         max_error_rate=workload.max_error_rate,
         expected_records=workload.request_count,
     )
-    _check_aiperf_cancellations(artifacts, workload.min_cancelled_requests)
+    _check_aiperf_request_counts(
+        artifacts, workload.min_cancelled_requests, workload.min_successful_requests
+    )
     cluster.check()
     cluster.check_logs()
     from tensorrt_llm.tokenizer import load_custom_tokenizer

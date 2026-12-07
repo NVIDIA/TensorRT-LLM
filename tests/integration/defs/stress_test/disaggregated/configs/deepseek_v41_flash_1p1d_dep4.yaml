@@ -65,6 +65,8 @@ stress:
   output_len_std: 102
   max_error_rate: 0.01
   min_cancelled_requests: 2500
+  # Require sustained decoding even if client cancellation behavior changes.
+  min_successful_requests: 40000
   extra_args:
     - --tokenizer-trust-remote-code
     - --extra-inputs
