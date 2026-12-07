@@ -926,6 +926,28 @@ def test_fp8r_blocks_run_on_prims_ts_and_track_trtllm(tmp_path, monkeypatch):
     assert_parity(image, trtllm_image, relative_l2=0.05, cosine=0.998)
 
 
+@requires_prims_ts
+def test_fused_block_groups_each_packed_sample_image_tokens(tmp_path, monkeypatch):
+    """A fused block hands attention each packed sample's image-side token count."""
+    _assert_prims_ts_installed()
+    pipeline, _, _ = _variant_pipeline(tmp_path, monkeypatch, "fp8r")
+    block = _blocks(pipeline.transformer, FP8RowwiseLinearMethod)[0]
+    assert block.prims_ts_fp8 is not None
+    grouped, attn_impl = [], Flux3Attention._attn_impl
+
+    def recorded_attn_impl(*args, **kwargs):
+        grouped.append(kwargs.get("grouped_tokens"))
+        return attn_impl(*args, **kwargs)
+
+    monkeypatch.setattr(Flux3Attention, "_attn_impl", recorded_attn_impl)
+    # Two packed samples of 96 tokens, led by 64 and 48 image tokens.
+    hidden, rope = _block_inputs(block.attn, tokens=192)
+    mod = (torch.zeros_like(hidden), torch.zeros_like(hidden), torch.ones_like(hidden))
+    with torch.inference_mode():
+        block._update(hidden, rope, mod, ((0, 96), (96, 192)), None, (64, 48))
+    assert grouped == [(0, 64), (0, 48)]
+
+
 @requires_cuda
 @pytest.mark.parametrize("fuse_qk_norm_rope", [True, False], ids=["fused_rope", "eager_rope"])
 def test_fp8r_trtllm_blocks_quantize_once_for_qkv_and_gate_up(
