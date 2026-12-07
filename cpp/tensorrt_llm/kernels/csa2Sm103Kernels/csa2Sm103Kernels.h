@@ -44,8 +44,8 @@ struct H8SparseDecodeParams
     uint16_t* out{nullptr};
     uint8_t *outFp8{nullptr}, *outSf{nullptr}, *rowsOut{nullptr};
     int64_t* slotsOut{nullptr};
-    int64_t swaStride{0}, mainStride{0}, swaIdxStride{0}, mainIdxStride{0}, tableStride{0};
-    int64_t pageSize{1}, maxPositions{0}, swaCap{0}, mainCap{0};
+    int64_t swaStride{0}, mainStride{0}, swaIdxStride{0}, mainIdxStride{0}, tableStride{0}, pageSize{1},
+        maxPositions{0}, swaCap{0}, mainCap{0};
     int32_t rows{0}, sfRows{0}, swaWidth{0}, mainWidth{0}, tableRows{0}, tableCols{0};
     float scaleLog2{0.0F};
     uint32_t flags{0};

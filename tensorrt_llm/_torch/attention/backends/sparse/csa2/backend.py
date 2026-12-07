@@ -484,13 +484,14 @@ class CSA2TrtllmAttention(TrtllmAttention):
         For PrimTS the launch saturates the keys as its packed kernels do (``saturate``), so a
         request attends the same keys whatever its step's row count.
         """
-        from .direct_decode import (
-            direct_decode_device_supported,
-            direct_decode_fits,
-            direct_decode_max_rows,
-        )
+        from . import direct_decode as dd
 
-        max_rows = direct_decode_max_rows(self.num_heads, _SWA_TILE, main_width, device)
+        lo = getattr(self.sparse_params, "layout", None)
+        h8 = lo is None or (
+            lo.window_size == _SWA_TILE and (not main_width or lo.index_topk == 512)
+        )
+        cap = dd.direct_decode_max_rows(self.num_heads, _SWA_TILE, main_width, device)
+        max_rows = cap if h8 else dd.MAX_ROWS
         return (
             (
                 (self.native_fp8 and self.swa_cache_format == "swa")
@@ -502,8 +503,8 @@ class CSA2TrtllmAttention(TrtllmAttention):
             and not self.sparse_params.use_packed_sparse_attention
             and context_tokens == 0
             and 0 < rows <= max_rows
-            and direct_decode_fits(self.num_heads, _SWA_TILE, main_width)
-            and direct_decode_device_supported(device)
+            and dd.direct_decode_fits(self.num_heads, _SWA_TILE, main_width)
+            and dd.direct_decode_device_supported(device)
         )
 
     def direct_decode_carveout(self, main_width, device) -> int:
@@ -622,6 +623,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
         inputs, slots_out, row_images = self._exported_slots(
             inputs, metadata, module, row_image_bytes
         )
+        out_mxfp8 = None if state is None else state.direct_h8_mxfp8
         result = direct_sparse_decode(
             query,
             inputs.swa_pool,
@@ -631,7 +633,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
             forward_args.attention_sinks,
             1.0 / (self.q_scaling * math.sqrt(_HEAD_DIM)),
             main_mapping=inputs.main_mapping,
-            output=None if output is None else output.view_as(query),
+            output=None if output is None or out_mxfp8 is not None else output.view_as(query),
             inputs_ready=ready,
             main_ready=main_ready,
             plain_edge=plain_edge,
@@ -641,9 +643,9 @@ class CSA2TrtllmAttention(TrtllmAttention):
             rows_out=row_images if slots_out is not None else None,
             rows_in=row_images if main_ready else None,
             saturate=self.compute_backend == "prims_ts",
-            out_mxfp8=None if state is None else state.direct_h8_mxfp8,
+            out_mxfp8=out_mxfp8,
         )
-        return result.flatten(1)
+        return result.reshape(query.shape[0], -1)
 
     def _exported_slots(
         self, inputs, metadata, module, row_image_bytes
@@ -681,13 +683,14 @@ class CSA2TrtllmAttention(TrtllmAttention):
         exported[self.layer_idx] = slots
         if not row_image_bytes:
             return inputs, slots[start : start + count], None
-        from .direct_decode import MAX_ROWS
+        from .direct_decode import direct_decode_max_rows
 
         # One buffer serves every source, so only its latest exporter is recorded; the next source
         # stores its rows after its dependency wait, when the previous source's Reuse decodes completed.
-        total = state.swa_kv.shape[0]
+        total, w = state.swa_kv.shape[0], int(inputs.topk_indices.shape[1])
+        cap = direct_decode_max_rows(self.num_heads, _SWA_TILE, w, inputs.swa_pool.device)
         row_images = source._get_csa2_buffer(
-            "direct_rows", (max(MAX_ROWS, total), row_image_bytes), torch.uint8
+            "direct_rows", (max(cap, total), row_image_bytes), torch.uint8
         )[:total]
         source.csa2_direct_rows = (self.layer_idx, row_images)
         return inputs, slots[start : start + count], row_images[start : start + count]
