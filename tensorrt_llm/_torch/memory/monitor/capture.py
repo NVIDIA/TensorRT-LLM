@@ -39,7 +39,7 @@ from .providers import collect_all
 from .report import render
 from .schema import Basis, Category, Entry, Group, Placement, Source
 from .summary import GroupTotals, group_totals
-from .tagging import get_frozen_map, live_attribution
+from .tagging import TagSnapshot, get_frozen_map, live_attribution
 
 __all__ = [
     "MonitorCapture",
@@ -73,12 +73,15 @@ class MonitorCapture:
     headline: str = ""
     #: Group totals at the post-warmup baseline, when one was recorded.
     baseline: dict[Group, int | None] | None = None
+    #: Per-site untagged PyTorch bytes at the post-warmup baseline.
+    baseline_sites: dict[str, int] | None = None
     #: Advice that overrides the summary's own, when the cause is known.
     suggestion: str = ""
     #: The executor's tuning suggestions at capture time.
     advice: dict[Group, str] = field(default_factory=dict)
-    #: Untagged PyTorch memory by allocating code; empty unless stack
-    #: recording (``TLLM_MEM_MONITOR_STACKS=1``) is on.
+    #: Untagged PyTorch memory by allocating code for blocks carrying recorded
+    #: stacks (live startup allocations in full mode, or serving allocations
+    #: when ``TLLM_MEM_MONITOR_STACKS=1`` is on).
     unattributed_sites: dict[str, int] | None = None
 
 
@@ -125,13 +128,23 @@ def read_torch(device_index: int, segments: list[dict] | None = None) -> TorchRe
     )
 
 
+def device_segments(segments: list[dict], device: int) -> tuple[list[dict], bool]:
+    """Select one device and flag segments whose ownership could not be established."""
+    missing_device = any("device" not in segment for segment in segments)
+    assume_current = missing_device and torch.cuda.device_count() == 1 and device == 0
+    fallback = device if assume_current else None
+    return [
+        s for s in segments if s.get("device", fallback) == device
+    ], missing_device and not assume_current
+
+
 def _segments(device_index: int) -> list[dict] | None:
     """This device's allocator segments, or ``None`` if they cannot be read."""
     try:
         segments = torch.cuda.memory._snapshot()["segments"]
     except (RuntimeError, KeyError):
         return None
-    return [s for s in segments if s.get("device", device_index) == device_index]
+    return device_segments(segments, device_index)[0]
 
 
 #: Labels attached during startup, by the category they report under.
@@ -235,6 +248,8 @@ def capture(
     advise: bool = True,
     startup_steps: bool = False,
     force: bool = False,
+    segments: list[dict] | None = None,
+    tag_map: TagSnapshot | None = None,
 ) -> MonitorCapture | None:
     """Collect a snapshot, or ``None`` when the monitor is disabled.
 
@@ -242,9 +257,12 @@ def capture(
     the monitor on during startup it has no startup steps or tags, but every
     component, pool and the per-process total are still read.
 
-    Every available provider is read and the startup tags and claimed
+    Every available provider on ``device_index`` is read (component groups
+    registered on other devices are skipped) and the startup tags and claimed
     modules are resolved. ``rank`` defaults to :func:`current_rank` and labels the report, so
-    interleaved logs from several ranks can be told apart.
+    interleaved logs from several ranks can be told apart. Supply ``segments``
+    already filtered to ``device_index`` to reuse a fault-time allocator
+    snapshot without reading the allocator again.
     """
     if rank is None:
         rank = settings.current_rank()
@@ -261,18 +279,19 @@ def capture(
     # release state is pinned for the same reason: sleep or wakeup on another
     # thread must not change it between the readings below.
     timestamp_ns = time.time_ns()
-    segments = _segments(device_index)
+    if segments is None:
+        segments = _segments(device_index)
     with released_tags_pinned():
         torch_reading = read_torch(device_index, segments)
         # One tag reading feeds the entries, check B and the stack breakdown;
         # reading twice would let the allocator move between them.
-        tag_map = get_frozen_map()
-        by_tag, sites = live_attribution(tag_map, segments)
+        resolved_tag_map = tag_map if tag_map is not None else get_frozen_map()
+        by_tag, sites = live_attribution(resolved_tag_map, segments)
         pool_rows: dict[str, list[dict]] = {}
-        entries = collect_all(pool_rows=pool_rows) + _tag_entries(by_tag)
+        entries = collect_all(pool_rows=pool_rows, device_index=device_index) + _tag_entries(by_tag)
     if (
         tag in ("startup_complete", "startup_failed")
-        and tag_map.supported
+        and resolved_tag_map.supported
         and not any(size for label, size in by_tag.items() if label != UNTAGGED)
     ):
         logger.warning("memory monitor: startup attributed no bytes")
@@ -281,8 +300,9 @@ def capture(
     frame = build_frame(read_device(device_index), torch_reading, entries)
     totals = group_totals(frame)
     baseline = None if record_baseline else startup.baseline()
+    baseline_sites = None if record_baseline else startup.baseline_sites()
     if record_baseline:
-        startup.record_baseline(totals.sizes)
+        startup.record_baseline(totals.sizes, sites)
 
     return MonitorCapture(
         frame=frame,
@@ -295,11 +315,12 @@ def capture(
         device_index=device_index,
         timestamp_ns=timestamp_ns,
         totals=totals,
-        startup_tagging_supported=tag_map.supported,
+        startup_tagging_supported=resolved_tag_map.supported,
         startup_report=startup.StartupReport.capture(startup_steps, tag == "startup_failed"),
         checks=checks,
         headline=headline,
         baseline=baseline,
+        baseline_sites=baseline_sites,
         suggestion=suggestion,
         advice=_advice() if advise else {},
         unattributed_sites=sites or None,
@@ -377,6 +398,7 @@ def render_capture(snapshot: MonitorCapture) -> str:
         checks=list(snapshot.checks),
         headline=snapshot.headline,
         baseline=snapshot.baseline,
+        baseline_sites=snapshot.baseline_sites,
         advice=snapshot.advice,
         suggestion=snapshot.suggestion,
         startup_report=snapshot.startup_report,

@@ -1473,6 +1473,10 @@ class BasePipeline(nn.Module):
             f"world_size={dist.get_world_size(vgm.vae_group)}"
         )
 
+    def _torch_compile_options(self) -> dict[str, str | int | bool] | None:
+        """Optional TorchInductor options passed to ``torch.compile``."""
+        return None
+
     def torch_compile(self) -> None:
         """Apply torch.compile to pipeline components based on TorchCompileConfig.
 
@@ -1488,6 +1492,17 @@ class BasePipeline(nn.Module):
         # Using default as max-autotune mode takes more initialization time and
         # does not improve performance a lot.
         compile_mode = "default"
+        compile_options = self._torch_compile_options()
+        compile_kwargs: dict[str, Any] = {
+            "dynamic": None,
+            "fullgraph": tc_config.enable_fullgraph,
+        }
+        if compile_options:
+            compile_kwargs["options"] = compile_options
+            compile_desc = f"options={compile_options}"
+        else:
+            compile_kwargs["mode"] = compile_mode
+            compile_desc = f"mode={compile_mode}"
 
         # Compiling transformer blocks provides max performance value.
         for name, model in self.transformer_quant_models():
@@ -1499,28 +1514,15 @@ class BasePipeline(nn.Module):
                 for block_name in blocks_attr:
                     blocks = getattr(model, block_name)
                     logger.info(
-                        f"torch.compile: {name}.{block_name} "
-                        f"({len(blocks)} blocks, mode={compile_mode})"
+                        f"torch.compile: {name}.{block_name} ({len(blocks)} blocks, {compile_desc})"
                     )
                     compiled_blocks = []
                     for block in blocks:
-                        compiled_blocks.append(
-                            torch.compile(
-                                block,
-                                mode=compile_mode,
-                                dynamic=None,
-                                fullgraph=tc_config.enable_fullgraph,
-                            )
-                        )
+                        compiled_blocks.append(torch.compile(block, **compile_kwargs))
                     setattr(model, block_name, nn.ModuleList(compiled_blocks))
             else:
-                logger.info(f"torch.compile: {name} (whole module, mode={compile_mode})")
-                compiled = torch.compile(
-                    model,
-                    mode=compile_mode,
-                    dynamic=None,
-                    fullgraph=tc_config.enable_fullgraph,
-                )
+                logger.info(f"torch.compile: {name} (whole module, {compile_desc})")
+                compiled = torch.compile(model, **compile_kwargs)
                 self.set_submodule(name, compiled)
         self._publish_denoise_step(None)
         # Hooks stay outside the lazy-compiled blocks, so their opaque operations

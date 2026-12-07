@@ -2281,6 +2281,23 @@ class MoeWarmupPlacementConfig(StrictBaseModel):
         "the layers, by fewer than this many percentage points (not a fraction, unlike min_gain) "
         "moves nothing; 0 turns the check off.",
         status="prototype")
+    step_ema: float = Field(
+        default=0.0,
+        ge=0.0,
+        lt=1.0,
+        allow_inf_nan=False,
+        description=
+        "Per-planned-round exponential smoothing factor over counter increments on rank 0; "
+        "0 disables EMA and plans directly on the decayed counters.",
+        status="prototype")
+    drift_alpha: float = Field(
+        default=0.0,
+        ge=0.0,
+        allow_inf_nan=False,
+        description=
+        "First-order extrapolation gain applied on rounds 2+ to each layer's round-to-round "
+        "normalized routing distribution delta; 0 disables extrapolation.",
+        status="prototype")
 
 
 class _MoeLoadBalancerConfigBase(StrictBaseModel):
@@ -2393,8 +2410,20 @@ class MoeLoadBalancerConfig(_MoeLoadBalancerConfigBase):
         return assignments
 
 
+# The HALO-R scheduler plans on CTA 0 and maps routes on the others.
+_HALO_R_MIN_AUXILIARY_SMS = 2
+# HALO-R's relay copy runs on the auxiliary SMs, one CTA each, so they bound its copy bandwidth.
+_HALO_R_MAX_AUXILIARY_SMS = 16
+# An unset `auxiliary_sms` gives HALO-R's relay copy the most SMs it supports.
+_HALO_R_DEFAULT_AUXILIARY_SMS = _HALO_R_MAX_AUXILIARY_SMS
+# An unset `helper_slot_mode` keeps HALO-R's helper experts resident per layer.
+_HALO_R_DEFAULT_HELPER_SLOT_MODE = "per_layer_resident"
+# HALO-Q's in-switch TMA copy runs on at most 8 SMs.
+_HALO_Q_MAX_AUXILIARY_SMS = 8
+
+
 class MoePerLayerDynamicLoadBalancerConfig(_MoeLoadBalancerConfigBase):
-    """Configure per-layer dynamic EPLB with Halo-Q scheduling."""
+    """Configure per-layer dynamic EPLB with HALO-Q or HALO-R scheduling."""
 
     mode: Literal["per_layer_dynamic"] = Field(
         default="per_layer_dynamic",
@@ -2408,15 +2437,51 @@ class MoePerLayerDynamicLoadBalancerConfig(_MoeLoadBalancerConfigBase):
     auxiliary_sms: int = Field(
         default=4,
         ge=1,
-        le=8,
+        le=_HALO_R_MAX_AUXILIARY_SMS,
         description=
-        "Number of SMs that the routed-input quantization and shared-expert FC12 kernels leave free for the kernel that runs the HALO-Q scheduler and then the in-switch copy of its plan on the copy stream, one CTA per SM. Must be smaller than the device SM count.",
+        "Number of SMs that the routed-input quantization and shared-expert FC12 kernels leave free for the kernel that runs the replica planner and then the copy of its plan on the copy stream, one CTA per SM: the HALO-Q scheduler and the in-switch TMA copy (1 to 8 SMs, 4 by default), or the HALO-R scheduler and its relay copy (2 to 16 SMs, 16 by default). Must be smaller than the device SM count.",
         status="prototype")
     helper_slot_mode: Literal["per_layer_resident", "shared_banks"] = Field(
-        default="per_layer_resident",
+        default="shared_banks",
         description=
-        "Storage of the helper slots. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass.",
+        "Storage of the helper slots. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank. An unset value is `shared_banks`, or `per_layer_resident` with `planner: halo_r`.",
         status="prototype")
+    planner: Literal["halo_q", "halo_r"] = Field(
+        default="halo_q",
+        description=
+        "Replica planner and its helper-weight copy. `halo_q` plans hierarchical broadcast groups and copies helper weights with the TMA copy kernel. `halo_r` moves the routed tokens of each overloaded rank's hottest experts to the lowest-indexed ranks with room for them below the balanced load and copies those experts with a unicast relay over NVLink, in which each receiver pulls its share of the expert from the owner and writes it to every receiver. `halo_r` runs its scheduler and relay copy on `auxiliary_sms` CTAs (2 to 16, 16 by default), supports up to 4 helper slots per rank, an even EP size from 2 to 32 and at least 4 experts per rank.",
+        status="prototype")
+
+    @model_validator(mode="after")
+    def validate_planner_auxiliary_sms(
+            self) -> 'MoePerLayerDynamicLoadBalancerConfig':
+        """Check each planner's needs on the shared per-layer fields and resolve its defaults.
+
+        HALO-Q's TMA copy runs on at most 8 SMs; an unset `auxiliary_sms`
+        keeps the field default of 4 and an unset `helper_slot_mode` the field
+        default, `shared_banks`. HALO-R's scheduler plans on CTA 0 while the
+        other CTAs map routes; an unset `auxiliary_sms` gives its relay copy 16
+        SMs, and an unset `helper_slot_mode` is `per_layer_resident`. Values the
+        user set are kept.
+        """
+        if self.planner != "halo_r":
+            if self.auxiliary_sms > _HALO_Q_MAX_AUXILIARY_SMS:
+                raise ValueError(
+                    f"`planner: {self.planner}` supports `auxiliary_sms` up to "
+                    f"{_HALO_Q_MAX_AUXILIARY_SMS}; got {self.auxiliary_sms}.")
+            return self
+        if "auxiliary_sms" not in self.model_fields_set:
+            self.auxiliary_sms = _HALO_R_DEFAULT_AUXILIARY_SMS
+            # The resolved default stays unset, like HALO-Q's field default.
+            self.model_fields_set.discard("auxiliary_sms")
+        if "helper_slot_mode" not in self.model_fields_set:
+            self.helper_slot_mode = _HALO_R_DEFAULT_HELPER_SLOT_MODE
+            self.model_fields_set.discard("helper_slot_mode")
+        if self.auxiliary_sms < _HALO_R_MIN_AUXILIARY_SMS:
+            raise ValueError(
+                f"`planner: halo_r` requires `auxiliary_sms` >= "
+                f"{_HALO_R_MIN_AUXILIARY_SMS}; got {self.auxiliary_sms}.")
+        return self
 
     def validate_expert_capacity(self, num_experts: int) -> None:
         """Validate that every EP rank has at least one helper slot."""
@@ -2432,6 +2497,14 @@ class MoePerLayerDynamicLoadBalancerConfig(_MoeLoadBalancerConfigBase):
             raise ValueError(
                 f"`num_slots` ({self.num_slots}) must exceed `num_experts` "
                 f"({num_experts}) for per-layer dynamic EPLB.")
+        from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.registry import \
+            PER_LAYER_DYNAMIC_PLANNERS
+        validate_config = PER_LAYER_DYNAMIC_PLANNERS[
+            self.planner].validate_config
+        if validate_config is not None:
+            validate_config(num_slots=self.num_slots,
+                            num_experts=num_experts,
+                            ep_size=self._ep_size)
 
 
 MoeLoadBalancerConfigType = Annotated[
@@ -4765,6 +4838,16 @@ class DSparkDecodingConfig(DecodingBaseConfig):
         "decode pass over context and block, on SM100/SM103/SM107. Which "
         "kernel each name selects: MLADSparkForCausalLM.")
 
+    # Checkpoint adapters own the model-specific draft metadata. These runtime
+    # attributes travel with the resolved config but are not public arguments.
+    _draft_model_config: Optional[dict] = PrivateAttr(default=None)
+    _draft_weights_in_target: bool = PrivateAttr(default=False)
+
+    @property
+    def needs_separate_draft_weights(self) -> bool:
+        # Weight ownership is independent of the worker and its KV-cache layout.
+        return not self._draft_weights_in_target
+
     @model_validator(mode="after")
     def validate_ancestral_draft_sampling(self) -> "DSparkDecodingConfig":
         """Ancestral drafting acts only on rejection-sampled drafts."""
@@ -4986,8 +5069,8 @@ class DSparkDecodingConfig(DecodingBaseConfig):
         DSpark ships in two shapes, and they need different runtime plumbing:
 
         - embedded: the draft is the ``mtp.*`` namespace of the *target*
-          checkpoint, built from full target decoder blocks, and served by
-          ``DSv4DSparkWorker`` with its own rolling captured-context window.
+          checkpoint. The V4 worker uses a rolling captured-context window,
+          and the V4.1 worker uses draft pages in the target's CSA2 KV manager.
         - standalone: the draft is its own checkpoint with a registry-resolved
           backbone, served by ``DFlashWorker`` and its paged draft KV cache.
 
@@ -5249,7 +5332,7 @@ class ExecutorMemoryType(StrEnum):
 
 
 class RuntimeMemoryStatus(StrictBaseModel):
-    """Status of runtime memory managed by sleep and wakeup."""
+    """Runtime-memory admission state and its terminal failure category."""
 
     state: Literal["running", "parking", "parked", "waking", "failed"] = Field(
         description="Current runtime-memory admission state.")
@@ -5257,6 +5340,11 @@ class RuntimeMemoryStatus(StrictBaseModel):
         default_factory=list,
         description=
         "Memory tags that remain released, sorted lexicographically by value.")
+    failure_reason: Literal["checkpoint", "sleep_wakeup"] | None = Field(
+        default=None,
+        description="Operation category that first closed admission permanently. "
+        "None means no recorded terminal failure; this is not serving readiness."
+    )
 
     @field_validator("parked_tags")
     @classmethod
@@ -5296,8 +5384,10 @@ class MemoryMonitorConfig(StrictBaseModel):
     mode: Literal["off", "oom", "full"] = Field(
         default="oom",
         description="'oom' reports out-of-memory errors that the executor's "
-        "own error handling sees and records nothing else; 'full' also "
-        "records startup, reports when it completes, compares later reports "
+        "own error handling sees (including matching PyTorch allocator "
+        "failures escaping startup), with component rows for a matching "
+        "PyTorch snapshot; 'full' also records startup tags and live-block "
+        "Python stacks, reports when startup completes, compares later reports "
         "with that point and reports out-of-memory errors seen anywhere in "
         "the process; 'off' produces no reports on its own. YAML's unquoted "
         "off and on (booleans) and 0 and 1 are read as 'off' and 'full'. "
@@ -5309,11 +5399,12 @@ class MemoryMonitorConfig(StrictBaseModel):
         "below the job's world size. Overridden by TLLM_MEM_MONITOR_RANKS.")
     record_stacks: bool = Field(
         default=False,
-        description="In 'full' mode, record the Python stack of every live "
-        "PyTorch allocation so that unattributed PyTorch memory is broken "
-        "down by the code that allocated it. Slows every PyTorch allocation; "
-        "meant for reproducing a problem. Overridden by "
-        "TLLM_MEM_MONITOR_STACKS.")
+        description="In 'full' mode, continue recording the Python stack of "
+        "every live PyTorch allocation while serving (live startup allocations "
+        "already carry Python stacks in full mode) so that unattributed "
+        "PyTorch memory is broken down by the code that allocated it. Slows "
+        "every PyTorch allocation while serving; meant for reproducing a "
+        "problem. Overridden by TLLM_MEM_MONITOR_STACKS.")
     periodic_report_interval_s: Optional[float] = Field(
         default=None,
         ge=_MEMORY_MONITOR_MIN_PERIODIC_INTERVAL_S,
@@ -6857,11 +6948,12 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
 
     # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
     mamba_ssm_cache_dtype: Literal[
-        "auto", "float16", "bfloat16", "float32"] = Field(
+        "auto", "float16", "bfloat16", "float32", "int8"] = Field(
             default="auto",
             description=
-            "The data type to use for the Mamba SSM cache. If set to 'auto', the data type will be inferred from the model config."
-        )
+            "The data type to use for the Mamba SSM cache. If set to 'auto', the data type will be inferred from the model config. "
+            "'int8' is accepted only when the modeling_v2 target that claims the model declares its "
+            "state-pool layout; it is refused otherwise.")
 
     # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
     mamba_ssm_stochastic_rounding: bool = Field(
@@ -8586,6 +8678,7 @@ class PrefillCudaGraphBackend(StrEnum):
 
 _DEFAULT_PREFILL_CAPTURE_NUM_TOKENS = [2**i for i in range(8)
                                        ] + [i for i in range(256, 3073, 256)]
+_PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS = 8192
 
 
 class TorchCompileConfig(StrictBaseModel):
@@ -9614,8 +9707,9 @@ class TorchLlmArgs(BaseLlmArgs):
                 f"{feature} is not supported together with a KV connector.")
         if self.sleep_config is not None:
             raise ValueError(
-                f"{feature} requires KVCacheManagerV2, which does not support "
-                "sleep_config.")
+                f"{feature} with sleep_config is not supported; "
+                "pool restoration for this configuration has not been qualified."
+            )
         sparse = self.sparse_attention_config
         if sparse is not None and sparse.algorithm not in ("dsa",
                                                            "deepseek_v4"):
@@ -10281,6 +10375,9 @@ class TorchLlmArgs(BaseLlmArgs):
                 if not spec_cfg.max_draft_len:
                     raise ValueError("DSpark max_draft_len must be > 0; got "
                                      f"{spec_cfg.max_draft_len}")
+                from .._torch.models.checkpoints.dspark_config import \
+                    resolve_dspark_checkpoint
+                resolve_dspark_checkpoint(spec_cfg, self.model)
                 # Same convention as MTP (see resolve_mtp_checkpoint_source):
                 # an unset speculative_model means "the draft lives in the
                 # target checkpoint". For DSpark that is the embedded
@@ -10462,6 +10559,15 @@ class TorchLlmArgs(BaseLlmArgs):
                 "checkpoint_format will be set to HF.")
             self.checkpoint_format = CheckpointFormat.HF
 
+        beam_loader = self.checkpoint_format == "beam_nvfp4"
+        if self.checkpoint_loader is not None:
+            from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import \
+                BeamNvfp4CheckpointLoader
+            beam_loader = isinstance(self.checkpoint_loader,
+                                     BeamNvfp4CheckpointLoader)
+        if beam_loader and self.modeling_v2 != "require":
+            raise ValueError(
+                "Beam NVFP4 checkpoint loading requires modeling_v2='require'")
         return self
 
     @model_validator(mode="after")
@@ -10554,16 +10660,45 @@ class TorchLlmArgs(BaseLlmArgs):
 
     @model_validator(mode="after")
     def validate_per_layer_dynamic_eplb_cuda_graph(self) -> 'TorchLlmArgs':
-        """Per-layer dynamic EPLB plans cannot be captured in CUDA graphs."""
-        if getattr(self.moe_config.load_balancer, "mode",
-                   None) != "per_layer_dynamic":
+        """Restrict CUDA graphs with per-layer dynamic EPLB.
+
+        Decode CUDA graphs are off. Prefill graphs must be breakable, whose
+        eager breaks leave the MoE layers in captured segments. A planner whose
+        layers join them through the parent MoE graph (HALO-Q) needs its fixed
+        capture bucket under attention DP. HALO-R's layer calls hand the device
+        a constant READY value and route target, so it needs neither.
+        """
+        load_balancer = self.moe_config.load_balancer
+        if not isinstance(load_balancer, MoePerLayerDynamicLoadBalancerConfig):
             return self
-        if self.prefill_cuda_graph_backend != PrefillCudaGraphBackend.DISABLED:
+        if self.prefill_cuda_graph_backend == PrefillCudaGraphBackend.PIECEWISE:
             raise ValueError(
-                "per-layer dynamic EPLB does not support prefill CUDA graphs")
+                "per-layer dynamic EPLB does not support piecewise prefill CUDA graphs"
+            )
+        if self.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE:
+            from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.registry import \
+                PER_LAYER_DYNAMIC_PLANNERS
+            planner = PER_LAYER_DYNAMIC_PLANNERS[load_balancer.planner]
+            if not planner.supports_breakable_prefill_cuda_graphs:
+                capturable_planners = " or ".join(
+                    f"planner='{name}'"
+                    for name, spec in PER_LAYER_DYNAMIC_PLANNERS.items()
+                    if spec.supports_breakable_prefill_cuda_graphs)
+                raise ValueError(
+                    "per-layer dynamic EPLB does not support breakable prefill "
+                    f"CUDA graphs except with {capturable_planners}")
+            bucket = _PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS
+            if planner.uses_parent_moe_graph and (
+                    self.prefill_capture_num_tokens != [bucket]
+                    or not self.enable_attention_dp):
+                raise ValueError(
+                    "per-layer dynamic EPLB with breakable prefill requires "
+                    f"prefill_capture_num_tokens=[{bucket}] and enable_attention_dp=True"
+                )
         if self.cuda_graph_config is not None:
-            logger.warning("per-layer dynamic EPLB does not support CUDA "
-                           "graphs; setting cuda_graph_config to None.")
+            logger.warning(
+                "per-layer dynamic EPLB does not support decode CUDA "
+                "graphs; setting cuda_graph_config to None.")
             self.cuda_graph_config = None
         return self
 

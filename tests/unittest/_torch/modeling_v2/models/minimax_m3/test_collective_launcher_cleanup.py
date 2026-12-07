@@ -3,6 +3,7 @@
 """Exercise real launcher worker ownership without requiring CUDA collective work."""
 
 import ast
+import errno
 import os
 import signal
 import socket
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import NoReturn, Optional, cast
 
 import pytest
+import torch.distributed as dist
 
 pytestmark = pytest.mark.cpu_only
 _FAMILY = Path(__file__).parent
@@ -39,8 +41,9 @@ def test_collective_launchers_are_discovered() -> None:
 
 
 def _launcher(path):
-    # The modules themselves require CUDA. Execute their actual stdlib-only launcher
-    # function and literal configuration, leaving the GPU worker body isolated.
+    # The modules themselves require CUDA. Execute their actual launcher function and
+    # literal configuration, leaving the GPU worker body isolated. The launcher needs no
+    # GPU: besides the standard library it only hosts the ranks' rendezvous TCPStore.
     tree = ast.parse(path.read_text())
     function = next(
         n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_spawn_ranks"
@@ -48,7 +51,7 @@ def _launcher(path):
     namespace = dict(
         os=os,
         signal=signal,
-        socket=socket,
+        dist=dist,
         subprocess=subprocess,
         sys=sys,
         time=time,
@@ -79,6 +82,12 @@ def test_launcher_reaps_workers_on_exception(monkeypatch, path, failure):
     children = []
 
     def spawn(command, **kwargs):
+        env = kwargs["env"]
+        assert env["TORCHELASTIC_USE_AGENT_STORE"] == "True"
+        # The launcher's store must still hold the endpoint it hands the ranks.
+        with socket.socket() as probe, pytest.raises(OSError) as bound:
+            probe.bind((env["MASTER_ADDR"], int(env["MASTER_PORT"])))
+        assert bound.value.errno == errno.EADDRINUSE
         if failure == "partial_spawn" and children:
             raise OSError("controlled partial launch failure")
         child = real_popen([sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)

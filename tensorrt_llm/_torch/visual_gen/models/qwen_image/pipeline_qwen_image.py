@@ -124,6 +124,20 @@ class QwenImagePipeline(BasePipeline):
         )
 
     @property
+    def _dynamic_batching_active(self) -> bool:
+        return (
+            self.pipeline_config.batching.max_batch_size > 1
+            and self.pipeline_config.cache is None
+            and self.scheduler is not None
+            and self.supports_dynamic_batching
+        )
+
+    def _torch_compile_options(self) -> dict[str, str | int | bool] | None:
+        if self._dynamic_batching_active:
+            return {"batch_invariant": True}
+        return None
+
+    @property
     def device(self):
         if self.transformer is not None:
             return next(self.transformer.parameters()).device
@@ -285,6 +299,8 @@ class QwenImagePipeline(BasePipeline):
     def post_load_weights(self) -> None:
         super().post_load_weights()
         if self.transformer is not None:
+            assert isinstance(self.transformer, QwenImageTransformer2DModel)
+            self.transformer.set_batch_invariant_compile(self._dynamic_batching_active)
             register_extractor_from_config(
                 ExtractorConfig(
                     model_class_name="QwenImageTransformer2DModel",
