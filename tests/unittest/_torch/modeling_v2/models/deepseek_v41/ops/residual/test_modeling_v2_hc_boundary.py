@@ -1,0 +1,311 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for the whole-boundary Hyper-Connections entries (mixes, Sinkhorn, collapse, RMSNorm, with or without the
+previous sub-layer's post update) against the float64 composition of the plain-torch entries (`reference`):
+
+* `hc_pre_mapping`: the engine's lagged mHC boundary;
+* `hc_boundary`: the engine's single-pass lagged boundary (post update included);
+* `hc_mega_boundary`: DeepGEMM's one-kernel lagged boundary (the dep2 target from `MIN_ROWS` rows);
+* `hc_post_collapse_norm`: the critical half of a decode-sized boundary (post update, collapse, norm).
+
+Bands:
+
+* mixes (`pre`, `post`, `comb`): `hc_pre_mapping` accumulates the K = hc * d mixer product in fp32 on CUDA cores and
+  runs the sigmoid / softmax / 20 Sinkhorn normalizations in fp32: measured 2e-7 to 5e-7 against float64, gated at
+  atol 2e-6 + rtol 1e-5. The DeepGEMM TF32 split-K tactic the autotuner may pick, and the TF32-class product of
+  `hc_boundary` / `hc_mega_boundary`, round every product to 2^-11 (measured max 2.3e-4): the engine's own band,
+  `post`/`pre` rtol 1e-4 + atol 1e-3, `comb` rtol 1e-3 + atol 5e-3.
+* `residual_cur` (the post update, the function of `hc_post_mapping`): 2 bf16 units elementwise, 0.2 ulp RMS.
+* `h`: the collapse is rounded to bf16 before the norm in the kernel and in the reference; fp32 vs float64
+  accumulation can flip that rounding (1 ulp) and the output rounding adds one: 2 ulp elementwise, 0.2-0.3 ulp RMS
+  (3 ulp / 0.5 ulp RMS where `h` collapses the kernel's own `residual_cur` with TF32-class mixes upstream).
+"""
+
+import pytest
+import torch
+from _v41_util import DEV, gen_for
+
+import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
+
+__extra_import_path__ = ["../../../.."]
+from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
+
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_boundary import hc_boundary
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_mega_boundary import (
+    MIN_ROWS,
+    hc_mega_boundary,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_post_collapse_norm import (  # noqa: E501
+    _norm,
+    hc_post_collapse_norm,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_pre import hc_pre
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_pre_mapping import (  # noqa: E501
+    hc_pre_mapping,
+)
+
+pytestmark = pytest.mark.skipif(
+    not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10),
+    reason="the mHC kernels are Blackwell (sm_10x) kernels",
+)
+_SM103 = pytest.mark.skipif(
+    not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 3)),
+    reason="DeepGEMM's mega_mhc on SM103",
+)
+
+NORM_EPS, RMS_EPS, HC_EPS, POST_MULT, ITERS, HC = 1e-6, 1e-6, 1e-6, 2.0, 20, 4
+_TF32_MIXES = dict(pre=dict(rtol=1e-4, atol=1e-3), comb=dict(rtol=1e-3, atol=5e-3))
+
+
+def _operands(n, d, cell, post=True):
+    """The residual, mixer and norm operands of a boundary, and the previous sub-layer's post-update operands."""
+    gen = gen_for(cell)
+    res = torch.randn(n, HC, d, generator=gen, device=DEV).bfloat16()
+    mix = (2 + HC) * HC
+    fn = torch.randn(mix, HC * d, generator=gen, device=DEV) * (
+        2.0 / (HC * d) ** 0.5
+    )  # mixes of order 2
+    scale = torch.tensor([0.5, 0.5, 0.5], device=DEV)
+    base = torch.randn(mix, generator=gen, device=DEV) * 0.1
+    pre_mix = torch.rand(n, HC, generator=gen, device=DEV) + 0.05
+    norm_w = (1 + 0.1 * torch.randn(d, generator=gen, device=DEV)).bfloat16()
+    x_prev = post_p = comb_p = None
+    if post:
+        x_prev = torch.randn(n, d, generator=gen, device=DEV).bfloat16()
+        post_p = 2 * torch.rand(n, HC, generator=gen, device=DEV)
+        comb_p = torch.softmax(torch.randn(n, HC, HC, generator=gen, device=DEV), dim=-1)
+    return dict(x_prev=x_prev, res=res, post_p=post_p, comb_p=comb_p, pre_mix=pre_mix, fn=fn, scale=scale,
+                base=base, norm_w=norm_w)  # fmt: skip
+
+
+def _pre_mapping_args(n, d, cell):
+    o = _operands(n, d, cell, post=False)
+    return (o["res"], o["pre_mix"], o["fn"], o["scale"], o["base"], o["norm_w"], HC, ITERS, RMS_EPS,
+            NORM_EPS, HC_EPS, POST_MULT)  # fmt: skip
+
+
+def _boundary_args(n, d, post, cell):
+    o = _operands(n, d, cell, post)
+    return (o["x_prev"], o["res"], o["post_p"], o["comb_p"], o["pre_mix"], o["fn"],
+            hc_boundary.prepare_weight(o["fn"]), o["scale"], o["base"], o["norm_w"], HC, ITERS, RMS_EPS,
+            NORM_EPS, HC_EPS, POST_MULT)  # fmt: skip
+
+
+def _mega_args(n, d, cell):
+    o = _operands(n, d, cell)
+    return (o["x_prev"], o["res"], o["post_p"], o["comb_p"], o["pre_mix"], o["fn"], o["scale"], o["base"],
+            o["norm_w"], HC, ITERS, RMS_EPS, NORM_EPS, HC_EPS, POST_MULT)  # fmt: skip
+
+
+def _check_boundary(got, ref):
+    cur, pre, post, comb, h = got
+    rcur, rpre, rpost, rcomb, rh = ref
+    assert [t.dtype for t in got] == [torch.bfloat16] + [torch.float32] * 3 + [torch.bfloat16]
+    assert_within_ulp(cur, rcur, element_ulp=2.0, rms_ulp=0.2)
+    torch.testing.assert_close(pre, rpre.float(), **_TF32_MIXES["pre"])
+    torch.testing.assert_close(post, rpost.float(), **_TF32_MIXES["pre"])
+    torch.testing.assert_close(comb, rcomb.float(), **_TF32_MIXES["comb"])
+    assert_within_ulp(h, rh, element_ulp=3.0, rms_ulp=0.5)
+
+
+@pytest.mark.parametrize(
+    "cell", hc_pre_mapping.CELLS, ids=[c.why[:44] for c in hc_pre_mapping.CELLS]
+)
+def test_pre_mapping_cells(cell, certifying):  # noqa: F811
+    certifying(hc_pre_mapping)
+    s = cell.spec
+    args = _pre_mapping_args(s["n"], s["d"], cell)
+    got, ref = hc_pre_mapping(*args), hc_pre_mapping.reference(*args)
+    n, hc = s["n"], s["hc"]
+    assert [t.shape for t in got] == [(n, hc), (n, hc), (n, hc, hc), ref[3].shape]
+    assert [t.dtype for t in got] == [torch.float32] * 3 + [torch.bfloat16]
+    if n == 0:
+        return
+    for g, r in zip(got[:3], ref[:3]):
+        torch.testing.assert_close(g, r, atol=2e-6, rtol=1e-5)
+    assert_within_ulp(got[3], ref[3], element_ulp=2.0, rms_ulp=0.2)
+
+
+def test_pre_mapping_tf32_splitk_tactic_is_within_the_engines_band():
+    """The tactic the autotuner may pick instead of the exact-fp32 one."""
+    from tensorrt_llm._torch.modules.mhc import mhc_cuda
+
+    if mhc_cuda._get_dg_fn() is None:
+        pytest.skip("DeepGEMM tf32_hc_prenorm_gemm is not available")
+    args = _pre_mapping_args(96, 5120, hc_pre_mapping.CELLS[2])
+    x, pre_mix, fn, scale, base, norm_w = args[:6]
+    runner = mhc_cuda._get_pre_mapping_runner(4, 5120, RMS_EPS, HC_EPS, HC_EPS, POST_MULT, ITERS)
+    post, comb, h, pre = runner(
+        [x.view(96, -1), fn, x, scale, base],
+        tactic=("dg_splitk", 0, 0, 256),
+        norm_weight=norm_w,
+        norm_eps=NORM_EPS,
+        pre_mix_ext=pre_mix,
+    )
+    ref = hc_pre_mapping.reference(*args)
+    torch.testing.assert_close(post, ref[1], **_TF32_MIXES["pre"])
+    torch.testing.assert_close(comb.view(96, 4, 4), ref[2], **_TF32_MIXES["comb"])
+    torch.testing.assert_close(pre, ref[0], **_TF32_MIXES["pre"])
+    assert_within_ulp(h, ref[3], element_ulp=4.0, rms_ulp=1.0)
+
+
+@pytest.mark.parametrize("cell", hc_boundary.CELLS, ids=[c.why[:44] for c in hc_boundary.CELLS])
+def test_boundary_cells(cell, certifying):  # noqa: F811
+    certifying(hc_boundary)
+    s = cell.spec
+    args = _boundary_args(s["n"], s["d"], s["post"], cell)
+    _check_boundary(hc_boundary(*args), hc_boundary.reference(*args))
+
+
+@pytest.mark.parametrize("n,post", [(24, True), (160, False)])
+def test_boundary_sinkhorn_on_a_side_stream(n, post):
+    """`sinkhorn_side`: the boundary without Sinkhorn iterations, then `mhc_sinkhorn` in place on another stream (the
+    engine's deferred boundary). After waiting on `done`, every output equals the single-launch boundary's."""
+    args = _boundary_args(n, 5120, post, hc_boundary.CELLS[0])
+    plain = hc_boundary(*args)
+    side = (torch.cuda.Stream(), torch.cuda.Event(), torch.cuda.Event())
+    got = hc_boundary(*args, sinkhorn_side=side)
+    torch.cuda.current_stream().wait_event(side[2])
+    torch.cuda.synchronize()
+    for a, b in zip(got[:3] + got[4:], plain[:3] + plain[4:]):
+        assert torch.equal(a, b)
+    torch.testing.assert_close(got[3], plain[3], rtol=1e-5, atol=1e-6)
+
+
+@_SM103
+@pytest.mark.parametrize(
+    "cell", hc_mega_boundary.CELLS, ids=[c.why[:44] for c in hc_mega_boundary.CELLS]
+)
+def test_mega_boundary_cells(cell, certifying):  # noqa: F811
+    certifying(hc_mega_boundary)
+    s = cell.spec
+    args = _mega_args(s["n"], s["d"], cell)
+    assert hc_mega_boundary.available(s["n"], s["d"])
+    _check_boundary(hc_mega_boundary(*args), hc_mega_boundary.reference(*args))
+
+
+def _post_collapse_args(n, d, post, cell):
+    gen = gen_for(cell)
+    res = torch.randn(n, HC, d, generator=gen, device=DEV).bfloat16()
+    pre = torch.rand(n, HC, generator=gen, device=DEV) + 0.05
+    w = (1 + 0.1 * torch.randn(d, generator=gen, device=DEV)).bfloat16()
+    if not post:
+        return None, res, None, None, pre, w, NORM_EPS
+    x = torch.randn(n, d, generator=gen, device=DEV).bfloat16()
+    p = 2 * torch.rand(n, HC, generator=gen, device=DEV)
+    c = torch.softmax(torch.randn(n, HC, HC, generator=gen, device=DEV), dim=-1)
+    return x, res, p, c, pre, w, NORM_EPS
+
+
+@pytest.mark.parametrize(
+    "cell", hc_post_collapse_norm.CELLS, ids=[c.why[:44] for c in hc_post_collapse_norm.CELLS]
+)
+def test_post_collapse_norm_cells(cell, certifying):  # noqa: F811
+    certifying(hc_post_collapse_norm)
+    s = cell.spec
+    mx, late = s.get("mxfp8", False), s.get("residual_after_wait", False)
+    args = _post_collapse_args(s["n"], s["d"], s["post"], cell)
+    got = hc_post_collapse_norm(*args, mxfp8=mx, residual_after_wait=late)
+    ref = hc_post_collapse_norm.reference(*args, mxfp8=mx)
+    assert len(got) == len(ref) == (3 if mx else 2)
+    assert got[0].dtype == got[1].dtype == torch.bfloat16
+    assert_within_ulp(got[0], ref[0], element_ulp=2.0, rms_ulp=0.2)
+    # `h` against the reference collapse and norm of the kernel's own `residual_cur` (gated above): over a reference
+    # `residual_cur` the post update's own 2 units would leak into `h` at large row counts
+    h_ref = _norm(hc_pre.reference(got[0], args[4]), args[5], args[6])
+    assert_within_ulp(got[1], h_ref, element_ulp=2.0, rms_ulp=0.3)
+    if mx:
+        _assert_mxfp8_copy(got[1], got[2])
+
+
+def _assert_mxfp8_copy(h, copy, scales_exact=False):
+    """The launch's MXFP8 copy is `mxfp8_quantize(h, True)` of its own `h`, bit for bit in the E4M3 rows (and in the
+    scales where the launch also zeroes the last tile's padding rows); where the padding rows are left unwritten
+    (torch.empty) no product reads them, so the quantized GEMM over the copy equals the one over a separate quantize."""
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp8_linear import (
+        csa2_mxfp8_linear,
+        mxfp8_row_scales,
+        mxfp8_swizzled_scales,
+    )
+
+    want = torch.ops.trtllm.mxfp8_quantize(h.contiguous(), True)
+    assert torch.equal(copy[0].view(torch.uint8), want[0].view(torch.uint8))
+    if scales_exact:
+        assert torch.equal(copy[1].view(torch.uint8), want[1].view(torch.uint8).reshape(-1))
+    gen = torch.Generator(device=DEV).manual_seed(h.shape[0])
+    w = (torch.randn(1792, 5120, generator=gen, device=DEV) * 0.5).to(torch.float8_e4m3fn)
+    s = mxfp8_row_scales(
+        torch.randint(121, 127, (56, 160), generator=gen, device=DEV, dtype=torch.uint8),
+        (1792, 5120),
+    )
+    alpha = torch.ones(1, device=DEV)
+    a = csa2_mxfp8_linear(h, w, s, mxfp8_swizzled_scales(s), alpha, 1280, x_mxfp8=copy)
+    b = csa2_mxfp8_linear(h, w, s, mxfp8_swizzled_scales(s), alpha, 1280)
+    assert all(torch.equal(x, y) for x, y in zip(a, b))
+
+
+@pytest.mark.parametrize(
+    "kind,n,post",
+    [
+        ("boundary", 24, True),
+        ("boundary", 160, False),
+        pytest.param("mega", MIN_ROWS, True, marks=_SM103),
+        pytest.param("mega", 1300, True, marks=_SM103),
+    ],
+)
+def test_mxfp8_copy_of_the_layer_input(kind, n, post):
+    """With `mxfp8` the same launch also writes `h` as `mxfp8_quantize(h, True)` gives it (the dep attention boundary
+    hands it to the quantized q_a | kv GEMM), and the other outputs do not change."""
+    if kind == "boundary":
+        op, args = hc_boundary, _boundary_args(n, 5120, post, hc_boundary.CELLS[0])
+    else:
+        op, args = hc_mega_boundary, _mega_args(n, 5120, hc_mega_boundary.CELLS[0])
+    plain = op(*args)
+    got = op(*args, mxfp8=True)
+    assert len(plain) == 5 and len(got) == 6
+    for a, b in zip(plain, got[:5]):
+        assert torch.equal(a, b)
+    _assert_mxfp8_copy(got[4], got[5], scales_exact=kind == "mega")
+
+
+def test_post_scale_and_row_ranges_are_refused():
+    """The kernels hard-code the post multiplier 2 and serve fixed row ranges: another multiplier, or rows outside the
+    range, would be computed with the wrong constant or not at all."""
+    cell = hc_pre_mapping.CELLS[0]
+
+    def refused(op, args, i, value, match):
+        a = list(args)
+        a[i] = value
+        with pytest.raises(AssertionError, match=match):
+            op.is_valid(*a)
+
+    ok = _pre_mapping_args(6, 64, cell)
+    hc_pre_mapping.is_valid(*ok)
+    refused(hc_pre_mapping, ok, 11, 1.0, "post scale")
+
+    ok = _boundary_args(6, 5120, True, cell)
+    hc_boundary.is_valid(*ok)
+    refused(hc_boundary, ok, 15, 1.0, "post scale")
+    refused(hc_boundary, ok, 6, ok[6].float(), "prepare_weight")
+    with pytest.raises(AssertionError, match="single-pass range"):
+        hc_boundary.is_valid(*_boundary_args(1024, 5120, True, cell))
+
+    ok = _post_collapse_args(6, 5120, True, cell)
+    hc_post_collapse_norm.is_valid(*ok)
+    with pytest.raises(AssertionError, match="split boundary's rows"):
+        hc_post_collapse_norm.is_valid(*_post_collapse_args(4097, 5120, True, cell))
+    with pytest.raises(AssertionError, match="go together"):
+        hc_post_collapse_norm.is_valid(None, *ok[1:])
+
+
+@_SM103
+def test_mega_boundary_post_scale_and_row_range_are_refused():
+    cell = hc_mega_boundary.CELLS[0]
+    ok = _mega_args(MIN_ROWS, 5120, cell)
+    hc_mega_boundary.is_valid(*ok)
+    a = list(ok)
+    a[14] = 1.0
+    with pytest.raises(AssertionError, match="post scale"):
+        hc_mega_boundary.is_valid(*a)
+    with pytest.raises(AssertionError, match="range"):
+        hc_mega_boundary.is_valid(*_mega_args(MIN_ROWS - 1, 5120, cell))

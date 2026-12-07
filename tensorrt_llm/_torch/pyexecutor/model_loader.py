@@ -62,8 +62,8 @@ from ..modules.low_m_gemm import LOW_M_GEMM_ACTIVE, prepare_low_m_gemm
 from ..moe.fused_moe.moe_load_balancer import (BaseMoeLoadBalancer,
                                                maybe_create_moe_load_balancer)
 from ..virtual_memory import RestoreMode
-from .config_utils import (is_hybrid_linear, is_minimax_m3, is_mla,
-                           resolve_auto_ssm_cache_dtype,
+from .config_utils import (SSMStatePoolGeometry, is_hybrid_linear,
+                           is_minimax_m3, is_mla, resolve_auto_ssm_cache_dtype,
                            supports_fp4_mla_attention, uses_fp4_mla_attention,
                            validate_kimi_kda_state_dtype)
 
@@ -213,6 +213,25 @@ def validate_and_set_mamba_ssm_cache_dtype(
         mamba_ssm_philox_rounds: int = 10) -> None:
     mamba_ssm_cache_dtype = effective_mamba_ssm_cache_dtype(
         config, mamba_ssm_cache_dtype)
+    target = getattr(config, "modeling_v2_target", None)
+    declare_geometry = getattr(target, "get_ssm_state_pool_geometry", None)
+    geometry = (declare_geometry(config.pretrained_config,
+                                 mamba_ssm_cache_dtype)
+                if declare_geometry is not None else None)
+    if geometry is not None:
+        if not isinstance(geometry, SSMStatePoolGeometry):
+            raise TypeError(
+                "get_ssm_state_pool_geometry must return SSMStatePoolGeometry or None"
+            )
+        if geometry.dtype != mamba_ssm_cache_dtype:
+            raise ValueError(
+                "Target SSM state geometry dtype differs from the requested cache dtype"
+            )
+    if mamba_ssm_cache_dtype == torch.int8 and geometry is None:
+        raise ValueError(
+            "mamba_ssm_cache_dtype='int8' requires the selected target to declare "
+            "its state-pool geometry via get_ssm_state_pool_geometry")
+    config.ssm_state_pool_geometry = geometry
     validate_kimi_kda_state_dtype(config.pretrained_config,
                                   mamba_ssm_cache_dtype,
                                   mamba_ssm_stochastic_rounding)
@@ -1000,12 +1019,10 @@ def _load_checkpoint_into_model(
         with timing_metric(preparation_metric.value, metrics):
             weights = checkpoint_loader.load_weights(checkpoint_dir,
                                                      **load_weights_kwargs)
-        # When using MX, it may have already loaded the weights in
-        # ``load_weights()``. So it can skip the weight copy below.
-        # MX indicate weights to be preloaded successfully by returning
-        # `weights` as empty. It does not yet support draft model.
-        if (weights or is_draft_model
-                or not mx_loading.is_mx_weights_preloaded(checkpoint_loader)):
+        # A target loader can populate the model directly and return no tensors.
+        # Separate draft checkpoints still go through the model's draft loader.
+        if weights or is_draft_model or not checkpoint_loader.is_weights_preloaded(
+        ):
             _copy_weights_into_model(
                 model_load_weights,
                 model_hooks.select_draft_weights(weights, key_prefixes),
@@ -1035,6 +1052,13 @@ def _copy_weights_into_model(model_load_weights: Callable[..., None],
             torch.cuda.synchronize()
 
 
+def _model_reads_own_checkpoint(model: Any) -> bool:
+    """Whether the model defines `load_checkpoint(checkpoint_dir)` and reads its
+    checkpoint's files itself, so the checkpoint loader opens nothing and no
+    weight mapper applies."""
+    return getattr(type(model), "load_checkpoint", None) is not None
+
+
 def load_model_from_auto_load_format(
     checkpoint_loader: BaseCheckpointLoader,
     checkpoint_dir: str,
@@ -1048,7 +1072,7 @@ def load_model_from_auto_load_format(
     qualification: PostTransformQualificationDecision,
     metrics: dict[str, float],
     startup_metadata: _CheckpointStartupMetadata,
-) -> tuple[BaseWeightMapper, bool]:
+) -> tuple[Optional[BaseWeightMapper], bool]:
     """Load the target and any separate draft checkpoint for ``LoadFormat.AUTO``.
 
     The model is already built and has CUDA memory; post-load hooks run
@@ -1056,6 +1080,8 @@ def load_model_from_auto_load_format(
 
     Built-in and custom checkpoint loaders, including custom weight loaders,
     read the checkpoint here.
+    A model that defines ``load_checkpoint(checkpoint_dir)`` reads its target
+    checkpoint itself; the checkpoint loader opens none of its files.
 
     Args:
         checkpoint_loader: checkpoint loader of this load
@@ -1072,8 +1098,9 @@ def load_model_from_auto_load_format(
             policy of the target and draft reads is recorded in place
 
     Returns:
-        The target weight mapper, and whether the checkpoint loader wrote
-        the target weights into the model directly (MX P2P).
+        The target weight mapper (None for a model that reads its checkpoint
+        itself), and whether the checkpoint loader wrote the target weights
+        into the model directly (MX P2P).
     """
     # load target weights
     weights_checkpoint_dir = (model.llm_checkpoint_dir if hasattr(
@@ -1087,20 +1114,32 @@ def load_model_from_auto_load_format(
             mx_loading.get_mx_load_weights_kwargs(model_config=model_config,
                                                   llm_args=llm_args,
                                                   qualification=qualification))
-    weight_mapper = checkpoint_loader.get_initialized_weight_mapper(
-        model, model_config)
-    startup_metadata["checkpoint_io_policy"] = _load_checkpoint_into_model(
-        checkpoint_loader,
-        weights_checkpoint_dir,
-        model=model,
-        is_draft_model=False,
-        mapping=mapping,
-        weight_mapper=weight_mapper,
-        extra_load_weights_kwargs=target_load_weights_kwargs,
-        metrics=metrics)
-    # Read before the draft load: an MX draft read without MX state resets
-    # this flag.
-    weights_preloaded = mx_loading.is_mx_weights_preloaded(checkpoint_loader)
+    if _model_reads_own_checkpoint(model):
+        weight_mapper = None
+        startup_metadata["checkpoint_io_policy"] = None
+        with timing_metric(
+                ModelLoaderMetricNames.WEIGHT_POPULATION_SECONDS.value,
+                metrics):
+            model.load_checkpoint(weights_checkpoint_dir)
+            if torch.cuda.is_available():  # CPU guard
+                torch.cuda.synchronize()
+        weights_preloaded = False
+    else:
+        weight_mapper = checkpoint_loader.get_initialized_weight_mapper(
+            model, model_config)
+        startup_metadata["checkpoint_io_policy"] = _load_checkpoint_into_model(
+            checkpoint_loader,
+            weights_checkpoint_dir,
+            model=model,
+            is_draft_model=False,
+            mapping=mapping,
+            weight_mapper=weight_mapper,
+            extra_load_weights_kwargs=target_load_weights_kwargs,
+            metrics=metrics)
+        # Read before the draft load: an MX draft read without MX state
+        # resets this flag.
+        weights_preloaded = mx_loading.is_mx_weights_preloaded(
+            checkpoint_loader)
 
     # load separate draft weights
     if spec_config is not None and spec_config.needs_separate_draft_weights:
@@ -1692,11 +1731,8 @@ class ModelLoader:
                     self.spec_config.speculative_model)
 
         elif load_format == LoadFormat.DUMMY:
-            self.weight_mapper = checkpoint_loader.get_initialized_weight_mapper(
-                model, model_config)
-            initialize_dummy_weights(model)
-            if loads_draft_weights:
-                model.draft_model.load_weights_from_target_model(model)
+            self._initialize_dummy_weights(checkpoint_loader, model,
+                                           model_config, loads_draft_weights)
 
         elif load_format == LoadFormat.VISION_ONLY:
             # Vision weights are already loaded within the model.
@@ -1872,6 +1908,16 @@ class ModelLoader:
                                f"{self._checkpoint_loader!r}: {exc!r}")
             finally:
                 self._checkpoint_loader = None
+
+    def _initialize_dummy_weights(self, checkpoint_loader, model, config,
+                                  loads_draft_weights: bool) -> None:
+        """Fill the model with dummy weights instead of reading a checkpoint."""
+        if not _model_reads_own_checkpoint(model):
+            self.weight_mapper = checkpoint_loader.get_initialized_weight_mapper(
+                model, config)
+        initialize_dummy_weights(model)
+        if loads_draft_weights:
+            model.draft_model.load_weights_from_target_model(model)
 
     def _load_and_validate_config(
             self, checkpoint_dir: str,

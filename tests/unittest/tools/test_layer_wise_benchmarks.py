@@ -75,7 +75,7 @@ def require_nsys_cuda_tracing():
                     "nsys",
                     "profile",
                     "-t",
-                    "cuda",
+                    os.environ.get("NSYS_CUDA_TRACE_MODE") or "cuda-sw",
                     "-s",
                     "none",
                     "--cpuctxsw",
