@@ -21,9 +21,16 @@ import pytest
 import torch
 
 from tensorrt_llm import SamplingParams
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState, SamplingConfig
+from tensorrt_llm._torch.pyexecutor.llm_request import (
+    LlmRequest,
+    LlmRequestState,
+    SamplingConfig,
+    get_draft_token_length,
+)
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.sampler.sampler_common import add_token
 from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import handle_stop_criteria
+from tensorrt_llm._torch.speculative import spec_host
 from tensorrt_llm._torch.speculative.spec_sampler_base import (
     SampleStateSpec,
     SampleStateTensorsSpec,
@@ -87,24 +94,32 @@ def _reference_update(requests, new_tokens, new_tokens_lens):
                 break
 
 
-def _state(requests, new_tokens, new_tokens_lens):
+def _state(requests, new_tokens, new_tokens_lens, *, runtime_draft_len=DRAFT_LEN, verify_lens=None):
     host = SampleStateTensorsSpec(
         new_tokens=torch.tensor(new_tokens, dtype=torch.int32),
         new_tokens_lens=torch.tensor(new_tokens_lens, dtype=torch.int32),
-        next_draft_tokens=torch.zeros(NUM_REQUESTS, DRAFT_LEN, dtype=torch.int32),
+        next_draft_tokens=torch.zeros(len(new_tokens_lens), DRAFT_LEN, dtype=torch.int32),
+        verify_lens=verify_lens,
     )
     return SampleStateSpec(
         requests=requests,
         device=host,
         host=host,
         sampler_event=SimpleNamespace(synchronize=lambda: None),
-        runtime_draft_len=DRAFT_LEN,
+        runtime_draft_len=runtime_draft_len,
         draft_lens=[DRAFT_LEN] * len(requests),
     )
 
 
 @pytest.mark.parametrize("seed", [0])
-def test_update_requests_matches_handle_stop_criteria(monkeypatch, seed):
+@pytest.mark.parametrize("native", [False, True])
+def test_update_requests_matches_handle_stop_criteria(monkeypatch, seed, native):
+    for var in (spec_host.SPEC_HOST_ACCEL_ENV_VAR, spec_host.SPEC_HOST_FUSED_UPDATE_ENV_VAR):
+        monkeypatch.delenv(var, raising=False)
+    if native:
+        assert spec_host.available(), "bindings.internal.spec_host must be built into bindings"
+        monkeypatch.setenv(spec_host.SPEC_HOST_FUSED_UPDATE_ENV_VAR, "1")
+    before_calls = spec_host.counters().get("native_calls", 0)
     reasons = {}
     finish_by = LlmRequest.finish_by
 
@@ -146,3 +161,237 @@ def test_update_requests_matches_handle_stop_criteria(monkeypatch, seed):
     for runner in actual[:NUM_LONG_RUNNERS]:
         assert runner.state == LlmRequestState.GENERATION_IN_PROGRESS
         assert len(runner.get_tokens(0)) >= 1 + NUM_STEPS
+    if native:
+        assert spec_host.counters()["native_calls"] == before_calls + NUM_STEPS
+    else:
+        assert spec_host.counters().get("native_calls", 0) == before_calls
+
+
+_SITE_ENVS = (
+    spec_host.SPEC_HOST_FUSED_UPDATE_ENV_VAR,
+    spec_host.SPEC_HOST_SCAN_SAMPLE_ENV_VAR,
+    spec_host.SPEC_HOST_ACCUMULATE_STATS_ENV_VAR,
+    spec_host.SPEC_HOST_FILTER_RESPONSES_ENV_VAR,
+)
+
+
+def _clear_envs(mp) -> None:
+    for v in (spec_host.SPEC_HOST_ACCEL_ENV_VAR, *_SITE_ENVS):
+        mp.delenv(v, raising=False)
+
+
+def _spec_req(rid: int, *, streaming: bool = False, cls: type[LlmRequest] = LlmRequest):
+    req = cls(
+        request_id=rid,
+        seq_slot=rid,
+        max_new_tokens=16,
+        input_tokens=[1, 2],
+        sampling_config=SamplingConfig(SamplingParams()._get_sampling_config()),
+        is_streaming=streaming,
+        end_id=END_ID,
+    )
+    req.state = LlmRequestState.GENERATION_IN_PROGRESS
+    return req
+
+
+def test_spec_host_switches_guards_and_plain_fallback(monkeypatch):
+    """Default-OFF switches, fused_update guards, int-subclass end_id, and non-plain declines."""
+    _clear_envs(monkeypatch)
+    assert spec_host.available() and not any(spec_host.enabled(v) for v in _SITE_ENVS)
+    before = dict(spec_host.counters())
+    ex = PyExecutor.__new__(PyExecutor)
+    ex.max_draft_len = DRAFT_LEN
+    ex._accumulate_spec_dec_stats(SimpleNamespace(requests=[_spec_req(0)]))
+    assert spec_host.counters() == before
+
+    monkeypatch.setenv(spec_host.SPEC_HOST_ACCEL_ENV_VAR, "1")
+    assert all(spec_host.enabled(v) for v in _SITE_ENVS)
+    monkeypatch.setenv(spec_host.SPEC_HOST_FUSED_UPDATE_ENV_VAR, "0")
+    assert not spec_host.enabled(spec_host.SPEC_HOST_FUSED_UPDATE_ENV_VAR)
+    assert spec_host.enabled(spec_host.SPEC_HOST_SCAN_SAMPLE_ENV_VAR)
+    _clear_envs(monkeypatch)
+    monkeypatch.setenv(spec_host.SPEC_HOST_FUSED_UPDATE_ENV_VAR, "1")
+    assert spec_host.enabled(spec_host.SPEC_HOST_FUSED_UPDATE_ENV_VAR)
+    assert not spec_host.enabled(spec_host.SPEC_HOST_SCAN_SAMPLE_ENV_VAR)
+    assert spec_host.type_check(LlmRequest) == (True, "")
+
+    sampler = SpecSampler.__new__(SpecSampler)
+    sampler.max_seq_len, sampler.draft_len, sampler.max_accepted_path_len = (
+        MAX_SEQ_LEN,
+        DRAFT_LEN,
+        DRAFT_LEN + 1,
+    )
+
+    class AliasEndId(int):
+        def __eq__(self, other):
+            return other == 7
+
+    req_a = _spec_req(0)
+    req_a.py_end_id = AliasEndId(5)
+    sampler.update_requests(_state([req_a], [[[3]], [[7]], [[5]], [[9]]], [4]))
+    assert (
+        req_a.get_tokens(0) == [1, 2, 3, 7] and req_a.state == LlmRequestState.GENERATION_COMPLETE
+    )
+
+    sampler.update_requests(_state([], [[[1]], [[2]], [[3]], [[4]]], [1], runtime_draft_len=0))
+    with pytest.raises(ValueError, match="negative new_tokens_lens"):
+        sampler.update_requests(_state([_spec_req(0)], [[[1]], [[2]], [[3]], [[4]]], [-1]))
+    with pytest.raises(AssertionError, match="accepted 5 tokens"):
+        sampler.update_requests(_state([_spec_req(0)], [[[1]], [[2]], [[3]], [[4]]], [5]))
+    calls0, rr = spec_host.counters()["native_calls"], _spec_req(0)
+    sampler.update_requests(
+        _state(
+            [rr],
+            [[[2]], [[3]], [[4]], [[6]]],
+            [2],
+            verify_lens=torch.tensor([2], dtype=torch.int32),
+        )
+    )
+    assert spec_host.counters()["native_calls"] == calls0 and rr.py_num_draft_tokens_verified == 1
+
+    writes: list[str] = []
+
+    class SetAttrReq(LlmRequest):
+        def __setattr__(self, k, v):
+            writes.append(k)
+            super().__setattr__(k, v)
+
+    class GetAttrReq(LlmRequest):
+        def __getattr__(self, k):
+            raise AttributeError(k)
+
+    class SlottedOnly:
+        __slots__ = ("py_seq_slot",)
+
+    class SlottedField(LlmRequest):
+        __slots__ = ("py_seq_slot",)
+
+    class PropField(LlmRequest):
+        py_rewind_len = property(lambda s: s._r, lambda s, v: setattr(s, "_r", v))
+
+    checks = (
+        (SetAttrReq, "__setattr__"),
+        (GetAttrReq, "__getattr__"),
+        (SlottedOnly, "__dict__"),
+        (SlottedField, "MRO"),
+        (PropField, "MRO"),
+    )
+    for cls, substr in checks:
+        plain, reason = spec_host.type_check(cls)
+        assert not plain and substr in reason
+
+    req_sa, declines0 = _spec_req(0, cls=SetAttrReq), spec_host.counters()["declines"]
+    writes.clear()
+    sampler.update_requests(_state([req_sa], [[[3]], [[END_ID]], [[4]], [[6]]], [2]))
+    assert spec_host.counters()["declines"] == declines0 + 1
+    assert req_sa.get_tokens(0) == [1, 2, 3, END_ID] and {
+        "py_draft_tokens",
+        "py_decoding_iter",
+    } <= set(writes)
+
+
+def test_spec_host_scan_accumulate_and_filter_parity(monkeypatch):
+    """Verify scan_sample2, fast_accumulate_spec_stats, and order-preserving fast_filter_in_prog_responses."""
+    _clear_envs(monkeypatch)
+    monkeypatch.setenv(spec_host.SPEC_HOST_ACCEL_ENV_VAR, "1")
+    mod = spec_host.get(spec_host.SPEC_HOST_SCAN_SAMPLE_ENV_VAR)
+    assert mod is not None
+
+    class CustomAccReq(LlmRequest):
+        def __setattr__(self, name, value):
+            if name == "py_total_draft_tokens":
+                super().__setattr__("_w", getattr(self, "_w", 0) + 1)
+            super().__setattr__(name, value)
+
+    reqs = [_spec_req(i) for i in range(4)] + [_spec_req(4, cls=CustomAccReq)]
+    reqs[0].py_draft_tokens, reqs[0].py_draft_tokens_effective_len = [1, 2, 3], 2
+    reqs[1].py_draft_tokens, reqs[1].py_draft_tokens_effective_len = [4, 5], None
+    reqs[2].py_draft_tokens, reqs[2].py_verify_len = [], 3
+    reqs[3].py_draft_tokens = None
+    reqs[4].py_draft_tokens, reqs[4].py_draft_tokens_effective_len = [9, 8, 7], 1
+    gen0 = spec_host.counters()["scan2_generic_types"]
+    lens, slots, any_v = mod.scan_sample2(reqs, check_verify_len=True)
+    want = [
+        min(r.py_draft_tokens_effective_len, get_draft_token_length(r))
+        if r.py_draft_tokens_effective_len is not None
+        else get_draft_token_length(r)
+        for r in reqs
+    ]
+    assert lens == want == [2, 2, 0, 0, 1] and slots == [r.py_seq_slot for r in reqs]
+    assert any_v and not mod.scan_sample2(reqs, check_verify_len=False)[2]
+    assert spec_host.counters()["scan2_generic_types"] >= gen0 + 1
+
+    def _acc_batch():
+        b = [_spec_req(0), _spec_req(1), _spec_req(2, cls=CustomAccReq)]
+        b[0].py_num_draft_tokens_verified, b[0].py_num_accepted_draft_tokens = 4, 2
+        b[0].py_total_draft_tokens, b[0].py_per_pos_drafted, b[0].py_per_pos_accepted = (
+            1 << 62,
+            [1],
+            [],
+        )
+        b[1].py_num_draft_tokens_verified = 0
+        b[2].py_num_draft_tokens_verified, b[2].py_num_accepted_draft_tokens = 2, 1
+        return b
+
+    ex, py_b, cpp_b = PyExecutor.__new__(PyExecutor), _acc_batch(), _acc_batch()
+    ex.max_draft_len = 3
+    monkeypatch.setenv(spec_host.SPEC_HOST_ACCUMULATE_STATS_ENV_VAR, "0")
+    ex._accumulate_spec_dec_stats(SimpleNamespace(requests=py_b))
+    acc0 = spec_host.counters()["accumulate_calls"]
+    monkeypatch.setenv(spec_host.SPEC_HOST_ACCUMULATE_STATS_ENV_VAR, "1")
+    ex._accumulate_spec_dec_stats(SimpleNamespace(requests=cpp_b))
+    assert spec_host.counters()["accumulate_calls"] == acc0 + 1
+    fields = (
+        "py_num_draft_tokens_verified",
+        "py_total_draft_tokens",
+        "py_total_accepted_draft_tokens",
+        "py_per_pos_drafted",
+        "py_per_pos_accepted",
+    )
+    assert [[getattr(r, f) for f in fields] for r in cpp_b] == [
+        [getattr(r, f) for f in fields] for r in py_b
+    ] and getattr(cpp_b[2], "_w", 0) >= 1
+
+    def _run_filter(native: bool):
+        batch = [_spec_req(i, streaming=(i in (1, 2))) for i in range(6)]
+        batch[0].py_decoding_iter, batch[0].py_draft_tokens = 3, [11, 12]
+        batch[1].py_decoding_iter, batch[1].py_draft_tokens = 4, [21]
+        batch[2].py_decoding_iter, batch[2].py_draft_tokens = 3, [31, 32]
+        batch[3].state, batch[3].py_decoding_iter = LlmRequestState.GENERATION_COMPLETE, 5
+        batch[4].is_attention_dp_dummy, batch[5].py_decoding_iter = True, 1
+        enq, term = [], []
+        ex_f = PyExecutor.__new__(PyExecutor)
+        ex_f.dist = SimpleNamespace(rank=0)
+        ex_f.perf_manager = SimpleNamespace(enabled=False, get_timestamp=lambda: 0.0)
+        ex_f._has_pending_preemption = lambda: False
+        ex_f.stream_interval, ex_f.first_content_emit_iters = 4, 1
+        ex_f.disable_overlap_scheduler, ex_f.force_terminate_ctx_for_partial_reuse = True, False
+        ex_f.active_requests = batch
+        ex_f._create_request_response = lambda r, _c: f"r-{r.py_request_id}"
+        ex_f._enqueue_responses = enq.extend
+        ex_f._terminate_request = lambda r: term.append(r.py_request_id)
+        ex_f._disagg_coordinator = SimpleNamespace(fail_timed_out=lambda _r: None)
+        monkeypatch.setenv(spec_host.SPEC_HOST_FILTER_RESPONSES_ENV_VAR, "1" if native else "0")
+        ex_f._handle_responses()
+        return (
+            [r.py_request_id for r in ex_f.active_requests],
+            enq,
+            term,
+            [(batch[i].decoding_iter, list(batch[i].draft_tokens)) for i in (0, 2)],
+        )
+
+    py_out, filt0 = _run_filter(False), spec_host.counters()["filter_calls"]
+    cpp_out = _run_filter(True)
+    assert spec_host.counters()["filter_calls"] == filt0 + 1 and cpp_out == py_out
+    assert cpp_out[0] == [0, 1, 2, 5] and cpp_out[3] == [(3, [11, 12]), (3, [31, 32])]
+    gip = LlmRequestState.GENERATION_IN_PROGRESS.value
+    fin_mock = SimpleNamespace(
+        is_attention_dp_dummy=False,
+        py_kv_transfer_timed_out=False,
+        return_perf_metrics=False,
+        py_decoding_iter=3,
+        state_value=gip,
+        is_finished=True,
+        streaming=False,
+    )
+    assert mod.fast_filter_in_prog_responses([fin_mock], gip, 4, 1) == ([], [0])
