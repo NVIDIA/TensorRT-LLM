@@ -275,3 +275,18 @@ def test_quantized_core_has_one_kv_dtype_source_and_structural_hybrid_hints(tmp_
         {"text_config": {"layer_types": ["linear_attention", "full_attention"]}}
     )
     assert derive.hybrid_marker({"architectures": ["Unseen"]}) is None
+
+
+@pytest.mark.parametrize(
+    ("architecture", "expected"),
+    [
+        ("GptOssForCausalLM", "gpt_oss"),
+        ("Qwen4ExpForConditionalGeneration", "qwen4_exp"),
+        ("Qwen3_5ForConditionalGeneration", "qwen3_5"),
+        ("Inkling2ForConditionalGeneration", "inkling2"),
+    ],
+)
+def test_derive_family_strips_conditional_generation_and_lm_suffixes(
+    architecture: str, expected: str
+) -> None:
+    assert task_schema.derive_family(architecture) == expected
