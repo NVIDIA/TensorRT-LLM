@@ -5,8 +5,11 @@
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
+from tensorrt_llm._torch.pyexecutor import model_engine
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.model_engine import (
     ModelEngine,
     speculation_defaults_to_breakable_prefill,
@@ -93,6 +96,7 @@ def _engine(args: TorchLlmArgs, model=None) -> ModelEngine:
     engine.mapping = Mapping()
     engine.model = object.__new__(SpecDecOneEngineForCausalLM) if model is None else model
     engine.input_processor = None
+    engine._prefill_graphs_selected_by_default = False
     return engine
 
 
@@ -161,3 +165,30 @@ def test_engine_keeps_eager_prefill_for_other_models(monkeypatch, model):
     engine._default_speculation_to_breakable_prefill()
 
     assert engine.llm_args is args
+
+
+@pytest.mark.parametrize("selected_by_default", [True, False])
+def test_warmup_out_of_memory_names_the_setting(monkeypatch, selected_by_default):
+    def out_of_memory(self, resource_manager):
+        raise torch.OutOfMemoryError("injected out of memory")
+
+    errors = []
+    monkeypatch.setattr(ModelEngine, "_validate_breakable_cuda_graph_compatibility", lambda _: None)
+    monkeypatch.setattr(ModelEngine, "_configure_allreduce_tuning", lambda _: None)
+    monkeypatch.setattr(DecoderRunner, "warmup", out_of_memory)
+    monkeypatch.setattr(model_engine.logger, "error", errors.append)
+    args = (
+        _args()
+        if selected_by_default
+        else _args(prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE)
+    )
+    engine = _engine(args)
+    engine._default_speculation_to_breakable_prefill()
+    engine._runner = object.__new__(DecoderRunner)
+
+    with pytest.raises(torch.OutOfMemoryError):
+        engine._warmup_impl(resource_manager=object())
+    if selected_by_default:
+        assert len(errors) == 1 and "prefill_cuda_graph_backend='disabled'" in errors[0]
+    else:
+        assert not errors
