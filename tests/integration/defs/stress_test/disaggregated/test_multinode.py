@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Literal
 import pytest
 import yaml
 from defs.common import enforce_aiperf_error_rate
-from defs.conftest import get_sm_version, skip_pre_blackwell, skip_x86
+from defs.conftest import skip_pre_blackwell, skip_x86
 from defs.deepseek_v41_gsm8k import GSM8K_CONCURRENCY, evaluate_gsm8k
 from defs.deepseek_v41_serving import baseline_env, model_kwargs
 from multinode_utils import (
@@ -602,7 +602,6 @@ def test_deepseek_v41_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
 @pytest.mark.timeout(_load_stress_config("test_kimi_k31_pro_1p1d_tep4").test_timeout)
 @pytest.mark.skip_less_device(4)
 @pytest.mark.skip_less_device_memory(250000)
-@pytest.mark.skipif(get_sm_version() != 103, reason="Kimi K3.1 Pro stress is configured for GB300")
 def test_kimi_k31_pro_1p1d_tep4(disagg_cluster: _Cluster) -> None:
     """Stress Kimi context and generation workers on separate four-GPU nodes."""
     _run_stress_test(disagg_cluster)
