@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 model: Kimi-K3.1-Pro
-model_family: kimi_k31
 
 timeouts:
   case: 10800
@@ -12,7 +11,7 @@ timeouts:
   worker_startup: 7200
   frontend_startup: 300
   stress: 10200
-  accuracy: 7200
+  accuracy: 1200
   warmup: 600
   post_stress_warmup: 30
   peer_completion: 300
@@ -69,3 +68,6 @@ stress:
     - "10"
     - --request-cancellation-delay
     - "0.5"
+
+accuracy:
+  model_name: moonshotai/Kimi-K3.1-Pro

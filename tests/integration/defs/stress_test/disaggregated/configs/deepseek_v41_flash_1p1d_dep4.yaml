@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 model: DeepSeek-V4.1-Flash-NVFP4
-model_family: deepseek_v41
 
 # All timeouts are in seconds. Phase limits share the case budget, including
 # cleanup. The pytest safety limit leaves 30 minutes before the 4-hour job limit.
@@ -14,7 +13,7 @@ timeouts:
   worker_startup: 7200
   frontend_startup: 300
   stress: 10200
-  accuracy: 7200
+  accuracy: 1200
   warmup: 600
   post_stress_warmup: 30
   peer_completion: 300
@@ -30,6 +29,7 @@ worker_config:
     decoding_type: DSpark
     max_draft_len: 5
   enable_iter_perf_stats: true
+  per_request_spec_decode_stats: true
   print_iter_log: true
   cache_transceiver_config:
     backend: NIXL
@@ -77,4 +77,8 @@ stress:
     - --request-cancellation-delay
     - "0.5"
 
-# Post-stress accuracy uses the shared DeepSeek V4.1 GSM8K and DSpark gates.
+accuracy:
+  model_name: deepseek-ai/DeepSeek-V4.1-Flash
+  quant_algo: MIXED_PRECISION
+  scores_filter: exact_match,flexible-extract
+  min_acceptance_length: 3.0

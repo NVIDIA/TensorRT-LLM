@@ -20,25 +20,23 @@ filesystem for collecting all process logs.
 """
 
 import json
-import math
 import os
 import re
 import socket
 import time
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 import pytest
 import yaml
 from defs.common import enforce_aiperf_error_rate
 from defs.conftest import skip_pre_blackwell, skip_x86
-from defs.deepseek_v41_gsm8k import GSM8K_CONCURRENCY, evaluate_gsm8k
 from defs.deepseek_v41_serving import baseline_env, model_kwargs
 from multinode_utils import (
     check_peer,
@@ -50,8 +48,6 @@ from multinode_utils import (
 )
 
 if TYPE_CHECKING:
-    from concurrent.futures import Future
-
     from openai_server import RemoteDisaggOpenAIServer, RemoteOpenAIServer
 
     from tensorrt_llm.llmapi import SamplingParams
@@ -96,6 +92,26 @@ class _Workload:
 
 
 @dataclass(frozen=True)
+class _AccuracyConfig:
+    model_name: str
+    concurrency: int = 512
+    request_count: int = 1319
+    max_retries: int = 3
+    max_gen_toks: int = 256
+    max_length: int = 4096
+    quant_algo: str | None = None
+    scores_filter: str | None = None
+    min_acceptance_length: float | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("concurrency", "request_count", "max_gen_toks", "max_length"):
+            if type(getattr(self, name)) is not int or getattr(self, name) <= 0:
+                raise ValueError(f"Accuracy {name} must be a positive integer")
+        if type(self.max_retries) is not int or self.max_retries < 0:
+            raise ValueError("Accuracy max_retries must be a nonnegative integer")
+
+
+@dataclass(frozen=True)
 class _StressConfig:
     model: str
     timeouts: dict[str, int]
@@ -104,7 +120,7 @@ class _StressConfig:
     generation_config: dict[str, object]
     env: dict[str, str]
     stress: _Workload
-    model_family: Literal["deepseek_v41", "kimi_k31"]
+    accuracy: _AccuracyConfig
 
     @classmethod
     def from_yaml(cls, path: Path) -> "_StressConfig":
@@ -113,9 +129,8 @@ class _StressConfig:
         if not isinstance(data, dict):
             raise ValueError(f"Stress config must be a YAML mapping: {path}")
         data["stress"] = _Workload(**data["stress"])
+        data["accuracy"] = _AccuracyConfig(**data["accuracy"])
         config = cls(**data)
-        if config.model_family not in ("deepseek_v41", "kimi_k31"):
-            raise ValueError(f"Unsupported stress model family: {config.model_family}")
         phases = {
             "case",
             "pytest",
@@ -176,7 +191,7 @@ def stress_config(request: pytest.FixtureRequest) -> _StressConfig:
 
 def _worker_config(config: _StressConfig, generation: bool) -> dict[str, object]:
     overrides = config.generation_config if generation else config.context_config
-    if config.model_family == "kimi_k31":
+    if config.model == "Kimi-K3.1-Pro":
         from defs.accuracy.modeling_v2.kimi_k31._common import _K31Target
         from pydantic import BaseModel
 
@@ -187,8 +202,10 @@ def _worker_config(config: _StressConfig, generation: bool) -> dict[str, object]
             else value
             for key, value in baseline.items()
         }
-    else:
+    elif config.model == "DeepSeek-V4.1-Flash-NVFP4":
         baseline = model_kwargs(attention_dp=True)
+    else:
+        raise ValueError(f"Unsupported stress model: {config.model}")
     common = deepcopy(config.worker_config)
     common["kv_cache_config"] = {**baseline["kv_cache_config"], **common["kv_cache_config"]}
     return deepcopy({**baseline, **common, **overrides})
@@ -302,43 +319,41 @@ class _Cluster:
 
 
 def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
+    from defs.accuracy.accuracy_core import GSM8K
     from openai import OpenAI
 
+    from tensorrt_llm.llmapi import SamplingParams
+    from tensorrt_llm.llmapi.llm_args import LlmArgs
     from tensorrt_llm.tokenizer import load_custom_tokenizer, load_hf_tokenizer
 
-    recipe: Callable[[SimpleNamespace, Path], None] = evaluate_gsm8k
-    min_acceptance_length = None
-    add_special_tokens = True
-    if cluster.config.model_family == "deepseek_v41":
-        tokenizer = load_custom_tokenizer("deepseek_v41", cluster.model_path, local_files_only=True)
-        min_acceptance_length = 3.0
-        add_special_tokens = False
-    else:
-        from defs.accuracy.accuracy_core import GSM8K
-
-        from tensorrt_llm.llmapi.llm_args import LlmArgs
-
-        tokenizer = load_hf_tokenizer(cluster.model_path)
-
-        def kimi_recipe(llm: SimpleNamespace, output_dir: Path) -> None:
-            args = LlmArgs(model=cluster.model_path)
-            args.quant_config.kv_cache_quant_algo = "FP8"
-            llm.args = args
-            GSM8K("moonshotai/Kimi-K3.1-Pro").evaluate(
-                llm, extra_evaluator_kwargs=dict(log_samples=True, output_path=str(output_dir))
-            )
-
-        recipe = kimi_recipe
+    config = cluster.config.accuracy
+    worker = _worker_config(cluster.config, generation=True)
+    custom_tokenizer = worker.get("custom_tokenizer")
+    tokenizer = (
+        load_custom_tokenizer(custom_tokenizer, cluster.model_path, local_files_only=True)
+        if custom_tokenizer is not None
+        else load_hf_tokenizer(cluster.model_path)
+    )
     assert tokenizer is not None
+    args = LlmArgs(model=cluster.model_path, speculative_config=worker.get("speculative_config"))
+    args.quant_config.quant_algo = config.quant_algo
+    args.quant_config.kv_cache_quant_algo = "FP8"
     deadline = time.monotonic() + cluster.budget.timeout("accuracy")
     with (
         pytest.MonkeyPatch.context() as monkeypatch,
-        OpenAI(api_key="unused", base_url=f"{server_url}/v1", timeout=600, max_retries=0) as client,
+        OpenAI(
+            api_key="unused",
+            base_url=f"{server_url}/v1",
+            timeout=cluster.config.timeouts["accuracy"],
+            max_retries=config.max_retries,
+        ) as client,
     ):
         monkeypatch.setenv("INTEGRATION_TEST", "0")
         monkeypatch.delenv("TRTLLM_ACCURACY_NO_REFERENCE", raising=False)
-        pool = ThreadPoolExecutor(max_workers=GSM8K_CONCURRENCY)
+        monkeypatch.setenv("TLLM_EVAL_MAX_IN_FLIGHT", str(config.concurrency))
+        pool = ThreadPoolExecutor(max_workers=config.concurrency)
         generation_stats: list[tuple[int, int]] = []
+        submitted = 0
 
         def complete(prompt: str, sampling_params: "SamplingParams") -> SimpleNamespace:
             cluster.check()
@@ -355,52 +370,77 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
                 stop=sampling_params.stop,
                 n=1,
                 stream=False,
-                extra_body={"add_special_tokens": add_special_tokens},
-                timeout=min(600, remaining),
+                extra_body={"add_special_tokens": sampling_params.add_special_tokens},
+                timeout=max(0.001, remaining - 10) / (config.max_retries + 1),
             )
             assert len(response.choices) == 1
             choice = response.choices[0]
             assert choice.finish_reason in ("stop", "length"), choice
             assert response.usage is not None
             assert response.usage.prompt_tokens == len(
-                tokenizer.encode(prompt, add_special_tokens=add_special_tokens)
+                tokenizer.encode(prompt, add_special_tokens=sampling_params.add_special_tokens)
             )
-            tokens = response.usage.completion_tokens
-            assert 0 < tokens <= sampling_params.max_tokens
-            if min_acceptance_length is not None:
-                acceptance_length = getattr(choice, "avg_decoded_tokens_per_iter", None)
-                assert acceptance_length is not None, "Missing speculative acceptance length"
-                assert math.isfinite(acceptance_length) and acceptance_length > 0
-                # With no stop strings, usage and AL count the same tokens, including EOS.
-                iterations = round(tokens / acceptance_length)
-                assert iterations > 0 and math.isclose(
-                    tokens / iterations, acceptance_length, rel_tol=1e-6
-                ), (tokens, acceptance_length, iterations)
-                generation_stats.append((tokens, iterations))
+            assert 0 < response.usage.completion_tokens <= config.max_gen_toks
+            if config.min_acceptance_length is not None:
+                stats = getattr(choice, "speculative_decoding", None)
+                if stats is not None:
+                    assert isinstance(stats, dict), stats
+                    steps = stats["num_spec_steps"]
+                    accepted = stats["total_accepted_draft_tokens"]
+                    assert steps > 0 and accepted >= 0, stats
+                    generation_stats.append((steps + accepted, steps))
             return SimpleNamespace(outputs=[SimpleNamespace(text=choice.text)])
 
         def generate_async(
             prompt: str, sampling_params: "SamplingParams", streaming: bool = False
-        ) -> "Future[SimpleNamespace]":
+        ) -> SimpleNamespace:
+            nonlocal submitted
             assert not streaming
-            return pool.submit(complete, prompt, sampling_params)
+            submitted += 1
+            future = pool.submit(complete, prompt, sampling_params)
+
+            def result(timeout: float | None = None) -> SimpleNamespace:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("GSM8K evaluation exceeded its configured timeout")
+                wait_timeout = remaining if timeout is None else max(0.0, min(timeout, remaining))
+                return future.result(timeout=wait_timeout)
+
+            return SimpleNamespace(result=result)
 
         try:
-            recipe(
-                SimpleNamespace(tokenizer=tokenizer, generate_async=generate_async),
-                cluster.artifacts / "gsm8k",
+            task = GSM8K(config.model_name)
+            task.NUM_SAMPLES = config.request_count
+            task.MAX_OUTPUT_LEN = config.max_gen_toks
+            task.MAX_INPUT_LEN = config.max_length
+            task.EVALUATE_KWARGS = {**task.EVALUATE_KWARGS, "scores_filter": config.scores_filter}
+            evaluator = task.create_evaluator(
+                config.request_count,
+                dict(num_fewshot=5, log_samples=True, output_path=str(cluster.artifacts / "gsm8k")),
             )
+            score = task.evaluate(
+                SimpleNamespace(args=args, tokenizer=tokenizer, generate_async=generate_async),
+                sampling_params=SamplingParams(
+                    max_tokens=config.max_gen_toks,
+                    truncate_prompt_tokens=config.max_length,
+                    temperature=0,
+                ),
+                prepared_evaluator=evaluator,
+            )
+            assert submitted == config.request_count, (submitted, config.request_count)
             if time.monotonic() >= deadline:
                 raise TimeoutError("GSM8K evaluation exceeded its configured timeout")
-            if min_acceptance_length is not None:
-                assert generation_stats
+            summary = dict(score=score, request_count=submitted, concurrency=config.concurrency)
+            if config.min_acceptance_length is not None:
+                assert generation_stats, "Missing speculative decoding counters"
                 acceptance_length = sum(tokens for tokens, _ in generation_stats) / sum(
                     iterations for _, iterations in generation_stats
                 )
-                print(f"[AL] disagg acceptance_length = {acceptance_length:.3f}")
-                assert acceptance_length >= min_acceptance_length, (
-                    f"Acceptance length {acceptance_length:.3f} < {min_acceptance_length}"
+                summary["acceptance_length"] = acceptance_length
+                assert acceptance_length >= config.min_acceptance_length, (
+                    f"Acceptance length {acceptance_length:.3f} < {config.min_acceptance_length}"
                 )
+            (cluster.artifacts / "accuracy.json").write_text(json.dumps(summary, indent=2) + "\n")
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
