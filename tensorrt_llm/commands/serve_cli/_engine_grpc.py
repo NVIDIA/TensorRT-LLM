@@ -21,10 +21,33 @@ import gc
 import os
 import signal
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from types import FrameType
 
 from tensorrt_llm.executor.grpc.server import EngineGrpcServer
+
+_SignalHandler = Callable[[int, FrameType | None], object] | int | None
+
+
+def _install_signal_handlers(
+    signals: Sequence[signal.Signals],
+    handler: Callable[[int, FrameType | None], object],
+) -> dict[signal.Signals, _SignalHandler]:
+    previous: dict[signal.Signals, _SignalHandler] = {}
+    for sig in signals:
+        try:
+            previous[sig] = signal.signal(sig, handler)
+        except ValueError:
+            pass
+    return previous
+
+
+def _restore_signal_handlers(previous: Mapping[signal.Signals, _SignalHandler]) -> None:
+    for sig, handler in previous.items():
+        try:
+            signal.signal(sig, handler)
+        except (TypeError, ValueError):
+            pass
 
 
 def _is_llmapi_tracing_enabled() -> bool | None:
@@ -97,23 +120,23 @@ def launch_engine_grpc_server(
             except RuntimeError:
                 pass
 
-        previous_handlers: dict[
-            signal.Signals, Callable[[int, FrameType | None], object] | int | None
-        ] = {}
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            try:
-                previous_handlers[sig] = signal.signal(sig, _on_signal)
-            except ValueError:
-                pass
+        def _is_cancelled() -> bool:
+            return startup_cancelled.is_set() or stop_event.is_set()
 
-        llm = None
-        server = None
+        previous_handlers = _install_signal_handlers(
+            (signal.SIGTERM, signal.SIGINT),
+            _on_signal,
+        )
+
+        llm: object | None = None
+        server: EngineGrpcServer | None = None
         gc_disabled = False
         try:
-            if startup_cancelled.is_set() or stop_event.is_set():
+            if _is_cancelled():
                 return
-            llm = PyTorchLLM(**args_copy)  # type: ignore[arg-type]
-            if startup_cancelled.is_set() or stop_event.is_set():
+            llm_ctor: Callable[..., object] = PyTorchLLM
+            llm = llm_ctor(**args_copy)
+            if _is_cancelled():
                 return
             tracing_enabled = _is_llmapi_tracing_enabled()
             preprocessed_inputs_factory = _resolve_llmapi_preprocessed_inputs()
@@ -133,7 +156,7 @@ def launch_engine_grpc_server(
                 tracing_enabled=tracing_enabled,
                 preprocessed_inputs_factory=preprocessed_inputs_factory,
             )
-            if startup_cancelled.is_set() or stop_event.is_set():
+            if _is_cancelled():
                 return
             if os.getenv("TRTLLM_SERVER_DISABLE_GC", "0") == "1" and gc.isenabled():
                 gc.disable()
@@ -154,11 +177,7 @@ def launch_engine_grpc_server(
                 finally:
                     if gc_disabled:
                         gc.enable()
-                    for sig, previous in previous_handlers.items():
-                        try:
-                            signal.signal(sig, previous)
-                        except (TypeError, ValueError):
-                            pass
+                    _restore_signal_handlers(previous_handlers)
 
     try:
         import uvloop

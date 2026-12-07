@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Rank-0 native C++ gRPC Callback transport bridge for ``trtllm.engine.v1`` (v1.1).
+"""Rank-0 native C++ gRPC Callback transport bridge for ``trtllm.engine.v1``.
 
 Loads the nanobind C++ extension (either bundled inside ``tensorrt_llm.bindings.internal.engine_service``
 or built standalone as ``_engine_service_native``) so that:
@@ -25,22 +25,197 @@ import logging
 import os
 import threading
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from pathlib import Path
-from types import ModuleType
+from typing import Protocol, TypeVar, cast
 
 import grpc
 from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
+from tensorrt_llm.contracts.engine.v1 import grpc_stubs
 
 logger = logging.getLogger(__name__)
 
-_NATIVE_MOD_CACHE: ModuleType | None = None
+_EventMetadata = list[tuple[str, str | bytes]]
+_RawEvent = tuple[int, int, str, bytes, _EventMetadata]
+_UnaryHandler = Callable[[ProtoMessage, "_NativeServicerContext"], Awaitable[ProtoMessage]]
+_ServerStreamHandler = Callable[
+    [ProtoMessage, "_NativeServicerContext"], AsyncIterator[ProtoMessage]
+]
+_ClientStreamHandler = Callable[
+    [AsyncIterator[ProtoMessage], "_NativeServicerContext"], Awaitable[ProtoMessage]
+]
+_StreamEntryT = TypeVar("_StreamEntryT")
+
+
+class _NativeCppServer(Protocol):
+    """Typed boundary for the nanobind C++ ``NativeEngineGrpcServer`` object."""
+
+    @property
+    def port(self) -> int: ...
+
+    @property
+    def coalesced_frame_count(self) -> int: ...
+
+    def set_health_state(
+        self,
+        health_state: int,
+        message: str = ...,
+        transfer_backend: str = ...,
+        active_handoffs: int = ...,
+        executor_ok: bool | None = ...,
+    ) -> None: ...
+
+    def set_load_snapshot(self, data: bytes) -> None: ...
+
+    def configure_session(
+        self,
+        stream_id: int,
+        max_rows_per_frame: int,
+        max_frame_bytes: int,
+        merge_unconsumed_frames: int,
+        merge_unconsumed_bytes: int,
+        hard_unconsumed_bytes: int,
+        stall_timeout_ms: int,
+    ) -> None: ...
+
+    def take_session_events(self, timeout: float | None = ...) -> list[_RawEvent] | None: ...
+
+    def take_control_events(self, timeout: float | None = ...) -> list[_RawEvent] | None: ...
+
+    def send_session_message(
+        self,
+        stream_id: int,
+        data: bytes,
+        is_frame: bool = ...,
+        is_notice_barrier: bool = ...,
+        is_engine_dead: bool = ...,
+    ) -> bool: ...
+
+    def finish_session(self, stream_id: int, grpc_code: int = ..., message: str = ...) -> None: ...
+
+    def drain_unsent_session_messages(self, stream_id: int) -> list[bytes]: ...
+
+    def reply_unary(self, call_id: int, data: bytes) -> None: ...
+
+    def fail_call(self, call_id: int, grpc_code: int, message: str) -> None: ...
+
+    def send_server_stream(self, call_id: int, data: bytes) -> bool: ...
+
+    def finish_server_stream(
+        self, call_id: int, grpc_code: int = ..., message: str = ...
+    ) -> None: ...
+
+    def stop(self, grace_seconds: float = ...) -> None: ...
+
+    def _session_stats_for_test(self, stream_id: int) -> dict[str, int | bool]: ...
+
+
+class _NativeModule(Protocol):
+    """Typed boundary for the compiled nanobind ``engine_service`` extension module."""
+
+    EVT_SESSION_OPENED: int
+    EVT_SESSION_MESSAGE: int
+    EVT_SESSION_CLIENT_EOF: int
+    EVT_SESSION_CANCELLED: int
+    EVT_UNARY_CALL: int
+    EVT_SERVER_STREAM_OPEN: int
+    EVT_CLIENT_STREAM_MSG: int
+    EVT_CLIENT_STREAM_EOF: int
+    EVT_CALL_CANCELLED: int
+    EVT_SESSION_UNSENT_FRAME: int
+
+    def NativeEngineGrpcServer(
+        self, bind_address: str, max_message_bytes: int, core_affinity: str
+    ) -> _NativeCppServer: ...
+
+    def _peek_client_consumed_frame_seq_for_test(self, raw: bytes) -> int: ...
+
+    def _coalesce_frames_for_test(
+        self,
+        dst_frame_bytes: bytes,
+        src_frame_bytes: bytes,
+        max_rows: int = ...,
+        max_bytes: int = ...,
+    ) -> bytes | None: ...
+
+
+class _RawEnvelopeLike(Protocol):
+    """Pre-serialized session stream envelope emitted by ``_stream_raw_envelopes``."""
+
+    raw: bytes
+    is_frame: bool
+    is_notice: bool
+    is_dead: bool
+    accepted_limits: ProtoMessage | None
+
+
+class _DisaggCountersLike(Protocol):
+    """Counter structure reported by ``SessionServiceServicer.disagg_counters``."""
+
+    def has_activity(self) -> bool: ...
+
+    def to_proto(self) -> ProtoMessage: ...
+
+
+class _SessionLimitsLike(Protocol):
+    """Subset of ``SessionLimits`` forwarded to ``configure_session``."""
+
+    max_rows_per_frame: int
+    max_frame_bytes: int
+    merge_unconsumed_frames: int
+    merge_unconsumed_bytes: int
+    session_hard_unconsumed_bytes: int
+    session_stall_timeout_ms: int
+
+
+class _DisaggCapsLike(Protocol):
+    transfer_backend: str
+
+
+class _CapabilitiesLike(Protocol):
+    disagg: _DisaggCapsLike
+
+
+class _SessionServicerLike(Protocol):
+    """Duck-typed surface of ``SessionServiceServicer`` used by ``NativeEngineTransport``."""
+
+    capabilities: _CapabilitiesLike
+    disagg_counters: _DisaggCountersLike
+    dropped_rows: int
+
+    def total_inflight_handles(self) -> int: ...
+
+    def Stream(
+        self,
+        request_iterator: AsyncIterator[ProtoMessage],
+        context: _NativeServicerContext,
+    ) -> AsyncIterator[ProtoMessage]: ...
+
+
+class _ControlServicerLike(Protocol):
+    """Duck-typed surface of ``ControlServiceServicer`` used by ``NativeEngineTransport``."""
+
+    async def GetLoad(
+        self, request: ProtoMessage, context: _NativeServicerContext
+    ) -> ProtoMessage: ...
+
+
+_NATIVE_MOD_CACHE: _NativeModule | None = None
 _NATIVE_MOD_PROBED = False
 
 
-def load_native_module() -> ModuleType | None:
+def _exec_native_spec(path: str) -> _NativeModule | None:
+    spec = importlib.util.spec_from_file_location("_engine_service_native", path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return cast(_NativeModule, mod)
+
+
+def load_native_module() -> _NativeModule | None:
     """Resolve the compiled nanobind ``engine_service`` module if available."""
     global _NATIVE_MOD_CACHE, _NATIVE_MOD_PROBED
     if _NATIVE_MOD_PROBED:
@@ -51,43 +226,39 @@ def load_native_module() -> ModuleType | None:
     override = os.getenv("TLLM_ENGINE_GRPC_NATIVE_SO", "").strip()
     if override and os.path.isfile(override):
         try:
-            spec = importlib.util.spec_from_file_location("_engine_service_native", override)
-            if spec is not None and spec.loader is not None:
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                _NATIVE_MOD_CACHE = mod
-                return mod
+            loaded = _exec_native_spec(override)
+            if loaded is not None:
+                _NATIVE_MOD_CACHE = loaded
+                return loaded
         except Exception as exc:
             logger.warning("Failed to load TLLM_ENGINE_GRPC_NATIVE_SO=%s: %s", override, exc)
 
     # 2. In-tree nanobind submodule inside tensorrt_llm.bindings.internal.engine_service.
     try:
-        from tensorrt_llm.bindings.internal import (
-            engine_service as mod,  # type: ignore[attr-defined]
-        )
-
-        _NATIVE_MOD_CACHE = mod
-        return mod
+        internal_pkg = importlib.import_module("tensorrt_llm.bindings.internal")
+        in_tree = getattr(internal_pkg, "engine_service", None)
+        if in_tree is not None:
+            resolved = cast(_NativeModule, in_tree)
+            _NATIVE_MOD_CACHE = resolved
+            return resolved
     except Exception:
         pass
 
     # 3. Standalone _engine_service_native alongside executor/native or on sys.path.
     try:
-        mod = importlib.import_module("_engine_service_native")
-        _NATIVE_MOD_CACHE = mod
-        return mod
+        standalone = cast(_NativeModule, importlib.import_module("_engine_service_native"))
+        _NATIVE_MOD_CACHE = standalone
+        return standalone
     except Exception:
         pass
 
     native_dir = Path(__file__).resolve().parents[2] / "executor" / "native"
     for cand in sorted(native_dir.glob("_engine_service_native*.so")):
         try:
-            spec = importlib.util.spec_from_file_location("_engine_service_native", str(cand))
-            if spec is not None and spec.loader is not None:
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                _NATIVE_MOD_CACHE = mod
-                return mod
+            loaded = _exec_native_spec(str(cand))
+            if loaded is not None:
+                _NATIVE_MOD_CACHE = loaded
+                return loaded
         except Exception as exc:
             logger.debug("Skipping candidate %s: %s", cand, exc)
 
@@ -117,7 +288,7 @@ def _status_code_int(code: grpc.StatusCode | int) -> int:
 class _NativeServicerContext:
     """Minimal ``grpc.aio.ServicerContext`` adapter backed by C++ reactors."""
 
-    def __init__(self, metadata: list[tuple[str, str | bytes]]) -> None:
+    def __init__(self, metadata: _EventMetadata) -> None:
         self._metadata = tuple(metadata)
         self._cancelled = False
         self._code = grpc.StatusCode.OK
@@ -144,16 +315,16 @@ class _NativeServicerContext:
         raise _AbortRpc(code, self._details)
 
 
-class _QueueAsyncIterator:
+class _QueueAsyncIterator(AsyncIterator[ProtoMessage]):
     """Async iterator fed from C++ event-pump threads via ``loop.call_soon_threadsafe``."""
 
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
-        self._queue: asyncio.Queue[object] = asyncio.Queue()
+        self._queue: asyncio.Queue[ProtoMessage | object] = asyncio.Queue()
         self._sentinel = object()
         self._closed = False
 
-    def push_threadsafe(self, item: object) -> None:
+    def push_threadsafe(self, item: ProtoMessage) -> None:
         if not self._closed:
             self._loop.call_soon_threadsafe(self._queue.put_nowait, item)
 
@@ -175,11 +346,35 @@ class _QueueAsyncIterator:
     def __aiter__(self) -> _QueueAsyncIterator:
         return self
 
-    async def __anext__(self) -> object:
+    async def __anext__(self) -> ProtoMessage:
         item = await self._queue.get()
         if item is self._sentinel:
             raise StopAsyncIteration
-        return item
+        return cast(ProtoMessage, item)
+
+
+def _build_dispatch_tables(
+    service_bindings: Iterable[tuple[Mapping[str, grpc_stubs.RpcMethodSpec], object]],
+) -> tuple[
+    dict[str, tuple[type[ProtoMessage], _UnaryHandler]],
+    dict[str, tuple[type[ProtoMessage], _ServerStreamHandler]],
+    dict[str, tuple[type[ProtoMessage], _ClientStreamHandler]],
+]:
+    """Derive unary, server-stream, and client-stream dispatch tables from ``grpc_stubs`` specs."""
+    unary: dict[str, tuple[type[ProtoMessage], _UnaryHandler]] = {}
+    server_stream: dict[str, tuple[type[ProtoMessage], _ServerStreamHandler]] = {}
+    client_stream: dict[str, tuple[type[ProtoMessage], _ClientStreamHandler]] = {}
+    for method_specs, servicer in service_bindings:
+        for method_name, spec in method_specs.items():
+            handler = getattr(servicer, method_name)
+            path = spec.full_path
+            if spec.cardinality == "unary_unary":
+                unary[path] = (spec.request_type, cast(_UnaryHandler, handler))
+            elif spec.cardinality == "unary_stream":
+                server_stream[path] = (spec.request_type, cast(_ServerStreamHandler, handler))
+            elif spec.cardinality == "stream_unary":
+                client_stream[path] = (spec.request_type, cast(_ClientStreamHandler, handler))
+    return unary, server_stream, client_stream
 
 
 class NativeEngineTransport:
@@ -206,18 +401,17 @@ class NativeEngineTransport:
                 "NativeEngineGrpcServer module is not compiled/available "
                 "(build tensorrt_llm/executor/native or set TLLM_ENGINE_GRPC_NATIVE_SO)"
             )
-        self._mod: ModuleType = mod
-        self._session = session_servicer
-        self._control = control_servicer
+        self._mod: _NativeModule = mod
+        self._session = cast(_SessionServicerLike, session_servicer)
+        self._control = cast(_ControlServicerLike, control_servicer)
         self._blob = blob_servicer
 
         affinity = (
             core_affinity if core_affinity is not None else os.getenv("TLLM_ENGINE_GRPC_CORES", "")
         )
-        self._cpp: object | None = mod.NativeEngineGrpcServer(  # type: ignore[attr-defined]
-            bind_address, int(max_message_bytes), affinity
-        )
-        self._cached_port = int(self._cpp.port)  # type: ignore[attr-defined]
+        cpp = mod.NativeEngineGrpcServer(bind_address, int(max_message_bytes), affinity)
+        self._cpp: _NativeCppServer | None = cpp
+        self._cached_port = int(cpp.port)
         self._cached_coalesced_frame_count = 0
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stopping = False
@@ -241,105 +435,31 @@ class NativeEngineTransport:
         self._cleanup_tasks: set[asyncio.Task[object]] = set()
         self._terminated = asyncio.Event()
 
-        # Method dispatch tables
-        self._unary_handlers: dict[
-            str, tuple[type[ProtoMessage], Callable[[ProtoMessage, _NativeServicerContext], object]]
-        ] = {
-            "/trtllm.engine.v1.ControlService/GetInfo": (
-                pb.control_pb2.GetInfoRequest,
-                self._control.GetInfo,  # type: ignore[attr-defined]
-            ),
-            "/trtllm.engine.v1.ControlService/Health": (
-                pb.control_pb2.HealthRequest,
-                self._control.Health,  # type: ignore[attr-defined]
-            ),
-            "/trtllm.engine.v1.ControlService/GetLoad": (
-                pb.control_pb2.GetLoadRequest,
-                self._control.GetLoad,  # type: ignore[attr-defined]
-            ),
-            "/trtllm.engine.v1.ControlService/GetKvCapacity": (
-                pb.control_pb2.GetKvCapacityRequest,
-                self._control.GetKvCapacity,  # type: ignore[attr-defined]
-            ),
-            "/trtllm.engine.v1.ControlService/GetIterationStats": (
-                pb.control_pb2.GetIterationStatsRequest,
-                self._control.GetIterationStats,  # type: ignore[attr-defined]
-            ),
-            "/trtllm.engine.v1.ControlService/GetKvEvents": (
-                pb.control_pb2.GetKvEventsRequest,
-                self._control.GetKvEvents,  # type: ignore[attr-defined]
-            ),
-            "/trtllm.engine.v1.ControlService/ReleaseHandoffs": (
-                pb.control_pb2.ReleaseHandoffsRequest,
-                self._control.ReleaseHandoffs,  # type: ignore[attr-defined]
-            ),
-            "/trtllm.engine.v1.ControlService/GetTransceiverState": (
-                pb.control_pb2.GetTransceiverStateRequest,
-                self._control.GetTransceiverState,  # type: ignore[attr-defined]
-            ),
-            "/trtllm.engine.v1.ControlService/LoraLoad": (
-                pb.control_pb2.LoraLoadRequest,
-                self._control.LoraLoad,  # type: ignore[attr-defined]
-            ),
-            "/trtllm.engine.v1.ControlService/LoraUnload": (
-                pb.control_pb2.LoraUnloadRequest,
-                self._control.LoraUnload,  # type: ignore[attr-defined]
-            ),
-            "/trtllm.engine.v1.ControlService/LoraList": (
-                pb.control_pb2.LoraListRequest,
-                self._control.LoraList,  # type: ignore[attr-defined]
-            ),
-            "/trtllm.engine.v1.ControlService/Admin": (
-                pb.control_pb2.AdminRequest,
-                self._control.Admin,  # type: ignore[attr-defined]
-            ),
-            "/trtllm.engine.v1.BlobService/ReleaseBlobs": (
-                pb.control_pb2.ReleaseBlobsRequest,
-                self._blob.ReleaseBlobs,  # type: ignore[attr-defined]
-            ),
-        }
-        self._server_stream_handlers: dict[
-            str,
-            tuple[
-                type[ProtoMessage],
-                Callable[[ProtoMessage, _NativeServicerContext], AsyncIterator[ProtoMessage]],
-            ],
-        ] = {
-            "/trtllm.engine.v1.ControlService/SubscribeKvEvents": (
-                pb.control_pb2.SubscribeKvEventsRequest,
-                self._control.SubscribeKvEvents,  # type: ignore[attr-defined]
-            ),
-            "/trtllm.engine.v1.BlobService/FetchBlob": (
-                pb.control_pb2.FetchBlobRequest,
-                self._blob.FetchBlob,  # type: ignore[attr-defined]
-            ),
-        }
-        self._client_stream_handlers: dict[
-            str,
-            tuple[
-                type[ProtoMessage],
-                Callable[[AsyncIterator[ProtoMessage], _NativeServicerContext], object],
-            ],
-        ] = {
-            "/trtllm.engine.v1.BlobService/UploadBlob": (
-                pb.control_pb2.UploadBlobRequest,
-                self._blob.UploadBlob,  # type: ignore[attr-defined]
-            ),
-        }
+        # Method dispatch tables derived directly from grpc_stubs service specs.
+        (
+            self._unary_handlers,
+            self._server_stream_handlers,
+            self._client_stream_handlers,
+        ) = _build_dispatch_tables(
+            (
+                (grpc_stubs.CONTROL_SERVICE_METHODS, self._control),
+                (grpc_stubs.BLOB_SERVICE_METHODS, self._blob),
+            )
+        )
 
     @property
     def port(self) -> int:
         cpp = self._cpp
         if cpp is None:
             return self._cached_port
-        return int(cpp.port)  # type: ignore[attr-defined]
+        return int(cpp.port)
 
     @property
     def coalesced_frame_count(self) -> int:
         cpp = self._cpp
         if cpp is None:
             return self._cached_coalesced_frame_count
-        return int(cpp.coalesced_frame_count)  # type: ignore[attr-defined]
+        return int(cpp.coalesced_frame_count)
 
     def set_health_state(
         self,
@@ -353,14 +473,14 @@ class NativeEngineTransport:
         if cpp is None or self._stopped:
             return
         if executor_ok is None:
-            cpp.set_health_state(  # type: ignore[attr-defined]
+            cpp.set_health_state(
                 int(health_state),
                 str(message),
                 str(transfer_backend),
                 int(active_handoffs),
             )
         else:
-            cpp.set_health_state(  # type: ignore[attr-defined]
+            cpp.set_health_state(
                 int(health_state),
                 str(message),
                 str(transfer_backend),
@@ -377,7 +497,7 @@ class NativeEngineTransport:
         cpp = self._cpp
         if cpp is None or self._stopped:
             return
-        cpp.set_load_snapshot(load_proto.SerializeToString())  # type: ignore[attr-defined]
+        cpp.set_load_snapshot(load_proto.SerializeToString())
 
     def sync_disagg_counters_to_load_snapshot(self) -> None:
         """Immediately reflect disagg_counters mutations in the cached C++ LoadInfo snapshot.
@@ -402,35 +522,15 @@ class NativeEngineTransport:
             # falls through to Python ControlService.GetLoad instead of serving stale KV data.
             cpp = self._cpp
             if cpp is not None:
-                cpp.set_load_snapshot(b"")  # type: ignore[attr-defined]
+                cpp.set_load_snapshot(b"")
             return
         load = pb.control_pb2.LoadInfo()
         load.CopyFrom(self._last_load_proto)
-        load.inflight_handles = self._session.total_inflight_handles()  # type: ignore[attr-defined]
-        load.dropped_rows = self._session.dropped_rows  # type: ignore[attr-defined]
-        dc = self._session.disagg_counters  # type: ignore[attr-defined]
-        if self._session.capabilities.disagg.transfer_backend or (  # type: ignore[attr-defined]
-            dc.accepted_aggregated
-            or dc.accepted_context_only
-            or dc.accepted_generation_only
-            or dc.context_done_emitted
-        ):
-            load.disagg.CopyFrom(
-                pb.control_pb2.DisaggLoadInfo(
-                    accepted_aggregated=dc.accepted_aggregated,
-                    accepted_context_only=dc.accepted_context_only,
-                    accepted_generation_only=dc.accepted_generation_only,
-                    context_done_emitted=dc.context_done_emitted,
-                    active_handoffs=dc.active_handoffs,
-                    expired_handoffs=dc.expired_handoffs,
-                    released_handoffs=dc.released_handoffs,
-                    released_undelivered_handoffs=dc.released_undelivered_handoffs,
-                    pending_cancelled_handoffs=dc.pending_cancelled_handoffs,
-                    consumed_handoffs=dc.consumed_handoffs,
-                    failed_handoffs=dc.failed_handoffs,
-                    gen_watchdog_fired=dc.gen_watchdog_fired,
-                )
-            )
+        load.inflight_handles = self._session.total_inflight_handles()
+        load.dropped_rows = self._session.dropped_rows
+        dc = self._session.disagg_counters
+        if self._session.capabilities.disagg.transfer_backend or dc.has_activity():
+            load.disagg.CopyFrom(dc.to_proto())
         self.set_load_snapshot(load, _refresh_steady_ts=False)
 
     async def start(self) -> None:
@@ -472,7 +572,7 @@ class NativeEngineTransport:
         empty_req = pb.control_pb2.GetLoadRequest()
         while not self._stopped:
             try:
-                load = await self._control.GetLoad(empty_req, dummy_ctx)  # type: ignore[attr-defined]
+                load = await self._control.GetLoad(empty_req, dummy_ctx)
                 if load is not None and not self._stopped:
                     self.set_load_snapshot(load)
             except asyncio.CancelledError:
@@ -481,65 +581,74 @@ class NativeEngineTransport:
                 logger.debug("GetLoad snapshot refresh skipped: %s", exc)
             await asyncio.sleep(0.25)
 
-    def _pump_session_events(self) -> None:
+    def _run_event_pump(
+        self,
+        take_events: Callable[[float], list[_RawEvent] | None],
+        dispatch: Callable[[list[_RawEvent]], None],
+        label: str,
+        *,
+        drain_after_stop: bool,
+    ) -> None:
         assert self._loop is not None
-        cpp = self._cpp
-        if cpp is None:
-            return
-        while True:
+        while drain_after_stop or not self._stopped:
             try:
-                batch = cpp.take_session_events(0.2)  # type: ignore[attr-defined]
+                batch = take_events(0.2)
             except Exception:
                 if self._stopped:
                     break
-                logger.exception("Native session event pump error; continuing")
+                logger.exception("Native %s event pump error; continuing", label)
                 time.sleep(0.05)
                 continue
             if batch is None:
                 break
             if batch:
                 try:
-                    self._loop.call_soon_threadsafe(self._dispatch_session_events, batch)
+                    self._loop.call_soon_threadsafe(dispatch, batch)
                 except RuntimeError:
                     break
-            elif self._stopped:
+            elif drain_after_stop and self._stopped:
                 break
 
-    def _pump_control_events(self) -> None:
-        assert self._loop is not None
+    def _pump_session_events(self) -> None:
         cpp = self._cpp
         if cpp is None:
             return
-        while not self._stopped:
-            try:
-                batch = cpp.take_control_events(0.2)  # type: ignore[attr-defined]
-            except Exception:
-                if self._stopped:
-                    break
-                logger.exception("Native control event pump error; continuing")
-                time.sleep(0.05)
-                continue
-            if batch is None:
-                break
-            if batch:
-                try:
-                    self._loop.call_soon_threadsafe(self._dispatch_control_events, batch)
-                except RuntimeError:
-                    break
+        self._run_event_pump(
+            cpp.take_session_events,
+            self._dispatch_session_events,
+            "session",
+            drain_after_stop=True,
+        )
+
+    def _pump_control_events(self) -> None:
+        cpp = self._cpp
+        if cpp is None:
+            return
+        self._run_event_pump(
+            cpp.take_control_events,
+            self._dispatch_control_events,
+            "control",
+            drain_after_stop=False,
+        )
+
+    def _get_release_undelivered_fn(
+        self,
+    ) -> Callable[[list[bytes]], Awaitable[object]] | None:
+        fn = getattr(self._session, "release_undelivered_raw_messages", None)
+        if callable(fn):
+            return cast(Callable[[list[bytes]], Awaitable[object]], fn)
+        return None
 
     def _create_release_undelivered_task(
         self, raw_messages: list[bytes]
     ) -> asyncio.Task[object] | None:
-        if (
-            not raw_messages
-            or self._loop is None
-            or not hasattr(self._session, "release_undelivered_raw_messages")
-        ):
+        release_fn = self._get_release_undelivered_fn()
+        if not raw_messages or self._loop is None or release_fn is None:
             return None
 
         async def _release_one() -> None:
             try:
-                await self._session.release_undelivered_raw_messages(raw_messages)  # type: ignore[attr-defined]
+                await release_fn(raw_messages)
             except BaseException as exc:
                 if not isinstance(exc, asyncio.CancelledError):
                     logger.debug("Failed to release C++ unsent handoffs: %s", exc)
@@ -558,6 +667,28 @@ class NativeEngineTransport:
     def _schedule_release_undelivered_raw(self, raw_messages: list[bytes]) -> None:
         self._create_release_undelivered_task(raw_messages)
 
+    @staticmethod
+    def _register_stream_entry(
+        registry: dict[int, _StreamEntryT],
+        key: int,
+        entry: _StreamEntryT,
+        task: asyncio.Task[object],
+        *,
+        q_iter: _QueueAsyncIterator | None = None,
+    ) -> _StreamEntryT:
+        registry[key] = entry
+
+        def _on_done(done_task: asyncio.Task[object]) -> None:
+            if registry.get(key) is entry:
+                registry.pop(key, None)
+            if q_iter is not None:
+                q_iter.clear_and_close()
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task.add_done_callback(_on_done)
+        return entry
+
     def _register_session_stream(
         self,
         stream_id: int,
@@ -565,17 +696,9 @@ class NativeEngineTransport:
         ctx: _NativeServicerContext,
         task: asyncio.Task[object],
     ) -> None:
-        entry = (q_iter, ctx, task)
-        self._session_streams[stream_id] = entry
-
-        def _on_done(done_task: asyncio.Task[object]) -> None:
-            if self._session_streams.get(stream_id) is entry:
-                self._session_streams.pop(stream_id, None)
-            q_iter.clear_and_close()
-            if not done_task.cancelled():
-                done_task.exception()
-
-        task.add_done_callback(_on_done)
+        self._register_stream_entry(
+            self._session_streams, stream_id, (q_iter, ctx, task), task, q_iter=q_iter
+        )
 
     def _register_server_stream(
         self,
@@ -583,16 +706,7 @@ class NativeEngineTransport:
         ctx: _NativeServicerContext,
         task: asyncio.Task[object],
     ) -> None:
-        entry = (ctx, task)
-        self._server_streams[call_id] = entry
-
-        def _on_done(done_task: asyncio.Task[object]) -> None:
-            if self._server_streams.get(call_id) is entry:
-                self._server_streams.pop(call_id, None)
-            if not done_task.cancelled():
-                done_task.exception()
-
-        task.add_done_callback(_on_done)
+        self._register_stream_entry(self._server_streams, call_id, (ctx, task), task)
 
     def _register_client_stream(
         self,
@@ -601,22 +715,87 @@ class NativeEngineTransport:
         ctx: _NativeServicerContext,
         task: asyncio.Task[object],
     ) -> tuple[_QueueAsyncIterator, _NativeServicerContext, asyncio.Task[object]]:
-        entry = (q_iter, ctx, task)
-        self._client_streams[call_id] = entry
+        return self._register_stream_entry(
+            self._client_streams, call_id, (q_iter, ctx, task), task, q_iter=q_iter
+        )
 
-        def _on_done(done_task: asyncio.Task[object]) -> None:
-            if self._client_streams.get(call_id) is entry:
-                self._client_streams.pop(call_id, None)
-            q_iter.clear_and_close()
-            if not done_task.cancelled():
-                done_task.exception()
-
-        task.add_done_callback(_on_done)
-        return entry
-
-    def _dispatch_session_events(
-        self, batch: list[tuple[int, int, str, bytes, list[tuple[str, str | bytes]]]]
+    def _finish_call_status(
+        self,
+        call_id: int,
+        code: grpc.StatusCode,
+        details: str,
+        *,
+        is_server_stream: bool,
     ) -> None:
+        cpp = self._cpp
+        if cpp is None:
+            return
+        code_int = _status_code_int(code)
+        if is_server_stream:
+            cpp.finish_server_stream(call_id, code_int, details)
+        else:
+            cpp.fail_call(call_id, code_int, details)
+
+    def _parse_request(
+        self,
+        req_cls: type[ProtoMessage],
+        payload: bytes,
+        *,
+        call_id: int,
+        method: str,
+        rpc_kind: str,
+        is_server_stream: bool,
+    ) -> ProtoMessage | None:
+        req = req_cls()
+        try:
+            req.ParseFromString(payload)
+            return req
+        except Exception as exc:
+            logger.warning(
+                "Malformed %s request on %s call_id=%s: %s",
+                rpc_kind,
+                method,
+                call_id,
+                exc,
+            )
+            self._finish_call_status(
+                call_id,
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"malformed request for {method}",
+                is_server_stream=is_server_stream,
+            )
+            return None
+
+    async def _finish_unary_reply(
+        self,
+        call_id: int,
+        method: str,
+        rpc_kind: str,
+        ctx: _NativeServicerContext,
+        coro: Awaitable[ProtoMessage],
+    ) -> None:
+        try:
+            resp = await coro
+            cpp = self._cpp
+            if cpp is None:
+                return
+            if ctx._code != grpc.StatusCode.OK:
+                cpp.fail_call(call_id, _status_code_int(ctx._code), ctx._details)
+                return
+            cpp.reply_unary(call_id, resp.SerializeToString())
+        except _AbortRpc as exc:
+            self._finish_call_status(call_id, exc.code, exc.details, is_server_stream=False)
+        except asyncio.CancelledError:
+            self._finish_call_status(
+                call_id, grpc.StatusCode.CANCELLED, "cancelled", is_server_stream=False
+            )
+        except Exception as exc:
+            logger.exception("Native %s RPC %s failed", rpc_kind, method)
+            self._finish_call_status(
+                call_id, grpc.StatusCode.INTERNAL, str(exc), is_server_stream=False
+            )
+
+    def _dispatch_session_events(self, batch: list[_RawEvent]) -> None:
         assert self._loop is not None
         mod = self._mod
         unsent_evt_kind = getattr(mod, "EVT_SESSION_UNSENT_FRAME", None)
@@ -629,9 +808,9 @@ class NativeEngineTransport:
             cpp = self._cpp
             if cpp is None or self._stopped:
                 continue
-            if kind == mod.EVT_SESSION_OPENED:  # type: ignore[attr-defined]
+            if kind == mod.EVT_SESSION_OPENED:
                 if self._stopping:
-                    cpp.finish_session(  # type: ignore[attr-defined]
+                    cpp.finish_session(
                         stream_id,
                         _status_code_int(grpc.StatusCode.UNAVAILABLE),
                         "server shutting down",
@@ -643,7 +822,7 @@ class NativeEngineTransport:
                     self._run_session_stream(stream_id, q_iter, ctx)
                 )
                 self._register_session_stream(stream_id, q_iter, ctx, task)
-            elif kind == mod.EVT_SESSION_MESSAGE:  # type: ignore[attr-defined]
+            elif kind == mod.EVT_SESSION_MESSAGE:
                 entry = self._session_streams.get(stream_id)
                 if entry is not None:
                     msg = pb.session_pb2.ClientMessage()
@@ -660,18 +839,18 @@ class NativeEngineTransport:
                         ctx.set_details("malformed ClientMessage")
                         ctx.mark_cancelled()
                         q_iter.close_threadsafe()
-                        cpp.finish_session(  # type: ignore[attr-defined]
+                        cpp.finish_session(
                             stream_id,
                             _status_code_int(grpc.StatusCode.INVALID_ARGUMENT),
                             "malformed ClientMessage",
                         )
                         continue
                     entry[0].push_threadsafe(msg)
-            elif kind == mod.EVT_SESSION_CLIENT_EOF:  # type: ignore[attr-defined]
+            elif kind == mod.EVT_SESSION_CLIENT_EOF:
                 entry = self._session_streams.get(stream_id)
                 if entry is not None:
                     entry[0].close_threadsafe()
-            elif kind == mod.EVT_SESSION_CANCELLED:  # type: ignore[attr-defined]
+            elif kind == mod.EVT_SESSION_CANCELLED:
                 entry = self._session_streams.get(stream_id)
                 if entry is not None:
                     entry[1].mark_cancelled()
@@ -679,34 +858,32 @@ class NativeEngineTransport:
         if unsent_batch:
             self._schedule_release_undelivered_raw(unsent_batch)
 
-    def _dispatch_control_events(
-        self, batch: list[tuple[int, int, str, bytes, list[tuple[str, str | bytes]]]]
-    ) -> None:
+    def _dispatch_control_events(self, batch: list[_RawEvent]) -> None:
         assert self._loop is not None
         cpp = self._cpp
         if cpp is None or self._stopped:
             return
         mod = self._mod
         for kind, call_id, method, payload, metadata in batch:
-            if kind == mod.EVT_UNARY_CALL:  # type: ignore[attr-defined]
+            if kind == mod.EVT_UNARY_CALL:
                 task: asyncio.Task[object] = self._loop.create_task(
                     self._run_unary(call_id, method, payload, metadata)
                 )
                 self._unary_tasks.add(task)
                 task.add_done_callback(self._unary_tasks.discard)
-            elif kind == mod.EVT_SERVER_STREAM_OPEN:  # type: ignore[attr-defined]
+            elif kind == mod.EVT_SERVER_STREAM_OPEN:
                 ctx = _NativeServicerContext(metadata)
                 task = self._loop.create_task(
                     self._run_server_stream(call_id, method, payload, ctx)
                 )
                 self._register_server_stream(call_id, ctx, task)
-            elif kind == mod.EVT_CLIENT_STREAM_MSG:  # type: ignore[attr-defined]
+            elif kind == mod.EVT_CLIENT_STREAM_MSG:
                 if call_id in self._aborted_client_streams:
                     continue
                 spec = self._client_stream_handlers.get(method)
                 if spec is None:
                     self._aborted_client_streams.add(call_id)
-                    cpp.fail_call(  # type: ignore[attr-defined]
+                    cpp.fail_call(
                         call_id,
                         _status_code_int(grpc.StatusCode.UNIMPLEMENTED),
                         f"unknown method: {method}",
@@ -731,7 +908,7 @@ class NativeEngineTransport:
                         ctx.mark_cancelled()
                         q_iter.close_threadsafe()
                         existing_task.cancel()
-                    cpp.fail_call(  # type: ignore[attr-defined]
+                    cpp.fail_call(
                         call_id,
                         _status_code_int(grpc.StatusCode.INVALID_ARGUMENT),
                         f"malformed request for {method}",
@@ -746,7 +923,7 @@ class NativeEngineTransport:
                     )
                     entry = self._register_client_stream(call_id, q_iter, ctx, task)
                 entry[0].push_threadsafe(req)
-            elif kind == mod.EVT_CLIENT_STREAM_EOF:  # type: ignore[attr-defined]
+            elif kind == mod.EVT_CLIENT_STREAM_EOF:
                 if call_id in self._aborted_client_streams:
                     self._aborted_client_streams.discard(call_id)
                     continue
@@ -763,7 +940,7 @@ class NativeEngineTransport:
                         self._run_client_stream(call_id, method, q_iter, ctx)
                     )
                     self._register_client_stream(call_id, q_iter, ctx, task)
-            elif kind == mod.EVT_CALL_CANCELLED:  # type: ignore[attr-defined]
+            elif kind == mod.EVT_CALL_CANCELLED:
                 self._aborted_client_streams.discard(call_id)
                 s_entry = self._server_streams.get(call_id)
                 if s_entry is not None:
@@ -773,6 +950,13 @@ class NativeEngineTransport:
                     c_entry[1].mark_cancelled()
                     c_entry[0].close_threadsafe()
 
+    def _finish_session_status(
+        self, stream_id: int, code: grpc.StatusCode | int, details: str
+    ) -> None:
+        cpp = self._cpp
+        if cpp is not None and not self._stopped:
+            cpp.finish_session(stream_id, _status_code_int(code), details)
+
     async def _run_session_stream(
         self,
         stream_id: int,
@@ -781,31 +965,47 @@ class NativeEngineTransport:
     ) -> None:
         unsent_raw: list[bytes] = []
         non_ok_close = False
-        raw_stream_fn = getattr(self._session, "_stream_raw_envelopes", None)
-        use_raw_envelopes = callable(raw_stream_fn)
+        raw_stream_attr = getattr(self._session, "_stream_raw_envelopes", None)
+        use_raw_envelopes = callable(raw_stream_attr)
+        stream_gen: AsyncIterator[object]
         if use_raw_envelopes:
+            raw_stream_fn = cast(
+                Callable[
+                    [AsyncIterator[ProtoMessage], _NativeServicerContext],
+                    AsyncIterator[_RawEnvelopeLike],
+                ],
+                raw_stream_attr,
+            )
             stream_gen = raw_stream_fn(q_iter, ctx)
         else:
-            stream_gen = self._session.Stream(q_iter, ctx)  # type: ignore[attr-defined]
+            stream_gen = self._session.Stream(q_iter, ctx)
         stream_aclose = getattr(stream_gen, "aclose", None)
         try:
             async for out_msg in stream_gen:
                 cpp = self._cpp
+                accepted_limits: _SessionLimitsLike | None
                 if use_raw_envelopes:
-                    raw = out_msg.raw
-                    is_frame = out_msg.is_frame
-                    is_notice = out_msg.is_notice
-                    is_dead = out_msg.is_dead
-                    accepted_limits = out_msg.accepted_limits
+                    env = cast(_RawEnvelopeLike, out_msg)
+                    raw = env.raw
+                    is_frame = env.is_frame
+                    is_notice = env.is_notice
+                    is_dead = env.is_dead
+                    accepted_limits = cast(_SessionLimitsLike | None, env.accepted_limits)
                 else:
-                    which = out_msg.WhichOneof("payload")
+                    proto_msg = cast(ProtoMessage, out_msg)
+                    which = proto_msg.WhichOneof("payload")
                     is_frame = which == "frame"
                     is_notice = which == "notice"
                     is_dead = is_notice and (
-                        int(out_msg.notice.kind) == pb.session_pb2.SESSION_NOTICE_KIND_ENGINE_DEAD
+                        int(getattr(getattr(proto_msg, "notice"), "kind"))
+                        == pb.session_pb2.SESSION_NOTICE_KIND_ENGINE_DEAD
                     )
-                    accepted_limits = out_msg.accepted.limits if which == "accepted" else None
-                    raw = out_msg.SerializeToString()
+                    accepted_limits = (
+                        cast(_SessionLimitsLike, getattr(getattr(proto_msg, "accepted"), "limits"))
+                        if which == "accepted"
+                        else None
+                    )
+                    raw = proto_msg.SerializeToString()
 
                 if cpp is None:
                     if is_frame:
@@ -814,7 +1014,7 @@ class NativeEngineTransport:
                     ctx.mark_cancelled()
                     break
                 if accepted_limits is not None:
-                    cpp.configure_session(  # type: ignore[attr-defined]
+                    cpp.configure_session(
                         stream_id,
                         int(accepted_limits.max_rows_per_frame)
                         if accepted_limits.max_rows_per_frame > 0
@@ -827,13 +1027,7 @@ class NativeEngineTransport:
                         int(accepted_limits.session_hard_unconsumed_bytes),
                         int(accepted_limits.session_stall_timeout_ms),
                     )
-                ok = cpp.send_session_message(  # type: ignore[attr-defined]
-                    stream_id,
-                    raw,
-                    is_frame,
-                    is_notice,
-                    is_dead,
-                )
+                ok = cpp.send_session_message(stream_id, raw, is_frame, is_notice, is_dead)
                 if not ok:
                     if is_frame:
                         unsent_raw.append(raw)
@@ -841,50 +1035,30 @@ class NativeEngineTransport:
                     ctx.mark_cancelled()
                     break
             if callable(stream_aclose):
-                await stream_aclose()
+                await cast(Callable[[], Awaitable[object]], stream_aclose)()
                 stream_aclose = None
-            cpp = self._cpp
             if ctx._code != grpc.StatusCode.OK:
                 non_ok_close = True
-                if cpp is not None and not self._stopped:
-                    cpp.finish_session(  # type: ignore[attr-defined]
-                        stream_id, _status_code_int(ctx._code), ctx._details
-                    )
+                self._finish_session_status(stream_id, ctx._code, ctx._details)
             elif ctx.cancelled():
                 non_ok_close = True
-                if cpp is not None and not self._stopped:
-                    cpp.finish_session(  # type: ignore[attr-defined]
-                        stream_id, _status_code_int(grpc.StatusCode.CANCELLED), "cancelled"
-                    )
+                self._finish_session_status(stream_id, grpc.StatusCode.CANCELLED, "cancelled")
             else:
-                if cpp is not None and not self._stopped:
-                    cpp.finish_session(stream_id, 0, "")  # type: ignore[attr-defined]
+                self._finish_session_status(stream_id, 0, "")
         except _AbortRpc as exc:
             non_ok_close = True
-            cpp = self._cpp
-            if cpp is not None and not self._stopped:
-                cpp.finish_session(  # type: ignore[attr-defined]
-                    stream_id, _status_code_int(exc.code), exc.details
-                )
+            self._finish_session_status(stream_id, exc.code, exc.details)
         except asyncio.CancelledError:
             non_ok_close = True
-            cpp = self._cpp
-            if cpp is not None and not self._stopped:
-                cpp.finish_session(  # type: ignore[attr-defined]
-                    stream_id, _status_code_int(grpc.StatusCode.CANCELLED), "cancelled"
-                )
+            self._finish_session_status(stream_id, grpc.StatusCode.CANCELLED, "cancelled")
         except Exception as exc:
             non_ok_close = True
             logger.exception("Native SessionService.Stream error on stream_id=%s", stream_id)
-            cpp = self._cpp
-            if cpp is not None and not self._stopped:
-                cpp.finish_session(  # type: ignore[attr-defined]
-                    stream_id, _status_code_int(grpc.StatusCode.INTERNAL), str(exc)
-                )
+            self._finish_session_status(stream_id, grpc.StatusCode.INTERNAL, str(exc))
         finally:
             if callable(stream_aclose):
                 try:
-                    await stream_aclose()
+                    await cast(Callable[[], Awaitable[object]], stream_aclose)()
                 except BaseException:
                     pass
             q_iter.close_threadsafe()
@@ -897,12 +1071,12 @@ class NativeEngineTransport:
                 drain_fn = getattr(cpp, "drain_unsent_session_messages", None)
                 if callable(drain_fn):
                     try:
-                        cpp_unsent = drain_fn(stream_id)
+                        cpp_unsent = cast(list[bytes], drain_fn(stream_id))
                         if cpp_unsent:
                             unsent_raw.extend(bytes(x) for x in cpp_unsent)
                     except Exception as exc:
                         logger.debug("drain_unsent_session_messages(%s) failed: %s", stream_id, exc)
-            if unsent_raw and hasattr(self._session, "release_undelivered_raw_messages"):
+            if unsent_raw and self._get_release_undelivered_fn() is not None:
                 rel_task = self._create_release_undelivered_task(unsent_raw)
                 if rel_task is not None:
                     try:
@@ -920,63 +1094,30 @@ class NativeEngineTransport:
         call_id: int,
         method: str,
         payload: bytes,
-        metadata: list[tuple[str, str | bytes]],
+        metadata: _EventMetadata,
     ) -> None:
         spec = self._unary_handlers.get(method)
         if spec is None:
-            cpp = self._cpp
-            if cpp is not None:
-                cpp.fail_call(  # type: ignore[attr-defined]
-                    call_id,
-                    _status_code_int(grpc.StatusCode.UNIMPLEMENTED),
-                    f"unknown method: {method}",
-                )
+            self._finish_call_status(
+                call_id,
+                grpc.StatusCode.UNIMPLEMENTED,
+                f"unknown method: {method}",
+                is_server_stream=False,
+            )
             return
         req_cls, handler = spec
+        req = self._parse_request(
+            req_cls,
+            payload,
+            call_id=call_id,
+            method=method,
+            rpc_kind="unary",
+            is_server_stream=False,
+        )
+        if req is None:
+            return
         ctx = _NativeServicerContext(metadata)
-        try:
-            req = req_cls()
-            try:
-                req.ParseFromString(payload)
-            except Exception as exc:
-                logger.warning("Malformed unary request on %s call_id=%s: %s", method, call_id, exc)
-                cpp = self._cpp
-                if cpp is not None:
-                    cpp.fail_call(  # type: ignore[attr-defined]
-                        call_id,
-                        _status_code_int(grpc.StatusCode.INVALID_ARGUMENT),
-                        f"malformed request for {method}",
-                    )
-                return
-            resp = await handler(req, ctx)  # type: ignore[misc]
-            cpp = self._cpp
-            if cpp is None:
-                return
-            if ctx._code != grpc.StatusCode.OK:
-                cpp.fail_call(  # type: ignore[attr-defined]
-                    call_id, _status_code_int(ctx._code), ctx._details
-                )
-                return
-            cpp.reply_unary(call_id, resp.SerializeToString())  # type: ignore[attr-defined]
-        except _AbortRpc as exc:
-            cpp = self._cpp
-            if cpp is not None:
-                cpp.fail_call(  # type: ignore[attr-defined]
-                    call_id, _status_code_int(exc.code), exc.details
-                )
-        except asyncio.CancelledError:
-            cpp = self._cpp
-            if cpp is not None:
-                cpp.fail_call(  # type: ignore[attr-defined]
-                    call_id, _status_code_int(grpc.StatusCode.CANCELLED), "cancelled"
-                )
-        except Exception as exc:
-            logger.exception("Native unary RPC %s failed", method)
-            cpp = self._cpp
-            if cpp is not None:
-                cpp.fail_call(  # type: ignore[attr-defined]
-                    call_id, _status_code_int(grpc.StatusCode.INTERNAL), str(exc)
-                )
+        await self._finish_unary_reply(call_id, method, "unary", ctx, handler(req, ctx))
 
     async def _run_server_stream(
         self,
@@ -988,74 +1129,56 @@ class NativeEngineTransport:
         try:
             spec = self._server_stream_handlers.get(method)
             if spec is None:
-                cpp = self._cpp
-                if cpp is not None:
-                    cpp.finish_server_stream(  # type: ignore[attr-defined]
-                        call_id,
-                        _status_code_int(grpc.StatusCode.UNIMPLEMENTED),
-                        f"unknown method: {method}",
-                    )
+                self._finish_call_status(
+                    call_id,
+                    grpc.StatusCode.UNIMPLEMENTED,
+                    f"unknown method: {method}",
+                    is_server_stream=True,
+                )
                 return
             req_cls, handler = spec
-            req = req_cls()
-            try:
-                req.ParseFromString(payload)
-            except Exception as exc:
-                logger.warning(
-                    "Malformed server-stream request on %s call_id=%s: %s", method, call_id, exc
-                )
-                cpp = self._cpp
-                if cpp is not None:
-                    cpp.finish_server_stream(  # type: ignore[attr-defined]
-                        call_id,
-                        _status_code_int(grpc.StatusCode.INVALID_ARGUMENT),
-                        f"malformed request for {method}",
-                    )
+            req = self._parse_request(
+                req_cls,
+                payload,
+                call_id=call_id,
+                method=method,
+                rpc_kind="server-stream",
+                is_server_stream=True,
+            )
+            if req is None:
                 return
             server_gen = handler(req, ctx)
             server_aclose = getattr(server_gen, "aclose", None)
             try:
                 async for item in server_gen:
                     cpp = self._cpp
-                    if cpp is None or not cpp.send_server_stream(  # type: ignore[attr-defined]
-                        call_id, item.SerializeToString()
-                    ):
+                    if cpp is None or not cpp.send_server_stream(call_id, item.SerializeToString()):
                         ctx.mark_cancelled()
                         break
             finally:
                 if callable(server_aclose):
-                    await server_aclose()
-            cpp = self._cpp
-            if cpp is not None:
-                if ctx._code != grpc.StatusCode.OK:
-                    cpp.finish_server_stream(  # type: ignore[attr-defined]
-                        call_id, _status_code_int(ctx._code), ctx._details
-                    )
-                elif ctx.cancelled():
-                    cpp.finish_server_stream(  # type: ignore[attr-defined]
-                        call_id, _status_code_int(grpc.StatusCode.CANCELLED), "cancelled"
-                    )
-                else:
-                    cpp.finish_server_stream(call_id, 0, "")  # type: ignore[attr-defined]
+                    await cast(Callable[[], Awaitable[object]], server_aclose)()
+            if ctx._code != grpc.StatusCode.OK:
+                self._finish_call_status(call_id, ctx._code, ctx._details, is_server_stream=True)
+            elif ctx.cancelled():
+                self._finish_call_status(
+                    call_id, grpc.StatusCode.CANCELLED, "cancelled", is_server_stream=True
+                )
+            else:
+                cpp = self._cpp
+                if cpp is not None:
+                    cpp.finish_server_stream(call_id, 0, "")
         except _AbortRpc as exc:
-            cpp = self._cpp
-            if cpp is not None:
-                cpp.finish_server_stream(  # type: ignore[attr-defined]
-                    call_id, _status_code_int(exc.code), exc.details
-                )
+            self._finish_call_status(call_id, exc.code, exc.details, is_server_stream=True)
         except asyncio.CancelledError:
-            cpp = self._cpp
-            if cpp is not None:
-                cpp.finish_server_stream(  # type: ignore[attr-defined]
-                    call_id, _status_code_int(grpc.StatusCode.CANCELLED), "cancelled"
-                )
+            self._finish_call_status(
+                call_id, grpc.StatusCode.CANCELLED, "cancelled", is_server_stream=True
+            )
         except Exception as exc:
             logger.exception("Native server-stream RPC %s failed", method)
-            cpp = self._cpp
-            if cpp is not None:
-                cpp.finish_server_stream(  # type: ignore[attr-defined]
-                    call_id, _status_code_int(grpc.StatusCode.INTERNAL), str(exc)
-                )
+            self._finish_call_status(
+                call_id, grpc.StatusCode.INTERNAL, str(exc), is_server_stream=True
+            )
         finally:
             self._server_streams.pop(call_id, None)
 
@@ -1069,44 +1192,17 @@ class NativeEngineTransport:
         try:
             spec = self._client_stream_handlers.get(method)
             if spec is None:
-                cpp = self._cpp
-                if cpp is not None:
-                    cpp.fail_call(  # type: ignore[attr-defined]
-                        call_id,
-                        _status_code_int(grpc.StatusCode.UNIMPLEMENTED),
-                        f"unknown method: {method}",
-                    )
+                self._finish_call_status(
+                    call_id,
+                    grpc.StatusCode.UNIMPLEMENTED,
+                    f"unknown method: {method}",
+                    is_server_stream=False,
+                )
                 return
             _, handler = spec
-            resp = await handler(q_iter, ctx)  # type: ignore[arg-type, misc]
-            cpp = self._cpp
-            if cpp is None:
-                return
-            if ctx._code != grpc.StatusCode.OK:
-                cpp.fail_call(  # type: ignore[attr-defined]
-                    call_id, _status_code_int(ctx._code), ctx._details
-                )
-                return
-            cpp.reply_unary(call_id, resp.SerializeToString())  # type: ignore[attr-defined]
-        except _AbortRpc as exc:
-            cpp = self._cpp
-            if cpp is not None:
-                cpp.fail_call(  # type: ignore[attr-defined]
-                    call_id, _status_code_int(exc.code), exc.details
-                )
-        except asyncio.CancelledError:
-            cpp = self._cpp
-            if cpp is not None:
-                cpp.fail_call(  # type: ignore[attr-defined]
-                    call_id, _status_code_int(grpc.StatusCode.CANCELLED), "cancelled"
-                )
-        except Exception as exc:
-            logger.exception("Native client-stream RPC %s failed", method)
-            cpp = self._cpp
-            if cpp is not None:
-                cpp.fail_call(  # type: ignore[attr-defined]
-                    call_id, _status_code_int(grpc.StatusCode.INTERNAL), str(exc)
-                )
+            await self._finish_unary_reply(
+                call_id, method, "client-stream", ctx, handler(q_iter, ctx)
+            )
         finally:
             q_iter.close_threadsafe()
             self._client_streams.pop(call_id, None)
@@ -1175,20 +1271,18 @@ class NativeEngineTransport:
         remaining_grace = await self._drain_sessions_before_stop(float(grace))
 
         # Phase 2: Stop accepting new dispatches and invoke C++ server shutdown first so C++
-        # can flush any already-queued DRAINING/ENGINE_DEAD notices or tail frames (B-07)
-        # without Python overwriting slot->finishStatus with CANCELLED and stashing the outbox.
+        # can flush any already-queued DRAINING/ENGINE_DEAD notices or tail frames without
+        # Python overwriting the reactor's finish status with CANCELLED and stashing the outbox.
         self._stopped = True
         cpp = self._cpp
         if cpp is not None:
-            await asyncio.to_thread(cpp.stop, float(remaining_grace))  # type: ignore[attr-defined]
+            await asyncio.to_thread(cpp.stop, float(remaining_grace))
             try:
-                self._cached_port = int(cpp.port)  # type: ignore[attr-defined]
+                self._cached_port = int(cpp.port)
             except Exception:
                 pass
             try:
-                self._cached_coalesced_frame_count = int(
-                    cpp.coalesced_frame_count  # type: ignore[attr-defined]
-                )
+                self._cached_coalesced_frame_count = int(cpp.coalesced_frame_count)
             except Exception:
                 pass
 
@@ -1203,18 +1297,19 @@ class NativeEngineTransport:
         for ctx, _task in list(self._server_streams.values()):
             ctx.mark_cancelled()
 
-        for t in (self._session_thread, self._control_thread):
-            if t is not None and t.is_alive():
-                await asyncio.to_thread(t.join, 2.0)
+        for pump_thread in (self._session_thread, self._control_thread):
+            if pump_thread is not None and pump_thread.is_alive():
+                await asyncio.to_thread(pump_thread.join, 2.0)
 
         # Drain any trailing EVT_SESSION_UNSENT_FRAME events emitted during cpp.stop()
         # after the session pump exited (or when pump threads were not started in unit tests).
+        release_fn = self._get_release_undelivered_fn()
         if cpp is not None:
             try:
                 unsent_evt_kind = getattr(self._mod, "EVT_SESSION_UNSENT_FRAME", None)
                 if unsent_evt_kind is not None:
                     while True:
-                        trailing = cpp.take_session_events(0.0)  # type: ignore[attr-defined]
+                        trailing = cpp.take_session_events(0.0)
                         if not trailing:
                             break
                         raw_frames = [
@@ -1222,13 +1317,9 @@ class NativeEngineTransport:
                             for kind, _sid, _method, payload, _meta in trailing
                             if kind == unsent_evt_kind and payload
                         ]
-                        if raw_frames and hasattr(
-                            self._session, "release_undelivered_raw_messages"
-                        ):
+                        if raw_frames and release_fn is not None:
                             try:
-                                await self._session.release_undelivered_raw_messages(  # type: ignore[attr-defined]
-                                    raw_frames
-                                )
+                                await release_fn(raw_frames)
                             except Exception as exc:
                                 logger.debug(
                                     "Failed to release trailing unsent handoffs on stop: %s", exc
@@ -1237,14 +1328,14 @@ class NativeEngineTransport:
                 logger.debug("Trailing session event drain on stop skipped: %s", exc)
 
         pending_tasks: list[asyncio.Task[object]] = (
-            [t for _, _, t in self._session_streams.values()]
-            + [t for _, t in self._server_streams.values()]
-            + [t for _, _, t in self._client_streams.values()]
+            [task for _, _, task in self._session_streams.values()]
+            + [task for _, task in self._server_streams.values()]
+            + [task for _, _, task in self._client_streams.values()]
             + list(self._unary_tasks)
         )
-        for t in pending_tasks:
-            if not t.done():
-                t.cancel()
+        for pending in pending_tasks:
+            if not pending.done():
+                pending.cancel()
         if pending_tasks:
             await asyncio.gather(*pending_tasks, return_exceptions=True)
         # Allow scheduled call_soon_threadsafe(_dispatch_session_events) unsent-frame callbacks to run.

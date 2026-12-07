@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""EngineGrpcServer (grpc.aio / native C++) for trtllm.engine.v1 (v1.1)."""
+"""EngineGrpcServer (grpc.aio / native C++) for trtllm.engine.v1."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ from .blob_store import (
     BlobServiceServicer,
     BlobStore,
 )
-from .capabilities import CapabilitiesBuilder
+from .capabilities import CapabilitiesBuilder, _normalize_optional_dir
 from .control_servicer import ControlServiceServicer, LoraRegistry
 from .health import EngineHealthServicer
 from .native_server import NativeEngineTransport, is_native_available
@@ -89,8 +89,10 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
-def _is_loopback(host: str) -> bool:
-    return _is_loopback_host(host)
+def _resolve_optional_dir(explicit: str | None, env_var: str | None = None) -> str | None:
+    """Normalize an optional directory path, falling back to ``env_var`` only when ``explicit is None``."""
+    raw = os.getenv(env_var) if (explicit is None and env_var is not None) else explicit
+    return _normalize_optional_dir(raw)
 
 
 def _parse_bool_env(var_name: str) -> bool | None:
@@ -128,14 +130,37 @@ def _parse_admin_capabilities_env(
     return out
 
 
+def _resolve_native_max_message_bytes(
+    server_options: Sequence[tuple[str, object]] | None,
+) -> int:
+    if server_options is None:
+        return _MAX_MESSAGE_BYTES
+    positive_sizes = [
+        opt_val
+        for opt_key, opt_val in server_options
+        if opt_key in ("grpc.max_receive_message_length", "grpc.max_send_message_length")
+        and isinstance(opt_val, int)
+        and not isinstance(opt_val, bool)
+        and opt_val > 0
+    ]
+    return max(positive_sizes) if positive_sizes else _MAX_MESSAGE_BYTES
+
+
+async def _cancel_and_await_task(task: asyncio.Task[object] | None) -> None:
+    if task is not None and not task.done():
+        task.cancel()
+    if task is not None:
+        await asyncio.gather(task, return_exceptions=True)
+
+
 class EngineGrpcServer:
-    """Async gRPC server exposing ``trtllm.engine.v1`` (v1.1).
+    """Async gRPC server exposing ``trtllm.engine.v1``.
 
     Registers four services on one port:
       1. ``trtllm.engine.v1.SessionService`` (Stream bidirectional stream)
       2. ``trtllm.engine.v1.ControlService`` (13 RPCs)
       3. ``trtllm.engine.v1.BlobService`` (3 RPCs)
-      4. ``grpc.health.v1.Health`` (v1.1 P-1: "", "liveness", "readiness", "inference")
+      4. ``grpc.health.v1.Health`` ("", "liveness", "readiness", "inference")
     """
 
     def __init__(
@@ -191,35 +216,13 @@ class EngineGrpcServer:
         self._engine_health_task: asyncio.Task[bool] | None = None
         self._last_engine_ok: bool = True
         self._server_role = server_role
-        self._allowed_kv_offload_dir = (
-            allowed_kv_offload_dir.strip()
-            if isinstance(allowed_kv_offload_dir, str) and allowed_kv_offload_dir.strip()
-            else None
+        self._allowed_kv_offload_dir = _resolve_optional_dir(allowed_kv_offload_dir)
+        self._allowed_profile_dir = _resolve_optional_dir(
+            allowed_profile_dir, "TLLM_ENGINE_GRPC_ALLOWED_PROFILE_DIR"
         )
-        if allowed_profile_dir is None:
-            env_profile_dir = os.getenv("TLLM_ENGINE_GRPC_ALLOWED_PROFILE_DIR")
-            allowed_profile_dir = (
-                env_profile_dir.strip() if env_profile_dir and env_profile_dir.strip() else None
-            )
-        else:
-            allowed_profile_dir = (
-                allowed_profile_dir.strip()
-                if isinstance(allowed_profile_dir, str) and allowed_profile_dir.strip()
-                else None
-            )
-        self._allowed_profile_dir = allowed_profile_dir
-        if allowed_lora_dir is None:
-            env_lora_dir = os.getenv("TLLM_ENGINE_GRPC_ALLOWED_LORA_DIR")
-            allowed_lora_dir = (
-                env_lora_dir.strip() if env_lora_dir and env_lora_dir.strip() else None
-            )
-        else:
-            allowed_lora_dir = (
-                allowed_lora_dir.strip()
-                if isinstance(allowed_lora_dir, str) and allowed_lora_dir.strip()
-                else None
-            )
-        self._allowed_lora_dir = allowed_lora_dir
+        self._allowed_lora_dir = _resolve_optional_dir(
+            allowed_lora_dir, "TLLM_ENGINE_GRPC_ALLOWED_LORA_DIR"
+        )
         self._native_transport: NativeEngineTransport | None = None
 
         if enable_shm is None:
@@ -336,7 +339,7 @@ class EngineGrpcServer:
         self._blob_servicer = BlobServiceServicer(self._blob_store)
 
         bind_addr = _format_host_port(self.host, self.port)
-        if not _is_loopback(self.host):
+        if not _is_loopback_host(self.host):
             logger.warning(
                 "EngineGrpcServer binding to non-loopback address %s without TLS/auth; "
                 "restrict network access or front with an authenticating TLS proxy.",
@@ -345,26 +348,12 @@ class EngineGrpcServer:
 
         if use_native:
             self._server: grpc.aio.Server | None = None
-            native_max_bytes = _MAX_MESSAGE_BYTES
-            if server_options is not None:
-                opt_sizes: list[int] = []
-                for opt_key, opt_val in server_options:
-                    if opt_key in (
-                        "grpc.max_receive_message_length",
-                        "grpc.max_send_message_length",
-                    ):
-                        if isinstance(opt_val, int) and not isinstance(opt_val, bool):
-                            opt_sizes.append(opt_val)
-                if opt_sizes:
-                    positive_sizes = [sz for sz in opt_sizes if sz > 0]
-                    if positive_sizes:
-                        native_max_bytes = max(positive_sizes)
             self._native_transport = NativeEngineTransport(
                 bind_address=bind_addr,
                 session_servicer=self._session,
                 control_servicer=self._control,
                 blob_servicer=self._blob_servicer,
-                max_message_bytes=native_max_bytes,
+                max_message_bytes=_resolve_native_max_message_bytes(server_options),
                 core_affinity=grpc_core_affinity,
             )
             self._sync_native_health_state(self._health.state)
@@ -461,6 +450,33 @@ class EngineGrpcServer:
         self._last_engine_ok = ok
         return ok
 
+    async def _probe_and_update_health(self) -> bool:
+        """Probe executor health and publish the resulting ``HealthState``.
+
+        Returns ``True`` if monitoring should continue, or ``False`` once the server
+        is stopping or has transitioned to sticky ``HEALTH_STATE_DEAD``.
+        """
+        if self._session.is_engine_dead:
+            self._last_engine_ok = False
+            await self._health.set_state(pb.control_pb2.HEALTH_STATE_DEAD)
+            return False
+        prev_ok = self._last_engine_ok
+        ok = await self._check_engine_health()
+        if self._stopping:
+            return False
+        if self._session.is_engine_dead:
+            self._last_engine_ok = False
+            await self._health.set_state(pb.control_pb2.HEALTH_STATE_DEAD)
+            return False
+        if self._session.is_draining or not ok:
+            target_state = pb.control_pb2.HEALTH_STATE_NOT_SERVING
+        else:
+            target_state = pb.control_pb2.HEALTH_STATE_SERVING
+        await self._health.set_state(target_state)
+        if ok != prev_ok:
+            self._sync_native_health_state(self._health.state)
+        return True
+
     def _sync_native_health_state(self, state: int) -> None:
         if self._native_transport is None:
             return
@@ -475,7 +491,8 @@ class EngineGrpcServer:
             msg = "executor unhealthy"
         else:
             msg = ""
-        tb = str(self._capabilities.disagg.transfer_backend or "")
+        disagg_caps = getattr(self._capabilities, "disagg", None)
+        tb = str(getattr(disagg_caps, "transfer_backend", "") or "")
         ah = int(self._session.disagg_counters.active_handoffs)
         self._native_transport.set_health_state(
             state,
@@ -552,25 +569,7 @@ class EngineGrpcServer:
                 await self._server.stop(grace=0)
                 return
             self._server_started = True
-        if self._session.is_engine_dead:
-            self._last_engine_ok = False
-            await self._health.set_state(pb.control_pb2.HEALTH_STATE_DEAD)
-        else:
-            prev_ok = self._last_engine_ok
-            ok = await self._check_engine_health()
-            if self._stopping:
-                return
-            if self._session.is_engine_dead:
-                self._last_engine_ok = False
-                await self._health.set_state(pb.control_pb2.HEALTH_STATE_DEAD)
-            elif self._session.is_draining:
-                await self._health.set_state(pb.control_pb2.HEALTH_STATE_NOT_SERVING)
-            elif ok:
-                await self._health.set_state(pb.control_pb2.HEALTH_STATE_SERVING)
-            else:
-                await self._health.set_state(pb.control_pb2.HEALTH_STATE_NOT_SERVING)
-            if ok != prev_ok:
-                self._sync_native_health_state(self._health.state)
+        await self._probe_and_update_health()
         if self._stopping:
             return
         if self._health_check_interval_s > 0:
@@ -595,29 +594,8 @@ class EngineGrpcServer:
                     self._session.mark_engine_dead("executor fatal failure")
                     await self._health.set_state(pb.control_pb2.HEALTH_STATE_DEAD)
                     return
-                if self._session.is_engine_dead:
-                    self._last_engine_ok = False
-                    await self._health.set_state(pb.control_pb2.HEALTH_STATE_DEAD)
+                if not await self._probe_and_update_health():
                     return
-                prev_ok = self._last_engine_ok
-                ok = await self._check_engine_health()
-                if self._stopping:
-                    return
-                if self._session.is_engine_dead:
-                    self._last_engine_ok = False
-                    await self._health.set_state(pb.control_pb2.HEALTH_STATE_DEAD)
-                    return
-                if self._session.is_draining:
-                    target_state = pb.control_pb2.HEALTH_STATE_NOT_SERVING
-                else:
-                    target_state = (
-                        pb.control_pb2.HEALTH_STATE_SERVING
-                        if ok
-                        else pb.control_pb2.HEALTH_STATE_NOT_SERVING
-                    )
-                await self._health.set_state(target_state)
-                if ok != prev_ok:
-                    self._sync_native_health_state(self._health.state)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -631,14 +609,11 @@ class EngineGrpcServer:
         try:
             self._session.begin_draining("server shutting down")
             await self._health.enter_graceful_shutdown()
-            if self._health_task is not None:
-                self._health_task.cancel()
-                await asyncio.gather(self._health_task, return_exceptions=True)
-                self._health_task = None
+            health_task, self._health_task = self._health_task, None
+            await _cancel_and_await_task(health_task)
             if self._engine_health_task is not None and not self._engine_health_task.done():
-                self._engine_health_task.cancel()
-                await asyncio.gather(self._engine_health_task, return_exceptions=True)
-                self._engine_health_task = None
+                engine_health_task, self._engine_health_task = self._engine_health_task, None
+                await _cancel_and_await_task(engine_health_task)
             if self._bg_tasks:
                 await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
                 self._bg_tasks.clear()

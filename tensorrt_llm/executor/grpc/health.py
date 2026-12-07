@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Standard grpc.health.v1.Health servicer (v1.1 P-1) for trtllm.engine.v1.
+"""Standard grpc.health.v1.Health servicer for trtllm.engine.v1.
 
 Maps ControlService HealthState onto standard grpc.health.v1 service names:
   - "liveness": SERVING iff HealthState != DEAD
@@ -32,9 +32,10 @@ _STATE_NOT_SERVING = pb.control_pb2.HEALTH_STATE_NOT_SERVING
 
 
 def health_state_to_grpc_status(service: str, state: int) -> int | None:
-    """Map an engine HealthState to grpc.health.v1 ServingStatus (Table 2-7).
+    """Map an engine HealthState to a grpc.health.v1 ServingStatus.
 
-    Returns None when ``service`` is not one of the four registered P-1 names.
+    Returns None when ``service`` is not one of the registered service names
+    (``""``, ``"liveness"``, ``"readiness"``, ``"inference"``).
     """
     if service == "liveness":
         return _H_NOT_SERVING if state == _STATE_DEAD else _H_SERVING
@@ -65,9 +66,9 @@ class EngineHealthServicer(health_pb2_grpc.HealthServicer):
         return self._state
 
     async def set_state(self, state: int) -> None:
-        """Update the engine HealthState and recompute all four P-1 statuses.
+        """Update the engine HealthState and recompute all registered health service statuses.
 
-        DEAD is sticky (NF-149): once DEAD, transitions back to non-DEAD are ignored.
+        DEAD is sticky: once DEAD, transitions back to non-DEAD states are ignored.
         """
         notify_state: int | None = None
         async with self._changed:

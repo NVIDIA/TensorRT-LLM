@@ -493,14 +493,36 @@ def test_wrapper_submodule_parser_and_filter() -> None:
 
 
 @pytest.mark.parametrize(
-    "update_args",
+    ("update_args", "expected_present", "expected_absent"),
     [
-        ["--recursive", "--init", "third_party/cares/cares", "third_party/re2"],
-        ["--recursive", "--init", "--", "./third_party/cares/cares/", "third_party/re2/"],
+        (
+            ["--recursive", "--init", "third_party/cares/cares", "third_party/re2"],
+            [("cares", "third_party/cares/cares"), ("re2", "third_party/re2")],
+            [("skipped", "third_party/skipped")],
+        ),
+        (
+            ["--recursive", "--init", "--", "./third_party/cares/cares/", "third_party/re2/"],
+            [("cares", "third_party/cares/cares"), ("re2", "third_party/re2")],
+            [("skipped", "third_party/skipped")],
+        ),
+        (
+            ["--recursive", "--init"],
+            [
+                ("cares", "third_party/cares/cares"),
+                ("re2", "third_party/re2"),
+                ("skipped", "third_party/skipped"),
+            ],
+            [],
+        ),
     ],
-    ids=["positional-paths", "double-dash-normalized-paths"],
+    ids=["positional-paths", "double-dash-normalized-paths", "all-when-no-paths"],
 )
-def test_wrapper_submodule_update_selective_paths(workspace: Path, update_args: list[str]) -> None:
+def test_wrapper_submodule_update_selective_paths(
+    workspace: Path,
+    update_args: list[str],
+    expected_present: list[tuple[str, str]],
+    expected_absent: list[tuple[str, str]],
+) -> None:
     cache, parent_upstream, bares = _setup_multi_submodule_fixture(workspace)
 
     consumer = workspace / "consumer"
@@ -510,35 +532,16 @@ def test_wrapper_submodule_update_selective_paths(workspace: Path, update_args: 
     assert res.returncode == 0, f"wrapper failed:\n{res.stdout}\n{res.stderr}"
 
     # Requested submodules were initialized using the cache reference (zero own objects).
-    for name, rel_path in [("cares", "third_party/cares/cares"), ("re2", "third_party/re2")]:
+    for name, rel_path in expected_present:
         assert (consumer / rel_path / f"{name}.txt").read_bytes() == f"{name}-v1\n".encode()
         gitdir = consumer / ".git" / "modules" / rel_path
         assert _alternates_target(gitdir) == str((bares[name] / "objects").resolve())
         assert _local_object_counts(consumer / rel_path) == (0, 0)
 
-    # Unrequested submodule must NOT have been cloned or initialized.
-    assert not (consumer / "third_party" / "skipped" / "skipped.txt").exists()
-    assert not (consumer / ".git" / "modules" / "third_party" / "skipped").exists()
-
-
-def test_wrapper_submodule_update_all_when_no_paths(workspace: Path) -> None:
-    cache, parent_upstream, bares = _setup_multi_submodule_fixture(workspace)
-
-    consumer = workspace / "consumer"
-    _git("clone", _file_url(parent_upstream), consumer)
-
-    res = _run_wrapper(cache, "submodule", "update", "--recursive", "--init", cwd=consumer)
-    assert res.returncode == 0, f"wrapper failed:\n{res.stdout}\n{res.stderr}"
-
-    for name, rel_path in [
-        ("cares", "third_party/cares/cares"),
-        ("re2", "third_party/re2"),
-        ("skipped", "third_party/skipped"),
-    ]:
-        assert (consumer / rel_path / f"{name}.txt").read_bytes() == f"{name}-v1\n".encode()
-        gitdir = consumer / ".git" / "modules" / rel_path
-        assert _alternates_target(gitdir) == str((bares[name] / "objects").resolve())
-        assert _local_object_counts(consumer / rel_path) == (0, 0)
+    # Unrequested submodules must NOT have been cloned or initialized.
+    for name, rel_path in expected_absent:
+        assert not (consumer / rel_path / f"{name}.txt").exists()
+        assert not (consumer / ".git" / "modules" / rel_path).exists()
 
 
 def test_wrapper_submodule_update_unmatched_path_matches_git_error(workspace: Path) -> None:

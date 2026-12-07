@@ -17,7 +17,7 @@ import subprocess
 import sys
 import types
 import zipfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 import pytest
@@ -76,13 +76,13 @@ def test_v1_1_additions_and_reserved_fields() -> None:
     assert any(r.start <= 52 < r.end for r in req_proto.reserved_range)
     assert "thinking_budget" in req_proto.reserved_name
 
-    # v1.1 P-2: sampled_at_unix_nanos on LoadInfo (15) and DpRankLoad (8).
+    # LoadInfo (field 15) and DpRankLoad (field 8) expose sampled_at_unix_nanos.
     assert "sampled_at_unix_nanos" in pb.control_pb2.LoadInfo.DESCRIPTOR.fields_by_name
     assert pb.control_pb2.LoadInfo.DESCRIPTOR.fields_by_name["sampled_at_unix_nanos"].number == 15
     assert "sampled_at_unix_nanos" in pb.control_pb2.DpRankLoad.DESCRIPTOR.fields_by_name
     assert pb.control_pb2.DpRankLoad.DESCRIPTOR.fields_by_name["sampled_at_unix_nanos"].number == 8
 
-    # v1.1 P-3: MultimodalCapabilities.image_routing_version (10);
+    # MultimodalCapabilities exposes image_routing_version (field 10);
     # io_option_keys / processor_option_keys live solely in Capabilities.ext.namespaces.
     mm_cap = pb.capabilities_pb2.MultimodalCapabilities.DESCRIPTOR.fields_by_name
     assert "image_routing_version" in mm_cap
@@ -117,7 +117,7 @@ def test_v1_1_additions_and_reserved_fields() -> None:
     mr_fields = pb.control_pb2.MemoryReportInfo.DESCRIPTOR.fields_by_name
     assert "reports_json" in mr_fields and "blob" in mr_fields
 
-    # v1.1 P-4: KvEventsCapability.sources (3).
+    # KvEventsCapability exposes sources (field 3).
     kv_cap = pb.capabilities_pb2.KvEventsCapability.DESCRIPTOR.fields_by_name
     assert "sources" in kv_cap
     assert kv_cap["sources"].number == 3
@@ -264,7 +264,16 @@ def test_v1_1_additions_and_reserved_fields() -> None:
     assert sp_set.HasField("use_beam_search") and sp_set.use_beam_search is True
 
 
-def test_columnar_frame_encode_decode_roundtrip() -> None:
+def _sample_frame_inputs(
+    *,
+    row0_avg_decoded_tokens_per_iter: float | None = 2.5,
+    row1_with_logprobs: bool = False,
+) -> tuple[
+    list[wc.FrameRow],
+    list[ProtoMessage],
+    list[ProtoMessage],
+    list[ProtoMessage],
+]:
     extra0 = pb.output_pb2.RowExtra(
         prompt_info=pb.output_pb2.PromptInfo(
             engine_request_id=1001,
@@ -288,6 +297,7 @@ def test_columnar_frame_encode_decode_roundtrip() -> None:
             lp_rank=[1, 2],
             lp_topk=[[(10, -0.5), (12, -1.2)], [(11, -0.75)]],
             extra=extra0,
+            avg_decoded_tokens_per_iter=row0_avg_decoded_tokens_per_iter,
         ),
         wc.FrameRow(
             handle=102,
@@ -300,12 +310,26 @@ def test_columnar_frame_encode_decode_roundtrip() -> None:
             cum_logprob=None,
             decoding_iter=4,
             cached_tokens=0,
-            lp_sampled=[-0.1],
-            lp_rank=[1],
-            lp_topk=[[(42, -0.1)]],
+            lp_sampled=[-0.1] if row1_with_logprobs else None,
+            lp_rank=[1] if row1_with_logprobs else None,
+            lp_topk=[[(42, -0.1)]] if row1_with_logprobs else None,
             extra=None,
+            avg_decoded_tokens_per_iter=None,
         ),
     ]
+    acks: list[ProtoMessage] = [pb.common_pb2.SubmitAck(batch_seq=7)]
+    stats: list[ProtoMessage] = [
+        pb.stats_pb2.IterationStats(iter=11, timestamp_ns=999, num_active_requests=2)
+    ]
+    lora: list[ProtoMessage] = [pb.common_pb2.LoraSetChanged(removed=[55])]
+    return rows, acks, stats, lora
+
+
+def test_columnar_frame_encode_decode_roundtrip() -> None:
+    rows, _, _, _ = _sample_frame_inputs(
+        row0_avg_decoded_tokens_per_iter=None,
+        row1_with_logprobs=True,
+    )
 
     frame = wc.encode_frame(rows, frame_seq=7, iter_first=10, iter_last=11, emit_time_ns=123456)
     raw = frame.SerializeToString()
@@ -509,6 +533,11 @@ class _FakeCudaDeviceCtx:
         return None
 
 
+class _FakeCudaStream:
+    def __init__(self, cuda_stream: int) -> None:
+        self.cuda_stream = cuda_stream
+
+
 class _FakeCudaTensor:
     is_cuda: bool = True
     dtype: str = "torch.float32"
@@ -548,14 +577,11 @@ def test_make_cuda_ipc_ref_raw_export_and_zero_byte_tensor(
 ) -> None:
     destroyed: list[object] = []
 
-    class _FakeStream:
-        cuda_stream = 0x5555
-
     fake_torch = types.ModuleType("torch")
     fake_torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
         current_device=lambda: 0,
         device=_FakeCudaDeviceCtx,
-        current_stream=lambda _dev: _FakeStream(),
+        current_stream=lambda _dev: _FakeCudaStream(0x5555),
     )
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
 
@@ -609,9 +635,6 @@ def test_open_cuda_ipc_ref_copy_and_close_with_mocked_backend(
 ) -> None:
     """Verify open_cuda_ipc_ref validates slices, copies with base+slice offset, and closes handle."""
 
-    class _FakeStream:
-        cuda_stream = 0xCAFE
-
     class _FakeAllocTensor:
         def __init__(self, shape: tuple[int, ...], dtype: str, device: str, ptr: int) -> None:
             self.shape = shape
@@ -630,7 +653,7 @@ def test_open_cuda_ipc_ref_copy_and_close_with_mocked_backend(
     fake_torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
         device_count=lambda: 2,
         device=_FakeCudaDeviceCtx,
-        current_stream=lambda _dev: _FakeStream(),
+        current_stream=lambda _dev: _FakeCudaStream(0xCAFE),
     )
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
 
@@ -1791,8 +1814,23 @@ def test_validate_generated_dir_floor(tmp_path: Path) -> None:
         gen.validate_generated_dir_floor(gen_dir, "6.33.6")
 
 
-def _load_setup_extract_from_precompiled() -> Callable[[str, list[str], str], None]:
+def _load_setup_functions(
+    names: Sequence[str],
+    namespace: dict[str, object],
+) -> dict[str, object]:
     setup_py = _REPO_ROOT / "setup.py"
+    wanted = set(names)
+    tree = ast.parse(setup_py.read_text(encoding="utf-8"))
+    nodes = [
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    assert {node.name for node in nodes} == wanted
+    ns: dict[str, object] = dict(namespace)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(setup_py), "exec"), ns)
+    return ns
+
+
+def _load_setup_extract_from_precompiled() -> Callable[[str, list[str], str], None]:
     wanted_names = (
         "is_visual_gen_native_artifact",
         "stage_visual_gen_native_libs",
@@ -1800,18 +1838,29 @@ def _load_setup_extract_from_precompiled() -> Callable[[str, list[str], str], No
         "warn_on_build_skew",
         "extract_from_precompiled",
     )
-    tree = ast.parse(setup_py.read_text(encoding="utf-8"))
-    nodes = [
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name in wanted_names
-    ]
-    assert {node.name for node in nodes} == set(wanted_names)
-    namespace: dict[str, object] = {"os": os, "re": re, "Path": Path}
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(setup_py), "exec"), namespace)
+    namespace = _load_setup_functions(wanted_names, {"os": os, "re": re, "Path": Path})
     extract_fn = namespace["extract_from_precompiled"]
     assert callable(extract_fn)
     return extract_fn
+
+
+def _write_files(root: Path, files: Mapping[str, str]) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    for fname, content in files.items():
+        (root / fname).write_text(content, encoding="utf-8")
+
+
+def _assert_files_equal(
+    root: Path,
+    files: Mapping[str, str],
+    *,
+    reject_symlinks: bool = False,
+) -> None:
+    for fname, expected in files.items():
+        path = root / fname
+        if reject_symlinks:
+            assert path.is_file() and not path.is_symlink()
+        assert path.read_text(encoding="utf-8") == expected
 
 
 def _make_complete_generated_files(tag: str) -> dict[str, str]:
@@ -1836,10 +1885,8 @@ def test_setup_extract_from_precompiled_stages_symlinked_generated_dir(
 
     # CMake-style generated directory targeted by a symlink in the precompiled checkout.
     cmake_gen = tmp_path / "cmake_build" / "generated_py"
-    cmake_gen.mkdir(parents=True)
     expected_files = _make_complete_generated_files("cmake-rev")
-    for fname, content in expected_files.items():
-        (cmake_gen / fname).write_text(content, encoding="utf-8")
+    _write_files(cmake_gen, expected_files)
     (cmake_gen / "stray.txt").write_text("ignored\n", encoding="utf-8")
     (cmake_gen / "__pycache__").mkdir()
     (cmake_gen / "__pycache__" / "common_pb2.cpython-311.pyc").write_bytes(b"pyc")
@@ -1880,12 +1927,9 @@ def test_setup_extract_from_precompiled_stages_symlinked_generated_dir(
 
     dst_gen = checkout / "tensorrt_llm" / "contracts" / "engine" / "v1" / "_generated"
     assert dst_gen.is_dir() and not dst_gen.is_symlink()
-    for fname, content in expected_files.items():
-        dst_file = dst_gen / fname
-        src_file = cmake_gen / fname
-        assert dst_file.is_file() and not dst_file.is_symlink()
-        assert dst_file.read_text(encoding="utf-8") == content
-        assert dst_file.stat().st_ino != src_file.stat().st_ino
+    _assert_files_equal(dst_gen, expected_files, reject_symlinks=True)
+    for fname in expected_files:
+        assert (dst_gen / fname).stat().st_ino != (cmake_gen / fname).stat().st_ino
     assert not (dst_gen / "stray.txt").exists()
     assert not (dst_gen / "__pycache__").exists()
 
@@ -1912,9 +1956,7 @@ def test_setup_extract_from_precompiled_reuses_generated_only_as_complete_set(
 
     checkout = tmp_path / "checkout"
     dst_gen = checkout / "tensorrt_llm" / "contracts" / "engine" / "v1" / "_generated"
-    dst_gen.mkdir(parents=True)
-    for fname, content in rev_a_files.items():
-        (dst_gen / fname).write_text(content, encoding="utf-8")
+    _write_files(dst_gen, rev_a_files)
 
     package_data = [
         "contracts/engine/v1/_generated/*.py",
@@ -1959,14 +2001,12 @@ def test_setup_extract_from_precompiled_reuses_generated_only_as_complete_set(
     incomplete_src = _build_source("incomplete_rev_b", incomplete_rev_b)
     extract_fn(incomplete_src, package_data, str(workspace))
     assert dst_gen.is_dir() and not dst_gen.is_symlink()
-    for fname, expected in rev_a_files.items():
-        assert (dst_gen / fname).read_text(encoding="utf-8") == expected
+    _assert_files_equal(dst_gen, rev_a_files)
 
     # Incoming set where one expected entry is a symlink must also be rejected as incomplete.
     symlinked_src = _build_source("symlink_rev_b", rev_b_files, symlink_entry="request_pb2.py")
     extract_fn(symlinked_src, package_data, str(workspace))
-    for fname, expected in rev_a_files.items():
-        assert (dst_gen / fname).read_text(encoding="utf-8") == expected
+    _assert_files_equal(dst_gen, rev_a_files)
 
     # Complete rev-B source cleanly replaces all files in destination _generated (removing stale files).
     (dst_gen / "stale_rev_a_only.py").write_text("# stale\n", encoding="utf-8")
@@ -1974,10 +2014,7 @@ def test_setup_extract_from_precompiled_reuses_generated_only_as_complete_set(
     extract_fn(complete_src, package_data, str(workspace))
     assert dst_gen.is_dir() and not dst_gen.is_symlink()
     assert not (dst_gen / "stale_rev_a_only.py").exists()
-    for fname, expected in rev_b_files.items():
-        dst_file = dst_gen / fname
-        assert dst_file.is_file() and not dst_file.is_symlink()
-        assert dst_file.read_text(encoding="utf-8") == expected
+    _assert_files_equal(dst_gen, rev_b_files, reject_symlinks=True)
 
 
 @pytest.mark.parametrize(
@@ -2019,9 +2056,7 @@ def test_setup_extract_from_precompiled_rejects_wheel_path_traversal(
     # Seed valid rev-A _generated so we also confirm a rejected wheel leaves it untouched.
     rev_a_files = _make_complete_generated_files("rev-a")
     dst_gen = checkout / "tensorrt_llm" / "contracts" / "engine" / "v1" / "_generated"
-    dst_gen.mkdir(parents=True)
-    for fname, content in rev_a_files.items():
-        (dst_gen / fname).write_text(content, encoding="utf-8")
+    _write_files(dst_gen, rev_a_files)
 
     wheel_path = tmp_path / "malicious.whl"
     with zipfile.ZipFile(wheel_path, "w") as whl:
@@ -2047,8 +2082,7 @@ def test_setup_extract_from_precompiled_rejects_wheel_path_traversal(
     assert victim_outer.read_text(encoding="utf-8") == "# intact outer\n"
     assert victim_abs.is_file()
     assert victim_abs.read_text(encoding="utf-8") == "# intact absolute\n"
-    for fname, expected in rev_a_files.items():
-        assert (dst_gen / fname).read_text(encoding="utf-8") == expected
+    _assert_files_equal(dst_gen, rev_a_files)
 
 
 @pytest.mark.parametrize("floor_source", ["requirements", "manifest"])
@@ -2057,16 +2091,6 @@ def test_setup_maybe_generate_validates_runtime_protobuf_floor(
     floor_source: str,
 ) -> None:
     """_maybe_generate_engine_v1_contract_bindings validates gencode floor before early return."""
-    setup_py = _REPO_ROOT / "setup.py"
-    tree = ast.parse(setup_py.read_text(encoding="utf-8"))
-    fn_nodes = [
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name == "_maybe_generate_engine_v1_contract_bindings"
-    ]
-    assert len(fn_nodes) == 1
-
     staging = tmp_path / "checkout"
     proto_dir = staging / "contracts" / "engine" / "v1"
     proto_dir.mkdir(parents=True)
@@ -2118,15 +2142,17 @@ def test_setup_maybe_generate_validates_runtime_protobuf_floor(
         return 0
 
     fake_subprocess = types.SimpleNamespace(check_call=_fake_check_call)
-    namespace: dict[str, object] = {
-        "Path": Path,
-        "re": re,
-        "subprocess": fake_subprocess,
-        "sys": sys,
-        "_ENGINE_V1_PROTO_NAMES": _EXPECTED_PROTOS,
-        "__file__": str(staging / "setup.py"),
-    }
-    exec(compile(ast.Module(body=fn_nodes, type_ignores=[]), str(setup_py), "exec"), namespace)
+    namespace = _load_setup_functions(
+        ("_maybe_generate_engine_v1_contract_bindings",),
+        {
+            "Path": Path,
+            "re": re,
+            "subprocess": fake_subprocess,
+            "sys": sys,
+            "_ENGINE_V1_PROTO_NAMES": _EXPECTED_PROTOS,
+            "__file__": str(staging / "setup.py"),
+        },
+    )
     maybe_gen = namespace["_maybe_generate_engine_v1_contract_bindings"]
     assert callable(maybe_gen)
 
@@ -2177,16 +2203,12 @@ def test_setup_extract_from_precompiled_retains_backup_when_restore_fails(
 
     checkout = tmp_path / "checkout"
     dst_gen = checkout / "tensorrt_llm" / "contracts" / "engine" / "v1" / "_generated"
-    dst_gen.mkdir(parents=True)
     rev_a_files = _make_complete_generated_files("rev-a")
-    for fname, content in rev_a_files.items():
-        (dst_gen / fname).write_text(content, encoding="utf-8")
+    _write_files(dst_gen, rev_a_files)
 
     precompiled_src = tmp_path / "precompiled_src"
     src_gen = precompiled_src / "tensorrt_llm" / "contracts" / "engine" / "v1" / "_generated"
-    src_gen.mkdir(parents=True)
-    for fname, content in _make_complete_generated_files("rev-b").items():
-        (src_gen / fname).write_text(content, encoding="utf-8")
+    _write_files(src_gen, _make_complete_generated_files("rev-b"))
     (precompiled_src / "3rdparty" / "fmha_sm100").mkdir(parents=True)
     (precompiled_src / "3rdparty" / "fmha_sm100" / "__init__.py").write_text("", encoding="utf-8")
 
@@ -2221,8 +2243,7 @@ def test_setup_extract_from_precompiled_retains_backup_when_restore_fails(
     backups = list(dst_gen.parent.glob("._generated_old_*"))
     assert len(backups) == 1
     assert backups[0].is_dir()
-    for fname, expected in rev_a_files.items():
-        assert (backups[0] / fname).read_text(encoding="utf-8") == expected
+    _assert_files_equal(backups[0], rev_a_files)
     assert not list(dst_gen.parent.glob("._generated_stage_*"))
     assert "Backup retained on disk" in capfd.readouterr().err
 
@@ -2232,63 +2253,6 @@ def _available_wire_backends() -> list[str]:
     if _native.native_module() is not None:
         backends.append("cpp")
     return backends
-
-
-def _sample_frame_inputs() -> tuple[
-    list[wc.FrameRow],
-    list[ProtoMessage],
-    list[ProtoMessage],
-    list[ProtoMessage],
-]:
-    extra0 = pb.output_pb2.RowExtra(
-        prompt_info=pb.output_pb2.PromptInfo(
-            engine_request_id=1001,
-            prompt_len=16,
-            max_tokens=32,
-        )
-    )
-    rows = [
-        wc.FrameRow(
-            handle=101,
-            seq=0,
-            tokens=[10, 11],
-            finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
-            row_flags=wc.ROW_FLAG_FIRST_ROW | wc.ROW_FLAG_HAS_EXTRA,
-            stop_index=wc.NO_STOP_INDEX,
-            replace_from=wc.NO_REPLACE_FROM,
-            cum_logprob=-1.25,
-            decoding_iter=1,
-            cached_tokens=8,
-            lp_sampled=[-0.5, -0.75],
-            lp_rank=[1, 2],
-            lp_topk=[[(10, -0.5), (12, -1.2)], [(11, -0.75)]],
-            extra=extra0,
-            avg_decoded_tokens_per_iter=2.5,
-        ),
-        wc.FrameRow(
-            handle=102,
-            seq=1,
-            tokens=[42],
-            finish=pb.common_pb2.FINISH_REASON_END_ID,
-            row_flags=wc.ROW_FLAG_SEQ_FINAL | wc.ROW_FLAG_REQUEST_DONE,
-            stop_index=0,
-            replace_from=0,
-            cum_logprob=None,
-            decoding_iter=4,
-            cached_tokens=0,
-            lp_sampled=None,
-            lp_rank=None,
-            lp_topk=None,
-            extra=None,
-            avg_decoded_tokens_per_iter=None,
-        ),
-    ]
-    acks: list[ProtoMessage] = [pb.common_pb2.SubmitAck(batch_seq=7)]
-    stats: list[ProtoMessage] = [
-        pb.stats_pb2.IterationStats(iter=11, timestamp_ns=999, num_active_requests=2)
-    ]
-    lora: list[ProtoMessage] = [pb.common_pb2.LoraSetChanged(removed=[55])]
-    return rows, acks, stats, lora
 
 
 def _all_server_message_cases() -> list[tuple[str | None, bytes, type[object], object]]:

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""End-to-end gRPC tests for BlobService (CTL-11..CTL-13), SHM, quotas, and session cleanup."""
+"""End-to-end gRPC tests for BlobService, SHM, quotas, streaming tensors, and session cleanup."""
 
 from __future__ import annotations
 
@@ -8,14 +8,16 @@ import asyncio
 import hashlib
 import importlib.util
 import os
+import struct
 import sys
 import threading
 import time as _time
 import tracemalloc
 import types
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
 from types import ModuleType
+from typing import TYPE_CHECKING
 from unittest import mock
 
 import grpc
@@ -38,150 +40,189 @@ def _load_local_conftest() -> ModuleType:
 
 _local_conftest = _load_local_conftest()
 FakeLLM = _local_conftest.FakeLLM
+make_raw_tensor_dict = _local_conftest.make_raw_tensor_dict
 run_async = _local_conftest.run_async
+running_server_channel = _local_conftest.running_server_channel
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb  # noqa: E402
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec  # noqa: E402
-from tensorrt_llm.executor.grpc import EngineGrpcServer  # noqa: E402
+
+if TYPE_CHECKING:
+    from tensorrt_llm.executor.grpc._output_builder import StreamingTensorSegment
+    from tensorrt_llm.executor.grpc.blob_store import BlobStore
 
 # grpc.aio's CyGRPC poller thread (_poll_wrapper) outlives individual asyncio.run() loops.
 pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
 
 
+async def _upload_blob(
+    stub: grpc_stubs.BlobServiceStub,
+    *,
+    session_id: int,
+    chunks: Sequence[bytes],
+    total_size: int | None = None,
+    digest: bytes | None = None,
+) -> ProtoMessage:
+    """Stream an UploadBlob header followed by ``chunks`` and return the UploadBlobResponse."""
+    header_kwargs: dict[str, object] = {
+        "session_id": session_id,
+        "total_size": sum(len(c) for c in chunks) if total_size is None else total_size,
+    }
+    if digest is not None:
+        header_kwargs["digest"] = digest
+
+    async def _gen() -> AsyncIterator[ProtoMessage]:
+        yield pb.control_pb2.UploadBlobRequest(
+            header=pb.control_pb2.UploadBlobHeader(**header_kwargs)
+        )
+        for chunk in chunks:
+            yield pb.control_pb2.UploadBlobRequest(chunk=chunk)
+
+    return await stub.UploadBlob(_gen())
+
+
+async def _fetch_all_chunks(
+    stub: grpc_stubs.BlobServiceStub,
+    *,
+    session_id: int,
+    blob_id: int,
+    offset: int = 0,
+    length: int = 0,
+) -> tuple[bytes, list[int], bytes]:
+    """Drain a FetchBlob stream and return ``(payload_bytes, chunk_offsets, eof_digest)``."""
+    chunks: list[bytes] = []
+    offsets: list[int] = []
+    eof_digest = b""
+    async for ch_msg in stub.FetchBlob(
+        pb.control_pb2.FetchBlobRequest(
+            session_id=session_id,
+            blob_id=blob_id,
+            offset=offset,
+            length=length,
+        )
+    ):
+        chunks.append(ch_msg.data)
+        offsets.append(ch_msg.offset)
+        if ch_msg.eof:
+            eof_digest = ch_msg.digest
+    return b"".join(chunks), offsets, eof_digest
+
+
+def _append_slice(
+    tensor_slice: object,
+    *,
+    segments: dict[tuple[int, int, int, str], StreamingTensorSegment],
+    blob_store: BlobStore,
+    handle: int,
+    token_begin: int,
+    token_end: int,
+    session_id: int = 1,
+    seq: int = 0,
+    kind: int = pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+    name: str | None = None,
+    replace_from: int = wire_codec.NO_REPLACE_FROM,
+    preferred_deliveries: Sequence[int] | None = None,
+) -> ProtoMessage:
+    """Call ``append_streaming_tensor_slice`` with standard test defaults."""
+    from tensorrt_llm.executor.grpc._output_builder import append_streaming_tensor_slice
+
+    return append_streaming_tensor_slice(
+        tensor_slice,
+        segments=segments,
+        handle=handle,
+        seq=seq,
+        kind=kind,
+        name=name,
+        token_begin=token_begin,
+        token_end=token_end,
+        blob_store=blob_store,
+        session_id=session_id,
+        replace_from=replace_from,
+        preferred_deliveries=preferred_deliveries,
+    )
+
+
 def test_blob_upload_fetch_range_and_release() -> None:
     async def _run() -> None:
         llm = FakeLLM()
-        server = EngineGrpcServer(
-            "127.0.0.1",
-            0,
+        async with running_server_channel(
             llm,
             "fake-model",
             session_blob_quota_bytes=1024,
             host_blob_quota_bytes=2048,
             blob_chunk_bytes=64,
-            health_check_interval_s=0,
-        )
-        await server.start()
-        try:
-            async with grpc.aio.insecure_channel(server.address) as ch:
-                stub = grpc_stubs.BlobServiceStub(ch)
+        ) as (server, ch):
+            stub = grpc_stubs.BlobServiceStub(ch)
 
-                payload = bytes(range(256))  # 256 bytes
-                expected_digest = hashlib.sha256(payload).digest()
+            payload = bytes(range(256))  # 256 bytes
+            expected_digest = hashlib.sha256(payload).digest()
 
-                async def _upload_gen() -> AsyncIterator[ProtoMessage]:
-                    yield pb.control_pb2.UploadBlobRequest(
-                        header=pb.control_pb2.UploadBlobHeader(
-                            session_id=42,
-                            total_size=len(payload),
-                            digest=expected_digest,
-                        )
-                    )
-                    yield pb.control_pb2.UploadBlobRequest(chunk=payload[:100])
-                    yield pb.control_pb2.UploadBlobRequest(chunk=payload[100:])
+            up_resp = await _upload_blob(
+                stub,
+                session_id=42,
+                chunks=(payload[:100], payload[100:]),
+                digest=expected_digest,
+            )
+            assert up_resp.blob.blob_id > 0
+            assert up_resp.blob.size == len(payload)
+            assert up_resp.blob.digest == expected_digest
+            assert server.blob_store.session_used_bytes(42) == len(payload)
 
-                up_resp = await stub.UploadBlob(_upload_gen())
-                assert up_resp.blob.blob_id > 0
-                assert up_resp.blob.size == len(payload)
-                assert up_resp.blob.digest == expected_digest
-                assert server.blob_store.session_used_bytes(42) == len(payload)
+            # Fetch full blob in 64B chunks.
+            full_bytes, offsets, last_digest = await _fetch_all_chunks(
+                stub,
+                session_id=42,
+                blob_id=up_resp.blob.blob_id,
+                offset=0,
+                length=0,
+            )
+            assert full_bytes == payload
+            assert offsets == [0, 64, 128, 192]
+            assert last_digest == expected_digest
 
-                # Fetch full blob in 64B chunks.
-                chunks: list[bytes] = []
-                offsets: list[int] = []
-                last_digest = b""
-                async for ch_msg in stub.FetchBlob(
-                    pb.control_pb2.FetchBlobRequest(
-                        session_id=42,
-                        blob_id=up_resp.blob.blob_id,
-                        offset=0,
-                        length=0,
-                    )
-                ):
-                    chunks.append(ch_msg.data)
-                    offsets.append(ch_msg.offset)
-                    if ch_msg.eof:
-                        last_digest = ch_msg.digest
-                assert b"".join(chunks) == payload
-                assert offsets == [0, 64, 128, 192]
-                assert last_digest == expected_digest
+            # Fetch sub-range [50, 150).
+            sub_bytes, _, sub_digest = await _fetch_all_chunks(
+                stub,
+                session_id=42,
+                blob_id=up_resp.blob.blob_id,
+                offset=50,
+                length=100,
+            )
+            assert sub_bytes == payload[50:150]
+            assert sub_digest == hashlib.sha256(payload[50:150]).digest()
 
-                # Fetch sub-range [50, 150).
-                sub_chunks: list[bytes] = []
-                sub_digest = b""
-                async for ch_msg in stub.FetchBlob(
-                    pb.control_pb2.FetchBlobRequest(
-                        session_id=42,
-                        blob_id=up_resp.blob.blob_id,
-                        offset=50,
-                        length=100,
-                    )
-                ):
-                    sub_chunks.append(ch_msg.data)
-                    if ch_msg.eof:
-                        sub_digest = ch_msg.digest
-                assert b"".join(sub_chunks) == payload[50:150]
-                assert sub_digest == hashlib.sha256(payload[50:150]).digest()
+            # Wrong session cannot read session 42's blob -> NOT_FOUND.
+            with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                await _fetch_all_chunks(stub, session_id=99, blob_id=up_resp.blob.blob_id)
+            assert exc_info.value.code() == grpc.StatusCode.NOT_FOUND
 
-                # Wrong session cannot read session 42's blob -> NOT_FOUND.
-                with pytest.raises(grpc.aio.AioRpcError) as exc_info:
-                    async for _ in stub.FetchBlob(
-                        pb.control_pb2.FetchBlobRequest(
-                            session_id=99,
-                            blob_id=up_resp.blob.blob_id,
-                        )
-                    ):
-                        pass
-                assert exc_info.value.code() == grpc.StatusCode.NOT_FOUND
+            # Upload exceeding session_blob_quota_bytes (1024) -> RESOURCE_EXHAUSTED.
+            with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                await _upload_blob(stub, session_id=42, chunks=(b"x" * 900,))
+            assert exc_info.value.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
 
-                # Upload exceeding session_blob_quota_bytes (1024) -> RESOURCE_EXHAUSTED.
-                async def _too_big() -> AsyncIterator[ProtoMessage]:
-                    yield pb.control_pb2.UploadBlobRequest(
-                        header=pb.control_pb2.UploadBlobHeader(
-                            session_id=42,
-                            total_size=900,
-                        )
-                    )
-                    yield pb.control_pb2.UploadBlobRequest(chunk=b"x" * 900)
+            # Digest mismatch -> INVALID_ARGUMENT.
+            with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                await _upload_blob(stub, session_id=42, chunks=(b"abcd",), digest=b"\x00" * 32)
+            assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
 
-                with pytest.raises(grpc.aio.AioRpcError) as exc_info:
-                    await stub.UploadBlob(_too_big())
-                assert exc_info.value.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
-
-                # Digest mismatch -> INVALID_ARGUMENT.
-                async def _bad_digest() -> AsyncIterator[ProtoMessage]:
-                    yield pb.control_pb2.UploadBlobRequest(
-                        header=pb.control_pb2.UploadBlobHeader(
-                            session_id=42,
-                            total_size=4,
-                            digest=b"\x00" * 32,
-                        )
-                    )
-                    yield pb.control_pb2.UploadBlobRequest(chunk=b"abcd")
-
-                with pytest.raises(grpc.aio.AioRpcError) as exc_info:
-                    await stub.UploadBlob(_bad_digest())
-                assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
-
-                # ReleaseBlobs by blob_id (idempotent).
-                rel1 = await stub.ReleaseBlobs(
-                    pb.control_pb2.ReleaseBlobsRequest(
-                        session_id=42,
-                        blob_ids=[up_resp.blob.blob_id],
-                    )
+            # ReleaseBlobs by blob_id (idempotent).
+            rel1 = await stub.ReleaseBlobs(
+                pb.control_pb2.ReleaseBlobsRequest(
+                    session_id=42,
+                    blob_ids=[up_resp.blob.blob_id],
                 )
-                assert rel1.released_count == 1
-                assert server.blob_store.session_used_bytes(42) == 0
+            )
+            assert rel1.released_count == 1
+            assert server.blob_store.session_used_bytes(42) == 0
 
-                rel2 = await stub.ReleaseBlobs(
-                    pb.control_pb2.ReleaseBlobsRequest(
-                        session_id=42,
-                        blob_ids=[up_resp.blob.blob_id],
-                    )
+            rel2 = await stub.ReleaseBlobs(
+                pb.control_pb2.ReleaseBlobsRequest(
+                    session_id=42,
+                    blob_ids=[up_resp.blob.blob_id],
                 )
-                assert rel2.released_count == 0
-        finally:
-            await server.stop()
+            )
+            assert rel2.released_count == 0
 
     run_async(_run())
 
@@ -189,9 +230,7 @@ def test_blob_upload_fetch_range_and_release() -> None:
 def test_blob_release_by_handle_and_shm_cleanup() -> None:
     async def _run() -> None:
         llm = FakeLLM()
-        server = EngineGrpcServer("127.0.0.1", 0, llm, "fake-model", health_check_interval_s=0)
-        await server.start()
-        try:
+        async with running_server_channel(llm, "fake-model") as (server, ch):
             # Put a handle-scoped blob + a handle-scoped SHM segment.
             loc = server.blob_store.put_blob(10, b"hello-world", handle=7)
             shm_loc = wire_codec.write_shm_bytes(b"shm-payload-bytes")
@@ -210,24 +249,18 @@ def test_blob_release_by_handle_and_shm_cleanup() -> None:
             assert shape == [len(b"shm-payload-bytes")]
             assert raw == b"shm-payload-bytes"
 
-            async with grpc.aio.insecure_channel(server.address) as ch:
-                stub = grpc_stubs.BlobServiceStub(ch)
-                rel = await stub.ReleaseBlobs(
-                    pb.control_pb2.ReleaseBlobsRequest(session_id=10, handles=[7])
-                )
-                assert rel.released_count == 2
-                assert not shm_path.exists()
-                assert server.blob_store.session_used_bytes(10) == 0
+            stub = grpc_stubs.BlobServiceStub(ch)
+            rel = await stub.ReleaseBlobs(
+                pb.control_pb2.ReleaseBlobsRequest(session_id=10, handles=[7])
+            )
+            assert rel.released_count == 2
+            assert not shm_path.exists()
+            assert server.blob_store.session_used_bytes(10) == 0
 
-                # Released blob now returns NOT_FOUND.
-                with pytest.raises(grpc.aio.AioRpcError) as exc_info:
-                    async for _ in stub.FetchBlob(
-                        pb.control_pb2.FetchBlobRequest(session_id=10, blob_id=loc.blob_id)
-                    ):
-                        pass
-                assert exc_info.value.code() == grpc.StatusCode.NOT_FOUND
-        finally:
-            await server.stop()
+            # Released blob now returns NOT_FOUND.
+            with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                await _fetch_all_chunks(stub, session_id=10, blob_id=loc.blob_id)
+            assert exc_info.value.code() == grpc.StatusCode.NOT_FOUND
 
     run_async(_run())
 
@@ -276,17 +309,12 @@ def test_security_shm_traversal_cuda_ipc_gating_blob_isolation_and_bounds(tmp_pa
     async def _run() -> None:
         llm = FakeLLM()
         # Server with enable_shm=False, enable_cuda_ipc=False.
-        server = EngineGrpcServer(
-            "127.0.0.1",
-            0,
+        async with running_server_channel(
             llm,
             "m-sec",
             enable_shm=False,
             enable_cuda_ipc=False,
-            health_check_interval_s=0,
-        )
-        await server.start()
-        try:
+        ) as (server, ch):
             from tensorrt_llm.executor.grpc.blob_store import BlobNotFoundError
 
             # blob_id is randomized (not sequential 1, 2, 3) and session_id=0 cannot bypass.
@@ -322,65 +350,38 @@ def test_security_shm_traversal_cuda_ipc_gating_blob_isolation_and_bounds(tmp_pa
                 server.blob_store.resolve_tensor_ref_bytes(bad_ipc, session_id=10)
 
             # gRPC BlobService rejects session_id == 0 with INVALID_ARGUMENT.
-            async with grpc.aio.insecure_channel(server.address) as ch:
-                stub = grpc_stubs.BlobServiceStub(ch)
-                with pytest.raises(grpc.aio.AioRpcError) as exc_rel:
-                    await stub.ReleaseBlobs(
-                        pb.control_pb2.ReleaseBlobsRequest(session_id=0, blob_ids=[loc1.blob_id])
-                    )
-                assert exc_rel.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+            stub = grpc_stubs.BlobServiceStub(ch)
+            with pytest.raises(grpc.aio.AioRpcError) as exc_rel:
+                await stub.ReleaseBlobs(
+                    pb.control_pb2.ReleaseBlobsRequest(session_id=0, blob_ids=[loc1.blob_id])
+                )
+            assert exc_rel.value.code() == grpc.StatusCode.INVALID_ARGUMENT
 
-                with pytest.raises(grpc.aio.AioRpcError) as exc_fetch:
-                    async for _ in stub.FetchBlob(
-                        pb.control_pb2.FetchBlobRequest(session_id=0, blob_id=loc1.blob_id)
-                    ):
-                        pass
-                assert exc_fetch.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+            with pytest.raises(grpc.aio.AioRpcError) as exc_fetch:
+                await _fetch_all_chunks(stub, session_id=0, blob_id=loc1.blob_id)
+            assert exc_fetch.value.code() == grpc.StatusCode.INVALID_ARGUMENT
 
-                async def _bad_up() -> AsyncIterator[ProtoMessage]:
-                    yield pb.control_pb2.UploadBlobRequest(
-                        header=pb.control_pb2.UploadBlobHeader(session_id=0, total_size=3)
-                    )
-                    yield pb.control_pb2.UploadBlobRequest(chunk=b"abc")
-
-                with pytest.raises(grpc.aio.AioRpcError) as exc_up:
-                    await stub.UploadBlob(_bad_up())
-                assert exc_up.value.code() == grpc.StatusCode.INVALID_ARGUMENT
-        finally:
-            await server.stop()
+            with pytest.raises(grpc.aio.AioRpcError) as exc_up:
+                await _upload_blob(stub, session_id=0, chunks=(b"abc",))
+            assert exc_up.value.code() == grpc.StatusCode.INVALID_ARGUMENT
 
     run_async(_run())
 
 
-def test_shm_prefix_max_bytes_sanitized_errors_and_write_cleanup(
+def test_shm_prefix_enforcement_in_blob_store_and_request_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """SHM enforces trtllm_se_ prefix, max_bytes cap, sanitized errors, and write-failure unlink."""
+    """BlobStore and request validation enforce the trtllm_se_ SHM prefix with sanitized errors."""
     from tensorrt_llm.executor.grpc.blob_store import BlobStore
     from tensorrt_llm.executor.grpc.capabilities import _validate_tensor_ref_location
 
     monkeypatch.setattr(wire_codec, "_shm_root_dir", lambda: tmp_path)
 
-    # Non-trtllm_se_ prefix is rejected even for otherwise safe basenames across
-    # _shm_path_for_name, read_shm_bytes, unlink_shm, BlobStore, and request validation.
+    # Non-trtllm_se_ prefix is rejected without echoing segment names across BlobStore and
+    # capabilities request validation (wire_codec SHM primitives are covered by contract tests).
     store = BlobStore(enable_shm=True)
     for bad_name in ("seg_ok", "/other_prefix_123", "nccl_shm_0", "/TRTLLM_SE_upper"):
-        with pytest.raises(ValueError, match="invalid shared memory segment name") as exc_path:
-            wire_codec._shm_path_for_name(bad_name)
-        assert bad_name not in str(exc_path.value)
-        assert bad_name.lstrip("/") not in str(exc_path.value)
-
         bad_loc = pb.common_pb2.ShmLocation(name=bad_name, offset=0, size=4)
-        with pytest.raises(ValueError, match="invalid shared memory segment name") as exc_read:
-            wire_codec.read_shm_bytes(bad_loc, max_bytes=1024)
-        assert bad_name not in str(exc_read.value)
-        assert bad_name.lstrip("/") not in str(exc_read.value)
-
-        with pytest.raises(ValueError, match="invalid shared memory segment name") as exc_unlink:
-            wire_codec.unlink_shm(bad_loc)
-        assert bad_name not in str(exc_unlink.value)
-        assert bad_name.lstrip("/") not in str(exc_unlink.value)
-
         bad_ref = pb.common_pb2.TensorRef(
             dtype=pb.common_pb2.DTYPE_U8,
             shape=[4],
@@ -403,65 +404,29 @@ def test_shm_prefix_max_bytes_sanitized_errors_and_write_cleanup(
         assert bad_name not in req_err.message
         assert bad_name.lstrip("/") not in req_err.message
 
-    # Valid trtllm_se_ write and read.
+    # Valid trtllm_se_ segment passes both request validation and BlobStore resolution.
     payload = b"0123456789abcdef"  # 16 bytes
     loc = wire_codec.write_shm_bytes(payload)
-    shm_path = wire_codec._shm_path_for_name(loc.name)
-    assert shm_path.exists()
     try:
-        assert wire_codec.read_shm_bytes(loc, max_bytes=16) == payload
-
-        # max_bytes enforced before reading/allocating.
-        with pytest.raises(ValueError, match="exceeds max_bytes limit") as exc_max:
-            wire_codec.read_shm_bytes(loc, max_bytes=8)
-        assert loc.name not in str(exc_max.value)
-        assert loc.name.lstrip("/") not in str(exc_max.value)
-
-        # Out-of-bounds slice rejected without leaking segment name or exact file size (st_size == 16).
-        oob_loc = pb.common_pb2.ShmLocation(name=loc.name, offset=0, size=100)
-        with pytest.raises(ValueError, match="exceeds") as exc_oob:
-            wire_codec.read_shm_bytes(oob_loc, max_bytes=1024)
-        assert "16" not in str(exc_oob.value)
-        assert loc.name not in str(exc_oob.value)
-        assert loc.name.lstrip("/") not in str(exc_oob.value)
-
-        # UID mismatch rejected with PermissionError without leaking segment name, st_uid, or current uid.
-        real_fstat = os.fstat
-        real_lstat = os.lstat
-        fake_uid = os.getuid() + 12345
-
-        def _fake_fstat(fd: int) -> types.SimpleNamespace:
-            st = real_fstat(fd)
-            return types.SimpleNamespace(st_mode=st.st_mode, st_uid=fake_uid, st_size=st.st_size)
-
-        def _fake_lstat(path: Path | str) -> types.SimpleNamespace:
-            st = real_lstat(path)
-            return types.SimpleNamespace(st_mode=st.st_mode, st_uid=fake_uid, st_size=st.st_size)
-
-        with mock.patch.object(wire_codec.os, "fstat", side_effect=_fake_fstat):
-            with pytest.raises(PermissionError) as exc_uid:
-                wire_codec.read_shm_bytes(loc, max_bytes=1024)
-        assert str(fake_uid) not in str(exc_uid.value)
-        assert str(os.getuid()) not in str(exc_uid.value)
-        assert loc.name not in str(exc_uid.value)
-        assert loc.name.lstrip("/") not in str(exc_uid.value)
-
-        with mock.patch.object(wire_codec.os, "lstat", side_effect=_fake_lstat):
-            with pytest.raises(PermissionError) as exc_unlink_uid:
-                wire_codec.unlink_shm(loc)
-        assert str(fake_uid) not in str(exc_unlink_uid.value)
-        assert str(os.getuid()) not in str(exc_unlink_uid.value)
-        assert loc.name not in str(exc_unlink_uid.value)
-        assert loc.name.lstrip("/") not in str(exc_unlink_uid.value)
+        ok_ref = pb.common_pb2.TensorRef(
+            dtype=pb.common_pb2.DTYPE_U8,
+            shape=[len(payload)],
+            shm=loc,
+        )
+        assert (
+            _validate_tensor_ref_location(
+                ok_ref,
+                field="input.shm",
+                allowed_deliveries={pb.common_pb2.TENSOR_DELIVERY_SHM},
+                blob_store=store,
+                session_id=1,
+            )
+            is None
+        )
+        dt, shape, raw = store.resolve_tensor_ref_bytes(ok_ref, session_id=1)
+        assert (dt, shape, raw) == (pb.common_pb2.DTYPE_U8, [len(payload)], payload)
     finally:
         wire_codec.unlink_shm(loc)
-
-    # write_shm_bytes cleans up partial SHM file when mmap fails.
-    before_files = set(tmp_path.iterdir())
-    with mock.patch.object(wire_codec.mmap, "mmap", side_effect=OSError("ENOSPC simulated")):
-        with pytest.raises(OSError, match="ENOSPC simulated"):
-            wire_codec.write_shm_bytes(b"will-fail")
-    assert set(tmp_path.iterdir()) == before_files
 
 
 def test_blob_upload_inflight_quota_reservation_and_abort_release() -> None:
@@ -469,114 +434,84 @@ def test_blob_upload_inflight_quota_reservation_and_abort_release() -> None:
 
     async def _run() -> None:
         llm = FakeLLM()
-        server = EngineGrpcServer(
-            "127.0.0.1",
-            0,
+        async with running_server_channel(
             llm,
             "fake-model",
             session_blob_quota_bytes=100,
             host_blob_quota_bytes=150,
-            health_check_interval_s=0,
-        )
-        await server.start()
-        try:
-            async with grpc.aio.insecure_channel(server.address) as ch:
-                stub = grpc_stubs.BlobServiceStub(ch)
+        ) as (server, ch):
+            stub = grpc_stubs.BlobServiceStub(ch)
 
-                # Stream 1 declares 80 bytes and pauses mid-upload while holding its reservation.
-                stream1_reserved = asyncio.Event()
-                allow_stream1_finish = asyncio.Event()
+            # Stream 1 declares 80 bytes and pauses mid-upload while holding its reservation.
+            stream1_reserved = asyncio.Event()
+            allow_stream1_finish = asyncio.Event()
 
-                async def _stream1() -> AsyncIterator[ProtoMessage]:
-                    yield pb.control_pb2.UploadBlobRequest(
-                        header=pb.control_pb2.UploadBlobHeader(session_id=7, total_size=80)
-                    )
-                    yield pb.control_pb2.UploadBlobRequest(chunk=b"a" * 40)
-                    # Wait until server observes the in-flight reservation.
-                    for _ in range(50):
-                        if server.blob_store.session_used_bytes(7) == 80:
-                            break
-                        await asyncio.sleep(0.01)
-                    stream1_reserved.set()
-                    await allow_stream1_finish.wait()
-                    yield pb.control_pb2.UploadBlobRequest(chunk=b"b" * 40)
+            async def _stream1() -> AsyncIterator[ProtoMessage]:
+                yield pb.control_pb2.UploadBlobRequest(
+                    header=pb.control_pb2.UploadBlobHeader(session_id=7, total_size=80)
+                )
+                yield pb.control_pb2.UploadBlobRequest(chunk=b"a" * 40)
+                # Wait until server observes the in-flight reservation.
+                for _ in range(50):
+                    if server.blob_store.session_used_bytes(7) == 80:
+                        break
+                    await asyncio.sleep(0.01)
+                stream1_reserved.set()
+                await allow_stream1_finish.wait()
+                yield pb.control_pb2.UploadBlobRequest(chunk=b"b" * 40)
 
-                async def _run_stream1() -> ProtoMessage:
-                    return await stub.UploadBlob(_stream1())
+            async def _run_stream1() -> ProtoMessage:
+                return await stub.UploadBlob(_stream1())
 
-                task1 = asyncio.create_task(_run_stream1())
-                await asyncio.wait_for(stream1_reserved.wait(), timeout=5.0)
-                assert server.blob_store.session_used_bytes(7) == 80
+            task1 = asyncio.create_task(_run_stream1())
+            await asyncio.wait_for(stream1_reserved.wait(), timeout=5.0)
+            assert server.blob_store.session_used_bytes(7) == 80
 
-                # Concurrent Stream 2 for same session asking for 40 bytes exceeds 100B session quota.
-                async def _stream2_same_session() -> AsyncIterator[ProtoMessage]:
-                    yield pb.control_pb2.UploadBlobRequest(
-                        header=pb.control_pb2.UploadBlobHeader(session_id=7, total_size=40)
-                    )
-                    yield pb.control_pb2.UploadBlobRequest(chunk=b"c" * 40)
+            # Concurrent Stream 2 for same session asking for 40 bytes exceeds 100B session quota.
+            with pytest.raises(grpc.aio.AioRpcError) as exc2:
+                await _upload_blob(stub, session_id=7, chunks=(b"c" * 40,))
+            assert exc2.value.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+            assert server.blob_store.session_used_bytes(7) == 80
 
-                with pytest.raises(grpc.aio.AioRpcError) as exc2:
-                    await stub.UploadBlob(_stream2_same_session())
-                assert exc2.value.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
-                assert server.blob_store.session_used_bytes(7) == 80
+            # Concurrent Stream 3 for another session asking for 80 bytes exceeds 150B host quota.
+            with pytest.raises(grpc.aio.AioRpcError) as exc3:
+                await _upload_blob(stub, session_id=8, chunks=(b"d" * 80,))
+            assert exc3.value.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+            assert server.blob_store.session_used_bytes(8) == 0
 
-                # Concurrent Stream 3 for another session asking for 80 bytes exceeds 150B host quota.
-                async def _stream3_other_session() -> AsyncIterator[ProtoMessage]:
-                    yield pb.control_pb2.UploadBlobRequest(
-                        header=pb.control_pb2.UploadBlobHeader(session_id=8, total_size=80)
-                    )
-                    yield pb.control_pb2.UploadBlobRequest(chunk=b"d" * 80)
+            # Finish stream 1 cleanly and verify final accounting equals exact 80 bytes.
+            allow_stream1_finish.set()
+            resp1 = await task1
+            assert resp1.blob.size == 80
+            assert server.blob_store.session_used_bytes(7) == 80
+            assert server.blob_store.host_used_bytes == 80
 
-                with pytest.raises(grpc.aio.AioRpcError) as exc3:
-                    await stub.UploadBlob(_stream3_other_session())
-                assert exc3.value.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
-                assert server.blob_store.session_used_bytes(8) == 0
+            # Stream 4 with total_size=0 (incremental chunk reservation) aborts on bad digest;
+            # its reservation must be fully released.
+            with pytest.raises(grpc.aio.AioRpcError) as exc4:
+                await _upload_blob(
+                    stub,
+                    session_id=8,
+                    chunks=(b"e" * 50,),
+                    total_size=0,
+                    digest=b"\xff" * 32,
+                )
+            assert exc4.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+            assert server.blob_store.session_used_bytes(8) == 0
+            assert server.blob_store.host_used_bytes == 80
 
-                # Finish stream 1 cleanly and verify final accounting equals exact 80 bytes.
-                allow_stream1_finish.set()
-                resp1 = await task1
-                assert resp1.blob.size == 80
-                assert server.blob_store.session_used_bytes(7) == 80
-                assert server.blob_store.host_used_bytes == 80
+            # Stream 5 declares 60 bytes then terminates short -> INVALID_ARGUMENT, releases quota.
+            with pytest.raises(grpc.aio.AioRpcError) as exc5:
+                await _upload_blob(stub, session_id=8, chunks=(b"f" * 10,), total_size=60)
+            assert exc5.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+            assert server.blob_store.session_used_bytes(8) == 0
+            assert server.blob_store.host_used_bytes == 80
 
-                # Stream 4 with total_size=0 (incremental chunk reservation) aborts on bad digest;
-                # its reservation must be fully released.
-                async def _stream4_abort_digest() -> AsyncIterator[ProtoMessage]:
-                    yield pb.control_pb2.UploadBlobRequest(
-                        header=pb.control_pb2.UploadBlobHeader(
-                            session_id=8,
-                            total_size=0,
-                            digest=b"\xff" * 32,
-                        )
-                    )
-                    yield pb.control_pb2.UploadBlobRequest(chunk=b"e" * 50)
-
-                with pytest.raises(grpc.aio.AioRpcError) as exc4:
-                    await stub.UploadBlob(_stream4_abort_digest())
-                assert exc4.value.code() == grpc.StatusCode.INVALID_ARGUMENT
-                assert server.blob_store.session_used_bytes(8) == 0
-                assert server.blob_store.host_used_bytes == 80
-
-                # Stream 5 declares 60 bytes then terminates short -> INVALID_ARGUMENT, releases quota.
-                async def _stream5_short() -> AsyncIterator[ProtoMessage]:
-                    yield pb.control_pb2.UploadBlobRequest(
-                        header=pb.control_pb2.UploadBlobHeader(session_id=8, total_size=60)
-                    )
-                    yield pb.control_pb2.UploadBlobRequest(chunk=b"f" * 10)
-
-                with pytest.raises(grpc.aio.AioRpcError) as exc5:
-                    await stub.UploadBlob(_stream5_short())
-                assert exc5.value.code() == grpc.StatusCode.INVALID_ARGUMENT
-                assert server.blob_store.session_used_bytes(8) == 0
-                assert server.blob_store.host_used_bytes == 80
-
-                # Put blob directly with bytearray reuses buffer without extra copies.
-                ba = bytearray(b"xyz123")
-                loc = server.blob_store.put_blob(9, ba, is_input=True)
-                assert loc.size == 6
-                assert server.blob_store.get_bytes(loc.blob_id, session_id=9) == b"xyz123"
-        finally:
-            await server.stop()
+            # Put blob directly with bytearray reuses buffer without extra copies.
+            ba = bytearray(b"xyz123")
+            loc = server.blob_store.put_blob(9, ba, is_input=True)
+            assert loc.size == 6
+            assert server.blob_store.get_bytes(loc.blob_id, session_id=9) == b"xyz123"
 
     run_async(_run())
 
@@ -768,7 +703,6 @@ def test_blob_store_explicitly_closes_cuda_ipc_event_keepalive_on_quota_error_an
 
 def test_encode_tensor_ref_inline_then_cuda_ipc_and_streaming_delivery_negotiation() -> None:
     """[INLINE, CUDA_IPC] uses CUDA_IPC for oversized tensors; streaming slices require BLOB_FETCH."""
-    from tensorrt_llm.executor.grpc._output_builder import append_streaming_tensor_slice
     from tensorrt_llm.executor.grpc.blob_store import BlobStore, TensorDeliveryError
 
     store = BlobStore(session_quota_bytes=1024, host_quota_bytes=1024, enable_cuda_ipc=True)
@@ -801,27 +735,19 @@ def test_encode_tensor_ref_inline_then_cuda_ipc_and_streaming_delivery_negotiati
     assert destroyed == ["ev-fallback"]
 
     with pytest.raises(TensorDeliveryError):
-        append_streaming_tensor_slice(
+        _append_slice(
             {"dtype": pb.common_pb2.DTYPE_U8, "shape": [1, 4], "raw_bytes": b"abcd"},
             segments={},
+            blob_store=store,
             handle=10,
-            seq=0,
-            kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
-            name=None,
             token_begin=0,
             token_end=1,
-            blob_store=store,
-            session_id=1,
             preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_INLINE,),
         )
 
 
 def test_streaming_tensor_slice_replace_from_truncates_stale_tail_and_preserves_1d_shape() -> None:
     """Short replace_from overwrites truncate trailing bytes/quota; 1D per-step slices keep [1, D] shape."""
-    from tensorrt_llm.executor.grpc._output_builder import (
-        StreamingTensorSegment,
-        append_streaming_tensor_slice,
-    )
     from tensorrt_llm.executor.grpc.blob_store import BlobStore
 
     store = BlobStore(session_quota_bytes=4096, host_quota_bytes=4096)
@@ -834,16 +760,13 @@ def test_streaming_tensor_slice_replace_from_truncates_stale_tail_and_preserves_
         "shape": [3, 4],
         "raw_bytes": b"AAAABBBBCCCC",
     }
-    out1 = append_streaming_tensor_slice(
+    out1 = _append_slice(
         step1,
         segments=segments,
+        blob_store=store,
         handle=1,
-        seq=0,
-        kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
-        name=None,
         token_begin=0,
         token_end=3,
-        blob_store=store,
         session_id=7,
     )
     assert out1.HasField("ref")
@@ -857,16 +780,13 @@ def test_streaming_tensor_slice_replace_from_truncates_stale_tail_and_preserves_
         "shape": [1, 4],
         "raw_bytes": b"DDDD",
     }
-    out2 = append_streaming_tensor_slice(
+    out2 = _append_slice(
         step2_shorter,
         segments=segments,
+        blob_store=store,
         handle=1,
-        seq=0,
-        kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
-        name=None,
         token_begin=1,
         token_end=2,
-        blob_store=store,
         session_id=7,
         replace_from=1,
     )
@@ -883,16 +803,13 @@ def test_streaming_tensor_slice_replace_from_truncates_stale_tail_and_preserves_
         "shape": [6],
         "raw_bytes": b"123456",
     }
-    out_1d = append_streaming_tensor_slice(
+    out_1d = _append_slice(
         one_d_step,
         segments=segments,
+        blob_store=store,
         handle=2,
-        seq=0,
-        kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
-        name=None,
         token_begin=0,
         token_end=1,
-        blob_store=store,
         session_id=7,
     )
     assert out_1d.HasField("ref")
@@ -914,16 +831,13 @@ def test_streaming_tensor_slice_replace_from_truncates_stale_tail_and_preserves_
         "tensor_to_raw_bytes",
         return_value=(pb.common_pb2.DTYPE_U8, [6], b"ABCDEF"),
     ):
-        out_1d_obj = append_streaming_tensor_slice(
+        out_1d_obj = _append_slice(
             _Fake1DArray(),
             segments=segments,
+            blob_store=store,
             handle=3,
-            seq=0,
-            kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
-            name=None,
             token_begin=0,
             token_end=1,
-            blob_store=store,
             session_id=7,
         )
     assert list(out_1d_obj.ref.shape) == [1, 6]
@@ -1189,19 +1103,14 @@ def test_blob_service_offloads_large_and_shm_fetch_and_single_hashes_large_uploa
 
     async def _run() -> None:
         llm = FakeLLM()
-        server = EngineGrpcServer(
-            "127.0.0.1",
-            0,
+        async with running_server_channel(
             llm,
             "fake-model",
             session_blob_quota_bytes=512 * 1024,
             host_blob_quota_bytes=1024 * 1024,
             blob_chunk_bytes=32 * 1024,
             enable_shm=True,
-            health_check_interval_s=0,
-        )
-        await server.start()
-        try:
+        ) as (server, ch):
             payload = bytes((i * 17 + 3) & 0xFF for i in range(70 * 1024))  # 70 KiB > 64 KiB
             expected_digest = hashlib.sha256(payload).digest()
             shm_payload = bytes((i * 7 + 1) & 0xFF for i in range(64))
@@ -1223,135 +1132,102 @@ def test_blob_service_offloads_large_and_shm_fetch_and_single_hashes_large_uploa
                 sha256_calls += 1
                 return real_sha256(data)
 
-            async with grpc.aio.insecure_channel(server.address) as ch:
-                stub = grpc_stubs.BlobServiceStub(ch)
+            stub = grpc_stubs.BlobServiceStub(ch)
 
-                with (
-                    mock.patch.object(
-                        blob_store_mod.asyncio, "to_thread", side_effect=_spy_to_thread
-                    ),
-                    mock.patch.object(blob_store_mod.hashlib, "sha256", side_effect=_spy_sha256),
-                ):
-                    # 1) Large (>64 KiB) UploadBlob offloads SHA-256 and hashes only once.
-                    async def _upload_large() -> AsyncIterator[ProtoMessage]:
-                        yield pb.control_pb2.UploadBlobRequest(
-                            header=pb.control_pb2.UploadBlobHeader(
-                                session_id=42,
-                                total_size=len(payload),
-                                digest=expected_digest,
-                            )
+            with (
+                mock.patch.object(blob_store_mod.asyncio, "to_thread", side_effect=_spy_to_thread),
+                mock.patch.object(blob_store_mod.hashlib, "sha256", side_effect=_spy_sha256),
+            ):
+                # 1) Large (>64 KiB) UploadBlob offloads SHA-256 and hashes only once.
+                up_resp = await _upload_blob(
+                    stub,
+                    session_id=42,
+                    chunks=(payload[: 35 * 1024], payload[35 * 1024 :]),
+                    digest=expected_digest,
+                )
+                assert up_resp.blob.size == len(payload)
+                assert up_resp.blob.digest == expected_digest
+                assert len(to_thread_funcs) == 1
+                assert sha256_calls == 1
+
+                # 2) Small (<=64 KiB) in-memory FetchBlob sub-range stays inline (no to_thread).
+                to_thread_funcs.clear()
+                sha256_calls = 0
+                small_bytes, _, small_digest = await _fetch_all_chunks(
+                    stub,
+                    session_id=42,
+                    blob_id=up_resp.blob.blob_id,
+                    offset=100,
+                    length=32,
+                )
+                assert small_bytes == payload[100:132]
+                assert small_digest == real_sha256(payload[100:132]).digest()
+                assert to_thread_funcs == []
+                assert sha256_calls == 1
+
+                # 3) Large (>64 KiB) full FetchBlob offloads via to_thread & reuses digest.
+                to_thread_funcs.clear()
+                sha256_calls = 0
+                big_bytes, _, big_digest = await _fetch_all_chunks(
+                    stub,
+                    session_id=42,
+                    blob_id=up_resp.blob.blob_id,
+                    offset=0,
+                    length=0,
+                )
+                assert big_bytes == payload
+                assert big_digest == expected_digest
+                assert len(to_thread_funcs) == 1
+                assert to_thread_funcs[0] == server.blob_store.read_range
+                assert sha256_calls == 0
+
+                # 4) Small SHM FetchBlob sub-slice still offloads via to_thread.
+                shm_loc = wire_codec.write_shm_bytes(shm_payload)
+                shm_bid = server.blob_store.register_shm(42, shm_loc, handle=9)
+                to_thread_funcs.clear()
+                shm_bytes, shm_offsets, shm_digest = await _fetch_all_chunks(
+                    stub,
+                    session_id=42,
+                    blob_id=shm_bid,
+                    offset=12,
+                    length=24,
+                )
+                assert shm_bytes == shm_payload[12:36]
+                assert shm_offsets == [12]
+                assert shm_digest == expected_shm_sub_digest
+                assert len(to_thread_funcs) == 1
+                assert to_thread_funcs[0] == server.blob_store.read_range
+
+                # 5) SHM UID mismatch in FetchBlob maps PermissionError -> PERMISSION_DENIED.
+                real_fstat = os.fstat
+                foreign_uid = os.getuid() + 54321
+                shm_stat = os.stat(wire_codec._shm_path_for_name(shm_loc.name))
+
+                def _fake_fstat(fd: int) -> object:
+                    st = real_fstat(fd)
+                    if st.st_ino == shm_stat.st_ino and st.st_dev == shm_stat.st_dev:
+                        return types.SimpleNamespace(
+                            st_mode=st.st_mode, st_uid=foreign_uid, st_size=st.st_size
                         )
-                        yield pb.control_pb2.UploadBlobRequest(chunk=payload[: 35 * 1024])
-                        yield pb.control_pb2.UploadBlobRequest(chunk=payload[35 * 1024 :])
+                    return st
 
-                    up_resp = await stub.UploadBlob(_upload_large())
-                    assert up_resp.blob.size == len(payload)
-                    assert up_resp.blob.digest == expected_digest
-                    assert len(to_thread_funcs) == 1
-                    assert sha256_calls == 1
-
-                    # 2) Small (<=64 KiB) in-memory FetchBlob sub-range stays inline (no to_thread).
-                    to_thread_funcs.clear()
-                    sha256_calls = 0
-                    small_chunks: list[bytes] = []
-                    small_digest = b""
-                    async for ch_msg in stub.FetchBlob(
-                        pb.control_pb2.FetchBlobRequest(
-                            session_id=42,
-                            blob_id=up_resp.blob.blob_id,
-                            offset=100,
-                            length=32,
-                        )
-                    ):
-                        small_chunks.append(ch_msg.data)
-                        if ch_msg.eof:
-                            small_digest = ch_msg.digest
-                    assert b"".join(small_chunks) == payload[100:132]
-                    assert small_digest == real_sha256(payload[100:132]).digest()
-                    assert to_thread_funcs == []
-                    assert sha256_calls == 1
-
-                    # 3) Large (>64 KiB) full FetchBlob offloads via to_thread & reuses digest.
-                    to_thread_funcs.clear()
-                    sha256_calls = 0
-                    big_chunks: list[bytes] = []
-                    big_digest = b""
-                    async for ch_msg in stub.FetchBlob(
-                        pb.control_pb2.FetchBlobRequest(
-                            session_id=42,
-                            blob_id=up_resp.blob.blob_id,
-                            offset=0,
-                            length=0,
-                        )
-                    ):
-                        big_chunks.append(ch_msg.data)
-                        if ch_msg.eof:
-                            big_digest = ch_msg.digest
-                    assert b"".join(big_chunks) == payload
-                    assert big_digest == expected_digest
-                    assert len(to_thread_funcs) == 1
-                    assert to_thread_funcs[0] == server.blob_store.read_range
-                    assert sha256_calls == 0
-
-                    # 4) Small SHM FetchBlob sub-slice still offloads via to_thread.
-                    shm_loc = wire_codec.write_shm_bytes(shm_payload)
-                    shm_bid = server.blob_store.register_shm(42, shm_loc, handle=9)
-                    to_thread_funcs.clear()
-                    shm_chunks: list[bytes] = []
-                    shm_offsets: list[int] = []
-                    shm_digest = b""
-                    async for ch_msg in stub.FetchBlob(
-                        pb.control_pb2.FetchBlobRequest(
+                with mock.patch.object(wire_codec.os, "fstat", side_effect=_fake_fstat):
+                    with pytest.raises(grpc.aio.AioRpcError) as exc_perm:
+                        await _fetch_all_chunks(
+                            stub,
                             session_id=42,
                             blob_id=shm_bid,
-                            offset=12,
-                            length=24,
+                            offset=0,
+                            length=16,
                         )
-                    ):
-                        shm_chunks.append(ch_msg.data)
-                        shm_offsets.append(ch_msg.offset)
-                        if ch_msg.eof:
-                            shm_digest = ch_msg.digest
-                    assert b"".join(shm_chunks) == shm_payload[12:36]
-                    assert shm_offsets == [12]
-                    assert shm_digest == expected_shm_sub_digest
-                    assert len(to_thread_funcs) == 1
-                    assert to_thread_funcs[0] == server.blob_store.read_range
-
-                    # 5) SHM UID mismatch in FetchBlob maps PermissionError -> PERMISSION_DENIED.
-                    real_fstat = os.fstat
-                    foreign_uid = os.getuid() + 54321
-                    shm_stat = os.stat(wire_codec._shm_path_for_name(shm_loc.name))
-
-                    def _fake_fstat(fd: int) -> object:
-                        st = real_fstat(fd)
-                        if st.st_ino == shm_stat.st_ino and st.st_dev == shm_stat.st_dev:
-                            return types.SimpleNamespace(
-                                st_mode=st.st_mode, st_uid=foreign_uid, st_size=st.st_size
-                            )
-                        return st
-
-                    with mock.patch.object(blob_store_mod.os, "fstat", side_effect=_fake_fstat):
-                        with pytest.raises(grpc.aio.AioRpcError) as exc_perm:
-                            async for _ in stub.FetchBlob(
-                                pb.control_pb2.FetchBlobRequest(
-                                    session_id=42,
-                                    blob_id=shm_bid,
-                                    offset=0,
-                                    length=16,
-                                )
-                            ):
-                                pass
-                    assert exc_perm.value.code() == grpc.StatusCode.PERMISSION_DENIED
-                    perm_details = exc_perm.value.details() or ""
-                    assert perm_details == "shared memory segment is not owned by current user"
-                    assert str(foreign_uid) not in perm_details
-                    assert str(os.getuid()) not in perm_details
-                    assert shm_loc.name not in perm_details
-                    assert shm_loc.name.lstrip("/") not in perm_details
-                    assert "/dev/shm" not in perm_details
-        finally:
-            await server.stop()
+                assert exc_perm.value.code() == grpc.StatusCode.PERMISSION_DENIED
+                perm_details = exc_perm.value.details() or ""
+                assert perm_details == "shared memory segment is not owned by current user"
+                assert str(foreign_uid) not in perm_details
+                assert str(os.getuid()) not in perm_details
+                assert shm_loc.name not in perm_details
+                assert shm_loc.name.lstrip("/") not in perm_details
+                assert "/dev/shm" not in perm_details
 
     run_async(_run())
 
@@ -1437,10 +1313,6 @@ def test_blob_store_append_write_at_truncate_evict_expired_and_reject_external_s
 
 def test_append_streaming_tensor_slice_validation_and_non_contiguous_offsets() -> None:
     """append_streaming_tensor_slice validates shapes/ranges/metadata and preserves byte offsets."""
-    from tensorrt_llm.executor.grpc._output_builder import (
-        StreamingTensorSegment,
-        append_streaming_tensor_slice,
-    )
     from tensorrt_llm.executor.grpc.blob_store import BlobStore
 
     store = BlobStore(session_quota_bytes=4096, host_quota_bytes=4096)
@@ -1451,116 +1323,84 @@ def test_append_streaming_tensor_slice_validation_and_non_contiguous_offsets() -
     valid_step = {"dtype": pb.common_pb2.DTYPE_U8, "shape": [1, 4], "raw_bytes": b"AAAA"}
     for bad_begin, bad_end in ((-1, 1), (2, 2), (3, 2)):
         with pytest.raises(ValueError, match="Invalid streaming tensor token_range"):
-            append_streaming_tensor_slice(
+            _append_slice(
                 valid_step,
                 segments=segments,
+                blob_store=store,
                 handle=1,
-                seq=0,
-                kind=kind,
-                name=None,
                 token_begin=bad_begin,
                 token_end=bad_end,
-                blob_store=store,
-                session_id=1,
             )
 
     # 2) Axis-0 shape and divisibility validation on dict(raw_bytes) inputs.
     # Lagging cumulative tensor: axis-0 has 2 rows but token_range is [2, 3) (n_tok=1, token_end=3).
     with pytest.raises(ValueError, match="axis-0 length 2 does not match token_range"):
-        append_streaming_tensor_slice(
+        _append_slice(
             {"dtype": pb.common_pb2.DTYPE_U8, "shape": [2, 4], "raw_bytes": b"12345678"},
             segments=segments,
+            blob_store=store,
             handle=1,
-            seq=0,
-            kind=kind,
-            name=None,
             token_begin=2,
             token_end=3,
-            blob_store=store,
-            session_id=1,
         )
     # Undersized step tensor: axis-0 has 1 row for n_tok=2.
     with pytest.raises(ValueError, match="axis-0 length 1 does not match token_range"):
-        append_streaming_tensor_slice(
+        _append_slice(
             {"dtype": pb.common_pb2.DTYPE_U8, "shape": [1, 4], "raw_bytes": b"1234"},
             segments=segments,
+            blob_store=store,
             handle=1,
-            seq=0,
-            kind=kind,
-            name=None,
             token_begin=0,
             token_end=2,
-            blob_store=store,
-            session_id=1,
         )
     # 1D feature vector with n_tok > 1 and 0D scalar tensor rejected.
     with pytest.raises(ValueError, match="incompatible with token_range"):
-        append_streaming_tensor_slice(
+        _append_slice(
             {"dtype": pb.common_pb2.DTYPE_U8, "shape": [4], "raw_bytes": b"1234"},
             segments=segments,
+            blob_store=store,
             handle=1,
-            seq=0,
-            kind=kind,
-            name=None,
             token_begin=0,
             token_end=2,
-            blob_store=store,
-            session_id=1,
         )
     with pytest.raises(ValueError, match="incompatible with token_range"):
-        append_streaming_tensor_slice(
+        _append_slice(
             {"dtype": pb.common_pb2.DTYPE_U8, "shape": [], "raw_bytes": b"x"},
             segments=segments,
+            blob_store=store,
             handle=1,
-            seq=0,
-            kind=kind,
-            name=None,
             token_begin=0,
             token_end=1,
-            blob_store=store,
-            session_id=1,
         )
     # Cumulative raw byte length not divisible by axis-0 length.
     with pytest.raises(ValueError, match="not divisible by axis-0 length"):
-        append_streaming_tensor_slice(
+        _append_slice(
             {"dtype": pb.common_pb2.DTYPE_U8, "shape": [3, 4], "raw_bytes": b"12345"},
             segments=segments,
+            blob_store=store,
             handle=1,
-            seq=0,
-            kind=kind,
-            name=None,
             token_begin=0,
             token_end=1,
-            blob_store=store,
-            session_id=1,
         )
     # Step raw byte length not divisible by n_tok.
     with pytest.raises(ValueError, match="not divisible by n_tok"):
-        append_streaming_tensor_slice(
+        _append_slice(
             {"dtype": pb.common_pb2.DTYPE_U8, "shape": [2, 4], "raw_bytes": b"12345"},
             segments=segments,
+            blob_store=store,
             handle=1,
-            seq=0,
-            kind=kind,
-            name=None,
             token_begin=0,
             token_end=2,
-            blob_store=store,
-            session_id=1,
         )
 
     # Valid cumulative dict slice starting at token_begin=1 zero-pads leading token 0.
-    out_cum = append_streaming_tensor_slice(
+    out_cum = _append_slice(
         {"dtype": pb.common_pb2.DTYPE_U8, "shape": [3, 4], "raw_bytes": b"AAAABBBBCCCC"},
         segments=segments,
+        blob_store=store,
         handle=2,
-        seq=0,
-        kind=kind,
-        name=None,
         token_begin=1,
         token_end=3,
-        blob_store=store,
-        session_id=1,
     )
     assert out_cum.HasField("ref")
     assert list(out_cum.ref.shape) == [3, 4]
@@ -1589,17 +1429,13 @@ def test_append_streaming_tensor_slice_validation_and_non_contiguous_offsets() -
         side_effect=AssertionError("lagging array should fail before tensor_to_raw_bytes"),
     ):
         with pytest.raises(ValueError, match="axis-0 length 2 does not match token_range"):
-            append_streaming_tensor_slice(
+            _append_slice(
                 lagging_arr,
                 segments=segments,
+                blob_store=store,
                 handle=3,
-                seq=0,
-                kind=kind,
-                name=None,
                 token_begin=2,
                 token_end=3,
-                blob_store=store,
-                session_id=1,
             )
 
     cum_arr = _Fake2DArray(b"000011112222", 4)
@@ -1608,17 +1444,13 @@ def test_append_streaming_tensor_slice_validation_and_non_contiguous_offsets() -
         return pb.common_pb2.DTYPE_U8, list(obj.shape), obj._rows
 
     with mock.patch.object(wire_codec, "tensor_to_raw_bytes", side_effect=_fake_2d_to_raw):
-        out_arr = append_streaming_tensor_slice(
+        out_arr = _append_slice(
             cum_arr,
             segments=segments,
+            blob_store=store,
             handle=3,
-            seq=0,
-            kind=kind,
-            name=None,
             token_begin=1,
             token_end=3,
-            blob_store=store,
-            session_id=1,
         )
     assert cum_arr.sliced_key == slice(1, 3)
     assert store.get_bytes(int(out_arr.ref.blob.blob_id), session_id=1) == (
@@ -1632,17 +1464,13 @@ def test_append_streaming_tensor_slice_validation_and_non_contiguous_offsets() -
         return_value=(pb.common_pb2.DTYPE_U8, [2, 4], b"12345678"),
     ):
         with pytest.raises(ValueError, match="axis-0 length 2 does not match token_range"):
-            append_streaming_tensor_slice(
+            _append_slice(
                 object(),
                 segments=segments,
+                blob_store=store,
                 handle=4,
-                seq=0,
-                kind=kind,
-                name=None,
                 token_begin=2,
                 token_end=3,
-                blob_store=store,
-                session_id=1,
             )
     with mock.patch.object(
         wire_codec,
@@ -1650,100 +1478,78 @@ def test_append_streaming_tensor_slice_validation_and_non_contiguous_offsets() -
         return_value=(pb.common_pb2.DTYPE_U8, [], b"x"),
     ):
         with pytest.raises(ValueError, match="incompatible with token_range"):
-            append_streaming_tensor_slice(
+            _append_slice(
                 object(),
                 segments=segments,
+                blob_store=store,
                 handle=4,
-                seq=0,
-                kind=kind,
-                name=None,
                 token_begin=0,
                 token_end=1,
-                blob_store=store,
-                session_id=1,
             )
 
     # 4) Existing segment consistency checks (dtype, trailing_shape, byte length, replace_from).
-    out_init = append_streaming_tensor_slice(
+    out_init = _append_slice(
         {"dtype": pb.common_pb2.DTYPE_U8, "shape": [1, 4], "raw_bytes": b"AAAA"},
         segments=segments,
+        blob_store=store,
         handle=10,
-        seq=0,
-        kind=kind,
         name="hidden",
         token_begin=0,
         token_end=1,
-        blob_store=store,
-        session_id=1,
     )
     bid = int(out_init.ref.blob.blob_id)
     seg = segments[(10, 0, kind, "hidden")]
 
     with pytest.raises(ValueError, match="dtype mismatch"):
-        append_streaming_tensor_slice(
+        _append_slice(
             {"dtype": pb.common_pb2.DTYPE_I32, "shape": [1, 4], "raw_bytes": b"BBBB"},
             segments=segments,
+            blob_store=store,
             handle=10,
-            seq=0,
-            kind=kind,
             name="hidden",
             token_begin=1,
             token_end=2,
-            blob_store=store,
-            session_id=1,
         )
     with pytest.raises(ValueError, match="trailing shape mismatch"):
-        append_streaming_tensor_slice(
+        _append_slice(
             {"dtype": pb.common_pb2.DTYPE_U8, "shape": [1, 8], "raw_bytes": b"BBBBBBBB"},
             segments=segments,
+            blob_store=store,
             handle=10,
-            seq=0,
-            kind=kind,
             name="hidden",
             token_begin=1,
             token_end=2,
-            blob_store=store,
-            session_id=1,
         )
     with pytest.raises(ValueError, match="byte length mismatch"):
-        append_streaming_tensor_slice(
+        _append_slice(
             {"dtype": pb.common_pb2.DTYPE_U8, "shape": [1, 4], "raw_bytes": b"BB"},
             segments=segments,
+            blob_store=store,
             handle=10,
-            seq=0,
-            kind=kind,
             name="hidden",
             token_begin=1,
             token_end=2,
-            blob_store=store,
-            session_id=1,
         )
     with pytest.raises(ValueError, match="Invalid replace_from"):
-        append_streaming_tensor_slice(
+        _append_slice(
             {"dtype": pb.common_pb2.DTYPE_U8, "shape": [1, 4], "raw_bytes": b"BBBB"},
             segments=segments,
+            blob_store=store,
             handle=10,
-            seq=0,
-            kind=kind,
             name="hidden",
             token_begin=0,
             token_end=1,
-            blob_store=store,
-            session_id=1,
             replace_from=-1,
         )
     with pytest.raises(ValueError, match="replace_from=0 does not match token_begin=1"):
-        append_streaming_tensor_slice(
+        _append_slice(
             {"dtype": pb.common_pb2.DTYPE_U8, "shape": [1, 4], "raw_bytes": b"BBBB"},
             segments=segments,
+            blob_store=store,
             handle=10,
-            seq=0,
-            kind=kind,
             name="hidden",
             token_begin=1,
             token_end=2,
-            blob_store=store,
-            session_id=1,
             replace_from=0,
         )
     # Rejected writes must leave the existing blob and token counter untouched.
@@ -1751,17 +1557,14 @@ def test_append_streaming_tensor_slice_validation_and_non_contiguous_offsets() -
     assert seg.tokens_written == 1
 
     # 5) Non-contiguous non-beam writes route via write_at_blob(truncate=False) & keep offsets.
-    out_gap = append_streaming_tensor_slice(
+    out_gap = _append_slice(
         {"dtype": pb.common_pb2.DTYPE_U8, "shape": [1, 4], "raw_bytes": b"CCCC"},
         segments=segments,
+        blob_store=store,
         handle=10,
-        seq=0,
-        kind=kind,
         name="hidden",
         token_begin=2,
         token_end=3,
-        blob_store=store,
-        session_id=1,
     )
     assert not out_gap.HasField("ref")
     assert out_gap.token_range.begin == 2
@@ -1770,36 +1573,90 @@ def test_append_streaming_tensor_slice_validation_and_non_contiguous_offsets() -
     assert seg.tokens_written == 3
 
     # Backfilling token [1, 2) without replace_from preserves token 2 ("CCCC") (no truncate).
-    append_streaming_tensor_slice(
+    _append_slice(
         {"dtype": pb.common_pb2.DTYPE_U8, "shape": [1, 4], "raw_bytes": b"BBBB"},
         segments=segments,
+        blob_store=store,
         handle=10,
-        seq=0,
-        kind=kind,
         name="hidden",
         token_begin=1,
         token_end=2,
-        blob_store=store,
-        session_id=1,
     )
     assert store.get_bytes(bid, session_id=1) == b"AAAABBBBCCCC"
     assert seg.tokens_written == 3
 
     # Contiguous append at [3, 4) continues cleanly.
-    append_streaming_tensor_slice(
+    _append_slice(
         {"dtype": pb.common_pb2.DTYPE_U8, "shape": [1, 4], "raw_bytes": b"DDDD"},
         segments=segments,
+        blob_store=store,
         handle=10,
-        seq=0,
-        kind=kind,
         name="hidden",
         token_begin=3,
         token_end=4,
-        blob_store=store,
-        session_id=1,
     )
     assert store.get_bytes(bid, session_id=1) == b"AAAABBBBCCCCDDDD"
     assert seg.tokens_written == 4
+
+    # 6) Multi-byte float32 (DTYPE_F32) slices with explicit BLOB_FETCH delivery: verify
+    #    invalid token_range, lagging cumulative rejection, non-contiguous token_begin *
+    #    bytes_per_token byte placement, and trailing shape mismatch.
+    f32_deliveries = (pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,)
+    with pytest.raises(ValueError, match="Invalid streaming tensor token_range"):
+        _append_slice(
+            make_raw_tensor_dict(pb.common_pb2.DTYPE_F32, [1, 2], [1.0, 2.0]),
+            segments=segments,
+            blob_store=store,
+            handle=20,
+            token_begin=1,
+            token_end=1,
+            session_id=11,
+            preferred_deliveries=f32_deliveries,
+        )
+    with pytest.raises(ValueError, match="axis-0 length 1 does not match token_range"):
+        _append_slice(
+            make_raw_tensor_dict(pb.common_pb2.DTYPE_F32, [1, 2], [1.0, 2.0]),
+            segments=segments,
+            blob_store=store,
+            handle=20,
+            token_begin=0,
+            token_end=2,
+            session_id=11,
+            preferred_deliveries=f32_deliveries,
+        )
+    out_f32 = _append_slice(
+        make_raw_tensor_dict(pb.common_pb2.DTYPE_F32, [1, 2], [1.0, 2.0]),
+        segments=segments,
+        blob_store=store,
+        handle=20,
+        token_begin=0,
+        token_end=1,
+        session_id=11,
+        preferred_deliveries=f32_deliveries,
+    )
+    _append_slice(
+        make_raw_tensor_dict(pb.common_pb2.DTYPE_F32, [1, 2], [5.0, 6.0]),
+        segments=segments,
+        blob_store=store,
+        handle=20,
+        token_begin=2,
+        token_end=3,
+        session_id=11,
+        preferred_deliveries=f32_deliveries,
+    )
+    raw_f32_seg = store.get_bytes(int(out_f32.ref.blob.blob_id), session_id=11)
+    assert list(struct.unpack("<6f", raw_f32_seg)) == [1.0, 2.0, 0.0, 0.0, 5.0, 6.0]
+    with pytest.raises(ValueError, match="trailing shape mismatch"):
+        _append_slice(
+            make_raw_tensor_dict(pb.common_pb2.DTYPE_F32, [1, 3], [7.0, 8.0, 9.0]),
+            segments=segments,
+            blob_store=store,
+            handle=20,
+            token_begin=3,
+            token_end=4,
+            session_id=11,
+            preferred_deliveries=f32_deliveries,
+        )
 
 
 def test_blob_store_sanitized_shm_errors_and_cuda_ipc_read_rejection(
@@ -1813,19 +1670,14 @@ def test_blob_store_sanitized_shm_errors_and_cuda_ipc_read_rejection(
 
     async def _run() -> None:
         llm = FakeLLM()
-        server = EngineGrpcServer(
-            "127.0.0.1",
-            0,
+        async with running_server_channel(
             llm,
             "fake-model",
             session_blob_quota_bytes=64 * 1024,
             host_blob_quota_bytes=128 * 1024,
             enable_shm=True,
             enable_cuda_ipc=True,
-            health_check_interval_s=0,
-        )
-        await server.start()
-        try:
+        ) as (server, ch):
             # 1) Externally unlinked SHM file raises sanitized ValueError on get_bytes/read_range
             #    and INVALID_ARGUMENT on FetchBlob without leaking paths or segment names.
             unlinked_loc = wire_codec.write_shm_bytes(b"0123456789abcdef")
@@ -1867,7 +1719,7 @@ def test_blob_store_sanitized_shm_errors_and_cuda_ipc_read_rejection(
                     )
                 return st
 
-            with mock.patch.object(blob_store_mod.os, "fstat", side_effect=_fake_non_reg_fstat):
+            with mock.patch.object(wire_codec.os, "fstat", side_effect=_fake_non_reg_fstat):
                 with pytest.raises(ValueError) as exc_nonreg:
                     server.blob_store.get_bytes(shm_bid, session_id=11)
             assert str(exc_nonreg.value) == "shared memory target is not a regular file"
@@ -1881,7 +1733,7 @@ def test_blob_store_sanitized_shm_errors_and_cuda_ipc_read_rejection(
                     )
                 return st
 
-            with mock.patch.object(blob_store_mod.os, "fstat", side_effect=_fake_uid_fstat):
+            with mock.patch.object(wire_codec.os, "fstat", side_effect=_fake_uid_fstat):
                 with pytest.raises(PermissionError) as exc_uid:
                     server.blob_store.get_bytes(shm_bid, session_id=11)
             uid_msg = str(exc_uid.value)
@@ -1935,59 +1787,50 @@ def test_blob_store_sanitized_shm_errors_and_cuda_ipc_read_rejection(
             with pytest.raises(ValueError, match="CUDA IPC"):
                 server.blob_store.read_range(ipc_bid, session_id=11, offset=0, length=0)
 
-            async with grpc.aio.insecure_channel(server.address) as ch:
-                stub = grpc_stubs.BlobServiceStub(ch)
+            stub = grpc_stubs.BlobServiceStub(ch)
 
-                with pytest.raises(grpc.aio.AioRpcError) as exc_fetch_unlinked:
-                    async for _ in stub.FetchBlob(
-                        pb.control_pb2.FetchBlobRequest(
-                            session_id=11,
-                            blob_id=unlinked_bid,
-                            offset=0,
-                            length=8,
-                        )
-                    ):
-                        pass
-                assert exc_fetch_unlinked.value.code() == grpc.StatusCode.INVALID_ARGUMENT
-                unlinked_details = exc_fetch_unlinked.value.details() or ""
-                assert unlinked_details == "shared memory segment is unavailable"
-                assert unlinked_loc.name not in unlinked_details
-                assert unlinked_loc.name.lstrip("/") not in unlinked_details
-                assert str(unlinked_path) not in unlinked_details
-                assert "/dev/shm" not in unlinked_details
+            with pytest.raises(grpc.aio.AioRpcError) as exc_fetch_unlinked:
+                await _fetch_all_chunks(
+                    stub,
+                    session_id=11,
+                    blob_id=unlinked_bid,
+                    offset=0,
+                    length=8,
+                )
+            assert exc_fetch_unlinked.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+            unlinked_details = exc_fetch_unlinked.value.details() or ""
+            assert unlinked_details == "shared memory segment is unavailable"
+            assert unlinked_loc.name not in unlinked_details
+            assert unlinked_loc.name.lstrip("/") not in unlinked_details
+            assert str(unlinked_path) not in unlinked_details
+            assert "/dev/shm" not in unlinked_details
 
-                with pytest.raises(grpc.aio.AioRpcError) as exc_fetch_oob:
-                    async for _ in stub.FetchBlob(
-                        pb.control_pb2.FetchBlobRequest(
-                            session_id=11,
-                            blob_id=oversized_bid,
-                            offset=0,
-                            length=64,
-                        )
-                    ):
-                        pass
-                assert exc_fetch_oob.value.code() == grpc.StatusCode.INVALID_ARGUMENT
-                oob_details = exc_fetch_oob.value.details() or ""
-                assert oob_details == "shared memory slice exceeds segment bounds"
-                assert "16" not in oob_details
-                assert shm_loc.name.lstrip("/") not in oob_details
+            with pytest.raises(grpc.aio.AioRpcError) as exc_fetch_oob:
+                await _fetch_all_chunks(
+                    stub,
+                    session_id=11,
+                    blob_id=oversized_bid,
+                    offset=0,
+                    length=64,
+                )
+            assert exc_fetch_oob.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+            oob_details = exc_fetch_oob.value.details() or ""
+            assert oob_details == "shared memory slice exceeds segment bounds"
+            assert "16" not in oob_details
+            assert shm_loc.name.lstrip("/") not in oob_details
 
-                with pytest.raises(grpc.aio.AioRpcError) as exc_fetch_ipc:
-                    async for _ in stub.FetchBlob(
-                        pb.control_pb2.FetchBlobRequest(
-                            session_id=11,
-                            blob_id=ipc_bid,
-                            offset=0,
-                            length=0,
-                        )
-                    ):
-                        pass
-                assert exc_fetch_ipc.value.code() == grpc.StatusCode.INVALID_ARGUMENT
-                assert "CUDA IPC" in (exc_fetch_ipc.value.details() or "")
+            with pytest.raises(grpc.aio.AioRpcError) as exc_fetch_ipc:
+                await _fetch_all_chunks(
+                    stub,
+                    session_id=11,
+                    blob_id=ipc_bid,
+                    offset=0,
+                    length=0,
+                )
+            assert exc_fetch_ipc.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+            assert "CUDA IPC" in (exc_fetch_ipc.value.details() or "")
 
             assert server.blob_store.release_handles(11, [4]) == 1
             assert destroyed == ["ev-cuda-ipc-read"]
-        finally:
-            await server.stop()
 
     run_async(_run())

@@ -11,10 +11,13 @@ import json
 import logging
 import sys
 import types
+from datetime import timedelta
 from pathlib import Path
 from types import ModuleType
+from typing import Protocol, runtime_checkable
 
 import pytest
+from google.protobuf.message import Message as ProtoMessage
 
 
 def _load_local_conftest() -> ModuleType:
@@ -49,6 +52,188 @@ from tensorrt_llm.executor.grpc.control_servicer import LoraRegistry  # noqa: E4
 from tensorrt_llm.executor.grpc.request_mapper import map_request  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
+
+
+@runtime_checkable
+class _ModelDumpable(Protocol):
+    """Protocol for Pydantic-style objects exposing ``model_dump``."""
+
+    def model_dump(self) -> dict[str, object]: ...
+
+
+def _make_stub_module(name: str, **attrs: object) -> types.ModuleType:
+    """Create a stub module populated with dynamic attributes."""
+    mod = types.ModuleType(name)
+    for attr_name, attr_value in attrs.items():
+        setattr(mod, attr_name, attr_value)
+    return mod
+
+
+def _kv_hints_as_dict(kv_hints: object) -> dict[str, object]:
+    """Normalize mapped ``kv_hints`` (plain dict or Pydantic model) into a dict."""
+    assert kv_hints is not None
+    if isinstance(kv_hints, dict):
+        return kv_hints
+    assert isinstance(kv_hints, _ModelDumpable)
+    return kv_hints.model_dump()
+
+
+def _copy_caps(caps: ProtoMessage) -> ProtoMessage:
+    """Return a mutable deep copy of a ``Capabilities`` protobuf."""
+    copied = pb.capabilities_pb2.Capabilities()
+    copied.CopyFrom(caps)
+    return copied
+
+
+def _assert_rejected(
+    req: ProtoMessage,
+    caps: ProtoMessage,
+    expected_code: int | tuple[int, ...],
+    *,
+    expected_field: str | None = None,
+    expected_retry_scope: int | None = None,
+    limits: ProtoMessage | None = None,
+    blob_store: object | None = None,
+    session_id: int = 0,
+    lora_registry: object | None = None,
+    active_disagg_ids: set[int] | None = None,
+    allowed_kv_offload_dir: str | None = None,
+    allowed_lora_dir: str | None = None,
+    msg: str = "",
+) -> ProtoMessage:
+    """Assert that ``validate_request`` rejects ``req`` with the expected error metadata."""
+    err = validate_request(
+        req,
+        caps,
+        limits,
+        blob_store=blob_store,
+        session_id=session_id,
+        lora_registry=lora_registry,
+        active_disagg_ids=active_disagg_ids,
+        allowed_kv_offload_dir=allowed_kv_offload_dir,
+        allowed_lora_dir=allowed_lora_dir,
+    )
+    assert err is not None, msg or "expected request rejection"
+    if isinstance(expected_code, tuple):
+        assert err.code in expected_code, msg
+    else:
+        assert err.code == expected_code, msg
+    if expected_field is not None:
+        assert err.field == expected_field, msg
+    if expected_retry_scope is not None:
+        assert err.retry_scope == expected_retry_scope, msg
+    return err
+
+
+def _make_media_request(
+    *,
+    url: str | None = None,
+    modality: int = pb.common_pb2.MODALITY_IMAGE,
+    io_options: ProtoMessage | None = None,
+    **extra_mm: object,
+) -> ProtoMessage:
+    """Build a ``MULTIMODAL_MODE_MEDIA`` request with optional media item or extra fields."""
+    mm_kw: dict[str, object] = {"mode": pb.request_pb2.MULTIMODAL_MODE_MEDIA}
+    if url is not None:
+        mm_kw["media"] = [pb.request_pb2.MediaItem(modality=modality, url=url)]
+    if io_options is not None:
+        mm_kw["io_options"] = io_options
+    mm_kw.update(extra_mm)
+    return make_basic_request(mm=pb.request_pb2.MultimodalInput(**mm_kw))
+
+
+def _make_preprocessed_request(
+    *,
+    handle: int = 1,
+    model_inputs: list[ProtoMessage] | None = None,
+    items: list[ProtoMessage] | None = None,
+    item_metadata: ProtoMessage | None = None,
+    media: list[ProtoMessage] | None = None,
+) -> ProtoMessage:
+    """Build a ``MULTIMODAL_MODE_PREPROCESSED`` request."""
+    mm_kw: dict[str, object] = {"mode": pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED}
+    if model_inputs is not None:
+        mm_kw["model_inputs"] = model_inputs
+    if items is not None:
+        mm_kw["items"] = items
+    if item_metadata is not None:
+        mm_kw["item_metadata"] = item_metadata
+    if media is not None:
+        mm_kw["media"] = media
+    return make_basic_request(handle=handle, mm=pb.request_pb2.MultimodalInput(**mm_kw))
+
+
+def _make_tensor_model_input(
+    path: str,
+    *,
+    dtype: int = pb.common_pb2.DTYPE_F32,
+    shape: list[int] | None = None,
+    **loc_kw: object,
+) -> ProtoMessage:
+    """Build a ``ModelInput`` wrapping a ``TensorRef`` at the given location."""
+    return pb.request_pb2.ModelInput(
+        path=path,
+        tensor=pb.common_pb2.TensorRef(
+            dtype=dtype,
+            shape=shape if shape is not None else [2],
+            **loc_kw,
+        ),
+    )
+
+
+def _make_gen_only_request(
+    handoff: ProtoMessage | bytes,
+    *,
+    request_id: int = 900,
+    schedule_style: int | None = None,
+    prefill_usage: ProtoMessage | None = None,
+    **req_kw: object,
+) -> ProtoMessage:
+    """Build a ``PHASE_GENERATION_ONLY`` request carrying a signed or raw ``KvHandoff``."""
+    if isinstance(handoff, bytes):
+        signed = pb.disagg_pb2.SignedHandoff(handoff_bytes=handoff)
+    elif isinstance(handoff, pb.disagg_pb2.SignedHandoff):
+        signed = handoff
+    else:
+        signed = pb.disagg_pb2.SignedHandoff(handoff_bytes=handoff.SerializeToString())
+    disagg_kw: dict[str, object] = {"request_id": request_id, "handoff": signed}
+    if schedule_style is not None:
+        disagg_kw["schedule_style"] = schedule_style
+    if prefill_usage is not None:
+        disagg_kw["prefill_usage"] = prefill_usage
+    return make_basic_request(
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        disagg=pb.request_pb2.DisaggParams(**disagg_kw),
+        **req_kw,
+    )
+
+
+def _lp_rank(val: object) -> tuple[float, int | None]:
+    """Extract ``(logprob, rank)`` from either a dict entry or a logprob object."""
+    if isinstance(val, dict):
+        return float(val["logprob"]), val["rank"]
+    return float(getattr(val, "logprob")), getattr(val, "rank")
+
+
+def _build_disagg_mapper_caps() -> ProtoMessage:
+    """Build disagg-enabled capabilities with CUDA IPC and sample additional outputs."""
+    llm = FakeLLM(disagg_backend="nixl", max_seq_len=64, modalities=("image",))
+    return CapabilitiesBuilder(
+        llm,
+        enable_cuda_ipc=True,
+        additional_outputs=[
+            pb.capabilities_pb2.AdditionalOutputSpec(
+                name="h1",
+                axis=pb.capabilities_pb2.ADDITIONAL_OUTPUT_AXIS_CONTEXT,
+                dtype=pb.common_pb2.DTYPE_F32,
+            ),
+            pb.capabilities_pb2.AdditionalOutputSpec(
+                name="h2",
+                axis=pb.capabilities_pb2.ADDITIONAL_OUTPUT_AXIS_GENERATION,
+                dtype=pb.common_pb2.DTYPE_F32,
+            ),
+        ],
+    ).build()
 
 
 def test_capabilities_all_21_groups_populated(tmp_path: Path) -> None:
@@ -184,7 +369,7 @@ def test_capabilities_all_21_groups_populated(tmp_path: Path) -> None:
     assert caps.lora.supported is True
     assert caps.lora.max_loras == 8
 
-    # CAP-12 (including v1.1 P-3; io_option_keys / processor_option_keys live in CAP-20 ext only)
+    # CAP-12 (image_routing_version; io_option_keys / processor_option_keys live in CAP-20 ext only)
     assert caps.mm.image_routing_version == 1
     assert pb.request_pb2.MULTIMODAL_MODE_MEDIA in caps.mm.modes
     assert pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED in caps.mm.modes
@@ -192,7 +377,7 @@ def test_capabilities_all_21_groups_populated(tmp_path: Path) -> None:
     assert "io_option_keys" not in caps.mm.DESCRIPTOR.fields_by_name
     assert "processor_option_keys" not in caps.mm.DESCRIPTOR.fields_by_name
 
-    # CAP-13..14 (including v1.1 P-4)
+    # CAP-13..14 (scheduling capabilities and KV cache / KV event discovery sources)
     assert caps.sched.priority.supported is True
     assert caps.sched.priority.effective is True
     assert caps.sched.dp_targeting is True
@@ -232,7 +417,7 @@ def test_capabilities_all_21_groups_populated(tmp_path: Path) -> None:
     assert caps.admin.memory_report is True
     assert caps.spec.mode == pb.capabilities_pb2.SPECULATIVE_MODE_NONE
 
-    # Minor 0 filter strips v1.1 P-3 and P-4.
+    # Minor 0 filter strips minor-1 multimodal image routing and KV event discovery sources.
     caps_v10 = filter_capabilities_for_minor(caps, 0)
     assert caps_v10.mm.image_routing_version == 0
     assert len(caps_v10.kv.events.sources) == 0
@@ -253,11 +438,12 @@ def test_one_model_speculation_tightens_sampling_domains() -> None:
     assert not caps.logprobs.HasField("max_top_k")
 
     # Non-default min_p rejected with UNSUPPORTED.
-    req_bad = make_basic_request(sampling=pb.request_pb2.SamplingParams(min_p=0.1))
-    err = validate_request(req_bad, caps)
-    assert err is not None
-    assert err.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
-    assert err.field == "sampling.min_p"
+    _assert_rejected(
+        make_basic_request(sampling=pb.request_pb2.SamplingParams(min_p=0.1)),
+        caps,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        expected_field="sampling.min_p",
+    )
 
     # No-effect value min_p=0.0 accepted.
     req_ok = make_basic_request(sampling=pb.request_pb2.SamplingParams(min_p=0.0))
@@ -274,47 +460,60 @@ def test_validate_request_gates(tmp_path: Path) -> None:
     # Explicit Request.handle presence: unset handle rejected, handle=0 accepted.
     req_no_handle = make_basic_request(handle=None)
     assert not req_no_handle.HasField("handle")
-    err_no_handle = validate_request(req_no_handle, caps, limits)
-    assert err_no_handle is not None
-    assert err_no_handle.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
-    assert err_no_handle.field == "handle"
+    _assert_rejected(
+        req_no_handle,
+        caps,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        expected_field="handle",
+        limits=limits,
+    )
 
     req_handle_zero = make_basic_request(handle=0)
     assert req_handle_zero.HasField("handle") and req_handle_zero.handle == 0
     assert validate_request(req_handle_zero, caps, limits) is None
 
     # Missing stop.end_id -> INVALID_ARGUMENT
-    req_no_end = pb.request_pb2.Request(
-        handle=1, prompt_tokens=[1, 2], stop=pb.request_pb2.StopParams()
+    _assert_rejected(
+        pb.request_pb2.Request(handle=1, prompt_tokens=[1, 2], stop=pb.request_pb2.StopParams()),
+        caps,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        expected_field="stop.end_id",
+        limits=limits,
     )
-    err = validate_request(req_no_end, caps, limits)
-    assert err is not None and err.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
-    assert err.field == "stop.end_id"
 
     # Prompt >= max_seq_len -> CONTEXT_TOO_LONG
-    req_long = make_basic_request(prompt_tokens=[1] * 64)
-    err = validate_request(req_long, caps, limits)
-    assert err is not None and err.code == pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG
+    _assert_rejected(
+        make_basic_request(prompt_tokens=[1] * 64),
+        caps,
+        pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG,
+        limits=limits,
+    )
 
     # Disagg n>1 -> UNSUPPORTED_IN_DISAGG
-    req_disagg_n2 = make_basic_request(
-        phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
-        sampling=pb.request_pb2.SamplingParams(num_sequences=2),
-        disagg=pb.request_pb2.DisaggParams(
-            schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST
+    _assert_rejected(
+        make_basic_request(
+            phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+            sampling=pb.request_pb2.SamplingParams(num_sequences=2),
+            disagg=pb.request_pb2.DisaggParams(
+                schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST
+            ),
         ),
+        caps,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+        limits=limits,
     )
-    err = validate_request(req_disagg_n2, caps, limits)
-    assert err is not None and err.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG
 
     # CONTEXT_ONLY without schedule_style -> INVALID_ARGUMENT
-    req_ctx_nostyle = make_basic_request(
-        phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
-        disagg=pb.request_pb2.DisaggParams(),
+    _assert_rejected(
+        make_basic_request(
+            phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+            disagg=pb.request_pb2.DisaggParams(),
+        ),
+        caps,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        expected_field="disagg.schedule_style",
+        limits=limits,
     )
-    err = validate_request(req_ctx_nostyle, caps, limits)
-    assert err is not None and err.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
-    assert err.field == "disagg.schedule_style"
 
     # Duplicate active disagg_request_id -> ALREADY_EXISTS with RETRY_SCOPE_NEW_DISAGG_ID
     req_ctx_dup = make_basic_request(
@@ -324,43 +523,60 @@ def test_validate_request_gates(tmp_path: Path) -> None:
             schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
         ),
     )
-    err = validate_request(req_ctx_dup, caps, limits, active_disagg_ids={123456})
-    assert err is not None
-    assert err.code == pb.common_pb2.ERROR_CODE_ALREADY_EXISTS
-    assert err.retry_scope == pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID
+    _assert_rejected(
+        req_ctx_dup,
+        caps,
+        pb.common_pb2.ERROR_CODE_ALREADY_EXISTS,
+        expected_retry_scope=pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID,
+        limits=limits,
+        active_disagg_ids={123456},
+    )
 
     # Disagg unavailable when cache_transceiver_config is None
     caps_no_disagg = build_capabilities(FakeLLM(disagg_backend=None))
-    err = validate_request(req_ctx_dup, caps_no_disagg, limits)
-    assert err is not None and err.code == pb.common_pb2.ERROR_CODE_DISAGG_UNAVAILABLE
+    _assert_rejected(
+        req_ctx_dup,
+        caps_no_disagg,
+        pb.common_pb2.ERROR_CODE_DISAGG_UNAVAILABLE,
+        limits=limits,
+    )
 
     # Unregistered extension key -> UNSUPPORTED
-    req_ext = make_basic_request(
-        mm=pb.request_pb2.MultimodalInput(
-            mode=pb.request_pb2.MULTIMODAL_MODE_MEDIA,
-            io_options=wire_codec.dict_to_typed_extension("mm.io", {"video.unknown": 1}),
-        )
+    req_ext = _make_media_request(
+        io_options=wire_codec.dict_to_typed_extension("mm.io", {"video.unknown": 1})
     )
-    err = validate_request(req_ext, caps, limits)
-    assert err is not None and err.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
-    assert "mm.io.video.unknown" in err.field or err.field == "mm.io"
+    err_ext = _assert_rejected(
+        req_ext,
+        caps,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        limits=limits,
+    )
+    assert "mm.io.video.unknown" in err_ext.field or err_ext.field == "mm.io"
 
     # Unregistered logits processor -> UNSUPPORTED
-    req_lp = make_basic_request(logits_processors=["does_not_exist"])
-    err = validate_request(req_lp, caps, limits)
-    assert err is not None and err.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
-    assert err.field == "logits_processors"
+    _assert_rejected(
+        make_basic_request(logits_processors=["does_not_exist"]),
+        caps,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        expected_field="logits_processors",
+        limits=limits,
+    )
 
     # Unloaded LoRA without path -> LORA_NOT_LOADED; conflicting path -> LORA_CONFLICT
-    req_lora_missing = make_basic_request(lora=pb.request_pb2.LoraRef(adapter_id=99))
-    err = validate_request(req_lora_missing, caps, limits, lora_registry=lora_reg)
-    assert err is not None and err.code == pb.common_pb2.ERROR_CODE_LORA_NOT_LOADED
-
-    req_lora_conflict = make_basic_request(
-        lora=pb.request_pb2.LoraRef(adapter_id=10, path="/tmp/different")
+    _assert_rejected(
+        make_basic_request(lora=pb.request_pb2.LoraRef(adapter_id=99)),
+        caps,
+        pb.common_pb2.ERROR_CODE_LORA_NOT_LOADED,
+        limits=limits,
+        lora_registry=lora_reg,
     )
-    err = validate_request(req_lora_conflict, caps, limits, lora_registry=lora_reg)
-    assert err is not None and err.code == pb.common_pb2.ERROR_CODE_LORA_CONFLICT
+    _assert_rejected(
+        make_basic_request(lora=pb.request_pb2.LoraRef(adapter_id=10, path="/tmp/different")),
+        caps,
+        pb.common_pb2.ERROR_CODE_LORA_CONFLICT,
+        limits=limits,
+        lora_registry=lora_reg,
+    )
 
     # allowed_lora_dir enforcement: path inside allowlist passes, path outside rejected.
     lora_root = tmp_path / "allowed_loras"
@@ -375,12 +591,15 @@ def test_validate_request_gates(tmp_path: Path) -> None:
     )
     assert validate_request(req_lora_ok, caps, limits, lora_registry=lora_reg_sandbox) is None
 
-    req_lora_escape = make_basic_request(
-        lora=pb.request_pb2.LoraRef(adapter_id=21, name="bad", path=str(outside_lora))
+    err_escape = _assert_rejected(
+        make_basic_request(
+            lora=pb.request_pb2.LoraRef(adapter_id=21, name="bad", path=str(outside_lora))
+        ),
+        caps,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        limits=limits,
+        lora_registry=lora_reg_sandbox,
     )
-    err_escape = validate_request(req_lora_escape, caps, limits, lora_registry=lora_reg_sandbox)
-    assert err_escape is not None
-    assert err_escape.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
     assert "lora" in err_escape.field
 
     # Unknown protobuf field -> UNSUPPORTED
@@ -388,26 +607,27 @@ def test_validate_request_gates(tmp_path: Path) -> None:
     raw_req = make_basic_request().SerializeToString() + b"\xb8\x3e\x01"
     req_unknown = pb.request_pb2.Request()
     req_unknown.ParseFromString(raw_req)
-    err = validate_request(req_unknown, caps, limits)
-    assert err is not None and err.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    _assert_rejected(
+        req_unknown,
+        caps,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        limits=limits,
+    )
 
 
 def test_preprocessed_model_input_scalar_kinds_validation_and_mapping() -> None:
-    """ModelInput supports v1.1 scalar branches (bool, i64, f64, string) and maps them cleanly."""
+    """ModelInput supports scalar branches (bool, i64, f64, string) and maps them cleanly."""
     llm = FakeLLM(modalities=("image", "video"))
     caps = build_capabilities(llm)
 
-    req_scalars = make_basic_request(
+    req_scalars = _make_preprocessed_request(
         handle=301,
-        mm=pb.request_pb2.MultimodalInput(
-            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
-            model_inputs=[
-                pb.request_pb2.ModelInput(path="flag.use_aspect", bool_value=True),
-                pb.request_pb2.ModelInput(path="meta.frame_count", i64_value=16),
-                pb.request_pb2.ModelInput(path="meta.fps", f64_value=2.5),
-                pb.request_pb2.ModelInput(path="meta.layout", string_value="grid"),
-            ],
-        ),
+        model_inputs=[
+            pb.request_pb2.ModelInput(path="flag.use_aspect", bool_value=True),
+            pb.request_pb2.ModelInput(path="meta.frame_count", i64_value=16),
+            pb.request_pb2.ModelInput(path="meta.fps", f64_value=2.5),
+            pb.request_pb2.ModelInput(path="meta.layout", string_value="grid"),
+        ],
     )
     assert validate_request(req_scalars, caps) is None
     mapped = map_request(req_scalars, caps)
@@ -420,8 +640,7 @@ def test_preprocessed_model_input_scalar_kinds_validation_and_mapping() -> None:
     }
 
     # When Capabilities.mm.model_input_names registers explicit scalar kinds, mismatches are rejected.
-    caps_strict = pb.capabilities_pb2.Capabilities()
-    caps_strict.CopyFrom(caps)
+    caps_strict = _copy_caps(caps)
     caps_strict.mm.model_input_names.extend(
         [
             pb.capabilities_pb2.ModelInputSpec(
@@ -440,20 +659,19 @@ def test_preprocessed_model_input_scalar_kinds_validation_and_mapping() -> None:
     )
     assert validate_request(req_scalars, caps_strict) is None
 
-    req_wrong_kind = make_basic_request(
+    req_wrong_kind = _make_preprocessed_request(
         handle=302,
-        mm=pb.request_pb2.MultimodalInput(
-            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
-            model_inputs=[
-                pb.request_pb2.ModelInput(path="meta.frame_count", string_value="not-an-int"),
-            ],
-        ),
+        model_inputs=[
+            pb.request_pb2.ModelInput(path="meta.frame_count", string_value="not-an-int"),
+        ],
     )
-    err_kind = validate_request(req_wrong_kind, caps_strict)
-    assert err_kind is not None
-    assert err_kind.code in (
-        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+    _assert_rejected(
+        req_wrong_kind,
+        caps_strict,
+        (
+            pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+            pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        ),
     )
 
 
@@ -592,16 +810,14 @@ def test_request_mapper_all_19_fields() -> None:
     assert mapped.conversation_params.conversation_id == "conv-1"
     assert mapped.cache_salt == "salt-1"
     assert mapped.kv_cache_retention_config.decode_retention_priority == 50
-    if isinstance(mapped.kv_hints, dict):
-        assert mapped.kv_hints["message_id"] == "m1"
-        assert mapped.kv_hints["top_extra"] == "kept"
-        assert mapped.kv_hints["actions"][0]["action_extra"] == 7
-    else:
-        assert mapped.kv_hints is not None
+    hints_dict = _kv_hints_as_dict(mapped.kv_hints)
+    assert hints_dict["message_id"] == "m1"
+    assert hints_dict["top_extra"] == "kept"
+    hint_actions = hints_dict["actions"]
+    assert isinstance(hint_actions, list)
+    assert hint_actions[0]["action_extra"] == 7
+    if not isinstance(mapped.kv_hints, dict):
         assert mapped.kv_hints.message_id == "m1"
-        dumped = mapped.kv_hints.model_dump()
-        assert dumped["top_extra"] == "kept"
-        assert dumped["actions"][0]["action_extra"] == 7
     assert mapped.trace_headers == {"traceparent": "00-abc-def-01", "tracestate": "nv=1"}
     assert mapped.lora_request.lora_path == "/models/lora5"
     assert mapped.multimodal_input is not None
@@ -624,119 +840,90 @@ def test_security_and_correctness_validation_gates(tmp_path: Path) -> None:
 
     # file:// and bare paths rejected in MediaItem.url.
     for bad_url in ("file:///etc/passwd", "/etc/passwd", "ftp://example.com/a.jpg"):
-        req_media = make_basic_request(
-            mm=pb.request_pb2.MultimodalInput(
-                mode=pb.request_pb2.MULTIMODAL_MODE_MEDIA,
-                media=[
-                    pb.request_pb2.MediaItem(
-                        modality=pb.common_pb2.MODALITY_IMAGE,
-                        url=bad_url,
-                    )
-                ],
-            )
+        _assert_rejected(
+            _make_media_request(url=bad_url),
+            caps,
+            pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
         )
-        err = validate_request(req_media, caps)
-        assert err is not None
-        assert err.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
 
     # Unnegotiated shm and cuda_ipc rejected in validate_request.
-    req_shm = make_basic_request(
-        mm=pb.request_pb2.MultimodalInput(
-            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+    _assert_rejected(
+        _make_preprocessed_request(
             model_inputs=[
-                pb.request_pb2.ModelInput(
-                    path="image.pixel_values",
-                    tensor=pb.common_pb2.TensorRef(
-                        dtype=pb.common_pb2.DTYPE_F32,
-                        shape=[2],
-                        shm=pb.common_pb2.ShmLocation(name="seg_ok", offset=0, size=8),
+                _make_tensor_model_input(
+                    "image.pixel_values",
+                    shm=pb.common_pb2.ShmLocation(name="seg_ok", offset=0, size=8),
+                )
+            ]
+        ),
+        caps,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+    )
+    _assert_rejected(
+        _make_preprocessed_request(
+            model_inputs=[
+                _make_tensor_model_input(
+                    "image.pixel_values",
+                    cuda_ipc=pb.common_pb2.CudaIpcLocation(
+                        mem_handle=b"\x01" * 64, offset=0, size=8
                     ),
                 )
-            ],
-        )
+            ]
+        ),
+        caps,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
     )
-    err_shm = validate_request(req_shm, caps)
-    assert err_shm is not None and err_shm.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
-
-    req_ipc = make_basic_request(
-        mm=pb.request_pb2.MultimodalInput(
-            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
-            model_inputs=[
-                pb.request_pb2.ModelInput(
-                    path="image.pixel_values",
-                    tensor=pb.common_pb2.TensorRef(
-                        dtype=pb.common_pb2.DTYPE_F32,
-                        shape=[2],
-                        cuda_ipc=pb.common_pb2.CudaIpcLocation(
-                            mem_handle=b"\x01" * 64, offset=0, size=8
-                        ),
-                    ),
-                )
-            ],
-        )
-    )
-    err_ipc = validate_request(req_ipc, caps)
-    assert err_ipc is not None and err_ipc.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
 
     # kv.retention.transfer_mode GDS / POSIX_DEBUG_FALLBACK & arbitrary directory rejected.
-    req_kv_dir = make_basic_request(
-        kv=pb.request_pb2.KvParams(
-            retention=pb.request_pb2.KvRetention(
-                decode_priority=35,
-                transfer_mode=pb.request_pb2.KV_TRANSFER_MODE_POSIX_DEBUG_FALLBACK,
-                directory=str(tmp_path),
+    def _kv_offload_req(directory: str) -> ProtoMessage:
+        return make_basic_request(
+            kv=pb.request_pb2.KvParams(
+                retention=pb.request_pb2.KvRetention(
+                    decode_priority=35,
+                    transfer_mode=pb.request_pb2.KV_TRANSFER_MODE_POSIX_DEBUG_FALLBACK,
+                    directory=directory,
+                )
             )
         )
+
+    _assert_rejected(
+        _kv_offload_req(str(tmp_path)),
+        caps,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        expected_field="kv.retention.transfer_mode",
+        allowed_kv_offload_dir=None,
     )
-    err_kv = validate_request(req_kv_dir, caps, allowed_kv_offload_dir=None)
-    assert err_kv is not None
     # Contained subdir allowed when allowed_kv_offload_dir configured.
     sub = tmp_path / "allowed"
     sub.mkdir()
-    req_kv_ok = make_basic_request(
-        kv=pb.request_pb2.KvParams(
-            retention=pb.request_pb2.KvRetention(
-                decode_priority=35,
-                transfer_mode=pb.request_pb2.KV_TRANSFER_MODE_POSIX_DEBUG_FALLBACK,
-                directory=str(sub),
-            )
-        )
+    assert (
+        validate_request(_kv_offload_req(str(sub)), caps, allowed_kv_offload_dir=str(tmp_path))
+        is None
     )
-    assert validate_request(req_kv_ok, caps, allowed_kv_offload_dir=str(tmp_path)) is None
     # Escape outside allowed_kv_offload_dir rejected.
-    req_kv_esc = make_basic_request(
-        kv=pb.request_pb2.KvParams(
-            retention=pb.request_pb2.KvRetention(
-                decode_priority=35,
-                transfer_mode=pb.request_pb2.KV_TRANSFER_MODE_POSIX_DEBUG_FALLBACK,
-                directory="/etc",
-            )
-        )
+    _assert_rejected(
+        _kv_offload_req("/etc"),
+        caps,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        expected_field="kv.retention.directory",
+        allowed_kv_offload_dir=str(tmp_path),
     )
-    assert validate_request(req_kv_esc, caps, allowed_kv_offload_dir=str(tmp_path)) is not None
 
     # Non-empty mac when INTEGRITY_SCHEME_NONE rejected fail-closed.
     kv_h = pb.disagg_pb2.KvHandoff(disagg_request_id=99, ctx_endpoint="127.0.0.1:8000")
-    req_mac = make_basic_request(
-        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
-        disagg=pb.request_pb2.DisaggParams(
-            request_id=99,
-            handoff=pb.disagg_pb2.SignedHandoff(
-                handoff_bytes=kv_h.SerializeToString(), key_id="k1", mac=b"forged"
-            ),
+    req_mac = _make_gen_only_request(
+        pb.disagg_pb2.SignedHandoff(
+            handoff_bytes=kv_h.SerializeToString(), key_id="k1", mac=b"forged"
         ),
+        request_id=99,
     )
-    err_mac = validate_request(req_mac, caps)
-    assert err_mac is not None and err_mac.code == pb.common_pb2.ERROR_CODE_HANDOFF_INVALID
+    _assert_rejected(req_mac, caps, pb.common_pb2.ERROR_CODE_HANDOFF_INVALID)
 
     # GENERATION_ONLY falls back to dp.schedule_style when handoff.schedule_style is UNSPECIFIED.
-    req_gen = make_basic_request(
-        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
-        disagg=pb.request_pb2.DisaggParams(
-            request_id=99,
-            schedule_style=pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST,
-            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=kv_h.SerializeToString()),
-        ),
+    req_gen = _make_gen_only_request(
+        kv_h,
+        request_id=99,
+        schedule_style=pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST,
     )
     assert validate_request(req_gen, caps) is None
     mapped_gen = map_request(req_gen, caps)
@@ -753,21 +940,20 @@ def test_multimodal_mode_isolation_and_engine_url_scheme_rejection() -> None:
     caps = CapabilitiesBuilder(llm, model_name="m-mm").build()
 
     # PREPROCESSED with mm.media must be rejected in validate_request.
-    req_preproc_with_media = make_basic_request(
-        mm=pb.request_pb2.MultimodalInput(
-            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
-            media=[
-                pb.request_pb2.MediaItem(
-                    modality=pb.common_pb2.MODALITY_IMAGE,
-                    url="file:///etc/passwd",
-                )
-            ],
-        )
+    req_preproc_with_media = _make_preprocessed_request(
+        media=[
+            pb.request_pb2.MediaItem(
+                modality=pb.common_pb2.MODALITY_IMAGE,
+                url="file:///etc/passwd",
+            )
+        ]
     )
-    err = validate_request(req_preproc_with_media, caps)
-    assert err is not None
-    assert err.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
-    assert err.field == "mm.media"
+    _assert_rejected(
+        req_preproc_with_media,
+        caps,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        expected_field="mm.media",
+    )
 
     # Even if map_request is called directly, PREPROCESSED ignores mm.media.
     mapped_preproc = map_request(req_preproc_with_media, caps)
@@ -790,15 +976,8 @@ def test_multimodal_mode_isolation_and_engine_url_scheme_rejection() -> None:
             )
         },
     ):
-        req_media_mixed = make_basic_request(
-            mm=pb.request_pb2.MultimodalInput(
-                mode=pb.request_pb2.MULTIMODAL_MODE_MEDIA,
-                **extra_kw,
-            )
-        )
-        err_m = validate_request(req_media_mixed, caps)
-        assert err_m is not None
-        assert err_m.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+        req_media_mixed = _make_media_request(**extra_kw)
+        _assert_rejected(req_media_mixed, caps, pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT)
 
         # Direct map_request in MEDIA mode ignores preprocessed fields.
         mapped_m = map_request(req_media_mixed, caps)
@@ -831,24 +1010,15 @@ def test_multimodal_mode_isolation_and_engine_url_scheme_rejection() -> None:
 
     # Malformed SHM traversal name in validate_request returns INVALID_ARGUMENT.
     caps_shm = CapabilitiesBuilder(llm, model_name="m-shm", enable_shm=True).build()
-    req_bad_shm = make_basic_request(
-        mm=pb.request_pb2.MultimodalInput(
-            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
-            model_inputs=[
-                pb.request_pb2.ModelInput(
-                    path="image.pv",
-                    tensor=pb.common_pb2.TensorRef(
-                        dtype=pb.common_pb2.DTYPE_F32,
-                        shape=[2],
-                        shm=pb.common_pb2.ShmLocation(name="../etc/passwd", offset=0, size=8),
-                    ),
-                )
-            ],
-        )
+    req_bad_shm = _make_preprocessed_request(
+        model_inputs=[
+            _make_tensor_model_input(
+                "image.pv",
+                shm=pb.common_pb2.ShmLocation(name="../etc/passwd", offset=0, size=8),
+            )
+        ]
     )
-    err_shm = validate_request(req_bad_shm, caps_shm)
-    assert err_shm is not None
-    assert err_shm.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    _assert_rejected(req_bad_shm, caps_shm, pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT)
 
 
 def _import_real_sampling_params(monkeypatch: pytest.MonkeyPatch) -> type[object]:
@@ -858,37 +1028,36 @@ def _import_real_sampling_params(monkeypatch: pytest.MonkeyPatch) -> type[object
 
         return RealSamplingParams
     except (ImportError, ModuleNotFoundError):
-        torch_stub = types.ModuleType("torch")
-        torch_stub.Tensor = object  # type: ignore[attr-defined]
-        pydantic_stub = types.ModuleType("pydantic")
 
         class _BaseModel:
             pass
 
-        pydantic_stub.BaseModel = _BaseModel  # type: ignore[attr-defined]
-        strenum_stub = types.ModuleType("strenum")
-
         class _StrEnum(str, enum.Enum):
             pass
 
-        strenum_stub.StrEnum = _StrEnum  # type: ignore[attr-defined]
-        bindings_pkg = types.ModuleType("tensorrt_llm.bindings")
-        executor_stub = types.ModuleType("tensorrt_llm.bindings.executor")
-        executor_stub.SamplingConfig = object  # type: ignore[attr-defined]
-        executor_stub.OutputConfig = object  # type: ignore[attr-defined]
-        executor_stub.GuidedDecodingParams = object  # type: ignore[attr-defined]
-        bindings_pkg.executor = executor_stub  # type: ignore[attr-defined]
-        logger_stub = types.ModuleType("tensorrt_llm.logger")
-        logger_stub.logger = logging.getLogger("test_sampling_params")  # type: ignore[attr-defined]
-
-        for mod_name, mod_obj in (
-            ("torch", torch_stub),
-            ("pydantic", pydantic_stub),
-            ("strenum", strenum_stub),
-            ("tensorrt_llm.bindings", bindings_pkg),
+        executor_stub = _make_stub_module(
+            "tensorrt_llm.bindings.executor",
+            SamplingConfig=object,
+            OutputConfig=object,
+            GuidedDecodingParams=object,
+        )
+        stubs = (
+            ("torch", _make_stub_module("torch", Tensor=object)),
+            ("pydantic", _make_stub_module("pydantic", BaseModel=_BaseModel)),
+            ("strenum", _make_stub_module("strenum", StrEnum=_StrEnum)),
+            (
+                "tensorrt_llm.bindings",
+                _make_stub_module("tensorrt_llm.bindings", executor=executor_stub),
+            ),
             ("tensorrt_llm.bindings.executor", executor_stub),
-            ("tensorrt_llm.logger", logger_stub),
-        ):
+            (
+                "tensorrt_llm.logger",
+                _make_stub_module(
+                    "tensorrt_llm.logger", logger=logging.getLogger("test_sampling_params")
+                ),
+            ),
+        )
+        for mod_name, mod_obj in stubs:
             if mod_name not in sys.modules:
                 monkeypatch.setitem(sys.modules, mod_name, mod_obj)
         monkeypatch.delitem(sys.modules, "tensorrt_llm.sampling_params", raising=False)
@@ -949,9 +1118,8 @@ def test_multi_token_stop_and_bad_words_produce_native_sampling_params(
 
 
 def test_subagent_affinity_unconditional_validation_rules() -> None:
-    """Trusted-channel subagent_affinity_id enforces non-empty trimmed IDs and PHASE_CONTEXT_ONLY."""
-    llm = FakeLLM(disagg_backend="nixl", enable_attention_dp=True)
-    caps = build_capabilities(llm)
+    """Trusted-channel subagent_affinity_id accepts trimmed CONTEXT_ONLY IDs and rejects other phases."""
+    caps = build_capabilities(FakeLLM(disagg_backend="nixl", enable_attention_dp=True))
 
     # Valid CONTEXT_ONLY request with trimmed parent_id and conversation_id passes without HMAC.
     req_ok = make_basic_request(
@@ -970,43 +1138,7 @@ def test_subagent_affinity_unconditional_validation_rules() -> None:
     assert mapped.scheduling_params.subagent_affinity_id == "parent-1"
     assert mapped.conversation_params.conversation_id == "child-1"
 
-    # 1) Empty or untrimmed subagent_affinity_id rejected.
-    for bad_parent in ("", "   ", " parent-1", "parent-1 "):
-        req_bad_parent = make_basic_request(
-            phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
-            disagg=pb.request_pb2.DisaggParams(
-                request_id=102,
-                schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
-            ),
-            sched=pb.request_pb2.SchedulingParams(
-                conversation_id="child-1",
-                subagent_affinity_id=bad_parent,
-            ),
-        )
-        err = validate_request(req_bad_parent, caps)
-        assert err is not None
-        assert err.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
-        assert err.field == "sched.subagent_affinity_id"
-
-    # 2) Missing, empty, or untrimmed conversation_id rejected.
-    for bad_conv in (None, "", "   ", " child-1", "child-1 "):
-        sched_kw: dict[str, str] = {"subagent_affinity_id": "parent-1"}
-        if bad_conv is not None:
-            sched_kw["conversation_id"] = bad_conv
-        req_bad_conv = make_basic_request(
-            phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
-            disagg=pb.request_pb2.DisaggParams(
-                request_id=103,
-                schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
-            ),
-            sched=pb.request_pb2.SchedulingParams(**sched_kw),
-        )
-        err = validate_request(req_bad_conv, caps)
-        assert err is not None
-        assert err.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
-        assert err.field == "sched.conversation_id"
-
-    # 3) Non-CONTEXT_ONLY phase rejected.
+    # Non-CONTEXT_ONLY phase rejected.
     req_agg = make_basic_request(
         phase=pb.common_pb2.PHASE_AGGREGATED,
         sched=pb.request_pb2.SchedulingParams(
@@ -1014,10 +1146,66 @@ def test_subagent_affinity_unconditional_validation_rules() -> None:
             subagent_affinity_id="parent-1",
         ),
     )
-    err = validate_request(req_agg, caps)
-    assert err is not None
-    assert err.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
-    assert err.field == "sched.subagent_affinity_id"
+    _assert_rejected(
+        req_agg,
+        caps,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        expected_field="sched.subagent_affinity_id",
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_parent",
+    ["", "   ", " parent-1", "parent-1 "],
+    ids=["empty", "whitespace", "leading_space", "trailing_space"],
+)
+def test_subagent_affinity_invalid_parent_id_rejected(bad_parent: str) -> None:
+    """Empty or untrimmed subagent_affinity_id is rejected on sched.subagent_affinity_id."""
+    caps = build_capabilities(FakeLLM(disagg_backend="nixl", enable_attention_dp=True))
+    req = make_basic_request(
+        phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=102,
+            schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+        ),
+        sched=pb.request_pb2.SchedulingParams(
+            conversation_id="child-1",
+            subagent_affinity_id=bad_parent,
+        ),
+    )
+    _assert_rejected(
+        req,
+        caps,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        expected_field="sched.subagent_affinity_id",
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_conv",
+    [None, "", "   ", " child-1", "child-1 "],
+    ids=["missing", "empty", "whitespace", "leading_space", "trailing_space"],
+)
+def test_subagent_affinity_invalid_conversation_id_rejected(bad_conv: str | None) -> None:
+    """Missing, empty, or untrimmed conversation_id is rejected when subagent_affinity_id is set."""
+    caps = build_capabilities(FakeLLM(disagg_backend="nixl", enable_attention_dp=True))
+    sched_kw: dict[str, str] = {"subagent_affinity_id": "parent-1"}
+    if bad_conv is not None:
+        sched_kw["conversation_id"] = bad_conv
+    req = make_basic_request(
+        phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=103,
+            schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+        ),
+        sched=pb.request_pb2.SchedulingParams(**sched_kw),
+    )
+    _assert_rejected(
+        req,
+        caps,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        expected_field="sched.conversation_id",
+    )
 
 
 def test_ignore_eos_with_stop_sequences_preserves_stop_words_and_pad_id() -> None:
@@ -1138,14 +1326,16 @@ def test_default_admin_capabilities_all_false_and_time_breakdown_gated() -> None
     assert caps.metrics.forced_perf is False
 
     # Requesting time_breakdown when disabled returns UNSUPPORTED.
-    req_tb = make_basic_request(
-        output=pb.request_pb2.OutputOptions(
-            metrics=pb.request_pb2.MetricsRequest(time_breakdown=True)
-        )
+    _assert_rejected(
+        make_basic_request(
+            output=pb.request_pb2.OutputOptions(
+                metrics=pb.request_pb2.MetricsRequest(time_breakdown=True)
+            )
+        ),
+        caps,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        expected_field="output.metrics.time_breakdown",
     )
-    err = validate_request(req_tb, caps)
-    assert err is not None and err.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
-    assert err.field == "output.metrics.time_breakdown"
 
     # video.fps in CAP-20 mm.io is F64 so both float (2.0 / 0.5) and int (2) fps pass.
     from tensorrt_llm.executor.grpc.capabilities import _DEFAULT_MM_IO_KEYS
@@ -1160,25 +1350,19 @@ def test_default_admin_capabilities_all_false_and_time_breakdown_gated() -> None
         if ns.ext_namespace == "mm.io"
         for k in ns.keys
     }
-    req_mm_io = make_basic_request(
-        mm=pb.request_pb2.MultimodalInput(
-            mode=pb.request_pb2.MULTIMODAL_MODE_MEDIA,
-            io_options=wire_codec.dict_to_typed_extension(
-                "mm.io",
-                {"video.num_frames": 8, "video.fps": 2, "video.extract_audio": True},
-                key_kinds=mm_io_ext_kinds,
-            ),
+    req_mm_io = _make_media_request(
+        io_options=wire_codec.dict_to_typed_extension(
+            "mm.io",
+            {"video.num_frames": 8, "video.fps": 2, "video.extract_audio": True},
+            key_kinds=mm_io_ext_kinds,
         )
     )
     assert validate_request(req_mm_io, caps) is None
-    req_mm_io_float = make_basic_request(
-        mm=pb.request_pb2.MultimodalInput(
-            mode=pb.request_pb2.MULTIMODAL_MODE_MEDIA,
-            io_options=wire_codec.dict_to_typed_extension(
-                "mm.io",
-                {"video.fps": 0.5},
-                key_kinds=mm_io_ext_kinds,
-            ),
+    req_mm_io_float = _make_media_request(
+        io_options=wire_codec.dict_to_typed_extension(
+            "mm.io",
+            {"video.fps": 0.5},
+            key_kinds=mm_io_ext_kinds,
         )
     )
     assert validate_request(req_mm_io_float, caps) is None
@@ -1198,22 +1382,29 @@ def test_forced_perf_enables_server_time_breakdown_when_supported() -> None:
     assert mapped.want_time_breakdown is True
 
 
-def test_timedelta_to_us_float_seconds_precision() -> None:
+@pytest.mark.parametrize(
+    ("raw_value", "expected_us"),
+    [
+        (0.00125, 1250),
+        (1.5, 1_500_000),
+        (0.0, 0),
+        (timedelta(seconds=0.0025), 2500),
+        (42, 42),
+        (-0.5, None),
+        (float("nan"), None),
+        (float("inf"), None),
+        (True, None),
+        (None, None),
+    ],
+)
+def test_timedelta_to_us_float_seconds_precision(
+    raw_value: object,
+    expected_us: int | None,
+) -> None:
     """_timedelta_to_us converts float seconds to exact microseconds without truncating to int seconds."""
-    from datetime import timedelta
-
     from tensorrt_llm.executor.grpc._output_builder import _timedelta_to_us
 
-    assert _timedelta_to_us(0.00125) == 1250
-    assert _timedelta_to_us(1.5) == 1_500_000
-    assert _timedelta_to_us(0.0) == 0
-    assert _timedelta_to_us(timedelta(seconds=0.0025)) == 2500
-    assert _timedelta_to_us(42) == 42
-    assert _timedelta_to_us(-0.5) is None
-    assert _timedelta_to_us(float("nan")) is None
-    assert _timedelta_to_us(float("inf")) is None
-    assert _timedelta_to_us(True) is None
-    assert _timedelta_to_us(None) is None
+    assert _timedelta_to_us(raw_value) == expected_us
 
 
 def test_symlinked_lora_path_outside_allowed_dir_rejected_consistently(tmp_path: Path) -> None:
@@ -1250,18 +1441,16 @@ def test_symlinked_lora_path_outside_allowed_dir_rejected_consistently(tmp_path:
     # 2) Symlink escaping allowed_lora_dir is rejected in validate_request (both for an existing
     #    adapter_id and a brand-new adapter_id) and rejected/flagged by check_path_conflict.
     for adapter_id in (1, 2):
-        req_escape = make_basic_request(
-            lora=pb.request_pb2.LoraRef(adapter_id=adapter_id, path=str(escape_symlink))
-        )
-        err = validate_request(
-            req_escape,
+        _assert_rejected(
+            make_basic_request(
+                lora=pb.request_pb2.LoraRef(adapter_id=adapter_id, path=str(escape_symlink))
+            ),
             caps,
+            pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+            expected_field="lora.path",
             lora_registry=registry,
             allowed_lora_dir=str(allowed_dir),
         )
-        assert err is not None
-        assert err.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
-        assert err.field == "lora.path"
 
     # check_path_conflict must also reject/flag the escaping symlink for bound adapter_id=1
     # (and does not mistakenly treat it as matching the bound path).
@@ -1273,48 +1462,40 @@ def test_symlinked_lora_path_outside_allowed_dir_rejected_consistently(tmp_path:
         registry.load(2, "escape", str(escape_symlink))
 
 
-def test_malformed_media_urls_and_whitespace_lora_dir_normalization() -> None:
-    """Malformed IPv6/port/empty-host media URLs reject cleanly; blank allowed_lora_dir normalizes to None."""
-    llm = FakeLLM(modalities=("image", "video"), lora_max=4)
-    caps = CapabilitiesBuilder(llm, model_name="m-mm-url").build()
-
-    bad_urls = [
+@pytest.mark.parametrize(
+    "bad_url",
+    [
         "http://[invalid",
         "https://example.com:99999/img.png",
         "http:///no-host.png",
         "http://example.com/a\x00b.png",
         "file:///etc/passwd",
-    ]
-    for bad_url in bad_urls:
-        req = make_basic_request(
-            mm=pb.request_pb2.MultimodalInput(
-                mode=pb.request_pb2.MULTIMODAL_MODE_MEDIA,
-                media=[
-                    pb.request_pb2.MediaItem(
-                        modality=pb.common_pb2.MODALITY_IMAGE,
-                        url=bad_url,
-                    )
-                ],
-            )
-        )
-        err = validate_request(req, caps)
-        assert err is not None, f"expected rejection for {bad_url!r}"
-        assert err.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
-        assert err.field == "mm.media"
-
-    # Valid http(s) URL passes syntax/scheme gate.
-    ok_req = make_basic_request(
-        mm=pb.request_pb2.MultimodalInput(
-            mode=pb.request_pb2.MULTIMODAL_MODE_MEDIA,
-            media=[
-                pb.request_pb2.MediaItem(
-                    modality=pb.common_pb2.MODALITY_IMAGE,
-                    url="https://example.com:8443/img.png",
-                )
-            ],
-        )
+    ],
+    ids=["bad_ipv6", "port_out_of_range", "missing_host", "nul_byte", "file_scheme"],
+)
+def test_malformed_media_urls_rejected(bad_url: str) -> None:
+    """Malformed IPv6, out-of-range port, empty-host, NUL, and file:// media URLs reject cleanly."""
+    caps = CapabilitiesBuilder(
+        FakeLLM(modalities=("image", "video"), lora_max=4), model_name="m-mm-url"
+    ).build()
+    _assert_rejected(
+        _make_media_request(url=bad_url),
+        caps,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        expected_field="mm.media",
+        msg=f"expected rejection for {bad_url!r}",
     )
-    assert validate_request(ok_req, caps) is None
+
+
+def test_valid_media_url_and_whitespace_lora_dir_normalization() -> None:
+    """Valid http(s) media URLs pass syntax/scheme checks and blank allowed_lora_dir normalizes to None."""
+    caps = CapabilitiesBuilder(
+        FakeLLM(modalities=("image", "video"), lora_max=4), model_name="m-mm-url"
+    ).build()
+
+    assert (
+        validate_request(_make_media_request(url="https://example.com:8443/img.png"), caps) is None
+    )
 
     # Blank/whitespace allowed_lora_dir normalizes to None consistently with env-var parsing.
     req_lora = make_basic_request(lora=pb.request_pb2.LoraRef(adapter_id=1, path="/loras/v1"))
@@ -1339,18 +1520,18 @@ def test_cap04_beam_domain_and_cap06_beam_logprobs_and_beam_width_array() -> Non
     assert caps.logprobs.max_top_k == 0
 
     # Omitting sampling or passing beam_width=2 (< max_beam_width=4) is rejected.
-    err_omitted = validate_request(make_basic_request(), caps)
-    assert err_omitted is not None
-    assert err_omitted.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
-    assert err_omitted.field == "sampling.beam_width"
-
-    err_partial = validate_request(
+    _assert_rejected(
+        make_basic_request(),
+        caps,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        expected_field="sampling.beam_width",
+    )
+    _assert_rejected(
         make_basic_request(sampling=pb.request_pb2.SamplingParams(beam_width=2)),
         caps,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        expected_field="sampling.beam_width",
     )
-    assert err_partial is not None
-    assert err_partial.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
-    assert err_partial.field == "sampling.beam_width"
 
     # beam_width_array=[2, 4] folds effective beam_width to 4 (matching VALUES{4}) and maps cleanly.
     req_bwa = make_basic_request(
@@ -1366,22 +1547,22 @@ def test_cap04_beam_domain_and_cap06_beam_logprobs_and_beam_width_array() -> Non
     assert mapped_bwa.sampling_params.beam_width_array == [2, 4]
 
     # beam_width_array=[2, 4] + num_sequences=2 rejected as beam + n>1 conflict.
-    req_bwa_n2 = make_basic_request(
-        sampling=pb.request_pb2.SamplingParams(beam_width_array=[2, 4], num_sequences=2),
+    _assert_rejected(
+        make_basic_request(
+            sampling=pb.request_pb2.SamplingParams(beam_width_array=[2, 4], num_sequences=2),
+        ),
+        caps,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        expected_field="sampling.num_sequences",
     )
-    err_conflict = validate_request(req_bwa_n2, caps)
-    assert err_conflict is not None
-    assert err_conflict.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
-    assert err_conflict.field == "sampling.num_sequences"
 
     # beam_width_array whose max is 2 (< VALUES{4}) is rejected on sampling.beam_width.
-    req_bwa_low = make_basic_request(
-        sampling=pb.request_pb2.SamplingParams(beam_width_array=[1, 2]),
+    _assert_rejected(
+        make_basic_request(sampling=pb.request_pb2.SamplingParams(beam_width_array=[1, 2])),
+        caps,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        expected_field="sampling.beam_width",
     )
-    err_low = validate_request(req_bwa_low, caps)
-    assert err_low is not None
-    assert err_low.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
-    assert err_low.field == "sampling.beam_width"
 
     # Under beam search, output.logprobs=0 passes while output.logprobs=1 is rejected.
     req_lp0 = make_basic_request(
@@ -1389,14 +1570,15 @@ def test_cap04_beam_domain_and_cap06_beam_logprobs_and_beam_width_array() -> Non
         output=pb.request_pb2.OutputOptions(logprobs=0),
     )
     assert validate_request(req_lp0, caps) is None
-    req_lp1 = make_basic_request(
-        sampling=pb.request_pb2.SamplingParams(beam_width=4),
-        output=pb.request_pb2.OutputOptions(logprobs=1),
+    _assert_rejected(
+        make_basic_request(
+            sampling=pb.request_pb2.SamplingParams(beam_width=4),
+            output=pb.request_pb2.OutputOptions(logprobs=1),
+        ),
+        caps,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        expected_field="output.logprobs",
     )
-    err_lp1 = validate_request(req_lp1, caps)
-    assert err_lp1 is not None
-    assert err_lp1.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
-    assert err_lp1.field == "output.logprobs"
 
     # Non-beam engine retains logprobs.max_top_k == 100 and supports top_p_decay.
     caps_no_beam = build_capabilities(FakeLLM(max_beam_width=1))
@@ -1451,17 +1633,18 @@ def test_cap07_cap09_and_speculative_decoding_capabilities() -> None:
         )
     )
     assert validate_request(req_bw_ok, caps_one_pen) is None
-    req_bw_long = make_basic_request(
-        stop=pb.request_pb2.StopParams(
-            end_id=2,
-            max_tokens=8,
-            bad_sequences=[pb.common_pb2.TokenSeq(tokens=[5] * 17)],
-        )
+    _assert_rejected(
+        make_basic_request(
+            stop=pb.request_pb2.StopParams(
+                end_id=2,
+                max_tokens=8,
+                bad_sequences=[pb.common_pb2.TokenSeq(tokens=[5] * 17)],
+            )
+        ),
+        caps_one_pen,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        expected_field="stop.bad_sequences",
     )
-    err_bw = validate_request(req_bw_long, caps_one_pen)
-    assert err_bw is not None
-    assert err_bw.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
-    assert err_bw.field == "stop.bad_sequences"
 
     # NGRAM drafter maps to TWO_MODEL and disables top_p_decay/top_p_min/top_p_reset_ids.
     llm_ngram = FakeLLM()
@@ -1624,14 +1807,9 @@ def test_cap18_trace_otlp_endpoint_and_cap19_admin_pairing() -> None:
     assert caps_disabled.admin.truncate_kv is False
 
 
-def test_vocab_bounds_and_multimodal_none_preprocessed_and_tensor_ref_checks() -> None:
-    """Validate token ID vocab bounds, MM NONE stray fields, PREPROCESSED invariants, and TensorRef meta."""
-    llm = FakeLLM(vocab_size=100, is_encoder_decoder=True, modalities=("image",))
-    caps = build_capabilities(llm)
-    limits = build_session_limits(capabilities=caps)
-
-    # Out-of-vocab token IDs rejected across encoder_input_tokens, end_id, pad_id, sequences, bad_sequences.
-    for kw, expected_field in (
+@pytest.mark.parametrize(
+    ("req_kw", "expected_field"),
+    [
         ({"encoder_input_tokens": [100]}, "encoder_input_tokens"),
         ({"end_id": 100}, "stop.end_id"),
         ({"stop": pb.request_pb2.StopParams(end_id=2, pad_id=100)}, "stop.pad_id"),
@@ -1651,11 +1829,33 @@ def test_vocab_bounds_and_multimodal_none_preprocessed_and_tensor_ref_checks() -
             },
             "stop.bad_sequences",
         ),
-    ):
-        err = validate_request(make_basic_request(**kw), caps, limits)
-        assert err is not None, f"expected vocab rejection on {expected_field}"
-        assert err.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
-        assert err.field == expected_field
+    ],
+    ids=["encoder_input_tokens", "end_id", "pad_id", "stop_sequences", "bad_sequences"],
+)
+def test_vocab_bounds_rejects_out_of_range_token_ids(
+    req_kw: dict[str, object],
+    expected_field: str,
+) -> None:
+    """Out-of-vocab token IDs are rejected across encoder inputs and stop/bad word fields."""
+    caps = build_capabilities(
+        FakeLLM(vocab_size=100, is_encoder_decoder=True, modalities=("image",))
+    )
+    limits = build_session_limits(capabilities=caps)
+    _assert_rejected(
+        make_basic_request(**req_kw),
+        caps,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        expected_field=expected_field,
+        limits=limits,
+        msg=f"expected vocab rejection on {expected_field}",
+    )
+
+
+def test_multimodal_none_preprocessed_and_tensor_ref_checks() -> None:
+    """Validate MM NONE stray fields, PREPROCESSED invariants, and TensorRef metadata checks."""
+    llm = FakeLLM(vocab_size=100, is_encoder_decoder=True, modalities=("image",))
+    caps = build_capabilities(llm)
+    limits = build_session_limits(capabilities=caps)
 
     # Stray MM fields under MULTIMODAL_MODE_NONE rejected.
     req_none_stray = make_basic_request(
@@ -1669,32 +1869,34 @@ def test_vocab_bounds_and_multimodal_none_preprocessed_and_tensor_ref_checks() -
             ],
         )
     )
-    err_none = validate_request(req_none_stray, caps, limits)
-    assert err_none is not None
-    assert err_none.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
-    assert err_none.field == "mm"
+    _assert_rejected(
+        req_none_stray,
+        caps,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        expected_field="mm",
+        limits=limits,
+    )
 
     # PREPROCESSED: mismatched run_positions / run_lengths rejected.
-    req_runs = make_basic_request(
-        mm=pb.request_pb2.MultimodalInput(
-            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
-            items=[
-                pb.request_pb2.MultimodalItem(
-                    hash=b"\x01" * 32,
-                    run_positions=[0, 5],
-                    run_lengths=[4],
-                )
-            ],
-        )
+    req_runs = _make_preprocessed_request(
+        items=[
+            pb.request_pb2.MultimodalItem(
+                hash=b"\x01" * 32,
+                run_positions=[0, 5],
+                run_lengths=[4],
+            )
+        ]
     )
-    err_runs = validate_request(req_runs, caps, limits)
-    assert err_runs is not None
-    assert err_runs.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
-    assert err_runs.field == "mm.items"
+    _assert_rejected(
+        req_runs,
+        caps,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        expected_field="mm.items",
+        limits=limits,
+    )
 
     # PREPROCESSED: ModelInputSpec dtype & rank enforcement, plus TensorRef byte-length & BlobStore meta checks.
-    caps_strict = pb.capabilities_pb2.Capabilities()
-    caps_strict.CopyFrom(caps)
+    caps_strict = _copy_caps(caps)
     caps_strict.mm.max_items = 2
     caps_strict.mm.model_input_names.append(
         pb.capabilities_pb2.ModelInputSpec(
@@ -1706,75 +1908,68 @@ def test_vocab_bounds_and_multimodal_none_preprocessed_and_tensor_ref_checks() -
     )
 
     # Exceeding cap_mm.max_items rejected.
-    req_too_many = make_basic_request(
-        mm=pb.request_pb2.MultimodalInput(
-            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
-            items=[
-                pb.request_pb2.MultimodalItem(hash=bytes([i]) * 32, position=i, length=1)
-                for i in range(3)
-            ],
-        )
+    req_too_many = _make_preprocessed_request(
+        items=[
+            pb.request_pb2.MultimodalItem(hash=bytes([i]) * 32, position=i, length=1)
+            for i in range(3)
+        ]
     )
-    err_many = validate_request(req_too_many, caps_strict, limits)
-    assert err_many is not None
-    assert err_many.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
-    assert err_many.field == "mm.items"
+    _assert_rejected(
+        req_too_many,
+        caps_strict,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        expected_field="mm.items",
+        limits=limits,
+    )
 
     # Wrong dtype or rank against ModelInputSpec rejected with UNSUPPORTED.
-    req_bad_dtype = make_basic_request(
-        mm=pb.request_pb2.MultimodalInput(
-            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+    _assert_rejected(
+        _make_preprocessed_request(
             model_inputs=[
-                pb.request_pb2.ModelInput(
-                    path="image.pv",
-                    tensor=pb.common_pb2.TensorRef(
-                        dtype=pb.common_pb2.DTYPE_I32,
-                        shape=[1, 2],
-                        inline_bytes=b"\x00" * 8,
-                    ),
+                _make_tensor_model_input(
+                    "image.pv",
+                    dtype=pb.common_pb2.DTYPE_I32,
+                    shape=[1, 2],
+                    inline_bytes=b"\x00" * 8,
                 )
-            ],
-        )
+            ]
+        ),
+        caps_strict,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        limits=limits,
     )
-    err_dt = validate_request(req_bad_dtype, caps_strict, limits)
-    assert err_dt is not None and err_dt.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
-
-    req_bad_rank = make_basic_request(
-        mm=pb.request_pb2.MultimodalInput(
-            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+    _assert_rejected(
+        _make_preprocessed_request(
             model_inputs=[
-                pb.request_pb2.ModelInput(
-                    path="image.pv",
-                    tensor=pb.common_pb2.TensorRef(
-                        dtype=pb.common_pb2.DTYPE_F32,
-                        shape=[2],
-                        inline_bytes=b"\x00" * 8,
-                    ),
+                _make_tensor_model_input(
+                    "image.pv",
+                    dtype=pb.common_pb2.DTYPE_F32,
+                    shape=[2],
+                    inline_bytes=b"\x00" * 8,
                 )
-            ],
-        )
+            ]
+        ),
+        caps_strict,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        limits=limits,
     )
-    err_rk = validate_request(req_bad_rank, caps_strict, limits)
-    assert err_rk is not None and err_rk.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
 
     # Inline bytes size mismatch against shape*itemsize rejected.
-    req_bad_len = make_basic_request(
-        mm=pb.request_pb2.MultimodalInput(
-            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+    _assert_rejected(
+        _make_preprocessed_request(
             model_inputs=[
-                pb.request_pb2.ModelInput(
-                    path="image.pv",
-                    tensor=pb.common_pb2.TensorRef(
-                        dtype=pb.common_pb2.DTYPE_F32,
-                        shape=[1, 2],
-                        inline_bytes=b"\x00" * 4,
-                    ),
+                _make_tensor_model_input(
+                    "image.pv",
+                    dtype=pb.common_pb2.DTYPE_F32,
+                    shape=[1, 2],
+                    inline_bytes=b"\x00" * 4,
                 )
-            ],
-        )
+            ]
+        ),
+        caps_strict,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        limits=limits,
     )
-    err_len = validate_request(req_bad_len, caps_strict, limits)
-    assert err_len is not None and err_len.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
 
     # BlobStore metadata-only lookup (get_blob_meta) validates size & digest without calling get_bytes.
     store = BlobStore()
@@ -1793,20 +1988,15 @@ def test_vocab_bounds_and_multimodal_none_preprocessed_and_tensor_ref_checks() -
             raise AssertionError("validate_request must use get_blob_meta, not get_bytes")
 
     meta_store = _MetaOnlyStore(store)
-    req_blob_ok = make_basic_request(
-        mm=pb.request_pb2.MultimodalInput(
-            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
-            model_inputs=[
-                pb.request_pb2.ModelInput(
-                    path="image.pv",
-                    tensor=pb.common_pb2.TensorRef(
-                        dtype=pb.common_pb2.DTYPE_F32,
-                        shape=[1, 2],
-                        blob=good_blob,
-                    ),
-                )
-            ],
-        )
+    req_blob_ok = _make_preprocessed_request(
+        model_inputs=[
+            _make_tensor_model_input(
+                "image.pv",
+                dtype=pb.common_pb2.DTYPE_F32,
+                shape=[1, 2],
+                blob=good_blob,
+            )
+        ]
     )
     assert (
         validate_request(req_blob_ok, caps_strict, limits, blob_store=meta_store, session_id=11)
@@ -1818,64 +2008,48 @@ def test_vocab_bounds_and_multimodal_none_preprocessed_and_tensor_ref_checks() -
     bad_digest_blob = pb.common_pb2.BlobLocation()
     bad_digest_blob.CopyFrom(good_blob)
     bad_digest_blob.digest = b"\xff" * 32
-    req_bad_digest = make_basic_request(
-        mm=pb.request_pb2.MultimodalInput(
-            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
-            model_inputs=[
-                pb.request_pb2.ModelInput(
-                    path="image.pv",
-                    tensor=pb.common_pb2.TensorRef(
-                        dtype=pb.common_pb2.DTYPE_F32,
-                        shape=[1, 2],
-                        blob=bad_digest_blob,
-                    ),
-                )
-            ],
-        )
-    )
-    err_dig = validate_request(
-        req_bad_digest, caps_strict, limits, blob_store=meta_store, session_id=11
-    )
-    assert err_dig is not None and err_dig.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
-
-
-def test_request_mapper_r1_fixes_disagg_kv_hints_logits_proc_cuda_ipc_and_outputs(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Regression coverage for C5 R1 fixes: UsageInfo ctx_usage, handoff max_tokens/mRoPE, kv_hints, etc."""
-    llm = FakeLLM(disagg_backend="nixl", max_seq_len=64, modalities=("image",))
-    caps = CapabilitiesBuilder(
-        llm,
-        enable_cuda_ipc=True,
-        additional_outputs=[
-            pb.capabilities_pb2.AdditionalOutputSpec(
-                name="h1",
-                axis=pb.capabilities_pb2.ADDITIONAL_OUTPUT_AXIS_CONTEXT,
+    req_bad_digest = _make_preprocessed_request(
+        model_inputs=[
+            _make_tensor_model_input(
+                "image.pv",
                 dtype=pb.common_pb2.DTYPE_F32,
-            ),
-            pb.capabilities_pb2.AdditionalOutputSpec(
-                name="h2",
-                axis=pb.capabilities_pb2.ADDITIONAL_OUTPUT_AXIS_GENERATION,
-                dtype=pb.common_pb2.DTYPE_F32,
-            ),
-        ],
-    ).build()
+                shape=[1, 2],
+                blob=bad_digest_blob,
+            )
+        ]
+    )
+    _assert_rejected(
+        req_bad_digest,
+        caps_strict,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        limits=limits,
+        blob_store=meta_store,
+        session_id=11,
+    )
 
-    # 1) Unknown KvTransferMode rejected by both validate_request and map_request.
+
+def test_unknown_kv_transfer_mode_rejected_in_validation_and_mapping() -> None:
+    """Unknown KvTransferMode enum values are rejected by both validate_request and map_request."""
+    caps = _build_disagg_mapper_caps()
     req_bad_tmode = make_basic_request(
         kv=pb.request_pb2.KvParams(
             retention=pb.request_pb2.KvRetention(decode_priority=50, transfer_mode=99)
         )
     )
-    err_tm = validate_request(req_bad_tmode, caps)
-    assert err_tm is not None
-    assert err_tm.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
-    assert err_tm.field == "kv.retention.transfer_mode"
+    _assert_rejected(
+        req_bad_tmode,
+        caps,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        expected_field="kv.retention.transfer_mode",
+    )
     with pytest.raises(ValueError, match="transfer_mode"):
         map_request(req_bad_tmode, caps)
 
-    # 2) Disagg ctx_usage emits canonical UsageInfo schema; handoff.effective_max_tokens honored & validated;
-    #    handoff.multimodal mRoPE fields map to mrope_position_ids_handle / mrope_position_deltas_handle.
+
+def test_disagg_handoff_ctx_usage_mrope_engine_state_and_effective_max_tokens() -> None:
+    """Disagg mapping emits UsageInfo ctx_usage, honors mRoPE/engine_state, and enforces max_tokens."""
+    caps = _build_disagg_mapper_caps()
+
     mrope_ids = pb.common_pb2.InlineTensor(
         dtype=pb.common_pb2.DTYPE_I32,
         shape=[3, 4],
@@ -1897,15 +2071,12 @@ def test_request_mapper_r1_fixes_disagg_kv_hints_logits_proc_cuda_ipc_and_output
             mrope_position_deltas=mrope_deltas,
         ),
     )
-    req_gen = make_basic_request(
-        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+    req_gen = _make_gen_only_request(
+        kv_ho,
+        request_id=777,
+        prefill_usage=pb.common_pb2.PrefillUsage(prompt_tokens=4, cached_tokens=2),
         prompt_tokens=[10, 20, 30, 40],
         max_tokens=30,
-        disagg=pb.request_pb2.DisaggParams(
-            request_id=777,
-            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=kv_ho.SerializeToString()),
-            prefill_usage=pb.common_pb2.PrefillUsage(prompt_tokens=4, cached_tokens=2),
-        ),
     )
     assert validate_request(req_gen, caps) is None
     mapped_gen = map_request(req_gen, caps)
@@ -1929,24 +2100,22 @@ def test_request_mapper_r1_fixes_disagg_kv_hints_logits_proc_cuda_ipc_and_output
     kv_ho_eng = pb.disagg_pb2.KvHandoff()
     kv_ho_eng.CopyFrom(kv_ho)
     kv_ho_eng.engine_state = b"opaque-eng-state"
-    req_gen_eng = make_basic_request(
-        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+    req_gen_eng = _make_gen_only_request(
+        kv_ho_eng,
+        request_id=777,
+        prefill_usage=pb.common_pb2.PrefillUsage(prompt_tokens=4, cached_tokens=2),
         prompt_tokens=[10, 20, 30, 40],
         max_tokens=30,
-        disagg=pb.request_pb2.DisaggParams(
-            request_id=777,
-            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=kv_ho_eng.SerializeToString()),
-            prefill_usage=pb.common_pb2.PrefillUsage(prompt_tokens=4, cached_tokens=2),
-        ),
     )
     assert caps.disagg.uses_engine_state is False
-    err_eng = validate_request(req_gen_eng, caps)
-    assert err_eng is not None
-    assert err_eng.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG
-    assert err_eng.field == "disagg.handoff"
+    _assert_rejected(
+        req_gen_eng,
+        caps,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+        expected_field="disagg.handoff",
+    )
 
-    caps_eng_state = pb.capabilities_pb2.Capabilities()
-    caps_eng_state.CopyFrom(caps)
+    caps_eng_state = _copy_caps(caps)
     caps_eng_state.disagg.uses_engine_state = True
     assert validate_request(req_gen_eng, caps_eng_state) is None
     mapped_gen_eng = map_request(req_gen_eng, caps_eng_state)
@@ -1961,18 +2130,17 @@ def test_request_mapper_r1_fixes_disagg_kv_hints_logits_proc_cuda_ipc_and_output
         ctx_endpoint="127.0.0.1:9000",
         effective_max_tokens=pb.disagg_pb2.EffectiveMaxTokens(value=61, clamped=False),
     )
-    req_gen_big = make_basic_request(
-        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+    req_gen_big = _make_gen_only_request(
+        kv_ho_big,
+        request_id=778,
         prompt_tokens=[10, 20, 30, 40],
-        disagg=pb.request_pb2.DisaggParams(
-            request_id=778,
-            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=kv_ho_big.SerializeToString()),
-        ),
     )
-    err_peer = validate_request(req_gen_big, caps)
-    assert err_peer is not None
-    assert err_peer.code == pb.common_pb2.ERROR_CODE_PEER_INCOMPATIBLE
-    assert err_peer.field == "stop.max_tokens"
+    _assert_rejected(
+        req_gen_big,
+        caps,
+        pb.common_pb2.ERROR_CODE_PEER_INCOMPATIBLE,
+        expected_field="stop.max_tokens",
+    )
     with pytest.raises(ValueError, match="effective_max_tokens"):
         map_request(req_gen_big, caps)
 
@@ -1982,19 +2150,16 @@ def test_request_mapper_r1_fixes_disagg_kv_hints_logits_proc_cuda_ipc_and_output
         ctx_endpoint="127.0.0.1:9000",
         multimodal=pb.disagg_pb2.MultimodalHandoff(mrope_position_ids=mrope_ids),
     )
-    req_partial_mrope = make_basic_request(
-        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
-        disagg=pb.request_pb2.DisaggParams(
-            request_id=779,
-            handoff=pb.disagg_pb2.SignedHandoff(
-                handoff_bytes=kv_ho_partial_mrope.SerializeToString()
-            ),
-        ),
-    )
+    req_partial_mrope = _make_gen_only_request(kv_ho_partial_mrope, request_id=779)
     with pytest.raises(ValueError, match="mrope_position_ids"):
         map_request(req_partial_mrope, caps)
 
-    # 3) kv.hints extra_fields cannot clobber typed protobuf fields; malformed JSON raises ValueError.
+
+def test_kv_hints_extra_fields_precedence_admission_and_malformed_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """kv.hints extra_fields cannot clobber typed fields, honors None admission, and rejects bad JSON."""
+    caps = _build_disagg_mapper_caps()
     req_hints = make_basic_request(
         kv=pb.request_pb2.KvParams(
             hints=pb.request_pb2.KvHints(
@@ -2028,12 +2193,7 @@ def test_request_mapper_r1_fixes_disagg_kv_hints_logits_proc_cuda_ipc_and_output
         )
     )
     mapped_hints = map_request(req_hints, caps)
-    assert mapped_hints.kv_hints is not None
-    hints_dict: dict[str, object] = (
-        mapped_hints.kv_hints
-        if isinstance(mapped_hints.kv_hints, dict)
-        else mapped_hints.kv_hints.model_dump()  # type: ignore[union-attr]
-    )
+    hints_dict = _kv_hints_as_dict(mapped_hints.kv_hints)
     assert hints_dict["protocol_version"] == "0.1"
     assert hints_dict["message_id"] == "real-msg-id"
     assert hints_dict["custom_top"] == 123
@@ -2045,9 +2205,10 @@ def test_request_mapper_r1_fixes_disagg_kv_hints_logits_proc_cuda_ipc_and_output
     assert actions_list[0]["custom_act"] is True
 
     # When admit_kv_hints rejects an envelope by returning None, map_request honors None.
-    kv_hints_pkg = types.ModuleType("tensorrt_llm.kv_hints")
-    kv_hints_proto = types.ModuleType("tensorrt_llm.kv_hints.protocol")
-    kv_hints_proto.admit_kv_hints = lambda _env: None  # type: ignore[attr-defined]
+    kv_hints_pkg = _make_stub_module("tensorrt_llm.kv_hints")
+    kv_hints_proto = _make_stub_module(
+        "tensorrt_llm.kv_hints.protocol", admit_kv_hints=lambda _env: None
+    )
     monkeypatch.setitem(sys.modules, "tensorrt_llm.kv_hints", kv_hints_pkg)
     monkeypatch.setitem(sys.modules, "tensorrt_llm.kv_hints.protocol", kv_hints_proto)
     assert map_request(req_hints, caps).kv_hints is None
@@ -2066,8 +2227,10 @@ def test_request_mapper_r1_fixes_disagg_kv_hints_logits_proc_cuda_ipc_and_output
     with pytest.raises(ValueError, match="kv.hints.extra_fields"):
         map_request(req_bad_hints_json, caps)
 
-    # 4) logits_processors: unregistered name raises ValueError; callable does NOT set batched flag;
-    #    "default" sets apply_batched_logits_processor=True.
+
+def test_logits_processors_registry_lookup_and_batched_flag() -> None:
+    """Unregistered logits processors raise ValueError; callable keeps batched=False; 'default' enables it."""
+    caps = _build_disagg_mapper_caps()
     req_lp_missing = make_basic_request(logits_processors=["custom_bias"])
     with pytest.raises(ValueError, match="logits_processor_registry"):
         map_request(req_lp_missing, caps)
@@ -2087,9 +2250,14 @@ def test_request_mapper_r1_fixes_disagg_kv_hints_logits_proc_cuda_ipc_and_output
     mapped_batched = map_request(req_lp_default, caps)
     assert mapped_batched.sampling_params.apply_batched_logits_processor is True
 
-    # 5) CUDA IPC zero-copy short-circuits before BlobStore.resolve_tensor_ref_bytes.
+
+def test_cuda_ipc_tensor_ref_short_circuits_before_blob_store_resolve(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CUDA IPC zero-copy tensor resolution short-circuits before BlobStore.resolve_tensor_ref_bytes."""
     import tensorrt_llm.executor.grpc.request_mapper as rm_mod
 
+    caps = _build_disagg_mapper_caps()
     sentinel_gpu_tensor = object()
     ipc_calls: list[int] = []
 
@@ -2106,22 +2274,13 @@ def test_request_mapper_r1_fixes_disagg_kv_hints_logits_proc_cuda_ipc_and_output
 
     monkeypatch.setattr(rm_mod, "_open_cuda_ipc_ref", _fake_open_cuda_ipc)
     ipc_store = _NoResolveBlobStore(enable_cuda_ipc=True)
-    req_ipc = make_basic_request(
-        mm=pb.request_pb2.MultimodalInput(
-            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
-            model_inputs=[
-                pb.request_pb2.ModelInput(
-                    path="image.pixel_values",
-                    tensor=pb.common_pb2.TensorRef(
-                        dtype=pb.common_pb2.DTYPE_F32,
-                        shape=[2],
-                        cuda_ipc=pb.common_pb2.CudaIpcLocation(
-                            mem_handle=b"\x01" * 64, offset=0, size=8
-                        ),
-                    ),
-                )
-            ],
-        )
+    req_ipc = _make_preprocessed_request(
+        model_inputs=[
+            _make_tensor_model_input(
+                "image.pixel_values",
+                cuda_ipc=pb.common_pb2.CudaIpcLocation(mem_handle=b"\x01" * 64, offset=0, size=8),
+            )
+        ]
     )
     assert validate_request(req_ipc, caps) is None
     mapped_ipc = map_request(req_ipc, caps, blob_store=ipc_store)
@@ -2129,7 +2288,10 @@ def test_request_mapper_r1_fixes_disagg_kv_hints_logits_proc_cuda_ipc_and_output
     assert mapped_ipc.multimodal_input.model_inputs["image.pixel_values"] is sentinel_gpu_tensor
     assert len(ipc_calls) == 1
 
-    # 6) additional_outputs deduplicated preserving order; logprobs==0 sets simple_format flags.
+
+def test_additional_outputs_deduplication_and_zero_logprobs_simple_format() -> None:
+    """additional_outputs are deduplicated preserving order and logprobs==0 sets simple_format flags."""
+    caps = _build_disagg_mapper_caps()
     req_dedup = make_basic_request(
         output=pb.request_pb2.OutputOptions(
             logprobs=0,
@@ -2197,23 +2359,31 @@ def test_cap19_sleep_config_none_hides_sleep_wakeup_and_memory_status() -> None:
 
 def test_auto_decoding_config_disables_one_model_edit_pass() -> None:
     """AutoDecodingConfig (spec_dec_mode.name=='AUTO' with is_sa()==False) disables edit pass."""
+
+    def _make_spec_cfg(
+        name: str, *, use_one_engine: bool, max_draft_len: int | None
+    ) -> types.SimpleNamespace:
+        return types.SimpleNamespace(
+            spec_dec_mode=types.SimpleNamespace(
+                name=name,
+                is_none=lambda: False,
+                is_save_hidden_states=lambda: False,
+                use_one_engine=lambda: use_one_engine,
+                has_spec_drafter=lambda: False,
+                is_sa=lambda: False,
+            ),
+            max_draft_len=max_draft_len,
+            enable_penalty=True,
+            advanced_sampling_mode=types.SimpleNamespace(
+                skips_top_k=False,
+                skips_top_p=False,
+                is_fused=True,
+            ),
+        )
+
     llm_auto = FakeLLM()
-    llm_auto.args.speculative_config = types.SimpleNamespace(
-        spec_dec_mode=types.SimpleNamespace(
-            name="AUTO",
-            is_none=lambda: False,
-            is_save_hidden_states=lambda: False,
-            use_one_engine=lambda: False,
-            has_spec_drafter=lambda: False,
-            is_sa=lambda: False,
-        ),
-        max_draft_len=None,
-        enable_penalty=True,
-        advanced_sampling_mode=types.SimpleNamespace(
-            skips_top_k=False,
-            skips_top_p=False,
-            is_fused=True,
-        ),
+    llm_auto.args.speculative_config = _make_spec_cfg(
+        "AUTO", use_one_engine=False, max_draft_len=None
     )
     caps_auto = build_capabilities(llm_auto)
     assert caps_auto.spec.mode == pb.capabilities_pb2.SPECULATIVE_MODE_ONE_MODEL
@@ -2228,23 +2398,7 @@ def test_auto_decoding_config_disables_one_model_edit_pass() -> None:
 
     # Non-AUTO/non-SA one-model spec with is_sa()==False and enable_penalty=True still supports edit pass.
     llm_mtp = FakeLLM()
-    llm_mtp.args.speculative_config = types.SimpleNamespace(
-        spec_dec_mode=types.SimpleNamespace(
-            name="MTP",
-            is_none=lambda: False,
-            is_save_hidden_states=lambda: False,
-            use_one_engine=lambda: True,
-            has_spec_drafter=lambda: False,
-            is_sa=lambda: False,
-        ),
-        max_draft_len=3,
-        enable_penalty=True,
-        advanced_sampling_mode=types.SimpleNamespace(
-            skips_top_k=False,
-            skips_top_p=False,
-            is_fused=True,
-        ),
-    )
+    llm_mtp.args.speculative_config = _make_spec_cfg("MTP", use_one_engine=True, max_draft_len=3)
     caps_mtp = build_capabilities(llm_mtp)
     assert caps_mtp.sampling.repetition_penalty.kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_RANGE
     assert caps_mtp.sampling.logit_bias.supported is True
@@ -2328,19 +2482,15 @@ def test_disagg_gen_only_expanded_prompt_capacity_and_min_max_tokens() -> None:
         expanded_prompt_tokens=pb.common_pb2.TokenSeq(tokens=[1] * 16),
         effective_max_tokens=pb.disagg_pb2.EffectiveMaxTokens(value=1, clamped=False),
     )
-    req_too_long = make_basic_request(
-        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
-        prompt_tokens=[1, 2],
-        max_tokens=4,
-        disagg=pb.request_pb2.DisaggParams(
-            request_id=801,
-            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=ho_too_long.SerializeToString()),
-        ),
+    req_too_long = _make_gen_only_request(
+        ho_too_long, request_id=801, prompt_tokens=[1, 2], max_tokens=4
     )
-    err_long = validate_request(req_too_long, caps)
-    assert err_long is not None
-    assert err_long.code == pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG
-    assert err_long.field == "disagg.handoff"
+    _assert_rejected(
+        req_too_long,
+        caps,
+        pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG,
+        expected_field="disagg.handoff",
+    )
     with pytest.raises(ValueError, match="max_seq_len"):
         map_request(req_too_long, caps)
 
@@ -2350,18 +2500,12 @@ def test_disagg_gen_only_expanded_prompt_capacity_and_min_max_tokens() -> None:
         ctx_endpoint="127.0.0.1:9000",
         expanded_prompt_tokens=pb.common_pb2.TokenSeq(tokens=[1, 100]),
     )
-    req_bad_tok = make_basic_request(
-        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
-        prompt_tokens=[1, 2],
-        disagg=pb.request_pb2.DisaggParams(
-            request_id=802,
-            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=ho_bad_tok.SerializeToString()),
-        ),
+    _assert_rejected(
+        _make_gen_only_request(ho_bad_tok, request_id=802, prompt_tokens=[1, 2]),
+        caps,
+        pb.common_pb2.ERROR_CODE_HANDOFF_INVALID,
+        expected_field="disagg.handoff",
     )
-    err_tok = validate_request(req_bad_tok, caps)
-    assert err_tok is not None
-    assert err_tok.code == pb.common_pb2.ERROR_CODE_HANDOFF_INVALID
-    assert err_tok.field == "disagg.handoff"
 
     # 3) PHASE_GENERATION_ONLY with max_num_tokens < expanded_prompt_tokens < max_seq_len and
     # chunked_prefill=False is accepted (matching BaseLLM._check_arguments: decode workers do not
@@ -2371,14 +2515,7 @@ def test_disagg_gen_only_expanded_prompt_capacity_and_min_max_tokens() -> None:
         ctx_endpoint="127.0.0.1:9000",
         expanded_prompt_tokens=pb.common_pb2.TokenSeq(tokens=[1] * 11),
     )
-    req_over_num = make_basic_request(
-        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
-        prompt_tokens=[1, 2],
-        disagg=pb.request_pb2.DisaggParams(
-            request_id=803,
-            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=ho_over_num.SerializeToString()),
-        ),
-    )
+    req_over_num = _make_gen_only_request(ho_over_num, request_id=803, prompt_tokens=[1, 2])
     assert validate_request(req_over_num, caps) is None
     mapped_over_num = map_request(req_over_num, caps)
     assert len(mapped_over_num.prompt_tokens) == 11
@@ -2387,15 +2524,16 @@ def test_disagg_gen_only_expanded_prompt_capacity_and_min_max_tokens() -> None:
         (pb.common_pb2.PHASE_AGGREGATED, None),
         (pb.common_pb2.PHASE_CONTEXT_ONLY, pb.request_pb2.DisaggParams(request_id=806)),
     ):
-        req_prefill_over = make_basic_request(
-            phase=prefill_phase,
-            prompt_tokens=[1] * 11,
-            disagg=disagg_param,
+        _assert_rejected(
+            make_basic_request(
+                phase=prefill_phase,
+                prompt_tokens=[1] * 11,
+                disagg=disagg_param,
+            ),
+            caps,
+            pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG,
+            expected_field="prompt_tokens",
         )
-        err_prefill_num = validate_request(req_prefill_over, caps)
-        assert err_prefill_num is not None
-        assert err_prefill_num.code == pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG
-        assert err_prefill_num.field == "prompt_tokens"
 
     # 4) Valid expanded_prompt_tokens replaces prompt_tokens and honors min(ho_max, req_max).
     ho_valid = pb.disagg_pb2.KvHandoff(
@@ -2404,14 +2542,8 @@ def test_disagg_gen_only_expanded_prompt_capacity_and_min_max_tokens() -> None:
         expanded_prompt_tokens=pb.common_pb2.TokenSeq(tokens=[10, 20, 30, 40, 50, 60]),
         effective_max_tokens=pb.disagg_pb2.EffectiveMaxTokens(value=8, clamped=True),
     )
-    req_smaller_stop = make_basic_request(
-        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
-        prompt_tokens=[1, 2],
-        max_tokens=3,
-        disagg=pb.request_pb2.DisaggParams(
-            request_id=804,
-            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=ho_valid.SerializeToString()),
-        ),
+    req_smaller_stop = _make_gen_only_request(
+        ho_valid, request_id=804, prompt_tokens=[1, 2], max_tokens=3
     )
     assert validate_request(req_smaller_stop, caps) is None
     mapped_smaller = map_request(req_smaller_stop, caps)
@@ -2421,14 +2553,8 @@ def test_disagg_gen_only_expanded_prompt_capacity_and_min_max_tokens() -> None:
     assert mapped_smaller.sampling_params.max_tokens == 3
 
     # Larger stop.max_tokens keeps handoff.effective_max_tokens and its clamped flag.
-    req_larger_stop = make_basic_request(
-        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
-        prompt_tokens=[1, 2],
-        max_tokens=10,
-        disagg=pb.request_pb2.DisaggParams(
-            request_id=804,
-            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=ho_valid.SerializeToString()),
-        ),
+    req_larger_stop = _make_gen_only_request(
+        ho_valid, request_id=804, prompt_tokens=[1, 2], max_tokens=10
     )
     assert validate_request(req_larger_stop, caps) is None
     mapped_larger = map_request(req_larger_stop, caps)
@@ -2444,19 +2570,15 @@ def test_disagg_gen_only_expanded_prompt_capacity_and_min_max_tokens() -> None:
         expanded_prompt_tokens=pb.common_pb2.TokenSeq(tokens=[10, 20, 30, 40, 50, 60]),
         effective_max_tokens=pb.disagg_pb2.EffectiveMaxTokens(value=11, clamped=False),
     )
-    req_exceeds = make_basic_request(
-        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
-        prompt_tokens=[1, 2],
-        max_tokens=2,
-        disagg=pb.request_pb2.DisaggParams(
-            request_id=805,
-            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=ho_exceeds.SerializeToString()),
-        ),
+    req_exceeds = _make_gen_only_request(
+        ho_exceeds, request_id=805, prompt_tokens=[1, 2], max_tokens=2
     )
-    err_peer = validate_request(req_exceeds, caps)
-    assert err_peer is not None
-    assert err_peer.code == pb.common_pb2.ERROR_CODE_PEER_INCOMPATIBLE
-    assert err_peer.field == "stop.max_tokens"
+    _assert_rejected(
+        req_exceeds,
+        caps,
+        pb.common_pb2.ERROR_CODE_PEER_INCOMPATIBLE,
+        expected_field="stop.max_tokens",
+    )
     with pytest.raises(ValueError, match="effective_max_tokens"):
         map_request(req_exceeds, caps)
 
@@ -2476,16 +2598,13 @@ def test_disagg_gen_only_expanded_prompt_capacity_and_min_max_tokens() -> None:
         capabilities=caps, overrides={"max_inline_tensor_bytes": 0}
     )
     spy_store = _QuotaSpyStore(limit_bytes=2000)
-    req_quota = make_basic_request(
-        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+    req_quota = _make_gen_only_request(
+        ho_valid,
+        request_id=804,
         prompt_tokens=[1, 2],
         max_tokens=3,
         output=pb.request_pb2.OutputOptions(
             tensors=pb.request_pb2.TensorOutputRequest(generation_logits=True),
-        ),
-        disagg=pb.request_pb2.DisaggParams(
-            request_id=804,
-            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=ho_valid.SerializeToString()),
         ),
     )
     assert validate_request(req_quota, caps, limits_zero_inline, blob_store=spy_store) is None
@@ -2499,29 +2618,20 @@ def test_disagg_gen_only_expanded_prompt_capacity_and_min_max_tokens() -> None:
 
 def test_kv_handoff_cap15_gates_unknown_fields_and_inline_tensors() -> None:
     """KvHandoff rejects unknown fields, unsupported CAP-15 gates, and malformed InlineTensors."""
-    llm = FakeLLM(disagg_backend="nixl", modalities=("image",))
-    caps = build_capabilities(llm)
-
-    def _gen_req(handoff_bytes: bytes, *, req_id: int = 900) -> object:
-        return make_basic_request(
-            phase=pb.common_pb2.PHASE_GENERATION_ONLY,
-            disagg=pb.request_pb2.DisaggParams(
-                request_id=req_id,
-                handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=handoff_bytes),
-            ),
-        )
+    caps = build_capabilities(FakeLLM(disagg_backend="nixl", modalities=("image",)))
 
     # 1) Unknown protobuf field inside KvHandoff -> UNSUPPORTED.
     # Tag 999 varint = ((999 << 3) | 0) = 7992 -> b"\xb8\x3e\x01".
     base_ho = pb.disagg_pb2.KvHandoff(disagg_request_id=900, ctx_endpoint="127.0.0.1:9000")
-    err_unk = validate_request(_gen_req(base_ho.SerializeToString() + b"\xb8\x3e\x01"), caps)
-    assert err_unk is not None
-    assert err_unk.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
-    assert err_unk.field == "disagg.handoff"
+    _assert_rejected(
+        _make_gen_only_request(base_ho.SerializeToString() + b"\xb8\x3e\x01"),
+        caps,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        expected_field="disagg.handoff",
+    )
 
     # 2) handoff.schedule_style not in CAP-15 schedule_styles -> UNSUPPORTED.
-    caps_ctx_only_style = pb.capabilities_pb2.Capabilities()
-    caps_ctx_only_style.CopyFrom(caps)
+    caps_ctx_only_style = _copy_caps(caps)
     del caps_ctx_only_style.disagg.schedule_styles[:]
     caps_ctx_only_style.disagg.schedule_styles.append(pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST)
     ho_gen_first = pb.disagg_pb2.KvHandoff(
@@ -2529,12 +2639,12 @@ def test_kv_handoff_cap15_gates_unknown_fields_and_inline_tensors() -> None:
         ctx_endpoint="127.0.0.1:9000",
         schedule_style=pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST,
     )
-    err_style = validate_request(
-        _gen_req(ho_gen_first.SerializeToString(), req_id=901), caps_ctx_only_style
+    _assert_rejected(
+        _make_gen_only_request(ho_gen_first, request_id=901),
+        caps_ctx_only_style,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        expected_field="disagg.handoff",
     )
-    assert err_style is not None
-    assert err_style.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
-    assert err_style.field == "disagg.handoff"
 
     # 3) handoff.first_gen_logits gated by CAP-15 first_gen_logits and validated as InlineTensor.
     good_logits = pb.common_pb2.InlineTensor(
@@ -2557,17 +2667,16 @@ def test_kv_handoff_cap15_gates_unknown_fields_and_inline_tensors() -> None:
         ctx_endpoint="127.0.0.1:9000",
         first_gen_logits=[good_logits],
     )
-    assert validate_request(_gen_req(ho_logits.SerializeToString(), req_id=902), caps) is None
+    assert validate_request(_make_gen_only_request(ho_logits, request_id=902), caps) is None
 
-    caps_no_fgl = pb.capabilities_pb2.Capabilities()
-    caps_no_fgl.CopyFrom(caps)
+    caps_no_fgl = _copy_caps(caps)
     caps_no_fgl.disagg.first_gen_logits = False
-    err_fgl_gate = validate_request(
-        _gen_req(ho_logits.SerializeToString(), req_id=902), caps_no_fgl
+    _assert_rejected(
+        _make_gen_only_request(ho_logits, request_id=902),
+        caps_no_fgl,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+        expected_field="disagg.handoff",
     )
-    assert err_fgl_gate is not None
-    assert err_fgl_gate.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG
-    assert err_fgl_gate.field == "disagg.handoff"
 
     for bad_t in (bad_logits_len, bad_logits_dtype):
         ho_bad_fgl = pb.disagg_pb2.KvHandoff(
@@ -2575,10 +2684,12 @@ def test_kv_handoff_cap15_gates_unknown_fields_and_inline_tensors() -> None:
             ctx_endpoint="127.0.0.1:9000",
             first_gen_logits=[bad_t],
         )
-        err_fgl_t = validate_request(_gen_req(ho_bad_fgl.SerializeToString(), req_id=903), caps)
-        assert err_fgl_t is not None
-        assert err_fgl_t.code == pb.common_pb2.ERROR_CODE_HANDOFF_INVALID
-        assert err_fgl_t.field == "disagg.handoff"
+        _assert_rejected(
+            _make_gen_only_request(ho_bad_fgl, request_id=903),
+            caps,
+            pb.common_pb2.ERROR_CODE_HANDOFF_INVALID,
+            expected_field="disagg.handoff",
+        )
 
     # 4) handoff.multimodal gated by CAP-15 multimodal_pd and validates mRoPE InlineTensors.
     mrope_ok = pb.common_pb2.InlineTensor(
@@ -2601,15 +2712,16 @@ def test_kv_handoff_cap15_gates_unknown_fields_and_inline_tensors() -> None:
             mrope_position_deltas=mrope_ok,
         ),
     )
-    assert validate_request(_gen_req(ho_mm_ok.SerializeToString(), req_id=904), caps) is None
+    assert validate_request(_make_gen_only_request(ho_mm_ok, request_id=904), caps) is None
 
-    caps_no_mmpd = pb.capabilities_pb2.Capabilities()
-    caps_no_mmpd.CopyFrom(caps)
+    caps_no_mmpd = _copy_caps(caps)
     caps_no_mmpd.disagg.multimodal_pd = False
-    err_mmpd = validate_request(_gen_req(ho_mm_ok.SerializeToString(), req_id=904), caps_no_mmpd)
-    assert err_mmpd is not None
-    assert err_mmpd.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG
-    assert err_mmpd.field == "disagg.handoff"
+    _assert_rejected(
+        _make_gen_only_request(ho_mm_ok, request_id=904),
+        caps_no_mmpd,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+        expected_field="disagg.handoff",
+    )
 
     ho_mm_bad_mrope = pb.disagg_pb2.KvHandoff(
         disagg_request_id=905,
@@ -2621,161 +2733,184 @@ def test_kv_handoff_cap15_gates_unknown_fields_and_inline_tensors() -> None:
             mrope_position_deltas=mrope_bad,
         ),
     )
-    err_mrope = validate_request(_gen_req(ho_mm_bad_mrope.SerializeToString(), req_id=905), caps)
-    assert err_mrope is not None
-    assert err_mrope.code == pb.common_pb2.ERROR_CODE_HANDOFF_INVALID
-    assert err_mrope.field == "disagg.handoff"
-
-
-def test_preprocessed_mm_items_and_item_metadata_pre_admission_validation() -> None:
-    """PREPROCESSED validates mm.items and mm.item_metadata invariants pre-admission."""
-    llm = FakeLLM(modalities=("image", "video"))
-    caps = build_capabilities(llm)
-
-    # 1) mm.items invariant rejections.
-    bad_items = [
-        # length <= 0
-        pb.request_pb2.MultimodalItem(hash=b"\x01" * 32, position=0, length=0),
-        # position + length > INT32_MAX
-        pb.request_pb2.MultimodalItem(hash=b"\x01" * 32, position=0x7FFFFFFF, length=1),
-        # run_lengths entry <= 0
-        pb.request_pb2.MultimodalItem(
-            hash=b"\x01" * 32,
-            position=0,
-            length=4,
-            run_positions=[0, 2],
-            run_lengths=[4, 0],
-        ),
-        # overlapping / unordered runs
-        pb.request_pb2.MultimodalItem(
-            hash=b"\x01" * 32,
-            position=0,
-            length=4,
-            run_positions=[4, 2],
-            run_lengths=[2, 2],
-        ),
-        # run_lengths sum != length
-        pb.request_pb2.MultimodalItem(
-            hash=b"\x01" * 32,
-            position=0,
-            length=5,
-            run_positions=[0, 3],
-            run_lengths=[2, 2],
-        ),
-    ]
-    for bad_it in bad_items:
-        req = make_basic_request(
-            mm=pb.request_pb2.MultimodalInput(
-                mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
-                items=[bad_it],
-            )
-        )
-        err = validate_request(req, caps)
-        assert err is not None
-        assert err.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
-        assert err.field == "mm.items"
-
-    # Valid segmented item passes.
-    req_good_item = make_basic_request(
-        mm=pb.request_pb2.MultimodalInput(
-            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
-            items=[
-                pb.request_pb2.MultimodalItem(
-                    hash=b"\x01" * 32,
-                    position=0,
-                    length=4,
-                    run_positions=[0, 5],
-                    run_lengths=[2, 2],
-                )
-            ],
-        )
+    _assert_rejected(
+        _make_gen_only_request(ho_mm_bad_mrope, request_id=905),
+        caps,
+        pb.common_pb2.ERROR_CODE_HANDOFF_INVALID,
+        expected_field="disagg.handoff",
     )
-    assert validate_request(req_good_item, caps) is None
 
-    # 2) mm.item_metadata invariant rejections.
-    bad_metas = [
-        # empty modality
-        pb.request_pb2.MultimodalItemMetadata(
-            item_refs=[pb.request_pb2.MultimodalItemRef(modality="", index=0)],
-        ),
-        # non-contiguous indices for a modality
-        pb.request_pb2.MultimodalItemMetadata(
-            item_refs=[
-                pb.request_pb2.MultimodalItemRef(modality="image", index=0),
-                pb.request_pb2.MultimodalItemRef(modality="image", index=2),
-            ],
-        ),
-        # encoder_token_lengths length mismatch
-        pb.request_pb2.MultimodalItemMetadata(
-            item_refs=[pb.request_pb2.MultimodalItemRef(modality="image", index=0)],
-            encoder_token_lengths=pb.common_pb2.U32List(values=[4, 4]),
-        ),
-        # encoder_token_lengths entry < 1
-        pb.request_pb2.MultimodalItemMetadata(
-            item_refs=[pb.request_pb2.MultimodalItemRef(modality="image", index=0)],
-            encoder_token_lengths=pb.common_pb2.U32List(values=[0]),
-        ),
-        # output_embedding_lengths length mismatch
-        pb.request_pb2.MultimodalItemMetadata(
-            item_refs=[pb.request_pb2.MultimodalItemRef(modality="image", index=0)],
-            output_embedding_lengths=pb.common_pb2.U32List(values=[4, 4]),
-        ),
-        # partition with empty field
-        pb.request_pb2.MultimodalItemMetadata(
-            item_refs=[pb.request_pb2.MultimodalItemRef(modality="image", index=0)],
-            partitions=[pb.request_pb2.MultimodalPartition(modality="image", field="")],
-        ),
-        # partition referencing absent modality
-        pb.request_pb2.MultimodalItemMetadata(
-            item_refs=[pb.request_pb2.MultimodalItemRef(modality="image", index=0)],
-            partitions=[
-                pb.request_pb2.MultimodalPartition(modality="video", field="video.pixel_values")
-            ],
-        ),
-        # partition item_lengths count mismatch
-        pb.request_pb2.MultimodalItemMetadata(
-            item_refs=[pb.request_pb2.MultimodalItemRef(modality="image", index=0)],
-            partitions=[
-                pb.request_pb2.MultimodalPartition(
-                    modality="image",
-                    field="image.pixel_values",
-                    item_lengths=[2, 2],
-                )
-            ],
-        ),
-    ]
-    for bad_md in bad_metas:
-        req = make_basic_request(
-            mm=pb.request_pb2.MultimodalInput(
-                mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
-                item_metadata=bad_md,
-            )
-        )
-        err = validate_request(req, caps)
-        assert err is not None
-        assert err.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
-        assert err.field == "mm.item_metadata"
 
-    # Valid complete item_metadata passes.
-    req_good_md = make_basic_request(
-        mm=pb.request_pb2.MultimodalInput(
-            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
-            item_metadata=pb.request_pb2.MultimodalItemMetadata(
+@pytest.mark.parametrize(
+    "bad_item",
+    [
+        pytest.param(
+            pb.request_pb2.MultimodalItem(hash=b"\x01" * 32, position=0, length=0),
+            id="length_zero",
+        ),
+        pytest.param(
+            pb.request_pb2.MultimodalItem(hash=b"\x01" * 32, position=0x7FFFFFFF, length=1),
+            id="position_plus_length_overflow",
+        ),
+        pytest.param(
+            pb.request_pb2.MultimodalItem(
+                hash=b"\x01" * 32,
+                position=0,
+                length=4,
+                run_positions=[0, 2],
+                run_lengths=[4, 0],
+            ),
+            id="non_positive_run_length",
+        ),
+        pytest.param(
+            pb.request_pb2.MultimodalItem(
+                hash=b"\x01" * 32,
+                position=0,
+                length=4,
+                run_positions=[4, 2],
+                run_lengths=[2, 2],
+            ),
+            id="unordered_or_overlapping_runs",
+        ),
+        pytest.param(
+            pb.request_pb2.MultimodalItem(
+                hash=b"\x01" * 32,
+                position=0,
+                length=5,
+                run_positions=[0, 3],
+                run_lengths=[2, 2],
+            ),
+            id="run_length_sum_mismatch",
+        ),
+    ],
+)
+def test_preprocessed_mm_items_invalid_invariants_rejected(bad_item: ProtoMessage) -> None:
+    """PREPROCESSED rejects mm.items violating length, overflow, or segmented run invariants."""
+    caps = build_capabilities(FakeLLM(modalities=("image", "video")))
+    _assert_rejected(
+        _make_preprocessed_request(items=[bad_item]),
+        caps,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        expected_field="mm.items",
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_metadata",
+    [
+        pytest.param(
+            pb.request_pb2.MultimodalItemMetadata(
+                item_refs=[pb.request_pb2.MultimodalItemRef(modality="", index=0)],
+            ),
+            id="empty_modality",
+        ),
+        pytest.param(
+            pb.request_pb2.MultimodalItemMetadata(
                 item_refs=[
                     pb.request_pb2.MultimodalItemRef(modality="image", index=0),
-                    pb.request_pb2.MultimodalItemRef(modality="image", index=1),
+                    pb.request_pb2.MultimodalItemRef(modality="image", index=2),
                 ],
-                encoder_token_lengths=pb.common_pb2.U32List(values=[16, 16]),
-                output_embedding_lengths=pb.common_pb2.U32List(values=[8, 8]),
+            ),
+            id="non_contiguous_indices",
+        ),
+        pytest.param(
+            pb.request_pb2.MultimodalItemMetadata(
+                item_refs=[pb.request_pb2.MultimodalItemRef(modality="image", index=0)],
+                encoder_token_lengths=pb.common_pb2.U32List(values=[4, 4]),
+            ),
+            id="encoder_token_lengths_count_mismatch",
+        ),
+        pytest.param(
+            pb.request_pb2.MultimodalItemMetadata(
+                item_refs=[pb.request_pb2.MultimodalItemRef(modality="image", index=0)],
+                encoder_token_lengths=pb.common_pb2.U32List(values=[0]),
+            ),
+            id="encoder_token_length_zero",
+        ),
+        pytest.param(
+            pb.request_pb2.MultimodalItemMetadata(
+                item_refs=[pb.request_pb2.MultimodalItemRef(modality="image", index=0)],
+                output_embedding_lengths=pb.common_pb2.U32List(values=[4, 4]),
+            ),
+            id="output_embedding_lengths_count_mismatch",
+        ),
+        pytest.param(
+            pb.request_pb2.MultimodalItemMetadata(
+                item_refs=[pb.request_pb2.MultimodalItemRef(modality="image", index=0)],
+                partitions=[pb.request_pb2.MultimodalPartition(modality="image", field="")],
+            ),
+            id="partition_empty_field",
+        ),
+        pytest.param(
+            pb.request_pb2.MultimodalItemMetadata(
+                item_refs=[pb.request_pb2.MultimodalItemRef(modality="image", index=0)],
+                partitions=[
+                    pb.request_pb2.MultimodalPartition(modality="video", field="video.pixel_values")
+                ],
+            ),
+            id="partition_absent_modality",
+        ),
+        pytest.param(
+            pb.request_pb2.MultimodalItemMetadata(
+                item_refs=[pb.request_pb2.MultimodalItemRef(modality="image", index=0)],
                 partitions=[
                     pb.request_pb2.MultimodalPartition(
                         modality="image",
                         field="image.pixel_values",
-                        item_axis=0,
-                        item_lengths=[1, 1],
+                        item_lengths=[2, 2],
                     )
                 ],
             ),
+            id="partition_item_lengths_count_mismatch",
+        ),
+    ],
+)
+def test_preprocessed_item_metadata_invalid_invariants_rejected(
+    bad_metadata: ProtoMessage,
+) -> None:
+    """PREPROCESSED rejects mm.item_metadata violating ref, token-length, or partition invariants."""
+    caps = build_capabilities(FakeLLM(modalities=("image", "video")))
+    _assert_rejected(
+        _make_preprocessed_request(item_metadata=bad_metadata),
+        caps,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        expected_field="mm.item_metadata",
+    )
+
+
+def test_preprocessed_mm_items_and_item_metadata_valid_cases_accepted() -> None:
+    """PREPROCESSED accepts valid segmented mm.items and complete mm.item_metadata."""
+    caps = build_capabilities(FakeLLM(modalities=("image", "video")))
+
+    req_good_item = _make_preprocessed_request(
+        items=[
+            pb.request_pb2.MultimodalItem(
+                hash=b"\x01" * 32,
+                position=0,
+                length=4,
+                run_positions=[0, 5],
+                run_lengths=[2, 2],
+            )
+        ]
+    )
+    assert validate_request(req_good_item, caps) is None
+
+    req_good_md = _make_preprocessed_request(
+        item_metadata=pb.request_pb2.MultimodalItemMetadata(
+            item_refs=[
+                pb.request_pb2.MultimodalItemRef(modality="image", index=0),
+                pb.request_pb2.MultimodalItemRef(modality="image", index=1),
+            ],
+            encoder_token_lengths=pb.common_pb2.U32List(values=[16, 16]),
+            output_embedding_lengths=pb.common_pb2.U32List(values=[8, 8]),
+            partitions=[
+                pb.request_pb2.MultimodalPartition(
+                    modality="image",
+                    field="image.pixel_values",
+                    item_axis=0,
+                    item_lengths=[1, 1],
+                )
+            ],
         )
     )
     assert validate_request(req_good_md, caps) is None
@@ -2783,8 +2918,7 @@ def test_preprocessed_mm_items_and_item_metadata_pre_admission_validation() -> N
 
 def test_disagg_first_gen_logprobs_simple_format_and_topk_ranks() -> None:
     """GEN_ONLY decodes first_gen_logprobs as scalar floats in simple_format and ranked dicts otherwise."""
-    llm = FakeLLM(disagg_backend="nixl", max_seq_len=64)
-    caps = build_capabilities(llm)
+    caps = build_capabilities(FakeLLM(disagg_backend="nixl", max_seq_len=64))
 
     ho = pb.disagg_pb2.KvHandoff(
         disagg_request_id=950,
@@ -2806,13 +2940,10 @@ def test_disagg_first_gen_logprobs_simple_format_and_topk_ranks() -> None:
     ho_bytes = ho.SerializeToString()
 
     # 1) logprobs=0 + logprob_rank=False (non-beam) -> simple_format unwrapped scalar float.
-    req_simple = make_basic_request(
-        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+    req_simple = _make_gen_only_request(
+        ho_bytes,
+        request_id=950,
         output=pb.request_pb2.OutputOptions(logprobs=0, logprob_rank=False),
-        disagg=pb.request_pb2.DisaggParams(
-            request_id=950,
-            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=ho_bytes),
-        ),
     )
     assert validate_request(req_simple, caps) is None
     mapped_simple = map_request(req_simple, caps)
@@ -2821,13 +2952,10 @@ def test_disagg_first_gen_logprobs_simple_format_and_topk_ranks() -> None:
     assert isinstance(mapped_simple.disaggregated_params.first_gen_log_probs[0], float)
 
     # 2) logprobs=2 + logprob_rank=True -> dict with sampled token first and 1-based positional ranks.
-    req_ranked = make_basic_request(
-        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+    req_ranked = _make_gen_only_request(
+        ho_bytes,
+        request_id=950,
         output=pb.request_pb2.OutputOptions(logprobs=2, logprob_rank=True),
-        disagg=pb.request_pb2.DisaggParams(
-            request_id=950,
-            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=ho_bytes),
-        ),
     )
     assert validate_request(req_ranked, caps) is None
     mapped_ranked = map_request(req_ranked, caps)
@@ -2838,11 +2966,6 @@ def test_disagg_first_gen_logprobs_simple_format_and_topk_ranks() -> None:
     assert isinstance(beam0, dict)
     assert list(beam0.keys()) == [42, 7, 9]
 
-    def _lp_rank(val: object) -> tuple[float, int | None]:
-        if isinstance(val, dict):
-            return float(val["logprob"]), val["rank"]
-        return float(getattr(val, "logprob")), getattr(val, "rank")
-
     lp_42, rk_42 = _lp_rank(beam0[42])
     lp_7, rk_7 = _lp_rank(beam0[7])
     lp_9, rk_9 = _lp_rank(beam0[9])
@@ -2851,13 +2974,10 @@ def test_disagg_first_gen_logprobs_simple_format_and_topk_ranks() -> None:
     assert lp_9 == pytest.approx(-0.80) and rk_9 == 3
 
     # 3) logprobs=2 + logprob_rank=False -> keeps rank=None on sampled and top-k entries.
-    req_unranked_topk = make_basic_request(
-        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+    req_unranked_topk = _make_gen_only_request(
+        ho_bytes,
+        request_id=950,
         output=pb.request_pb2.OutputOptions(logprobs=2, logprob_rank=False),
-        disagg=pb.request_pb2.DisaggParams(
-            request_id=950,
-            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=ho_bytes),
-        ),
     )
     assert validate_request(req_unranked_topk, caps) is None
     mapped_unranked_topk = map_request(req_unranked_topk, caps)
@@ -2876,11 +2996,6 @@ def test_disagg_first_gen_logprobs_unranked_single_entry_and_output_builder_roun
     """Unranked single-entry handoff keeps rank=None and omits synthetic 1-entry topk."""
     from tensorrt_llm.executor.grpc._output_builder import build_signed_handoff
     from tensorrt_llm.executor.grpc.request_mapper import _decode_first_gen_logprobs
-
-    def _lp_rank(val: object) -> tuple[float, int | None]:
-        if isinstance(val, dict):
-            return float(val["logprob"]), val["rank"]
-        return float(getattr(val, "logprob")), getattr(val, "rank")
 
     # (a) _output_builder must not emit synthetic 1-entry topk for unranked sampled-only dict,
     # and decode must not fabricate rank=1 (even if a single-entry topk arrives over the wire).
@@ -2906,14 +3021,11 @@ def test_disagg_first_gen_logprobs_unranked_single_entry_and_output_builder_roun
 
     # Decoding beam-search handoff with rank=0 (empty or synthetic 1-entry topk) keeps rank=None.
     caps_beam = build_capabilities(FakeLLM(disagg_backend="nixl", max_seq_len=64, max_beam_width=2))
-    req_beam = make_basic_request(
-        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+    req_beam = _make_gen_only_request(
+        signed_unranked,
+        request_id=951,
         sampling=pb.request_pb2.SamplingParams(beam_width=2),
         output=pb.request_pb2.OutputOptions(logprobs=0, logprob_rank=True),
-        disagg=pb.request_pb2.DisaggParams(
-            request_id=951,
-            handoff=signed_unranked,
-        ),
     )
     assert validate_request(req_beam, caps_beam) is None
     mapped_beam = map_request(req_beam, caps_beam)
@@ -2999,13 +3111,15 @@ def test_prompt_tail_request_trim_blocker_blocks_pretokenized_bad_word_ids(
     real_sp_cls = _import_real_sampling_params(monkeypatch)
     # Import prompt_tail cleanly even on CPU runners without compiled bindings.
     if "tensorrt_llm.disaggregated_params" not in sys.modules:
-        disagg_mod = types.ModuleType("tensorrt_llm.disaggregated_params")
 
         class _DisaggScheduleStyle(enum.IntEnum):
             CONTEXT_FIRST = 0
             GENERATION_FIRST = 1
 
-        disagg_mod.DisaggScheduleStyle = _DisaggScheduleStyle  # type: ignore[attr-defined]
+        disagg_mod = _make_stub_module(
+            "tensorrt_llm.disaggregated_params",
+            DisaggScheduleStyle=_DisaggScheduleStyle,
+        )
         monkeypatch.setitem(sys.modules, "tensorrt_llm.disaggregated_params", disagg_mod)
     if "tensorrt_llm.executor" not in sys.modules:
         repo_root = Path(__file__).resolve().parents[4]
@@ -3051,8 +3165,7 @@ def test_prompt_tail_request_trim_blocker_blocks_pretokenized_bad_word_ids(
 
 def test_streaming_beam_generation_logits_rejected() -> None:
     """streaming=True + beam_width > 1 + output.tensors.generation_logits is rejected."""
-    llm = FakeLLM(max_beam_width=2)
-    caps = build_capabilities(llm)
+    caps = build_capabilities(FakeLLM(max_beam_width=2))
 
     req_bad = make_basic_request(
         streaming=True,
@@ -3061,10 +3174,12 @@ def test_streaming_beam_generation_logits_rejected() -> None:
             tensors=pb.request_pb2.TensorOutputRequest(generation_logits=True),
         ),
     )
-    err = validate_request(req_bad, caps)
-    assert err is not None
-    assert err.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
-    assert err.field == "output.tensors.generation_logits"
+    _assert_rejected(
+        req_bad,
+        caps,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        expected_field="output.tensors.generation_logits",
+    )
 
     # Non-streaming beam generation_logits remains allowed.
     req_non_stream = make_basic_request(
@@ -3106,8 +3221,7 @@ def test_cap18_tracing_override_and_runtime_module_probe(
     )
 
     # Direct callers (tracing_enabled=None) still observe loaded llmapi.tracing.is_tracing_enabled().
-    stub_tracing = types.ModuleType("tensorrt_llm.llmapi.tracing")
-    stub_tracing.is_tracing_enabled = lambda: True  # type: ignore[attr-defined]
+    stub_tracing = _make_stub_module("tensorrt_llm.llmapi.tracing", is_tracing_enabled=lambda: True)
     monkeypatch.setitem(sys.modules, "tensorrt_llm.llmapi.tracing", stub_tracing)
     assert CapabilitiesBuilder(llm_without_endpoint).build().trace.engine_spans is True
 

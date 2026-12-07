@@ -12,7 +12,7 @@ synchronous ``grpc.Channel`` / ``grpc.Server`` and asynchronous ``grpc.aio.Chann
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Iterator
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Iterator, Sequence
 from typing import Literal, NoReturn
 
 import grpc
@@ -43,133 +43,116 @@ class RpcMethodSpec:
         return f"/{self.service_name}/{self.method_name}"
 
 
-SESSION_SERVICE_METHODS: dict[str, RpcMethodSpec] = {
-    "Stream": RpcMethodSpec(
-        service_name=SESSION_SERVICE_NAME,
-        method_name="Stream",
-        cardinality="stream_stream",
-        request_type=pb.session_pb2.ClientMessage,
-        response_type=pb.session_pb2.ServerMessage,
-    ),
-}
+def _build_service_methods(
+    service_name: str,
+    entries: Sequence[tuple[str, RpcCardinality, type[ProtoMessage], type[ProtoMessage]]],
+) -> dict[str, RpcMethodSpec]:
+    return {
+        method_name: RpcMethodSpec(
+            service_name=service_name,
+            method_name=method_name,
+            cardinality=cardinality,
+            request_type=request_type,
+            response_type=response_type,
+        )
+        for method_name, cardinality, request_type, response_type in entries
+    }
 
-CONTROL_SERVICE_METHODS: dict[str, RpcMethodSpec] = {
-    "GetInfo": RpcMethodSpec(
-        service_name=CONTROL_SERVICE_NAME,
-        method_name="GetInfo",
-        cardinality="unary_unary",
-        request_type=pb.control_pb2.GetInfoRequest,
-        response_type=pb.control_pb2.GetInfoResponse,
-    ),
-    "Health": RpcMethodSpec(
-        service_name=CONTROL_SERVICE_NAME,
-        method_name="Health",
-        cardinality="unary_unary",
-        request_type=pb.control_pb2.HealthRequest,
-        response_type=pb.control_pb2.HealthResponse,
-    ),
-    "GetLoad": RpcMethodSpec(
-        service_name=CONTROL_SERVICE_NAME,
-        method_name="GetLoad",
-        cardinality="unary_unary",
-        request_type=pb.control_pb2.GetLoadRequest,
-        response_type=pb.control_pb2.LoadInfo,
-    ),
-    "GetKvCapacity": RpcMethodSpec(
-        service_name=CONTROL_SERVICE_NAME,
-        method_name="GetKvCapacity",
-        cardinality="unary_unary",
-        request_type=pb.control_pb2.GetKvCapacityRequest,
-        response_type=pb.control_pb2.KvCapacityResponse,
-    ),
-    "GetIterationStats": RpcMethodSpec(
-        service_name=CONTROL_SERVICE_NAME,
-        method_name="GetIterationStats",
-        cardinality="unary_unary",
-        request_type=pb.control_pb2.GetIterationStatsRequest,
-        response_type=pb.control_pb2.GetIterationStatsResponse,
-    ),
-    "SubscribeKvEvents": RpcMethodSpec(
-        service_name=CONTROL_SERVICE_NAME,
-        method_name="SubscribeKvEvents",
-        cardinality="unary_stream",
-        request_type=pb.control_pb2.SubscribeKvEventsRequest,
-        response_type=pb.stats_pb2.KvEventBatch,
-    ),
-    "GetKvEvents": RpcMethodSpec(
-        service_name=CONTROL_SERVICE_NAME,
-        method_name="GetKvEvents",
-        cardinality="unary_unary",
-        request_type=pb.control_pb2.GetKvEventsRequest,
-        response_type=pb.stats_pb2.KvEventBatch,
-    ),
-    "ReleaseHandoffs": RpcMethodSpec(
-        service_name=CONTROL_SERVICE_NAME,
-        method_name="ReleaseHandoffs",
-        cardinality="unary_unary",
-        request_type=pb.control_pb2.ReleaseHandoffsRequest,
-        response_type=pb.control_pb2.ReleaseHandoffsResponse,
-    ),
-    "GetTransceiverState": RpcMethodSpec(
-        service_name=CONTROL_SERVICE_NAME,
-        method_name="GetTransceiverState",
-        cardinality="unary_unary",
-        request_type=pb.control_pb2.GetTransceiverStateRequest,
-        response_type=pb.control_pb2.GetTransceiverStateResponse,
-    ),
-    "LoraLoad": RpcMethodSpec(
-        service_name=CONTROL_SERVICE_NAME,
-        method_name="LoraLoad",
-        cardinality="unary_unary",
-        request_type=pb.control_pb2.LoraLoadRequest,
-        response_type=pb.control_pb2.LoraLoadResponse,
-    ),
-    "LoraUnload": RpcMethodSpec(
-        service_name=CONTROL_SERVICE_NAME,
-        method_name="LoraUnload",
-        cardinality="unary_unary",
-        request_type=pb.control_pb2.LoraUnloadRequest,
-        response_type=pb.control_pb2.LoraUnloadResponse,
-    ),
-    "LoraList": RpcMethodSpec(
-        service_name=CONTROL_SERVICE_NAME,
-        method_name="LoraList",
-        cardinality="unary_unary",
-        request_type=pb.control_pb2.LoraListRequest,
-        response_type=pb.control_pb2.LoraListResponse,
-    ),
-    "Admin": RpcMethodSpec(
-        service_name=CONTROL_SERVICE_NAME,
-        method_name="Admin",
-        cardinality="unary_unary",
-        request_type=pb.control_pb2.AdminRequest,
-        response_type=pb.control_pb2.AdminResponse,
-    ),
-}
 
-BLOB_SERVICE_METHODS: dict[str, RpcMethodSpec] = {
-    "FetchBlob": RpcMethodSpec(
-        service_name=BLOB_SERVICE_NAME,
-        method_name="FetchBlob",
-        cardinality="unary_stream",
-        request_type=pb.control_pb2.FetchBlobRequest,
-        response_type=pb.control_pb2.BlobChunk,
+SESSION_SERVICE_METHODS: dict[str, RpcMethodSpec] = _build_service_methods(
+    SESSION_SERVICE_NAME,
+    (
+        (
+            "Stream",
+            "stream_stream",
+            pb.session_pb2.ClientMessage,
+            pb.session_pb2.ServerMessage,
+        ),
     ),
-    "UploadBlob": RpcMethodSpec(
-        service_name=BLOB_SERVICE_NAME,
-        method_name="UploadBlob",
-        cardinality="stream_unary",
-        request_type=pb.control_pb2.UploadBlobRequest,
-        response_type=pb.control_pb2.UploadBlobResponse,
+)
+
+CONTROL_SERVICE_METHODS: dict[str, RpcMethodSpec] = _build_service_methods(
+    CONTROL_SERVICE_NAME,
+    (
+        ("GetInfo", "unary_unary", pb.control_pb2.GetInfoRequest, pb.control_pb2.GetInfoResponse),
+        ("Health", "unary_unary", pb.control_pb2.HealthRequest, pb.control_pb2.HealthResponse),
+        ("GetLoad", "unary_unary", pb.control_pb2.GetLoadRequest, pb.control_pb2.LoadInfo),
+        (
+            "GetKvCapacity",
+            "unary_unary",
+            pb.control_pb2.GetKvCapacityRequest,
+            pb.control_pb2.KvCapacityResponse,
+        ),
+        (
+            "GetIterationStats",
+            "unary_unary",
+            pb.control_pb2.GetIterationStatsRequest,
+            pb.control_pb2.GetIterationStatsResponse,
+        ),
+        (
+            "SubscribeKvEvents",
+            "unary_stream",
+            pb.control_pb2.SubscribeKvEventsRequest,
+            pb.stats_pb2.KvEventBatch,
+        ),
+        (
+            "GetKvEvents",
+            "unary_unary",
+            pb.control_pb2.GetKvEventsRequest,
+            pb.stats_pb2.KvEventBatch,
+        ),
+        (
+            "ReleaseHandoffs",
+            "unary_unary",
+            pb.control_pb2.ReleaseHandoffsRequest,
+            pb.control_pb2.ReleaseHandoffsResponse,
+        ),
+        (
+            "GetTransceiverState",
+            "unary_unary",
+            pb.control_pb2.GetTransceiverStateRequest,
+            pb.control_pb2.GetTransceiverStateResponse,
+        ),
+        (
+            "LoraLoad",
+            "unary_unary",
+            pb.control_pb2.LoraLoadRequest,
+            pb.control_pb2.LoraLoadResponse,
+        ),
+        (
+            "LoraUnload",
+            "unary_unary",
+            pb.control_pb2.LoraUnloadRequest,
+            pb.control_pb2.LoraUnloadResponse,
+        ),
+        (
+            "LoraList",
+            "unary_unary",
+            pb.control_pb2.LoraListRequest,
+            pb.control_pb2.LoraListResponse,
+        ),
+        ("Admin", "unary_unary", pb.control_pb2.AdminRequest, pb.control_pb2.AdminResponse),
     ),
-    "ReleaseBlobs": RpcMethodSpec(
-        service_name=BLOB_SERVICE_NAME,
-        method_name="ReleaseBlobs",
-        cardinality="unary_unary",
-        request_type=pb.control_pb2.ReleaseBlobsRequest,
-        response_type=pb.control_pb2.ReleaseBlobsResponse,
+)
+
+BLOB_SERVICE_METHODS: dict[str, RpcMethodSpec] = _build_service_methods(
+    BLOB_SERVICE_NAME,
+    (
+        ("FetchBlob", "unary_stream", pb.control_pb2.FetchBlobRequest, pb.control_pb2.BlobChunk),
+        (
+            "UploadBlob",
+            "stream_unary",
+            pb.control_pb2.UploadBlobRequest,
+            pb.control_pb2.UploadBlobResponse,
+        ),
+        (
+            "ReleaseBlobs",
+            "unary_unary",
+            pb.control_pb2.ReleaseBlobsRequest,
+            pb.control_pb2.ReleaseBlobsResponse,
+        ),
     ),
-}
+)
 
 SERVICE_METHODS: dict[str, dict[str, RpcMethodSpec]] = {
     SESSION_SERVICE_NAME: SESSION_SERVICE_METHODS,

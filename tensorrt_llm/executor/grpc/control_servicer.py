@@ -14,7 +14,7 @@ import os
 import threading
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Mapping
 
 import grpc
 from google.protobuf.message import Message as ProtoMessage
@@ -22,9 +22,15 @@ from google.protobuf.message import Message as ProtoMessage
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
 
-from .capabilities import _normalize_optional_dir, _validate_contained_directory
+from .capabilities import (
+    _build_rendezvous_tickets,
+    _normalize_optional_dir,
+    _resolve_lora_path,
+    _sleep_config_enabled,
+    _validate_contained_directory,
+)
 from .health import EngineHealthServicer
-from .session_servicer import SessionServiceServicer
+from .session_servicer import SessionServiceServicer, _parse_release_handoff_status
 
 logger = logging.getLogger(__name__)
 
@@ -135,18 +141,12 @@ class LoraRegistry:
             return [self._loaded[k] for k in sorted(self._loaded)]
 
     def check_path_conflict(self, adapter_id: int, path: str) -> str | None:
-        compare_path = path
-        if self._allowed_lora_dir is not None:
-            resolved_path, dir_err = _validate_contained_directory(
-                path,
-                self._allowed_lora_dir,
-                field_label="adapter.path",
-                config_label="allowed_lora_dir",
-            )
-            if dir_err is None and resolved_path is not None:
-                compare_path = resolved_path
-        elif path and "\x00" not in path:
-            compare_path = os.path.realpath(path)
+        resolved_path, dir_err = _resolve_lora_path(
+            path,
+            self._allowed_lora_dir,
+            field_label="adapter.path",
+        )
+        compare_path = resolved_path if (dir_err is None and resolved_path is not None) else path
         with self._lock:
             prev = self._bound_path.get(adapter_id)
             if prev is not None and prev != compare_path:
@@ -164,23 +164,14 @@ class LoraRegistry:
 
         Raises ``LoraConflictError`` when ``adapter_id`` was bound to a different path.
         """
-        if not path:
-            raise ValueError("adapter.path must be non-empty")
-        if "\x00" in path:
-            raise ValueError("adapter.path must not contain NUL bytes")
-        if self._allowed_lora_dir is not None:
-            resolved_path, dir_err = _validate_contained_directory(
-                path,
-                self._allowed_lora_dir,
-                field_label="adapter.path",
-                config_label="allowed_lora_dir",
-            )
-            if dir_err is not None:
-                raise ValueError(dir_err)
-            assert resolved_path is not None
-            path = resolved_path
-        else:
-            path = os.path.realpath(path)
+        resolved_path, dir_err = _resolve_lora_path(
+            path,
+            self._allowed_lora_dir,
+            field_label="adapter.path",
+        )
+        if dir_err is not None or resolved_path is None:
+            raise ValueError(dir_err or "invalid adapter.path")
+        path = resolved_path
         if fmt == pb.common_pb2.LORA_FORMAT_UNSPECIFIED:
             fmt = pb.common_pb2.LORA_FORMAT_HF
         if self._validate_path_exists and not os.path.exists(path):
@@ -810,22 +801,15 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                 executor = getattr(self._llm, "_executor", None)
                 getter = getattr(executor, "get_disaggregated_params", None)
                 dparams = await _maybe_call(getter) if callable(getter) else {}
-                raw_eps = dparams.get("ctx_info_endpoint") if isinstance(dparams, dict) else None
-                if isinstance(raw_eps, str):
-                    raw_eps = [raw_eps]
-                ctx_dp_rank = dparams.get("ctx_dp_rank") if isinstance(dparams, dict) else None
-                for ep_str in raw_eps or ():
-                    if ep_str:
-                        t_msg = caps.disagg.rendezvous.add(
-                            ctx_instance_id=caps.disagg.instance_id,
-                            transfer_backend=caps.disagg.transfer_backend,
-                            endpoint=str(ep_str),
-                        )
-                        if ctx_dp_rank is not None:
-                            t_msg.attention_dp_rank = int(ctx_dp_rank)
-                if caps.disagg.rendezvous:
+                tickets = _build_rendezvous_tickets(
+                    dparams,
+                    caps.disagg.instance_id,
+                    caps.disagg.transfer_backend,
+                )
+                if tickets:
+                    caps.disagg.rendezvous.extend(tickets)
                     del self._session.capabilities.disagg.rendezvous[:]
-                    self._session.capabilities.disagg.rendezvous.extend(caps.disagg.rendezvous)
+                    self._session.capabilities.disagg.rendezvous.extend(tickets)
             except Exception:
                 pass
         return caps
@@ -966,22 +950,22 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
     async def _execute_probe(self) -> ProtoMessage:
         handle = None
         try:
-            from .request_mapper import MappedSamplingParams
+            from .request_mapper import MappedSamplingParams, _try_make_native_sampling_params
 
             caps = self._session.capabilities
             max_beam_width = int(caps.beam.max_beam_width) if caps.HasField("beam") else 1
+            probe_kwargs: dict[str, object] = (
+                {
+                    "max_tokens": 1,
+                    "use_beam_search": True,
+                    "best_of": max_beam_width,
+                    "n": 1,
+                }
+                if max_beam_width > 1
+                else {"max_tokens": 1, "temperature": 0.0}
+            )
             try:
-                from tensorrt_llm.sampling_params import SamplingParams
-
-                if max_beam_width > 1:
-                    sp: object = SamplingParams(
-                        max_tokens=1,
-                        use_beam_search=True,
-                        best_of=max_beam_width,
-                        n=1,
-                    )
-                else:
-                    sp = SamplingParams(max_tokens=1, temperature=0.0)
+                sp = _try_make_native_sampling_params(**probe_kwargs)
             except Exception:
                 if max_beam_width > 1:
                     sp = MappedSamplingParams(
@@ -1008,9 +992,12 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                 if err:
                     raise RuntimeError(str(err))
             else:
+                if not isinstance(handle, AsyncIterable):
+                    raise RuntimeError("LLM.generate_async handle is not async-iterable")
+                async_handle = handle
 
                 async def _drain() -> None:
-                    async for res in handle:  # type: ignore[union-attr]
+                    async for res in async_handle:
                         if getattr(res, "error", None):
                             raise RuntimeError(str(res.error))
                         if getattr(res, "finished", False):
@@ -1033,7 +1020,7 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                 message=str(exc),
             )
 
-    # ---- CTL-03 GetLoad (with v1.1 P-2 sampled_at_unix_nanos) ----
+    # ---- CTL-03 GetLoad ----
 
     async def GetLoad(
         self, request: ProtoMessage, context: grpc.aio.ServicerContext
@@ -1149,28 +1136,8 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                     rk_msg.sampled_at_unix_nanos = rk_ts
 
         dc = self._session.disagg_counters
-        if self._session.capabilities.disagg.transfer_backend or (
-            dc.accepted_aggregated
-            or dc.accepted_context_only
-            or dc.accepted_generation_only
-            or dc.context_done_emitted
-        ):
-            load.disagg.CopyFrom(
-                pb.control_pb2.DisaggLoadInfo(
-                    accepted_aggregated=dc.accepted_aggregated,
-                    accepted_context_only=dc.accepted_context_only,
-                    accepted_generation_only=dc.accepted_generation_only,
-                    context_done_emitted=dc.context_done_emitted,
-                    active_handoffs=dc.active_handoffs,
-                    expired_handoffs=dc.expired_handoffs,
-                    released_handoffs=dc.released_handoffs,
-                    released_undelivered_handoffs=dc.released_undelivered_handoffs,
-                    pending_cancelled_handoffs=dc.pending_cancelled_handoffs,
-                    consumed_handoffs=dc.consumed_handoffs,
-                    failed_handoffs=dc.failed_handoffs,
-                    gen_watchdog_fired=dc.gen_watchdog_fired,
-                )
-            )
+        if self._session.capabilities.disagg.transfer_backend or dc.has_activity():
+            load.disagg.CopyFrom(dc.to_proto())
         return load
 
     # ---- CTL-04 GetKvCapacity ----
@@ -1245,6 +1212,55 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
 
     # ---- CTL-06 SubscribeKvEvents (server-streaming) ----
 
+    def _collect_kv_events_locked(
+        self,
+        cursor: int | None,
+        trunc_epoch_seen: int,
+        evicted_seen: int | None = None,
+        *,
+        max_count: int = 0,
+    ) -> tuple[list[ProtoMessage], bool, int | None, int, int | None]:
+        """Collect unseen KV events and compute truncation/cursor updates under ``_kv_events_cond``.
+
+        Returns ``(events, truncated, next_cursor, next_trunc_epoch_seen, next_evicted_seen)``.
+        """
+        ring_oldest = int(self._kv_events_ring[0].event_id) if self._kv_events_ring else None
+        evicted_through = self._kv_events_evicted_through_id
+        evicted_is_new = evicted_through is not None and (
+            evicted_seen is None or evicted_through > evicted_seen
+        )
+        if cursor is None:
+            unseen = list(self._kv_events_ring)
+            eviction_gap = evicted_is_new
+            explicit_trunc = self._kv_events_backend_trunc_epoch > trunc_epoch_seen
+        else:
+            unseen = [e for e in self._kv_events_ring if int(e.event_id) > cursor]
+            eviction_gap = (ring_oldest is not None and cursor + 1 < ring_oldest) or (
+                evicted_is_new and evicted_through is not None and evicted_through > cursor
+            )
+            explicit_trunc = self._kv_events_backend_trunc_epoch > trunc_epoch_seen and (
+                self._kv_events_backend_trunc_at_id is None
+                or self._kv_events_backend_trunc_at_id >= cursor
+            )
+        events = unseen[:max_count] if max_count > 0 else unseen
+        trunc = bool(eviction_gap or explicit_trunc)
+
+        next_cursor = cursor
+        if events:
+            next_cursor = int(events[-1].event_id)
+        elif self._kv_event_last_id is not None and (
+            cursor is None or self._kv_event_last_id > cursor
+        ):
+            next_cursor = self._kv_event_last_id
+
+        return (
+            events,
+            trunc,
+            next_cursor,
+            self._kv_events_backend_trunc_epoch,
+            evicted_through,
+        )
+
     async def SubscribeKvEvents(
         self, request: ProtoMessage, context: grpc.aio.ServicerContext
     ) -> AsyncIterator[ProtoMessage]:
@@ -1279,37 +1295,21 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
 
         while not context.cancelled():
             async with self._kv_events_cond:
-                ring_oldest = (
-                    int(self._kv_events_ring[0].event_id) if self._kv_events_ring else None
+                (
+                    pending,
+                    trunc,
+                    next_cursor,
+                    next_epoch_seen,
+                    next_evicted_seen,
+                ) = self._collect_kv_events_locked(
+                    last_sent_id,
+                    trunc_epoch_seen,
+                    evicted_seen,
                 )
-                evicted_through = self._kv_events_evicted_through_id
-                if last_sent_id is None:
-                    pending = list(self._kv_events_ring)
-                    eviction_gap = evicted_through is not None and (
-                        evicted_seen is None or evicted_through > evicted_seen
-                    )
-                    explicit_trunc = self._kv_events_backend_trunc_epoch > trunc_epoch_seen
-                else:
-                    pending = [e for e in self._kv_events_ring if int(e.event_id) > last_sent_id]
-                    eviction_gap = (ring_oldest is not None and last_sent_id + 1 < ring_oldest) or (
-                        evicted_through is not None
-                        and evicted_through > last_sent_id
-                        and (evicted_seen is None or evicted_through > evicted_seen)
-                    )
-                    explicit_trunc = self._kv_events_backend_trunc_epoch > trunc_epoch_seen and (
-                        self._kv_events_backend_trunc_at_id is None
-                        or self._kv_events_backend_trunc_at_id >= last_sent_id
-                    )
-                trunc = bool(eviction_gap or explicit_trunc)
                 if pending or trunc:
-                    if pending:
-                        last_sent_id = int(pending[-1].event_id)
-                    elif self._kv_event_last_id is not None and (
-                        last_sent_id is None or self._kv_event_last_id > last_sent_id
-                    ):
-                        last_sent_id = self._kv_event_last_id
-                    trunc_epoch_seen = self._kv_events_backend_trunc_epoch
-                    evicted_seen = evicted_through
+                    last_sent_id = next_cursor
+                    trunc_epoch_seen = next_epoch_seen
+                    evicted_seen = next_evicted_seen
                 else:
                     try:
                         async with asyncio.timeout(0.25):
@@ -1342,41 +1342,19 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         await self._poll_backend_kv_events()
         max_count = int(request.max_count)
         async with self._kv_events_cond:
-            ring_oldest = int(self._kv_events_ring[0].event_id) if self._kv_events_ring else None
-            evicted_through = self._kv_events_evicted_through_id
-            cursor = self._kv_events_pull_cursor
-            if cursor is None:
-                unseen = list(self._kv_events_ring)
-                eviction_gap = evicted_through is not None
-                explicit_trunc = (
-                    self._kv_events_backend_trunc_epoch > self._kv_events_pull_trunc_epoch_seen
-                )
-            else:
-                unseen = [e for e in self._kv_events_ring if int(e.event_id) > cursor]
-                eviction_gap = (ring_oldest is not None and cursor + 1 < ring_oldest) or (
-                    evicted_through is not None and evicted_through > cursor
-                )
-                explicit_trunc = (
-                    self._kv_events_backend_trunc_epoch > self._kv_events_pull_trunc_epoch_seen
-                    and (
-                        self._kv_events_backend_trunc_at_id is None
-                        or self._kv_events_backend_trunc_at_id >= cursor
-                    )
-                )
-            if max_count > 0:
-                events = unseen[:max_count]
-            else:
-                events = unseen
-            trunc = bool(eviction_gap or explicit_trunc)
-            if events:
-                self._kv_events_pull_cursor = int(events[-1].event_id)
-            elif self._kv_event_last_id is not None:
-                self._kv_events_pull_cursor = (
-                    max(cursor, self._kv_event_last_id)
-                    if cursor is not None
-                    else self._kv_event_last_id
-                )
-            self._kv_events_pull_trunc_epoch_seen = self._kv_events_backend_trunc_epoch
+            (
+                events,
+                trunc,
+                next_cursor,
+                next_epoch_seen,
+                _,
+            ) = self._collect_kv_events_locked(
+                self._kv_events_pull_cursor,
+                self._kv_events_pull_trunc_epoch_seen,
+                max_count=max_count,
+            )
+            self._kv_events_pull_cursor = next_cursor
+            self._kv_events_pull_trunc_epoch_seen = next_epoch_seen
         return pb.stats_pb2.KvEventBatch(events=events, truncated=trunc)
 
     @staticmethod
@@ -1471,21 +1449,10 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
 
         keys = [(it.ctx_instance_id, int(it.disagg_request_id)) for it in request.items]
         statuses = await _maybe_call(release_fn, keys)
+        status_items: Iterable[object] = statuses if isinstance(statuses, Iterable) else ()
         results = []
-        status_map = {
-            "released": pb.control_pb2.RELEASE_HANDOFF_STATUS_RELEASED,
-            "not_found": pb.control_pb2.RELEASE_HANDOFF_STATUS_NOT_FOUND,
-            "in_transfer": pb.control_pb2.RELEASE_HANDOFF_STATUS_IN_TRANSFER,
-            "pending_cancelled": pb.control_pb2.RELEASE_HANDOFF_STATUS_PENDING_CANCELLED,
-        }
-        for item, st in zip(request.items, statuses or ()):  # type: ignore[arg-type]
-            st_enum = (
-                int(st)
-                if isinstance(st, int)
-                else status_map.get(
-                    str(st).lower(), pb.control_pb2.RELEASE_HANDOFF_STATUS_NOT_FOUND
-                )
-            )
+        for item, st in zip(request.items, status_items):
+            st_enum = _parse_release_handoff_status(st)
             if st_enum == pb.control_pb2.RELEASE_HANDOFF_STATUS_RELEASED:
                 self._session.disagg_counters.released_handoffs += 1
             elif st_enum == pb.control_pb2.RELEASE_HANDOFF_STATUS_PENDING_CANCELLED:
@@ -1557,20 +1524,15 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "adapter.path is required")
             return pb.control_pb2.LoraLoadResponse()
 
-        lora_path = ad.path
-        effective_lora_dir = self._allowed_lora_dir or self._lora_registry.allowed_lora_dir
-        if effective_lora_dir is not None:
-            resolved_path, dir_err = _validate_contained_directory(
-                lora_path,
-                effective_lora_dir,
-                field_label="adapter.path",
-                config_label="allowed_lora_dir",
-            )
-            if dir_err is not None:
-                await context.abort(grpc.StatusCode.INVALID_ARGUMENT, dir_err)
-                return pb.control_pb2.LoraLoadResponse()
-            assert resolved_path is not None
-            lora_path = resolved_path
+        lora_path, dir_err = _resolve_lora_path(
+            ad.path,
+            self._allowed_lora_dir,
+            self._lora_registry,
+            field_label="adapter.path",
+        )
+        if dir_err is not None or lora_path is None:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, dir_err or "invalid adapter.path")
+            return pb.control_pb2.LoraLoadResponse()
 
         try:
             info, newly_added = self._lora_registry.load(
@@ -1629,6 +1591,128 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
 
     # ---- CTL-14 Admin (9 subcommands gated by CAP-19) ----
 
+    def _find_backend_method(
+        self,
+        name: str,
+        executor: object | None,
+    ) -> Callable[..., object] | None:
+        fn = getattr(self._llm, name, None)
+        if callable(fn):
+            return fn
+        fn = getattr(executor, name, None)
+        return fn if callable(fn) else None
+
+    def _find_collective_rpc(self, executor: object | None) -> Callable[..., object] | None:
+        for obj, attr in (
+            (self._llm, "collective_rpc"),
+            (self._llm, "_collective_rpc"),
+            (executor, "collective_rpc_async"),
+            (executor, "collective_rpc"),
+        ):
+            fn = getattr(obj, attr, None)
+            if callable(fn):
+                return fn
+        return None
+
+    @staticmethod
+    def _default_sleep_tags() -> list[str]:
+        try:
+            from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
+
+            return [
+                mem_type.value
+                for mem_type in ExecutorMemoryType
+                if mem_type
+                not in (
+                    ExecutorMemoryType.INIT_KV_CACHE,
+                    ExecutorMemoryType.INIT_EXTRA_RESOURCES,
+                )
+            ]
+        except Exception:
+            return list(_DEFAULT_RUNTIME_SLEEP_TAGS)
+
+    async def _default_wakeup_tags(self, executor: object | None) -> list[str]:
+        status_fn = self._find_backend_method("get_memory_status", executor)
+        if status_fn is not None:
+            try:
+                raw_status = await _maybe_call(status_fn)
+                raw_parked = (
+                    raw_status.get("parked_tags")
+                    if isinstance(raw_status, Mapping)
+                    else getattr(raw_status, "parked_tags", None)
+                )
+                if raw_parked:
+                    return [str(t) for t in raw_parked]
+            except Exception:
+                pass
+        return self._default_sleep_tags()
+
+    @staticmethod
+    def _convert_runtime_memory_status(raw: object) -> ProtoMessage:
+        if isinstance(raw, pb.control_pb2.RuntimeMemoryStatusInfo):
+            return raw
+        if isinstance(raw, Mapping):
+            st_raw = raw.get("state", "running")
+            raw_tags = raw.get("parked_tags")
+        else:
+            st_raw = getattr(raw, "state", "running")
+            raw_tags = getattr(raw, "parked_tags", None)
+        st_enum = (
+            int(st_raw)
+            if isinstance(st_raw, int)
+            else _MEMORY_STATE_STR_TO_ENUM.get(
+                str(st_raw).lower(), pb.control_pb2.RUNTIME_MEMORY_STATE_RUNNING
+            )
+        )
+        parked_tags = sorted(str(t) for t in (raw_tags or ()))
+        return pb.control_pb2.RuntimeMemoryStatusInfo(
+            state=st_enum,
+            parked_tags=parked_tags,
+        )
+
+    async def _dispatch_sleep_or_wakeup(
+        self,
+        *,
+        executor: object | None,
+        tags_list: list[str],
+        primary_method: str,
+        llm_method: str,
+        exec_async_method: str,
+        exec_sync_method: str,
+        unavailable_msg: str,
+        context: grpc.aio.ServicerContext,
+    ) -> ProtoMessage:
+        if not _sleep_config_enabled(getattr(self._llm, "args", None)):
+            await context.abort(grpc.StatusCode.UNIMPLEMENTED, unavailable_msg)
+            return pb.control_pb2.AdminResponse()
+
+        primary_fn = self._find_backend_method(primary_method, executor)
+        if primary_fn is not None:
+            await _maybe_call(primary_fn, tags_list or None)
+            return pb.control_pb2.AdminResponse(message="ok")
+
+        llm_fn = getattr(self._llm, llm_method, None)
+        if callable(llm_fn):
+            await _maybe_call(llm_fn, tags_list or None)
+            return pb.control_pb2.AdminResponse(message="ok")
+
+        exec_fn = getattr(executor, exec_async_method, None) or getattr(
+            executor, exec_sync_method, None
+        )
+        if callable(exec_fn):
+            # Low-level BaseWorker/RayExecutor sleep/wakeup require an iterable of tag strings
+            # and reject None.
+            default_tags = (
+                self._default_sleep_tags()
+                if llm_method == "sleep"
+                else await self._default_wakeup_tags(executor)
+            )
+            await _maybe_call(exec_fn, tags_list or default_tags)
+            return pb.control_pb2.AdminResponse(message="ok")
+
+        await context.abort(grpc.StatusCode.UNIMPLEMENTED, unavailable_msg)
+        return pb.control_pb2.AdminResponse()
+
     async def Admin(self, request: ProtoMessage, context: grpc.aio.ServicerContext) -> ProtoMessage:
         cmd_name = request.WhichOneof("command")
         if cmd_name is None:
@@ -1648,61 +1732,9 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
 
         executor = getattr(self._llm, "_executor", None)
 
-        def _find_method(name: str) -> Callable[..., object] | None:
-            fn = getattr(self._llm, name, None)
-            if callable(fn):
-                return fn
-            fn = getattr(executor, name, None)
-            return fn if callable(fn) else None
-
-        def _find_collective_rpc() -> Callable[..., object] | None:
-            fn = getattr(self._llm, "collective_rpc", None)
-            if callable(fn):
-                return fn
-            fn = getattr(self._llm, "_collective_rpc", None)
-            if callable(fn):
-                return fn
-            fn = getattr(executor, "collective_rpc_async", None)
-            if callable(fn):
-                return fn
-            fn = getattr(executor, "collective_rpc", None)
-            return fn if callable(fn) else None
-
-        def _default_sleep_tags() -> list[str]:
-            try:
-                from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
-
-                return [
-                    mem_type.value
-                    for mem_type in ExecutorMemoryType
-                    if mem_type
-                    not in (
-                        ExecutorMemoryType.INIT_KV_CACHE,
-                        ExecutorMemoryType.INIT_EXTRA_RESOURCES,
-                    )
-                ]
-            except Exception:
-                return list(_DEFAULT_RUNTIME_SLEEP_TAGS)
-
-        async def _default_wakeup_tags() -> list[str]:
-            status_fn = _find_method("get_memory_status")
-            if status_fn is not None:
-                try:
-                    raw_status = await _maybe_call(status_fn)
-                    raw_parked = (
-                        raw_status.get("parked_tags")
-                        if isinstance(raw_status, Mapping)
-                        else getattr(raw_status, "parked_tags", None)
-                    )
-                    if raw_parked:
-                        return [str(t) for t in raw_parked]
-                except Exception:
-                    pass
-            return _default_sleep_tags()
-
         try:
             if cmd_name == "start_profile":
-                fn = _find_method("start_profile")
+                fn = self._find_backend_method("start_profile", executor)
                 if fn is None:
                     await context.abort(grpc.StatusCode.UNIMPLEMENTED, "start_profile unavailable")
                     return pb.control_pb2.AdminResponse()
@@ -1730,7 +1762,7 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                 return pb.control_pb2.AdminResponse(message="ok")
 
             if cmd_name == "stop_profile":
-                fn = _find_method("stop_profile")
+                fn = self._find_backend_method("stop_profile", executor)
                 if fn is None:
                     await context.abort(grpc.StatusCode.UNIMPLEMENTED, "stop_profile unavailable")
                     return pb.control_pb2.AdminResponse()
@@ -1738,62 +1770,37 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                 return pb.control_pb2.AdminResponse(message="ok")
 
             if cmd_name == "sleep":
-                tags_list = list(request.sleep.tags)
-                llm_args = getattr(self._llm, "args", None)
-                sleep_enabled = getattr(llm_args, "sleep_config", None) is not None or (
-                    llm_args is None or not hasattr(llm_args, "sleep_config")
+                return await self._dispatch_sleep_or_wakeup(
+                    executor=executor,
+                    tags_list=list(request.sleep.tags),
+                    primary_method="release",
+                    llm_method="sleep",
+                    exec_async_method="sleep_async",
+                    exec_sync_method="sleep",
+                    unavailable_msg="sleep unavailable",
+                    context=context,
                 )
-                release_fn = _find_method("release")
-                if release_fn is not None and sleep_enabled:
-                    await _maybe_call(release_fn, tags_list or None)
-                    return pb.control_pb2.AdminResponse(message="ok")
-                llm_sleep = getattr(self._llm, "sleep", None)
-                if callable(llm_sleep) and sleep_enabled:
-                    await _maybe_call(llm_sleep, tags_list or None)
-                    return pb.control_pb2.AdminResponse(message="ok")
-                exec_sleep = getattr(executor, "sleep_async", None) or getattr(
-                    executor, "sleep", None
-                )
-                if callable(exec_sleep) and sleep_enabled:
-                    # Low-level BaseWorker/RayExecutor.sleep(list[str]) requires an iterable of
-                    # tag strings and crashes on None.
-                    await _maybe_call(exec_sleep, tags_list or _default_sleep_tags())
-                    return pb.control_pb2.AdminResponse(message="ok")
-                await context.abort(grpc.StatusCode.UNIMPLEMENTED, "sleep unavailable")
-                return pb.control_pb2.AdminResponse()
 
             if cmd_name == "wakeup":
-                tags_list = list(request.wakeup.tags)
-                llm_args = getattr(self._llm, "args", None)
-                sleep_enabled = getattr(llm_args, "sleep_config", None) is not None or (
-                    llm_args is None or not hasattr(llm_args, "sleep_config")
+                return await self._dispatch_sleep_or_wakeup(
+                    executor=executor,
+                    tags_list=list(request.wakeup.tags),
+                    primary_method="resume",
+                    llm_method="wakeup",
+                    exec_async_method="wakeup_async",
+                    exec_sync_method="wakeup",
+                    unavailable_msg="wakeup unavailable",
+                    context=context,
                 )
-                resume_fn = _find_method("resume")
-                if resume_fn is not None and sleep_enabled:
-                    await _maybe_call(resume_fn, tags_list or None)
-                    return pb.control_pb2.AdminResponse(message="ok")
-                llm_wakeup = getattr(self._llm, "wakeup", None)
-                if callable(llm_wakeup) and sleep_enabled:
-                    await _maybe_call(llm_wakeup, tags_list or None)
-                    return pb.control_pb2.AdminResponse(message="ok")
-                exec_wakeup = getattr(executor, "wakeup_async", None) or getattr(
-                    executor, "wakeup", None
-                )
-                if callable(exec_wakeup) and sleep_enabled:
-                    # Low-level BaseWorker.wakeup(list[str]) requires an iterable of tag strings.
-                    await _maybe_call(exec_wakeup, tags_list or await _default_wakeup_tags())
-                    return pb.control_pb2.AdminResponse(message="ok")
-                await context.abort(grpc.StatusCode.UNIMPLEMENTED, "wakeup unavailable")
-                return pb.control_pb2.AdminResponse()
 
             if cmd_name == "update_weights":
                 cmd = request.update_weights
                 weights_arg = None if cmd.finalize else dict(cmd.weights)
-                fn = _find_method("update_weights")
+                fn = self._find_backend_method("update_weights", executor)
                 if fn is not None:
                     await _maybe_call(fn, weights_arg)
                     return pb.control_pb2.AdminResponse(message="ok")
-                rpc_fn = _find_collective_rpc()
+                rpc_fn = self._find_collective_rpc(executor)
                 if rpc_fn is not None:
                     await _maybe_call(rpc_fn, "update_weights", args=(weights_arg,))
                     return pb.control_pb2.AdminResponse(message="ok")
@@ -1801,11 +1808,11 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                 return pb.control_pb2.AdminResponse()
 
             if cmd_name == "reset_prefix_cache":
-                fn = _find_method("reset_prefix_cache")
+                fn = self._find_backend_method("reset_prefix_cache", executor)
                 if fn is not None:
                     await _maybe_call(fn)
                     return pb.control_pb2.AdminResponse(message="ok")
-                rpc_fn = _find_collective_rpc()
+                rpc_fn = self._find_collective_rpc(executor)
                 if rpc_fn is not None:
                     await _maybe_call(rpc_fn, "reset_prefix_cache")
                     return pb.control_pb2.AdminResponse(message="ok")
@@ -1826,7 +1833,7 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                         return pb.control_pb2.AdminResponse()
                     entries.append((prefix, keep))
 
-                fn = _find_method("truncate_kv_cache")
+                fn = self._find_backend_method("truncate_kv_cache", executor)
                 if fn is not None:
                     await _maybe_call(fn, entries)
                     return pb.control_pb2.AdminResponse(message="ok")
@@ -1851,51 +1858,19 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                 return pb.control_pb2.AdminResponse()
 
             if cmd_name == "get_memory_status":
-                llm_args = getattr(self._llm, "args", None)
-                sleep_enabled = getattr(llm_args, "sleep_config", None) is not None or (
-                    llm_args is None or not hasattr(llm_args, "sleep_config")
-                )
-                fn = _find_method("get_memory_status")
+                sleep_enabled = _sleep_config_enabled(getattr(self._llm, "args", None))
+                fn = self._find_backend_method("get_memory_status", executor)
                 if fn is None or not sleep_enabled:
                     await context.abort(
                         grpc.StatusCode.UNIMPLEMENTED, "get_memory_status unavailable"
                     )
                     return pb.control_pb2.AdminResponse()
                 raw = await _maybe_call(fn)
-                if isinstance(raw, pb.control_pb2.RuntimeMemoryStatusInfo):
-                    mem_info = raw
-                elif isinstance(raw, dict):
-                    st_raw = raw.get("state", "running")
-                    st_enum = (
-                        int(st_raw)
-                        if isinstance(st_raw, int)
-                        else _MEMORY_STATE_STR_TO_ENUM.get(
-                            str(st_raw).lower(), pb.control_pb2.RUNTIME_MEMORY_STATE_RUNNING
-                        )
-                    )
-                    mem_info = pb.control_pb2.RuntimeMemoryStatusInfo(
-                        state=st_enum,
-                        parked_tags=sorted(str(t) for t in (raw.get("parked_tags") or ())),
-                    )
-                else:
-                    st_raw = getattr(raw, "state", "running")
-                    st_enum = (
-                        int(st_raw)
-                        if isinstance(st_raw, int)
-                        else _MEMORY_STATE_STR_TO_ENUM.get(
-                            str(st_raw).lower(), pb.control_pb2.RUNTIME_MEMORY_STATE_RUNNING
-                        )
-                    )
-                    mem_info = pb.control_pb2.RuntimeMemoryStatusInfo(
-                        state=st_enum,
-                        parked_tags=sorted(
-                            str(t) for t in (getattr(raw, "parked_tags", None) or ())
-                        ),
-                    )
+                mem_info = self._convert_runtime_memory_status(raw)
                 return pb.control_pb2.AdminResponse(message="ok", memory_status=mem_info)
 
             if cmd_name == "get_memory_report":
-                fn = _find_method("get_memory_report")
+                fn = self._find_backend_method("get_memory_report", executor)
                 if fn is None:
                     await context.abort(
                         grpc.StatusCode.UNIMPLEMENTED, "get_memory_report unavailable"

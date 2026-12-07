@@ -166,6 +166,11 @@ class PatternMatcher:
         self.path_aliases[f"{root_name}/tensorrt_llm"] = "tensorrt-llm"
         self.known_names.add(root_name.lower())
 
+    def _is_known_fetchcontent_build_dir(self, path: str) -> bool:
+        """Return True if path lies under a known FetchContent /_deps/<name>-build/ directory."""
+        fc_build_match = re.search(r"/_deps/([^/]+-build)/", path)
+        return bool(fc_build_match and fc_build_match.group(1).lower() in self.known_names)
+
     def match(self, file_path: str) -> Optional[DependencyMapping]:
         """Match file to dependency using patterns, path aliases, or library inference."""
         basename = os.path.basename(file_path)
@@ -185,8 +190,7 @@ class PatternMatcher:
         # archives and host-specific CMake-generated headers, not upstream source
         # files; treat them as internal build artifacts (IGNORED_DEPS) rather than
         # letting nested third_party/ vendor_inference emit unversioned entries.
-        fc_build_match = re.search(r"/_deps/([^/]+-build)/", file_path)
-        if fc_build_match and fc_build_match.group(1).lower() in self.known_names:
+        if self._is_known_fetchcontent_build_dir(file_path):
             return DependencyMapping(
                 file_path=file_path,
                 dependency="tensorrt-llm",
@@ -397,8 +401,7 @@ class PatternMatcher:
     def has_unknown_vendor(self, file_path: str) -> bool:
         """Check if file is in an unknown vendor or FetchContent directory."""
         path_lower = file_path.lower()
-        fc_build_match = re.search(r"/_deps/([^/]+-build)/", path_lower)
-        if fc_build_match and fc_build_match.group(1) in self.known_names:
+        if self._is_known_fetchcontent_build_dir(path_lower):
             return False
         for marker in [*VENDOR_MARKERS, "_deps/"]:
             idx = 0

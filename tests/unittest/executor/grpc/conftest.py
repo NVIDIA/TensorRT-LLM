@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import queue
 import struct
@@ -13,9 +14,14 @@ import time
 import types
 from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
 from pathlib import Path
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
 from google.protobuf.message import Message as ProtoMessage
+
+if TYPE_CHECKING:
+    import grpc
+
+    from tensorrt_llm.executor.grpc import EngineGrpcServer
 
 _T = TypeVar("_T")
 
@@ -752,3 +758,93 @@ def make_basic_request(
 def run_async(coro: Coroutine[object, object, _T]) -> _T:
     """Run an async coroutine in a fresh event loop (no pytest-asyncio required)."""
     return asyncio.run(coro)
+
+
+class EngineDeadError(RuntimeError):
+    """Test error mirroring fatal engine death raised during request iteration."""
+
+
+class DyingRequestHandle:
+    """Async iterable engine handle yielding prefix step(s), awaiting a gate, then raising EngineDeadError."""
+
+    def __init__(
+        self,
+        prompt_ids: list[int],
+        gate: asyncio.Event,
+        *,
+        reason: str = "worker rank 0 exited",
+        prefix_steps: Sequence[FakeResult] | None = None,
+    ) -> None:
+        self._prompt_ids = list(prompt_ids)
+        self._gate = gate
+        self._reason = reason
+        self._prefix_steps = list(prefix_steps) if prefix_steps is not None else None
+        self.aborted = False
+
+    def abort(self) -> None:
+        self.aborted = True
+
+    async def __aiter__(self) -> AsyncIterator[FakeResult]:
+        if self._prefix_steps is not None:
+            for step in self._prefix_steps:
+                yield step
+        else:
+            yield FakeResult(
+                prompt_token_ids=self._prompt_ids,
+                iter=1,
+                decoding_iter=1,
+                cached_tokens=2,
+                avg_decoded_tokens_per_iter=1.0,
+                outputs=[FakeOutput(index=0, token_ids=[10], cached_tokens=2, decoding_iter=1)],
+            )
+        await self._gate.wait()
+        raise EngineDeadError(self._reason)
+
+
+@contextlib.asynccontextmanager
+async def running_server(
+    llm: object,
+    model: str = "fake-model",
+    *,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    health_check_interval_s: float = 0,
+    grace: float | None = None,
+    **server_kwargs: object,
+) -> AsyncIterator[EngineGrpcServer]:
+    """Start an EngineGrpcServer, yield it, and guarantee stop() on exit."""
+    from tensorrt_llm.executor.grpc import EngineGrpcServer
+
+    server = EngineGrpcServer(
+        host,
+        port,
+        llm,
+        model,
+        health_check_interval_s=health_check_interval_s,
+        **server_kwargs,  # type: ignore[arg-type]
+    )
+    await server.start()
+    try:
+        yield server
+    finally:
+        if grace is not None:
+            await server.stop(grace=grace)
+        else:
+            await server.stop()
+
+
+@contextlib.asynccontextmanager
+async def running_server_channel(
+    llm: object,
+    model: str = "fake-model",
+    *,
+    channel_options: Sequence[tuple[str, object]] | None = None,
+    **kwargs: object,
+) -> AsyncIterator[tuple[EngineGrpcServer, grpc.aio.Channel]]:
+    """Start an EngineGrpcServer and yield ``(server, channel)`` with clean teardown."""
+    import grpc
+
+    async with running_server(llm, model, **kwargs) as server:  # type: ignore[arg-type]
+        options = list(channel_options) if channel_options is not None else None
+        async with grpc.aio.insecure_channel(server.address, options=options) as ch:
+            yield server, ch

@@ -5,14 +5,12 @@
 from __future__ import annotations
 
 import asyncio
-import gc
 import importlib.util
 import math
-import signal
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
 from types import ModuleType
 
@@ -36,12 +34,15 @@ def _load_local_conftest() -> ModuleType:
 
 
 _local_conftest = _load_local_conftest()
+DyingRequestHandle = _local_conftest.DyingRequestHandle
+EngineDeadError = _local_conftest.EngineDeadError
 FakeLLM = _local_conftest.FakeLLM
 FakeOutput = _local_conftest.FakeOutput
 FakeRequestHandle = _local_conftest.FakeRequestHandle
 FakeResult = _local_conftest.FakeResult
+running_server = _local_conftest.running_server
+running_server_channel = _local_conftest.running_server_channel
 
-from tensorrt_llm.commands.serve_cli._engine_grpc import launch_engine_grpc_server  # noqa: E402
 from tensorrt_llm.contracts.engine.v1 import bindings as pb  # noqa: E402
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec  # noqa: E402
 from tensorrt_llm.executor.grpc import (  # noqa: E402
@@ -50,6 +51,10 @@ from tensorrt_llm.executor.grpc import (  # noqa: E402
     is_native_available,
 )
 from tensorrt_llm.executor.grpc.blob_store import BlobServiceServicer, BlobStore  # noqa: E402
+from tensorrt_llm.executor.grpc.native_server import (  # noqa: E402
+    _NativeCppServer,
+    _NativeServicerContext,
+)
 from tensorrt_llm.executor.grpc.session_servicer import _SessionState  # noqa: E402
 
 # grpc.aio's CyGRPC poller thread (_poll_wrapper) outlives individual asyncio.run() loops.
@@ -63,32 +68,93 @@ _requires_native = pytest.mark.skipif(
     reason="Native nanobind C++ gRPC module (engine_service / _engine_service_native) not built",
 )
 
+_TIGHT_HTTP2_CHANNEL_OPTIONS: tuple[tuple[str, int], ...] = (
+    ("grpc.http2.bdp_probe", 0),
+    ("grpc.http2.lookahead_bytes", 1024),
+)
+
+_BAD_PROTOBUF_BYTES = b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"
+
+
+def _require_cpp(srv: EngineGrpcServer) -> _NativeCppServer:
+    """Return the non-None C++ native transport handle for a started native server."""
+    assert srv.native_transport is not None
+    cpp = srv.native_transport._cpp
+    assert cpp is not None
+    return cpp
+
+
+def _serialize_frame_message(
+    rows: Sequence[wire_codec.FrameRow],
+    *,
+    frame_seq: int,
+    iter_first: int,
+    iter_last: int | None = None,
+) -> bytes:
+    """Encode ``FrameRow`` items into a serialized ``ServerMessage(frame=...)`` payload."""
+    frame = wire_codec.encode_frame(
+        list(rows),
+        frame_seq=frame_seq,
+        iter_first=iter_first,
+        iter_last=iter_first if iter_last is None else iter_last,
+    )
+    return pb.session_pb2.ServerMessage(frame=frame).SerializeToString()
+
+
+async def _open_native_session(
+    ch: grpc.aio.Channel,
+    *,
+    frontend_label: str,
+    timeout: float | None = 3.0,
+) -> tuple[grpc.aio.StreamStreamCall, asyncio.Queue[ProtoMessage | None], ProtoMessage]:
+    """Open a ``SessionService.Stream``, complete the SessionOpen handshake, and return handles."""
+    stub = grpc_stubs.SessionServiceStub(ch)
+    out_q: asyncio.Queue[ProtoMessage | None] = asyncio.Queue()
+
+    async def _req_iter() -> AsyncIterator[ProtoMessage]:
+        while True:
+            item = await out_q.get()
+            if item is None:
+                return
+            yield item
+
+    stream = stub.Stream(_req_iter())
+    await out_q.put(
+        pb.session_pb2.ClientMessage(
+            open=pb.session_pb2.SessionOpen(
+                version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
+                frontend_label=frontend_label,
+            )
+        )
+    )
+    read_coro = stream.read()
+    accepted = await (
+        asyncio.wait_for(read_coro, timeout=timeout) if timeout is not None else read_coro
+    )
+    assert accepted.WhichOneof("payload") == "accepted"
+    return stream, out_q, accepted
+
+
+async def _wait_for(
+    predicate: Callable[[], bool],
+    *,
+    attempts: int = 20,
+    delay_s: float = 0.01,
+) -> None:
+    """Poll ``predicate`` on the event loop until true or ``attempts`` ticks elapse."""
+    for _ in range(attempts):
+        if predicate():
+            return
+        await asyncio.sleep(delay_s)
+
 
 async def _run_single_prompt(
     address: str, prompt_tokens: list[int], max_tokens: int = 4
 ) -> tuple[list[int], int]:
     async with grpc.aio.insecure_channel(address) as ch:
-        stub = grpc_stubs.SessionServiceStub(ch)
-        out_q: asyncio.Queue[ProtoMessage | None] = asyncio.Queue()
-
-        async def _req_iter() -> AsyncIterator[ProtoMessage]:
-            while True:
-                item = await out_q.get()
-                if item is None:
-                    return
-                yield item
-
-        stream = stub.Stream(_req_iter())
-        await out_q.put(
-            pb.session_pb2.ClientMessage(
-                open=pb.session_pb2.SessionOpen(
-                    version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
-                    frontend_label="test-native",
-                )
-            )
+        stream, out_q, _ = await _open_native_session(
+            ch, frontend_label="test-native", timeout=None
         )
-        accepted = await stream.read()
-        assert accepted.WhichOneof("payload") == "accepted"
 
         await out_q.put(
             pb.session_pb2.ClientMessage(
@@ -163,16 +229,25 @@ def test_native_cpp_matches_python_parity() -> None:
         llm_py.custom_handler = lambda _inp, **_kw: FakeRequestHandle(steps)
         llm_cpp.custom_handler = lambda _inp, **_kw: FakeRequestHandle(steps)
 
-        srv_py = EngineGrpcServer(
-            "127.0.0.1", 0, llm_py, model="parity-model", server_impl="python"
-        )
-        srv_cpp = EngineGrpcServer("127.0.0.1", 0, llm_cpp, model="parity-model", server_impl="cpp")
-        assert srv_py.server_impl == "python"
-        assert srv_cpp.server_impl == "cpp"
+        async with (
+            running_server(
+                llm_py,
+                model="parity-model",
+                server_impl="python",
+                health_check_interval_s=1.0,
+                grace=1.0,
+            ) as srv_py,
+            running_server(
+                llm_cpp,
+                model="parity-model",
+                server_impl="cpp",
+                health_check_interval_s=1.0,
+                grace=1.0,
+            ) as srv_cpp,
+        ):
+            assert srv_py.server_impl == "python"
+            assert srv_cpp.server_impl == "cpp"
 
-        await srv_py.start()
-        await srv_cpp.start()
-        try:
             toks_py, fin_py = await _run_single_prompt(srv_py.address, [1, 2, 3], max_tokens=3)
             toks_cpp, fin_cpp = await _run_single_prompt(srv_cpp.address, [1, 2, 3], max_tokens=3)
             assert toks_cpp == toks_py == [11, 12, 13]
@@ -226,9 +301,6 @@ def test_native_cpp_matches_python_parity() -> None:
                     )
                 )
                 assert rel.released_count == 1
-        finally:
-            await srv_py.stop(grace=1.0)
-            await srv_cpp.stop(grace=1.0)
 
     asyncio.run(_run())
 
@@ -239,9 +311,13 @@ def test_native_cpp_health_and_load_bypass_gil() -> None:
 
     async def _run() -> None:
         llm = FakeLLM()
-        srv = EngineGrpcServer("127.0.0.1", 0, llm, model="gil-test", server_impl="cpp")
-        await srv.start()
-        try:
+        async with running_server(
+            llm,
+            model="gil-test",
+            server_impl="cpp",
+            health_check_interval_s=1.0,
+            grace=1.0,
+        ) as srv:
             await asyncio.sleep(0.35)
             addr = srv.address
 
@@ -283,8 +359,6 @@ def test_native_cpp_health_and_load_bypass_gil() -> None:
             assert results["std_health_ms"] < 150.0
             assert results["ctl_health_ms"] < 150.0
             assert results["load_ms"] < 150.0
-        finally:
-            await srv.stop(grace=1.0)
 
     asyncio.run(_run())
 
@@ -304,23 +378,24 @@ def test_native_cpp_getload_counters_visible_immediately_without_sleep() -> None
         ]
         llm = FakeLLM()
         llm.custom_handler = lambda _inp, **_kw: FakeRequestHandle(steps)
-        srv = EngineGrpcServer("127.0.0.1", 0, llm, model="counter-sync-test", server_impl="cpp")
-        await srv.start()
-        try:
+        async with running_server_channel(
+            llm,
+            model="counter-sync-test",
+            server_impl="cpp",
+            health_check_interval_s=1.0,
+            grace=1.0,
+        ) as (srv, ch):
             await asyncio.sleep(0.05)
-            async with grpc.aio.insecure_channel(srv.address) as ch:
-                ctl = grpc_stubs.ControlServiceStub(ch)
-                before = await ctl.GetLoad(pb.control_pb2.GetLoadRequest())
-                assert before.disagg.accepted_aggregated == 0
+            ctl = grpc_stubs.ControlServiceStub(ch)
+            before = await ctl.GetLoad(pb.control_pb2.GetLoadRequest())
+            assert before.disagg.accepted_aggregated == 0
 
-                toks, fin = await _run_single_prompt(srv.address, [1, 2], max_tokens=1)
-                assert toks == [11]
-                assert fin == pb.common_pb2.FINISH_REASON_LENGTH
+            toks, fin = await _run_single_prompt(srv.address, [1, 2], max_tokens=1)
+            assert toks == [11]
+            assert fin == pb.common_pb2.FINISH_REASON_LENGTH
 
-                after = await ctl.GetLoad(pb.control_pb2.GetLoadRequest())
-                assert after.disagg.accepted_aggregated == 1
-        finally:
-            await srv.stop(grace=1.0)
+            after = await ctl.GetLoad(pb.control_pb2.GetLoadRequest())
+            assert after.disagg.accepted_aggregated == 1
 
     asyncio.run(_run())
 
@@ -353,6 +428,10 @@ class _FakeNativeMod:
         self.load_snapshots: list[bytes] = []
         self.stop_calls: list[float] = []
         self.lifecycle_log: list[str] = []
+        self.send_session_message_result: bool = True
+        self.send_server_stream_result: bool = True
+        self.drain_unsent_handler: Callable[[int], list[bytes]] | None = None
+        self.on_stop_hook: Callable[[float], None] | None = None
 
     def NativeEngineGrpcServer(self, _bind: str, _max_bytes: int, _affinity: str) -> _FakeNativeMod:
         return self
@@ -425,12 +504,19 @@ class _FakeNativeMod:
         is_notice: bool = False,
         is_dead: bool = False,
     ) -> bool:
+        if not self.send_session_message_result:
+            return False
         self.sent_session_messages.append((stream_id, bytes(raw), is_frame, is_notice, is_dead))
         if is_notice:
             self.lifecycle_log.append(f"send_notice:{stream_id}")
         else:
             self.lifecycle_log.append(f"send_msg:{stream_id}")
         return True
+
+    def drain_unsent_session_messages(self, stream_id: int) -> list[bytes]:
+        if self.drain_unsent_handler is not None:
+            return self.drain_unsent_handler(stream_id)
+        return []
 
     def finish_session(self, stream_id: int, code: int, message: str) -> None:
         self.finished_sessions.append((stream_id, code, message))
@@ -443,15 +529,99 @@ class _FakeNativeMod:
         self.replied_unaries.append((call_id, data))
 
     def send_server_stream(self, _call_id: int, _data: bytes) -> bool:
-        return True
+        return self.send_server_stream_result
 
     def finish_server_stream(self, call_id: int, code: int, message: str) -> None:
         self.finished_server_streams.append((call_id, code, message))
 
     def stop(self, grace: float = 1.0) -> None:
+        if self.on_stop_hook is not None:
+            self.on_stop_hook(grace)
         self.stop_calls.append(float(grace))
         self.lifecycle_log.append("cpp_stop")
         return None
+
+
+class _DummySession:
+    """Default no-op SessionService stub for CPU bridge unit tests."""
+
+    async def Stream(
+        self, req_iter: AsyncIterator[ProtoMessage], _ctx: _NativeServicerContext
+    ) -> AsyncIterator[ProtoMessage]:
+        async for _ in req_iter:
+            pass
+        if False:
+            yield pb.session_pb2.ServerMessage()
+
+
+class _DummyControl:
+    """Default no-op ControlService stub; subclasses override only the RPC under test."""
+
+    async def GetInfo(self, _req: ProtoMessage, _ctx: _NativeServicerContext) -> ProtoMessage:
+        return pb.control_pb2.GetInfoResponse()
+
+    async def Health(self, _req: ProtoMessage, _ctx: _NativeServicerContext) -> ProtoMessage:
+        return pb.control_pb2.HealthResponse()
+
+    async def GetLoad(self, _req: ProtoMessage, _ctx: _NativeServicerContext) -> ProtoMessage:
+        return pb.control_pb2.LoadInfo()
+
+    async def GetKvCapacity(self, _req: ProtoMessage, _ctx: _NativeServicerContext) -> ProtoMessage:
+        return pb.control_pb2.KvCapacityResponse()
+
+    async def GetIterationStats(
+        self, _req: ProtoMessage, _ctx: _NativeServicerContext
+    ) -> ProtoMessage:
+        return pb.control_pb2.GetIterationStatsResponse()
+
+    async def GetKvEvents(self, _req: ProtoMessage, _ctx: _NativeServicerContext) -> ProtoMessage:
+        return pb.stats_pb2.KvEventBatch()
+
+    async def ReleaseHandoffs(
+        self, _req: ProtoMessage, _ctx: _NativeServicerContext
+    ) -> ProtoMessage:
+        return pb.control_pb2.ReleaseHandoffsResponse()
+
+    async def GetTransceiverState(
+        self, _req: ProtoMessage, _ctx: _NativeServicerContext
+    ) -> ProtoMessage:
+        return pb.control_pb2.GetTransceiverStateResponse()
+
+    async def LoraLoad(self, _req: ProtoMessage, _ctx: _NativeServicerContext) -> ProtoMessage:
+        return pb.control_pb2.LoraLoadResponse()
+
+    async def LoraUnload(self, _req: ProtoMessage, _ctx: _NativeServicerContext) -> ProtoMessage:
+        return pb.control_pb2.LoraUnloadResponse()
+
+    async def LoraList(self, _req: ProtoMessage, _ctx: _NativeServicerContext) -> ProtoMessage:
+        return pb.control_pb2.LoraListResponse()
+
+    async def Admin(self, _req: ProtoMessage, _ctx: _NativeServicerContext) -> ProtoMessage:
+        return pb.control_pb2.AdminResponse()
+
+    async def SubscribeKvEvents(
+        self, _req: ProtoMessage, _ctx: _NativeServicerContext
+    ) -> AsyncIterator[ProtoMessage]:
+        if False:
+            yield pb.stats_pb2.KvEventBatch()
+
+
+class _DummyBlob:
+    """Default no-op BlobService stub; subclasses override only the RPC under test."""
+
+    async def ReleaseBlobs(self, _req: ProtoMessage, _ctx: _NativeServicerContext) -> ProtoMessage:
+        return pb.control_pb2.ReleaseBlobsResponse()
+
+    async def UploadBlob(
+        self, _req_iter: AsyncIterator[ProtoMessage], _ctx: _NativeServicerContext
+    ) -> ProtoMessage:
+        return pb.control_pb2.UploadBlobResponse()
+
+    async def FetchBlob(
+        self, _req: ProtoMessage, _ctx: _NativeServicerContext
+    ) -> AsyncIterator[ProtoMessage]:
+        if False:
+            yield pb.control_pb2.BlobChunk()
 
 
 def _make_stub_transport(
@@ -466,66 +636,14 @@ def _make_stub_transport(
         "tensorrt_llm.executor.grpc.native_server.load_native_module",
         lambda: fake_mod,
     )
-
-    class _DummySession:
-        async def Stream(
-            self, req_iter: AsyncIterator[ProtoMessage], _ctx: object
-        ) -> AsyncIterator[ProtoMessage]:
-            async for _ in req_iter:
-                pass
-            if False:
-                yield pb.session_pb2.ServerMessage()
-
-    class _DummyControl:
-        async def GetInfo(self, _req: object, _ctx: object) -> ProtoMessage:
-            return pb.control_pb2.GetInfoResponse()
-
-        async def Health(self, _req: object, _ctx: object) -> ProtoMessage:
-            return pb.control_pb2.HealthResponse()
-
-        async def GetLoad(self, _req: object, _ctx: object) -> ProtoMessage:
-            return pb.control_pb2.LoadInfo()
-
-        async def GetKvCapacity(self, _req: object, _ctx: object) -> ProtoMessage:
-            return pb.control_pb2.KvCapacityResponse()
-
-        async def GetIterationStats(self, _req: object, _ctx: object) -> ProtoMessage:
-            return pb.control_pb2.GetIterationStatsResponse()
-
-        async def GetKvEvents(self, _req: object, _ctx: object) -> ProtoMessage:
-            return pb.stats_pb2.KvEventBatch()
-
-        async def ReleaseHandoffs(self, _req: object, _ctx: object) -> ProtoMessage:
-            return pb.control_pb2.ReleaseHandoffsResponse()
-
-        async def GetTransceiverState(self, _req: object, _ctx: object) -> ProtoMessage:
-            return pb.control_pb2.GetTransceiverStateResponse()
-
-        async def LoraLoad(self, _req: object, _ctx: object) -> ProtoMessage:
-            return pb.control_pb2.LoraLoadResponse()
-
-        async def LoraUnload(self, _req: object, _ctx: object) -> ProtoMessage:
-            return pb.control_pb2.LoraUnloadResponse()
-
-        async def LoraList(self, _req: object, _ctx: object) -> ProtoMessage:
-            return pb.control_pb2.LoraListResponse()
-
-        async def Admin(self, _req: object, _ctx: object) -> ProtoMessage:
-            return pb.control_pb2.AdminResponse()
-
-        async def SubscribeKvEvents(
-            self, _req: object, _ctx: object
-        ) -> AsyncIterator[ProtoMessage]:
-            if False:
-                yield pb.stats_pb2.KvEventBatch()
-
-    blob = blob_servicer or BlobServiceServicer(BlobStore())
+    blob = blob_servicer if blob_servicer is not None else BlobServiceServicer(BlobStore())
     transport = NativeEngineTransport(
         bind_address="127.0.0.1:0",
-        session_servicer=session_servicer or _DummySession(),  # type: ignore[arg-type]
-        control_servicer=control_servicer or _DummyControl(),  # type: ignore[arg-type]
-        blob_servicer=blob,  # type: ignore[arg-type]
+        session_servicer=session_servicer if session_servicer is not None else _DummySession(),
+        control_servicer=control_servicer if control_servicer is not None else _DummyControl(),
+        blob_servicer=blob,
     )
+    transport._loop = asyncio.get_running_loop()
     return transport, fake_mod
 
 
@@ -536,7 +654,6 @@ def test_native_bridge_empty_client_stream_eof_aborts_without_hanging(
 
     async def _run() -> None:
         transport, fake_mod = _make_stub_transport(monkeypatch)
-        transport._loop = asyncio.get_running_loop()
 
         transport._dispatch_control_events(
             [
@@ -549,10 +666,7 @@ def test_native_bridge_empty_client_stream_eof_aborts_without_hanging(
                 ),
             ]
         )
-        for _ in range(10):
-            await asyncio.sleep(0.01)
-            if fake_mod.failed_calls:
-                break
+        await _wait_for(lambda: bool(fake_mod.failed_calls), attempts=10)
 
         assert len(fake_mod.failed_calls) == 1
         call_id, code, details = fake_mod.failed_calls[0]
@@ -575,7 +689,7 @@ def test_native_bridge_malformed_protobuf_does_not_drop_healthy_events(
 
         class _RecordingSession:
             async def Stream(
-                self, req_iter: AsyncIterator[ProtoMessage], _ctx: object
+                self, req_iter: AsyncIterator[ProtoMessage], _ctx: _NativeServicerContext
             ) -> AsyncIterator[ProtoMessage]:
                 async for msg in req_iter:
                     if msg.WhichOneof("payload") == "progress":
@@ -587,27 +701,22 @@ def test_native_bridge_malformed_protobuf_does_not_drop_healthy_events(
         transport, fake_mod = _make_stub_transport(
             monkeypatch, session_servicer=_RecordingSession()
         )
-        transport._loop = asyncio.get_running_loop()
 
         valid_client_msg = pb.session_pb2.ClientMessage(
             progress=pb.session_pb2.Progress(consumed_frame_seq=9)
         ).SerializeToString()
-        bad_payload = b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"
 
         # 1) Session batch: open stream 1 & 2, corrupt message on stream 1, valid message on stream 2.
         transport._dispatch_session_events(
             [
                 (fake_mod.EVT_SESSION_OPENED, 1, "", b"", []),
                 (fake_mod.EVT_SESSION_OPENED, 2, "", b"", []),
-                (fake_mod.EVT_SESSION_MESSAGE, 1, "", bad_payload, []),
+                (fake_mod.EVT_SESSION_MESSAGE, 1, "", _BAD_PROTOBUF_BYTES, []),
                 (fake_mod.EVT_SESSION_MESSAGE, 2, "", valid_client_msg, []),
             ]
         )
         await asyncio.wait_for(session_done.wait(), timeout=2.0)
-        for _ in range(20):
-            if 1 not in transport._session_streams:
-                break
-            await asyncio.sleep(0.01)
+        await _wait_for(lambda: 1 not in transport._session_streams)
         assert received_sessions[2] == [9]
         assert any(
             sid == 1 and code == grpc.StatusCode.INVALID_ARGUMENT.value[0]
@@ -630,7 +739,7 @@ def test_native_bridge_malformed_protobuf_does_not_drop_healthy_events(
                     fake_mod.EVT_CLIENT_STREAM_MSG,
                     10,
                     "/trtllm.engine.v1.BlobService/UploadBlob",
-                    bad_payload,
+                    _BAD_PROTOBUF_BYTES,
                     [],
                 ),
                 (
@@ -665,22 +774,19 @@ def test_native_bridge_malformed_protobuf_does_not_drop_healthy_events(
                     fake_mod.EVT_UNARY_CALL,
                     12,
                     "/trtllm.engine.v1.ControlService/GetInfo",
-                    bad_payload,
+                    _BAD_PROTOBUF_BYTES,
                     [],
                 ),
                 (
                     fake_mod.EVT_SERVER_STREAM_OPEN,
                     13,
                     "/trtllm.engine.v1.BlobService/FetchBlob",
-                    bad_payload,
+                    _BAD_PROTOBUF_BYTES,
                     [],
                 ),
             ]
         )
-        for _ in range(20):
-            await asyncio.sleep(0.01)
-            if fake_mod.replied_unaries and fake_mod.finished_server_streams:
-                break
+        await _wait_for(lambda: bool(fake_mod.replied_unaries and fake_mod.finished_server_streams))
 
         call10_fails = [f for f in fake_mod.failed_calls if f[0] == 10]
         assert len(call10_fails) == 1
@@ -766,21 +872,22 @@ def test_native_cpp_empty_upload_blob_returns_invalid_argument() -> None:
 
     async def _run() -> None:
         llm = FakeLLM()
-        srv = EngineGrpcServer("127.0.0.1", 0, llm, model="empty-blob-test", server_impl="cpp")
-        await srv.start()
-        try:
-            async with grpc.aio.insecure_channel(srv.address) as ch:
-                blob = grpc_stubs.BlobServiceStub(ch)
+        async with running_server_channel(
+            llm,
+            model="empty-blob-test",
+            server_impl="cpp",
+            health_check_interval_s=1.0,
+            grace=1.0,
+        ) as (_srv, ch):
+            blob = grpc_stubs.BlobServiceStub(ch)
 
-                async def _empty_iter() -> AsyncIterator[ProtoMessage]:
-                    if False:
-                        yield pb.control_pb2.UploadBlobRequest()
+            async def _empty_iter() -> AsyncIterator[ProtoMessage]:
+                if False:
+                    yield pb.control_pb2.UploadBlobRequest()
 
-                with pytest.raises(grpc.aio.AioRpcError) as exc_info:
-                    await asyncio.wait_for(blob.UploadBlob(_empty_iter()), timeout=3.0)
-                assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
-        finally:
-            await srv.stop(grace=1.0)
+            with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                await asyncio.wait_for(blob.UploadBlob(_empty_iter()), timeout=3.0)
+            assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
 
     asyncio.run(_run())
 
@@ -795,151 +902,113 @@ def test_native_cpp_coalescing_preserves_max_frame_seq_avg_decoded_and_drains_un
         # exercise C++ coalesceFrameInto(), max frame_seq preservation, and unacked drain.
         num_steps = 128
         llm = FakeLLM()
-        srv = EngineGrpcServer(
-            "127.0.0.1",
-            0,
+        # Constrain HTTP/2 initial stream window so unread server frames back up in C++ outbox.
+        async with running_server_channel(
             llm,
             model="coalesce-native-test",
             server_impl="cpp",
+            health_check_interval_s=1.0,
+            grace=1.0,
             limits_overrides={
                 "merge_unconsumed_frames": 2,
                 "merge_unconsumed_bytes": 1,
                 "max_rows_per_frame": 256,
             },
-        )
-        await srv.start()
-        try:
-            # Constrain HTTP/2 initial stream window so unread server frames back up in C++ outbox.
-            ch_options = [
-                ("grpc.http2.bdp_probe", 0),
-                ("grpc.http2.lookahead_bytes", 1024),
-            ]
-            async with grpc.aio.insecure_channel(srv.address, options=ch_options) as ch:
-                stub = grpc_stubs.SessionServiceStub(ch)
-                out_q: asyncio.Queue[ProtoMessage | None] = asyncio.Queue()
+            channel_options=_TIGHT_HTTP2_CHANNEL_OPTIONS,
+        ) as (srv, ch):
+            stream, out_q, _ = await _open_native_session(
+                ch, frontend_label="coalesce-native", timeout=None
+            )
 
-                async def _req_iter() -> AsyncIterator[ProtoMessage]:
-                    while True:
-                        item = await out_q.get()
-                        if item is None:
-                            return
-                        yield item
+            cpp = _require_cpp(srv)
+            assert srv.native_transport is not None
+            assert len(srv.native_transport._session_streams) == 1
+            stream_id = next(iter(srv.native_transport._session_streams))
+            sess = next(iter(srv.session_servicer._sessions.values()))
 
-                stream = stub.Stream(_req_iter())
-                await out_q.put(
-                    pb.session_pb2.ClientMessage(
-                        open=pb.session_pb2.SessionOpen(
-                            version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
-                            frontend_label="coalesce-native",
-                        )
-                    )
+            # Inject serialized single-row frames directly into the C++ outbox back-to-back
+            # (while the client is not reading and with large per-frame padding so TCP/HTTP2
+            # flow control holds mWriting == true while later frames pile up in C++ outbox).
+            for s in range(1, num_steps + 1):
+                row = wire_codec.FrameRow(
+                    handle=201,
+                    seq=0,
+                    tokens=[100 + s],
+                    finish=(
+                        pb.common_pb2.FINISH_REASON_LENGTH
+                        if s == num_steps
+                        else pb.common_pb2.FINISH_REASON_NOT_FINISHED
+                    ),
+                    row_flags=(
+                        wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE
+                        if s == num_steps
+                        else 0
+                    ),
+                    avg_decoded_tokens_per_iter=(float(s) * 0.25 if s % 2 == 1 else None),
                 )
-                accepted = await stream.read()
-                assert accepted.WhichOneof("payload") == "accepted"
+                raw = _serialize_frame_message([row], frame_seq=s, iter_first=s)
+                # Mirror Python _SessionState unacked accounting so progress drain is also checked.
+                sess.emitted_frame_seq = s
+                sess.unacked_frames.append((s, len(raw)))
+                sess.unacked_bytes += len(raw)
+                ok = cpp.send_session_message(stream_id, raw, True, False, False)
+                assert ok, f"send_session_message failed at step {s}"
 
-                assert srv.native_transport is not None
-                cpp = srv.native_transport._cpp
-                assert cpp is not None
-                assert len(srv.native_transport._session_streams) == 1
-                stream_id = next(iter(srv.native_transport._session_streams))
-                sess = next(iter(srv.session_servicer._sessions.values()))
+            # Delay reading briefly while C++ outbox drains/coalesces.
+            await asyncio.sleep(0.05)
 
-                # Inject serialized single-row frames directly into the C++ outbox back-to-back
-                # (while the client is not reading and with large per-frame padding so TCP/HTTP2
-                # flow control holds mWriting == true while later frames pile up in C++ outbox).
-                for s in range(1, num_steps + 1):
-                    row = wire_codec.FrameRow(
-                        handle=201,
-                        seq=0,
-                        tokens=[100 + s],
-                        finish=(
-                            pb.common_pb2.FINISH_REASON_LENGTH
-                            if s == num_steps
-                            else pb.common_pb2.FINISH_REASON_NOT_FINISHED
-                        ),
-                        row_flags=(
-                            wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE
-                            if s == num_steps
-                            else 0
-                        ),
-                        avg_decoded_tokens_per_iter=(float(s) * 0.25 if s % 2 == 1 else None),
-                    )
-                    frame = wire_codec.encode_frame(
-                        [row],
-                        frame_seq=s,
-                        iter_first=s,
-                        iter_last=s,
-                    )
-                    msg = pb.session_pb2.ServerMessage(frame=frame)
-                    raw = msg.SerializeToString()
-                    # Mirror Python _SessionState unacked accounting so progress drain is also checked.
-                    sess.emitted_frame_seq = s
-                    sess.unacked_frames.append((s, len(raw)))
-                    sess.unacked_bytes += len(raw)
-                    ok = cpp.send_session_message(  # type: ignore[attr-defined]
-                        stream_id, raw, True, False, False
-                    )
-                    assert ok, f"send_session_message failed at step {s}"
+            tokens: list[int] = []
+            row_avgs: list[tuple[list[int], float | None]] = []
+            last_seq = 0
+            received_frame_count = 0
+            received_row_count = 0
+            while True:
+                msg = await stream.read()
+                if msg == grpc.aio.EOF:
+                    break
+                if msg.WhichOneof("payload") != "frame":
+                    continue
+                received_frame_count += 1
+                assert msg.frame.frame_seq > last_seq
+                last_seq = int(msg.frame.frame_seq)
+                rows = wire_codec.decode_frame(msg.frame)
+                done = False
+                for row in rows:
+                    if row.handle == 201:
+                        received_row_count += 1
+                        tokens.extend(row.tokens)
+                        row_avgs.append((list(row.tokens), row.avg_decoded_tokens_per_iter))
+                        if row.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE:
+                            done = True
+                if done:
+                    break
 
-                # Delay reading briefly while C++ outbox drains/coalesces.
-                await asyncio.sleep(0.05)
+            assert srv.native_transport.coalesced_frame_count > 0, (
+                "Expected C++ frame coalescing to trigger (coalesced_frame_count == 0)"
+            )
+            assert received_frame_count < num_steps
+            assert received_row_count < num_steps
+            assert last_seq == num_steps
+            assert tokens == [100 + i for i in range(1, num_steps + 1)]
+            for row_tokens, val in row_avgs:
+                steps_in_row = [t - 100 for t in row_tokens]
+                odd_steps = [s for s in steps_in_row if s % 2 == 1]
+                if odd_steps:
+                    assert val is not None and math.isclose(val, odd_steps[-1] * 0.25, rel_tol=1e-6)
+                else:
+                    assert val is None
 
-                tokens: list[int] = []
-                row_avgs: list[tuple[list[int], float | None]] = []
-                last_seq = 0
-                received_frame_count = 0
-                received_row_count = 0
-                while True:
-                    msg = await stream.read()
-                    if msg == grpc.aio.EOF:
-                        break
-                    if msg.WhichOneof("payload") != "frame":
-                        continue
-                    received_frame_count += 1
-                    assert msg.frame.frame_seq > last_seq
-                    last_seq = int(msg.frame.frame_seq)
-                    rows = wire_codec.decode_frame(msg.frame)
-                    done = False
-                    for row in rows:
-                        if row.handle == 201:
-                            received_row_count += 1
-                            tokens.extend(row.tokens)
-                            row_avgs.append((list(row.tokens), row.avg_decoded_tokens_per_iter))
-                            if row.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE:
-                                done = True
-                    if done:
-                        break
-
-                assert srv.native_transport.coalesced_frame_count > 0, (
-                    "Expected C++ frame coalescing to trigger (coalesced_frame_count == 0)"
+            await out_q.put(
+                pb.session_pb2.ClientMessage(
+                    progress=pb.session_pb2.Progress(consumed_frame_seq=last_seq)
                 )
-                assert received_frame_count < num_steps
-                assert received_row_count < num_steps
-                assert last_seq == num_steps
-                assert tokens == [100 + i for i in range(1, num_steps + 1)]
-                for row_tokens, val in row_avgs:
-                    steps_in_row = [t - 100 for t in row_tokens]
-                    odd_steps = [s for s in steps_in_row if s % 2 == 1]
-                    if odd_steps:
-                        assert val is not None and math.isclose(
-                            val, odd_steps[-1] * 0.25, rel_tol=1e-6
-                        )
-                    else:
-                        assert val is None
-
-                await out_q.put(
-                    pb.session_pb2.ClientMessage(
-                        progress=pb.session_pb2.Progress(consumed_frame_seq=last_seq)
-                    )
-                )
-                await asyncio.sleep(0.05)
-                for s_obj in srv.session_servicer._sessions.values():
-                    assert len(s_obj.unacked_frames) == 0
-                    assert s_obj.unacked_bytes == 0
-                    assert s_obj.emitted_frame_seq == s_obj.consumed_frame_seq
-                await out_q.put(None)
-        finally:
-            await srv.stop(grace=1.0)
+            )
+            await asyncio.sleep(0.05)
+            for s_obj in srv.session_servicer._sessions.values():
+                assert len(s_obj.unacked_frames) == 0
+                assert s_obj.unacked_bytes == 0
+                assert s_obj.emitted_frame_seq == s_obj.consumed_frame_seq
+            await out_q.put(None)
 
     asyncio.run(_run())
 
@@ -952,7 +1021,7 @@ def test_native_bridge_configure_session_preserves_explicit_zero_limits(
     async def _run() -> None:
         class _AcceptZeroLimitsSession:
             async def Stream(
-                self, req_iter: AsyncIterator[ProtoMessage], ctx: object
+                self, req_iter: AsyncIterator[ProtoMessage], ctx: _NativeServicerContext
             ) -> AsyncIterator[ProtoMessage]:
                 yield pb.session_pb2.ServerMessage(
                     accepted=pb.session_pb2.SessionAccepted(
@@ -966,8 +1035,8 @@ def test_native_bridge_configure_session_preserves_explicit_zero_limits(
                         )
                     )
                 )
-                ctx.set_code(grpc.StatusCode.RESOURCE_EXHAUSTED)  # type: ignore[attr-defined]
-                ctx.set_details("session limit reached")  # type: ignore[attr-defined]
+                ctx.set_code(grpc.StatusCode.RESOURCE_EXHAUSTED)
+                ctx.set_details("session limit reached")
                 if False:
                     async for _ in req_iter:
                         pass
@@ -975,13 +1044,9 @@ def test_native_bridge_configure_session_preserves_explicit_zero_limits(
         transport, fake_mod = _make_stub_transport(
             monkeypatch, session_servicer=_AcceptZeroLimitsSession()
         )
-        transport._loop = asyncio.get_running_loop()
 
         transport._dispatch_session_events([(fake_mod.EVT_SESSION_OPENED, 5, "", b"", [])])
-        for _ in range(20):
-            await asyncio.sleep(0.01)
-            if fake_mod.finished_sessions:
-                break
+        await _wait_for(lambda: bool(fake_mod.finished_sessions))
 
         assert fake_mod.configured_sessions == [
             (5, 1024, 16 * 1024 * 1024, 0, 0, 0, 0),
@@ -1002,53 +1067,15 @@ def test_native_bridge_run_unary_cancelled_error_calls_fail_call(
         started = asyncio.Event()
         gate = asyncio.Event()
 
-        class _SlowControl:
-            async def GetInfo(self, _req: object, _ctx: object) -> ProtoMessage:
+        class _SlowControl(_DummyControl):
+            async def GetInfo(
+                self, _req: ProtoMessage, _ctx: _NativeServicerContext
+            ) -> ProtoMessage:
                 started.set()
                 await gate.wait()
                 return pb.control_pb2.GetInfoResponse()
 
-            async def Health(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.HealthResponse()
-
-            async def GetLoad(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.LoadInfo()
-
-            async def GetKvCapacity(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.KvCapacityResponse()
-
-            async def GetIterationStats(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.GetIterationStatsResponse()
-
-            async def GetKvEvents(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.stats_pb2.KvEventBatch()
-
-            async def ReleaseHandoffs(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.ReleaseHandoffsResponse()
-
-            async def GetTransceiverState(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.GetTransceiverStateResponse()
-
-            async def LoraLoad(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.LoraLoadResponse()
-
-            async def LoraUnload(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.LoraUnloadResponse()
-
-            async def LoraList(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.LoraListResponse()
-
-            async def Admin(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.AdminResponse()
-
-            async def SubscribeKvEvents(
-                self, _req: object, _ctx: object
-            ) -> AsyncIterator[ProtoMessage]:
-                if False:
-                    yield pb.stats_pb2.KvEventBatch()
-
         transport, fake_mod = _make_stub_transport(monkeypatch, control_servicer=_SlowControl())
-        transport._loop = asyncio.get_running_loop()
 
         transport._dispatch_control_events(
             [
@@ -1080,21 +1107,16 @@ def test_native_bridge_server_stream_propagates_non_ok_ctx_code(
     """_run_server_stream forwards non-OK ctx.set_code()/set_details() instead of OK."""
 
     async def _run() -> None:
-        class _StatusBlobServicer:
-            async def ReleaseBlobs(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.ReleaseBlobsResponse()
-
-            async def UploadBlob(self, _req_iter: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.UploadBlobResponse()
-
-            async def FetchBlob(self, _req: object, ctx: object) -> AsyncIterator[ProtoMessage]:
-                ctx.set_code(grpc.StatusCode.NOT_FOUND)  # type: ignore[attr-defined]
-                ctx.set_details("blob missing")  # type: ignore[attr-defined]
+        class _StatusBlobServicer(_DummyBlob):
+            async def FetchBlob(
+                self, _req: ProtoMessage, ctx: _NativeServicerContext
+            ) -> AsyncIterator[ProtoMessage]:
+                ctx.set_code(grpc.StatusCode.NOT_FOUND)
+                ctx.set_details("blob missing")
                 if False:
                     yield pb.control_pb2.BlobChunk()
 
         transport, fake_mod = _make_stub_transport(monkeypatch, blob_servicer=_StatusBlobServicer())
-        transport._loop = asyncio.get_running_loop()
 
         transport._dispatch_control_events(
             [
@@ -1107,10 +1129,7 @@ def test_native_bridge_server_stream_propagates_non_ok_ctx_code(
                 )
             ]
         )
-        for _ in range(20):
-            await asyncio.sleep(0.01)
-            if fake_mod.finished_server_streams:
-                break
+        await _wait_for(lambda: bool(fake_mod.finished_server_streams))
 
         assert fake_mod.finished_server_streams == [
             (88, grpc.StatusCode.NOT_FOUND.value[0], "blob missing"),
@@ -1131,63 +1150,27 @@ def test_native_bridge_pump_survives_exception_and_dispatches_binary_metadata(
         control_done = asyncio.Event()
 
         class _MetaSession:
-            async def Stream(self, _req_iter: object, ctx: object) -> AsyncIterator[ProtoMessage]:
-                observed_session_meta.append(ctx.invocation_metadata())  # type: ignore[attr-defined]
+            async def Stream(
+                self, _req_iter: AsyncIterator[ProtoMessage], ctx: _NativeServicerContext
+            ) -> AsyncIterator[ProtoMessage]:
+                observed_session_meta.append(ctx.invocation_metadata())
                 session_done.set()
                 if False:
                     yield pb.session_pb2.ServerMessage()
 
-        class _MetaControl:
-            async def GetInfo(self, _req: object, ctx: object) -> ProtoMessage:
-                observed_control_meta.append(ctx.invocation_metadata())  # type: ignore[attr-defined]
+        class _MetaControl(_DummyControl):
+            async def GetInfo(
+                self, _req: ProtoMessage, ctx: _NativeServicerContext
+            ) -> ProtoMessage:
+                observed_control_meta.append(ctx.invocation_metadata())
                 control_done.set()
                 return pb.control_pb2.GetInfoResponse()
-
-            async def Health(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.HealthResponse()
-
-            async def GetLoad(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.LoadInfo()
-
-            async def GetKvCapacity(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.KvCapacityResponse()
-
-            async def GetIterationStats(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.GetIterationStatsResponse()
-
-            async def GetKvEvents(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.stats_pb2.KvEventBatch()
-
-            async def ReleaseHandoffs(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.ReleaseHandoffsResponse()
-
-            async def GetTransceiverState(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.GetTransceiverStateResponse()
-
-            async def LoraLoad(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.LoraLoadResponse()
-
-            async def LoraUnload(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.LoraUnloadResponse()
-
-            async def LoraList(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.LoraListResponse()
-
-            async def Admin(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.AdminResponse()
-
-            async def SubscribeKvEvents(
-                self, _req: object, _ctx: object
-            ) -> AsyncIterator[ProtoMessage]:
-                if False:
-                    yield pb.stats_pb2.KvEventBatch()
 
         transport, fake_mod = _make_stub_transport(
             monkeypatch,
             session_servicer=_MetaSession(),
             control_servicer=_MetaControl(),
         )
-        transport._loop = asyncio.get_running_loop()
 
         bin_meta: list[tuple[str, str | bytes]] = [
             ("x-trace-bin", b"\x80\xff\xfe\x00"),
@@ -1238,57 +1221,20 @@ def test_native_bridge_abort_rpc_bypasses_except_exception_and_drains_unsent_han
     async def _run() -> None:
         released_batches: list[list[bytes]] = []
 
-        class _CatchAllControl:
-            async def GetInfo(self, _req: object, ctx: object) -> ProtoMessage:
+        class _CatchAllControl(_DummyControl):
+            async def GetInfo(
+                self, _req: ProtoMessage, ctx: _NativeServicerContext
+            ) -> ProtoMessage:
                 try:
-                    await ctx.abort(grpc.StatusCode.INVALID_ARGUMENT, "bad arg")  # type: ignore[attr-defined]
+                    await ctx.abort(grpc.StatusCode.INVALID_ARGUMENT, "bad arg")
                 except Exception:
-                    await ctx.abort(  # type: ignore[attr-defined]
-                        grpc.StatusCode.INTERNAL, "must not swallow _AbortRpc"
-                    )
+                    await ctx.abort(grpc.StatusCode.INTERNAL, "must not swallow _AbortRpc")
                 return pb.control_pb2.GetInfoResponse()
 
-            async def Health(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.HealthResponse()
-
-            async def GetLoad(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.LoadInfo()
-
-            async def GetKvCapacity(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.KvCapacityResponse()
-
-            async def GetIterationStats(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.GetIterationStatsResponse()
-
-            async def GetKvEvents(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.stats_pb2.KvEventBatch()
-
-            async def ReleaseHandoffs(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.ReleaseHandoffsResponse()
-
-            async def GetTransceiverState(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.GetTransceiverStateResponse()
-
-            async def LoraLoad(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.LoraLoadResponse()
-
-            async def LoraUnload(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.LoraUnloadResponse()
-
-            async def LoraList(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.LoraListResponse()
-
-            async def Admin(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.AdminResponse()
-
-            async def SubscribeKvEvents(
-                self, _req: object, _ctx: object
-            ) -> AsyncIterator[ProtoMessage]:
-                if False:
-                    yield pb.stats_pb2.KvEventBatch()
-
         class _UnsentHandoffSession:
-            async def Stream(self, _req_iter: object, _ctx: object) -> AsyncIterator[ProtoMessage]:
+            async def Stream(
+                self, _req_iter: AsyncIterator[ProtoMessage], _ctx: _NativeServicerContext
+            ) -> AsyncIterator[ProtoMessage]:
                 yield pb.session_pb2.ServerMessage(
                     frame=wire_codec.encode_frame(
                         [wire_codec.FrameRow(handle=1, tokens=[])],
@@ -1306,7 +1252,6 @@ def test_native_bridge_abort_rpc_bypasses_except_exception_and_drains_unsent_han
             session_servicer=_UnsentHandoffSession(),
             control_servicer=_CatchAllControl(),
         )
-        transport._loop = asyncio.get_running_loop()
 
         await transport._run_unary(
             55,
@@ -1321,13 +1266,10 @@ def test_native_bridge_abort_rpc_bypasses_except_exception_and_drains_unsent_han
         )
 
         fake_cpp_unsent = [b"cpp-dropped-frame-bytes"]
-        fake_mod.send_session_message = lambda *_a: False  # type: ignore[method-assign]
-        fake_mod.drain_unsent_session_messages = lambda _sid: list(fake_cpp_unsent)  # type: ignore[attr-defined]
+        fake_mod.send_session_message_result = False
+        fake_mod.drain_unsent_handler = lambda _sid: list(fake_cpp_unsent)
         transport._dispatch_session_events([(fake_mod.EVT_SESSION_OPENED, 99, "", b"", [])])
-        for _ in range(20):
-            await asyncio.sleep(0.01)
-            if released_batches:
-                break
+        await _wait_for(lambda: bool(released_batches))
         assert len(released_batches) == 1
         assert fake_cpp_unsent[0] in released_batches[0]
         assert len(released_batches[0]) == 2
@@ -1347,7 +1289,9 @@ def test_native_bridge_clean_ok_skips_drain_and_unsent_event_and_post_stop_safe(
         released_frames: list[bytes] = []
 
         class _CleanSession:
-            async def Stream(self, _req_iter: object, _ctx: object) -> AsyncIterator[ProtoMessage]:
+            async def Stream(
+                self, _req_iter: AsyncIterator[ProtoMessage], _ctx: _NativeServicerContext
+            ) -> AsyncIterator[ProtoMessage]:
                 yield pb.session_pb2.ServerMessage(
                     frame=wire_codec.encode_frame(
                         [wire_codec.FrameRow(handle=1, tokens=[42])],
@@ -1366,14 +1310,13 @@ def test_native_bridge_clean_ok_skips_drain_and_unsent_event_and_post_stop_safe(
             monkeypatch,
             session_servicer=_CleanSession(),
         )
-        transport._loop = asyncio.get_running_loop()
 
         def _fail_if_drained(_sid: int) -> list[bytes]:
             nonlocal drain_called
             drain_called += 1
             return [b"should-not-be-drained-on-ok"]
 
-        fake_mod.drain_unsent_session_messages = _fail_if_drained  # type: ignore[attr-defined]
+        fake_mod.drain_unsent_handler = _fail_if_drained
 
         transport._dispatch_session_events([(fake_mod.EVT_SESSION_OPENED, 77, "", b"", [])])
         await asyncio.wait_for(ok_stream_done.wait(), timeout=2.0)
@@ -1425,7 +1368,7 @@ def test_native_bridge_cancelled_stream_reports_cancelled_and_stop_awaits_releas
 
         class _SlowReleaseSession:
             async def Stream(
-                self, req_iter: AsyncIterator[ProtoMessage], _ctx: object
+                self, req_iter: AsyncIterator[ProtoMessage], _ctx: _NativeServicerContext
             ) -> AsyncIterator[ProtoMessage]:
                 async for _ in req_iter:
                     pass
@@ -1448,7 +1391,6 @@ def test_native_bridge_cancelled_stream_reports_cancelled_and_stop_awaits_releas
             monkeypatch,
             session_servicer=_SlowReleaseSession(),
         )
-        transport._loop = asyncio.get_running_loop()
 
         transport._dispatch_session_events([(fake_mod.EVT_SESSION_OPENED, 41, "", b"", [])])
         transport._dispatch_session_events([(fake_mod.EVT_SESSION_CANCELLED, 41, "", b"", [])])
@@ -1461,7 +1403,7 @@ def test_native_bridge_cancelled_stream_reports_cancelled_and_stop_awaits_releas
             "cancelled",
         )
 
-        fake_mod.send_session_message = lambda *_a: False  # type: ignore[method-assign]
+        fake_mod.send_session_message_result = False
         transport._dispatch_session_events([(fake_mod.EVT_SESSION_OPENED, 42, "", b"", [])])
         transport._dispatch_session_events([(fake_mod.EVT_SESSION_CLIENT_EOF, 42, "", b"", [])])
         await asyncio.wait_for(release_started.wait(), timeout=2.0)
@@ -1487,7 +1429,9 @@ def test_native_bridge_closes_generators_on_break_and_reports_cancelled_server_s
         server_finally_ran = False
 
         class _ClosableSession:
-            async def Stream(self, _req_iter: object, _ctx: object) -> AsyncIterator[ProtoMessage]:
+            async def Stream(
+                self, _req_iter: AsyncIterator[ProtoMessage], _ctx: _NativeServicerContext
+            ) -> AsyncIterator[ProtoMessage]:
                 nonlocal session_finally_ran
                 try:
                     yield pb.session_pb2.ServerMessage(
@@ -1504,50 +1448,14 @@ def test_native_bridge_closes_generators_on_break_and_reports_cancelled_server_s
             async def release_undelivered_raw_messages(self, raws: list[bytes]) -> int:
                 return len(raws)
 
-        class _ClosableControl:
-            async def GetInfo(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.GetInfoResponse()
-
-            async def Health(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.HealthResponse()
-
-            async def GetLoad(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.LoadInfo()
-
-            async def GetKvCapacity(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.KvCapacityResponse()
-
-            async def GetIterationStats(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.GetIterationStatsResponse()
-
-            async def GetKvEvents(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.stats_pb2.KvEventBatch()
-
-            async def ReleaseHandoffs(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.ReleaseHandoffsResponse()
-
-            async def GetTransceiverState(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.GetTransceiverStateResponse()
-
-            async def LoraLoad(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.LoraLoadResponse()
-
-            async def LoraUnload(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.LoraUnloadResponse()
-
-            async def LoraList(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.LoraListResponse()
-
-            async def Admin(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.AdminResponse()
-
+        class _ClosableControl(_DummyControl):
             async def SubscribeKvEvents(
-                self, _req: object, ctx: object
+                self, _req: ProtoMessage, ctx: _NativeServicerContext
             ) -> AsyncIterator[ProtoMessage]:
                 nonlocal server_finally_ran
                 try:
                     yield pb.stats_pb2.KvEventBatch()
-                    if ctx.cancelled():  # type: ignore[attr-defined]
+                    if ctx.cancelled():
                         return
                     yield pb.stats_pb2.KvEventBatch()
                 finally:
@@ -1558,18 +1466,15 @@ def test_native_bridge_closes_generators_on_break_and_reports_cancelled_server_s
             session_servicer=_ClosableSession(),
             control_servicer=_ClosableControl(),
         )
-        transport._loop = asyncio.get_running_loop()
 
-        fake_mod.send_session_message = lambda *_a: False  # type: ignore[method-assign]
+        fake_mod.send_session_message_result = False
         transport._dispatch_session_events([(fake_mod.EVT_SESSION_OPENED, 101, "", b"", [])])
         entry = transport._session_streams.get(101)
         assert entry is not None
         await asyncio.wait_for(entry[2], timeout=2.0)
         assert session_finally_ran is True
 
-        from tensorrt_llm.executor.grpc.native_server import _NativeServicerContext
-
-        fake_mod.send_server_stream = lambda *_a: False  # type: ignore[method-assign]
+        fake_mod.send_server_stream_result = False
         await transport._run_server_stream(
             102,
             "/trtllm.engine.v1.ControlService/SubscribeKvEvents",
@@ -1593,56 +1498,51 @@ def test_native_cpp_health_sticky_dead_draining_checks_and_parse_cpu_list_edges(
     async def _run() -> None:
         # Exercise whitespace-padded and extreme-range core_affinity specs (must not hang or crash).
         llm = FakeLLM()
-        srv = EngineGrpcServer(
-            "127.0.0.1",
-            0,
+        async with running_server_channel(
             llm,
             model="health-edge-test",
             server_impl="cpp",
+            health_check_interval_s=1.0,
+            grace=1.0,
             grpc_core_affinity=" 0 , 0-2147483647 , bad-range ",
-        )
-        await srv.start()
-        try:
+        ) as (srv, ch):
             assert srv.native_transport is not None
-            async with grpc.aio.insecure_channel(srv.address) as ch:
-                ctl = grpc_stubs.ControlServiceStub(ch)
-                hlth = health_pb2_grpc.HealthStub(ch)
+            ctl = grpc_stubs.ControlServiceStub(ch)
+            hlth = health_pb2_grpc.HealthStub(ch)
 
-                # During graceful draining (NOT_SERVING), executor_loop stays ok=True (aligned with Python).
-                srv.native_transport.set_health_state(
-                    pb.control_pb2.HEALTH_STATE_NOT_SERVING,
-                    message="",
-                    transfer_backend="nixl",
-                    active_handoffs=3,
-                )
-                h_drain = await ctl.Health(pb.control_pb2.HealthRequest(probe=False))
-                assert h_drain.state == pb.control_pb2.HEALTH_STATE_NOT_SERVING
-                assert h_drain.active_handoffs == 3
-                checks_drain = {c.name: c for c in h_drain.checks}
-                assert checks_drain["executor_loop"].ok is True
-                assert checks_drain["adapter"].ok is True
-                assert checks_drain["transceiver"].ok is True
+            # During graceful draining (NOT_SERVING), executor_loop stays ok=True (aligned with Python).
+            srv.native_transport.set_health_state(
+                pb.control_pb2.HEALTH_STATE_NOT_SERVING,
+                message="",
+                transfer_backend="nixl",
+                active_handoffs=3,
+            )
+            h_drain = await ctl.Health(pb.control_pb2.HealthRequest(probe=False))
+            assert h_drain.state == pb.control_pb2.HEALTH_STATE_NOT_SERVING
+            assert h_drain.active_handoffs == 3
+            checks_drain = {c.name: c for c in h_drain.checks}
+            assert checks_drain["executor_loop"].ok is True
+            assert checks_drain["adapter"].ok is True
+            assert checks_drain["transceiver"].ok is True
 
-                # Transition to DEAD must be sticky: subsequent SERVING update is ignored.
-                srv.native_transport.set_health_state(
-                    pb.control_pb2.HEALTH_STATE_DEAD,
-                    message="engine dead",
-                )
-                srv.native_transport.set_health_state(
-                    pb.control_pb2.HEALTH_STATE_SERVING,
-                    message="",
-                )
-                h_dead = await ctl.Health(pb.control_pb2.HealthRequest(probe=False))
-                assert h_dead.state == pb.control_pb2.HEALTH_STATE_DEAD
-                checks_dead = {c.name: c for c in h_dead.checks}
-                assert checks_dead["executor_loop"].ok is False
-                assert checks_dead["adapter"].ok is False
-                assert checks_dead["transceiver"].ok is False
+            # Transition to DEAD must be sticky: subsequent SERVING update is ignored.
+            srv.native_transport.set_health_state(
+                pb.control_pb2.HEALTH_STATE_DEAD,
+                message="engine dead",
+            )
+            srv.native_transport.set_health_state(
+                pb.control_pb2.HEALTH_STATE_SERVING,
+                message="",
+            )
+            h_dead = await ctl.Health(pb.control_pb2.HealthRequest(probe=False))
+            assert h_dead.state == pb.control_pb2.HEALTH_STATE_DEAD
+            checks_dead = {c.name: c for c in h_dead.checks}
+            assert checks_dead["executor_loop"].ok is False
+            assert checks_dead["adapter"].ok is False
+            assert checks_dead["transceiver"].ok is False
 
-                liveness = await hlth.Check(health_pb2.HealthCheckRequest(service="liveness"))
-                assert liveness.status == health_pb2.HealthCheckResponse.NOT_SERVING
-        finally:
-            await srv.stop(grace=1.0)
+            liveness = await hlth.Check(health_pb2.HealthCheckRequest(service="liveness"))
+            assert liveness.status == health_pb2.HealthCheckResponse.NOT_SERVING
 
     asyncio.run(_run())
 
@@ -1680,12 +1580,12 @@ def test_native_cpp_session_reactor_concurrent_try_cancel_and_finish_safe() -> N
 
     async def _run() -> None:
         llm = FakeLLM()
-        srv = EngineGrpcServer(
-            "127.0.0.1",
-            0,
+        async with running_server(
             llm,
             model="try-cancel-race-test",
             server_impl="cpp",
+            health_check_interval_s=1.0,
+            grace=1.0,
             limits_overrides={
                 "session_hard_unconsumed_bytes": 16 * 1024,
                 "session_stall_timeout_ms": 50,
@@ -1693,43 +1593,20 @@ def test_native_cpp_session_reactor_concurrent_try_cancel_and_finish_safe() -> N
                 "merge_unconsumed_bytes": 0,
                 "max_frame_bytes": 2 * 1024 * 1024,
             },
-        )
-        await srv.start()
-        try:
+        ) as srv:
+            cpp = _require_cpp(srv)
             assert srv.native_transport is not None
-            cpp = srv.native_transport._cpp
-            assert cpp is not None
 
             # Use a constrained HTTP/2 receive window and unread frames to stall StartWrite()
             # while concurrently triggering slow-consumer TryCancel() and explicit finish_session()
             # / client stream cancellation across multiple iterations.
-            ch_options = [
-                ("grpc.http2.bdp_probe", 0),
-                ("grpc.http2.lookahead_bytes", 1024),
-            ]
             for round_idx in range(4):
-                async with grpc.aio.insecure_channel(srv.address, options=ch_options) as ch:
-                    stub = grpc_stubs.SessionServiceStub(ch)
-                    out_q: asyncio.Queue[ProtoMessage | None] = asyncio.Queue()
-
-                    async def _req_iter() -> AsyncIterator[ProtoMessage]:
-                        while True:
-                            item = await out_q.get()
-                            if item is None:
-                                return
-                            yield item
-
-                    stream = stub.Stream(_req_iter())
-                    await out_q.put(
-                        pb.session_pb2.ClientMessage(
-                            open=pb.session_pb2.SessionOpen(
-                                version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
-                                frontend_label=f"try-cancel-race-{round_idx}",
-                            )
-                        )
+                async with grpc.aio.insecure_channel(
+                    srv.address, options=list(_TIGHT_HTTP2_CHANNEL_OPTIONS)
+                ) as ch:
+                    stream, out_q, _ = await _open_native_session(
+                        ch, frontend_label=f"try-cancel-race-{round_idx}"
                     )
-                    accepted = await asyncio.wait_for(stream.read(), timeout=3.0)
-                    assert accepted.WhichOneof("payload") == "accepted"
 
                     assert srv.native_transport._session_streams
                     stream_id = max(srv.native_transport._session_streams)
@@ -1738,9 +1615,8 @@ def test_native_cpp_session_reactor_concurrent_try_cancel_and_finish_safe() -> N
                     # C++ slow-consumer enforcement + SessionReactor::tryCancelContext() while
                     # racing with explicit finish_session() and client-side cancellation.
                     big_tokens = [42] * 8192
-                    raw_frames: list[bytes] = []
-                    for seq_no in range(1, 7):
-                        frame = wire_codec.encode_frame(
+                    raw_frames = [
+                        _serialize_frame_message(
                             [
                                 wire_codec.FrameRow(
                                     handle=500 + round_idx,
@@ -1751,11 +1627,9 @@ def test_native_cpp_session_reactor_concurrent_try_cancel_and_finish_safe() -> N
                             ],
                             frame_seq=seq_no,
                             iter_first=seq_no,
-                            iter_last=seq_no,
                         )
-                        raw_frames.append(
-                            pb.session_pb2.ServerMessage(frame=frame).SerializeToString()
-                        )
+                        for seq_no in range(1, 7)
+                    ]
 
                     barrier = threading.Barrier(3)
                     worker_errors: list[BaseException] = []
@@ -1764,9 +1638,7 @@ def test_native_cpp_session_reactor_concurrent_try_cancel_and_finish_safe() -> N
                         try:
                             barrier.wait(timeout=2.0)
                             for raw in raw_frames:
-                                if not cpp.send_session_message(  # type: ignore[attr-defined]
-                                    stream_id, raw, True, False, False
-                                ):
+                                if not cpp.send_session_message(stream_id, raw, True, False, False):
                                     break
                         except BaseException as exc:
                             worker_errors.append(exc)
@@ -1774,7 +1646,7 @@ def test_native_cpp_session_reactor_concurrent_try_cancel_and_finish_safe() -> N
                     def _concurrent_finisher() -> None:
                         try:
                             barrier.wait(timeout=2.0)
-                            cpp.finish_session(  # type: ignore[attr-defined]
+                            cpp.finish_session(
                                 stream_id,
                                 grpc.StatusCode.UNAVAILABLE.value[0],
                                 "concurrent finish during tryCancelContext",
@@ -1816,8 +1688,6 @@ def test_native_cpp_session_reactor_concurrent_try_cancel_and_finish_safe() -> N
                     timeout=2.0,
                 )
                 assert res.status == health_pb2.HealthCheckResponse.SERVING
-        finally:
-            await srv.stop(grace=1.0)
 
     asyncio.run(_run())
 
@@ -1831,17 +1701,23 @@ def test_native_bridge_stop_flushes_draining_notice_and_rejects_new_sessions(
         stream_ready = asyncio.Event()
         draining_queued = asyncio.Event()
         ctx_cancelled_at_cpp_stop: list[bool] = []
-        session_ref: dict[str, object] = {}
+        session_ref: dict[str, _NativeServicerContext] = {}
+
+        class _FakeSess:
+            def __init__(self) -> None:
+                self.closed = False
+                self.outbox: list[ProtoMessage] = []
+                self.inflight: dict[int, object] = {}
 
         class _DrainingSessionServicer:
             def __init__(self) -> None:
-                self._sessions: dict[int, object] = {}
+                self._sessions: dict[int, _FakeSess] = {}
                 self.notice_enqueued = False
 
             def begin_draining(self, message: str = "server shutting down") -> None:
                 self.notice_enqueued = True
                 for sess in self._sessions.values():
-                    sess.outbox.append(  # type: ignore[attr-defined]
+                    sess.outbox.append(
                         pb.session_pb2.ServerMessage(
                             notice=pb.session_pb2.SessionNotice(
                                 kind=pb.session_pb2.SESSION_NOTICE_KIND_DRAINING,
@@ -1852,14 +1728,8 @@ def test_native_bridge_stop_flushes_draining_notice_and_rejects_new_sessions(
                 draining_queued.set()
 
             async def Stream(
-                self, req_iter: AsyncIterator[ProtoMessage], ctx: object
+                self, req_iter: AsyncIterator[ProtoMessage], ctx: _NativeServicerContext
             ) -> AsyncIterator[ProtoMessage]:
-                class _FakeSess:
-                    def __init__(self) -> None:
-                        self.closed = False
-                        self.outbox: list[ProtoMessage] = []
-                        self.inflight: dict[int, object] = {}
-
                 sess = _FakeSess()
                 self._sessions[1] = sess
                 session_ref["ctx"] = ctx
@@ -1878,17 +1748,13 @@ def test_native_bridge_stop_flushes_draining_notice_and_rejects_new_sessions(
 
         servicer = _DrainingSessionServicer()
         transport, fake_mod = _make_stub_transport(monkeypatch, session_servicer=servicer)
-        transport._loop = asyncio.get_running_loop()
 
-        orig_stop = fake_mod.stop
-
-        def _recording_stop(grace: float = 1.0) -> None:
+        def _on_stop(_grace: float) -> None:
             ctx = session_ref.get("ctx")
             if ctx is not None:
-                ctx_cancelled_at_cpp_stop.append(bool(ctx.cancelled()))  # type: ignore[attr-defined]
-            orig_stop(grace)
+                ctx_cancelled_at_cpp_stop.append(bool(ctx.cancelled()))
 
-        fake_mod.stop = _recording_stop  # type: ignore[method-assign]
+        fake_mod.on_stop_hook = _on_stop
 
         # Open session stream 50 and wait until accepted has been emitted.
         transport._dispatch_session_events([(fake_mod.EVT_SESSION_OPENED, 50, "", b"", [])])
@@ -1944,59 +1810,32 @@ def test_native_cpp_stop_delivers_draining_notice_to_client() -> None:
 
     async def _run() -> None:
         llm = FakeLLM()
-        srv = EngineGrpcServer(
-            "127.0.0.1",
-            0,
+        async with running_server_channel(
             llm,
             model="drain-notice-native-test",
             server_impl="cpp",
-            health_check_interval_s=0,
-        )
-        await srv.start()
-        try:
-            async with grpc.aio.insecure_channel(srv.address) as ch:
-                stub = grpc_stubs.SessionServiceStub(ch)
-                out_q: asyncio.Queue[ProtoMessage | None] = asyncio.Queue()
+            grace=1.0,
+        ) as (srv, ch):
+            stream, out_q, _ = await _open_native_session(ch, frontend_label="drain-client")
 
-                async def _req_iter() -> AsyncIterator[ProtoMessage]:
-                    while True:
-                        item = await out_q.get()
-                        if item is None:
-                            return
-                        yield item
-
-                stream = stub.Stream(_req_iter())
-                await out_q.put(
-                    pb.session_pb2.ClientMessage(
-                        open=pb.session_pb2.SessionOpen(
-                            version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
-                            frontend_label="drain-client",
-                        )
-                    )
-                )
-                accepted = await asyncio.wait_for(stream.read(), timeout=3.0)
-                assert accepted.WhichOneof("payload") == "accepted"
-
-                stop_task = asyncio.create_task(srv.stop(grace=2.0))
-                saw_draining = False
-                try:
-                    while True:
-                        msg = await asyncio.wait_for(stream.read(), timeout=3.0)
-                        if msg == grpc.aio.EOF:
-                            break
-                        if (
-                            msg.WhichOneof("payload") == "notice"
-                            and msg.notice.kind == pb.session_pb2.SESSION_NOTICE_KIND_DRAINING
-                        ):
-                            saw_draining = True
-                            await out_q.put(None)
-                            break
-                except grpc.aio.AioRpcError:
-                    pass
-                await asyncio.wait_for(stop_task, timeout=5.0)
-                assert saw_draining is True
-        finally:
-            await srv.stop(grace=1.0)
+            stop_task = asyncio.create_task(srv.stop(grace=2.0))
+            saw_draining = False
+            try:
+                while True:
+                    msg = await asyncio.wait_for(stream.read(), timeout=3.0)
+                    if msg == grpc.aio.EOF:
+                        break
+                    if (
+                        msg.WhichOneof("payload") == "notice"
+                        and msg.notice.kind == pb.session_pb2.SESSION_NOTICE_KIND_DRAINING
+                    ):
+                        saw_draining = True
+                        await out_q.put(None)
+                        break
+            except grpc.aio.AioRpcError:
+                pass
+            await asyncio.wait_for(stop_task, timeout=5.0)
+            assert saw_draining is True
 
     asyncio.run(_run())
 
@@ -2030,7 +1869,7 @@ def test_health_check_bounded_timeout_and_non_blocking_sync_native_health_state(
                 probe_release.wait(timeout=5.0)
             return llm.healthy
 
-        llm._check_health = _custom_check_health  # type: ignore[method-assign]
+        monkeypatch.setattr(llm, "_check_health", _custom_check_health)
 
         srv = EngineGrpcServer(
             "127.0.0.1",
@@ -2064,10 +1903,11 @@ def test_health_check_bounded_timeout_and_non_blocking_sync_native_health_state(
             assert probe_entered.is_set()
             calls_when_wedged = probe_calls
 
-            for _ in range(40):
-                if srv.health_servicer.state == pb.control_pb2.HEALTH_STATE_NOT_SERVING:
-                    break
-                await asyncio.sleep(0.02)
+            await _wait_for(
+                lambda: srv.health_servicer.state == pb.control_pb2.HEALTH_STATE_NOT_SERVING,
+                attempts=40,
+                delay_s=0.02,
+            )
             assert srv.health_servicer.state == pb.control_pb2.HEALTH_STATE_NOT_SERVING
             assert srv._last_engine_ok is False
             assert fake_mod.health_states[-1][0] == pb.control_pb2.HEALTH_STATE_NOT_SERVING
@@ -2088,10 +1928,11 @@ def test_health_check_bounded_timeout_and_non_blocking_sync_native_health_state(
             # Unblock probe and verify recovery back to SERVING with executor_ok=True.
             block_probe = False
             probe_release.set()
-            for _ in range(40):
-                if srv.health_servicer.state == pb.control_pb2.HEALTH_STATE_SERVING:
-                    break
-                await asyncio.sleep(0.02)
+            await _wait_for(
+                lambda: srv.health_servicer.state == pb.control_pb2.HEALTH_STATE_SERVING,
+                attempts=40,
+                delay_s=0.02,
+            )
             assert srv.health_servicer.state == pb.control_pb2.HEALTH_STATE_SERVING
             assert srv._last_engine_ok is True
             assert fake_mod.health_states[-1][0] == pb.control_pb2.HEALTH_STATE_SERVING
@@ -2101,103 +1942,6 @@ def test_health_check_bounded_timeout_and_non_blocking_sync_native_health_state(
             await srv.stop(grace=0.5)
 
     asyncio.run(_run())
-
-
-def test_launch_engine_grpc_server_signal_during_sync_init_and_running_restores_state(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """launch_engine_grpc_server handles SIGTERM during sync LLM init and running, restoring handlers & GC."""
-    orig_sigterm = signal.getsignal(signal.SIGTERM)
-    orig_sigint = signal.getsignal(signal.SIGINT)
-    orig_gc_enabled = gc.isenabled()
-
-    # Phase A: SIGTERM delivered synchronously while PyTorchLLM(...) is constructing on the main thread.
-    events_a: list[str] = []
-
-    class _InterruptingInitLLM:
-        def __init__(self, **_kwargs: object) -> None:
-            events_a.append("llm_init_start")
-            signal.raise_signal(signal.SIGTERM)
-            events_a.append("llm_init_end")
-
-        def shutdown(self) -> None:
-            events_a.append("llm_shutdown")
-
-    class _NeverStartedServer:
-        def __init__(self, *_args: object, **_kwargs: object) -> None:
-            events_a.append("server_init")
-
-        async def start(self) -> None:
-            events_a.append("server_start")
-
-        async def stop(self) -> None:
-            events_a.append("server_stop")
-
-    monkeypatch.setattr(sys.modules["tensorrt_llm"], "LLM", _InterruptingInitLLM, raising=False)
-    monkeypatch.setattr(
-        "tensorrt_llm.commands.serve_cli._engine_grpc.EngineGrpcServer", _NeverStartedServer
-    )
-    monkeypatch.setenv("TRTLLM_SERVER_DISABLE_GC", "1")
-    gc.enable()
-
-    launch_engine_grpc_server(
-        host="127.0.0.1",
-        port=0,
-        llm_args={"model": "sig-init-model", "build_config": {"ignored": True}},
-        served_model_name="sig-init-served",
-    )
-
-    assert events_a == ["llm_init_start", "llm_init_end", "llm_shutdown"]
-    assert signal.getsignal(signal.SIGTERM) is orig_sigterm
-    assert signal.getsignal(signal.SIGINT) is orig_sigint
-    assert gc.isenabled() is True
-
-    # Phase B: SIGTERM delivered while running (awaiting stop_event.wait()), with GC disabled during run.
-    events_b: list[str] = []
-    gc_state_during_start: list[bool] = []
-
-    class _NormalInitLLM:
-        def __init__(self, **kwargs: object) -> None:
-            assert "build_config" not in kwargs
-            events_b.append("llm_init")
-
-        def shutdown(self) -> None:
-            events_b.append("llm_shutdown")
-
-    class _SignalOnStartServer:
-        def __init__(self, *_args: object, **_kwargs: object) -> None:
-            events_b.append("server_init")
-
-        async def start(self) -> None:
-            events_b.append("server_start")
-            gc_state_during_start.append(gc.isenabled())
-            loop = asyncio.get_running_loop()
-            loop.call_later(0.02, signal.raise_signal, signal.SIGTERM)
-
-        async def stop(self) -> None:
-            events_b.append("server_stop")
-
-    monkeypatch.setattr(sys.modules["tensorrt_llm"], "LLM", _NormalInitLLM, raising=False)
-    monkeypatch.setattr(
-        "tensorrt_llm.commands.serve_cli._engine_grpc.EngineGrpcServer", _SignalOnStartServer
-    )
-    monkeypatch.setenv("TRTLLM_SERVER_DISABLE_GC", "1")
-    gc.enable()
-
-    launch_engine_grpc_server(
-        host="127.0.0.1",
-        port=0,
-        llm_args={"model": "sig-run-model", "build_config": {"ignored": True}},
-    )
-
-    assert events_b == ["llm_init", "server_init", "server_start", "server_stop", "llm_shutdown"]
-    assert gc_state_during_start == [False]
-    assert signal.getsignal(signal.SIGTERM) is orig_sigterm
-    assert signal.getsignal(signal.SIGINT) is orig_sigint
-    assert gc.isenabled() is True
-
-    if not orig_gc_enabled:
-        gc.disable()
 
 
 def _encode_varint(val: int) -> bytes:
@@ -2358,12 +2102,12 @@ def test_native_cpp_piggybacked_progress_and_coalesce_encoding_bytes_accounting(
 
     async def _run() -> None:
         llm = FakeLLM()
-        srv = EngineGrpcServer(
-            "127.0.0.1",
-            0,
+        async with running_server_channel(
             llm,
             model="peek-backpressure-test",
             server_impl="cpp",
+            health_check_interval_s=1.0,
+            grace=1.0,
             limits_overrides={
                 "merge_unconsumed_frames": 2,
                 "merge_unconsumed_bytes": 1,
@@ -2371,111 +2115,78 @@ def test_native_cpp_piggybacked_progress_and_coalesce_encoding_bytes_accounting(
                 "session_hard_unconsumed_bytes": 64 * 1024 * 1024,
                 "session_stall_timeout_ms": 30_000,
             },
-        )
-        await srv.start()
-        try:
-            async with grpc.aio.insecure_channel(srv.address) as ch:
-                stub = grpc_stubs.SessionServiceStub(ch)
-                out_q: asyncio.Queue[ProtoMessage | None] = asyncio.Queue()
+        ) as (srv, ch):
+            stream, out_q, _ = await _open_native_session(
+                ch, frontend_label="peek-bp", timeout=None
+            )
 
-                async def _req_iter() -> AsyncIterator[ProtoMessage]:
-                    while True:
-                        item = await out_q.get()
-                        if item is None:
-                            return
-                        yield item
+            cpp = _require_cpp(srv)
+            assert srv.native_transport is not None
+            stream_id = next(iter(srv.native_transport._session_streams))
 
-                stream = stub.Stream(_req_iter())
-                await out_q.put(
-                    pb.session_pb2.ClientMessage(
-                        open=pb.session_pb2.SessionOpen(
-                            version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
-                            frontend_label="peek-bp",
-                        )
-                    )
+            # Enqueue 6 frames one by one and read each frame so C++ records 6 distinct
+            # unacked_frames entries (seq 1..6) without coalescing, letting us verify exact
+            # monotonic unacked_bytes drain on SubmitBatch, CancelBatch, and Progress.
+            for seq in range(1, 7):
+                raw = _serialize_frame_message(
+                    [wire_codec.FrameRow(handle=301, seq=0, tokens=[10 + seq])],
+                    frame_seq=seq,
+                    iter_first=seq,
                 )
-                accepted = await stream.read()
-                assert accepted.WhichOneof("payload") == "accepted"
+                assert cpp.send_session_message(stream_id, raw, True, False, False)
+                msg = await asyncio.wait_for(stream.read(), timeout=3.0)
+                assert msg.WhichOneof("payload") == "frame"
+                assert int(msg.frame.frame_seq) == seq
 
-                assert srv.native_transport is not None
-                cpp = srv.native_transport._cpp
-                assert cpp is not None
-                stream_id = next(iter(srv.native_transport._session_streams))
+            stats_before = cpp._session_stats_for_test(stream_id)
+            assert stats_before["found"] is True
+            assert stats_before["emitted_frame_seq"] == 6
+            assert stats_before["consumed_frame_seq"] == 0
+            assert stats_before["unacked_bytes"] > 0
+            assert stats_before["encoding_bytes"] == 0
+            assert stats_before["stall_since_ns"] > 0
 
-                # Enqueue 6 frames one by one and read each frame so C++ records 6 distinct
-                # unacked_frames entries (seq 1..6) without coalescing, letting us verify exact
-                # monotonic unacked_bytes drain on SubmitBatch, CancelBatch, and Progress.
-                for seq in range(1, 7):
-                    frame = wire_codec.encode_frame(
-                        [wire_codec.FrameRow(handle=301, seq=0, tokens=[10 + seq])],
-                        frame_seq=seq,
-                        iter_first=seq,
-                        iter_last=seq,
-                    )
-                    raw = pb.session_pb2.ServerMessage(frame=frame).SerializeToString()
-                    assert cpp.send_session_message(  # type: ignore[attr-defined]
-                        stream_id, raw, True, False, False
-                    )
-                    msg = await asyncio.wait_for(stream.read(), timeout=3.0)
-                    assert msg.WhichOneof("payload") == "frame"
-                    assert int(msg.frame.frame_seq) == seq
-
-                stats_before = cpp._session_stats_for_test(stream_id)  # type: ignore[attr-defined]
-                assert stats_before["found"] is True
-                assert stats_before["emitted_frame_seq"] == 6
-                assert stats_before["consumed_frame_seq"] == 0
-                assert stats_before["unacked_bytes"] > 0
-                assert stats_before["encoding_bytes"] == 0
-                assert stats_before["stall_since_ns"] > 0
-
-                # 1) Piggyback consumed_frame_seq=2 on SubmitBatch (empty requests to avoid LLM work).
-                await out_q.put(
-                    pb.session_pb2.ClientMessage(
-                        submit_batch=pb.session_pb2.SubmitBatch(consumed_frame_seq=2)
-                    )
-                )
+            async def _poll_stats_until(target_seq: int) -> dict[str, int | bool]:
+                st: dict[str, int | bool] = {}
                 for _ in range(50):
-                    stats_after_submit = cpp._session_stats_for_test(stream_id)  # type: ignore[attr-defined]
-                    if stats_after_submit["consumed_frame_seq"] >= 2:
-                        break
+                    st = cpp._session_stats_for_test(stream_id)
+                    if st["consumed_frame_seq"] >= target_seq:
+                        return st
                     await asyncio.sleep(0.01)
-                assert stats_after_submit["consumed_frame_seq"] == 2
-                assert stats_after_submit["unacked_bytes"] < stats_before["unacked_bytes"]
+                return st
 
-                # 2) Piggyback consumed_frame_seq=4 on CancelBatch.
-                await out_q.put(
-                    pb.session_pb2.ClientMessage(
-                        cancel_batch=pb.session_pb2.CancelBatch(consumed_frame_seq=4)
-                    )
+            # 1) Piggyback consumed_frame_seq=2 on SubmitBatch (empty requests to avoid LLM work).
+            await out_q.put(
+                pb.session_pb2.ClientMessage(
+                    submit_batch=pb.session_pb2.SubmitBatch(consumed_frame_seq=2)
                 )
-                for _ in range(50):
-                    stats_after_cancel = cpp._session_stats_for_test(stream_id)  # type: ignore[attr-defined]
-                    if stats_after_cancel["consumed_frame_seq"] >= 4:
-                        break
-                    await asyncio.sleep(0.01)
-                assert stats_after_cancel["consumed_frame_seq"] == 4
-                assert stats_after_cancel["unacked_bytes"] < stats_after_submit["unacked_bytes"]
+            )
+            stats_after_submit = await _poll_stats_until(2)
+            assert stats_after_submit["consumed_frame_seq"] == 2
+            assert stats_after_submit["unacked_bytes"] < stats_before["unacked_bytes"]
 
-                # 3) Standalone Progress advances consumed_frame_seq to 6, draining unacked_bytes & stall timer.
-                await out_q.put(
-                    pb.session_pb2.ClientMessage(
-                        progress=pb.session_pb2.Progress(consumed_frame_seq=6)
-                    )
+            # 2) Piggyback consumed_frame_seq=4 on CancelBatch.
+            await out_q.put(
+                pb.session_pb2.ClientMessage(
+                    cancel_batch=pb.session_pb2.CancelBatch(consumed_frame_seq=4)
                 )
-                for _ in range(50):
-                    stats_final = cpp._session_stats_for_test(stream_id)  # type: ignore[attr-defined]
-                    if stats_final["consumed_frame_seq"] >= 6:
-                        break
-                    await asyncio.sleep(0.01)
-                assert stats_final["consumed_frame_seq"] == 6
-                assert stats_final["unacked_bytes"] == 0
-                assert stats_final["outbox_bytes"] == 0
-                assert stats_final["encoding_bytes"] == 0
-                assert stats_final["stall_since_ns"] == 0
+            )
+            stats_after_cancel = await _poll_stats_until(4)
+            assert stats_after_cancel["consumed_frame_seq"] == 4
+            assert stats_after_cancel["unacked_bytes"] < stats_after_submit["unacked_bytes"]
 
-                await out_q.put(None)
-        finally:
-            await srv.stop(grace=1.0)
+            # 3) Standalone Progress advances consumed_frame_seq to 6, draining unacked_bytes & stall timer.
+            await out_q.put(
+                pb.session_pb2.ClientMessage(progress=pb.session_pb2.Progress(consumed_frame_seq=6))
+            )
+            stats_final = await _poll_stats_until(6)
+            assert stats_final["consumed_frame_seq"] == 6
+            assert stats_final["unacked_bytes"] == 0
+            assert stats_final["outbox_bytes"] == 0
+            assert stats_final["encoding_bytes"] == 0
+            assert stats_final["stall_since_ns"] == 0
+
+            await out_q.put(None)
 
     asyncio.run(_run())
 
@@ -2486,12 +2197,12 @@ def test_native_cpp_coalesce_backpressure_hard_limit_and_zero_leaked_encoding_by
 
     async def _run() -> None:
         llm = FakeLLM()
-        srv = EngineGrpcServer(
-            "127.0.0.1",
-            0,
+        async with running_server_channel(
             llm,
             model="coalesce-bp-limit-test",
             server_impl="cpp",
+            health_check_interval_s=1.0,
+            grace=1.0,
             limits_overrides={
                 "merge_unconsumed_frames": 1,
                 "merge_unconsumed_bytes": 1,
@@ -2500,87 +2211,57 @@ def test_native_cpp_coalesce_backpressure_hard_limit_and_zero_leaked_encoding_by
                 "session_hard_unconsumed_bytes": 16 * 1024,
                 "session_stall_timeout_ms": 30_000,
             },
-        )
-        await srv.start()
-        try:
-            ch_options = [
-                ("grpc.http2.bdp_probe", 0),
-                ("grpc.http2.lookahead_bytes", 1024),
-            ]
-            async with grpc.aio.insecure_channel(srv.address, options=ch_options) as ch:
-                stub = grpc_stubs.SessionServiceStub(ch)
-                out_q: asyncio.Queue[ProtoMessage | None] = asyncio.Queue()
+            channel_options=_TIGHT_HTTP2_CHANNEL_OPTIONS,
+        ) as (srv, ch):
+            stream, out_q, _ = await _open_native_session(
+                ch, frontend_label="coalesce-bp-hard", timeout=None
+            )
 
-                async def _req_iter() -> AsyncIterator[ProtoMessage]:
-                    while True:
-                        item = await out_q.get()
-                        if item is None:
-                            return
-                        yield item
+            cpp = _require_cpp(srv)
+            assert srv.native_transport is not None
+            stream_id = next(iter(srv.native_transport._session_streams))
 
-                stream = stub.Stream(_req_iter())
-                await out_q.put(
-                    pb.session_pb2.ClientMessage(
-                        open=pb.session_pb2.SessionOpen(
-                            version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
-                            frontend_label="coalesce-bp-hard",
-                        )
-                    )
+            # Push ~2 KiB frames without reading or advancing consumed_frame_seq until
+            # hardUnconsumedBytes (16 KiB) trips slow-consumer rejection.
+            rejected_at = 0
+            payload_tokens = list(range(512))
+            for seq in range(1, 64):
+                raw = _serialize_frame_message(
+                    [wire_codec.FrameRow(handle=401, seq=0, tokens=payload_tokens)],
+                    frame_seq=seq,
+                    iter_first=seq,
                 )
-                accepted = await stream.read()
-                assert accepted.WhichOneof("payload") == "accepted"
+                ok = cpp.send_session_message(stream_id, raw, True, False, False)
+                if not ok:
+                    rejected_at = seq
+                    break
 
-                assert srv.native_transport is not None
-                cpp = srv.native_transport._cpp
-                assert cpp is not None
-                stream_id = next(iter(srv.native_transport._session_streams))
+            assert rejected_at > 0, (
+                "Expected hardUnconsumedBytes slow-consumer limit to reject send_session_message"
+            )
 
-                # Push ~2 KiB frames without reading or advancing consumed_frame_seq until
-                # hardUnconsumedBytes (16 KiB) trips slow-consumer rejection.
-                rejected_at = 0
-                payload_tokens = list(range(512))
-                for seq in range(1, 64):
-                    frame = wire_codec.encode_frame(
-                        [wire_codec.FrameRow(handle=401, seq=0, tokens=payload_tokens)],
-                        frame_seq=seq,
-                        iter_first=seq,
-                        iter_last=seq,
-                    )
-                    raw = pb.session_pb2.ServerMessage(frame=frame).SerializeToString()
-                    ok = cpp.send_session_message(  # type: ignore[attr-defined]
-                        stream_id, raw, True, False, False
-                    )
-                    if not ok:
-                        rejected_at = seq
+            # Wait briefly for any in-flight runCoalescedWrite to unwind; encoding_bytes must return to 0.
+            st: dict[str, int | bool] = {}
+            for _ in range(50):
+                st = cpp._session_stats_for_test(stream_id)
+                if not st["found"] or st["encoding_bytes"] == 0:
+                    break
+                await asyncio.sleep(0.01)
+            if st["found"]:
+                assert st["encoding_bytes"] == 0
+
+            # Client stream should observe UNAVAILABLE (or CANCELLED when write unwound via TryCancel).
+            err_code: grpc.StatusCode | None = None
+            try:
+                while True:
+                    msg = await asyncio.wait_for(stream.read(), timeout=3.0)
+                    if msg == grpc.aio.EOF:
                         break
+            except grpc.aio.AioRpcError as exc:
+                err_code = exc.code()
+            assert err_code in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.CANCELLED)
 
-                assert rejected_at > 0, (
-                    "Expected hardUnconsumedBytes slow-consumer limit to reject send_session_message"
-                )
-
-                # Wait briefly for any in-flight runCoalescedWrite to unwind; encoding_bytes must return to 0.
-                for _ in range(50):
-                    st = cpp._session_stats_for_test(stream_id)  # type: ignore[attr-defined]
-                    if not st["found"] or st["encoding_bytes"] == 0:
-                        break
-                    await asyncio.sleep(0.01)
-                if st["found"]:
-                    assert st["encoding_bytes"] == 0
-
-                # Client stream should observe UNAVAILABLE (or CANCELLED when write unwound via TryCancel).
-                err_code: grpc.StatusCode | None = None
-                try:
-                    while True:
-                        msg = await asyncio.wait_for(stream.read(), timeout=3.0)
-                        if msg == grpc.aio.EOF:
-                            break
-                except grpc.aio.AioRpcError as exc:
-                    err_code = exc.code()
-                assert err_code in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.CANCELLED)
-
-                await out_q.put(None)
-        finally:
-            await srv.stop(grace=1.0)
+            await out_q.put(None)
 
     asyncio.run(_run())
 
@@ -2822,64 +2503,32 @@ def test_native_cpp_multi_session_concurrent_send_and_drain() -> None:
 
     async def _run() -> None:
         llm = FakeLLM()
-        srv = EngineGrpcServer(
-            "127.0.0.1",
-            0,
+        async with running_server(
             llm,
             model="multi-session-lock-test",
             server_impl="cpp",
+            health_check_interval_s=1.0,
+            grace=1.0,
             limits_overrides={
                 "merge_unconsumed_frames": 2,
                 "merge_unconsumed_bytes": 1,
                 "max_rows_per_frame": 128,
             },
-        )
-        await srv.start()
-        try:
+        ) as srv:
             num_steps = 48
 
-            async def _open_session(
-                label: str,
-            ) -> tuple[
-                grpc.aio.Channel,
-                grpc.aio.StreamStreamCall,
-                asyncio.Queue[ProtoMessage | None],
-            ]:
-                ch = grpc.aio.insecure_channel(srv.address)
-                stub = grpc_stubs.SessionServiceStub(ch)
-                out_q: asyncio.Queue[ProtoMessage | None] = asyncio.Queue()
+            async with (
+                grpc.aio.insecure_channel(srv.address) as ch1,
+                grpc.aio.insecure_channel(srv.address) as ch2,
+            ):
+                stream1, q1, _ = await _open_native_session(ch1, frontend_label="concurrent-s1")
+                stream2, q2, _ = await _open_native_session(ch2, frontend_label="concurrent-s2")
 
-                async def _req_iter() -> AsyncIterator[ProtoMessage]:
-                    while True:
-                        item = await out_q.get()
-                        if item is None:
-                            return
-                        yield item
-
-                stream = stub.Stream(_req_iter())
-                await out_q.put(
-                    pb.session_pb2.ClientMessage(
-                        open=pb.session_pb2.SessionOpen(
-                            version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
-                            frontend_label=label,
-                        )
-                    )
-                )
-                accepted = await asyncio.wait_for(stream.read(), timeout=3.0)
-                assert accepted.WhichOneof("payload") == "accepted"
-                return ch, stream, out_q
-
-            ch1, stream1, q1 = await _open_session("concurrent-s1")
-            ch2, stream2, q2 = await _open_session("concurrent-s2")
-            try:
-                assert srv.native_transport is not None
-                cpp = srv.native_transport._cpp
-                assert cpp is not None
-                for _ in range(50):
-                    if len(srv.native_transport._session_streams) == 2:
-                        break
-                    await asyncio.sleep(0.01)
-                stream_ids = sorted(srv.native_transport._session_streams.keys())
+                cpp = _require_cpp(srv)
+                transport = srv.native_transport
+                assert transport is not None
+                await _wait_for(lambda: len(transport._session_streams) == 2, attempts=50)
+                stream_ids = sorted(transport._session_streams.keys())
                 assert len(stream_ids) == 2
                 sid1, sid2 = stream_ids
 
@@ -2893,7 +2542,7 @@ def test_native_cpp_multi_session_concurrent_send_and_drain() -> None:
                         start_barrier.wait(timeout=3.0)
                         for step in range(1, num_steps + 1):
                             is_last = step == num_steps
-                            frame = wire_codec.encode_frame(
+                            raw = _serialize_frame_message(
                                 [
                                     wire_codec.FrameRow(
                                         handle=handle,
@@ -2915,12 +2564,8 @@ def test_native_cpp_multi_session_concurrent_send_and_drain() -> None:
                                 ],
                                 frame_seq=step,
                                 iter_first=step,
-                                iter_last=step,
                             )
-                            raw = pb.session_pb2.ServerMessage(frame=frame).SerializeToString()
-                            ok = cpp.send_session_message(  # type: ignore[attr-defined]
-                                stream_id, raw, True, False, False
-                            )
+                            ok = cpp.send_session_message(stream_id, raw, True, False, False)
                             if not ok:
                                 raise AssertionError(
                                     f"send_session_message failed stream={stream_id} step={step}"
@@ -2981,9 +2626,9 @@ def test_native_cpp_multi_session_concurrent_send_and_drain() -> None:
 
                 # Verify both sessions drained unacked_bytes and encoding_bytes cleanly in C++.
                 for sid in (sid1, sid2):
-                    stats: dict[str, object] = {}
+                    stats: dict[str, int | bool] = {}
                     for _ in range(50):
-                        stats = cpp._session_stats_for_test(sid)  # type: ignore[attr-defined]
+                        stats = cpp._session_stats_for_test(sid)
                         if (
                             stats.get("found")
                             and stats.get("consumed_frame_seq") == num_steps
@@ -2999,11 +2644,6 @@ def test_native_cpp_multi_session_concurrent_send_and_drain() -> None:
 
                 await q1.put(None)
                 await q2.put(None)
-            finally:
-                await ch1.close()
-                await ch2.close()
-        finally:
-            await srv.stop(grace=1.0)
 
     asyncio.run(_run())
 
@@ -3196,7 +2836,7 @@ def test_native_bridge_malformed_message_keeps_stream_tracked_until_cleanup_and_
                 self._call_no = 0
 
             async def Stream(
-                self, req_iter: AsyncIterator[ProtoMessage], _ctx: object
+                self, req_iter: AsyncIterator[ProtoMessage], _ctx: _NativeServicerContext
             ) -> AsyncIterator[ProtoMessage]:
                 nonlocal session_saw_stop_cancel, session_cleanup_done, normal_cleanup_done
                 self._call_no += 1
@@ -3219,16 +2859,9 @@ def test_native_bridge_malformed_message_keeps_stream_tracked_until_cleanup_and_
                 if False:
                     yield pb.session_pb2.ServerMessage()
 
-        class _SlowCleanupBlob:
-            async def ReleaseBlobs(self, _req: object, _ctx: object) -> ProtoMessage:
-                return pb.control_pb2.ReleaseBlobsResponse()
-
-            async def FetchBlob(self, _req: object, _ctx: object) -> AsyncIterator[ProtoMessage]:
-                if False:
-                    yield pb.control_pb2.BlobChunk()
-
+        class _SlowCleanupBlob(_DummyBlob):
             async def UploadBlob(
-                self, req_iter: AsyncIterator[ProtoMessage], _ctx: object
+                self, req_iter: AsyncIterator[ProtoMessage], _ctx: _NativeServicerContext
             ) -> ProtoMessage:
                 nonlocal client_saw_stop_cancel, client_cleanup_done
                 try:
@@ -3249,9 +2882,7 @@ def test_native_bridge_malformed_message_keeps_stream_tracked_until_cleanup_and_
             session_servicer=_SlowCleanupSession(),
             blob_servicer=_SlowCleanupBlob(),
         )
-        transport._loop = asyncio.get_running_loop()
 
-        bad_payload = b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"
         valid_hdr = pb.control_pb2.UploadBlobRequest(
             header=pb.control_pb2.UploadBlobHeader(session_id=3, total_size=16)
         ).SerializeToString()
@@ -3262,7 +2893,7 @@ def test_native_bridge_malformed_message_keeps_stream_tracked_until_cleanup_and_
         transport._dispatch_session_events(
             [
                 (fake_mod.EVT_SESSION_OPENED, 200, "", b"", []),
-                (fake_mod.EVT_SESSION_MESSAGE, 200, "", bad_payload, []),
+                (fake_mod.EVT_SESSION_MESSAGE, 200, "", _BAD_PROTOBUF_BYTES, []),
             ]
         )
         assert 200 in transport._session_streams
@@ -3288,7 +2919,7 @@ def test_native_bridge_malformed_message_keeps_stream_tracked_until_cleanup_and_
         transport._dispatch_session_events(
             [
                 (fake_mod.EVT_SESSION_OPENED, 201, "", b"", []),
-                (fake_mod.EVT_SESSION_MESSAGE, 201, "", bad_payload, []),
+                (fake_mod.EVT_SESSION_MESSAGE, 201, "", _BAD_PROTOBUF_BYTES, []),
             ]
         )
         assert 201 in transport._session_streams
@@ -3318,7 +2949,7 @@ def test_native_bridge_malformed_message_keeps_stream_tracked_until_cleanup_and_
                     fake_mod.EVT_CLIENT_STREAM_MSG,
                     301,
                     "/trtllm.engine.v1.BlobService/UploadBlob",
-                    bad_payload,
+                    _BAD_PROTOBUF_BYTES,
                     [],
                 ),
             ]
@@ -3366,12 +2997,10 @@ def test_native_bridge_same_batch_valid_then_malformed_client_stream_evicts_entr
 
     async def _run() -> None:
         transport, fake_mod = _make_stub_transport(monkeypatch)
-        transport._loop = asyncio.get_running_loop()
 
         valid_hdr = pb.control_pb2.UploadBlobRequest(
             header=pb.control_pb2.UploadBlobHeader(session_id=9, total_size=16)
         ).SerializeToString()
-        bad_payload = b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"
 
         # Both events arrive in one _dispatch_control_events batch so _run_client_stream
         # is cancelled before its first event-loop step.
@@ -3388,7 +3017,7 @@ def test_native_bridge_same_batch_valid_then_malformed_client_stream_evicts_entr
                     fake_mod.EVT_CLIENT_STREAM_MSG,
                     401,
                     "/trtllm.engine.v1.BlobService/UploadBlob",
-                    bad_payload,
+                    _BAD_PROTOBUF_BYTES,
                     [],
                 ),
             ]
@@ -3430,205 +3059,113 @@ def test_native_cpp_graceful_drain_on_eof_and_stop_waits_for_coalescing_without_
         # arrive intact and the stream must terminate with clean EOF (OK), never UNAVAILABLE.
         num_frames = 32
         frame_tokens = 4096
+        drain_limits = {
+            "merge_unconsumed_frames": 1,
+            "merge_unconsumed_bytes": 1,
+            "max_rows_per_frame": 4,
+            "max_frame_bytes": 64 * 1024,
+            "session_hard_unconsumed_bytes": 64 * 1024 * 1024,
+            "session_stall_timeout_ms": 30_000,
+        }
+
+        async def _enqueue_burst(
+            cpp_handle: _NativeCppServer, stream_id: int, token_base: int
+        ) -> list[int]:
+            expected: list[int] = []
+            for idx in range(1, num_frames + 1):
+                expected.append(idx)
+                raw = _serialize_frame_message(
+                    [
+                        wire_codec.FrameRow(
+                            handle=idx,
+                            seq=0,
+                            tokens=[token_base + idx] * frame_tokens,
+                            decoding_iter=idx,
+                        )
+                    ],
+                    frame_seq=idx,
+                    iter_first=idx,
+                )
+                assert cpp_handle.send_session_message(stream_id, raw, True, False, False)
+            stats = cpp_handle._session_stats_for_test(stream_id)
+            assert stats["found"] is True
+            assert (stats["outbox_bytes"] + stats["encoding_bytes"]) > 0
+            return expected
+
+        async def _read_all_handles(
+            stream: grpc.aio.StreamStreamCall, token_base: int
+        ) -> list[int]:
+            got: list[int] = []
+            while True:
+                msg = await asyncio.wait_for(stream.read(), timeout=5.0)
+                if msg == grpc.aio.EOF:
+                    break
+                if msg.WhichOneof("payload") == "frame":
+                    for row in wire_codec.decode_frame(msg.frame):
+                        assert len(row.tokens) == frame_tokens
+                        assert row.tokens[0] == token_base + row.handle
+                        got.append(row.handle)
+            return got
+
         llm1 = FakeLLM()
-        srv1 = EngineGrpcServer(
-            "127.0.0.1",
-            0,
+        async with running_server_channel(
             llm1,
             model="eof-drain-test",
             server_impl="cpp",
-            limits_overrides={
-                "merge_unconsumed_frames": 1,
-                "merge_unconsumed_bytes": 1,
-                "max_rows_per_frame": 4,
-                "max_frame_bytes": 64 * 1024,
-                "session_hard_unconsumed_bytes": 64 * 1024 * 1024,
-                "session_stall_timeout_ms": 30_000,
-            },
-            health_check_interval_s=0,
-        )
-        await srv1.start()
-        try:
-            ch_options = [
-                ("grpc.http2.bdp_probe", 0),
-                ("grpc.http2.lookahead_bytes", 1024),
-            ]
-            async with grpc.aio.insecure_channel(srv1.address, options=ch_options) as ch:
-                stub = grpc_stubs.SessionServiceStub(ch)
-                out_q: asyncio.Queue[ProtoMessage | None] = asyncio.Queue()
+            grace=1.0,
+            limits_overrides=drain_limits,
+            channel_options=_TIGHT_HTTP2_CHANNEL_OPTIONS,
+        ) as (srv1, ch1):
+            stream, out_q, _ = await _open_native_session(ch1, frontend_label="eof-drain-client")
 
-                async def _req_iter() -> AsyncIterator[ProtoMessage]:
-                    while True:
-                        item = await out_q.get()
-                        if item is None:
-                            return
-                        yield item
+            cpp1 = _require_cpp(srv1)
+            assert srv1.native_transport is not None
+            stream_id = next(iter(srv1.native_transport._session_streams))
 
-                stream = stub.Stream(_req_iter())
-                await out_q.put(
-                    pb.session_pb2.ClientMessage(
-                        open=pb.session_pb2.SessionOpen(
-                            version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
-                            frontend_label="eof-drain-client",
-                        )
-                    )
-                )
-                accepted = await asyncio.wait_for(stream.read(), timeout=3.0)
-                assert accepted.WhichOneof("payload") == "accepted"
+            # Enqueue ~16 KiB frames (512 KiB total >> 64 KiB HTTP/2 window) across distinct
+            # handles so frames back up in C++ outbox and off-lock coalescing splits across
+            # multiple batches (pushing unmerged tail frames back onto outbox).
+            expected_handles = await _enqueue_burst(cpp1, stream_id, 1000)
 
-                assert srv1.native_transport is not None
-                cpp1 = srv1.native_transport._cpp
-                assert cpp1 is not None
-                stream_id = next(iter(srv1.native_transport._session_streams))
+            # Half-close client stream (OnReadDone(false)) while outbound frames/coalescing
+            # are still pending, then call finish_session(OK).
+            await out_q.put(None)
+            cpp1.finish_session(stream_id, 0, "")
 
-                # Enqueue ~16 KiB frames (512 KiB total >> 64 KiB HTTP/2 window) across distinct
-                # handles so frames back up in C++ outbox and off-lock coalescing splits across
-                # multiple batches (pushing unmerged tail frames back onto outbox).
-                expected_handles: list[int] = []
-                for idx in range(1, num_frames + 1):
-                    expected_handles.append(idx)
-                    frame = wire_codec.encode_frame(
-                        [
-                            wire_codec.FrameRow(
-                                handle=idx,
-                                seq=0,
-                                tokens=[1000 + idx] * frame_tokens,
-                                decoding_iter=idx,
-                            )
-                        ],
-                        frame_seq=idx,
-                        iter_first=idx,
-                        iter_last=idx,
-                    )
-                    raw = pb.session_pb2.ServerMessage(frame=frame).SerializeToString()
-                    assert cpp1.send_session_message(  # type: ignore[attr-defined]
-                        stream_id, raw, True, False, False
-                    )
-
-                stats1 = cpp1._session_stats_for_test(stream_id)  # type: ignore[attr-defined]
-                assert stats1["found"] is True
-                assert (stats1["outbox_bytes"] + stats1["encoding_bytes"]) > 0
-
-                # Half-close client stream (OnReadDone(false)) while outbound frames/coalescing
-                # are still pending, then call finish_session(OK).
-                await out_q.put(None)
-                cpp1.finish_session(stream_id, 0, "")  # type: ignore[attr-defined]
-
-                got_handles: list[int] = []
-                while True:
-                    msg = await asyncio.wait_for(stream.read(), timeout=5.0)
-                    if msg == grpc.aio.EOF:
-                        break
-                    if msg.WhichOneof("payload") == "frame":
-                        for row in wire_codec.decode_frame(msg.frame):
-                            assert len(row.tokens) == frame_tokens
-                            assert row.tokens[0] == 1000 + row.handle
-                            got_handles.append(row.handle)
-                assert got_handles == expected_handles
-                assert await stream.code() == grpc.StatusCode.OK
-        finally:
-            await srv1.stop(grace=1.0)
+            got_handles = await _read_all_handles(stream, 1000)
+            assert got_handles == expected_handles
+            assert await stream.code() == grpc.StatusCode.OK
 
         # Phase 2: NativeEngineGrpcServer.stop() while outbound frames are queued / actively
         # coalescing / writing must select Status::OK (not UNAVAILABLE) and flush every frame.
         llm2 = FakeLLM()
-        srv2 = EngineGrpcServer(
-            "127.0.0.1",
-            0,
+        async with running_server_channel(
             llm2,
             model="stop-drain-test",
             server_impl="cpp",
-            limits_overrides={
-                "merge_unconsumed_frames": 1,
-                "merge_unconsumed_bytes": 1,
-                "max_rows_per_frame": 4,
-                "max_frame_bytes": 64 * 1024,
-                "session_hard_unconsumed_bytes": 64 * 1024 * 1024,
-                "session_stall_timeout_ms": 30_000,
-            },
-            health_check_interval_s=0,
-        )
-        await srv2.start()
-        try:
-            ch_options = [
-                ("grpc.http2.bdp_probe", 0),
-                ("grpc.http2.lookahead_bytes", 1024),
-            ]
-            async with grpc.aio.insecure_channel(srv2.address, options=ch_options) as ch:
-                stub = grpc_stubs.SessionServiceStub(ch)
-                out_q2: asyncio.Queue[ProtoMessage | None] = asyncio.Queue()
+            grace=1.0,
+            limits_overrides=drain_limits,
+            channel_options=_TIGHT_HTTP2_CHANNEL_OPTIONS,
+        ) as (srv2, ch2):
+            stream2, out_q2, _ = await _open_native_session(ch2, frontend_label="stop-drain-client")
 
-                async def _req_iter2() -> AsyncIterator[ProtoMessage]:
-                    while True:
-                        item = await out_q2.get()
-                        if item is None:
-                            return
-                        yield item
+            cpp2 = _require_cpp(srv2)
+            assert srv2.native_transport is not None
+            stream_id2 = next(iter(srv2.native_transport._session_streams))
 
-                stream2 = stub.Stream(_req_iter2())
-                await out_q2.put(
-                    pb.session_pb2.ClientMessage(
-                        open=pb.session_pb2.SessionOpen(
-                            version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
-                            frontend_label="stop-drain-client",
-                        )
-                    )
-                )
-                accepted2 = await asyncio.wait_for(stream2.read(), timeout=3.0)
-                assert accepted2.WhichOneof("payload") == "accepted"
+            expected_handles2 = await _enqueue_burst(cpp2, stream_id2, 2000)
 
-                assert srv2.native_transport is not None
-                cpp2 = srv2.native_transport._cpp
-                assert cpp2 is not None
-                stream_id2 = next(iter(srv2.native_transport._session_streams))
+            # Start cpp.stop() first so stop() itself decides finishStatus (must choose OK
+            # because outbound frames are pending) and sets mState->stopped = true, then
+            # half-close the client stream so OnReadDone(false) runs with stopped == true.
+            stop_fut = asyncio.create_task(asyncio.to_thread(cpp2.stop, 5.0))
+            await asyncio.sleep(0.02)
+            await out_q2.put(None)
 
-                expected_handles2: list[int] = []
-                for idx in range(1, num_frames + 1):
-                    expected_handles2.append(idx)
-                    frame = wire_codec.encode_frame(
-                        [
-                            wire_codec.FrameRow(
-                                handle=idx,
-                                seq=0,
-                                tokens=[2000 + idx] * frame_tokens,
-                                decoding_iter=idx,
-                            )
-                        ],
-                        frame_seq=idx,
-                        iter_first=idx,
-                        iter_last=idx,
-                    )
-                    raw = pb.session_pb2.ServerMessage(frame=frame).SerializeToString()
-                    assert cpp2.send_session_message(  # type: ignore[attr-defined]
-                        stream_id2, raw, True, False, False
-                    )
-
-                stats2 = cpp2._session_stats_for_test(stream_id2)  # type: ignore[attr-defined]
-                assert stats2["found"] is True
-                assert (stats2["outbox_bytes"] + stats2["encoding_bytes"]) > 0
-
-                # Start cpp.stop() first so stop() itself decides finishStatus (must choose OK
-                # because outbound frames are pending) and sets mState->stopped = true, then
-                # half-close the client stream so OnReadDone(false) runs with stopped == true.
-                stop_fut = asyncio.create_task(asyncio.to_thread(cpp2.stop, 5.0))  # type: ignore[attr-defined]
-                await asyncio.sleep(0.02)
-                await out_q2.put(None)
-
-                got_handles2: list[int] = []
-                while True:
-                    msg = await asyncio.wait_for(stream2.read(), timeout=5.0)
-                    if msg == grpc.aio.EOF:
-                        break
-                    if msg.WhichOneof("payload") == "frame":
-                        for row in wire_codec.decode_frame(msg.frame):
-                            assert len(row.tokens) == frame_tokens
-                            assert row.tokens[0] == 2000 + row.handle
-                            got_handles2.append(row.handle)
-                await asyncio.wait_for(stop_fut, timeout=5.0)
-                assert got_handles2 == expected_handles2
-                assert await stream2.code() == grpc.StatusCode.OK
-        finally:
-            await srv2.stop(grace=1.0)
+            got_handles2 = await _read_all_handles(stream2, 2000)
+            await asyncio.wait_for(stop_fut, timeout=5.0)
+            assert got_handles2 == expected_handles2
+            assert await stream2.code() == grpc.StatusCode.OK
 
     asyncio.run(_run())
 
@@ -3639,96 +3176,86 @@ def test_native_cpp_health_watch_aba_flap_clears_stale_pending_status() -> None:
 
     async def _run() -> None:
         llm = FakeLLM()
-        srv = EngineGrpcServer(
-            "127.0.0.1",
-            0,
+        async with running_server_channel(
             llm,
             model="health-watch-flap-test",
             server_impl="cpp",
-            health_check_interval_s=0,
-        )
-        await srv.start()
-        try:
+            grace=1.0,
+            channel_options=_TIGHT_HTTP2_CHANNEL_OPTIONS,
+        ) as (srv, ch):
             assert srv.native_transport is not None
-            ch_options = [
-                ("grpc.http2.bdp_probe", 0),
-                ("grpc.http2.lookahead_bytes", 1024),
-            ]
-            async with grpc.aio.insecure_channel(srv.address, options=ch_options) as ch:
-                hlth = health_pb2_grpc.HealthStub(ch)
-                ctl = grpc_stubs.ControlServiceStub(ch)
-                watch = hlth.Watch(health_pb2.HealthCheckRequest(service="readiness"))
-                status_q: asyncio.Queue[int | None] = asyncio.Queue()
+            hlth = health_pb2_grpc.HealthStub(ch)
+            ctl = grpc_stubs.ControlServiceStub(ch)
+            watch = hlth.Watch(health_pb2.HealthCheckRequest(service="readiness"))
+            status_q: asyncio.Queue[int | None] = asyncio.Queue()
 
-                async def _reader() -> None:
-                    try:
-                        while True:
-                            msg = await watch.read()
-                            if msg == grpc.aio.EOF:
-                                await status_q.put(None)
-                                break
-                            await status_q.put(int(msg.status))
-                    except (asyncio.CancelledError, grpc.aio.AioRpcError):
-                        pass
-
-                reader_task: asyncio.Task[None] = asyncio.create_task(_reader())
+            async def _reader() -> None:
                 try:
-                    initial = await asyncio.wait_for(status_q.get(), timeout=3.0)
-                    assert initial is not None
-                    assert initial == int(health_pb2.HealthCheckResponse.SERVING)
-                    last_observed = initial
+                    while True:
+                        msg = await watch.read()
+                        if msg == grpc.aio.EOF:
+                            await status_q.put(None)
+                            break
+                        await status_q.put(int(msg.status))
+                except (asyncio.CancelledError, grpc.aio.AioRpcError):
+                    pass
 
-                    # Each round triggers an immediate target -> other -> target (A -> B -> A) flap:
-                    # the first set_health_state(target) puts HealthWatchReactor into mWriting == true
-                    # with mLastSent == target; the second queues mPendingStatus == other; the third
-                    # reverts back to target (st == mLastSent) and MUST clear mHasPending = false.
-                    for round_idx in range(12):
-                        if round_idx % 2 == 0:
-                            target_proto = pb.control_pb2.HEALTH_STATE_NOT_SERVING
-                            other_proto = pb.control_pb2.HEALTH_STATE_SERVING
-                            target_std = int(health_pb2.HealthCheckResponse.NOT_SERVING)
-                        else:
-                            target_proto = pb.control_pb2.HEALTH_STATE_SERVING
-                            other_proto = pb.control_pb2.HEALTH_STATE_NOT_SERVING
-                            target_std = int(health_pb2.HealthCheckResponse.SERVING)
+            reader_task: asyncio.Task[None] = asyncio.create_task(_reader())
+            try:
+                initial = await asyncio.wait_for(status_q.get(), timeout=3.0)
+                assert initial is not None
+                assert initial == int(health_pb2.HealthCheckResponse.SERVING)
+                last_observed = initial
 
-                        srv.native_transport.set_health_state(target_proto)
-                        srv.native_transport.set_health_state(other_proto)
-                        srv.native_transport.set_health_state(target_proto)
+                # Each round triggers an immediate target -> other -> target (A -> B -> A) flap:
+                # the first set_health_state(target) puts HealthWatchReactor into mWriting == true
+                # with mLastSent == target; the second queues mPendingStatus == other; the third
+                # reverts back to target (st == mLastSent) and MUST clear mHasPending = false.
+                for round_idx in range(12):
+                    if round_idx % 2 == 0:
+                        target_proto = pb.control_pb2.HEALTH_STATE_NOT_SERVING
+                        other_proto = pb.control_pb2.HEALTH_STATE_SERVING
+                        target_std = int(health_pb2.HealthCheckResponse.NOT_SERVING)
+                    else:
+                        target_proto = pb.control_pb2.HEALTH_STATE_SERVING
+                        other_proto = pb.control_pb2.HEALTH_STATE_NOT_SERVING
+                        target_std = int(health_pb2.HealthCheckResponse.SERVING)
 
-                        # Read first update (must reflect the new transition), then drain until quiet.
-                        first = await asyncio.wait_for(status_q.get(), timeout=3.0)
-                        assert first is not None
-                        round_statuses = [first]
-                        while True:
-                            try:
-                                nxt = await asyncio.wait_for(status_q.get(), timeout=0.06)
-                            except asyncio.TimeoutError:
-                                break
-                            assert nxt is not None
-                            round_statuses.append(nxt)
+                    srv.native_transport.set_health_state(target_proto)
+                    srv.native_transport.set_health_state(other_proto)
+                    srv.native_transport.set_health_state(target_proto)
 
-                        # Verify no duplicate consecutive status and final status matches target_std
-                        # (never left stuck on stale intermediate status `other_std`).
-                        prev = last_observed
-                        for st in round_statuses:
-                            assert st != prev, (
-                                f"Duplicate consecutive HealthWatch status {st} in round {round_idx}"
-                            )
-                            prev = st
-                        last_observed = round_statuses[-1]
-                        assert last_observed == target_std, (
-                            f"HealthWatch left on stale status {last_observed} != {target_std} "
-                            f"after A->B->A flap in round {round_idx} (seq={round_statuses})"
+                    # Read first update (must reflect the new transition), then drain until quiet.
+                    first = await asyncio.wait_for(status_q.get(), timeout=3.0)
+                    assert first is not None
+                    round_statuses = [first]
+                    while True:
+                        try:
+                            nxt = await asyncio.wait_for(status_q.get(), timeout=0.06)
+                        except asyncio.TimeoutError:
+                            break
+                        assert nxt is not None
+                        round_statuses.append(nxt)
+
+                    # Verify no duplicate consecutive status and final status matches target_std
+                    # (never left stuck on stale intermediate status `other_std`).
+                    prev = last_observed
+                    for st in round_statuses:
+                        assert st != prev, (
+                            f"Duplicate consecutive HealthWatch status {st} in round {round_idx}"
                         )
-                        h_ctl = await ctl.Health(pb.control_pb2.HealthRequest(probe=False))
-                        assert h_ctl.state == target_proto
-                finally:
-                    watch.cancel()
-                    reader_task.cancel()
-                    await asyncio.gather(reader_task, return_exceptions=True)
-        finally:
-            await srv.stop(grace=1.0)
+                        prev = st
+                    last_observed = round_statuses[-1]
+                    assert last_observed == target_std, (
+                        f"HealthWatch left on stale status {last_observed} != {target_std} "
+                        f"after A->B->A flap in round {round_idx} (seq={round_statuses})"
+                    )
+                    h_ctl = await ctl.Health(pb.control_pb2.HealthRequest(probe=False))
+                    assert h_ctl.state == target_proto
+            finally:
+                watch.cancel()
+                reader_task.cancel()
+                await asyncio.gather(reader_task, return_exceptions=True)
 
     asyncio.run(_run())
 
@@ -3736,30 +3263,7 @@ def test_native_cpp_health_watch_aba_flap_clears_stale_pending_status() -> None:
 @_requires_native
 def test_native_cpp_engine_dead_bypasses_slow_consumer_and_preserves_session_accepted() -> None:
     """C++ bypasses slow-consumer limits on SessionAccepted and after ENGINE_DEAD (flag or wire peek)."""
-
-    class EngineDeadError(RuntimeError):
-        pass
-
-    class _DyingHandle:
-        def __init__(self, prompt_ids: list[int], gate: asyncio.Event) -> None:
-            self._prompt_ids = prompt_ids
-            self._gate = gate
-            self.aborted = False
-
-        def abort(self) -> None:
-            self.aborted = True
-
-        async def __aiter__(self) -> AsyncIterator[FakeResult]:
-            yield FakeResult(
-                prompt_token_ids=self._prompt_ids,
-                iter=1,
-                decoding_iter=1,
-                cached_tokens=2,
-                avg_decoded_tokens_per_iter=1.0,
-                outputs=[FakeOutput(index=0, token_ids=[10], cached_tokens=2, decoding_iter=1)],
-            )
-            await self._gate.wait()
-            raise EngineDeadError("worker rank 0 exited")
+    assert issubclass(EngineDeadError, RuntimeError)
 
     async def _run() -> None:
         # Phase 1: Full EngineGrpcServer(server_impl="cpp") path with hard limit smaller than
@@ -3767,166 +3271,106 @@ def test_native_cpp_engine_dead_bypasses_slow_consumer_and_preserves_session_acc
         # both Python and C++ hardUnconsumedBytes backpressure.
         llm1 = FakeLLM()
         die_gate = asyncio.Event()
-        llm1.custom_handler = lambda inputs, **_kw: _DyingHandle(
+        llm1.custom_handler = lambda inputs, **_kw: DyingRequestHandle(  # type: ignore[assignment]
             list(inputs["prompt_token_ids"]), die_gate
         )
-        srv1 = EngineGrpcServer(
-            "127.0.0.1",
-            0,
+        async with running_server_channel(
             llm1,
             model="cpp-dead-bypass-e2e",
             server_impl="cpp",
+            grace=1.0,
             limits_overrides={
                 "session_soft_unconsumed_bytes": 200,
                 "session_hard_unconsumed_bytes": 400,
                 "session_stall_timeout_ms": 30_000,
             },
-            health_check_interval_s=0,
-        )
-        await srv1.start()
-        try:
-            async with grpc.aio.insecure_channel(srv1.address) as ch:
-                stub = grpc_stubs.SessionServiceStub(ch)
-                ctl = grpc_stubs.ControlServiceStub(ch)
-                out_q: asyncio.Queue[ProtoMessage | None] = asyncio.Queue()
+        ) as (srv1, ch):
+            ctl = grpc_stubs.ControlServiceStub(ch)
+            stream, out_q, accepted = await _open_native_session(ch, frontend_label="cpp-dead-e2e")
+            assert accepted.ByteSize() > 400
+            sid = accepted.accepted.session_id
+            sess = srv1.session_servicer._sessions[sid]
 
-                async def _req_iter() -> AsyncIterator[ProtoMessage]:
-                    while True:
-                        item = await out_q.get()
-                        if item is None:
-                            return
-                        yield item
-
-                stream = stub.Stream(_req_iter())
-                await out_q.put(
-                    pb.session_pb2.ClientMessage(
-                        open=pb.session_pb2.SessionOpen(
-                            version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
-                            frontend_label="cpp-dead-e2e",
-                        )
+            await out_q.put(
+                pb.session_pb2.ClientMessage(
+                    submit_batch=pb.session_pb2.SubmitBatch(
+                        requests=[
+                            pb.request_pb2.Request(
+                                handle=7,
+                                prompt_tokens=[1, 2, 3],
+                                streaming=True,
+                                stop=pb.request_pb2.StopParams(max_tokens=4, end_id=2),
+                            )
+                        ]
                     )
                 )
-                accepted = await asyncio.wait_for(stream.read(), timeout=3.0)
-                assert accepted.WhichOneof("payload") == "accepted"
-                assert accepted.ByteSize() > 400
-                sid = accepted.accepted.session_id
-                sess = srv1.session_servicer._sessions[sid]
+            )
+            saw_step1 = False
+            while not saw_step1:
+                m = await asyncio.wait_for(stream.read(), timeout=3.0)
+                if m.WhichOneof("payload") == "frame":
+                    for r in wire_codec.decode_frame(m.frame):
+                        if r.handle == 7 and r.tokens == [10]:
+                            saw_step1 = True
 
-                await out_q.put(
-                    pb.session_pb2.ClientMessage(
-                        submit_batch=pb.session_pb2.SubmitBatch(
-                            requests=[
-                                pb.request_pb2.Request(
-                                    handle=7,
-                                    prompt_tokens=[1, 2, 3],
-                                    streaming=True,
-                                    stop=pb.request_pb2.StopParams(max_tokens=4, end_id=2),
-                                )
-                            ]
-                        )
-                    )
-                )
-                saw_step1 = False
-                while not saw_step1:
-                    m = await asyncio.wait_for(stream.read(), timeout=3.0)
-                    if m.WhichOneof("payload") == "frame":
-                        for r in wire_codec.decode_frame(m.frame):
-                            if r.handle == 7 and r.tokens == [10]:
-                                saw_step1 = True
+            # Push Python unacked_bytes right under hard limit and trigger fatal EngineDeadError.
+            sess.unacked_bytes = 390
+            die_gate.set()
 
-                # Push Python unacked_bytes right under hard limit and trigger fatal EngineDeadError.
-                sess.unacked_bytes = 390
-                die_gate.set()
+            term_row: wire_codec.FrameRow | None = None
+            saw_dead_notice = False
+            while True:
+                m = await asyncio.wait_for(stream.read(), timeout=3.0)
+                if m == grpc.aio.EOF:
+                    break
+                kind = m.WhichOneof("payload")
+                if kind == "frame":
+                    for r in wire_codec.decode_frame(m.frame):
+                        if r.handle == 7 and (r.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE):
+                            term_row = r
+                elif kind == "notice":
+                    assert m.notice.kind == pb.session_pb2.SESSION_NOTICE_KIND_ENGINE_DEAD
+                    saw_dead_notice = True
 
-                term_row: wire_codec.FrameRow | None = None
-                saw_dead_notice = False
-                while True:
-                    m = await asyncio.wait_for(stream.read(), timeout=3.0)
-                    if m == grpc.aio.EOF:
-                        break
-                    kind = m.WhichOneof("payload")
-                    if kind == "frame":
-                        for r in wire_codec.decode_frame(m.frame):
-                            if r.handle == 7 and (r.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE):
-                                term_row = r
-                    elif kind == "notice":
-                        assert m.notice.kind == pb.session_pb2.SESSION_NOTICE_KIND_ENGINE_DEAD
-                        saw_dead_notice = True
-
-                assert term_row is not None
-                assert term_row.finish == pb.common_pb2.FINISH_REASON_ERROR
-                assert term_row.extra is not None
-                assert term_row.extra.error.code == pb.common_pb2.ERROR_CODE_ENGINE_DEAD
-                assert term_row.extra.error.engine_fatal is True
-                assert saw_dead_notice is True
-                assert not sess.slow_consumer_tripped
-                assert await stream.code() == grpc.StatusCode.OK
-                h = await ctl.Health(pb.control_pb2.HealthRequest(probe=False))
-                assert h.state == pb.control_pb2.HEALTH_STATE_DEAD
-                await out_q.put(None)
-        finally:
-            await srv1.stop(grace=1.0)
+            assert term_row is not None
+            assert term_row.finish == pb.common_pb2.FINISH_REASON_ERROR
+            assert term_row.extra is not None
+            assert term_row.extra.error.code == pb.common_pb2.ERROR_CODE_ENGINE_DEAD
+            assert term_row.extra.error.engine_fatal is True
+            assert saw_dead_notice is True
+            assert not sess.slow_consumer_tripped
+            assert await stream.code() == grpc.StatusCode.OK
+            h = await ctl.Health(pb.control_pb2.HealthRequest(probe=False))
+            assert h.state == pb.control_pb2.HEALTH_STATE_DEAD
+            await out_q.put(None)
 
         # Phase 2: Direct C++ wire-peek (is_notice_barrier=True, is_engine_dead=False) sets
         # SharedState::engineDead and bypasses both hardUnconsumedBytes and stallTimeoutMs sweep.
         llm2 = FakeLLM()
-        srv2 = EngineGrpcServer(
-            "127.0.0.1",
-            0,
+        async with running_server(
             llm2,
             model="cpp-dead-wire-peek",
             server_impl="cpp",
+            grace=1.0,
             limits_overrides={
                 "session_hard_unconsumed_bytes": 256,
                 "session_stall_timeout_ms": 40,
                 "merge_unconsumed_frames": 0,
                 "merge_unconsumed_bytes": 0,
             },
-            health_check_interval_s=0,
-        )
-        await srv2.start()
-        try:
-            assert srv2.native_transport is not None
-            cpp2 = srv2.native_transport._cpp
-            assert cpp2 is not None
-
-            async def _open(
-                ch: grpc.aio.Channel, label: str
-            ) -> tuple[grpc.aio.StreamStreamCall, asyncio.Queue[ProtoMessage | None]]:
-                stub = grpc_stubs.SessionServiceStub(ch)
-                q: asyncio.Queue[ProtoMessage | None] = asyncio.Queue()
-
-                async def _it() -> AsyncIterator[ProtoMessage]:
-                    while True:
-                        item = await q.get()
-                        if item is None:
-                            return
-                        yield item
-
-                st = stub.Stream(_it())
-                await q.put(
-                    pb.session_pb2.ClientMessage(
-                        open=pb.session_pb2.SessionOpen(
-                            version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
-                            frontend_label=label,
-                        )
-                    )
-                )
-                acc = await asyncio.wait_for(st.read(), timeout=3.0)
-                assert acc.WhichOneof("payload") == "accepted"
-                return st, q
+        ) as srv2:
+            cpp2 = _require_cpp(srv2)
+            transport2 = srv2.native_transport
+            assert transport2 is not None
 
             async with (
                 grpc.aio.insecure_channel(srv2.address) as ch_a,
                 grpc.aio.insecure_channel(srv2.address) as ch_b,
             ):
-                stream_a, q_a = await _open(ch_a, "dead-peek-a")
-                stream_b, q_b = await _open(ch_b, "dead-peek-b")
-                for _ in range(50):
-                    if len(srv2.native_transport._session_streams) == 2:
-                        break
-                    await asyncio.sleep(0.01)
-                sid_a, sid_b = sorted(srv2.native_transport._session_streams.keys())
+                stream_a, q_a, _ = await _open_native_session(ch_a, frontend_label="dead-peek-a")
+                stream_b, q_b, _ = await _open_native_session(ch_b, frontend_label="dead-peek-b")
+                await _wait_for(lambda: len(transport2._session_streams) == 2, attempts=50)
+                sid_a, sid_b = sorted(transport2._session_streams.keys())
 
                 dead_notice_raw = pb.session_pb2.ServerMessage(
                     notice=pb.session_pb2.SessionNotice(
@@ -3937,9 +3381,7 @@ def test_native_cpp_engine_dead_bypasses_slow_consumer_and_preserves_session_acc
 
                 # Send ENGINE_DEAD notice on stream A with is_engine_dead=False so C++ must detect
                 # it via peekEngineDeadNoticeWire(copy) and latch SharedState::engineDead = true.
-                assert cpp2.send_session_message(  # type: ignore[attr-defined]
-                    sid_a, dead_notice_raw, False, True, False
-                )
+                assert cpp2.send_session_message(sid_a, dead_notice_raw, False, True, False)
                 msg_a = await asyncio.wait_for(stream_a.read(), timeout=3.0)
                 assert msg_a.WhichOneof("payload") == "notice"
                 assert msg_a.notice.kind == pb.session_pb2.SESSION_NOTICE_KIND_ENGINE_DEAD
@@ -3951,21 +3393,17 @@ def test_native_cpp_engine_dead_bypasses_slow_consumer_and_preserves_session_acc
                 # runs, then send one more frame + ENGINE_DEAD notice. Nothing may be dropped.
                 big_payload = [99] * 256
                 for seq_no in range(1, 5):
-                    frame = wire_codec.encode_frame(
+                    raw = _serialize_frame_message(
                         [wire_codec.FrameRow(handle=800 + seq_no, seq=0, tokens=big_payload)],
                         frame_seq=seq_no,
                         iter_first=seq_no,
-                        iter_last=seq_no,
                     )
-                    raw = pb.session_pb2.ServerMessage(frame=frame).SerializeToString()
                     assert len(raw) > 256
-                    assert cpp2.send_session_message(  # type: ignore[attr-defined]
-                        sid_b, raw, True, False, False
-                    )
+                    assert cpp2.send_session_message(sid_b, raw, True, False, False)
 
                 await asyncio.sleep(0.12)
 
-                frame5 = wire_codec.encode_frame(
+                raw5 = _serialize_frame_message(
                     [
                         wire_codec.FrameRow(
                             handle=805,
@@ -3978,15 +3416,9 @@ def test_native_cpp_engine_dead_bypasses_slow_consumer_and_preserves_session_acc
                     ],
                     frame_seq=5,
                     iter_first=5,
-                    iter_last=5,
                 )
-                raw5 = pb.session_pb2.ServerMessage(frame=frame5).SerializeToString()
-                assert cpp2.send_session_message(  # type: ignore[attr-defined]
-                    sid_b, raw5, True, False, False
-                )
-                assert cpp2.send_session_message(  # type: ignore[attr-defined]
-                    sid_b, dead_notice_raw, False, True, True
-                )
+                assert cpp2.send_session_message(sid_b, raw5, True, False, False)
+                assert cpp2.send_session_message(sid_b, dead_notice_raw, False, True, True)
 
                 got_handles: list[int] = []
                 saw_notice_b = False
@@ -4007,7 +3439,5 @@ def test_native_cpp_engine_dead_bypasses_slow_consumer_and_preserves_session_acc
                 assert await stream_b.code() == grpc.StatusCode.OK
                 await q_a.put(None)
                 await q_b.put(None)
-        finally:
-            await srv2.stop(grace=1.0)
 
     asyncio.run(_run())

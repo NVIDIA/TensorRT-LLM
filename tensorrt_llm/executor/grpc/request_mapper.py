@@ -15,6 +15,7 @@ import logging
 import re
 import secrets
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Literal, Protocol, TypedDict, Unpack
 
 from google.protobuf.message import Message as ProtoMessage
 
@@ -22,6 +23,12 @@ from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec
 
 from .blob_store import DEFAULT_SESSION_BLOB_QUOTA_BYTES, BlobStore
+from .capabilities import (
+    _derive_effective_max_tokens,
+    _normalize_optional_dir,
+    _resolve_allowed_deliveries,
+    _validate_contained_directory,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -50,12 +57,167 @@ _VALID_KV_TRANSFER_MODES: frozenset[int] = frozenset(
 
 _BATCHED_LOGITS_PROCESSOR_NAMES: frozenset[str] = frozenset({"default", "default_batched"})
 
+_SamplingFloatField = Literal[
+    "temperature",
+    "top_p",
+    "top_p_decay",
+    "top_p_min",
+    "min_p",
+    "repetition_penalty",
+    "presence_penalty",
+    "frequency_penalty",
+    "length_penalty",
+    "beam_search_diversity_rate",
+]
 
-def _normalize_optional_dir(path: str | None) -> str | None:
-    if isinstance(path, str):
-        stripped = path.strip()
-        return stripped or None
-    return None
+_SamplingIntField = Literal[
+    "top_k",
+    "top_p_reset_ids",
+    "seed",
+    "prompt_ignore_length",
+    "no_repeat_ngram_size",
+    "early_stopping",
+]
+
+_SAMPLING_FLOAT_FIELDS: tuple[_SamplingFloatField, ...] = (
+    "temperature",
+    "top_p",
+    "top_p_decay",
+    "top_p_min",
+    "min_p",
+    "repetition_penalty",
+    "presence_penalty",
+    "frequency_penalty",
+    "length_penalty",
+    "beam_search_diversity_rate",
+)
+
+_SAMPLING_INT_FIELDS: tuple[_SamplingIntField, ...] = (
+    "top_k",
+    "top_p_reset_ids",
+    "seed",
+    "prompt_ignore_length",
+    "no_repeat_ngram_size",
+    "early_stopping",
+)
+
+
+class _HasMaxTokens(Protocol):
+    max_tokens: int
+
+
+class _TokenRangeRetentionEntry(TypedDict):
+    token_start: int
+    token_end: int | None
+    priority: int
+    duration_ms: int | None
+
+
+class _SamplingParamsKwargs(TypedDict, total=False):
+    max_tokens: int
+    min_tokens: int | None
+    end_id: int | None
+    pad_id: int | None
+    ignore_eos: bool
+    n: int
+    best_of: int | None
+    use_beam_search: bool
+    beam_width_array: list[int] | None
+    temperature: float | None
+    top_k: int | None
+    top_p: float | None
+    top_p_decay: float | None
+    top_p_min: float | None
+    top_p_reset_ids: int | None
+    min_p: float | None
+    seed: int | None
+    repetition_penalty: float | None
+    presence_penalty: float | None
+    frequency_penalty: float | None
+    prompt_ignore_length: int | None
+    no_repeat_ngram_size: int | None
+    length_penalty: float | None
+    early_stopping: int | None
+    beam_search_diversity_rate: float | None
+    embedding_bias: object
+    logit_bias_sparse: dict[int, float] | None
+    logprobs_mode: str
+    logprobs: int | None
+    prompt_logprobs: int | None
+    logprobs_simple_format: bool
+    prompt_logprobs_simple_format: bool
+    return_context_logits: bool
+    return_generation_logits: bool
+    return_encoder_output: bool
+    return_routed_experts: bool
+    return_perf_metrics: bool
+    additional_model_outputs: list[str] | None
+    guided_decoding: object
+    logits_processor: object
+    apply_batched_logits_processor: bool
+    registered_logits_processors: list[str]
+    include_stop_str_in_output: bool
+    detokenize: bool
+    add_special_tokens: bool
+    stop: list[str] | None
+    bad: list[str] | None
+    _stop_word_ids: list[list[int]] | None
+    _bad_word_ids: list[list[int]] | None
+    _explicit_stop_word_ids: list[list[int]] | None
+    _explicit_bad_word_ids: list[list[int]] | None
+    stop_token_ids: list[int] | None
+    bad_token_ids: list[int] | None
+
+
+class _DisaggregatedParamsKwargs(TypedDict, total=False):
+    request_type: str | None
+    first_gen_tokens: list[int] | None
+    first_gen_log_probs: list[float | dict[int, dict[str, object]]] | None
+    first_gen_logits: list[object] | None
+    ctx_request_id: int | None
+    opaque_state: bytes | None
+    draft_tokens: list[int] | None
+    disagg_request_id: int | None
+    ctx_dp_rank: int | None
+    ctx_info_endpoint: str | None
+    schedule_style: int | None
+    ctx_usage: dict[str, object] | None
+    remote_tail_start: int | None
+    multimodal_positions: list[int] | None
+    multimodal_lengths: list[int] | None
+    mrope_position_ids_handle: object
+    mrope_position_deltas_handle: object
+    orig_elapsed_s: float | None
+    engine_state: bytes | None
+
+
+def _opt_int(msg: ProtoMessage, field: str) -> int | None:
+    return int(getattr(msg, field)) if msg.HasField(field) else None
+
+
+def _opt_str(msg: ProtoMessage, field: str) -> str | None:
+    return str(getattr(msg, field)) if msg.HasField(field) else None
+
+
+def _opt_bool(msg: ProtoMessage, field: str, default: bool) -> bool:
+    return bool(getattr(msg, field)) if msg.HasField(field) else default
+
+
+def _split_token_sequences(
+    sequences: Sequence[Sequence[int]],
+) -> tuple[list[int], list[list[int]]]:
+    single = [s[0] for s in sequences if len(s) == 1]
+    multi = [list(s) for s in sequences if len(s) > 1]
+    return single, multi
+
+
+def _is_beam_search_request(req: ProtoMessage) -> bool:
+    if not req.HasField("sampling"):
+        return False
+    s = req.sampling
+    raw_bw = int(s.beam_width) if s.beam_width > 0 else 0
+    explicit_beam = _opt_bool(s, "use_beam_search", False)
+    return explicit_beam or raw_bw > 1 or bool(s.beam_width_array)
 
 
 def _is_batched_logits_processor(proc: object) -> bool:
@@ -198,7 +360,7 @@ class MappedDisaggregatedParams:
 
     request_type: str | None = None
     first_gen_tokens: list[int] | None = None
-    first_gen_log_probs: list[object] | None = None
+    first_gen_log_probs: Sequence[object] | None = None
     first_gen_logits: list[object] | None = None
     ctx_request_id: int | None = None
     opaque_state: bytes | None = None
@@ -321,14 +483,14 @@ class MappedRequest:
     parsed_handoff: ProtoMessage | None = None
 
 
-def _try_make_native_sampling_params(**kwargs: object) -> object:
+def _try_make_native_sampling_params(**kwargs: Unpack[_SamplingParamsKwargs]) -> _HasMaxTokens:
     """Construct native tensorrt_llm.sampling_params.SamplingParams when available, else fallback."""
     try:
         from tensorrt_llm.sampling_params import LogprobMode, SamplingParams
     except (ImportError, ModuleNotFoundError):
-        return MappedSamplingParams(**kwargs)  # type: ignore[arg-type]
+        return MappedSamplingParams(**kwargs)
 
-    native_kw = dict(kwargs)
+    native_kw: dict[str, object] = dict(kwargs)
     stop_seqs = native_kw.pop("_explicit_stop_word_ids", None)
     bad_seqs = native_kw.pop("_explicit_bad_word_ids", None)
     native_kw.pop("logit_bias_sparse", None)
@@ -337,11 +499,13 @@ def _try_make_native_sampling_params(**kwargs: object) -> object:
     native_kw["logprobs_mode"] = (
         LogprobMode.PROCESSED if mode_str == "processed" else LogprobMode.RAW
     )
-    sp = SamplingParams(**native_kw)  # type: ignore[arg-type]
-    if stop_seqs:
-        sp._explicit_stop_word_ids = stop_seqs  # type: ignore[assignment]
-    if bad_seqs:
-        sp._explicit_bad_word_ids = bad_seqs  # type: ignore[assignment]
+    sp_ctor: Callable[..., object] = SamplingParams
+    sp = sp_ctor(**native_kw)
+    assert isinstance(sp, SamplingParams)
+    if isinstance(stop_seqs, list) and stop_seqs:
+        sp._explicit_stop_word_ids = stop_seqs
+    if isinstance(bad_seqs, list) and bad_seqs:
+        sp._explicit_bad_word_ids = bad_seqs
     return sp
 
 
@@ -349,33 +513,47 @@ def _try_make_guided_params(guided_pb: ProtoMessage) -> object:
     oneof = guided_pb.WhichOneof("kind")
     if oneof is None:
         return None
-    kw: dict[str, object] = {}
+    json_schema: str | None = None
+    json_object = False
+    regex: str | None = None
+    grammar: str | None = None
+    structural_tag: str | None = None
+    choices: list[str] | None = None
+
     if oneof == "json_schema":
-        kw["json"] = guided_pb.json_schema
+        json_schema = str(guided_pb.json_schema)
     elif oneof == "json_object":
-        kw["json_object"] = bool(guided_pb.json_object)
+        json_object = bool(guided_pb.json_object)
     elif oneof == "regex":
-        kw["regex"] = guided_pb.regex
+        regex = str(guided_pb.regex)
     elif oneof == "ebnf_grammar":
-        kw["grammar"] = guided_pb.ebnf_grammar
+        grammar = str(guided_pb.ebnf_grammar)
     elif oneof == "structural_tag":
-        kw["structural_tag"] = guided_pb.structural_tag
+        structural_tag = str(guided_pb.structural_tag)
     elif oneof == "choice":
         # Convert choice list to anchored regex when native GuidedDecodingParams has no choice field.
         choices = list(guided_pb.choice.choices)
         escaped = "|".join(re.escape(c) for c in choices)
-        kw["regex"] = f"^({escaped})$"
-        try:
-            from tensorrt_llm.sampling_params import GuidedDecodingParams
-        except (ImportError, ModuleNotFoundError):
-            return MappedGuidedDecoding(choice=choices, regex=str(kw["regex"]))
-        return GuidedDecodingParams(**kw)  # type: ignore[arg-type]
+        regex = f"^({escaped})$"
 
     try:
         from tensorrt_llm.sampling_params import GuidedDecodingParams
     except (ImportError, ModuleNotFoundError):
-        return MappedGuidedDecoding(**kw)  # type: ignore[arg-type]
-    return GuidedDecodingParams(**kw)  # type: ignore[arg-type]
+        return MappedGuidedDecoding(
+            json=json_schema,
+            json_object=json_object,
+            regex=regex,
+            grammar=grammar,
+            structural_tag=structural_tag,
+            choice=choices,
+        )
+    return GuidedDecodingParams(
+        json=json_schema,
+        json_object=json_object,
+        regex=regex,
+        grammar=grammar,
+        structural_tag=structural_tag,
+    )
 
 
 def _try_make_lora_request(
@@ -429,14 +607,14 @@ def _build_embedding_bias(
 
 
 def _try_make_scheduling_params(sc_pb: ProtoMessage) -> object | None:
-    dp_rank = int(sc_pb.attention_dp_rank) if sc_pb.HasField("attention_dp_rank") else None
-    dp_relax = bool(sc_pb.attention_dp_relax) if sc_pb.HasField("attention_dp_relax") else True
+    dp_rank = _opt_int(sc_pb, "attention_dp_rank")
+    dp_relax = _opt_bool(sc_pb, "attention_dp_relax", True)
     hierarchy = (
         [(n.agent_type, int(n.node_id)) for n in sc_pb.agent_hierarchy]
         if sc_pb.agent_hierarchy
         else None
     )
-    affinity = str(sc_pb.subagent_affinity_id) if sc_pb.HasField("subagent_affinity_id") else None
+    affinity = _opt_str(sc_pb, "subagent_affinity_id")
     if (
         dp_rank is None
         and not sc_pb.HasField("attention_dp_relax")
@@ -462,9 +640,9 @@ def _try_make_scheduling_params(sc_pb: ProtoMessage) -> object | None:
 
 
 def _try_make_conversation_params(sc_pb: ProtoMessage) -> object | None:
-    if not sc_pb.HasField("conversation_id"):
+    cid = _opt_str(sc_pb, "conversation_id")
+    if cid is None:
         return None
-    cid = str(sc_pb.conversation_id)
     try:
         from tensorrt_llm.conversation_params import ConversationParams
     except (ImportError, ModuleNotFoundError):
@@ -477,24 +655,22 @@ def _try_make_kv_retention(
     *,
     allowed_kv_offload_dir: str | None = None,
 ) -> object:
-    ranges_list: list[dict[str, object]] = [
+    ranges_list: list[_TokenRangeRetentionEntry] = [
         {
             "token_start": int(r.token_start),
-            "token_end": int(r.token_end) if r.HasField("token_end") else None,
+            "token_end": _opt_int(r, "token_end"),
             "priority": int(r.priority),
-            "duration_ms": int(r.duration_ms) if r.HasField("duration_ms") else None,
+            "duration_ms": _opt_int(r, "duration_ms"),
         }
         for r in ret_pb.ranges
     ]
     decode_priority = int(ret_pb.decode_priority)
-    decode_duration_ms = (
-        int(ret_pb.decode_duration_ms) if ret_pb.HasField("decode_duration_ms") else None
-    )
+    decode_duration_ms = _opt_int(ret_pb, "decode_duration_ms")
     transfer_mode = int(ret_pb.transfer_mode)
     if transfer_mode not in _VALID_KV_TRANSFER_MODES:
         raise ValueError(f"Unsupported kv.retention.transfer_mode enum value: {transfer_mode}")
     effective_allowed_dir = _normalize_optional_dir(allowed_kv_offload_dir)
-    raw_directory = str(ret_pb.directory) if ret_pb.HasField("directory") else None
+    raw_directory = _opt_str(ret_pb, "directory")
     directory: str | None = raw_directory if raw_directory else None
     if transfer_mode in (
         pb.request_pb2.KV_TRANSFER_MODE_GDS,
@@ -508,8 +684,6 @@ def _try_make_kv_retention(
         if not directory or not directory.strip():
             raise ValueError("kv.retention.directory is required for disk/GDS transfer_mode")
     if directory is not None:
-        from .capabilities import _validate_contained_directory
-
         resolved_dir, dir_err = _validate_contained_directory(
             directory,
             effective_allowed_dir,
@@ -525,7 +699,7 @@ def _try_make_kv_retention(
         from tensorrt_llm.bindings import executor as tllme
     except (ImportError, ModuleNotFoundError):
         return MappedKvRetentionConfig(
-            token_range_retention_configs=ranges_list,
+            token_range_retention_configs=[dict(r) for r in ranges_list],
             decode_retention_priority=decode_priority,
             decode_duration_ms=decode_duration_ms,
             transfer_mode=transfer_mode,
@@ -544,7 +718,7 @@ def _try_make_kv_retention(
             token_start=r["token_start"],
             token_end=r["token_end"],
             priority=r["priority"],
-            duration_ms=timedelta(milliseconds=int(r["duration_ms"]))  # type: ignore[arg-type]
+            duration_ms=timedelta(milliseconds=r["duration_ms"])
             if r["duration_ms"] is not None
             else None,
         )
@@ -729,16 +903,19 @@ def _map_multimodal(
                 }
             )
 
+        def _decode_ref(ref: ProtoMessage) -> object:
+            return _decode_tensor_payload(
+                ref,
+                blob_store=blob_store,
+                session_id=session_id,
+                allow_shm=allow_shm,
+                allow_cuda_ipc=allow_cuda_ipc,
+            )
+
         for mi in mm_pb.model_inputs:
             vkind = mi.WhichOneof("value")
             if vkind == "tensor":
-                model_inputs[mi.path] = _decode_tensor_payload(
-                    mi.tensor,
-                    blob_store=blob_store,
-                    session_id=session_id,
-                    allow_shm=allow_shm,
-                    allow_cuda_ipc=allow_cuda_ipc,
-                )
+                model_inputs[mi.path] = _decode_ref(mi.tensor)
             elif vkind == "i64_list":
                 model_inputs[mi.path] = [int(x) for x in mi.i64_list.values]
             elif vkind == "f64_list":
@@ -753,13 +930,7 @@ def _map_multimodal(
                 model_inputs[mi.path] = str(mi.string_value)
 
         for emb in mm_pb.embeddings:
-            embeddings[int(emb.item_index)] = _decode_tensor_payload(
-                emb.tensor,
-                blob_store=blob_store,
-                session_id=session_id,
-                allow_shm=allow_shm,
-                allow_cuda_ipc=allow_cuda_ipc,
-            )
+            embeddings[int(emb.item_index)] = _decode_ref(emb.tensor)
 
         if mm_pb.HasField("item_metadata"):
             md = mm_pb.item_metadata
@@ -779,7 +950,7 @@ def _map_multimodal(
                     {
                         "modality": p.modality,
                         "field": p.field,
-                        "item_axis": int(p.item_axis) if p.HasField("item_axis") else None,
+                        "item_axis": _opt_int(p, "item_axis"),
                         "item_lengths": [int(x) for x in p.item_lengths],
                     }
                     for p in md.partitions
@@ -800,24 +971,14 @@ def _map_multimodal(
 
 def _extract_want_logprob_rank(req: ProtoMessage) -> bool:
     """Return effective ``output.logprob_rank`` (defaults to True when omitted)."""
-    if req.HasField("output") and req.output.HasField("logprob_rank"):
-        return bool(req.output.logprob_rank)
-    return True
+    return _opt_bool(req.output, "logprob_rank", True) if req.HasField("output") else True
 
 
 def _compute_logprobs_simple_format(req: ProtoMessage) -> bool:
     """Return True when ``req`` selects ``SamplingParams.logprobs_simple_format``."""
-    use_beam_search = False
-    if req.HasField("sampling"):
-        s = req.sampling
-        bwa = list(s.beam_width_array) if s.beam_width_array else []
-        raw_bw = int(s.beam_width) if s.beam_width > 0 else 0
-        explicit_beam = bool(s.use_beam_search) if s.HasField("use_beam_search") else False
-        use_beam_search = explicit_beam or raw_bw > 1 or bool(bwa)
-    want_logprobs: int | None = None
+    use_beam_search = _is_beam_search_request(req)
     want_logprob_rank = _extract_want_logprob_rank(req)
-    if req.HasField("output") and req.output.HasField("logprobs"):
-        want_logprobs = int(req.output.logprobs)
+    want_logprobs = _opt_int(req.output, "logprobs") if req.HasField("output") else None
     return want_logprobs == 0 and not want_logprob_rank and not use_beam_search
 
 
@@ -879,7 +1040,7 @@ def _map_disagg_params(
         return None, None
 
     dp = req.disagg
-    kw: dict[str, object] = {}
+    kw: _DisaggregatedParamsKwargs = {}
     parsed_handoff: ProtoMessage | None = None
 
     if phase == EC.PHASE_CONTEXT_ONLY:
@@ -983,13 +1144,14 @@ def _map_disagg_params(
     try:
         from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
     except (ImportError, ModuleNotFoundError):
-        return MappedDisaggregatedParams(**kw), parsed_handoff  # type: ignore[arg-type]
+        return MappedDisaggregatedParams(**kw), parsed_handoff
 
     try:
         valid_native = {f.name for f in dataclasses.fields(DisaggregatedParams)}
-        native_kw = {k: v for k, v in kw.items() if k in valid_native}
-        if "schedule_style" in native_kw and native_kw["schedule_style"] is not None:
-            native_kw["schedule_style"] = DisaggScheduleStyle(native_kw["schedule_style"])
+        native_kw: dict[str, object] = {k: v for k, v in kw.items() if k in valid_native}
+        raw_style = native_kw.get("schedule_style")
+        if isinstance(raw_style, int):
+            native_kw["schedule_style"] = DisaggScheduleStyle(raw_style)
         # Convert first_gen_log_probs dicts to native Logprob when available; keep
         # simple-format scalar floats unwrapped to preserve SimpleTokenLogprobs.
         if "first_gen_log_probs" in native_kw:
@@ -999,7 +1161,7 @@ def _map_disagg_params(
                 try:
                     from tensorrt_llm.executor.logprobs import Logprob
                 except (ImportError, ModuleNotFoundError):
-                    return MappedDisaggregatedParams(**kw), parsed_handoff  # type: ignore[arg-type]
+                    return MappedDisaggregatedParams(**kw), parsed_handoff
 
                 native_kw["first_gen_log_probs"] = [
                     {
@@ -1010,7 +1172,8 @@ def _map_disagg_params(
                     else beam_entry
                     for beam_entry in raw_beams
                 ]
-        return DisaggregatedParams(**native_kw), parsed_handoff  # type: ignore[arg-type]
+        disagg_ctor: Callable[..., object] = DisaggregatedParams
+        return disagg_ctor(**native_kw), parsed_handoff
     except BaseException:
         _cleanup_mrope_handles()
         raise
@@ -1033,8 +1196,8 @@ class RequestMapper:
         self._blob_store = blob_store
         self._lora_registry = lora_registry
         self._logits_processor_registry = dict(logits_processor_registry or {})
-        self._negotiated_deliveries = (
-            {int(d) for d in negotiated_deliveries} if negotiated_deliveries is not None else None
+        self._negotiated_deliveries: list[int] | None = (
+            [int(d) for d in negotiated_deliveries] if negotiated_deliveries is not None else None
         )
         self._allowed_kv_offload_dir = _normalize_optional_dir(allowed_kv_offload_dir)
 
@@ -1059,48 +1222,34 @@ class RequestMapper:
             want_logprob_rank=want_logprob_rank,
         )
         try:
-            # Per disagg.proto:145-148, on PHASE_GENERATION_ONLY the generation leg uses
-            # KvHandoff.expanded_prompt_tokens as prompt_tokens whenever set.
+            is_gen_only = phase == pb.common_pb2.PHASE_GENERATION_ONLY
+            # On PHASE_GENERATION_ONLY the generation leg uses KvHandoff.expanded_prompt_tokens
+            # as prompt_tokens whenever set.
             if (
-                phase == pb.common_pb2.PHASE_GENERATION_ONLY
+                is_gen_only
                 and parsed_handoff is not None
                 and parsed_handoff.HasField("expanded_prompt_tokens")
                 and parsed_handoff.expanded_prompt_tokens.tokens
             ):
                 prompt_tokens = [int(t) for t in parsed_handoff.expanded_prompt_tokens.tokens]
 
-            # Effective max_tokens derivation & clamping (REQ-40 / PI-04).
+            # Effective max_tokens derivation & clamping (REQ-40).
             # When max_seq_len == 0 (unbounded/unspecified in capabilities), do not artificially clamp.
             mm_mode = (
                 int(req.mm.mode) if req.HasField("mm") else pb.request_pb2.MULTIMODAL_MODE_NONE
             )
-            if max_seq_len > 0:
-                remaining = max_seq_len - (len(prompt_tokens) // cp_size)
-                is_unexpanded_media = (
-                    mm_mode == pb.request_pb2.MULTIMODAL_MODE_MEDIA
-                    and phase != pb.common_pb2.PHASE_GENERATION_ONLY
-                )
-                if remaining <= 0 and not is_unexpanded_media:
-                    raise ValueError(
-                        f"effective prompt length {len(prompt_tokens) // cp_size} "
-                        f"reaches or exceeds max_seq_len ({max_seq_len})"
-                    )
-                derived_max = max(1, remaining) if remaining <= 0 else remaining
-            else:
-                derived_max = 0
-
             stop = req.stop
-            if stop.HasField("max_tokens"):
-                req_max = int(stop.max_tokens)
-                if derived_max > 0 and req_max > derived_max:
-                    effective_max_tokens = derived_max
-                    max_tokens_clamped = True
-                else:
-                    effective_max_tokens = req_max
-                    max_tokens_clamped = False
-            else:
-                effective_max_tokens = derived_max if derived_max > 0 else 2048
-                max_tokens_clamped = False
+            effective_max_tokens, max_tokens_clamped, _ = _derive_effective_max_tokens(
+                len(prompt_tokens),
+                cp_size=cp_size,
+                max_seq_len=max_seq_len,
+                req_max_tokens=_opt_int(stop, "max_tokens"),
+                is_unexpanded_media=(
+                    mm_mode == pb.request_pb2.MULTIMODAL_MODE_MEDIA and not is_gen_only
+                ),
+                handoff=parsed_handoff,
+                is_gen_only=is_gen_only,
+            )
 
             return self._map_rest(
                 req=req,
@@ -1112,7 +1261,6 @@ class RequestMapper:
                 phase=phase,
                 effective_max_tokens=effective_max_tokens,
                 max_tokens_clamped=max_tokens_clamped,
-                derived_max=derived_max,
                 disagg_params=disagg_params,
                 parsed_handoff=parsed_handoff,
             )
@@ -1138,38 +1286,14 @@ class RequestMapper:
         phase: int,
         effective_max_tokens: int,
         max_tokens_clamped: bool,
-        derived_max: int,
         disagg_params: object | None,
         parsed_handoff: ProtoMessage | None,
     ) -> MappedRequest:
         stop = req.stop
-        if (
-            phase == pb.common_pb2.PHASE_GENERATION_ONLY
-            and parsed_handoff is not None
-            and parsed_handoff.HasField("effective_max_tokens")
-        ):
-            ho_max = int(parsed_handoff.effective_max_tokens.value)
-            if ho_max <= 0:
-                raise ValueError("handoff.effective_max_tokens.value must be >= 1")
-            if derived_max > 0 and ho_max > derived_max:
-                raise ValueError(
-                    f"handoff.effective_max_tokens.value ({ho_max}) exceeds local max_tokens "
-                    f"limit ({derived_max})"
-                )
-            if stop.HasField("max_tokens"):
-                req_max = int(stop.max_tokens)
-                if req_max < ho_max:
-                    effective_max_tokens = req_max
-                    max_tokens_clamped = False
-                else:
-                    effective_max_tokens = ho_max
-                    max_tokens_clamped = bool(parsed_handoff.effective_max_tokens.clamped)
-            else:
-                effective_max_tokens = ho_max
-                max_tokens_clamped = bool(parsed_handoff.effective_max_tokens.clamped)
-
         end_id = int(stop.end_id)
-        pad_id = int(stop.pad_id) if stop.HasField("pad_id") else end_id
+        pad_id = _opt_int(stop, "pad_id")
+        if pad_id is None:
+            pad_id = end_id
         ignore_eos = bool(stop.ignore_eos)
         stop_sequences = [[int(t) for t in seq.tokens] for seq in stop.sequences]
         bad_sequences = [[int(t) for t in seq.tokens] for seq in stop.bad_sequences]
@@ -1182,27 +1306,26 @@ class RequestMapper:
         sp_ignore_eos = False if (ignore_eos and stop_sequences) else ignore_eos
 
         # Sampling & beam fields (REQ-20..REQ-35).
-        sp_kwargs: dict[str, object] = {
+        sp_kwargs: _SamplingParamsKwargs = {
             "max_tokens": effective_max_tokens,
             "end_id": sp_end_id,
             "pad_id": pad_id,
             "ignore_eos": sp_ignore_eos,
-            "include_stop_str_in_output": True,  # Protocol-1: engine never strips stop tokens.
+            "include_stop_str_in_output": True,  # Engine never strips stop tokens.
             "detokenize": False,
             "add_special_tokens": False,
         }
-        if stop.HasField("min_tokens"):
-            sp_kwargs["min_tokens"] = int(stop.min_tokens)
+        min_tokens = _opt_int(stop, "min_tokens")
+        if min_tokens is not None:
+            sp_kwargs["min_tokens"] = min_tokens
         if stop_sequences:
-            single_stops = [s[0] for s in stop_sequences if len(s) == 1]
-            multi_stops = [s for s in stop_sequences if len(s) > 1]
+            single_stops, multi_stops = _split_token_sequences(stop_sequences)
             if single_stops:
                 sp_kwargs["stop_token_ids"] = single_stops
             if multi_stops:
                 sp_kwargs["_explicit_stop_word_ids"] = multi_stops
         if bad_sequences:
-            single_bads = [s[0] for s in bad_sequences if len(s) == 1]
-            multi_bads = [s for s in bad_sequences if len(s) > 1]
+            single_bads, multi_bads = _split_token_sequences(bad_sequences)
             if single_bads:
                 sp_kwargs["bad_token_ids"] = single_bads
             if multi_bads:
@@ -1218,8 +1341,7 @@ class RequestMapper:
             num_sequences = int(s.num_sequences) if s.num_sequences > 0 else 1
             bwa = [int(x) for x in s.beam_width_array] if s.beam_width_array else []
             raw_bw = int(s.beam_width) if s.beam_width > 0 else 0
-            explicit_beam = bool(s.use_beam_search) if s.HasField("use_beam_search") else False
-            use_beam_search = explicit_beam or raw_bw > 1 or bool(bwa)
+            use_beam_search = _is_beam_search_request(req)
             if use_beam_search:
                 if raw_bw > 0:
                     beam_width = max(raw_bw, max(bwa)) if bwa else raw_bw
@@ -1227,9 +1349,8 @@ class RequestMapper:
                     beam_width = max(bwa)
                 else:
                     beam_width = 1
-                num_return_beams = (
-                    int(s.num_return_beams) if s.HasField("num_return_beams") else beam_width
-                )
+                opt_return_beams = _opt_int(s, "num_return_beams")
+                num_return_beams = opt_return_beams if opt_return_beams is not None else beam_width
                 sp_kwargs["use_beam_search"] = True
                 sp_kwargs["best_of"] = beam_width
                 sp_kwargs["n"] = num_return_beams
@@ -1243,33 +1364,14 @@ class RequestMapper:
             if bwa:
                 sp_kwargs["beam_width_array"] = bwa
 
-            for fname in (
-                "temperature",
-                "top_p",
-                "top_p_decay",
-                "top_p_min",
-                "min_p",
-                "repetition_penalty",
-                "presence_penalty",
-                "frequency_penalty",
-                "length_penalty",
-                "beam_search_diversity_rate",
-            ):
-                if s.HasField(fname):
-                    sp_kwargs[fname] = float(getattr(s, fname))
-                    provided_fields.add(fname)
-
-            for fname in (
-                "top_k",
-                "top_p_reset_ids",
-                "seed",
-                "prompt_ignore_length",
-                "no_repeat_ngram_size",
-                "early_stopping",
-            ):
-                if s.HasField(fname):
-                    sp_kwargs[fname] = int(getattr(s, fname))
-                    provided_fields.add(fname)
+            for float_field in _SAMPLING_FLOAT_FIELDS:
+                if s.HasField(float_field):
+                    sp_kwargs[float_field] = float(getattr(s, float_field))
+                    provided_fields.add(float_field)
+            for int_field in _SAMPLING_INT_FIELDS:
+                if s.HasField(int_field):
+                    sp_kwargs[int_field] = int(getattr(s, int_field))
+                    provided_fields.add(int_field)
 
             if s.logit_bias:
                 emb_bias, sparse = _build_embedding_bias(s.logit_bias, vocab_size)
@@ -1310,13 +1412,12 @@ class RequestMapper:
 
         if req.HasField("output"):
             out = req.output
-            if out.HasField("logprobs"):
-                want_logprobs = int(out.logprobs)
+            want_logprobs = _opt_int(out, "logprobs")
+            if want_logprobs is not None:
                 sp_kwargs["logprobs"] = want_logprobs
-            if out.HasField("logprob_rank"):
-                want_logprob_rank = bool(out.logprob_rank)
-            if out.HasField("prompt_logprobs"):
-                want_prompt_logprobs = int(out.prompt_logprobs)
+            want_logprob_rank = _opt_bool(out, "logprob_rank", True)
+            want_prompt_logprobs = _opt_int(out, "prompt_logprobs")
+            if want_prompt_logprobs is not None:
                 sp_kwargs["prompt_logprobs"] = want_prompt_logprobs
             if out.HasField("prompt_logprob_rank"):
                 want_prompt_logprob_rank = bool(out.prompt_logprob_rank)
@@ -1410,8 +1511,7 @@ class RequestMapper:
         kv_retention = None
         kv_hints = None
         if req.HasField("kv"):
-            if req.kv.HasField("cache_salt"):
-                cache_salt = str(req.kv.cache_salt)
+            cache_salt = _opt_str(req.kv, "cache_salt")
             if req.kv.HasField("retention"):
                 kv_retention = _try_make_kv_retention(
                     req.kv.retention,
@@ -1432,15 +1532,7 @@ class RequestMapper:
                 trace_headers = th
 
         # Multimodal (REQ-10..REQ-17).
-        if self._negotiated_deliveries is not None:
-            eff_deliveries = self._negotiated_deliveries
-        elif caps.HasField("tensor"):
-            eff_deliveries = {int(d) for d in caps.tensor.deliveries}
-        else:
-            eff_deliveries = {
-                pb.common_pb2.TENSOR_DELIVERY_INLINE,
-                pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
-            }
+        eff_deliveries = _resolve_allowed_deliveries(self._negotiated_deliveries, caps)
         allow_shm = pb.common_pb2.TENSOR_DELIVERY_SHM in eff_deliveries
         allow_cuda_ipc = pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC in eff_deliveries
         mm_input = (
@@ -1457,9 +1549,9 @@ class RequestMapper:
 
         # For CONTEXT_ONLY, native trtllm-engine forces 1 token (CAP-15 ctx_forces_single_token=true).
         if phase == pb.common_pb2.PHASE_CONTEXT_ONLY:
-            sampling_params.max_tokens = 1  # type: ignore[attr-defined]
+            sampling_params.max_tokens = 1
 
-        arrival_time_ns = int(req.arrival_time_ns) if req.HasField("arrival_time_ns") else None
+        arrival_time_ns = _opt_int(req, "arrival_time_ns")
 
         return MappedRequest(
             handle=int(req.handle),
@@ -1468,7 +1560,7 @@ class RequestMapper:
             encoder_input_tokens=encoder_tokens,
             phase=phase,
             streaming=bool(req.streaming),
-            queue_age_us=int(req.queue_age_us) if req.HasField("queue_age_us") else None,
+            queue_age_us=_opt_int(req, "queue_age_us"),
             arrival_time_ns=arrival_time_ns,
             sampling_params=sampling_params,
             effective_max_tokens=effective_max_tokens,

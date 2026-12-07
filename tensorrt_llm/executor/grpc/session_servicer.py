@@ -23,16 +23,17 @@ import asyncio
 import bisect
 import contextlib
 import dataclasses
+import importlib
 import inspect
 import logging
 import math
-import os
 import secrets
 import struct
 import sys
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Mapping, Sequence
+from typing import Protocol
 
 import grpc
 from google.protobuf.message import Message as ProtoMessage
@@ -55,8 +56,9 @@ from ._output_builder import (
 )
 from .blob_store import BlobQuotaExceededError, BlobStore, TensorDeliveryError
 from .capabilities import (
+    _build_rendezvous_tickets,
     _normalize_optional_dir,
-    _validate_contained_directory,
+    _resolve_lora_path,
     _validate_http_media_url,
     build_session_limits,
     filter_capabilities_for_minor,
@@ -64,18 +66,75 @@ from .capabilities import (
 )
 from .request_mapper import MappedRequest, RequestMapper, _release_shared_handle_if_needed
 
+logger = logging.getLogger(__name__)
+
+# Hard upper bound on disjoint handle intervals per session so pathological
+# non-monotonic/random handle generators cannot exhaust host memory.
+_MAX_DISJOINT_HANDLE_INTERVALS = 65536
+
+_MROPE_HANDLE_PAIRS: tuple[tuple[str, str], ...] = (
+    ("mrope_position_ids_handle", "mrope_position_ids"),
+    ("mrope_position_deltas_handle", "mrope_position_deltas"),
+)
+
+_RELEASE_HANDOFF_STATUS_MAP: dict[str, int] = {
+    "released": pb.control_pb2.RELEASE_HANDOFF_STATUS_RELEASED,
+    "not_found": pb.control_pb2.RELEASE_HANDOFF_STATUS_NOT_FOUND,
+    "in_transfer": pb.control_pb2.RELEASE_HANDOFF_STATUS_IN_TRANSFER,
+    "pending_cancelled": pb.control_pb2.RELEASE_HANDOFF_STATUS_PENDING_CANCELLED,
+}
+
+_TERMINAL_RELEASE_HANDOFF_STATUSES: frozenset[int] = frozenset(
+    {
+        pb.control_pb2.RELEASE_HANDOFF_STATUS_RELEASED,
+        pb.control_pb2.RELEASE_HANDOFF_STATUS_NOT_FOUND,
+        pb.control_pb2.RELEASE_HANDOFF_STATUS_PENDING_CANCELLED,
+    }
+)
+
+
+class _AsyncMediaLoader(Protocol):
+    async def async_load_bytes(self, data: bytes) -> object: ...
+    async def async_load(self, url: str) -> object: ...
+
+
+def _parse_release_handoff_status(st: object) -> int:
+    """Normalize a backend release_handoffs status (enum int or status name) to protobuf enum."""
+    if isinstance(st, int) and not isinstance(st, bool):
+        return int(st)
+    return _RELEASE_HANDOFF_STATUS_MAP.get(
+        str(st).lower(), pb.control_pb2.RELEASE_HANDOFF_STATUS_NOT_FOUND
+    )
+
+
+def _extract_dp_mrope_config(dp: object) -> dict[str, object] | None:
+    """Extract validated ``mrope_config`` handle dict from ``DisaggregatedParams``, if set."""
+    dp_ids = getattr(dp, "mrope_position_ids_handle", None)
+    dp_deltas = getattr(dp, "mrope_position_deltas_handle", None)
+    if dp_ids is None:
+        return None
+    if dp_deltas is None:
+        raise RuntimeError(
+            "`mrope_position_ids_handle` and `mrope_position_deltas_handle` "
+            "must both be provided, or both `None`."
+        )
+    return {
+        "mrope_position_ids": dp_ids,
+        "mrope_position_deltas": dp_deltas,
+    }
+
 
 def _release_mapped_mrope_handles(mapped: MappedRequest) -> None:
     """Release any exported SharedTensorContainer mRoPE handles on a MappedRequest."""
     dp = mapped.disaggregated_params
     if dp is None:
         return
-    for attr in ("mrope_position_ids_handle", "mrope_position_deltas_handle"):
-        handle_obj = getattr(dp, attr, None)
+    for dp_attr, _ in _MROPE_HANDLE_PAIRS:
+        handle_obj = getattr(dp, dp_attr, None)
         if handle_obj is not None:
             _release_shared_handle_if_needed(handle_obj)
             try:
-                setattr(dp, attr, None)
+                setattr(dp, dp_attr, None)
             except Exception:
                 pass
 
@@ -96,10 +155,7 @@ def _release_preprocessed_mm_handles(
     if dp is not None and isinstance(mm_dict, dict):
         mrope_cfg = mm_dict.get("mrope_config")
         if isinstance(mrope_cfg, dict):
-            for dp_attr, cfg_key in (
-                ("mrope_position_ids_handle", "mrope_position_ids"),
-                ("mrope_position_deltas_handle", "mrope_position_deltas"),
-            ):
+            for dp_attr, cfg_key in _MROPE_HANDLE_PAIRS:
                 dp_h = getattr(dp, dp_attr, None)
                 if dp_h is not None and dp_h is mrope_cfg.get(cfg_key):
                     try:
@@ -112,13 +168,6 @@ def _release_preprocessed_mm_handles(
             release_fn()
         except Exception as exc:
             logger.debug("Failed to release preprocessed multimodal handles: %s", exc)
-
-
-logger = logging.getLogger(__name__)
-
-# Hard upper bound on disjoint handle intervals per session so pathological
-# non-monotonic/random handle generators cannot exhaust host memory.
-_MAX_DISJOINT_HANDLE_INTERVALS = 65536
 
 
 @dataclasses.dataclass
@@ -137,6 +186,32 @@ class DisaggCounters:
     consumed_handoffs: int = 0
     failed_handoffs: int = 0
     gen_watchdog_fired: int = 0
+
+    def has_activity(self) -> bool:
+        """Return True if any request acceptance or context-done counter is non-zero."""
+        return bool(
+            self.accepted_aggregated
+            or self.accepted_context_only
+            or self.accepted_generation_only
+            or self.context_done_emitted
+        )
+
+    def to_proto(self) -> ProtoMessage:
+        """Serialize all 12 counters into a ``control_pb2.DisaggLoadInfo`` message."""
+        return pb.control_pb2.DisaggLoadInfo(
+            accepted_aggregated=self.accepted_aggregated,
+            accepted_context_only=self.accepted_context_only,
+            accepted_generation_only=self.accepted_generation_only,
+            context_done_emitted=self.context_done_emitted,
+            active_handoffs=self.active_handoffs,
+            expired_handoffs=self.expired_handoffs,
+            released_handoffs=self.released_handoffs,
+            released_undelivered_handoffs=self.released_undelivered_handoffs,
+            pending_cancelled_handoffs=self.pending_cancelled_handoffs,
+            consumed_handoffs=self.consumed_handoffs,
+            failed_handoffs=self.failed_handoffs,
+            gen_watchdog_fired=self.gen_watchdog_fired,
+        )
 
 
 @dataclasses.dataclass(slots=True)
@@ -183,16 +258,12 @@ def _split_time_breakdown_pieces(
     raw = tb.SerializeToString()
     for delivery in preferred_deliveries:
         if delivery == pb.common_pb2.TENSOR_DELIVERY_SHM:
-            if not blob_store.check_quota(session_id, len(raw)):
-                raise BlobQuotaExceededError(
-                    f"TimeBreakdown SHM size {len(raw)} exceeds session blob quota"
-                )
-            shm_loc = wire_codec.write_shm_bytes(raw)
-            try:
-                blob_store.register_shm(session_id, shm_loc, handle=handle)
-            except BaseException:
-                wire_codec.unlink_shm(shm_loc)
-                raise
+            shm_loc = blob_store.put_shm_bytes(
+                session_id,
+                raw,
+                handle=handle,
+                quota_error_label="TimeBreakdown SHM",
+            )
             return [], pb.output_pb2.TimeBreakdown(shm=shm_loc)
         if delivery == pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH:
             blob_loc = blob_store.put_blob(session_id, raw, handle=handle)
@@ -346,28 +417,119 @@ class _HandleTrackerOverflowError(OverflowError):
     """Raised when non-monotonic handle fragmentation exceeds the bounded interval cap."""
 
 
-def _is_engine_dead_error(exc: BaseException) -> bool:
-    """Return True when ``exc`` is TRT-LLM's ``EngineDeadError``."""
+def _matches_optional_error(
+    exc: BaseException,
+    module_name: str,
+    class_name: str,
+) -> bool:
+    """Return True when ``exc`` matches an optionally imported exception class or name."""
     try:
-        from tensorrt_llm.executor.utils import EngineDeadError
-
-        if isinstance(exc, EngineDeadError):
-            return True
+        mod = importlib.import_module(module_name, package=__package__)
+        err_cls = getattr(mod, class_name, None)
+        if isinstance(err_cls, type) and issubclass(err_cls, BaseException):
+            if isinstance(exc, err_cls):
+                return True
     except (ImportError, ModuleNotFoundError):
         pass
-    return type(exc).__name__ == "EngineDeadError"
+    return type(exc).__name__ == class_name
+
+
+def _is_engine_dead_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` is TRT-LLM's ``EngineDeadError``."""
+    return _matches_optional_error(exc, "tensorrt_llm.executor.utils", "EngineDeadError")
 
 
 def _is_lora_conflict_error(exc: BaseException) -> bool:
     """Return True when ``exc`` is ``LoraConflictError`` (not a generic ValueError)."""
-    try:
-        from .control_servicer import LoraConflictError
+    return _matches_optional_error(exc, ".control_servicer", "LoraConflictError")
 
-        if isinstance(exc, LoraConflictError):
-            return True
-    except (ImportError, ModuleNotFoundError):
-        pass
-    return type(exc).__name__ == "LoraConflictError"
+
+def _abort_engine_handle(engine_handle: object, handle: int) -> None:
+    """Best-effort invoke ``engine_handle.abort()`` logging failures."""
+    if engine_handle is None:
+        return
+    abort_fn = getattr(engine_handle, "abort", None)
+    if callable(abort_fn):
+        try:
+            abort_fn()
+        except Exception as exc:
+            logger.warning("abort failed for handle=%s: %s", handle, exc)
+
+
+def _make_rejected_request(
+    index: int,
+    handle: int,
+    code: int,
+    message: str,
+    *,
+    retry_scope: int = pb.common_pb2.RETRY_SCOPE_NONE,
+    field: str | None = None,
+    engine_fatal: bool = False,
+) -> ProtoMessage:
+    """Construct a ``RejectedRequest`` protobuf with an attached ``ErrorInfo``."""
+    err = pb.common_pb2.ErrorInfo(
+        code=code,
+        retry_scope=retry_scope,
+        message=message,
+        engine_fatal=engine_fatal,
+    )
+    if field is not None:
+        err.field = field
+    return pb.common_pb2.RejectedRequest(index=index, handle=handle, error=err)
+
+
+def _build_synthesized_terminal_rows(
+    handle: int,
+    *,
+    expected_seqs: int,
+    finished_seqs: set[int],
+    prompt_tokens: int,
+    completion_counts: Mapping[int, int],
+    cached_tokens: int,
+    decoding_iter: int,
+    avg_decoded_tokens_per_iter: float = 0.0,
+    finish: int,
+    cancel_reason: int = pb.common_pb2.CANCEL_REASON_UNSPECIFIED,
+    error_info: ProtoMessage | None = None,
+) -> list[wire_codec.FrameRow]:
+    """Synthesize per-unfinished-sequence terminal rows without duplicating ``SEQ_FINAL``."""
+    remaining_seqs = _unfinished_seq_indices(expected_seqs, finished_seqs)
+    if not remaining_seqs:
+        return []
+    out_rows: list[wire_codec.FrameRow] = []
+    for idx_s, s_idx in enumerate(remaining_seqs):
+        finished_seqs.add(s_idx)
+        is_last = idx_s == len(remaining_seqs) - 1
+        r_flags = wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_HAS_EXTRA
+        if is_last:
+            r_flags |= wire_codec.ROW_FLAG_REQUEST_DONE
+        comp_toks = completion_counts.get(s_idx, 0)
+        fi_msg = pb.output_pb2.FinalInfo(
+            usage=pb.output_pb2.Usage(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=comp_toks,
+                cached_tokens=cached_tokens,
+            ),
+            decoding=pb.output_pb2.DecodingStats(
+                decoding_iter=decoding_iter,
+                avg_decoded_tokens_per_iter=avg_decoded_tokens_per_iter,
+            ),
+            cancel_reason=cancel_reason,
+        )
+        row_extra = pb.output_pb2.RowExtra(final_info=fi_msg)
+        if error_info is not None:
+            row_extra.error.CopyFrom(error_info)
+        out_rows.append(
+            wire_codec.FrameRow(
+                handle=handle,
+                seq=s_idx,
+                tokens=[],
+                finish=finish,
+                row_flags=r_flags,
+                extra=row_extra,
+            )
+        )
+    return out_rows
 
 
 def _is_real_base_llm(llm: object) -> bool:
@@ -745,37 +907,18 @@ def _build_preprocessed_multimodal_params(
                     if hasattr(dp, "mrope_position_deltas_handle"):
                         setattr(dp, "mrope_position_deltas_handle", mrope_deltas)
             else:
-                dp_ids = getattr(dp, "mrope_position_ids_handle", None)
-                dp_deltas = getattr(dp, "mrope_position_deltas_handle", None)
-                if dp_ids is not None:
-                    if dp_deltas is None:
-                        mm_params.release_handles()
-                        raise RuntimeError(
-                            "`mrope_position_ids_handle` and `mrope_position_deltas_handle` "
-                            "must both be provided, or both `None`."
-                        )
-                    mm_dict["mrope_config"] = {
-                        "mrope_position_ids": dp_ids,
-                        "mrope_position_deltas": dp_deltas,
-                    }
+                try:
+                    dp_mrope = _extract_dp_mrope_config(dp)
+                except RuntimeError:
+                    mm_params.release_handles()
+                    raise
+                if dp_mrope is not None:
+                    mm_dict["mrope_config"] = dp_mrope
         return mm_params
     if dp is not None:
-        dp_ids = getattr(dp, "mrope_position_ids_handle", None)
-        dp_deltas = getattr(dp, "mrope_position_deltas_handle", None)
-        if dp_ids is not None:
-            if dp_deltas is None:
-                raise RuntimeError(
-                    "`mrope_position_ids_handle` and `mrope_position_deltas_handle` "
-                    "must both be provided, or both `None`."
-                )
-            return MultimodalParams(
-                multimodal_data={
-                    "mrope_config": {
-                        "mrope_position_ids": dp_ids,
-                        "mrope_position_deltas": dp_deltas,
-                    }
-                }
-            )
+        dp_mrope = _extract_dp_mrope_config(dp)
+        if dp_mrope is not None:
+            return MultimodalParams(multimodal_data={"mrope_config": dp_mrope})
     return None
 
 
@@ -808,9 +951,9 @@ async def _decode_media_items_for_llm(
         else {}
     )
     io_overrides = getattr(mm, "io_options", None) or {}
-    media_ios: dict[str, object] = {}
+    media_ios: dict[str, _AsyncMediaLoader] = {}
 
-    def _get_io(mod: str) -> object:
+    def _get_io(mod: str) -> _AsyncMediaLoader:
         if mod not in media_ios:
             cls_map = {"image": ImageMediaIO, "video": VideoMediaIO, "audio": AudioMediaIO}
             io_cls = cls_map.get(mod)
@@ -834,7 +977,7 @@ async def _decode_media_items_for_llm(
         src = item["source"]
         if src_kind in ("data", "blob") and isinstance(src, (bytes, bytearray, memoryview)):
             try:
-                decoded = await _get_io(mod).async_load_bytes(bytes(src))  # type: ignore[attr-defined]
+                decoded = await _get_io(mod).async_load_bytes(bytes(src))
             except decode_client_excs as exc:
                 raise _MediaDecodeClientError(f"Invalid {mod} media payload: {exc}") from exc
         elif src_kind == "url" and isinstance(src, str):
@@ -842,7 +985,7 @@ async def _decode_media_items_for_llm(
             if url_err is not None:
                 raise _MediaDecodeClientError(url_err)
             try:
-                decoded = await _get_io(mod).async_load(src)  # type: ignore[attr-defined]
+                decoded = await _get_io(mod).async_load(src)
             except MediaFetchError as exc:
                 raise _MediaDecodeClientError(f"Failed to fetch {mod} media URL") from exc
             except url_client_excs as exc:
@@ -913,25 +1056,11 @@ def _build_engine_inputs(
         elif mapped.disaggregated_params is not None:
             # Encoder-decoder without preprocessed MM: preserve GENERATION_ONLY mRoPE handles
             # since returning PreprocessedInputs bypasses BaseLLM._preprocess().
-            dp = mapped.disaggregated_params
-            dp_ids = getattr(dp, "mrope_position_ids_handle", None)
-            dp_deltas = getattr(dp, "mrope_position_deltas_handle", None)
-            if dp_ids is not None:
-                if dp_deltas is None:
-                    raise RuntimeError(
-                        "`mrope_position_ids_handle` and `mrope_position_deltas_handle` "
-                        "must both be provided, or both `None`."
-                    )
+            dp_mrope = _extract_dp_mrope_config(mapped.disaggregated_params)
+            if dp_mrope is not None:
                 from tensorrt_llm.inputs.multimodal import MultimodalParams
 
-                mm_params = MultimodalParams(
-                    multimodal_data={
-                        "mrope_config": {
-                            "mrope_position_ids": dp_ids,
-                            "mrope_position_deltas": dp_deltas,
-                        }
-                    }
-                )
+                mm_params = MultimodalParams(multimodal_data={"mrope_config": dp_mrope})
         try:
             return preprocessed_cls(
                 prompt_token_ids=list(mapped.prompt_tokens),
@@ -1126,7 +1255,7 @@ class _SessionState:
 
     def _update_stall_timer(self, now: float) -> None:
         # Stall timer runs ONLY when emitted_frame_seq > consumed_frame_seq AND
-        # (outbox non-empty OR unconsumed_bytes > merge_unconsumed_bytes) (20_proto-spec §2.1).
+        # (outbox non-empty OR unconsumed_bytes > merge_unconsumed_bytes).
         merge_bytes = int(self.limits.merge_unconsumed_bytes)
         should_tick = self.emitted_frame_seq > self.consumed_frame_seq and (
             bool(self.outbox) or (merge_bytes > 0 and self.unconsumed_bytes > merge_bytes)
@@ -1213,8 +1342,33 @@ class _SessionState:
             bypass_backpressure=bypass_backpressure,
         )
 
+    @staticmethod
+    def _wrap_standalone_control_item(item: _OutboxItem) -> ProtoMessage | None:
+        """Wrap a non-row control ``_OutboxItem`` into a standalone ``ServerMessage``."""
+        if item.kind == "notice":
+            return pb.session_pb2.ServerMessage(notice=item.payload)
+        if item.kind == "ack":
+            return pb.session_pb2.ServerMessage(submit_ack=item.payload)
+        if item.kind == "iter_stats":
+            return pb.session_pb2.ServerMessage(iteration_stats=item.payload)
+        if item.kind == "lora_changed":
+            return pb.session_pb2.ServerMessage(lora_set_changed=item.payload)
+        return None
+
+    def _enqueue_control_proto(
+        self,
+        kind: str,
+        payload: ProtoMessage,
+        *,
+        bypass_backpressure: bool = False,
+    ) -> None:
+        self.enqueue(
+            _OutboxItem(kind=kind, payload=payload, approx_bytes=payload.ByteSize()),
+            bypass_backpressure=bypass_backpressure,
+        )
+
     def enqueue_ack(self, ack: ProtoMessage) -> None:
-        self.enqueue(_OutboxItem(kind="ack", payload=ack, approx_bytes=ack.ByteSize()))
+        self._enqueue_control_proto("ack", ack)
 
     def enqueue_notice(
         self,
@@ -1222,16 +1376,13 @@ class _SessionState:
         *,
         bypass_backpressure: bool = False,
     ) -> None:
-        self.enqueue(
-            _OutboxItem(kind="notice", payload=notice, approx_bytes=notice.ByteSize()),
-            bypass_backpressure=bypass_backpressure,
-        )
+        self._enqueue_control_proto("notice", notice, bypass_backpressure=bypass_backpressure)
 
     def enqueue_iteration_stats(self, stats: ProtoMessage) -> None:
-        self.enqueue(_OutboxItem(kind="iter_stats", payload=stats, approx_bytes=stats.ByteSize()))
+        self._enqueue_control_proto("iter_stats", stats)
 
     def enqueue_lora_changed(self, delta: ProtoMessage) -> None:
-        self.enqueue(_OutboxItem(kind="lora_changed", payload=delta, approx_bytes=delta.ByteSize()))
+        self._enqueue_control_proto("lora_changed", delta)
 
     def should_coalesce(self) -> bool:
         merge_frames = int(self.limits.merge_unconsumed_frames)
@@ -1285,14 +1436,7 @@ class _SessionState:
                     break
 
         if not has_rows_before_barrier:
-            item = self._popleft_outbox()
-            if item.kind == "ack":
-                return pb.session_pb2.ServerMessage(submit_ack=item.payload)
-            if item.kind == "iter_stats":
-                return pb.session_pb2.ServerMessage(iteration_stats=item.payload)
-            if item.kind == "lora_changed":
-                return pb.session_pb2.ServerMessage(lora_set_changed=item.payload)
-            return None
+            return self._wrap_standalone_control_item(self._popleft_outbox())
 
         # Assemble a Frame (stopping at SessionNotice barrier, max_rows_per_frame, max_frame_bytes).
         max_rows = max(1, int(self.limits.max_rows_per_frame))
@@ -1311,14 +1455,7 @@ class _SessionState:
                     first_row_bytes = _estimate_row_bytes(it.payload[0])
                     break
             if 64 + self.outbox[0].approx_bytes + first_row_bytes > max_bytes:
-                item = self._popleft_outbox()
-                if item.kind == "ack":
-                    return pb.session_pb2.ServerMessage(submit_ack=item.payload)
-                if item.kind == "iter_stats":
-                    return pb.session_pb2.ServerMessage(iteration_stats=item.payload)
-                if item.kind == "lora_changed":
-                    return pb.session_pb2.ServerMessage(lora_set_changed=item.payload)
-                return None
+                return self._wrap_standalone_control_item(self._popleft_outbox())
 
         acks: list[ProtoMessage] = []
         iter_stats: list[ProtoMessage] = []
@@ -1604,22 +1741,15 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 if inspect.iscoroutine(dparams):
                     dparams.close()
                     dparams = {}
-                raw_eps = dparams.get("ctx_info_endpoint") if isinstance(dparams, dict) else None
-                if isinstance(raw_eps, str):
-                    raw_eps = [raw_eps]
-                ctx_dp_rank = dparams.get("ctx_dp_rank") if isinstance(dparams, dict) else None
-                for ep_str in raw_eps or ():
-                    if ep_str:
-                        t_msg = caps.disagg.rendezvous.add(
-                            ctx_instance_id=caps.disagg.instance_id,
-                            transfer_backend=caps.disagg.transfer_backend,
-                            endpoint=str(ep_str),
-                        )
-                        if ctx_dp_rank is not None:
-                            t_msg.attention_dp_rank = int(ctx_dp_rank)
-                if caps.disagg.rendezvous:
+                tickets = _build_rendezvous_tickets(
+                    dparams,
+                    caps.disagg.instance_id,
+                    caps.disagg.transfer_backend,
+                )
+                if tickets:
+                    caps.disagg.rendezvous.extend(tickets)
                     del self._capabilities.disagg.rendezvous[:]
-                    self._capabilities.disagg.rendezvous.extend(caps.disagg.rendezvous)
+                    self._capabilities.disagg.rendezvous.extend(tickets)
             except Exception:
                 pass
         if effective_minor is not None:
@@ -1743,39 +1873,21 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 req_mapped = req_state.mapped
                 is_beam_req = req_mapped.use_beam_search or req_mapped.beam_width > 1
                 exp_seqs = req_mapped.num_return_beams if is_beam_req else req_mapped.num_sequences
-                remaining_seqs = _unfinished_seq_indices(exp_seqs, req_state.finished_seqs)
                 prompt_toks = req_state.last_prompt_len or len(req_mapped.prompt_tokens)
-                for idx_s, s_idx in enumerate(remaining_seqs):
-                    req_state.finished_seqs.add(s_idx)
-                    is_last = idx_s == len(remaining_seqs) - 1
-                    row_flags = wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_HAS_EXTRA
-                    if is_last:
-                        row_flags |= wire_codec.ROW_FLAG_REQUEST_DONE
-                    comp_toks = req_state.last_completion_counts.get(s_idx, 0)
-                    extra = pb.output_pb2.RowExtra(
-                        final_info=pb.output_pb2.FinalInfo(
-                            usage=pb.output_pb2.Usage(
-                                prompt_tokens=prompt_toks,
-                                completion_tokens=comp_toks,
-                                cached_tokens=req_state.last_cached_tokens,
-                            ),
-                            decoding=pb.output_pb2.DecodingStats(
-                                decoding_iter=req_state.last_decoding_iter,
-                                avg_decoded_tokens_per_iter=req_state.last_avg_decoded_tokens_per_iter,
-                            ),
-                        ),
-                        error=err,
+                rows.extend(
+                    _build_synthesized_terminal_rows(
+                        req_state.handle,
+                        expected_seqs=exp_seqs,
+                        finished_seqs=req_state.finished_seqs,
+                        prompt_tokens=prompt_toks,
+                        completion_counts=req_state.last_completion_counts,
+                        cached_tokens=req_state.last_cached_tokens,
+                        decoding_iter=req_state.last_decoding_iter,
+                        avg_decoded_tokens_per_iter=req_state.last_avg_decoded_tokens_per_iter,
+                        finish=pb.common_pb2.FINISH_REASON_ERROR,
+                        error_info=err,
                     )
-                    rows.append(
-                        wire_codec.FrameRow(
-                            handle=req_state.handle,
-                            seq=s_idx,
-                            tokens=[],
-                            finish=pb.common_pb2.FINISH_REASON_ERROR,
-                            row_flags=row_flags,
-                            extra=extra,
-                        )
-                    )
+                )
             if rows:
                 sess.enqueue_rows(rows, self._next_iter(), bypass_backpressure=True)
             sess.enqueue_notice(
@@ -1820,13 +1932,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             return
         if req_state.cancelled_reason == pb.common_pb2.CANCEL_REASON_UNSPECIFIED:
             req_state.cancelled_reason = reason
-        if req_state.engine_handle is not None:
-            abort_fn = getattr(req_state.engine_handle, "abort", None)
-            if callable(abort_fn):
-                try:
-                    abort_fn()
-                except Exception as exc:
-                    logger.warning("abort failed for handle=%s: %s", req_state.handle, exc)
+        _abort_engine_handle(req_state.engine_handle, req_state.handle)
         # Only cancel the asyncio Task once _run_request has entered its try/finally block;
         # cancelling a brand-new Task before its first step skips the coroutine body completely,
         # dropping terminal rows and leaking inflight/disagg/mRoPE state. When started is False,
@@ -1894,7 +2000,9 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             # Filter optional kwargs proactively against the concrete generate_async signature
             # (unwrapping AsyncLLM's *args/**kwargs wrapper to BaseLLM.generate_async) so we never
             # silently catch and retry internal TypeErrors.
-            gen_fn = self._llm.generate_async  # type: ignore[attr-defined]
+            gen_fn = getattr(self._llm, "generate_async")
+            if not callable(gen_fn):
+                raise AttributeError(f"{type(self._llm).__name__} has no callable generate_async")
             accepted_params = self._get_generate_async_accepted_params(gen_fn)
             if accepted_params is not None:
                 kwargs = {k: v for k, v in kwargs.items() if k in accepted_params}
@@ -1935,43 +2043,42 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             error_info: ProtoMessage | None = None,
         ) -> list[wire_codec.FrameRow]:
             """Synthesize per-unfinished-sequence terminal rows without duplicating SEQ_FINAL."""
-            remaining_seqs = _unfinished_seq_indices(expected_seqs, finished_seqs)
-            if not remaining_seqs:
-                return []
-            out_rows: list[wire_codec.FrameRow] = []
-            for idx_s, s_idx in enumerate(remaining_seqs):
-                finished_seqs.add(s_idx)
-                is_last = idx_s == len(remaining_seqs) - 1
-                r_flags = wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_HAS_EXTRA
-                if is_last:
-                    r_flags |= wire_codec.ROW_FLAG_REQUEST_DONE
-                comp_toks = last_completion_counts.get(s_idx, 0)
-                fi_msg = pb.output_pb2.FinalInfo(
-                    usage=pb.output_pb2.Usage(
-                        prompt_tokens=last_prompt_len,
-                        completion_tokens=comp_toks,
-                        cached_tokens=last_cached_tokens,
-                    ),
-                    decoding=pb.output_pb2.DecodingStats(
-                        decoding_iter=last_decoding_iter,
-                        avg_decoded_tokens_per_iter=0.0,
-                    ),
-                    cancel_reason=cancel_reason,
+            return _build_synthesized_terminal_rows(
+                handle,
+                expected_seqs=expected_seqs,
+                finished_seqs=finished_seqs,
+                prompt_tokens=last_prompt_len,
+                completion_counts=last_completion_counts,
+                cached_tokens=last_cached_tokens,
+                decoding_iter=last_decoding_iter,
+                finish=finish,
+                cancel_reason=cancel_reason,
+                error_info=error_info,
+            )
+
+        def _emit_synthesized_terminal(
+            *,
+            finish: int,
+            iter_no: int | None = None,
+            cancel_reason: int = pb.common_pb2.CANCEL_REASON_UNSPECIFIED,
+            error_info: ProtoMessage | None = None,
+            bypass_backpressure: bool = False,
+        ) -> None:
+            """Emit synthesized terminal rows once if the session is still open."""
+            if req_state.terminal_emitted or sess.closed:
+                return
+            req_state.terminal_emitted = True
+            rows_to_emit = _make_synthesized_terminal_rows(
+                finish=finish,
+                cancel_reason=cancel_reason,
+                error_info=error_info,
+            )
+            if rows_to_emit:
+                sess.enqueue_rows(
+                    rows_to_emit,
+                    self._next_iter() if iter_no is None else iter_no,
+                    bypass_backpressure=bypass_backpressure,
                 )
-                row_extra = pb.output_pb2.RowExtra(final_info=fi_msg)
-                if error_info is not None:
-                    row_extra.error.CopyFrom(error_info)
-                out_rows.append(
-                    wire_codec.FrameRow(
-                        handle=handle,
-                        seq=s_idx,
-                        tokens=[],
-                        finish=finish,
-                        row_flags=r_flags,
-                        extra=row_extra,
-                    )
-                )
-            return out_rows
 
         def _make_prompt_info(
             result: object,
@@ -2166,7 +2273,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 if tb is not None:
                     if not mapped.want_perf and not fi.HasField("timing"):
                         # Populate timing.host_accept_ns anchor so clients can align relative
-                        # StepTiming.*_us offsets even when metrics.perf is false (F5).
+                        # StepTiming.*_us offsets even when metrics.perf is false.
                         anchor_timing = build_request_timing(
                             output,
                             host_accept_ns=req_state.host_accept_ns,
@@ -2310,14 +2417,14 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     or self._engine_dead
                     or req_state.cancelled_reason != pb.common_pb2.CANCEL_REASON_UNSPECIFIED
                 ):
-                    abort_fn = getattr(req_state.engine_handle, "abort", None)
-                    if callable(abort_fn):
-                        try:
-                            abort_fn()
-                        except Exception as exc:
-                            logger.warning("abort failed for handle=%s: %s", handle, exc)
+                    _abort_engine_handle(req_state.engine_handle, handle)
                     raise asyncio.CancelledError()
-            async for result in req_state.engine_handle:  # type: ignore[attr-defined]
+            engine_stream = req_state.engine_handle
+            if not isinstance(engine_stream, AsyncIterable):
+                raise TypeError(
+                    f"engine handle {type(engine_stream).__name__} is not async-iterable"
+                )
+            async for result in engine_stream:
                 if getattr(result, "finished", False):
                     engine_finished = True
                 if sess.closed or self._engine_dead:
@@ -2340,7 +2447,6 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
 
                 err_val = getattr(result, "error", None)
                 if err_val:
-                    req_state.terminal_emitted = True
                     err_code = pb.common_pb2.ERROR_CODE_INTERNAL
                     if isinstance(err_val, pb.common_pb2.ErrorInfo):
                         err_info = err_val
@@ -2356,12 +2462,11 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                             retry_scope=_submit_retry_scope_for_phase(mapped.phase),
                             message=msg_str,
                         )
-                    err_rows = _make_synthesized_terminal_rows(
+                    _emit_synthesized_terminal(
                         finish=pb.common_pb2.FINISH_REASON_ERROR,
+                        iter_no=iter_no,
                         error_info=err_info,
                     )
-                    if err_rows:
-                        sess.enqueue_rows(err_rows, iter_no)
                     return
 
                 outputs = list(getattr(result, "outputs", None) or ())
@@ -2896,14 +3001,13 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
 
             # Stream ended without terminal row -> synthesize CANCELLED or ERROR per unfinished seq.
             if not req_state.terminal_emitted and not sess.closed:
-                req_state.terminal_emitted = True
                 if req_state.cancelled_reason != pb.common_pb2.CANCEL_REASON_UNSPECIFIED:
-                    synth_rows = _make_synthesized_terminal_rows(
+                    _emit_synthesized_terminal(
                         finish=pb.common_pb2.FINISH_REASON_CANCELLED,
                         cancel_reason=req_state.cancelled_reason,
                     )
                 else:
-                    synth_rows = _make_synthesized_terminal_rows(
+                    _emit_synthesized_terminal(
                         finish=pb.common_pb2.FINISH_REASON_ERROR,
                         error_info=pb.common_pb2.ErrorInfo(
                             code=pb.common_pb2.ERROR_CODE_INTERNAL,
@@ -2911,101 +3015,71 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                             message="engine stream terminated without a final output",
                         ),
                     )
-                if synth_rows:
-                    sess.enqueue_rows(synth_rows, self._next_iter())
         except asyncio.CancelledError:
-            if (
-                not req_state.terminal_emitted
-                and not sess.closed
-                and not sess.slow_consumer_tripped
-                and not self._engine_dead
-            ):
-                req_state.terminal_emitted = True
+            if not sess.slow_consumer_tripped and not self._engine_dead:
                 reason = (
                     req_state.cancelled_reason
                     if req_state.cancelled_reason != pb.common_pb2.CANCEL_REASON_UNSPECIFIED
                     else pb.common_pb2.CANCEL_REASON_SHUTDOWN
                 )
-                cancel_rows = _make_synthesized_terminal_rows(
+                _emit_synthesized_terminal(
                     finish=pb.common_pb2.FINISH_REASON_CANCELLED,
                     cancel_reason=reason,
                 )
-                if cancel_rows:
-                    sess.enqueue_rows(cancel_rows, self._next_iter())
         except _MediaDecodeClientError as exc:
-            if not req_state.terminal_emitted and not sess.closed:
-                req_state.terminal_emitted = True
-                err_rows = _make_synthesized_terminal_rows(
-                    finish=pb.common_pb2.FINISH_REASON_ERROR,
-                    error_info=pb.common_pb2.ErrorInfo(
-                        code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-                        retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
-                        field="mm.media",
-                        message=str(exc),
-                    ),
-                )
-                if err_rows:
-                    sess.enqueue_rows(err_rows, self._next_iter())
+            _emit_synthesized_terminal(
+                finish=pb.common_pb2.FINISH_REASON_ERROR,
+                error_info=pb.common_pb2.ErrorInfo(
+                    code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                    retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
+                    field="mm.media",
+                    message=str(exc),
+                ),
+            )
         except (BlobQuotaExceededError, TensorDeliveryError) as exc:
-            if not req_state.terminal_emitted and not sess.closed:
-                req_state.terminal_emitted = True
-                err_code = (
-                    pb.common_pb2.ERROR_CODE_OVERLOADED
-                    if isinstance(exc, BlobQuotaExceededError)
-                    else pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
-                )
-                err_rows = _make_synthesized_terminal_rows(
-                    finish=pb.common_pb2.FINISH_REASON_ERROR,
-                    error_info=pb.common_pb2.ErrorInfo(
-                        code=err_code,
-                        retry_scope=_submit_retry_scope_for_phase(mapped.phase),
-                        field="output.tensors",
-                        message=str(exc),
-                    ),
-                )
-                if err_rows:
-                    sess.enqueue_rows(err_rows, self._next_iter())
+            err_code = (
+                pb.common_pb2.ERROR_CODE_OVERLOADED
+                if isinstance(exc, BlobQuotaExceededError)
+                else pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+            )
+            _emit_synthesized_terminal(
+                finish=pb.common_pb2.FINISH_REASON_ERROR,
+                error_info=pb.common_pb2.ErrorInfo(
+                    code=err_code,
+                    retry_scope=_submit_retry_scope_for_phase(mapped.phase),
+                    field="output.tensors",
+                    message=str(exc),
+                ),
+            )
         except Exception as exc:
             if _is_engine_dead_error(exc):
                 logger.error("EngineDeadError streaming request handle=%s: %s", handle, exc)
                 self.mark_engine_dead(str(exc))
-                if not req_state.terminal_emitted and not sess.closed:
-                    req_state.terminal_emitted = True
-                    err_rows = _make_synthesized_terminal_rows(
-                        finish=pb.common_pb2.FINISH_REASON_ERROR,
-                        error_info=pb.common_pb2.ErrorInfo(
-                            code=pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
-                            retry_scope=_submit_retry_scope_for_phase(mapped.phase),
-                            message=str(exc),
-                            engine_fatal=True,
-                        ),
-                    )
-                    if err_rows:
-                        sess.enqueue_rows(err_rows, self._next_iter(), bypass_backpressure=True)
+                _emit_synthesized_terminal(
+                    finish=pb.common_pb2.FINISH_REASON_ERROR,
+                    error_info=pb.common_pb2.ErrorInfo(
+                        code=pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
+                        retry_scope=_submit_retry_scope_for_phase(mapped.phase),
+                        message=str(exc),
+                        engine_fatal=True,
+                    ),
+                    bypass_backpressure=True,
+                )
             else:
                 logger.exception("Unhandled error streaming request handle=%s", handle)
-                if not req_state.terminal_emitted and not sess.closed:
-                    req_state.terminal_emitted = True
-                    err_rows = _make_synthesized_terminal_rows(
-                        finish=pb.common_pb2.FINISH_REASON_ERROR,
-                        error_info=pb.common_pb2.ErrorInfo(
-                            code=pb.common_pb2.ERROR_CODE_INTERNAL,
-                            retry_scope=_submit_retry_scope_for_phase(mapped.phase),
-                            message=str(exc),
-                        ),
-                    )
-                    if err_rows:
-                        sess.enqueue_rows(err_rows, self._next_iter())
+                _emit_synthesized_terminal(
+                    finish=pb.common_pb2.FINISH_REASON_ERROR,
+                    error_info=pb.common_pb2.ErrorInfo(
+                        code=pb.common_pb2.ERROR_CODE_INTERNAL,
+                        retry_scope=_submit_retry_scope_for_phase(mapped.phase),
+                        message=str(exc),
+                    ),
+                )
         finally:
             if req_state.engine_handle is None:
                 _release_mapped_mrope_handles(mapped)
             if req_state.engine_handle is not None and not engine_finished:
-                abort_fn = getattr(req_state.engine_handle, "abort", None)
-                if callable(abort_fn):
-                    try:
-                        abort_fn()
-                    except Exception as exc:
-                        logger.warning("abort failed for handle=%s: %s", handle, exc)
+                _abort_engine_handle(req_state.engine_handle, handle)
                 aclose_fn = getattr(req_state.engine_handle, "aclose", None)
                 if callable(aclose_fn):
                     try:
@@ -3083,27 +3157,10 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
 
         released_count = 0
         pending_cancelled_count = 0
-        status_map = {
-            "released": pb.control_pb2.RELEASE_HANDOFF_STATUS_RELEASED,
-            "not_found": pb.control_pb2.RELEASE_HANDOFF_STATUS_NOT_FOUND,
-            "in_transfer": pb.control_pb2.RELEASE_HANDOFF_STATUS_IN_TRANSFER,
-            "pending_cancelled": pb.control_pb2.RELEASE_HANDOFF_STATUS_PENDING_CANCELLED,
-        }
-        terminal_statuses = {
-            pb.control_pb2.RELEASE_HANDOFF_STATUS_RELEASED,
-            pb.control_pb2.RELEASE_HANDOFF_STATUS_NOT_FOUND,
-            pb.control_pb2.RELEASE_HANDOFF_STATUS_PENDING_CANCELLED,
-        }
         status_list = list(statuses or ())
         for idx, st in enumerate(status_list):
-            st_enum = (
-                int(st)
-                if isinstance(st, int)
-                else status_map.get(
-                    str(st).lower(), pb.control_pb2.RELEASE_HANDOFF_STATUS_NOT_FOUND
-                )
-            )
-            if idx < len(pending_keys) and st_enum in terminal_statuses:
+            st_enum = _parse_release_handoff_status(st)
+            if idx < len(pending_keys) and st_enum in _TERMINAL_RELEASE_HANDOFF_STATUSES:
                 self._released_handoff_keys[pending_keys[idx]] = None
             if st_enum == pb.control_pb2.RELEASE_HANDOFF_STATUS_RELEASED:
                 released_count += 1
@@ -3231,15 +3288,12 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         for idx, req in enumerate(batch.requests):
             if not req.HasField("handle"):
                 rejected.append(
-                    pb.common_pb2.RejectedRequest(
-                        index=idx,
-                        handle=0,
-                        error=pb.common_pb2.ErrorInfo(
-                            code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-                            retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
-                            field="handle",
-                            message="request.handle is required",
-                        ),
+                    _make_rejected_request(
+                        idx,
+                        0,
+                        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                        "request.handle is required",
+                        field="handle",
                     )
                 )
                 continue
@@ -3253,75 +3307,64 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 claimed = handle not in sess.inflight and sess.claim_handle(handle)
             except _HandleTrackerOverflowError as exc:
                 rejected.append(
-                    pb.common_pb2.RejectedRequest(
-                        index=idx,
-                        handle=handle,
-                        error=pb.common_pb2.ErrorInfo(
-                            code=pb.common_pb2.ERROR_CODE_OVERLOADED,
-                            retry_scope=_submit_retry_scope_for_phase(phase),
-                            field="handle",
-                            message=str(exc),
-                        ),
+                    _make_rejected_request(
+                        idx,
+                        handle,
+                        pb.common_pb2.ERROR_CODE_OVERLOADED,
+                        str(exc),
+                        retry_scope=_submit_retry_scope_for_phase(phase),
+                        field="handle",
                     )
                 )
                 continue
             if not claimed:
                 rejected.append(
-                    pb.common_pb2.RejectedRequest(
-                        index=idx,
-                        handle=handle,
-                        error=pb.common_pb2.ErrorInfo(
-                            code=pb.common_pb2.ERROR_CODE_DUPLICATE_HANDLE,
-                            retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
-                            field="handle",
-                            message=f"duplicate handle {handle} in session",
-                        ),
+                    _make_rejected_request(
+                        idx,
+                        handle,
+                        pb.common_pb2.ERROR_CODE_DUPLICATE_HANDLE,
+                        f"duplicate handle {handle} in session",
+                        field="handle",
                     )
                 )
                 continue
 
             if self._engine_dead:
                 rejected.append(
-                    pb.common_pb2.RejectedRequest(
-                        index=idx,
-                        handle=handle,
-                        error=pb.common_pb2.ErrorInfo(
-                            code=pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
-                            retry_scope=_submit_retry_scope_for_phase(phase),
-                            message=self._engine_dead_reason or "engine dead",
-                            engine_fatal=True,
-                        ),
+                    _make_rejected_request(
+                        idx,
+                        handle,
+                        pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
+                        self._engine_dead_reason or "engine dead",
+                        retry_scope=_submit_retry_scope_for_phase(phase),
+                        engine_fatal=True,
                     )
                 )
                 continue
 
             if self._draining:
                 rejected.append(
-                    pb.common_pb2.RejectedRequest(
-                        index=idx,
-                        handle=handle,
-                        error=pb.common_pb2.ErrorInfo(
-                            code=pb.common_pb2.ERROR_CODE_DRAINING,
-                            retry_scope=_submit_retry_scope_for_phase(phase),
-                            message="server is draining",
-                        ),
+                    _make_rejected_request(
+                        idx,
+                        handle,
+                        pb.common_pb2.ERROR_CODE_DRAINING,
+                        "server is draining",
+                        retry_scope=_submit_retry_scope_for_phase(phase),
                     )
                 )
                 continue
 
             if sess.is_soft_overloaded():
                 rejected.append(
-                    pb.common_pb2.RejectedRequest(
-                        index=idx,
-                        handle=handle,
-                        error=pb.common_pb2.ErrorInfo(
-                            code=pb.common_pb2.ERROR_CODE_OVERLOADED,
-                            retry_scope=_submit_retry_scope_for_phase(phase),
-                            message=(
-                                f"session soft unconsumed bytes exceeded "
-                                f"({sess.unconsumed_bytes} > {sess.limits.session_soft_unconsumed_bytes})"
-                            ),
+                    _make_rejected_request(
+                        idx,
+                        handle,
+                        pb.common_pb2.ERROR_CODE_OVERLOADED,
+                        (
+                            f"session soft unconsumed bytes exceeded "
+                            f"({sess.unconsumed_bytes} > {sess.limits.session_soft_unconsumed_bytes})"
                         ),
+                        retry_scope=_submit_retry_scope_for_phase(phase),
                     )
                 )
                 continue
@@ -3329,14 +3372,12 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             max_inflight = int(sess.limits.max_inflight_requests)
             if max_inflight > 0 and (len(sess.inflight) + len(accepted_pairs)) >= max_inflight:
                 rejected.append(
-                    pb.common_pb2.RejectedRequest(
-                        index=idx,
-                        handle=handle,
-                        error=pb.common_pb2.ErrorInfo(
-                            code=pb.common_pb2.ERROR_CODE_OVERLOADED,
-                            retry_scope=_submit_retry_scope_for_phase(phase),
-                            message=f"session max_inflight_requests ({max_inflight}) reached",
-                        ),
+                    _make_rejected_request(
+                        idx,
+                        handle,
+                        pb.common_pb2.ERROR_CODE_OVERLOADED,
+                        f"session max_inflight_requests ({max_inflight}) reached",
+                        retry_scope=_submit_retry_scope_for_phase(phase),
                     )
                 )
                 continue
@@ -3354,48 +3395,24 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 and sess.capabilities.lora.path_loading
             ):
                 raw_lora_path = str(req.lora.path)
-                if "\x00" in raw_lora_path:
+                resolved_lora, lora_dir_err = _resolve_lora_path(
+                    raw_lora_path,
+                    self._allowed_lora_dir,
+                    self._lora_registry,
+                    field_label="lora.path",
+                )
+                if lora_dir_err is not None or resolved_lora is None:
                     rejected.append(
-                        pb.common_pb2.RejectedRequest(
-                            index=idx,
-                            handle=handle,
-                            error=pb.common_pb2.ErrorInfo(
-                                code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-                                retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
-                                field="lora.path",
-                                message="lora.path must not contain NUL bytes",
-                            ),
+                        _make_rejected_request(
+                            idx,
+                            handle,
+                            pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                            lora_dir_err or "invalid lora.path",
+                            field="lora.path",
                         )
                     )
                     continue
-                effective_lora_dir = self._allowed_lora_dir
-                if effective_lora_dir is None and self._lora_registry is not None:
-                    reg_dir = getattr(self._lora_registry, "allowed_lora_dir", None)
-                    effective_lora_dir = _normalize_optional_dir(reg_dir)
-                if effective_lora_dir is not None:
-                    resolved_lora, lora_dir_err = _validate_contained_directory(
-                        raw_lora_path,
-                        effective_lora_dir,
-                        field_label="lora.path",
-                        config_label="allowed_lora_dir",
-                    )
-                    if lora_dir_err is not None or resolved_lora is None:
-                        rejected.append(
-                            pb.common_pb2.RejectedRequest(
-                                index=idx,
-                                handle=handle,
-                                error=pb.common_pb2.ErrorInfo(
-                                    code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-                                    retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
-                                    field="lora.path",
-                                    message=lora_dir_err or "invalid lora.path",
-                                ),
-                            )
-                        )
-                        continue
-                    canonical_lora_path = resolved_lora
-                else:
-                    canonical_lora_path = os.path.realpath(raw_lora_path)
+                canonical_lora_path = resolved_lora
 
                 if canonical_lora_path != raw_lora_path:
                     req_copy = pb.request_pb2.Request()
@@ -3428,14 +3445,11 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 mapped = mapper.map(req_for_map, session_id=sess.session_id)
             except Exception as exc:
                 rejected.append(
-                    pb.common_pb2.RejectedRequest(
-                        index=idx,
-                        handle=handle,
-                        error=pb.common_pb2.ErrorInfo(
-                            code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-                            retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
-                            message=str(exc),
-                        ),
+                    _make_rejected_request(
+                        idx,
+                        handle,
+                        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                        str(exc),
                     )
                 )
                 continue
@@ -3482,45 +3496,31 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                             else pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
                         )
                         rejected.append(
-                            pb.common_pb2.RejectedRequest(
-                                index=idx,
-                                handle=handle,
-                                error=pb.common_pb2.ErrorInfo(
-                                    code=err_code,
-                                    retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
-                                    field="lora",
-                                    message=str(exc),
-                                ),
-                            )
+                            _make_rejected_request(idx, handle, err_code, str(exc), field="lora")
                         )
                         continue
                     except OverflowError as exc:
                         _release_mapped_mrope_handles(mapped)
                         rejected.append(
-                            pb.common_pb2.RejectedRequest(
-                                index=idx,
-                                handle=handle,
-                                error=pb.common_pb2.ErrorInfo(
-                                    code=pb.common_pb2.ERROR_CODE_OVERLOADED,
-                                    retry_scope=_submit_retry_scope_for_phase(phase),
-                                    field="lora",
-                                    message=str(exc),
-                                ),
+                            _make_rejected_request(
+                                idx,
+                                handle,
+                                pb.common_pb2.ERROR_CODE_OVERLOADED,
+                                str(exc),
+                                retry_scope=_submit_retry_scope_for_phase(phase),
+                                field="lora",
                             )
                         )
                         continue
                     except (FileNotFoundError, OSError) as exc:
                         _release_mapped_mrope_handles(mapped)
                         rejected.append(
-                            pb.common_pb2.RejectedRequest(
-                                index=idx,
-                                handle=handle,
-                                error=pb.common_pb2.ErrorInfo(
-                                    code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-                                    retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
-                                    field="lora.path",
-                                    message=str(exc),
-                                ),
+                            _make_rejected_request(
+                                idx,
+                                handle,
+                                pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                                str(exc),
+                                field="lora.path",
                             )
                         )
                         continue
@@ -3635,18 +3635,8 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 assert isinstance(raw, bytes)
                 yield raw
 
-    async def _stream_raw_for_grpc(
-        self,
-        request_iterator: AsyncIterator[ProtoMessage],
-        context: grpc.aio.ServicerContext,
-    ) -> AsyncIterator[bytes]:
-        """GRPC server fast path bound by ``add_SessionServiceServicer_to_server``."""
-        async with contextlib.aclosing(
-            self._stream_impl(request_iterator, context, output_mode="raw_bytes")
-        ) as stream:
-            async for raw in stream:
-                assert isinstance(raw, bytes)
-                yield raw
+    # gRPC server fast path bound by add_SessionServiceServicer_to_server.
+    _stream_raw_for_grpc = StreamRaw
 
     async def _stream_raw_envelopes(
         self,

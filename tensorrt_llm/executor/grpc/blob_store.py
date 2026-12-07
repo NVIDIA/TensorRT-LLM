@@ -8,18 +8,17 @@ import asyncio
 import dataclasses
 import hashlib
 import logging
-import os
 import secrets
-import stat
 import threading
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Iterable, Sequence
 
 import grpc
 from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
+from tensorrt_llm.contracts.engine.v1.wire_codec import _open_shm_readonly_fd, _read_shm_fd_slice
 
 logger = logging.getLogger(__name__)
 
@@ -28,72 +27,6 @@ DEFAULT_HOST_BLOB_QUOTA_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 DEFAULT_BLOB_TTL_MS = 300_000  # 5 minutes
 DEFAULT_CHUNK_BYTES = 1 * 1024 * 1024  # 1 MiB
 _FETCH_OFFLOAD_THRESHOLD_BYTES = 64 * 1024  # 64 KiB
-
-
-def _open_shm_readonly_fd(loc: ProtoMessage) -> tuple[int, int]:
-    """Open and validate an SHM segment file descriptor, returning ``(fd, file_size)``.
-
-    Keeping the opened ``fd`` pinned lets callers release ``BlobStore._lock`` before performing
-    blocking file reads without racing against concurrent ``unlink_shm`` calls.
-    """
-    path = wire_codec._shm_path_for_name(loc.name)
-    open_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    try:
-        fd = os.open(str(path), open_flags)
-    except OSError as exc:
-        raise ValueError("shared memory segment is unavailable") from exc
-    try:
-        try:
-            st = os.fstat(fd)
-        except OSError as exc:
-            raise ValueError("shared memory segment is unavailable") from exc
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError("shared memory target is not a regular file")
-        if hasattr(os, "getuid") and st.st_uid != os.getuid():
-            raise PermissionError("shared memory segment is not owned by current user")
-        return fd, int(st.st_size)
-    except BaseException:
-        os.close(fd)
-        raise
-
-
-def _read_shm_fd_slice(
-    fd: int,
-    file_size: int,
-    *,
-    offset: int,
-    size: int,
-    max_bytes: int | None = None,
-) -> bytes:
-    """Read ``[offset, offset + size)`` from an already-opened SHM fd and always close ``fd``."""
-    try:
-        if offset < 0 or size < 0:
-            raise ValueError("invalid shared memory slice bounds")
-        if max_bytes is not None and size > max_bytes:
-            raise ValueError("shared memory slice exceeds max_bytes limit")
-        if offset + size > file_size:
-            raise ValueError("shared memory slice exceeds segment bounds")
-        if size == 0:
-            return b""
-        buf = bytearray(size)
-        try:
-            with os.fdopen(fd, "rb") as f:
-                fd = -1
-                f.seek(offset)
-                nread = f.readinto(buf)
-        except OSError as exc:
-            raise ValueError("shared memory segment is unavailable") from exc
-        if nread != size:
-            raise ValueError("shared memory short read")
-        return bytes(buf)
-    finally:
-        if fd >= 0:
-            os.close(fd)
 
 
 def _close_cuda_ipc_keepalive(keepalive: object) -> None:
@@ -509,6 +442,32 @@ class BlobStore:
             self._index_locked(rec)
             return bid
 
+    def put_shm_bytes(
+        self,
+        session_id: int,
+        raw: bytes,
+        *,
+        handle: int | None = None,
+        quota_error_label: str = "SHM payload",
+    ) -> ProtoMessage:
+        """Write raw bytes to POSIX SHM and register under session quota & cleanup lifecycle.
+
+        Checks quota before creating the SHM file and unlinks on registration failure so no
+        orphaned segments are leaked.
+        """
+        nbytes = len(raw)
+        if not self.check_quota(session_id, nbytes):
+            raise BlobQuotaExceededError(
+                f"{quota_error_label} size {nbytes} exceeds session blob quota"
+            )
+        shm_loc = wire_codec.write_shm_bytes(raw)
+        try:
+            self.register_shm(session_id, shm_loc, handle=handle)
+        except BaseException:
+            wire_codec.unlink_shm(shm_loc)
+            raise
+        return shm_loc
+
     def register_cuda_ipc(
         self,
         session_id: int,
@@ -721,6 +680,89 @@ class BlobStore:
                     released += 1
         return released
 
+    def encode_raw_tensor_ref(
+        self,
+        *,
+        dtype: int,
+        shape: Sequence[int],
+        raw: bytes,
+        session_id: int,
+        handle: int | None,
+        inline_threshold_bytes: int,
+        allowed_deliveries: Iterable[int],
+    ) -> ProtoMessage:
+        """Encode raw tensor bytes into ``common_pb2.TensorRef`` under allowed deliveries.
+
+        Inline is preferred when allowed and ``len(raw) <= inline_threshold_bytes``. Otherwise,
+        when ``allowed_deliveries`` is an ordered sequence, deliveries are tried in caller order;
+        when it is an unordered set, the canonical fallback order SHM -> BLOB_FETCH -> INLINE is
+        used.
+        """
+        nbytes = len(raw)
+        if isinstance(allowed_deliveries, Sequence):
+            ordered_deliveries = tuple(int(d) for d in allowed_deliveries)
+            allowed_set = set(ordered_deliveries)
+        else:
+            allowed_set = {int(d) for d in allowed_deliveries}
+            ordered_deliveries = tuple(
+                d
+                for d in (
+                    pb.common_pb2.TENSOR_DELIVERY_SHM,
+                    pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+                    pb.common_pb2.TENSOR_DELIVERY_INLINE,
+                )
+                if d in allowed_set
+            )
+
+        if pb.common_pb2.TENSOR_DELIVERY_INLINE in allowed_set and nbytes <= inline_threshold_bytes:
+            return pb.common_pb2.TensorRef(dtype=dtype, shape=shape, inline_bytes=raw)
+
+        for delivery in ordered_deliveries:
+            if delivery == pb.common_pb2.TENSOR_DELIVERY_SHM:
+                loc = self.put_shm_bytes(
+                    session_id,
+                    raw,
+                    handle=handle,
+                    quota_error_label="SHM tensor",
+                )
+                return pb.common_pb2.TensorRef(dtype=dtype, shape=shape, shm=loc)
+            if delivery == pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH:
+                loc = self.put_blob(session_id, raw, handle=handle, compute_digest=True)
+                return pb.common_pb2.TensorRef(dtype=dtype, shape=shape, blob=loc)
+            if (
+                delivery == pb.common_pb2.TENSOR_DELIVERY_INLINE
+                and nbytes <= inline_threshold_bytes
+            ):
+                return pb.common_pb2.TensorRef(dtype=dtype, shape=shape, inline_bytes=raw)
+
+        raise TensorDeliveryError(
+            f"Cannot deliver tensor ({nbytes} B) under negotiated deliveries "
+            f"{list(ordered_deliveries)} with max_inline_bytes={inline_threshold_bytes}"
+        )
+
+    def _try_make_cuda_ipc_ref(
+        self,
+        tensor: object,
+        *,
+        session_id: int,
+        handle: int | None,
+    ) -> ProtoMessage | None:
+        ipc = wire_codec.make_cuda_ipc_ref(tensor)
+        if ipc is None:
+            return None
+        ref, keepalive = ipc
+        try:
+            self.register_cuda_ipc(
+                session_id,
+                keepalive,
+                int(ref.cuda_ipc.size),
+                handle=handle,
+            )
+        except BaseException:
+            _close_cuda_ipc_keepalive(keepalive)
+            raise
+        return ref
+
     def encode_tensor_ref(
         self,
         tensor: object,
@@ -736,19 +778,8 @@ class BlobStore:
         for delivery in preferred_deliveries:
             if delivery == pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC:
                 cuda_ipc_tried = True
-                ipc = wire_codec.make_cuda_ipc_ref(tensor)
-                if ipc is not None:
-                    ref, keepalive = ipc
-                    try:
-                        self.register_cuda_ipc(
-                            session_id,
-                            keepalive,
-                            int(ref.cuda_ipc.size),
-                            handle=handle,
-                        )
-                    except BaseException:
-                        _close_cuda_ipc_keepalive(keepalive)
-                        raise
+                ref = self._try_make_cuda_ipc_ref(tensor, session_id=session_id, handle=handle)
+                if ref is not None:
                     return ref
                 break
             if delivery in (
@@ -771,32 +802,16 @@ class BlobStore:
         for delivery in preferred_deliveries:
             if delivery == pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC and not cuda_ipc_tried:
                 cuda_ipc_tried = True
-                ipc = wire_codec.make_cuda_ipc_ref(tensor)
-                if ipc is not None:
-                    ref, keepalive = ipc
-                    try:
-                        self.register_cuda_ipc(
-                            session_id,
-                            keepalive,
-                            int(ref.cuda_ipc.size),
-                            handle=handle,
-                        )
-                    except BaseException:
-                        _close_cuda_ipc_keepalive(keepalive)
-                        raise
+                ref = self._try_make_cuda_ipc_ref(tensor, session_id=session_id, handle=handle)
+                if ref is not None:
                     return ref
             if delivery == pb.common_pb2.TENSOR_DELIVERY_SHM:
-                # Check quota before creating SHM file so we never leak on quota failure.
-                if not self.check_quota(session_id, nbytes):
-                    raise BlobQuotaExceededError(
-                        f"SHM tensor ({nbytes} B) exceeds session/host blob quota"
-                    )
-                loc = wire_codec.write_shm_bytes(raw)
-                try:
-                    self.register_shm(session_id, loc, handle=handle)
-                except BaseException:
-                    wire_codec.unlink_shm(loc)
-                    raise
+                loc = self.put_shm_bytes(
+                    session_id,
+                    raw,
+                    handle=handle,
+                    quota_error_label="SHM tensor",
+                )
                 return pb.common_pb2.TensorRef(dtype=dt, shape=shape, shm=loc)
             if delivery == pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH:
                 loc = self.put_blob(session_id, raw, handle=handle, compute_digest=True)
@@ -827,12 +842,7 @@ class BlobStore:
         if loc == "shm":
             if not eff_shm:
                 raise PermissionError("TensorRef.shm is not enabled/negotiated for this session")
-            max_shm = (
-                self.session_quota_bytes
-                if self.session_quota_bytes > 0
-                else DEFAULT_SESSION_BLOB_QUOTA_BYTES
-            )
-            raw = wire_codec.read_shm_bytes(ref.shm, unlink=False, max_bytes=max_shm)
+            raw = wire_codec.read_shm_bytes(ref.shm, unlink=False, max_bytes=self._max_shm_bytes())
             return int(ref.dtype), shape, raw
         if loc == "blob":
             raw = self.get_bytes(int(ref.blob.blob_id), session_id=session_id)
@@ -846,12 +856,7 @@ class BlobStore:
                 raise PermissionError(
                     "TensorRef.cuda_ipc is not enabled/negotiated for this session"
                 )
-            max_ipc = (
-                self.session_quota_bytes
-                if self.session_quota_bytes > 0
-                else DEFAULT_SESSION_BLOB_QUOTA_BYTES
-            )
-            t = _open_cuda_ipc_ref(ref, max_bytes=max_ipc)
+            t = _open_cuda_ipc_ref(ref, max_bytes=self._max_shm_bytes())
             return wire_codec.tensor_to_raw_bytes(t)
         raise ValueError("TensorRef has no location set")
 
