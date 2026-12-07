@@ -83,7 +83,7 @@ from .gdn_inforward_split import (
     split_core_ok,
     split_state_rows,
 )
-from .gdn_multi_snapshot import gather_conv_snapshot_windows, store_gdn_snapshots
+from .gdn_multi_snapshot import gather_conv_snapshot_windows, scan_gdn_with_snapshots
 from .gdn_prefill_conv import (
     gdn_prefill_conv_eligible,
     gdn_prefill_conv_post,
@@ -249,6 +249,7 @@ def _inforward_split_prefill_core(
     *,
     g_is_linear: bool,
     fused_copies: bool = False,
+    use_cp: bool | str = "auto",
 ) -> torch.Tensor:
     """Chunked GDN prefill of a context-only batch with in-forward Mamba snapshots.
 
@@ -283,6 +284,7 @@ def _inforward_split_prefill_core(
         use_qk_l2norm_in_kernel=False,
         output=output,
         g_is_linear=g_is_linear,
+        use_cp=use_cp,
     )
     final = final.to(ssm_states.dtype)
     tail = split.tail_tok
@@ -312,6 +314,7 @@ def _inforward_split_prefill_core(
         head_first=False,
         use_qk_l2norm_in_kernel=False,
         g_is_linear=g_is_linear,
+        use_cp=use_cp,
     )
     tail_final = tail_final.to(stage_ssm.dtype)
     tail_out = tail_out.to(core_out.dtype)
@@ -2127,6 +2130,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         cu_seqlens_cpu = kwargs.get("cu_seqlens_cpu")
         inforward_split = kwargs.get("inforward_split")
         periodic_snapshot = kwargs.get("periodic_snapshot")
+        consistent_scan = kwargs.get("periodic_consistent_scan", False)
         periodic_windows = None
         if periodic_snapshot is not None:
             if is_target_verify or inforward_split is not None:
@@ -2147,6 +2151,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         decode_recurrent: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
         # FlashInfer's packed views of the scratch-backed post-conv outputs.
         packed: Optional[_PackedPostConv] = None
+        query = key = value = g = beta = None
 
         conv_states_to_use = conv_states
         use_mtp_replay = kwargs.get("use_mtp_replay", False)
@@ -2485,6 +2490,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 output,
                 g_is_linear=g_linear,
                 fused_copies=self.fused_split_copies,
+                use_cp=False if consistent_scan else "auto",
             )
 
         if (
@@ -2511,7 +2517,9 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         # Plain chunked kernel with indexed pool I/O for short prefills (one
         # launch); FlashInfer's own heuristic above the threshold.
         use_cp = (
-            "auto" if periodic_snapshot is not None else _gdn_prefill_use_cp(num_prefill_tokens)
+            False
+            if consistent_scan or periodic_snapshot is not None
+            else _gdn_prefill_use_cp(num_prefill_tokens)
         )
         core_attn_out = None
         if (
@@ -2527,14 +2535,27 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 *packed, output_p.squeeze(0), scan_cu_seqlens, ssm_states, scan_state_indices
             ):
                 core_attn_out = output_p
-        if core_attn_out is None:
-            checkpoint_args = {}
-            if periodic_snapshot is not None:
-                checkpoint_args = dict(
-                    state_checkpoints=kwargs["periodic_snapshot_stage"],
-                    checkpoint_cu_starts=periodic_snapshot.checkpoint_cu_starts,
-                    checkpoint_every_n_tokens=periodic_snapshot.interval,
-                )
+        assert query is not None and key is not None and value is not None
+        assert g is not None and beta is not None
+        if periodic_snapshot is not None:
+            core_attn_out = scan_gdn_with_snapshots(
+                query,
+                key,
+                value,
+                g,
+                beta,
+                ssm_states,
+                scan_state_indices,
+                periodic_snapshot,
+                output_p,
+                scan=chunk_gated_delta_rule,
+                use_cp=lambda _length: False,
+                g_is_linear=g_linear,
+            )
+            conv_states.index_copy_(
+                0, periodic_snapshot.slots.to(torch.long), periodic_windows.to(conv_states.dtype)
+            )
+        elif core_attn_out is None:
             core_attn_out, _ = chunk_gated_delta_rule(
                 q=query,
                 k=key,
@@ -2555,17 +2576,6 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 state_workspace=state_workspace,
                 cu_seqlens_cpu=cu_seqlens_cpu,
                 g_is_linear=g_linear,
-                **checkpoint_args,
-            )
-        if periodic_snapshot is not None:
-            store_gdn_snapshots(
-                ssm_states,
-                conv_states,
-                kwargs["periodic_snapshot_stage"].index_select(
-                    0, periodic_snapshot.checkpoint_rows
-                ),
-                periodic_windows,
-                periodic_snapshot.slots,
             )
         if decode_recurrent is not None:
             mixed_qkv_d, a_d, b_d = decode_recurrent
@@ -2996,6 +3006,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         layer_cache = attn_metadata.kv_cache_manager.mamba_layer_cache(self.layer_idx)
         key = (
             num_contexts,
+            getattr(attn_metadata.kv_cache_manager, "_periodic_snapshot_consistent_scan", False)
+            is True,
             mamba_metadata.query_start_loc.data_ptr(),
             mamba_metadata.query_start_loc_long.data_ptr(),
             mamba_metadata.state_indices.data_ptr(),
@@ -3180,6 +3192,10 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         kwargs["a"] = a
         kwargs["b"] = b
         kwargs["layer_cache"] = layer_cache
+        kwargs["periodic_consistent_scan"] = (
+            getattr(attn_metadata.kv_cache_manager, "_periodic_snapshot_consistent_scan", False)
+            is True
+        )
         inforward_split = (
             getattr(mamba_metadata, "inforward_split", None) if num_prefills > 0 else None
         )
@@ -3191,11 +3207,6 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         periodic_snapshot = getattr(mamba_metadata, "periodic_snapshot", None)
         if periodic_snapshot is not None and num_prefills > 0:
             kwargs["periodic_snapshot"] = periodic_snapshot
-            kwargs["periodic_snapshot_stage"] = (
-                attn_metadata.kv_cache_manager.periodic_snapshot_stage_view(
-                    self.layer_idx, periodic_snapshot.checkpoint_count
-                )
-            )
         if num_prefills > 0:
             state_workspace = self._get_prefill_state_workspace(attn_metadata, ssm_states)
             if state_workspace is not None and num_prefills > state_workspace[0].shape[0]:

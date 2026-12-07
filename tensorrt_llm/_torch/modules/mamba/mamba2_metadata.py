@@ -340,9 +340,16 @@ class Mamba2Metadata:
         if indices.checkpoint_count > kv_cache_manager.periodic_snapshot_capacity:
             raise RuntimeError("Periodic snapshot staging capacity exceeded")
         count = len(indices.slots)
+        boundaries = (0, *indices.positions,
+                      reservation.end - reservation.start)
+        segment_cu = [
+            value for left, right in zip(boundaries, boundaries[1:])
+            for value in (0, right - left)
+        ]
         flat = [
             0, indices.checkpoint_count, *indices.checkpoint_rows,
-            *indices.positions, *indices.conv_indices, *indices.slots
+            *indices.positions, *indices.conv_indices, *indices.slots,
+            *segment_cu
         ]
         host_values = torch.tensor(flat,
                                    dtype=torch.long,
@@ -363,6 +370,17 @@ class Mamba2Metadata:
         conv_count = count * kv_cache_manager.conv_state_shape[-1]
         conv_indices = device_values[offset:offset + conv_count]
         offset += conv_count
+        slots = device_values[offset:offset + count]
+        offset += count
+        segment_cu_source = device_values[offset:].view(-1, 2)
+        segment_cu_seqlens = torch.empty_like(segment_cu_source,
+                                              dtype=torch.int32)
+        device_copy.copy(device_copy.CopySite.MAMBA_PERIODIC_SEGMENT_CU,
+                         segment_cu_seqlens, segment_cu_source)
+        if device_copy.CHECK_MODE:
+            device_copy.expect_landed(
+                device_copy.CopySite.MAMBA_PERIODIC_SEGMENT_CU,
+                segment_cu_seqlens)
         self.periodic_snapshot = PeriodicSnapshotBatch(
             interval=reservation.interval,
             checkpoint_count=indices.checkpoint_count,
@@ -370,7 +388,9 @@ class Mamba2Metadata:
             checkpoint_rows=rows,
             positions=positions,
             conv_indices=conv_indices,
-            slots=device_values[offset:offset + count],
+            slots=slots,
+            host_positions=indices.positions,
+            segment_cu_seqlens=segment_cu_seqlens,
         )
 
     def prepare(self, attn_metadata: AttentionMetadata):

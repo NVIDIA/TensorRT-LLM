@@ -100,7 +100,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.sampling_params import SamplingParams
 
 GB = 1 << 30
-_PERIODIC_SNAPSHOT_STAGING_BYTES = 512 << 20
+_PERIODIC_SNAPSHOT_ROW_BUDGET_BYTES = 512 << 20
 
 
 def _equal_state_slices(capacity: int, num_states: int) -> List[KVCacheDesc]:
@@ -163,7 +163,6 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
 
     _supports_additional_snapshot_offsets = True
     _supports_periodic_snapshots = False
-    _periodic_snapshot_requires_staging = False
     _periodic_snapshot_supports_tp = False
     _periodic_snapshot_supports_mixed_decode = False
     periodic_snapshot_capacity = 0
@@ -295,8 +294,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             self.periodic_snapshot_alignment = periodic_snapshot_alignment
         self.periodic_snapshot_plan: Dict[int, PeriodicSnapshotReservation] = {}
         self.periodic_snapshot_capacity = 0
+        self._periodic_snapshot_consistent_scan = False
         self.periodic_snapshot_requires_consensus = mapping.world_size > 1
-        self._periodic_snapshot_stage = None
         self.spec_config = spec_config
         self._recurrent_evicted_blocks_total = 0
         self._recurrent_onboarded_blocks_total = 0
@@ -1325,6 +1324,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         if not (
             self._supports_periodic_snapshots
             and self._periodic_snapshot_model_support
+            and self.ssm_state_dtype == torch.float32
             and self.local_num_mamba_layers > 0
             and self.enable_block_reuse
             and not self.is_draft
@@ -1351,26 +1351,23 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             and interval >= self._periodic_snapshot_min_window()
         ):
             return
+        if min(self.max_seq_len, self._periodic_snapshot_max_tokens) // interval < 2:
+            return
+        row_bytes = 0
         for layer_id in self.mamba_pp_layers:
             local_id = LayerId(self.layer_offsets[layer_id])
-            if any(
-                self.impl.get_buffer_group_id(local_id, role) != self.ssm_layer_group_id
-                for role in self._periodic_snapshot_roles(layer_id)
-            ):
-                return
-        row_bytes = math.prod(self.ssm_state_shape) * (
-            torch.float32.itemsize
-            if self._periodic_snapshot_requires_staging
-            else self.ssm_state_dtype.itemsize
-        )
+            for role in self._periodic_snapshot_roles(layer_id):
+                if self.impl.get_buffer_group_id(local_id, role) != self.ssm_layer_group_id:
+                    return
+                buffer = self._recurrent_buffers[local_id, role]
+                assert buffer is not None
+                row_bytes += math.prod(buffer.shape[1:]) * buffer.element_size()
         available = max(
-            0, _PERIODIC_SNAPSHOT_STAGING_BYTES - self._periodic_snapshot_staging_in_use_bytes()
+            0, _PERIODIC_SNAPSHOT_ROW_BUDGET_BYTES - self._periodic_snapshot_staging_in_use_bytes()
         )
+        # Bound the cache rows one expanded batch may reserve, accounting for
+        # snapshot scratch already held by other paths.
         max_rows = available // row_bytes
-        if self._periodic_snapshot_requires_staging:
-            # Layers reuse the buffer in stream order. Only one layer's
-            # index_select of at most rows - 1 checkpoints is live alongside it.
-            max_rows = (max_rows + 1) // 2
         rows = min(
             self.max_seq_len // interval,
             self._periodic_snapshot_max_tokens // interval,
@@ -1378,25 +1375,9 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         )
         if rows < 2:
             return
-        if self._periodic_snapshot_requires_staging:
-            try:
-                self._periodic_snapshot_stage = torch.empty(
-                    [rows] + self.ssm_state_shape,
-                    dtype=torch.float32,
-                    device=self.all_ssm_states[0].device,
-                )
-            except torch.OutOfMemoryError:
-                logger.warning(
-                    "Periodic snapshot staging is unavailable; using existing chunk boundaries"
-                )
-                return
         self.periodic_snapshot_capacity = rows
-
-    def periodic_snapshot_stage_view(self, layer_idx: int, count: int) -> torch.Tensor:
-        """Return scratch reused by layers in execution-stream order."""
-        if layer_idx not in self.mamba_layer_offsets:
-            raise KeyError(layer_idx)
-        return self._periodic_snapshot_stage[:count]
+        # The executor agrees across TP ranks before warmup captures graphs.
+        self._periodic_snapshot_consistent_scan = True
 
     def reserve_periodic_snapshots(
         self,
@@ -2311,8 +2292,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         self._recurrent_buffers.clear()
         self.all_ssm_states = []
         self.all_conv_states = []
-        self._periodic_snapshot_stage = None
         self.periodic_snapshot_capacity = 0
+        self._periodic_snapshot_consistent_scan = False
         self.periodic_snapshot_plan.clear()
         self._dummy_request_mask_buffer = None
         self._dummy_request_mask_host = None

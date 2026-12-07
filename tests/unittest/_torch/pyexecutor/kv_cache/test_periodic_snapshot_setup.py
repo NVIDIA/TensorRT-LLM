@@ -20,7 +20,6 @@ pytestmark = pytest.mark.cpu_only
 def _manager(max_tokens):
     manager = SimpleNamespace(
         _supports_periodic_snapshots=True,
-        _periodic_snapshot_requires_staging=True,
         _periodic_snapshot_supports_tp=True,
         _periodic_snapshot_model_support=True,
         _periodic_snapshot_max_tokens=max_tokens,
@@ -47,6 +46,10 @@ def _manager(max_tokens):
         mamba_pp_layers=[0],
         layer_offsets={0: 0},
         impl=SimpleNamespace(get_buffer_group_id=lambda *_: 0),
+        _recurrent_buffers={
+            (0, "ssm"): SimpleNamespace(shape=(8, 2, 128, 128), element_size=lambda: 4),
+            (0, "conv"): SimpleNamespace(shape=(8, 16, 3), element_size=lambda: 4),
+        },
         ssm_layer_group_id=0,
         _periodic_snapshot_staging_in_use_bytes=lambda: 0,
         local_num_mamba_layers=1,
@@ -66,7 +69,7 @@ def test_gdn_declares_the_periodic_snapshot_alignment():
 
 
 @pytest.mark.parametrize("max_tokens, expected_rows", [(1024, 0), (8192, 4)])
-def test_staging_capacity_respects_max_num_tokens(monkeypatch, max_tokens, expected_rows):
+def test_snapshot_capacity_respects_max_num_tokens(monkeypatch, max_tokens, expected_rows):
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1")
     monkeypatch.setattr(
         inforward_snapshot, "is_flashinfer_gdn_prefill_supported_arch", lambda: True
@@ -78,26 +81,42 @@ def test_staging_capacity_respects_max_num_tokens(monkeypatch, max_tokens, expec
     module.MambaHybridCacheManagerV2._setup_periodic_snapshots(manager)
 
     assert manager.periodic_snapshot_capacity == expected_rows
-    if expected_rows:
-        assert allocate.call_args.args[0] == [expected_rows, 2, 128, 128]
-    else:
-        allocate.assert_not_called()
+    assert getattr(manager, "_periodic_snapshot_consistent_scan", False) is bool(expected_rows)
+    allocate.assert_not_called()
 
 
-def test_staging_out_of_memory_falls_back_to_existing_chunking(monkeypatch):
+def test_segmented_prefill_needs_no_checkpoint_staging_allocation(monkeypatch):
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1")
     monkeypatch.setattr(
         inforward_snapshot, "is_flashinfer_gdn_prefill_supported_arch", lambda: True
     )
-    monkeypatch.setattr(module.torch, "empty", Mock(side_effect=torch.OutOfMemoryError("injected")))
-    warning = Mock()
-    monkeypatch.setattr(module.logger, "warning", warning)
+    allocate = Mock(side_effect=AssertionError("checkpoint staging is no longer used"))
+    monkeypatch.setattr(module.torch, "empty", allocate)
     manager = _manager(8192)
 
     module.MambaHybridCacheManagerV2._setup_periodic_snapshots(manager)
 
-    assert manager.periodic_snapshot_capacity == 0
-    warning.assert_called_once()
+    assert manager.periodic_snapshot_capacity == 4
+    allocate.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "dtype, expected_rows", [(torch.float32, 4), (torch.bfloat16, 0), (torch.float16, 0)]
+)
+def test_low_precision_recurrent_cache_keeps_existing_chunking(monkeypatch, dtype, expected_rows):
+    monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1")
+    monkeypatch.setattr(
+        inforward_snapshot, "is_flashinfer_gdn_prefill_supported_arch", lambda: True
+    )
+    allocate = Mock(return_value=object())
+    monkeypatch.setattr(module.torch, "empty", allocate)
+    manager = _manager(8192)
+    manager.ssm_state_dtype = dtype
+
+    module.MambaHybridCacheManagerV2._setup_periodic_snapshots(manager)
+
+    assert manager.periodic_snapshot_capacity == expected_rows
+    allocate.assert_not_called()
 
 
 def test_uncoordinated_multi_rank_execution_keeps_existing_chunking(monkeypatch):
@@ -113,11 +132,10 @@ def test_uncoordinated_multi_rank_execution_keeps_existing_chunking(monkeypatch)
     module.MambaHybridCacheManagerV2._setup_periodic_snapshots(manager)
 
     assert manager.periodic_snapshot_capacity == 0
-    assert not hasattr(manager, "_periodic_snapshot_stage")
     allocate.assert_not_called()
 
 
-def test_tp2_gdn_allocates_bounded_staging_for_consensus(monkeypatch):
+def test_tp2_gdn_enables_bounded_snapshots_for_consensus(monkeypatch):
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1")
     monkeypatch.setattr(
         inforward_snapshot, "is_flashinfer_gdn_prefill_supported_arch", lambda: True
@@ -130,10 +148,11 @@ def test_tp2_gdn_allocates_bounded_staging_for_consensus(monkeypatch):
     module.MambaHybridCacheManagerV2._setup_periodic_snapshots(manager)
 
     assert manager.periodic_snapshot_capacity == 4
-    assert allocate.call_args.args[0] == [4, 2, 128, 128]
+    assert manager._periodic_snapshot_consistent_scan is True
+    allocate.assert_not_called()
 
 
-def test_gdn_staging_is_shared_across_layers_within_the_budget(monkeypatch):
+def test_snapshot_capacity_accounts_for_existing_staging(monkeypatch):
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1")
     monkeypatch.setattr(
         inforward_snapshot, "is_flashinfer_gdn_prefill_supported_arch", lambda: True
@@ -143,25 +162,39 @@ def test_gdn_staging_is_shared_across_layers_within_the_budget(monkeypatch):
     manager.mamba_pp_layers = [0, 1, 2, 3]
     manager.layer_offsets = {i: i for i in manager.mamba_pp_layers}
     manager.mamba_layer_offsets = {i: i for i in manager.mamba_pp_layers}
-    row_bytes = 2 * 128 * 128 * torch.float32.itemsize
+    manager._recurrent_buffers = {
+        (layer, role): manager._recurrent_buffers[(0, role)]
+        for layer in manager.mamba_pp_layers
+        for role in ("ssm", "conv")
+    }
+    row_bytes = (2 * 128 * 128 + 16 * 3) * torch.float32.itemsize
     manager._periodic_snapshot_staging_in_use_bytes = lambda: 4 * row_bytes
-    monkeypatch.setattr(module, "_PERIODIC_SNAPSHOT_STAGING_BYTES", 12 * row_bytes)
-    torch_empty = torch.empty
-    allocate = Mock(side_effect=lambda shape, dtype, device: torch_empty(shape, dtype=dtype))
+    monkeypatch.setattr(module, "_PERIODIC_SNAPSHOT_ROW_BUDGET_BYTES", 12 * row_bytes)
+    allocate = Mock()
     monkeypatch.setattr(module.torch, "empty", allocate)
 
     module.MambaHybridCacheManagerV2._setup_periodic_snapshots(manager)
 
-    assert manager.periodic_snapshot_capacity == 4
-    assert allocate.call_args.args[0] == [4, 2, 128, 128]
-    assert allocate.call_args.kwargs["device"] == "cuda"
-    first = module.MambaHybridCacheManagerV2.periodic_snapshot_stage_view(manager, 0, 4)
-    later = module.MambaHybridCacheManagerV2.periodic_snapshot_stage_view(manager, 3, 1)
-    assert first.dtype == torch.float32
-    assert later.shape == (1, 2, 128, 128)
-    assert first.data_ptr() == later.data_ptr()
-    with pytest.raises(KeyError):
-        module.MambaHybridCacheManagerV2.periodic_snapshot_stage_view(manager, 4, 4)
+    assert manager.periodic_snapshot_capacity == 2
+    allocate.assert_not_called()
+
+
+def test_snapshot_capacity_accounts_for_additional_recurrent_roles(monkeypatch):
+    monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1")
+    monkeypatch.setattr(
+        inforward_snapshot, "is_flashinfer_gdn_prefill_supported_arch", lambda: True
+    )
+    manager = _manager(32768)
+    manager._periodic_snapshot_roles = lambda _layer: ("ssm", "conv", "ple")
+    manager._recurrent_buffers[(0, "ple")] = SimpleNamespace(
+        shape=(8, 2, 128, 128), element_size=lambda: 4
+    )
+    one_layer_bytes = (2 * 128 * 128 + 16 * 3) * torch.float32.itemsize
+    monkeypatch.setattr(module, "_PERIODIC_SNAPSHOT_ROW_BUDGET_BYTES", 4 * one_layer_bytes)
+
+    module.MambaHybridCacheManagerV2._setup_periodic_snapshots(manager)
+
+    assert manager.periodic_snapshot_capacity == 2
 
 
 def test_speculative_decoding_does_not_allocate_periodic_staging(

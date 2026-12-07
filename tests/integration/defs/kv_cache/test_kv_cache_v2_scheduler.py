@@ -674,7 +674,7 @@ def test_tp2_periodic_snapshots_reuse_an_interior_checkpoint():
                 enable_block_reuse=True,
                 tokens_per_block=interval,
                 max_tokens=4096,
-                mamba_ssm_cache_dtype="bfloat16",
+                mamba_ssm_cache_dtype="float32",
                 mamba_state_config=MambaStateConfig(
                     periodic_snapshot_interval=interval,
                     enable_multi_snapshot_prefill=multi_snapshot,

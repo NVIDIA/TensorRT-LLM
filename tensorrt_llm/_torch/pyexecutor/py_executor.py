@@ -131,8 +131,9 @@ from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .handle_additional_outputs import HandleAdditionalOutputs
 from .handle_logits import HandleLogits
 from .hang_detector import (HangDetector, RankCrashKillWatchdog,
-                            distributed_warmup_guard, hard_kill_on_rank_crash,
-                            propagate_hard_kill, start_rank_crash_kill_watchdog)
+                            _rank_crash_kill_grace, distributed_warmup_guard,
+                            hard_kill_on_rank_crash, propagate_hard_kill,
+                            start_rank_crash_kill_watchdog)
 from .hang_diagnostics import create_executor_hang_diagnostics
 from .iteration_stats import IterationStatsRecord
 from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -229,23 +230,20 @@ def _periodic_tp_unrecoverable_error(error_msg: str) -> bool:
 
 
 def _periodic_tp_can_drain_fatal_error(error_msg: str) -> bool:
-    # Budget exhaustion alone does not show the device or transport is
-    # usable. Allow ordinary host errors and explicitly recoverable CUDA OOM.
-    lowered = error_msg.lower()
-    if (_periodic_tp_unrecoverable_error(error_msg)
-            or any(library in lowered
-                   for library in ("nccl", "nvshmem", "cublas", "cudnn",
-                                   "cusparse", "cufft", "curand"))):
-        return False
-    if "cuda" in lowered:
-        # Native CUDA checks append the source location and a stack trace.
-        native_message = lowered.split("\n", 1)[0]
-        if native_message.endswith(")"):
-            native_message = native_message.rsplit(" (", 1)[0]
-        return ("cuda out of memory" in lowered
-                or ("cuda runtime error in " in native_message
-                    and native_message.endswith(": out of memory")))
-    return classify_error(error_msg) == "transient"
+    return not _periodic_tp_unrecoverable_error(error_msg)
+
+
+def _periodic_tp_recoverable_oom(error: BaseException) -> bool:
+    chain = tuple(_periodic_tp_exception_chain(error))
+    transport_failure = any(
+        any(name in str(item).lower()
+            for name in ("nccl", "nvshmem", "cublas", "cudnn", "cusparse",
+                         "cufft", "curand")) for item in chain)
+    return (not transport_failure
+            and not _find_periodic_tp_unrecoverable_exception(error)
+            and any("out of memory" in str(item).lower() and (isinstance(
+                item, torch.OutOfMemoryError) or "cuda" in str(item).lower())
+                    for item in chain))
 
 
 def _periodic_tp_exception_chain(
@@ -269,6 +267,17 @@ def _find_periodic_tp_unrecoverable_exception(
         error: BaseException) -> BaseException | None:
     return next((item for item in _periodic_tp_exception_chain(error)
                  if _periodic_tp_unrecoverable_error(str(item))), None)
+
+
+def _periodic_snapshot_scan_policy_enabled(manager, scheduler,
+                                           tp_size: int) -> bool:
+    if not getattr(manager, "_periodic_snapshot_consistent_scan", False):
+        return False
+    if isinstance(scheduler, MultimodalScheduler):
+        scheduler = scheduler.scheduler
+    return (isinstance(scheduler, KVCacheV2Scheduler)
+            and scheduler.supports_periodic_snapshot_schedule
+            and (tp_size == 1 or scheduler._ctx_starvation_iterations is None))
 
 
 class _PeriodicTpFatalShutdown(BaseException):
@@ -1480,6 +1489,12 @@ class PyExecutor:
             ResourceManagerType.DRAFT_KV_CACHE_MANAGER)
         self._is_kv_manager_v2 = isinstance(self.kv_cache_manager,
                                             KVCacheManagerV2)
+        if getattr(self.kv_cache_manager, "_periodic_snapshot_consistent_scan",
+                   False):
+            self.kv_cache_manager._periodic_snapshot_consistent_scan = (
+                _periodic_snapshot_scan_policy_enabled(self.kv_cache_manager,
+                                                       self.scheduler,
+                                                       self.dist.tp_size))
         self._defer_generation_only_release = (
             self._is_kv_manager_v2
             and self._execution_config.defer_generation_only_release)
@@ -1491,6 +1506,8 @@ class PyExecutor:
         self._finish_periodic_snapshots = (self._is_kv_manager_v2 and getattr(
             self.kv_cache_manager, "periodic_snapshot_capacity", 0) > 0)
         self._periodic_snapshot_tp_used = False
+        self._periodic_snapshot_tp_inflight = False
+        self._periodic_tp_crash_requires_kill = False
         self._periodic_tp_backoff = False
         self._periodic_tp_failure_group: PeriodicSnapshotFailureGroup | None = None
         self._periodic_tp_fatal_watchdog: RankCrashKillWatchdog | None = None
@@ -1759,6 +1776,7 @@ class PyExecutor:
             self._reset_adp_packed_sync_for_warmup()
             with torch.cuda.stream(self.execution_stream), \
                     distributed_warmup_guard(self.dist, self.dist.mapping):
+                self._synchronize_periodic_snapshot_scan_policy()
                 self.model_engine.warmup(self.resource_manager)
                 if self.draft_model_engine is not None:
                     self.draft_model_engine.warmup(self.resource_manager)
@@ -2581,7 +2599,7 @@ class PyExecutor:
                 # wedged by the crash. A kill placed after it could be
                 # delayed or never fire.
                 error_delivered = (None if getattr(
-                    self, "_periodic_snapshot_tp_used", False) else
+                    self, "_periodic_tp_crash_requires_kill", False) else
                                    self._event_loop_error_delivered)
                 watchdog = getattr(self, "_periodic_tp_fatal_watchdog", None)
                 if watchdog is None:
@@ -2715,7 +2733,68 @@ class PyExecutor:
             torch.cuda.synchronize(self.device_id)
             group.arrive(arrival_deadline)
         except Exception as error:
+            self._periodic_tp_crash_requires_kill = True
             raise fatal_error from error
+        return True
+
+    def _synchronize_periodic_snapshot_scan_policy(self) -> None:
+        """Agree on the FP32 scan path before warmup captures prefill graphs."""
+        manager = self.kv_cache_manager
+        if (not self._is_kv_manager_v2 or
+                not getattr(manager, "_periodic_snapshot_model_support", False)
+                or self.dist.tp_size <= 1):
+            return
+        if self.dist.cp_size != 1 or self.dist.pp_size != 1 or self.enable_attention_dp:
+            manager._periodic_snapshot_consistent_scan = False
+            return
+        local = (manager._periodic_snapshot_consistent_scan
+                 and _rank_crash_kill_grace() is not None
+                 and PeriodicSnapshotFailureGroup.supported(self.dist))
+        try:
+            votes = self.dist.tp_allgather_int64([int(local)])
+        except Exception:
+            self._periodic_tp_crash_requires_kill = True
+            raise
+        manager._periodic_snapshot_consistent_scan = all(vote[0]
+                                                         for vote in votes)
+
+    def _coordinate_periodic_tp_forward(self, error: BaseException | None,
+                                        route_capture) -> bool:
+        """Agree on a forward OOM before any rank commits or frees its batch."""
+        group = self._periodic_tp_failure_group
+        if group is None:
+            raise RuntimeError("Periodic TP forward requires failure control")
+        watchdog = (start_rank_crash_kill_watchdog(self.dist.world_size)
+                    if error is not None else None)
+        if error is not None and watchdog is None:
+            raise RuntimeError(
+                "Periodic TP OOM recovery requires a watchdog") from error
+        group.arrive(watchdog.deadline if watchdog is not None else None)
+        messages = group.exchange(str(error) if error is not None else None)
+        message = next((item for item in messages if item is not None), None)
+        if message is None:
+            return False
+
+        if watchdog is None:
+            watchdog = start_rank_crash_kill_watchdog(self.dist.world_size)
+            if watchdog is None:
+                raise RuntimeError(
+                    "Periodic TP OOM recovery requires a watchdog")
+        if route_capture is not None:
+            route_capture.abort_forward()
+        self.execution_stream.synchronize()
+        local_fatal = self._error_budget.consume(message)
+        fatal_votes = group.exchange(local_fatal)
+        if any(fatal_votes):
+            self._fatal_error = RuntimeError(f"Fatal error: {message}")
+        try:
+            self._handle_errors(message, charge_budget=False)
+        except _PeriodicTpFatalShutdown:
+            # The terminal shutdown has its own watchdog through teardown.
+            watchdog.cancel()
+            raise
+        group.arrive(watchdog.deadline)
+        watchdog.cancel()
         return True
 
     @property
@@ -7127,7 +7206,7 @@ class PyExecutor:
                     rank_support = self.dist.tp_allgather_int64([
                         int(enabled),
                         int(mm_capable),
-                        int(enabled
+                        int(enabled and _rank_crash_kill_grace() is not None
                             and (failure_group is not None
                                  or PeriodicSnapshotFailureGroup.supported(
                                      self.dist))),
@@ -7135,7 +7214,7 @@ class PyExecutor:
                             manager._periodic_snapshot_supports_mixed_decode),
                     ])
                 except Exception:
-                    self._periodic_snapshot_tp_used = True
+                    self._periodic_tp_crash_requires_kill = True
                     raise
                 self._periodic_tp_enabled = all(row[0] and row[2]
                                                 for row in rank_support)
@@ -7143,14 +7222,16 @@ class PyExecutor:
                     row[3] for row in rank_support)
                 self._periodic_tp_backoff = False
                 if self._periodic_tp_enabled and failure_group is None:
-                    self._periodic_snapshot_tp_used = True
-                    self._periodic_tp_failure_group = PeriodicSnapshotFailureGroup.create(
-                        self.dist)
+                    try:
+                        self._periodic_tp_failure_group = PeriodicSnapshotFailureGroup.create(
+                            self.dist)
+                    except Exception:
+                        self._periodic_tp_crash_requires_kill = True
+                        raise
                 self._periodic_tp_has_multimodal = any(row[1]
                                                        for row in rank_support)
                 self._periodic_tp_cache_manager_ref = weakref.ref(manager)
             if self._periodic_tp_enabled:
-                self._periodic_snapshot_tp_used = True
                 periodic_tp_enabled = True
                 if self._periodic_tp_has_multimodal:
                     # The MM wrapper consumes immutable context windows whenever
@@ -7178,15 +7259,23 @@ class PyExecutor:
         )
         if periodic_tp_context is not None:
             manager, scheduler, enabled = periodic_tp_context
-            resource_refused = coordinate_periodic_snapshot(
-                scheduled_batch,
-                manager,
-                self.dist,
-                extra_budget=scheduler.periodic_snapshot_extra_budget,
-                max_context_length=scheduler.max_context_length,
-                chunk_unit_size=scheduler.chunk_unit_size,
-                enabled=enabled,
-            )
+            assert isinstance(scheduler, KVCacheV2Scheduler)
+            try:
+                resource_refused = coordinate_periodic_snapshot(
+                    scheduled_batch,
+                    manager,
+                    self.dist,
+                    extra_budget=scheduler.periodic_snapshot_extra_budget,
+                    max_context_length=scheduler.max_context_length,
+                    chunk_unit_size=scheduler.chunk_unit_size,
+                    enabled=enabled,
+                )
+            except Exception:
+                self._periodic_tp_crash_requires_kill = True
+                raise
+            if getattr(scheduled_batch, "periodic_snapshot_tp", False):
+                self._periodic_snapshot_tp_inflight = True
+                self._periodic_tp_crash_requires_kill = True
             if scheduled_batch.context_requests:
                 self._periodic_tp_backoff = resource_refused
         if getattr(self, "_check_helix_schedule", False):
@@ -13713,6 +13802,10 @@ class PyExecutor:
             *,
             microbatch_id: int | None = None) -> Optional[dict[str, object]]:
         """Run a model batch with routing capture and stream ordering."""
+        periodic_tp = getattr(scheduled_requests, "periodic_snapshot_tp", False)
+        if periodic_tp:
+            self._periodic_snapshot_tp_inflight = True
+            self._periodic_tp_crash_requires_kill = True
         self._maybe_record_hang_diagnostic_phase(
             "forward_call",
             scheduled_requests,
@@ -13789,23 +13882,40 @@ class PyExecutor:
                     self._stream_ordering_events[0])
             self._attach_encoder_output_to_execution_stream(scheduled_requests)
             with CudaStreamScope(self.execution_stream):
-                if custom_region_enabled(
-                        "workflow") and torch.autograd._profiler_enabled():
-                    # The enclosing forward scope owns batch metadata; the
-                    # nested phase only marks the measured model interval.
-                    with record_function_metadata_scope(
-                            _forward_phase_scope_name(
-                                num_ctx_tokens,
-                                scheduled_requests.num_generation_requests),
-                            "workflow"):
+                if periodic_tp:
+                    self._periodic_snapshot_tp_used = True
+                forward_error = None
+                try:
+                    if custom_region_enabled(
+                            "workflow") and torch.autograd._profiler_enabled():
+                        # The enclosing scope owns batch metadata.
+                        with record_function_metadata_scope(
+                                _forward_phase_scope_name(
+                                    num_ctx_tokens,
+                                    scheduled_requests.num_generation_requests),
+                                "workflow"):
+                            outputs = forward(scheduled_requests,
+                                              self.resource_manager,
+                                              new_tensors_device,
+                                              cache_indirection_buffer)
+                    else:
                         outputs = forward(scheduled_requests,
                                           self.resource_manager,
                                           new_tensors_device,
                                           cache_indirection_buffer)
-                else:
-                    outputs = forward(scheduled_requests, self.resource_manager,
-                                      new_tensors_device,
-                                      cache_indirection_buffer)
+                    if periodic_tp:
+                        self.execution_stream.synchronize()
+                except Exception as error:
+                    if not periodic_tp or not _periodic_tp_recoverable_oom(
+                            error):
+                        raise
+                    forward_error = error
+                    outputs = None
+                if periodic_tp and self._coordinate_periodic_tp_forward(
+                        forward_error, route_capture):
+                    self._periodic_snapshot_tp_inflight = False
+                    self._periodic_tp_crash_requires_kill = False
+                    return None
                 if isinstance(outputs, dict):
                     self.runtime_draft_len = outputs.pop(
                         "runtime_draft_len", self.runtime_draft_len)
@@ -13860,9 +13970,14 @@ class PyExecutor:
                             for req in scheduled_requests.all_requests())):
                 self._scheduler_progress_since_vote = True
 
+            if periodic_tp:
+                self._periodic_snapshot_tp_inflight = False
+                self._periodic_tp_crash_requires_kill = False
             return outputs
         except SegmentReplayError:
             # The rank-crash watchdog releases peers waiting for this rank's generation.
+            if getattr(scheduled_requests, "periodic_snapshot_tp", False):
+                self._periodic_tp_crash_requires_kill = True
             raise
         except Exception as e:
             self._maybe_record_hang_diagnostic_phase("forward_error",
@@ -13875,6 +13990,7 @@ class PyExecutor:
             # failure cannot enter the normal survivable error path: its peers
             # may already be waiting for the post-forward snapshot vote.
             if getattr(scheduled_requests, "periodic_snapshot_tp", False):
+                self._periodic_tp_crash_requires_kill = True
                 raise
             traceback.print_exc()
             error_msg = str(e)
@@ -14200,7 +14316,7 @@ class PyExecutor:
         if is_fatal:
             if self._fatal_error is None:
                 self._fatal_error = RuntimeError(f"Fatal error: {error_msg}")
-            if getattr(self, "_periodic_snapshot_tp_used", False):
+            if getattr(self, "_periodic_snapshot_tp_inflight", False):
                 # A device fault can surface after the CPU-side commit vote.
                 # Never enter the graceful shutdown protocol in that case.
                 # Most exception callers pass str(error) while still in
@@ -14211,6 +14327,7 @@ class PyExecutor:
                             sys.exc_info()[1]))
                         or not self._agree_periodic_tp_fatal_shutdown(
                             self._fatal_error)):
+                    self._periodic_tp_crash_requires_kill = True
                     raise self._fatal_error
                 periodic_tp_fatal = True
                 self.executor_request_queue.stop_admitting_requests()

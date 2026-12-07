@@ -221,7 +221,7 @@ def _shutdown_manager(manager, monkeypatch):
     manager._branch_snapshot_points = {"request": object()}
     manager.periodic_snapshot_plan = {"request": object()}
     manager.periodic_snapshot_capacity = 3
-    manager._periodic_snapshot_stage = object()
+    manager._periodic_snapshot_consistent_scan = True
     if isinstance(manager, Qwen4ExpHybridCacheManager):
         manager._ple_conv_states = {42: object()}
         manager._ple_ngram_contexts = {42: object()}
@@ -236,7 +236,7 @@ def _shutdown_manager(manager, monkeypatch):
         assert not manager._branch_snapshot_points
         assert not manager.periodic_snapshot_plan
         assert manager.periodic_snapshot_capacity == 0
-        assert manager._periodic_snapshot_stage is None
+        assert not manager._periodic_snapshot_consistent_scan
         assert not manager.all_ssm_states and not manager.all_conv_states
         if isinstance(manager, Qwen4ExpHybridCacheManager):
             assert not manager._ple_conv_states and not manager._ple_ngram_contexts

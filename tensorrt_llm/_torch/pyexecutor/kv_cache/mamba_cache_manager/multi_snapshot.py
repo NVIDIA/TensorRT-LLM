@@ -56,6 +56,8 @@ class PeriodicSnapshotBatch(NamedTuple):
     positions: "torch.Tensor"
     conv_indices: "torch.Tensor"
     slots: "torch.Tensor"
+    host_positions: tuple[int, ...] = ()
+    segment_cu_seqlens: "torch.Tensor | None" = None
 
 
 class SnapshotStepIndices(NamedTuple):

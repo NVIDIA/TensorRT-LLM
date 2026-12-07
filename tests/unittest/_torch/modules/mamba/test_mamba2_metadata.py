@@ -369,8 +369,10 @@ class TestMamba2Metadata:
             ready.record(stream)
         torch.cuda.current_stream().wait_event(ready)
 
-        assert copy.call_count == 1
-        assert copy.call_args.args[0] is device_copy.CopySite.MAMBA_PERIODIC_SNAPSHOT_INDICES
+        assert [call.args[0] for call in copy.call_args_list] == [
+            device_copy.CopySite.MAMBA_PERIODIC_SNAPSHOT_INDICES,
+            device_copy.CopySite.MAMBA_PERIODIC_SEGMENT_CU,
+        ]
         snapshot = metadata.periodic_snapshot
         assert snapshot.checkpoint_count == 4
         assert snapshot.checkpoint_cu_starts.cpu().tolist() == [0, 4]
@@ -378,6 +380,8 @@ class TestMamba2Metadata:
         assert snapshot.positions.cpu().tolist() == [256, 512, 768]
         assert snapshot.conv_indices.cpu().tolist() == [253, 254, 255, 509, 510, 511, 765, 766, 767]
         assert snapshot.slots.cpu().tolist() == [5, 2, 7]
+        assert snapshot.host_positions == (256, 512, 768)
+        assert snapshot.segment_cu_seqlens.cpu().tolist() == [[0, 256]] * 4
 
     def test_prepare_handles_tensor_cached_tokens(self):
         metadata = Mamba2Metadata(max_batch_size=4, chunk_size=8)

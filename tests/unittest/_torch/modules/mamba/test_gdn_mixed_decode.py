@@ -38,6 +38,33 @@ def _make_layer() -> Qwen3NextGatedDeltaNet:
     return layer
 
 
+@pytest.mark.parametrize("consistent", [False, True])
+def test_forward_core_passes_snapshot_scan_policy(consistent):
+    layer = _make_layer()
+    layer.layer_idx = 0
+    common = SimpleNamespace(
+        num_prefill=1,
+        state_indices_p=None,
+        has_initial_states_p=None,
+        _asdict=lambda: {"is_target_verify": False},
+    )
+    cache = SimpleNamespace(conv=object(), temporal=object())
+    manager = SimpleNamespace(
+        mamba_layer_cache=lambda _layer: cache, _periodic_snapshot_consistent_scan=consistent
+    )
+    metadata = SimpleNamespace(
+        gdn_iteration_context=common, inforward_split=None, periodic_snapshot=None
+    )
+    attention = SimpleNamespace(kv_cache_manager=manager)
+    with (
+        patch.object(layer, "_reset_prefill_states"),
+        patch.object(layer, "_get_prefill_state_workspace", return_value=None),
+        patch.object(layer, "forward_extend", return_value="result") as forward,
+    ):
+        assert layer.forward_core(None, None, None, attention, metadata) == "result"
+    assert forward.call_args.kwargs["periodic_consistent_scan"] is consistent
+
+
 @pytest.fixture(params=["flashinfer", "triton", "flashinfer_workspace"])
 def prefill_backend(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
@@ -251,9 +278,13 @@ def test_mixed_decode_keeps_periodic_prefill_snapshots(
             [i for point in points for i in range(point - width, point)], device="cuda"
         ),
         slots=torch.tensor(pending_slots, device="cuda"),
+        host_positions=tuple(points),
+        segment_cu_seqlens=torch.tensor([[0, 64]] * 4, device="cuda", dtype=torch.int32),
     )
 
-    def run(prefill_length: int, decodes: int, with_snapshots: bool = False):
+    def run(
+        prefill_length: int, decodes: int, with_snapshots: bool = False, *, start=0, reuse=None
+    ):
         count = prefill_length + decodes
         batch = 1 + decodes
         positions = torch.tensor(
@@ -262,12 +293,12 @@ def test_mixed_decode_keeps_periodic_prefill_snapshots(
             dtype=torch.int32,
         )
         new_conv, new_state = conv.clone(), state.clone()
-        kwargs = {}
+        if reuse is not None:
+            new_conv[0].copy_(reuse[0])
+            new_state[0].copy_(reuse[1])
+        kwargs = {"periodic_consistent_scan": True}
         if with_snapshots:
             kwargs["periodic_snapshot"] = snapshot
-            kwargs["periodic_snapshot_stage"] = torch.empty(
-                4, 8, 128, 128, device="cuda", dtype=torch.float32
-            )
         output_buffer = (
             torch.empty(1, count, 8, 128, device="cuda", dtype=torch.bfloat16)
             if preallocated
@@ -277,9 +308,9 @@ def test_mixed_decode_keeps_periodic_prefill_snapshots(
             new_conv,
             new_state,
             output=output_buffer,
-            mixed_qkv=projected[:count, :2048].clone(),
-            a=gates[:count, 8:].clone(),
-            b=gates[:count, :8].clone(),
+            mixed_qkv=projected[start : start + count, :2048].clone(),
+            a=gates[start : start + count, 8:].clone(),
+            b=gates[start : start + count, :8].clone(),
             batch_size=batch,
             has_initial_states=torch.ones(batch, device="cuda", dtype=torch.bool),
             cache_indices=slots[:batch],
@@ -300,11 +331,19 @@ def test_mixed_decode_keeps_periodic_prefill_snapshots(
     # Warm the kernel before comparing live requests and independently run prefixes.
     run(length, 0)
     expected_output, expected_conv, expected_state = run(length, num_decodes)
-    with patch.object(
-        gdn_mixer, "fused_gdn_conv_post_conv", wraps=gdn_mixer.fused_gdn_conv_post_conv
-    ) as fused_call:
+    with (
+        patch.object(
+            gdn_mixer, "fused_gdn_conv_post_conv", wraps=gdn_mixer.fused_gdn_conv_post_conv
+        ) as fused_call,
+        patch.object(
+            gdn_mixer, "chunk_gated_delta_rule", wraps=gdn_mixer.chunk_gated_delta_rule
+        ) as scan,
+    ):
         actual_output, actual_conv, actual_state = run(length, num_decodes, with_snapshots=True)
     assert fused_call.called is fused_conv
+    assert scan.call_args_list and all(
+        call.kwargs["use_cp"] is False for call in scan.call_args_list
+    )
     torch.testing.assert_close(
         actual_output[:, length:], expected_output[:, length:], rtol=0, atol=0
     )
@@ -318,6 +357,18 @@ def test_mixed_decode_keeps_periodic_prefill_snapshots(
         _, prefix_conv, prefix_state = run(point, 0)
         torch.testing.assert_close(actual_conv[slot], prefix_conv[0], rtol=0, atol=0)
         torch.testing.assert_close(actual_state[slot], prefix_state[0], rtol=1.6e-2, atol=1e-3)
+    point, slot = points[-1], pending_slots[-1]
+    with patch.object(
+        gdn_mixer, "chunk_gated_delta_rule", wraps=gdn_mixer.chunk_gated_delta_rule
+    ) as scan:
+        warm_output, _, warm_state = run(
+            length - point, 0, start=point, reuse=(actual_conv[slot], actual_state[slot])
+        )
+    assert scan.call_args_list and all(
+        call.kwargs["use_cp"] is False for call in scan.call_args_list
+    )
+    torch.testing.assert_close(actual_output[:, point:length], warm_output, rtol=0, atol=0)
+    torch.testing.assert_close(actual_state[0], warm_state[0], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("deterministic", [True, False])

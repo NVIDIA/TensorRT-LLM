@@ -10,7 +10,7 @@ import time
 import weakref
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -662,6 +662,61 @@ def _gloo_rank(rank, rendezvous, ready, results):
             chunk_unit_size=64,
         )
         observations.append(("decode_unencodable", dist.object_gathers, dist.int64_gathers))
+        group = executor_module.PeriodicSnapshotFailureGroup(
+            distributed.new_group(backend="gloo", timeout=timedelta(seconds=20)), mpi=False
+        )
+        outcomes = []
+        try:
+            for failed_rank, fatal_rank in ((None, None), (0, None), (1, None), (0, 1)):
+                executor = object.__new__(PyExecutor)
+                executor.dist = SimpleNamespace(world_size=2)
+                executor._periodic_tp_failure_group = group
+                executor._error_budget = ErrorBudget(
+                    budget=0.05 if rank == fatal_rank else 1.0, recovery_rate=0
+                )
+                executor._fatal_error = None
+                executor._handle_errors = Mock()
+                executor.execution_stream = Mock()
+                watchdog = SimpleNamespace(deadline=time.monotonic() + 15, cancel=Mock())
+                error = (
+                    torch.OutOfMemoryError("CUDA out of memory") if rank == failed_rank else None
+                )
+                with patch.object(
+                    executor_module, "start_rank_crash_kill_watchdog", return_value=watchdog
+                ):
+                    recovered = executor._coordinate_periodic_tp_forward(error, None)
+                outcomes.append(
+                    (
+                        failed_rank,
+                        fatal_rank,
+                        recovered,
+                        executor._fatal_error is not None,
+                        executor._handle_errors.call_count,
+                    )
+                )
+        finally:
+            group.close()
+        observations.append(("oom_control", outcomes))
+        prewarm = []
+        for eligible in ((True, True), (True, False), (False, True), (False, False)):
+            executor = object.__new__(PyExecutor)
+            executor._is_kv_manager_v2 = True
+            executor.enable_attention_dp = False
+            executor.dist = GlooDist()
+            executor.dist.tp_size, executor.dist.cp_size, executor.dist.pp_size = 2, 1, 1
+            executor.kv_cache_manager = SimpleNamespace(
+                _periodic_snapshot_model_support=True,
+                _periodic_snapshot_consistent_scan=eligible[rank],
+            )
+            with (
+                patch.object(executor_module, "_rank_crash_kill_grace", return_value=10),
+                patch.object(
+                    executor_module.PeriodicSnapshotFailureGroup, "supported", return_value=True
+                ),
+            ):
+                executor._synchronize_periodic_snapshot_scan_policy()
+            prewarm.append((eligible, executor.kv_cache_manager._periodic_snapshot_consistent_scan))
+        observations.append(("prewarm_control", prewarm))
         results.put((rank, observations))
     finally:
         distributed.destroy_process_group()
@@ -730,6 +785,8 @@ def test_two_process_gloo_agreement_and_failure_paths(tmp_path):
             decode_only,
             decode_mismatch,
             decode_unencodable,
+            oom_control,
+            prewarm_control,
         ) = observations[rank]
         assert success == ("success", 1024, 1024, (1024, (256, 512, 768)), None)
         assert failed == ("reservation_failure", 256, 256, None, None)
@@ -774,6 +831,24 @@ def test_two_process_gloo_agreement_and_failure_paths(tmp_path):
                 observation,
             )
         assert ineligible == ("ineligible", 256, 256, None, None)
+        assert oom_control == (
+            "oom_control",
+            [
+                (None, None, False, False, 0),
+                (0, None, True, False, 1),
+                (1, None, True, False, 1),
+                (0, 1, True, True, 1),
+            ],
+        )
+        assert prewarm_control == (
+            "prewarm_control",
+            [
+                ((True, True), True),
+                ((True, False), False),
+                ((False, True), False),
+                ((False, False), False),
+            ],
+        )
         assert mismatch[:4] == ("different_baseline", 256, 256, None)
         assert "baseline" in mismatch[4]
         assert pause[:4] == ("different_pause", 256, 256, None)
@@ -1262,10 +1337,7 @@ def test_executor_coordinates_periodic_snapshots_with_scheduler(
         expected_cap,
         expected_cap,
     ]
-    assert [getattr(ex, "_periodic_snapshot_tp_used", False) for ex in executors] == [
-        capability,
-        capability,
-    ]
+    assert not any(getattr(ex, "_periodic_snapshot_tp_used", False) for ex in executors)
     cache_refs = [weakref.ref(manager) for manager in managers]
     for ex, scheduler in zip(executors, schedulers):
         ex.kv_cache_manager = None
@@ -1337,8 +1409,12 @@ def test_executor_backs_off_snapshot_budget_after_one_rank_refuses_resources():
 
 
 @pytest.mark.cpu_only
-def test_executor_requires_failure_control_on_all_ranks(monkeypatch):
+@pytest.mark.parametrize("watchdog_enabled", [False, True])
+def test_executor_requires_failure_control_on_all_ranks(monkeypatch, watchdog_enabled):
     create = Mock()
+    monkeypatch.setattr(
+        executor_module, "_rank_crash_kill_grace", lambda: 10 if watchdog_enabled else None
+    )
     monkeypatch.setattr(executor_module.PeriodicSnapshotFailureGroup, "create", create)
     monkeypatch.setattr(
         executor_module.PeriodicSnapshotFailureGroup,
@@ -1347,7 +1423,7 @@ def test_executor_requires_failure_control_on_all_ranks(monkeypatch):
     )
     for support in ((False, True), (True, False), (False, False), (True, True)):
         exchange = _Exchange()
-        enabled = all(support)
+        enabled = all(support) and watchdog_enabled
         executors = []
         for rank, supported in enumerate(support):
             dist = exchange.for_rank(rank)
@@ -1380,15 +1456,96 @@ def test_executor_requires_failure_control_on_all_ranks(monkeypatch):
         for rank, (executor, scheduler, caps, request) in enumerate(executors):
             assert caps == [enabled]
             assert scheduler.periodic_snapshot_tp_enabled is enabled
-            assert getattr(executor, "_periodic_snapshot_tp_used", False) is enabled
+            assert not getattr(executor, "_periodic_snapshot_tp_used", False)
+            assert getattr(executor, "_periodic_snapshot_tp_inflight", False) is enabled
+            assert getattr(executor, "_periodic_tp_crash_requires_kill", False) is enabled
             expected_group = create.return_value if enabled else None
             assert executor._periodic_tp_failure_group is expected_group
             assert request.context_chunk_size == (1024 if enabled else 256)
             votes = executor.dist.tp_allgather_int64
-            assert votes.call_args_list[0].args == ([1, 0, int(support[rank]), 1],)
+            assert votes.call_args_list[0].args == (
+                [1, 0, int(support[rank] and watchdog_enabled), 1],
+            )
             if not enabled:
                 votes.assert_called_once()
         assert create.call_count == (2 if enabled else 0)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "restriction",
+    [None, "no_chunk", "wrong_policy", "starvation", "draft", "cross", "no_capacity", "mla_cap"],
+)
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_snapshot_scan_policy_respects_scheduler_capability(restriction, tp_size):
+    request = _Context()
+    batch = ScheduledRequests()
+    batch.append_context_request(request)
+    manager = _Manager()
+    manager._periodic_snapshot_consistent_scan = True
+    _, scheduler, _ = _make_executor(_Exchange().for_rank(0), batch, request, manager, False, False)
+    if restriction == "no_chunk":
+        scheduler.chunking_enabled = False
+    elif restriction == "wrong_policy":
+        scheduler.chunking_policy = None
+    elif restriction == "starvation":
+        scheduler._ctx_starvation_iterations = 5
+    elif restriction == "draft":
+        scheduler.draft_kv_cache_manager = object()
+    elif restriction == "cross":
+        scheduler.cross_kv_cache_manager = object()
+    elif restriction == "no_capacity":
+        manager.periodic_snapshot_capacity = 0
+    elif restriction == "mla_cap":
+        manager.fp8_ctx_mla_kv_len_cap = 1
+    expected = restriction is None or (restriction == "starvation" and tp_size == 1)
+    assert (
+        executor_module._periodic_snapshot_scan_policy_enabled(manager, scheduler, tp_size)
+        is expected
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("eligible", [(True, True), (True, False), (False, True), (False, False)])
+@pytest.mark.parametrize("watchdog_enabled", [False, True])
+def test_tp_snapshot_scan_policy_agrees_before_warmup(monkeypatch, eligible, watchdog_enabled):
+    exchange = _Exchange()
+    executors = []
+    monkeypatch.setattr(
+        executor_module, "_rank_crash_kill_grace", lambda: 10 if watchdog_enabled else None
+    )
+    monkeypatch.setattr(
+        executor_module.PeriodicSnapshotFailureGroup, "supported", staticmethod(lambda _dist: True)
+    )
+    for rank, local_eligible in enumerate(eligible):
+        executor = object.__new__(PyExecutor)
+        executor._is_kv_manager_v2 = True
+        executor.enable_attention_dp = False
+        executor.dist = exchange.for_rank(rank)
+        executor.dist.tp_size, executor.dist.cp_size, executor.dist.pp_size = 2, 1, 1
+        executor.kv_cache_manager = SimpleNamespace(
+            _periodic_snapshot_model_support=True,
+            _periodic_snapshot_consistent_scan=local_eligible,
+        )
+        executors.append(executor)
+    errors = []
+
+    def run(executor):
+        try:
+            executor._synchronize_periodic_snapshot_scan_policy()
+        except BaseException as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=run, args=(executor,)) for executor in executors]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not any(thread.is_alive() for thread in threads)
+    assert not errors
+    assert [e.kv_cache_manager._periodic_snapshot_consistent_scan for e in executors] == [
+        all(eligible) and watchdog_enabled
+    ] * 2
 
 
 @pytest.mark.cpu_only
@@ -1402,7 +1559,8 @@ def test_failed_tp_capability_vote_marks_executor_for_fail_stop():
     with pytest.raises(RuntimeError, match="vote failed"):
         executor._prepare_and_schedule_batch()
 
-    assert executor._periodic_snapshot_tp_used
+    assert not getattr(executor, "_periodic_snapshot_tp_used", False)
+    assert executor._periodic_tp_crash_requires_kill
 
 
 @pytest.mark.cpu_only
@@ -1548,9 +1706,13 @@ def test_request_scoped_error_text_does_not_abort_periodic_tp():
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("periodic_tp_used", [False, True])
 @pytest.mark.parametrize("cleanup_fails", [False, True])
-def test_rank_crash_watchdog_delivery_policy(monkeypatch, periodic_tp_used, cleanup_fails):
+@pytest.mark.parametrize("protocol_failure", [False, True])
+def test_rank_crash_watchdog_delivery_policy(
+    monkeypatch, periodic_tp_used, cleanup_fails, protocol_failure
+):
     executor = object.__new__(PyExecutor)
     executor._periodic_snapshot_tp_used = periodic_tp_used
+    executor._periodic_tp_crash_requires_kill = protocol_failure
     executor._event_loop_error_delivered = threading.Event()
     executor._event_loop_error_delivered.set()
     executor._apply_dynamo_recompile_limit = Mock()
@@ -1578,6 +1740,90 @@ def test_rank_crash_watchdog_delivery_policy(monkeypatch, periodic_tp_used, clea
     ):
         executor._event_loop_wrapper()
 
-    expected = None if periodic_tp_used else executor._event_loop_error_delivered
+    expected = None if protocol_failure else executor._event_loop_error_delivered
     assert start.call_args.kwargs["error_delivered"] is expected
     assert kill.call_args.kwargs["error_delivered"] is expected
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "error, expected",
+    [
+        (torch.OutOfMemoryError("CUDA out of memory"), True),
+        (RuntimeError("CUDA runtime error in cudaMalloc: out of memory"), True),
+        (RuntimeError("CUDA error: device-side assert triggered"), False),
+        (RuntimeError("NCCL timeout"), False),
+    ],
+)
+def test_periodic_tp_recovery_only_accepts_cuda_oom(error, expected):
+    assert executor_module._periodic_tp_recoverable_oom(error) is expected
+
+
+@pytest.mark.cpu_only
+def test_periodic_tp_recovery_rejects_oom_wrapped_in_transport_failure():
+    error = RuntimeError("NCCL timeout")
+    error.__cause__ = torch.OutOfMemoryError("CUDA out of memory")
+    assert not executor_module._periodic_tp_recoverable_oom(error)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("failed_rank", [0, 1])
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_periodic_tp_oom_is_agreed_before_error_budget_cleanup(monkeypatch, failed_rank, exhausted):
+    exchange = _Exchange()
+    arrivals = threading.Barrier(2, timeout=5)
+    monkeypatch.setattr(
+        executor_module,
+        "start_rank_crash_kill_watchdog",
+        lambda *_args, **_kwargs: SimpleNamespace(deadline=time.monotonic() + 10, cancel=Mock()),
+    )
+    executors = []
+    for rank in range(2):
+        executor = object.__new__(PyExecutor)
+        executor.dist = exchange.for_rank(rank)
+        executor.dist.world_size = 2
+        executor._periodic_tp_failure_group = SimpleNamespace(
+            exchange=executor.dist.tp_allgather,
+            arrive=lambda _deadline: arrivals.wait(),
+        )
+        executor._error_budget = ErrorBudget(budget=0.1 if exhausted else 1.0, recovery_rate=0)
+        executor._fatal_error = None
+        executor.execution_stream = Mock()
+        executor._handle_errors = Mock()
+        executors.append(executor)
+    errors = []
+    results = [None, None]
+
+    def run(rank):
+        try:
+            error = torch.OutOfMemoryError("CUDA out of memory") if rank == failed_rank else None
+            results[rank] = executors[rank]._coordinate_periodic_tp_forward(error, None)
+        except BaseException as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=run, args=(rank,)) for rank in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not any(thread.is_alive() for thread in threads)
+    assert not errors
+    assert results == [True, True]
+    for executor in executors:
+        executor._handle_errors.assert_called_once_with("CUDA out of memory", charge_budget=False)
+        assert (executor._fatal_error is not None) is exhausted
+        executor.execution_stream.synchronize.assert_called_once()
+
+
+@pytest.mark.cpu_only
+def test_periodic_tp_success_does_not_arm_crash_watchdog(monkeypatch):
+    executor = object.__new__(PyExecutor)
+    executor.dist = SimpleNamespace(world_size=2)
+    executor._periodic_tp_failure_group = SimpleNamespace(
+        exchange=lambda value: [value, value], arrive=lambda _deadline: None
+    )
+    start = Mock()
+    monkeypatch.setattr(executor_module, "start_rank_crash_kill_watchdog", start)
+
+    assert not executor._coordinate_periodic_tp_forward(None, None)
+    start.assert_not_called()

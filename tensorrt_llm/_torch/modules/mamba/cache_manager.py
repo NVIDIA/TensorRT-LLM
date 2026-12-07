@@ -650,7 +650,9 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
             # The manager tells its draft layers apart by the model's layer count.
             pool_args.setdefault("pretrained_config", model_config.pretrained_config)
             if pool_args.get("enable_periodic_snapshots", False):
-                pool_args.setdefault("periodic_snapshot_alignment", model_config.pretrained_config.chunk_size)
+                pool_args.setdefault(
+                    "periodic_snapshot_alignment", model_config.pretrained_config.chunk_size
+                )
         self._mamba_ssm_stochastic_rounding = mamba_ssm_stochastic_rounding
         self._requested_replay = use_replay_state_update
         # A disaggregated context server never decodes and keeps no replay history.

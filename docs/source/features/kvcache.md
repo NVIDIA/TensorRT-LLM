@@ -325,7 +325,12 @@ The prototype `mamba_state_config.enable_multi_snapshot_prefill` option
 allows supported recurrent models with V2, block reuse, and a positive
 `periodic_snapshot_interval` to cross multiple periodic boundaries in a
 single prefill iteration. It defaults to `false`, so existing configurations
-keep their periodic snapshot and chunking behavior.
+keep their periodic snapshot and chunking behavior. Multi-snapshot prefill
+requires an FP32 recurrent state cache; lower-precision caches retain the
+existing snapshot-boundary chunking path.
+For eligible FP32 GDN configurations, the option selects the non-CP prefill
+scan for ordinary chunks as well as multi-snapshot chunks, so resumed scans
+use the same kernel path. This can change prefill performance.
 
 For hybrid Mamba models, `block_reuse_config.enable_branch_snapshot` also
 snapshots the recurrent state at the fork. The deprecated

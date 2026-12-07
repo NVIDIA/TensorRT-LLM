@@ -6,12 +6,15 @@ from __future__ import annotations
 
 import time
 from datetime import timedelta
+from typing import TypeVar
 
 import torch.distributed as dist
 
 from ..distributed.communicator import MPI, Distributed, MPIDist, TorchDist
 
 _SETUP_TIMEOUT = timedelta(seconds=30)
+_CONTROL_COLLECTIVE_TIMEOUT = timedelta(minutes=30)
+_T = TypeVar("_T")
 
 
 def _wait_for_mpi(request: MPI.Request, deadline: float) -> None:
@@ -58,8 +61,24 @@ class PeriodicSnapshotFailureGroup:
             return cls(group, mpi=True)
         return cls(dist.new_group(backend="gloo", timeout=_SETUP_TIMEOUT), mpi=False)
 
-    def arrive(self, deadline: float) -> None:
+    def exchange(self, value: _T) -> list[_T]:
+        """Exchange host-only status without allocating CUDA communication buffers."""
+        if self._mpi:
+            return self._group.allgather(value)
+        values = [value] * dist.get_world_size(group=self._group)
+        dist.all_gather_object(values, value, group=self._group)
+        return values
+
+    def arrive(self, deadline: float | None) -> None:
         """Confirm that all ranks reached this terminal phase before the deadline."""
+        if deadline is None:
+            if self._mpi:
+                self._group.Ibarrier().Wait()
+            else:
+                dist.monitored_barrier(
+                    group=self._group, timeout=_CONTROL_COLLECTIVE_TIMEOUT, wait_all_ranks=True
+                )
+            return
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("Periodic snapshot TP failure control timed out")

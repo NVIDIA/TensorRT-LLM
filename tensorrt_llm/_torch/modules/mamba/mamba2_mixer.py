@@ -45,7 +45,6 @@ from .fuse_elementwise_ops import (extract_transpose_xbc_prefill,
 from .gdn_multi_snapshot import gather_conv_snapshot_windows
 from .layernorm_gated import RMSNorm as RMSNormGated
 from .layernorm_gated import fused_gated_rmsnorm_quant_shape_ok
-from .mamba_multi_snapshot import store_mamba_snapshots
 from .replay_selective_state_update import replay_selective_state_update
 from .selective_state_update import \
     selective_state_update as selective_state_update_native
@@ -628,38 +627,75 @@ class Mamba2Mixer(nn.Module):
                     has_initial_states[:, None, None, None],
                     ssm_states[state_indices_p], 0)
 
-            current_ssm_states = mamba_chunk_scan_combined(
-                x_p,
-                dt_p,
-                self.A,
-                B_p,
-                C_p,
-                chunk_size=self.chunk_size,
-                D=self.D,
-                z=None,
-                dt_bias=self.dt_bias,
-                initial_states=initial_states,
-                chunk_indices=mamba_metadata.chunk_indices,
-                chunk_offsets=mamba_metadata.chunk_offsets,
-                dt_softplus=self.delta_softplus,
-                dt_limit=(0.0, float("inf")),
-                cu_seqlens=cu_seqlens,
-                seq_idx=seq_idx,
-                return_varlen_states=True,
-                return_final_states=False,
-                out=preallocated_ssm_out_p.view(1, num_prefill_tokens, -1,
-                                                self.head_dim),
-                state_dtype=self._mamba_ssm_cache_dtype,
-                checkpoint_chunks=(periodic_snapshot.positions //
-                                   self.chunk_size
-                                   if periodic_snapshot is not None else None),
-            )
-
             if periodic_snapshot is not None:
-                current_ssm_states, checkpoint_states = current_ssm_states
-                store_mamba_snapshots(checkpoint_states, ssm_states,
-                                      conv_states, periodic_windows,
-                                      periodic_snapshot.slots)
+                positions = periodic_snapshot.host_positions
+                if len(positions) != periodic_snapshot.slots.numel():
+                    raise ValueError(
+                        "Periodic snapshot positions and slots differ")
+                start = 0
+                for row, end in enumerate((*positions, num_prefill_tokens)):
+                    length = end - start
+                    chunks = (length + self.chunk_size - 1) // self.chunk_size
+                    indices = torch.arange(chunks,
+                                           device=x_p.device,
+                                           dtype=torch.int32)
+                    current_ssm_states = mamba_chunk_scan_combined(
+                        x_p[:, start:end],
+                        dt_p[:, start:end],
+                        self.A,
+                        B_p[:, start:end],
+                        C_p[:, start:end],
+                        chunk_size=self.chunk_size,
+                        D=self.D,
+                        z=None,
+                        dt_bias=self.dt_bias,
+                        initial_states=initial_states,
+                        chunk_indices=indices,
+                        chunk_offsets=torch.zeros_like(indices),
+                        dt_softplus=self.delta_softplus,
+                        dt_limit=(0.0, float("inf")),
+                        cu_seqlens=periodic_snapshot.segment_cu_seqlens[row],
+                        seq_idx=seq_idx[:, start:end],
+                        return_varlen_states=True,
+                        return_final_states=False,
+                        out=preallocated_ssm_out_p[start:end].view(
+                            1, length, -1, self.head_dim),
+                        state_dtype=self._mamba_ssm_cache_dtype,
+                    )
+                    if row < len(positions):
+                        slot = periodic_snapshot.slots[row:row + 1].to(
+                            torch.long)
+                        ssm_states.index_copy_(
+                            0, slot, current_ssm_states.to(ssm_states.dtype))
+                        initial_states = ssm_states.index_select(0, slot)
+                    start = end
+                conv_states.index_copy_(0,
+                                        periodic_snapshot.slots.to(torch.long),
+                                        periodic_windows.to(conv_states.dtype))
+            else:
+                current_ssm_states = mamba_chunk_scan_combined(
+                    x_p,
+                    dt_p,
+                    self.A,
+                    B_p,
+                    C_p,
+                    chunk_size=self.chunk_size,
+                    D=self.D,
+                    z=None,
+                    dt_bias=self.dt_bias,
+                    initial_states=initial_states,
+                    chunk_indices=mamba_metadata.chunk_indices,
+                    chunk_offsets=mamba_metadata.chunk_offsets,
+                    dt_softplus=self.delta_softplus,
+                    dt_limit=(0.0, float("inf")),
+                    cu_seqlens=cu_seqlens,
+                    seq_idx=seq_idx,
+                    return_varlen_states=True,
+                    return_final_states=False,
+                    out=preallocated_ssm_out_p.view(1, num_prefill_tokens, -1,
+                                                    self.head_dim),
+                    state_dtype=self._mamba_ssm_cache_dtype,
+                )
 
             # copy new ssm state
             ssm_states[state_indices_p] = current_ssm_states

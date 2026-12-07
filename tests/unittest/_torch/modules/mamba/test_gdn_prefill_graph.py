@@ -264,6 +264,20 @@ def test_prefill_graph_does_not_replay_against_moved_metadata(harness):
     assert harness.graph.num_break_graphs == 1
 
 
+def test_prefill_graph_does_not_replay_a_different_snapshot_scan_policy(harness):
+    initial = _initial(harness.step)
+    harness.step.manager._periodic_snapshot_consistent_scan = False
+    harness.step.load(initial)
+    harness.run(_FRESH, seed=1, capture=True)
+    assert harness.graph.num_break_graphs == 1
+    harness.step.manager._periodic_snapshot_consistent_scan = True
+    harness.check(_FRESH, seed=2, initial=initial)
+    assert harness.graph.num_break_graphs == 1
+    harness.step.load(initial)
+    harness.run(_FRESH, seed=3, capture=True)
+    assert harness.graph.num_break_graphs == 2
+
+
 def test_prefill_graph_key_only_for_context_only_flashinfer_batches():
     layer = _make_layer()
     attn = SimpleNamespace(num_contexts=1, seq_lens=torch.tensor([10, 1]))
@@ -271,3 +285,30 @@ def test_prefill_graph_key_only_for_context_only_flashinfer_batches():
     layer.prefill_graphable = False
     attn = SimpleNamespace(num_contexts=1, seq_lens=torch.tensor([10]))
     assert layer.prefill_graph_key(attn) is None
+
+
+def test_prefill_graph_key_tracks_snapshot_scan_policy():
+    layer = SimpleNamespace(prefill_graphable=True, layer_idx=0)
+    buffer = torch.empty(1)
+    metadata = SimpleNamespace(
+        periodic_snapshot=None,
+        inforward_split=None,
+        query_start_loc=buffer,
+        query_start_loc_long=buffer,
+        state_indices=buffer,
+        has_initial_states=buffer,
+    )
+    cache = SimpleNamespace(conv=buffer, temporal=buffer)
+    manager = SimpleNamespace(
+        mamba_layer_cache=lambda _layer: cache, _periodic_snapshot_consistent_scan=False
+    )
+    attn = SimpleNamespace(
+        num_contexts=1,
+        seq_lens=torch.tensor([1]),
+        mamba_metadata=metadata,
+        kv_cache_manager=manager,
+    )
+    old_key = Qwen3NextGatedDeltaNet.prefill_graph_key(layer, attn)
+    manager._periodic_snapshot_consistent_scan = True
+    new_key = Qwen3NextGatedDeltaNet.prefill_graph_key(layer, attn)
+    assert old_key != new_key

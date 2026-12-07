@@ -121,6 +121,7 @@ class CopySite(CopySiteEnum):
     CSA2_STEADY_TABLE_COLUMNS = ("csa2.steady_table_columns", Direction.H2D)
     # Recurrent metadata: periodic checkpoint and cache-slot indices.
     MAMBA_PERIODIC_SNAPSHOT_INDICES = ("mamba.periodic_snapshot_indices", Direction.H2D)
+    MAMBA_PERIODIC_SEGMENT_CU = ("mamba.periodic_segment_cu", Direction.D2D)
     # SpecMetadata: the one-model speculative sampler's per-step Philox seeds and offsets (first read by the forward).
     SPEC_RNG_REQUEST_SEEDS = ("spec.rng_request_seeds", Direction.H2D)
     SPEC_RNG_REQUEST_OFFSETS = ("spec.rng_request_offsets", Direction.H2D)

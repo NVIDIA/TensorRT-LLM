@@ -127,6 +127,7 @@ def _forward_step_executor(
         _kv_connector_wait_for_save=Mock(),
         _stream_ordering_events=(Mock(), Mock()),
         _handle_errors=Mock(),
+        _coordinate_periodic_tp_forward=Mock(return_value=False),
         _finish_inforward_snapshots=False,
         _finish_periodic_snapshots=False,
         kv_cache_manager=Mock(),
@@ -1449,6 +1450,80 @@ def test_forward_failure_before_periodic_snapshot_completion(tp: bool) -> None:
         assert _run_forward_step(executor, batch) is None
         executor._handle_errors.assert_called_once_with(str(error))
     executor.kv_cache_manager.finish_periodic_snapshots.assert_not_called()
+
+
+def test_periodic_tp_forward_oom_uses_coordinated_recovery() -> None:
+    error = torch.OutOfMemoryError("CUDA out of memory")
+    engine = Mock(route_capture=None)
+    engine.forward.side_effect = error
+    executor = _forward_step_executor(engine)
+    executor._coordinate_periodic_tp_forward.return_value = True
+    batch = ScheduledRequests()
+    batch.periodic_snapshot_tp = True
+
+    assert _run_forward_step(executor, batch) is None
+    executor._coordinate_periodic_tp_forward.assert_called_once_with(error, None)
+    assert executor._periodic_snapshot_tp_used
+    executor.kv_cache_manager.finish_periodic_snapshots.assert_not_called()
+
+
+def test_periodic_tp_pre_forward_failure_arms_fail_stop() -> None:
+    route = Mock()
+    route.prepare.side_effect = RuntimeError("route prepare failed")
+    executor = _forward_step_executor(Mock(route_capture=route))
+    executor._route_cache_capacity = 0
+    batch = ScheduledRequests()
+    batch.periodic_snapshot_tp = True
+
+    with pytest.raises(RuntimeError, match="route prepare failed"):
+        _run_forward_step(executor, batch)
+    assert executor._periodic_tp_crash_requires_kill
+    assert not getattr(executor, "_periodic_snapshot_tp_used", False)
+
+
+@pytest.mark.parametrize("previously_expanded", [False, True])
+def test_fatal_outside_periodic_forward_drains_waiting_and_active(previously_expanded):
+    dist = types.SimpleNamespace(rank=0, world_size=2)
+    request_queue = ExecutorRequestQueue(dist, 4, False, 0)
+    queued = Mock(spec=ExecutorRequest, client_id=22)
+    request_queue.get_request_queue().put(RequestQueueItem(2, request=queued))
+    active = Mock(
+        spec=LlmRequest,
+        py_request_id=11,
+        py_client_id=111,
+        is_child=False,
+        context_remaining_length=0,
+        py_encoder_output=None,
+    )
+    group = Mock()
+    executor = make_partial_executor(
+        dist=dist,
+        active_requests=[active],
+        executor_request_queue=request_queue,
+        _error_budget=ErrorBudget(budget=0.05, recovery_rate=0),
+        _fatal_error=None,
+        _periodic_snapshot_tp_used=previously_expanded,
+        _periodic_snapshot_tp_inflight=False,
+        _periodic_tp_failure_group=group,
+        _disagg_coordinator=Mock(),
+        is_shutdown=False,
+        _pending_transfer_responses=[],
+        _pending_response_terminations=[],
+        _enqueue_responses=Mock(),
+        _terminate_request=Mock(),
+        _held_transfer_failures=Mock(return_value={}),
+    )
+
+    executor._handle_errors("ordinary failure")
+
+    assert executor.is_shutdown
+    assert not executor.active_requests
+    group.arrive.assert_not_called()
+    responses = [
+        item for call in executor._enqueue_responses.call_args_list for item in call.args[0]
+    ]
+    assert {request_id for request_id, _ in responses} == {2, 11}
+    assert all(response.error_msg == "ordinary failure" for _, response in responses)
 
 
 class MockPyExecutor:
@@ -3602,6 +3677,7 @@ def test_periodic_tp_fatal_response_requires_peer_and_cleanup_agreement(
         _error_budget=ErrorBudget(budget=0.05, recovery_rate=0),
         _fatal_error=None,
         _periodic_snapshot_tp_used=True,
+        _periodic_snapshot_tp_inflight=True,
         _periodic_tp_failure_group=group,
         _periodic_tp_fatal_watchdog=None,
         _periodic_tp_fatal_responses_done=False,
@@ -3628,6 +3704,7 @@ def test_periodic_tp_fatal_response_requires_peer_and_cleanup_agreement(
         spec=LlmRequest,
         py_request_id=1,
         is_child=False,
+        is_finished=True,
         child_requests=[active],
         py_encoder_output=None,
     )
@@ -3669,7 +3746,8 @@ def test_periodic_tp_fatal_response_requires_peer_and_cleanup_agreement(
 
     executor.event_loop = loop
     executor._executor_loop_cleanup = cleanup
-    if failure in {None, "native_oom"}:
+    drained = {None, "native_oom", "collective_fault", "math_library_fault", "wrapped_device_fault"}
+    if failure in drained:
         executor._event_loop_wrapper()
         group.close.assert_called_once_with()
         assert group.arrive.call_count == 2
@@ -3690,7 +3768,7 @@ def test_periodic_tp_fatal_response_requires_peer_and_cleanup_agreement(
     start_watchdog.assert_called_once()
     watchdog.cancel.assert_called_once_with()
 
-    if failure in {None, "native_oom", "cleanup_error", "loop_teardown_error"}:
+    if failure in drained | {"cleanup_error", "loop_teardown_error"}:
         device_sync.assert_called_once_with(executor.device_id)
         assert not request_queue.can_enqueue_request()
         assert not executor.request_accumulated

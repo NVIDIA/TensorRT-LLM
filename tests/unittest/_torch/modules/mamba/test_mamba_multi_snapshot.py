@@ -106,15 +106,20 @@ def test_ssd_prefill_checkpoints_match_separate_prefix_prefills(state_dtype, mon
 
 
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
-def test_mamba_mixer_saves_selected_prefix_states(state_dtype, monkeypatch):
+@pytest.mark.parametrize("stress", [False, True])
+def test_mamba_mixer_saves_selected_prefix_states(state_dtype, stress, monkeypatch):
     """The mixer saves nonadjacent checkpoints in the requested cache slots."""
     monkeypatch.setenv("TRTLLM_USE_MAMBA_FI_SSD", "0")
     torch.manual_seed(916)
     tokens, heads, head_dim, d_state, groups, chunk = 512, 2, 32, 32, 1, 128
     inner, conv_dim, width = heads * head_dim, heads * head_dim + 2 * groups * d_state, 3
-    projected = (0.1 * torch.randn(tokens, inner + conv_dim + heads, device="cuda")).bfloat16()
+    projected = (
+        (0.8 if stress else 0.1) * torch.randn(tokens, inner + conv_dim + heads, device="cuda")
+    ).bfloat16()
     initial_conv = (0.1 * torch.randn(8, conv_dim, width, device="cuda")).bfloat16()
-    initial_ssm = (0.01 * torch.randn(8, heads, head_dim, d_state, device="cuda")).to(state_dtype)
+    initial_ssm = (
+        (0.5 if stress else 0.01) * torch.randn(8, heads, head_dim, d_state, device="cuda")
+    ).to(state_dtype)
     mixer = SimpleNamespace(
         layer_idx=0,
         tp_d_inner=inner,
@@ -127,9 +132,15 @@ def test_mamba_mixer_saves_selected_prefix_states(state_dtype, monkeypatch):
         _token_major_conv=True,
         _mamba_ssm_cache_dtype=state_dtype,
         delta_softplus=True,
-        A=-torch.rand(heads, device="cuda") - 1,
+        A=(
+            -0.001 * torch.ones(heads, device="cuda")
+            if stress
+            else -torch.rand(heads, device="cuda") - 1
+        ),
         D=torch.rand(heads, device="cuda"),
-        dt_bias=torch.rand(heads, device="cuda"),
+        dt_bias=(
+            -2.5 * torch.ones(heads, device="cuda") if stress else torch.rand(heads, device="cuda")
+        ),
         conv1d=SimpleNamespace(
             weight=(0.1 * torch.randn(conv_dim, width + 1, device="cuda")).bfloat16(),
             bias=(0.1 * torch.randn(conv_dim, device="cuda")).bfloat16(),
@@ -146,10 +157,17 @@ def test_mamba_mixer_saves_selected_prefix_states(state_dtype, monkeypatch):
             [i for point in points for i in range(point - width, point)], device="cuda"
         ),
         slots=torch.tensor(pending_slots, device="cuda"),
+        host_positions=tuple(points),
+        segment_cu_seqlens=torch.tensor(
+            [[0, 128], [0, 256], [0, 128]], device="cuda", dtype=torch.int32
+        ),
     )
 
-    def run(length, periodic=None):
+    def run(length, periodic=None, *, start=0, reuse=None):
         conv, ssm = initial_conv.clone(), initial_ssm.clone()
+        if reuse is not None:
+            conv[0].copy_(reuse[0])
+            ssm[0].copy_(reuse[1])
         metadata = SimpleNamespace(
             state_indices=torch.tensor([0], device="cuda", dtype=torch.int32),
             cu_seqlens=torch.tensor([0, length], device="cuda", dtype=torch.int32),
@@ -170,16 +188,57 @@ def test_mamba_mixer_saves_selected_prefix_states(state_dtype, monkeypatch):
         )
         output = torch.empty(length, inner, device="cuda", dtype=torch.bfloat16)
         Mamba2Mixer.forward_core(
-            mixer, projected[:length].clone(), attention, metadata, None, output
+            mixer, projected[start : start + length].clone(), attention, metadata, None, output
         )
         return output, conv, ssm
 
     expected_output, expected_conv, expected_ssm = run(tokens)
     actual_output, actual_conv, actual_ssm = run(tokens, snapshot)
-    torch.testing.assert_close(actual_output, expected_output, rtol=1e-2, atol=2e-3)
     torch.testing.assert_close(actual_conv[0], expected_conv[0], rtol=0, atol=0)
-    torch.testing.assert_close(actual_ssm[0], expected_ssm[0], rtol=1e-2, atol=2e-3)
-    for point, slot in zip(points, pending_slots):
+    if not stress:
+        torch.testing.assert_close(actual_output, expected_output, rtol=1e-2, atol=2e-3)
+        torch.testing.assert_close(actual_ssm[0], expected_ssm[0], rtol=1e-2, atol=2e-3)
+    reference_parts = []
+    reuse = None
+    ref_ssm = None
+    for start, end in zip((0, *points), (*points, tokens)):
+        part, ref_conv, ref_ssm = run(end - start, start=start, reuse=reuse)
+        reference_parts.append(part)
+        reuse = (ref_conv[0], ref_ssm[0])
+    torch.testing.assert_close(actual_output, torch.cat(reference_parts), rtol=0, atol=0)
+    assert ref_ssm is not None
+    torch.testing.assert_close(actual_ssm[0], ref_ssm[0], rtol=0, atol=0)
+    for row, (point, slot) in enumerate(zip(points, pending_slots)):
         _, prefix_conv, prefix_ssm = run(point)
         torch.testing.assert_close(actual_conv[slot], prefix_conv[0], rtol=0, atol=0)
-        torch.testing.assert_close(actual_ssm[slot], prefix_ssm[0], rtol=1e-2, atol=2e-3)
+        if row == 0:
+            torch.testing.assert_close(actual_ssm[slot], prefix_ssm[0], rtol=1e-2, atol=2e-3)
+    point, slot = points[-1], pending_slots[-1]
+    warm_output, _, warm_ssm = run(
+        tokens - point, start=point, reuse=(actual_conv[slot], actual_ssm[slot])
+    )
+    torch.testing.assert_close(actual_output[point:], warm_output, rtol=0, atol=0)
+    torch.testing.assert_close(actual_ssm[0], warm_ssm[0], rtol=0, atol=0)
+    first_point, first_slot = points[0], pending_slots[0]
+    remaining_point = points[1] - first_point
+    warm_snapshot = PeriodicSnapshotBatch(
+        interval=chunk,
+        checkpoint_count=3,
+        checkpoint_cu_starts=torch.tensor([0, 3], device="cuda"),
+        checkpoint_rows=torch.tensor([1], device="cuda"),
+        positions=torch.tensor([remaining_point], device="cuda"),
+        conv_indices=torch.tensor(
+            list(range(remaining_point - width, remaining_point)), device="cuda"
+        ),
+        slots=torch.tensor([6], device="cuda"),
+        host_positions=(remaining_point,),
+        segment_cu_seqlens=torch.tensor([[0, 256], [0, 128]], device="cuda", dtype=torch.int32),
+    )
+    warm_output, _, warm_ssm = run(
+        tokens - first_point,
+        warm_snapshot,
+        start=first_point,
+        reuse=(actual_conv[first_slot], actual_ssm[first_slot]),
+    )
+    torch.testing.assert_close(actual_output[first_point:], warm_output, rtol=0, atol=0)
+    torch.testing.assert_close(actual_ssm[0], warm_ssm[0], rtol=0, atol=0)
