@@ -80,6 +80,9 @@ TOP_K = 10
 WORLD = 4
 #: Rows a launch serves: 1..4 requests of four verify rows.
 MAX_ROWS = 16
+#: Rows a launch built with `build(max_rows=...)` may serve at most: 1..8 requests of four
+#: verify rows (the plain sum's slots, `TP_SUM_MAX_ROWS`).
+WIDE_MAX_ROWS = 32
 SLOTS = 3
 CHUNK = 512
 CHUNKS = (256, 512, 1280)
@@ -678,6 +681,8 @@ class TepFinar:
     #: `[1, 2560]` bf16 zeros: the FC2 operand of a rank whose window is empty.
     empty_fc2: torch.Tensor | None = None
     fn_shared: object = None
+    #: Rows a slot holds and a launch serves (`MAX_ROWS`, or up to `WIDE_MAX_ROWS` when built so).
+    max_rows: int = MAX_ROWS
     world: int = WORLD
     mnnvl_mem: object = None
 
@@ -688,7 +693,7 @@ class TepFinar:
     def takes(self, fc2: torch.Tensor, wts: torch.Tensor, perm: torch.Tensor, rows: int) -> bool:
         """Whether the launch takes these operands (host values every rank shares at a step)."""
         return (
-            1 <= rows <= MAX_ROWS
+            1 <= rows <= self.max_rows
             and fc2.dtype == torch.bfloat16
             and fc2.dim() == 2
             and fc2.shape[1] == HIDDEN
@@ -813,6 +818,7 @@ def build(
     early: bool = False,
     chunk: int = CHUNK,
     with_shared: bool = False,
+    max_rows: int = MAX_ROWS,
     world: int = WORLD,
     mapping=None,
 ) -> TepFinar:
@@ -827,10 +833,11 @@ def build(
     if _env_c:
         chunk = int(_env_c)
     assert chunk in CHUNKS, chunk
+    assert MAX_ROWS <= max_rows <= WIDE_MAX_ROWS, max_rows
     assert world in (4, 8), world
     assert dist.is_initialized() and dist.get_world_size() == world and dist.get_rank() == rank
     dev = torch.device("cuda", torch.cuda.current_device())
-    shape = (SLOTS, world, MAX_ROWS * HIDDEN)
+    shape = (SLOTS, world, max_rows * HIDDEN)
     buffer, peer_buffers, peers, mnnvl_mem = _alloc_symmetric(shape, world, rank, dev, mapping)
     group = dist.group.WORLD
     state = torch.zeros(4, dtype=torch.int32, device=dev)
@@ -838,9 +845,11 @@ def build(
     fn = None
     fn_shared = None
     try:
-        fn = _compile(rank, chunk, use_pdl, early, world=world)
+        fn = _compile(rank, chunk, use_pdl, early, max_rows=max_rows, world=world)
         fn_shared = (
-            _compile(rank, chunk, use_pdl, early, True, world=world) if with_shared else None
+            _compile(rank, chunk, use_pdl, early, True, max_rows=max_rows, world=world)
+            if with_shared
+            else None
         )
         torch.cuda.synchronize(dev)
     except Exception as exc:  # noqa: BLE001 - reduce ok before raising so no peer hangs
@@ -867,6 +876,7 @@ def build(
         fn,
         empty_fc2=empty_fc2,
         fn_shared=fn_shared,
+        max_rows=int(max_rows),
         world=world,
         mnnvl_mem=mnnvl_mem,
     )

@@ -1512,7 +1512,7 @@ def _dp_topk_cluster_rows(core) -> int:
 def _tep4_layout(core) -> bool:
     """Whether this core is a tep4 or tep8 rank: attention TP over 4 or 8 ranks without
     attention DP, the routed experts as whole-expert windows."""
-    w = core.mapping.world_size
+    w = getattr(getattr(core, "mapping", None), "world_size", _TEP_RANKS)
     return (
         not core.one_rank
         and core.dp_size == 1
@@ -5188,7 +5188,9 @@ def _route_front_build(core, layers, device) -> _RouteFront | None:
         == (
             _ROUTE_FRONT_WINDOWS.get(core.dp_size)
             if dp
-            else _ROUTE_FRONT_WINDOWS.get(core.mapping.world_size)
+            else _ROUTE_FRONT_WINDOWS.get(
+                getattr(getattr(core, "mapping", None), "world_size", _TEP_RANKS)
+            )
         )
         and torch.cuda.get_device_capability(device) == archs.SM_103
     ):
@@ -5494,7 +5496,8 @@ def _tep_decode_front_build(core, st: _RouteFront | None, layers, device) -> Non
     for r in mine:
         flags[0, r - 1] = 1.0
     total = core.tp_sum(flags)[0, :cap].float().cpu()
-    agreed = frozenset(r for r in range(1, cap + 1) if int(total[r - 1]) == core.mapping.world_size)
+    _w = getattr(getattr(core, "mapping", None), "world_size", _TEP_RANKS)
+    agreed = frozenset(r for r in range(1, cap + 1) if int(total[r - 1]) == _w)
     if not agreed:
         if os.environ.get(TEP_MOE_FRONT_ENV, "").strip():
             logger.warning(
@@ -5543,7 +5546,7 @@ def _tep_finar_quarter_weights(core, L, rank: int) -> tuple:
     `[r q, (r + 1) q)` of the gate and of the up halves of `[gate | up | gate logit | pad]`, the
     gate-logit row, zero-padded to a multiple of 8 rows; and columns `[r q, (r + 1) q)` of the down
     projection. As the `.t()` views `cublas_mm` / `low_m_bf16_mm` read."""
-    n_shards = core.attn_tp_size
+    n_shards = getattr(core, "attn_tp_size", _TEP_FINAR_QUARTERS)
     q, inter = core.shared_inter // n_shards, core.shared_inter
     gu = L.sh_gug.t()  # [gate | up | gate logit | pad, hidden] row-major
     dn = L.sh_dn.t()  # [hidden, inter] row-major
@@ -5566,7 +5569,7 @@ def _tep_finar_shared_build(core, rows: tuple, device) -> "_TepFinarShared | Non
     rank), else every MoE layer's quarter and the zero hand-off tensors."""
     if not _switch(TEP_FINAR_SHARED_ENV, default=True):
         return None
-    n_shards = core.attn_tp_size
+    n_shards = getattr(core, "attn_tp_size", _TEP_FINAR_QUARTERS)
     q = core.shared_inter // n_shards
     served = tuple(r for r in _TEP_FINAR_SHARED_ROWS if r in rows)
     why = None
@@ -5620,7 +5623,7 @@ def _tep_finar_selfcheck(core, op, device, rows: int, slot: int, shared: bool = 
     whose gate logits (0, 60, -200) have an exact sigmoid on both sides (0.5, 1, 0)."""
     import torch.distributed as dist
 
-    world, rank = core.attn_tp_size, core.mapping.tp_rank
+    world, rank = getattr(core, "attn_tp_size", _TEP_FINAR.WORLD), core.mapping.tp_rank
     g = torch.Generator(device="cpu").manual_seed(9100 + 97 * rows + rank)
     owner = (torch.arange(rows).unsqueeze(1) * 3 + torch.arange(core.topk).unsqueeze(0)) % world
     owner[0] = (rank + 1) % world
@@ -5678,7 +5681,8 @@ def _tep_finar_rows(core, device) -> tuple:
     for r in mine:
         flags[0, r - 1] = 1.0
     total = core.tp_sum(flags)[0, :cap].float().cpu()
-    return tuple(r for r in range(1, cap + 1) if int(total[r - 1]) == _TEP_FINAR.WORLD)
+    world = getattr(core, "attn_tp_size", _TEP_FINAR.WORLD)
+    return tuple(r for r in range(1, cap + 1) if int(total[r - 1]) == world)
 
 
 def _tep_finar_max_rows(core) -> int:
@@ -5740,7 +5744,7 @@ def _tep_tpsum_build(core, device):
     if not _switch(TEP_TPSUM_LAMPORT_ENV, default=True):
         return None
     why = None
-    world = core.attn_tp_size
+    world = getattr(core, "attn_tp_size", _TEP_FINAR.WORLD)
     if not core.tep_fast or core.one_rank or world not in (4, 8):
         why = f"it needs a tep4/tep8 rank with {TEP_FAST_DECODE_ENV} on"
     elif device.type != "cuda" or torch.cuda.get_device_capability(device) != archs.SM_103:
@@ -5797,7 +5801,7 @@ def _tep_tpsum_build(core, device):
     _tep_tpsum_bind(core, op)
     logger.info(
         f"TP sum on the plain Lamport launch ({TEP_TPSUM_LAMPORT_ENV}=1): rank {rank} of "
-        f"{_TEP_FINAR.WORLD}, 1..{_TEP_FINAR.TP_SUM_MAX_ROWS} rows of {core.hidden}, "
+        f"{world}, 1..{_TEP_FINAR.TP_SUM_MAX_ROWS} rows of {core.hidden}, "
         f"{op.workspace_bytes / (1 << 20):.2f} MiB, lanes that differ from reference at the "
         f"build check {diffs}"
     )
@@ -5821,7 +5825,7 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
         return None
     # Host values every rank of the group shares: the ranks decline together.
     why = None
-    world = core.attn_tp_size
+    world = getattr(core, "attn_tp_size", _TEP_FINAR.WORLD)
     if not getattr(core, "tep_fast", False) or world not in (4, 8):
         why = f"it needs a tep4/tep8 rank with {TEP_FAST_DECODE_ENV} on"
     elif core.mapping.is_multi_node():
@@ -5862,6 +5866,8 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
             early=mode == "early",
             with_shared=shared is not None,
             max_rows=_tep_finar_max_rows(core),
+            world=world,
+            mapping=core.mapping,
         )
         checks = [(r, False) for r in rows] + [(r, True) for r in (shared.rows if shared else ())]
         verdicts = [
@@ -5876,7 +5882,7 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
             f"(this rank, rows {list(rows)}: {[v[0] for v in verdicts]}); unset the switch"
         )
     logger.info(
-        f"MoE finalize all-reduce ({TEP_FINAR_ENV}={mode}): rank {rank} of {_TEP_FINAR.WORLD}, "
+        f"MoE finalize all-reduce ({TEP_FINAR_ENV}={mode}): rank {rank} of {world}, "
         f"rows {list(rows)}, {op.workspace_bytes / (1 << 20):.2f} MiB, lanes that differ from "
         f"the runner's finalize + tp_sum at the build check {[v[1] for v in verdicts]}"
         + (
@@ -7455,7 +7461,8 @@ class PrefillTarget:
         break, which leaves its output in `core_out` `[1, T, num_v_heads, head_v_dim]`."""
         core = self.core
         proj = _dense_mm(x, L.in_proj, L.in_proj8, cublas_mm, "in")
-        z = torch.split(proj[:, : core.in_proj_width], core.in_proj_split, 1)[1]
+        _in_w = getattr(core, "in_proj_width", None) or sum(core.in_proj_split)
+        z = torch.split(proj[:, :_in_w], core.in_proj_split, 1)[1]
         eager_on_graph(proj, core_out, i, inner=self._gdn_core)
         return self._gdn_epilogue(core_out, z, L, x.shape[0])
 
@@ -7493,9 +7500,8 @@ class PrefillTarget:
         num_tokens = step.num_tokens
         pools = core._bound.pools
         ssm_states = pools.ssm[i]
-        mixed_qkv, _, a, b = torch.split(
-            proj[:num_tokens, : core.in_proj_width], core.in_proj_split, 1
-        )
+        _in_w = getattr(core, "in_proj_width", None) or sum(core.in_proj_split)
+        mixed_qkv, _, a, b = torch.split(proj[:num_tokens, :_in_w], core.in_proj_split, 1)
 
         if verify is not None:
             mq_p, mq_d = torch.split(mixed_qkv, [num_prefill_tokens, num_decode_tokens], 0)
@@ -9802,7 +9808,8 @@ class DecodeTarget:
                 mid=L.in_proj_m,
             )
         if is_verify:
-            mixed_qkv, z, a, b = torch.split(proj[:, : core.in_proj_width], core.in_proj_split, 1)
+            _in_w = getattr(core, "in_proj_width", None) or sum(core.in_proj_split)
+            mixed_qkv, z, a, b = torch.split(proj[:, :_in_w], core.in_proj_split, 1)
             out = _gdn_verify(
                 core,
                 mixed_qkv,
@@ -9818,7 +9825,8 @@ class DecodeTarget:
             )
             return self._gdn_epilogue(out, z, L, num_tokens)
         if not (nv_conv or fp8_conv):
-            mixed_qkv = torch.split(proj[:, : core.in_proj_width], core.in_proj_split, 1)[0]
+            _in_w = getattr(core, "in_proj_width", None) or sum(core.in_proj_split)
+            mixed_qkv = torch.split(proj[:, :_in_w], core.in_proj_split, 1)[0]
             causal_conv1d_update(
                 x=mixed_qkv,
                 conv_state=pools.conv[i],
