@@ -57,12 +57,10 @@ class PyStartTracker:
         *,
         repository_root: Optional[str] = None,
         include: Iterable[str] = (),
-        omit: Iterable[str] = (),
     ) -> None:
         self.source_roots = tuple(os.path.realpath(p).rstrip("/") + "/" for p in source_roots if p)
         self.repository_root = os.path.realpath(repository_root) if repository_root else None
         self.include = tuple(include)
-        self.omit = tuple(omit)
         self.data_dir = data_dir
         self.stage = stage
         self.tool_id = tool_id
@@ -99,9 +97,7 @@ class PyStartTracker:
         if not absolute.startswith(self.source_roots):
             return False
         relative = canonicalize_path(absolute, self.repository_root)
-        return (
-            not self.include or any(fnmatchcase(relative, p) for p in self.include)
-        ) and not any(fnmatchcase(relative, p) for p in self.omit)
+        return not self.include or any(fnmatchcase(relative, pattern) for pattern in self.include)
 
     # Skip synthetic genexpr / lambda frames. See COLLECTION.md §5.1 for detail.
     _SKIP_QUALNAMES = frozenset(("<genexpr>", "<lambda>"))

@@ -21,14 +21,4 @@ source =
 # fnmatch patterns on repository-relative paths; * also matches directory separators.
 include =
     *.py
-# Exclude common dependency and generated trees inside the checkout.
-omit =
-    .git/*
-    3rdparty/*
-    .venv/*
-    venv/*
-    */site-packages/*
-    */dist-packages/*
-    build/*
-    */build/*
 data_file = @JOB_WORKSPACE@/.coverage.@STAGE_NAME@

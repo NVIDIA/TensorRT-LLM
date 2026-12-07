@@ -75,21 +75,19 @@ def test_canonicalize_without_repository_root(
         ("tests/unittest/a/test_x.py", True),
         ("jenkins/scripts/x.py", True),
         ("tests/integration/defs/common.py", True),
-        ("3rdparty/x.py", False),
-        (".venv/lib/site-packages/other/x.py", False),
+        ("3rdparty/x.py", True),
         ("examples/data.json", False),
     ],
 )
 def test_tracker_uses_configured_include_patterns(
     tmp_path: Path, path: str, included: bool
 ) -> None:
-    """Include globs cross directory separators and omit dependency trees."""
+    """Include globs cross directory separators across the checkout."""
     tracker = PyStartTracker(
         [str(tmp_path)],
         str(tmp_path),
         repository_root=str(tmp_path),
         include=read_source_config().get("run", "include").split(),
-        omit=read_source_config().get("run", "omit").split(),
     )
     assert tracker._in_source(str(tmp_path / path)) is included
 
@@ -205,7 +203,7 @@ def test_tracker_records_named_closures_but_skips_lambdas_and_genexprs(tmp_path:
 def test_report_scope_and_directory_pruning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_kind: str
 ) -> None:
-    """The denominator retains configured files while unrelated trees stay unvisited."""
+    """The denominator follows the configured source root and include pattern."""
     checkout = tmp_path / "checkout"
     included = {
         "tensorrt_llm/x.py",
@@ -216,8 +214,11 @@ def test_report_scope_and_directory_pruning(
         "tests/conftest.py",
         "tests/unittest/a/conftest.py",
         "tests/unittest/test_x.py",
+        "3rdparty/x.py",
+        "cpp/build/x.py",
+        ".git/x.py",
     }
-    excluded = {".git/x.py", "cpp/build/x.py", "3rdparty/x.py"}
+    excluded: set[str] = set()
     for relative in included | excluded:
         path = checkout / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -241,7 +242,8 @@ def test_report_scope_and_directory_pruning(
     files, definitions = pystart_report.enumerate_defs(str(source_root))
     assert files == included
     assert definitions == {(path, "run") for path in included}
-    assert not visited.intersection({".git", "cpp/build", "3rdparty"})
+    if source_kind != "legacy":
+        assert {".git", "cpp/build", "3rdparty"} <= visited
 
 
 @pytest.mark.parametrize("pattern", ["tools/*.py", "*.py"])

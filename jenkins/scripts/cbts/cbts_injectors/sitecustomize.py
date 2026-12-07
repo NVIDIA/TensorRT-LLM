@@ -73,14 +73,14 @@ if os.getenv("CBTS_COVERAGE_CONFIG"):
     _CONFIG = os.getenv("CBTS_COVERAGE_CONFIG")
 
     # Source roots bound collection; include patterns match repository-relative Python paths.
-    def _read_config(path: str) -> tuple[list[str], str, Optional[str], list[str], list[str]]:
+    def _read_config(path: str) -> tuple[list[str], str, Optional[str], list[str]]:
         try:
             cp = read_source_config(path)
         except (OSError, configparser.Error) as exc:
             safe_print(
                 f"[cbts] CBTS_COVERAGE_CONFIG={path!r} could not be read: {exc}; coverage disabled"
             )
-            return [], ".", None, [], []
+            return [], ".", None, []
         src = [ln.strip() for ln in cp.get("run", "source", fallback="").splitlines() if ln.strip()]
         if not src:
             safe_print(f"[cbts] {path!r} has no [run] source entries; coverage disabled")
@@ -90,10 +90,9 @@ if os.getenv("CBTS_COVERAGE_CONFIG"):
         include = [
             ln.strip() for ln in cp.get("run", "include", fallback="").splitlines() if ln.strip()
         ]
-        omit = cp.get("run", "omit", fallback="").split()
-        return src, data_dir, repository_root, include, omit
+        return src, data_dir, repository_root, include
 
-    _src, _data_dir, _repository_root, _include, _omit = _read_config(_CONFIG)
+    _src, _data_dir, _repository_root, _include = _read_config(_CONFIG)
     # Named by whoever renders the rcfile (make_coveragerc.sh writes it into data_file too, but
     # that copy is a filename, not an interface).
     _stage = os.environ.get("CBTS_STAGE", "").strip() or "stage"
@@ -108,7 +107,7 @@ if os.getenv("CBTS_COVERAGE_CONFIG"):
     _subscriber: Optional["ContextSubscriber"] = None
 
     _tracker = PyStartTracker(
-        _src, _data_dir, _stage, repository_root=_repository_root, include=_include, omit=_omit
+        _src, _data_dir, _stage, repository_root=_repository_root, include=_include
     )
 
     def _log_taint(nodeid: Optional[str], kind: str, reason: str) -> None:
