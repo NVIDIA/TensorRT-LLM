@@ -306,3 +306,16 @@ l0_gr100:
   - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_10x__default/ops/moe
   - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_10x__default/test_modeling_v2_modeling_dflash_worker_ops.py
   - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_10x__default/test_modeling_v2_modeling_dflash_arena.py
+
+- condition:
+    ranges:
+      system_gpu_count:
+        gte: 1
+        lte: 1
+    terms:
+      compute_capability: '10.7'
+      stage: post_merge
+      backend: pytorch
+  tests:
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_fp8_u1.py -k "not 37712 and not 38169"
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_fp8_u1_conversion.py
