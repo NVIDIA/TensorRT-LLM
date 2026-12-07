@@ -850,13 +850,22 @@ def argmax_fold_gumbel_row(
     scale_alpha: cutlass.Float32 = cutlass.Float32(1.0),
     apply_alpha: cutlass.Constexpr = False,
 ):
-    """Exact Block-W Gumbel-Max fold (1 Philox4x32-10 call per subtile, exact ``softmax(bf16(z)/T)``).
+    """Exact-in-distribution Block-W Gumbel-Max fold (1 Philox4x32-10 call per subtile).
 
     Partitions the row into disjoint ``width``-column blocks ``B_b``, draws one block Gumbel
     ``G_b`` for ``L_b = log2(sum_{v in B_b} 2^(z_v / (T * ln 2)))``, selects
     ``b* = argmax_b (L_b + G_b)``, and draws the token inside ``B_{b*}`` from its exact
     conditional softmax. Strict upper bounds prune both Philox and ``ex2``/inverse-CDF work
-    on >99% of subtiles with zero approximation error.
+    on >99% of subtiles with zero distributional approximation error.
+
+    Notes:
+        - Exact in distribution, **not** RNG-stream-compatible with ``VocabShardedSampler``
+          (``_gumbel_scores``), ``GroupShardedVerify`` (``_row_uniform``), or stock
+          ``_sample_from_logits``: a fallback draws a different token for the same
+          ``(seed, offset)``, which is intended for unseeded rows.
+        - Emits log2-unit block scores packed into 64-bit ordered keys. Never max-combine these
+          keys with natural-log per-entry ``_gumbel_scores`` keys or across shards with different
+          block widths.
     """
     half: cutlass.Constexpr = width // 2
     blk_log2: cutlass.Constexpr = math.log2(width) + 0.01
@@ -1368,7 +1377,13 @@ def bf16_head_gumbel_keys(
     valid_n: Optional[int] = None,
     vocab_offset: int = 0,
 ) -> torch.Tensor:
-    """Fold exact Block-32/64 Gumbel-Max BF16 keys into pre-zeroed ``keys`` ``[>=M]`` ``int64``."""
+    """Fold Block-32 Gumbel-Max BF16 keys into pre-zeroed ``keys`` ``[>=M]`` ``int64``.
+
+    Exact in distribution, not stream-compatible with ``VocabShardedSampler`` (``_gumbel_scores``),
+    ``GroupShardedVerify`` (``_row_uniform``), or stock ``_sample_from_logits``. Keys store
+    log2-unit Block-32 scores and must never be max-combined with natural-log per-entry
+    ``_gumbel_scores`` keys from a fallback rank.
+    """
     import cuda.bindings.driver as cuda
 
     x = _ensure_bf16_aligned(x)
@@ -1418,7 +1433,12 @@ def bf16_head_gumbel(
     vocab_offset: int = 0,
     keys: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Sample exact ``int64`` tokens from ``softmax(bf16(x @ weight[:valid_n].T) / T)``."""
+    """Sample ``int64`` tokens from ``softmax(bf16(x @ weight[:valid_n].T) / T)`` via Block-32 Gumbel-Max.
+
+    Exact in distribution, not stream-compatible with ``VocabShardedSampler`` (``_gumbel_scores``),
+    ``GroupShardedVerify`` (``_row_uniform``), or stock ``_sample_from_logits``; a fallback step
+    draws a different token for the same ``(seed, offset)`` (intended for unseeded rows).
+    """
     rows = x.shape[0]
     key_buf = _key_scratch(rows, x.device) if keys is None else keys
     _validate_keys_buf(key_buf, rows, x.device)
@@ -1590,7 +1610,14 @@ def mxfp8_head_gumbel_keys(
     valid_n: Optional[int] = None,
     vocab_offset: int = 0,
 ) -> torch.Tensor:
-    """Fold exact Block-32/64 Gumbel-Max MXFP8 keys into pre-zeroed ``keys`` ``[>=M]`` ``int64``."""
+    """Fold Block-32/64 Gumbel-Max MXFP8 keys into pre-zeroed ``keys`` ``[>=M]`` ``int64``.
+
+    Exact in distribution, not stream-compatible with ``VocabShardedSampler`` (``_gumbel_scores``),
+    ``GroupShardedVerify`` (``_row_uniform``), or stock ``_sample_from_logits``. Block width is 64
+    when ``valid_n % 64 == 0`` and 32 otherwise. Keys store log2-unit block scores and must never
+    be max-combined with natural-log per-entry ``_gumbel_scores`` keys (e.g. from a fallback rank)
+    or across shards using different block widths.
+    """
     import cuda.bindings.driver as cuda
 
     rows, k = act.shape
@@ -1646,7 +1673,13 @@ def mxfp8_head_gumbel(
     vocab_offset: int = 0,
     keys: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Sample exact ``int64`` tokens from an MXFP8 LM head via Block-32/64 Gumbel-Max."""
+    """Sample ``int64`` tokens from an MXFP8 LM head via Block-32/64 Gumbel-Max.
+
+    Exact in distribution, not stream-compatible with ``VocabShardedSampler`` (``_gumbel_scores``),
+    ``GroupShardedVerify`` (``_row_uniform``), or stock ``_sample_from_logits``; block width is 64
+    when ``valid_n % 64 == 0`` and 32 otherwise, so a fallback step or different shard width draws
+    a different token for the same ``(seed, offset)`` (intended for unseeded rows).
+    """
     rows = act.shape[0]
     key_buf = _key_scratch(rows, act.device) if keys is None else keys
     _validate_keys_buf(key_buf, rows, act.device)

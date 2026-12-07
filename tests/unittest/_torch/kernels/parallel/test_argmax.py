@@ -938,16 +938,17 @@ def test_blockscaled_gemm_gumbel_unbiased_sampling():
     getSMVersion() not in (100, 103),
     reason="Blackwell fused head launchers require SM100/SM103",
 )
-@pytest.mark.parametrize("backend", ["bf16", "mxfp8"])
+@pytest.mark.parametrize("backend", ["bf16", "mxfp8_b64", "mxfp8_b32"])
 @pytest.mark.parametrize("temperature", [0.5, 1.0])
 def test_fused_head_launchers_gumbel_unbiased_and_multi_bucket(backend, temperature):
-    """Cover bf16_head_gumbel (Block-32) and mxfp8_head_gumbel (Block-32/64) unbiasedness
+    """Cover bf16_head_gumbel (Block-32) and mxfp8_head_gumbel (Block-64 and Block-32) unbiasedness
     at T in {0.5, 1.0}, plus exact greedy launchers across 1-CTA / 2-CTA / mslots>0 buckets."""
     from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 
     if not IS_CUTLASS_DSL_AVAILABLE:
         pytest.skip("CuTe DSL unavailable")
     from tensorrt_llm._torch.kernels.blackwell.argmax_epilogue import (
+        _select_mxfp8_spec,
         bf16_head_argmax,
         bf16_head_gumbel,
         mxfp8_head_argmax,
@@ -955,7 +956,13 @@ def test_fused_head_launchers_gumbel_unbiased_and_multi_bucket(backend, temperat
     )
 
     device = torch.device("cuda")
-    m, valid_n, k = 4096, 192, 128
+    # valid_n=224 (224 % 64 == 32 != 0) forces MXFP8 Block-32 (wide64=False); 192 picks Block-64.
+    valid_n = 224 if backend == "mxfp8_b32" else 192
+    if backend == "mxfp8_b32":
+        assert _select_mxfp8_spec(4096, valid_n, gumbel=True)[3] is False
+    elif backend == "mxfp8_b64":
+        assert _select_mxfp8_spec(4096, valid_n, gumbel=True)[3] is True
+    m, k = 4096, 128
     vocab_offset = 16160
     base_logits = torch.full((valid_n,), -8.0, dtype=torch.float32, device=device)
     active_cols = torch.linspace(0, valid_n - 1, 24, device=device).long()
@@ -1022,7 +1029,7 @@ def test_fused_head_launchers_gumbel_unbiased_and_multi_bucket(backend, temperat
     assert chi2_per_dof < 2.4, f"{backend} T={temperature} biased: chi2/dof={chi2_per_dof:.3f}"
 
     # Exercise 1-CTA (24), 2-CTA mslots=0 (200), and 2-CTA mslots>0 (520) greedy launcher buckets.
-    if temperature == 1.0:
+    if temperature == 1.0 and backend in ("bf16", "mxfp8_b64"):
         n_b = 512
         for rows_b in (24, 200, 520):
             row_groups = torch.arange(rows_b, device=device) % 16
@@ -1047,6 +1054,254 @@ def test_fused_head_launchers_gumbel_unbiased_and_multi_bucket(backend, temperat
                 sfa_b, sfb_b, _, _, _ = _make_mxfp8_unit_scales(rows_b, n_b, k, device)
                 got = mxfp8_head_argmax(ab, sfa_b, bb, sfb_b, valid_n=n_b)
             assert torch.equal(got, want)
+
+
+def _philox4x32_10_ref(c0: int, c1: int, c2: int, k0: int, k1: int) -> tuple[int, int]:
+    """Exact Python reference matching `_philox4x32_10_pair` in `argmax_epilogue.py`."""
+    m32 = 0xFFFFFFFF
+    pc0, pc1, pc2, pc3 = c0 & m32, c1 & m32, c2 & m32, 0
+    pk0, pk1 = k0 & m32, k1 & m32
+    for r in range(10):
+        p0 = 0xD2511F53 * pc0
+        p1 = 0xCD9E8D57 * pc2
+        ph0, pl0 = (p0 >> 32) & m32, p0 & m32
+        ph1, pl1 = (p1 >> 32) & m32, p1 & m32
+        pc0, pc1, pc2, pc3 = (ph1 ^ pc1 ^ pk0) & m32, pl1, (ph0 ^ pc3 ^ pk1) & m32, pl0
+        if r < 9:
+            pk0 = (pk0 + 0x9E3779B9) & m32
+            pk1 = (pk1 + 0xBB67AE85) & m32
+    return pc0, pc1
+
+
+@pytest.mark.skipif(
+    getSMVersion() not in (100, 103),
+    reason="Blackwell fused head launchers require SM100/SM103",
+)
+def test_gumbel_deterministic_reference_bucket_and_shard_invariance():
+    """Pin deterministic Block-32/64 Gumbel-Max properties that chi-square alone cannot catch:
+    (1) token-for-token agreement with an FP64 Philox4x32-10 host reference on clear-margin rows
+        for BF16 Block-32, MXFP8 Block-32, and MXFP8 Block-64;
+    (2) exact bucket invariance across 1-CTA (24), 2-CTA mslots=0 (200), and 2-CTA mslots>0 (520)
+        on a 129,280-column vocabulary (many-CTA Gumbel reduction);
+    (3) exact shard invariance when combining `*_gumbel_keys` over disjoint shards into one buffer.
+    """
+    import math
+
+    from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+
+    if not IS_CUTLASS_DSL_AVAILABLE:
+        pytest.skip("CuTe DSL unavailable")
+    from tensorrt_llm._torch.kernels.blackwell.argmax_epilogue import (
+        LOG2_E,
+        argmax_tokens_from_keys,
+        bf16_head_gumbel,
+        bf16_head_gumbel_keys,
+        mxfp8_head_gumbel,
+        mxfp8_head_gumbel_keys,
+    )
+
+    device = torch.device("cuda")
+    k = 128
+
+    def _fp64_reference(
+        logits_row: list[float],
+        block_w: int,
+        vocab_offset: int,
+        temperature: float,
+        seeds_list: list[int],
+        offsets_list: list[int],
+    ) -> list[int | None]:
+        n_cols = len(logits_row)
+        inv_t_log2 = LOG2_E / temperature
+        expected: list[int | None] = []
+        for seed, off in zip(seeds_list, offsets_list):
+            s_lo, s_hi = seed & 0xFFFFFFFF, (seed >> 32) & 0xFFFFFFFF
+            o_lo, o_hi = off & 0xFFFFFFFF, (off >> 32) & 0xFFFFFFFF
+            scored: list[tuple[float, int, int, int]] = []
+            for b0 in range(0, n_cols, block_w):
+                b1 = min(b0 + block_w, n_cols)
+                r0, r1 = _philox4x32_10_ref(b0 + vocab_offset, o_lo, o_hi, s_lo, s_hi)
+                u0 = (r0 + 0.5) * (2.0**-32)
+                g_b = -math.log2(-math.log2(1.0 - u0))
+                blk_vals = logits_row[b0:b1]
+                max_z = max(blk_vals)
+                m_b = max_z * inv_t_log2
+                ws = [2.0 ** (z * inv_t_log2 - m_b) for z in blk_vals]
+                s_b = m_b + math.log2(sum(ws)) + g_b
+                scored.append((s_b, b0, b1, r1))
+            scored.sort(key=lambda item: item[0], reverse=True)
+            if len(scored) >= 2 and (scored[0][0] - scored[1][0]) < 0.05:
+                expected.append(None)
+                continue
+            _, b0, b1, r1 = scored[0]
+            blk_vals = logits_row[b0:b1]
+            max_z = max(blk_vals)
+            m_b = max_z * inv_t_log2
+            ws = [2.0 ** (z * inv_t_log2 - m_b) for z in blk_vals]
+            z_sum = sum(ws)
+            target = min((r1 + 0.5) * (2.0**-32), 1.0 - 2.0**-24) * z_sum
+            cum = 0.0
+            picked = b1 - 1
+            ambiguous = False
+            for j, w in enumerate(ws):
+                cum += w
+                if abs(cum - target) < 1e-4 * z_sum:
+                    ambiguous = True
+                    break
+                if cum > target:
+                    picked = b0 + j
+                    break
+            expected.append(None if ambiguous else vocab_offset + picked)
+        return expected
+
+    # 1. Token-for-token check against FP64 Philox reference (BF16 B32, MXFP8 B32, MXFP8 B64).
+    m_ref = 128
+    vocab_off = 16160
+    temp_val = 0.75
+    temps = torch.full((m_ref,), temp_val, dtype=torch.float32, device=device)
+    seeds = torch.full((m_ref,), 0x123456789ABCDEF, dtype=torch.int64, device=device)
+    offsets = torch.arange(m_ref, dtype=torch.int64, device=device) + ((1 << 32) - 40)
+    seeds_list = seeds.tolist()
+    offsets_list = offsets.tolist()
+
+    for mode, valid_n, block_w in [
+        ("bf16", 224, 32),
+        ("mxfp8_b32", 224, 32),
+        ("mxfp8_b64", 192, 64),
+    ]:
+        base_logits = torch.full((valid_n,), -6.0, dtype=torch.float32, device=device)
+        for idx in range(0, valid_n, 11):
+            base_logits[idx] = -1.5 + 0.2 * (idx % 13)
+        if mode == "bf16":
+            x_b = torch.zeros((m_ref, k), dtype=torch.bfloat16, device=device)
+            w_b = torch.zeros((valid_n, k), dtype=torch.bfloat16, device=device)
+            x_b[:, 0] = 1.0
+            w_b[:, 0] = base_logits.to(torch.bfloat16)
+            exact_row = w_b[:, 0].float().tolist()
+            got = bf16_head_gumbel(
+                x_b, w_b, temps, seeds, offsets, valid_n=valid_n, vocab_offset=vocab_off
+            ).tolist()
+        else:
+            a_fp8 = torch.zeros((m_ref, k), dtype=torch.float8_e4m3fn, device=device)
+            b_fp8 = torch.zeros((valid_n, k), dtype=torch.float8_e4m3fn, device=device)
+            a_fp8[:, :4] = torch.ones((m_ref, 4), dtype=torch.float32, device=device).to(
+                torch.float8_e4m3fn
+            )
+            b_fp8[:, :4] = (base_logits[:, None] / 4.0).expand(valid_n, 4).to(torch.float8_e4m3fn)
+            exact_row = (
+                (a_fp8[0:1].float() @ b_fp8.float().T)
+                .to(torch.bfloat16)
+                .float()
+                .squeeze(0)
+                .tolist()
+            )
+            sfa, sfb, _, _, _ = _make_mxfp8_unit_scales(m_ref, valid_n, k, device)
+            got = mxfp8_head_gumbel(
+                a_fp8,
+                sfa,
+                b_fp8,
+                sfb,
+                temps,
+                seeds,
+                offsets,
+                valid_n=valid_n,
+                vocab_offset=vocab_off,
+            ).tolist()
+        ref = _fp64_reference(exact_row, block_w, vocab_off, temp_val, seeds_list, offsets_list)
+        checked = [(g, r) for g, r in zip(got, ref) if r is not None]
+        assert len(checked) >= int(0.8 * m_ref)
+        mismatches = [(g, r) for g, r in checked if g != r]
+        assert not mismatches, f"{mode} mismatches against FP64 Philox ref: {mismatches[:5]}"
+
+    # 2. Bucket invariance across 1-CTA (24), 2-CTA mslots=0 (200), 2-CTA mslots>0 (520) at N=129280.
+    n_large = 129280
+    w_bf16_lg = torch.zeros((n_large, k), dtype=torch.bfloat16, device=device)
+    hot_cols = torch.arange(7, n_large, 4096, device=device)
+    for idx, col in enumerate(hot_cols.tolist()):
+        w_bf16_lg[col, idx % 16] = 2.0 + 0.25 * (idx % 5)
+    x_bf16_520 = torch.zeros((520, k), dtype=torch.bfloat16, device=device)
+    for r in range(520):
+        x_bf16_520[r, r % 16] = 1.0
+        x_bf16_520[r, (r + 3) % 16] = 0.5
+    temps_520 = torch.full((520,), 1.0, dtype=torch.float32, device=device)
+    seeds_520 = torch.full((520,), 99887766, dtype=torch.int64, device=device)
+    offsets_520 = torch.arange(520, dtype=torch.int64, device=device) + 500
+
+    bf_24 = bf16_head_gumbel(
+        x_bf16_520[:24], w_bf16_lg, temps_520[:24], seeds_520[:24], offsets_520[:24]
+    )
+    bf_200 = bf16_head_gumbel(
+        x_bf16_520[:200], w_bf16_lg, temps_520[:200], seeds_520[:200], offsets_520[:200]
+    )
+    bf_520 = bf16_head_gumbel(x_bf16_520, w_bf16_lg, temps_520, seeds_520, offsets_520)
+    assert torch.equal(bf_24, bf_200[:24]) and torch.equal(bf_200, bf_520[:200])
+
+    a_fp8_520 = x_bf16_520.to(torch.float8_e4m3fn)
+    b_fp8_lg = w_bf16_lg.to(torch.float8_e4m3fn)
+    _, sfb_lg, _, _, _ = _make_mxfp8_unit_scales(520, n_large, k, device)
+    sfa_24, _, _, _, _ = _make_mxfp8_unit_scales(24, n_large, k, device)
+    sfa_200, _, _, _, _ = _make_mxfp8_unit_scales(200, n_large, k, device)
+    sfa_520, _, _, _, _ = _make_mxfp8_unit_scales(520, n_large, k, device)
+    fp8_24 = mxfp8_head_gumbel(
+        a_fp8_520[:24], sfa_24, b_fp8_lg, sfb_lg, temps_520[:24], seeds_520[:24], offsets_520[:24]
+    )
+    fp8_200 = mxfp8_head_gumbel(
+        a_fp8_520[:200],
+        sfa_200,
+        b_fp8_lg,
+        sfb_lg,
+        temps_520[:200],
+        seeds_520[:200],
+        offsets_520[:200],
+    )
+    fp8_520 = mxfp8_head_gumbel(
+        a_fp8_520, sfa_520, b_fp8_lg, sfb_lg, temps_520, seeds_520, offsets_520
+    )
+    assert torch.equal(fp8_24, fp8_200[:24]) and torch.equal(fp8_200, fp8_520[:200])
+
+    # 3. Shard invariance: splitting weights across shards into one key buffer matches full launch.
+    m_sh = 64
+    temps_sh = torch.full((m_sh,), 0.9, dtype=torch.float32, device=device)
+    seeds_sh = torch.full((m_sh,), 77665544, dtype=torch.int64, device=device)
+    offsets_sh = torch.arange(m_sh, dtype=torch.int64, device=device) + 321
+
+    # BF16 Block-32 (256 = 128 + 128)
+    x_sh = torch.randn((m_sh, k), dtype=torch.bfloat16, device=device) * 0.25
+    w_sh_256 = torch.randn((256, k), dtype=torch.bfloat16, device=device) * 0.25
+    full_bf16 = bf16_head_gumbel(x_sh, w_sh_256, temps_sh, seeds_sh, offsets_sh)
+    keys_sh = torch.zeros((m_sh,), dtype=torch.int64, device=device)
+    bf16_head_gumbel_keys(
+        x_sh, w_sh_256[:128].contiguous(), temps_sh, seeds_sh, offsets_sh, keys_sh, vocab_offset=0
+    )
+    bf16_head_gumbel_keys(
+        x_sh, w_sh_256[128:].contiguous(), temps_sh, seeds_sh, offsets_sh, keys_sh, vocab_offset=128
+    )
+    assert torch.equal(argmax_tokens_from_keys(keys_sh), full_bf16)
+
+    # MXFP8 Block-64 (256 = 128 + 128) and Block-32 (288 = 96 + 96 + 96, all % 64 == 32)
+    a_sh_fp8 = x_sh.to(torch.float8_e4m3fn)
+    for total_n, shard_n in [(256, 128), (288, 96)]:
+        b_sh_fp8 = (torch.randn((total_n, k), dtype=torch.bfloat16, device=device) * 0.25).to(
+            torch.float8_e4m3fn
+        )
+        sfa_sh, sfb_full, _, _, _ = _make_mxfp8_unit_scales(m_sh, total_n, k, device)
+        _, sfb_part, _, _, _ = _make_mxfp8_unit_scales(m_sh, shard_n, k, device)
+        full_fp8 = mxfp8_head_gumbel(
+            a_sh_fp8, sfa_sh, b_sh_fp8, sfb_full, temps_sh, seeds_sh, offsets_sh
+        )
+        for off_n in range(0, total_n, shard_n):
+            mxfp8_head_gumbel_keys(
+                a_sh_fp8,
+                sfa_sh,
+                b_sh_fp8[off_n : off_n + shard_n].contiguous(),
+                sfb_part,
+                temps_sh,
+                seeds_sh,
+                offsets_sh,
+                keys_sh,
+                vocab_offset=off_n,
+            )
+        assert torch.equal(argmax_tokens_from_keys(keys_sh), full_fp8)
 
 
 # ============================================================================
