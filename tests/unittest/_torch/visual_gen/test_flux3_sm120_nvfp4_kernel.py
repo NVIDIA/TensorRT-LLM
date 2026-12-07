@@ -180,6 +180,25 @@ def test_flux3_sm120_qkv_rejects_widths_that_are_not_three_planes():
         flux3_sm120_nvfp4.run("qkv", activation, weight, activation_scale, weight_scale)
 
 
+@requires_sm120
+def test_flux3_sm120_rejects_a_strided_weight():
+    """Every second row of a weight has the right shape and scale count, but not its layout."""
+    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.sm120 import flux3_sm120_nvfp4
+
+    rows, columns, reduction = 128, 128, 256
+    activation = torch.zeros((rows, reduction // 2), device="cuda", dtype=torch.uint8)
+    weight = torch.zeros((2 * columns, reduction // 2), device="cuda", dtype=torch.uint8)[::2]
+    activation_scale = torch.zeros(
+        nvfp4_scale_bytes(rows, reduction), device="cuda", dtype=torch.uint8
+    )
+    weight_scale = torch.zeros(
+        nvfp4_scale_bytes(columns, reduction), device="cuda", dtype=torch.uint8
+    )
+    alpha = torch.ones(1, device="cuda")
+    with pytest.raises(ValueError, match="contiguous"):
+        flux3_sm120_nvfp4.run("linear", activation, weight, activation_scale, weight_scale, alpha)
+
+
 @pytest.mark.cpu_only
 def test_packed_reference_rounds_ties_to_even():
     """Midpoints between E2M1 levels take the even code, as cvt.rn does; past 6 saturates."""

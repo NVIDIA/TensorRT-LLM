@@ -165,6 +165,9 @@ def run(
             "FLUX 3 NVFP4 GEMM needs N and K to be multiples of 128, "
             f"got (M, N, K)={(rows, columns, reduction)}"
         )
+    # The kernel reads these through raw pointers with row-major layouts.
+    if not all(t.is_contiguous() for t in (activation, weight, activation_scale, weight_scale)):
+        raise ValueError("FLUX 3 NVFP4 GEMM needs contiguous activation, weight and scales")
     padded_rows = ((rows + 127) // 128) * 128
     if padded_rows != rows:
         activation = F.pad(activation, (0, 0, 0, padded_rows - rows))
