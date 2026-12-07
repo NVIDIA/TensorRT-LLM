@@ -179,8 +179,8 @@ def autotune_context(
 
 def _autotune_cache(device: torch.device) -> Path:
     root = os.environ.get("TRTLLM_FLUX3_PRIMS_TS_CACHE_DIR", "~/.cache/tensorrt_llm/flux3_prims_ts")
+    # Not created here: loading checks the file exists and FlashInfer makes the folder on save.
     folder = Path(root).expanduser() / torch.cuda.get_device_name(device).replace(" ", "_")
-    folder.mkdir(parents=True, exist_ok=True)
     return folder / f"gemm-{_gemm_source_digest()}.json"
 
 
