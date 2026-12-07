@@ -712,7 +712,7 @@ def test_dp_draft_gqa_g1_switch(monkeypatch, env, dp_size, expected):
     "rows, draft, expected",
     [
         (37, False, {}),  # clusters of 4: the op's own placement
-        (38, False, dict(cluster=4)),  # pairs of CTAs, short rows alone
+        (38, False, dict(solo_blocks=8192, pairs=0)),  # pairs of CTAs, short rows alone
         (76, False, dict(solo_blocks=8192, pairs=0)),
         (77, False, dict(solo_blocks=8192, pairs=74)),  # past one wave: the row map
         (104, False, dict(solo_blocks=8192, pairs=74)),
