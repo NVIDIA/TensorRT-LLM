@@ -683,6 +683,9 @@ def test_mistral_large4_ue8m0_packing_matches_reference():
     )
     packed = v2_mistral_large4_moe._pack_ue8m0(exponents)
     assert packed.shape == (256, 2) and packed.dtype == torch.int32
+    # The operand is MN-major: contiguous along N, column stride N (DeepGEMM's
+    # `check_sf_layout` asserts `sf.stride(-2) == 1`).
+    assert packed.stride() == (1, 256)
     for row in range(256):
         for col in range(2):
             word = int(packed[row, col])
@@ -719,8 +722,10 @@ def test_mistral_large4_weight_shapes_and_scalars(monkeypatch):
     )
     assert shared["mlp_gu"].shape == (256, 256) and shared["mlp_gu"].dtype == torch.float8_e4m3fn
     assert shared["mlp_gu_s"].shape == (256, 1) and shared["mlp_gu_s"].dtype == torch.int32
+    assert shared["mlp_gu_s"].stride() == (1, 256)  # MN-major packed UE8M0 operand
     assert shared["mlp_dn"].shape == (256, 128) and shared["mlp_dn"].dtype == torch.float8_e4m3fn
     assert shared["mlp_dn_s"].shape == (256, 1) and shared["mlp_dn_s"].dtype == torch.int32
+    assert shared["mlp_dn_s"].stride() == (1, 256)  # MN-major packed UE8M0 operand
 
     scalars = v2_mistral_large4_moe.build_moe_scalars(
         geometry=geometry, local_num_experts=2, seed=4, device="cpu"

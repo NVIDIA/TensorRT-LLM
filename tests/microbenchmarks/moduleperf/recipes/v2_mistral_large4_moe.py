@@ -242,30 +242,42 @@ def weight_provenance() -> dict[str, Any]:
         "routed_codes": "uniform uint8 (two E2M1 per byte)",
         "routed_block_scales": "power-of-two E4M3 bytes, 128x4 swizzled",
         "shared_codes": "randn cast to float8_e4m3fn",
-        "shared_block_scales": "power-of-two UE8M0 exponents packed int32 [N, ceil(K/512)]",
+        "shared_block_scales": "power-of-two UE8M0 exponents packed MN-major int32 [N, ceil(K/512)]",
         "router_weight": "bf16 randn * 0.015 (replicated)",
         "projection_scalars": {k: list(v) for k, v in PROJECTION_SCALARS.items()},
     }
 
 
 def _pack_ue8m0(block_exponents: Any) -> Any:
-    """Pack ``[N/128, K/128]`` UE8M0 biased exponents into ``[N, ceil(K/512)]`` int32.
+    """Pack ``[N/128, K/128]`` UE8M0 exponents into the MN-major ``[N, ceil(K/512)]`` operand.
 
-    Each int32 column holds the exponent bytes of four consecutive 128-wide K blocks (byte
-    ``j`` = block ``4c + j``), and each block's exponent is repeated over the 128 rows of its
-    row block — the MN-major operand ``fp8_prequantized_swap_ab_gemm`` reads
-    (``fp8_prequantized_swap_ab_gemm.py:101-116``).
+    Each 128-row block repeats its exponent over its 128 rows; four consecutive 128-wide
+    K-block bytes pack little-endian into one int32 (byte ``j`` of column ``c`` is block
+    ``4c + j``), with the bytes past the last block zero. The result is MN-major with strides
+    ``(1, N)`` — the exact layout ``weight_table._deepgemm_sf`` installs through
+    ``transform_sf_into_required_layout(recipe=(1, 128, 128))``
+    (``get_col_major_tma_aligned_packed_tensor`` in ``fp8_utils.py``), whose operand the
+    GEMM takes directly (the model stores the dense ``[ceil(K/512), N]`` behind the parameter
+    and hands it ``.t()``). A row-major scale here fails DeepGEMM's ``check_sf_layout``
+    assertion ``sf.stride(-2) == 1`` on GPU, so the row-major ``[N, words]`` pack is
+    re-strided into the dense ``[words, N]`` storage and transposed back to ``[N, words]``.
     """
     import torch
 
     n_blk, k_blk = block_exponents.shape
-    exponents = block_exponents.repeat_interleave(128, dim=0)  # [N, K/128]
-    n = exponents.shape[0]
+    n = n_blk * 128
     words = -(-k_blk // 4)
+    exponents = block_exponents.repeat_interleave(128, dim=0)  # [N, K/128]
     padded = torch.zeros((n, words * 4), dtype=torch.int32, device=exponents.device)
     padded[:, :k_blk] = exponents
     shifts = torch.tensor([0, 8, 16, 24], dtype=torch.int32, device=exponents.device)
-    return (padded.reshape(n, words, 4) << shifts).sum(dim=-1).to(torch.int32).contiguous()
+    row_major = (padded.reshape(n, words, 4) << shifts).sum(dim=-1).to(torch.int32)
+    # MN-major: materialize the dense [words, N] storage and transpose it, exactly as
+    # ``get_col_major_tma_aligned_packed_tensor`` does. (``.contiguous()`` would collapse
+    # the size-1 column stride when ``words == 1``.)
+    dense = torch.empty((words, n), dtype=torch.int32, device=exponents.device)
+    dense[:, :] = row_major.t()
+    return dense.t()
 
 
 def _random_ue8m0_block_scales(n_blk: int, k_blk: int, gen: Any, device: Any) -> Any:
@@ -356,9 +368,10 @@ def build_shared_expert(
     """This rank's shared-expert FP8_PB_WO slice in ``fp8_prequantized_swap_ab_gemm``'s layout.
 
     ``mlp_gu`` is the stacked ``[gate ; up]`` e4m3 ``[2*I, H]`` and ``mlp_dn`` the e4m3
-    ``[H, I]``; each scale is the packed UE8M0 int32 ``[N, ceil(K/512)]`` operand with
-    power-of-two 128x128 block scales. The slice offset ``tp_rank * I`` is only used for the
-    seed (synthetic weights are iid, so every slice draws the same distribution).
+    ``[H, I]``; each scale is the MN-major packed UE8M0 int32 ``[N, ceil(K/512)]`` operand
+    (strides ``(1, N)``) with power-of-two 128x128 block scales. The slice offset
+    ``tp_rank * I`` is only used for the seed (synthetic weights are iid, so every slice
+    draws the same distribution).
     """
     import torch
 
