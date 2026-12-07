@@ -178,6 +178,7 @@ def test_full_request_encoder_accepts_preprocessed_refs_without_output_lengths(
         disable_mm_encoder=False,
         multimodal_config=None,
         return_perf_metrics=False,
+        kv_cache_config=SimpleNamespace(enable_block_reuse=False),
     )
     llm._executor = Mock()
     llm._executor.is_shutdown.return_value = False
