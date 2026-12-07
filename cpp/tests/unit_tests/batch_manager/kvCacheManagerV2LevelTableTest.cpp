@@ -1564,10 +1564,6 @@ TEST(KvCacheManagerV2MethodTest, ColdPageWithoutRequantizationNeverDecodes)
 
 TEST(KvCacheManagerV2LevelTableTest, NonReadInPlaceLayerGroupPreservesCompressibleHotBudget)
 {
-    if (!hasCudaDevice())
-    {
-        GTEST_SKIP() << "no CUDA device";
-    }
     // Hybrid model (e.g. Gemma-4 SWA+Full or Kimi Mamba+Attn): layer group 0 (large non-read-in-place SWA/SSM)
     // exceeds the initial hotQuota, while layer group 1 (full-attention read in gpu.lo) shares the GPU budget.
     // StorageManager must reserve group 0 in gpu.hi AND split only the remaining compressible budget between
@@ -1595,14 +1591,13 @@ TEST(KvCacheManagerV2LevelTableTest, NonReadInPlaceLayerGroupPreservesCompressib
             config.cacheTiers[3] = HostCacheTierConfig{128ULL << 20};
             config.levelSkippedLayerGroups = {{}, {0}, {1}, {0}};
         });
-    auto const hotStats = f.storage->getStorageStatistics(CacheLevel{0});
-    auto const loStats = f.storage->getStorageStatistics(CacheLevel{1});
     auto const hotPg0 = f.storage->getPoolGroupIndex(CacheLevel{0}, LifeCycleId{0});
     auto const hotPg1 = f.storage->getPoolGroupIndex(CacheLevel{0}, LifeCycleId{1});
     auto const loPg1 = f.storage->getPoolGroupIndex(CacheLevel{1}, LifeCycleId{1});
-    EXPECT_GT(hotStats[hotPg0].total.value(), 1);
-    EXPECT_GT(hotStats[hotPg1].total.value(), 2) << "compressible group 1 was starved in gpu.hi";
-    EXPECT_GT(loStats[loPg1].total.value(), 2) << "compressible group 1 got no usable gpu.lo pool";
+    EXPECT_GT(f.storage->getStatistics(CacheLevel{0}, hotPg0).total, 1);
+    EXPECT_GT(f.storage->getStatistics(CacheLevel{0}, hotPg1).total, 2) << "compressible group 1 was starved in gpu.hi";
+    EXPECT_GT(f.storage->getStatistics(CacheLevel{1}, loPg1).total, 2)
+        << "compressible group 1 got no usable gpu.lo pool";
 }
 
 } // namespace
