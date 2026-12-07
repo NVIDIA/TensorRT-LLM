@@ -10,6 +10,7 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import QsaRuntimePolicy
+from tensorrt_llm._utils import prefer_pinned
 
 from .constants import QSA_KEY_ROLE_INDEX
 from .kernels import (
@@ -517,7 +518,7 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
                         _bufs = getattr(self, "_qsa_chg_host_bufs", None)
                         if _bufs is None:
                             _bufs = [
-                                torch.empty((512,), dtype=torch.int32, pin_memory=True)
+                                torch.empty((512,), dtype=torch.int32, pin_memory=prefer_pinned())
                                 for _ in range(2)
                             ]
                             self._qsa_chg_host_bufs = _bufs
