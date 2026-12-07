@@ -12,6 +12,7 @@ import hashlib
 import importlib
 import inspect
 import logging
+import math
 import multiprocessing
 import multiprocessing.context
 import multiprocessing.process
@@ -19,9 +20,10 @@ import multiprocessing.queues
 import os
 import queue
 import sys
+import threading
 import time
 import traceback
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, Protocol, TypeVar, cast
 
 from .postproc_dispatch import PostprocResultView, postprocess_step, run_hook
@@ -30,6 +32,13 @@ if TYPE_CHECKING:
     from tensorrt_llm.executor.postprocessor_hook import PostProcessorHook
     from tensorrt_llm.serve.detokenize import IncrementalDetokenizer, StopMatch
     from tensorrt_llm.tokenizer import TransformersTokenizer
+
+    _DetachedPoolResources = tuple[
+        list[multiprocessing.process.BaseProcess],
+        list[multiprocessing.queues.Queue["PostprocWorkItem | None"]],
+        multiprocessing.queues.Queue["PostprocResult"] | None,
+        multiprocessing.queues.Queue["PostprocResult"] | None,
+    ]
 
 _T = TypeVar("_T")
 
@@ -377,19 +386,22 @@ class PPUsage:
 
 @dataclasses.dataclass(frozen=True)
 class PPPromptInfo:
-    """Prompt token logprobs (and optional expanded prompt length) sent before generated tokens."""
+    """Prompt token logprobs (and optional expanded prompt length / cached tokens) sent before generated tokens."""
 
     token_logprobs: tuple[PPTokenLogprob, ...] = ()
     num_prompt_tokens: int | None = None
+    cached_tokens: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)
 class PPTokenDelta:
-    """Incremental generated tokens (and optional logprobs) for one output sequence."""
+    """Incremental generated tokens (and optional logprobs / metrics) for one output sequence."""
 
     output_index: int
     token_ids: tuple[int, ...]
     logprobs: tuple[PPTokenLogprob, ...] | None = None
+    cached_tokens: int | None = None
+    avg_decoded_tokens_per_iter: float | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -405,6 +417,7 @@ class PPOutputFinished:
     stop_trimmed: bool = False
     usage: PPUsage | None = None
     spec_dec_counters: dict[str, object] | None = None
+    avg_decoded_tokens_per_iter: float | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -560,9 +573,9 @@ class StepJoiner:
         if self._held_starts is None:
             return False
         for output, (text, token_ids, logprobs) in zip(self.assembler.outputs, self._held_starts):
-            output._last_text_len = text
-            output._last_token_ids_len = token_ids
-            output._last_logprobs_len = logprobs
+            output._last_text_len = min(text, len(output.text))
+            output._last_token_ids_len = min(token_ids, len(output.token_ids))
+            output._last_logprobs_len = min(logprobs, len(output.logprobs))
         self._held_starts = None
         self._held_events = 0
         return True
@@ -625,6 +638,7 @@ class _WorkerResponseAssembler:
         ]
         self._held: list[tuple[list[int], list[object]]] = [([], []) for _ in range(num_outputs)]
         self.cached_tokens = 0
+        self.avg_decoded_tokens_per_iter: float | None = None
         self.prompt_tokens: int | None = None
         self._usage_seen = False
         self._engine_stop = bool(engine_stop_texts)
@@ -682,18 +696,31 @@ class _WorkerResponseAssembler:
 
     def apply(self, event: PPEngineEvent) -> bool:
         if isinstance(event, PPTokenDelta):
+            if event.cached_tokens is not None and not self._usage_seen:
+                self.cached_tokens = max(self.cached_tokens, int(event.cached_tokens))
+            if event.avg_decoded_tokens_per_iter is not None and not math.isnan(
+                event.avg_decoded_tokens_per_iter
+            ):
+                self.avg_decoded_tokens_per_iter = float(event.avg_decoded_tokens_per_iter)
             return self._apply_tokens(event)
         if isinstance(event, (PPOutputFinished, PPPrefillReady)):
             if event.usage is not None:
                 if not self._usage_seen:
                     self._usage_seen = True
-                    self.cached_tokens = event.usage.cached_prompt_tokens or 0
+                    if event.usage.cached_prompt_tokens is not None:
+                        self.cached_tokens = int(event.usage.cached_prompt_tokens)
                 if event.usage.prompt_tokens > 0:
                     self.prompt_tokens = int(event.usage.prompt_tokens)
             if isinstance(event, PPPrefillReady):
                 return self._apply_prefill_ready(event)
+            if event.avg_decoded_tokens_per_iter is not None and not math.isnan(
+                event.avg_decoded_tokens_per_iter
+            ):
+                self.avg_decoded_tokens_per_iter = float(event.avg_decoded_tokens_per_iter)
             return self._apply_finished(event)
         if isinstance(event, PPPromptInfo):
+            if event.cached_tokens is not None and not self._usage_seen:
+                self.cached_tokens = max(self.cached_tokens, int(event.cached_tokens))
             if event.num_prompt_tokens is not None and event.num_prompt_tokens > 0:
                 self.prompt_tokens = int(event.num_prompt_tokens)
             self._apply_prompt(event)
@@ -758,8 +785,11 @@ class _WorkerResponseAssembler:
         keep = stop.token_index + 1
         if not self._include_stop:
             keep -= stop.num_stop_tokens
+        keep = max(0, keep)
         del output.token_ids[keep:]
         del output.logprobs[keep:]
+        output._last_token_ids_len = min(output._last_token_ids_len, len(output.token_ids))
+        output._last_logprobs_len = min(output._last_logprobs_len, len(output.logprobs))
         output.finish_reason = "stop"
         output.stop_reason = stop.stop_str
 
@@ -1000,7 +1030,7 @@ class _WorkerResponseAssembler:
         return True
 
     def _apply_prompt(self, event: PPPromptInfo) -> None:
-        if self._prompt_logprobs is None:
+        if self._prompt_logprobs is None or not event.token_logprobs:
             return
         entries = [self._prompt_logprob(info) for info in event.token_logprobs]
         for output in self.outputs:
@@ -1078,6 +1108,7 @@ class _RequestRecord:
         before = [output.finish_reason for output in self.assembler.outputs]
         changed = self._steps.apply(event)
         self.result.cached_tokens = self.assembler.cached_tokens
+        self.result.avg_decoded_tokens_per_iter = self.assembler.avg_decoded_tokens_per_iter
         if (
             self.args is not None
             and self.assembler.prompt_tokens is not None
@@ -1268,7 +1299,11 @@ class _ProtocolHandlerFactory:
             if isinstance(msg, PPClose):
                 rec = records.get(msg.request_id)
                 if rec is None:
-                    return None
+                    return PostprocResult(
+                        handle=item.handle,
+                        output=PPResult(msg.request_id, None, True, acked_events=0, ack_only=True),
+                        is_final=True,
+                    )
                 try:
                     pp_res = rec.on_close(msg.reason)
                 except Exception:
@@ -1278,7 +1313,11 @@ class _ProtocolHandlerFactory:
                 if msg.reason == "cancelled":
                     _notify_hook_end(rec.result.id, "cancelled")
                 if pp_res is None:
-                    return None
+                    return PostprocResult(
+                        handle=item.handle,
+                        output=PPResult(msg.request_id, None, True, acked_events=0, ack_only=True),
+                        is_final=True,
+                    )
                 return PostprocResult(handle=item.handle, output=pp_res, is_final=pp_res.is_final)
             return _default_passthrough_handler(item)
 
@@ -1366,37 +1405,58 @@ class PostprocSession:
         self._queue: asyncio.Queue[PostprocResult | None] = asyncio.Queue()
         self._closed = False
         self._failed = False
+        self._final_delivered = False
+        self._error: str | None = None
+        self._error_exc: BaseException | None = None
 
     def submit(self, payload: object) -> None:
         if self._failed:
-            raise PostprocWorkerError(f"Postproc session {self.handle!r} has already failed")
+            if self._error_exc is not None:
+                raise self._error_exc
+            raise PostprocWorkerError(
+                self._error or f"Postproc session {self.handle!r} has already failed"
+            )
         if not self._closed:
             self._pool._enqueue(PostprocWorkItem(handle=self.handle, kind="step", payload=payload))
 
     def close(self, payload: object = None) -> None:
         if not self._closed:
             self._closed = True
-            if self._failed:
+            if self._failed or self._final_delivered:
                 return
             try:
                 self._pool._enqueue(
                     PostprocWorkItem(handle=self.handle, kind="close", payload=payload)
                 )
             except PostprocWorkerError:
-                pass
+                self._pool._sessions.pop(self.handle, None)
 
     def _deliver(self, result: PostprocResult) -> None:
-        if self._failed:
+        if self._failed or self._final_delivered:
             return
+        has_error = result.error is not None or result.error_exc is not None
+        if has_error:
+            self._failed = True
+            self._closed = True
+            self._final_delivered = True
+            self._error = result.error
+            self._error_exc = result.error_exc
+        elif result.is_final:
+            self._closed = True
+            self._final_delivered = True
         self._queue.put_nowait(result)
-        if result.is_final:
+        if result.is_final or has_error:
             self._queue.put_nowait(None)
 
     def _fail(self, message: str | BaseException) -> None:
-        if self._failed:
+        if self._failed or self._final_delivered:
             return
         self._failed = True
+        self._closed = True
+        self._final_delivered = True
         if isinstance(message, BaseException):
+            self._error = str(message)
+            self._error_exc = message
             res = PostprocResult(
                 handle=self.handle,
                 is_final=True,
@@ -1404,6 +1464,8 @@ class PostprocSession:
                 error_exc=message,
             )
         else:
+            self._error = message
+            self._error_exc = None
             res = PostprocResult(handle=self.handle, is_final=True, error=message)
         self._queue.put_nowait(res)
         self._queue.put_nowait(None)
@@ -1442,10 +1504,16 @@ class _ProtocolPostprocSession:
         self._ended = False
 
     def send(self, event: PPEngineEvent) -> None:
-        if getattr(self._raw, "_failed", False):
+        if (
+            getattr(self._raw, "_failed", False)
+            or getattr(self._raw, "_closed", False)
+            or getattr(self._raw, "_final_delivered", False)
+        ):
+            # Final result or worker failure is already queued on self._raw for the drain task;
+            # drop late producer events cleanly instead of raising a spurious error ahead of it.
             self._closed = True
             self._ended = True
-            raise PostprocWorkerError(f"Postproc session {self.request_id!r} has already failed")
+            return
         if self._closed or self._ended:
             return
         if not isinstance(event, PPPromptInfo):
@@ -1470,7 +1538,7 @@ class _ProtocolPostprocSession:
         if self._closed:
             return
         self._closed = True
-        if not self._ended:
+        if not self._ended and not getattr(self._raw, "_final_delivered", False):
             self._raw.close(PPClose(self.request_id, reason))
 
     async def __aiter__(self) -> AsyncIterator[PPResult]:
@@ -1480,7 +1548,10 @@ class _ProtocolPostprocSession:
                 if isinstance(pp_res, PPResult):
                     acked = max(0, int(pp_res.acked_events))
                     self._pending = max(0, self._pending - acked)
-                    if pp_res.ack_only and not pp_res.is_final:
+                    if pp_res.ack_only:
+                        if pp_res.is_final:
+                            self._ended = True
+                            return
                         continue
                     if pp_res.is_final:
                         self._ended = True
@@ -1494,8 +1565,90 @@ class _ProtocolPostprocSession:
                     yield PPResult(self.request_id, pp_res, res.is_final)
                     if res.is_final:
                         return
-        finally:
+        except Exception:
+            if getattr(self._raw, "_failed", False) or getattr(
+                self._raw, "_final_delivered", False
+            ):
+                self._ended = True
+            raise
+        else:
             self._ended = True
+
+
+def _close_mp_queue(q: object) -> None:
+    if q is None:
+        return
+    close_fn = getattr(q, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+    cancel_fn = getattr(q, "cancel_join_thread", None)
+    if callable(cancel_fn):
+        try:
+            cancel_fn()
+        except Exception:
+            pass
+
+
+def _shutdown_detached_workers(
+    procs: list[multiprocessing.process.BaseProcess],
+    in_queues: list[multiprocessing.queues.Queue[PostprocWorkItem | None]],
+    out_queue: multiprocessing.queues.Queue[PostprocResult] | None,
+    ctrl_queue: multiprocessing.queues.Queue[PostprocResult] | None,
+    poll_lock: threading.Lock,
+) -> None:
+    """Terminate and join detached worker processes and close queues once polling is idle."""
+    for inq in in_queues:
+        try:
+            inq.put_nowait(None)
+        except Exception:
+            pass
+    join_deadline = time.monotonic() + 2.0
+    for proc in procs:
+        remaining = max(0.0, join_deadline - time.monotonic())
+        try:
+            if proc.is_alive():
+                proc.join(remaining)
+            else:
+                proc.join(0)
+        except Exception:
+            pass
+    for proc in procs:
+        try:
+            if proc.is_alive():
+                proc.terminate()
+        except Exception:
+            pass
+    term_deadline = time.monotonic() + 1.0
+    for proc in procs:
+        remaining = max(0.0, term_deadline - time.monotonic())
+        try:
+            if proc.is_alive():
+                proc.join(remaining)
+        except Exception:
+            pass
+    for proc in procs:
+        try:
+            if proc.is_alive():
+                kill = getattr(proc, "kill", None)
+                if callable(kill):
+                    kill()
+        except Exception:
+            pass
+    kill_deadline = time.monotonic() + 1.0
+    for proc in procs:
+        remaining = max(0.0, kill_deadline - time.monotonic())
+        try:
+            if proc.is_alive():
+                proc.join(remaining)
+        except Exception:
+            pass
+    with poll_lock:
+        pass
+    for q in (*in_queues, out_queue, ctrl_queue):
+        _close_mp_queue(q)
 
 
 def _reap_worker_proc(
@@ -1565,6 +1718,9 @@ class PostprocPool:
         self._respawn_window_s = 60.0
         self._sessions: dict[int | str, PostprocSession] = {}
         self._drain_task: asyncio.Task[None] | None = None
+        self._aclose_task: asyncio.Task[None] | None = None
+        self._bg_reap_tasks: set[asyncio.Task[None]] = set()
+        self._poll_lock = threading.Lock()
         self._owner_pid: int | None = None
         self._started = False
         self._closed = False
@@ -1597,7 +1753,11 @@ class PostprocPool:
             daemon=True,
             name=f"grpc-fe-postproc-{wid}",
         )
-        proc.start()
+        try:
+            proc.start()
+        except BaseException:
+            _close_mp_queue(inq)
+            raise
         return inq, proc
 
     def start(self) -> None:
@@ -1606,22 +1766,33 @@ class PostprocPool:
         if self._started or self._closed:
             return
         self._owner_pid = os.getpid()
-        self._out_queue = self._ctx.Queue()
-        self._ctrl_queue = self._ctx.Queue()
-        self._respawn_times = [[] for _ in range(self._num_workers)]
-        self._worker_ready = [False for _ in range(self._num_workers)]
-        self._worker_ever_ready = False
-        self._startup_init_failed.clear()
-        for wid in range(self._num_workers):
-            inq, proc = self._spawn_worker(wid)
-            self._in_queues.append(inq)
-            self._procs.append(proc)
-        self._started = True
         try:
-            loop = asyncio.get_running_loop()
-            self._drain_task = loop.create_task(self._drain_loop(), name="grpc-fe-postproc-drain")
-        except RuntimeError:
-            pass
+            self._out_queue = self._ctx.Queue()
+            self._ctrl_queue = self._ctx.Queue()
+            self._respawn_times = [[] for _ in range(self._num_workers)]
+            self._worker_ready = [False for _ in range(self._num_workers)]
+            self._worker_ever_ready = False
+            self._startup_init_failed.clear()
+            for wid in range(self._num_workers):
+                inq, proc = self._spawn_worker(wid)
+                self._in_queues.append(inq)
+                self._procs.append(proc)
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                self._drain_task = loop.create_task(
+                    self._drain_loop(), name="grpc-fe-postproc-drain"
+                )
+            self._started = True
+        except BaseException:
+            self._started = False
+            self._drain_task = None
+            self._respawn_times.clear()
+            self._startup_init_failed.clear()
+            self._shutdown_workers_sync()
+            raise
 
     def open_session(self, handle: int | str) -> PostprocSession:
         """Open a raw handle-sharded session on the pool."""
@@ -1735,8 +1906,8 @@ class PostprocPool:
         except Exception as exc:
             raise PostprocWorkerError(f"Postproc worker {shard} enqueue failed: {exc}") from exc
 
-    def _shutdown_workers_sync(self) -> None:
-        """Terminate and join all remaining worker processes and close pool queues."""
+    def _detach_workers(self) -> _DetachedPoolResources:
+        """Snapshot and clear worker processes and queues without blocking."""
         procs = list(self._procs)
         in_queues = list(self._in_queues)
         out_queue = self._out_queue
@@ -1746,77 +1917,86 @@ class PostprocPool:
         self._worker_ready.clear()
         self._out_queue = None
         self._ctrl_queue = None
+        return procs, in_queues, out_queue, ctrl_queue
 
-        for inq in in_queues:
-            try:
-                inq.put_nowait(None)
-            except Exception:
-                pass
-        join_deadline = time.monotonic() + 2.0
-        for proc in procs:
-            remaining = max(0.0, join_deadline - time.monotonic())
-            try:
-                if proc.is_alive():
-                    proc.join(remaining)
-                else:
-                    proc.join(0)
-            except Exception:
-                pass
-        for proc in procs:
-            try:
-                if proc.is_alive():
-                    proc.terminate()
-            except Exception:
-                pass
-        term_deadline = time.monotonic() + 1.0
-        for proc in procs:
-            remaining = max(0.0, term_deadline - time.monotonic())
-            try:
-                if proc.is_alive():
-                    proc.join(remaining)
-            except Exception:
-                pass
-        for proc in procs:
-            try:
-                if proc.is_alive():
-                    kill = getattr(proc, "kill", None)
-                    if callable(kill):
-                        kill()
-            except Exception:
-                pass
-        kill_deadline = time.monotonic() + 1.0
-        for proc in procs:
-            remaining = max(0.0, kill_deadline - time.monotonic())
-            try:
-                if proc.is_alive():
-                    proc.join(remaining)
-            except Exception:
-                pass
-        for q in (*in_queues, out_queue, ctrl_queue):
-            if q is not None:
-                try:
-                    q.close()
-                except Exception:
-                    pass
-                try:
-                    q.cancel_join_thread()
-                except Exception:
-                    pass
+    def _track_background_task(self, coro: Coroutine[object, object, None]) -> bool:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            coro.close()
+            return False
+        task: asyncio.Task[None] = loop.create_task(coro)
+        self._bg_reap_tasks.add(task)
 
-    def _handle_dead_worker(
+        def _done(t: asyncio.Task[None]) -> None:
+            self._bg_reap_tasks.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    logger.debug("Background PostprocPool cleanup failed: %r", exc)
+
+        task.add_done_callback(_done)
+        return True
+
+    def _reap_proc_nonblocking(self, proc: multiprocessing.process.BaseProcess) -> None:
+        """Reap *proc* without blocking the asyncio event loop."""
+        try:
+            alive = proc.is_alive()
+        except Exception:
+            alive = False
+        if not alive:
+            try:
+                proc.join(0)
+            except Exception:
+                pass
+            return
+        if not self._track_background_task(asyncio.to_thread(_reap_worker_proc, proc)):
+            _reap_worker_proc(proc)
+
+    def _shutdown_detached_nonblocking(self, detached: _DetachedPoolResources) -> None:
+        procs, in_queues, out_queue, ctrl_queue = detached
+        if not procs and not in_queues and out_queue is None and ctrl_queue is None:
+            return
+        if not self._track_background_task(
+            asyncio.to_thread(_shutdown_detached_workers, *detached, self._poll_lock)
+        ):
+            _shutdown_detached_workers(*detached, self._poll_lock)
+
+    def _shutdown_workers_sync(self) -> None:
+        """Terminate and join all remaining worker processes and close pool queues synchronously."""
+        detached = self._detach_workers()
+        _shutdown_detached_workers(*detached, self._poll_lock)
+
+    async def _shutdown_workers_async(self) -> None:
+        """Terminate and join all remaining worker processes and close pool queues off-loop."""
+        detached = self._detach_workers()
+        procs, in_queues, out_queue, ctrl_queue = detached
+        if not procs and not in_queues and out_queue is None and ctrl_queue is None:
+            return
+        await asyncio.to_thread(_shutdown_detached_workers, *detached, self._poll_lock)
+
+    def _prepare_dead_worker_recovery(
         self,
         wid: int,
         *,
         exclude_handles: set[int | str] | None = None,
         error_message: str | None = None,
-    ) -> None:
-        """Fail sessions on dead shard *wid* and respawn its worker subject to rate limiting."""
+    ) -> tuple[multiprocessing.process.BaseProcess | None, _DetachedPoolResources | None]:
+        """Fail sessions on dead shard *wid* and respawn or detach without blocking."""
         if not (0 <= wid < len(self._procs)):
-            return
+            return None, None
         proc = self._procs[wid]
         if wid < len(self._worker_ready):
             self._worker_ready[wid] = False
-        _reap_worker_proc(proc, join_timeout=2.0, term_timeout=1.0)
+        try:
+            still_alive = proc.is_alive()
+        except Exception:
+            still_alive = False
+        if not still_alive:
+            try:
+                proc.join(0)
+            except Exception:
+                pass
         exitcode = proc.exitcode
         fail_msg = (
             error_message
@@ -1831,17 +2011,10 @@ class PostprocPool:
                 self._sessions.pop(handle, None)
 
         old_q = self._in_queues[wid]
-        try:
-            old_q.close()
-        except Exception:
-            pass
-        try:
-            old_q.cancel_join_thread()
-        except Exception:
-            pass
+        _close_mp_queue(old_q)
 
         if self._closed or self._out_queue is None:
-            return
+            return (proc if still_alive else None), None
 
         now = time.monotonic()
         if wid >= len(self._respawn_times):
@@ -1866,8 +2039,7 @@ class PostprocPool:
                     else f"PostprocPool closed after repeated crashes on worker {wid}"
                 )
             self._sessions.clear()
-            self._shutdown_workers_sync()
-            return
+            return None, self._detach_workers()
 
         window_starts.append(now)
         self._respawn_times[wid] = window_starts
@@ -1882,6 +2054,7 @@ class PostprocPool:
             logger.warning(
                 "Respawned postproc worker %d after unexpected exit (exitcode=%s)", wid, exitcode
             )
+            return (proc if still_alive else None), None
         except Exception as exc:
             logger.error("Failed to respawn postproc worker %d: %r; closing PostprocPool", wid, exc)
             self._closed = True
@@ -1891,7 +2064,39 @@ class PostprocPool:
                     continue
                 sess._fail(f"Postproc worker {wid} respawn failed: {exc}")
             self._sessions.clear()
-            self._shutdown_workers_sync()
+            return None, self._detach_workers()
+
+    def _handle_dead_worker(
+        self,
+        wid: int,
+        *,
+        exclude_handles: set[int | str] | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        """Fail sessions on dead shard *wid* and respawn its worker without blocking the loop."""
+        reap_proc, detached = self._prepare_dead_worker_recovery(
+            wid, exclude_handles=exclude_handles, error_message=error_message
+        )
+        if detached is not None:
+            self._shutdown_detached_nonblocking(detached)
+        elif reap_proc is not None:
+            self._reap_proc_nonblocking(reap_proc)
+
+    async def _handle_dead_worker_async(
+        self,
+        wid: int,
+        *,
+        exclude_handles: set[int | str] | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        """Async variant of :meth:`_handle_dead_worker` offloading reaping and shutdown to threads."""
+        reap_proc, detached = self._prepare_dead_worker_recovery(
+            wid, exclude_handles=exclude_handles, error_message=error_message
+        )
+        if detached is not None:
+            await asyncio.to_thread(_shutdown_detached_workers, *detached, self._poll_lock)
+        elif reap_proc is not None:
+            await asyncio.to_thread(_reap_worker_proc, reap_proc)
 
     def _check_dead_workers(self) -> None:
         """Detect unexpectedly dead workers, fail their active sessions, and respawn them."""
@@ -1923,13 +2128,51 @@ class PostprocPool:
                 _, first_err = next(iter(self._startup_init_failed.values()))
                 self._fail_pool_with_error(first_err)
 
+    async def _check_dead_workers_async(self) -> None:
+        """Async variant of :meth:`_check_dead_workers` used by :meth:`_drain_loop`."""
+        if self._closed:
+            return
+        has_dead_unready = any(
+            not self._procs[wid].is_alive()
+            and (wid >= len(self._worker_ready) or not self._worker_ready[wid])
+            and wid not in self._startup_init_failed
+            for wid in range(len(self._procs))
+        )
+        if has_dead_unready:
+            await self._drain_pending_control_sentinels_async()
+            if self._closed:
+                return
+        for wid in range(len(self._procs)):
+            if self._closed:
+                return
+            if wid in self._startup_init_failed:
+                continue
+            if not self._procs[wid].is_alive():
+                await self._handle_dead_worker_async(wid)
+        if not self._closed and self._startup_init_failed and not self._worker_ever_ready:
+            has_other_starting = any(
+                i not in self._startup_init_failed and p.is_alive()
+                for i, p in enumerate(self._procs)
+            )
+            if not has_other_starting:
+                _, first_err = next(iter(self._startup_init_failed.values()))
+                await self._fail_pool_with_error_async(first_err)
+
     def _fail_pool_with_error(self, error_message: str) -> None:
         self._closed = True
         self._startup_init_failed.clear()
         for sess in list(self._sessions.values()):
             sess._fail(error_message)
         self._sessions.clear()
-        self._shutdown_workers_sync()
+        self._shutdown_detached_nonblocking(self._detach_workers())
+
+    async def _fail_pool_with_error_async(self, error_message: str) -> None:
+        self._closed = True
+        self._startup_init_failed.clear()
+        for sess in list(self._sessions.values()):
+            sess._fail(error_message)
+        self._sessions.clear()
+        await self._shutdown_workers_async()
 
     def _flush_deferred_startup_failures(self) -> None:
         """Recover shards whose cold-start init failure arrived before a healthy peer became ready."""
@@ -1943,19 +2186,39 @@ class PostprocPool:
             if 0 <= wid < len(self._procs) and self._procs[wid] is proc:
                 self._handle_dead_worker(wid, error_message=err_msg)
 
-    def _handle_worker_ready_sentinel(self, res: PostprocResult) -> None:
+    async def _flush_deferred_startup_failures_async(self) -> None:
+        """Async variant of :meth:`_flush_deferred_startup_failures`."""
+        if not self._startup_init_failed or self._closed:
+            return
+        pending = list(self._startup_init_failed.items())
+        self._startup_init_failed.clear()
+        for wid, (proc, err_msg) in pending:
+            if self._closed:
+                return
+            if 0 <= wid < len(self._procs) and self._procs[wid] is proc:
+                await self._handle_dead_worker_async(wid, error_message=err_msg)
+
+    def _mark_worker_ready_sentinel(self, res: PostprocResult) -> bool:
         wid = res.worker_id
         if wid is None or not (0 <= wid < len(self._procs)):
-            return
+            return False
         proc_pid = getattr(self._procs[wid], "pid", None)
         if res.worker_pid is not None and proc_pid is not None and proc_pid != res.worker_pid:
-            return
+            return False
         if wid >= len(self._worker_ready):
             self._worker_ready.extend(False for _ in range(wid + 1 - len(self._worker_ready)))
         self._worker_ready[wid] = True
         self._worker_ever_ready = True
         self._startup_init_failed.pop(wid, None)
-        self._flush_deferred_startup_failures()
+        return True
+
+    def _handle_worker_ready_sentinel(self, res: PostprocResult) -> None:
+        if self._mark_worker_ready_sentinel(res):
+            self._flush_deferred_startup_failures()
+
+    async def _handle_worker_ready_sentinel_async(self, res: PostprocResult) -> None:
+        if self._mark_worker_ready_sentinel(res):
+            await self._flush_deferred_startup_failures_async()
 
     def _process_init_failure_sync(self, res: PostprocResult) -> bool:
         """Process a ``handle=-1`` init-failure sentinel without awaiting.
@@ -1991,12 +2254,43 @@ class PostprocPool:
             return True
         return False
 
+    async def _process_init_failure_async(self, res: PostprocResult) -> bool:
+        """Async variant of :meth:`_process_init_failure_sync` offloading reaping and shutdown."""
+        assert res.error is not None
+        logger.error("PostprocPool worker init failure: %s", res.error)
+        wid = res.worker_id
+        if wid is None or not (0 <= wid < len(self._procs)):
+            await self._fail_pool_with_error_async(res.error)
+            return True
+        proc = self._procs[wid]
+        proc_pid = getattr(proc, "pid", None)
+        if res.worker_pid is not None and proc_pid is not None and proc_pid != res.worker_pid:
+            logger.debug(
+                "Ignoring stale init-failure sentinel for worker %d (pid=%s, current=%s)",
+                wid,
+                res.worker_pid,
+                proc_pid,
+            )
+            return False
+        if self._worker_ever_ready:
+            await self._handle_dead_worker_async(wid, error_message=res.error)
+            return self._closed
+        self._startup_init_failed[wid] = (proc, res.error)
+        has_other_starting = any(
+            i != wid and i not in self._startup_init_failed and p.is_alive()
+            for i, p in enumerate(self._procs)
+        )
+        if not has_other_starting:
+            await self._fail_pool_with_error_async(res.error)
+            return True
+        return False
+
     def _drain_pending_control_sentinels(self) -> None:
         """Non-blockingly drain ``-1``/``-2`` worker lifecycle sentinels from ``_ctrl_queue``."""
         if self._ctrl_queue is None or self._closed:
             return
         for _ in range(max(4, self._num_workers * 4)):
-            if self._closed:
+            if self._closed or self._ctrl_queue is None:
                 return
             try:
                 queued: PostprocResult = self._ctrl_queue.get_nowait()
@@ -2008,69 +2302,64 @@ class PostprocPool:
                 if self._process_init_failure_sync(queued):
                     return
 
+    async def _drain_pending_control_sentinels_async(self) -> None:
+        """Async variant of :meth:`_drain_pending_control_sentinels` used by :meth:`_drain_loop`."""
+        if self._ctrl_queue is None or self._closed:
+            return
+        for _ in range(max(4, self._num_workers * 4)):
+            if self._closed or self._ctrl_queue is None:
+                return
+            try:
+                queued: PostprocResult = self._ctrl_queue.get_nowait()
+            except (queue.Empty, EOFError, OSError, ValueError):
+                return
+            if queued.handle == -2:
+                await self._handle_worker_ready_sentinel_async(queued)
+            elif queued.handle == -1 and queued.error:
+                if await self._process_init_failure_async(queued):
+                    return
+
+    def _run_poll_once(self) -> PostprocResult | None:
+        with self._poll_lock:
+            if self._closed or self._out_queue is None:
+                return None
+            return self._poll_out_queue()
+
     async def _drain_loop(self) -> None:
         loop = asyncio.get_running_loop()
         last_health_check = time.monotonic()
         try:
             while not self._closed:
-                self._drain_pending_control_sentinels()
+                await self._drain_pending_control_sentinels_async()
                 if self._closed:
                     return
                 try:
-                    res = await loop.run_in_executor(None, self._poll_out_queue)
+                    res = await loop.run_in_executor(None, self._run_poll_once)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     logger.warning("PostprocPool drain error: %r", exc)
                     break
-                self._drain_pending_control_sentinels()
+                await self._drain_pending_control_sentinels_async()
                 if self._closed:
                     return
                 now = time.monotonic()
                 if res is None:
-                    self._check_dead_workers()
+                    await self._check_dead_workers_async()
                     last_health_check = now
                     continue
                 if res.handle == -2:
-                    self._handle_worker_ready_sentinel(res)
+                    await self._handle_worker_ready_sentinel_async(res)
                     if now - last_health_check >= 0.5:
-                        self._check_dead_workers()
+                        await self._check_dead_workers_async()
                         last_health_check = now
                     continue
                 if res.handle == -1 and res.error:
-                    wid = res.worker_id
-                    if wid is not None and 0 <= wid < len(self._procs):
-                        proc = self._procs[wid]
-                        proc_pid = getattr(proc, "pid", None)
-                        # Ignore stale init-failure sentinels from a worker that was already
-                        # replaced by _enqueue() or _check_dead_workers().
-                        if (
-                            res.worker_pid is not None
-                            and proc_pid is not None
-                            and proc_pid != res.worker_pid
-                        ):
-                            logger.debug(
-                                "Ignoring stale init-failure sentinel for worker %d (pid=%s, current=%s)",
-                                wid,
-                                res.worker_pid,
-                                proc_pid,
-                            )
-                            continue
-                        if self._worker_ever_ready:
-                            logger.error("PostprocPool worker init failure: %s", res.error)
-                            try:
-                                await asyncio.to_thread(_reap_worker_proc, proc)
-                            except Exception:
-                                pass
-                            # Re-verify shard wid wasn't already replaced while we awaited proc.join().
-                            if wid < len(self._procs) and self._procs[wid] is proc:
-                                self._handle_dead_worker(wid, error_message=res.error)
-                            continue
-                    if self._process_init_failure_sync(res):
+                    if await self._process_init_failure_async(res):
                         return
                     continue
                 if now - last_health_check >= 0.5:
-                    self._check_dead_workers()
+                    await self._check_dead_workers_async()
                     last_health_check = now
                     if self._closed:
                         return
@@ -2087,7 +2376,14 @@ class PostprocPool:
                 sess._fail("PostprocPool drain loop exited")
             self._sessions.clear()
             if unexpected_exit:
-                self._shutdown_workers_sync()
+                detached = self._detach_workers()
+                if detached[0] or detached[1] or detached[2] is not None or detached[3] is not None:
+                    try:
+                        await asyncio.to_thread(
+                            _shutdown_detached_workers, *detached, self._poll_lock
+                        )
+                    except BaseException:
+                        self._shutdown_detached_nonblocking(detached)
 
     def _poll_out_queue(self) -> PostprocResult | None:
         out_q = self._out_queue
@@ -2116,50 +2412,70 @@ class PostprocPool:
                 sess._fail("PostprocPool closed in forked child")
             self._sessions.clear()
             return
+        loop = asyncio.get_running_loop()
+        existing = self._aclose_task
+        if existing is not None and not existing.done() and existing.get_loop() is loop:
+            await asyncio.shield(existing)
+            return
+        task = loop.create_task(self._aclose_impl(), name="grpc-fe-postproc-aclose")
+        self._aclose_task = task
+
+        def _cleanup_aclose_ref(t: asyncio.Task[None]) -> None:
+            if self._aclose_task is t:
+                self._aclose_task = None
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    logger.debug("PostprocPool aclose task raised: %r", exc)
+
+        task.add_done_callback(_cleanup_aclose_ref)
+        await asyncio.shield(task)
+
+    async def _aclose_impl(self) -> None:
         was_closed = self._closed
         self._closed = True
+        drain_task = self._drain_task
+        self._drain_task = None
+        detached = self._detach_workers()
+        self._startup_init_failed.clear()
+        sessions = list(self._sessions.values())
+        self._sessions.clear()
+        procs, in_queues, out_queue, ctrl_queue = detached
+        pending_bg = [t for t in list(self._bg_reap_tasks) if not t.done()]
         if (
             was_closed
-            and not self._procs
-            and not self._in_queues
-            and self._out_queue is None
-            and self._ctrl_queue is None
-            and (self._drain_task is None or self._drain_task.done())
+            and not procs
+            and not in_queues
+            and out_queue is None
+            and ctrl_queue is None
+            and (drain_task is None or drain_task.done())
+            and not sessions
+            and not pending_bg
         ):
-            self._drain_task = None
             return
-        if self._drain_task is not None and not self._drain_task.done():
-            self._drain_task.cancel()
+        if drain_task is not None and not drain_task.done():
+            if not was_closed or procs:
+                drain_task.cancel()
             try:
-                await self._drain_task
+                if was_closed and not procs:
+                    await asyncio.wait_for(asyncio.shield(drain_task), timeout=0.2)
+                else:
+                    await drain_task
+            except asyncio.TimeoutError:
+                drain_task.cancel()
+                try:
+                    await drain_task
+                except (asyncio.CancelledError, Exception):
+                    pass
             except (asyncio.CancelledError, Exception):
                 pass
-        self._drain_task = None
-        for inq in self._in_queues:
-            try:
-                inq.put_nowait(None)
-            except Exception:
-                pass
-        for proc in self._procs:
-            await asyncio.to_thread(_reap_worker_proc, proc)
-        for q in (*self._in_queues, self._out_queue, self._ctrl_queue):
-            if q is not None:
-                try:
-                    q.close()
-                except Exception:
-                    pass
-                try:
-                    q.cancel_join_thread()
-                except Exception:
-                    pass
-        self._in_queues.clear()
-        self._procs.clear()
-        self._worker_ready.clear()
-        self._out_queue = None
-        self._ctrl_queue = None
-        for sess in list(self._sessions.values()):
+        if procs or in_queues or out_queue is not None or ctrl_queue is not None:
+            await asyncio.to_thread(_shutdown_detached_workers, *detached, self._poll_lock)
+        for sess in sessions:
             sess._fail("PostprocPool closed")
-        self._sessions.clear()
+        pending_bg = [t for t in list(self._bg_reap_tasks) if not t.done()]
+        if pending_bg:
+            await asyncio.gather(*pending_bg, return_exceptions=True)
 
 
 def create_postproc_pool(

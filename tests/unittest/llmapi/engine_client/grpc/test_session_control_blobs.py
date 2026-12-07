@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import hashlib
 import importlib.util
+import json
 import math
 import struct
 import sys
@@ -23,10 +25,12 @@ from grpc_health.v1 import health_pb2
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
 from tensorrt_llm.executor.grpc import EngineGrpcServer
+from tensorrt_llm.executor.grpc.control_servicer import _convert_iteration_stat, _convert_kv_event
 from tensorrt_llm.executor.grpc.native_server import is_native_available
 from tensorrt_llm.llmapi.engine_client.grpc.blobs import (
     BlobClient,
     TensorData,
+    choose_tensor_delivery,
     decode_tensor_raw,
     encode_tensor_raw,
 )
@@ -34,6 +38,7 @@ from tensorrt_llm.llmapi.engine_client.grpc.control import (
     ControlClient,
     iteration_stats_proto_to_native,
     kv_event_batch_proto_to_native,
+    kv_event_proto_to_native,
 )
 from tensorrt_llm.llmapi.engine_client.grpc.errors import EngineProtocolError, EngineRequestError
 from tensorrt_llm.llmapi.engine_client.grpc.frame_decoder import DecodedRow, FrameDecoder
@@ -2818,5 +2823,980 @@ def test_session_client_raw_bytes_deserialization_and_decoded_frame_parity(
         with pytest.raises(EngineProtocolError, match="Malformed ServerMessage"):
             await sc_bad.open()
         assert bad_call.cancelled is True
+
+    asyncio.run(_run())
+
+
+# ============================================================================
+# 8. R1 regression tests for C2 (control / blobs / frame_decoder) & C3 (session)
+# ============================================================================
+
+
+def test_control_iteration_stats_envelope_roundtrip_and_metrics_collector() -> None:
+    """PR-1 _convert_iteration_stat -> iteration_stats_proto_to_native unpacks KV envelope keys."""
+    raw_stat: dict[str, object] = {
+        "iter": 99,
+        "iterLatencyMS": 5.5,
+        "numActiveRequests": 3,
+        "numQueuedRequests": 1,
+        "attentionDpRank": 0,
+        "kvCacheStats": {
+            "maxNumBlocks": 256,
+            "freeNumBlocks": 200,
+            "usedNumBlocks": 56,
+            "tokensPerBlock": 32,
+            "cacheHitRate": 0.5,
+        },
+        "kvCacheIterationStats": {
+            "0": {
+                "iterReusedBlocks": 12,
+                "iterFullReusedBlocks": 10,
+                "iterPartialReusedBlocks": 2,
+                "iterMissedBlocks": 4,
+                "iterGenAllocBlocks": 3,
+                "primaryEvictableNumBlocks": 20,
+                "primaryPeakUsedNumBlocks": 60,
+            }
+        },
+        "kvCacheNumConversations": 7,
+        "iterDiskPrefetchBlocks": 5,
+        "iterSuspendedRequests": 2,
+        "iterResumedRequests": 1,
+        "iterCachedTokensByLevel": [64, 32],
+        "kvCacheLevelTiers": ["gpu", "host"],
+        "iterConnectorCachedTokens": 16,
+        "iterAlignmentForfeitedConnectorTokens": 4,
+        "iterAlignmentForfeitedRecomputedTokens": 2,
+    }
+    proto = _convert_iteration_stat(raw_stat)
+    native = iteration_stats_proto_to_native(proto)
+
+    assert native["kvCacheIterationStats"] == raw_stat["kvCacheIterationStats"]
+    assert native["kvCacheNumConversations"] == 7
+    assert native["iterDiskPrefetchBlocks"] == 5
+    assert native["iterSuspendedRequests"] == 2
+    assert native["iterResumedRequests"] == 1
+    assert native["iterCachedTokensByLevel"] == [64, 32]
+    assert native["kvCacheLevelTiers"] == ["gpu", "host"]
+    assert native["iterConnectorCachedTokens"] == 16
+    assert native["iterAlignmentForfeitedConnectorTokens"] == 4
+    assert native["iterAlignmentForfeitedRecomputedTokens"] == 2
+    # Must not double-nest the envelope dict under kvCacheIterationStats.
+    kv_iter = native["kvCacheIterationStats"]
+    assert isinstance(kv_iter, dict)
+    assert "kvCacheIterationStats" not in kv_iter
+    assert "kvCacheNumConversations" not in kv_iter
+
+    # Legacy raw window-map payload (no envelope keys) still maps to kvCacheIterationStats.
+    legacy_windows = {"window_0": {"iterReusedBlocks": 3, "iterMissedBlocks": 1}}
+    legacy_proto = pb.stats_pb2.IterationStats(
+        iter=100,
+        kv_iter_stats_json=json.dumps(legacy_windows).encode("utf-8"),
+    )
+    legacy_native = iteration_stats_proto_to_native(legacy_proto)
+    assert legacy_native["kvCacheIterationStats"] == legacy_windows
+
+    # Non-mapping values in an unrecognized dict do not crash or attach malformed kvCacheIterationStats.
+    bad_scalar_proto = pb.stats_pb2.IterationStats(
+        iter=101,
+        kv_iter_stats_json=json.dumps({"unknownScalar": 42}).encode("utf-8"),
+    )
+    bad_scalar_native = iteration_stats_proto_to_native(bad_scalar_proto)
+    assert "kvCacheIterationStats" not in bad_scalar_native
+
+    # End-to-end verification against real MetricsCollector when prometheus_client is installed.
+    prometheus_client = pytest.importorskip("prometheus_client")
+    from tensorrt_llm.metrics.collector import MetricsCollector
+
+    registry = prometheus_client.CollectorRegistry()
+    collector = MetricsCollector(
+        {"model_name": "test-model", "engine_type": "trtllm"},
+        registry=registry,
+    )
+    collector.log_iteration_stats(native)
+
+    rank_labels = {"model_name": "test-model", "engine_type": "trtllm", "dp_rank": "0"}
+    assert (
+        registry.get_sample_value("trtllm_kv_cache_iter_reused_blocks_total", rank_labels) == 12.0
+    )
+    assert registry.get_sample_value("trtllm_kv_cache_num_conversations", rank_labels) == 7.0
+    assert (
+        registry.get_sample_value("trtllm_kv_cache_disk_prefetch_blocks_total", rank_labels) == 5.0
+    )
+    assert registry.get_sample_value("trtllm_kv_cache_requests_suspended_total", rank_labels) == 2.0
+
+
+def test_control_kv_event_mm_key_v1_uuid_only_and_v2_digest_roundtrip() -> None:
+    """PR-1 _convert_kv_event -> kv_event_proto_to_native preserves V1 UUID-only and V2 digest+UUID."""
+    digest_hex = "ab" * 32
+    raw_event: dict[str, object] = {
+        "event_id": 77,
+        "window_size": 4096,
+        "attention_dp_rank": 1,
+        "hash_algo": "sha256",
+        "data": {
+            "type": "stored",
+            "parent_hash": 11,
+            "blocks": [
+                {
+                    "type": "stored_block",
+                    "block_hash": 222,
+                    "tokens": [{"token_id": 10, "token_extra_id": 0}],
+                    "cache_level": 0,
+                    "priority": 35,
+                    "mm_keys": [
+                        {
+                            "type": "mm_key",
+                            "hash": "uuid-v1-only-img-1",
+                            "start_offset": 0,
+                        },
+                        {
+                            "type": "mm_key",
+                            "hash": digest_hex,
+                            "uuid": "uuid-v2-img-2",
+                            "start_offset": 16,
+                        },
+                        {
+                            "type": "mm_key",
+                            "hash": digest_hex,
+                            "start_offset": 32,
+                        },
+                    ],
+                }
+            ],
+        },
+    }
+
+    proto_ev = _convert_kv_event(raw_event, fallback_id=1)
+    assert len(proto_ev.stored.blocks) == 1
+    proto_mms = proto_ev.stored.blocks[0].mm_keys
+    assert proto_mms[0].hash == b"" and proto_mms[0].uuid == "uuid-v1-only-img-1"
+    assert proto_mms[1].hash == bytes.fromhex(digest_hex) and proto_mms[1].uuid == "uuid-v2-img-2"
+    assert proto_mms[2].hash == bytes.fromhex(digest_hex) and not proto_mms[2].HasField("uuid")
+
+    native_ev = kv_event_proto_to_native(proto_ev, default_hash_algo="sha256")
+    data = native_ev["data"]
+    assert isinstance(data, dict)
+    blocks = data["blocks"]
+    assert isinstance(blocks, list)
+    mm_keys = blocks[0]["mm_keys"]
+    assert mm_keys == [
+        {
+            "type": "mm_key",
+            "hash": "uuid-v1-only-img-1",
+            "start_offset": 0,
+        },
+        {
+            "type": "mm_key",
+            "hash": digest_hex,
+            "uuid": "uuid-v2-img-2",
+            "start_offset": 16,
+        },
+        {
+            "type": "mm_key",
+            "hash": digest_hex,
+            "start_offset": 32,
+        },
+    ]
+
+    # Empty KvMmKey with neither hash nor uuid still decodes hash as None.
+    empty_ev = pb.stats_pb2.KvEvent(
+        event_id=78,
+        kind=pb.stats_pb2.KV_EVENT_KIND_STORED,
+        stored=pb.stats_pb2.KvEventStored(
+            blocks=[
+                pb.stats_pb2.KvStoredBlock(
+                    block_hash=333,
+                    mm_keys=[pb.stats_pb2.KvMmKey(hash=b"", start_offset=4)],
+                )
+            ]
+        ),
+    )
+    empty_native = kv_event_proto_to_native(empty_ev)
+    empty_data = empty_native["data"]
+    assert isinstance(empty_data, dict)
+    assert empty_data["blocks"][0]["mm_keys"] == [
+        {"type": "mm_key", "hash": None, "start_offset": 4}
+    ]
+
+
+def test_blob_client_delivery_rejection_and_slice_bounds_and_grow_digest() -> None:
+    """Verify choose_tensor_delivery/make_tensor_ref fail-fast and read_tensor_ref slice/digest semantics."""
+    # 1) choose_tensor_delivery rejects INLINE-only oversized, CUDA_IPC-only, and negative sizes.
+    with pytest.raises(ValueError, match="Cannot deliver tensor"):
+        choose_tensor_delivery(
+            4096,
+            supported_deliveries=[pb.common_pb2.TENSOR_DELIVERY_INLINE],
+            max_inline_bytes=1024,
+        )
+    with pytest.raises(ValueError, match="Cannot deliver tensor"):
+        choose_tensor_delivery(
+            64,
+            supported_deliveries=[pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC],
+            max_inline_bytes=1024,
+        )
+    with pytest.raises(ValueError, match="negative tensor raw_size"):
+        choose_tensor_delivery(-1)
+
+    async def _run() -> None:
+        srv = MockEngineGrpcServer()
+        endpoint = await srv.start()
+        channel = grpc.aio.insecure_channel(endpoint)
+        try:
+            blobs = BlobClient(channel, session_id=101, chunk_bytes=16)
+
+            # 2) make_tensor_ref rejects INLINE-only oversized payload and CUDA_IPC-only CPU tensor.
+            t_large = TensorData(pb.common_pb2.DTYPE_U8, (64,), b"\x11" * 64)
+            with pytest.raises(ValueError, match="Cannot deliver tensor"):
+                await blobs.make_tensor_ref(
+                    t_large,
+                    supported_deliveries=[pb.common_pb2.TENSOR_DELIVERY_INLINE],
+                    max_inline_bytes=16,
+                )
+            t_cpu = TensorData(pb.common_pb2.DTYPE_U8, (8,), b"12345678")
+            with pytest.raises(ValueError, match="Cannot deliver tensor"):
+                await blobs.make_tensor_ref(
+                    t_cpu,
+                    supported_deliveries=[pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC],
+                    max_inline_bytes=1024,
+                    allow_cuda_ipc=True,
+                )
+
+            # 3) read_tensor_ref on blob with byte_offset > 0, byte_length == 0 computes eff_len = size - offset.
+            full_raw = struct.pack("<6f", 1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
+            blob_loc = await blobs.upload_blob(full_raw)
+            ref_blob = pb.common_pb2.TensorRef(
+                dtype=pb.common_pb2.DTYPE_F32,
+                shape=[2, 3],
+                blob=blob_loc,
+            )
+            tail = await blobs.read_tensor_ref(
+                ref_blob,
+                byte_offset=12,
+                byte_length=0,
+                shape_override=[1, 3],
+            )
+            assert encode_tensor_raw(tail) == (
+                pb.common_pb2.DTYPE_F32,
+                [1, 3],
+                full_raw[12:24],
+            )
+
+            # Blob OOB rejected when allow_grow=False.
+            with pytest.raises(EngineProtocolError, match="exceeds location size"):
+                await blobs.read_tensor_ref(
+                    ref_blob,
+                    byte_offset=28,
+                    byte_length=0,
+                    shape_override=[1, 3],
+                    allow_grow=False,
+                )
+            with pytest.raises(EngineProtocolError, match="exceeds location size"):
+                await blobs.read_tensor_ref(
+                    ref_blob,
+                    byte_offset=12,
+                    byte_length=16,
+                    shape_override=[1, 4],
+                    allow_grow=False,
+                )
+
+            # Negative bounds and OOB slices rejected on inline_bytes.
+            ref_inline = pb.common_pb2.TensorRef(
+                dtype=pb.common_pb2.DTYPE_U8,
+                shape=[8],
+                inline_bytes=b"abcdefgh",
+            )
+            with pytest.raises(EngineProtocolError, match="Invalid TensorRef slice bounds"):
+                await blobs.read_tensor_ref(ref_inline, byte_offset=-1, byte_length=4)
+            with pytest.raises(EngineProtocolError, match="Invalid TensorRef slice bounds"):
+                await blobs.read_tensor_ref(ref_inline, byte_offset=0, byte_length=-4)
+            with pytest.raises(EngineProtocolError, match="exceeds payload size"):
+                await blobs.read_tensor_ref(
+                    ref_inline, byte_offset=9, byte_length=0, shape_override=[0]
+                )
+            with pytest.raises(EngineProtocolError, match="exceeds payload size"):
+                await blobs.read_tensor_ref(
+                    ref_inline, byte_offset=6, byte_length=4, shape_override=[4]
+                )
+            with pytest.raises(EngineProtocolError, match="Invalid TensorRef slice bounds"):
+                await blobs.read_tensor_ref(ref_blob, byte_offset=-4, byte_length=4)
+
+            # 4) allow_grow=True skips stale loc.digest when server overwrote blob bytes [0, k).
+            step1_raw = struct.pack("<3f", 1.0, 2.0, 3.0)
+            step2_overwritten = struct.pack("<3f", 9.0, 8.0, 7.0)
+            stale_loc = await blobs.upload_blob(step1_raw, with_digest=True)
+            assert stale_loc.digest == hashlib.sha256(step1_raw).digest()
+            # Simulate beam overwrite on server with fresh data of identical size.
+            srv.blobs[stale_loc.blob_id] = step2_overwritten
+            ref_grow_blob = pb.common_pb2.TensorRef(
+                dtype=pb.common_pb2.DTYPE_F32,
+                shape=[1, 3],
+                blob=stale_loc,
+            )
+            with pytest.raises(EngineProtocolError, match="SHA-256 digest mismatch"):
+                await blobs.read_tensor_ref(
+                    ref_grow_blob,
+                    byte_offset=0,
+                    byte_length=len(step2_overwritten),
+                    shape_override=[1, 3],
+                    allow_grow=False,
+                )
+            overwritten_got = await blobs.read_tensor_ref(
+                ref_grow_blob,
+                byte_offset=0,
+                byte_length=len(step2_overwritten),
+                shape_override=[1, 3],
+                allow_grow=True,
+            )
+            assert encode_tensor_raw(overwritten_got) == (
+                pb.common_pb2.DTYPE_F32,
+                [1, 3],
+                step2_overwritten,
+            )
+        finally:
+            await channel.close()
+            await srv.stop()
+
+    asyncio.run(_run())
+
+
+def test_frame_decoder_streaming_shm_lifecycle_and_payload_ref_decode_errors() -> None:
+    """Verify streaming OutputTensor SHM validation/replacement/clear unlink and payload_ref DecodeError."""
+
+    async def _run() -> None:
+        srv = MockEngineGrpcServer()
+        endpoint = await srv.start()
+        channel = grpc.aio.insecure_channel(endpoint)
+        try:
+            blobs = BlobClient(
+                channel,
+                session_id=101,
+                allowed_deliveries=[
+                    pb.common_pb2.TENSOR_DELIVERY_INLINE,
+                    pb.common_pb2.TENSOR_DELIVERY_SHM,
+                    pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+                ],
+            )
+            dec = FrameDecoder(blobs)
+            gen_raw = struct.pack("<6f", 1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
+
+            # 1) Initial n_toks == 0 registers SHM ref; continuation validates it and final unlinks it.
+            loc_zero = wire_codec.write_shm_bytes(gen_raw)
+            path_zero = wire_codec._shm_path_for_name(loc_zero.name)
+            try:
+                f_zero = wire_codec.encode_frame(
+                    [
+                        wire_codec.FrameRow(
+                            handle=70,
+                            seq=0,
+                            tokens=[10],
+                            row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                            extra=pb.output_pb2.RowExtra(
+                                tensors=[
+                                    pb.output_pb2.OutputTensor(
+                                        kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+                                        token_range=pb.common_pb2.TokenRange(begin=0, end=0),
+                                        ref=pb.common_pb2.TensorRef(
+                                            dtype=pb.common_pb2.DTYPE_F32,
+                                            shape=[2, 3],
+                                            shm=loc_zero,
+                                        ),
+                                    )
+                                ]
+                            ),
+                        )
+                    ],
+                    frame_seq=1,
+                    iter_first=1,
+                )
+                r_zero = await dec.decode(f_zero, unlink_shm=True)
+                assert r_zero[0].tensors == []
+                assert path_zero.exists()
+
+                f_cont = wire_codec.encode_frame(
+                    [
+                        wire_codec.FrameRow(
+                            handle=70,
+                            seq=0,
+                            tokens=[11],
+                            finish=pb.common_pb2.FINISH_REASON_END_ID,
+                            row_flags=(
+                                wire_codec.ROW_FLAG_SEQ_FINAL
+                                | wire_codec.ROW_FLAG_REQUEST_DONE
+                                | wire_codec.ROW_FLAG_HAS_EXTRA
+                            ),
+                            extra=pb.output_pb2.RowExtra(
+                                tensors=[
+                                    pb.output_pb2.OutputTensor(
+                                        kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+                                        token_range=pb.common_pb2.TokenRange(begin=0, end=1),
+                                    )
+                                ]
+                            ),
+                        )
+                    ],
+                    frame_seq=2,
+                    iter_first=2,
+                )
+                r_cont = await dec.decode(f_cont, unlink_shm=True)
+                assert encode_tensor_raw(r_cont[0].tensors[0][4]) == (
+                    pb.common_pb2.DTYPE_F32,
+                    [1, 3],
+                    gen_raw[:12],
+                )
+                assert not path_zero.exists()
+            finally:
+                wire_codec.unlink_shm(loc_zero)
+
+            # 2) Replacing base SHM with a different SHM segment unlinks the prior validated segment,
+            #    and clear_handle() unlinks the remaining validated segment tracked with unlink_on_clear.
+            loc_old = wire_codec.write_shm_bytes(gen_raw[:12])
+            loc_new = wire_codec.write_shm_bytes(gen_raw[12:24])
+            path_old = wire_codec._shm_path_for_name(loc_old.name)
+            path_new = wire_codec._shm_path_for_name(loc_new.name)
+            try:
+                f_old = wire_codec.encode_frame(
+                    [
+                        wire_codec.FrameRow(
+                            handle=71,
+                            seq=0,
+                            tokens=[10],
+                            row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                            extra=pb.output_pb2.RowExtra(
+                                tensors=[
+                                    pb.output_pb2.OutputTensor(
+                                        kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+                                        token_range=pb.common_pb2.TokenRange(begin=0, end=1),
+                                        ref=pb.common_pb2.TensorRef(
+                                            dtype=pb.common_pb2.DTYPE_F32,
+                                            shape=[1, 3],
+                                            shm=loc_old,
+                                        ),
+                                    )
+                                ]
+                            ),
+                        )
+                    ],
+                    frame_seq=3,
+                    iter_first=3,
+                )
+                await dec.decode(f_old, unlink_shm=True)
+                assert path_old.exists()
+
+                f_new = wire_codec.encode_frame(
+                    [
+                        wire_codec.FrameRow(
+                            handle=71,
+                            seq=0,
+                            tokens=[11],
+                            row_flags=wire_codec.ROW_FLAG_HAS_EXTRA,
+                            extra=pb.output_pb2.RowExtra(
+                                tensors=[
+                                    pb.output_pb2.OutputTensor(
+                                        kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+                                        token_range=pb.common_pb2.TokenRange(begin=0, end=1),
+                                        ref=pb.common_pb2.TensorRef(
+                                            dtype=pb.common_pb2.DTYPE_F32,
+                                            shape=[1, 3],
+                                            shm=loc_new,
+                                        ),
+                                    )
+                                ]
+                            ),
+                        )
+                    ],
+                    frame_seq=4,
+                    iter_first=4,
+                )
+                await dec.decode(f_new, unlink_shm=True)
+                assert not path_old.exists()
+                assert path_new.exists()
+
+                dec.clear_handle(71)
+                assert not path_new.exists()
+            finally:
+                wire_codec.unlink_shm(loc_old)
+                wire_codec.unlink_shm(loc_new)
+
+            # 3) Continuation omitting both ref and token_range raises EngineProtocolError.
+            f_base = wire_codec.encode_frame(
+                [
+                    wire_codec.FrameRow(
+                        handle=72,
+                        seq=0,
+                        tokens=[10],
+                        row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                        extra=pb.output_pb2.RowExtra(
+                            tensors=[
+                                pb.output_pb2.OutputTensor(
+                                    kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+                                    token_range=pb.common_pb2.TokenRange(begin=0, end=1),
+                                    ref=pb.common_pb2.TensorRef(
+                                        dtype=pb.common_pb2.DTYPE_F32,
+                                        shape=[1, 3],
+                                        inline_bytes=gen_raw[:12],
+                                    ),
+                                )
+                            ]
+                        ),
+                    )
+                ],
+                frame_seq=5,
+                iter_first=5,
+            )
+            await dec.decode(f_base)
+            f_missing = wire_codec.encode_frame(
+                [
+                    wire_codec.FrameRow(
+                        handle=72,
+                        seq=0,
+                        tokens=[11],
+                        row_flags=wire_codec.ROW_FLAG_HAS_EXTRA,
+                        extra=pb.output_pb2.RowExtra(
+                            tensors=[
+                                pb.output_pb2.OutputTensor(
+                                    kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+                                )
+                            ]
+                        ),
+                    )
+                ],
+                frame_seq=6,
+                iter_first=6,
+            )
+            with pytest.raises(EngineProtocolError, match="omitted both ref and token_range"):
+                await dec.decode(f_missing)
+            dec.clear_handle(72)
+
+            # 4) Corrupt protobuf bytes in PromptLogprobs / TimeBreakdown payload_ref raise EngineProtocolError.
+            bad_blob = await blobs.upload_blob(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01")
+            f_bad_plp = wire_codec.encode_frame(
+                [
+                    wire_codec.FrameRow(
+                        handle=73,
+                        seq=0,
+                        tokens=[10],
+                        row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                        extra=pb.output_pb2.RowExtra(
+                            prompt_info=pb.output_pb2.PromptInfo(
+                                prompt_logprobs=pb.output_pb2.PromptLogprobs(
+                                    start=0,
+                                    count=1,
+                                    blob=bad_blob,
+                                )
+                            )
+                        ),
+                    )
+                ],
+                frame_seq=7,
+                iter_first=7,
+            )
+            with pytest.raises(EngineProtocolError, match="Invalid PromptLogprobs payload_ref"):
+                await dec.decode(f_bad_plp)
+
+            f_bad_tb = wire_codec.encode_frame(
+                [
+                    wire_codec.FrameRow(
+                        handle=74,
+                        seq=0,
+                        tokens=[10],
+                        row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                        extra=pb.output_pb2.RowExtra(
+                            final_info=pb.output_pb2.FinalInfo(
+                                time_breakdown=pb.output_pb2.TimeBreakdown(blob=bad_blob)
+                            )
+                        ),
+                    )
+                ],
+                frame_seq=8,
+                iter_first=8,
+            )
+            with pytest.raises(EngineProtocolError, match="Invalid TimeBreakdown payload_ref"):
+                await dec.decode(f_bad_tb)
+        finally:
+            await channel.close()
+            await srv.stop()
+
+    asyncio.run(_run())
+
+
+def test_session_per_row_decode_error_isolation_and_frame_level_fatal() -> None:
+    """Per-row blob/SHM/RowExtra decode failure isolates only that handle; corrupt frame kills session."""
+
+    async def _run() -> None:
+        srv = MockEngineGrpcServer()
+        endpoint = await srv.start()
+        channel = grpc.aio.insecure_channel(endpoint)
+        try:
+            sess = SessionClient(channel, endpoint=endpoint)
+            await sess.open()
+
+            # Build a multi-row frame: handle 1 references missing blob_id 99999 (non-terminal),
+            # while handle 2 completes cleanly in the same frame.
+            missing_blob_extra = pb.output_pb2.RowExtra(
+                tensors=[
+                    pb.output_pb2.OutputTensor(
+                        kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+                        token_range=pb.common_pb2.TokenRange(begin=0, end=1),
+                        ref=pb.common_pb2.TensorRef(
+                            dtype=pb.common_pb2.DTYPE_F32,
+                            shape=[1, 4],
+                            blob=pb.common_pb2.BlobLocation(blob_id=99999, size=16),
+                        ),
+                    )
+                ]
+            )
+            batch_seen: list[int] = []
+            saved_ack: list[ProtoMessage] = []
+
+            async def _mixed_handler(
+                req: ProtoMessage,
+                ack: ProtoMessage | None,
+                send_msg: Callable[[ProtoMessage], Awaitable[None]],
+                frame_seq_ref: list[int],
+            ) -> None:
+                batch_seen.append(int(req.handle))
+                if ack is not None:
+                    saved_ack.append(ack)
+                if len(batch_seen) < 2:
+                    return
+                frame_seq_ref[0] += 1
+                bad_row = wire_codec.FrameRow(
+                    handle=1,
+                    seq=0,
+                    tokens=[10],
+                    row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                    extra=missing_blob_extra,
+                )
+                good_row = wire_codec.FrameRow(
+                    handle=2,
+                    seq=0,
+                    tokens=[10, 11, 2],
+                    finish=pb.common_pb2.FINISH_REASON_END_ID,
+                    row_flags=(
+                        wire_codec.ROW_FLAG_FIRST_ROW
+                        | wire_codec.ROW_FLAG_SEQ_FINAL
+                        | wire_codec.ROW_FLAG_REQUEST_DONE
+                    ),
+                )
+                frame = wire_codec.encode_frame(
+                    [bad_row, good_row],
+                    frame_seq=frame_seq_ref[0],
+                    iter_first=1,
+                    acks=saved_ack,
+                )
+                await send_msg(pb.session_pb2.ServerMessage(frame=frame))
+
+            srv.custom_request_handler = _mixed_handler
+            s_bad = sess.submit(
+                pb.request_pb2.Request(
+                    handle=1,
+                    prompt_tokens=[10],
+                    phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+                    streaming=True,
+                    stop=pb.request_pb2.StopParams(end_id=2),
+                ),
+                validate=False,
+            )
+            s_good = sess.submit(
+                pb.request_pb2.Request(
+                    handle=2,
+                    prompt_tokens=[10],
+                    streaming=True,
+                    stop=pb.request_pb2.StopParams(end_id=2),
+                ),
+                validate=False,
+            )
+
+            # Good handle completes normally despite sibling handle 1 failing FetchBlob NOT_FOUND.
+            good_rows = [r async for r in s_good]
+            assert len(good_rows) == 1
+            assert good_rows[0].all_token_ids == [10, 11, 2]
+
+            # Offending handle fails with phase-aware ERROR_CODE_INTERNAL (HTTP 500) and redacted endpoint.
+            with pytest.raises(EngineRequestError) as bad_exc:
+                _ = [r async for r in s_bad]
+            assert bad_exc.value.code == pb.common_pb2.ERROR_CODE_INTERNAL
+            assert bad_exc.value.http_status == HTTPStatus.INTERNAL_SERVER_ERROR
+            assert bad_exc.value.retry_scope == pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID
+            assert endpoint not in str(bad_exc.value)
+
+            # Session stays connected, advances consumed_frame_seq, and cancels non-terminal handle 1.
+            assert sess.connected is True
+            assert sess.consumed_frame_seq >= 1
+            for _ in range(50):
+                if any(any(c.handle == 1 for c in cb.cancels) for cb in srv.received_cancels):
+                    break
+                await asyncio.sleep(0.01)
+            assert any(
+                any(
+                    c.handle == 1 and c.reason == pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED
+                    for c in cb.cancels
+                )
+                for cb in srv.received_cancels
+            )
+
+            # Subsequent request on the same session still succeeds.
+            srv.custom_request_handler = None
+            s_after = sess.submit(
+                pb.request_pb2.Request(
+                    handle=3,
+                    prompt_tokens=[10],
+                    streaming=False,
+                    stop=pb.request_pb2.StopParams(end_id=2),
+                )
+            )
+            after_rows = [r async for r in s_after]
+            assert after_rows[-1].all_token_ids == [10, 11, 12, 2]
+
+            # Corrupt frame-level columnar bytes remain session-fatal (EngineProtocolError).
+            bad_frame = pb.output_pb2.Frame(
+                frame_seq=99,
+                row_count=2,
+                handles=struct.pack("<1Q", 3),  # truncated column for 2 rows
+            )
+            with pytest.raises(EngineProtocolError, match="Invalid columnar Frame"):
+                await sess._apply_frame(bad_frame)
+
+            await sess.close()
+        finally:
+            await channel.close()
+            await srv.stop()
+
+    asyncio.run(_run())
+
+
+def test_session_lifecycle_concurrency_cancellation_and_phase_aware_retry_scope() -> None:
+    """Verify phase-aware RetryScope, close() concurrency & cancellation cleanup, and reconnect() cancel propagation."""
+
+    async def _run() -> None:
+        class _DummyChannel:
+            def stream_stream(self, *_a: object, **_kw: object) -> object:
+                return lambda *_args, **_kwargs: None
+
+            def unary_unary(self, *_a: object, **_kw: object) -> object:
+                return lambda *_args, **_kwargs: None
+
+            def unary_stream(self, *_a: object, **_kw: object) -> object:
+                return lambda *_args, **_kwargs: None
+
+            def stream_unary(self, *_a: object, **_kw: object) -> object:
+                return lambda *_args, **_kwargs: None
+
+        # 1) Phase-aware RetryScope in submit() for disconnected, engine_dead, and draining states.
+        phase_to_expected = [
+            (pb.common_pb2.PHASE_CONTEXT_ONLY, pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID),
+            (pb.common_pb2.PHASE_GENERATION_ONLY, pb.common_pb2.RETRY_SCOPE_FROM_PREFILL),
+            (pb.common_pb2.PHASE_AGGREGATED, pb.common_pb2.RETRY_SCOPE_SAME_REQUEST),
+        ]
+        sc = SessionClient(_DummyChannel(), endpoint="127.0.0.1:0")  # type: ignore[arg-type]
+        for phase, expected_scope in phase_to_expected:
+            req = pb.request_pb2.Request(
+                handle=1,
+                prompt_tokens=[10],
+                phase=phase,
+                stop=pb.request_pb2.StopParams(end_id=2),
+            )
+            with pytest.raises(EngineRequestError) as disc_exc:
+                sc.submit(req, validate=False)
+            assert disc_exc.value.code == pb.common_pb2.ERROR_CODE_ENGINE_DEAD
+            assert disc_exc.value.retry_scope == expected_scope
+
+        sc._connected = True
+        sc._state = SessionState(
+            session_id=11,
+            version_major=1,
+            version_minor=1,
+            limits=pb.session_pb2.SessionLimits(),
+            host_clock_ns=0,
+            engine_dead=True,
+        )
+        for phase, expected_scope in phase_to_expected:
+            req = pb.request_pb2.Request(
+                handle=2,
+                prompt_tokens=[10],
+                phase=phase,
+                stop=pb.request_pb2.StopParams(end_id=2),
+            )
+            with pytest.raises(EngineRequestError) as dead_exc:
+                sc.submit(req, validate=False)
+            assert dead_exc.value.code == pb.common_pb2.ERROR_CODE_ENGINE_DEAD
+            assert dead_exc.value.engine_fatal is True
+            assert dead_exc.value.retry_scope == expected_scope
+
+        sc._state.engine_dead = False
+        sc._state.draining = True
+        for phase, expected_scope in phase_to_expected:
+            req = pb.request_pb2.Request(
+                handle=3,
+                prompt_tokens=[10],
+                phase=phase,
+                stop=pb.request_pb2.StopParams(end_id=2),
+            )
+            with pytest.raises(EngineRequestError) as drain_exc:
+                sc.submit(req, validate=False)
+            assert drain_exc.value.code == pb.common_pb2.ERROR_CODE_DRAINING
+            assert drain_exc.value.retry_scope == expected_scope
+
+        # 2) Concurrent close(cancel_inflight=True) + close(cancel_inflight=False) does not clobber
+        #    CancelBatch(all=True, SHUTDOWN) because _lifecycle_lock serializes lifecycle transitions.
+        sc_conc = SessionClient(_DummyChannel(), endpoint="127.0.0.1:0")  # type: ignore[arg-type]
+        sc_conc._connected = True
+        sc_conc._state = SessionState(
+            session_id=12,
+            version_major=1,
+            version_minor=1,
+            limits=pb.session_pb2.SessionLimits(),
+            host_clock_ns=0,
+        )
+        sc_conc._flush_event = asyncio.Event()
+        writes: list[ProtoMessage] = []
+        entered_first = asyncio.Event()
+        release_first = asyncio.Event()
+
+        class _BlockingCall:
+            def __init__(self) -> None:
+                self.cancelled = False
+
+            async def write(self, msg: ProtoMessage) -> None:
+                writes.append(msg)
+                if len(writes) == 1:
+                    entered_first.set()
+                    await release_first.wait()
+
+            async def done_writing(self) -> None:
+                return None
+
+            def cancel(self) -> None:
+                self.cancelled = True
+
+        blocking_call = _BlockingCall()
+        sc_conc._call = blocking_call
+        inflight_s = RequestStream(sc_conc, 10, pb.common_pb2.PHASE_AGGREGATED)
+        sc_conc._inflight[10] = inflight_s
+        sc_conc._pending_cancels.append((9, pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED))
+        sc_conc._flush_event.set()
+        sc_conc._writer_task = asyncio.create_task(sc_conc._writer_loop())
+        await asyncio.wait_for(entered_first.wait(), timeout=2.0)
+
+        t_close1 = asyncio.create_task(sc_conc.close(cancel_inflight=True))
+        await asyncio.sleep(0.02)
+        t_close2 = asyncio.create_task(sc_conc.close(cancel_inflight=False))
+        await asyncio.sleep(0.02)
+        release_first.set()
+        await asyncio.wait_for(asyncio.gather(t_close1, t_close2), timeout=2.0)
+
+        cancel_batches = [
+            m.cancel_batch for m in writes if m.WhichOneof("payload") == "cancel_batch"
+        ]
+        assert any(
+            cb.all and cb.all_reason == pb.common_pb2.CANCEL_REASON_SHUTDOWN
+            for cb in cancel_batches
+        )
+        assert blocking_call.cancelled is True
+        assert sc_conc.connected is False
+        assert sc_conc.inflight_count == 0
+
+        # 3) External cancellation during close() still runs full cleanup in finally and re-raises CancelledError.
+        sc_cancel = SessionClient(_DummyChannel(), endpoint="127.0.0.1:0")  # type: ignore[arg-type]
+        sc_cancel._connected = True
+        sc_cancel._state = SessionState(
+            session_id=13,
+            version_major=1,
+            version_minor=1,
+            limits=pb.session_pb2.SessionLimits(),
+            host_clock_ns=0,
+        )
+        sc_cancel._flush_event = asyncio.Event()
+        shm_loc = wire_codec.write_shm_bytes(b"cleanup-on-cancel")
+        shm_path = wire_codec._shm_path_for_name(shm_loc.name)
+        sc_cancel._blob_client.register_owned_shm(shm_loc, handle=20)
+        sc_cancel._decoder._get_or_create_state(20, 0).token_ids.append(1)
+
+        stuck_writer_entered = asyncio.Event()
+
+        async def _stuck_writer() -> None:
+            stuck_writer_entered.set()
+            await asyncio.Event().wait()
+
+        class _CancelTrackingCall:
+            def __init__(self) -> None:
+                self.cancelled = False
+
+            async def done_writing(self) -> None:
+                return None
+
+            def cancel(self) -> None:
+                self.cancelled = True
+
+        cancel_call = _CancelTrackingCall()
+        sc_cancel._call = cancel_call
+        s_inflight_cancel = RequestStream(sc_cancel, 20, pb.common_pb2.PHASE_GENERATION_ONLY)
+        sc_cancel._inflight[20] = s_inflight_cancel
+        sc_cancel._writer_task = asyncio.create_task(_stuck_writer())
+        await asyncio.wait_for(stuck_writer_entered.wait(), timeout=2.0)
+
+        try:
+            close_task = asyncio.create_task(sc_cancel.close(cancel_inflight=True))
+            await asyncio.sleep(0.02)
+            close_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await close_task
+
+            assert sc_cancel.connected is False
+            assert sc_cancel._call is None
+            assert cancel_call.cancelled is True
+            assert sc_cancel.inflight_count == 0
+            assert sc_cancel._decoder.get_state(20, 0) is None
+            assert not shm_path.exists()
+            with pytest.raises(EngineRequestError) as fail_exc:
+                await s_inflight_cancel.wait_accepted()
+            assert fail_exc.value.retry_scope == pb.common_pb2.RETRY_SCOPE_FROM_PREFILL
+        finally:
+            wire_codec.unlink_shm(shm_loc)
+
+        # 4) reconnect() propagates asyncio.CancelledError immediately without retrying and cancels half-open call.
+        open_calls: list[_HandshakeBlockCall] = []
+
+        class _HandshakeBlockCall:
+            def __init__(self) -> None:
+                self.cancelled = False
+                self.read_entered = asyncio.Event()
+
+            async def write(self, _msg: ProtoMessage) -> None:
+                return None
+
+            async def read(self) -> object:
+                self.read_entered.set()
+                await asyncio.Event().wait()
+                return grpc.aio.EOF
+
+            async def done_writing(self) -> None:
+                return None
+
+            def cancel(self) -> None:
+                self.cancelled = True
+
+        sc_rec = SessionClient(_DummyChannel(), endpoint="127.0.0.1:0")  # type: ignore[arg-type]
+
+        def _make_handshake_call() -> _HandshakeBlockCall:
+            c = _HandshakeBlockCall()
+            open_calls.append(c)
+            return c
+
+        sc_rec._stub.Stream = _make_handshake_call  # type: ignore[assignment]
+        rec_task = asyncio.create_task(sc_rec.reconnect(timeout=5.0, max_attempts=3, backoff_s=0.5))
+        for _ in range(50):
+            if open_calls and open_calls[0].read_entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert len(open_calls) == 1
+        rec_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await rec_task
+        assert len(open_calls) == 1
+        assert open_calls[0].cancelled is True
+        assert sc_rec._call is None
+        assert sc_rec.connected is False
 
     asyncio.run(_run())

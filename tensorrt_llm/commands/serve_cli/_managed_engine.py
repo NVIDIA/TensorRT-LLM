@@ -32,13 +32,95 @@ import signal
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from tensorrt_llm.logger import logger
 
 _PARENT_POLL_INTERVAL_S = 1.0
-_LOAD_ABORT_GRACE_S = 5.0
+_LOAD_ABORT_GRACE_S = 20.0
+_PGROUP_TERM_GRACE_S = 2.0
+
+
+def _list_other_process_group_members(pgrp: int, self_pid: int) -> list[int] | None:
+    """Return PIDs of other processes in ``pgrp`` via ``/proc``, or ``None`` if unavailable."""
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return None
+    other_pids: list[int] = []
+    try:
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            other_pid = int(entry.name)
+            if other_pid == self_pid:
+                continue
+            with contextlib.suppress(OSError):
+                if os.getpgid(other_pid) == pgrp:
+                    other_pids.append(other_pid)
+    except OSError:
+        return None
+    return other_pids
+
+
+def _reap_exited_children() -> None:
+    if not hasattr(os, "waitpid"):
+        return
+    while True:
+        try:
+            waited_pid, _status = os.waitpid(-1, os.WNOHANG)
+        except (ChildProcessError, OSError):
+            break
+        if waited_pid <= 0:
+            break
+
+
+def _terminate_own_process_group_children(*, grace_s: float = _PGROUP_TERM_GRACE_S) -> None:
+    """Terminate descendant processes in our own process group before ``os._exit()``.
+
+    Only signals the process group when this process is the process-group leader (as created
+    by ``start_new_session=True`` in ``launch_managed_grpc_serve``), so an unrelated caller
+    or test runner's process group is never touched.
+    """
+    if not (hasattr(os, "getpgrp") and hasattr(os, "killpg")):
+        return
+    pid = os.getpid()
+    try:
+        pgrp = os.getpgrp()
+    except OSError:
+        return
+    if pgrp != pid:
+        return
+
+    on_main_thread = threading.current_thread() is threading.main_thread()
+    other_pids = _list_other_process_group_members(pgrp, pid)
+    if other_pids is not None:
+        for other_pid in other_pids:
+            with contextlib.suppress(OSError):
+                os.kill(other_pid, signal.SIGTERM)
+        if other_pids and grace_s > 0:
+            time.sleep(grace_s)
+        _reap_exited_children()
+        # Re-scan to catch any child spawned during the grace window as well as stubborn survivors.
+        survivors = _list_other_process_group_members(pgrp, pid) or []
+        for other_pid in survivors:
+            with contextlib.suppress(OSError):
+                os.kill(other_pid, signal.SIGKILL)
+        _reap_exited_children()
+        return
+
+    # Fallback when /proc is unavailable (e.g. non-Linux POSIX): signal the whole group.
+    if on_main_thread:
+        with contextlib.suppress(OSError, ValueError):
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        with contextlib.suppress(OSError):
+            os.killpg(pgrp, signal.SIGTERM)
+        if grace_s > 0:
+            time.sleep(grace_s)
+        _reap_exited_children()
+    with contextlib.suppress(OSError):
+        os.killpg(pgrp, signal.SIGKILL)
 
 
 def _write_json_atomic(path: str, payload: Mapping[str, object], *, mode: int = 0o600) -> None:
@@ -134,10 +216,13 @@ def _run_managed_engine_from_config(config_path: str) -> None:
         loop = asyncio.get_running_loop()
         stop_thread_event = threading.Event()
         loading_done = threading.Event()
+        unwinding_started = threading.Event()
+        cleanup_done = threading.Event()
         llm_lock = threading.Lock()
         abandoned_load = False
         load_thread: threading.Thread | None = None
         llm: object = None
+        uds_path: str | None = None
 
         def _on_signal() -> None:
             stop_event.set()
@@ -160,17 +245,35 @@ def _run_managed_engine_from_config(config_path: str) -> None:
                     if sigterm_handled:
                         with contextlib.suppress(OSError):
                             os.kill(os.getpid(), signal.SIGTERM)
-                    # Backstop if both the event loop and blocking model load are wedged.
-                    if not loading_done.wait(_LOAD_ABORT_GRACE_S + 2.0):
-                        logger.warning(
-                            "Managed engine parent exited while model load is still blocked; "
-                            "forcing exit to avoid an orphaned GPU process"
-                        )
-                        for stream in (sys.stdout, sys.stderr):
-                            with contextlib.suppress(AttributeError, OSError, ValueError):
-                                stream.flush()
-                        os._exit(128 + int(signal.SIGTERM))
-                    return
+                    # Let the event loop run its normal shutdown & KV-cache-pool teardown
+                    # whenever it is responsive; only force-exit if cleanup fails to complete
+                    # before the backstop expires. Keep the backstop armed through finally:
+                    # until cleanup_done is set so a wedged server.stop()/llm.shutdown()
+                    # still triggers process-group termination rather than leaking GPU workers.
+                    backstop_s = _LOAD_ABORT_GRACE_S + _PGROUP_TERM_GRACE_S + 5.0
+                    deadline = time.monotonic() + backstop_s
+                    while time.monotonic() < deadline:
+                        if cleanup_done.is_set():
+                            return
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0.0:
+                            break
+                        if cleanup_done.wait(min(0.25, remaining)):
+                            return
+                    if cleanup_done.is_set():
+                        return
+                    logger.warning(
+                        "Managed engine parent exited while shutdown remained wedged; "
+                        "terminating process group and forcing exit to avoid orphaned GPU workers"
+                    )
+                    if uds_path:
+                        with contextlib.suppress(OSError):
+                            os.unlink(uds_path)
+                    for stream in (sys.stdout, sys.stderr):
+                        with contextlib.suppress(AttributeError, OSError, ValueError):
+                            stream.flush()
+                    _terminate_own_process_group_children()
+                    os._exit(128 + int(signal.SIGTERM))
                 if stop_thread_event.wait(_PARENT_POLL_INTERVAL_S):
                     return
 
@@ -225,7 +328,6 @@ def _run_managed_engine_from_config(config_path: str) -> None:
         with _provision_kv_cache_pool(llm_args, owns_engine=True) as active_args:
             parent_watcher: threading.Thread | None = None
             server: EngineGrpcServer | None = None
-            uds_path: str | None = None
             try:
                 if parent_pid > 1:
                     parent_watcher = threading.Thread(
@@ -261,6 +363,7 @@ def _run_managed_engine_from_config(config_path: str) -> None:
                             await stop_wait
 
                 if load_fut not in done:
+                    unwinding_started.set()
                     logger.info(
                         "Shutdown requested while managed engine is loading; "
                         f"waiting up to {_LOAD_ABORT_GRACE_S:.1f}s for load to settle"
@@ -324,10 +427,8 @@ def _run_managed_engine_from_config(config_path: str) -> None:
                         )
                         await stop_event.wait()
             finally:
-                stop_thread_event.set()
+                unwinding_started.set()
                 loading_done.set()
-                if parent_watcher is not None and parent_watcher.is_alive():
-                    await asyncio.to_thread(parent_watcher.join, 2.0)
                 if server is not None:
                     await server.stop()
                 with llm_lock:
@@ -340,14 +441,21 @@ def _run_managed_engine_from_config(config_path: str) -> None:
                     with contextlib.suppress(OSError):
                         os.unlink(uds_path)
 
+        cleanup_done.set()
+        stop_thread_event.set()
+        if parent_watcher is not None and parent_watcher.is_alive():
+            await asyncio.to_thread(parent_watcher.join, 2.0)
+
         if abandoned_load and load_thread is not None and load_thread.is_alive():
             logger.warning(
                 "Managed engine model load did not settle within "
-                f"{_LOAD_ABORT_GRACE_S:.1f}s after shutdown request; forcing exit"
+                f"{_LOAD_ABORT_GRACE_S:.1f}s after shutdown request; "
+                "terminating process group and forcing exit"
             )
             for stream in (sys.stdout, sys.stderr):
                 with contextlib.suppress(AttributeError, OSError, ValueError):
                     stream.flush()
+            _terminate_own_process_group_children()
             os._exit(128 + int(signal.SIGTERM))
 
     try:

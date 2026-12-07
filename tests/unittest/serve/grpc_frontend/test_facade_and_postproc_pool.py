@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import gc
 import importlib.util
 import json
 import os
@@ -13,6 +14,7 @@ import signal
 import struct
 import sys
 import types
+import warnings
 from collections.abc import AsyncIterator, Mapping
 from http import HTTPStatus
 from pathlib import Path
@@ -26,9 +28,21 @@ from pydantic import BaseModel
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec
+from tensorrt_llm.executor.postprocessor_hook import (
+    PostProcessorHookChunk,
+    PostProcessorHookVerdict,
+    emit,
+    terminate,
+)
 from tensorrt_llm.llmapi.engine_client.grpc.blobs import BlobClient, TensorData
 from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
-from tensorrt_llm.llmapi.engine_client.grpc.errors import EngineRequestError, EngineUnsupportedError
+from tensorrt_llm.llmapi.engine_client.grpc.errors import (
+    EngineClientError,
+    EngineProtocolError,
+    EngineRequestError,
+    EngineUnavailableError,
+    EngineUnsupportedError,
+)
 from tensorrt_llm.llmapi.engine_client.grpc.handoff import (
     ClientDisaggregatedParams,
     ClientScheduleStyle,
@@ -573,8 +587,22 @@ def test_facade_beam_overwrite_a3_time_breakdown_metrics_and_adapt_server(
             assert int(debug_body["engine"]["session_id"]) > 0
             monkeypatch.delenv("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", raising=False)
 
+            # M3 (R1-C053): engine.connected reflects live session.connected, not stale session_id > 0.
+            assert facade._session is not None
+            saved_connected = facade._session._connected
+            try:
+                facade._session._connected = False
+                assert facade._session.session_id > 0
+                disc_body = json.loads((await route.endpoint()).body)
+                assert disc_body["engine"]["connected"] is False
+            finally:
+                facade._session._connected = saved_connected
+
             for exc_obj, expected_code in (
                 (EngineRequestError(pb.common_pb2.ERROR_CODE_OVERLOADED, "busy"), 503),
+                (EngineUnavailableError("engine lost"), 503),
+                (EngineProtocolError("bad wire frame"), 500),
+                (EngineClientError("client internal error"), 500),
                 (PostprocOverflowError("queue full"), 503),
                 (PostprocWorkerError("worker dead"), 500),
             ):
@@ -1596,11 +1624,19 @@ def test_adapt_server_refuses_unverifiable_disagg_signature_without_key() -> Non
     non_disagg_req = types.SimpleNamespace(disaggregated_params=None)
 
     signed_raw = types.SimpleNamespace(headers={INTERNAL_DISAGG_AUTH_HEADER: "sha256=deadbeef"})
+    mixed_case_signed_raw = types.SimpleNamespace(
+        headers={"X-TRTLLM-Disagg-Auth": "sha256=deadbeef"}
+    )
     unsigned_raw = types.SimpleNamespace(headers={})
 
-    # Signed request with protected disagg field is refused when key is unset.
-    with pytest.raises(ValueError, match="no internal_request_auth_key to verify it"):
-        server._validate_internal_disagg_request(protected_req, signed_raw)
+    # M1 (R1-C052): Signed request with protected disagg field (exact or mixed-case header) is
+    # refused before orig_validate without emitting a FutureWarning.
+    for raw_req in (signed_raw, mixed_case_signed_raw):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(ValueError, match="no internal_request_auth_key to verify it"):
+                server._validate_internal_disagg_request(protected_req, raw_req)
+        assert not [w for w in caught if issubclass(w.category, FutureWarning)]
 
     # Unsigned protected disagg request preserves native FutureWarning pass-through behavior.
     with pytest.warns(FutureWarning):
@@ -2470,3 +2506,1347 @@ def test_facade_media_references_image_embeds_and_kv_events_buffer_maxlen(
     assert len(facade._kv_events_buffer) == maxlen
     assert facade._kv_events_buffer[0]["event_id"] == 10
     assert facade._kv_events_buffer[-1]["event_id"] == maxlen + 9
+
+
+# ============================================================================
+# 6. Regression tests for R1 C4-facade, C5-postproc-detok & C7-openai-responses
+# ============================================================================
+
+
+def test_facade_deferred_same_turn_abort_ensure_submitted_and_blob_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-C044, R1-C045, R1-C054: same-turn abort cleanup, clean StopAsyncIteration, blob release."""
+    monkeypatch.setattr(wire_codec, "_shm_root_dir", lambda: tmp_path)
+
+    async def _run() -> None:
+        destroyed_events: list[object] = []
+        released_handles: list[int] = []
+        released_shm: list[tuple[int, bool]] = []
+        released_remote: list[int] = []
+        released_blob_batches: list[list[int]] = []
+
+        class _FakeBlobClient(BlobClient):
+            def __init__(self) -> None:
+                super().__init__(None)  # type: ignore[arg-type]
+
+            async def release_blobs(
+                self,
+                *,
+                blob_ids: list[int] | None = None,
+                handles: list[int] | None = None,
+                timeout: float | None = None,
+            ) -> int:
+                del handles, timeout
+                if blob_ids:
+                    released_blob_batches.append(list(blob_ids))
+                return len(blob_ids or ())
+
+        class _FakeStream:
+            def __init__(self, handle: int) -> None:
+                self.handle = handle
+                self.cancelled = False
+
+            def cancel(self, reason: int = 0) -> None:
+                del reason
+                self.cancelled = True
+
+        class _FakeSession:
+            connected = True
+            limits = pb.session_pb2.SessionLimits(max_request_bytes=1024 * 1024)
+
+            def release_allocated_handle(self, handle: int) -> None:
+                released_handles.append(handle)
+
+            def release_handle_shm_cleanup(self, handle: int, *, cleanup: bool = True) -> None:
+                released_shm.append((handle, cleanup))
+                if cleanup:
+                    blob_client.cleanup_handle_shm(handle)
+
+            def release_deferred_remote_blobs(self, handle: int) -> None:
+                released_remote.append(handle)
+
+        blob_client = _FakeBlobClient()
+        sess = _FakeSession()
+        facade = ServeEngineLLM(endpoint="127.0.0.1:0", tokenizer=MockTokenizer())
+        facade._session = sess  # type: ignore[assignment]
+        facade._blob_client = blob_client
+
+        # 1) R1-C044: same-turn abort() before deferred task steps releases handle, SHM, keepalives.
+        ka_same = wire_codec._CudaIpcEventKeepalive(destroyed_events.append, "ev-same-turn")
+        shm_same = wire_codec.write_shm_bytes(b"same-turn-shm")
+        shm_same_path = wire_codec._shm_path_for_name(shm_same.name)
+        blob_client.register_owned_shm(shm_same, handle=91)
+        entered = False
+
+        async def _never_steps() -> tuple[MappedRequest, _FakeStream]:
+            nonlocal entered
+            entered = True
+            await asyncio.sleep(10.0)
+            req = pb.request_pb2.Request(handle=91, prompt_tokens=[1, 2])
+            return MappedRequest(request=req, stop_sequence_entries=[]), _FakeStream(91)
+
+        out_same = ServeEngineRequestOutput(
+            facade=facade,
+            request_id="req-same-turn-abort",
+            prompt_token_ids=[1, 2],
+            sampling_params=SimpleSP(),
+            mapped=None,
+            stream=None,
+            deferred_submit_coro=_never_steps(),  # type: ignore[arg-type]
+            deferred_handle=91,
+            deferred_keepalives=[ka_same],
+        )
+        # Abort synchronously on the same event-loop turn before _never_steps enters.
+        out_same.abort()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert entered is False
+        assert 91 in released_handles
+        assert (91, True) in released_shm
+        assert 91 in released_remote
+        assert not shm_same_path.exists()
+        assert "ev-same-turn" in destroyed_events
+
+        # 2) R1-C045: abort() while consumer awaits _ensure_submitted() yields StopAsyncIteration,
+        #    not a spurious CancelledError into the uncancelled consumer task.
+        upload_started = asyncio.Event()
+
+        async def _slow_upload() -> tuple[MappedRequest, _FakeStream]:
+            upload_started.set()
+            await asyncio.sleep(10.0)
+            req = pb.request_pb2.Request(handle=92, prompt_tokens=[1, 2])
+            return MappedRequest(request=req, stop_sequence_entries=[]), _FakeStream(92)
+
+        out_wait = ServeEngineRequestOutput(
+            facade=facade,
+            request_id="req-abort-during-upload",
+            prompt_token_ids=[1, 2],
+            sampling_params=SimpleSP(),
+            mapped=None,
+            stream=None,
+            deferred_submit_coro=_slow_upload(),  # type: ignore[arg-type]
+            deferred_handle=92,
+        )
+
+        async def _consume() -> list[object]:
+            items: list[object] = []
+            async for chunk in out_wait:
+                items.append(chunk)
+            return items
+
+        consumer = asyncio.create_task(_consume())
+        await asyncio.wait_for(upload_started.wait(), timeout=2.0)
+        out_wait.abort()
+        collected = await asyncio.wait_for(consumer, timeout=2.0)
+        assert collected == []
+        assert out_wait.finished is True
+        assert out_wait.error is None
+        assert 92 in released_handles
+
+        # 3) R1-C054: uploaded_blob_ids are released on request completion and abort (idempotently).
+        req_blob = pb.request_pb2.Request(handle=93, prompt_tokens=[1, 2])
+        mapped_blob = MappedRequest(
+            request=req_blob,
+            stop_sequence_entries=[],
+            uploaded_blob_ids=[501, 502],
+        )
+        out_blob = ServeEngineRequestOutput(
+            facade=facade,
+            request_id="req-blob-finalize",
+            prompt_token_ids=[1, 2],
+            sampling_params=SimpleSP(),
+            mapped=mapped_blob,
+            stream=_FakeStream(93),  # type: ignore[arg-type]
+        )
+        out_blob._finalize_request()
+        await asyncio.sleep(0.02)
+        assert released_blob_batches == [[501, 502]]
+        assert mapped_blob.uploaded_blob_ids == []
+
+        req_blob_abort = pb.request_pb2.Request(handle=94, prompt_tokens=[1, 2])
+        mapped_blob_abort = MappedRequest(
+            request=req_blob_abort,
+            stop_sequence_entries=[],
+            uploaded_blob_ids=[601],
+        )
+        out_blob_abort = ServeEngineRequestOutput(
+            facade=facade,
+            request_id="req-blob-abort",
+            prompt_token_ids=[1, 2],
+            sampling_params=SimpleSP(),
+            mapped=mapped_blob_abort,
+            stream=_FakeStream(94),  # type: ignore[arg-type]
+        )
+        out_blob_abort.abort()
+        await asyncio.sleep(0.02)
+        assert released_blob_batches == [[501, 502], [601]]
+        assert mapped_blob_abort.uploaded_blob_ids == []
+
+    asyncio.run(_run())
+
+
+def test_facade_thinking_budget_exact_terminal_and_continuation_guards() -> None:
+    """R1-C046 & R1-C048: ignore exact-budget terminal triggers; enforce disagg MM and seq bounds."""
+
+    async def _run() -> None:
+        tok = MockTokenizer()
+        caps = make_full_capabilities(
+            vocab_size=len(tok),
+            eos_token_ids=[2],
+            bos_token_id=1,
+            max_seq_len=6,
+        )
+        caps.model.chunked_prefill = False
+        caps.model.max_num_tokens = 6
+        srv = MockEngineGrpcServer(capabilities=caps)
+        submitted_reqs: list[pb.request_pb2.Request] = []
+
+        async def _exact_terminal_handler(
+            req: pb.request_pb2.Request,
+            ack: pb.session_pb2.SubmitAck | None,
+            send_msg: object,
+            frame_seq_ref: list[int],
+        ) -> None:
+            submitted_reqs.append(req)
+            frame_seq_ref[0] += 1
+            # Prompt has [1, 18] (<think>); 2 reasoning tokens [10, 2] reach budget=2 with
+            # overshoot_tokens=0 and terminal FINISH_REASON_END_ID -> must NOT continue.
+            f = wire_codec.encode_frame(
+                [
+                    wire_codec.FrameRow(
+                        handle=req.handle,
+                        seq=0,
+                        tokens=[10, 2],
+                        finish=pb.common_pb2.FINISH_REASON_END_ID,
+                        row_flags=(
+                            wire_codec.ROW_FLAG_FIRST_ROW
+                            | wire_codec.ROW_FLAG_SEQ_FINAL
+                            | wire_codec.ROW_FLAG_REQUEST_DONE
+                            | wire_codec.ROW_FLAG_HAS_EXTRA
+                        ),
+                        extra=pb.output_pb2.RowExtra(
+                            prompt_info=pb.output_pb2.PromptInfo(
+                                engine_request_id=req.handle + 1,
+                                prompt_len=len(req.prompt_tokens),
+                                max_tokens=5,
+                            ),
+                            final_info=pb.output_pb2.FinalInfo(
+                                usage=pb.output_pb2.Usage(
+                                    prompt_tokens=len(req.prompt_tokens),
+                                    completion_tokens=2,
+                                    cached_tokens=0,
+                                )
+                            ),
+                        ),
+                    )
+                ],
+                frame_seq=frame_seq_ref[0],
+                iter_first=1,
+                acks=[ack] if ack is not None else (),
+            )
+            await send_msg(pb.session_pb2.ServerMessage(frame=f))  # type: ignore[operator]
+
+        srv.custom_request_handler = _exact_terminal_handler  # type: ignore[assignment]
+        endpoint = await srv.start()
+        facade = ServeEngineLLM(
+            endpoint=endpoint,
+            tokenizer=tok,
+            check_tokenizer_fingerprint=False,
+            ready_timeout=5.0,
+            control_timeout=2.0,
+        )
+        try:
+            await facade.start(wait_ready=True, start_health_watcher=False)
+            assert facade._session is not None
+
+            # 1) R1-C046: Exact-budget (overshoot=0) END_ID terminates without continuation.
+            handle1 = facade._session.allocate_handle()
+            req1 = pb.request_pb2.Request(
+                handle=handle1,
+                request_id="req-exact-eos",
+                prompt_tokens=[1, 18],
+                stop=pb.request_pb2.StopParams(end_id=2, max_tokens=5),
+            )
+            mapped1 = MappedRequest(
+                request=req1,
+                stop_sequence_entries=[],
+                thinking_budget_spec=ThinkingBudgetSpec(
+                    budget=2, start_tokens=(18,), end_tokens=(19,)
+                ),
+            )
+            stream1 = facade._session.submit(req1, validate=False)
+            out1 = ServeEngineRequestOutput(
+                facade=facade,
+                request_id="req-exact-eos",
+                prompt_token_ids=[1, 18],
+                sampling_params=SimpleSP(max_tokens=5),
+                mapped=mapped1,
+                stream=stream1,
+                streaming=False,
+            )
+            res1 = await out1.aresult()
+            assert len(submitted_reqs) == 1
+            assert res1.outputs[0].finish_reason == "stop"
+            assert res1.outputs[0].stop_reason == 2
+            assert res1.outputs[0].token_ids == [10, 2]
+
+            # 2) R1-C048: Continuation whose prompt hits eff_prompt_len == max_seq_len finishes
+            #    cleanly with finish_reason="length" instead of submitting a failing continuation.
+            submitted_reqs.clear()
+
+            async def _boundary_handler(
+                req: pb.request_pb2.Request,
+                ack: pb.session_pb2.SubmitAck | None,
+                send_msg: object,
+                frame_seq_ref: list[int],
+            ) -> None:
+                submitted_reqs.append(req)
+                frame_seq_ref[0] += 1
+                # prompt=[1, 10, 18] (len 3, ends with <think>) + 2 reasoning tokens [11, 12]
+                # + end_token [19] -> continuation prompt len == 6 == max_seq_len.
+                f = wire_codec.encode_frame(
+                    [
+                        wire_codec.FrameRow(
+                            handle=req.handle,
+                            seq=0,
+                            tokens=[11, 12],
+                            finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
+                            row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                            extra=pb.output_pb2.RowExtra(
+                                prompt_info=pb.output_pb2.PromptInfo(
+                                    engine_request_id=req.handle + 1,
+                                    prompt_len=len(req.prompt_tokens),
+                                    max_tokens=10,
+                                )
+                            ),
+                        )
+                    ],
+                    frame_seq=frame_seq_ref[0],
+                    iter_first=1,
+                    acks=[ack] if ack is not None else (),
+                )
+                await send_msg(pb.session_pb2.ServerMessage(frame=f))  # type: ignore[operator]
+
+            srv.custom_request_handler = _boundary_handler  # type: ignore[assignment]
+            handle2 = facade._session.allocate_handle()
+            req2 = pb.request_pb2.Request(
+                handle=handle2,
+                request_id="req-exact-max-seq",
+                prompt_tokens=[1, 10, 18],
+                stop=pb.request_pb2.StopParams(end_id=2, max_tokens=10),
+            )
+            mapped2 = MappedRequest(
+                request=req2,
+                stop_sequence_entries=[],
+                thinking_budget_spec=ThinkingBudgetSpec(
+                    budget=2, start_tokens=(18,), end_tokens=(19,)
+                ),
+            )
+            stream2 = facade._session.submit(req2, validate=False)
+            out2 = ServeEngineRequestOutput(
+                facade=facade,
+                request_id="req-exact-max-seq",
+                prompt_token_ids=[1, 10, 18],
+                sampling_params=SimpleSP(max_tokens=10),
+                mapped=mapped2,
+                stream=stream2,
+                streaming=False,
+            )
+            res2 = await out2.aresult()
+            assert len(submitted_reqs) == 1
+            assert res2.outputs[0].finish_reason == "length"
+            assert res2.outputs[0].token_ids == [11, 12, 19]
+
+            # 3) R1-C048: eff_prompt_len > max_seq_len raises ValueError (CONTEXT_TOO_LONG).
+            submitted_reqs.clear()
+            handle3 = facade._session.allocate_handle()
+            req3 = pb.request_pb2.Request(
+                handle=handle3,
+                request_id="req-over-max-seq",
+                prompt_tokens=[1, 10, 10, 18],
+                stop=pb.request_pb2.StopParams(end_id=2, max_tokens=10),
+            )
+            mapped3 = MappedRequest(
+                request=req3,
+                stop_sequence_entries=[],
+                thinking_budget_spec=ThinkingBudgetSpec(
+                    budget=2, start_tokens=(18,), end_tokens=(19,)
+                ),
+            )
+            stream3 = facade._session.submit(req3, validate=False)
+            out3 = ServeEngineRequestOutput(
+                facade=facade,
+                request_id="req-over-max-seq",
+                prompt_token_ids=[1, 10, 10, 18],
+                sampling_params=SimpleSP(max_tokens=10),
+                mapped=mapped3,
+                stream=stream3,
+                streaming=False,
+            )
+            with pytest.raises(ValueError, match="max_seq_len"):
+                await out3.aresult()
+            assert len(submitted_reqs) == 1
+
+            # 4) R1-C048: PHASE_GENERATION_ONLY with disaggregated MM state without local mm is
+            #    rejected by _has_disagg_multimodal_without_local_mm.
+            gen_req = pb.request_pb2.Request(
+                handle=1,
+                phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+                prompt_tokens=[1, 18, 10],
+            )
+            disagg_mm_dp = types.SimpleNamespace(
+                request_type="generation_only",
+                multimodal_positions=[1],
+                multimodal_lengths=[2],
+            )
+            assert facade_mod._has_disagg_multimodal_without_local_mm(gen_req, disagg_mm_dp) is True
+            assert facade_mod._has_disagg_multimodal_without_local_mm(gen_req, None) is False
+        finally:
+            await facade.aclose()
+            await srv.stop()
+
+    asyncio.run(_run())
+
+
+def test_facade_stop_precedence_context_logits_pool_bypass_and_pp_feed_cancel() -> None:
+    """R1-C047, R1-C056, R1-C057: _pp_feed cancels stream on error; context_logits bypasses pool; stop parity."""
+
+    async def _run() -> None:
+        tok = MockTokenizer()
+        facade = ServeEngineLLM(endpoint="127.0.0.1:0", tokenizer=tok)
+
+        # 1) R1-C056: return_context_logits=True bypasses PostprocPool.
+        class _DummyPool:
+            _closed = False
+
+            def open(self, *_a: object, **_kw: object) -> object:
+                return object()
+
+        facade.postproc_pool = _DummyPool()  # type: ignore[assignment]
+        out_ctx = ServeEngineRequestOutput(
+            facade=facade,
+            request_id="req-ctx-logits",
+            prompt_token_ids=[1, 10],
+            sampling_params=SimpleSP(return_context_logits=True),
+            mapped=None,
+            stream=None,
+            _postproc_params=object(),
+        )
+        assert out_ctx.uses_postproc_pool is False
+
+        # Non-streaming final pooled choice receives avg_decoded_tokens_per_iter fallback patch.
+        out_avg = ServeEngineRequestOutput(
+            facade=facade,
+            request_id="req-avg-patch",
+            prompt_token_ids=[1, 10],
+            sampling_params=SimpleSP(),
+            mapped=None,
+            stream=None,
+            streaming=False,
+        )
+        out_avg.avg_decoded_tokens_per_iter = 2.5
+        choice_obj = types.SimpleNamespace(avg_decoded_tokens_per_iter=None)
+        chunks_obj = types.SimpleNamespace(choices=[choice_obj])
+        out_avg._pp_results = asyncio.Queue()
+        out_avg._pp_results.put_nowait(PPResult("req-avg-patch", chunks_obj, is_final=True))
+        out_avg._stream = types.SimpleNamespace(handle=1, cancel=lambda **_kw: None)  # type: ignore[assignment]
+        await out_avg.__anext__()
+        assert choice_obj.avg_decoded_tokens_per_iter == pytest.approx(2.5)
+
+        # 2) R1-C047: _pp_feed general exception cancels active stream and avoids masking _raw._failed.
+        stream_cancels: list[int] = []
+
+        class _SingleRowStream:
+            handle = 77
+
+            def __init__(self) -> None:
+                self._sent = False
+
+            def cancel(self, reason: int = 0) -> None:
+                stream_cancels.append(reason)
+
+            def __aiter__(self) -> _SingleRowStream:
+                return self
+
+            async def __anext__(self) -> object:
+                if self._sent:
+                    raise StopAsyncIteration
+                self._sent = True
+                return types.SimpleNamespace(
+                    seq=0,
+                    tokens=[10],
+                    all_token_ids=[10],
+                    replace_from=wire_codec.NO_REPLACE_FROM,
+                    finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
+                    stop_index=-1,
+                    is_seq_final=False,
+                    is_request_done=False,
+                    cached_tokens=0,
+                    ctx_chunks=None,
+                    prompt_info=None,
+                    prompt_logprobs=None,
+                    lp_sampled=None,
+                    lp_rank=None,
+                    lp_topk=None,
+                    tensors=(),
+                    handoff=None,
+                    final_info=None,
+                    time_breakdown=None,
+                    cum_logprob=None,
+                    decoding_iter=1,
+                    avg_decoded_tokens_per_iter=None,
+                )
+
+        class _FailingPPSession:
+            def __init__(self, *, raw_failed: bool) -> None:
+                self._raw = types.SimpleNamespace(_failed=raw_failed)
+                self.closed_reasons: list[str] = []
+
+            def send(self, _ev: object) -> None:
+                raise PostprocWorkerError("worker died")
+
+            def close(self, reason: str = "done") -> None:
+                self.closed_reasons.append(reason)
+
+        out_feed = ServeEngineRequestOutput(
+            facade=facade,
+            request_id="req-feed-err",
+            prompt_token_ids=[1, 10],
+            sampling_params=SimpleSP(),
+            mapped=None,
+            stream=_SingleRowStream(),  # type: ignore[arg-type]
+            streaming=True,
+        )
+        out_feed._pp_session = _FailingPPSession(raw_failed=True)  # type: ignore[assignment]
+        out_feed._pp_results = asyncio.Queue()
+        await out_feed._pp_feed()
+        assert stream_cancels == [pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED]
+        assert out_feed._stream_finished is True
+        # When raw_sess._failed is already True, _pp_feed does not mask the real worker error.
+        assert out_feed._pp_results.empty()
+
+        # 3) R1-C057: In-process _apply_decoded_row stop_reason precedence & text restoration parity.
+        # (a) Text stop match takes precedence over FINISH_REASON_END_ID and skips _omit_chat_eos.
+        req_eos_stop = pb.request_pb2.Request(
+            handle=10,
+            prompt_tokens=[1],
+            stop=pb.request_pb2.StopParams(end_id=2, max_tokens=8),
+        )
+        mapped_eos_stop = MappedRequest(
+            request=req_eos_stop,
+            stop_sequence_entries=[("wor", (12,))],
+        )
+        sp_omit = types.SimpleNamespace(
+            end_id=2,
+            pad_id=0,
+            max_tokens=8,
+            n=1,
+            best_of=1,
+            use_beam_search=False,
+            stop=["wor"],
+            include_stop_str_in_output=False,
+            detokenize=True,
+            skip_special_tokens=False,
+            spaces_between_special_tokens=True,
+            _omit_chat_eos=True,
+        )
+        out_eos_stop = ServeEngineRequestOutput(
+            facade=facade,
+            request_id="req-stop-over-eos",
+            prompt_token_ids=[1],
+            sampling_params=sp_omit,
+            mapped=mapped_eos_stop,
+            stream=None,
+            streaming=False,
+        )
+        row_eos_stop = types.SimpleNamespace(
+            seq=0,
+            tokens=[10, 11, 12, 2],
+            all_token_ids=[10, 11, 12, 2],
+            replace_from=wire_codec.NO_REPLACE_FROM,
+            finish=pb.common_pb2.FINISH_REASON_END_ID,
+            stop_index=-1,
+            is_seq_final=True,
+            is_request_done=True,
+            cached_tokens=0,
+            ctx_chunks=None,
+            prompt_info=None,
+            prompt_logprobs=None,
+            lp_sampled=None,
+            lp_rank=None,
+            lp_topk=None,
+            tensors=(),
+            handoff=None,
+            final_info=None,
+            time_breakdown=None,
+            cum_logprob=None,
+            decoding_iter=1,
+            avg_decoded_tokens_per_iter=None,
+        )
+        out_eos_stop._apply_decoded_row(row_eos_stop)  # type: ignore[arg-type]
+        assert out_eos_stop.outputs[0].text == "Hello "
+        assert out_eos_stop.outputs[0].finish_reason == "stop"
+        assert out_eos_stop.outputs[0].stop_reason == "wor"
+        # _omit_chat_eos did not fire because stop-string match won over EOS.
+        assert out_eos_stop.outputs[0].token_ids == [10, 11, 12, 2]
+
+        # (b) FINISH_REASON_CANCELLED restores full decoded text even if detok.finish() hit a stop str.
+        out_cancel_restore = ServeEngineRequestOutput(
+            facade=facade,
+            request_id="req-cancel-restore",
+            prompt_token_ids=[1],
+            sampling_params=SimpleSP(stop=["wor"], include_stop_str_in_output=False),
+            mapped=mapped_eos_stop,
+            stream=None,
+            streaming=False,
+        )
+        row_cancelled = types.SimpleNamespace(**vars(row_eos_stop))
+        row_cancelled.finish = pb.common_pb2.FINISH_REASON_CANCELLED
+        out_cancel_restore._apply_decoded_row(row_cancelled)  # type: ignore[arg-type]
+        assert out_cancel_restore.outputs[0].finish_reason == "cancelled"
+        assert out_cancel_restore.outputs[0].text == "Hello world"
+
+        # (c) FINISH_REASON_STOP_SEQUENCE matching integer stop_token_id with include_stop=True
+        #     restores full decoded text rather than leaving it cut at a stop string.
+        mapped_int_stop = MappedRequest(
+            request=req_eos_stop,
+            stop_sequence_entries=[("wor", (12,)), (13, (13,))],
+        )
+        out_int_stop = ServeEngineRequestOutput(
+            facade=facade,
+            request_id="req-int-stop-restore",
+            prompt_token_ids=[1],
+            sampling_params=SimpleSP(
+                stop=["wor"], stop_token_ids=[13], include_stop_str_in_output=True
+            ),
+            mapped=mapped_int_stop,
+            stream=None,
+            streaming=False,
+        )
+        row_int_stop = types.SimpleNamespace(**vars(row_eos_stop))
+        row_int_stop.tokens = [10, 11, 12, 13]
+        row_int_stop.all_token_ids = [10, 11, 12, 13]
+        row_int_stop.finish = pb.common_pb2.FINISH_REASON_STOP_SEQUENCE
+        row_int_stop.stop_index = 1
+        out_int_stop._apply_decoded_row(row_int_stop)  # type: ignore[arg-type]
+        assert out_int_stop.outputs[0].finish_reason == "stop"
+        assert out_int_stop.outputs[0].stop_reason == 13
+        assert out_int_stop.outputs[0].text == "Hello world!"
+
+    asyncio.run(_run())
+
+
+def test_facade_reconnect_mismatch_closes_session_kv_restart_and_extract_mm() -> None:
+    """R1-C055, R1-C058, R1-C061: reconnect mismatch teardown + generate guard, kv restart, MM preprocess."""
+
+    async def _run() -> None:
+        tok = MockTokenizer()
+        caps = make_full_capabilities(vocab_size=len(tok), eos_token_ids=[2], bos_token_id=1)
+        # Start with KV events mode PULL so initial _kv_event_subscriber_loop exits immediately.
+        caps.kv.events.mode = pb.capabilities_pb2.KV_EVENTS_MODE_PULL
+        srv = MockEngineGrpcServer(capabilities=caps)
+        endpoint = await srv.start()
+        lost_calls: list[ServeEngineLLM] = []
+        facade = ServeEngineLLM(
+            endpoint=endpoint,
+            tokenizer=tok,
+            check_tokenizer_fingerprint=True,
+            health_poll_interval=0.03,
+            engine_lost_timeout=0.5,
+            on_engine_lost=lost_calls.append,
+        )
+        try:
+            await facade.start(
+                wait_ready=True, start_health_watcher=False, subscribe_kv_events=True
+            )
+            assert facade._kv_events_task is not None
+            await asyncio.wait_for(facade._kv_events_task, timeout=2.0)
+            assert facade._kv_events_task.done()
+
+            # 1) R1-C061: After reconnect to an engine now advertising PUSH KV events,
+            #    _on_session_reconnected() creates a fresh running _kv_events_task.
+            srv.capabilities.kv.events.mode = pb.capabilities_pb2.KV_EVENTS_MODE_PUSH
+            old_task = facade._kv_events_task
+            await facade._on_session_reconnected()
+            assert facade._kv_events_task is not None
+            assert facade._kv_events_task is not old_task
+
+            # 2) R1-C058: Post-reconnect tokenizer mismatch closes the reconnected SessionClient,
+            #    marks engine lost, and blocks subsequent generate_async / agenerate calls.
+            assert facade._session is not None
+            srv.capabilities.tokenizer.vocab_size = len(tok) + 100
+            facade._session._connected = False
+            watch_task = asyncio.create_task(facade._watch_health())
+            await asyncio.wait_for(watch_task, timeout=3.0)
+            assert lost_calls == [facade]
+            assert facade._session.connected is False
+            assert facade._executor._fatal_error is not None
+            with pytest.raises(EngineUnavailableError):
+                facade.generate_async({"prompt_token_ids": [1, 10]}, sampling_params=SimpleSP())
+            with pytest.raises(EngineUnavailableError):
+                await facade.agenerate({"prompt_token_ids": [1, 10]}, sampling_params=SimpleSP())
+        finally:
+            await facade.aclose()
+            await srv.stop()
+
+    asyncio.run(_run())
+
+    # 3) R1-C055: _extract_prompt_tokens routes prompt_token_ids+decoded MM and multi_modal_embeddings
+    #    through input_processor (attach_multimodal_embeddings + hashing wrapper) and strips consumed keys.
+    attach_calls: list[tuple[object, object]] = []
+    call_inputs: list[object] = []
+
+    class _FakeMMProcessor:
+        multimodal_hashing_supported = False
+
+        def attach_multimodal_embeddings(
+            self, inputs: object, mm_embed_info: object, sampling_params: object
+        ) -> tuple[list[int], dict[str, object]]:
+            del sampling_params
+            attach_calls.append((inputs, mm_embed_info))
+            return [1, 10, 99, 99], {"multimodal_data": {"image": {"embeddings": [[0.1, 0.2]]}}}
+
+        def __call__(
+            self, inputs: object, sampling_params: object
+        ) -> tuple[list[int], dict[str, object]]:
+            del sampling_params
+            call_inputs.append(inputs)
+            return [1, 10, 20, 21], {
+                "multimodal_data": {"image": {"pixel_values": [1.0, 2.0]}},
+                "multimodal_input": {"positions": [2], "lengths": [2]},
+            }
+
+    facade_mm = ServeEngineLLM(
+        endpoint="127.0.0.1:0",
+        tokenizer=MockTokenizer(),
+        input_processor=_FakeMMProcessor(),
+    )
+    # prompt_token_ids + decoded (non-str/bytes) multi_modal_data must NOT take early return.
+    fake_pil_image = object()
+    ids_img, _enc, mm_img = facade_mm._extract_prompt_tokens(
+        {"prompt_token_ids": [1, 10], "multi_modal_data": {"image": [fake_pil_image]}},
+        SimpleSP(),
+    )
+    assert len(call_inputs) == 1
+    assert ids_img == [1, 10, 20, 21]
+    assert mm_img is not None
+    assert "multi_modal_data" not in mm_img
+    assert mm_img["mode"] == "preprocessed"
+    assert mm_img["positions"] == [2]
+
+    # prompt_token_ids + multi_modal_embeddings calls attach_multimodal_embeddings & drops raw key.
+    embed_payload = {"image": [object()]}
+    ids_emb, _enc_e, mm_emb = facade_mm._extract_prompt_tokens(
+        {"prompt_token_ids": [1, 10], "multi_modal_embeddings": embed_payload},
+        SimpleSP(),
+    )
+    assert len(attach_calls) == 1
+    assert attach_calls[0][1] is embed_payload
+    assert ids_emb == [1, 10, 99, 99]
+    assert mm_emb is not None
+    assert "multi_modal_embeddings" not in mm_emb
+    assert mm_emb["mode"] == "preprocessed"
+    assert "multimodal_data" in mm_emb
+
+    # Raw URL media still takes the fast path without invoking local input_processor.
+    call_inputs.clear()
+    ids_url, _enc_u, mm_url = facade_mm._extract_prompt_tokens(
+        {"prompt_token_ids": [1, 10], "multi_modal_data": {"image": ["https://example.com/a.jpg"]}},
+        SimpleSP(),
+    )
+    assert call_inputs == []
+    assert ids_url == [1, 10]
+    assert mm_url is not None and mm_url["multi_modal_data"] == {
+        "image": ["https://example.com/a.jpg"]
+    }
+
+
+def test_postproc_pool_r1_fixes_delivery_cancel_aclose_stepjoiner_metrics_and_start_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover PostprocPool delivery races, cancel PPClose, concurrent aclose, and metrics."""
+    tok = MockTokenizer()
+
+    # 1) R1-C067: StepJoiner.release() clamps watermarks after multi-token stop trimming.
+    asm_sj = _WorkerResponseAssembler(
+        sampling_params=SimpleSP(max_tokens=3, logprobs=1),
+        tokenizer=tok,
+        num_outputs=1,
+    )
+    joiner = StepJoiner(asm_sj, [3])
+    assert (
+        joiner.apply(
+            PPTokenDelta(
+                output_index=0,
+                token_ids=(10, 11),
+                logprobs=(
+                    PPTokenLogprob(10, -0.1, 1, ()),
+                    PPTokenLogprob(11, -0.2, 1, ()),
+                ),
+            )
+        )
+        is True
+    )
+    assert (
+        joiner.apply(
+            PPTokenDelta(
+                output_index=0,
+                token_ids=(14,),
+                logprobs=(PPTokenLogprob(14, -0.3, 1, ()),),
+            )
+        )
+        is False
+    )
+    assert joiner.has_held is True
+    assert (
+        joiner.apply(
+            PPOutputFinished(
+                output_index=0,
+                reason="stop",
+                stop_text=" Hello STOP",
+                stop_token_ids=(10, 11, 14),
+            )
+        )
+        is True
+    )
+    out0 = asm_sj.outputs[0]
+    assert out0.token_ids == []
+    assert out0._last_text_len <= len(out0.text)
+    assert out0._last_token_ids_len <= len(out0.token_ids)
+    assert out0._last_logprobs_len <= len(out0.logprobs)
+
+    # 2) R1-C070: intermediate cached_tokens and avg_decoded_tokens_per_iter propagate through
+    #    PPPromptInfo, PPTokenDelta, PPOutputFinished into PostprocResultView.
+    seen_metrics: list[tuple[int, float | None]] = []
+
+    def _capture_metrics(result: object, _args: object) -> str:
+        seen_metrics.append(
+            (
+                int(getattr(result, "cached_tokens", 0)),
+                getattr(result, "avg_decoded_tokens_per_iter", None),
+            )
+        )
+        return "chunk"
+
+    open_metrics = PPOpen(
+        request_id="req-r1-c070",
+        streaming=True,
+        n=1,
+        post_processor="tensorrt_llm.serve.postprocess_handlers.completion_stream_post_processor",
+        postproc_args=types.SimpleNamespace(tokenizer=None, num_prompt_tokens=4),
+        detok=DetokOptions(),
+        num_prompt_tokens=4,
+        sampling_params=SimpleSP(max_tokens=8),
+    )
+    rec = _RequestRecord(open_metrics, tok, hook=None)
+    rec.post_processor = _capture_metrics
+    rec.on_event(PPPromptInfo(cached_tokens=6))
+    assert rec.result.cached_tokens == 6
+    res_step = rec.on_event(
+        PPTokenDelta(
+            output_index=0,
+            token_ids=(10,),
+            cached_tokens=6,
+            avg_decoded_tokens_per_iter=1.75,
+        )
+    )
+    assert res_step is not None and res_step.is_final is False
+    assert seen_metrics[-1] == (6, pytest.approx(1.75))
+    res_fin = rec.on_event(
+        PPOutputFinished(
+            output_index=0,
+            reason="stop",
+            eos_token_id=2,
+            usage=PPUsage(prompt_tokens=10, completion_tokens=1, cached_prompt_tokens=None),
+            avg_decoded_tokens_per_iter=2.25,
+        )
+    )
+    assert res_fin is not None and res_fin.is_final is True
+    # Preserves earlier cached_tokens when PPUsage.cached_prompt_tokens is None and updates avg.
+    assert seen_metrics[-1] == (6, pytest.approx(2.25))
+
+    async def _run_async() -> None:
+        # 3) R1-C064: Early final or error delivery on PostprocSession makes late
+        #    _ProtocolPostprocSession.send() a silent no-op instead of raising spurious error.
+        enqueued: list[PostprocWorkItem] = []
+
+        class _StubPool:
+            def __init__(self) -> None:
+                self._sessions: dict[object, PostprocSession] = {}
+
+            def _enqueue(self, item: PostprocWorkItem) -> None:
+                if item.handle not in self._sessions:
+                    raise PostprocWorkerError(f"session {item.handle!r} missing")
+                enqueued.append(item)
+
+        pool_stub = _StubPool()
+        raw_ok = PostprocSession(pool=pool_stub, handle="req-early-final")  # type: ignore[arg-type]
+        pool_stub._sessions["req-early-final"] = raw_ok
+        proto_ok = _ProtocolPostprocSession(pool_stub, "req-early-final", raw_ok, streaming=True)  # type: ignore[arg-type]
+        raw_ok._deliver(
+            PostprocResult(
+                handle="req-early-final",
+                output=PPResult("req-early-final", "final-chunk", is_final=True),
+                is_final=True,
+            )
+        )
+        pool_stub._sessions.pop("req-early-final", None)
+        assert raw_ok._closed is True and raw_ok._final_delivered is True
+        # Producer sending after early final must NOT hit _enqueue() / raise PostprocWorkerError.
+        proto_ok.send(PPTokenDelta(output_index=0, token_ids=(11,)))
+        items_ok = [it async for it in proto_ok]
+        assert len(items_ok) == 1 and items_ok[0].chunks == "final-chunk"
+
+        raw_err = PostprocSession(pool=pool_stub, handle="req-early-err")  # type: ignore[arg-type]
+        pool_stub._sessions["req-early-err"] = raw_err
+        proto_err = _ProtocolPostprocSession(pool_stub, "req-early-err", raw_err, streaming=True)  # type: ignore[arg-type]
+        raw_err._deliver(
+            PostprocResult(
+                handle="req-early-err",
+                is_final=True,
+                error="genuine worker failure",
+            )
+        )
+        pool_stub._sessions.pop("req-early-err", None)
+        assert raw_err._failed is True and raw_err._closed is True
+        # Late producer send drops cleanly so consumer receives the genuine worker error.
+        proto_err.send(PPTokenDelta(output_index=0, token_ids=(12,)))
+        with pytest.raises(PostprocWorkerError, match="genuine worker failure"):
+            async for _ in proto_err:
+                pass
+
+        # 4) R1-C065: Cancelling / breaking _ProtocolPostprocSession.__aiter__ leaves _ended=False
+        #    so close("cancelled") still sends PPClose("cancelled") to the worker.
+        enqueued.clear()
+        raw_cancel = PostprocSession(pool=pool_stub, handle="req-cancel-aiter")  # type: ignore[arg-type]
+        pool_stub._sessions["req-cancel-aiter"] = raw_cancel
+        proto_cancel = _ProtocolPostprocSession(
+            pool_stub,
+            "req-cancel-aiter",
+            raw_cancel,
+            streaming=True,  # type: ignore[arg-type]
+        )
+        raw_cancel._deliver(
+            PostprocResult(
+                handle="req-cancel-aiter",
+                output=PPResult("req-cancel-aiter", "c1", is_final=False),
+                is_final=False,
+            )
+        )
+        async for it in proto_cancel:
+            assert it.chunks == "c1"
+            break
+        assert proto_cancel._ended is False
+        proto_cancel.close("cancelled")
+        assert any(
+            it.kind == "close"
+            and isinstance(it.payload, PPClose)
+            and it.payload.reason == "cancelled"
+            for it in enqueued
+        )
+
+        # 5) R1-C066 & R1-C068: Concurrent aclose() is idempotent and safe with active poll thread;
+        #    _drain_loop uses async off-loop worker shutdown on init failure.
+        pool_conc = PostprocPool(num_workers=2, start_method="fork")
+        pool_conc.start()
+        await asyncio.sleep(0.03)
+        await asyncio.gather(pool_conc.aclose(), pool_conc.aclose(), pool_conc.aclose())
+        assert pool_conc._closed is True
+        assert pool_conc._procs == []
+        assert pool_conc._out_queue is None
+
+        # Verify _drain_loop offloads _shutdown_detached_workers via asyncio.to_thread (R1-C068).
+        to_thread_calls: list[object] = []
+        orig_to_thread = asyncio.to_thread
+
+        async def _spy_to_thread(func: object, *args: object, **kwargs: object) -> object:
+            to_thread_calls.append(func)
+            return await orig_to_thread(func, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(asyncio, "to_thread", _spy_to_thread)
+        pp_offloop = PostprocPool(
+            num_workers=1,
+            handler_factory=_always_fail_init_handler,
+            start_method="fork",
+        )
+        pp_offloop.start()
+        try:
+            s_off = pp_offloop.open_session(handle="offloop-init")
+            with pytest.raises(PostprocWorkerError, match="deterministic tokenizer init error"):
+                await asyncio.wait_for(s_off.__anext__(), timeout=5.0)
+            if pp_offloop._drain_task is not None:
+                await asyncio.wait_for(pp_offloop._drain_task, timeout=2.0)
+            assert pp_mod._shutdown_detached_workers in to_thread_calls
+        finally:
+            await pp_offloop.aclose()
+        monkeypatch.setattr(asyncio, "to_thread", orig_to_thread)
+
+        # 6) R1-C069: PostprocPool.start() mid-loop failure reaps already-spawned workers and
+        #    leaves pool lists clean so no orphan workers leak.
+        pool_half = PostprocPool(num_workers=3, start_method="fork")
+        real_spawn = pool_half._spawn_worker
+        spawned_procs: list[object] = []
+
+        def _fail_on_second(wid: int) -> tuple[object, object]:
+            if wid == 1:
+                raise OSError("simulated fork failure")
+            inq, proc = real_spawn(wid)
+            spawned_procs.append(proc)
+            return inq, proc
+
+        monkeypatch.setattr(pool_half, "_spawn_worker", _fail_on_second)
+        with pytest.raises(OSError, match="simulated fork failure"):
+            pool_half.start()
+        assert pool_half._started is False
+        assert pool_half._procs == []
+        assert pool_half._in_queues == []
+        assert pool_half._out_queue is None
+        assert pool_half._ctrl_queue is None
+        assert len(spawned_procs) == 1
+        assert spawned_procs[0].is_alive() is False  # type: ignore[attr-defined]
+
+    asyncio.run(_run_async())
+
+
+def test_facade_postproc_dispatch_hook_terminate_siblings_sticky_error_and_end_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1-C083 & R1-C084: sibling finalization on TERMINATE, sticky hook error, and end_post_processor_hook."""
+    from tensorrt_llm.serve.grpc_frontend import postproc_dispatch as pd_mod
+
+    monkeypatch.setattr(pd_mod, "_streaming_of", lambda _fn: True)
+
+    class _DummyOutput:
+        def __init__(self, index: int, text: str = "hello") -> None:
+            self.index = index
+            self.text = text
+            self.token_ids: list[int] = [10]
+            self.logprobs: list[object] = []
+            self.finish_reason: str | None = None
+            self.stop_reason: object = None
+            self._last_text_len = 0
+            self._last_token_ids_len = 0
+            self._last_logprobs_len = 0
+            self._postprocess_result: object = None
+
+        @property
+        def text_diff(self) -> str:
+            return self.text[self._last_text_len :]
+
+        @property
+        def token_ids_diff(self) -> list[int]:
+            return self.token_ids[self._last_token_ids_len :]
+
+    class _DummyRequestOutput:
+        def __init__(self, req_id: int, num_outputs: int = 2) -> None:
+            self.id = req_id
+            self.outputs = [_DummyOutput(i) for i in range(num_outputs)]
+            self.prompt_token_ids = [1, 2]
+            self.cached_tokens = 0
+            self._done = False
+            self._aborted = False
+            self._pp_session = None
+            self.abort_called = False
+            self._callbacks: list[object] = []
+
+        def abort(self) -> None:
+            self.abort_called = True
+            self._aborted = True
+            for cb in list(self._callbacks):
+                cb("cancelled")  # type: ignore[operator]
+            self._callbacks.clear()
+
+        def add_end_callback(self, cb: object) -> None:
+            self._callbacks.append(cb)
+
+    # 1) R1-C083: TERMINATE on output 0 finalizes unfinished sibling output 1 as "cancelled".
+    class _TerminateFirstHook:
+        def __call__(self, chunk: PostProcessorHookChunk) -> PostProcessorHookVerdict:
+            if chunk.output_index == 0:
+                return terminate("blocked")
+            return emit(chunk.text_diff)
+
+    dispatch_term = FacadePostprocDispatch(enabled=False, hook=_TerminateFirstHook())
+    req_out = _DummyRequestOutput(req_id=101, num_outputs=2)
+    observed_finishes: list[list[str | None]] = []
+
+    def _stream_pp(view: object, _args: object) -> list[str]:
+        outs = getattr(view, "outputs")
+        observed_finishes.append([o.finish_reason for o in outs])
+        return ["done"]
+
+    pp_params = types.SimpleNamespace(
+        post_processor=_stream_pp,
+        postproc_args=types.SimpleNamespace(tokenizer=MockTokenizer(), num_prompt_tokens=2),
+    )
+    assert dispatch_term.result(req_out, pp_params) == ["done"]  # type: ignore[arg-type]
+    assert observed_finishes == [["stop", "cancelled"]]
+    assert req_out.outputs[0].stop_reason == "blocked"
+    # Subsequent streaming step on terminated request returns [] cleanly.
+    assert dispatch_term.result(req_out, pp_params) == []  # type: ignore[arg-type]
+
+    # 2) R1-C083: Hook exception is sticky on output and fails closed on retry.
+    end_events: list[tuple[int, str]] = []
+
+    class _BoomHook:
+        def __call__(self, chunk: PostProcessorHookChunk) -> PostProcessorHookVerdict:
+            del chunk
+            raise ValueError("hook rejected chunk")
+
+        def on_request_end(self, request_id: int, reason: str) -> None:
+            end_events.append((request_id, reason))
+
+    dispatch_err = FacadePostprocDispatch(enabled=False, hook=_BoomHook())
+    req_err = _DummyRequestOutput(req_id=102, num_outputs=1)
+    with pytest.raises(ValueError, match="hook rejected chunk"):
+        dispatch_err.result(req_err, pp_params)  # type: ignore[arg-type]
+    assert end_events == [(102, "postprocessing_error")]
+    # Retrying result() must re-raise the sticky error rather than returning [] or None.
+    with pytest.raises(ValueError, match="hook rejected chunk"):
+        dispatch_err.result(req_err, pp_params)  # type: ignore[arg-type]
+
+    # 3) R1-C084: Mid-stream abort/error triggers on_request_end via callback or GC fallback.
+    lifecycle_events: list[tuple[int, str]] = []
+
+    class _TrackingHook:
+        def __call__(self, chunk: PostProcessorHookChunk) -> PostProcessorHookVerdict:
+            return emit(chunk.text_diff)
+
+        def on_request_end(self, request_id: int, reason: str) -> None:
+            lifecycle_events.append((request_id, reason))
+
+    dispatch_life = FacadePostprocDispatch(enabled=False, hook=_TrackingHook())
+    req_abort = _DummyRequestOutput(req_id=103, num_outputs=1)
+    dispatch_life.result(req_abort, pp_params)  # type: ignore[arg-type]
+    req_abort.abort()
+    # Callback fires once with "cancelled"; second explicit notification is idempotent no-op.
+    dispatch_life.notify_request_end(103, "error")
+    assert lifecycle_events == [(103, "cancelled")]
+
+    # Dropped non-final request without callback triggers weakref finalizer with "error".
+    class _NoCbRequestOutput(_DummyRequestOutput):
+        add_end_callback = None  # type: ignore[assignment]
+
+    req_gc: _NoCbRequestOutput | None = _NoCbRequestOutput(req_id=104, num_outputs=1)
+    dispatch_life.result(req_gc, pp_params)  # type: ignore[arg-type]
+    req_gc = None
+    gc.collect()
+    assert (104, "error") in lifecycle_events
+
+
+def test_openai_responses_r1_fixes_kwargs_harmony_usage_early_abort_and_mistral_media(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover Responses kwargs hygiene, expanded prompt usage, early abort, and Mistral media."""
+    from test_common.serve.app_factory import AggConfig, isolated_serve_env
+
+    from tensorrt_llm.sampling_params import SamplingParams
+    from tensorrt_llm.serve import openai_server as server_mod
+    from tensorrt_llm.serve import responses_utils as ru_mod
+    from tensorrt_llm.serve.openai_protocol import ResponsesRequest
+
+    # 1) R1-C091: _create_input_tokens skips media_references when renders_from_loaded_media is True.
+    async def _check_mistral_media_gating() -> None:
+        media_ref_calls: list[object] = []
+        seen_resolve_media: list[object] = []
+
+        def _fake_media_refs(msgs: object) -> dict[str, list[str]]:
+            media_ref_calls.append(msgs)
+            return {"image": ["https://example.com/a.png"]}
+
+        def _fake_parse_coros(
+            messages: object,
+            model_config: object,
+            mm_cfg: object,
+            **kwargs: object,
+        ) -> tuple[list[dict[str, object]], list[object], dict[str, int], list[object]]:
+            del messages, model_config, mm_cfg
+            seen_resolve_media.append(kwargs.get("resolve_media", True))
+            raise RuntimeError("sentinel-stop-after-parse")
+
+        monkeypatch.setattr(ru_mod, "parse_chat_messages_coroutines", _fake_parse_coros)
+        monkeypatch.setattr(
+            ru_mod,
+            "_render_developer_as_system",
+            lambda msgs, *_a, **_kw: msgs,
+        )
+        monkeypatch.setattr(
+            ru_mod.RenderResources,
+            "from_parts",
+            staticmethod(
+                lambda **_kw: types.SimpleNamespace(
+                    extension=types.SimpleNamespace(serialize_tool=lambda t: t)
+                )
+            ),
+        )
+        req_mm = types.SimpleNamespace(
+            instructions=None,
+            input="hi",
+            previous_response_id=None,
+            tools=None,
+        )
+        mistral_cfg = types.SimpleNamespace(model_type="mistral_large_4")
+        with pytest.raises(RuntimeError, match="sentinel-stop-after-parse"):
+            await ru_mod._create_input_tokens(
+                request=req_mm,  # type: ignore[arg-type]
+                tokenizer=MockTokenizer(),  # type: ignore[arg-type]
+                processor=None,
+                model_config=mistral_cfg,
+                multimodal_server_config=None,
+                prev_response=None,
+                media_references=_fake_media_refs,
+            )
+        assert media_ref_calls == []
+        assert seen_resolve_media == [True]
+
+    asyncio.run(_check_mistral_media_gating())
+
+    # 2) R1-C076, R1-C077, R1-C078 on real OpenAIServer instances built via isolated_serve_env.
+    class _FakePromise:
+        def __init__(
+            self,
+            *,
+            aborted: bool = False,
+            pooled: bool = False,
+            expanded_len: int = 12,
+            error: str | None = None,
+        ) -> None:
+            self.id = "resp-prom"
+            self.request_id = "resp-prom"
+            self.prompt_token_ids = [1, 2, 3]
+            self._expanded_len = expanded_len
+            self.outputs = [types.SimpleNamespace(text="ok", _postprocess_result=None)]
+            self.error: str | None = error
+            self._aborted = aborted
+            self._pp_session = object() if pooled else None
+            self.finished = False
+            self._done = False
+            self.cached_tokens = 0
+
+        async def aresult(self) -> _FakePromise:
+            self.prompt_token_ids = list(range(self._expanded_len))
+            self.finished = True
+            self._done = True
+            return self
+
+        def abort(self) -> None:
+            self._aborted = True
+
+        def __aiter__(self) -> _FakePromise:
+            return self
+
+        async def __anext__(self) -> _FakePromise:
+            raise StopAsyncIteration
+
+    raw_req = types.SimpleNamespace(
+        headers={},
+        state=types.SimpleNamespace(no_client_connection=True),
+        is_disconnected=lambda: asyncio.sleep(0, result=False),
+    )
+
+    # Extra unknown fields accepted by ResponsesRequest (extra="allow") must never leak into kwargs.
+    req_with_extra = ResponsesRequest(
+        model="fake-model",
+        input="hi",
+        stream=False,
+        store=False,
+        logit_bias={"10": 5.0},  # type: ignore[call-arg]
+        chat_template_kwargs="not-a-mapping",  # type: ignore[call-arg]
+    )
+
+    # (a) Standard OpenAIServer: kwargs hygiene (R1-C077) + expanded prompt usage & error check (R1-C076).
+    with isolated_serve_env(tmp_path / "std") as env_std:
+        srv_std = env_std.build_openai_server(AggConfig(reasoning_parser="deepseek_r1"))
+        srv_std._takes_request_data = lambda: True  # type: ignore[method-assign]
+        assert srv_std._responses_request_data_kwargs(req_with_extra) == {
+            "logit_bias": None,
+            "reasoning_parser": "deepseek_r1",
+            "tokenizer": srv_std.tokenizer,
+            "chat_template_kwargs": None,
+        }
+
+        recorded_num_prompts: list[int | None] = []
+
+        class _FakeRespModel:
+            prompt_token_ids: list[int] | None = None
+
+            def model_dump(self, *, by_alias: bool = False) -> dict[str, object]:
+                del by_alias
+                return {"ok": True}
+
+        async def _fake_create_response(**kwargs: object) -> _FakeRespModel:
+            recorded_num_prompts.append(kwargs.get("num_prompt_tokens"))  # type: ignore[arg-type]
+            return _FakeRespModel()
+
+        sp_std = SamplingParams(max_tokens=16)
+        monkeypatch.setattr(server_mod, "responses_api_create_response", _fake_create_response)
+        monkeypatch.setattr(
+            server_mod,
+            "responses_api_request_preprocess",
+            lambda **_kw: asyncio.sleep(0, result=([1, 2, 3], sp_std)),
+        )
+
+        prom_exp = _FakePromise(aborted=False, pooled=False, expanded_len=99)
+        srv_std.generator.generate_async = lambda *_a, **_kw: prom_exp  # type: ignore[method-assign]
+        srv_std.__dict__["_postproc_dispatch_for"] = (
+            srv_std.generator,
+            FacadePostprocDispatch(enabled=False),
+        )
+        resp_ok = asyncio.run(srv_std.openai_responses(req_with_extra, raw_req))  # type: ignore[arg-type]
+        assert isinstance(resp_ok, JSONResponse) and resp_ok.status_code == HTTPStatus.OK
+        assert recorded_num_prompts == [99]
+
+        # R1-C076: promise.error after await promise.aresult() fails request instead of formatting.
+        prom_err = _FakePromise(aborted=False, pooled=False, error="engine boom")
+        srv_std.generator.generate_async = lambda *_a, **_kw: prom_err  # type: ignore[method-assign]
+        resp_err = asyncio.run(srv_std.openai_responses(req_with_extra, raw_req))  # type: ignore[arg-type]
+        assert isinstance(resp_err, JSONResponse) and resp_err.status_code == HTTPStatus.BAD_REQUEST
+        assert "engine boom" in json.loads(resp_err.body)["message"]
+
+    # (b) Harmony OpenAIServer: retains tokenizer in kwargs & rejects thinking_token_budget (R1-C077).
+    with isolated_serve_env(tmp_path / "harmony") as env_h:
+        srv_h = env_h.build_openai_server(AggConfig(model_type="gpt_oss"))
+        assert srv_h.use_harmony is True
+        srv_h._takes_request_data = lambda: True  # type: ignore[method-assign]
+        assert srv_h._responses_request_data_kwargs(req_with_extra) == {
+            "logit_bias": None,
+            "reasoning_parser": "gpt_oss",
+            "tokenizer": srv_h.tokenizer,
+            "chat_template_kwargs": None,
+        }
+        sp_harmony = SamplingParams(max_tokens=16, thinking_token_budget=16)
+        monkeypatch.setattr(
+            server_mod,
+            "responses_api_request_preprocess",
+            lambda **_kw: asyncio.sleep(0, result=([1, 2, 3], sp_harmony)),
+        )
+        resp_h = asyncio.run(srv_h.openai_responses(req_with_extra, raw_req))  # type: ignore[arg-type]
+        assert isinstance(resp_h, JSONResponse) and resp_h.status_code == HTTPStatus.BAD_REQUEST
+        assert "thinking_token_budget" in json.loads(resp_h.body)["message"]
+
+    # (c) Pooled streaming OpenAIServer: early-aborted promise before first chunk exits cleanly
+    #     without TypeError / response.failed (R1-C078).
+    with isolated_serve_env(tmp_path / "pooled") as env_p:
+        srv_p = env_p.build_openai_server(AggConfig(num_postprocess_workers=1))
+        srv_p._takes_request_data = lambda: True  # type: ignore[method-assign]
+        sp_stream = SamplingParams(max_tokens=16)
+        monkeypatch.setattr(
+            server_mod,
+            "responses_api_request_preprocess",
+            lambda **_kw: asyncio.sleep(0, result=([1, 2, 3], sp_stream)),
+        )
+        prom_aborted = _FakePromise(aborted=True, pooled=True)
+        srv_p.generator.generate_async = lambda *_a, **_kw: prom_aborted  # type: ignore[method-assign]
+        srv_p.__dict__["_postproc_dispatch_for"] = (
+            srv_p.generator,
+            FacadePostprocDispatch(enabled=True),
+        )
+        req_stream = ResponsesRequest(model="fake-model", input="hi", stream=True, store=False)
+
+        async def _drain_stream() -> list[str]:
+            streaming_resp = await srv_p.openai_responses(req_stream, raw_req)  # type: ignore[arg-type]
+            return [str(ev) async for ev in streaming_resp.body_iterator]
+
+        emitted = asyncio.run(_drain_stream())
+        assert not any("response.failed" in ev or '"type": "error"' in ev for ev in emitted)

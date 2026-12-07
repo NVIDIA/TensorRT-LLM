@@ -216,6 +216,7 @@ class IncrementalDetokenizer:
         self._token_ends: list[int] = [0]
         self._decode_states: dict[str, object] | None = None
         self._num_tokens = 0
+        self._last_token_counts = True
         self._released: list[str] = []
         self._released_len = 0
         # The text released by the current call.
@@ -308,7 +309,12 @@ class IncrementalDetokenizer:
                     break
             self._release_to(end)
         elif self._detokenize:
-            self._consume_text(new_text, self._num_tokens - 1)
+            self._consume_text(
+                new_text,
+                self._num_tokens - 1,
+                counts=self._last_token_counts,
+                flushing=True,
+            )
             if not self._finished:
                 self._release_to(self._released_len + len(self._unreleased))
         self._unreleased = ""
@@ -323,6 +329,7 @@ class IncrementalDetokenizer:
         if self._token_matcher is not None:
             self._ids.append(token_id)
         counts = index >= self._min_tokens or token_id not in self._banned_before_min
+        self._last_token_counts = counts
         word = self._token_matcher.feed(token_id) if self._token_matcher is not None else None
         if word is not None and counts:
             stop_str, num_stop_tokens = word
@@ -387,7 +394,9 @@ class IncrementalDetokenizer:
         self._unreleased = full[len(released) :]
         return len(full), stop_str
 
-    def _consume_text(self, new_text: str, index: int, *, counts: bool = True) -> None:
+    def _consume_text(
+        self, new_text: str, index: int, *, counts: bool = True, flushing: bool = False
+    ) -> None:
         """Adds text of token ``index`` and releases what is safe.
 
         Without ``counts``, a stop string the text completes does not count.
@@ -395,7 +404,10 @@ class IncrementalDetokenizer:
         before = self._released_len + len(self._unreleased)
         self._unreleased += new_text
         if index >= 0 and self._token_matcher is not None:
-            self._token_ends.append(before + len(new_text))
+            if flushing and self._token_ends:
+                self._token_ends[-1] = before + len(new_text)
+            else:
+                self._token_ends.append(before + len(new_text))
         if self._frozen:
             return
         if new_text and self._matcher is not None:

@@ -156,7 +156,11 @@ class _SigtermGuard:
         self._pid = os.getpid()
         self._task: asyncio.Task[object] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._previous = signal.signal(signal.SIGTERM, self._handle)
+        self._previous: Callable[[int, FrameType | None], object] | int | None = None
+        self._installed_handler = False
+        if threading.current_thread() is threading.main_thread():
+            self._previous = signal.signal(signal.SIGTERM, self._handle)
+            self._installed_handler = True
 
     def bind_loop(
         self,
@@ -178,7 +182,7 @@ class _SigtermGuard:
         self._loop = None
 
     def installed(self) -> bool:
-        return signal.getsignal(signal.SIGTERM) == self._handle
+        return self._installed_handler and signal.getsignal(signal.SIGTERM) == self._handle
 
     def _cancel_task(self) -> None:
         task = self._task
@@ -201,7 +205,11 @@ class _SigtermGuard:
         self._cancel_task()
 
     def restore(self) -> None:
-        signal.signal(signal.SIGTERM, signal.SIG_DFL if self._previous is None else self._previous)
+        if self._installed_handler:
+            signal.signal(
+                signal.SIGTERM, signal.SIG_DFL if self._previous is None else self._previous
+            )
+            self._installed_handler = False
 
 
 @contextlib.contextmanager
@@ -220,15 +228,20 @@ def _stopped_by_sigterm(reraise_sigterm: bool = True) -> Iterator[_SigtermGuard]
                 stream.flush()
         if reraise_sigterm:
             signal.raise_signal(signal.SIGTERM)
+        elif callable(guard._previous):
+            # Propagate to an outer Python signal guard (e.g. managed gRPC launcher's
+            # signal tracker) so it can re-raise SIGTERM after completing outer teardown.
+            guard._previous(int(signal.SIGTERM), None)
 
 
 async def _serve_with_sigterm(
     server: _AsyncServer,
-    config: FrontendLaunchConfig,
-    sockets: list[socket.socket],
+    host: str,
+    port: int,
+    sockets: list[socket.socket] | None,
     sigterm: _SigtermGuard,
 ) -> None:
-    serving = asyncio.ensure_future(server(config.host, config.port, sockets=sockets))
+    serving = asyncio.ensure_future(server(host, port, sockets=sockets))
     try:
         while not serving.done() and sigterm.installed():
             await asyncio.sleep(0.01)
@@ -303,6 +316,7 @@ def launch_frontends(config: FrontendLaunchConfig) -> None:
             disagg_cluster_config=config.disagg_cluster_config,
             internal_disagg_auth_key=config.internal_disagg_auth_key,
             graceful_shutdown_timeout=config.graceful_shutdown_timeout,
+            reraise_sigterm=config.reraise_sigterm,
         )
     else:
         _serve_launcher(config, num_frontends)
@@ -489,7 +503,7 @@ def _serve_launcher(config: FrontendLaunchConfig, num_frontends: int) -> None:
                     f"All {num_frontends} serving frontends are connected to {config.endpoint}; "
                     f"serving on {host}:{port}"
                 )
-                await _serve_with_sigterm(server, config, sockets, sigterm)
+                await _serve_with_sigterm(server, config.host, config.port, sockets, sigterm)
             finally:
                 sigterm.stop_cancelling()
                 cancelled.set()
@@ -580,7 +594,7 @@ def _serve_attached(config: FrontendLaunchConfig, num_frontends: int, launcher_u
             try:
                 await facade.start(subscribe_kv_events=False)
                 _signal_frontend_ready(mode)
-                await _serve_with_sigterm(server, config, sockets, sigterm)
+                await _serve_with_sigterm(server, config.host, config.port, sockets, sigterm)
             finally:
                 sigterm.stop_cancelling()
 

@@ -30,6 +30,7 @@ __all__ = [
     "compare_tokenizer_fingerprint",
     "compute_local_tokenizer_fingerprint",
     "describe_param_domain",
+    "validate_http_media_url",
 ]
 
 # Standard tokenizer files included in CAP-02 TokenizerFingerprint.
@@ -286,6 +287,39 @@ def check_param_domain(
     raise ValueError(f"{field_name} has unknown engine ParamDomainKind={kind}")
 
 
+def _has_control_or_whitespace(text: str) -> bool:
+    return any(ord(ch) <= 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in text)
+
+
+def validate_http_media_url(raw_url: str, *, field_label: str = "media URL") -> None:
+    """Strictly validate an http(s) media URL, rejecting control chars, whitespace, and port 0."""
+    if not raw_url:
+        raise ValueError(f"{field_label} must be a non-empty http/https URL")
+    if _has_control_or_whitespace(raw_url):
+        raise ValueError(f"{field_label} must not contain control characters or whitespace")
+    try:
+        parsed_url = urlparse(raw_url)
+        port = parsed_url.port
+    except ValueError as exc:
+        raise ValueError(f"{field_label} is malformed: {exc}") from exc
+    scheme = parsed_url.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"{field_label} only permits http/https schemes (got {scheme!r})")
+    if not parsed_url.hostname:
+        raise ValueError(f"{field_label} must include a non-empty hostname")
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"{field_label} port {port} must be in [1, 65535]")
+
+
+def _effective_beam_width(sp: ProtoMessage) -> int:
+    raw_beam_w = int(sp.beam_width) if sp.beam_width else 1
+    if sp.beam_width_array:
+        arr_max = max(int(a) for a in sp.beam_width_array)
+        if arr_max > raw_beam_w:
+            return arr_max
+    return raw_beam_w
+
+
 # Map TypedValue oneof branch -> TypedValueKind enum
 _TYPED_VALUE_BRANCH_TO_KIND: dict[str, int] = {
     "bool_value": pb.common_pb2.TYPED_VALUE_KIND_BOOL,
@@ -528,6 +562,33 @@ class CapabilityCache:
 
         # Prompt length & token-id range vs CAP-01/CAP-02 (pure text / preprocessed; media expands on engine)
         mm_mode = req.mm.mode if req.HasField("mm") else pb.request_pb2.MULTIMODAL_MODE_NONE
+        phase = int(req.phase)
+        parsed_handoff: ProtoMessage | None = None
+        handoff_parse_exc: Exception | None = None
+        handoff_parsed = False
+
+        def _get_parsed_handoff() -> tuple[ProtoMessage | None, Exception | None]:
+            nonlocal parsed_handoff, handoff_parse_exc, handoff_parsed
+            if not handoff_parsed:
+                handoff_parsed = True
+                if (
+                    req.HasField("disagg")
+                    and req.disagg.HasField("handoff")
+                    and req.disagg.handoff.handoff_bytes
+                ):
+                    max_ho_bytes = (
+                        int(caps.disagg.max_handoff_bytes) if caps.HasField("disagg") else 0
+                    )
+                    if max_ho_bytes > 0 and req.disagg.handoff.ByteSize() > max_ho_bytes:
+                        return None, None
+                    ho = pb.disagg_pb2.KvHandoff()
+                    try:
+                        ho.ParseFromString(req.disagg.handoff.handoff_bytes)
+                        parsed_handoff = ho
+                    except (DecodeError, ValueError, TypeError) as exc:
+                        handoff_parse_exc = exc
+            return parsed_handoff, handoff_parse_exc
+
         if req.encoder_input_tokens:
             if not (caps.HasField("model") and caps.model.is_encoder_decoder):
                 raise ValueError("encoder_input_tokens is only supported on encoder-decoder models")
@@ -546,13 +607,26 @@ class CapabilityCache:
             )
             eff_prompt = len(req.prompt_tokens) // cp_size
             if mm_mode != pb.request_pb2.MULTIMODAL_MODE_MEDIA:
-                if caps.model.max_seq_len > 0 and eff_prompt >= caps.model.max_seq_len:
+                defer_gen_only_seq_len = False
+                if phase == pb.common_pb2.PHASE_GENERATION_ONLY:
+                    early_ho, _ = _get_parsed_handoff()
+                    defer_gen_only_seq_len = (
+                        early_ho is not None
+                        and early_ho.HasField("expanded_prompt_tokens")
+                        and bool(early_ho.expanded_prompt_tokens.tokens)
+                    )
+                if (
+                    caps.model.max_seq_len > 0
+                    and not defer_gen_only_seq_len
+                    and eff_prompt >= caps.model.max_seq_len
+                ):
                     raise ValueError(
                         f"This model's maximum context length is {caps.model.max_seq_len} tokens. "
                         f"However, your messages resulted in {len(req.prompt_tokens)} tokens."
                     )
                 if (
-                    not caps.model.chunked_prefill
+                    phase != pb.common_pb2.PHASE_GENERATION_ONLY
+                    and not caps.model.chunked_prefill
                     and caps.model.max_num_tokens > 0
                     and eff_prompt > caps.model.max_num_tokens
                 ):
@@ -648,26 +722,50 @@ class CapabilityCache:
         self._validate_kv(req)
 
         # Disagg (REQ-05, REQ-70..73 / CAP-15)
-        self._validate_disagg(req)
+        self._validate_disagg(
+            req,
+            parsed_handoff=parsed_handoff if handoff_parsed else None,
+            handoff_parse_exc=handoff_parse_exc if handoff_parsed else None,
+            handoff_already_parsed=handoff_parsed,
+        )
 
     def _validate_sampling_and_beam(self, req: ProtoMessage) -> None:
-        if not req.HasField("sampling"):
-            return
         caps = self._caps
         sc = caps.sampling if caps.HasField("sampling") else None
         bc = caps.beam if caps.HasField("beam") else None
+        if not req.HasField("sampling"):
+            if bc is not None and int(bc.max_beam_width) > 1:
+                check_param_domain(
+                    "sampling.beam_width",
+                    1,
+                    bc.beam_width if bc.HasField("beam_width") else None,
+                )
+            return
         sp = req.sampling
 
         num_seq = int(sp.num_sequences) if sp.num_sequences else 1
-        beam_w = int(sp.beam_width) if sp.beam_width else 1
+        raw_beam_w = int(sp.beam_width) if sp.beam_width else 1
         use_beam_search = bool(sp.use_beam_search) if sp.HasField("use_beam_search") else False
 
-        if beam_w > 1 and num_seq > 1:
-            raise ValueError("sampling.num_sequences must be 1 when sampling.beam_width > 1")
-        if use_beam_search and num_seq > 1:
-            raise ValueError(
-                "sampling.num_sequences must be 1 when sampling.use_beam_search is true"
-            )
+        arr_max = 0
+        if sp.beam_width_array:
+            if bc is None or not bc.width_array:
+                raise ValueError("sampling.beam_width_array is not supported by this engine")
+            arr = [int(a) for a in sp.beam_width_array]
+            if any(a == 0 for a in arr) or any(arr[i] > arr[i + 1] for i in range(len(arr) - 1)):
+                raise ValueError("sampling.beam_width_array must be positive and non-decreasing")
+            arr_max = max(arr)
+            if arr_max > int(bc.max_beam_width):
+                raise ValueError(
+                    f"sampling.beam_width_array max {arr_max} exceeds engine max_beam_width="
+                    f"{bc.max_beam_width}"
+                )
+
+        beam_w = max(raw_beam_w, arr_max) if arr_max > 0 else raw_beam_w
+        is_beam = use_beam_search or beam_w > 1 or bool(sp.beam_width_array)
+
+        if is_beam and num_seq > 1:
+            raise ValueError("sampling.num_sequences must be 1 when beam search is enabled")
 
         max_num_seq = max(1, int(sc.max_num_sequences)) if sc is not None else 1
         if num_seq > max_num_seq:
@@ -684,27 +782,12 @@ class CapabilityCache:
                 raise ValueError(
                     f"sampling.beam_width={beam_w} exceeds engine max_beam_width={bc.max_beam_width}"
                 )
-            if sp.beam_width > 0 or int(bc.max_beam_width) > 1:
+            if sp.beam_width > 0 or bool(sp.beam_width_array) or int(bc.max_beam_width) > 1:
                 check_param_domain(
                     "sampling.beam_width",
                     beam_w,
                     bc.beam_width if bc.HasField("beam_width") else None,
                 )
-            if sp.beam_width_array:
-                if not bc.width_array:
-                    raise ValueError("sampling.beam_width_array is not supported by this engine")
-                arr = [int(a) for a in sp.beam_width_array]
-                if any(a == 0 for a in arr) or any(
-                    arr[i] > arr[i + 1] for i in range(len(arr) - 1)
-                ):
-                    raise ValueError(
-                        "sampling.beam_width_array must be positive and non-decreasing"
-                    )
-                if max(arr) > int(bc.max_beam_width):
-                    raise ValueError(
-                        f"sampling.beam_width_array max {max(arr)} exceeds engine max_beam_width="
-                        f"{bc.max_beam_width}"
-                    )
             if sp.HasField("length_penalty"):
                 check_param_domain(
                     "sampling.length_penalty",
@@ -728,8 +811,6 @@ class CapabilityCache:
         else:
             if beam_w > 1 or use_beam_search:
                 raise ValueError(f"sampling.beam_width={beam_w} is not supported by this engine")
-            if sp.beam_width_array:
-                raise ValueError("sampling.beam_width_array is not supported by this engine")
             if sp.HasField("length_penalty"):
                 raise ValueError("sampling.length_penalty is not supported by this engine")
             if sp.HasField("early_stopping"):
@@ -862,7 +943,7 @@ class CapabilityCache:
         if out.HasField("metrics"):
             m = out.metrics
             mc = caps.metrics if caps.HasField("metrics") else None
-            if m.perf and (mc is None or not (mc.perf or mc.forced_perf)):
+            if m.perf and not (mc and mc.perf):
                 raise ValueError("output.metrics.perf is not supported by this engine")
             if m.time_breakdown and not (mc and mc.time_breakdown):
                 raise ValueError("output.metrics.time_breakdown is not supported by this engine")
@@ -883,23 +964,30 @@ class CapabilityCache:
         if lora.format != pb.common_pb2.LORA_FORMAT_UNSPECIFIED:
             if int(lora.format) not in list(lc.formats):
                 raise ValueError(f"lora.format={lora.format} is not supported by this engine")
-        has_path = lora.HasField("path") and bool(lora.path)
         existing = self._loras_by_id.get(int(lora.adapter_id))
-        if has_path:
-            if (
-                existing is not None
-                and existing.HasField("path")
-                and existing.path
-                and existing.path != lora.path
-            ):
-                raise ValueError(
-                    f"LoRA conflict for adapter_id={lora.adapter_id}: "
-                    f"existing path={existing.path!r}, requested path={lora.path!r}"
-                )
-            if existing is None and not lc.path_loading:
-                raise ValueError(
-                    f"LoRA adapter_id={lora.adapter_id} is not preloaded and engine does not support path_loading"
-                )
+        if lora.HasField("path"):
+            if not lc.path_loading:
+                raise ValueError("on-demand lora.path loading is not supported by this engine")
+            if not lora.path:
+                raise ValueError("lora.path must be non-empty when set")
+            if "\x00" in lora.path:
+                raise ValueError("lora.path must not contain NUL bytes")
+            if existing is not None and existing.HasField("path") and existing.path:
+                existing_norm = os.path.normpath(existing.path)
+                req_norm = os.path.normpath(lora.path)
+                if existing_norm != req_norm:
+                    # Only raise a client-side conflict when both paths exist locally and resolve
+                    # to distinct canonical paths via os.path.realpath(). For relative paths,
+                    # remote paths absent on the client host, or engine-host-only symlinks,
+                    # defer strict path-identity conflict detection to the engine's LoraRegistry.
+                    if os.path.exists(lora.path) and os.path.exists(existing.path):
+                        req_resolved = os.path.realpath(lora.path)
+                        existing_resolved = os.path.realpath(existing.path)
+                        if req_resolved != existing_resolved:
+                            raise ValueError(
+                                f"LoRA conflict for adapter_id={lora.adapter_id}: "
+                                f"existing path={existing.path!r}, requested path={lora.path!r}"
+                            )
         else:
             if existing is None:
                 raise ValueError(
@@ -934,20 +1022,7 @@ class CapabilityCache:
                         f"mm.media[{idx}].source={src!r} is not supported by this engine"
                     )
                 if src == "url":
-                    if not item.url or "\x00" in item.url:
-                        raise ValueError(f"mm.media[{idx}].url must be a non-empty NUL-free URL")
-                    try:
-                        parsed_url = urlparse(item.url)
-                        _ = parsed_url.port
-                    except ValueError as exc:
-                        raise ValueError(f"mm.media[{idx}].url is malformed: {exc}") from exc
-                    scheme = parsed_url.scheme.lower()
-                    if scheme not in ("http", "https"):
-                        raise ValueError(
-                            f"mm.media[{idx}].url only permits http/https schemes (got {scheme!r})"
-                        )
-                    if not parsed_url.hostname:
-                        raise ValueError(f"mm.media[{idx}].url must include a non-empty hostname")
+                    validate_http_media_url(item.url, field_label=f"mm.media[{idx}].url")
         elif mm.mode == pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED:
             if mm.media:
                 raise ValueError("mm.media is not permitted in PREPROCESSED mode")
@@ -1081,6 +1156,26 @@ class CapabilityCache:
                     )
                 if rng.HasField("token_end") and rng.token_end < rng.token_start:
                     raise ValueError(f"kv.retention.ranges[{idx}] token_end < token_start")
+            tmode = int(ret.transfer_mode)
+            if tmode not in (
+                pb.request_pb2.KV_TRANSFER_MODE_DRAM,
+                pb.request_pb2.KV_TRANSFER_MODE_GDS,
+                pb.request_pb2.KV_TRANSFER_MODE_POSIX_DEBUG_FALLBACK,
+            ):
+                raise ValueError(f"unknown kv.retention.transfer_mode={tmode}")
+            if tmode in (
+                pb.request_pb2.KV_TRANSFER_MODE_GDS,
+                pb.request_pb2.KV_TRANSFER_MODE_POSIX_DEBUG_FALLBACK,
+            ):
+                if not ret.HasField("directory") or not ret.directory or not ret.directory.strip():
+                    raise ValueError(
+                        "kv.retention.directory is required for disk/GDS transfer_mode"
+                    )
+            if ret.HasField("directory"):
+                if ret.directory and "\x00" in ret.directory:
+                    raise ValueError("kv.retention.directory must not contain NUL bytes")
+                if ret.directory and not ret.directory.strip():
+                    raise ValueError("kv.retention.directory must be a non-empty path")
         if kv.HasField("hints"):
             if kc is None or not kc.HasField("hints") or not kc.hints.versions:
                 raise ValueError("kv.hints is not supported by this engine")
@@ -1093,7 +1188,14 @@ class CapabilityCache:
                     f"kv.hints size {kv.hints.ByteSize()} exceeds max_bytes={kc.hints.max_bytes}"
                 )
 
-    def _validate_disagg(self, req: ProtoMessage) -> None:
+    def _validate_disagg(
+        self,
+        req: ProtoMessage,
+        *,
+        parsed_handoff: ProtoMessage | None = None,
+        handoff_parse_exc: Exception | None = None,
+        handoff_already_parsed: bool = False,
+    ) -> None:
         caps = self._caps
         phase = int(req.phase)
         if phase not in (
@@ -1139,11 +1241,33 @@ class CapabilityCache:
         elif phase == pb.common_pb2.PHASE_GENERATION_ONLY:
             if not dp.HasField("handoff") or not dp.handoff.handoff_bytes:
                 raise ValueError("disagg.handoff is required for PHASE_GENERATION_ONLY")
-            kv_check = pb.disagg_pb2.KvHandoff()
-            try:
-                kv_check.ParseFromString(dp.handoff.handoff_bytes)
-            except (DecodeError, ValueError) as exc:
-                raise ValueError(f"invalid disagg.handoff payload: {exc}") from exc
+            if dc.max_handoff_bytes > 0:
+                hsize = dp.handoff.ByteSize()
+                if hsize > dc.max_handoff_bytes:
+                    raise ValueError(
+                        f"disagg.handoff size {hsize} exceeds CAP-15 max_handoff_bytes={dc.max_handoff_bytes}"
+                    )
+            if handoff_already_parsed and parsed_handoff is not None:
+                kv_check = parsed_handoff
+            elif handoff_already_parsed and handoff_parse_exc is not None:
+                raise ValueError(
+                    f"invalid disagg.handoff payload: {handoff_parse_exc}"
+                ) from handoff_parse_exc
+            else:
+                kv_check = pb.disagg_pb2.KvHandoff()
+                try:
+                    kv_check.ParseFromString(dp.handoff.handoff_bytes)
+                except (DecodeError, ValueError, TypeError) as exc:
+                    raise ValueError(f"invalid disagg.handoff payload: {exc}") from exc
+            if (
+                dp.HasField("request_id")
+                and kv_check.disagg_request_id != 0
+                and int(dp.request_id) != int(kv_check.disagg_request_id)
+            ):
+                raise ValueError(
+                    f"disagg.request_id ({dp.request_id}) != "
+                    f"handoff.disagg_request_id ({kv_check.disagg_request_id})"
+                )
             gen_first = pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST
             dp_is_gen_first = dp.schedule_style == gen_first
             kv_is_gen_first = kv_check.schedule_style == gen_first
@@ -1163,11 +1287,49 @@ class CapabilityCache:
                 )
             if kv_check.HasField("remote_tail_start") and not dc.remote_tail:
                 raise ValueError("remote_tail handoff is not supported by this gen engine")
-            if dc.max_handoff_bytes > 0:
-                hsize = dp.handoff.ByteSize()
-                if hsize > dc.max_handoff_bytes:
+            if kv_check.HasField("multimodal"):
+                if not dc.multimodal_pd:
+                    raise ValueError("handoff.multimodal is not supported by this gen engine")
+                mm_ho = kv_check.multimodal
+                if len(mm_ho.positions) != len(mm_ho.lengths):
                     raise ValueError(
-                        f"disagg.handoff size {hsize} exceeds CAP-15 max_handoff_bytes={dc.max_handoff_bytes}"
+                        f"handoff.multimodal.positions ({len(mm_ho.positions)}) and "
+                        f"lengths ({len(mm_ho.lengths)}) must have equal length"
+                    )
+                if any(int(v) <= 0 for v in mm_ho.lengths):
+                    raise ValueError("handoff.multimodal.lengths entries must be > 0")
+                if mm_ho.HasField("mrope_position_ids") != mm_ho.HasField("mrope_position_deltas"):
+                    raise ValueError(
+                        "handoff.multimodal.mrope_position_ids and mrope_position_deltas "
+                        "must be set together"
+                    )
+            has_expanded = kv_check.HasField("expanded_prompt_tokens") and bool(
+                kv_check.expanded_prompt_tokens.tokens
+            )
+            if caps.HasField("model"):
+                vocab_limit = int(caps.model.vocab_size) if caps.model.vocab_size > 0 else 0
+                if has_expanded and vocab_limit > 0:
+                    for tok in kv_check.expanded_prompt_tokens.tokens:
+                        if tok < 0 or tok >= vocab_limit:
+                            raise ValueError(
+                                f"handoff.expanded_prompt_tokens token id {tok} is out of vocab "
+                                f"range [0, {vocab_limit})"
+                            )
+                ho_prompt_len = (
+                    len(kv_check.expanded_prompt_tokens.tokens)
+                    if has_expanded
+                    else len(req.prompt_tokens)
+                )
+                cp_size = (
+                    max(1, int(caps.parallel.cp))
+                    if caps.HasField("parallel") and caps.parallel.cp
+                    else 1
+                )
+                eff_ho_prompt_len = ho_prompt_len // cp_size
+                if caps.model.max_seq_len > 0 and eff_ho_prompt_len >= caps.model.max_seq_len:
+                    raise ValueError(
+                        f"This model's maximum context length is {caps.model.max_seq_len} tokens. "
+                        f"However, your messages resulted in {ho_prompt_len} tokens."
                     )
         # Disagg combination checks
         sp = req.sampling if req.HasField("sampling") else None
@@ -1178,7 +1340,7 @@ class CapabilityCache:
                 raise ValueError(
                     f"sampling.num_sequences={num_seq} exceeds disagg max_num_sequences={max_disagg_n}"
                 )
-            beam_w = int(sp.beam_width) if sp.beam_width else 1
+            beam_w = _effective_beam_width(sp)
             max_disagg_beam = int(dc.max_beam_width) if dc.max_beam_width else 1
             if beam_w > max_disagg_beam:
                 raise ValueError(

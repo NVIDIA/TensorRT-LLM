@@ -23,10 +23,12 @@ from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
 from .blobs import BlobClient
 from .capabilities import CapabilityCache
 from .errors import (
+    EngineClientError,
     EngineProtocolError,
     EngineRequestError,
     EngineStartupError,
     error_info_to_exception,
+    redact_addresses,
 )
 from .frame_decoder import DecodedRow, FrameDecoder
 
@@ -43,6 +45,15 @@ _DEFAULT_MAX_SUBMIT_BATCH = 256
 _DEFAULT_MAX_SUBMIT_BYTES = 16 << 20  # 16 MiB fallback if server reports 0
 _DEFAULT_PROGRESS_FRAMES = 8
 _DEFAULT_PROGRESS_MS = 250
+
+
+def _retry_scope_for_phase(phase: int) -> int:
+    """Return phase-aware RetryScope per common.proto RetryScope rules."""
+    if phase == pb.common_pb2.PHASE_CONTEXT_ONLY:
+        return pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID
+    if phase == pb.common_pb2.PHASE_GENERATION_ONLY:
+        return pb.common_pb2.RETRY_SCOPE_FROM_PREFILL
+    return pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
 
 
 def _decode_server_message(
@@ -281,6 +292,7 @@ class SessionClient:
 
         self._closing = False
         self._connected = False
+        self._lifecycle_lock: asyncio.Lock = asyncio.Lock()
         self._last_error: BaseException | None = None
         self._iteration_stats_buffer: collections.deque[ProtoMessage] = collections.deque(
             maxlen=1024
@@ -385,9 +397,26 @@ class SessionClient:
 
     async def open(self, *, timeout: float = 30.0) -> SessionState:
         """Open bidirectional SessionService.Stream and complete SessionOpen/SessionAccepted."""
+        async with self._lifecycle_lock:
+            return await self._open_locked(timeout=timeout)
+
+    async def _open_locked(self, *, timeout: float = 30.0) -> SessionState:
         if self._connected:
             assert self._state is not None
             return self._state
+
+        for old_task in (self._progress_task, self._writer_task, self._reader_task):
+            if old_task is not None and not old_task.done():
+                old_task.cancel()
+        self._progress_task = None
+        self._writer_task = None
+        self._reader_task = None
+        if self._call is not None:
+            try:
+                self._call.cancel()
+            except Exception:
+                pass
+            self._call = None
 
         self._closing = False
         self._last_error = None
@@ -430,66 +459,78 @@ class SessionClient:
                 ),
             )
         )
+        handshake_ok = False
         try:
-            await asyncio.wait_for(call.write(open_msg), timeout=timeout)
-            first = await asyncio.wait_for(call.read(), timeout=timeout)
-        except asyncio.TimeoutError as exc:
-            call.cancel()
-            raise EngineStartupError(
-                f"SessionOpen handshake timed out after {timeout:.1f}s for {self._endpoint}"
-            ) from exc
-        except grpc.aio.AioRpcError as exc:
-            call.cancel()
-            raise EngineStartupError(
-                f"SessionOpen failed ({exc.code().name}): {exc.details()}"
-            ) from exc
+            try:
+                await asyncio.wait_for(call.write(open_msg), timeout=timeout)
+                first = await asyncio.wait_for(call.read(), timeout=timeout)
+            except asyncio.TimeoutError as exc:
+                raise EngineStartupError(
+                    f"SessionOpen handshake timed out after {timeout:.1f}s for {self._endpoint}"
+                ) from exc
+            except grpc.aio.AioRpcError as exc:
+                raise EngineStartupError(
+                    f"SessionOpen failed ({exc.code().name}): {exc.details()}"
+                ) from exc
 
-        if first is grpc.aio.EOF or first is None:
-            call.cancel()
-            raise EngineStartupError("SessionService.Stream closed before SessionAccepted")
-        try:
+            if first is grpc.aio.EOF or first is None:
+                raise EngineStartupError("SessionService.Stream closed before SessionAccepted")
             first_kind, first_payload, _ = _decode_server_message(first)
-        except EngineProtocolError:
-            call.cancel()
-            raise
-        if first_kind != "accepted" or not isinstance(first_payload, ProtoMessage):
-            call.cancel()
-            raise EngineProtocolError(
-                f"Expected SessionAccepted as first ServerMessage, got {first_kind!r}"
-            )
+            if first_kind != "accepted" or not isinstance(first_payload, ProtoMessage):
+                raise EngineProtocolError(
+                    f"Expected SessionAccepted as first ServerMessage, got {first_kind!r}"
+                )
 
-        acc = first_payload
-        if acc.version.major != pb.PROTOCOL_MAJOR:
-            call.cancel()
-            raise EngineStartupError(
-                f"Protocol major version mismatch: client={pb.PROTOCOL_MAJOR}, engine={acc.version.major}"
-            )
+            acc = first_payload
+            if acc.version.major != pb.PROTOCOL_MAJOR:
+                raise EngineStartupError(
+                    f"Protocol major version mismatch: client={pb.PROTOCOL_MAJOR}, engine={acc.version.major}"
+                )
 
-        self._capabilities.update(acc.capabilities)
-        self._blob_client.set_session_id(acc.session_id)
-        client_deliv = {int(d) for d in self._tensor_delivery}
-        if acc.capabilities.HasField("tensor") and acc.capabilities.tensor.deliveries:
-            server_deliv = {int(d) for d in acc.capabilities.tensor.deliveries}
-            negotiated = client_deliv & server_deliv
-        else:
-            negotiated = client_deliv
-        self._blob_client.set_allowed_deliveries(list(negotiated))
-        max_shm = int(acc.limits.session_blob_quota_bytes) if acc.limits else 0
-        self._blob_client.set_max_shm_bytes(max_shm if max_shm > 0 else None)
-        self._state = SessionState(
-            session_id=int(acc.session_id),
-            version_major=int(acc.version.major),
-            version_minor=int(acc.version.minor),
-            limits=acc.limits,
-            host_clock_ns=int(acc.host_clock_ns),
-        )
-        self._connected = True
-        self._writer_task = asyncio.create_task(self._writer_loop(), name="engine-session-writer")
-        self._reader_task = asyncio.create_task(self._reader_loop(), name="engine-session-reader")
-        self._progress_task = asyncio.create_task(
-            self._progress_timer_loop(), name="engine-session-progress"
-        )
-        return self._state
+            self._capabilities.update(acc.capabilities)
+            self._blob_client.set_session_id(acc.session_id)
+            client_deliv = {int(d) for d in self._tensor_delivery}
+            if acc.capabilities.HasField("tensor") and acc.capabilities.tensor.deliveries:
+                server_deliv = {int(d) for d in acc.capabilities.tensor.deliveries}
+                negotiated = client_deliv & server_deliv
+            else:
+                negotiated = client_deliv
+            self._blob_client.set_allowed_deliveries(list(negotiated))
+            max_shm = int(acc.limits.session_blob_quota_bytes) if acc.limits else 0
+            self._blob_client.set_max_shm_bytes(max_shm if max_shm > 0 else None)
+            self._state = SessionState(
+                session_id=int(acc.session_id),
+                version_major=int(acc.version.major),
+                version_minor=int(acc.version.minor),
+                limits=acc.limits,
+                host_clock_ns=int(acc.host_clock_ns),
+            )
+            self._connected = True
+            self._writer_task = asyncio.create_task(
+                self._writer_loop(), name="engine-session-writer"
+            )
+            self._reader_task = asyncio.create_task(
+                self._reader_loop(), name="engine-session-reader"
+            )
+            self._progress_task = asyncio.create_task(
+                self._progress_timer_loop(), name="engine-session-progress"
+            )
+            handshake_ok = True
+            return self._state
+        finally:
+            if not handshake_ok:
+                self._connected = False
+                for task_attr in ("_progress_task", "_writer_task", "_reader_task"):
+                    task = getattr(self, task_attr)
+                    if task is not None and not task.done():
+                        task.cancel()
+                    setattr(self, task_attr, None)
+                try:
+                    call.cancel()
+                except Exception:
+                    pass
+                if self._call is call:
+                    self._call = None
 
     async def reconnect(
         self,
@@ -500,27 +541,41 @@ class SessionClient:
         backoff_s: float = 0.25,
     ) -> SessionState:
         """Close current broken stream and re-establish a fresh session handshake."""
-        await self.close(cancel_inflight=False)
-        if channel is not None:
-            self._channel = channel
-            self._stub = grpc_stubs.SessionServiceStub(channel, raw_stream_responses=True)
-            self._blob_client.rebind_channel(channel)
-            self._decoder = FrameDecoder(self._blob_client)
+        async with self._lifecycle_lock:
+            await self._close_locked(cancel_inflight=False)
+            if channel is not None:
+                self._channel = channel
+                self._stub = grpc_stubs.SessionServiceStub(channel, raw_stream_responses=True)
+                self._blob_client.rebind_channel(channel)
+                self._decoder = FrameDecoder(self._blob_client)
 
-        last_exc: BaseException | None = None
-        for attempt in range(max(1, max_attempts)):
-            try:
-                return await self.open(timeout=timeout)
-            except BaseException as exc:
-                last_exc = exc
-                if attempt + 1 < max_attempts:
-                    await asyncio.sleep(backoff_s * (attempt + 1))
-        assert last_exc is not None
-        raise last_exc
+            last_exc: Exception | None = None
+            for attempt in range(max(1, max_attempts)):
+                try:
+                    return await self._open_locked(timeout=timeout)
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt + 1 < max_attempts:
+                        await asyncio.sleep(backoff_s * (attempt + 1))
+            assert last_exc is not None
+            raise last_exc
 
     async def close(self, *, cancel_inflight: bool = True) -> None:
         """Gracefully shut down the session stream, optionally sending CancelBatch(all=True)."""
-        if self._closing and not self._connected:
+        async with self._lifecycle_lock:
+            await self._close_locked(cancel_inflight=cancel_inflight)
+
+    async def _close_locked(self, *, cancel_inflight: bool = True) -> None:
+        if (
+            self._closing
+            and not self._connected
+            and self._call is None
+            and self._progress_task is None
+            and self._writer_task is None
+            and self._reader_task is None
+            and not self._inflight
+            and not self._release_tasks
+        ):
             return
         self._closing = True
 
@@ -536,62 +591,101 @@ class SessionClient:
         if self._flush_event is not None:
             self._flush_event.set()
 
-        if self._writer_task is not None and not self._writer_task.done():
-            try:
-                await asyncio.wait_for(asyncio.shield(self._writer_task), timeout=1.0)
-            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
-                if not self._writer_task.done():
-                    self._writer_task.cancel()
+        try:
+            if self._writer_task is not None and not self._writer_task.done():
+                await asyncio.wait({self._writer_task}, timeout=1.0)
 
-        self._connected = False
-        if self._state is not None:
-            self._state.closed = True
+            self._connected = False
+            if self._state is not None:
+                self._state.closed = True
 
-        if self._flush_event is not None:
-            self._flush_event.set()
+            if self._flush_event is not None:
+                self._flush_event.set()
 
-        for task in (self._progress_task, self._writer_task, self._reader_task):
-            if task is not None and not task.done():
-                task.cancel()
-        for task in (self._progress_task, self._writer_task, self._reader_task):
-            if task is not None:
-                try:
-                    await task
-                except (asyncio.CancelledError, Exception):
-                    pass
-        self._progress_task = None
-        self._writer_task = None
-        self._reader_task = None
-
-        if self._call is not None:
-            try:
-                await self._call.done_writing()
-            except Exception:
-                pass
-            try:
-                self._call.cancel()
-            except Exception:
-                pass
-            self._call = None
-
-        self._pending_cancels.clear()
-        self._pending_cancel_all = None
-        self._fail_all_inflight(
-            pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
-            "Session stream closed",
-        )
-        if self._release_tasks:
-            for t in list(self._release_tasks):
+            bg_tasks = [
+                t
+                for t in (self._progress_task, self._writer_task, self._reader_task)
+                if t is not None
+            ]
+            for t in bg_tasks:
                 if not t.done():
                     t.cancel()
-            await asyncio.gather(*list(self._release_tasks), return_exceptions=True)
-            self._release_tasks.clear()
-        self._handles_with_remote_blobs.clear()
-        self._deferred_shm_handles.clear()
-        self._deferred_remote_blob_handles.clear()
-        self._pending_deferred_remote_releases.clear()
-        self._decoder.clear_all()
-        self._blob_client.cleanup_shm()
+            if bg_tasks:
+                done, _ = await asyncio.wait(bg_tasks)
+                for t in done:
+                    if not t.cancelled():
+                        t.exception()
+            self._progress_task = None
+            self._writer_task = None
+            self._reader_task = None
+
+            if self._call is not None:
+                try:
+                    await self._call.done_writing()
+                except Exception:
+                    pass
+                try:
+                    self._call.cancel()
+                except Exception:
+                    pass
+                self._call = None
+
+            self._pending_cancels.clear()
+            self._pending_cancel_all = None
+            self._fail_all_inflight(
+                pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
+                "Session stream closed",
+            )
+            if self._release_tasks:
+                rel_tasks = list(self._release_tasks)
+                for t in rel_tasks:
+                    if not t.done():
+                        t.cancel()
+                done_rel, _ = await asyncio.wait(rel_tasks)
+                for t in done_rel:
+                    if not t.cancelled():
+                        t.exception()
+                self._release_tasks.clear()
+        finally:
+            self._connected = False
+            if self._state is not None:
+                self._state.closed = True
+            if self._flush_event is not None:
+                self._flush_event.set()
+            for t in (self._progress_task, self._writer_task, self._reader_task):
+                if t is not None:
+                    if not t.done():
+                        t.cancel()
+                    elif not t.cancelled():
+                        t.exception()
+            self._progress_task = None
+            self._writer_task = None
+            self._reader_task = None
+            if self._call is not None:
+                try:
+                    self._call.cancel()
+                except Exception:
+                    pass
+                self._call = None
+            self._pending_cancels.clear()
+            self._pending_cancel_all = None
+            self._fail_all_inflight(
+                pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
+                "Session stream closed",
+            )
+            if self._release_tasks:
+                for t in list(self._release_tasks):
+                    if not t.done():
+                        t.cancel()
+                    elif not t.cancelled():
+                        t.exception()
+                self._release_tasks.clear()
+            self._handles_with_remote_blobs.clear()
+            self._deferred_shm_handles.clear()
+            self._deferred_remote_blob_handles.clear()
+            self._pending_deferred_remote_releases.clear()
+            self._decoder.clear_all()
+            self._blob_client.cleanup_shm()
 
     # --- Submit & Cancel (same-turn event-loop batching) ----------------------
 
@@ -600,23 +694,25 @@ class SessionClient:
 
         Raises ValueError synchronously on capability/limit violations before enqueueing.
         """
+        phase = int(request.phase)
         if not self._connected or self._state is None:
             raise EngineRequestError(
                 pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
                 "Session is not connected",
-                retry_scope=pb.common_pb2.RETRY_SCOPE_SAME_REQUEST,
+                retry_scope=_retry_scope_for_phase(phase),
             )
         if self._state.engine_dead:
             raise EngineRequestError(
                 pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
                 "Engine reported ENGINE_DEAD",
+                retry_scope=_retry_scope_for_phase(phase),
                 engine_fatal=True,
             )
         if self._state.draining:
             raise EngineRequestError(
                 pb.common_pb2.ERROR_CODE_DRAINING,
                 "Engine is draining and not accepting new requests",
-                retry_scope=pb.common_pb2.RETRY_SCOPE_SAME_REQUEST,
+                retry_scope=_retry_scope_for_phase(phase),
             )
 
         auto_allocated = False
@@ -1056,7 +1152,7 @@ class SessionClient:
                 if isinstance(raw_extra, (bytes, bytearray, memoryview)):
                     try:
                         extra = wire_codec._parse_message(pb.output_pb2.RowExtra, raw_extra)
-                    except ValueError as exc:
+                    except (ValueError, DecodeError) as exc:
                         logger.warning(
                             "Failed to inspect DecodedFrame RowExtra for remote blobs: %s", exc
                         )
@@ -1184,6 +1280,38 @@ class SessionClient:
             return
         self._schedule_remote_blob_release(h)
 
+    def _fail_inflight_decode_error(
+        self,
+        handle: int,
+        *,
+        raw_row_flags: int,
+        exc: Exception,
+    ) -> None:
+        """Fail one inflight handle on per-row decode error without breaking the shared session."""
+        h = int(handle)
+        stream = self._inflight.pop(h, None)
+        self._decoder.clear_handle(h)
+        self._cleanup_handle_resources(h, release_remote=True, force_shm=True)
+        if stream is None:
+            return
+        if not (raw_row_flags & wire_codec.ROW_FLAG_REQUEST_DONE):
+            self.cancel(h, reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
+        if isinstance(exc, grpc.aio.AioRpcError):
+            detail = f"{exc.code().name}: {exc.details() or exc}"
+        else:
+            detail = str(exc) or repr(exc)
+        msg = redact_addresses(
+            f"Failed to decode output row for handle={h}: {detail}",
+            self._endpoint,
+        )
+        logger.warning("Isolating per-row decode failure for handle=%d: %s", h, msg)
+        err = EngineRequestError(
+            pb.common_pb2.ERROR_CODE_INTERNAL,
+            msg,
+            retry_scope=_retry_scope_for_phase(stream.phase),
+        )
+        stream._fail(err)
+
     async def _apply_frame(
         self,
         frame: ProtoMessage | wire_codec.DecodedFrame,
@@ -1194,17 +1322,69 @@ class SessionClient:
         for ack in frame.acks:
             self._apply_submit_ack(ack)
 
+        # Frame-level columnar wire errors remain session-fatal (EngineProtocolError).
+        if isinstance(frame, wire_codec.DecodedFrame):
+            raw_rows = frame.rows
+            emit_time_ns = int(frame.emit_time_ns)
+        else:
+            try:
+                raw_rows = wire_codec.decode_frame(frame)
+            except ValueError as exc:
+                raise EngineProtocolError(
+                    f"Invalid columnar Frame(seq={frame.frame_seq}): {exc}"
+                ) from exc
+            emit_time_ns = int(frame.emit_time_ns)
+
         # Only track remote blobs and retain decoder state for handles currently inflight.
         self._handles_with_remote_blobs.update(
             h for h in self._frame_references_remote_blobs(frame) if h in self._inflight
         )
 
-        decoded_rows = await self._decoder.decode(
-            frame,
-            resolve_tensors=self._resolve_tensors,
-            active_handles=self._inflight,
-        )
-        for row in decoded_rows:
+        frame_seq = int(frame.frame_seq)
+        iter_first = int(frame.iter_first)
+        iter_last = int(frame.iter_last)
+
+        for raw_row in raw_rows:
+            handle = int(raw_row.handle)
+            if handle not in self._inflight:
+                self._decoder.clear_handle(handle)
+                self._handles_with_remote_blobs.discard(handle)
+                continue
+
+            single_row_frame = wire_codec.DecodedFrame(
+                frame_seq=frame_seq,
+                iter_first=iter_first,
+                iter_last=iter_last,
+                emit_time_ns=emit_time_ns,
+                rows=[raw_row],
+                acks=[],
+                iteration_stats=[],
+                lora_set_changed=[],
+            )
+            try:
+                decoded_rows = await self._decoder.decode(
+                    single_row_frame,
+                    resolve_tensors=self._resolve_tensors,
+                    active_handles=self._inflight,
+                )
+            except (
+                grpc.aio.AioRpcError,
+                OSError,
+                ValueError,
+                DecodeError,
+                EngineClientError,
+                RuntimeError,
+            ) as exc:
+                self._fail_inflight_decode_error(
+                    handle,
+                    raw_row_flags=int(raw_row.row_flags),
+                    exc=exc,
+                )
+                continue
+
+            if not decoded_rows:
+                continue
+            row = decoded_rows[0]
             stream = self._inflight.get(row.handle)
             if stream is None:
                 self._decoder.clear_handle(row.handle)
@@ -1225,6 +1405,7 @@ class SessionClient:
                     exc = EngineRequestError(
                         pb.common_pb2.ERROR_CODE_INTERNAL,
                         "Engine returned FINISH_REASON_ERROR without ErrorInfo",
+                        retry_scope=_retry_scope_for_phase(stream.phase),
                     )
                 stream._fail(exc)
                 continue
@@ -1345,16 +1526,10 @@ class SessionClient:
             self._inflight.pop(handle, None)
             self._decoder.clear_handle(handle)
             self._cleanup_handle_resources(handle, release_remote=False, force_shm=True)
-            if stream.phase == pb.common_pb2.PHASE_GENERATION_ONLY:
-                retry_scope = pb.common_pb2.RETRY_SCOPE_FROM_PREFILL
-            elif stream.phase == pb.common_pb2.PHASE_CONTEXT_ONLY:
-                retry_scope = pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID
-            else:
-                retry_scope = pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
             err = EngineRequestError(
                 code=code,
                 message=message,
-                retry_scope=retry_scope,
+                retry_scope=_retry_scope_for_phase(stream.phase),
                 engine_fatal=engine_fatal,
             )
             stream._fail(err)

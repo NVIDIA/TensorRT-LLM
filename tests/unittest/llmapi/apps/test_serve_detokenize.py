@@ -566,6 +566,49 @@ def test_min_tokens_holds_for_a_banned_last_token(tokenizer: TransformersTokeniz
     assert detokenizer.stop_match is None
 
 
+def test_min_tokens_holds_for_banned_flushed_incomplete_multibyte_tail(
+    tokenizer: TransformersTokenizer,
+) -> None:
+    """Flushing a held-back incomplete multi-byte token banned by min_tokens must not match or grow _token_ends."""
+    detokenizer = IncrementalDetokenizer(
+        tokenizer,
+        stop=["\N{REPLACEMENT CHARACTER}"],
+        min_tokens=5,
+        encoded_stop=[("\N{REPLACEMENT CHARACTER}", (C2,))],
+    )
+
+    assert detokenizer.step([A, C2]) == DetokenizeDelta("a")
+    assert len(detokenizer._token_ends) == 3  # initial 0 + 2 tokens
+    delta = detokenizer.finish()
+    assert delta == DetokenizeDelta("\N{REPLACEMENT CHARACTER}")
+    assert detokenizer.text == "a\N{REPLACEMENT CHARACTER}"
+    assert detokenizer.stop_match is None
+    assert len(detokenizer._token_ends) == 3
+    assert detokenizer._token_ends[-1] == len(detokenizer.text)
+
+
+def test_min_tokens_holds_for_banned_flushed_whitespace_tail_with_non_ws_stop(
+    backend: str,
+) -> None:
+    """A held-back whitespace token banned by min_tokens stays banned when flushed by finish()."""
+    if backend == "decode_stream":
+        pytest.skip("DecodeStream releases the first space before the second one changes it")
+    backend_tok = Tokenizer(WordLevel({"x": 0, " ": 1, "y": 2, "<unk>": 3}, unk_token="<unk>"))
+    backend_tok.decoder = Sequence([ByteFallback(), Fuse(), Replace("  ", "\t")])
+    tok = TransformersTokenizer(PreTrainedTokenizerFast(tokenizer_object=backend_tok))
+    detokenizer = IncrementalDetokenizer(
+        tok,
+        stop=["x\t"],
+        min_tokens=5,
+        encoded_stop=[("x\t", (1,))],
+    )
+
+    assert "".join(_run(detokenizer, [[0], [1], [1]])) == "x\t"
+    assert detokenizer.stop_match is None
+    assert len(detokenizer._token_ends) == 4
+    assert detokenizer._token_ends[-1] == len("x\t")
+
+
 # -- engine_stop: the engine matches the stop strings ------------------------------
 
 

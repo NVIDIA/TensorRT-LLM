@@ -153,6 +153,29 @@ def _report_observed_child_failure(return_code: int, component: str,
     )
 
 
+@contextlib.contextmanager
+def _force_inner_zmq_engine_transport(
+        llm_args: dict[str, object]) -> Iterator[dict[str, object]]:
+    """Force ``TLLM_ENGINE_TRANSPORT=zmq`` for inner ``PyTorchLLM`` servers and restore env on exit."""
+    prev_transport = os.environ.get(ENGINE_TRANSPORT_ENV_VAR)
+    os.environ[ENGINE_TRANSPORT_ENV_VAR] = "zmq"
+    updated_llm_args = {
+        **llm_args,
+        "env_overrides": {
+            **dict(llm_args.get("env_overrides") or {}),
+            ENGINE_TRANSPORT_ENV_VAR:
+            "zmq",
+        },
+    }
+    try:
+        yield updated_llm_args
+    finally:
+        if prev_transport is None:
+            os.environ.pop(ENGINE_TRANSPORT_ENV_VAR, None)
+        else:
+            os.environ[ENGINE_TRANSPORT_ENV_VAR] = prev_transport
+
+
 def _apply_effective_telemetry_config(llm_args: dict,
                                       *,
                                       telemetry: bool,
@@ -2146,11 +2169,12 @@ def serve(
 
                 from tensorrt_llm.grpc.smg.server import launch_smg_server
 
-                _check_context_only_settings(llm_args, warn=True)
-                launch_smg_server(host=host,
-                                  port=port,
-                                  llm_args=llm_args,
-                                  served_model_name=served_model_name)
+                with _force_inner_zmq_engine_transport(llm_args) as llm_args:
+                    _check_context_only_settings(llm_args, warn=True)
+                    launch_smg_server(host=host,
+                                      port=port,
+                                      llm_args=llm_args,
+                                      served_model_name=served_model_name)
             elif grpc_protocol == "engine":
                 if server_role not in (None, ServerRole.CONTEXT,
                                        ServerRole.GENERATION):
@@ -2182,18 +2206,10 @@ def serve(
                 # Ensure the inner PyTorchLLM executor inside the gRPC engine
                 # server uses ZMQ IPC rather than tripping the offline LLM()
                 # TLLM_ENGINE_TRANSPORT=grpc guard.
-                os.environ[ENGINE_TRANSPORT_ENV_VAR] = "zmq"
-                llm_args = {
-                    **llm_args,
-                    "env_overrides": {
-                        **dict(llm_args.get("env_overrides") or {}),
-                        ENGINE_TRANSPORT_ENV_VAR:
-                        "zmq",
-                    },
-                }
-                _check_context_only_settings(llm_args, warn=True)
-                with _provision_kv_cache_pool(llm_args,
-                                              owns_engine=True) as llm_args:
+                with (_force_inner_zmq_engine_transport(llm_args) as llm_args,
+                      _provision_kv_cache_pool(llm_args, owns_engine=True) as
+                      llm_args):
+                    _check_context_only_settings(llm_args, warn=True)
                     launch_engine_grpc_server(
                         host,
                         port,
@@ -2211,25 +2227,27 @@ def serve(
                         "install \"grpcio>=1.73.1,<2\" "
                         "\"grpcio-health-checking>=1.73.1,<1.82\"`.") from error
 
-                grpc_multi_frontend = _init_multi_frontend_mode(llm_args,
-                                                                enabled=True)
-                _check_context_only_settings(
-                    llm_args, warn=not grpc_multi_frontend.is_attached_frontend)
-                with _provision_kv_cache_pool(
+                with _force_inner_zmq_engine_transport(llm_args) as llm_args:
+                    grpc_multi_frontend = _init_multi_frontend_mode(
+                        llm_args, enabled=True)
+                    _check_context_only_settings(
                         llm_args,
-                        owns_engine=not grpc_multi_frontend.is_attached_frontend
-                ) as llm_args:
-                    launch_grpc_server(
-                        host=host,
-                        port=port,
-                        llm_args=llm_args,
-                        served_model_name=served_model_name,
-                        report_failure=_report_observed_child_failure,
-                        enable_load_metrics=openengine_enable_load_metrics,
-                        metrics_host=openengine_metrics_host,
-                        metrics_port=8001 if openengine_metrics_port is None
-                        else openengine_metrics_port,
-                        subagent_affinity_auth_key=internal_disagg_auth_key)
+                        warn=not grpc_multi_frontend.is_attached_frontend)
+                    with _provision_kv_cache_pool(
+                            llm_args,
+                            owns_engine=not grpc_multi_frontend.
+                            is_attached_frontend) as llm_args:
+                        launch_grpc_server(
+                            host=host,
+                            port=port,
+                            llm_args=llm_args,
+                            served_model_name=served_model_name,
+                            report_failure=_report_observed_child_failure,
+                            enable_load_metrics=openengine_enable_load_metrics,
+                            metrics_host=openengine_metrics_host,
+                            metrics_port=8001 if openengine_metrics_port is None
+                            else openengine_metrics_port,
+                            subagent_affinity_auth_key=internal_disagg_auth_key)
         elif engine_endpoint is not None:
             if server_role not in (None, ServerRole.CONTEXT,
                                    ServerRole.GENERATION):

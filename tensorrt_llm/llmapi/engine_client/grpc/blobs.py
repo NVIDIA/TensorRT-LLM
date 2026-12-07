@@ -109,10 +109,17 @@ def choose_tensor_delivery(
     prefer_shm: bool = False,
 ) -> int:
     """Select an upload/input tensor delivery mode from INLINE, SHM, or BLOB_FETCH."""
-    supported = set(supported_deliveries) or {
-        pb.common_pb2.TENSOR_DELIVERY_INLINE,
-        pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
-    }
+    raw_size = int(raw_size)
+    if raw_size < 0:
+        raise ValueError(f"Invalid negative tensor raw_size: {raw_size}")
+    supported = (
+        {int(d) for d in supported_deliveries}
+        if supported_deliveries
+        else {
+            pb.common_pb2.TENSOR_DELIVERY_INLINE,
+            pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+        }
+    )
     if pb.common_pb2.TENSOR_DELIVERY_INLINE in supported and (
         max_inline_bytes <= 0 or raw_size <= max_inline_bytes
     ):
@@ -123,7 +130,10 @@ def choose_tensor_delivery(
         return pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH
     if pb.common_pb2.TENSOR_DELIVERY_SHM in supported:
         return pb.common_pb2.TENSOR_DELIVERY_SHM
-    return pb.common_pb2.TENSOR_DELIVERY_INLINE
+    raise ValueError(
+        f"Cannot deliver tensor ({raw_size} B) under supported deliveries "
+        f"{sorted(supported)} with max_inline_bytes={max_inline_bytes}"
+    )
 
 
 class BlobClient:
@@ -397,7 +407,7 @@ class BlobClient:
         if delivery == pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH:
             loc = await self.upload_blob(raw)
             return pb.common_pb2.TensorRef(dtype=dt, shape=shape, blob=loc), None
-        return pb.common_pb2.TensorRef(dtype=dt, shape=shape, inline_bytes=raw), None
+        raise ValueError(f"Unsupported tensor delivery mode: {delivery!r}")
 
     async def read_tensor_ref(
         self,
@@ -414,14 +424,30 @@ class BlobClient:
         allow_grow: bool = False,
     ) -> object:
         """Resolve a common_pb2.TensorRef (INLINE / SHM / CUDA_IPC / BLOB_FETCH) into a tensor."""
+        byte_offset = int(byte_offset)
+        byte_length = int(byte_length)
+        if byte_offset < 0 or byte_length < 0:
+            raise EngineProtocolError(
+                f"Invalid TensorRef slice bounds: byte_offset={byte_offset}, byte_length={byte_length}"
+            )
+
         loc_kind = ref.WhichOneof("location")
         shape = list(shape_override) if shape_override is not None else list(ref.shape)
 
         if loc_kind == "inline_bytes":
             raw = bytes(ref.inline_bytes)
             if byte_offset or byte_length:
-                end = byte_offset + byte_length if byte_length > 0 else len(raw)
-                raw = raw[byte_offset:end]
+                if byte_offset > len(raw):
+                    raise EngineProtocolError(
+                        f"Inline TensorRef byte_offset {byte_offset} exceeds payload size {len(raw)}"
+                    )
+                eff_len = byte_length if byte_length > 0 else (len(raw) - byte_offset)
+                if byte_offset + eff_len > len(raw):
+                    raise EngineProtocolError(
+                        f"Inline TensorRef slice [{byte_offset}, {byte_offset + eff_len}) "
+                        f"exceeds payload size {len(raw)}"
+                    )
+                raw = raw[byte_offset : byte_offset + eff_len]
             return decode_tensor_raw(ref.dtype, shape, raw, prefer_torch=prefer_torch)
 
         if loc_kind == "shm":
@@ -436,10 +462,6 @@ class BlobClient:
                 )
             loc = ref.shm
             if byte_offset or byte_length:
-                if byte_offset < 0 or byte_length < 0:
-                    raise EngineProtocolError(
-                        f"Invalid SHM slice bounds: byte_offset={byte_offset}, byte_length={byte_length}"
-                    )
                 if allow_grow and byte_length > 0:
                     eff_len = byte_length
                 else:
@@ -479,10 +501,6 @@ class BlobClient:
                 )
             loc = ref.cuda_ipc
             if byte_offset or byte_length:
-                if byte_offset < 0 or byte_length < 0:
-                    raise EngineProtocolError(
-                        f"Invalid CUDA IPC slice bounds: byte_offset={byte_offset}, byte_length={byte_length}"
-                    )
                 if byte_offset > int(loc.size):
                     raise EngineProtocolError(
                         f"CUDA IPC byte_offset {byte_offset} exceeds location size {loc.size}"
@@ -512,19 +530,45 @@ class BlobClient:
                     "was not negotiated"
                 )
             loc = ref.blob
+            loc_size = int(loc.size)
+            if byte_length > 0:
+                if not allow_grow and loc_size > 0:
+                    if byte_offset > loc_size:
+                        raise EngineProtocolError(
+                            f"Blob byte_offset {byte_offset} exceeds location size {loc_size}"
+                        )
+                    if byte_offset + byte_length > loc_size:
+                        raise EngineProtocolError(
+                            f"Blob slice [{byte_offset}, {byte_offset + byte_length}) "
+                            f"exceeds location size {loc_size}"
+                        )
+                eff_len = byte_length
+            elif byte_offset > 0:
+                if not allow_grow and loc_size > 0:
+                    if byte_offset > loc_size:
+                        raise EngineProtocolError(
+                            f"Blob byte_offset {byte_offset} exceeds location size {loc_size}"
+                        )
+                    eff_len = loc_size - byte_offset
+                else:
+                    eff_len = 0
+            else:
+                eff_len = 0 if allow_grow else loc_size
+
             expected_digest = (
                 bytes(loc.digest)
                 if (
-                    loc.digest
+                    not allow_grow
+                    and loc.digest
                     and byte_offset == 0
-                    and (byte_length == 0 or byte_length == loc.size)
+                    and (byte_length == 0 or byte_length == loc_size)
                 )
                 else b""
             )
             raw = await self.fetch_blob(
                 loc.blob_id,
                 offset=byte_offset,
-                length=byte_length if byte_length > 0 else loc.size,
+                length=eff_len,
                 expected_digest=expected_digest,
             )
             return decode_tensor_raw(ref.dtype, shape, raw, prefer_torch=prefer_torch)

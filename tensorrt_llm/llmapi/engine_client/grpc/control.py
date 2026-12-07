@@ -49,6 +49,48 @@ _REQUEST_STAGE_ENUM_TO_STR: dict[int, str] = {
     pb.stats_pb2.REQUEST_STAGE_GENERATION_COMPLETE: "GENERATION_COMPLETE",
 }
 
+_KV_ITER_STATS_KEYS: tuple[str, ...] = (
+    "kvCacheIterationStats",
+    "kvCacheIterationStatsByPoolGroup",
+    "kvCacheIterationStatsByColdPoolGroup",
+    "kvCacheIterationStatsByLifecycle",
+    "kvCacheStorageStats",
+    "kvCacheLevelTiers",
+    "kvCacheNumConversations",
+    "iterSuspendedRequests",
+    "iterResumedRequests",
+    "iterDiskPrefetchBlocks",
+    "iterCachedTokensByLevel",
+    "iterConnectorCachedTokens",
+    "iterAlignmentForfeitedConnectorTokens",
+    "iterAlignmentForfeitedRecomputedTokens",
+)
+_KV_ITER_STATS_KEY_SET: frozenset[str] = frozenset(_KV_ITER_STATS_KEYS)
+
+
+def _kv_mm_key_proto_to_native(mk: ProtoMessage) -> dict[str, object]:
+    """Convert stats_pb2.KvMmKey into native KVCacheEventSerializer._mm_key_to_json dict."""
+    if mk.hash:
+        item: dict[str, object] = {
+            "type": "mm_key",
+            "hash": bytes(mk.hash).hex(),
+            "start_offset": int(mk.start_offset),
+        }
+        if mk.HasField("uuid"):
+            item["uuid"] = mk.uuid
+        return item
+    if mk.HasField("uuid"):
+        return {
+            "type": "mm_key",
+            "hash": mk.uuid,
+            "start_offset": int(mk.start_offset),
+        }
+    return {
+        "type": "mm_key",
+        "hash": None,
+        "start_offset": int(mk.start_offset),
+    }
+
 
 def _kv_cache_stats_to_dict(kv: ProtoMessage) -> dict[str, int | float]:
     return {
@@ -149,9 +191,16 @@ def iteration_stats_proto_to_native(stat: ProtoMessage) -> dict[str, object]:
         out["attentionDpRank"] = rank_val
     if stat.HasField("kv_iter_stats_json") and stat.kv_iter_stats_json:
         try:
-            out["kvCacheIterationStats"] = json.loads(stat.kv_iter_stats_json.decode("utf-8"))
+            parsed = json.loads(stat.kv_iter_stats_json.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
-            pass
+            parsed = None
+        if isinstance(parsed, dict) and parsed:
+            if any(k in _KV_ITER_STATS_KEY_SET for k in parsed):
+                for k in _KV_ITER_STATS_KEYS:
+                    if k in parsed:
+                        out[k] = parsed[k]
+            elif all(isinstance(v, dict) for v in parsed.values()):
+                out["kvCacheIterationStats"] = parsed
     if stat.request_stats:
         req_list: list[dict[str, object]] = []
         for rs in stat.request_stats:
@@ -234,15 +283,7 @@ def kv_event_proto_to_native(
                 "cache_salt": blk.cache_salt if blk.HasField("cache_salt") else None,
                 "cache_level": int(blk.cache_level),
                 "priority": int(blk.priority),
-                "mm_keys": [
-                    {
-                        "type": "mm_key",
-                        "hash": bytes(mk.hash).hex() if mk.hash else None,
-                        "start_offset": int(mk.start_offset),
-                        **({"uuid": mk.uuid} if mk.HasField("uuid") else {}),
-                    }
-                    for mk in blk.mm_keys
-                ],
+                "mm_keys": [_kv_mm_key_proto_to_native(mk) for mk in blk.mm_keys],
             }
             blocks.append(blk_dict)
         data = {

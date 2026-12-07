@@ -22,7 +22,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Protocol, TypeVar
+from typing import TYPE_CHECKING, Protocol, TypeVar, cast
 
 from tensorrt_llm.logger import logger
 
@@ -211,6 +211,7 @@ class PostprocResultView:
         self._done = done
         self._aborted = False
         self._abort = abort
+        self._terminal_error: BaseException | None = None
 
     @property
     def sampling_params(self) -> object:
@@ -307,6 +308,19 @@ class DefaultPostprocDispatch:
         return postproc_params.post_processor(output, postproc_params.postproc_args)
 
 
+def _finalize_dropped_hook_request(
+    hook: PostProcessorHook,
+    active: dict[object, weakref.finalize | None],
+    request_id: object,
+) -> None:
+    """Fallback cleanup when a non-pooled request with hook state is dropped before finishing."""
+    if active.pop(request_id, _UNSET) is _UNSET:
+        return
+    from tensorrt_llm.executor.postprocessor_hook import end_post_processor_hook
+
+    end_post_processor_hook(hook, cast("int", request_id), "error")
+
+
 @dataclass(frozen=True)
 class FacadePostprocDispatch(DefaultPostprocDispatch):
     """Postprocessing dispatch for a remote-engine facade (``ServeEngineLLM``).
@@ -321,6 +335,122 @@ class FacadePostprocDispatch(DefaultPostprocDispatch):
     _terminated: weakref.WeakSet[object] = dataclasses.field(
         default_factory=weakref.WeakSet, compare=False
     )
+    _terminal_errors: weakref.WeakKeyDictionary[object, BaseException] = dataclasses.field(
+        default_factory=weakref.WeakKeyDictionary, compare=False
+    )
+    _active_hook_requests: dict[object, weakref.finalize | None] = dataclasses.field(
+        default_factory=dict, compare=False
+    )
+
+    def _mark_terminated(self, output: object) -> None:
+        try:
+            self._terminated.add(output)
+        except TypeError:
+            try:
+                setattr(output, "_hook_terminated", True)
+            except (AttributeError, TypeError):
+                pass
+
+    def _is_terminated(self, output: object) -> bool:
+        try:
+            if output in self._terminated:
+                return True
+        except TypeError:
+            pass
+        return bool(getattr(output, "_hook_terminated", False))
+
+    def _record_terminal_error(self, output: object, error: BaseException) -> None:
+        try:
+            setattr(output, "_terminal_error", error)
+        except (AttributeError, TypeError):
+            pass
+        try:
+            self._terminal_errors[output] = error
+        except TypeError:
+            pass
+
+    def _raise_if_terminal_error(self, output: object) -> None:
+        terminal_err = getattr(output, "_terminal_error", None)
+        if not isinstance(terminal_err, BaseException):
+            try:
+                terminal_err = self._terminal_errors.get(output)
+            except TypeError:
+                terminal_err = None
+        if isinstance(terminal_err, BaseException):
+            raise terminal_err
+
+    def _disarm_hook_request(self, request_id: object) -> bool:
+        finalizer = self._active_hook_requests.pop(request_id, _UNSET)
+        if finalizer is _UNSET:
+            return False
+        if isinstance(finalizer, weakref.finalize):
+            finalizer.detach()
+        return True
+
+    def _track_hook_request(self, output: object, request_id: object) -> None:
+        if self.hook is None or request_id in self._active_hook_requests:
+            return
+        finalizer: weakref.finalize | None = None
+        try:
+            finalizer = weakref.finalize(
+                output,
+                _finalize_dropped_hook_request,
+                self.hook,
+                self._active_hook_requests,
+                request_id,
+            )
+            finalizer.atexit = False
+        except TypeError:
+            finalizer = None
+        self._active_hook_requests[request_id] = finalizer
+        register_cb = getattr(output, "add_end_callback", None)
+        if callable(register_cb):
+            register_cb(lambda reason: self.notify_request_end(request_id, reason))
+
+    def notify_request_end(self, request_id: object, reason: str = "error") -> None:
+        """Notify ``self.hook`` that an in-process request ended without a final chunk."""
+        if self.hook is None:
+            return
+        if not self._disarm_hook_request(request_id):
+            return
+        from tensorrt_llm.executor.postprocessor_hook import end_post_processor_hook
+
+        end_post_processor_hook(self.hook, cast("int", request_id), reason)
+
+    def _run_hook_checked(
+        self,
+        output: _HasOutputs,
+        view: PostprocResultView,
+        *,
+        streaming: bool,
+    ) -> bool:
+        assert self.hook is not None
+        req_id = view.id
+        was_done = bool(getattr(output, "_done", False))
+        was_aborted = view._aborted
+        try:
+            run_hook(view, self.hook, streaming=streaming)
+        except Exception as exc:
+            self._disarm_hook_request(req_id)
+            terminal_err = view._terminal_error if view._terminal_error is not None else exc
+            self._record_terminal_error(output, terminal_err)
+            self._mark_terminated(output)
+            raise
+        terminated_by_hook = (view._done and not was_done) or (view._aborted and not was_aborted)
+        if terminated_by_hook or (view._done and view._aborted):
+            # A TERMINATE verdict sets view._done=True while sibling outputs (n > 1) may still
+            # have finish_reason=None; finalize unfinished siblings to match PostprocPool.
+            for out in view.outputs:
+                if getattr(out, "finish_reason", None) is None:
+                    setattr(out, "finish_reason", "cancelled")
+            view._done = True
+        if view._done:
+            self._disarm_hook_request(req_id)
+        else:
+            self._track_hook_request(output, req_id)
+        if terminated_by_hook and (streaming or not was_done):
+            self._mark_terminated(output)
+        return terminated_by_hook
 
     def _uses_pool_for_prepare(self, promise: object) -> bool:
         if not self.enabled:
@@ -386,25 +516,33 @@ class FacadePostprocDispatch(DefaultPostprocDispatch):
         if self.hook is None:
             return post_processor(output, postproc_args)
         streaming = _streaming_of(post_processor)
-        if output in self._terminated:
-            return [] if streaming else None
+        self._raise_if_terminal_error(output)
+        if self._is_terminated(output):
+            if streaming:
+                return []
+            raise RuntimeError(
+                f"Postprocessing for request {getattr(output, 'id', output)!r} "
+                "was already terminated"
+            )
         view = self._view(output)
-        chunks = postprocess_step(
-            view,
-            post_processor,
-            postproc_args,
-            hook=self.hook,
-            streaming=streaming,
-        )
-        if view._done and not getattr(output, "_done"):
-            self._terminated.add(output)
+        self._run_hook_checked(output, view, streaming=streaming)
+        try:
+            chunks = post_processor(view, postproc_args)
+        except Exception:
+            if not view._done:
+                self.notify_request_end(view.id, "postprocessing_error")
+            raise
         return chunks
 
     def apply_hook(self, output: _HasOutputs) -> None:
         """Run the hook on a finished non-streaming output formatted outside ``result``."""
         if self._uses_pool_for_result(output) or self.hook is None:
             return
-        run_hook(self._view(output), self.hook, streaming=False)
+        self._raise_if_terminal_error(output)
+        if self._is_terminated(output):
+            return
+        view = self._view(output)
+        self._run_hook_checked(output, view, streaming=False)
 
     @staticmethod
     def _view(output: _HasOutputs) -> PostprocResultView:

@@ -57,7 +57,8 @@ from tensorrt_llm.inputs.multimodal import (MultimodalServerConfig,
                                             _validate_media_io_kwargs)
 from tensorrt_llm.inputs.prefix_token_cache import tokenization_routing_key
 from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
-from tensorrt_llm.inputs.utils import ConversationMessage
+from tensorrt_llm.inputs.utils import (ConversationMessage,
+                                       renders_from_loaded_media)
 from tensorrt_llm.llmapi import DisaggregatedParams as LlmDisaggregatedParams
 from tensorrt_llm.llmapi import MultimodalEncoder, SchedulingParams, tracing
 from tensorrt_llm.llmapi.disagg_utils import (DisaggClusterConfig,
@@ -1337,15 +1338,25 @@ class OpenAIServer(_VideoRoutesMixin):
 
     def _responses_request_data_kwargs(self,
                                        request: object) -> Dict[str, object]:
-        """Request data of a Responses request: its parser and tokenizer as above."""
-        if not self.use_harmony:
-            return self._request_data_kwargs(request)
-        kwargs = self._request_data_kwargs(request, reasoning_parser="gpt_oss")
-        if kwargs:
-            # In-process, a harmony Responses request has no tokenizer to
-            # build a thinking budget from.
-            kwargs["tokenizer"] = None
-        return kwargs
+        """Request data of a Responses request.
+
+        ``ResponsesRequest`` accepts unknown top-level keys (``extra="allow"``),
+        so ``logit_bias`` and ``chat_template_kwargs`` are never read off it;
+        both stay ``None`` to match ``responses_utils.request_preprocess``.
+        """
+        del request
+        if not self._takes_request_data():
+            return {}
+        return {
+            "logit_bias":
+            None,
+            "reasoning_parser": ("gpt_oss" if self.use_harmony else
+                                 self.generator.args.reasoning_parser),
+            "tokenizer":
+            self.tokenizer,
+            "chat_template_kwargs":
+            None,
+        }
 
     def _logit_bias_vocab_size(self) -> int:
         for config in (self.model_config,
@@ -2841,10 +2852,12 @@ class OpenAIServer(_VideoRoutesMixin):
 
             # A remote serving engine facade that defines media_references
             # returns the media references for its engine to fetch and decode;
-            # the media are then not loaded here. Without references they are
-            # loaded as usual.
-            media_references = getattr(type(self.generator), "media_references",
-                                       None)
+            # the media are then not loaded here. Models whose chat renderer
+            # requires loaded media (see ``renders_from_loaded_media``) must
+            # still load them locally.
+            media_references = (None if renders_from_loaded_media(
+                render_resources.model_type) else getattr(
+                    type(self.generator), "media_references", None))
             mm_references = None
             try:
                 if resolve_media and media_references is not None:
@@ -3974,6 +3987,8 @@ class OpenAIServer(_VideoRoutesMixin):
                 promise: RequestOutput,
                 postproc_params: PostprocParams) -> ResponsesResponse:
             await promise.aresult()
+            if getattr(promise, "error", None) is not None:
+                raise RuntimeError(f"Generation failed: {promise.error}")
             dispatch = self._postproc_dispatch
             uses_pool_fn = getattr(dispatch, "uses_pool_for_result", None)
             use_pool = (uses_pool_fn(promise)
@@ -3989,6 +4004,9 @@ class OpenAIServer(_VideoRoutesMixin):
                 if apply_hook is not None:
                     apply_hook(promise)
                 args = postproc_params.postproc_args
+                prompt_token_ids = getattr(promise, "prompt_token_ids", None)
+                if prompt_token_ids is not None:
+                    args.num_prompt_tokens = len(prompt_token_ids)
                 response = await responses_api_create_response(
                     generator=promise,
                     request=request,
@@ -4025,17 +4043,31 @@ class OpenAIServer(_VideoRoutesMixin):
 
             # The promise yields itself as each result, so a promise that is
             # already finished is its own first and last result and the
-            # stream ends with that result's terminal event.
-            first_response = await anext(promise, promise)
+            # stream ends with that result's terminal event. An aborted or
+            # empty promise that yielded no chunks ends cleanly without
+            # postprocessing unpopulated outputs.
+            stream_end = object()
+            first_response = await anext(promise, stream_end)
+            if first_response is stream_end:
+                aborted_fn = getattr(promise, "aborted", None)
+                if (getattr(promise, "_aborted", False) is True
+                        or (callable(aborted_fn) and aborted_fn() is True)
+                        or not getattr(promise, "outputs", None)):
+                    return
+                first_response = promise
             raw_request.state.server_first_token_time = (
                 self._adjusted_steady_clock.now())
             pp_results = dispatch.result(first_response, postproc_params)
+            if pp_results is None:
+                return
             for pp_res in pp_results:
                 yield pp_res
             # The loop below binds nothing when there is only one result.
             res = first_response
             async for res in promise:
                 pp_results = dispatch.result(res, postproc_params)
+                if pp_results is None:
+                    continue
                 for pp_res in pp_results:
                     yield pp_res
             await self._extract_metrics(res, raw_request)
@@ -4136,12 +4168,20 @@ class OpenAIServer(_VideoRoutesMixin):
                 chat_template=self.chat_template
                 if not self.use_harmony else None,
                 thinking_budget_processor=not self._takes_request_data(),
-                # A remote serving engine facade sends the media references instead.
-                media_references=self.generator.media_references if getattr(
-                    type(self.generator), "media_references", None) is not None
-                else None,
+                # A remote serving engine facade sends the media references
+                # instead, unless this model's renderer needs loaded media.
+                media_references=(self.generator.media_references if (
+                    getattr(type(self.generator), "media_references", None)
+                    is not None and not renders_from_loaded_media(
+                        resolve_top_level_model_type(self.model_config))) else
+                                  None),
             )
-            if not self.use_harmony:
+            if self.use_harmony:
+                if sampling_params.thinking_token_budget is not None:
+                    raise ValueError(
+                        "thinking_token_budget is not supported by the Harmony "
+                        "GPT-OSS serving path; use reasoning_effort instead")
+            else:
                 # Detokenize as chat completions does for these parsers: a
                 # parser that reads special tokens needs them kept, and Kimi-K3's
                 # tags also need them without spaces in between. Without this,

@@ -19,13 +19,14 @@ import struct
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from urllib.parse import unquote, urlparse
 
+from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec
 
 from .blobs import BlobClient, choose_tensor_delivery, encode_tensor_raw
-from .capabilities import CapabilityCache
+from .capabilities import CapabilityCache, validate_http_media_url
 from .handoff import disaggregated_params_to_proto
 from .thinking_budget import ThinkingBudgetSpec, resolve_thinking_budget_spec
 
@@ -601,11 +602,41 @@ class RequestMapper:
                         "thinking_token_budget is not supported on a generation-only engine "
                         "that does not advertise PHASE_AGGREGATED"
                     )
+                if (
+                    not req.HasField("mm")
+                    and req.HasField("disagg")
+                    and req.disagg.HasField("handoff")
+                ):
+                    ho_bytes = req.disagg.handoff.handoff_bytes
+                    if ho_bytes:
+                        ho_check = pb.disagg_pb2.KvHandoff()
+                        try:
+                            ho_check.ParseFromString(ho_bytes)
+                        except (DecodeError, ValueError, TypeError):
+                            ho_check = None
+                        if ho_check is not None and (
+                            ho_check.HasField("multimodal")
+                            or (
+                                ho_check.HasField("expanded_prompt_tokens")
+                                and bool(ho_check.expanded_prompt_tokens.tokens)
+                            )
+                        ):
+                            raise ValueError(
+                                "thinking_token_budget is not supported on disaggregated "
+                                "generation_only requests carrying multimodal handoff state "
+                                "without local multimodal inputs"
+                            )
             if sp is not None:
                 use_beam_search = bool(getattr(sp, "use_beam_search", False))
+                has_bwa = bool(getattr(sp, "beam_width_array", None))
                 n = int(getattr(sp, "n", 1) or 1)
                 best_of = getattr(sp, "best_of", None)
-                if use_beam_search or n > 1 or (best_of is not None and int(best_of) > 1):
+                if (
+                    use_beam_search
+                    or has_bwa
+                    or n > 1
+                    or (best_of is not None and int(best_of) > 1)
+                ):
                     raise ValueError(
                         "thinking_token_budget with n > 1, best_of > 1, or beam search "
                         "is not supported on engine gRPC client"
@@ -829,16 +860,32 @@ class RequestMapper:
         if best_of < n:
             raise ValueError(f"best_of ({best_of}) must be >= n ({n})")
 
-        if use_beam:
-            beam_w = best_of
+        bwa_raw = getattr(sp, "beam_width_array", None)
+        bwa_ints: list[int] = []
+        if bwa_raw is not None:
+            if not isinstance(bwa_raw, Sequence) or isinstance(bwa_raw, (str, bytes, bytearray)):
+                raise ValueError(f"sampling.beam_width_array must be a sequence, got {bwa_raw!r}")
+            for elem in bwa_raw:
+                if isinstance(elem, bool) or not isinstance(elem, int) or elem <= 0:
+                    raise ValueError(
+                        "sampling.beam_width_array must be positive and non-decreasing"
+                    )
+                bwa_ints.append(int(elem))
+            if any(bwa_ints[i] > bwa_ints[i + 1] for i in range(len(bwa_ints) - 1)):
+                raise ValueError("sampling.beam_width_array must be positive and non-decreasing")
+
+        is_beam = use_beam or bool(bwa_ints)
+        if is_beam:
+            beam_w = max(best_of, max(bwa_ints)) if bwa_ints else best_of
+            if n > beam_w:
+                raise ValueError(f"n ({n}) must be <= effective beam_width ({beam_w})")
             proto.num_sequences = 1
             proto.beam_width = beam_w
             proto.use_beam_search = True
             if n != beam_w:
                 proto.num_return_beams = n
-            bwa = getattr(sp, "beam_width_array", None)
-            if bwa:
-                proto.beam_width_array.extend(int(x) for x in bwa)
+            if bwa_ints:
+                proto.beam_width_array.extend(bwa_ints)
         else:
             proto.num_sequences = best_of
             proto.beam_width = 1
@@ -1012,17 +1059,23 @@ class RequestMapper:
         caps_metrics = (
             self._caps.capabilities.metrics if self._caps.capabilities.HasField("metrics") else None
         )
-        perf_supported = bool(
-            caps_metrics is not None and (caps_metrics.perf or caps_metrics.forced_perf)
-        )
+        perf_supported = bool(caps_metrics is not None and caps_metrics.perf)
+        forced_perf = bool(caps_metrics is not None and caps_metrics.forced_perf)
         explicit_perf = bool(getattr(sp, "return_perf_metrics", False)) if sp is not None else False
-        want_perf = explicit_perf or (self._return_perf_metrics_default and perf_supported)
+        # Per CAP-08 forced_perf semantics, the server returns RequestTiming automatically without
+        # output.metrics.perf=True (and rejects output.metrics.perf=True when caps.metrics.perf is
+        # False). Only emit output.metrics.perf=True when perf is advertised, or when explicit_perf
+        # is requested with neither perf nor forced_perf (so validation rejects unsupported perf).
+        if forced_perf and not perf_supported:
+            emit_perf = False
+        else:
+            emit_perf = explicit_perf or (self._return_perf_metrics_default and perf_supported)
         want_tb = bool(return_time_breakdown) or (
-            (want_perf or bool(caps_metrics is not None and caps_metrics.forced_perf))
+            (emit_perf or forced_perf)
             and bool(caps_metrics is not None and caps_metrics.time_breakdown)
         )
         if sp is None and not (
-            return_expanded_prompt or want_perf or want_tb or return_decoding_stats
+            return_expanded_prompt or emit_perf or want_tb or return_decoding_stats
         ):
             return
         out = pb.request_pb2.OutputOptions()
@@ -1103,8 +1156,8 @@ class RequestMapper:
                             tr.additional_generation.append(name)
                 any_set = True
 
-        if want_perf or want_tb or return_decoding_stats:
-            out.metrics.perf = want_perf
+        if emit_perf or want_tb or return_decoding_stats:
+            out.metrics.perf = emit_perf
             out.metrics.time_breakdown = want_tb
             out.metrics.decoding_stats = bool(return_decoding_stats)
             any_set = True
@@ -1794,12 +1847,26 @@ class RequestMapper:
                     f"Media payload size {len(raw)} exceeds max_inline_bytes={max_inline} "
                     "and MEDIA_SOURCE_KIND_BLOB is not supported by this engine"
                 )
-            if self._blob_client is not None:
-                mi.blob.CopyFrom(pb.common_pb2.BlobLocation(size=len(raw)))
-                return mi, raw
-        if not data_allowed and blob_allowed and self._blob_client is not None:
+            if self._blob_client is None:
+                raise ValueError(
+                    f"Media payload size {len(raw)} exceeds max_inline_bytes={max_inline} "
+                    "and no BlobClient is configured for MEDIA_SOURCE_KIND_BLOB upload"
+                )
             mi.blob.CopyFrom(pb.common_pb2.BlobLocation(size=len(raw)))
             return mi, raw
+        if not data_allowed:
+            if blob_allowed and self._blob_client is not None:
+                mi.blob.CopyFrom(pb.common_pb2.BlobLocation(size=len(raw)))
+                return mi, raw
+            if not blob_allowed:
+                raise ValueError(
+                    "MEDIA_SOURCE_KIND_DATA is not supported by this engine and "
+                    "MEDIA_SOURCE_KIND_BLOB is not available"
+                )
+            raise ValueError(
+                "MEDIA_SOURCE_KIND_DATA is not supported by this engine and "
+                "no BlobClient is configured for MEDIA_SOURCE_KIND_BLOB upload"
+            )
         mi.data = raw
         return mi, None
 
@@ -1838,12 +1905,10 @@ class RequestMapper:
         url = item.get("url")
         if not isinstance(url, str) or not url:
             raise ValueError("MediaItem requires one of url, data, or blob")
-        if "\x00" in url:
-            raise ValueError("MediaItem URL must not contain NUL bytes")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+            raise ValueError("MediaItem URL must not contain ASCII control characters")
         try:
             parsed = urlparse(url)
-            if parsed.scheme.lower() in ("http", "https"):
-                _ = parsed.port
         except ValueError as exc:
             raise ValueError(f"Malformed media URL: {exc}") from exc
         scheme = parsed.scheme.lower()
@@ -1870,8 +1935,7 @@ class RequestMapper:
                 )
             return self._attach_media_bytes(mi, raw, max_inline=max_inline)
         if scheme in ("http", "https"):
-            if not parsed.hostname:
-                raise ValueError("HTTP(S) media URL must include a non-empty hostname")
+            validate_http_media_url(url, field_label="HTTP(S) media URL")
             mi.url = url
             return mi, None
         if scheme in ("", "file"):
@@ -1935,9 +1999,9 @@ def _pack_mm_hash(raw_hash: object) -> bytes:
                 raise ValueError(f"Multimodal hash element must be an int, got {elem!r}")
             iv = int(elem)
             if -0x80000000 <= iv <= 0x7FFFFFFF:
-                parts.append(struct.pack("<i", iv))
+                parts.append(struct.pack(">i", iv))
             elif 0 <= iv <= 0xFFFFFFFF:
-                parts.append(struct.pack("<I", iv))
+                parts.append(struct.pack(">I", iv))
             else:
                 raise ValueError(f"Multimodal hash element out of 32-bit range: {iv}")
         return b"".join(parts)
@@ -2063,19 +2127,16 @@ def _flatten_multimodal_data(
                     flat[path] = val
                 elif val:
                     _walk(path, val)
-            elif (
-                isinstance(val, (list, tuple))
-                and val
-                and not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in val)
-                and all(
-                    isinstance(x, (pb.common_pb2.TensorRef, bool, int, float, str))
-                    or hasattr(x, "shape")
-                    or (isinstance(x, Mapping) and {"dtype", "shape", "data"}.issubset(x))
-                    for x in val
-                )
-            ):
-                for idx_i, elem in enumerate(val):
-                    flat[f"{path}.__list__.{idx_i}"] = elem
+            elif isinstance(val, (list, tuple)):
+                if val and not all(
+                    isinstance(x, (int, float)) and not isinstance(x, bool) for x in val
+                ):
+                    raise ValueError(
+                        f"multimodal_data[{path!r}] contains a non-numeric list/tuple value, "
+                        "which is not supported over trtllm.engine.v1 PREPROCESSED wire format "
+                        "(only pure int/float lists are supported as ModelInput list values)"
+                    )
+                flat[path] = val
             else:
                 flat[path] = val
 

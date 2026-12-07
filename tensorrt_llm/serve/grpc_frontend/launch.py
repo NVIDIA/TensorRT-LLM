@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import typing
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import FrameType
@@ -82,6 +83,7 @@ def launch_engine_client_server(
     disagg_cluster_config: object = None,
     internal_disagg_auth_key: str | None = None,
     graceful_shutdown_timeout: int | None = None,
+    reraise_sigterm: bool = True,
 ) -> None:
     """Serve OpenAI HTTP API over protocol v1 (trtllm.engine.v1) against ``endpoint``.
 
@@ -94,80 +96,104 @@ def launch_engine_client_server(
     from tensorrt_llm.serve.middleware.user_middleware import _apply_fastapi_middlewares
     from tensorrt_llm.serve.openai_server import OpenAIServer
 
+    from .multi_frontend import (
+        _close_tokenization_owners,
+        _finish_shielded,
+        _run_event_loop,
+        _serve_with_sigterm,
+        _stopped_by_sigterm,
+    )
+
     if port == 0 and not report_addr and not disagg_cluster_config:
         raise click.UsageError(
             "--port 0 requires --report_addr or disagg_cluster_config so clients know the port"
         )
-    try:
-        facade = ServeEngineLLM.from_llm_args(
-            llm_args,
-            endpoint,
-            ready_timeout=ready_timeout,
-            control_timeout=control_timeout,
-            server_role=server_role,
-        )
-    except ValueError as exc:
-        raise click.UsageError(str(exc)) from exc
+    with _stopped_by_sigterm(reraise_sigterm=reraise_sigterm) as sigterm:
+        if sigterm.received:
+            return
+        try:
+            facade = ServeEngineLLM.from_llm_args(
+                llm_args,
+                endpoint,
+                ready_timeout=ready_timeout,
+                control_timeout=control_timeout,
+                server_role=server_role,
+            )
+        except ValueError as exc:
+            raise click.UsageError(str(exc)) from exc
 
-    sockets: list[socket.socket] | None = None
-    try:
-        eff_graceful_timeout = (
-            graceful_shutdown_timeout
-            if graceful_shutdown_timeout is not None
-            else getattr(getattr(facade, "args", None), "serve_graceful_shutdown_timeout_s", None)
-        )
-        server = OpenAIServer(
-            generator=facade,  # type: ignore[arg-type]
-            model=served_model_name or str(llm_args["model"]),
-            tool_parser=tool_parser,
-            server_role=server_role,  # type: ignore[arg-type]
-            metadata_server_cfg=None,  # type: ignore[arg-type]
-            disagg_cluster_config=disagg_cluster_config,  # type: ignore[arg-type]
-            multimodal_server_config=multimodal_server_config,  # type: ignore[arg-type]
-            chat_template=chat_template,
-            allow_request_chat_template=allow_request_chat_template,
-            input_processor_workers=num_input_processor_workers,
-            media_load_workers=num_media_load_workers,
-            internal_disagg_auth_key=internal_disagg_auth_key,
-            graceful_shutdown_timeout=eff_graceful_timeout,
-        )
-        adapt_server(server, facade)
-        _apply_fastapi_middlewares(server.app, middleware)
+        sockets: list[socket.socket] | None = None
+        server: OpenAIServer | None = None
+        try:
+            if sigterm.received:
+                asyncio.run(facade.aclose())
+                return
+            eff_graceful_timeout = (
+                graceful_shutdown_timeout
+                if graceful_shutdown_timeout is not None
+                else getattr(
+                    getattr(facade, "args", None), "serve_graceful_shutdown_timeout_s", None
+                )
+            )
+            server = OpenAIServer(
+                generator=facade,  # type: ignore[arg-type]
+                model=served_model_name or str(llm_args["model"]),
+                tool_parser=tool_parser,
+                server_role=server_role,  # type: ignore[arg-type]
+                metadata_server_cfg=None,  # type: ignore[arg-type]
+                disagg_cluster_config=disagg_cluster_config,  # type: ignore[arg-type]
+                multimodal_server_config=multimodal_server_config,  # type: ignore[arg-type]
+                chat_template=chat_template,
+                allow_request_chat_template=allow_request_chat_template,
+                input_processor_workers=num_input_processor_workers,
+                media_load_workers=num_media_load_workers,
+                internal_disagg_auth_key=internal_disagg_auth_key,
+                graceful_shutdown_timeout=eff_graceful_timeout,
+            )
+            adapt_server(server, facade)
+            _apply_fastapi_middlewares(server.app, middleware)
 
-        if report_addr or port == 0:
-            sock = _bind_socket(host, port)
+            if report_addr or port == 0:
+                sock = _bind_socket(host, port)
+                try:
+                    port = sock.getsockname()[1]
+                    if report_addr:
+                        _publish_bound_address(report_addr, host, port)
+                except BaseException:
+                    sock.close()
+                    raise
+                sockets = [sock]
+        except BaseException:
+            if server is not None:
+                _close_tokenization_owners(server)
+            with contextlib.suppress(Exception):
+                asyncio.run(facade.aclose())
+            raise
+
+        async def _run() -> None:
+            sigterm.cancel_on_signal(asyncio.current_task())
+            if os.getenv("TRTLLM_SERVER_DISABLE_GC", "0") == "1":
+                gc.disable()
             try:
-                port = sock.getsockname()[1]
-                if report_addr:
-                    _publish_bound_address(report_addr, host, port)
-            except BaseException:
-                sock.close()
-                raise
-            sockets = [sock]
-    except BaseException:
-        asyncio.run(facade.aclose())
-        raise
+                await facade.start(wait_ready=True, subscribe_kv_events=True)
+                logger.info(f"Serving trtllm.engine.v1 engine at {endpoint} on {host}:{port}")
+                await _serve_with_sigterm(server, host, port, sockets, sigterm)
+            finally:
+                sigterm.stop_cancelling()
 
-    async def _run() -> None:
-        if os.getenv("TRTLLM_SERVER_DISABLE_GC", "0") == "1":
-            gc.disable()
+                async def _stop_client() -> None:
+                    try:
+                        await facade.aclose()
+                    finally:
+                        await asyncio.to_thread(_close_tokenization_owners, server)
+
+                await _finish_shielded(_stop_client())
+
         try:
-            await facade.start(wait_ready=True, subscribe_kv_events=True)
-            logger.info(f"Serving trtllm.engine.v1 engine at {endpoint} on {host}:{port}")
-            await server(host, port, sockets=sockets)
+            _run_event_loop(_run())
         finally:
-            await facade.aclose()
-
-    try:
-        try:
-            import uvloop
-
-            uvloop.run(_run())
-        except ImportError:
-            asyncio.run(_run())
-    finally:
-        for sock in sockets or ():
-            sock.close()
+            for sock in sockets or ():
+                sock.close()
 
 
 def launch_engine_frontend(
@@ -229,6 +255,75 @@ def launch_engine_frontend(
 # --- Managed local gRPC engine mode -------------------------------------------
 
 
+def _is_single_literal_annotation(annotation: object) -> bool:
+    """Return True if ``annotation`` is a single-value ``Literal[...]`` (optionally ``Annotated``)."""
+    origin = typing.get_origin(annotation)
+    while origin is typing.Annotated:
+        args = typing.get_args(annotation)
+        if not args:
+            return False
+        annotation = args[0]
+        origin = typing.get_origin(annotation)
+    return origin is typing.Literal and len(typing.get_args(annotation)) == 1
+
+
+def _dump_pydantic_model_json_safe(model: object) -> object:
+    """Dump a Pydantic model preserving unset defaults while keeping union discriminator keys."""
+    model_cls = type(model)
+    model_fields = getattr(model_cls, "model_fields", None)
+    fields_set = getattr(model, "model_fields_set", None)
+    if not isinstance(model_fields, Mapping) or not isinstance(fields_set, set):
+        model_dump = getattr(model, "model_dump")
+        try:
+            dumped = model_dump(mode="json", exclude_unset=True)
+        except TypeError:
+            dumped = model_dump(mode="json")
+        return _json_safe(dumped)
+
+    # Use model_dump(mode="json", exclude_unset=True) as the base so custom field serializers,
+    # aliases, and exclude=True metadata remain authoritative, then recursively re-dump any
+    # nested BaseModel values (so nested discriminated unions keep their single-Literal tag)
+    # and restore single-value Literal discriminator fields on this model.
+    model_dump = getattr(model, "model_dump")
+    try:
+        raw_dumped = model_dump(mode="json", exclude_unset=True)
+    except TypeError:
+        raw_dumped = model_dump(mode="json")
+    out: dict[str, object] = (
+        {str(k): _json_safe(v) for k, v in raw_dumped.items()}
+        if isinstance(raw_dumped, Mapping)
+        else {}
+    )
+
+    for field_name, field_info in model_fields.items():
+        if getattr(field_info, "exclude", False):
+            continue
+        out_key = str(getattr(field_info, "serialization_alias", None) or field_name)
+        if field_name in fields_set:
+            field_val = getattr(model, field_name, None)
+            if _contains_pydantic_model(field_val):
+                out[out_key] = _json_safe(field_val)
+            continue
+        # Preserve single-value Literal fields (e.g. discriminated-union tags such as mode,
+        # decoding_type, algorithm, kind) even when defaulted and absent from model_fields_set.
+        annotation = getattr(field_info, "annotation", None)
+        if _is_single_literal_annotation(annotation):
+            out[out_key] = _json_safe(getattr(model, field_name))
+
+    return out
+
+
+def _contains_pydantic_model(value: object) -> bool:
+    """Return True if ``value`` is or contains a Pydantic model with ``model_dump``."""
+    if callable(getattr(value, "model_dump", None)):
+        return True
+    if isinstance(value, Mapping):
+        return any(_contains_pydantic_model(v) for v in value.values())
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(_contains_pydantic_model(v) for v in value)
+    return False
+
+
 def _json_safe(value: object) -> object:
     """Convert ``llm_args`` values (Pydantic models, Paths, Enums) to JSON-serializable data."""
     if value is None or isinstance(value, (bool, int, float, str)):
@@ -241,11 +336,7 @@ def _json_safe(value: object) -> object:
         return value.value
     model_dump = getattr(value, "model_dump", None)
     if callable(model_dump):
-        try:
-            dumped = model_dump(mode="json", exclude_unset=True)
-        except TypeError:
-            dumped = model_dump(mode="json")
-        return _json_safe(dumped)
+        return _dump_pydantic_model_json_safe(value)
     if isinstance(value, Mapping):
         return {str(k): _json_safe(v) for k, v in value.items()}
     if isinstance(value, (list, tuple, set, frozenset)):
@@ -330,8 +421,11 @@ class _ManagedStartupInterrupted(BaseException):
 
 
 @contextlib.contextmanager
-def _managed_startup_signal_guard() -> Iterator[list[int]]:
-    """Intercept SIGTERM/SIGINT during managed engine startup so cleanup ``finally:`` runs."""
+def _managed_startup_signal_guard(
+    *,
+    signals: Sequence[signal.Signals] = (signal.SIGTERM, signal.SIGINT),
+) -> Iterator[list[int]]:
+    """Intercept ``signals`` so managed-engine cleanup ``finally:`` runs before exiting."""
     received: list[int] = []
     if threading.current_thread() is not threading.main_thread():
         yield received
@@ -346,13 +440,14 @@ def _managed_startup_signal_guard() -> Iterator[list[int]]:
         if not received:
             received.append(signum)
 
-    prev_sigterm = signal.signal(signal.SIGTERM, _handle)
-    prev_sigint = signal.signal(signal.SIGINT, _handle)
+    previous: dict[signal.Signals, Callable[[int, FrameType | None], object] | int | None] = {}
+    for sig in signals:
+        previous[sig] = signal.signal(sig, _handle)
     try:
         yield received
     finally:
-        signal.signal(signal.SIGTERM, signal.SIG_DFL if prev_sigterm is None else prev_sigterm)
-        signal.signal(signal.SIGINT, signal.SIG_DFL if prev_sigint is None else prev_sigint)
+        for sig, prev_handler in previous.items():
+            signal.signal(sig, signal.SIG_DFL if prev_handler is None else prev_handler)
 
 
 def _wait_for_managed_engine_ready(
@@ -394,17 +489,63 @@ def _wait_for_managed_engine_ready(
         time.sleep(_MANAGED_ENGINE_READY_POLL_S)
 
 
+def _signal_managed_engine_group(
+    proc: subprocess.Popen[bytes],
+    sig: signal.Signals,
+    *,
+    process_group: bool,
+) -> bool:
+    """Signal the managed engine process group when isolated, else the single process."""
+    if process_group and hasattr(os, "killpg") and hasattr(os, "getpgid"):
+        try:
+            pgid = os.getpgid(proc.pid)
+        except OSError:
+            pgid = -1
+        # Only signal the process group when the child actually leads its own group
+        # (protects fake/mocked Popen objects and non-isolated spawns).
+        if pgid == proc.pid:
+            try:
+                os.killpg(pgid, sig)
+                return True
+            except OSError:
+                return False
+    try:
+        if sig == signal.SIGKILL:
+            proc.kill()
+        else:
+            proc.terminate()
+        return True
+    except OSError:
+        return False
+
+
 def _terminate_managed_engine(
     proc: subprocess.Popen[bytes],
     *,
     grace_s: float = _MANAGED_ENGINE_SHUTDOWN_GRACE_S,
+    process_group: bool = True,
 ) -> None:
-    """Terminate the managed local engine subprocess cleanly without leaving orphans."""
+    """Terminate the managed local engine subprocess (and its process group) without leaving orphans."""
+
+    def _sweep_group_if_isolated() -> None:
+        # Only sweep process group proc.pid if it is NOT our own process group and has a
+        # real PID (> 1) to protect callers and mocked Popen objects.
+        if not (process_group and hasattr(os, "killpg") and hasattr(os, "getpgrp")):
+            return
+        pid = getattr(proc, "pid", 0)
+        if not isinstance(pid, int) or pid <= 1:
+            return
+        with contextlib.suppress(OSError):
+            if pid == os.getpgrp():
+                return
+            os.killpg(pid, signal.SIGKILL)
+
     if proc.poll() is not None:
+        # Even if the engine leader already exited (e.g. via os._exit on load abort), ensure
+        # any orphaned children in its dedicated process group are cleaned up.
+        _sweep_group_if_isolated()
         return
-    try:
-        proc.terminate()
-    except OSError:
+    if not _signal_managed_engine_group(proc, signal.SIGTERM, process_group=process_group):
         return
     try:
         proc.wait(timeout=grace_s)
@@ -413,10 +554,12 @@ def _terminate_managed_engine(
             f"Managed engine subprocess (pid={proc.pid}) did not exit within {grace_s:.1f}s "
             "after SIGTERM; sending SIGKILL"
         )
-        with contextlib.suppress(OSError):
-            proc.kill()
+        _signal_managed_engine_group(proc, signal.SIGKILL, process_group=process_group)
         with contextlib.suppress(subprocess.TimeoutExpired, OSError):
             proc.wait(timeout=10.0)
+    else:
+        # Engine leader exited cleanly; sweep any stray descendant left in its isolated group.
+        _sweep_group_if_isolated()
 
 
 def launch_managed_grpc_serve(
@@ -528,53 +671,75 @@ def launch_managed_grpc_serve(
         logger.info(
             f"Spawning managed trtllm.engine.v1 gRPC engine subprocess (preferred bind={bind_host})"
         )
-        with _managed_startup_signal_guard() as startup_signals:
-            if startup_signals:
-                raise _ManagedStartupInterrupted(startup_signals[0])
-            proc = subprocess.Popen(cmd, env=child_env)  # nosec B603
-            try:
-                endpoint = _wait_for_managed_engine_ready(
-                    proc,
-                    ready_file,
-                    timeout=eff_ready_timeout,
-                    stop_check=lambda: bool(startup_signals),
-                )
-            except _ManagedStartupInterrupted as exc:
-                sig = (
-                    exc.signum
-                    if exc.signum is not None
-                    else (startup_signals[0] if startup_signals else int(signal.SIGTERM))
-                )
-                raise _ManagedStartupInterrupted(sig) from None
-            if startup_signals:
-                raise _ManagedStartupInterrupted(startup_signals[0])
-        logger.info(
-            f"Managed trtllm.engine.v1 gRPC engine subprocess (pid={proc.pid}) ready at {endpoint}"
-        )
+        # Keep SIGTERM guarded across the entire engine-startup -> frontend-handoff -> serving
+        # lifecycle so SIGTERM never hits SIG_DFL between startup and uvicorn/_stopped_by_sigterm
+        # and always re-raises SIGTERM after finally teardown completes.
+        with _managed_startup_signal_guard(signals=(signal.SIGTERM,)) as sigterm_signals:
+            with _managed_startup_signal_guard(signals=(signal.SIGINT,)) as sigint_signals:
+                if sigterm_signals:
+                    raise _ManagedStartupInterrupted(sigterm_signals[0])
+                if sigint_signals:
+                    raise _ManagedStartupInterrupted(sigint_signals[0])
+                proc = subprocess.Popen(
+                    cmd,
+                    env=child_env,
+                    start_new_session=(os.name == "posix"),
+                )  # nosec B603
+                try:
+                    endpoint = _wait_for_managed_engine_ready(
+                        proc,
+                        ready_file,
+                        timeout=eff_ready_timeout,
+                        stop_check=lambda: bool(sigterm_signals or sigint_signals),
+                    )
+                except _ManagedStartupInterrupted as exc:
+                    sig = (
+                        exc.signum
+                        if exc.signum is not None
+                        else (
+                            sigterm_signals[0]
+                            if sigterm_signals
+                            else (sigint_signals[0] if sigint_signals else int(signal.SIGTERM))
+                        )
+                    )
+                    raise _ManagedStartupInterrupted(sig) from None
+                if sigterm_signals:
+                    raise _ManagedStartupInterrupted(sigterm_signals[0])
+                if sigint_signals:
+                    raise _ManagedStartupInterrupted(sigint_signals[0])
 
-        os.environ[MANAGED_ENGINE_ENDPOINT_ENV] = endpoint
-        launch_engine_frontend(
-            host=host,
-            port=port,
-            llm_args=llm_args,
-            endpoint=endpoint,
-            tool_parser=tool_parser,
-            middleware=middleware,
-            chat_template=chat_template,
-            served_model_name=served_model_name,
-            allow_request_chat_template=allow_request_chat_template,
-            multimodal_server_config=multimodal_server_config,
-            num_input_processor_workers=num_input_processor_workers,
-            num_media_load_workers=num_media_load_workers,
-            ready_timeout=eff_ready_timeout,
-            control_timeout=eff_control_timeout,
-            report_addr=report_addr,
-            server_role=server_role,
-            disagg_cluster_config=disagg_cluster_config,
-            internal_disagg_auth_key=internal_disagg_auth_key,
-            graceful_shutdown_timeout=graceful_shutdown_timeout,
-            reraise_sigterm=False,
-        )
+            if sigterm_signals:
+                raise _ManagedStartupInterrupted(sigterm_signals[0])
+            logger.info(
+                f"Managed trtllm.engine.v1 gRPC engine subprocess (pid={proc.pid}) "
+                f"ready at {endpoint}"
+            )
+
+            os.environ[MANAGED_ENGINE_ENDPOINT_ENV] = endpoint
+            launch_engine_frontend(
+                host=host,
+                port=port,
+                llm_args=llm_args,
+                endpoint=endpoint,
+                tool_parser=tool_parser,
+                middleware=middleware,
+                chat_template=chat_template,
+                served_model_name=served_model_name,
+                allow_request_chat_template=allow_request_chat_template,
+                multimodal_server_config=multimodal_server_config,
+                num_input_processor_workers=num_input_processor_workers,
+                num_media_load_workers=num_media_load_workers,
+                ready_timeout=eff_ready_timeout,
+                control_timeout=eff_control_timeout,
+                report_addr=report_addr,
+                server_role=server_role,
+                disagg_cluster_config=disagg_cluster_config,
+                internal_disagg_auth_key=internal_disagg_auth_key,
+                graceful_shutdown_timeout=graceful_shutdown_timeout,
+                reraise_sigterm=False,
+            )
+            if sigterm_signals:
+                interrupted_sig = sigterm_signals[0]
     except _ManagedStartupInterrupted as exc:
         interrupted_sig = exc.signum if exc.signum is not None else int(signal.SIGTERM)
     finally:
@@ -583,7 +748,7 @@ def launch_managed_grpc_serve(
         else:
             os.environ[MANAGED_ENGINE_ENDPOINT_ENV] = prev_managed_env
         if proc is not None:
-            _terminate_managed_engine(proc)
+            _terminate_managed_engine(proc, process_group=(os.name == "posix"))
         shutil.rmtree(tmp_dir, ignore_errors=True)
     if interrupted_sig is not None:
         for stream in (sys.stdout, sys.stderr):

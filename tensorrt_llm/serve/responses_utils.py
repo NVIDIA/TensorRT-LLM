@@ -63,6 +63,7 @@ from tensorrt_llm.inputs.chat_template_guard import \
     unreferenced_chat_template_kwargs
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.utils import (rendered_hf_chat_template_source,
+                                       renders_from_loaded_media,
                                        resolve_hf_chat_template)
 from tensorrt_llm.llmapi import SamplingParams
 from tensorrt_llm.llmapi.disagg_utils import get_usage_tokens_from_ctx
@@ -1593,7 +1594,8 @@ async def _create_input_tokens(
     ``media_references`` (a remote serving engine facade's) returns the media's
     references for its engine to fetch, or None; when it returns references the
     media are not loaded here and the references stand in for the multimodal
-    data.
+    data. Models whose renderer requires loaded media (see
+    ``renders_from_loaded_media``) always load media locally instead.
 
     Returns:
         PromptInputs: The token ids, or a prompt dict with the multimodal data.
@@ -1622,8 +1624,8 @@ async def _create_input_tokens(
     ]
     messages = _render_developer_as_system(messages, tokenizer, processor,
                                            flat_tool_dicts, chat_template)
-    mm_references = (media_references(messages)
-                     if media_references is not None else None)
+    mm_references = (media_references(messages) if media_references is not None
+                     and not renders_from_loaded_media(model_type) else None)
     # With references the media are not loaded here.
     parse_kwargs = {} if mm_references is None else {"resolve_media": False}
     conversation, mm_coroutines, mm_placeholder_counts, mm_item_order = parse_chat_messages_coroutines(
@@ -1796,7 +1798,8 @@ async def request_preprocess(
             chat_template=chat_template,
             media_references=media_references,
         )
-        if media_references is not None and isinstance(input_tokens, dict):
+        if (media_references is not None and isinstance(input_tokens, dict)
+                and input_tokens.get("prompt") is not None):
             # The prompt text is the rendered chat template, which already has
             # its special tokens; a text-only prompt is tokenized without adding them.
             sampling_params.add_special_tokens = False

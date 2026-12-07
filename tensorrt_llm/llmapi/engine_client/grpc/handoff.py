@@ -21,7 +21,9 @@ import dataclasses
 import enum
 import json
 import math
+import numbers
 import struct
+import sys
 from collections.abc import Mapping, Sequence
 
 from google.protobuf.message import DecodeError
@@ -236,6 +238,10 @@ def native_schedule_style_to_proto(style: object) -> int:
 # ============================================================================
 
 
+def _sort_key_logprob_desc(val: float) -> float:
+    return -math.inf if math.isnan(val) else val
+
+
 def _proto_first_gen_logprobs_to_native(
     entries: Sequence[ProtoMessage],
 ) -> list[dict[int, object]] | None:
@@ -246,14 +252,54 @@ def _proto_first_gen_logprobs_to_native(
     for entry in entries:
         pos: dict[int, object] = {}
         tid = int(entry.token_id)
-        rank = int(entry.rank) if entry.rank > 0 else None
+        has_rank = entry.rank > 0
+        rank = int(entry.rank) if has_rank else None
         pos[tid] = make_logprob(float(entry.logprob), rank=rank)
         for idx, cand in enumerate(entry.topk, start=1):
             ctid = int(cand.token_id)
             if ctid not in pos:
-                pos[ctid] = make_logprob(float(cand.logprob), rank=idx)
+                pos[ctid] = make_logprob(float(cand.logprob), rank=idx if has_rank else None)
         out.append(pos)
     return out
+
+
+def _build_first_token_logprob(
+    parsed_entries: list[tuple[int, float, int]],
+    fallback_tid: int | None,
+) -> ProtoMessage:
+    """Build disagg_pb2.FirstTokenLogprob matching engine top-k and NaN-sorting rules."""
+    by_tid: dict[int, tuple[float, int]] = {cid: (clp, crank) for cid, clp, crank in parsed_entries}
+    first_tid = parsed_entries[0][0]
+    sampled_tid = (
+        fallback_tid if (fallback_tid is not None and fallback_tid in by_tid) else first_tid
+    )
+    sampled_lp, sampled_rank = by_tid[sampled_tid]
+
+    # Only populate topk with genuine top-k candidates:
+    # - do not emit a synthetic 1-entry topk for an unranked sampled-only dict
+    # - do not place an out-of-topk sampled token at a fabricated positional rank
+    other_has_rank = any(crank > 0 for cid, (_clp, crank) in by_tid.items() if cid != sampled_tid)
+    exclude_sampled_from_topk = (
+        (len(by_tid) == 1 and sampled_rank == 0)
+        or sampled_rank > len(by_tid)
+        or (sampled_rank == 0 and other_has_rank)
+    )
+    sorted_topks = sorted(
+        (
+            (cid, clp)
+            for cid, (clp, _crank) in by_tid.items()
+            if not (exclude_sampled_from_topk and cid == sampled_tid)
+        ),
+        key=lambda item: _sort_key_logprob_desc(item[1]),
+        reverse=True,
+    )
+    topk = [pb.disagg_pb2.TopLogprob(token_id=cid, logprob=clp) for cid, clp in sorted_topks]
+    return pb.disagg_pb2.FirstTokenLogprob(
+        token_id=int(sampled_tid),
+        logprob=sampled_lp,
+        rank=sampled_rank,
+        topk=topk,
+    )
 
 
 def _native_first_gen_logprobs_to_proto(
@@ -266,11 +312,11 @@ def _native_first_gen_logprobs_to_proto(
     result: list[ProtoMessage] = []
     tokens = list(first_gen_tokens) if first_gen_tokens else []
     for i, pos in enumerate(first_gen_log_probs):
-        fallback_tid = int(tokens[i]) if i < len(tokens) else 0
+        fallback_tid: int | None = int(tokens[i]) if i < len(tokens) else None
         if isinstance(pos, (int, float)) and not isinstance(pos, bool):
             result.append(
                 pb.disagg_pb2.FirstTokenLogprob(
-                    token_id=fallback_tid,
+                    token_id=fallback_tid if fallback_tid is not None else 0,
                     logprob=float(pos),
                     rank=0,
                 )
@@ -280,44 +326,23 @@ def _native_first_gen_logprobs_to_proto(
             items = list(pos.items())
             if not items:
                 continue
-            by_tid = {int(k): v for k, v in items}
-            first_tid = int(items[0][0])
-            sampled_tid = fallback_tid if fallback_tid in by_tid else first_tid
-            sampled_obj = by_tid[sampled_tid]
-            sampled_lp = (
-                float(sampled_obj["logprob"])
-                if isinstance(sampled_obj, Mapping)
-                else float(getattr(sampled_obj, "logprob", sampled_obj))
-            )
-            sampled_rank_raw = (
-                sampled_obj.get("rank")
-                if isinstance(sampled_obj, Mapping)
-                else getattr(sampled_obj, "rank", None)
-            )
-            sampled_rank = int(sampled_rank_raw) if sampled_rank_raw is not None else 0
-            topk = []
-            for ctid, v in by_tid.items():
-                clp = (
-                    float(v["logprob"])
-                    if isinstance(v, Mapping)
-                    else float(getattr(v, "logprob", v))
-                )
-                topk.append(pb.disagg_pb2.TopLogprob(token_id=ctid, logprob=clp))
-            topk.sort(key=lambda x: x.logprob, reverse=True)
-            result.append(
-                pb.disagg_pb2.FirstTokenLogprob(
-                    token_id=int(sampled_tid),
-                    logprob=sampled_lp,
-                    rank=sampled_rank,
-                    topk=topk,
-                )
-            )
+            parsed_map: list[tuple[int, float, int]] = []
+            for k, v in items:
+                ctid = int(k)
+                if isinstance(v, Mapping):
+                    clp = float(v["logprob"])
+                    crank_raw = v.get("rank")
+                else:
+                    clp = float(getattr(v, "logprob", v))
+                    crank_raw = getattr(v, "rank", None)
+                crank = int(crank_raw) if crank_raw is not None else 0
+                parsed_map.append((ctid, clp, crank))
+            result.append(_build_first_token_logprob(parsed_map, fallback_tid))
             continue
         if isinstance(pos, (list, tuple)):
             if not pos:
                 continue
-            by_tid_list: dict[int, tuple[float, int]] = {}
-            first_tid_opt: int | None = None
+            parsed_seq: list[tuple[int, float, int]] = []
             for item in pos:
                 if isinstance(item, Mapping):
                     ctid = int(item["token_id"])
@@ -329,28 +354,142 @@ def _native_first_gen_logprobs_to_proto(
                     crank = int(item[2]) if len(item) >= 3 and item[2] is not None else 0
                 else:
                     raise ValueError(f"Invalid first_gen_log_probs candidate: {item!r}")
-                if first_tid_opt is None:
-                    first_tid_opt = ctid
-                by_tid_list[ctid] = (clp, crank)
-            sampled_tid = fallback_tid if fallback_tid in by_tid_list else int(first_tid_opt or 0)
-            sampled_lp, sampled_rank = by_tid_list[sampled_tid]
-            topk = [
-                pb.disagg_pb2.TopLogprob(token_id=ctid, logprob=clp)
-                for ctid, (clp, _) in sorted(
-                    by_tid_list.items(), key=lambda kv: kv[1][0], reverse=True
-                )
-            ]
-            result.append(
-                pb.disagg_pb2.FirstTokenLogprob(
-                    token_id=sampled_tid,
-                    logprob=sampled_lp,
-                    rank=sampled_rank,
-                    topk=topk,
-                )
-            )
+                parsed_seq.append((ctid, clp, crank))
+            result.append(_build_first_token_logprob(parsed_seq, fallback_tid))
             continue
         raise ValueError(f"Unsupported first_gen_log_probs[{i}] type: {type(pos).__name__}")
     return result
+
+
+def _require_handle_str(handle: Mapping[str, object], key: str) -> str:
+    val = handle[key]
+    if not isinstance(val, str):
+        raise ValueError(f"SharedTensorContainer handle[{key!r}] must be str, got {val!r}")
+    return val
+
+
+def _require_handle_int(handle: Mapping[str, object], key: str) -> int:
+    val = handle[key]
+    if isinstance(val, bool) or not isinstance(val, numbers.Integral):
+        raise ValueError(f"SharedTensorContainer handle[{key!r}] must be int, got {val!r}")
+    return int(val)
+
+
+def _require_handle_int_tuple(handle: Mapping[str, object], key: str) -> tuple[int, ...]:
+    val = handle[key]
+    if isinstance(val, (str, bytes)) or not isinstance(val, Sequence):
+        raise ValueError(f"SharedTensorContainer handle[{key!r}] must be int sequence, got {val!r}")
+    out: list[int] = []
+    for item in val:
+        if isinstance(item, bool) or not isinstance(item, numbers.Integral):
+            raise ValueError(
+                f"SharedTensorContainer handle[{key!r}] element must be int, got {item!r}"
+            )
+        out.append(int(item))
+    return tuple(out)
+
+
+def _decode_shared_tensor_handle(handle: Mapping[str, object]) -> object:
+    """Decode a SharedTensorContainer dict handle (with ``method_key``) into a local tensor."""
+    for mod_name in (
+        "tensorrt_llm._torch.shared_tensor.shared_tensor",
+        "tensorrt_llm._torch.shared_tensor",
+    ):
+        mod = sys.modules.get(mod_name)
+        container_cls = vars(mod).get("SharedTensorContainer") if mod is not None else None
+        if container_cls is not None:
+            from_dict = getattr(container_cls, "from_dict", None)
+            if callable(from_dict):
+                try:
+                    container = from_dict(dict(handle))
+                    get_local_view = getattr(container, "get_local_view")
+                    return get_local_view()
+                except (AttributeError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+                    raise ValueError(f"Invalid SharedTensorContainer handle: {exc}") from exc
+
+    method_key = handle.get("method_key")
+    if isinstance(method_key, bool) or not isinstance(method_key, numbers.Integral):
+        raise ValueError(f"Unsupported shared tensor method_key: {method_key!r}")
+    method_key_int = int(method_key)
+    try:
+        import torch
+        from torch.multiprocessing import reductions
+    except ImportError as exc:
+        raise ValueError("Decoding SharedTensorContainer mRoPE handle requires PyTorch") from exc
+
+    dtype_map: dict[str, torch.dtype] = {
+        "torch.float32": torch.float32,
+        "torch.float64": torch.float64,
+        "torch.int32": torch.int32,
+        "torch.int64": torch.int64,
+        "torch.bool": torch.bool,
+        "torch.uint8": torch.uint8,
+        "torch.int8": torch.int8,
+        "torch.int16": torch.int16,
+        "torch.float16": torch.float16,
+        "torch.bfloat16": torch.bfloat16,
+    }
+    try:
+        if method_key_int == 1:  # REBUILD_CUDA
+            dtype_name = _require_handle_str(handle, "dtype")
+            if dtype_name not in dtype_map:
+                raise ValueError(f"Unsupported shared tensor dtype: {dtype_name!r}")
+            storage_handle = base64.b64decode(
+                _require_handle_str(handle, "storage_handle"), validate=True
+            )
+            ref_counter_handle = base64.b64decode(
+                _require_handle_str(handle, "ref_counter_handle"), validate=True
+            )
+            event_handle = base64.b64decode(
+                _require_handle_str(handle, "event_handle"), validate=True
+            )
+            return reductions.rebuild_cuda_tensor(
+                torch.Tensor,
+                _require_handle_int_tuple(handle, "tensor_size"),
+                _require_handle_int_tuple(handle, "tensor_stride"),
+                _require_handle_int(handle, "tensor_offset"),
+                torch.storage.TypedStorage,
+                dtype_map[dtype_name],
+                _require_handle_int(handle, "storage_device"),
+                storage_handle,
+                _require_handle_int(handle, "storage_size_bytes"),
+                _require_handle_int(handle, "storage_offset_bytes"),
+                bool(handle["requires_grad"]),
+                ref_counter_handle,
+                _require_handle_int(handle, "ref_counter_offset"),
+                event_handle,
+                bool(handle["event_sync_required"]),
+            )
+        if method_key_int == 2:  # REBUILD_CPU
+            dtype_name = _require_handle_str(handle, "storage_dtype")
+            if dtype_name not in dtype_map:
+                raise ValueError(f"Unsupported shared tensor dtype: {dtype_name!r}")
+            dtype = dtype_map[dtype_name]
+            manager_handle = base64.b64decode(
+                _require_handle_str(handle, "manager_handle"), validate=True
+            )
+            storage_handle = base64.b64decode(
+                _require_handle_str(handle, "storage_handle"), validate=True
+            )
+            storage = reductions.rebuild_storage_filename(
+                torch.storage.TypedStorage,
+                manager_handle,
+                storage_handle,
+                _require_handle_int(handle, "storage_size"),
+                dtype,
+            )
+            if not isinstance(storage, torch.storage.TypedStorage):
+                storage = reductions.rebuild_typed_storage(storage, dtype)
+            meta_data = (
+                _require_handle_int(handle, "tensor_storage_offset"),
+                _require_handle_int_tuple(handle, "tensor_size"),
+                _require_handle_int_tuple(handle, "tensor_stride"),
+                False,
+            )
+            return reductions.rebuild_tensor(torch.Tensor, storage, meta_data)
+    except (KeyError, binascii.Error, TypeError, RuntimeError) as exc:
+        raise ValueError(f"Invalid SharedTensorContainer handle: {exc}") from exc
+    raise ValueError(f"Unsupported shared tensor method_key: {method_key_int}")
 
 
 def _proto_inline_tensor_to_native(inline: ProtoMessage) -> object:
@@ -358,6 +497,42 @@ def _proto_inline_tensor_to_native(inline: ProtoMessage) -> object:
 
 
 def _native_tensor_to_inline_proto(tensor: object) -> ProtoMessage:
+    if isinstance(tensor, pb.common_pb2.InlineTensor):
+        out = pb.common_pb2.InlineTensor()
+        out.CopyFrom(tensor)
+        return out
+    if isinstance(tensor, Mapping):
+        if "method_key" in tensor:
+            tensor = _decode_shared_tensor_handle(tensor)
+        elif "raw_bytes" in tensor:
+            raw_dtype = tensor.get("dtype")
+            raw_shape = tensor.get("shape")
+            raw_data = tensor.get("raw_bytes")
+            if isinstance(raw_dtype, bool) or not isinstance(raw_dtype, numbers.Integral):
+                raise ValueError(f"Invalid handoff InlineTensor dtype: {raw_dtype!r}")
+            if isinstance(raw_shape, (str, bytes)) or not isinstance(raw_shape, Sequence):
+                raise ValueError(f"Invalid handoff InlineTensor shape: {raw_shape!r}")
+            if not isinstance(raw_data, (bytes, bytearray, memoryview)):
+                raise ValueError(
+                    f"Invalid handoff InlineTensor raw_bytes type: {type(raw_data).__name__}"
+                )
+            shape_list: list[int] = []
+            for d in raw_shape:
+                if isinstance(d, bool) or not isinstance(d, numbers.Integral):
+                    raise ValueError(f"Invalid handoff InlineTensor shape dim: {d!r}")
+                shape_list.append(int(d))
+            return pb.common_pb2.InlineTensor(
+                dtype=int(raw_dtype),
+                shape=shape_list,
+                data=bytes(raw_data),
+            )
+        elif {"dtype", "shape", "data"}.issubset(tensor):
+            tensor = dict(tensor)
+        else:
+            raise ValueError(
+                "Unsupported mapping for handoff InlineTensor "
+                "(expected 'method_key', 'raw_bytes', or {'dtype', 'shape', 'data'})"
+            )
     dt, shape, raw = encode_tensor_raw(tensor)
     return pb.common_pb2.InlineTensor(dtype=dt, shape=shape, data=raw)
 
@@ -454,9 +629,12 @@ def signed_handoff_to_disaggregated_params(
             if all(p >= 0 for p in pos_list) and all(length > 0 for length in len_list):
                 mm_positions = pos_list
                 mm_lengths = len_list
-        if mm.HasField("mrope_position_ids") and mm.mrope_position_ids.data:
+        has_mrope_ids = mm.HasField("mrope_position_ids") and bool(mm.mrope_position_ids.data)
+        has_mrope_deltas = mm.HasField("mrope_position_deltas") and bool(
+            mm.mrope_position_deltas.data
+        )
+        if has_mrope_ids and has_mrope_deltas:
             mrope_ids = _proto_inline_tensor_to_native(mm.mrope_position_ids)
-        if mm.HasField("mrope_position_deltas") and mm.mrope_position_deltas.data:
             mrope_deltas = _proto_inline_tensor_to_native(mm.mrope_position_deltas)
 
     expanded_prompt_tokens: list[int] | None = None
@@ -538,8 +716,14 @@ def signed_handoff_to_http_dict(
     fallback_request_id: int | None = None,
     *,
     prefill_usage: ProtoMessage | None = None,
+    include_engine_attributes: bool = False,
 ) -> dict[str, object]:
-    """Serialize unpacked SignedHandoff directly to the native 18-field HTTP JSON dict."""
+    """Serialize unpacked SignedHandoff directly to the native 18-field HTTP JSON dict.
+
+    Set ``include_engine_attributes=True`` to also include ``engine_handoff_attributes``
+    (omitted by default so the output passes strict ``openai_protocol.DisaggregatedParams``
+    validation).
+    """
     params = signed_handoff_to_disaggregated_params(
         signed_handoff,
         fallback_request_id=fallback_request_id,
@@ -613,9 +797,10 @@ def signed_handoff_to_http_dict(
         "multimodal_positions": getattr(params, "multimodal_positions", None),
         "multimodal_lengths": getattr(params, "multimodal_lengths", None),
     }
-    extra_attrs = getattr(params, "engine_handoff_attributes", None)
-    if extra_attrs is not None:
-        out["engine_handoff_attributes"] = extra_attrs
+    if include_engine_attributes:
+        extra_attrs = getattr(params, "engine_handoff_attributes", None)
+        if extra_attrs is not None:
+            out["engine_handoff_attributes"] = extra_attrs
     return out
 
 
@@ -762,12 +947,12 @@ def disaggregated_params_to_proto(
 
     disagg_id = getattr(disagg_params, "disagg_request_id", None)
     ctx_req_id = getattr(disagg_params, "ctx_request_id", None)
-    effective_id = disagg_id if disagg_id is not None else ctx_req_id
 
     raw_style = getattr(disagg_params, "schedule_style", None)
     proto_style = native_schedule_style_to_proto(raw_style)
 
     if req_type_norm == "context_only":
+        effective_id = disagg_id if disagg_id is not None else ctx_req_id
         if proto_style == pb.common_pb2.SCHEDULE_STYLE_UNSPECIFIED:
             proto_style = pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST
         dp = pb.request_pb2.DisaggParams(schedule_style=proto_style)
@@ -781,6 +966,7 @@ def disaggregated_params_to_proto(
             "expected 'context_only', 'generation_only', or 'context_and_generation'"
         )
 
+    effective_id = disagg_id
     orig_signed = _extract_signed_handoff(disagg_params, extra_handoff_attributes)
     if orig_signed is not None:
         orig_kv = pb.disagg_pb2.KvHandoff()
@@ -788,14 +974,27 @@ def disaggregated_params_to_proto(
             orig_kv.ParseFromString(orig_signed.handoff_bytes)
         except DecodeError as exc:
             raise ValueError(f"Invalid KvHandoff bytes inside SignedHandoff: {exc}") from exc
+        if (
+            disagg_id is not None
+            and orig_kv.disagg_request_id
+            and int(disagg_id) != int(orig_kv.disagg_request_id)
+        ):
+            raise ValueError(
+                f"disaggregated_params.disagg_request_id ({int(disagg_id)}) != "
+                f"handoff.disagg_request_id ({int(orig_kv.disagg_request_id)})"
+            )
         if effective_id is None and orig_kv.disagg_request_id:
             effective_id = int(orig_kv.disagg_request_id)
+        if effective_id is None:
+            effective_id = ctx_req_id
         if raw_style is None and orig_kv.schedule_style != pb.common_pb2.SCHEDULE_STYLE_UNSPECIFIED:
             proto_style = int(orig_kv.schedule_style)
         if proto_style == pb.common_pb2.SCHEDULE_STYLE_UNSPECIFIED:
             proto_style = pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST
         signed = orig_signed
     else:
+        if effective_id is None:
+            effective_id = ctx_req_id
         if proto_style == pb.common_pb2.SCHEDULE_STYLE_UNSPECIFIED:
             proto_style = pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST
 
@@ -849,17 +1048,71 @@ def disaggregated_params_to_proto(
 
         mm_positions = getattr(disagg_params, "multimodal_positions", None)
         mm_lengths = getattr(disagg_params, "multimodal_lengths", None)
-        valid_mm_spans = bool(mm_positions and mm_lengths and len(mm_positions) == len(mm_lengths))
+        if (mm_positions is None) != (mm_lengths is None):
+            raise ValueError(
+                "disaggregated_params.multimodal_positions and multimodal_lengths "
+                "must be provided together"
+            )
+        mm_pos_list: list[int] = []
+        mm_len_list: list[int] = []
+        if mm_positions is not None and mm_lengths is not None:
+            if (
+                isinstance(mm_positions, (str, bytes))
+                or not isinstance(mm_positions, Sequence)
+                or isinstance(mm_lengths, (str, bytes))
+                or not isinstance(mm_lengths, Sequence)
+            ):
+                raise ValueError(
+                    "disaggregated_params.multimodal_positions and multimodal_lengths "
+                    "must be sequences of integers"
+                )
+            if len(mm_positions) != len(mm_lengths):
+                raise ValueError(
+                    f"disaggregated_params.multimodal_positions ({len(mm_positions)}) and "
+                    f"multimodal_lengths ({len(mm_lengths)}) must have the same length"
+                )
+            for p in mm_positions:
+                if isinstance(p, bool) or not isinstance(p, numbers.Integral):
+                    raise ValueError(
+                        f"disaggregated_params.multimodal_positions entry must be int, got {p!r}"
+                    )
+                pi = int(p)
+                if pi < 0:
+                    raise ValueError(
+                        f"disaggregated_params.multimodal_positions entries must be >= 0, got {pi}"
+                    )
+                mm_pos_list.append(pi)
+            for length in mm_lengths:
+                if isinstance(length, bool) or not isinstance(length, numbers.Integral):
+                    raise ValueError(
+                        f"disaggregated_params.multimodal_lengths entry must be int, got {length!r}"
+                    )
+                li = int(length)
+                if li <= 0:
+                    raise ValueError(
+                        f"disaggregated_params.multimodal_lengths entries must be > 0, got {li}"
+                    )
+                mm_len_list.append(li)
+        valid_mm_spans = bool(mm_pos_list)
+
         mrope_ids = getattr(disagg_params, "mrope_position_ids", None)
+        if mrope_ids is None:
+            mrope_ids = getattr(disagg_params, "mrope_position_ids_handle", None)
         mrope_deltas = getattr(disagg_params, "mrope_position_deltas", None)
-        if valid_mm_spans or mrope_ids is not None or mrope_deltas is not None:
+        if mrope_deltas is None:
+            mrope_deltas = getattr(disagg_params, "mrope_position_deltas_handle", None)
+        if (mrope_ids is None) != (mrope_deltas is None):
+            raise ValueError(
+                "disaggregated_params mrope_position_ids and mrope_position_deltas "
+                "(or their *_handle counterparts) must both be provided or both omitted"
+            )
+        if valid_mm_spans or mrope_ids is not None:
             mm_ho = pb.disagg_pb2.MultimodalHandoff()
             if valid_mm_spans:
-                mm_ho.positions.extend(int(p) for p in mm_positions)
-                mm_ho.lengths.extend(int(length) for length in mm_lengths)
-            if mrope_ids is not None:
+                mm_ho.positions.extend(mm_pos_list)
+                mm_ho.lengths.extend(mm_len_list)
+            if mrope_ids is not None and mrope_deltas is not None:
                 mm_ho.mrope_position_ids.CopyFrom(_native_tensor_to_inline_proto(mrope_ids))
-            if mrope_deltas is not None:
                 mm_ho.mrope_position_deltas.CopyFrom(_native_tensor_to_inline_proto(mrope_deltas))
             kv.multimodal.CopyFrom(mm_ho)
 

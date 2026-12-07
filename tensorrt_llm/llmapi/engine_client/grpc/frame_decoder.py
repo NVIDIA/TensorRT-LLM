@@ -9,6 +9,7 @@ import logging
 from collections.abc import Collection
 from typing import TypeVar
 
+from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
@@ -184,6 +185,7 @@ class TensorSegmentTracker:
     base_ref: ProtoMessage | None = None
     shm_unlinked: bool = False
     shm_validated: bool = False
+    unlink_on_clear: bool = False
 
 
 @dataclasses.dataclass
@@ -288,13 +290,54 @@ class FrameDecoder:
         # (handle, seq) -> SequenceAssemblyState
         self._states: dict[tuple[int, int], SequenceAssemblyState] = {}
 
+    @staticmethod
+    def _unlink_streaming_shm_if_needed(
+        seg: TensorSegmentTracker,
+        *,
+        unlink_shm: bool,
+        new_ref: ProtoMessage | None = None,
+    ) -> None:
+        """Unlink a validated streaming SHM base ref unless replaced by the same segment."""
+        if not unlink_shm:
+            return
+        if (
+            not seg.shm_validated
+            or seg.shm_unlinked
+            or seg.base_ref is None
+            or seg.base_ref.WhichOneof("location") != "shm"
+        ):
+            return
+        if (
+            new_ref is not None
+            and new_ref.WhichOneof("location") == "shm"
+            and new_ref.shm.name == seg.base_ref.shm.name
+        ):
+            return
+        try:
+            wire_codec.unlink_shm(seg.base_ref.shm)
+        except (OSError, ValueError) as exc:
+            logger.warning(
+                "Failed to unlink streaming SHM segment %r: %s",
+                getattr(seg.base_ref.shm, "name", ""),
+                exc,
+            )
+        seg.shm_unlinked = True
+
+    def _cleanup_state_shm(self, st: SequenceAssemblyState) -> None:
+        for seg in st.tensor_segments.values():
+            self._unlink_streaming_shm_if_needed(seg, unlink_shm=seg.unlink_on_clear)
+
     def clear_handle(self, handle: int) -> None:
         """Drop state for all sequences of a finished handle."""
         keys = [k for k in self._states if k[0] == handle]
         for k in keys:
-            self._states.pop(k, None)
+            st = self._states.pop(k, None)
+            if st is not None:
+                self._cleanup_state_shm(st)
 
     def clear_all(self) -> None:
+        for st in self._states.values():
+            self._cleanup_state_shm(st)
         self._states.clear()
 
     def get_state(self, handle: int, seq: int = 0) -> SequenceAssemblyState | None:
@@ -519,23 +562,11 @@ class FrameDecoder:
         is_final = bool(
             row_flags & (wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE)
         )
-        if unlink_shm and is_final and st.tensor_segments:
+        if is_final and st.tensor_segments:
             for seg in st.tensor_segments.values():
-                if (
-                    seg.shm_validated
-                    and not seg.shm_unlinked
-                    and seg.base_ref is not None
-                    and seg.base_ref.WhichOneof("location") == "shm"
-                ):
-                    try:
-                        wire_codec.unlink_shm(seg.base_ref.shm)
-                    except (OSError, ValueError) as exc:
-                        logger.warning(
-                            "Failed to unlink streaming SHM segment %r: %s",
-                            getattr(seg.base_ref.shm, "name", ""),
-                            exc,
-                        )
-                    seg.shm_unlinked = True
+                self._unlink_streaming_shm_if_needed(
+                    seg, unlink_shm=unlink_shm or seg.unlink_on_clear
+                )
 
         return DecodedRow(
             frame_seq=frame_seq,
@@ -591,7 +622,12 @@ class FrameDecoder:
                 unlink_shm=unlink_shm,
             )
             inner = pb.output_pb2.PromptLogprobs()
-            inner.ParseFromString(raw)
+            try:
+                inner.ParseFromString(raw)
+            except DecodeError as exc:
+                raise EngineProtocolError(
+                    f"Invalid PromptLogprobs payload_ref protobuf bytes: {exc}"
+                ) from exc
             plp = inner
 
         frag = decode_prompt_logprobs_proto(plp)
@@ -639,7 +675,12 @@ class FrameDecoder:
                 unlink_shm=unlink_shm,
             )
             inner = pb.output_pb2.TimeBreakdown()
-            inner.ParseFromString(raw)
+            try:
+                inner.ParseFromString(raw)
+            except DecodeError as exc:
+                raise EngineProtocolError(
+                    f"Invalid TimeBreakdown payload_ref protobuf bytes: {exc}"
+                ) from exc
             tb = inner
 
         buf = st.time_breakdown_buf
@@ -707,12 +748,27 @@ class FrameDecoder:
                 st.tensor_segments[key] = seg
             if has_ref:
                 ref = out_tensor.ref
+                same_shm = (
+                    seg.base_ref is not None
+                    and seg.base_ref.WhichOneof("location") == "shm"
+                    and ref.WhichOneof("location") == "shm"
+                    and seg.base_ref.shm.name == ref.shm.name
+                )
                 if has_range:
                     n_toks = end - begin
                     if n_toks == 0:
+                        self._unlink_streaming_shm_if_needed(
+                            seg,
+                            unlink_shm=unlink_shm or seg.unlink_on_clear,
+                            new_ref=ref,
+                        )
                         seg.base_ref = ref
-                        seg.shm_unlinked = False
-                        seg.shm_validated = False
+                        if not same_shm:
+                            seg.shm_unlinked = False
+                            seg.shm_validated = False
+                            seg.unlink_on_clear = bool(unlink_shm)
+                        elif unlink_shm:
+                            seg.unlink_on_clear = True
                         return None
                     if len(ref.shape) >= 1:
                         dim0 = int(ref.shape[0])
@@ -740,17 +796,30 @@ class FrameDecoder:
                         tensor = await self._read_ref(ref, unlink_shm=False)
                 else:
                     tensor = await self._read_ref(ref, unlink_shm=False)
+                self._unlink_streaming_shm_if_needed(
+                    seg,
+                    unlink_shm=unlink_shm or seg.unlink_on_clear,
+                    new_ref=ref,
+                )
                 seg.base_ref = ref
                 seg.shm_unlinked = False
                 seg.shm_validated = ref.WhichOneof("location") == "shm"
+                seg.unlink_on_clear = bool(unlink_shm) or (same_shm and seg.unlink_on_clear)
             else:
                 if seg.base_ref is None:
                     raise EngineProtocolError(
                         f"Streaming OutputTensor(kind={kind}, name={name!r}) omitted ref before any base ref"
                     )
+                if not has_range:
+                    raise EngineProtocolError(
+                        f"Streaming OutputTensor(kind={kind}, name={name!r}) continuation omitted "
+                        "both ref and token_range"
+                    )
                 ref = seg.base_ref
                 n_toks = end - begin
                 if n_toks == 0:
+                    if unlink_shm:
+                        seg.unlink_on_clear = True
                     return None
                 byte_offset, byte_length, slice_shape = _compute_token_range_slice(ref, begin, end)
                 tensor = await self._read_ref(
@@ -761,6 +830,10 @@ class FrameDecoder:
                     unlink_shm=False,
                     allow_grow=True,
                 )
+                if ref.WhichOneof("location") == "shm":
+                    seg.shm_validated = True
+                    if unlink_shm:
+                        seg.unlink_on_clear = True
             return (kind, name, begin, end, tensor)
 
         if not has_ref:
