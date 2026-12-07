@@ -91,7 +91,8 @@ PIPELINE_CONFIG_DEFAULTS = {
 }
 """The ``pipeline_config`` keys of the Sim pipeline. All are fixed for the engine's
 lifetime: the cache is sized at warmup, or by the first request when warmup is skipped,
-and CUDA graphs are captured over its layout."""
+and CUDA graphs are captured over its layout: by warmup for the frame sizes it runs,
+or with warmup skipped by the first request of each frame size."""
 
 SIM_EXTRA_PARAMS = (
     "use_duration_template",
@@ -314,6 +315,8 @@ class _SimRollout:
     null_actions: bool
     """The request has no action stream: every frame's action rows are the null action.
     With a stream only frame 0's are."""
+    spec: RolloutSpec
+    """The cache geometry the rollout was opened with."""
 
 
 @register_pipeline(
@@ -434,8 +437,11 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         self._measured_tokens_per_frame: set[int] = set()
         self._measuring_pool_builds = 0
         # (canvas height, canvas width, frame height, frame width) in pixels of the
-        # rollouts whose graphs and kernels exist.
+        # rollouts that have run. A request of another size is reported.
         self._warmed_frame_sizes: set[tuple[int, int, int, int]] = set()
+        # Cache geometries of the rollouts warmup ran over the pool that serves: the
+        # ones CUDA graphs may be captured over once a warmup has run.
+        self._warmed_specs: set[RolloutSpec] = set()
         self._kv_cache: Optional[BlockCausalKVCacheManager] = None
         # Finished chunks are decoded as they complete; on a second GPU, when the
         # serving config names one, with its own VAE instance and stream.
@@ -969,6 +975,18 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         run."""
         return (None,)
 
+    def warmup(self) -> None:
+        """Warm the frame sizes of ``resolve_warmup_plan``; they are then the ones served
+        with CUDA graphs. A frame size warmup did not run is served without graphs, on
+        every request, and the K/V cache keeps nothing for it between requests, so
+        neither graphs nor cache state grow with the frame sizes clients send. When
+        warmup is skipped, or has no shape to run, every frame size captures its graphs
+        on its first request and keeps them."""
+        super().warmup()
+        if self._warmed_up_shapes:
+            for runner in self._cuda_graph_runners.values():
+                runner.allow_capture = False
+
     def _run_warmup(self, height: int, width: int, num_frames: int, steps: int) -> None:
         """Two requests as they are served, each with a prompt that fills the text
         cache. The first is forward dynamics: a first frame of ``height`` x ``width``
@@ -1330,7 +1348,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         # Building the pool, opening the cache and writing the prompt's K/V run on this
         # rank alone (the prompt tower has no collective) and can fail on it alone (out
         # of memory); the ranks agree on the outcome before the first chunk's collectives.
-        kv_cache = None
+        kv_cache = spec = None
         setup_error: Optional[Exception] = None
         offload = self.offloader.context_if_requested
         try:
@@ -1338,10 +1356,10 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             history_frames = self._history_frames_for(tokens_per_frame)
             self._check_history_fits(prepared.video_latents.shape[2], history_frames)
             steps = self._step_schedule(request)
-            kv_cache.open(
-                self._rollout_spec(history_frames, tokens_per_frame),
-                pin_tokens=text_len + sim.sink_frames * tokens_per_frame,
-            )
+            spec = self._rollout_spec(history_frames, tokens_per_frame)
+            if self._is_warmup and self._pool_settled:
+                self._warmed_specs.add(spec)
+            kv_cache.open(spec, pin_tokens=text_len + sim.sink_frames * tokens_per_frame)
             # The text tower runs over the whole text cache for every prompt: one
             # shape, so nothing about it is set up inside a request.
             tf.write_prompt_kv(
@@ -1353,8 +1371,8 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         try:
             synchronize_media_prepare_status(setup_error)
         except Exception:
-            if kv_cache is not None and kv_cache.is_open:
-                kv_cache.close()
+            if kv_cache is not None and spec is not None:
+                self._close_rollout(kv_cache, spec)
             raise
         given = prepared.velocity_mask is not None and prepared.condition_latents is not None
         return _SimRollout(
@@ -1368,7 +1386,16 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             steps=steps,
             offload=offload,
             null_actions=prepared.action_latents is None,
+            spec=spec,
         )
+
+    def _close_rollout(self, kv_cache: BlockCausalKVCacheManager, spec: RolloutSpec) -> None:
+        """Close the rollout opened with ``spec``, if ``open`` got that far. Once a
+        warmup has run, graphs exist only over the specs it ran, and what the cache
+        keeps for any other spec is freed here."""
+        kv_cache.close()
+        if self._warmed_up_shapes and spec not in self._warmed_specs:
+            kv_cache.release(spec)
 
     def _rollout_chunk(
         self,
@@ -1474,12 +1501,12 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 if output is not None:
                     output.close()
             finally:
-                ro.kv_cache.close()
+                self._close_rollout(ro.kv_cache, ro.spec)
         return latents, None, prepared.action_latents, False
 
     def _report_unwarmed(self, frame_size: tuple[int, int, int, int]) -> None:
-        """Warn once per request, after warmup, about a frame size warmup did not run:
-        ``(canvas height, canvas width, frame height, frame width)`` in pixels."""
+        """Warn about the first request of a frame size no rollout has run, once any
+        has: ``(canvas height, canvas width, frame height, frame width)`` in pixels."""
         if (
             self._is_warmup
             or not self._warmed_frame_sizes
@@ -1487,10 +1514,15 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             or self.rank != 0
         ):
             return
+        if self._warmed_up_shapes:
+            cost = (
+                "Requests of this size run without CUDA graphs, and this one compiles their kernels"
+            )
+        else:
+            cost = "This request runs their first-use work (graph capture, kernel compilation)"
         logger.warning(
             f"Cosmos3 Sim: {frame_size[3]}x{frame_size[2]} frames on a "
-            f"{frame_size[1]}x{frame_size[0]} canvas were not warmed up. This request "
-            "runs their first-use work (graph capture, kernel compilation); list the "
+            f"{frame_size[1]}x{frame_size[0]} canvas were not warmed up. {cost}; list the "
             "first-frame size under compilation_config.resolutions."
         )
 

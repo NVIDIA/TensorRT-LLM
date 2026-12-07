@@ -21,6 +21,7 @@ checked against the sampler written out by hand over the causal forward.
 """
 
 import os
+import sys
 
 os.environ["TLLM_DISABLE_MPI"] = "1"
 
@@ -608,6 +609,8 @@ def make_sim_pipeline(model, cuda_graphs: bool = False, **window):
     pipe._pool_settled = True
     pipe._is_warmup = False
     pipe._warmed_frame_sizes = set()
+    pipe._warmed_specs = set()
+    pipe._warmed_up_shapes = set()
     pipe.scheduler = FlowMatchEulerDiscreteScheduler.from_config(
         {
             "num_train_timesteps": 1000,
@@ -1055,26 +1058,91 @@ def test_chunk_loop_does_not_wait_on_the_device(model):
         release_pool(pipe)
 
 
+def narrow_request(pipe, monkeypatch, num_latent_frames, seed):
+    """``run_request`` with frames half as wide as every other request of this file."""
+    with monkeypatch.context() as narrowed:
+        narrowed.setattr(sys.modules[__name__], "W", W // 2)
+        return run_request(pipe, num_latent_frames, seed)
+
+
 @pytest.mark.parametrize("model", ["TRTLLM"], indirect=True)
 def test_frame_size_that_was_not_warmed_is_reported_once(model, monkeypatch):
-    """A request whose frames have a size no earlier rollout ran is reported: it
-    captures graphs and compiles kernels inside the request. Once it has run, the
-    size is warm. Nothing is reported before any size is warm (warmup skipped)."""
+    """Served without warmup, a request whose frames have a size no earlier rollout ran
+    is reported once: it captures that size's graphs inside the request and the cache
+    keeps the size's state for them. Nothing is reported before any size has run."""
     reported = []
     monkeypatch.setattr(
         pipeline_sim.logger,
         "warning",
         lambda message, *args: reported.append(message) if "not warmed up" in message else None,
     )
-    pipe = make_sim_pipeline(model)
+    pipe = make_sim_pipeline(model, cuda_graphs=True)
+    pipe._setup_cuda_graphs()
+    runner = pipe._cuda_graph_runners["transformer.forward_causal"]
     height, width = H * VAE_SPATIAL, W * VAE_SPATIAL
     try:
         run_request(pipe, 5, seed=81)
         assert reported == [] and pipe._warmed_frame_sizes == {(height, width, height, width)}
-        pipe._warmed_frame_sizes = {(1, 1, 1, 1)}
-        run_request(pipe, 5, seed=81)
-        assert len(reported) == 1 and f"{width}x{height} frames" in reported[0]
-        run_request(pipe, 5, seed=81)
+        captured = len(runner.graphs)
+        narrow_request(pipe, monkeypatch, 5, seed=81)
+        assert len(reported) == 1 and f"{width // 2}x{height} frames" in reported[0]
+        assert "graph capture" in reported[0]
+        assert len(runner.graphs) > captured and len(pipe._kv_cache._states) == 2
+        narrow_request(pipe, monkeypatch, 5, seed=81)
+        assert len(reported) == 1
+    finally:
+        release_pool(pipe)
+
+
+@pytest.mark.parametrize("model", ["TRTLLM"], indirect=True)
+def test_frame_size_warmup_did_not_run_is_served_without_graphs(model, monkeypatch):
+    """After a warmup that ran shapes, a request whose frames have another size is
+    reported once and runs without CUDA graphs every time: it captures none, the
+    cache keeps neither state nor attention metadata for it once it ends, and its
+    frames are those of the same request on a pipeline without graphs. The warmed
+    size goes on replaying the graphs warmup captured."""
+    reported = []
+    monkeypatch.setattr(
+        pipeline_sim.logger,
+        "warning",
+        lambda message, *args: reported.append(message) if "not warmed up" in message else None,
+    )
+    eager = make_sim_pipeline(model)
+    try:
+        expected, _, _ = narrow_request(eager, monkeypatch, 9, seed=82)
+    finally:
+        release_pool(eager)
+    pipe = make_sim_pipeline(model, cuda_graphs=True)
+    pipe._setup_cuda_graphs()
+    runner = pipe._cuda_graph_runners["transformer.forward_causal"]
+    monkeypatch.setattr(Cosmos3SimPipeline, "resolve_warmup_plan", lambda self: ([(H, W, 9)], 4))
+    monkeypatch.setattr(
+        Cosmos3SimPipeline,
+        "_run_warmup_pass",
+        lambda self, shapes, steps: run_request(self, 9, seed=80),
+    )
+    pipe.pipeline_config.torch_compile = SimpleNamespace(enable_autotune=False)
+    try:
+        pipe.warmup()
+        cache, captured = pipe._kv_cache, list(runner.graphs.values())
+        warmed_specs, warmed_metadata = list(cache._states), dict(cache.attention_metadata)
+        assert captured and len(warmed_specs) == 1 and warmed_metadata
+        assert reported == []
+        warmed, _, _ = run_request(pipe, 9, seed=81)
+
+        for _ in range(2):
+            out, _, left = narrow_request(pipe, monkeypatch, 9, seed=82)
+            assert not left.is_open
+            assert list(runner.graphs.values()) == captured, "an unwarmed size captured graphs"
+            assert list(cache._states) == warmed_specs, "an unwarmed size's state was kept"
+            assert cache.attention_metadata == warmed_metadata
+            assert_same_model_output(out, expected, label="unwarmed size without graphs")
+        assert len(reported) == 1 and "without CUDA graphs" in reported[0]
+        assert f"{W // 2 * VAE_SPATIAL}x{H * VAE_SPATIAL} frames" in reported[0]
+
+        again, _, _ = run_request(pipe, 9, seed=81)
+        assert list(runner.graphs.values()) == captured
+        torch.testing.assert_close(again, warmed, rtol=0, atol=0)
         assert len(reported) == 1
     finally:
         release_pool(pipe)

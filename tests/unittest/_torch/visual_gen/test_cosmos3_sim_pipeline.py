@@ -20,7 +20,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import torch
@@ -523,6 +523,8 @@ def _envelope_pipe(window_frames=None, pool_history=None, tokens_per_frame=394):
     pipe._measured_tokens_per_frame = set()
     pipe._measuring_pool_builds = 0
     pipe._warmed_frame_sizes = set()
+    pipe._warmed_specs = set()
+    pipe._warmed_up_shapes = set()
     return pipe
 
 
@@ -561,8 +563,8 @@ def _fake_gpu_memory(monkeypatch, *, total, free, reserved, reserved_peak, reset
     reading them, so the pool is sized without a GPU. ``reserved`` and
     ``reserved_peak`` are what the torch allocator holds now and held at most.
     ``resets`` is called whenever the peak is reset."""
-    for call in ("synchronize", "empty_cache"):
-        monkeypatch.setattr(torch.cuda, call, lambda *args, **kwargs: None)
+    for name in ("synchronize", "empty_cache"):
+        monkeypatch.setattr(torch.cuda, name, lambda *args, **kwargs: None)
     monkeypatch.setattr(
         torch.cuda, "reset_peak_memory_stats", lambda *args, **kwargs: resets and resets()
     )
@@ -787,6 +789,52 @@ def test_every_warmup_request_ends_with_the_rank_status_exchange(monkeypatch):
     with pytest.raises(RuntimeError, match="chunk decode failed"):
         pipe._run_warmup(480, 832, 13, 4)
     assert exchanged == [None, failure]
+
+
+def test_warmup_that_ran_shapes_ends_graph_capture(monkeypatch):
+    """After a warmup that ran shapes the chunk forward captures no more graphs: a
+    frame size warmup did not run is served without them, so the graphs do not grow
+    with the frame sizes clients send. A warmup with no shape to run leaves capture
+    open, as does a skipped one, which never calls ``warmup``: every frame size then
+    captures its graphs on its first request."""
+    pipe = _envelope_pipe(pool_history=8)
+    pipe.pipeline_config = SimpleNamespace(torch_compile=SimpleNamespace(enable_autotune=False))
+    runner = Mock(allow_capture=True)
+    pipe._cuda_graph_runners = {"transformer.forward_causal": runner}
+    passes = []
+    monkeypatch.setattr(
+        Cosmos3SimPipeline, "_run_warmup_pass", lambda self, shapes, steps: passes.append(shapes)
+    )
+
+    monkeypatch.setattr(Cosmos3SimPipeline, "resolve_warmup_plan", lambda self: ([], 4))
+    pipe.warmup()
+    assert passes == [] and runner.allow_capture is True
+
+    shapes = [(480, 832, 13)]
+    monkeypatch.setattr(Cosmos3SimPipeline, "resolve_warmup_plan", lambda self: (shapes, 4))
+    pipe.warmup()
+    assert passes == [shapes] and runner.allow_capture is False
+
+
+def test_cache_keeps_state_only_for_the_specs_a_warmup_ran():
+    """Once a warmup has run, graphs exist only over the specs it ran. Closing a
+    rollout of any other spec frees what the cache kept for it, so that state does not
+    grow with the frame sizes clients send; a warmed spec keeps its state, which its
+    graphs read. Without a warmup any spec may have graphs, and all are kept."""
+    pipe = _envelope_pipe(pool_history=8)
+    warmed, other = pipe._rollout_spec(8, 394), pipe._rollout_spec(8, 404)
+    cache = Mock()
+
+    pipe._close_rollout(cache, other)
+    assert cache.mock_calls == [call.close()]
+
+    pipe._warmed_up_shapes, pipe._warmed_specs = {(480, 832, 13)}, {warmed}
+    cache.reset_mock()
+    pipe._close_rollout(cache, warmed)
+    assert cache.mock_calls == [call.close()]
+    cache.reset_mock()
+    pipe._close_rollout(cache, other)
+    assert cache.mock_calls == [call.close(), call.release(other)]
 
 
 def test_warmup_sizes_the_pool_from_the_measured_peak(monkeypatch):
@@ -1387,9 +1435,18 @@ def test_rollout_refuses_audio_and_pins_the_prompt():
     assert rollout.text_len == 512 and rollout.first_frame is None
     assert rollout.null_actions, "no action stream: every frame's action rows are null"
     assert cache.open.call_args.kwargs == {"pin_tokens": 512}
+    spec = pipe._rollout_spec(pipe._history_frames_for(394), 394)
+    assert cache.open.call_args.args == (rollout.spec,) == (spec,)
     # the prompt's length, and the positions the tower runs over: the whole text cache
     assert pipe.transformer.write_prompt_kv.call_args.args[2:] == (512, 512)
     cache.commit.assert_called_once_with(512)
+
+    # Only a rollout warmup runs over the pool that serves marks its spec as warmed.
+    assert pipe._warmed_specs == set()
+    pipe._is_warmup = True
+    begin(512)
+    pipe._is_warmup = False
+    assert pipe._warmed_specs == {rollout.spec}
 
     # A first-frame request: the mask and the condition are stand-ins no tensor
     # operation accepts, so reading either would fail.

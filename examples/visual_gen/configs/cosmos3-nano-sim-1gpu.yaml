@@ -32,18 +32,23 @@ cuda_graph_config:
   enable: true
 # Warmup sends requests as clients do, with a first frame of each size listed
 # here as [height, width]: 832x480 is the first frame of the Cosmos3 README
-# example. Each size is warmed twice: with a first frame and action rows, and
-# without either. List the first-frame sizes clients send. A first frame of
-# another size is served, but its first request captures graphs and compiles
-# kernels.
+# example. Each size is warmed twice: with a first frame and action rows, and as
+# a prompt alone at exactly that size. A size above the checkpoint's 480p canvas
+# is scaled to fit it for the first-frame request but not for the prompt-alone
+# one, which then runs the full-size rollout and leaves less memory for the K/V
+# cache. List the first-frame sizes clients send: CUDA graphs are
+# captured for these sizes and no others. A request of another size is served
+# without CUDA graphs, every time, and its first request compiles kernels.
 # Without this key warmup uses the largest frame size of the checkpoint's
 # resolution tier (480p) only. The K/V cache then takes its share of the memory
 # the warmup requests' peak leaves.
-# A script that generates once can set skip_warmup: true here: the first
-# request then does that work, and the cache takes its share of the memory free
-# when that request starts. Nothing of the request exists yet at that point: its
-# prompt pass, CUDA graphs and decode buffers have to fit in what the share
-# leaves, so lower kv_cache_free_gpu_memory_fraction when skipping warmup.
+# A script that generates once can set skip_warmup: true here. The first
+# request of each frame size then captures that size's graphs and compiles its
+# kernels, and the graphs are kept, so their memory grows with every new frame
+# size. The cache takes its share of the memory free when the first request
+# starts. Nothing of the request exists yet at that point: its prompt pass,
+# CUDA graphs and decode buffers have to fit in what the share leaves, so lower
+# kv_cache_free_gpu_memory_fraction when skipping warmup.
 compilation_config:
   resolutions: [[480, 832]]
 pipeline_config:
