@@ -19,6 +19,7 @@ from moduleperf.adapters.moe_subgraph import MoeV2SubgraphAdapter, _impl
 from moduleperf.recipes import (
     v2_beam_moe,
     v2_glm5_next_moe,
+    v2_kimi_k31_moe,
     v2_minimax_m3_1_flash_moe,
     v2_mistral_large4_moe,
 )
@@ -557,6 +558,236 @@ def test_glm5_next_runner_stage_matches_production_partial(monkeypatch):
     assert torch.equal(stage_out, chain_out)
 
 
+# --------------------------------------------------------------------------- Kimi K3.1
+
+
+_KIMI_ROUTING = _REPO / "tensorrt_llm/_torch/modeling_v2/models/kimi_k31/routing.py"
+_KIMI_MEMSET = (
+    _REPO / "tensorrt_llm/_torch/modeling_v2/models/kimi_k31/ops/moe/rubin_moe_output_memset.py"
+)
+
+
+def _module_constants(path: Path, names: set[str]) -> dict:
+    """Exec the top-level assignments of ``names`` in ``path`` without importing it."""
+    namespace: dict = {}
+    tree = ast.parse(path.read_text())
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets: list[str] = []
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    targets.append(target.id)
+                elif isinstance(target, ast.Tuple):
+                    targets.extend(e.id for e in target.elts if isinstance(e, ast.Name))
+            if any(name in names for name in targets):
+                exec(
+                    compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace
+                )
+    return namespace
+
+
+def test_kimi_k31_production_geometry_matches_constants():
+    routing = _module_constants(_KIMI_ROUTING, {"_SHAPE", "_SHAPE_FIELDS", "_ROUTED_EXPERT_WIDTH"})
+    memset = _module_constants(_KIMI_MEMSET, {"_HIDDEN", "_TOP_K"})
+    shape = dict(zip(routing["_SHAPE_FIELDS"], routing["_SHAPE"]))
+    geometry = v2_kimi_k31_moe.get_geometry("kimi_k3_1_pro")
+    assert geometry.hidden_size == shape["hidden_size"] == 7168
+    assert geometry.num_experts == shape["num_experts"] == 896
+    assert geometry.top_k == shape["num_experts_per_token"] == 16
+    assert geometry.routed_hidden_size == memset["_HIDDEN"] == 3584
+    assert geometry.intermediate_size == routing["_ROUTED_EXPERT_WIDTH"] == 3072
+
+
+def test_kimi_k31_weight_shapes_match_production_layout():
+    # EP8 rank0 (112 experts), MoE TP 1: inter 3072, latent 3584 (no padding).
+    shapes = v2_kimi_k31_moe.expert_weight_shapes(112, 3072, 3584, 1)
+    assert shapes["fc1_w"] == (112, 6144, 1792)
+    assert shapes["fc1_s"] == (112, 6144, 224)
+    assert shapes["fc2_w"] == (112, 3584, 1536)
+    assert shapes["fc2_s"] == (112, 3584, 192)
+    # MoE TP 4: inter 768.
+    shapes = v2_kimi_k31_moe.expert_weight_shapes(112, 3072, 3584, 4)
+    assert shapes["fc1_w"] == (112, 1536, 1792)
+    assert shapes["fc1_s"] == (112, 1536, 224)
+    assert shapes["fc2_w"] == (112, 3584, 384)
+    assert shapes["fc2_s"] == (112, 3584, 48)
+
+
+def _small_kimi(monkeypatch):
+    geometry = v2_kimi_k31_moe.KimiK31MoeGeometry(
+        key="kimi_cpu_h512_r512_i128_e8_k2",
+        hidden_size=512,
+        routed_hidden_size=512,
+        intermediate_size=128,
+        num_experts=8,
+        top_k=2,
+        num_expert_group=1,
+        gate_cap=4.0,
+        linear_cap=25.0,
+        routed_scaling_factor=1.0,
+        geometry_source="CPU regression geometry",
+    )
+    monkeypatch.setitem(v2_kimi_k31_moe.KIMI_K31_MODEL_GEOMETRIES, geometry.key, geometry)
+    return geometry
+
+
+def test_kimi_k31_chain_and_stages_follow_production_order(monkeypatch):
+    geometry = _small_kimi(monkeypatch)
+    events: list = []
+    logits = torch.zeros(4, geometry.num_experts)
+    ids = torch.zeros(4, geometry.top_k, dtype=torch.int32)
+    weights = torch.ones(4, geometry.top_k)
+    latent_in = torch.zeros(4, geometry.routed_hidden_size)
+    x4 = torch.zeros(4, geometry.routed_hidden_size // 2, dtype=torch.uint8)
+    sf = torch.zeros(4 * geometry.routed_hidden_size // 16, dtype=torch.uint8)
+    t2e = torch.zeros(4, dtype=torch.int32)
+    t2l = torch.zeros(4, dtype=torch.int32)
+    e2p = torch.zeros(4, geometry.top_k, dtype=torch.int32)
+    p2e = torch.zeros(4, dtype=torch.int32)
+    n = torch.zeros(1, dtype=torch.int32)
+    h = torch.zeros(4, geometry.intermediate_size // 2, dtype=torch.uint8)
+    h_sf = torch.zeros(4 * geometry.intermediate_size // 16, dtype=torch.uint8)
+
+    def router(mat_a, mat_b):
+        events.append(("router", mat_a, mat_b))
+        assert mat_a.shape == (4, geometry.hidden_size)
+        assert mat_b.shape == (geometry.hidden_size, geometry.num_experts)
+        return logits
+
+    def noaux(router_logits, bias, n_group, topk_group, top_k, scale):
+        events.append(("noaux", router_logits, n_group, topk_group, top_k, scale))
+        assert router_logits is logits
+        assert (n_group, topk_group, top_k, scale) == (1, 1, geometry.top_k, 1.0)
+        return weights, ids
+
+    def gemm(mat_a, mat_b):
+        events.append(("gemm", mat_a, mat_b))
+        assert mat_a.shape == (4, geometry.hidden_size)
+        assert mat_b.shape == (geometry.routed_hidden_size, geometry.hidden_size)
+        return latent_in
+
+    def quant(input_, global_scale, sf_vec_size, sf_use_ue8m0, is_sf_swizzled_layout):
+        events.append(("quant", input_, global_scale, sf_vec_size, is_sf_swizzled_layout))
+        assert input_ is latent_in
+        assert (sf_vec_size, sf_use_ue8m0, is_sf_swizzled_layout) == (16, False, False)
+        return x4, sf
+
+    def sort(token_selected_experts, token_final_scales, num_experts, top_k, offset, local, tile):
+        events.append(("sort", token_selected_experts, token_final_scales, offset, local, tile))
+        assert token_selected_experts is ids and token_final_scales is weights
+        assert (num_experts, top_k, tile) == (geometry.num_experts, geometry.top_k, 128)
+        return t2e, t2l, e2p, p2e, torch.zeros(1, dtype=torch.int32), n
+
+    def memset(out, mn_limit, e2p_, p2e_, n_, tile, top_k, ep_size, enable_alltoall):
+        events.append(("memset", out, ep_size, enable_alltoall))
+        assert out.shape == (4, geometry.routed_hidden_size)
+        assert (tile, top_k, enable_alltoall) == (128, geometry.top_k, False)
+
+    def fc1(
+        x,
+        w,
+        x_sf,
+        w_sf,
+        alpha,
+        group,
+        mn_limit,
+        p2e_,
+        n_,
+        global_sf,
+        num_experts,
+        top_k,
+        local,
+        offset,
+        tile,
+        activation_type,
+        situ_beta,
+        situ_linear_beta,
+    ):
+        events.append(("fc1", x, activation_type, situ_beta, situ_linear_beta, offset, local))
+        assert x is x4
+        assert x_sf.shape == (4, geometry.routed_hidden_size // 16)
+        assert (activation_type, situ_beta, situ_linear_beta) == (
+            9,
+            geometry.gate_cap,
+            geometry.linear_cap,
+        )
+        return h, h_sf
+
+    def fc2(
+        x,
+        w,
+        x_sf,
+        w_sf,
+        alpha,
+        out,
+        group,
+        mn_limit,
+        p2e_,
+        n_,
+        token_final_scales,
+        num_experts,
+        top_k,
+        local,
+        offset,
+        tile,
+    ):
+        events.append(("fc2", x, token_final_scales, offset, local))
+        assert x is h and x_sf is h_sf
+        assert token_final_scales is weights
+
+    pkg = "tensorrt_llm._torch.modeling_v2.models.kimi_k31"
+    _install(monkeypatch, f"{pkg}.ops.moe.dsv3_router_gemm_op", dsv3_router_gemm_op=router)
+    _install(
+        monkeypatch, "tensorrt_llm._torch.modeling_v2.catalog.moe.noaux_tc_op", noaux_tc_op=noaux
+    )
+    _install(monkeypatch, "tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm", cublas_mm=gemm)
+    _install(
+        monkeypatch,
+        "tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize",
+        fp4_quantize=quant,
+    )
+    _install(monkeypatch, f"{pkg}.ops.moe.rubin_moe_sort", rubin_moe_sort=sort)
+    _install(monkeypatch, f"{pkg}.ops.moe.rubin_moe_output_memset", rubin_moe_output_memset=memset)
+    _install(monkeypatch, f"{pkg}.ops.moe.rubin_cutedsl_fc1", rubin_cutedsl_fc1=fc1)
+    _install(
+        monkeypatch, f"{pkg}.ops.moe.rubin_cutedsl_fc2_finalize", rubin_cutedsl_fc2_finalize=fc2
+    )
+    row = _row(
+        "kimi_k31_router_experts_nvfp4",
+        model=geometry.key,
+        num_tokens="4",
+        moe_ep_size="1",
+        moe_tp_size="1",
+    )
+    adapter, case, run = _expand(row)
+    handle = adapter.build(run, _ctx())
+    inputs = adapter.make_inputs(run, handle, _ctx())
+    assert handle.state["local_expert_offset"] == 0
+    assert handle.state["local_num_experts"] == geometry.num_experts
+
+    adapter.run(handle, inputs)()
+    assert [c[0] for c in events] == [
+        "router",
+        "gemm",
+        "noaux",
+        "quant",
+        "sort",
+        "memset",
+        "fc1",
+        "fc2",
+    ]
+    events.clear()
+
+    stages = adapter.stage_callables(handle, inputs)
+    assert [s.name for s in stages] == ["router", "experts"]
+    assert [c[0] for c in events] == ["router"]
+    events.clear()
+    stages[1].call()
+    assert [c[0] for c in events] == ["gemm", "noaux", "quant", "sort", "memset", "fc1", "fc2"], (
+        "experts stage must not re-run the router"
+    )
+
+
 @pytest.mark.parametrize("name", sorted(recipes("moe")))
 def test_every_recipe_weight_provenance_passes_raw_row_contract(name):
     from moduleperf.runner import report
@@ -830,19 +1061,6 @@ _MINIMAX_M31_OP = (
 _MINIMAX_M31_ENGINE = (
     _REPO / "tensorrt_llm/_torch/modeling_v2/models/minimax_m3/ops/moe/m3_moe_engine.py"
 )
-
-
-def _module_constants(path: Path, names: set[str]) -> dict[str, object]:
-    namespace: dict = {}
-    tree = ast.parse(path.read_text())
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
-            if targets and targets[0] in names:
-                exec(
-                    compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace
-                )
-    return namespace
 
 
 def test_minimax_m3_1_flash_production_geometry_matches_constants():
