@@ -228,6 +228,73 @@ def test_pool_in_another_process_waits_for_the_reads_recorded_on_its_slot():
             owner.join()
 
 
+def _pool_owner_waiting(conn):
+    """The worker's side in a process of its own: exports a one-slot pool, then
+    waits for the readers on request and says whether the return event was still
+    pending before and is complete after."""
+    pool = SlotPool(_device_caps(), 1, torch.device("cuda:0"))
+    conn.send((pool.export_handles(), pool.export_return_events()))
+    conn.recv()
+    event = pool._return_events[0]
+    pending_before = not event.query()
+    pool.wait_for_readers()
+    conn.send((pending_before, event.query()))
+    conn.recv()
+
+
+def test_pool_in_another_process_blocks_the_host_until_the_reads_recorded_on_its_slot_ran():
+    """The host of the pool's process is held until the reads the client queued
+    on a slot have finished: the client unmaps the slots once the worker says
+    the session is over."""
+    ctx = multiprocessing.get_context("spawn")
+    conn, child_conn = ctx.Pipe()
+    owner = ctx.Process(target=_pool_owner_waiting, args=(child_conn,), daemon=True)
+    owner.start()
+    try:
+        assert conn.poll(600), "the pool's process did not come up"
+        handles, event_handles = conn.recv()
+        slots = map_slots(handles)
+        event = open_return_events(event_handles, slots)[0]
+        _warm_up()
+        torch.cuda._sleep(PENDING_TICKS)
+        event.record(torch.cuda.current_stream())
+        conn.send("wait")
+        assert conn.poll(60), "the pool's process did not come back from waiting"
+        pending_before, complete_after = conn.recv()
+        assert pending_before, "the reads were not pending when the worker began to wait"
+        assert complete_after, "the worker's wait returned with the reads still queued"
+        del slots, event
+        conn.send(None)
+        owner.join(timeout=60)
+        assert owner.exitcode == 0
+    finally:
+        if owner.is_alive():
+            owner.kill()
+            owner.join()
+
+
+def test_session_that_ends_unreturned_waits_for_a_copy_before_it_unmaps_its_slots():
+    """The worker closes an idle session whose caller still holds a result and
+    has a copy of it queued behind other work on another stream. No slot was
+    returned, so no return event carries that copy: the client's end of the
+    session must wait for the copy itself."""
+    caller = torch.cuda.Stream()
+    _warm_up(caller)
+    config = SimpleNamespace(delivery_slots=1, idle_timeout=0.05)
+    with Harness(DeviceMediaPipeline(), config) as h:
+        session = h.open()
+        result = next(session.results())
+        with torch.cuda.stream(caller):
+            torch.cuda._sleep(4 * PENDING_TICKS)
+            result.copy()
+        assert not caller.query(), "the copy was not pending when the worker closed the session"
+        _wait_until(
+            lambda: session._channel._closed is not None and session._channel._closed.done(),
+            what="the worker to close the idle session",
+        )
+        assert caller.query(), "the session unmapped its slots under a queued copy"
+
+
 def test_slot_pool_whose_events_fail_releases_what_it_exported(monkeypatch):
     def refuse(*args, **kwargs):
         raise RuntimeError("no event")

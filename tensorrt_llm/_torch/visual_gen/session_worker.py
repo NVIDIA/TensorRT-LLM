@@ -289,7 +289,6 @@ class SessionWorker:
         ending = SessionExit.CLOSE
         try:
             ending = self._run_session(session, pool, pipeline_state)
-            pool.wait_for_readers()
         except Exception as e:
             # Not from a pipeline call (a broadcast, a slot, the state); with
             # peers it still cannot be followed by a CLOSE broadcast.
@@ -297,7 +296,13 @@ class SessionWorker:
             raise
         finally:
             idle = ending is SessionExit.IDLE_TIMEOUT
-            self._end_session(session, pipeline_state, self._idle_timeout_error() if idle else None)
+            try:
+                # The client unmaps the slots when it is told the session is over.
+                pool.wait_for_readers()
+            finally:
+                self._end_session(
+                    session, pipeline_state, self._idle_timeout_error() if idle else None
+                )
         return ending
 
     def _open_session(self, req: DiffusionRequest) -> Optional[Tuple[SessionState, SlotPool, Any]]:

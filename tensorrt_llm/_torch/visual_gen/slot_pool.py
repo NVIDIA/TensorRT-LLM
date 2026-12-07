@@ -185,11 +185,12 @@ class SlotPool:
         return slot_id, self._slots[slot_id]
 
     def wait_for_readers(self) -> None:
-        """Queue, on the current stream, a wait for the reads the client queued
-        on every slot it returned. Call before the pool is dropped, so memory
-        the pool frees is not written under those reads."""
+        """Block the host until the reads the client queued on every slot it
+        returned have finished. Call before the pool is dropped and the client is
+        told the session is over: the client unmaps the slots then, and a
+        queued wait on a stream would not hold that back."""
         for event in self._return_events:
-            event.wait(torch.cuda.current_stream(self._device))
+            event.synchronize()
 
     def release(self, slot_id: int) -> None:
         if not 0 <= slot_id < len(self._slots):

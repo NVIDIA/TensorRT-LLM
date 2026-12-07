@@ -157,16 +157,20 @@ class SessionResult:
 
         Does not wait for the device: a device stream is cloned on the caller's
         current CUDA stream like any tensor operation, and the slot is not
-        written again until that clone has run. Does not expire the view it was
-        copied from.
+        written again until that clone has run, and the end of the session waits
+        for it before it unmaps the slots. Does not expire the view it was copied
+        from.
         """
         outputs = self.outputs
         hold = self._slot_hold
+        stream = None
         if hold is not None and hold.device is not None:
             stream = torch.cuda.current_stream(hold.device)
             if stream not in hold.copy_streams:
                 hold.copy_streams.append(stream)
         copies = {name: tensor.clone() for name, tensor in outputs.items()}
+        if hold is not None and stream is not None:
+            hold.channel.record_copy(stream)
         return SessionResult(
             self.request_id,
             self.sequence,

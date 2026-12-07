@@ -59,6 +59,10 @@ class SessionChannel:
         # stream lives in device memory: recorded on the caller's stream as a
         # slot is returned, so the worker's next write waits for the caller's reads.
         self._return_events: Optional[List[torch.cuda.Event]] = None
+        # One event per copy() still possibly running, recorded on the stream the
+        # clone was queued on. The end of the session waits for them before the
+        # mapping is dropped, which unmaps the storage under any read still queued.
+        self._copy_events: List[torch.cuda.Event] = []
         # None until a close begins; then the close operation. Completes on the
         # worker's confirmation, or with the sticky failure if the worker group died.
         self._closed: Optional[Future] = None
@@ -107,6 +111,18 @@ class SessionChannel:
             events = self._return_events
             if events is not None:
                 events[slot_id].record(stream)
+
+    def record_copy(self, stream: torch.cuda.Stream) -> None:
+        """Fence the clone just queued on ``stream`` from a result's slot: the end
+        of the session waits for it before it unmaps the slots. Does nothing when
+        the session is over."""
+        with self._lock:
+            if self._slots is None:
+                return
+            self._copy_events = [e for e in self._copy_events if not e.query()]
+            event = torch.cuda.Event()
+            event.record(stream)
+            self._copy_events.append(event)
 
     def wait_open(self, timeout: Optional[float] = None) -> Dict[str, Any]:
         """Block until the worker answered the open; the capabilities, or the open
@@ -419,9 +435,11 @@ class SessionChannel:
             self._lockstep_due = 0
             pending, self._submit = self._submit, None
             reader = self._reader
-            self._slots = None
+            slots, self._slots = self._slots, None
             self._return_events = None
+            copies, self._copy_events = self._copy_events, []
             close = self._closed
+        self._unmap(slots, copies)
         if pending is not None:
             self._complete(pending.admission, error=SessionEnded("session closed"))
         self._complete(close, None)
@@ -444,14 +462,30 @@ class SessionChannel:
             self._lockstep_due = 0
             pending, self._submit = self._submit, None
             reader = self._reader
-            self._slots = None
+            slots, self._slots = self._slots, None
             self._return_events = None
+            copies, self._copy_events = self._copy_events, []
+        self._unmap(slots, copies)
         # The opening completes after the close outcome: a close callback that
         # fires on it finds the failure already recorded and cannot soften it.
         self._complete(self._opened, error=error)
         if pending is not None:
             self._complete(pending.admission, error=error)
         self._notify(reader)
+
+    @staticmethod
+    def _unmap(
+        slots: Optional[List[Dict[str, torch.Tensor]]], copies: List[torch.cuda.Event]
+    ) -> None:
+        """Drop the mapping of the slots once the copies queued from it have run.
+        Dropping it unmaps the storage, and the runtime does not wait for device
+        work still reading it. Never raises."""
+        try:
+            for event in copies:
+                event.synchronize()
+        except RuntimeError as e:
+            logger.warning(f"a copy of a session result did not finish before its slots went: {e}")
+        del slots
 
     @staticmethod
     def _complete(fut: Future, value: Any = None, error: Optional[BaseException] = None) -> bool:

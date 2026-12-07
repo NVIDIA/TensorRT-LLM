@@ -4022,7 +4022,7 @@ def test_explicit_close_discards_a_queued_terminal(harness):
         assert channel.lockstep_due() == 0
 
 
-def test_channel_members_are_the_ten_and_the_session_the_three(harness):
+def test_channel_members_are_the_eleven_and_the_session_the_three(harness):
     """The state model: one authoritative member per fact, nothing duplicated."""
     with harness(CountingPipeline(initial=False)) as h:
         with h.open() as s:
@@ -4034,6 +4034,7 @@ def test_channel_members_are_the_ten_and_the_session_the_three(harness):
                 "_lock",
                 "_slots",
                 "_return_events",
+                "_copy_events",
                 "_submit",
                 "_reader",
                 "_results",
