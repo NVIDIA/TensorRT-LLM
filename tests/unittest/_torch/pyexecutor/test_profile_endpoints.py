@@ -1236,28 +1236,49 @@ def test_stop_profile_stops_active_env_window_and_waits_for_flush(
     monkeypatch.setenv(profiling.PROFILE_START_STOP_ENV_VAR_NAME, "1-10")
     monkeypatch.setenv(profiling.PROFILE_TRACE_ENV_VAR_NAME, str(tmp_path / "env.json"))
     profiling.load_iteration_indexes.cache_clear()
-    controller, loop = _controller()
-    stop_queued = threading.Event()
-    monkeypatch.setattr(controller, "_broadcast_stop", stop_queued.set)
+    try:
+        controller, loop = _controller()
+        env_started = threading.Event()
+        stop_queued = threading.Event()
+        export_entered = threading.Event()
+        release_export = threading.Event()
+        monkeypatch.setattr(controller, "_broadcast_stop", stop_queued.set)
 
-    def run_loop():
-        with controller.iterations():
-            loop.iter_counter = 1
-            controller.begin_iteration()
-            assert controller.enabled
-            assert stop_queued.wait(5)
-            controller.apply_stop_config()
-            loop.iter_counter = 2
-            controller.end_iteration()
+        def slow_export(_path):
+            export_entered.set()
+            assert release_export.wait(5)
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        exec_fut = pool.submit(run_loop)
-        while not controller.enabled:
-            time.sleep(0.005)
-        controller.stop_profile()
-        exec_fut.result(timeout=5)
-    assert not controller.enabled
-    mock_runtime_profiler.export_chrome_trace.assert_called_once()
+        mock_runtime_profiler.export_chrome_trace.side_effect = slow_export
+
+        def run_loop():
+            with controller.iterations():
+                loop.iter_counter = 1
+                controller.begin_iteration()
+                assert controller.enabled
+                env_started.set()
+                assert stop_queued.wait(5)
+                controller.apply_stop_config()
+                loop.iter_counter = 2
+                controller.end_iteration()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            exec_fut = pool.submit(run_loop)
+            if not env_started.wait(5):
+                exec_fut.result(timeout=1)
+                raise AssertionError("environment window did not start in time")
+            stop_fut = pool.submit(controller.stop_profile)
+            try:
+                assert export_entered.wait(5)
+                assert not stop_fut.done()
+            finally:
+                release_export.set()
+            stop_fut.result(timeout=5)
+            exec_fut.result(timeout=5)
+        assert not controller.enabled
+        mock_runtime_profiler.export_chrome_trace.assert_called_once()
+    finally:
+        monkeypatch.delenv(profiling.PROFILE_START_STOP_ENV_VAR_NAME, raising=False)
+        profiling.load_iteration_indexes.cache_clear()
 
 
 @pytest.mark.cpu_only
@@ -1265,39 +1286,121 @@ def test_env_and_runtime_window_overlaps_do_not_crash(monkeypatch, tmp_path, moc
     """Runtime window skips overlapping env start; runtime start closes an active env window first."""
     monkeypatch.setenv(profiling.PROFILE_START_STOP_ENV_VAR_NAME, "2,10-15")
     profiling.load_iteration_indexes.cache_clear()
-    controller, loop = _controller()
-    with controller.iterations():
-        # Runtime 1-5 active when single-iter env start at 2 arrives: skipped cleanly
-        controller.apply_start_config(
-            {
-                "start_iter": 1,
-                "stop_iter": 5,
-                "profile_id": "r1",
-                "output_dir": str(tmp_path),
-                "activities": ["CPU"],
-            }
-        )
-        for it in range(1, 6):
-            loop.iter_counter = it
-            controller.end_iteration()
-            controller.begin_iteration()
-        assert not controller.enabled
+    try:
+        controller, loop = _controller()
+        with controller.iterations():
+            # Runtime 1-5 active when single-iter env start at 2 arrives: skipped cleanly
+            controller.apply_start_config(
+                {
+                    "start_iter": 1,
+                    "stop_iter": 5,
+                    "profile_id": "r1",
+                    "output_dir": str(tmp_path),
+                    "activities": ["CPU"],
+                }
+            )
+            for it in range(1, 6):
+                loop.iter_counter = it
+                controller.end_iteration()
+                controller.begin_iteration()
+            assert not controller.enabled
 
-        # Env 10-15 open when runtime start at 12 arrives: closes env locally, opens runtime cleanly
-        controller.apply_start_config(
-            {
-                "start_iter": 12,
-                "stop_iter": 14,
-                "profile_id": "r2",
-                "output_dir": str(tmp_path),
-                "activities": ["CPU"],
-            }
-        )
-        for it in (10, 11, 12, 13, 14):
-            loop.iter_counter = it
+            # Env 10-15 open when runtime start at 12 arrives: closes env locally, opens runtime cleanly
+            controller.apply_start_config(
+                {
+                    "start_iter": 12,
+                    "stop_iter": 14,
+                    "profile_id": "r2",
+                    "output_dir": str(tmp_path),
+                    "activities": ["CPU"],
+                }
+            )
+            for it in (10, 11, 12, 13, 14):
+                loop.iter_counter = it
+                controller.end_iteration()
+                controller.begin_iteration()
+                if it == 12:
+                    assert controller.enabled and not controller._active_env_trace
+            assert not controller.enabled
+            exported = [c.args[0] for c in mock_runtime_profiler.export_chrome_trace.call_args_list]
+            assert any("trtllm-trace-r2-rank-0.json" in p for p in exported)
+    finally:
+        monkeypatch.delenv(profiling.PROFILE_START_STOP_ENV_VAR_NAME, raising=False)
+        profiling.load_iteration_indexes.cache_clear()
+
+
+@pytest.mark.cpu_only
+def test_retained_runtime_failure_reported_with_open_env_and_cleared_by_identity(
+    monkeypatch, tmp_path, mock_runtime_profiler
+):
+    """Retained runtime failures survive an active env window and same-message replacements."""
+    monkeypatch.setenv(profiling.PROFILE_START_STOP_ENV_VAR_NAME, "2-10")
+    profiling.load_iteration_indexes.cache_clear()
+    try:
+        controller, loop = _controller()
+        configs = []
+        loop.executor_request_queue = SimpleNamespace(enqueue_profile_start_request=configs.append)
+        mock_runtime_profiler.export_chrome_trace.side_effect = [OSError("disk full"), None]
+        with controller.iterations():
+            controller.start_profile(output_dir=tmp_path, num_steps=1, activities=["CPU"])
+            controller.apply_start_config(configs[-1])
+            loop.iter_counter = 1
+            controller.begin_iteration()
+            loop.iter_counter = 2
             controller.end_iteration()
             controller.begin_iteration()
-        assert not controller.enabled
+            assert controller.enabled and controller._active_env_trace
+
+            # Stop closes the open env window and still reports the retained runtime failure
+            env_comp = controller._env_completion
+            assert env_comp is not None
+            orig_wait = env_comp.event.wait
+
+            def finish_env(timeout=None):
+                loop.iter_counter = 3
+                controller.end_iteration()
+                return orig_wait(timeout=0)
+
+            monkeypatch.setattr(env_comp.event, "wait", finish_env)
+            with pytest.raises(RequestError, match="disk full"):
+                controller.stop_profile()
+    finally:
+        monkeypatch.delenv(profiling.PROFILE_START_STOP_ENV_VAR_NAME, raising=False)
+        profiling.load_iteration_indexes.cache_clear()
+
+    # Window A and replacement window B both fail with identical error text:
+    # A's waiter clearing A must not wipe B's retained failure.
+    c2, loop2 = _controller()
+    monkeypatch.setattr(c2, "_broadcast_start", c2.apply_start_config)
+    mock_runtime_profiler.export_chrome_trace.side_effect = [
+        OSError("disk full"),
+        OSError("disk full"),
+    ]
+    with c2.iterations():
+        c2.start_profile(output_dir=tmp_path, activities=["CPU"])
+        loop2.iter_counter = 1
+        c2.begin_iteration()
+        comp_a = c2._runtime_completion
+        assert comp_a is not None
+        orig_wait_a = comp_a.event.wait
+
+        def fail_a_and_b(timeout=None):
+            loop2.iter_counter = 2
+            c2.end_iteration()
+            assert orig_wait_a(timeout=0)
+            c2.start_profile(output_dir=tmp_path, num_steps=1, activities=["CPU"])
+            loop2.iter_counter = 3
+            c2.begin_iteration()
+            loop2.iter_counter = 4
+            c2.end_iteration()
+            return True
+
+        monkeypatch.setattr(comp_a.event, "wait", fail_a_and_b)
+        with pytest.raises(RequestError, match="disk full"):
+            c2.stop_profile()
+        # B's retained failure must still be reported on the next stop_profile()
+        with pytest.raises(RequestError, match="disk full"):
+            c2.stop_profile()
 
 
 @pytest.mark.cpu_only

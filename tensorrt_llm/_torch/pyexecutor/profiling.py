@@ -283,7 +283,7 @@ class ProfileController:
         self._profile_enabled: bool = False
         self._runtime_completion: _ProfileCompletion | None = None
         self._env_completion: _ProfileCompletion | None = None
-        self._last_export_error: str | None = None
+        self._last_export_failure: tuple[int, str] | None = None
 
         self.reset_iterations()
 
@@ -328,7 +328,7 @@ class ProfileController:
             self._pending_start_claim: object | None = None
             self._runtime_profile_pending_stop_iter: int | None = None
             self._last_runtime_request: str | int | None = None
-            self._last_export_error = None
+            self._last_export_failure = None
             self._finish_runtime_window_locked(self._runtime_completion)
             self._finish_env_window_locked(self._env_completion)
 
@@ -418,8 +418,8 @@ class ProfileController:
                 self._runtime_profile_pending_start_iter = -1
                 self._pending_start_claim = claim_token
                 self._runtime_completion = _ProfileCompletion()
-                prev_export_error = self._last_export_error
-                self._last_export_error = None
+                prev_export_failure = self._last_export_failure
+                self._last_export_failure = None
 
             started = False
             try:
@@ -436,10 +436,12 @@ class ProfileController:
                 started = True
             finally:
                 if not started:
-                    self._release_pending_start(claim_token, prev_export_error)
+                    self._release_pending_start(claim_token, prev_export_failure)
 
     def _release_pending_start(
-        self, claim_token: object, prev_export_error: str | None = None
+        self,
+        claim_token: object,
+        prev_export_failure: tuple[int, str] | None = None,
     ) -> None:
         """Roll back the caller's claim if the executor has yet to consume it."""
         with self._profile_state_lock:
@@ -447,8 +449,8 @@ class ProfileController:
                 self._runtime_profile_pending_start_iter = None
                 self._pending_start_claim = None
                 self._runtime_completion = None
-                if self._last_export_error is None:
-                    self._last_export_error = prev_export_error
+                if self._last_export_failure is None:
+                    self._last_export_failure = prev_export_failure
 
     def _prepare_and_broadcast_start(
         self,
@@ -608,16 +610,23 @@ class ProfileController:
             with self._profile_state_lock:
                 runtime_completion = self._runtime_completion
                 env_completion = self._env_completion
-                if runtime_completion is None and env_completion is None:
-                    last_error = self._last_export_error
-                    self._last_export_error = None
-                else:
-                    last_error = None
-            if runtime_completion is None and env_completion is None and last_error is not None:
-                raise RequestError(f"stop_profile: trace export failed: {last_error}")
+                retained_failure: tuple[int, str] | None = None
+                if runtime_completion is None and self._last_export_failure is not None:
+                    retained_failure = self._last_export_failure
+                    self._last_export_failure = None
+            if (
+                runtime_completion is None
+                and env_completion is None
+                and retained_failure is not None
+            ):
+                raise RequestError(f"stop_profile: trace export failed: {retained_failure[1]}")
             try:
                 self._broadcast_stop()
             except (RuntimeError, OSError, ValueError, AttributeError) as e:
+                if retained_failure is not None:
+                    with self._profile_state_lock:
+                        if self._last_export_failure is None:
+                            self._last_export_failure = retained_failure
                 raise RuntimeError(
                     f"stop_profile: failed to enqueue profile-stop broadcast item: {e}"
                 ) from e
@@ -629,15 +638,25 @@ class ProfileController:
         for index, completion in enumerate(completions):
             remaining = PROFILE_STOP_TIMEOUT_S if index == 0 else deadline - time.monotonic()
             if remaining <= 0 or not completion.event.wait(timeout=remaining):
+                if retained_failure is not None:
+                    with self._profile_state_lock:
+                        if self._last_export_failure is None:
+                            self._last_export_failure = retained_failure
                 raise RequestError(PROFILE_STOP_TIMEOUT)
 
         for completion in completions:
             error = completion.error
             if error is not None:
                 with self._profile_state_lock:
-                    if self._last_export_error == str(error):
-                        self._last_export_error = None
+                    if self._last_export_failure is not None and self._last_export_failure[0] == id(
+                        completion
+                    ):
+                        self._last_export_failure = None
+                    elif retained_failure is not None and self._last_export_failure is None:
+                        self._last_export_failure = retained_failure
                 raise RequestError(f"stop_profile: trace export failed: {error}") from error
+        if retained_failure is not None:
+            raise RequestError(f"stop_profile: trace export failed: {retained_failure[1]}")
 
     # ---- broadcast handlers (called on every rank) -----------------
 
@@ -703,7 +722,7 @@ class ProfileController:
             self._last_runtime_request = request_key
             self._runtime_profile_trace_path = trace_path
             self._runtime_profile_output_error = output_error
-            self._last_export_error = None
+            self._last_export_failure = None
             self._runtime_profile_activities = activities
             self._runtime_with_stack = config.get("with_stack", False)
             self._runtime_record_shapes = config.get("record_shapes", True)
@@ -746,7 +765,7 @@ class ProfileController:
     ) -> None:
         self._runtime_profile_output_error = None
         if failure is not None:
-            self._last_export_error = str(failure)
+            self._last_export_failure = (id(completion), str(failure))
         if completion is not None:
             completion.error = failure
             if self._runtime_completion is completion:
@@ -1027,12 +1046,15 @@ class ProfileController:
                     with self._profile_state_lock:
                         env_completion = _ProfileCompletion()
                         self._env_completion = env_completion
-                calibrator_started = False
                 cuda_profiler_started = False
+                torch_profiler_started = False
                 try:
-                    self._calibrator.start()
-                    calibrator_started = True
-                    torch.cuda.cudart().cudaProfilerStart()
+                    cuda_err = torch.cuda.cudart().cudaProfilerStart()
+                    err_code = (
+                        cuda_err if isinstance(cuda_err, int) else getattr(cuda_err, "value", None)
+                    )
+                    if isinstance(err_code, int) and err_code != 0:
+                        torch.cuda.check_error(cuda_err)
                     cuda_profiler_started = True
                     if self._active_enable_torch_trace:
                         if self._active_env_trace:
@@ -1048,16 +1070,20 @@ class ProfileController:
                                 with_modules=True,
                             )
                         self._torch_profiler.start()
+                        torch_profiler_started = True
+                    # Start calibrator last so profiler startup failures never leave
+                    # calibrator started or require calling collective calibrator.stop().
+                    self._calibrator.start()
                 except Exception as error:
+                    if torch_profiler_started and self._torch_profiler is not None:
+                        try:
+                            self._torch_profiler.stop()
+                        except Exception:
+                            pass
                     self._torch_profiler = None
                     if cuda_profiler_started:
                         try:
                             torch.cuda.cudart().cudaProfilerStop()
-                        except Exception:
-                            pass
-                    if calibrator_started:
-                        try:
-                            self._calibrator.stop()
                         except Exception:
                             pass
                     with self._profile_state_lock:

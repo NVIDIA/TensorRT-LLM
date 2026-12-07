@@ -1818,8 +1818,9 @@ class BaseLLM:
         example via the ``trtllm-serve`` ``/start_profile`` HTTP endpoint).
 
         Args:
-            output_dir (str | os.PathLike, optional): Directory where chrome traces
-                are written on every rank. If ``None``, falls back to the
+            output_dir (str, optional): Directory where chrome traces
+                are written on every rank (also accepts ``os.PathLike`` at
+                runtime). If ``None``, falls back to the
                 ``TLLM_TORCH_PROFILER_DIR`` environment variable and finally
                 to a temporary directory created by rank 0 (peers reuse it
                 when accessible and safe, or fall back to a local temporary
