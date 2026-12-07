@@ -133,6 +133,7 @@ test('routing sends skip/reuse only to GHA and keeps run/kill in Blossom', () =>
   const bot = fs.readFileSync(path.join(__dirname, '../workflows/bot-command.yml'), 'utf8');
   const skip = bot.slice(bot.indexOf('  Bot-command-ci:'), bot.indexOf('  Bot-command-leading-whitespace:'));
   assert.match(skip, /github\.event\.sender\.type != 'Bot'/);
+  assert.match(skip, /concurrency:\s*\n\s*group: bot-command-ci-\$\{\{ github\.event\.issue\.number \}\}\s*\n\s*cancel-in-progress: false/);
   assert.match(skip, /ref: \$\{\{ github\.sha \}\}/);
   assert.doesNotMatch(skip, /pull_request\.head/);
   assert.match(skip, /require\('\.\/\.github\/scripts\/bot_commands\.js'\)/);
@@ -255,4 +256,49 @@ test('reuse rejects unrelated flags and quoted copies of a PASS', async () => {
   const { calls, args } = reuseFixture({ comments: [ciComment(1, { body: '> ' + ciComment(1).body })] });
   await handleCommand(args);
   assert.equal(calls.statuses.at(-1).state, 'failure');
+});
+
+test('force-killed build blocks reuse of an older PASS, while remote kill request does not', async () => {
+  const killed = ciComment(2, {
+    body: '[PR_Github/123 #11](https://nv/trt-llm-cicd/job/helpers/job/PR_Github/11/) ' +
+      'was **force-killed** by a newer pipeline run.\n' +
+      '<a href="https://nv/trt-llm-cicd/job/main/job/L0_MergeRequest_PR/21/">L0</a> completed with status: ABORTED\n',
+  });
+  const blocked = reuseFixture({ comments: [ciComment(1), killed] });
+  await handleCommand(blocked.args);
+  assert.equal(blocked.calls.failures.length, 1);
+  assert.deepEqual(blocked.calls.statuses.map((s) => s.state), ['pending', 'failure']);
+  assert.equal(blocked.calls.graphql, 0);
+
+  const remoteReq = ciComment(2, {
+    body: '[PR_Github/123 #11](https://prod.blsm.nvidia.com/11/) on `llm-github-1` remained active ' +
+      'through the 360-second grace period; a newer pipeline run is issuing a **force-kill request**.\n',
+  });
+  const allowed = reuseFixture({ comments: [ciComment(1), remoteReq] });
+  await handleCommand(allowed.args);
+  assert.deepEqual(allowed.calls.failures, []);
+  assert.equal(allowed.calls.statuses.at(-1).state, 'success');
+});
+
+test('superseded reuse command does not overwrite status after a newer authorized skip arrives', async () => {
+  const actor = parseAllowedActors(workflow)[0];
+  const newerSkip = { id: 10, user: { login: actor }, body: '/bot skip --comment "docs only"' };
+  const f = reuseFixture({ comments: [], afterComments: [newerSkip] });
+  f.args.context.payload.comment.id = 5;
+  // Simulate newer skip arriving after reuse started pending and before reuse fails.
+  let calls = 0;
+  f.args.github.paginate = async () => (++calls <= 2 ? [] : [newerSkip]);
+  await handleCommand(f.args);
+  assert.deepEqual(f.calls.failures, []);
+  assert.deepEqual(f.calls.statuses.map((s) => s.state), ['pending']);
+  assert.deepEqual(f.calls.comments, []);
+  assert.equal(f.calls.notices.length, 1);
+
+  // Also test when a newer command already existed before handleCommand even wrote pending.
+  const pre = reuseFixture({ comments: [newerSkip] });
+  pre.args.context.payload.comment.id = 5;
+  await handleCommand(pre.args);
+  assert.deepEqual(pre.calls.statuses, []);
+  assert.deepEqual(pre.calls.comments, []);
+  assert.equal(pre.calls.notices.length, 1);
 });
