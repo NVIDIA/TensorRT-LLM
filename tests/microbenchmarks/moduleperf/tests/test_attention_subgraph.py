@@ -32,6 +32,7 @@ from moduleperf.adapters.base import InputPack, ModuleHandle
 from moduleperf.adapters.registry import create_adapter_for_impl
 from moduleperf.recipes import subgraph
 from moduleperf.recipes import v2_beam_attention as beam
+from moduleperf.recipes import v2_deepseek_v41_attention as v41
 from moduleperf.recipes import v2_glm5_next_attention as glm
 from moduleperf.recipes import v2_inkling2_attention as inkling
 from moduleperf.recipes import v2_kimi_k31_attention as kimi
@@ -75,6 +76,7 @@ def test_every_recipe_is_registered_with_layout_and_semantics():
     assert beam.RECIPE.stages == ("prologue", "attention")
     assert mistral.RECIPE.stages == ("indexer", "attention")
     assert kimi.RECIPE.stages == ("indexer", "attention")
+    assert v41.RECIPE.stages == ("indexer", "attention")
     assert {r["recipe"] for r in _rows()} == set(dispatch.recipe_names())
 
 
@@ -144,6 +146,14 @@ def test_rows_route_and_carry_e2e_and_provenance():
         ("kimi_k31_sparse_decode", {"num_cached_tokens": "1000"}, "2048"),
         ("kimi_k31_sparse_decode", {"kv_cache_dtype": "bf16", "quant_mode": "0"}, "FP8"),
         ("kimi_k31_sparse_decode", {"dtype": "float16"}, "bfloat16"),
+        ("deepseek_v41_sparse_decode", {"num_heads": "16"}, "num_heads=64"),
+        ("deepseek_v41_sparse_decode", {"index_topk": "1024"}, "index_topk=512"),
+        ("deepseek_v41_sparse_decode", {"model": "custom"}, "model="),
+        ("deepseek_v41_sparse_decode", {"world_size": "4"}, "world_size=1"),
+        ("deepseek_v41_sparse_decode", {"phase": "context"}, "generation"),
+        ("deepseek_v41_sparse_decode", {"num_cached_tokens": "1000"}, "1024"),
+        ("deepseek_v41_sparse_decode", {"kv_cache_dtype": "bf16", "quant_mode": "0"}, "FP8"),
+        ("deepseek_v41_sparse_decode", {"dtype": "float16"}, "bfloat16"),
     ],
 )
 def test_non_production_geometry_is_rejected(recipe, overrides, match):
@@ -307,6 +317,9 @@ _TUPLE_RESULTS = {
     "inkling2_attention_prologue": 4,
     "kpool_select": 3,
     "beam_neox_rope": 2,
+    "csa2_indexer_topk_decode": 2,
+    "csa2_indexer_descriptors": 4,
+    "csa2_swa_slots": 3,
 }
 
 #: The required (no-default) parameters of catalog ``thop_attention.__call__``. The recipes must
@@ -462,6 +475,13 @@ _OP_MODULES = {
         f"{kimi._OPS}.dsa_indexer",
         kimi._THOP,
     ),
+    v41.RECIPE.name: (
+        f"{v41._OPS}.csa2_indexer_decode",
+        f"{v41._OPS}.csa2_sparse_decode",
+        f"{v41._OPS}.csa2_indexer_descriptors",
+        f"{v41._OPS}.csa2_swa_slots",
+        f"{v41._OPS}.csa2_pack_rows",
+    ),
 }
 
 #: Ops each chain launches, in order (stage callables included).
@@ -487,6 +507,10 @@ _CHAIN_OPS = {
         "indexer_topk_decode_gvr",
         "convert_req_index_to_global",
         "thop_attention",
+    ],
+    v41.RECIPE.name: [
+        "csa2_indexer_topk_decode",
+        "csa2_sparse_decode",
     ],
 }
 
