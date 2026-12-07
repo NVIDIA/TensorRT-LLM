@@ -17,6 +17,7 @@
   "lpips_threshold": 0.05,
   "diffusers_version": "0.40.0",
   "torch_version": "2.15.0a0+fd23299d96.nv26.11",
+  "ffmpeg_version": "9.0.2 (bundled with imageio-ffmpeg 0.8.1; Lavf63.1.102, x264 core 165)",
   "flashinfer_version": "0.7.3",
   "tensorrt_llm_version": "1.4.0rc6",
   "tensorrt_llm_commit": "22ff3d318d2c9b0bc3322ccd7784a18a6992ca93",
