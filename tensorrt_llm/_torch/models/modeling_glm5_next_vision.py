@@ -1205,7 +1205,12 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
             )
         return mm_embeds[0]
 
-    def load_weights(self, weights: Dict[str, torch.Tensor], **_ignored: Any) -> None:
+    def load_weights(
+        self,
+        weights: Dict[str, torch.Tensor],
+        allow_partial_loading: bool = False,
+        **_ignored: Any,
+    ) -> None:
         """Route ``model.visual.*`` to the tower, everything else to the
         audited text loader (which itself allowlists the visual namespace).
 
@@ -1220,12 +1225,13 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
             )
         if self.mm_encoder is not None:
             visual_keys = any(key.startswith(_VISION_WEIGHT_PREFIX) for key in weights)
-            if not visual_keys:
+            if visual_keys:
+                self.mm_encoder.load_weights(weights)
+            elif not allow_partial_loading:
                 raise ValueError(
                     "glm5_next multimodal load: the checkpoint holds no "
                     f"'{_VISION_WEIGHT_PREFIX}.*' weights but the vision "
                     "encoder is enabled; refusing to leave an uninitialized "
                     "tower (serve text-only with disable_mm_encoder instead)"
                 )
-            self.mm_encoder.load_weights(weights)
-        self.llm.load_weights(weights)
+        self.llm.load_weights(weights, allow_partial_loading=allow_partial_loading)

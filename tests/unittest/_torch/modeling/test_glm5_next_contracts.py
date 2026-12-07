@@ -1930,7 +1930,7 @@ def test_load_weights_allows_unquantized_bf16(monkeypatch) -> None:
     monkeypatch.setattr(
         model,
         "_fill_module",
-        lambda module, owner, prefix, entries, weights, device: filled.append(
+        lambda module, owner, prefix, entries, weights, device, **kwargs: filled.append(
             (owner, list(entries))
         ),
     )
@@ -1943,3 +1943,91 @@ def test_load_weights_allows_unquantized_bf16(monkeypatch) -> None:
     assert owners["embed"] == [
         ("model.language_model.embed_tokens.weight", "model.embed_tokens.weight")
     ]
+
+
+@pytest.mark.cpu_only
+def test_glm5_next_partial_loading_skips_missing_owners_and_experts(monkeypatch) -> None:
+    """allow_partial_loading=True updates only owners present in weights and skips absent experts."""
+    from tensorrt_llm._torch.models.checkpoints import model_hooks
+    from tensorrt_llm._torch.models.checkpoints.hf.glm5_next_weight_mapper import (
+        Glm5NextHfWeightMapper,
+    )
+    from tensorrt_llm._torch.models.modeling_glm5_next import Glm5NextLinearAttention
+
+    class _FakeKDA(Glm5NextLinearAttention):
+        def __init__(self) -> None:
+            torch.nn.Module.__init__(self)
+            self.finalized = 0
+
+        def finalize_weights(self) -> None:
+            self.finalized += 1
+
+    class _FakeLayer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.norm = torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
+            self.untouched = torch.nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
+            self.self_attn = _FakeKDA()
+            self.mlp = SimpleNamespace(
+                experts=SimpleNamespace(
+                    initial_local_expert_ids=[0],
+                    num_experts=1,
+                    quant_config=None,
+                    load_weights=Mock(),
+                )
+            )
+
+    layer0, layer1 = _FakeLayer(), _FakeLayer()
+    model = Glm5NextForCausalLM.__new__(Glm5NextForCausalLM)
+    model.quantized = True
+    model.schedule = SimpleNamespace(num_layers=2)
+    model.mtp_layers = []
+    model.model = SimpleNamespace(
+        layers=[layer0, layer1],
+        embed_tokens=torch.nn.Module(),
+        norm=torch.nn.Module(),
+    )
+    model.lm_head = torch.nn.Module()
+
+    mapper = Glm5NextHfWeightMapper()
+    monkeypatch.setattr(
+        mapper,
+        "audit",
+        lambda keys: SimpleNamespace(
+            destinations={"model.layers.0.norm": "model.language_model.layers.0.norm"},
+            unresolved=set(),
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    cpu_device = torch.device("cpu")
+    monkeypatch.setattr(torch, "device", lambda *args, **kwargs: cpu_device)
+
+    weights = {"model.language_model.layers.0.norm": torch.full((4,), 3.0, dtype=torch.bfloat16)}
+    model_hooks.call_load_weights(
+        model.load_weights, weights, mapper, allow_partial_loading=True
+    )
+
+    assert torch.equal(layer0.norm.data, torch.full((4,), 3.0, dtype=torch.bfloat16))
+    assert torch.equal(layer0.untouched.data, torch.ones(4, dtype=torch.bfloat16))
+    assert torch.equal(layer1.norm.data, torch.zeros(4, dtype=torch.bfloat16))
+    layer0.mlp.experts.load_weights.assert_not_called()
+    assert layer0.self_attn.finalized == 1
+    assert layer1.self_attn.finalized == 0
+
+
+@pytest.mark.cpu_only
+def test_glm5_next_vlm_partial_loading_allows_text_only_updates() -> None:
+    """Glm5NextVLM.load_weights(allow_partial_loading=True) skips mm_encoder when no visual keys are present."""
+    from tensorrt_llm._torch.models.checkpoints import model_hooks
+
+    vlm = Glm5NextVLM.__new__(Glm5NextVLM)
+    vlm.mm_encoder = SimpleNamespace(load_weights=Mock())
+    vlm.llm = SimpleNamespace(load_weights=Mock())
+
+    weights = {"model.language_model.layers.0.norm": torch.zeros(4)}
+    model_hooks.call_load_weights(
+        vlm.load_weights, weights, None, allow_partial_loading=True
+    )
+
+    vlm.mm_encoder.load_weights.assert_not_called()
+    vlm.llm.load_weights.assert_called_once_with(weights, allow_partial_loading=True)

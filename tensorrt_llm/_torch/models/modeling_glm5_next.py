@@ -644,16 +644,20 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
         self,
         weights: Any,
         weight_mapper: BaseWeightMapper | None = None,
+        allow_partial_loading: bool = False,
     ) -> None:
         """Load checkpoint tensors owner by owner into the allocated model.
 
         The registered GLM mapper resolves keys and destination owners. FP8 payloads
         and FP32 block scales retain their checkpoint representation; module loaders
-        handle sharding and fused projections. Unresolved or unfilled tensors raise.
+        handle sharding and fused projections. Unresolved or unfilled tensors raise
+        unless ``allow_partial_loading`` is True (for incremental weight reloads).
 
         Args:
             weights: Mapping of checkpoint keys to tensors or lazy safetensors slices.
             weight_mapper: Initialized Glm5NextHfWeightMapper, or None to create one.
+            allow_partial_loading: Allow reloading a subset of owners or non-expert
+                tensors without requiring every model parameter to be present.
         """
         if weight_mapper is None:
             weight_mapper = Glm5NextHfWeightMapper()
@@ -697,19 +701,34 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
             raise ValueError(f"glm5_next cannot place {sorted(audit.unresolved)[:5]}")
 
         device = torch.device("cuda", torch.cuda.current_device())
+        loaded_owners: set[Any] = set()
         for owner, (module, prefix) in targets.items():
             if owner in remote:
                 continue
-            self._fill_module(module, owner, prefix, by_owner.get(owner, []), weights, device)
+            entries = by_owner.get(owner, [])
+            if allow_partial_loading and not entries:
+                continue
+            self._fill_module(
+                module,
+                owner,
+                prefix,
+                entries,
+                weights,
+                device,
+                allow_partial_loading=allow_partial_loading,
+            )
+            loaded_owners.add(owner)
         # The shared KDA mixer's post-load kernel constants (built from the
         # just-loaded local shards; the same step the Kimi K3 loader runs).
-        for layer in self.model.layers:
+        for idx, layer in enumerate(self.model.layers):
+            if allow_partial_loading and idx not in loaded_owners:
+                continue
             attn = getattr(layer, "self_attn", None)
             if isinstance(attn, Glm5NextLinearAttention) and not getattr(
                 layer, "_weights_removed", False
             ):
                 attn.finalize_weights()
-        logger.info(f"glm5_next loaded {len(targets) - len(remote)} owners")
+        logger.info(f"glm5_next loaded {len(loaded_owners)} owners")
 
     def _fill_module(
         self,
@@ -719,6 +738,7 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
         entries: Sequence[tuple[str, str]],
         weights: Any,
         device: torch.device,
+        allow_partial_loading: bool = False,
     ) -> None:
         """Place one materialized owner's tensors.
 
@@ -746,12 +766,15 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
 
         # source module path -> (fused Linear path, position in the concatenation)
         fused_of: dict[str, tuple[str, int]] = {}
+        fused_expected_parts: dict[str, int] = {}
         for mod_name, sub in named_modules.items():
             base = f"{mod_name}." if mod_name else ""
             for fused_attr, sources in getattr(type(sub), "FUSED_LINEARS", ()):
+                fused_expected_parts[base + fused_attr] = len(sources)
                 for pos, src in enumerate(sources):
                     fused_of[base + src] = (base + fused_attr, pos)
             if isinstance(sub, GatedMLP):
+                fused_expected_parts[base + "gate_up_proj"] = 2
                 fused_of[base + "gate_proj"] = (base + "gate_up_proj", 0)
                 fused_of[base + "up_proj"] = (base + "gate_up_proj", 1)
         linear_groups: dict[str, dict[str, Any]] = {}
@@ -871,6 +894,12 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
         for mod_path, group in linear_groups.items():
             load_linear(mod_path, [group], group)
         for fused_path, parts in fused_groups.items():
+            expected_parts = fused_expected_parts.get(fused_path)
+            if expected_parts is not None and len(parts) != expected_parts:
+                raise ValueError(
+                    f"glm5_next owner {owner!r}: fused projection {fused_path!r} "
+                    f"received {len(parts)} of {expected_parts} source parts"
+                )
             dest_mod = named_modules[fused_path]
             groups = [parts[i] for i in sorted(parts)]
             if isinstance(
@@ -898,7 +927,7 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
                     )
                 load_linear(fused_path, [merged])
 
-        if experts is not None:
+        if experts is not None and (moe_weights or not allow_partial_loading):
             tensors_per_expert = {
                 QuantAlgo.FP8_BLOCK_SCALES: 6,
                 QuantAlgo.NVFP4: 12,
@@ -907,7 +936,7 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
             if collect_all_expert_input_scales:
                 # One input_scale per projection of every non-local expert.
                 expected += len(proj_to_w) * (experts.num_experts - len(local_expert_ids))
-            if len(moe_weights) != expected:
+            if not allow_partial_loading and len(moe_weights) != expected:
                 raise ValueError(
                     f"glm5_next owner {owner!r}: fused MoE collected {len(moe_weights)} expert "
                     f"tensors, expected {expected} (local experts {len(local_expert_ids)})"
@@ -917,18 +946,23 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
                 experts.post_load_weights()
             filled.update(n for n in params if n.startswith("mlp.experts."))
 
-        # FP8_BLOCK_SCALES' static activation scales: this checkpoint is
-        # activation_scheme='dynamic', so they are never read; zero them rather
-        # than leave uninitialized memory behind.
-        unused = {
-            n for n in params if n not in filled and n.endswith(("input_scale", "inv_input_scale"))
-        }
-        with torch.no_grad():
-            for name in unused:
-                params[name].zero_()
-        unfilled = sorted(set(params) - filled - unused)
-        if unfilled:
-            raise ValueError(f"glm5_next owner {owner!r}: no checkpoint tensor reached {unfilled}")
+        if not allow_partial_loading:
+            # FP8_BLOCK_SCALES' static activation scales: this checkpoint is
+            # activation_scheme='dynamic', so they are never read; zero them rather
+            # than leave uninitialized memory behind.
+            unused = {
+                n
+                for n in params
+                if n not in filled and n.endswith(("input_scale", "inv_input_scale"))
+            }
+            with torch.no_grad():
+                for name in unused:
+                    params[name].zero_()
+            unfilled = sorted(set(params) - filled - unused)
+            if unfilled:
+                raise ValueError(
+                    f"glm5_next owner {owner!r}: no checkpoint tensor reached {unfilled}"
+                )
 
 
 # ---------------------------------------------------------------------------
