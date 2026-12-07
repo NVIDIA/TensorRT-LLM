@@ -1459,7 +1459,34 @@ class TestEmbedsParts:
         ]
 
     @pytest.mark.asyncio
-    async def test_failed_load_cancels_loads_still_running(self):
+    async def test_each_message_keeps_its_own_placeholders(self, monkeypatch):
+        import torch
+
+        # This model's template ranks image before video across the request.
+        model_type = "NemotronH_Nano_VL_V2"
+        monkeypatch.setattr(_chat_utils, "async_load_base64_tensor", AsyncMock())
+        data = _b64_tensor(torch.zeros(4, 8))
+        messages = [
+            {
+                "role": "user",
+                "content": [{"type": "video_embeds", "video_embeds": {"data": data}}],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "image_embeds", "image_embeds": {"data": data}}],
+            },
+        ]
+        conversation, mm_coroutines, _, _ = parse_chat_messages_coroutines(
+            messages, MagicMock(), None, model_type_override=model_type
+        )
+        await mm_coroutines
+        for message, modality in zip(conversation, ("video", "image")):
+            placeholder = MULTIMODAL_PLACEHOLDER_REGISTRY.get_placeholder(model_type, modality)
+            assert placeholder in message["content"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("slow_is_embedding", [False, True])
+    async def test_failed_load_cancels_loads_still_running(self, slow_is_embedding):
         import asyncio
 
         started, cancelled = asyncio.Event(), asyncio.Event()
@@ -1477,7 +1504,7 @@ class TestEmbedsParts:
             raise ValueError("bad payload")
 
         tracker = MultimodalDataTracker(model_type="qwen2_vl")
-        tracker.add_data("image", slow_load())
+        tracker.add_data("image", slow_load(), is_embedding=slow_is_embedding)
         tracker.add_data("image", failing_load(), is_embedding=True)
         with pytest.raises(ValueError, match="bad payload"):
             await asyncio.wait_for(tracker.retrieve_all_async(), timeout=30)

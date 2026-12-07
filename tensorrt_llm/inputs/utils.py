@@ -1068,9 +1068,14 @@ class MultimodalDataTracker:
         """
         return self._in_prompt_order(self._item_order)
 
-    def placeholder_order(self) -> List[Dict[str, Union[str, int]]]:
-        """`item_order` over every item, embeddings included."""
-        return self._in_prompt_order(self._placeholder_order)
+    def placeholder_order(self,
+                          start: int = 0) -> List[Dict[str, Union[str, int]]]:
+        """`item_order` over every item, embeddings included.
+
+        `start` drops the items added before it, so a message can order
+        only its own items.
+        """
+        return self._in_prompt_order(self._placeholder_order[start:])
 
     def _in_prompt_order(
         self, entries: List[Dict[str, Union[str, int]]]
@@ -1669,8 +1674,8 @@ def apply_mm_placeholders(
             model_type,
             message["content"],
             placeholder_counts,
-            item_order=mm_data_tracker.placeholder_order()
-            [placeholder_order_start:],
+            item_order=mm_data_tracker.placeholder_order(
+                placeholder_order_start),
         )
 
 
