@@ -161,9 +161,10 @@ from .request_utils import (RequestBroadcaster,
                             derive_attention_dp_per_rank_request_cap,
                             drain_queued_items, get_from_waiting_queue,
                             get_num_child_requests, merge_requests)
-from .resource_manager import (KVCacheManager, NoFreeSlotsError,
-                               ResourceManager, ResourceManagerType,
-                               is_context_only_kv_cache, request_context)
+from .resource_manager import (BaseResourceManager, KVCacheManager,
+                               NoFreeSlotsError, ResourceManager,
+                               ResourceManagerType, is_context_only_kv_cache,
+                               request_context)
 from .response_utils import prepare_response, publish_execution_metadata
 from .runtime_hooks import ExecutorEvents, RuntimeHooks, runtime_hooks_of
 from .sampler import (AsyncWorkerMixin, Sampler, SamplerEvent, SampleState,
@@ -1406,15 +1407,14 @@ class PyExecutor:
         self._finish_inforward_snapshots = (
             self._is_kv_manager_v2
             and self.kv_cache_manager.inforward_snapshot_rows > 0)
-        # A request's unique tokens are read only by block reuse, V1 managers
-        # and a transceiver that keys transfers on them; otherwise none are built.
-        self.track_unique_tokens = any(
-            not isinstance(manager, KVCacheManagerV2)
-            or manager.enable_block_reuse
-            for manager in (self.kv_cache_manager, self.draft_kv_cache_manager)
-            if manager is not None) or (
-                self.kv_cache_transceiver is not None
-                and self.kv_cache_transceiver.reads_unique_tokens)
+        cross_kv_cache_manager = self.resource_manager.resource_managers.get(
+            ResourceManagerType.CROSS_KV_CACHE_MANAGER)
+        self.track_unique_tokens = self._should_track_unique_tokens(
+            self.kv_cache_manager,
+            self.draft_kv_cache_manager,
+            cross_kv_cache_manager,
+            self.kv_cache_transceiver,
+        )
         self.enable_joint_kv_cache_reuse = (
             self._is_kv_manager_v2
             and self.kv_cache_manager.enable_joint_kv_cache_reuse)
@@ -14852,6 +14852,28 @@ class PyExecutor:
                     or now >= deadline):
                 return
             self._intake_window.wait(deadline - now)
+
+    @staticmethod
+    def _should_track_unique_tokens(
+        kv_cache_manager: Optional[BaseResourceManager],
+        draft_kv_cache_manager: Optional[BaseResourceManager],
+        cross_kv_cache_manager: Optional[BaseResourceManager],
+        kv_cache_transceiver: Optional[KvCacheTransceiver],
+    ) -> bool:
+        """Whether admitted requests must build C++ UniqueToken vectors.
+
+        KVCacheManagerV2 keys block reuse on raw prompt token views rather than
+        LlmRequest unique tokens (and cross-attention encoder unique tokens are
+        populated independently of ``mTrackUniqueTokens``). Tracking remains
+        enabled whenever any V1 KV cache manager or a transceiver that reads
+        unique tokens is active.
+        """
+        if any(not isinstance(manager, KVCacheManagerV2)
+               for manager in (kv_cache_manager, draft_kv_cache_manager,
+                               cross_kv_cache_manager) if manager is not None):
+            return True
+        return (kv_cache_transceiver is not None
+                and kv_cache_transceiver.reads_unique_tokens)
 
     @nvtx_range("_handle_first_token_response")
     def _handle_first_token_response(self,
