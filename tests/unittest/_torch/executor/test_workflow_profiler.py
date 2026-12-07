@@ -656,6 +656,7 @@ def test_graph_metadata_accepts_additive_call_keywords(
         is_warmup_only=False,
         WARMUP_STEPS=1,
         max_beam_width=1,
+        feature_mode=True,
         graph_variants=(),
         _get_num_tokens_for_key=lambda key: 12,
     )

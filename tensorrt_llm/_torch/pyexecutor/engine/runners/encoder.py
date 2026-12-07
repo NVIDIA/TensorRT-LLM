@@ -120,7 +120,6 @@ class EncoderConfig(RunnerConfig):
         seq_lens = list(graph_config.seq_lens or []) if graph_config is not None else []
         enable_padding = graph_config.enable_padding if graph_config is not None else False
         requested_layouts = graph_config.multi_item_seq_lens if graph_config else None
-        extra_model_inputs = graph_config.extra_model_inputs if graph_config else []
         multi_item_layouts = tuple(dict.fromkeys(map(tuple, requested_layouts or ())))
 
         unwrapped_model = getattr(model, "_orig_mod", model)
@@ -263,7 +262,9 @@ class EncoderConfig(RunnerConfig):
             feature_shape=feature_shape,
             feature_dtype=feature_dtype,
             fixed_seq_len=fixed_seq_len,
-            extra_model_inputs=list(extra_model_inputs),
+            extra_model_inputs=(
+                list(graph_config.extra_model_inputs) if graph_config is not None else []
+            ),
             multi_item_seq_lens=multi_item_layouts,
         )
 

@@ -1729,7 +1729,7 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             raise ValueError(
                 "\"multi_item_part_lens\" needs to be provided for all requests."
             )
-        if any(len(part_lens) < 2 for part_lens in multi_item_part_lens):
+        if any([len(part_lens) < 2 for part_lens in multi_item_part_lens]):
             raise ValueError(
                 "\"multi_item_part_lens\" must have at least two elements")
 
