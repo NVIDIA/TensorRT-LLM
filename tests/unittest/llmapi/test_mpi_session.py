@@ -1391,3 +1391,60 @@ def test_stop_cli_exit_code_reports_the_ack(monkeypatch, acknowledged,
                         lambda: acknowledged)
     result = CliRunner().invoke(mgmn_leader_node.main, ["--action", "stop"])
     assert result.exit_code == exit_code
+
+
+@pytest.mark.cpu_only
+def test_mpi_session_destructors_survive_cleared_module_globals(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Destructors must not raise when module globals are cleared at shutdown."""
+    from tensorrt_llm.llmapi import mpi_session
+    from tensorrt_llm.llmapi.mpi_session import MpiCommSession
+
+    pool_session = MpiPoolSession.__new__(MpiPoolSession)
+    pool_mock = Mock()
+    pool_session.mpi_pool = pool_mock
+    pool_session.n_workers = 1
+    pool_session._wait_shutdown = True
+    pool_session._worker_identities = ((os.getpid(), 0), )
+
+    comm_session = MpiCommSession.__new__(MpiCommSession)
+    comm_pool_mock = Mock()
+    dispatcher_mock = Mock()
+    comm_session.mpi_pool = comm_pool_mock
+    comm_session.owns_mpi_pool = True
+    comm_session.n_workers = 2
+    comm_session._rank0_dispatcher = dispatcher_mock
+    comm_session._rank0_futures = set()
+
+    failing_pool_session = MpiPoolSession.__new__(MpiPoolSession)
+    failing_pool = Mock()
+    failing_pool.shutdown.side_effect = AttributeError(
+        "'NoneType' object has no attribute 'shutdown'")
+    failing_pool_session.mpi_pool = failing_pool
+    failing_pool_session.n_workers = 1
+    failing_pool_session._wait_shutdown = False
+
+    remote_client = object.__new__(RemoteMpiCommSessionClient)
+
+    monkeypatch.setattr(mpi_session, "sys", None)
+    monkeypatch.setattr(mpi_session, "logger", None)
+    monkeypatch.setattr(mpi_session, "logger_debug", None)
+    monkeypatch.setattr(mpi_session, "futures_wait", None)
+    monkeypatch.setattr(mpi_session, "time", None)
+
+    pool_session.__del__()
+    pool_mock.shutdown.assert_called_once_with(wait=False)
+    assert pool_session.mpi_pool is None
+
+    comm_session.__del__()
+    comm_pool_mock.shutdown.assert_called_once_with(wait=False)
+    dispatcher_mock.executor.shutdown.assert_called_once_with(wait=False)
+    assert comm_session.mpi_pool is None
+    assert comm_session._rank0_dispatcher is None
+
+    failing_pool_session.__del__()
+    failing_pool.shutdown.assert_called_once_with(wait=False)
+    # Prevent real teardown during GC after monkeypatch restores module globals.
+    failing_pool_session.mpi_pool = None
+
+    remote_client.shutdown()

@@ -320,7 +320,7 @@ class MpiSession(abc.ABC):
             logger.critical("MpiSession MPI_Abort returned")
 
     def shutdown_abort(self, grace: float = 60, reason=None):
-        if sys.is_finalizing():
+        if sys is None or sys.is_finalizing():
             # cannot start thread at interpreter shutdown
             # simply don't wait to avoid hang
             return self.shutdown(wait=False)
@@ -584,14 +584,17 @@ class MpiPoolSession(MpiSession):
             # A dead pool can never be joined; never block on it, no matter
             # what the caller asked for.
             wait = False
-        if self.mpi_pool is not None:
-            logger.info(
-                f"MpiPoolSession.shutdown: joining {self.n_workers} worker(s) "
-                f"(wait={wait})")
+        if getattr(self, 'mpi_pool', None) is not None:
+            if logger is not None:
+                logger.info(
+                    f"MpiPoolSession.shutdown: joining {self.n_workers} worker(s) "
+                    f"(wait={wait})")
             self.mpi_pool.shutdown(wait=wait)
-            logger.info("MpiPoolSession.shutdown: done")
+            if logger is not None:
+                logger.info("MpiPoolSession.shutdown: done")
             self.mpi_pool = None
-            if self._wait_shutdown:
+            is_finalizing = sys is None or sys.is_finalizing()
+            if getattr(self, '_wait_shutdown', False) and not is_finalizing:
                 self._wait_workers_exit()
 
     def _collect_worker_identities(self) -> Tuple:
@@ -739,6 +742,12 @@ class MpiPoolSession(MpiSession):
                                         mpi_info=self._mpi_info)
 
     def __del__(self):
+        if sys is None or sys.is_finalizing():
+            try:
+                self.shutdown_abort()
+            except Exception:
+                pass
+            return
         self.shutdown_abort()
 
     def __reduce__(self):
@@ -826,17 +835,20 @@ class MpiCommSession(MpiSession):
     def shutdown(self, wait=True):
         # Only shutdown the mpi_pool if this instance created it
         # For shared global mpi_pool, we don't shut it down
-        if self.mpi_pool is not None and self.owns_mpi_pool:
-            logger.info(
-                f"MpiCommSession.shutdown: joining {self.n_workers - 1} worker(s) "
-                f"(wait={wait})")
+        if getattr(self, 'mpi_pool', None) is not None and getattr(
+                self, 'owns_mpi_pool', False):
+            if logger is not None:
+                logger.info(
+                    f"MpiCommSession.shutdown: joining {self.n_workers - 1} worker(s) "
+                    f"(wait={wait})")
             self.mpi_pool.shutdown(wait=wait)
-            logger.info("MpiCommSession.shutdown: mpi_pool done")
+            if logger is not None:
+                logger.info("MpiCommSession.shutdown: mpi_pool done")
         self.mpi_pool = None
-        if self._rank0_dispatcher is not None:
-            if self.owns_mpi_pool:
+        if getattr(self, '_rank0_dispatcher', None) is not None:
+            if getattr(self, 'owns_mpi_pool', False):
                 self._rank0_dispatcher.executor.shutdown(wait=wait)
-            elif wait:
+            elif wait and futures_wait is not None:
                 futures_wait(list(self._rank0_futures))
             self._rank0_dispatcher = None
 
@@ -880,6 +892,12 @@ class MpiCommSession(MpiSession):
             self.owns_mpi_pool = True
 
     def __del__(self):
+        if sys is None or sys.is_finalizing():
+            try:
+                self.shutdown_abort()
+            except Exception:
+                pass
+            return
         self.shutdown_abort()
 
     def __reduce__(self):
@@ -1056,9 +1074,10 @@ class RemoteMpiCommSessionClient(MpiSession):
         # The RemoteMpiCommSessionClient is a global singleton that's reused across multiple
         # LLM instances. Marking it as shutdown would prevent subsequent LLM instances from
         # using it. The connection stays open for the entire lifetime of the mgmn setup.
-        logger_debug(
-            "RemoteMpiCommSessionClient.shutdown() called (no-op for singleton)\n",
-            "grey")
+        if logger_debug is not None:
+            logger_debug(
+                "RemoteMpiCommSessionClient.shutdown() called (no-op for singleton)\n",
+                "grey")
 
     def shutdown_abort(self, grace: float = 60, reason=None):
         self.shutdown()
