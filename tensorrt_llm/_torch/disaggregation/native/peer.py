@@ -24,7 +24,11 @@ from tensorrt_llm._torch.disaggregation.base.region import RegionMapperBase
 from tensorrt_llm._torch.disaggregation.native.auxiliary import AuxTransferLayout
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import AttentionPolicy
 from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import MambaPolicy
-from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo, validate_protocol_version
+from tensorrt_llm._torch.disaggregation.native.rank_info import (
+    RankInfo,
+    validate_protocol_version,
+    validate_rank_info_layout,
+)
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
 from tensorrt_llm._torch.disaggregation.resource.page import CacheKind, MapperKind, PoolView
 from tensorrt_llm._torch.disaggregation.resource.utils import (
@@ -90,24 +94,21 @@ class PeerRegistrar:
 
     def register(self, peer_name: str, peer_rank: int, peer_ri: RankInfo):
         assert self._self_ext_cache is not None
+        # The overlap, computed below and by readiness polls and sends on the
+        # executor thread, indexes and divides by these fields.
+        validate_rank_info_layout(peer_ri)
         if not self._check_peer_compatible(peer_ri):
             raise ValueError(
                 f"PeerRegistrar.register: peer {peer_name} (rank={peer_rank}) is incompatible with local rank."
             )
-        key = self._unique_key(peer_name, peer_rank)
-        self._peer_ri_cache[key] = peer_ri
-        self._aux_transfer_layout_cache.pop(key, None)
-        peer_ri = self.get_peer_rank_info(peer_name, peer_rank)
         extractor = KVRegionExtractorV1(peer_ri.page_table)
-        self._peer_ext_cache[key] = extractor
+        mapping = self.get_pool_mapping(peer_ri, use_cache=False)
 
         policy = self._get_policy(CacheKind.PAGED)
         self_page_table = self._self_ext_cache.page_table
         nhd_fragments_per_token = 0
         nhd_heads: set[tuple[int, int]] = set()
-        for (layer_group_id, pool_idx), (peer_lg, peer_pi) in self.get_pool_mapping(
-            peer_ri
-        ).items():
+        for (layer_group_id, pool_idx), (peer_lg, peer_pi) in mapping.items():
             self_pv = self_page_table.layer_groups[layer_group_id].pool_views[pool_idx]
             if self_pv.mapper_kind != MapperKind.NHD:
                 continue
@@ -131,6 +132,21 @@ class PeerRegistrar:
                 key=f"native-nhd-head-mismatch-{heads_key}-{nhd_fragments_per_token}",
             )
 
+        # Readiness polls and sends on the executor thread use this peer's
+        # overlap. Computing it here rejects a peer whose metadata breaks it.
+        overlap = self.compute_peer_overlap(peer_ri, peer_ri.dp_rank, mapping)
+
+        # Only a peer that passed every check above replaces the registration;
+        # a rejected one leaves it and its derived caches in place.
+        self.unregister(peer_name, peer_rank)
+        key = self._unique_key(peer_name, peer_rank)
+        self._peer_ri_cache[key] = peer_ri
+        self._peer_ext_cache[key] = extractor
+        self._lg_pool_mapping_cache[key] = mapping
+        self._overlap_cache[(peer_ri.instance_name, peer_ri.instance_rank, peer_ri.dp_rank)] = (
+            overlap
+        )
+
     def peer_extractor(self, peer_name: str, peer_rank: int) -> KVRegionExtractorV1:
         return self._peer_ext_cache[self._unique_key(peer_name, peer_rank)]
 
@@ -152,6 +168,9 @@ class PeerRegistrar:
             del self._kv_map_cache[k]
         if key in self._lg_pool_mapping_cache:
             del self._lg_pool_mapping_cache[key]
+        overlap_keys = [k for k in self._overlap_cache if k[0] == peer_name and k[1] == peer_rank]
+        for k in overlap_keys:
+            del self._overlap_cache[k]
 
     def get_peer_rank_info(self, peer_name: str, peer_rank: int):
         return self._peer_ri_cache[self._unique_key(peer_name, peer_rank)]
@@ -276,12 +295,15 @@ class PeerRegistrar:
 
         return True
 
-    def validate_view_head_geometry(self, peer_ri: RankInfo) -> None:
-        """Require matching per-view head geometry before registering the peer."""
+    def validate_view_head_geometry(
+        self, peer_ri: RankInfo, *, use_cache: bool = False
+    ) -> Dict[LGPoolKey, LGPoolKey]:
+        """Return the pool mapping after validating the matched views' head geometry."""
         self_page_table = self._self_ext_cache.page_table
         peer_page_table = peer_ri.page_table
         policy = self._get_policy(CacheKind.PAGED)
-        for (self_lg, self_pi), (peer_lg, peer_pi) in self.get_pool_mapping(peer_ri).items():
+        mapping = self.get_pool_mapping(peer_ri, use_cache=use_cache)
+        for (self_lg, self_pi), (peer_lg, peer_pi) in mapping.items():
             layer_group = self_page_table.layer_groups[self_lg]
             self_pv = layer_group.pool_views[self_pi]
             if layer_group.kind != CacheKind.PAGED or self_pv.mapper_kind == MapperKind.REPLICATED:
@@ -308,8 +330,11 @@ class PeerRegistrar:
                     f"{sorted(self_pv.pool_role)} (local={bytes_per_head[0]}, "
                     f"peer={bytes_per_head[1]})"
                 )
+        return mapping
 
-    def get_pool_mapping(self, peer_ri: RankInfo) -> Dict[LGPoolKey, LGPoolKey]:
+    def get_pool_mapping(
+        self, peer_ri: RankInfo, *, use_cache: bool = True
+    ) -> Dict[LGPoolKey, LGPoolKey]:
         """Get mapping from (self_lg_idx, self_pool_idx) -> (peer_lg_idx, peer_pool_idx).
 
         Two-step matching:
@@ -330,7 +355,7 @@ class PeerRegistrar:
         per peer rank). Step 1 raises if this invariant is ever violated.
         """
         key = self._unique_key(peer_ri.instance_name, peer_ri.instance_rank)
-        if key in self._lg_pool_mapping_cache:
+        if use_cache and key in self._lg_pool_mapping_cache:
             return self._lg_pool_mapping_cache[key]
 
         mapping: Dict[LGPoolKey, LGPoolKey] = {}
@@ -338,10 +363,12 @@ class PeerRegistrar:
         peer_pt = peer_ri.page_table
 
         if self_pt is None or peer_pt is None:
-            self._lg_pool_mapping_cache[key] = mapping
+            if use_cache:
+                self._lg_pool_mapping_cache[key] = mapping
             return mapping
         if not self_pt.layer_groups or not peer_pt.layer_groups:
-            self._lg_pool_mapping_cache[key] = mapping
+            if use_cache:
+                self._lg_pool_mapping_cache[key] = mapping
             return mapping
 
         # Build kind-specific peer layer-to-group mappings lazily. In hybrid
@@ -471,7 +498,8 @@ class PeerRegistrar:
                     )
                 mapping[(self_lg_idx, self_pi)] = (peer_lg_idx, matched_peer_pi)
 
-        self._lg_pool_mapping_cache[key] = mapping
+        if use_cache:
+            self._lg_pool_mapping_cache[key] = mapping
         return mapping
 
     def _get_policy(self, kind: CacheKind) -> Union[AttentionPolicy, MambaPolicy]:
@@ -646,7 +674,20 @@ class PeerRegistrar:
         key = (peer_ri.instance_name, peer_ri.instance_rank, peer_dp_rank)
         if key in self._overlap_cache:
             return self._overlap_cache[key]
+        targets = self.compute_peer_overlap(peer_ri, peer_dp_rank)
+        self._overlap_cache[key] = targets
+        return targets
 
+    def compute_peer_overlap(
+        self,
+        peer_ri: RankInfo,
+        peer_dp_rank: int,
+        pool_mapping: Optional[Dict[LGPoolKey, LGPoolKey]] = None,
+    ) -> PeerOverlap:
+        """Compute the peer ranks that overlap this rank, without caching them.
+
+        Validation uses this, so a peer it rejects leaves nothing cached.
+        """
         # compute pp overlap and target layers
         self_start_layer = sum(self._ri.layer_num_per_pp[: self._ri.pp_rank])
         self_end_layer = self_start_layer + self._ri.layer_num_per_pp[self._ri.pp_rank]
@@ -661,9 +702,7 @@ class PeerRegistrar:
             pre += peer_ri.layer_num_per_pp[p]
 
         if tgt_pp_ranks == []:
-            targets = PeerOverlap()
-            self._overlap_cache[key] = targets
-            return targets
+            return PeerOverlap()
 
         peer_start_pp = tgt_pp_ranks[0]
         overlap_pp_size = len(tgt_pp_ranks)
@@ -692,9 +731,11 @@ class PeerRegistrar:
                     ranks.append(pp * peer_ri.tp_size * peer_ri.cp_size + tp * peer_ri.cp_size + cp)
 
         dup_head, peer_dup_head = self._get_policy(CacheKind.PAGED).duplicate_head_factors(peer_ri)
-        view_dup_factors = self._view_duplicate_head_factors(peer_ri, (dup_head, peer_dup_head))
+        view_dup_factors = self._view_duplicate_head_factors(
+            peer_ri, (dup_head, peer_dup_head), pool_mapping
+        )
 
-        targets = PeerOverlap(
+        return PeerOverlap(
             overlap_pp_size=overlap_pp_size,
             overlap_tp_size=overlap_tp_size,
             overlap_cp_size=overlap_cp_size,
@@ -703,11 +744,12 @@ class PeerRegistrar:
             ranks=ranks,
             view_duplicate_head_factors=view_dup_factors,
         )
-        self._overlap_cache[key] = targets
-        return targets
 
     def _view_duplicate_head_factors(
-        self, peer_ri: RankInfo, rank_wide: Tuple[int, int]
+        self,
+        peer_ri: RankInfo,
+        rank_wide: Tuple[int, int],
+        pool_mapping: Optional[Dict[LGPoolKey, LGPoolKey]] = None,
     ) -> Dict[LGPoolKey, Tuple[int, int]]:
         """Head duplication factors of the matched view pairs that differ from ``rank_wide``.
 
@@ -718,8 +760,10 @@ class PeerRegistrar:
         policy = self._get_policy(CacheKind.PAGED)
         self_page_table = self._self_ext_cache.page_table
         peer_page_table = peer_ri.page_table
+        if pool_mapping is None:
+            pool_mapping = self.get_pool_mapping(peer_ri)
         factors: Dict[LGPoolKey, Tuple[int, int]] = {}
-        for (self_lg, self_pi), (peer_lg, peer_pi) in self.get_pool_mapping(peer_ri).items():
+        for (self_lg, self_pi), (peer_lg, peer_pi) in pool_mapping.items():
             layer_group = self_page_table.layer_groups[self_lg]
             self_pv = layer_group.pool_views[self_pi]
             if layer_group.kind != CacheKind.PAGED or self_pv.mapper_kind == MapperKind.REPLICATED:

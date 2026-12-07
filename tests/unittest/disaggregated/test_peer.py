@@ -864,7 +864,9 @@ def test_peer_registrar_unregister():
         page_table=make_page_table(),
     )
     reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
+    assert reg._overlap_cache
     reg.unregister(peer_ri.instance_name, peer_ri.instance_rank)
+    assert not reg._overlap_cache
     with pytest.raises(KeyError):
         reg.get_peer_rank_info("peer", 1)
 

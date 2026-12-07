@@ -27,9 +27,50 @@ from tensorrt_llm._torch.disaggregation.native.rank_info import (
     _LEGACY_PROTOCOL_VERSION,
     NATIVE_TRANSFER_PROTOCOL_VERSION,
     RankInfo,
+    validate_rank_info_layout,
 )
 
 pytestmark = pytest.mark.cpu_only
+
+
+def _rank_info(**overrides: object) -> RankInfo:
+    fields = dict(
+        instance_name="gen_0",
+        instance_rank=0,
+        tp_size=2,
+        tp_rank=0,
+        pp_size=1,
+        pp_rank=0,
+        layer_num_per_pp=[32],
+        sender_endpoints=[],
+        self_endpoint="",
+        transfer_engine_info=b"",
+    )
+    fields.update(overrides)
+    return RankInfo(**fields)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"pp_size": 2, "pp_rank": 2, "layer_num_per_pp": [1, 1]}, "pp_rank=2 is outside"),
+        ({"tp_size": 4096, "cp_size": 2}, "at most 4096"),
+        ({"dp_size": 3}, "does not divide"),
+        ({"pp_size": 2}, "layer_num_per_pp"),
+        ({"transfer_engine_info": "x"}, "transfer_engine_info"),
+    ],
+    ids=[
+        "rank-outside-size",
+        "too-many-ranks",
+        "dp-not-divide",
+        "layers-per-pp",
+        "str-agent-descriptor",
+    ],
+)
+def test_rank_info_layout_rejects_contradicting_fields(overrides: dict, message: str) -> None:
+    """The peer overlap indexes and divides by these fields."""
+    with pytest.raises(ValueError, match=message):
+        validate_rank_info_layout(_rank_info(**overrides))
 
 
 def test_rank_info_construction():
@@ -291,19 +332,43 @@ def test_from_kv_cache_manager_reports_unified_draft_layers(
     ) == (expected, info.draft_kv_dtype, reshards)
 
 
+_MISSING = object()
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        (b"\xc1", "Invalid RankInfo metadata"),
+        (msgpack.packb([1, 2]), "must contain a mapping"),
+        ({"pp_size": True}, "pp_size must be an integer"),
+        ({"cp_size": 0}, "cp_size must be at least 1"),
+        ({"protocol_version": "4"}, "protocol_version must be an integer"),
+        ({"tp_size": _MISSING}, r"Invalid RankInfo metadata \(TypeError: .*tp_size"),
+    ],
+    ids=[
+        "undecodable",
+        "not-a-mapping",
+        "bool-size",
+        "zero-size",
+        "string-version",
+        "missing-size",
+    ],
+)
+def test_rank_info_from_bytes_rejects_malformed_payloads(payload, message: str) -> None:
+    """Peer fields that later code cannot use are rejected while decoding.
+
+    The peer overlap divides by the parallel sizes, and a bool would pass an
+    isinstance check. A decode error names its cause.
+    """
+    if not isinstance(payload, bytes):
+        merged = {**msgpack.unpackb(_rank_info().to_bytes(), strict_map_key=False), **payload}
+        payload = msgpack.packb({k: v for k, v in merged.items() if v is not _MISSING})
+    with pytest.raises(ValueError, match=message):
+        RankInfo.from_bytes(payload)
+
+
 def test_rank_info_from_bytes_defaults_missing_draft_layer_count() -> None:
-    ri = RankInfo(
-        instance_name="gen_0",
-        instance_rank=0,
-        tp_size=1,
-        tp_rank=0,
-        pp_size=1,
-        pp_rank=0,
-        layer_num_per_pp=[32],
-        sender_endpoints=[],
-        self_endpoint="",
-        transfer_engine_info=b"",
-    )
+    ri = _rank_info(tp_size=1)
     payload = msgpack.unpackb(ri.to_bytes(), strict_map_key=False)
     del payload["num_draft_layers"]
 

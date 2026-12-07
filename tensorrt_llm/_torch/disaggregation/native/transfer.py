@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List, Opti
 import msgpack
 import numpy as np
 import torch
+import zmq
 
 try:
     from cuda.bindings import runtime as cudart
@@ -93,7 +94,11 @@ from tensorrt_llm._torch.disaggregation.native.ownership import (
 )
 from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
 from tensorrt_llm._torch.disaggregation.native.perf_logger import PerfTimer, perf_log_manager
-from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo, validate_protocol_version
+from tensorrt_llm._torch.disaggregation.native.rank_info import (
+    RankInfo,
+    validate_protocol_version,
+    validate_rank_info_layout,
+)
 from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
 from tensorrt_llm._torch.disaggregation.nixl.agent import NixlTransferAgent
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
@@ -3458,8 +3463,18 @@ class Sender(SenderBase):
 
     def _save_peer_req_info(self, peer_transfer_req_info: RecvReqInfo):
         req_info = peer_transfer_req_info
+        # Readiness polls on the executor thread look the peer up, so a request
+        # from a peer this rank has not registered is not kept.
+        try:
+            peer_ri = self._registrar.get_peer_rank_info(
+                req_info.instance_name, req_info.instance_rank
+            )
+        except KeyError as error:
+            raise ValueError(
+                f"REQUEST_DATA for request {req_info.unique_rid} comes from generation server "
+                f"{req_info.instance_name} rank {req_info.instance_rank}, which is not registered"
+            ) from error
         self._add_req_info(req_info.unique_rid, req_info.instance_rank, req_info)
-        peer_ri = self._registrar.get_peer_rank_info(req_info.instance_name, req_info.instance_rank)
         expected_transfers = len(self._registrar.get_peer_overlap(peer_ri, peer_ri.dp_rank).ranks)
         if self._is_req_ready(req_info.unique_rid, expected_transfers):
             session = self._get_session(req_info.unique_rid)
@@ -4637,6 +4652,13 @@ class Receiver(ReceiverBase):
                 "both ctx_request_id and disagg_request_id are None for task "
                 f"unique_rid={task._unique_rid}"
             )
+        # The ids come from the request and travel in 64-bit wire fields.
+        for name, request_id in (
+            ("context request id", sender_req_id),
+            ("disagg_request_id", task._unique_rid),
+        ):
+            if type(request_id) is not int or not -(2**63) <= request_id < 2**63:
+                raise ValueError(f"{name} is not a 64-bit integer")
         # Receiver's cached prefix is implicit in block_ids size; sender derives dst_start.
         return RecvReqInfo(
             sender_req_id=sender_req_id,
@@ -4659,7 +4681,6 @@ class Receiver(ReceiverBase):
         logger.debug(
             f"Receiver.dispatch_task: unique_rid={task._unique_rid}, ctx_dp_rank={params.ctx_dp_rank}"
         )
-        receiver_req = self._build_recv_req_info(task)
         sender_dp_rank = params.ctx_dp_rank
         protected_context_first = (
             task._enforce_physical_ownership
@@ -4667,24 +4688,36 @@ class Receiver(ReceiverBase):
             and params.schedule_style == DisaggScheduleStyle.CONTEXT_FIRST
         )
         try:
+            receiver_req = self._build_recv_req_info(task)
             if protected_context_first:
                 info_endpoint = self._extract_info_endpoint(params)
                 cached_error = self._context_first_incompatible_peers.get(info_endpoint)
                 if cached_error is not None:
                     raise PeerIncompatibleError(cached_error)
             peer_infos: RankInfo = self._get_sender_info(params)
+            if sender_dp_rank is not None and (
+                type(sender_dp_rank) is not int or not 0 <= sender_dp_rank < peer_infos.dp_size
+            ):
+                raise ValueError(
+                    f"ctx_dp_rank {sender_dp_rank!r} is not a DP rank of the context server "
+                    f"(dp_size={peer_infos.dp_size})"
+                )
             if protected_context_first:
                 try:
                     validate_context_first_peer(self._registrar.self_rank_info, peer_infos)
                 except ValueError as error:
                     message = (
                         f"context peer at '{info_endpoint}' cannot provide requested KV "
-                        f"lifecycle enforcement: {error}; restart this generation worker "
-                        "to re-validate after correcting the peer configuration"
+                        f"lifecycle enforcement: {str(error)[:1024]}; restart this generation "
+                        "worker to re-validate after correcting the peer configuration"
                     )
+                    if len(self._context_first_incompatible_peers) >= 1024:
+                        self._context_first_incompatible_peers.pop(
+                            next(iter(self._context_first_incompatible_peers))
+                        )
                     self._context_first_incompatible_peers[info_endpoint] = message
                     raise PeerIncompatibleError(message) from error
-        except (PeerIncompatibleError, RankInfoAuthenticationError) as e:
+        except (ValueError, RankInfoAuthenticationError, zmq.ZMQError) as e:
             # Fail only this request via the normal transfer-error path
             # (task ERROR -> session ERROR -> WaitResult.FAILED ->
             # DISAGG_TRANS_ERROR), so one incompatible context peer does not
@@ -4863,6 +4896,8 @@ class Receiver(ReceiverBase):
             ep = ep[0] if ep else None
         if ep is None:
             raise ValueError("ctx_info_endpoint is required")
+        if not isinstance(ep, str) or not ep:
+            raise ValueError("ctx_info_endpoint must be a non-empty string")
         return ep  # str (backward compat)
 
     def _live_recovery_sender(self) -> Optional[Sender]:
@@ -4957,8 +4992,11 @@ class Receiver(ReceiverBase):
             # fail, and cached so later requests fail fast.
             try:
                 # from_bytes rejects a peer on another protocol version.
+                if len(message) != 1 or not isinstance(message[0], bytes):
+                    raise ValueError("Invalid RankInfo reply")
                 sender_info = RankInfo.from_bytes(message[0])
                 validate_protocol_version(sender_info)
+                validate_rank_info_layout(sender_info)
                 self._registrar.validate_bounded_replay_compatible(sender_info)
                 MambaPolicy.validate_peer_compatible(
                     self._registrar.self_rank_info,
@@ -4971,15 +5009,48 @@ class Receiver(ReceiverBase):
                     sender_info.page_table,
                 )
                 self._registrar.validate_draft_layers_compatible(sender_info)
-                self._registrar.validate_view_head_geometry(sender_info)
-            except ValueError as e:
+                pool_mapping = self._registrar.validate_view_head_geometry(sender_info)
+                # dispatch_task computes the overlap with each DP group of the
+                # peer and looks up the sender endpoints of the overlapping
+                # ranks; reject a peer whose metadata breaks either lookup.
+                endpoints = sender_info.sender_endpoints
+                num_ranks = sender_info.tp_size * sender_info.pp_size * sender_info.cp_size
+                if (
+                    not isinstance(endpoints, (list, tuple))
+                    or len(endpoints) != num_ranks
+                    or not all(isinstance(endpoint, str) and endpoint for endpoint in endpoints)
+                    or len(set(endpoints)) != num_ranks
+                ):
+                    raise ValueError(
+                        "RankInfo must list one distinct non-empty sender endpoint for "
+                        f"each of its {num_ranks} ranks"
+                    )
+                for dp_rank in range(sender_info.dp_size):
+                    ranks = self._registrar.compute_peer_overlap(
+                        sender_info, dp_rank, pool_mapping
+                    ).ranks
+                    if not all(0 <= rank < num_ranks for rank in ranks):
+                        raise ValueError(
+                            f"RankInfo overlap for DP rank {dp_rank} names ranks outside "
+                            f"its {num_ranks} ranks"
+                        )
+            except (
+                ValueError,
+                TypeError,
+                KeyError,
+                IndexError,
+                AttributeError,
+                ArithmeticError,
+            ) as e:
                 msg = (
-                    f"context peer at '{info_endpoint}' is incompatible: {e} "
+                    f"context peer at '{info_endpoint}' is incompatible: {str(e)[:1024]} "
                     "(cached: all further requests to this context peer fail "
                     "fast; restart this generation worker to re-validate, "
                     "e.g. after redeploying a compatible server on the same "
                     "endpoint)"
                 )
+                if len(self._incompatible_peers) >= 1024:
+                    self._incompatible_peers.pop(next(iter(self._incompatible_peers)))
                 self._incompatible_peers[info_endpoint] = msg
                 raise PeerIncompatibleError(msg) from e
 
@@ -4989,9 +5060,21 @@ class Receiver(ReceiverBase):
                 with self._sessions_lock:
                     generation = self._local_agent_generation()
                     registration = self._registrar.self_rank_info.to_bytes()
-                for endpoint in sender_info.sender_endpoints:
-                    dealer = self._get_or_connect_dealer(endpoint)
-                    dealer.send([MessageType.REGISTER_RANK_INFO, registration])
+                connected = []
+                try:
+                    for endpoint in sender_info.sender_endpoints:
+                        if endpoint not in self._dealers:
+                            connected.append(endpoint)
+                        dealer = self._get_or_connect_dealer(endpoint)
+                        dealer.send([MessageType.REGISTER_RANK_INFO, registration])
+                except zmq.ZMQError:
+                    # Keep no sockets open for a peer that is not accepted; the
+                    # error fails only this request without blacklisting the peer.
+                    for endpoint in connected:
+                        dealer = self._dealers.pop(endpoint, None)
+                        if dealer is not None:
+                            dealer.stop()
+                    raise
                 with self._sessions_lock:
                     if self._local_agent_generation() == generation:
                         self._sender_ep_instance_map[info_endpoint] = sender_info
