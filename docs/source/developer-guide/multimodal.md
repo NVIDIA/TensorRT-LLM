@@ -116,6 +116,17 @@ runs alone.
 
 ## Processor Hooks
 
+`BaseMultimodalInputProcessor.get_cache_fingerprint()` snapshots the checkpoint
+configuration and fixed preprocessing settings on first use. Override it when
+additional processor settings affect the encoded output. Use
+`get_cache_geometry_keys(modality)` to select output geometry fields that
+contain one entry per item. The default reads `image_sizes`, the modality's
+`*_grid_thw`, and `video_size`.
+
+`BaseMultimodalInputProcessor.find_mm_item_positions` maps the media items to
+their token runs in the expanded prompt. It returns `None` when the available
+markers and output lengths cannot identify every item.
+
 Processors implement
 `get_mm_item_metadata(prompt_token_ids, multimodal_data, mm_item_order=None)` and
 return `MultimodalItemMetadata`. Generic preparation supplies prompt order and
@@ -147,7 +158,7 @@ stores the same record in the `multimodal_data` that
 `MULTIMODAL_ENCODER_ITEM_METADATA_KEY`, with the number of attached embeddings
 per item in `output_embedding_lengths`. The wrapper keys each item by the content
 of its embeddings, any accompanying metadata (such as Qwen-VL's `image_grid_thw`,
-which sets the item's positions), and its `multi_modal_uuids` entry when one
+which sets the item's positions), its processing settings, and its `multi_modal_uuids` entry when one
 is given, so KV-cache reuse matches only identical embeddings. Attached
 requests fail for a processor that returns no record. Llama 4 is an exception
 for reuse because its forward keeps cached embeddings. A request
