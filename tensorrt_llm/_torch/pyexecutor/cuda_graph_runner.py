@@ -2735,8 +2735,11 @@ class EncoderCUDAGraphRunner:
     (padded_batch_size, padded_total_tokens, max_seq_len_bucket) for dynamic
     encoder-decoder batches when padding is enabled.
 
-    Multi-item FlashInfer graphs have fixed request offsets and own a separate
-    plan and metadata per ordered layout.
+    Restricted to `TrtllmAttentionMetadata`: FlashInfer's per-batch planner
+    state is not compatible with CUDA graph capture/replay.
+
+    Fixed-layout multi-item FlashInfer graphs are an exception. Each ordered
+    layout retains its own plan and metadata.
     """
 
     WARMUP_STEPS = 1

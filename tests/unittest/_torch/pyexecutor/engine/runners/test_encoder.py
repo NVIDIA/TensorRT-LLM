@@ -282,7 +282,9 @@ def test_encoder_decoder_attention_metadata_omits_decoder_cache_indirection() ->
 
 
 def test_multi_item_batch_bypasses_regular_encoder_graph() -> None:
-    """A cached regular encoder graph would drop the multi-item attention mask."""
+    """`maybe_get_cuda_graph` hands back a captured graph before it rejects multi-item
+    scoring, and its rejection sits behind `_capture_allowed`, so the runner must refuse
+    the batch itself or the replay would silently drop `multi_item_part_lens`."""
     runner = object.__new__(EncoderRunner)
 
     @contextmanager
@@ -401,7 +403,10 @@ def test_encoder_runner_rejects_undeclared_tensor_input_when_graph_is_usable() -
 def test_multi_item_batch_skips_extra_input_validation(
     key: encoder_module.MultiItemEncoderKey | None,
 ) -> None:
-    """A multi-item batch with an undeclared tensor input stays eager."""
+    """A multi-item batch always runs eagerly, so undeclared tensor inputs pass through.
+
+    This applies to the undeclared-input case exercised here.
+    """
     runner = _graph_enabled_runner()
     runner._encoder_cuda_graph_runner.multi_item_graph_metadata = Mock(
         return_value=(Mock() if key is not None else None, key)

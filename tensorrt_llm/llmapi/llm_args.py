@@ -495,11 +495,10 @@ class EncodeExtraInputSpec(StrictBaseModel):
 class EncodeCudaGraphConfig(BaseCudaGraphConfig):
     """CUDA graph configuration for encode-only requests (``LLM.encode()``).
 
-    Ordinary token encoders capture feasible combinations of ``batch_sizes``,
-    ``num_tokens`` and ``seq_lens``. For FlashInfer multi-item scoring,
-    ``multi_item_seq_lens`` lists the ordered packed request widths for each
-    startup capture. With ``enable_padding``, the runner rounds up to buckets
-    before matching. A batch runs eagerly if no graph matches.
+    A graph is captured at startup for every feasible combination of
+    ``batch_sizes``, ``num_tokens`` and ``seq_lens``. A batch runs the graph
+    for its (batch size, total tokens, longest request) shape, rounded up when
+    ``enable_padding`` is set, and runs eagerly if no graph matches.
 
     Example::
 
@@ -517,6 +516,11 @@ class EncodeCudaGraphConfig(BaseCudaGraphConfig):
         llm = LLM(model, encode_only=True, cuda_graph_config=cuda_graph_config)
         # token_type_ids: one value per token, prompts packed in order.
         outputs = llm.encode(prompts, token_type_ids=token_type_ids)
+
+    The bucket rules above apply to ordinary token encoder graphs. FlashInfer
+    multi-item graphs capture the ordered packed request widths in
+    ``multi_item_seq_lens``. With ``enable_padding``, the runner rounds up each
+    request width before looking for a matching layout.
     """
 
     mode: Literal["encode"] = Field(
@@ -527,9 +531,11 @@ class EncodeCudaGraphConfig(BaseCudaGraphConfig):
         min_length=1,
         description=
         "List of total token counts (sum of all per-request sequence lengths "
-        "in a batch) for ordinary variable-length token encoder graphs. "
-        "Multi-item graphs use `multi_item_seq_lens`. Ignored by a fixed-shape "
-        "feature encoder.")
+        "in a batch) to create encoder CUDA graphs for. Required for an "
+        "encoder that packs a variable number of tokens per request; ignored "
+        "by an encoder whose input is a fixed-shape per-request feature "
+        "tensor, which derives this from the model. Multi-item graphs use "
+        "`multi_item_seq_lens` for their capture widths.")
 
     max_num_token: NonNegativeInt = Field(
         default=0,
@@ -542,9 +548,12 @@ class EncodeCudaGraphConfig(BaseCudaGraphConfig):
         default=None,
         min_length=1,
         description=
-        "Longest-request buckets for ordinary variable-length token encoder "
-        "graphs. These can also supply per-request padding buckets for "
-        "multi-item graphs. Ignored by a fixed-shape feature encoder.")
+        "List of max per-request sequence lengths to create encoder CUDA "
+        "graphs for. Required for an encoder that packs a variable number of "
+        "tokens per request; ignored by an encoder whose input is a "
+        "fixed-shape per-request feature tensor, which derives this from the "
+        "model. For multi-item graphs, this list is optional and supplies "
+        "per-request padding buckets.")
 
     max_seq_len: NonNegativeInt = Field(
         default=0,

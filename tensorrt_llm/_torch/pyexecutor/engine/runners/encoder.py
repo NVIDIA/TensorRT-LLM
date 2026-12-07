@@ -10,7 +10,7 @@ import os
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any
 
 import torch
 from torch import nn
@@ -71,9 +71,6 @@ from .interface import (
     ScheduledInputs,
     ScheduledModelRunner,
 )
-
-if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.flashinfer import FlashInferAttentionMetadata
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -764,7 +761,16 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
             )
 
     def _call_can_use_cuda_graph(self) -> bool:
-        """Whether this call can use the regular encoder graph path and its input specs."""
+        """Whether this call could replay an encoder CUDA graph at all.
+
+        Multi-item batches and attention backends that cannot replay encoder
+        graphs always run eagerly, so their model inputs are not checked
+        against the declared specs. Shape only decides which bucket is used,
+        not whether the specs apply.
+
+        This describes the regular graph path. _prepare_inputs tries
+        multi-item replay separately before using the eager fallback.
+        """
         runner = self._encoder_cuda_graph_runner
         if not runner.enabled:
             return False
@@ -976,6 +982,7 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
         metadata, key = runner.multi_item_graph_metadata(seq_lens)
         if key is None:
             return None
+        assert metadata is not None
 
         if model_inputs.keys() != {spec.name for spec in runner.extra_input_specs}:
             return None
@@ -1013,12 +1020,11 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
                 )
                 offset += length
 
-        graph_metadata = cast("FlashInferAttentionMetadata", metadata)
-        graph_metadata.update_multi_item_cuda_graph(padded_parts)
+        metadata.update_multi_item_cuda_graph(padded_parts)
         return EncoderPreparedInputs(
             {
                 **self._stage_encoder_tokens(padded_input_ids, key.seq_lens, padded_parts),
-                "attn_metadata": graph_metadata,
+                "attn_metadata": metadata,
                 _ENCODER_SOURCE_SEQ_LENS: seq_lens,
                 "model_inputs": model_inputs,
             },
@@ -1113,9 +1119,12 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
         if not runner.enabled or not runner.config.multi_item_seq_lens:
             return
 
+        from tensorrt_llm._torch.attention.backends.flashinfer import FlashInferAttentionMetadata
+
         forward = partial(self._forward_step, gather_context_logits=True)
         for layout in runner.config.multi_item_seq_lens:
-            metadata = cast("FlashInferAttentionMetadata", self._create_attention_metadata())
+            metadata = self._create_attention_metadata()
+            assert isinstance(metadata, FlashInferAttentionMetadata)
             metadata.max_seq_len = self._config.max_seq_len
             parts = [[1, width - 3] for width in layout]
             metadata.prepare_multi_item_cuda_graph(list(layout), parts)
