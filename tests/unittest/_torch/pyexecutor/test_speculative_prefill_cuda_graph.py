@@ -65,6 +65,7 @@ def test_explicit_prefill_backend_is_kept(backend):
         ({"env_overrides": {"TRTLLM_ENABLE_CHECKPOINT_LIFECYCLE": "1"}}, Mapping()),
         ({}, Mapping(world_size=2, tp_size=2, enable_attention_dp=True)),
         ({}, Mapping(world_size=2, pp_size=2)),
+        ({}, Mapping(world_size=2, cp_size=2)),
     ],
     ids=[
         "no_speculation",
@@ -77,6 +78,7 @@ def test_explicit_prefill_backend_is_kept(backend):
         "checkpoint",
         "attention_dp",
         "pipeline_parallel",
+        "context_parallel",
     ],
 )
 def test_other_configurations_keep_eager_prefill(fields, mapping):
