@@ -94,9 +94,6 @@ from transformers import (  # noqa: E402
     PretrainedConfig,
     PreTrainedModel,
 )
-from transformers.models.gemma4.image_processing_gemma4 import (  # noqa: E402
-    get_aspect_ratio_preserving_size,
-)
 
 
 class RMSNormNoScale(nn.Module):
@@ -403,58 +400,6 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
             )
         return torch.tensor(ids, dtype=torch.int32)
 
-    def get_num_tokens_per_audio(self, *, audio, **kwargs) -> int:
-        # Gemma4 audio token count is dynamic: HF Gemma4Processor inserts
-        # placeholders via _compute_audio_num_tokens(waveform, sampling_rate),
-        # which mirrors the audio encoder's mel-frame + 2x SSCP-conv stride
-        # math and caps at audio_seq_length (=750, the 30s window). HF's
-        # `_get_num_multimodal_tokens` evaluates the formula at
-        # `feature_extractor.sampling_rate` (16 kHz), so the predicted count
-        # must use the post-resample length. Run the same
-        # `_normalize_audio_inputs` step that the prompt-side `_preprocess`
-        # path applies (mono downmix + scipy.signal.resample_poly to 16 kHz)
-        # so the predictor and the actual placeholder count agree exactly.
-        target_sr = self.processor.feature_extractor.sampling_rate
-        normalized = _normalize_audio_inputs([audio], target_sr=target_sr)
-        n_samples = len(normalized[0])
-        return self.get_num_multimodal_tokens(audio_lengths=[n_samples])["num_audio_tokens"][0]
-
-    def get_num_tokens_per_video(self, *, video, **kwargs) -> int:
-        # Gemma4 uses different token geometry for images and video frames, so the base class's
-        # image-based fallback overestimates video tokens.
-        # We therefore mirror the video processor's resize and patch-grid arithmetic without
-        # materializing the processed pixels a second time.
-        frames = getattr(video, "frames", video)
-        if len(frames) == 0:
-            raise ValueError("Got an empty frame list for a Gemma4 video input.")
-
-        first_frame = frames[0]
-        # MediaIO represents individual torch frames as CHW and NumPy frames as HWC, while PIL
-        # reports `size` as (width, height).
-        if isinstance(first_frame, torch.Tensor):
-            height, width = (int(size) for size in first_frame.shape[-2:])
-        elif isinstance(first_frame, np.ndarray):
-            height, width = (int(size) for size in first_frame.shape[:2])
-        else:
-            width, height = first_frame.size
-
-        video_processor = self._processor.video_processor
-        patch_size = int(video_processor.patch_size)
-        pooling_kernel_size = int(video_processor.pooling_kernel_size)
-        if video_processor.do_resize:
-            height, width = get_aspect_ratio_preserving_size(
-                height=height,
-                width=width,
-                patch_size=patch_size,
-                max_patches=int(video_processor.max_soft_tokens) * pooling_kernel_size**2,
-                pooling_kernel_size=pooling_kernel_size,
-            )
-
-        tokens_per_frame = (height // patch_size // pooling_kernel_size) * (
-            width // patch_size // pooling_kernel_size
-        )
-        return len(frames) * tokens_per_frame
-
     @property
     def _video_processor(self):
         return getattr(self._processor, "video_processor", None)
@@ -553,17 +498,19 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
         return encoder_token_lengths, output_embedding_lengths
 
     @staticmethod
-    def _audio_item_lengths(modality_data: Dict[str, Any]) -> Tuple[List[int], List[int]]:
+    def _audio_item_lengths(
+        modality_data: Dict[str, Any], *, stride: int = _AUDIO_SUBSAMPLING_FACTOR
+    ) -> Tuple[List[int], List[int]]:
         """Return the subsampled frame cost and valid output frame count of every audio clip."""
         audio_features = modality_data["audio_features"]
         num_clips, num_mel_frames = (int(size) for size in audio_features.shape[:2])
         # Every clip is padded to the longest clip in the request.
-        encoder_tokens = len(range(0, num_mel_frames, _AUDIO_SUBSAMPLING_FACTOR))
+        encoder_tokens = len(range(0, num_mel_frames, stride))
         mask = modality_data.get("audio_features_mask")
         output_embedding_lengths = (
             [encoder_tokens] * num_clips
             if mask is None
-            else mask[:, ::_AUDIO_SUBSAMPLING_FACTOR].bool().sum(dim=-1).tolist()
+            else mask[:, ::stride].bool().sum(dim=-1).tolist()
         )
         return [encoder_tokens] * num_clips, output_embedding_lengths
 

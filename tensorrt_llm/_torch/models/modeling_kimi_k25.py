@@ -30,10 +30,12 @@ MoonViT3d Architecture:
 
 import copy
 import logging
-import math
 import os
+import re
 import tempfile
 from datetime import datetime, timezone
+from io import BytesIO
+from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
 import numpy as np
@@ -49,7 +51,12 @@ from transformers import (
     PreTrainedTokenizerBase,
 )
 
-from tensorrt_llm.inputs.multimodal import MultimodalItemMetadata, MultimodalParams
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalItemMetadata,
+    MultimodalParams,
+)
+from tensorrt_llm.inputs.multimodal_data import VideoData
 from tensorrt_llm.mapping import Mapping
 
 from ..._utils import prefer_pinned
@@ -116,34 +123,8 @@ def _format_video_timestamp(timestamp: float, timestamp_mode: str = "hh:mm:ss.ff
     raise ValueError(f"Invalid timestamp mode: {timestamp_mode}")
 
 
-def _decode_video_to_chunks(
-    video_src: Union[str, bytes],
-    temporal_merge_kernel_size: int = 4,
-    sample_fps: float = 2.0,
-    timestamp_mode: str = "hh:mm:ss.fff",
-) -> Tuple[List[Dict[str, Any]], str]:
-    """Decode a video file into temporal chunks of PIL frames.
-
-    The HF KimiK25Processor uses ``mecord.VideoReader`` for video decoding.
-    This function provides equivalent functionality using ``decord`` or
-    ``cv2`` to avoid the ``mecord`` dependency.
-
-    The output format matches what ``KimiK25Processor.preprocess_medias()``
-    produces: a list of ``video_chunk`` dicts with PIL frames, plus a
-    combined prompt string with timestamps.
-
-    Args:
-        video_src: Path to a video file, or raw bytes.
-        temporal_merge_kernel_size: Number of frames per temporal chunk.
-        sample_fps: Target sampling frame rate.
-        timestamp_mode: Format for timestamp strings.
-
-    Returns:
-        Tuple of (chunks, video_prompt) where chunks is a list of dicts
-        ``{"type": "video_chunk", "video_chunk": [PIL.Image, ...],
-        "prompt": "<timestamp><|media_begin|>video<|media_content|><|media_pad|><|media_end|>"}``
-        and video_prompt is the concatenated prompt for all chunks.
-    """
+def _decode_video(video_src: Union[str, bytes], sample_fps: float) -> VideoData:
+    """Sample Kimi video frames and preserve their timestamps on the original timeline."""
     # --- Read video metadata and frames ---
     frames_pil: List[Image.Image] = []
     sampled_frame_inds: List[int] = []
@@ -154,7 +135,7 @@ def _decode_video_to_chunks(
     try:
         from decord import VideoReader as _VR
 
-        vr = _VR(video_src, num_threads=1)
+        vr = _VR(BytesIO(video_src) if isinstance(video_src, bytes) else video_src, num_threads=1)
         total_frames = len(vr)
         avg_fps = float(vr.get_avg_fps())
 
@@ -218,62 +199,15 @@ def _decode_video_to_chunks(
     if not frames_pil:
         raise ValueError(f"Failed to decode any frames from video: {video_src}")
 
-    # --- Split into temporal chunks (matching HF split_video_chunks) ---
-    chunk_prompt_fmt = "{timestamp}<|media_begin|>video<|media_content|><|media_pad|><|media_end|>"
-    chunks: List[Dict[str, Any]] = []
-    prompts: List[str] = []
-
-    for i in range(0, len(frames_pil), temporal_merge_kernel_size):
-        chunk_frames = frames_pil[i : i + temporal_merge_kernel_size]
-        # Compute timestamp from original frame index
-        if i < len(sampled_frame_inds):
-            start_time = sampled_frame_inds[i] / avg_fps
-        else:
-            start_time = 0.0
-        ts_text = _format_video_timestamp(start_time, timestamp_mode)
-        prompt = chunk_prompt_fmt.format(timestamp=ts_text)
-        chunks.append(
-            {
-                "type": "video_chunk",
-                "video_chunk": chunk_frames,
-                "prompt": prompt,
-            }
-        )
-        prompts.append(prompt)
-
-    return chunks, "".join(prompts)
-
-
-def _moon_patch_token_grid(
-    width: int, height: int, patch_size: int, merge_size: int, patch_limit: int, side_limit: int
-) -> tuple[int, int]:
-    """Spatial token grid after Moon-Patch resize and padding."""
-    patches = max(1, width // patch_size) * max(1, height // patch_size)
-    max_side = side_limit * patch_size
-    scale = min(1.0, math.sqrt(patch_limit / patches), max_side / width, max_side / height)
-    new_w = min(max(1, int(width * scale)), max_side)
-    new_h = min(max(1, int(height * scale)), max_side)
-    factor = merge_size * patch_size
-    return (new_h + factor - 1) // factor, (new_w + factor - 1) // factor
-
-
-def _moon_patch_chunk_tokens(chunk: list[np.ndarray] | np.ndarray, cfg: dict[str, Any]) -> int:
-    patch_limit = cfg["in_patch_limit_each_frame"]
-    if patch_limit is None:
-        patch_limit = cfg["in_patch_limit"]
-    if cfg["in_patch_limit_video"] is not None:
-        patch_limit = min(patch_limit, round(cfg["in_patch_limit_video"] / len(chunk)))
-
-    height, width = chunk[0].shape[:2]
-    merge_size = cfg["merge_kernel_size"]
-    side_limit = cfg["patch_limit_on_one_side"]
-    grid = _moon_patch_token_grid(
-        width, height, cfg["patch_size"], merge_size, patch_limit, side_limit
+    return VideoData(
+        frames_pil,
+        {
+            "total_num_frames": total_frames,
+            "fps": avg_fps,
+            "duration": total_frames / avg_fps,
+            "frames_indices": sampled_frame_inds,
+        },
     )
-    if cfg["fixed_output_tokens"] is not None:
-        return cfg["fixed_output_tokens"]
-    assert max(grid) * merge_size <= side_limit, "Padded video grid exceeds patch_limit_on_one_side"
-    return math.prod(grid)
 
 
 def _to_pil_image(image: Image.Image | torch.Tensor | np.ndarray) -> Image.Image:
@@ -1178,90 +1112,23 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
         """
         return torch.tensor([self._media_placeholder_token_id], dtype=torch.int32)
 
-    def get_num_tokens_per_image(self, *, image: Union[Image.Image, torch.Tensor], **kwargs) -> int:
-        """Calculate the number of tokens for a single image.
-
-        Delegates to the HF KimiK25VisionProcessor's
-        ``media_tokens_calculator`` which accounts for Moon-Patch dynamic
-        tiling, spatial merge kernel, and patch size.
-
-        Args:
-            image: PIL image or Torch tensor to compute the token count for.
-
-        Returns:
-            Number of visual tokens this image produces after
-            MoonViT3d + PatchMergerMLP.
-        """
-        image_processor = getattr(self._processor, "image_processor", None)
-        if image_processor is not None and hasattr(image_processor, "media_tokens_calculator"):
-            media_input = {"type": "image", "image": image}
-            return image_processor.media_tokens_calculator(media_input)
-
-        # Fallback: compute from config params using the same formula
-        # as navit_resize_image in the HF reference code.
-        vision_cfg = getattr(self._config, "vision_config", self._config)
-        patch_size = getattr(vision_cfg, "patch_size", 14)
-        merge_kernel_size = getattr(vision_cfg, "merge_kernel_size", [2, 2])
-        if isinstance(merge_kernel_size, (list, tuple)):
-            merge_k = merge_kernel_size[0]
-        else:
-            merge_k = int(merge_kernel_size)
-
-        width, height = image.size
-        return math.prod(_moon_patch_token_grid(width, height, patch_size, merge_k, 16384, 512))
-
-    def get_num_tokens_per_video(self, *, video: List, **kwargs) -> int:
-        """Calculate total tokens for a decoded video.
-
-        Each temporal chunk of ``temporal_merge_kernel_size`` frames produces
-        tokens based on the spatial dimensions of the first frame.  The total
-        is the sum across all chunks.
-
-        Args:
-            video: Decoded video frames.
-
-        Returns:
-            Total visual tokens for the entire video.
-        """
-        image_processor = getattr(self._processor, "image_processor", None)
-        cfg = getattr(image_processor, "media_proc_cfg", {})
-        temporal_k = cfg.get("temporal_merge_kernel_size", 4)
-        processor_cls = type(image_processor)
-        native_sizing = (
-            processor_cls.__name__ == "KimiK25VisionProcessor"
-            and processor_cls.__module__.rsplit(".", 1)[-1] == "kimi_k25_vision_processing"
-            and cfg.get("config_type")
-            == "media_proc.processors.moonvit.MoonViTMediaProcessorConfig"
-            and "get_resize_config" not in vars(image_processor)
-            and "media_tokens_calculator" not in vars(image_processor)
-        )
-
-        total_tokens = 0
-        for i in range(0, len(video), temporal_k):
-            chunk = video[i : i + temporal_k]
-            if native_sizing and all(
-                isinstance(frame, np.ndarray)
-                and frame.dtype == np.uint8
-                and frame.ndim == 3
-                and 0 not in frame.shape
-                and frame.shape[-1] == 3
-                for frame in chunk
-            ):
-                total_tokens += _moon_patch_chunk_tokens(chunk, cfg)
-                continue
-            chunk = [_to_pil_image(frame) for frame in chunk]
-            # Each chunk is treated as a video_chunk; token count depends
-            # on the spatial dims of the first frame.
-            if image_processor is not None and hasattr(image_processor, "media_tokens_calculator"):
-                media_input = {
-                    "type": "video_chunk",
-                    "video_chunk": chunk,
-                }
-                total_tokens += image_processor.media_tokens_calculator(media_input)
-            else:
-                # Fallback: same as image token count for the first frame
-                total_tokens += self.get_num_tokens_per_image(image=chunk[0])
-        return total_tokens
+    def __call__(
+        self, inputs: TextPrompt, sampling_params: SamplingParams
+    ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
+        media = inputs.get("multi_modal_data") or {}
+        videos = media.get("video")
+        video_items = videos if isinstance(videos, list) else [videos]
+        if videos is not None and (
+            not isinstance(videos, list) or any(isinstance(video, bytes) for video in video_items)
+        ):
+            image_processor = getattr(self._processor, "image_processor", None)
+            sample_fps = getattr(image_processor, "media_proc_cfg", {}).get("sample_fps", 2.0)
+            decoded = [
+                _decode_video(video, sample_fps) if isinstance(video, bytes) else video
+                for video in video_items
+            ]
+            inputs = {**inputs, "multi_modal_data": {**media, "video": decoded}}
+        return super().__call__(inputs, sampling_params)
 
     @torch.inference_mode()
     def call_with_text_prompt(
@@ -1305,9 +1172,9 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
         # For video inputs, we pre-decode them into ``video_chunk`` items
         # using decord/cv2 instead of letting the HF processor call
         # ``split_video_chunks()`` which requires ``mecord``.
-        medias: List[Dict[str, Any]] = []
-        for img in images:
-            medias.append({"type": "image", "image": _to_pil_image(img)})
+        item_media = {}
+        for i, img in enumerate(images):
+            item_media["image", i] = [{"type": "image", "image": _to_pil_image(img)}]
 
         video_prompt_parts: List[str] = []
         if videos:
@@ -1320,10 +1187,11 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
             sfps = media_proc_cfg.get("sample_fps", 2.0)
             ts_mode = media_proc_cfg.get("timestamp_mode", "hh:mm:ss.fff")
 
-            for vid in videos:
+            for i, vid in enumerate(videos):
                 # The serving layer returns VideoData objects with
                 # pre-sampled frames. Extract frames and convert to PIL.
-                from tensorrt_llm.inputs.utils import VideoData
+                if isinstance(vid, (str, bytes, Path)):
+                    vid = _decode_video(str(vid) if isinstance(vid, Path) else vid, sfps)
 
                 fps_for_chunks = sfps
                 frame_indices = None
@@ -1334,71 +1202,52 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
                     frame_indices = vid.metadata.get("frames_indices")
                     vid = vid.frames
 
-                if isinstance(vid, (list, np.ndarray)):
-                    # Pre-decoded frames (from framework or VideoData).
-                    # Split into temporal chunks directly.
-                    chunks, vid_prompt = _frames_to_chunks(
-                        vid,
-                        temporal_merge_kernel_size=tmks,
-                        timestamp_mode=ts_mode,
-                        fps=fps_for_chunks,
-                        frame_indices=frame_indices,
-                    )
-                else:
-                    # File path or bytes: decode with decord/cv2.
-                    chunks, vid_prompt = _decode_video_to_chunks(
-                        vid,
-                        temporal_merge_kernel_size=tmks,
-                        sample_fps=sfps,
-                        timestamp_mode=ts_mode,
-                    )
-                medias.extend(chunks)
+                chunks, vid_prompt = _frames_to_chunks(
+                    vid,
+                    temporal_merge_kernel_size=tmks,
+                    timestamp_mode=ts_mode,
+                    fps=fps_for_chunks,
+                    frame_indices=frame_indices,
+                )
+                item_media["video", i] = chunks
                 video_prompt_parts.append(vid_prompt)
 
-        # Replace the video placeholder(s) in the prompt with actual
-        # chunk-level timestamp prompts (matching HF update_raw_text).
-        #
-        # Two cases:
-        # 1. Prompt contains <|kimi_k25_video_placeholder|> (explicit video
-        #    placeholder from chat template or manual prompt).
-        # 2. Prompt contains auto-inserted <|media_begin|><|media_pad|><|media_end|>
-        #    from the framework's placeholder_map (high-level LLM.generate() API).
-        #    In this case images and videos share the same placeholder string.
-        #    Images come first in the prompt, videos after, so we skip the
-        #    first N_images occurrences.
-        #
-        # In both cases, each video's single placeholder must be replaced
-        # with the concatenated per-chunk timestamp prompts (each chunk has
-        # its own <|media_pad|> for the vision encoder).
-        if video_prompt_parts:
-            video_placeholder = getattr(
-                self._config, "video_placeholder", "<|kimi_k25_video_placeholder|>"
+        # The shared marker gets its modality from the request manifest. An
+        # explicit video marker also identifies that occurrence in the text.
+        image_pattern = r"<\|media_(?:begin|start)\|>(?:image<\|media_content\|>)?<\|media_pad\|><\|media_end\|>"
+        video_marker = getattr(self._config, "video_placeholder", "<|kimi_k25_video_placeholder|>")
+        pattern = re.compile(f"{image_pattern}|{re.escape(video_marker)}")
+        markers = pattern.findall(text_prompt) if videos else []
+        manifest = inputs.get("mm_item_order")
+        refs = tuple((entry["modality"], entry["index"]) for entry in manifest or ())
+        typed = video_marker in markers
+        if not refs and typed:
+            counts = {"video": 0, "image": 0}
+            ordered = []
+            for marker in markers:
+                modality = "video" if marker == video_marker else "image"
+                ordered.append((modality, counts[modality]))
+                counts[modality] += 1
+            refs = tuple(ordered)
+        refs = refs or tuple(item_media)
+        if (
+            len(refs) != len(item_media)
+            or set(refs) != item_media.keys()
+            or (videos and len(markers) != len(refs))
+            or any(
+                (marker == video_marker) != (modality == "video")
+                for marker, (modality, _) in zip(markers, refs)
+                if typed or "image" in marker
             )
-
-            if video_placeholder in text_prompt:
-                for vid_prompt in video_prompt_parts:
-                    text_prompt = text_prompt.replace(video_placeholder, vid_prompt, 1)
-            else:
-                # Auto-inserted placeholder from framework's placeholder_map.
-                # Both images and videos use the same placeholder string, so
-                # skip the first N_images occurrences (image placeholders),
-                # then replace the next ones (video placeholders).
-                auto_ph = "<|media_begin|><|media_pad|><|media_end|>"
-                n_img = len(images)
-                for vid_prompt in video_prompt_parts:
-                    # Find the (n_img+1)-th occurrence and replace it.
-                    idx = 0
-                    for _ in range(n_img + 1):
-                        idx = text_prompt.find(auto_ph, idx)
-                        if idx == -1:
-                            break
-                    if idx != -1:
-                        text_prompt = (
-                            text_prompt[:idx] + vid_prompt + text_prompt[idx + len(auto_ph) :]
-                        )
-                    # After replacement, the image placeholders still count
-                    # the same but the replaced video placeholder is now
-                    # multiple chunk prompts, so n_img stays the same.
+        ):
+            raise ValueError("Kimi media order and placeholders must match the supplied items")
+        if videos:
+            pending = (
+                video_prompt_parts[index] if modality == "video" else marker
+                for marker, (modality, index) in zip(markers, refs)
+            )
+            text_prompt = pattern.sub(lambda _: next(pending), text_prompt)
+        medias = [part for ref in refs for part in item_media[ref]]
 
         if videos:
             # When we have pre-decoded video_chunk items, we CANNOT pass
@@ -1438,6 +1287,7 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
         # typically (2, 2) from the vision config.
         placeholder_id = self._media_placeholder_token_id
 
+        multimodal_data: Dict[str, Any] = {}
         grid_thws = processed.get("grid_thws", processed.get("image_grid_thw"))
         if grid_thws is not None:
             vision_cfg = getattr(self._config, "vision_config", self._config)
@@ -1465,8 +1315,21 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
                     media_idx += 1
                 else:
                     new_ids.append(tok)
+            if media_idx != len(tokens_per_media):
+                raise ValueError(
+                    f"Kimi prompt has {media_idx} media placeholders for "
+                    f"{len(tokens_per_media)} media chunks"
+                )
             input_ids = torch.tensor(new_ids, dtype=torch.int32)
 
+            if manifest or typed or not (images and videos):
+                chunk_counts = iter(tokens_per_media)
+                multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+                    refs,
+                    output_embedding_lengths=[
+                        sum(next(chunk_counts) for _ in item_media[ref]) for ref in refs
+                    ],
+                )
         # Build multimodal_data dict with pixel values and grid_thws.
         # MoonViT3d requires image_grid_thw for 3D patch embedding.
         #
@@ -1482,7 +1345,6 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
         #
         # Do NOT duplicate under "video" — that would cause forward()
         # to process the same tensors twice and trigger device mismatches.
-        multimodal_data: Dict[str, Any] = {}
         pv = processed.get("pixel_values")
         gt = processed.get("grid_thws", processed.get("image_grid_thw"))
         if pv is not None:
@@ -1569,9 +1431,6 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
             multimodal_hashes=mm_hashes,
             multimodal_lengths=mm_token_length,
             multimodal_positions=mm_token_offsets,
-            multimodal_item_run_cu_offsets=list(range(len(mm_token_length) + 1)),
-            multimodal_run_positions=mm_token_offsets,
-            multimodal_run_lengths=mm_token_length,
         )
 
 

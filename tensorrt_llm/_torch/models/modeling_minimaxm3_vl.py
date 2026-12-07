@@ -1988,53 +1988,6 @@ class MiniMaxM3VLInputProcessor:
         )
 
     @staticmethod
-    def _hw(media: Any) -> Tuple[int, int]:
-        if isinstance(media, torch.Tensor):
-            return int(media.shape[-2]), int(media.shape[-1])
-        if isinstance(media, np.ndarray):
-            return int(media.shape[0]), int(media.shape[1])
-        return int(media.height), int(media.width)
-
-    def get_num_tokens_per_image(self, *, image: Any, **kwargs: Any) -> int:
-        """Token count per image: ``(grid_h*grid_w)/merge^2 + 2`` (+VS/VE framing)."""
-        ip = self.processor.image_processor
-        h, w = self._hw(image)
-        merge = int(ip.merge_size)
-        return ip.get_number_of_image_patches(h, w) // (merge * merge) + 2
-
-    def get_num_tokens_per_video(
-        self,
-        *,
-        video: Any,
-        video_grid_thw: Optional[Any] = None,
-        **kwargs: Any,
-    ) -> int:
-        """Token count per video item, framing included.
-
-        The HF processor expands one ``]<]video[>[`` marker into one bracket
-        per temporal patch, ``VISION_START + VIDEO_TOKEN * (grid_h*grid_w /
-        merge^2) + VISION_END`` repeated ``grid_t`` times, so the count is
-        ``grid_t * (grid_h*grid_w / merge^2 + 2)``. A video with timing
-        also gets a timestamp before each bracket (see
-        :meth:`_video_timestamp_ids`); those are plain text tokens, outside
-        the multimodal mask, so they are not counted here.
-
-        ``video_grid_thw`` is the processor's grid for this video,
-        computed by the dummy-text pass of :func:`find_mm_token_lengths`
-        and passed as a ``[1, 3]`` row; a bare ``(t, h, w)`` triple is
-        accepted too.
-        """
-        if video_grid_thw is None:
-            raise RuntimeError(
-                "MiniMaxM3VL fast path: get_num_tokens_per_video requires "
-                "precomputed video_grid_thw from the dummy-text pass."
-            )
-        grid = torch.as_tensor(video_grid_thw).reshape(-1, 3)
-        merge = int(self.processor.video_processor.merge_size)
-        per_patch = (grid[:, 1] * grid[:, 2]) // (merge * merge) + 2
-        return int((grid[:, 0] * per_patch).sum().item())
-
-    @staticmethod
     def _video_frames(video: Any) -> List[Any]:
         """Frames of one raw video item (``VideoData`` or a frame list)."""
         if hasattr(video, "frames"):
@@ -2154,7 +2107,7 @@ class MiniMaxM3VLInputProcessor:
         slow path. We do the same here from ``num_mm_tokens_per_placeholder``
         (which already accounts for the +2 framing per bracket). An image is
         one bracket; a video is one bracket per temporal patch, as the
-        processor lays it out (see :meth:`get_num_tokens_per_video`), so the
+        processor lays it out, so the
         placeholder runs line up with the vision rows at merge time. A video
         with timing gets the processor's timestamp before each bracket (see
         :meth:`_video_timestamp_ids`); one without keeps adjacent brackets.
@@ -2383,6 +2336,34 @@ class MiniMaxM3VLInputProcessor:
                 "video_grid_thw": processed.get("video_grid_thw"),
             }
 
+        # Grids are emitted per source item even when several timestamped
+        # frame groups belong to the same video.
+        if len(images) + len(videos) > 1:
+            from tensorrt_llm.inputs.multimodal import (
+                MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+                MultimodalItemMetadata,
+            )
+
+            items = []
+            for modality, marker in (
+                ("image", MINIMAX_M3_VL_IMAGE_TOKEN),
+                ("video", MINIMAX_M3_VL_VIDEO_TOKEN),
+            ):
+                data = multimodal_data.get(modality)
+                if data is None:
+                    continue
+                grids = data[f"{modality}_grid_thw"]
+                merge = getattr(self.processor, f"{modality}_processor").merge_size
+                counts = compute_visual_token_counts(_flatten_grids(grids), merge)
+                start = 0
+                for i, count in enumerate(counts):
+                    start = templated_text.index(marker, start)
+                    items.append((start, (modality, i), count))
+                    start += len(marker)
+            items.sort()
+            multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+                [ref for _, ref, _ in items], output_embedding_lengths=[n for _, _, n in items]
+            )
         fused_input_ids = processed["input_ids"][0]
         return fused_input_ids.to(torch.int32).tolist(), {
             "multimodal_data": multimodal_data,

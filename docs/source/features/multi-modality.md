@@ -17,6 +17,54 @@ Multimodal LLMs typically handle non-text inputs by combining a multimodal encod
 * **Multimodal Encoder**: Encodes the processed input into embeddings that are aligned with the LLM’s embedding space.
 * **Integration with LLM Decoder**: Fuses multimodal embeddings with text embeddings as the input to the LLM decoder.
 
+## Mixing image and video representations
+
+Images and videos in the same request can use different scales. For example,
+you can pass a floating-point image with a video decoded as `uint8`.
+For multiple images or multiple videos, mixing floating-point items with
+PIL images or `uint8` items in the same modality raises `ValueError`
+regardless of KV block reuse. For videos supplied as frame lists, the check
+uses each video's first frame. Individual models still determine which
+containers and channel layouts they accept.
+
+Gemma 3 and Gemma 4 use the image processor's rescaling setting for PIL
+and NumPy images. With the default setting, supply these images in the
+0–255 range. Supply normalized floating-point tensors in the 0–1 range.
+
+The Qwen-VL fast image processor chooses rescaling per image by default. Set
+`mm_processor_kwargs={"images_kwargs": {"do_rescale": True}}` for a floating
+NumPy image whose values fit in `[0, 1]` but represent byte-scale pixels. For
+video, Qwen-VL can choose a single rescale setting for multiple clips. The
+item digest includes the resolved setting, so a clip processed at a different
+scale gets a different cache key.
+
+Some processors infer channel order or input scale from the first image or
+clip. For example, a 3 × 3 RGB video can be read as either channel-first or
+channel-last. When containers or channel conventions differ within a modality,
+the digest includes the first convention and the conventions present. In
+these batches an item can receive a new key even when its pixels match its
+standalone output.
+
+Qwen3-VL and Cosmos3 can also change which frames they select when another
+clip is present. Temporal padding can give both selections the same grid and
+cache key. For clips already sampled by the caller, set
+`mm_processor_kwargs={"do_sample_frames": False}` or submit them separately.
+The loader change proposed in [#22831](https://github.com/NVIDIA/TensorRT-LLM/pull/22831)
+removes this Qwen3-VL case by selecting frames per video and passing them to
+the processor without a second sampling pass.
+
+Nemotron-H dynamic tiling divides the available token budget among the
+images. Adding an image can change another image's target size. The cache
+key includes the chosen size.
+
+The Python API decodes image file paths, HTTP(S) URLs and base64 data URLs
+with the server image loader. For RGB output it preserves the stored
+orientation and composites transparency onto white. `load_image` and
+`load_video` return editable media. A video from `load_video` carries
+a digest of its source file in `raw_bytes_hash`, and its cache key uses
+that digest and the sampling metadata instead of the frames. Set
+`raw_bytes_hash` to `None` after editing the frames.
+
 ## Optimizations
 
 TensorRT LLM incorporates some key optimizations to enhance the performance of multimodal inference:
