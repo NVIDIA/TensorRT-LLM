@@ -27,6 +27,7 @@ import ctypes
 import json
 import os
 import threading
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -338,6 +339,12 @@ def make_worker(store, layout):
 @pytest.mark.parametrize("quant", QUANTS)
 @pytest.mark.parametrize("dtype", [DataType.BF16, DataType.FP8], ids=["bf16", "fp8"])
 def test_pages_through_the_pool_match_the_caches_own_codec(memory_store, dtype, quant):
+    if (
+        quant == "turboquant"
+        and dtype == DataType.FP8
+        and torch.cuda.get_device_capability() < (8, 9)
+    ):
+        pytest.skip("TurboQuant FP8 cold-page kernels need SM89 or newer")
     # Hot pages that are not their arena slots, so a slot and a page mixed up shows.
     sources, targets, references = [3, 1, 2], [5, 6, 7], [9, 10, 11]
     hashes = [bytes([index]) * 16 for index in range(len(sources))]
@@ -504,16 +511,27 @@ def test_the_forward_stream_waits_for_the_decodes_on_the_device(memory_store, qu
                 )
             )
             forward = torch.cuda.current_stream()
+            forward_done = torch.cuda.Event()
             try:
                 worker.start_load_kv(forward)
                 # Copied on the forward stream with no host wait in between; the
                 # decode stream is still held behind the gate so a missing
-                # device-side wait would read zeros immediately.
+                # device-side wait would let `forward` finish immediately and read zeros.
                 seen = {
                     (group.layer_group_id, target): page_bytes(layout, group, target)
                     for group in layout.groups
                     for target in targets
                 }
+                forward_done.record(forward)
+                # Bounded observation: with device-side ordering, `forward` stays
+                # blocked behind the gated load stream; without `wait_event`, this
+                # small clone completes within microseconds and fails immediately.
+                deadline = time.monotonic() + 0.05
+                while time.monotonic() < deadline:
+                    assert not forward_done.query(), (
+                        "the forward stream completed while decodes were still held behind the gate"
+                    )
+                    time.sleep(0.002)
                 assert gates and not worker._load_stream.query()
             finally:
                 for gate in gates:
@@ -636,6 +654,105 @@ def test_one_page_batches_alternate_the_arena_halves_in_both_directions(
         for gate in all_gates:
             gate.close()
 
+        for group in layout.groups:
+            for target, reference in zip(targets, references):
+                assert torch.equal(
+                    page_bytes(layout, group, target), page_bytes(layout, group, reference)
+                ), f"page {target} decoded differently from the reference"
+
+
+@pytest.mark.parametrize("quant", QUANTS)
+def test_arena_half_zero_waits_across_consecutive_load_calls(memory_store, monkeypatch, quant):
+    """A second single-batch load must wait for the first load's decode before reusing half 0."""
+    sources, targets, references = [3, 1], [20, 21], [40, 41]
+    hashes = [bytes([index + 90]) * 16 for index in range(len(sources))]
+    with make_cache(DataType.BF16, quant=quant) as manager:
+        layout = build_kv_cache_layout_v2(manager)
+        fill_pages(layout, sources, DataType.BF16, seed=29)
+        reference_round_trip(manager, layout, sources, references)
+
+        codec = layout.page_codec
+        gates: list[_StreamGate] = []
+        second_call = [False]
+        waited_for_first = []
+        real_decode = codec.decode
+        real_wait = worker_module._wait_event
+
+        def gated_first_decode(layer_group_id, base, pages, slots, stream):
+            if not second_call[0]:
+                gates.append(_StreamGate(stream))
+            return real_decode(layer_group_id, base, pages, slots, stream)
+
+        def observing_wait(event):
+            if second_call[0] and event is not None:
+                waited_for_first.append(not event.query())
+                for gate in gates:
+                    gate.release()
+            real_wait(event)
+
+        monkeypatch.setattr(codec, "decode", gated_first_decode)
+        monkeypatch.setattr(worker_module, "_wait_event", observing_wait)
+
+        try:
+            with make_worker(memory_store, layout) as worker:
+                worker._put(
+                    [
+                        RequestTransfers(
+                            1,
+                            [
+                                PageTransfer(block_hash, group.layer_group_id, page)
+                                for block_hash, page in zip(hashes, sources)
+                                for group in layout.groups
+                            ],
+                        )
+                    ]
+                )
+                worker.bind_allocation_fence(lambda _request_ids: None)
+                # First single-batch load writes half 0; its decode stays held behind `gates`.
+                worker.bind_connector_meta(
+                    SimpleNamespace(
+                        loads=[
+                            RequestTransfers(
+                                2,
+                                [
+                                    PageTransfer(hashes[0], group.layer_group_id, targets[0])
+                                    for group in layout.groups
+                                ],
+                            )
+                        ],
+                        saves=[],
+                    )
+                )
+                worker.start_load_kv(torch.cuda.current_stream())
+                assert gates and not worker._load_stream.query()
+
+                # Second single-batch load also targets half 0 and must wait on the first decode.
+                second_call[0] = True
+                worker.bind_connector_meta(
+                    SimpleNamespace(
+                        loads=[
+                            RequestTransfers(
+                                3,
+                                [
+                                    PageTransfer(hashes[1], group.layer_group_id, targets[1])
+                                    for group in layout.groups
+                                ],
+                            )
+                        ],
+                        saves=[],
+                    )
+                )
+                worker.start_load_kv(torch.cuda.current_stream())
+                torch.cuda.synchronize()
+        finally:
+            for gate in gates:
+                gate.release()
+        for gate in gates:
+            gate.close()
+
+        assert waited_for_first == [True], (
+            "second load did not wait on the first load's pending decode before reusing half 0"
+        )
         for group in layout.groups:
             for target, reference in zip(targets, references):
                 assert torch.equal(

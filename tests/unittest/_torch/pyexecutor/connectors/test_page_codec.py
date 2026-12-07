@@ -140,6 +140,18 @@ def test_numpy_array_indices_encode_one_or_more_pages():
     assert [len(call[3]) for call in cache.calls] == [1, 2]
 
 
+def test_int64_overflow_index_is_refused_before_narrowing():
+    """An int64 index >= 2**31 must be rejected rather than silently wrapping to 0 in int32."""
+    cache = FakeCache({0: 96})
+    codec = make_codec(cache, num_slots={0: 8})
+    with pytest.raises(ValueError, match="fit in int32"):
+        codec.decode(0, 0x1000, np.array([1 << 32], dtype=np.int64), np.array([0]), stream=1)
+    assert cache.calls == []
+    # Valid upper-bound index still succeeds.
+    codec.decode(0, 0x1000, np.array([7], dtype=np.int64), np.array([0], dtype=np.int64), stream=1)
+    assert cache.calls == [("decode", 0, 0x1000, [(7, 0)], 1)]
+
+
 def test_bindings_from_an_older_build_are_named_as_the_problem():
     with pytest.raises(RuntimeError, match="rebuild or reinstall"):
         KvCachePageCodec(SimpleNamespace(), identity="x", layer_group_ids=[0])

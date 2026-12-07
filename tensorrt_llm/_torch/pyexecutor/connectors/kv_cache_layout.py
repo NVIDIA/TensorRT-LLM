@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Dict, Iterable, Iterator, List, Optional, Tupl
 import torch
 
 from tensorrt_llm._utils import TensorWrapper, binding_to_torch_dtype, convert_to_torch_tensor
-from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier, SsmLayerConfig
+from tensorrt_llm.runtime.kv_cache_manager_v2 import SsmLayerConfig
 
 from .page_codec import KvCachePageCodec
 
@@ -347,8 +347,8 @@ def build_kv_cache_layout_v2(manager: "KVCacheManagerV2") -> KvCacheLayout:
         dtype = torch.uint8
 
     # The codec is the cache's own instance and need not be reentrant, so it is
-    # offered only while no tier below GPU runs it for the cache's migrations.
-    runs_own_cold_tier = any(tier.tier != CacheTier.GPU_MEM for tier in init_config.cache_tiers)
+    # offered only while no cache level below the hot level runs it for migrations.
+    runs_own_cold_tier = len(init_config.cache_tiers) > 1
     page_codec = None
     if not runs_own_cold_tier:
         page_codec = KvCachePageCodec.from_manager(

@@ -262,21 +262,28 @@ class KvCachePageCodec:
             # The default codec copies with cuMemcpyBatchAsync, which refuses the
             # legacy default stream, so a codec may reject it.
             raise ValueError("pass a created CUDA stream, not the legacy default stream (0)")
-        # (dst, src) int32 pairs: the PageIndexPair layout the codec reads.
-        pairs = np.empty((len(dst), 2), dtype=np.int32)
-        pairs[:, 0] = dst
-        pairs[:, 1] = src
-        if pairs.min() < 0:
+        # Validate indices before narrowing to int32 so an int64 value >= 2**31
+        # cannot wrap silently past the range checks.
+        dst_arr = np.asarray(dst)
+        src_arr = np.asarray(src)
+        if int(dst_arr.min()) < 0 or int(src_arr.min()) < 0:
             # The codec addresses memory with these unchecked, so a negative
             # index (BAD_PAGE_INDEX) would be a wild write, not an error.
             raise ValueError("page and slot indices must be non-negative")
+        int32_max = np.iinfo(np.int32).max
+        if int(dst_arr.max()) > int32_max or int(src_arr.max()) > int32_max:
+            raise ValueError(f"page and slot indices must fit in int32 (<= {int32_max})")
         hot_limit = self._num_slots.get(layer_group_id)
-        hot = pairs[:, 1] if encode else pairs[:, 0]
-        if hot_limit is not None and int(hot.max()) >= hot_limit:
+        hot_arr = src_arr if encode else dst_arr
+        if hot_limit is not None and int(hot_arr.max()) >= hot_limit:
             raise ValueError(
-                f"hot page index {int(hot.max())} is past the {hot_limit} GPU page slots "
+                f"hot page index {int(hot_arr.max())} is past the {hot_limit} GPU page slots "
                 f"of layer group {layer_group_id}"
             )
+        # (dst, src) int32 pairs: the PageIndexPair layout the codec reads.
+        pairs = np.empty((len(dst), 2), dtype=np.int32)
+        pairs[:, 0] = dst_arr
+        pairs[:, 1] = src_arr
         index_on_device = self._index_on_device.get(layer_group_id)
         if index_on_device is None:
             raise ValueError(

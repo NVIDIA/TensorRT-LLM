@@ -186,6 +186,34 @@ def _record_event(stream: Optional[torch.cuda.Stream]) -> Optional[torch.cuda.Ev
     return event
 
 
+def _may_encode_pages(llm_args: TorchLlmArgs) -> bool:
+    """Whether `llm_args` may give the KV cache manager a cold-page codec.
+
+    TriAttention never supplies a codec, and NVFP4 cold-page quantization is
+    skipped when the active KV cache is already NVFP4. When `dtype` is ``"auto"``
+    and the checkpoint's quant config is not populated yet, stay conservative.
+    """
+    compression = getattr(llm_args, "kv_cache_compression_config", None)
+    if compression is None:
+        return False
+    algorithm = getattr(compression, "algorithm", None)
+    if algorithm == "triattention":
+        return False
+    if (
+        algorithm == "quantization_for_cold_page"
+        and getattr(compression, "quant", "nvfp4") == "nvfp4"
+    ):
+        kv_dtype = getattr(getattr(llm_args, "kv_cache_config", None), "dtype", None)
+        kv_quant_algo = getattr(
+            getattr(llm_args, "quant_config", None), "kv_cache_quant_algo", None
+        )
+        if kv_dtype == "nvfp4" or (
+            kv_quant_algo is not None and str(kv_quant_algo).upper() in ("NVFP4", "QUANTALGO.NVFP4")
+        ):
+            return False
+    return True
+
+
 def _wait_event(event: Optional[torch.cuda.Event]) -> None:
     """Block the calling thread until `event` has completed, skipping finished events."""
     if event is not None:
@@ -220,11 +248,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
         # Checked before the segment is mounted, since the kernel answers an
         # unaffordable total by killing the process rather than by failing the
-        # allocation. TriAttention never supplies a cold-page codec.
-        compression = getattr(llm_args, "kv_cache_compression_config", None)
-        may_encode_pages = (
-            compression is not None and getattr(compression, "algorithm", None) != "triattention"
-        )
+        # allocation.
+        may_encode_pages = _may_encode_pages(llm_args)
         validate_node_budget(
             self._config,
             may_encode_pages=may_encode_pages,
@@ -235,9 +260,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         if select_registration_path(
             self._config.protocol,
             registers_device_memory=not (
-                self._config.capacity_only
-                or self._config.stage_through_host
-                or may_encode_pages
+                self._config.capacity_only or self._config.stage_through_host or may_encode_pages
             ),
         ):
             logger.warning(
@@ -1111,14 +1134,24 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             # so the fabric holds no registration over memory handed out again.
             self._unregister_pools()
         store, self._store = self._store, None
+        store_closed = True
         if store is not None:
             try:
-                store.close()
+                status = store.close()
             except Exception as exc:
+                store_closed = False
                 logger.warning(
                     f"mooncake-store close failed: {type(exc).__name__}: {exc}\n"
                     f"{traceback.format_exc()}"
                 )
+            else:
+                if isinstance(status, int) and status != 0:
+                    store_closed = False
+                    logger.warning(
+                        f"mooncake-store close returned nonzero status {status}; "
+                        "leaving registered staging buffers in place rather than "
+                        "freeing memory the fabric may still hold."
+                    )
         # Released only after the store is closed, since it holds registrations
         # against this memory, and after the GPU is done coding through it.
         for stream in (self._load_stream, self._save_stream):
@@ -1130,13 +1163,14 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                         f"mooncake-store stream synchronize failed during shutdown: "
                         f"{type(exc).__name__}: {exc}"
                     )
-        self._load_staging = None
-        self._save_staging = None
-        for arena in (self._load_arena, self._save_arena):
-            if arena is not None:
-                arena.free_after_store_closed()
-        self._load_arena = None
-        self._save_arena = None
+        if store_closed:
+            self._load_staging = None
+            self._save_staging = None
+            for arena in (self._load_arena, self._save_arena):
+                if arena is not None:
+                    arena.free_after_store_closed()
+            self._load_arena = None
+            self._save_arena = None
         self._save_stream = None
         global _LOCAL_WORKER
         if _LOCAL_WORKER is self:

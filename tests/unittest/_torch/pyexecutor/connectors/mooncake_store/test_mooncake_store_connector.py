@@ -1906,57 +1906,143 @@ def test_codec_is_closed_when_a_worker_without_a_save_thread_shuts_down(store_co
 
 def test_codec_save_drains_save_stream_when_store_put_raises(store_config, fake_store, monkeypatch):
     """If the previous batch's store put raises after the next encode is queued, the save stream
-    must be synchronized before the request's outstanding-save count drops to zero."""
+    must be synchronized before `_drain_saves` retires the request in `get_finished`."""
     set_pool_setting(store_config, transfer_batch_size=1)
     codec = FakeCodec({0: 24})
-    events: list[tuple[str, int]] = []
+    sync_entered = threading.Event()
+    release_sync = threading.Event()
     monkeypatch.setattr(worker_module, "_record_event", lambda _stream: None)
     monkeypatch.setattr(worker_module, "_wait_event", lambda _event: None)
 
-    class RecordingStream:
+    class GatedStream:
         cuda_stream = 17
 
         def synchronize(self):
-            events.append(("sync", worker._outstanding_saves.get(1, 0)))
+            sync_entered.set()
+            assert release_sync.wait(timeout=5.0), "save-stream synchronize gate timed out"
+
+    def failing_put(*_args, **_kwargs):
+        raise RuntimeError("store put exploded")
+
+    monkeypatch.setattr(fake_store, "batch_put_from_multi_buffers", failing_put)
 
     with make_worker(fake_store, layout=codec_layout(codec)) as worker:
-        # Stop the background thread so we can drive the exact save-loop path synchronously.
-        worker._save_queue.put(None)
-        worker._save_thread.join(timeout=5)
-        worker._save_thread = None
-        worker._save_stream = RecordingStream()
-
-        def failing_put(*_args, **_kwargs):
-            events.append(("put_raise", worker._outstanding_saves.get(1, 0)))
-            raise RuntimeError("store put exploded")
-
-        monkeypatch.setattr(fake_store, "batch_put_from_multi_buffers", failing_put)
+        # Install the gated stream directly on the worker used by the background save thread.
+        worker._save_stream = GatedStream()
         hashes = [b"\x21" * 16, b"\x22" * 16]
         transfer = RequestTransfers(1, [PageTransfer(h, 0, p) for h, p in zip(hashes, [4, 5])])
-        worker._outstanding_saves[1] = 1
-        try:
-            with pytest.raises(RuntimeError, match="store put exploded"):
-                worker._put([transfer])
-        finally:
-            worker._outstanding_saves[1] -= 1
-            events.append(("retired", worker._outstanding_saves[1]))
+        with worker._save_lock:
+            worker._outstanding_saves[1] += 1
+        worker._save_queue.put((SimpleNamespace(synchronize=lambda: None), [transfer]))
 
-        assert len(codec.calls) == 2
-        assert events == [("put_raise", 1), ("sync", 1), ("retired", 0)]
+        try:
+            assert sync_entered.wait(timeout=5.0), "failed put did not reach save-stream sync"
+            # While the save stream is still draining, the request must NOT be retired yet.
+            assert worker.get_finished([1], []) == ([], [])
+            assert len(codec.calls) == 2
+        finally:
+            release_sync.set()
+
+        deadline = time.monotonic() + 5.0
+        while worker._outstanding_saves.get(1) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert worker.get_finished([], []) == ([1], [])
+
+
+def test_encoded_staging_arena_closes_buffer_when_store_registration_fails(monkeypatch):
+    """When Mooncake refuses to register the staging arena, the pinned buffer is closed once."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import codec_staging
+
+    closed = []
+
+    class FakePinnedBuffer:
+        def __init__(self, nbytes: int):
+            self.nbytes = nbytes
+            self.address = 0x20000
+            self.numa_node = 0
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(codec_staging, "PinnedHostBuffer", FakePinnedBuffer)
+    refusing_store = SimpleNamespace(register_buffer=lambda _addr, _size: -1)
+    with pytest.raises(RuntimeError, match="register_buffer failed with status -1"):
+        codec_staging.EncodedStagingArena(capacity_bytes=4096, store=refusing_store, label="load")
+    assert closed == [True]
 
 
 @pytest.mark.parametrize(
-    ("compression", "expected"),
+    "close_result", [-1, RuntimeError("close failed")], ids=["nonzero", "raises"]
+)
+def test_shutdown_retains_staging_arenas_when_store_close_fails(
+    store_config, fake_store, monkeypatch, close_result
+):
+    """Staging arenas stay mapped if `store.close()` fails so the fabric cannot hit freed memory."""
+    codec = FakeCodec({0: 24})
+    freed = []
+
+    def close_store():
+        if isinstance(close_result, BaseException):
+            raise close_result
+        return close_result
+
+    with make_worker(fake_store, layout=codec_layout(codec)) as worker:
+        for arena in (worker._load_arena, worker._save_arena):
+            orig_free = arena.free_after_store_closed
+            monkeypatch.setattr(
+                arena,
+                "free_after_store_closed",
+                lambda orig=orig_free: (freed.append(True), orig())[1],
+            )
+        monkeypatch.setattr(fake_store, "close", close_store)
+        worker.shutdown()
+        assert freed == []
+        assert worker._load_arena is not None and worker._save_arena is not None
+
+
+@pytest.mark.parametrize(
+    ("compression", "kv_dtype", "kv_quant_algo", "expected"),
     [
-        (None, False),
-        (SimpleNamespace(algorithm="triattention"), False),
-        (SimpleNamespace(algorithm="quantization_for_cold_page"), True),
-        ("configured", True),
+        (None, "auto", None, False),
+        (SimpleNamespace(algorithm="triattention"), "auto", None, False),
+        (
+            SimpleNamespace(algorithm="quantization_for_cold_page", quant="nvfp4"),
+            "auto",
+            None,
+            True,
+        ),
+        (
+            SimpleNamespace(algorithm="quantization_for_cold_page", quant="nvfp4"),
+            "nvfp4",
+            None,
+            False,
+        ),
+        (
+            SimpleNamespace(algorithm="quantization_for_cold_page", quant="nvfp4"),
+            "auto",
+            "NVFP4",
+            False,
+        ),
+        (
+            SimpleNamespace(algorithm="quantization_for_cold_page", quant="turboquant"),
+            "auto",
+            None,
+            True,
+        ),
+        ("configured", "auto", None, True),
     ],
-    ids=["plain", "triattention", "cold_page", "unknown"],
+    ids=[
+        "plain",
+        "triattention",
+        "nvfp4_cold_auto",
+        "nvfp4_cold_active_nvfp4_dtype",
+        "nvfp4_cold_active_nvfp4_quant_algo",
+        "turboquant_cold",
+        "unknown",
+    ],
 )
 def test_the_worker_tells_the_node_check_whether_pages_may_be_encoded(
-    store_config, fake_store, monkeypatch, compression, expected
+    store_config, fake_store, monkeypatch, compression, kv_dtype, kv_quant_algo, expected
 ):
     """The codec's arenas count against the node's memory only when compression can supply a codec."""
     seen = []
@@ -1965,6 +2051,9 @@ def test_the_worker_tells_the_node_check_whether_pages_may_be_encoded(
     )
     llm_args = make_llm_args()
     llm_args.kv_cache_compression_config = compression
+    llm_args.kv_cache_config.dtype = kv_dtype
+    if kv_quant_algo is not None:
+        llm_args.quant_config = SimpleNamespace(kv_cache_quant_algo=kv_quant_algo)
     worker = MooncakeStoreConnectorWorker(llm_args)
     fake_store.workers.append(worker)
     worker.shutdown()

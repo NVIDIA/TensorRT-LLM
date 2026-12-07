@@ -650,6 +650,12 @@ def test_an_encoded_page_written_by_one_cache_decodes_in_another(mooncake_pool, 
 
     if quant == "nvfp4" and not is_sm_100f():
         pytest.skip("NVFP4 cold-page kernels need an SM100-family GPU")
+    if (
+        quant == "turboquant"
+        and dtype == tensorrt_llm.bindings.DataType.FP8
+        and torch.cuda.get_device_capability() < (8, 9)
+    ):
+        pytest.skip("TurboQuant FP8 cold-page kernels need SM89 or newer")
     writer_page, reference_page, reader_page = 2, 6, 5
     with (
         _compressed_cache(dtype, quant) as writer_cache,
@@ -720,18 +726,23 @@ def test_raw_and_encoded_pages_never_share_a_key(mooncake_pool):
 def test_pages_of_different_encodings_never_share_a_key(mooncake_pool):
     """A server whose codec would decode a page differently does not find it.
 
-    TurboQuant at 3 and at 4 bits writes pages of different layouts for the same block, so the
-    reader at 4 bits must miss what the writer at 3 bits stored, and a reader at 3 bits must hit.
+    Two TurboQuant servers at the same 3-bit width with different rotation seeds write
+    equal-sized pages with incompatible rotations; the matching-seed reader must hit and
+    the different-seed reader must miss even though their encoded page sizes match.
     """
     bf16 = tensorrt_llm.bindings.DataType.BF16
     with (
-        _compressed_cache(bf16, "turboquant", turboquant_bits=3) as writer_cache,
-        _compressed_cache(bf16, "turboquant", turboquant_bits=4) as other_cache,
+        _compressed_cache(bf16, "turboquant", turboquant_bits=3, turboquant_seed=1) as writer_cache,
+        _compressed_cache(bf16, "turboquant", turboquant_bits=3, turboquant_seed=2) as other_cache,
     ):
         layout = build_kv_cache_layout_v2(writer_cache)
         other_layout = build_kv_cache_layout_v2(other_cache)
         assert layout.page_codec.identity != other_layout.page_codec.identity
         group_ids = tuple(group.layer_group_id for group in layout.groups)
+        for group_id in group_ids:
+            assert layout.page_codec.page_bytes(group_id) == other_layout.page_codec.page_bytes(
+                group_id
+            )
         _fill_runtime_values(layout, 1, bf16)
         with open_worker(
             mooncake_pool, layout=layout, stage_through_host=False, model_key="v2-tq"

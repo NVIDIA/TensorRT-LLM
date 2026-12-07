@@ -437,9 +437,10 @@ kv_cache_compression_config:
    (or apply the same `kv_cache_compression_config` to every server sharing a
    `mooncake-store` pool).
 7. Verify nonzero offload and onboard bytes under a workload that creates real
-   KV pressure (with `mooncake-store`, those local tier counters stay 0; check
+   KV pressure. With `mooncake-store`, those local tier counters stay 0; check
    the worker startup log for `stores pages through the KV cache's cold-page
-   codec` instead).
+   codec` to confirm setup, then run a reusable-prefix workload with debug
+   logging enabled and verify a nonzero `loaded <N> encoded pages` message.
 
 In this design, `KvCacheConfig` and KVCacheManagerV2 own capacity, Page/Slot
 allocation, cache-level routing, migration batching, completion events, and

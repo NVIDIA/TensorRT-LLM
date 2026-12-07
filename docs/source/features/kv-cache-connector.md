@@ -714,8 +714,8 @@ kv_connector_config:
   raw pages, share nothing rather than misread each other's pages.
 - The staging takes at most 1 GiB of pinned memory per direction per rank, the ceiling of
   `stage_through_host`'s buffers, and the node memory check counts it whenever
-  `kv_cache_compression_config` selects a method that may supply a cold-page codec (i.e. not
-  `triattention`).
+  `kv_cache_compression_config` may supply a cold-page codec (skipped for `triattention` and when
+  NVFP4 cold-page quantization is configured on an active NVFP4 KV cache).
 - `mixed_precision_first_n` and `mixed_precision_last_n` stay rejected with any connector.
 
 ### Restrictions

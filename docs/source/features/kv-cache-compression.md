@@ -205,9 +205,12 @@ llm = LLM(
 
 With a transferring role (`both`, `producer`, or `consumer`) of the
 `mooncake-store` KV connector, its pool takes the place of the Host and Disk
-tiers, and the connector stores pages in the same cold-page encoding; a
-`capacity` server keeps its local Host and Disk tiers and does not transfer
-pages to the pool. See [Compressed pages](kv-cache-connector.md#compressed-pages).
+tiers and stores pages in the cold-page encoding whenever the manager supplies a
+codec (if the active KV cache is already NVFP4 and NVFP4 cold-page quantization
+is selected, no codec is supplied and Mooncake stores the active pages unchanged
+under raw keys); a `capacity` server keeps its local Host and Disk tiers and
+does not transfer pages to the pool. See
+[Compressed pages](kv-cache-connector.md#compressed-pages).
 
 Cold-page NVFP4 is different from an active NVFP4 KV cache. The former stores
 NVFP4 only in a cold cache tier and restores the runtime type before Attention;
