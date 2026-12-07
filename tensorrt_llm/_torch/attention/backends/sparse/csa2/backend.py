@@ -267,6 +267,13 @@ class CSA2TrtllmAttention(TrtllmAttention):
                 reserve += direct_rows * row_bytes
                 if enable_cuda_graph:
                     reserve += direct_rows * row_bytes
+        from tensorrt_llm._torch.distributed.peer_offload_v2 import (
+            peer_offload_v2_is_ready,
+            peer_offload_v2_reserved_bytes,
+        )
+
+        if not peer_offload_v2_is_ready(mapping):
+            reserve += peer_offload_v2_reserved_bytes(mapping)
         return reserve
 
     def __init__(
