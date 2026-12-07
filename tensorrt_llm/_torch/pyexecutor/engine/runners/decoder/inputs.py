@@ -16,6 +16,7 @@ import torch
 from torch.utils._pytree import tree_flatten
 
 from tensorrt_llm._device_copy import DeviceCopyBuffer
+from tensorrt_llm._profiler import record_workflow_scope
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionMetadata,
     AttentionRuntimeFeatures,
@@ -70,6 +71,7 @@ from tensorrt_llm._torch.speculative.ragged_helpers import ragged_gather_index_l
 from tensorrt_llm._torch.speculative.spec_sampler_base import SampleStateTensorsSpec
 from tensorrt_llm._torch.speculative.utils import get_static_draft_len
 from tensorrt_llm._torch.utils import (
+    MOE_TRIM_GRAPH_PADDING,
     get_per_request_prefill_cuda_graph_flag,
     helix_local_len,
     set_per_request_prefill_cuda_graph_flag,
@@ -96,6 +98,7 @@ from ..common import (
     apply_position_id_offset,
     get_all_rank_num_tokens,
     get_position_id_offset,
+    get_speculative_model,
     get_top_level_model,
     pad_input_tokens,
     prepare_multimodal_indices,
@@ -438,6 +441,7 @@ class DecoderInputPreparer:
         mm_item_scheduler: MultimodalItemScheduler | None = None,
         host_uploader: HostUploader | None = None,
         attention_runtime_features: AttentionRuntimeFeatures | None = None,
+        dspark_context_worker: bool = False,
     ) -> None:
         self._buffers = buffers
         self._attention_runtime_features = attention_runtime_features or AttentionRuntimeFeatures()
@@ -464,6 +468,27 @@ class DecoderInputPreparer:
         # Set by attach_cuda_graph_runners once the runner's CUDA graph components exist.
         self.breakable_cuda_graph_runner: BreakableCUDAGraphRunner | None = None
         self.cuda_graph_runner: CUDAGraphRunner | None = None
+        # Allocate once: captured MoE kernels retain this address across batches.
+        self._moe_row_is_padding_cuda: torch.Tensor | None = (
+            torch.empty(
+                (
+                    max(
+                        (
+                            config.max_num_tokens,
+                            *(getattr(config, "prefill_cuda_graph_num_tokens", None) or ()),
+                        )
+                    ),
+                ),
+                dtype=torch.bool,
+                device="cuda",
+            )
+            if config is not None
+            and MOE_TRIM_GRAPH_PADDING
+            and getattr(config, "prefill_cuda_graph_backend", None)
+            == PrefillCudaGraphBackend.BREAKABLE
+            else None
+        )
+        self.moe_graph_padding: torch.Tensor | None = None
         self._prepare_inputs_event: torch.cuda.Event | None = None
         self._gather_ids_buffer = (
             DeviceCopyBuffer(buffers.gather_ids_cuda, pin_memory=prefer_pinned())
@@ -496,8 +521,10 @@ class DecoderInputPreparer:
         )
 
         spec_config = self._config.spec_config if self._config is not None else None
+        self._dspark_context_worker = dspark_context_worker
         self._dspark_confidence_enabled = bool(
-            spec_config is not None and getattr(spec_config, "enable_confidence_scheduling", False)
+            not self._dspark_context_worker
+            and getattr(spec_config, "enable_confidence_scheduling", False)
         )
         self._dspark_trims_submitted_tokens = self._dspark_confidence_enabled
         self._dspark_device_windows = bool(
@@ -733,6 +760,27 @@ class DecoderInputPreparer:
         self.iter_states["cached_kv_tokens_cuda_graph_padding"] = sum(
             num_cached_tokens_per_seq
         ) - sum(counts)
+
+    def _publish_moe_graph_padding(self, num_tokens: int, padded_num_tokens: int) -> None:
+        self.moe_graph_padding = None
+        mask = getattr(self, "_moe_row_is_padding_cuda", None)
+        if (
+            mask is None
+            or not get_per_request_prefill_cuda_graph_flag()
+            or self._config.prefill_cuda_graph_backend != PrefillCudaGraphBackend.BREAKABLE
+        ):
+            return
+        if num_tokens < 0 or num_tokens > padded_num_tokens or padded_num_tokens > mask.shape[0]:
+            raise ValueError(
+                f"Invalid BCG padding bounds: num_tokens={num_tokens}, "
+                f"padded_num_tokens={padded_num_tokens}, mask_capacity={mask.shape[0]}"
+            )
+        # Exact bucket hits also publish the mask so capture records the trim.
+        if num_tokens > 0:
+            mask[:num_tokens].fill_(False)
+        if padded_num_tokens > num_tokens:
+            mask[num_tokens:padded_num_tokens].fill_(True)
+        self.moe_graph_padding = mask[:padded_num_tokens]
 
     def pad_tokens(
         self,
@@ -1265,6 +1313,7 @@ class DecoderInputPreparer:
         return request.py_multimodal_data
 
     @nvtx_range("_prepare_inputs")
+    @record_workflow_scope("trtllm::prepare_inputs")
     def prepare_inputs(
         self,
         scheduled_requests: ScheduledRequests,
@@ -1290,6 +1339,7 @@ class DecoderInputPreparer:
         buffers, and the attention and speculative metadata are prepared.
         """
         set_per_request_prefill_cuda_graph_flag(False)
+        self.moe_graph_padding = None
         # A cp_type takes effect only with context parallelism on.
         if "cp_type" in self.mapping.cp_config and self.mapping.cp_size > 1:
             cp_type = self.mapping.cp_config["cp_type"]
@@ -3334,6 +3384,7 @@ class DecoderInputPreparer:
 
         host.spec_all_rank_counts = spec_all_rank_counts
         host.virtual_num_tokens = virtual_num_tokens
+        self._publish_moe_graph_padding(total_num_tokens, virtual_num_tokens)
 
     def _build_inputs(
         self,
@@ -3387,6 +3438,12 @@ class DecoderInputPreparer:
             spec_metadata.paused_in_place_ids = getattr(
                 scheduled_requests, "paused_in_place_ids", frozenset()
             )
+            if isinstance(spec_metadata, DSparkSpecMetadata):
+                spec_metadata.context_chunking_ids = frozenset(
+                    req.py_request_id
+                    for req in scheduled_requests.context_requests_chunking
+                    if not req.is_dummy
+                )
             spec_metadata.gather_ids = self._gather_ids_buffer.tensor[: len(host.lists.gather_ids)]
             # num_generations / num_tokens / seq_lens are set above, before the
             # attention-DP allgather that must agree with prepare().
@@ -4081,7 +4138,7 @@ class DecoderInputPreparer:
 
     def _get_spec_worker(self):
         """Return the one-model speculative worker when it is initialized."""
-        return getattr(self.model, "spec_worker", None)
+        return getattr(get_speculative_model(self.model), "spec_worker", None)
 
     def _dspark_tp_rank0_rows(self):
         """Return a hook that swaps this rank's confidence rows for TP rank 0's.

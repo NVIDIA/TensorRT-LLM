@@ -45,23 +45,35 @@ def paged_mqa_logits(
     )
     num_tokens_list = num_tokens.tolist()
     num_kv_tokens_list = num_kv_tokens.tolist()
+    # Bound the gather buffer to 2048 tokens or a single larger page.
+    pages_per_chunk = max(1, 2048 // block_size)
 
     for i in range(batch_size):
         num_token, num_kv_token = num_tokens_list[i], num_kv_tokens_list[i]
         q_offsets = torch.arange(num_token - next_n, num_token, device=q.device)
         row = slice(i * next_n, (i + 1) * next_n)
-        for block_rk in range((num_kv_token + block_size - 1) // block_size):
-            block_start = block_rk * block_size
-            block_end = min(block_start + block_size, max_model_len)
-            block_width = block_end - block_start
-            block = kv_cache[block_tables[i][block_rk]][:block_width]
-            k_offsets = torch.arange(block_start, block_end, device=q.device)
+        num_pages = (min(num_kv_token, max_model_len) + block_size - 1) // block_size
+        for first_page in range(0, num_pages, pages_per_chunk):
+            last_page = min(first_page + pages_per_chunk, num_pages)
+            start = first_page * block_size
+            end = min(last_page * block_size, max_model_len)
+            page_ids = block_tables[i, first_page:last_page].to(
+                device=kv_cache.device, dtype=torch.long
+            )
+            keys = kv_cache.index_select(0, page_ids).reshape(-1, q.shape[-1])[: end - start]
+            k_offsets = torch.arange(start, end, device=q.device)
             causal_mask = k_offsets[None, :] < (q_offsets[:, None] + 1) // compress_ratio
             mask = (k_offsets[None, :] < num_kv_token) & causal_mask
-            scores = DSAVanillaIndexer.weighted_relu_scores(
-                q[i], block.view(block_width, -1), weights[row], mask
+            # Preserve the per-page matmul shape and head reduction order.
+            scores = [
+                DSAVanillaIndexer.weighted_relu_scores(
+                    q[i], block, weights[row], valid.contiguous()
+                )
+                for block, valid in zip(keys.split(block_size), mask.split(block_size, dim=1))
+            ]
+            logits[row, start:end] = torch.where(
+                causal_mask, torch.cat(scores, dim=1), float("-inf")
             )
-            logits[row, block_start:block_end] = torch.where(causal_mask, scores, float("-inf"))
     return logits
 
 

@@ -3,6 +3,7 @@
 
 import copy
 import os
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,13 +43,17 @@ from tensorrt_llm._torch.models.modeling_qwen3vl import (
 )
 from tensorrt_llm._torch.models.modeling_qwen3vl_moe import Qwen3MoeVLModel
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
+from tensorrt_llm._torch.pyexecutor.engine.multimodal import setup_mm_encoder_attn_metadata
 from tensorrt_llm._torch.pyexecutor.model_loader import _validate_encoder_attention_backend_support
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalInput,
     MultimodalItemMetadata,
     MultimodalParams,
+    MultimodalRuntimeData,
 )
+from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
 from tensorrt_llm.llmapi.llm_args import MultimodalConfig, MultimodalEncoderCudaGraphConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -1022,6 +1027,20 @@ def test_qwen3_vision_prepare_metadata_passes_fixed_max_seq_len(
     assert calls == [(seq_lens, metadata, fixed_max_seq_len)]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_qwen2_5_vision_mixed_batch_attention_segments() -> None:
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+
+    model = modeling_qwen2vl.Qwen2_5_VisionModel.__new__(modeling_qwen2vl.Qwen2_5_VisionModel)
+    torch.nn.Module.__init__(model)
+    model.metadata_cls = TrtllmAttentionMetadata
+    metadata = model.metadata_cls(max_num_requests=1, max_num_tokens=4, kv_cache_manager=None)
+    # The image and the video each fit on their own. Their combined call has two segments.
+    metadata = model.prepare_attn_metadata([4, 4], metadata, max_seq_len=4)
+    assert metadata.host_request_types_runtime.tolist() == [0, 0]
+    assert metadata.prompt_lens_cpu_runtime.tolist() == [4, 4]
+
+
 @pytest.mark.cpu_only
 def test_qwen3_vision_patch_projection_matches_conv3d() -> None:
     from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLVisionPatchEmbed
@@ -1455,7 +1474,12 @@ def _make_qwen_vl_embedding_processor(model: str, prompt_ids: List[int]):
     }[model]
     config = SimpleNamespace(
         torch_dtype=torch.float32,
-        text_config=SimpleNamespace(hidden_size=hidden_size, vocab_size=100, dtype=torch.float32),
+        text_config=SimpleNamespace(
+            hidden_size=hidden_size,
+            vocab_size=100,
+            max_position_embeddings=128000,
+            dtype=torch.float32,
+        ),
         vision_config=vision_config,
         image_token_id=12,
         video_token_id=14,
@@ -1464,6 +1488,7 @@ def _make_qwen_vl_embedding_processor(model: str, prompt_ids: List[int]):
     )
     tokenizer = MagicMock()
     tokenizer.return_value.input_ids = [torch.tensor(prompt_ids)]
+    tokenizer.convert_tokens_to_ids = {"<|image_pad|>": 12, "<|video_pad|>": 14}.get
     with patch("tensorrt_llm._torch.models.modeling_qwen2vl.AutoProcessor") as auto_processor:
         auto_processor.from_pretrained.return_value = MagicMock(mm_special_token_ids=None)
         processor = processor_cls("unused", config, tokenizer, trust_remote_code=True)
@@ -1624,10 +1649,17 @@ def test_qwen_vl_embeddings_with_image_grid_match_processor_path(model, sizes):
     """Embeddings + image_grid_thw give the same ids and mRoPE as raw images."""
     from transformers.models.qwen2_vl.image_processing_qwen2_vl import Qwen2VLImageProcessor
 
-    # One <vision_start> <image> <vision_end> per image.
-    processor, width = _make_qwen_vl_embedding_processor(
-        model, [7] + [11, 12, 13] * len(sizes) + [8]
-    )
+    processor, width = _make_qwen_vl_embedding_processor(model, [])
+    special_ids = {"<|vision_start|>": 11, "<|image_pad|>": 12, "<|vision_end|>": 13}
+
+    def tokenize(text: str, return_tensors: Optional[str] = None) -> SimpleNamespace:
+        # "Describe" -> 7, special tokens by id, "this image." -> 8.
+        pieces = re.findall(r"<\|[a-z_]+\|>|[^<]+", text)
+        ids = [special_ids.get(piece, 7 if piece == "Describe" else 8) for piece in pieces]
+        return SimpleNamespace(input_ids=torch.tensor([ids]))
+
+    processor.tokenizer.side_effect = tokenize
+    prompt = "Describe" + "<|vision_start|><|image_pad|><|vision_end|>" * len(sizes) + "this image."
     # The image processor settings of the Qwen2.5-VL and Qwen3-VL checkpoints.
     image_processor = Qwen2VLImageProcessor(
         patch_size=14 if model == "qwen2.5" else 16,
@@ -1657,7 +1689,7 @@ def test_qwen_vl_embeddings_with_image_grid_match_processor_path(model, sizes):
 
     processor._preprocess = hf_processor_outputs
     ref_ids, ref = processor.call_with_text_prompt(
-        {"prompt": "Describe this image.", "multi_modal_data": {"image": images}},
+        {"prompt": prompt, "multi_modal_data": {"image": images}},
         SamplingParams(),
     )
 
@@ -1667,7 +1699,7 @@ def test_qwen_vl_embeddings_with_image_grid_match_processor_path(model, sizes):
             for image_rows, grid in zip(rows, image_grids)
         ]
         return processor.attach_multimodal_embeddings(
-            {"prompt": "Describe this image."}, {"image": items}, SamplingParams()
+            {"prompt": prompt}, {"image": items}, SamplingParams()
         )
 
     ids, extra = attach(grids)
@@ -1688,6 +1720,64 @@ def test_qwen_vl_embeddings_with_image_grid_match_processor_path(model, sizes):
 
 
 @pytest.mark.cpu_only
+def test_qwen2_5_image_and_video_embeddings_match_processor_path() -> None:
+    """An image then a video in one Qwen2.5-VL prompt match the raw-media ids and mRoPE."""
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+
+    processor = _make_qwen_media_processor("qwen2.5")
+    tokenizer = processor.processor.tokenizer
+    processor._tokenizer = tokenizer
+    for key, token in (
+        ("image_token_id", "<|image_pad|>"),
+        ("video_token_id", "<|video_pad|>"),
+        ("vision_start_token_id", "<|vision_start|>"),
+        ("vision_end_token_id", "<|vision_end|>"),
+    ):
+        setattr(processor.config, key, tokenizer.convert_tokens_to_ids(token))
+    frames = np.random.default_rng(0).integers(0, 256, (4, 64, 64, 3), dtype=np.uint8)
+    prompt = (
+        "<|vision_start|><|image_pad|><|vision_end|>x<|vision_start|><|video_pad|><|vision_end|>"
+    )
+    media = {"image": [Image.fromarray(frames[0])], "video": [VideoData(frames, {})]}
+    # A sampled rate of 0.5 fps gives each temporal patch 4 s, so time is scaled.
+    options = {"fps": 0.5}
+    hf = processor._preprocess(prompt, media, options)
+    ref_ids, ref = processor.call_with_text_prompt(
+        {"prompt": prompt, "multi_modal_data": media, "mm_processor_kwargs": options},
+        SamplingParams(),
+    )
+    width = processor.config.text_config.hidden_size
+    image_grid, video_grid = hf["image_grid_thw"][0], hf["video_grid_thw"][0]
+    second_per_grid = float(hf["second_per_grid_ts"][0])
+    assert second_per_grid != 1.0
+    ids, extra = processor.attach_multimodal_embeddings(
+        {"prompt": prompt},
+        {
+            "image": [
+                {
+                    "mm_embeddings": torch.zeros(int(image_grid.prod()) // 4, width),
+                    "image_grid_thw": image_grid,
+                }
+            ],
+            "video": [
+                {
+                    "mm_embeddings": torch.zeros(int(video_grid.prod()) // 4, width),
+                    "video_grid_thw": video_grid,
+                    "second_per_grid_ts": second_per_grid,
+                }
+            ],
+        },
+        SamplingParams(),
+    )
+
+    assert ids == ref_ids
+    ref_mrope = ref["multimodal_data"]["mrope_config"]
+    mrope = extra["multimodal_data"]["mrope_config"]
+    torch.testing.assert_close(mrope["mrope_position_ids"], ref_mrope["mrope_position_ids"])
+    torch.testing.assert_close(mrope["mrope_position_deltas"], ref_mrope["mrope_position_deltas"])
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("model", ["qwen2.5", "qwen3"])
 @pytest.mark.parametrize("as_dict", [False, True], ids=["tensor", "dict"])
 def test_qwen_vl_embeddings_without_image_grid_raise(model, as_dict):
@@ -1695,24 +1785,32 @@ def test_qwen_vl_embeddings_without_image_grid_raise(model, as_dict):
     image = torch.zeros(6, width)
     if as_dict:
         image = {"mm_embeddings": image}
-    with pytest.raises(ValueError, match="has no image_grid_thw"):
+    with pytest.raises(ValueError, match="requires 'image_grid_thw'"):
         processor.attach_multimodal_embeddings(
-            {"prompt": "p"}, {"image": [image]}, SamplingParams()
+            {"prompt": "<|vision_start|><|image_pad|><|vision_end|>"},
+            {"image": [image]},
+            SamplingParams(),
         )
 
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "grid",
+    "grid, match",
     # The last two pass a row check alone: an image has t == 1, and
     # [1, 4.9, 6.9] truncated to integers is [1, 4, 6].
-    [[1, 6, 6], [1, 3, 8], [4, 6], [2, 2, 6], [1, 4.9, 6.9]],
+    [
+        ([1, 6, 6], "has 6 rows but its grid"),
+        ([1, 3, 8], "multiples of the spatial merge size"),
+        ([4, 6], "must have 3 entries"),
+        ([2, 2, 6], "t == 1"),
+        ([1, 4.9, 6.9], "must hold integers"),
+    ],
 )
-def test_qwen_vl_embeddings_with_wrong_image_grid_raise(grid):
+def test_qwen_vl_embeddings_with_wrong_image_grid_raise(grid: list, match: str) -> None:
     processor, width = _make_qwen_vl_embedding_processor("qwen3", [7, 12, 8])
-    with pytest.raises(ValueError, match="does not match image embedding 0"):
+    with pytest.raises(ValueError, match=match):
         processor.attach_multimodal_embeddings(
-            {"prompt": "p"},
+            {"prompt": "<|vision_start|><|image_pad|><|vision_end|>"},
             {"image": [{"mm_embeddings": torch.zeros(6, width), "image_grid_thw": grid}]},
             SamplingParams(),
         )
@@ -1736,21 +1834,23 @@ _QWEN_VL_ENCODERS = pytest.mark.parametrize(
 )
 
 
-def _qwen_vl_item_grid_case(encoder_cls):
+def _qwen_vl_item_grid_case(encoder_cls, expected=None):
     """Return one request's processed data, a stub encoder and the expected grids.
 
     The input processor records each item's grid in prompt order (the runner
     returns it as handle metadata), and the encoder returns rows in the same order.
     """
     # A landscape and a portrait image, so a swapped h and w shows.
-    expected = [{"image_grid_thw": [1, 4, 6]}, {"image_grid_thw": [1, 6, 4]}]
-    prompt = [11, 12, 13, 11, 12, 13]
-    model = "qwen2.5"
-    if encoder_cls is not modeling_qwen2vl.Qwen2VisionModelBase:
-        # Qwen3-VL encodes images and videos in one call. The video comes first in the prompt.
-        expected.insert(0, {"video_grid_thw": [2, 4, 4]})
-        prompt = [11, 14, 13] + prompt
-        model = "qwen3"
+    if expected is None:
+        expected = [
+            {"video_grid_thw": [2, 4, 4]},
+            {"image_grid_thw": [1, 4, 6]},
+            {"image_grid_thw": [1, 6, 4]},
+        ]
+    prompt = [
+        token for item in expected for token in (11, 12 if "image_grid_thw" in item else 14, 13)
+    ]
+    model = "qwen2.5" if encoder_cls is modeling_qwen2vl.Qwen2VisionModelBase else "qwen3"
     data = {}
     for modality, pixel_key in (("image", "pixel_values"), ("video", "pixel_values_videos")):
         grid_key = f"{modality}_grid_thw"
@@ -1790,6 +1890,60 @@ def _assert_rows_hold_item_grids(embedding, lengths, expected):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "fields,hashed,error",
+    [
+        pytest.param(
+            {MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata([])},
+            False,
+            r"item_refs.*LLM\.preprocess",
+            id="empty-refs",
+        ),
+        pytest.param({}, True, r"item_refs.*LLM\.preprocess", id="hash-without-record"),
+        pytest.param({}, False, None, id="unhashed-without-record"),
+        pytest.param({"multimodal_embedding": [torch.zeros(1, 1)]}, True, None, id="embedding"),
+        pytest.param(
+            {
+                MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
+                    [("image", 1)], output_embedding_lengths=[1]
+                )
+            },
+            False,
+            "must cover each local item once",
+            id="invalid-record",
+        ),
+        pytest.param(None, False, None, id="token-only"),
+    ],
+)
+def test_prepared_media_requires_processor_item_metadata(fields, hashed, error):
+    params = None
+    if fields is not None:
+        params = MultimodalParams(
+            multimodal_input=MultimodalInput([[0] * 8], [0], [1]) if hashed else None,
+            multimodal_data={"image": {"pixel_values": torch.ones(1, 1)}, **fields},
+        )
+    prepared = PreprocessedInputs([11], params)
+    llm = object.__new__(BaseLLM)
+    llm.shutdown = MagicMock()
+    llm._encode_only = False
+    llm._executor = MagicMock()
+    llm._executor.is_shutdown.return_value = False
+    llm._prepare_sampling_params = MagicMock(return_value=SamplingParams(max_tokens=1))
+    llm._check_arguments = MagicMock()
+    llm._tokenizer = llm._post_processor_hook = None
+    llm.args = SimpleNamespace(mm_encoder_only=False, return_perf_metrics=False)
+
+    if error:
+        with pytest.raises(ValueError, match=error):
+            llm.generate_async(prepared)
+        llm._executor.generate_async.assert_not_called()
+    else:
+        llm.generate_async(prepared)
+        llm._executor.generate_async.assert_called_once()
+        assert llm._executor.generate_async.call_args.kwargs["multimodal_params"] is params
+
+
+@pytest.mark.cpu_only
 @_QWEN_VL_ENCODERS
 def test_qwen_vl_processor_item_grids_match_encoder_row_order(encoder_cls):
     """Each item gets its grid, in prompt order, with its embedding rows.
@@ -1802,6 +1956,96 @@ def test_qwen_vl_processor_item_grids_match_encoder_row_order(encoder_cls):
     _assert_rows_hold_item_grids(
         torch.cat(encoder.forward([MultimodalParams(multimodal_data=data)])), lengths, expected
     )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "model_cls,encoder_cls,grids,expected_calls",
+    [
+        (
+            Qwen2_5_VLModel,
+            modeling_qwen2vl.Qwen2VisionModelBase,
+            [
+                [{"image_grid_thw": [1, 32, 64]}],
+                [{"video_grid_thw": [2, 32, 64]}, {"image_grid_thw": [1, 64, 32]}],
+            ],
+            [4096, 4096],
+        ),
+        (
+            Qwen2_5_VLModel,
+            modeling_qwen2vl.Qwen2VisionModelBase,
+            [[{"image_grid_thw": [1, 96, 64]}]],
+            [6144],
+        ),
+        (
+            Qwen3VLModel,
+            Qwen3VisionModelBase,
+            [
+                [{"image_grid_thw": [1, 8, 12]}],
+                [{"video_grid_thw": [2, 8, 8]}, {"image_grid_thw": [1, 4, 6]}],
+            ],
+            [248],
+        ),
+    ],
+    ids=["qwen2.5-split", "qwen2.5-oversized-item", "qwen3-one-call"],
+)
+def test_qwen_vl_inline_encoder_capacity(model_cls, encoder_cls, grids, expected_calls):
+    cases = [_qwen_vl_item_grid_case(encoder_cls, request) for request in grids]
+    encoder = cases[0][3]
+    vit = encoder.visual
+    calls = []
+
+    def record(pixel_values, grid_thw):
+        calls.append(pixel_values.shape[0])
+        return vit(pixel_values, grid_thw)
+
+    encoder.visual = encoder.encode_batched = record
+    model = model_cls.__new__(model_cls)
+    torch.nn.Module.__init__(model)
+    model.mm_encoder = encoder
+    model.model_config = SimpleNamespace(
+        pretrained_config=SimpleNamespace(disable_fuse_rope=True),
+        multimodal_config=MultimodalConfig(encoder_scheduling_policy="DISABLED"),
+        max_batch_size=8,
+        extra_attrs={},
+    )
+    encoder.model_config = copy.deepcopy(model.model_config)
+    setup_mm_encoder_attn_metadata(model, object(), 4096, None)
+    if model_cls is Qwen3VLModel:
+        model.mm_encoder_groups = encoder.mm_encoder_groups
+        model.use_deepstack = False
+        model.deepstack_num_level = 0
+    model._mm_token_ids = torch.tensor([0])
+    model.llm = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=torch.nn.Embedding(1, 3)),
+        forward=lambda inputs_embeds, **_: inputs_embeds,
+    )
+
+    def prefill(requests):
+        params = []
+        for data, lengths, *_ in requests:
+            length = sum(lengths)
+            params.append(
+                MultimodalParams(
+                    multimodal_data=data.copy(),
+                    multimodal_runtime=MultimodalRuntimeData(
+                        0, length, torch.arange(1, length + 1)
+                    ),
+                )
+            )
+        num_tokens = sum(param.multimodal_runtime.total_embeds_in_request for param in params)
+        return model.forward(
+            attn_metadata=SimpleNamespace(num_contexts=len(params), num_generations=0),
+            input_ids=torch.zeros(num_tokens, dtype=torch.int32),
+            multimodal_params=params,
+        )
+
+    _assert_rows_hold_item_grids(
+        prefill(cases),
+        [length for _, lengths, *_ in cases for length in lengths],
+        [grid for request in grids for grid in request],
+    )
+    assert calls == expected_calls
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -3416,6 +3660,17 @@ def test_qwen_encoder_backend_declarations_preserve_fixed_hf_encoder() -> None:
         )
 
 
+def _qwen_per_modality_encoder(image, video):
+    def encode(params):
+        return [
+            embeds
+            for modality, embeds in (("image", image), ("video", video))
+            if any(modality in p.multimodal_data for p in params)
+        ]
+
+    return encode
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("distributes_items", [False, True])
 @pytest.mark.parametrize("model_name", ["Qwen2VLModelBase", "Exaone4_5_ForConditionalGeneration"])
@@ -3447,15 +3702,7 @@ def test_qwen2vl_forward_encodes_mixed_items_in_prompt_order(
     )
     model = object.__new__(getattr(module, model_name))
 
-    # Like the real vision encoder: one tensor per modality, images first.
-    def encode(params):
-        return [
-            embeds
-            for modality, embeds in (("image", image_rows), ("video", video_rows))
-            if any(modality in p.multimodal_data for p in params)
-        ]
-
-    model.mm_encoder = SimpleNamespace(forward=encode)
+    model.mm_encoder = SimpleNamespace(forward=_qwen_per_modality_encoder(image_rows, video_rows))
     model.llm = SimpleNamespace(
         model=SimpleNamespace(embed_tokens=None), forward=MagicMock(return_value=torch.zeros(1))
     )
@@ -3569,8 +3816,15 @@ def test_qwen2vl_inline_encoding_with_incomplete_item_layout(video_record, model
 
     model.mm_encoder = object.__new__(modeling_qwen2vl.Qwen2VisionModelBase)
     torch.nn.Module.__init__(model.mm_encoder)
-    model.mm_encoder.visual = MagicMock(side_effect=lambda pixels, grid_thw: pixels)
-    model.mm_encoder.forward = MagicMock(wraps=model.mm_encoder.forward)
+    with pytest.raises(ValueError, match="per-item output lengths"):
+        model.validate_multimodal_request_data(video)
+
+    # A custom tower without declared groups can still encode these raw inputs.
+    model.mm_encoder = torch.nn.Module()
+    model.mm_encoder.forward = MagicMock(
+        side_effect=_qwen_per_modality_encoder(image_rows, video_rows)
+    )
+    model.validate_multimodal_request_data(video)
     model._encoder_forward_context = MagicMock()
     fusion = MagicMock(return_value=(None, None))
     monkeypatch.setattr(modeling_qwen2vl, "fuse_input_embeds", fusion)
@@ -3766,33 +4020,27 @@ def test_replicated_encoder_rows_match_default(tower, attention_dp, monkeypatch)
     )
     from tensorrt_llm.mapping import Mapping
 
-    # The encoder produces one embedding per four image patches or two per eight audio frames.
+    # The encoder produces one embedding per four vision patches or two per eight audio frames.
     rng = torch.Generator().manual_seed(73)
     if tower == "qwen2_vision":
-        modality, output_length = "image", 1
-        data = {
-            "pixel_values": torch.randn(16, 12, generator=rng),
-            "image_grid_thw": torch.tensor([[1, 2, 2]] * 4),
-        }
-        parts = {
-            "pixel_values": MultimodalItemPartition(item_lengths=(4,) * 4),
-            "image_grid_thw": MultimodalItemPartition(),
-        }
+        output_length = 1
+        # Each replica receives both modalities. The tower returns one prompt-ordered tensor.
+        grids = [{f"{m}_grid_thw": [1, 2, 2]} for m in ("video", "image", "image", "video")]
+        data, *_ = _qwen_vl_item_grid_case(modeling_qwen2vl.Qwen2VisionModelBase, grids)
+        for modality, key in (("image", "pixel_values"), ("video", "pixel_values_videos")):
+            data[modality][key] = torch.randn(8, 12, generator=rng)
     else:
-        modality, output_length = "audio", 2
-        data = {"audio_features": torch.randn(4, 8, 8, generator=rng)}
-        parts = {"audio_features": MultimodalItemPartition()}
-    param = MultimodalParams(
-        multimodal_data={
-            modality: data,
+        output_length = 2
+        data = {
+            "audio": {"audio_features": torch.randn(4, 8, 8, generator=rng)},
             MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
-                [(modality, i) for i in range(4)],
+                [("audio", i) for i in range(4)],
                 [4] * 4,
                 [output_length] * 4,
-                input_partitions={modality: parts},
+                input_partitions={"audio": {"audio_features": MultimodalItemPartition.batched()}},
             ),
         }
-    )
+    param = MultimodalParams(multimodal_data=data)
     tp = 2 if attention_dp else 4
 
     def config(rank, size):
@@ -3810,17 +4058,25 @@ def test_replicated_encoder_rows_match_default(tower, attention_dp, monkeypatch)
         weight.uniform_(-0.2, 0.2, generator=rng)
     expected = baseline._run_multimodal_encoder([param])
     assert expected.shape == (4 * output_length, 16)
+    status_groups = set()
+
+    def communicator(mapping):
+        def gather_status(values, *, prefer_cpu):
+            assert prefer_cpu
+            status_groups.add(tuple(mapping.tp_group))
+            return [values] * mapping.tp_size
+
+        return SimpleNamespace(
+            tp_allgather=lambda obj: [obj] * mapping.tp_size, tp_allgather_int64=gather_status
+        )
+
+    monkeypatch.setattr(dp.Distributed, "get", communicator)
     for rank in range(tp):
+        status_groups.clear()
         model = _replicated_encoder(tower, config(rank, 1 if attention_dp else 2))
         model.load_state_dict(baseline.state_dict())
-        model._exchange_encoder_status = lambda status: [status] * tp
         if attention_dp:
             # Both attention ranks supply a full batch. They share one encoder TP pass for each owner.
-            monkeypatch.setattr(
-                dp.Distributed,
-                "get",
-                lambda _: SimpleNamespace(tp_allgather=lambda obj: [obj, obj]),
-            )
             prepared = model.prepare_multimodal_encoder_inputs([(param, i) for i in range(4)])
             with patch.object(
                 model, "encode_multimodal_inputs", wraps=model.encode_multimodal_inputs
@@ -3837,4 +4093,8 @@ def test_replicated_encoder_rows_match_default(tower, attention_dp, monkeypatch)
 
             model._allgather_encoder_dp_output = gather
             actual = model._run_multimodal_encoder([param])
+        assert status_groups == {
+            tuple(range(tp)),
+            tuple(model._encoder_parallel_layout.mapping.tp_group),
+        }
         torch.testing.assert_close(actual, expected)

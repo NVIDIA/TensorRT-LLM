@@ -95,6 +95,7 @@ GLM53_FLASH_NVFP4_MODELS = {
     "glm_5.3_flash_nvfp4_mtp",
 }
 QWEN38_MTP_MODELS = {
+    "qwen3.8_flash_next_nvfp4_mtp_tep4",
     "qwen3.8_flash_next_fp8_mtp_tep4",
     "qwen3.8_max_fp4_mtp",
     "qwen3.8_flash_next_fp8_mtp",
