@@ -1219,6 +1219,8 @@ def test_replay_region_refreshes_moved_slots_without_resetting_live_history(
 
 
 def test_ple_adds_buffers_without_overriding_snapshot_or_budget_solver():
+    monkeypatch.setenv("TRTLLM_INFORWARD_SNAPSHOT_MAX_ROWS", "4")
+    monkeypatch.setenv("TRTLLM_INFORWARD_SNAPSHOT_STAGING_MIB", "512")
     manager = object.__new__(Qwen4ExpHybridCacheManager)
     manager._speculative_state = None
     manager._mamba_layer_mask = [True, True]
@@ -2753,7 +2755,9 @@ def test_qwen4_inforward_snapshot_stages_and_restores_ple_state(monkeypatch):
         ([0, 128], 0, 128),  # a model that names no limit
     ],
 )
-def test_qwen4_inforward_snapshot_tail_is_capped_at_the_model_split(offsets, cap, want):
+def test_qwen4_inforward_snapshot_tail_is_capped_at_the_model_split(
+    monkeypatch, offsets, cap, want
+):
     """The manager keeps its staging rows but plans in-forward tails no longer than the model's
     split runs (`inforward_snapshot_max_tail`). A longer tail keeps the two-iteration path: the
     scheduler ends the chunk at P (`_inforward_snapshot_point`), so the binding never sees a

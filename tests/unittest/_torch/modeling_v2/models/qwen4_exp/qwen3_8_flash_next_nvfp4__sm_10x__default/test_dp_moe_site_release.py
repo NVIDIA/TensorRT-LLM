@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The MoE site's early release (`DP_MOE_SITE_RELEASE_ENV`, opt-in): the build (off by default,
+"""The MoE site's early release (`DP_MOE_SITE_RELEASE_ENV`, default-on, opt-out with `=0`): the build (default-on and opt-out,
 every decline, the kernels it compiles), both site forms taking it on the switch alone, and on
 SM103 the values: switch on against off bitwise at every row count the site-B fold serves (and
 the unfolded site's), eagerly and replayed from a CUDA graph whose up kernel releases a PDL
@@ -56,9 +56,10 @@ def _arm(monkeypatch, value="1", rank=True, pdl=True, comm="lamport_step", fail=
 
 
 @pytest.mark.cpu_only
-def test_off_by_default(monkeypatch):
-    compiled, warned = _arm(monkeypatch, "0")
-    assert M._moe_site_release_build(_core(), torch.device("cpu")) is False
+def test_default_on_and_opt_out(monkeypatch):
+    compiled, warned = _arm(monkeypatch, None)
+    assert M._moe_site_release_build(_core(), torch.device("cpu")) is True
+    assert compiled and not warned
     compiled, warned = _arm(monkeypatch, "0")
     assert M._moe_site_release_build(_core(), torch.device("cpu")) is False
     assert not compiled and not warned

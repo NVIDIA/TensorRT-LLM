@@ -116,11 +116,21 @@ def _atom_add_shared(saddr, v, *, loc=None, ip=None):
 
 
 def _use_block_bitmap() -> bool:
-    return os.environ.get("TRTLLM_QWEN4_EXP_DP_GQA_BLOCK_BITMAP", "1").strip().lower() not in ("0", "false", "no", "off")
+    return os.environ.get("TRTLLM_QWEN4_EXP_DP_GQA_BLOCK_BITMAP", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
 
 
 def _use_split_plan() -> bool:
-    return os.environ.get("TRTLLM_QWEN4_EXP_DP_GQA_SPLIT_PLAN", "1").strip().lower() not in ("0", "false", "no", "off")
+    return os.environ.get("TRTLLM_QWEN4_EXP_DP_GQA_SPLIT_PLAN", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
 
 
 HEAD_DIM = 256
@@ -226,7 +236,7 @@ def _layout(rpr: int, group: int, width: int, bt_width: int, tpb: int, splits: i
     row) shares raw slot 0 and the staged q rows raw slot 1; where that does not fit, the wide
     plan (the module docstring).
     """
-    if tpb % 4 or tpb & (tpb - 1) or rpr < 1 or rpr * group > BM:
+    if tpb % 4 or tpb & (tpb - 1) or rpr < 1 or rpr > 8 or rpr * group > BM:
         return None
     ngw = -(-(bt_width * tpb) // 128)
     nw = 4 * ngw
@@ -321,7 +331,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         self.p_cnt_off = rpr * self.bm_ngw * 4
         self.p_gid_off = self.p_cnt_off + 64
         self.p_m4_off = self.p_gid_off + 128
-        self.bm_rounds = -(-((self.bm_ngw // 4)) // THREADS)
+        self.bm_rounds = -(-(self.bm_ngw // 4) // THREADS)
         # q rows (bf16, 528-byte rows: conflict-free) in raw slot 1 until Q is in tensor memory
         self.u_q = RAW_BUF
         # tables (int32 words). Per group: K/V row offset and scale offset of its first token

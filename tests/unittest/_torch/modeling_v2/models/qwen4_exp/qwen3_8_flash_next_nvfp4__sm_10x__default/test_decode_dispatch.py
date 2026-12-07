@@ -736,8 +736,11 @@ def test_dp_draft_gqa_g1_switch(monkeypatch, env, dp_size, expected):
     ],
 )
 def test_topk_placement_rows(monkeypatch, rows, draft, expected):
+    monkeypatch.delenv(M.DP_TOPK_C4_ROWS_ENV, raising=False)
+    M._topk_c4_rows.cache_clear()
     monkeypatch.setattr(M, "_sm_count", lambda index: 148)
     assert M._topk_placement(torch.zeros(rows, 8), draft) == expected
+    M._topk_c4_rows.cache_clear()
 
 
 @pytest.mark.parametrize(
@@ -970,3 +973,45 @@ def test_index_key_fp8_every_score_call_is_routed():
         name for name, calls in _calls_by_function() if any(c in _BF16_SCORE_KERNELS for c in calls)
     }
     assert callers == {"_index_scores", "_decode_index_scores"}
+
+
+@pytest.mark.cpu_only
+def test_unset_default_on_switches_log_no_warning_when_inapplicable(monkeypatch):
+    warned = []
+    monkeypatch.setattr(M.logger, "warning", warned.append)
+    for env in (
+        M.TEP_INDEX_PREFETCH_ENV,
+        M.TEP_GQA_E4M3_ENV,
+        M.DP_GQA_BITMAP_ENV,
+        M.DP_DRAFT_GQA_G1_ENV,
+    ):
+        monkeypatch.delenv(env, raising=False)
+    monkeypatch.setattr(M.torch.cuda, "get_device_capability", lambda *a: (10, 0))
+    core = SimpleNamespace(
+        tep_fast=False,
+        one_rank=True,
+        dp_size=1,
+        index_key_fp8=False,
+        compress_ratio=4,
+        heads_q=24,
+        heads_kv=2,
+        head_dim=256,
+        mapping=SimpleNamespace(world_size=1, tp_size=1),
+    )
+    assert M._tep_index_prefetch(core, torch.device("cpu")) is False
+    assert M._tep_gqa_e4m3(core, torch.device("cpu")) is False
+    assert M._dp_gqa_bitmap(core, torch.device("cpu")) == 0
+    assert M._dp_draft_gqa_g1(core) is False
+    assert warned == []
+
+
+@pytest.mark.cpu_only
+def test_dp_hicap_preserves_wide384_verify_head_ceiling(monkeypatch):
+    monkeypatch.setattr(M, "_dp_head_shard_group", lambda: "domain")
+    monkeypatch.setattr(M, "_dp_hicap", lambda core: frozenset({"head"}))
+    monkeypatch.setattr(M, "_DP_HEAD_SHARD_REQUESTS", {"verify": (1, 96)})
+    core = SimpleNamespace(dp_size=4, mapping=SimpleNamespace(world_size=4, gpus_per_node=4))
+    lo, hi = M._DP_HEAD_SHARD_REQUESTS["verify"]
+    lo = min(lo, M._DP_HICAP_HEAD_VERIFY[0])
+    hi = max(hi, M._DP_HICAP_HEAD_VERIFY[1])
+    assert (lo, hi) == (1, 96)

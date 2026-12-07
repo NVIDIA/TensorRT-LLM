@@ -332,3 +332,41 @@ def test_copy_changed_block_offsets_reuses_keys_and_guards_beam_width(monkeypatc
     assert md._copy_changed_block_offsets(("t0", None)) == (False, False)
     assert key_calls == [(3, 4)]
     assert md._precomputed_steady_block_table_keys == ("t0", None)
+
+
+@pytest.mark.cpu_only
+def test_precomputed_steady_keys_handoff_through_parent(monkeypatch):
+    md = _metadata(QsaRuntimePolicy(steady_decode=True, steady_replay_gap=True), draft=True)
+    md.beam_width = 1
+    md.num_seqs = 1
+    md.request_ids = [7]
+    md._steady_block_table_keys = (b"old0", b"old1")
+    queries = []
+
+    def _mk_mgr(key_val, tag):
+        return SimpleNamespace(
+            batch_block_table_key=lambda req_ids: queries.append(tag) or key_val,
+            host_kv_cache_block_offsets=torch.zeros((1, 1, 1, 4), dtype=torch.int32),
+            index_mapper=SimpleNamespace(
+                get_copy_index=lambda *a: torch.zeros((1,), dtype=torch.int32)
+            ),
+            index_scales=torch.ones((1,), dtype=torch.int32),
+            kv_offset=torch.zeros((1,), dtype=torch.int32),
+        )
+
+    md.kv_cache_manager = _mk_mgr(b"old0", "target")
+    md.draft_kv_cache_manager = _mk_mgr(None, "draft")
+    md.kv_cache_block_offsets = torch.zeros((1, 1, 1, 4), dtype=torch.int32)
+    md.draft_kv_cache_block_offsets = torch.zeros((1, 1, 1, 4), dtype=torch.int32)
+    md.qsa_block_table = torch.zeros((1, 4), dtype=torch.int32)
+    md.qsa_draft_block_table = torch.zeros((1, 4), dtype=torch.int32)
+    md._qsa_attention_pool_id = 0
+    md._qsa_page_index_scale = 1
+    md._qsa_draft_attention_pool_id = 0
+    md._qsa_draft_page_index_scale = 1
+    monkeypatch.setattr(qsa_metadata, "_plain_block_offsets_copy", lambda *a: True)
+
+    taken = md._copy_changed_block_offsets(md._steady_block_table_keys)
+    assert taken == (False, False)
+    assert md._precomputed_steady_block_table_keys == (b"old0", None)
+    assert queries == ["target", "draft"]

@@ -661,7 +661,11 @@ class DepLamportPackGather(OpWrapper):
     def is_valid(self, x, logits, global_scale, pack: PackGather) -> None:
         rows = x.shape[0]
         assert pack.takes(rows, x), (tuple(x.shape), x.dtype, x.stride())
-        assert logits.dtype is torch.bfloat16 and logits.is_contiguous()
+        assert (
+            logits.dtype is torch.bfloat16
+            and logits.is_contiguous()
+            and logits.data_ptr() % 16 == 0
+        )
         assert tuple(logits.shape) == (rows, pack.experts)
         assert global_scale.dtype is torch.float32 and global_scale.numel() == 1
 

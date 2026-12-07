@@ -273,10 +273,10 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sp
     MIN_GROUPS as _BITMAP_OP_MIN_GROUPS,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa_fp8_verify import (  # noqa: E501
-    fp8_sparse_gqa_verify_grouped,
+    _use_split_plan as _gqa_use_split_plan,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa_fp8_verify import (  # noqa: E501
-    _use_split_plan as _gqa_use_split_plan,
+    fp8_sparse_gqa_verify_grouped,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa_fp8_verify import (  # noqa: E501
     takes_grouped as _bitmap_takes_grouped,
@@ -926,7 +926,12 @@ _PLE_CLAMP_MIN = 1e-6
 #: MMA tiles). Every decode batch and MTP verify step a member captures is inside it
 #: (the HC is replicated, so the rows are this rank's tokens); larger steps keep cuBLAS.
 DP_WIDE384_ENV = "TRTLLM_QWEN4_EXP_DP_WIDE384"
-_DP_WIDE384_ON = os.environ.get(DP_WIDE384_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
+_DP_WIDE384_ON = os.environ.get(DP_WIDE384_ENV, "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
 _HC_TC_FIRST_MAX_ROWS = _HC_TC_FIRST_ROWS if _DP_WIDE384_ON else min(256, _HC_TC_FIRST_ROWS)
 #: At one rank (`hc_fast_sites`), decode rows up to which a hyper-connection site runs as
 #: `qwen4_exp_hc_decode_first_cute` + `qwen4_exp_hc_decode_mix_cute` (or its NVFP4 variant at an
@@ -1687,9 +1692,9 @@ def _dp_gqa_bitmap(core) -> int:
     if core.dp_size == 1:
         if os.environ.get(DP_GQA_BITMAP_ENV, "").strip():
             logger.warning(
-            f"{DP_GQA_BITMAP_ENV} is set but ignored: it serves attention-DP ranks; this rank "
-            f"has attention DP {core.dp_size}"
-        )
+                f"{DP_GQA_BITMAP_ENV} is set but ignored: it serves attention-DP ranks; this rank "
+                f"has attention DP {core.dp_size}"
+            )
         return 0
     if os.environ.get(DP_GQA_MIN_REQUESTS_ENV, "").strip():
         return core.dp_gqa_min_requests
@@ -1704,9 +1709,9 @@ def _dp_draft_gqa_g1(core) -> bool:
     if core.dp_size == 1:
         if os.environ.get(DP_DRAFT_GQA_GROUPED1_ENV, "").strip():
             logger.warning(
-            f"{DP_DRAFT_GQA_GROUPED1_ENV} is set but ignored: it serves attention-DP ranks; this "
-            f"rank has attention DP {core.dp_size}"
-        )
+                f"{DP_DRAFT_GQA_GROUPED1_ENV} is set but ignored: it serves attention-DP ranks; this "
+                f"rank has attention DP {core.dp_size}"
+            )
         return False
     return True
 
@@ -1807,9 +1812,9 @@ def _topk_lean_build(core, device) -> bool:
     if not getattr(core, "topk_cowrite", False):
         if os.environ.get(TOPK_LEAN_ENV, "").strip():
             logger.warning(
-            f"{TOPK_LEAN_ENV} is set but ignored: it serves the coalesced cluster top-k "
-            f"({DP_TOPK_NARROW_ENV} / {TEP_TOPK_NARROW_ENV}), which is off on this rank"
-        )
+                f"{TOPK_LEAN_ENV} is set but ignored: it serves the coalesced cluster top-k "
+                f"({DP_TOPK_NARROW_ENV} / {TEP_TOPK_NARROW_ENV}), which is off on this rank"
+            )
         return False
     try:
         bad = _topk_cowrite_check(core, device, lean=True)
@@ -1817,7 +1822,9 @@ def _topk_lean_build(core, device) -> bool:
         bad = f"the check raised {type(e).__name__}: {e}"
     if bad:
         if os.environ.get(TOPK_LEAN_ENV, "").strip():
-            logger.warning(f"{TOPK_LEAN_ENV} is set but ignored at rank {core.mapping.tp_rank}: {bad}")
+            logger.warning(
+                f"{TOPK_LEAN_ENV} is set but ignored at rank {core.mapping.tp_rank}: {bad}"
+            )
         return False
     logger.info(
         f"cluster top-k in its lean form ({TOPK_LEAN_ENV}=1): rank {core.mapping.tp_rank} of "
@@ -2007,11 +2014,11 @@ def _tep_draft_layer(core) -> bool:
         return True
     if os.environ.get(TEP_DRAFT_LAYER_ENV, "").strip():
         logger.warning(
-        f"{TEP_DRAFT_LAYER_ENV} is set but ignored: it serves a tep4 rank with MTP; this rank has "
-        f"world size {core.mapping.world_size}, attention TP {core.attn_tp_size}, attention DP "
-        f"{core.dp_size}, {core.local_experts} of {core.num_experts} experts, MTP "
-        f"{'on' if core.mtp_enabled else 'off'}"
-    )
+            f"{TEP_DRAFT_LAYER_ENV} is set but ignored: it serves a tep4 rank with MTP; this rank has "
+            f"world size {core.mapping.world_size}, attention TP {core.attn_tp_size}, attention DP "
+            f"{core.dp_size}, {core.local_experts} of {core.num_experts} experts, MTP "
+            f"{'on' if core.mtp_enabled else 'off'}"
+        )
     return False
 
 
@@ -2041,10 +2048,10 @@ def _dp_mtp_attn_pack(core) -> bool:
         return True
     if os.environ.get(DP_MTP_ATTN_PACK_ENV, "").strip():
         logger.warning(
-        f"{DP_MTP_ATTN_PACK_ENV} is set but ignored: it serves a dep4 / dep8 rank with MTP; this "
-        f"rank has attention DP {core.dp_size}, attention TP {core.attn_tp_size}, MTP "
-        f"{'on' if core.mtp_enabled else 'off'}"
-    )
+            f"{DP_MTP_ATTN_PACK_ENV} is set but ignored: it serves a dep4 / dep8 rank with MTP; this "
+            f"rank has attention DP {core.dp_size}, attention TP {core.attn_tp_size}, MTP "
+            f"{'on' if core.mtp_enabled else 'off'}"
+        )
     return False
 
 
@@ -2131,9 +2138,9 @@ def _tep_draft_prologue_build(core, device) -> bool:
     ):
         if os.environ.get(TEP_DRAFT_PROLOGUE_ENV, "").strip():
             logger.warning(
-            f"{TEP_DRAFT_PROLOGUE_ENV} is set but ignored: it serves a tep4 rank with "
-            f"{TEP_FAST_DECODE_ENV} and {TEP_DRAFT_LAYER_ENV} on, on SM103"
-        )
+                f"{TEP_DRAFT_PROLOGUE_ENV} is set but ignored: it serves a tep4 rank with "
+                f"{TEP_FAST_DECODE_ENV} and {TEP_DRAFT_LAYER_ENV} on, on SM103"
+            )
         return False
     try:
         bad = _tep_draft_prologue_check(core, device)
@@ -2270,9 +2277,9 @@ def _tep_gqa_e4m3(core, device) -> bool:
         return True
     if os.environ.get(TEP_GQA_E4M3_ENV, "").strip():
         logger.warning(
-        f"{TEP_GQA_E4M3_ENV} is set but ignored: it serves a tep4 rank with "
-        f"{TEP_FAST_DECODE_ENV} on, on SM103"
-    )
+            f"{TEP_GQA_E4M3_ENV} is set but ignored: it serves a tep4 rank with "
+            f"{TEP_FAST_DECODE_ENV} on, on SM103"
+        )
     return False
 
 
@@ -2389,9 +2396,9 @@ def _tep_index_prefetch(core) -> bool:
         return True
     if os.environ.get(TEP_INDEX_PREFETCH_ENV, "").strip():
         logger.warning(
-        f"{TEP_INDEX_PREFETCH_ENV} is set but ignored: it serves a tep4 rank with "
-        f"{TEP_FAST_DECODE_ENV} on and PDL on (TRTLLM_ENABLE_PDL)"
-    )
+            f"{TEP_INDEX_PREFETCH_ENV} is set but ignored: it serves a tep4 rank with "
+            f"{TEP_FAST_DECODE_ENV} on and PDL on (TRTLLM_ENABLE_PDL)"
+        )
     return False
 
 
@@ -2404,8 +2411,8 @@ def _tep_proj(core) -> bool:
         return True
     if os.environ.get(TEP_PROJ_ENV, "").strip():
         logger.warning(
-        f"{TEP_PROJ_ENV} is set but ignored: it serves a tep4 rank with {TEP_FAST_DECODE_ENV} on"
-    )
+            f"{TEP_PROJ_ENV} is set but ignored: it serves a tep4 rank with {TEP_FAST_DECODE_ENV} on"
+        )
     return False
 
 
@@ -3402,10 +3409,10 @@ def _out_proj_build(core, device) -> dict | None:
     if not _dp_decode_rank(core, device) or bad:
         if os.environ.get(DP_OUT_PROJ_BF16_ENV, "").strip():
             logger.warning(
-            f"{DP_OUT_PROJ_BF16_ENV} is set but ignored: it serves a dep4 / dep8 rank on SM103 "
-            f"whose output projections are bf16 {_OUT_PROJ_GEOM[0]} x {_OUT_PROJ_GEOM[1]} "
-            f"weights without another decode copy ({len(bad)} are not)"
-        )
+                f"{DP_OUT_PROJ_BF16_ENV} is set but ignored: it serves a dep4 / dep8 rank on SM103 "
+                f"whose output projections are bf16 {_OUT_PROJ_GEOM[0]} x {_OUT_PROJ_GEOM[1]} "
+                f"weights without another decode copy ({len(bad)} are not)"
+            )
         return None
     rowslo = _out_proj_rowslo()
     gdn = {}
@@ -3687,9 +3694,9 @@ def _siteb_build(core, device) -> _SiteB | None:
         if plan32:
             if os.environ.get(DP_SITEB_PLAN32_ENV, "").strip():
                 logger.warning(
-                f"{DP_SITEB_PLAN32_ENV} is set but ignored: it rides on {DP_OUT_PROJ_INJECT_ENV}, "
-                "which is not set"
-            )
+                    f"{DP_SITEB_PLAN32_ENV} is set but ignored: it rides on {DP_OUT_PROJ_INJECT_ENV}, "
+                    "which is not set"
+                )
         return None
     out = core._out_proj
     why = None
@@ -3751,10 +3758,10 @@ def _siteb_build(core, device) -> _SiteB | None:
     if not gemm:
         if os.environ.get(DP_OUT_PROJ_INJECT_ENV, "").strip():
             logger.warning(
-            f"{DP_OUT_PROJ_INJECT_ENV} is set but ignored at rank {core.dp_rank}: no row count of "
-            f"the output projections' table ({sorted(out['gdn_out'])}) in {want[0]}..{want[1]} "
-            f"rows takes the fold (not served: {missed})"
-        )
+                f"{DP_OUT_PROJ_INJECT_ENV} is set but ignored at rank {core.dp_rank}: no row count of "
+                f"the output projections' table ({sorted(out['gdn_out'])}) in {want[0]}..{want[1]} "
+                f"rows takes the fold (not served: {missed})"
+            )
         return None
     # One check a distinct launch shape (each first-projection kind and up tile, not only each
     # GEMM plan), at its smallest row count.
@@ -3767,9 +3774,9 @@ def _siteb_build(core, device) -> _SiteB | None:
         if bad is not None:
             if os.environ.get(DP_OUT_PROJ_INJECT_ENV, "").strip():
                 logger.warning(
-                f"{DP_OUT_PROJ_INJECT_ENV} is set but ignored at rank {core.dp_rank}: {bad}; every "
-                "MoE-side site keeps qwen4_exp_hc_inject_norm"
-            )
+                    f"{DP_OUT_PROJ_INJECT_ENV} is set but ignored at rank {core.dp_rank}: {bad}; every "
+                    "MoE-side site keeps qwen4_exp_hc_inject_norm"
+                )
             return None
     logger.info(
         f"site-B fold into the output projection ({DP_OUT_PROJ_INJECT_ENV}="
@@ -4540,7 +4547,12 @@ def _dp_pack_build(core, device) -> "_DpPack | None":
         raise ValueError(f"{DP_MOE_PACK_ROUTER_ENV}={raw_mode!r}: expected unset, 0/off or mid")
     why = ""
     pack_sizes = (4, 8) if _switch(DP_MOE_PACK_DEP4_ENV, default=True) else (8,)
-    if core.dp_size not in pack_sizes or trip is None or trip.steps is None or not _dp_decode_rank(core, device):
+    if (
+        core.dp_size not in pack_sizes
+        or trip is None
+        or trip.steps is None
+        or not _dp_decode_rank(core, device)
+    ):
         why = (
             f"it serves a dep8 rank on SM103 on the host-index Lamport transport "
             f"({DP_MOE_COMM_ENV}=lamport_step)"
@@ -4592,9 +4604,9 @@ def _dp_pack_build(core, device) -> "_DpPack | None":
     if errors:
         if os.environ.get(DP_MOE_PACK_GATHER_ENV, "").strip():
             logger.warning(
-            f"{DP_MOE_PACK_GATHER_ENV} is set but not engaged at rank {core.dp_rank}: "
-            f"{len(errors)} rank(s) failed the build: {errors[0]}"
-        )
+                f"{DP_MOE_PACK_GATHER_ENV} is set but not engaged at rank {core.dp_rank}: "
+                f"{len(errors)} rank(s) failed the build: {errors[0]}"
+            )
         return None
     every = dist.tp_allgather(sorted(pk.rows))
     rows = sorted(set.intersection(*(set(r) for r in every)))
@@ -4805,9 +4817,9 @@ def _hc_first_x2_build(core, device) -> bool:
     if not core.hc_tiles:
         if os.environ.get(DP_HC_FIRST_X2_ENV, "").strip():
             logger.warning(
-            f"{DP_HC_FIRST_X2_ENV} is set but ignored: it rides on the attention-DP mixer plans "
-            f"({DP_HC_TILES_ENV}), which serve a dep4 / dep8 rank on SM103 and are not engaged"
-        )
+                f"{DP_HC_FIRST_X2_ENV} is set but ignored: it rides on the attention-DP mixer plans "
+                f"({DP_HC_TILES_ENV}), which serve a dep4 / dep8 rank on SM103 and are not engaged"
+            )
         return False
     hc_tc_first_precompile(core.stream, core.hc_lowrank, core.hc_count, device, tile64x2=True)
     lo, hi = _HC_FIRST_X2_ROWS
@@ -5774,8 +5786,8 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         if self.dp_mtp_attn_pack and not _dp_decode_rank(self, device):
             if os.environ.get(DP_MTP_ATTN_PACK_ENV, "").strip():
                 logger.warning(
-                f"{DP_MTP_ATTN_PACK_ENV} is set but ignored: it was measured on SM103 GPUs only"
-            )
+                    f"{DP_MTP_ATTN_PACK_ENV} is set but ignored: it was measured on SM103 GPUs only"
+                )
             self.dp_mtp_attn_pack = False
         if not (self.one_rank or self.tep_draft_layer or self.dp_mtp_attn_pack):
             return
@@ -8130,7 +8142,10 @@ def _route_front_build(core, layers, device) -> _RouteFront | None:
     # `DP_MOE_LOWM_FC2_ENV`: the gathered row range whose FC2 may run on `moe_lowm_fc2`.
     lowm_rows = _dp_lowm_fc2_rows(core) if dp else None
     if lowm_rows is not None and not all(
-        getattr(L, "fc2_w", None) is not None and L.fc2_w.dim() == 3 and 2 * L.fc2_w.shape[-1] == core.expert_inter for L in layers
+        getattr(L, "fc2_w", None) is not None
+        and L.fc2_w.dim() == 3
+        and 2 * L.fc2_w.shape[-1] == core.expert_inter
+        for L in layers
     ):
         if os.environ.get(DP_MOE_LOWM_FC2_ENV, "").strip():
             logger.warning(f"{DP_MOE_LOWM_FC2_ENV} is set but ignored: the FC2 weights are not 3-D")
@@ -8380,9 +8395,9 @@ def _dp_router_front_build(core, layers, device) -> "_DpRouterFront | None":
     if errors or not (rows or release):
         if os.environ.get(DP_ROUTER_FRONT_ENV, "").strip():
             logger.warning(
-            f"{DP_ROUTER_FRONT_ENV} is set but not engaged at rank {core.dp_rank}: "
-            f"{errors[0] if errors else 'no CUDA-graph row count in either range'}"
-        )
+                f"{DP_ROUTER_FRONT_ENV} is set but not engaged at rank {core.dp_rank}: "
+                f"{errors[0] if errors else 'no CUDA-graph row count in either range'}"
+            )
         return None
     logger.info(
         f"DP router front: rank {core.dp_rank} of {core.dp_size}, bf16 router at gathered rows "
@@ -8459,9 +8474,9 @@ def _tep_decode_front_build(core, st: _RouteFront | None, layers, device) -> Non
     if not core.tep_fast or device.type != "cuda":
         if os.environ.get(TEP_MOE_FRONT_ENV, "").strip():
             logger.warning(
-            f"{TEP_MOE_FRONT_ENV} is set but ignored: it needs a tep4 rank with "
-            f"{TEP_FAST_DECODE_ENV} on (its route front)"
-        )
+                f"{TEP_MOE_FRONT_ENV} is set but ignored: it needs a tep4 rank with "
+                f"{TEP_FAST_DECODE_ENV} on (its route front)"
+            )
         return
     cap = _decode_front.MAX_ROWS
     found, mine = {}, []
@@ -8505,9 +8520,9 @@ def _tep_decode_front_build(core, st: _RouteFront | None, layers, device) -> Non
     if not agreed:
         if os.environ.get(TEP_MOE_FRONT_ENV, "").strip():
             logger.warning(
-            f"{TEP_MOE_FRONT_ENV} is set but serves no row count on every rank of the group "
-            f"(this rank: {found}); every block keeps the stock router"
-        )
+                f"{TEP_MOE_FRONT_ENV} is set but serves no row count on every rank of the group "
+                f"(this rank: {found}); every block keeps the stock router"
+            )
         return
     st.stages = [_decode_front.staging_buffer(device) for _ in layers]
     st.decode = agreed
@@ -8801,7 +8816,9 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
     if not mode:
         if _switch(TEP_FINAR_SHARED_ENV, default=True):
             if os.environ.get(TEP_FINAR_SHARED_ENV, "").strip():
-                logger.warning(f"{TEP_FINAR_SHARED_ENV} is set but ignored: it needs {TEP_FINAR_ENV}")
+                logger.warning(
+                    f"{TEP_FINAR_SHARED_ENV} is set but ignored: it needs {TEP_FINAR_ENV}"
+                )
         return None
     # Host values every rank of the group shares: the ranks decline together.
     why = None
@@ -12735,7 +12752,7 @@ class DecodeTarget:
                 md,
                 draft,
                 torch.reshape(head[:, : core.q_width], [n, core.heads_q, core.head_dim]),
-                torch.reshape(head[:, core.qkv_width :], [n, core.heads_q, core.head_dim]),
+                head[:, core.qkv_width :],
                 None if reuse else q_index,
                 req_idx,
                 logical,
@@ -13835,7 +13852,10 @@ DP_HEAD_SHARD_ENV = "TRTLLM_QWEN4_EXP_DP_HEAD_SHARD"
 #: rank instead of 1/4, as measured).
 DP_HEAD_SHARD_GROUP_ENV = "TRTLLM_QWEN4_EXP_DP_HEAD_SHARD_GROUP"
 #: Requests a rank each head was measured to serve (the verify head with 4 rows a request).
-_DP_HEAD_SHARD_REQUESTS = {"verify": (1, 96 if _DP_WIDE384_ON else 32), "draft": (1, 96 if _DP_WIDE384_ON else 64)}  # capacity: fixed: dispatch
+_DP_HEAD_SHARD_REQUESTS = {
+    "verify": (1, 96 if _DP_WIDE384_ON else 32),
+    "draft": (1, 96 if _DP_WIDE384_ON else 64),
+}  # capacity: fixed: dispatch
 
 
 def _dp_head_shard_heads() -> frozenset:
@@ -14086,7 +14106,8 @@ def _dp_head_shard_build(shell, device):
     for head in heads:
         lo, hi = _DP_HEAD_SHARD_REQUESTS[head]
         if head == "verify" and "head" in _dp_hicap(core):
-            lo, hi = _DP_HICAP_HEAD_VERIFY
+            lo = min(lo, _DP_HICAP_HEAD_VERIFY[0])
+            hi = max(hi, _DP_HICAP_HEAD_VERIFY[1])
         scale = per if head == "verify" else 1
         want[head] = frozenset(scale * b for b in sizes if lo <= b <= hi)
     max_rows = max((max(r) for r in want.values() if r), default=0)

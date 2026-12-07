@@ -105,6 +105,12 @@ def test_first_x2_build_gating(monkeypatch):
     assert compiled == [{"tile64x2": True}]
     core.hc_tiles = False
     assert not M._hc_first_x2_build(core, torch.device("cpu")) and len(compiled) == 1
+    monkeypatch.delenv(M.DP_HC_FIRST_X2_ENV, raising=False)
+    warned = []
+    monkeypatch.setattr(M.logger, "warning", warned.append)
+    assert not M._hc_first_x2_build(core, torch.device("cpu")) and not warned
+    core.hc_tiles = True
+    assert M._hc_first_x2_build(core, torch.device("cpu")) and len(compiled) == 2
 
 
 @pytest.mark.cpu_only
