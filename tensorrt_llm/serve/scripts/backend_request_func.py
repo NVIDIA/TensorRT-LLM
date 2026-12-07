@@ -12,7 +12,8 @@ from typing import Optional, Union
 
 import aiohttp
 from tqdm.asyncio import tqdm
-from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
+from transformers import (AutoTokenizer, PreTrainedTokenizer,
+                          PreTrainedTokenizerFast)
 
 AIOHTTP_TIMEOUT = aiohttp.ClientTimeout(total=6 * 60 * 60)
 
@@ -435,6 +436,15 @@ def get_tokenizer(
 
         return load_custom_tokenizer(
             custom_tokenizer,
+            pretrained_model_name_or_path,
+            trust_remote_code=trust_remote_code,
+            **kwargs,
+        )
+    if tokenizer_mode == "slow":
+        # AutoTokenizer's own result or error: for a checkpoint config that
+        # AutoTokenizer rejects, the server's loader falls back to the fast
+        # tokenizer, which slow mode excludes.
+        return AutoTokenizer.from_pretrained(
             pretrained_model_name_or_path,
             trust_remote_code=trust_remote_code,
             **kwargs,

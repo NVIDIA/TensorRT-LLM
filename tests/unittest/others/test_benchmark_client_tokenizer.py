@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The benchmark client's tokenizer loads through the server's loader.
+"""The benchmark client's tokenizer loads through the server's loader, except in slow mode.
 
 `backend_request_func.get_tokenizer` calls `TransformersTokenizer.from_pretrained`, so it loads
-every checkpoint the server loads and tokenizes as the server does.
+every checkpoint the server loads and tokenizes as the server does. Slow mode takes
+`AutoTokenizer`'s own result or error, since the server's loader falls back to the fast tokenizer.
 """
 
 from unittest import mock
@@ -37,13 +38,6 @@ def test_get_tokenizer_routes_through_transformers_tokenizer():
     assert out is inner
 
 
-def test_slow_mode_reaches_the_loader():
-    with mock.patch("tensorrt_llm.tokenizer.TransformersTokenizer.from_pretrained") as routed:
-        get_tokenizer("dummy/model", tokenizer_mode="slow")
-
-    routed.assert_called_once_with("dummy/model", trust_remote_code=False, use_fast=False)
-
-
 def _write_tokenizer(path):
     tokenizer = Tokenizer(models.WordLevel({"hello": 0, "world": 1, "[UNK]": 2}, unk_token="[UNK]"))
     tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
@@ -59,6 +53,17 @@ def test_loads_a_checkpoint_whose_config_autotokenizer_rejects(tmp_path):
 
     assert isinstance(tokenizer, PreTrainedTokenizerFast)
     assert tokenizer("hello world").input_ids == [0, 1]
+
+
+def test_slow_mode_keeps_the_error_of_a_config_autotokenizer_rejects(tmp_path):
+    _write_tokenizer(tmp_path)
+    error = ValueError(_GLM_5_2_CONFIG_ERROR)
+    with mock.patch.object(AutoTokenizer, "from_pretrained", side_effect=error) as loaded:
+        with pytest.raises(ValueError) as raised:
+            get_tokenizer(str(tmp_path), tokenizer_mode="slow")
+
+    assert raised.value is error
+    loaded.assert_called_once_with(str(tmp_path), trust_remote_code=False, use_fast=False)
 
 
 def test_other_load_errors_propagate(tmp_path):
