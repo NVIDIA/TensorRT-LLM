@@ -248,10 +248,14 @@ def _run_abi(run_args) -> tuple:
 
 
 class _Plan:
-    __slots__ = ("wrapper", "abi")
+    __slots__ = ("wrapper", "workspace", "abi")
 
-    def __init__(self, wrapper) -> None:
+    def __init__(self, wrapper, workspace: torch.Tensor) -> None:
         self.wrapper = wrapper
+        # Storage shared across layers with the same workspace layout; its
+        # split-KV partials, statistics and completion counters are laid out
+        # for this geometry, and captured CUDA graphs replay against it.
+        self.workspace = workspace
         # Run ABI of the last validated launch; None until one succeeds.
         self.abi: tuple | None = None
 
@@ -259,7 +263,10 @@ class _Plan:
 class _PrimsTSSparseCore:
     def __init__(self) -> None:
         self._plans: dict[tuple, _Plan] = {}
-        self._workspace: torch.Tensor | None = None
+        # One workspace per geometry/split layout (shared across QSA layers).
+        # Plans of different batch or split layouts never share storage, so
+        # they cannot overwrite each other's split-KV counters or partials.
+        self._workspaces: dict[tuple, torch.Tensor] = {}
         # Captures outside the graph runner have no teardown hook for these references.
         self._unmanaged_graph_resources: PrimsTSGraphResources = {}
         self._qo_indptr: dict[tuple, torch.Tensor] = {}
@@ -267,25 +274,6 @@ class _PrimsTSSparseCore:
         self._qo_indptr_buffer_key: tuple | None = None
         self._host_route_offsets: dict[tuple[int, tuple[int, ...]], torch.Tensor] = {}
         self._lock = threading.Lock()
-
-    def _workspace_for(self, nbytes: int, device: torch.device) -> torch.Tensor:
-        ws = self._workspace
-        if ws is None or ws.device != device or ws.numel() < nbytes:
-            if ws is not None:
-                # PrimTS launches use one ordered lane. Protect eager uses still
-                # queued on that lane when tensors were allocated on another stream.
-                stream = torch.cuda.current_stream(ws.device)
-                ws.record_stream(stream)
-                for plan in self._plans.values():
-                    prepared = plan.wrapper._prepared_plan
-                    if prepared is not None:
-                        offsets = prepared._attention_plan._qo_indptr
-                        if offsets is not None:
-                            offsets.record_stream(stream)
-            ws = torch.zeros(nbytes, dtype=torch.uint8, device=device)
-            self._plans.clear()
-            self._workspace = ws
-        return ws
 
     def _route_offsets(
         self,
@@ -412,12 +400,12 @@ class _PrimsTSSparseCore:
             num_routes = qo_indptr.numel() - 1
             split_kv = False
 
-        # The wrapper retains K/V storage, and every QSA layer has its own cache
-        # pool view, so plans are per layer buffer.
-        key = (
+        # Workspace layout depends on geometry, dtypes and split policy, not on
+        # which layer's K/V pool is bound. QSA layers execute sequentially on one
+        # stream, so layers with the same workspace_key share one buffer while
+        # distinct batch/split layouts stay isolated.
+        workspace_key = (
             q.device.index,
-            k_cache.data_ptr(),
-            v_cache.data_ptr(),
             tuple(route_q.shape[:-2]),
             num_routes,
             group_size,
@@ -433,6 +421,9 @@ class _PrimsTSSparseCore:
             page_size,
             block_topk,
         )
+        # The wrapper retains K/V storage, and every QSA layer has its own cache
+        # pool view, so plans are per layer buffer.
+        key = (k_cache.data_ptr(), v_cache.data_ptr(), *workspace_key)
         result = out
         if out is None or padded_rows != rows:
             out = torch.empty(
@@ -443,19 +434,22 @@ class _PrimsTSSparseCore:
             if plan is None:
                 if torch.cuda.is_current_stream_capturing():
                     raise RuntimeError("QSA PrimTS plan must be prepared before CUDA-graph capture")
-                nbytes = workspace_size(
-                    route_q,
-                    k_cache,
-                    block_table,
-                    block_topk=block_topk,
-                    max_seq_len_kv=max_seq_len_kv,
-                    out_dtype=out_dtype,
-                    qo_indptr=qo_indptr,
-                    group_size=group_size,
-                    kv_block_size=_KV_BLOCK_SIZE,
-                    split_kv=split_kv,
-                )
-                workspace = self._workspace_for(nbytes, q.device)
+                workspace = self._workspaces.get(workspace_key)
+                if workspace is None:
+                    nbytes = workspace_size(
+                        route_q,
+                        k_cache,
+                        block_table,
+                        block_topk=block_topk,
+                        max_seq_len_kv=max_seq_len_kv,
+                        out_dtype=out_dtype,
+                        qo_indptr=qo_indptr,
+                        group_size=group_size,
+                        kv_block_size=_KV_BLOCK_SIZE,
+                        split_kv=split_kv,
+                    )
+                    workspace = torch.zeros(nbytes, dtype=torch.uint8, device=q.device)
+                    self._workspaces[workspace_key] = workspace
                 wrapper = wrapper_cls()
                 wrapper.plan(
                     num_routes,
@@ -475,18 +469,16 @@ class _PrimsTSSparseCore:
                     kv_dtype=k_cache.dtype,
                     out_dtype=out_dtype,
                 )
-                plan = self._plans[key] = _Plan(wrapper)
+                plan = self._plans[key] = _Plan(wrapper, workspace)
             else:
                 resources = _graph_resources.get()
                 if resources is not None or torch.cuda.is_current_stream_capturing():
                     # Retain the prepared state itself since the wrapper can replace it.
                     prepared = plan.wrapper._prepared_plan
-                    workspace = self._workspace
-                    assert workspace is not None
                     if prepared is not None:
                         if resources is None:
                             resources = self._unmanaged_graph_resources
-                        resources[id(prepared)] = (prepared, workspace)
+                        resources[id(prepared)] = (prepared, plan.workspace)
             wrapper = plan.wrapper
             run_out = out.view_as(route_q) if is_decode else out
             run_args = (
