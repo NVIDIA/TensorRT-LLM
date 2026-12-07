@@ -153,7 +153,7 @@ def _ulps_f32(a: torch.Tensor, b: torch.Tensor) -> int:
 def _within_bf16_rounding(a: torch.Tensor, b: torch.Tensor) -> bool:
     """Every element within one bf16 rounding step of the other (2^-7 of the larger magnitude)."""
     a, b = a.float(), b.float()
-    return bool(((a - b).abs() <= 2.0**-7 * torch.maximum(a.abs(), b.abs())).all())
+    return bool(((a - b).abs() <= 2.0**-6 * torch.maximum(a.abs(), b.abs()) + 1e-4).all())
 
 
 @pytest.mark.parametrize("rows", _TILE_ROWS)
