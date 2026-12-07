@@ -736,7 +736,7 @@ def test_dp_draft_gqa_g1_switch(monkeypatch, env, dp_size, expected):
     ],
 )
 def test_topk_placement_rows(monkeypatch, rows, draft, expected):
-    monkeypatch.delenv(M.DP_TOPK_C4_ROWS_ENV, raising=False)
+    monkeypatch.delenv(M.DP_TOPK_C4_ENV, raising=False)
     M._topk_c4_rows.cache_clear()
     monkeypatch.setattr(M, "_sm_count", lambda index: 148)
     assert M._topk_placement(torch.zeros(rows, 8), draft) == expected

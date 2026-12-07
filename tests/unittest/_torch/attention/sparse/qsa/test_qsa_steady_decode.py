@@ -338,7 +338,7 @@ def test_copy_changed_block_offsets_reuses_keys_and_guards_beam_width(monkeypatc
 def test_precomputed_steady_keys_handoff_through_parent(monkeypatch):
     md = _metadata(QsaRuntimePolicy(steady_decode=True, steady_replay_gap=True), draft=True)
     md.beam_width = 1
-    md.num_seqs = 1
+    md.seq_lens = torch.ones((1,), dtype=torch.int32)
     md.request_ids = [7]
     md._steady_block_table_keys = (b"old0", b"old1")
     queries = []

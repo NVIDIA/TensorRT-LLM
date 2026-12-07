@@ -205,9 +205,14 @@ def test_floor_outside_the_op_range_raises() -> None:
             )  # fmt: skip
 
 
-def test_launch_plan_two_waves() -> None:
+def test_launch_plan_two_waves(monkeypatch) -> None:
     plan = _verify_module.plan_launch
-    # more than half of the SMs as units: two splits a unit (two waves), not one CTA a unit
+    # Default-on split plan (DP_GQA_SPLIT_PLAN=1): 3 splits at 45 reqs, 1 split at 76 reqs
+    monkeypatch.delenv("TRTLLM_QWEN4_EXP_DP_GQA_SPLIT_PLAN", raising=False)
+    assert plan(45, 2, WIDTH, 152) == (3, None)
+    assert plan(76, 2, WIDTH, 152) == (1, None)
+    # Legacy two-wave plan (DP_GQA_SPLIT_PLAN=0): two splits a unit above half the SMs
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_GQA_SPLIT_PLAN", "0")
     assert plan(45, 2, WIDTH, 152) == (_verify_module.TWO_WAVE_SPLITS, None)
     assert plan(76, 2, WIDTH, 152) == (_verify_module.TWO_WAVE_SPLITS, None)
     # one wave of several splits a unit below half of the SMs
