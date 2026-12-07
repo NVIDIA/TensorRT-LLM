@@ -1197,6 +1197,9 @@ def test_prims_ts_autotune_tunes_fp8r_blocks_and_tracks_trtllm(tmp_path, monkeyp
         with prims_ts.autotune_context(hidden.device, tune=True):
             fused()
         choices.clear()
+        # FlashInfer looks up in-memory winners before the file; drop them so the tactics
+        # can only come from the saved file.
+        tuner.clear_cache()
         with prims_ts.autotune_context(hidden.device, load=True):
             actual = assert_cuda_graph_replays(fused)
         attended = trtllm_block.attn.attend(hidden, rope)
