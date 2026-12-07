@@ -1755,6 +1755,60 @@ def test_mhc_fused_hc_force_deterministic(
         torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "deterministic_env", ["FORCE_DETERMINISTIC", "FORCE_MHC_KERNEL_DETERMINISTIC"]
+)
+@pytest.mark.parametrize("n_out,expected_tile_n", [(24, 6), (8, 4), (10, 2), (7, 1)])
+def test_mhc_pre_mapping_force_deterministic_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+    deterministic_env: str,
+    n_out: int,
+    expected_tile_n: int,
+) -> None:
+    """Deterministic mhc_pre_mapping_fused must bypass autotuning and pin one FMA+BigFuse tactic."""
+    from tensorrt_llm._torch.modules.mhc import mhc_cuda
+
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    monkeypatch.setenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0")
+    monkeypatch.setenv(deterministic_env, "1")
+
+    def unexpected_choose_one(*args: object, **kwargs: object) -> None:
+        raise AssertionError("Deterministic mHC pre_mapping dispatch must bypass autotuning")
+
+    seen: list[object] = []
+
+    def fake_runner(*, inputs, tactic, **kwargs):
+        seen.append(tactic)
+        return ("ok",)
+
+    monkeypatch.setattr(mhc_cuda.AutoTuner.get(), "choose_one", unexpected_choose_one)
+    monkeypatch.setattr(mhc_cuda, "_get_pre_mapping_runner", lambda **kwargs: fake_runner)
+
+    x = torch.zeros(4, 16, dtype=torch.bfloat16)
+    w_t = torch.zeros(n_out, 16, dtype=torch.float32)
+    residual = torch.zeros(4, 4, 4, dtype=torch.bfloat16)
+    hc_scale = torch.ones(3, dtype=torch.float32)
+    hc_base = torch.zeros(n_out, dtype=torch.float32)
+
+    out = mhc_cuda.mhc_pre_mapping_fused(
+        x,
+        w_t,
+        residual,
+        n=4,
+        hc_scale=hc_scale,
+        hc_base=hc_base,
+        hidden_size=4,
+        rms_eps=1e-6,
+        hc_pre_eps=1e-6,
+        hc_sinkhorn_eps=1e-6,
+        hc_post_mult_value=2.0,
+        sinkhorn_repeat=4,
+    )
+    assert out == ("ok",)
+    assert seen == [("fma", expected_tile_n, 1, 256)]
+
+
 @pytest.mark.parametrize(
     "backend,num_k_splits,tile_m,expected_shapes",
     [
