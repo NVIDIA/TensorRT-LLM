@@ -1292,19 +1292,37 @@ class TestEmbedsParts:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("part_type", ["image_embeds", "video_embeds"])
-    @pytest.mark.parametrize("value", [float("nan"), float("inf"), 3.4e38])
+    @pytest.mark.parametrize(
+        ("dtype", "value"),
+        # 3.4e38 is finite in float32; bfloat16 rounds 65504 to 65536 (65280 is below).
+        [(torch.float32, v) for v in (float("nan"), float("inf"), 3.4e38, 65536.0, -65536.0)]
+        + [(torch.bfloat16, 65536.0), (torch.bfloat16, -65536.0)],
+    )
     async def test_non_finite_or_out_of_range_values_are_rejected(
-        self, mm_tracker, part_type, value
+        self, mm_tracker, part_type, dtype, value
     ):
-        import torch
-
-        # 3.4e38 is finite in float32 but overflows float16 and bfloat16.
-        embedding = torch.zeros(4, 8)
+        embedding = torch.zeros(4, 8, dtype=dtype)
         embedding[1, 2] = value
         part = {"type": part_type, part_type: {"data": _b64_tensor(embedding)}}
         load = parse_chat_message_content_part(part, mm_tracker)["data"]
         with pytest.raises(ValueError, match="NaN, Inf or values outside"):
             await load
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("part_type", ["image_embeds", "video_embeds"])
+    @pytest.mark.parametrize("sign", [1.0, -1.0])
+    @pytest.mark.parametrize(
+        ("dtype", "value"),
+        [(torch.float32, 65504.0), (torch.float16, 65504.0), (torch.bfloat16, 65280.0)],
+    )
+    async def test_values_at_the_float16_bound_load(
+        self, mm_tracker, part_type, sign, dtype, value
+    ):
+        embedding = torch.zeros(4, 8, dtype=dtype)
+        embedding[1, 2] = sign * value
+        part = {"type": part_type, part_type: {"data": _b64_tensor(embedding)}}
+        loaded = await parse_chat_message_content_part(part, mm_tracker)["data"]
+        assert torch.equal(loaded, embedding)
 
     @pytest.mark.asyncio
     async def test_integer_embeddings_are_rejected(self, mm_tracker):
