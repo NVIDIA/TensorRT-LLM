@@ -228,6 +228,28 @@ def test_enqueue_request_with_child_ids(executor_queue, n_children):
             range(1 + req_id, 1 + req_id + n_children))
 
 
+def test_a_queue_with_a_doorbell_rings_it_after_each_put(mock_dist):
+    """Each item rings the doorbell the executor's idle pacing waits on, once
+    the item is in the queue."""
+    sizes_at_ring = []
+    executor_queue = ExecutorRequestQueue(
+        dist=mock_dist,
+        max_batch_size=8,
+        enable_iter_perf_stats=False,
+        batch_wait_timeout_ms=0.0,
+        ring_on_put=lambda: sizes_at_ring.append(executor_queue.request_queue.
+                                                 qsize()))
+
+    executor_queue.enqueue_cancel_request(42)
+    executor_queue.enqueue_shutdown_request()
+
+    assert sizes_at_ring == [1, 2]
+
+
+def test_a_queue_without_a_doorbell_is_a_plain_queue(executor_queue):
+    assert type(executor_queue.request_queue) is queue.Queue
+
+
 def test_enqueue_cancel_request(executor_queue):
     """Test enqueuing a cancel request."""
     req_id = 42
@@ -613,10 +635,12 @@ def test_queue_size_methods(executor_queue):
     """Test queue size getter methods."""
     # Test initial values
     assert executor_queue.get_request_queue_size() == 0
+    assert executor_queue.request_queue_size_snapshot() == 0
 
     # Add some data and test
     executor_queue.request_queue.put(RequestQueueItem(1, Mock()))
     assert executor_queue.get_request_queue_size() == 1
+    assert executor_queue.request_queue_size_snapshot() == 1
 
 
 @pytest.mark.parametrize("arrives", [False, True])

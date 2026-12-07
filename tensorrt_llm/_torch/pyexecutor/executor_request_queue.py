@@ -115,6 +115,18 @@ class RequestQueueItem:
         return self.id == BENCHMARK_STAGE_VOTE_REQUEST_ID
 
 
+class _RingingQueue(queue.Queue):
+    """A queue that rings a doorbell after each put."""
+
+    def __init__(self, ring: Callable[[], None]):
+        super().__init__()
+        self._ring = ring
+
+    def put(self, item, block=True, timeout=None):
+        super().put(item, block, timeout)
+        self._ring()
+
+
 class ExecutorRequestQueue:
     """Handles basic queue operations for executor requests."""
 
@@ -125,6 +137,7 @@ class ExecutorRequestQueue:
         enable_iter_perf_stats: bool,
         batch_wait_timeout_ms: float,
         stamp_admission_times: bool = False,
+        ring_on_put: Optional[Callable[[], None]] = None,
     ):
         self.dist = dist
         self._stamp_admission_times = None
@@ -133,7 +146,11 @@ class ExecutorRequestQueue:
             from .scheduler.gen_admission_queue import \
                 stamp_admission_times as _stamp
             self._stamp_admission_times = _stamp
-        self.request_queue: queue.Queue[RequestQueueItem] = queue.Queue()
+        # With ring_on_put, every put rings it: the executor's idle pacing waits
+        # on that doorbell (TRANSFER_PROGRESS) while a KV transfer is pending.
+        self.request_queue: queue.Queue[RequestQueueItem] = (
+            queue.Queue()
+            if ring_on_put is None else _RingingQueue(ring_on_put))
         self.max_batch_size = max_batch_size
         self.enqueue_lock = threading.Lock()
         self.next_request_id = max_batch_size

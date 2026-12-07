@@ -1,0 +1,1514 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""CPU-only tests of the group pace (pace_group.PaceGroup) on its real transports.
+
+On one host: the pace's own node word and the leader's eventfd, handed to the
+follower as setup hands it. Across hosts: wake-only NIQL TCP pairs on loopback,
+a go pair and a relay pair, as idle notification's setup opens them. Each rank
+gets its own doorbell (TransferProgress), as each process has its own.
+"""
+
+import contextlib
+import ctypes
+import errno
+import multiprocessing
+import os
+import signal
+import socket
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from tensorrt_llm._torch.disaggregation.progress import TransferProgress
+from tensorrt_llm._torch.pyexecutor import pace_group, remote_wake
+from tensorrt_llm._torch.pyexecutor.cpu_wake import NodeWakeGroup, WakeTier, node_wake_supported
+from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import _SocketAddress
+from tensorrt_llm._torch.pyexecutor.pace_group import PaceGroup
+
+pytestmark = pytest.mark.cpu_only
+
+
+def _doorbell() -> TransferProgress:
+    progress = TransferProgress()
+    if not progress.start():
+        pytest.skip("needs eventfd and poll")
+    return progress
+
+
+def _node_ranks():
+    """A leader and a same-node follower: the pace word, and the leader's eventfd handed over."""
+    if not node_wake_supported():
+        pytest.skip("needs the node wake tier")
+    lead, follow = _doorbell(), _doorbell()
+    word = NodeWakeGroup.create()
+    peer = NodeWakeGroup.attach(word.name, word.nonce)
+    leader = PaceGroup(lead, leader=True, word=word)
+    follower = PaceGroup(follow, leader=False, word=peer, leader_fd=os.dup(lead.fileno()))
+    return lead, follow, leader, follower
+
+
+def _needs_niql():
+    try:
+        remote_wake.remote_library()
+    except OSError as error:
+        pytest.skip(f"needs NIQL's helper (TLLM_REMOTE_WAKE_LIBRARY): {error}")
+
+
+def _wake_pair():
+    """A connected wake-only NIQL TCP pair on loopback: (writer, reader)."""
+    _needs_niql()
+    reader = remote_wake.Channel(remote_wake.TcpDomain("127.0.0.1"), receive=True, wake=True)
+    writer = remote_wake.Channel(remote_wake.TcpDomain("127.0.0.1"), receive=False, wake=True)
+    deadline = time.monotonic() + 5
+    admitted = []
+    admit = threading.Thread(
+        target=lambda: admitted.append(reader.connect(writer.blob(), deadline))
+    )
+    admit.start()
+    writer.connect(reader.blob(), deadline)
+    admit.join(5)
+    assert admitted == [None]
+    return writer, reader
+
+
+def _group_library():
+    """NIQL's wake group, from the helper that opens the channels."""
+    _needs_niql()
+    try:
+        return remote_wake.group_library()
+    except OSError as error:
+        pytest.skip(f"needs NIQL's wake group (TLLM_REMOTE_WAKE_LIBRARY): {error}")
+
+
+def _remote_ranks():
+    """A leader and a remote follower: a go pair and a relay pair, each with its own key. The
+    leader's go goes through its wake group, as setup builds it."""
+    library = _group_library()
+    lead, follow = _doorbell(), _doorbell()
+    go_writer, go_reader = _wake_pair()
+    relay_writer, relay_reader = _wake_pair()
+    go_key, relay_key = remote_wake.new_key(), remote_wake.new_key()
+    go = [(1, go_writer, go_key)]
+    leader = PaceGroup(
+        lead,
+        leader=True,
+        go=go,
+        relays=[(1, relay_reader, relay_key)],
+        fanout=remote_wake.NoticeFanout(library, go, None),
+    )
+    follower = PaceGroup(
+        follow, leader=False, go=[(1, go_reader, go_key)], relays=[(1, relay_writer, relay_key)]
+    )
+    return lead, follow, leader, follower
+
+
+def _pacing(group: PaceGroup, progress: TransferProgress, epoch: int, timeout=None):
+    """Run ``group.pace`` in a thread; returns (thread, list that gets its end time)."""
+    ended = []
+
+    def run():
+        group.pace(epoch, progress.rings(), timeout)
+        ended.append(time.monotonic())
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, ended
+
+
+@pytest.fixture(params=["node", "tcp"])
+def ranks(request):
+    lead, follow, leader, follower = _node_ranks() if request.param == "node" else _remote_ranks()
+    yield lead, follow, leader, follower
+    follower.close()
+    leader.close()
+
+
+def test_go_ends_the_followers_pace(ranks):
+    lead, follow, leader, follower = ranks
+    thread, ended = _pacing(follower, follow, 1)
+    time.sleep(0.05)
+    assert not ended, "the follower left before go"
+    start = time.monotonic()
+    leader.pace(1, lead.rings(), 0.01)  # its deadline ends its wait, then go
+    thread.join(5)
+    assert ended and ended[0] - start < 0.5
+
+
+def test_a_followers_ring_ends_the_groups_pace(ranks):
+    """The follower's progress (its transfer finishing) is relayed, and the leader's go ends both paces."""
+    lead, follow, leader, follower = ranks
+    thread, ended = _pacing(follower, follow, 1)
+    time.sleep(0.02)
+    ringer = threading.Timer(0.05, follow.ring)
+    ringer.start()
+    start = time.monotonic()
+    leader.pace(1, lead.rings(), 5.0)
+    took = time.monotonic() - start
+    thread.join(5)
+    ringer.join()
+    assert took < 0.5, f"the leader waited {took:.3f} s"
+    assert ended
+
+
+def test_a_ring_since_the_snapshot_is_relayed_at_once(ranks):
+    """A follower that rang after its pass's snapshot relays before it waits."""
+    lead, follow, leader, follower = ranks
+    since = follow.rings()
+    follow.ring()
+    thread = threading.Thread(target=follower.pace, args=(1, since, None), daemon=True)
+    thread.start()
+    start = time.monotonic()
+    leader.pace(1, lead.rings(), 5.0)
+    assert time.monotonic() - start < 0.5
+    thread.join(5)
+    assert not thread.is_alive()
+
+
+def test_the_leaders_own_ring_ends_its_wait_and_the_followers(ranks):
+    """A request put on the leader's queue (a shutdown, too) rings it: go follows at once."""
+    lead, follow, leader, follower = ranks
+    thread, ended = _pacing(follower, follow, 1)
+    ringer = threading.Timer(0.05, lead.ring)
+    ringer.start()
+    start = time.monotonic()
+    leader.pace(1, lead.rings(), None)
+    took = time.monotonic() - start
+    thread.join(5)
+    ringer.join()
+    assert took < 0.5 and ended
+
+
+def test_the_leader_ends_every_pace_within_its_bound(ranks):
+    lead, follow, leader, follower = ranks
+    thread, ended = _pacing(follower, follow, 1)
+    start = time.monotonic()
+    leader.pace(1, lead.rings(), None)
+    took = time.monotonic() - start
+    thread.join(5)
+    assert pace_group.LEADER_BOUND_S - 0.05 <= took < pace_group.LEADER_BOUND_S + 0.5
+    assert ended
+
+
+def test_a_stale_go_costs_a_wake_not_a_pace(ranks):
+    """A go for an earlier pace (one the follower left at its bound) does not end a later one."""
+    lead, follow, leader, follower = ranks
+    leader.pace(1, lead.rings(), 0.0)  # go(1); the follower was not pacing
+    thread, ended = _pacing(follower, follow, 2)
+    time.sleep(0.1)
+    assert not ended, "a stale go ended the pace"
+    leader.pace(2, lead.rings(), 0.0)
+    thread.join(5)
+    assert ended
+
+
+def test_a_late_relay_ends_only_the_next_pace(ranks):
+    """A relay that lands after the leader drained ends its next pace at once, and no more."""
+    lead, follow, leader, follower = ranks
+    follower._relayed, follower._epoch = False, 1
+    follower.relay()  # as if it arrived just after pace 1's drain
+    time.sleep(0.05)
+    start = time.monotonic()
+    leader.pace(2, lead.rings(), 0.3)
+    first = time.monotonic() - start
+    start = time.monotonic()
+    leader.pace(3, lead.rings(), 0.3)
+    second = time.monotonic() - start
+    assert first < 0.1, f"the late relay did not end pace 2 ({first:.3f} s)"
+    assert second >= 0.25, f"pace 3 ended early ({second:.3f} s)"
+
+
+def test_a_followers_own_deadline_relays_and_waits_for_go(ranks):
+    """A follower's deadline wakes the group through the leader, not the follower alone."""
+    lead, follow, leader, follower = ranks
+    thread, ended = _pacing(follower, follow, 1, timeout=0.05)
+    start = time.monotonic()
+    leader.pace(1, lead.rings(), 5.0)
+    took = time.monotonic() - start
+    thread.join(5)
+    assert took < 0.5 and ended
+
+
+def test_a_deadline_the_leader_registered_ends_the_groups_pace_by_then(ranks):
+    """A quiet group, and the leader's control drain registered a deadline with its doorbell
+    (wake_by). The pace ends at it, not at the leader's bound, and go ends the follower's; the next
+    pace no longer ends there."""
+    lead, follow, leader, follower = ranks
+    thread, ended = _pacing(follower, follow, 1)
+    start = time.monotonic()
+    lead.wake_by(start + 0.2)
+    leader.pace(1, lead.rings(), None)
+    took = time.monotonic() - start
+    thread.join(5)
+    assert 0.15 <= took < 0.6, f"the leader's pace took {took:.3f} s"
+    assert ended
+    assert lead.next_deadline() is None
+    start = time.monotonic()
+    leader.pace(2, lead.rings(), 0.3)
+    assert time.monotonic() - start >= 0.25
+
+
+def test_a_deadline_a_follower_registered_ends_the_groups_pace_by_then(ranks):
+    """A quiet group, and a follower registered a deadline with its doorbell. It relays at the
+    deadline, so the leader's pace ends there, not at its bound, and go ends the follower's."""
+    lead, follow, leader, follower = ranks
+    start = time.monotonic()
+    follow.wake_by(start + 0.2)
+    thread, ended = _pacing(follower, follow, 1)
+    leader.pace(1, lead.rings(), None)
+    took = time.monotonic() - start
+    thread.join(5)
+    assert 0.15 <= took < 0.6, f"the leader's pace took {took:.3f} s"
+    assert ended and ended[0] - start < 0.6
+    assert follow.next_deadline() is None
+
+
+def _hold_word(conn):
+    word = NodeWakeGroup.create()
+    conn.send((word.name, word.nonce))
+    time.sleep(60)
+
+
+def test_a_follower_leaves_within_its_bound_when_the_leader_is_killed_on_the_node():
+    """A killed leader never closes its node word: the follower leaves at its bound."""
+    if not node_wake_supported():
+        pytest.skip("needs the node wake tier")
+    context = multiprocessing.get_context("fork")
+    parent, child = context.Pipe()
+    holder = context.Process(target=_hold_word, args=(child,), daemon=True)
+    holder.start()
+    try:
+        name, nonce = parent.recv()
+        follower = PaceGroup(_doorbell(), leader=False, word=NodeWakeGroup.attach(name, nonce))
+        start = time.monotonic()
+        thread = threading.Thread(target=follower.pace, args=(1, 0, None), daemon=True)
+        thread.start()
+        time.sleep(0.1)
+        os.kill(holder.pid, signal.SIGKILL)
+        thread.join(5)
+        took = time.monotonic() - start
+        assert not thread.is_alive()
+        assert pace_group.FOLLOWER_BOUND_S - 0.05 <= took < pace_group.FOLLOWER_BOUND_S + 1.0
+        follower.close()
+    finally:
+        holder.join(5)
+        try:
+            os.unlink(f"/dev/shm/{name}")
+        except (OSError, UnboundLocalError):
+            pass
+
+
+def test_a_follower_leaves_at_once_when_the_leaders_tcp_end_closes():
+    """Across hosts the leader's end closing (as a killed process's does) ends the follower's wait."""
+    lead, follow, leader, follower = _remote_ranks()
+    thread, ended = _pacing(follower, follow, 1)
+    time.sleep(0.05)
+    start = time.monotonic()
+    leader.close()
+    thread.join(5)
+    assert ended and ended[0] - start < pace_group.FOLLOWER_BOUND_S
+    follower.close()
+
+
+def test_a_relay_from_a_closed_follower_does_not_raise():
+    lead, follow, leader, follower = _remote_ranks()
+    leader.close()
+    follower._relayed, follower._epoch = False, 1
+    follower.relay()
+    follower.close()
+
+
+def test_the_records_are_kind_and_key_bound():
+    key, other = remote_wake.new_key(), remote_wake.new_key()
+    go = remote_wake.seal(key, remote_wake.pace_record(True, 7))
+    assert remote_wake.open_pace(key, go, go=True) == 7
+    with pytest.raises(ValueError):
+        remote_wake.open_pace(key, go, go=False)
+    with pytest.raises(RuntimeError):
+        remote_wake.open_pace(other, go, go=True)
+    with pytest.raises(ValueError):
+        remote_wake.open_notice(key, go, 7)  # never read as an idle notice
+
+
+class _WakeGroupCalls:
+    """NIQL's wake group (``niql_wake_group_*``) for the leader's go: a call posts each endpoint's
+    frame and then sets the word, NIQL's member order, into ``events``. ``results`` gives an
+    endpoint's native result (0 by default), and the call returns how many were not 0, as NIQL's."""
+
+    def __init__(self, events: list, results=None) -> None:
+        self.events, self.results = events, results or {}
+        self.eps, self.words = [], 0
+
+    def create(self, options, out):
+        o = options._obj
+        self.eps, self.words = [o.eps[i] for i in range(o.n_eps)], o.n_words
+        out._obj.value = 0x5000
+        return 0
+
+    def send(self, group, bufs, lens, value, results):
+        for i, endpoint in enumerate(self.eps):
+            self.events.append(("post", endpoint, ctypes.string_at(bufs[i], lens[i])))
+            results[i] = self.results.get(i, 0)
+        if self.words:
+            self.events.append(("word", value))
+            results[len(self.eps)] = 0
+        return sum(results[i] != 0 for i in range(len(self.eps)))
+
+    def free(self, group):
+        self.events.append(("free",))
+
+
+class _FinishCalls:
+    """A go endpoint's NIQL calls that finish a torn or refused frame, and its close."""
+
+    def __init__(self) -> None:
+        self.calls: list = []
+
+    def send_complete(self, ep, deadline):
+        self.calls.append("send_complete")
+        return 0
+
+    def send(self, ep, data, length):
+        self.calls.append("send")
+        return 0
+
+    def close(self, ep):
+        pass
+
+
+def _endpoint(ep: int) -> remote_wake.Channel:
+    channel = object.__new__(remote_wake.Channel)
+    channel._ep = ctypes.c_void_p(ep)
+    channel._lib = _FinishCalls()
+    channel._domain = SimpleNamespace(_channels=1, close=lambda: None)
+    return channel
+
+
+class _Word:
+    """The pace's node word as the leader holds it: its address for the wake group, and the
+    leader's own publish, which must not run beside the group."""
+
+    def __init__(self, events: list) -> None:
+        self.events = events
+
+    def wake_word(self):
+        return 0x20, 0x24
+
+    def publish(self, value: int) -> None:
+        self.events.append(("publish", value))
+
+    def close(self) -> None:
+        pass
+
+
+@contextlib.contextmanager
+def _three_remote_followers(results=None):
+    """A leader with three remote followers' go endpoints and a node word, on a recording wake
+    group; yields (its doorbell, the leader, its go, the events)."""
+    events: list = []
+    progress = _doorbell()
+    go = [(rank, _endpoint(0x1000 + rank), remote_wake.new_key()) for rank in (1, 2, 3)]
+    word = _Word(events)
+    fanout = remote_wake.NoticeFanout(_WakeGroupCalls(events, results), go, word.wake_word())
+    leader = PaceGroup(progress, leader=True, word=word, go=go, fanout=fanout)
+    try:
+        yield progress, leader, go, events
+    finally:
+        leader.close()
+        os.close(progress.fileno())
+
+
+def _go_posts(go, epoch: int) -> list:
+    record = remote_wake.pace_record(True, epoch)
+    return [("post", 0x1000 + rank, remote_wake.seal(key, record)) for rank, _, key in go]
+
+
+def test_go_is_one_wake_group_call_remote_followers_first_then_the_word():
+    """Each pace's go: every remote follower's record, in rank order, then the node word's value, in
+    one call. The leader never publishes the word on its own, before the followers or after."""
+    with _three_remote_followers() as (progress, leader, go, events):
+        for epoch in (5, 6):
+            events.clear()
+            leader.pace(epoch, progress.rings(), 0.0)
+            assert events == _go_posts(go, epoch) + [("word", pace_group._word_value(epoch))]
+
+
+def test_the_leader_seals_go_as_the_pace_arms_and_nothing_on_the_wake_path(monkeypatch):
+    with _three_remote_followers() as (progress, leader, go, events):
+        expected = _go_posts(go, 7)
+        real_seal, real_wait = remote_wake.seal, progress.wait
+
+        def seal(key, record):
+            events.append(("seal",))
+            return real_seal(key, record)
+
+        def wait(*args, **kwargs):
+            events.append(("wait",))
+            return real_wait(*args, **kwargs)
+
+        monkeypatch.setattr(remote_wake, "seal", seal)
+        progress.wait = wait
+        ringer = threading.Timer(0.05, progress.ring)
+        ringer.start()
+        leader.pace(7, progress.rings(), 5.0)
+        ringer.join()
+        assert [event[0] for event in events] == ["seal"] * 3 + ["wait"] + ["post"] * 3 + ["word"]
+        assert events[4:7] == expected
+
+
+def test_a_gone_follower_does_not_hold_up_the_others_go():
+    """The first follower's send fails and the second's frame is torn: the same call still posts the
+    third's and sets the word, the torn frame is finished, and the pace ends as usual. The gone
+    follower fails at the next collective."""
+    with _three_remote_followers({0: -errno.ECONNRESET, 1: 10}) as (progress, leader, go, events):
+        leader.pace(8, progress.rings(), 0.0)
+        assert events == _go_posts(go, 8) + [("word", pace_group._word_value(8))]
+        assert [channel._lib.calls for _, channel, _ in go] == [[], ["send_complete"], []]
+        events.clear()
+        leader.pace(9, progress.rings(), 0.0)
+        assert events == _go_posts(go, 9) + [("word", pace_group._word_value(9))]
+
+
+def test_go_reaches_every_remote_follower_and_the_node_in_one_call():
+    """NIQL for real: one pace's go on two TCP go pairs and on the pace's word, which wakes the
+    same-node follower."""
+    library = _group_library()
+    if not node_wake_supported():
+        pytest.skip("needs the node wake tier")
+    lead = _doorbell()
+    word = NodeWakeGroup.create()
+    peer = NodeWakeGroup.attach(word.name, word.nonce)
+    pairs = [_wake_pair() for _ in range(2)]
+    go = [(rank, writer, remote_wake.new_key()) for rank, (writer, _) in enumerate(pairs, start=1)]
+    fanout = remote_wake.NoticeFanout(library, go, word.wake_word())
+    leader = PaceGroup(lead, leader=True, word=word, go=go, fanout=fanout)
+    try:
+        seen = []
+        waiter = threading.Thread(target=lambda: seen.append(peer.wait(0, 5.0)))
+        waiter.start()
+        leader.pace(3, lead.rings(), 0.0)
+        waiter.join(5)
+        assert seen == [pace_group._word_value(3)]
+        for (_, reader), (_, _, key) in zip(pairs, go):
+            assert remote_wake.open_pace(key, reader.receive(time.monotonic() + 5), go=True) == 3
+    finally:
+        leader.close()
+        peer.close()
+        for _, reader in pairs:
+            reader.close()
+        os.close(lead.fileno())
+
+
+def test_a_gone_tcp_follower_does_not_hold_up_another_ones_go():
+    """NIQL for real: one follower's end is closed, as a killed process's is. Every pace still ends
+    at once, never raises, and the other follower gets each go."""
+    library = _group_library()
+    lead = _doorbell()
+    pairs = [_wake_pair() for _ in range(2)]
+    go = [(rank, writer, remote_wake.new_key()) for rank, (writer, _) in enumerate(pairs, start=1)]
+    leader = PaceGroup(lead, leader=True, go=go, fanout=remote_wake.NoticeFanout(library, go, None))
+    try:
+        pairs[0][1].close()
+        for epoch in (1, 2, 3):
+            start = time.monotonic()
+            leader.pace(epoch, lead.rings(), 0.0)
+            assert time.monotonic() - start < 0.5
+            data = pairs[1][1].receive(time.monotonic() + 5)
+            assert remote_wake.open_pace(go[1][2], data, go=True) == epoch
+            time.sleep(0.05)  # the closed end's reset reaches the leader's socket
+    finally:
+        leader.close()
+        pairs[1][1].close()
+        os.close(lead.fileno())
+
+
+def test_only_a_leader_with_remote_followers_has_a_wake_group():
+    progress = SimpleNamespace(fileno=lambda: 0)
+    go = [(1, _endpoint(0x1001), remote_wake.new_key())]
+    with pytest.raises(ValueError, match="wake group"):
+        PaceGroup(progress, leader=True, go=go)
+    with pytest.raises(ValueError, match="wake group"):
+        PaceGroup(progress, leader=False, go=go, fanout=object())  # a follower's own go pair
+    with pytest.raises(ValueError, match="wake group"):
+        PaceGroup(progress, leader=True, fanout=object())  # no remote follower
+
+
+class _ThreadComm:
+    """The collectives of the pair setup and the group's agreement, for ranks run as threads."""
+
+    def __init__(self, slots: list, barrier: threading.Barrier, rank: int) -> None:
+        self._slots, self._barrier, self._rank = slots, barrier, rank
+
+    def _all(self, value):
+        self._slots[self._rank] = value
+        self._barrier.wait()
+        values = list(self._slots)
+        self._barrier.wait()
+        return values
+
+    def allgather(self, value):
+        return self._all(value)
+
+    def gather(self, value, root=0):
+        values = self._all(value)
+        return values if self._rank == root else None
+
+    def bcast(self, value, root=0):
+        return self._all(value)[root]
+
+    def scatter(self, values, root=0):
+        return self._all(values)[root][self._rank]
+
+    def Get_rank(self):
+        return self._rank
+
+    def Get_group(self):
+        return SimpleNamespace(Free=lambda: None)
+
+
+def _run_ranks(size: int, body):
+    """``body(rank, comm)`` on ``size`` ranks run as threads; their results in rank order."""
+    slots, barrier = [None] * size, threading.Barrier(size, timeout=30)
+    with ThreadPoolExecutor(max_workers=size) as workers:
+        return list(
+            workers.map(lambda rank: body(rank, _ThreadComm(slots, barrier, rank)), range(size))
+        )
+
+
+def _settings(**overrides) -> SimpleNamespace:
+    """An idle notification runtime's settings, as the pace's setup reads them: no map, no card."""
+    settings = dict(
+        _address=None,
+        _address_note=None,
+        _card=None,
+        _remote=("tcp",),
+        _send="auto",
+        _gpu_pci=None,
+        _rdma_devices=None,
+        _allow_frontend=True,
+    )
+    settings.update(overrides)
+    return SimpleNamespace(**settings)
+
+
+@pytest.mark.parametrize("frontend", [True, False], ids=["frontend-opt-in", "no-opt-in"])
+def test_the_leader_needs_no_map_entry_to_receive_a_tcp_followers_relays(monkeypatch, frontend):
+    """No address map and no fabric card. Under TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP=1 the leader
+    receives on a TCP follower's relay pair at its route to that follower's host, which it finds by
+    the follower's host name and never by its own, as idle notification's TCP followers do; the
+    pair carries a relay. Without the opt-in the leader has no socket address, and the pair's
+    reason says why, as a TCP follower's would."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+
+    if frontend:
+        _needs_niql()
+    monkeypatch.delenv("TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES", raising=False)
+    monkeypatch.setattr(remote_wake, "topology", Mock(side_effect=OSError("no fabric")))
+    resolved = []
+
+    def resolve(name):
+        resolved.append(name)
+        return "198.51.100.1"
+
+    monkeypatch.setattr(runtime.socket, "gethostbyname", resolve)
+    # Loopback stands in for the leader's route to the follower's host; the screens pass it.
+    monkeypatch.setattr(runtime, "_route_source", Mock(return_value="127.0.0.1"))
+    monkeypatch.setattr(runtime, "_checked_address", Mock(return_value=None))
+    monkeypatch.setattr(remote_wake, "refused_egress", Mock(return_value=None))
+    leader = _settings(_allow_frontend=frontend)
+    follower = _settings(_address="127.0.0.1", _allow_frontend=frontend)
+    found = pace_group._relay_address(leader, "worker", "leader")
+    assert resolved == (["worker"] if frontend else [])
+    assert found.address == ("127.0.0.1" if frontend else None)
+    # A follower whose host name is the leader's gets no route: that would resolve its own name.
+    resolved.clear()
+    assert pace_group._relay_address(leader, "leader", "leader").address is None
+    assert resolved == []
+
+    def set_up(rank, comm):
+        # The pair's rank 0 is the follower, which sends; its rank 1 is the leader, which receives.
+        own, receives_at = (follower, None) if rank == 0 else (leader, found)
+        return pace_group._runtime_like(
+            own, comm, [WakeTier.REMOTE] * 2, receives_at
+        )._connect_followers(rank, [1])
+
+    (uses, _, sent), (_, reasons, received) = _run_ranks(2, set_up)
+    if not frontend:
+        assert uses == {} and found.note in reasons[1][0]
+        return
+    assert uses == {1: "tcp"}, reasons
+    _, writer, key = sent["tcp"][1]
+    _, reader, _ = received["tcp"][1]
+    try:
+        writer.send(remote_wake.seal(key, remote_wake.pace_record(False, 3)))
+        assert remote_wake.open_pace(key, reader.receive(time.monotonic() + 5), go=False) == 3
+    finally:
+        writer.close()
+        reader.close()
+
+
+def test_a_leader_receiving_on_a_card_describes_that_cards_port(monkeypatch):
+    """The leader's relay address is on a card, port 2 of its device. The leader's end of the relay
+    pair's real TCP setup describes that card by its device and port, as idle notification's own
+    setup describes a remote follower's card, and the pair carries a relay. Fail-before: the card
+    reached the setup without its port, and the leader's end raised before the pair's first
+    gather, leaving its follower waiting there."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+
+    _needs_niql()
+    monkeypatch.delenv("TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES", raising=False)
+    monkeypatch.setattr(remote_wake, "topology", Mock(side_effect=OSError("no fabric")))
+    monkeypatch.setattr(remote_wake, "refused_egress", Mock(return_value=None))
+    described = []
+
+    def own_endpoint(gpu_pci, device, port, address):
+        # NIQL would read the card's descriptor from the host; the stand-in records what it was
+        # asked for and offers none, so the pair connects unpinned on loopback.
+        described.append((device, port, address))
+        return None, "a stand-in card"
+
+    monkeypatch.setattr(runtime, "_own_endpoint", own_endpoint)
+    card = SimpleNamespace(device="mlx5_1", link="Ethernet", vrf="", port=2)
+    found = _SocketAddress("127.0.0.1", None, card, None, None)
+    leader, follower = _settings(), _settings(_address="127.0.0.1")
+
+    def set_up(rank, comm):
+        # The pair's rank 0 is the follower, which sends; its rank 1 is the leader, which receives.
+        own, receives_at = (follower, None) if rank == 0 else (leader, found)
+        return pace_group._runtime_like(
+            own, comm, [WakeTier.REMOTE] * 2, receives_at
+        )._connect_followers(rank, [1])
+
+    (uses, _, sent), (_, reasons, received) = _run_ranks(2, set_up)
+    assert described == [("mlx5_1", 2, "127.0.0.1")]
+    assert uses == {1: "tcp"}, reasons
+    _, writer, key = sent["tcp"][1]
+    _, reader, _ = received["tcp"][1]
+    try:
+        writer.send(remote_wake.seal(key, remote_wake.pace_record(False, 3)))
+        assert remote_wake.open_pace(key, reader.receive(time.monotonic() + 5), go=False) == 3
+    finally:
+        writer.close()
+        reader.close()
+
+
+def test_every_rank_logs_why_the_group_keeps_the_fixed_pacing(monkeypatch):
+    """One rank that cannot take part keeps every rank on the fixed pacing, and each logs why."""
+    from tensorrt_llm.logger import logger
+
+    info = Mock()
+    monkeypatch.setattr(logger, "info", info)
+    whys = [None, "relay pair with rank 5: tcp: no peer-reachable address", None]
+    assert _run_ranks(3, lambda rank, comm: pace_group._inactive(comm, whys[rank])) == [True] * 3
+    line = (
+        "Group pace inactive: rank 1: relay pair with rank 5: tcp: no peer-reachable address; "
+        "idle paces keep the fixed 1 ms sleep"
+    )
+    assert [call.args[0] for call in info.call_args_list] == [line] * 3
+    info.reset_mock()
+    assert _run_ranks(2, lambda rank, comm: pace_group._inactive(comm, None)) == [False] * 2
+    info.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "notification_tiers",
+    [
+        [WakeTier.REMOTE, WakeTier.NODE, WakeTier.REMOTE, WakeTier.REMOTE],
+        [WakeTier.REMOTE] * 4,
+    ],
+    ids=["followers-on-the-leaders-node", "none-on-it"],
+)
+def test_every_rank_selects_the_paces_tiers_alike_across_hosts(monkeypatch, notification_tiers):
+    """Idle notification's node group is per rank: only the ranks on the leader's node that attached
+    hold one. The pace's tier selection is collective, so every rank enters it alike, whatever it
+    holds. A rank off the leader's node that chose by its own node group would skip the selection's
+    collectives, and two hosts would deadlock at setup."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime
+    from tensorrt_llm.logger import logger
+
+    size = len(notification_tiers)
+    calls = [None] * size
+
+    def select(comm, rank, eligible):
+        calls[rank] = eligible
+        return [WakeTier.REMOTE] + [WakeTier.NODE] * (size - 1), None
+
+    monkeypatch.setattr(idle_notification_runtime, "_select_wake_tiers", select)
+    monkeypatch.setattr(
+        pace_group, "_hand_off_eventfd", lambda comm, rank, fd, problems: (None, [0])
+    )
+    monkeypatch.setattr(
+        pace_group, "TRANSFER_PROGRESS", SimpleNamespace(start=lambda: True, fileno=lambda: -1)
+    )
+    monkeypatch.setattr(
+        pace_group,
+        "_runtime_like",
+        lambda runtime, comm, tiers, receives_at=None: SimpleNamespace(
+            _connect_followers=lambda rank, followers: ({}, {}, {"rdma": {}, "tcp": {}})
+        ),
+    )
+    monkeypatch.setattr(logger, "info", Mock())
+
+    def set_up(rank, comm):
+        attached = notification_tiers[rank] is WakeTier.NODE
+        held = WakeTier.NODE in notification_tiers and (rank == 0 or attached)
+        runtime = SimpleNamespace(
+            _comm=comm, _tiers=notification_tiers, _node_group=object() if held else None
+        )
+        return pace_group.prepare_pace_group(SimpleNamespace(_pace_group_eligible=True), runtime)
+
+    # The stand-in selection gives no pace word, so the group stays inactive; only the calls count.
+    assert _run_ranks(size, set_up) == [None] * size
+    assert calls == [True] * size
+
+
+class _QueuedRelay:
+    """A leader's relay end whose records the test queues: ``arm`` reports one waiting, and also
+    takes an event an earlier arm left on its descriptor, as NIQL's does."""
+
+    def __init__(self) -> None:
+        self.records: list = []
+        self.reads = 0
+        self._read, self._write = os.pipe()
+        os.set_blocking(self._read, False)
+
+    def arm(self) -> bool:
+        with contextlib.suppress(BlockingIOError):
+            os.read(self._read, 64)
+        return bool(self.records)
+
+    def receive_nowait(self):
+        self.reads += 1
+        return self.records.pop(0) if self.records else None
+
+    def wait_fd(self) -> int:
+        return self._read
+
+    def event(self) -> None:
+        os.write(self._write, b"x")
+
+    def close(self) -> None:
+        for fd in (self._read, self._write):
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def test_a_wake_without_a_ring_or_relay_costs_the_leader_a_wake_not_a_pace():
+    """The leader's pace ends on a ring, a relay or its bound. A record that is not a relay (a
+    stale go here) waiting when it arms, or its relay end turning readable with no record, only
+    wakes it: it arms and waits on to its bound. A relay then ends the next pace at once."""
+    progress = TransferProgress()
+    assert progress.start()
+    key = remote_wake.new_key()
+    relay = _QueuedRelay()
+    leader = PaceGroup(progress, leader=True, relays=[(2, relay, key)])
+    try:
+        relay.records.append(remote_wake.seal(key, remote_wake.pace_record(True, 1)))
+        start = time.monotonic()
+        leader.pace(2, progress.rings(), 0.2)
+        assert time.monotonic() - start >= 0.19
+        event = threading.Timer(0.05, relay.event)
+        event.start()
+        start = time.monotonic()
+        leader.pace(3, progress.rings(), 0.2)
+        assert time.monotonic() - start >= 0.19
+        event.join()
+        relay.records.append(remote_wake.seal(key, remote_wake.pace_record(False, 3)))
+        start = time.monotonic()
+        leader.pace(4, progress.rings(), 5.0)
+        assert time.monotonic() - start < 1.0
+    finally:
+        leader.close()
+        os.close(progress.fileno())
+
+
+def _relay_record(key: bytes, epoch: int) -> bytes:
+    return remote_wake.seal(key, remote_wake.pace_record(False, epoch))
+
+
+@contextlib.contextmanager
+def _leader_with_relays(relays: list, key: bytes):
+    """A leader whose relay ends are ``relays``, all on ``key``; yields its doorbell and itself."""
+    progress = TransferProgress()
+    assert progress.start()
+    ends = [(rank, relay, key) for rank, relay in enumerate(relays, start=1)]
+    leader = PaceGroup(progress, leader=True, relays=ends)
+    try:
+        yield progress, leader
+    finally:
+        leader.close()
+        os.close(progress.fileno())
+
+
+def test_the_leader_reads_only_the_relay_ends_that_report_a_record():
+    """Twelve relay ends, as at point01. A relay on one of them ends the leader's wait, and the leader
+    reads that end alone; a record waiting when the next pace arms is read the same way, without a
+    wait."""
+    key = remote_wake.new_key()
+    relays = [_QueuedRelay() for _ in range(12)]
+    with _leader_with_relays(relays, key) as (progress, leader):
+
+        def relay_on_five():
+            relays[5].records.append(_relay_record(key, 1))
+            relays[5].event()
+
+        timer = threading.Timer(0.05, relay_on_five)
+        timer.start()
+        start = time.monotonic()
+        leader.pace(1, progress.rings(), 5.0)
+        timer.join()
+        assert time.monotonic() - start < 0.5
+        assert [relay.reads for relay in relays] == [0] * 5 + [2] + [0] * 6
+        relays[8].records.append(_relay_record(key, 2))
+        start = time.monotonic()
+        leader.pace(2, progress.rings(), 5.0)
+        assert time.monotonic() - start < 0.5
+        assert [relay.reads for relay in relays] == [0] * 5 + [2] + [0] * 2 + [2] + [0] * 3
+
+
+def test_a_relay_landing_between_the_poll_and_the_reads_ends_the_next_pace():
+    """A relay lands on a second end after the wait's poll, while the leader reads the end that woke
+    it. The leader does not read the second end in that pace; its next arm reports the relay, which
+    ends the next pace at once, and no more."""
+    key = remote_wake.new_key()
+    late = _QueuedRelay()
+
+    class _LandsOnLate(_QueuedRelay):
+        def receive_nowait(self):
+            if not late.reads and not late.records:
+                late.records.append(_relay_record(key, 1))
+                late.event()
+            return super().receive_nowait()
+
+    first = _LandsOnLate()
+    with _leader_with_relays([first, late], key) as (progress, leader):
+
+        def relay_on_first():
+            first.records.append(_relay_record(key, 1))
+            first.event()
+
+        timer = threading.Timer(0.05, relay_on_first)
+        timer.start()
+        start = time.monotonic()
+        leader.pace(1, progress.rings(), 5.0)
+        timer.join()
+        assert time.monotonic() - start < 0.5
+        assert (first.reads, late.reads, len(late.records)) == (2, 0, 1)
+        start = time.monotonic()
+        leader.pace(2, progress.rings(), 5.0)
+        assert time.monotonic() - start < 0.5
+        assert (late.reads, late.records) == (2, [])
+        start = time.monotonic()
+        leader.pace(3, progress.rings(), 0.3)
+        assert time.monotonic() - start >= 0.25
+
+
+def test_a_tcp_relay_landing_while_the_leader_reads_another_end_ends_the_next_pace():
+    """NIQL for real: a relay lands on the second TCP end while the leader reads the first, after
+    the wait's poll. That pace does not read the second end; its next arm reads the socket and
+    reports the relay, which ends the next pace at once."""
+    lead = _doorbell()
+    pairs = [_wake_pair() for _ in range(2)]
+    keys = [remote_wake.new_key() for _ in pairs]
+    ends = [
+        (rank, reader, key) for rank, ((_, reader), key) in enumerate(zip(pairs, keys), start=1)
+    ]
+    leader = PaceGroup(lead, leader=True, relays=ends)
+    first = pairs[0][1]
+    read_first, landed = first.receive_nowait, []
+
+    def read_first_and_land_on_second():
+        if not landed:
+            pairs[1][0].send(_relay_record(keys[1], 1))
+            landed.append(True)
+        return read_first()
+
+    first.receive_nowait = read_first_and_land_on_second
+    try:
+        timer = threading.Timer(0.05, lambda: pairs[0][0].send(_relay_record(keys[0], 1)))
+        timer.start()
+        start = time.monotonic()
+        leader.pace(1, lead.rings(), 5.0)
+        timer.join()
+        assert time.monotonic() - start < 0.5 and landed
+        start = time.monotonic()
+        leader.pace(2, lead.rings(), 5.0)
+        assert time.monotonic() - start < 0.5, "the relay on the second end was lost"
+        start = time.monotonic()
+        leader.pace(3, lead.rings(), 0.3)
+        assert time.monotonic() - start >= 0.25
+    finally:
+        leader.close()
+        for writer, _ in pairs:
+            writer.close()
+        os.close(lead.fileno())
+
+
+def test_a_failed_relay_end_ends_the_leaders_pace_at_once():
+    """An end whose arm fails, or whose read fails after the wait's poll reported it, ends the pace:
+    the next collective finds the follower gone."""
+    key = remote_wake.new_key()
+
+    class _FailsAtArm(_QueuedRelay):
+        def arm(self):
+            raise ConnectionResetError("its follower is gone")
+
+    class _FailsAtRead(_QueuedRelay):
+        def receive_nowait(self):
+            raise ConnectionResetError("its follower is gone")
+
+    for broken in (_FailsAtArm(), _FailsAtRead()):
+        with _leader_with_relays([_QueuedRelay(), broken], key) as (progress, leader):
+            timer = threading.Timer(0.05, broken.event)
+            timer.start()
+            start = time.monotonic()
+            leader.pace(1, progress.rings(), 5.0)
+            timer.join()
+            assert time.monotonic() - start < 0.5
+
+
+class _World:
+    """Ranks run as threads on named hosts, with the communicators the pace's setup creates.
+
+    Each collective checks that every member made the same call, so a mismatch fails at once,
+    and a member that waits for one that never comes fails at the barrier's timeout: no hang.
+    """
+
+    def __init__(self, hosts: list) -> None:
+        self.hosts = hosts
+        self._lock = threading.Lock()
+        self._states: dict = {}
+
+    def state(self, key: tuple, size: int):
+        with self._lock:
+            if key not in self._states:
+                self._states[key] = ([None] * size, threading.Barrier(size, timeout=10))
+            return self._states[key]
+
+    def comm(self, rank: int) -> "_WorldComm":
+        return _WorldComm(self, ("world",), list(range(len(self.hosts))), rank)
+
+
+class _WorldComm:
+    def __init__(self, world: _World, key: tuple, members: list, world_rank: int) -> None:
+        self._world, self._key, self._members = world, key, members
+        self._host = world.hosts[world_rank]
+        self._rank = members.index(world_rank)
+        self._world_rank = world_rank
+        self._made = 0
+
+    def _all(self, call: str, value):
+        slots, barrier = self._world.state(self._key, len(self._members))
+        slots[self._rank] = (call, value)
+        barrier.wait()
+        seen = list(slots)
+        barrier.wait()
+        calls = {name for name, _ in seen}
+        assert len(calls) == 1, f"mismatched collectives on {self._key}: {sorted(calls)}"
+        return [value for _, value in seen]
+
+    def Get_rank(self) -> int:
+        return self._rank
+
+    def Get_size(self) -> int:
+        return len(self._members)
+
+    def allgather(self, value):
+        return self._all("allgather", value)
+
+    def gather(self, value, root=0):
+        values = self._all("gather", value)
+        return values if self._rank == root else None
+
+    def bcast(self, value, root=0):
+        return self._all("bcast", value)[root]
+
+    def scatter(self, values, root=0):
+        return self._all("scatter", values)[root][self._rank]
+
+    def Barrier(self) -> None:
+        self._all("barrier", None)
+
+    def Split_type(self, split_type, key=0) -> "_WorldComm":
+        hosts = self._all("split", self._host)
+        self._made += 1
+        members = [m for m, host in zip(self._members, hosts) if host == self._host]
+        key = self._key + (self._made, self._host)
+        return _WorldComm(self._world, key, members, self._world_rank)
+
+    def Get_group(self):
+        return SimpleNamespace(
+            Incl=lambda ranks: [self._members[r] for r in ranks], Free=lambda: None
+        )
+
+    def Create_group(self, group, tag=0) -> "_WorldComm":
+        key = self._key + ("group", tuple(group), tag)
+        pair = _WorldComm(self._world, key, list(group), self._world_rank)
+        pair._all("create", None)
+        return pair
+
+    def Free(self) -> None:
+        pass
+
+
+class _StandInChannel:
+    """A pair's end as the pace holds it: a descriptor to poll, closed once."""
+
+    def __init__(self) -> None:
+        self._fds = list(os.pipe())
+
+    def wait_fd(self) -> int:
+        return self._fds[0]
+
+    def close(self) -> None:
+        while self._fds:
+            os.close(self._fds.pop())
+
+
+class _StandInWakeGroup:
+    """The leader's go wake group as the setup builds it: its members, closed once."""
+
+    def __init__(self, library, followers, word) -> None:
+        self.library, self.followers, self.word = library, list(followers), word
+        self.closed = 0
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+class _StandInPairs:
+    """Idle notification's pair setup as the pace calls it: its collectives in its order
+    (``_setup_rdma``'s gather, then ``_link``'s scatter and two allgathers), every pair set up."""
+
+    def __init__(self, comm) -> None:
+        self._comm = comm
+
+    def _connect_followers(self, rank, followers):
+        comm = self._comm
+        comm.gather(None, root=0)
+        comm.scatter([None] * comm.Get_size() if rank == 0 else None, root=0)
+        comm.allgather(None)
+        comm.allgather(None)
+        if rank == 0:
+            held = {f: (f, _StandInChannel(), b"key") for f in followers}
+        elif rank in followers:
+            held = {rank: (rank, _StandInChannel(), b"key")}
+        else:
+            held = {}
+        return {f: "rdma" for f in followers}, {}, {"rdma": held, "tcp": {}}
+
+
+_here = threading.local()
+_HOSTS = ["a", "a", "b", "b"]  # the leader and a follower on one host, two followers on another
+_TIERS = [WakeTier.REMOTE, WakeTier.NODE, WakeTier.REMOTE, WakeTier.REMOTE]  # idle notification's
+
+
+def _open_fds() -> int:
+    return len(os.listdir("/proc/self/fd"))
+
+
+def _raising_on(victim: int, real):
+    """``real``, except that it raises on the thread of rank ``victim``."""
+
+    def call(*args, **kwargs):
+        if getattr(_here, "rank", None) == victim:
+            raise RuntimeError("injected")
+        return real(*args, **kwargs)
+
+    return call
+
+
+class _Ineligible:
+    @property
+    def _pace_group_eligible(self):
+        raise RuntimeError("injected")
+
+
+@pytest.fixture
+def two_hosts(monkeypatch):
+    """The pace's setup on four thread ranks, two per host, with its real tier selection and eventfd
+    hand-off and a stand-in for idle notification's pair setup.
+
+    ``run(executor_for)`` returns each rank's result; ``close(groups)`` closes them and checks that
+    every descriptor the setup opened is closed again.
+    """
+    if (
+        not hasattr(os, "eventfd")
+        or not os.path.isdir("/proc/self/fd")
+        or not node_wake_supported()
+    ):
+        pytest.skip("needs Linux: eventfd, abstract Unix sockets and a node wake group")
+    from tensorrt_llm.logger import logger
+
+    mpi = SimpleNamespace(COMM_TYPE_SHARED=1)
+    monkeypatch.setitem(sys.modules, "mpi4py", SimpleNamespace(MPI=mpi))
+    doorbell = TransferProgress()
+    assert doorbell.start()
+    monkeypatch.setattr(pace_group, "TRANSFER_PROGRESS", doorbell)
+    monkeypatch.setattr(
+        pace_group,
+        "_runtime_like",
+        lambda runtime, comm, tiers, receives_at=None: _StandInPairs(comm),
+    )
+    address = _SocketAddress("192.0.2.1", "a stand-in", None, None, None)
+    monkeypatch.setattr(pace_group, "_relay_address", lambda runtime, peer, own: address)
+    wake_groups: list = []
+
+    def wake_group(library, followers, word):
+        wake_groups.append(_StandInWakeGroup(library, followers, word))
+        return wake_groups[-1]
+
+    monkeypatch.setattr(remote_wake, "group_library", lambda: "the helper's wake group")
+    monkeypatch.setattr(remote_wake, "NoticeFanout", wake_group)
+    info = Mock()
+    monkeypatch.setattr(logger, "info", info)
+    opened = {}
+
+    def run(executor_for=lambda rank: SimpleNamespace(_pace_group_eligible=True)):
+        opened["before"] = _open_fds()
+        wake_groups.clear()
+        world = _World(_HOSTS)
+
+        def body(rank):
+            _here.rank = rank
+            runtime = SimpleNamespace(_comm=world.comm(rank), _tiers=_TIERS)
+            return pace_group.prepare_pace_group(executor_for(rank), runtime)
+
+        with ThreadPoolExecutor(max_workers=len(_HOSTS)) as workers:
+            return list(workers.map(body, range(len(_HOSTS))))
+
+    def close(groups):
+        for group in groups:
+            if group is not None:
+                group.close()
+        assert _open_fds() == opened["before"], "the setup left descriptors open"
+        assert [group.closed for group in wake_groups] == [1] * len(wake_groups)
+
+    yield SimpleNamespace(run=run, close=close, info=info, wake_groups=wake_groups)
+    os.close(doorbell.fileno())
+
+
+def test_the_setup_on_two_hosts_leaves_every_rank_active(two_hosts):
+    """The follower beside the leader gets the pace word and the leader's eventfd; each follower on
+    the other host a go pair and a relay pair; every rank makes the same collectives."""
+    groups = two_hosts.run()
+    try:
+        assert all(group is not None for group in groups)
+        leader, beside, *elsewhere = groups
+        assert (len(leader._go), len(leader._relays), leader._word is not None) == (2, 2, True)
+        # The leader's go: one wake group over its go endpoints and the pace's word.
+        (wake_group,) = two_hosts.wake_groups
+        assert leader._fanout is wake_group
+        assert (wake_group.followers, wake_group.word) == (leader._go, leader._word.wake_word())
+        assert beside._word is not None and beside._leader_fd is not None and not beside._go
+        for follower in elsewhere:
+            assert (len(follower._go), len(follower._relays), follower._word) == (1, 1, None)
+        assert all(group._fanout is None for group in (beside, *elsewhere))
+        assert [call.args[0].split(":")[0] for call in two_hosts.info.call_args_list] == [
+            "Group pace active"
+        ]
+    finally:
+        two_hosts.close(groups)
+
+
+@pytest.mark.parametrize(
+    "step, victim, reason",
+    [
+        ("eligibility", 2, "its eligibility: RuntimeError: injected"),
+        ("doorbell", 1, "its transfer-progress doorbell: RuntimeError: injected"),
+        ("host name", 3, "its host name: RuntimeError: injected"),
+        ("the doorbell's eventfd", 0, "its doorbell's eventfd: RuntimeError: injected"),
+        ("the leader's hand-off", 0, "the leader's eventfd hand-off: RuntimeError: injected"),
+        ("the follower's hand-off", 1, "its eventfd from the leader: RuntimeError: injected"),
+        ("relay address", 0, "its relay address for rank 2: RuntimeError: injected"),
+        ("go wake group", 0, "its go wake group: RuntimeError: injected"),
+        ("pace group", 0, "its pace group: RuntimeError: injected"),
+        ("pace group", 3, "its pace group: RuntimeError: injected"),
+    ],
+)
+def test_a_rank_that_fails_a_setup_step_leaves_every_rank_inactive(
+    two_hosts, monkeypatch, step, victim, reason
+):
+    """One rank's error in its own step between two of the setup's collectives: every rank returns,
+    inactive, and logs that rank's reason. Nothing hangs, and nothing the setup opened stays open."""
+
+    def executor_for(rank):
+        if step == "eligibility" and rank == victim:
+            return _Ineligible()
+        return SimpleNamespace(_pace_group_eligible=True)
+
+    doorbell = pace_group.TRANSFER_PROGRESS
+    if step == "doorbell":
+        monkeypatch.setattr(doorbell, "start", _raising_on(victim, doorbell.start))
+    elif step == "host name":
+        monkeypatch.setattr(socket, "gethostname", _raising_on(victim, socket.gethostname))
+    elif step == "the doorbell's eventfd":
+        monkeypatch.setattr(doorbell, "fileno", _raising_on(victim, doorbell.fileno))
+    elif step == "the leader's hand-off":
+        monkeypatch.setattr(socket, "socket", _raising_on(victim, socket.socket))
+    elif step == "the follower's hand-off":
+        monkeypatch.setattr(socket, "recv_fds", _raising_on(victim, socket.recv_fds))
+    elif step == "relay address":
+        monkeypatch.setattr(
+            pace_group, "_relay_address", _raising_on(victim, pace_group._relay_address)
+        )
+    elif step == "go wake group":
+        monkeypatch.setattr(
+            remote_wake, "NoticeFanout", _raising_on(victim, remote_wake.NoticeFanout)
+        )
+    elif step == "pace group":
+        monkeypatch.setattr(pace_group, "PaceGroup", _raising_on(victim, PaceGroup))
+    groups = two_hosts.run(executor_for)
+    two_hosts.close(groups)
+    assert groups == [None] * len(_HOSTS)
+    lines = [call.args[0] for call in two_hosts.info.call_args_list]
+    assert len(lines) == len(_HOSTS), lines
+    assert all(line.startswith(f"Group pace inactive: rank {victim}: {reason}") for line in lines)
+
+
+def test_a_log_line_that_raises_changes_no_outcome(two_hosts, monkeypatch):
+    """The leader's "active" line, or a follower's "inactive" one, raising leaves the outcome as it
+    was on every rank."""
+    two_hosts.info.side_effect = _raising_on(0, lambda line: None)
+    groups = two_hosts.run()
+    try:
+        assert all(group is not None for group in groups)
+    finally:
+        two_hosts.close(groups)
+    two_hosts.info.side_effect = _raising_on(3, lambda line: None)
+    monkeypatch.setattr(pace_group, "PaceGroup", _raising_on(1, PaceGroup))
+    groups = two_hosts.run()
+    two_hosts.close(groups)
+    assert groups == [None] * len(_HOSTS)
+
+
+def _coordinator(leader: bool, waiting: bool = True, polled_only: bool = False, quiet=None):
+    """The tree's transfer coordinator with a group installed and its pending-work checks stubbed."""
+    from tensorrt_llm._torch.disaggregation.orchestration import coordinator
+
+    c = object.__new__(coordinator.DisaggTransferCoordinator)
+    c._pace_group = SimpleNamespace(leader=leader, pace=Mock())
+    c._pace_leader = leader
+    c._pause_hang_detector = contextlib.nullcontext
+    c._waiting_on_transfer = Mock(return_value=waiting)
+    c._polled_only = Mock(return_value=polled_only)
+    c._idle_wait_timeout = Mock(return_value=(polled_only, None if polled_only else 0.5))
+    c._progress_counted = c._progress_seen = coordinator.TRANSFER_PROGRESS.rings()
+    c._progress_quiet_paces = coordinator._QUIET_PARK_PACES if quiet is None else quiet
+    c._progress_gap = 0.0
+    c._progress_decays = 0
+    c._pace_verdict = False
+    c._pace_epoch = 0
+    c._pace_world_rings = None
+    return c
+
+
+def test_the_leaders_closed_gate_votes_no_park_and_checks_nothing_else():
+    """At high ring rates the vote runs on every pass: a closed gate on the leader decides alone."""
+    closed = _coordinator(leader=True, quiet=0)  # its last pace saw a ring
+    assert closed.pace_vote()[0] == 0
+    closed._waiting_on_transfer.assert_not_called()
+    closed._polled_only.assert_not_called()
+    assert _coordinator(leader=True).pace_vote()[0] == 2 | 1  # quiet paces: open, and waiting
+    # A follower's gate never counts; it votes what it waits on and what only polling advances.
+    assert _coordinator(leader=False, polled_only=True).pace_vote()[0] == 1 | 4
+
+
+@pytest.mark.parametrize(
+    "votes, park",
+    [
+        ([3], True),
+        ([1], False),
+        ([2], False),
+        ([7], False),
+        ([2, 1], True),
+        ([2, 0], False),
+        ([0, 1], False),
+        ([3, 4], False),
+    ],
+)
+def test_the_group_parks_on_the_leaders_gate_a_waiting_rank_and_no_veto(votes, park):
+    c = _coordinator(leader=False)
+    c.take_pace_votes([(bits, 0) for bits in votes])
+    assert c._pace_verdict is park
+
+
+def test_a_recovering_nixl_agent_vetoes_the_groups_park():
+    """A rebuilt NIXL agent rings nothing: admission reopens at a poll, so a pending
+    recovery is work that only polling advances, on every rank's vote too."""
+    c = _polled_only_coordinator()
+    for recovering in (False, True):
+        c._transceiver = SimpleNamespace(
+            has_pending_agent_recovery=recovering,
+            kv_transfer_timeout_ms=None,
+            next_progress_deadline=lambda: None,
+        )
+        assert c._polled_only() is recovering
+        assert c._idle_wait_timeout()[0] is recovering
+
+
+@pytest.mark.parametrize("pending", ["handoff", "peer_failure"])
+def test_a_retried_gen_cancellation_vetoes_the_groups_park(pending):
+    """A GEN cancellation that is handed off, or that follows a peer's failure, is
+    retried at each poll until its fence and the transceiver take it; nothing rings
+    for that, so it is work that only polling advances, on every rank's vote too."""
+    c = _polled_only_coordinator()
+    c._transceiver = SimpleNamespace(
+        has_pending_agent_recovery=False,
+        kv_transfer_timeout_ms=None,
+        next_progress_deadline=lambda: None,
+    )
+    assert not c._polled_only() and c._idle_wait_timeout() == (False, None)
+    if pending == "handoff":
+        c._pending_gen_cancellation_intents[7] = False
+    else:
+        c._peer_failed_gen_cancellations.add(7)
+    assert c._polled_only()
+    assert c._idle_wait_timeout() == (True, None)
+
+
+def _polled_only_coordinator():
+    """A coordinator with only the state its polled-only checks read, all empty."""
+    from tensorrt_llm._torch.disaggregation.orchestration import coordinator
+
+    c = object.__new__(coordinator.DisaggTransferCoordinator)
+    c._legacy_retire_retry = {}
+    c._deferred_gen_receives = []
+    c._pending_gen_cancellation_intents = {}
+    c._peer_failed_gen_cancellations = set()
+    c._transfers = SimpleNamespace(requests_in_transfer=dict)
+    c._registry = SimpleNamespace(active_requests=list)
+    return c
+
+
+def test_work_that_turned_polled_only_after_the_vote_ends_the_groups_pace_at_once():
+    for polled_only, timeout in ((True, 0.0), (False, 0.5)):
+        c = _coordinator(leader=False, polled_only=polled_only)
+        c._pace_verdict = True
+        c.pace_idle()
+        assert c._pace_group.pace.call_args.args[2] == timeout
+        assert c._pace_verdict is False
+
+
+def test_only_the_leader_keeps_its_gates_count():
+    """Without a verdict each rank keeps the fixed sleep; only the leader's gate counts the pace."""
+    for leader in (True, False):
+        c = _coordinator(leader=leader)
+        quiet = c._progress_quiet_paces
+        c.pace_idle()
+        c._pace_group.pace.assert_not_called()
+        assert c._progress_quiet_paces == (quiet + 1 if leader else quiet)
+
+
+def test_the_leaders_vote_rides_the_request_count_and_every_rank_takes_it():
+    from tensorrt_llm._torch.pyexecutor.request_utils import RequestBroadcaster
+
+    for rank in (0, 1):
+        dist = SimpleNamespace(
+            rank=rank,
+            world_size=2,
+            tp_size=2,
+            cp_size=1,
+            pp_size=1,
+            has_pp=False,
+            supports_single_round_broadcast=False,
+        )
+        broadcaster = RequestBroadcaster(dist, SimpleNamespace(pause=contextlib.nullcontext))
+        sent = []
+
+        def header(values, prefer_cpu=False, sent=sent):
+            sent.append(list(values))
+            return [4, 3, 17][: len(values)]  # rank 0's header
+
+        broadcaster._broadcast_header = header
+        assert broadcaster._broadcast_request_count(4 if rank == 0 else 0) == 4
+        assert sent == [[4 if rank == 0 else 0]]  # no group: the count alone
+        pace = SimpleNamespace(pace_vote=Mock(return_value=(3, 17)), take_pace_votes=Mock())
+        broadcaster.pace = pace
+        sent.clear()
+        assert broadcaster._broadcast_request_count(4 if rank == 0 else 0) == 4
+        assert sent == [[4, 3, 17] if rank == 0 else [0, 0, 0]]
+        assert pace.pace_vote.call_count == (1 if rank == 0 else 0)
+        pace.take_pace_votes.assert_called_once_with([(3, 17)])
+
+
+def _request_queue_statements():
+    """The executor's exact statements from the pacing gates to the request queue."""
+    import ast
+    from pathlib import Path
+
+    source = Path(__file__).resolve().parents[4] / "tensorrt_llm/_torch/pyexecutor/py_executor.py"
+    tree = ast.parse(source.read_text())
+    (cls,) = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "PyExecutor"]
+    (init,) = [
+        n
+        for n in cls.body
+        if isinstance(n, ast.FunctionDef)
+        and any(
+            isinstance(a, ast.Assign)
+            and any(ast.unparse(t) == "self._pace_group_eligible" for t in a.targets)
+            for a in ast.walk(n)
+        )
+    ]
+    wanted = (
+        "clock_free",
+        "self._paces_on_transfer_progress",
+        "self._pace_group_eligible",
+        "self.executor_request_queue",
+    )
+    body = [
+        n
+        for n in ast.walk(init)
+        if isinstance(n, ast.Assign) and any(ast.unparse(t) in wanted for t in n.targets)
+    ]
+    body.sort(key=lambda n: n.lineno)
+    assert [ast.unparse(n.targets[0]) for n in body] == list(wanted)
+    return ast.fix_missing_locations(ast.Module(body=body, type_ignores=[]))
+
+
+@pytest.mark.parametrize("selected", ["auto", "1", "0"])
+def test_a_rank_that_opts_out_of_idle_notification_keeps_the_stock_request_queue(
+    monkeypatch, selected
+):
+    """TLLM_MPI_IDLE_NOTIFICATION=0 gives back the stock executor: such a rank is not eligible for
+    the group pace, so the executor's exact statements build the stock queue.Queue. Otherwise an
+    eligible multi-rank world builds the ringing queue, whose puts count nothing until the group
+    pace starts the doorbell."""
+    import queue
+
+    from tensorrt_llm._torch.disaggregation.orchestration.coordinator import (
+        paces_on_transfer_progress,
+    )
+    from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
+    from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import idle_notification_opted_out
+
+    monkeypatch.setenv("TLLM_MPI_IDLE_NOTIFICATION", selected)
+    doorbell = TransferProgress()
+    owner = SimpleNamespace(
+        dist=SimpleNamespace(rank=0, world_size=4),
+        kv_cache_transceiver=SimpleNamespace(rings_transfer_progress=True),
+        kv_connector_manager=None,
+        _gen_admission=SimpleNamespace(enabled=False),
+        _waiting_queue_needs_clock=False,
+        enable_iter_perf_stats=False,
+        batch_wait_timeout_ms=0,
+    )
+    namespace = dict(
+        self=owner,
+        max_batch_size=8,
+        paces_on_transfer_progress=paces_on_transfer_progress,
+        idle_notification_opted_out=idle_notification_opted_out,
+        TRANSFER_PROGRESS=doorbell,
+        ExecutorRequestQueue=ExecutorRequestQueue,
+    )
+    exec(compile(_request_queue_statements(), "PyExecutor", "exec"), namespace)
+    assert owner._paces_on_transfer_progress is False  # the one-rank pace needs one rank
+    assert owner._pace_group_eligible is (selected != "0" and TransferProgress.supported())
+    ringing = type(owner.executor_request_queue.request_queue) is not queue.Queue
+    assert ringing is owner._pace_group_eligible
+    owner.executor_request_queue.request_queue.put(object())
+    assert not doorbell.started and doorbell.rings() == 0
