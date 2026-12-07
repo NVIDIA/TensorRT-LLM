@@ -1192,13 +1192,50 @@ class DeepseekV41Attention(nn.Module):
         )
         return x
 
+    def _select_global_inputs(self, x, metadata, global_hidden_states=None):
+        get_idx, comp = getattr(metadata, "global_source_gather_indices", None), self.compressor
+        idx = None
+        is_neox = getattr(self.rotary_emb, "is_neox", True)
+        ok_m = get_idx is not None and getattr(comp, "ratio", None) == 1
+        ok_m = ok_m and getattr(comp, "head_dim", None) == 512 and not is_neox
+        if ok_m and x.is_cuda and x.dtype == torch.bfloat16 and x.dim() == 2:
+            w, cand = comp.norm.weight, get_idx(self.layer.layer_idx, x, global_hidden_states)
+            ok_w = w.dtype == torch.bfloat16 and w.is_contiguous() and w.data_ptr() % 16 == 0
+            ok_i = cand is not None and cand.is_cuda and cand.is_contiguous() and cand.dim() == 1
+            ok_i = ok_i and cand.dtype in (torch.int32, torch.int64)
+            if ok_w and ok_i and cand.numel() >= int(0.65 * x.shape[0]):
+                from .kernel import sm103_aux_supported
+
+                if sm103_aux_supported(x.device.index):
+                    idx = cand
+        if idx is not None:
+            return None, idx
+        return metadata.select_global_source(self.layer.layer_idx, x, global_hidden_states), None
+
     def _prepare_global(
-        self, hidden_states, global_hidden_states, compression, compressed_positions
+        self,
+        hidden_states,
+        global_hidden_states,
+        compression,
+        compressed_positions,
+        *,
+        global_source_indices=None,
     ):
         main_kv = index_k = None
         if self.compressor is not None:
             if compressed_positions is None:
                 raise ValueError("Full CSA2 mode requires compressed positions")
+            if global_source_indices is not None:
+                proj = bf16_projection(self.compressor.wkv, hidden_states)
+                w, eps = self.compressor.norm.weight, float(self.compressor.norm.variance_epsilon)
+                ok = proj.is_cuda and proj.dtype == torch.bfloat16
+                ok = ok and proj.shape == (hidden_states.shape[0], 512) and proj.stride(1) == 1
+                if ok and proj.stride(0) % 16 == 0 and proj.data_ptr() % 32 == 0:
+                    op = torch.ops.trtllm.csa2_gather_rmsnorm_bf16_d512
+                    main_kv = op(proj, global_source_indices, w, eps)
+                else:
+                    main_kv = self.compressor.norm(proj.index_select(0, global_source_indices))
+                return main_kv, bf16_projection(self.index_wk, main_kv)
             global_input = hidden_states if global_hidden_states is None else global_hidden_states
             if global_input.shape[0] == 0:
                 if compressed_positions.numel() != 0:
@@ -1242,12 +1279,13 @@ class DeepseekV41Attention(nn.Module):
             raise ValueError("Only a Full CSA2 layer can precompute global KV")
         if layer_idx in metadata.csa2_precomputed_kv_layers:
             raise ValueError("CSA2 global KV was already precomputed for this forward")
-        source = metadata.select_global_source(layer_idx, hidden_states, None)
+        source, gather_idx = self._select_global_inputs(hidden_states, metadata)
         main_kv, index_k = self._prepare_global(
             hidden_states,
             source,
             metadata.get_compression_batch(layer_idx),
             metadata.get_compressed_positions(layer_idx),
+            global_source_indices=gather_idx,
         )
         metadata.kv_cache_manager.write_global(
             self.layer.kv_source,
@@ -1267,12 +1305,17 @@ class DeepseekV41Attention(nn.Module):
         *,
         skip_global: bool = False,
         skip_weights: bool = False,
+        global_source_indices: torch.Tensor | None = None,
     ):
         main_kv, index_k = (
             (None, None)
             if skip_global
             else self._prepare_global(
-                hidden_states, global_hidden_states, compression, compressed_positions
+                hidden_states,
+                global_hidden_states,
+                compression,
+                compressed_positions,
+                global_source_indices=global_source_indices,
             )
         )
         index_weights = None
@@ -1851,12 +1894,15 @@ class DeepseekV41Attention(nn.Module):
             if self.layer.mode == CSA2Mode.FULL
             else None
         )
-        global_source = (
-            attn_metadata.select_global_source(
-                self.layer.layer_idx, hidden_states, global_hidden_states
-            )
+        global_source, global_source_indices = (
+            self._select_global_inputs(hidden_states, attn_metadata, global_hidden_states)
             if self.compressor is not None and not precomputed
-            else None
+            else (None, None)
+        )
+        aux_kw = (
+            {"global_source_indices": global_source_indices}
+            if global_source_indices is not None
+            else {}
         )
         overlap = (
             self.aux_stream is not None
@@ -1885,7 +1931,7 @@ class DeepseekV41Attention(nn.Module):
                 index_ready = self._descriptors_done
             if (
                 self.layer.mode == CSA2Mode.FULL
-                and global_source is not None
+                and (global_source is not None or global_source_indices is not None)
                 and attn_metadata.num_ctx_tokens == 0
             ):
                 # The index weights and the paged indexer descriptors need neither each other
@@ -1909,7 +1955,12 @@ class DeepseekV41Attention(nn.Module):
                     self._weights_done.record()
             with torch.cuda.stream(self.aux_stream):
                 self._prepare_start.wait()
-                for tensor in (hidden_states, global_source, compressed_positions):
+                for tensor in (
+                    hidden_states,
+                    global_source,
+                    global_source_indices,
+                    compressed_positions,
+                ):
                     if tensor is not None:
                         tensor.record_stream(self.aux_stream)
                 auxiliary = self._prepare_auxiliary(
@@ -1919,6 +1970,7 @@ class DeepseekV41Attention(nn.Module):
                     compressed_positions,
                     skip_global=precomputed,
                     skip_weights=weights_stream is not None,
+                    **aux_kw,
                 )
                 self._prepare_done.record()
             if weights_stream is not None:
@@ -2120,6 +2172,7 @@ class DeepseekV41Attention(nn.Module):
                 compression,
                 compressed_positions,
                 skip_global=precomputed,
+                **aux_kw,
             )
         index_weights, main_kv, index_k = auxiliary
         from tensorrt_llm._torch.attention.backends.interface import (

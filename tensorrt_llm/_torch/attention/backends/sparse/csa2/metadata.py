@@ -1257,23 +1257,36 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 or main_logical.device != inputs.topk_indices.device
             ):
                 raise ValueError("CSA2 shared MAIN logical indices must match selected indices")
-            from .kernel import stage_shared_rows
+            from .kernel import can_use_dec_bank_v3, stage_shared_rows
 
             # Layers sharing a KV owner and an index source select the same bank
             # rows, so only the group's first layer of a forward compacts. Every
             # forward and prepare publishes a fresh ``csa2_indices``.
             source = inputs.state.metadata if inputs.state is not None else None
-            serial = None
+            serial = owner_serial = None
             if source is not None and inputs.stage_group is not None:
-                serial = (
-                    inputs.stage_group,
-                    id(source.csa2_indices),
-                    getattr(source, "_csa2_stage_epoch", 0),
-                    count,
-                )
+                sg, ep = inputs.stage_group, getattr(source, "_csa2_stage_epoch", 0)
+                idx_id, mp = id(source.csa2_indices), inputs.main_pool
+                serial = (sg, idx_id, ep, count)
+                is_owner = isinstance(sg, tuple) and len(sg) >= 3 and sg[0] is not None
+                if is_owner and self.shared_plan.main_rows > 0 and mp is not None:
+                    mr = self.shared_plan.main_rows
+                    owner_serial = (sg[0], sg[2], idx_id, ep, count, mp.data_ptr(), mr)
             compact = serial is None or serial != getattr(self, "_csa2_shared_serial", None)
-            self._csa2_shared_serial = serial
-            self._csa2_shared_parity = 0 if compact else 1 - self._csa2_shared_parity
+            plan, sp, swp, mp = (
+                self.shared_plan,
+                self.shared_pool,
+                inputs.swa_pool,
+                inputs.main_pool,
+            )
+            dec_bank_v3 = can_use_dec_bank_v3(sp, swp, mp, plan, self, count)
+            prev_fmt = getattr(self, "_csa2_shared_format", None)
+            prev_own = getattr(self, "_csa2_shared_owner_serial", None)
+            reuse_main = compact and dec_bank_v3 and prev_fmt == "v3" and owner_serial == prev_own
+            reuse_main = reuse_main and owner_serial is not None
+            self._csa2_shared_serial, self._csa2_shared_owner_serial = serial, owner_serial
+            prev_p = getattr(self, "_csa2_shared_parity", 0)
+            self._csa2_shared_parity = 0 if (compact and not reuse_main) else 1 - prev_p
             stage_shared_rows(
                 inputs.swa_pool,
                 inputs.swa_indices,
@@ -1290,6 +1303,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 scale=self.__dict__.pop("_csa2_deferred_scale", None),
                 compact=compact,
                 parity=self._csa2_shared_parity,
+                reuse_main=reuse_main,
+                dec_bank_v3=dec_bank_v3,
             )
             return
         bank_extra = 0
@@ -1493,6 +1508,13 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         ]
         self.set_source_batch([0] * len(ends), ends)
         self._csa2_pending_query_layer_start = first_layer
+
+    def global_source_gather_indices(self, owner: int, x: torch.Tensor, g=None):
+        """Return replay gather indices when ``select_global_source`` would index-select ``x``."""
+        if self.csa2_replay_mode is None or g is not None:
+            return None
+        idx = self.csa2_global_source_indices[owner]
+        return idx if idx.numel() > 0 and x.shape[0] == self.csa2_positions.numel() else None
 
     def select_global_source(
         self,

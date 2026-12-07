@@ -3178,6 +3178,49 @@ def map_selection_(
     return indices
 
 
+_SM103_AUX_SUPPORT_CACHE: dict[int, tuple[object, bool]] = {}
+
+
+def sm103_aux_supported(device_index: int | None) -> bool:
+    """Whether the SM103 CUDA CSA2 auxiliary kernels are built and supported on this device."""
+    op = getattr(torch.ops.trtllm, "csa2_aux_sm103_supported", None)
+    if op is None or not torch.cuda.is_available():
+        return False
+    idx = torch.cuda.current_device() if device_index is None else int(device_index)
+    if (entry := _SM103_AUX_SUPPORT_CACHE.get(idx)) is not None and entry[0] is op:
+        return entry[1]
+    ok = False
+    try:
+        if torch.cuda.get_device_capability(idx) == (10, 3):
+            with torch.cuda.device(idx):
+                ok = bool(op())
+    except (RuntimeError, AssertionError):
+        ok = False
+    _SM103_AUX_SUPPORT_CACHE[idx] = (op, ok)
+    return ok
+
+
+def _dec_bank_v3_wl_cap(main_rows: int, count: int) -> int:
+    return min(int(main_rows), max(65536, min(2_000_000, int(count) * 1024)))
+
+
+def can_use_dec_bank_v3(bank, swa_pool, main_pool, plan, metadata, count: int) -> bool:
+    """Whether DecBank20 V3 can serve this shared-bank FP8 staging call."""
+    ok = bank.dtype == torch.float8_e4m3fn and main_pool is not None and plan.main_rows > 0
+    ok = ok and bank.stride(0) == 512 and bank.data_ptr() % 32 == 0
+    ok = ok and swa_pool.data_ptr() % 16 == 0 and int(swa_pool.stride(0)) % 16 == 0
+    ok = ok and main_pool.data_ptr() % 16 == 0 and int(main_pool.stride(0)) % 16 == 0
+    ok = ok and sm103_aux_supported(bank.device.index)
+    if not ok or not torch.cuda.is_current_stream_capturing():
+        return ok
+    wr, wm = getattr(metadata, "_csa2_wl_rows", None), getattr(metadata, "_csa2_wl_meta", None)
+    cap = getattr(metadata, "_csa2_wl_cap", 0)
+    need = _dec_bank_v3_wl_cap(plan.main_rows, count)
+    return (
+        wr is not None and wm is not None and wr.device == wm.device == bank.device and cap >= need
+    )
+
+
 def gather_prefix_keys_(
     pages: torch.Tensor,
     table: torch.Tensor,
@@ -3225,6 +3268,10 @@ def gather_prefix_keys_(
     _check(
         pages.data_ptr() % 16 == 0 and keys.data_ptr() % 16 == 0, "16-byte aligned pages and keys"
     )
+    if int(descriptors.shape[0]) > 0 and page_size > 0 and sm103_aux_supported(pages.device.index):
+        args = (pages, table, visible, descriptors, keys, scales, valid, rows_out)
+        torch.ops.trtllm.csa2_prefix_gather_v4(*args, int(page_size), int(max_positions))
+        return
     ns = _glue_kernels()
     _launch(
         ("prefix_gather", pages.device.index),
@@ -8567,6 +8614,8 @@ def stage_shared_rows(
     scale=None,
     compact=True,
     parity=0,
+    reuse_main=False,
+    dec_bank_v3=False,
 ):
     """Decode selected logical rows once into a shared native KV bank.
 
@@ -8614,7 +8663,6 @@ def stage_shared_rows(
     has_main = main_slots is not None or main_logical is not None
     if not has_main:
         main_pool = swa_pool
-    ns = _cache_kernels()
     placeholder = metadata.prepared_counter
     q_dequant = q_scale_quant_orig if fp8 else placeholder
     quant = kv_scale_orig_quant if fp8 else placeholder
@@ -8643,6 +8691,68 @@ def stage_shared_rows(
             int(pages.stride(0)) if pages.shape[0] > 1 else int(pages.shape[1]),
         )
 
+    prev_format = getattr(metadata, "_csa2_shared_format", None)
+    use_v3 = (
+        dec_bank_v3
+        and has_main
+        and (compact or prev_format == "v3")
+        and can_use_dec_bank_v3(bank, swa_pool, main_pool, plan, metadata, count)
+    )
+    decode_v3 = None
+    if use_v3:
+        main_base, need_wl = int(1 + plan.swa_rows), _dec_bank_v3_wl_cap(plan.main_rows, count)
+        p, m = plan, metadata
+        wl_r = getattr(m, "_csa2_wl_rows", None)
+        if wl_r is None or getattr(m, "_csa2_wl_cap", 0) < need_wl or wl_r.device != device:
+            m._csa2_wl_rows = torch.empty(need_wl, dtype=torch.int32, device=device)
+            m._csa2_wl_slots = torch.empty(need_wl, dtype=torch.int32, device=device)
+            m._csa2_wl_cap = need_wl
+        if getattr(m, "_csa2_wl_meta", None) is None or m._csa2_wl_meta.device != device:
+            m._csa2_wl_meta = torch.zeros(4, dtype=torch.int32, device=device)
+        reuse_main = reuse_main and (not compact or prev_format == "v3")
+        m._csa2_shared_format = None
+        if compact:
+            swa_slots = swa_slots if swa_slots.dtype == torch.int64 else swa_slots.long()
+            z64 = _constant_zeros(device, (1, 1), torch.int64)
+            if main_mapping is None:
+                premapped, ps, mp = True, 1, 2**62
+                slots = main_slots if main_slots.dtype == torch.int64 else main_slots.long()
+                logical = main_logical if main_logical is not None else slots
+                tbl, vis = _constant_zeros(device, (1, 1), torch.int32), p.query_requests
+            else:
+                premapped = False
+                tbl, ps, mp, _, vis = main_mapping
+                if tbl.dtype != torch.int32 or (tbl.shape[1] > 1 and tbl.stride(1) != 1):
+                    tbl = tbl.to(torch.int32).contiguous()
+                vis, logical = _as_int64(vis).contiguous(), main_logical
+                ok_s = main_slots is not None and main_slots.dtype == torch.int64
+                slots = main_slots if ok_s else z64
+            ro = [main_pool, swa_slots, logical, slots, p.query_positions, tbl]
+            ro += [p.query_requests, p.swa_first, p.swa_floors, p.swa_offsets, p.main_offsets, vis]
+            dims = [int(bank.shape[0]), main_base, int(swa_pool.shape[0]), int(ps), int(mp)]
+            dims += [int(p.num_requests), int(capacity), int(p.window)]
+            outs = (p.swa_starts, selected, m.prepared_indices, m.prepared_lens)
+            wl = (m._csa2_wl_rows, m._csa2_wl_slots, m._csa2_wl_meta)
+            op_c = torch.ops.trtllm.csa2_shared_compact_wl_v3
+            op_c(ro, *outs, *wl, dims, bool(reuse_main), bool(premapped))
+
+        def decode_v3():
+            ro = [swa_pool, main_pool, swa_pages, main_pages, p.swa_starts, p.swa_offsets]
+            ro += [p.main_offsets, selected, m._csa2_wl_rows, m._csa2_wl_slots]
+            ro += [quant, q_dequant, kv_scale_quant_orig]
+            dims = [main_base, int(p.swa_page_size), int(p.main_page_size), int(p.num_requests)]
+            dims += [int((not compact) or reuse_main), int(parity)]
+            outs = (m._csa2_wl_meta, bank, m.mla_bmm1_scale, m.mla_bmm2_scale)
+            tail = (m.prepared_counter, m._csa2_shared_main_scales, dims, float(softmax_scale))
+            torch.ops.trtllm.csa2_shared_decode_wl_v3(ro, *outs, *tail)
+            m._csa2_shared_format = "v3"
+
+        if scale is None:
+            decode_v3()
+            return
+    else:
+        metadata._csa2_shared_format = "fallback"
+    ns = _cache_kernels()
     row_args = (
         _ptr(swa_pool, align=1),
         _ptr(main_pool, align=1),
@@ -8666,7 +8776,7 @@ def stage_shared_rows(
         int(plan.main_page_size),
         int(plan.num_requests),
     )
-    if compact:
+    if compact and not use_v3:
         if not has_main:
             main_slots = swa_slots[:, :0]
             main_logical = None
@@ -8768,6 +8878,9 @@ def stage_shared_rows(
             minimum=minimum,
             maximum=maximum,
         )
+    if decode_v3 is not None:
+        decode_v3()
+        return
     _launch(
         ("shared_decode", fp8, device.index),
         lambda: ns.SharedDecodeKernel(fp8),

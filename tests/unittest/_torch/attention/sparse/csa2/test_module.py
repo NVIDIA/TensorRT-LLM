@@ -4221,3 +4221,48 @@ def test_csa2_mxfp8_splitk_opt_in_controls_all_projections():
     )
     for proj in (bf16_model.wq_a, bf16_model.wkv, bf16_model.o_b_proj):
         assert "cutedsl_splitk" not in proj.mxfp8_allowed_backends
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not getattr(torch.ops.trtllm, "csa2_aux_sm103_supported", lambda: False)(),
+    reason="SM103 CSA2 auxiliary kernels required",
+)
+@torch.inference_mode()
+def test_sm103_ratio1_replay_uses_gather_rmsnorm(monkeypatch):
+    """Ratio-1 CSA2 owner in bounded replay engages gather_rmsnorm_bf16_d512 and matches fallback."""
+    from types import SimpleNamespace
+
+    torch.manual_seed(1032)
+    attn = _native_model(projection_quantization="bf16", max_positions=256)[0].eval()
+    hidden = torch.randn(128, 128, device="cuda", dtype=torch.bfloat16)
+    idx = torch.arange(16, 128, device="cuda")
+    pos = torch.arange(112, device="cuda", dtype=torch.int32)
+    cap, calls = {}, []
+    mgr = SimpleNamespace(write_global=lambda o, s, mkv, ik, *_: cap.update(mkv=mkv, ik=ik))
+    meta = SimpleNamespace(
+        csa2_replay_mode="encoder",
+        csa2_global_source_indices={0: idx},
+        csa2_precomputed_kv_layers=set(),
+        csa2_main_write_slots={0: torch.arange(112, device="cuda")},
+        csa2_positions=torch.arange(128, device="cuda", dtype=torch.int32),
+        get_compression_batch=lambda _: None,
+        get_compressed_positions=lambda _: pos,
+        global_source_gather_indices=lambda o, h, g=None: idx if g is None else None,
+        select_global_source=lambda o, h, g=None: h.index_select(0, idx),
+        kv_cache_manager=mgr,
+    )
+    orig = torch.ops.trtllm.csa2_gather_rmsnorm_bf16_d512
+    op_name = "csa2_gather_rmsnorm_bf16_d512"
+    monkeypatch.setattr(torch.ops.trtllm, op_name, lambda *a: (calls.append(1), orig(*a))[1])
+    attn.prepare_global_cache(hidden, meta)
+    assert len(calls) == 1
+    sm_mkv, sm_ik = cap["mkv"].clone(), cap["ik"].clone()
+    meta.csa2_precomputed_kv_layers.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.ops.trtllm, "csa2_aux_sm103_supported", lambda: False)
+        attn.prepare_global_cache(hidden, meta)
+    assert len(calls) == 1
+    for a, b, thr in ((sm_mkv, cap["mkv"], 0.99999), (sm_ik, cap["ik"], 0.9999)):
+        cos = torch.nn.functional.cosine_similarity(a.float().flatten(), b.float().flatten(), 0)
+        assert cos > thr
