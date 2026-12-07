@@ -512,6 +512,34 @@ def test_ull_declines_use_cute_dsl_bf16_bmm():
         _route_name(model_config, _ull_args())
 
 
+def test_ull_declines_cute_dsl_mla_projection_options():
+    # Unmodified ULL recipe remains the positive control.
+    assert _route_name(_model_config(_helix16_moetp16()), _ull_args()).endswith(
+        "__helix16_moetp16ep1"
+    )
+    for flag in ("use_cute_dsl_bf16_gemm", "use_cute_dsl_blockscaling_bmm"):
+        with pytest.raises(NoTarget, match=flag):
+            _route_name(_model_config(_helix16_moetp16()), _ull_args(**{flag: True}))
+        mc = _model_config(_helix16_moetp16())
+        setattr(mc, flag, True)
+        with pytest.raises(NoTarget, match=flag):
+            _route_name(mc, _ull_args())
+    # Both options enabled together with bf16_bmm off must also fall back.
+    with pytest.raises(NoTarget, match="use_cute_dsl_bf16_gemm|use_cute_dsl_blockscaling_bmm"):
+        _route_name(
+            _model_config(_helix16_moetp16()),
+            _ull_args(
+                use_cute_dsl_bf16_bmm=False,
+                use_cute_dsl_bf16_gemm=True,
+                use_cute_dsl_blockscaling_bmm=True,
+            ),
+        )
+    mc = _model_config(_helix16_moetp16())
+    mc.pretrained_config.llama_4_scaling = True
+    with pytest.raises(NoTarget, match="llama_4_scaling"):
+        _route_name(mc, _ull_args())
+
+
 def test_ull_declines_disabled_shared_draft_kv(monkeypatch):
     monkeypatch.delenv("TRTLLM_DISAGG_SHARED_DRAFT_KV", raising=False)
     model_config = _model_config(_helix16_moetp16())

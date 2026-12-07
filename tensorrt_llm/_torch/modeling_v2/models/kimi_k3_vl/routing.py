@@ -446,10 +446,15 @@ def _check_sm107_ull(model_config: ModelConfig, llm_args: TorchLlmArgs, mapping:
             f"got TRTLLM_DISAGG_SHARED_DRAFT_KV={shared_draft_kv!r}"
         )
     _check_ull_fp8_kv_layers(model_config.pretrained_config, llm_args, mapping)
-    if getattr(llm_args, "use_cute_dsl_bf16_bmm", False) or getattr(
-        model_config, "use_cute_dsl_bf16_bmm", False
+    for flag in (
+        "use_cute_dsl_bf16_bmm",
+        "use_cute_dsl_bf16_gemm",
+        "use_cute_dsl_blockscaling_bmm",
     ):
-        raise NoTarget("the sm107 Kimi K3 ULL target does not support use_cute_dsl_bf16_bmm")
+        if getattr(llm_args, flag, False) or getattr(model_config, flag, False):
+            raise NoTarget(f"the sm107 Kimi K3 ULL target does not support {flag}")
+    if hasattr(model_config.pretrained_config, "llama_4_scaling"):
+        raise NoTarget("the sm107 Kimi K3 ULL target does not support llama_4_scaling")
     if getattr(llm_args, "disable_overlap_scheduler", False):
         raise NoTarget(
             "the sm107 Kimi K3 ULL target requires the overlap scheduler "
