@@ -494,6 +494,23 @@ def test_a_request_without_media_costs_nothing():
     )
 
 
+def test_precomputed_embeddings_are_refused() -> None:
+    embedding = [torch.zeros(4, PIXEL_WIDTH)]
+    message = r"multimodal_data\['multimodal_embedding'\]"
+    with pytest.raises(ValueError, match=message):
+        _admit(SimpleNamespace(py_multimodal_data={"multimodal_embedding": embedding}))
+    request = _request(image=IMAGES)
+    request.py_multimodal_data["multimodal_embedding"] = embedding
+    with pytest.raises(ValueError, match=message):
+        _admit(request)
+    # A None embedding goes on to the pixel checks.
+    request.py_multimodal_data["multimodal_embedding"] = None
+    _admit(request)
+    request.py_multimodal_data["image"]["image_grid_thw"] = torch.tensor([(1, 4, 5), (1, 2, 2)])
+    with pytest.raises(ValueError, match="spatial_merge_size 2"):
+        _admit(request)
+
+
 def test_the_longest_admitted_frame_is_the_calls_ceiling(monkeypatch):
     monkeypatch.setattr(V, "VISION_CALL_MAX_PATCHES", 64)
     _admit(_request(image=[(1, 8, 8)]))

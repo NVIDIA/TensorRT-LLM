@@ -5043,6 +5043,8 @@ def _create_kv_cache_manager(
             draft_config_for_kv)
     manager_extra_kwargs = {}
     if issubclass(kv_cache_manager_cls, KVCacheManagerV2):
+        # Every V2 manager gets it once, in each branch; V1 managers do not read it.
+        manager_extra_kwargs["is_disagg"] = is_disagg
         manager_extra_kwargs[
             "enable_locality_domains"] = enable_locality_domains
         manager_extra_kwargs["max_cuda_graph_batch_size"] = (
@@ -5085,8 +5087,6 @@ def _create_kv_cache_manager(
             "kv_cache_config.kv_events_config is set but streaming KV event "
             "publishing requires KV cache manager V2; events will not be "
             f"published for {kv_cache_manager_cls.__name__}.")
-    if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
-        manager_extra_kwargs["is_disagg"] = is_disagg
 
     recurrent_state_spec = resolve_recurrent_state_spec(
         config, quant_config=quant_config)
@@ -5103,6 +5103,8 @@ def _create_kv_cache_manager(
             config,
             spec_config=spec_config,
             quant_config=quant_config,
+            ssm_state_pool_geometry=getattr(_model_config,
+                                            "ssm_state_pool_geometry", None),
         )
         mamba_layer_mask, full_attention_layer_mask = (
             _get_mamba_cache_layer_masks(
@@ -5222,7 +5224,6 @@ def _create_kv_cache_manager(
             is_estimating_kv_cache=estimating_kv_cache,
             execution_stream=execution_stream,
             layer_mask=layer_mask,
-            is_disagg=is_disagg,
             **manager_extra_kwargs,
         )
     else:
@@ -5265,7 +5266,6 @@ def _create_kv_cache_manager(
             is_estimating_kv_cache=estimating_kv_cache,
             execution_stream=execution_stream,
             layer_mask=layer_mask,
-            is_disagg=is_disagg,
             **manager_extra_kwargs,
         )
     # Propagate the finalized chunked-prefill flag so KVCacheManager.fit_token_budget
