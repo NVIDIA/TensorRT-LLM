@@ -86,6 +86,7 @@ def host_wait_event_calls(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any
     return calls
 
 
+@pytest.mark.usefixtures("host_completion_mode")
 class TestSamplerHostWaitEvents:
     def test_main_event_waits_for_device_result(
         self, host_wait_event_calls: list[dict[str, Any]]
