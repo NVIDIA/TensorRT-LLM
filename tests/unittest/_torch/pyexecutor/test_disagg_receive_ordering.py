@@ -3,6 +3,7 @@
 
 """Generation admission must finish local KV writes before publishing RDMA slots."""
 
+from collections.abc import Callable
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -106,15 +107,22 @@ def _request(manager: Mock, request_id: int = 1) -> SimpleNamespace:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(("mode", "flags"), [("auto", {"blocking": True}), ("default", {})])
 def test_disagg_receive_waits_for_admission_event(
-    transfer_mode: str, monkeypatch: pytest.MonkeyPatch
+    transfer_mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+    host_completion_mode: Callable[[str], None],
+    mode: str,
+    flags: dict,
 ) -> None:
     """Resource preparation must wait before publishing any receive destination."""
+    host_completion_mode(mode)
     events = []
     manager = _manager()
     request = _request(manager)
     ready = Mock()
-    monkeypatch.setattr(torch.cuda, "Event", Mock(return_value=ready))
+    create_event = Mock(return_value=ready)
+    monkeypatch.setattr(torch.cuda, "Event", create_event)
     manager.prepare_context_cache.side_effect = lambda _: events.append("admit") or 0
     manager._fill_fresh_kv_pages.side_effect = lambda _: events.append("fill")
     ready.record.side_effect = lambda _: events.append("record")
@@ -136,6 +144,8 @@ def test_disagg_receive_waits_for_admission_event(
     ready.synchronize.assert_called_once_with()
     assert manager._disagg_receive_ready == {}
     manager._stream.synchronize.assert_not_called()
+    # The host waits on this event, so it blocks when the selected mode says so.
+    create_event.assert_called_once_with(**flags)
 
 
 @pytest.mark.cpu_only
