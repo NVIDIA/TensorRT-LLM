@@ -44,10 +44,23 @@ namespace kernels::csa2SparseContext
 
 constexpr int kNumHeads = 64;
 constexpr int kHeadDim = 512;
+constexpr int kMxfp8OutputGroups = 8;
+
+//! Output format written by the CSA2 sparse MLA attention kernel.
+enum class OutputMode
+{
+    kBf16,        //!< BF16 [numTokens, 64, 512].
+    kFp8Block128, //!< Inverse-RoPE + per-128-channel E4M3 with FP32 scales (context O-A).
+    kMxfp8,       //!< Inverse-RoPE + per-32-channel E4M3 with CUTLASS 128x4 UE8M0 scales (decode O-A).
+};
 
 struct Csa2SparseContextParams
 {
     int numTokens{0};             //!< Query tokens.
+    OutputMode outputMode{OutputMode::kBf16};
+    bool zeroOnEmpty{false};      //!< Write zeros when lens[t] <= 0 (decode); else clamp to [1, maxKeys] (context).
+    bool enablePdl{false};        //!< Launch with programmatic dependent launch.
+    int dynMinTokens{1536};       //!< Token threshold to switch SM103 decode half-ring from 10w static to 12w dynamic.
 
     void const* q{nullptr};       //!< E4M3 or BF16 [numTokens, 64, 512], unit channel stride, 16-B aligned.
     bool qBf16{false};            //!< Q is BF16 and is quantized with qScale in the kernel.
@@ -71,7 +84,7 @@ struct Csa2SparseContextParams
     int64_t outTokenStride{0};       //!< In elements; a multiple of 8.
     int64_t outHeadStride{0};        //!< In elements; a multiple of 8.
 
-    //! Instead of out, when set: the o_a projection's input, the bytes inverseRopeFp8Quant writes from out. Per head
+    //! OutputMode::kFp8Block128: the o_a projection's input, the bytes inverseRopeFp8Quant writes from out. Per head
     //! and 128-channel block an FP32 scale max(amax, 1e-12) / 448 and E4M3 values; the last 64 channels of a head are
     //! rotated back in GPT-J pairs at the token's position first. Head h is head h % headsPerGroup of group
     //! h / headsPerGroup.
@@ -86,10 +99,17 @@ struct Csa2SparseContextParams
     void const* positions{nullptr};   //!< int32 or int64 [numTokens] RoPE positions.
     bool positions64{false};
     float const* ropeCosSin{nullptr}; //!< FP32 [positions, 64]: 32 cos then 32 sin per position, 16-B aligned.
+
+    //! OutputMode::kMxfp8: grouped O-A MXFP8 input, bit-exact to projection.inverse_rope_mxfp8 of BF16 out.
+    void* mxfp8Out{nullptr};   //!< E4M3 [8, numTokens, 4096], contiguous, 32-B aligned.
+    void* mxfp8Scale{nullptr}; //!< UE8M0 [8 * pad128(numTokens) * 128], CUTLASS 128x4 swizzled, padding rows zeroed.
 };
 
 //! Whether this build carries the kernel for the current device (an SM100-family GPU with a matching image).
 bool isSupported();
+
+//! Whether the SM103 exact-softmax Sparse MLA engine is available on the current device.
+bool isSm103EngineSupported();
 
 //! Launches the kernel on stream (nothing for numTokens == 0).
 void run(Csa2SparseContextParams const& params, cudaStream_t stream);

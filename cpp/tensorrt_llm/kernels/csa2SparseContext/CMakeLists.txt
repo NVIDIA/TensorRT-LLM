@@ -17,10 +17,12 @@
 
 add_library(csa2_sparse_context_src OBJECT csa2SparseContext.cu)
 
-# The kernel uses tcgen05/TMEM and TMA gather4, so it is built only for the
-# sm_100 family (sm_100/sm_103). Without that family the target compiles a
-# trapping placeholder and isSupported() reports false.
-set_cuda_architectures(csa2_sparse_context_src 100f)
+# The kernel uses tcgen05/TMEM and TMA gather4, so it is built for the sm_100
+# family (sm_100/sm_103), and for sm_103 specifically where the exact-softmax
+# half-slot ring and SWA-128 2-epilogue-WG kernels use tcgen05.ld.red. Without
+# that family the target compiles a trapping placeholder and isSupported()
+# reports false.
+set_cuda_architectures(csa2_sparse_context_src 100f 103)
 
 set_property(TARGET csa2_sparse_context_src PROPERTY POSITION_INDEPENDENT_CODE
                                                      ON)
