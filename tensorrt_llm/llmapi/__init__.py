@@ -67,8 +67,18 @@ _LAZY_EXPORTS = {
     "RequestOutput": ".llm",
 }
 
+_LAZY_SUBMODULES = frozenset({"llm", "llm_utils", "mm_encoder"})
+
 
 def __getattr__(name: str) -> Any:
+    if name in _LAZY_SUBMODULES:
+        try:
+            return import_module(f".{name}", __name__)
+        except AttributeError as exc:
+            raise ImportError(
+                f"cannot import name {name!r} from {__name__!r}: {exc}",
+                name=__name__,
+            ) from exc
     module_name = _LAZY_EXPORTS.get(name)
     if module_name is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -85,7 +95,7 @@ def __getattr__(name: str) -> Any:
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | _LAZY_EXPORTS.keys())
+    return sorted(set(globals()) | _LAZY_EXPORTS.keys() | _LAZY_SUBMODULES)
 
 
 __all__ = [

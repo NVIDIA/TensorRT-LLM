@@ -53,7 +53,7 @@ from ..executor import (DetokenizedGenerationResultBase, GenerationExecutor,
 from ..executor._load_balance_env import (LAUNCH_QUEUES_ENV,
                                           configure_moe_launch_queues)
 from ..executor.mpi_session import MpiPoolSession, external_mpi_comm_available
-from ..executor.request import DEFAULT_REQUEST_PRIORITY
+from ..executor.request import DEFAULT_REQUEST_PRIORITY, PostprocParams
 from ..executor.startup_checks import (check_architecture_registered,
                                        check_quantization_compute_capability,
                                        check_visible_gpus)
@@ -65,7 +65,6 @@ from ..inputs import (PromptInputs, TokensPrompt, create_input_processor,
 from ..logger import logger
 from ..sampling_params import LogitsProcessor, SamplingParams
 from ..scheduling_params import SchedulingParams
-from .engine_client.postproc_worker import PostprocParams
 from .engine_client.postprocessor_hook import (PostProcessorHook,
                                                load_post_processor_hook)
 from .llm_args import (ENCODER_RUNNER_MANAGED_INPUTS,

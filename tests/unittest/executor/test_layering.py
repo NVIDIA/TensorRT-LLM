@@ -430,7 +430,13 @@ _PURE_SHIM_SPECS = (
     (
         "tensorrt_llm.executor.postproc_worker",
         f"{_CLIENT}.postproc_worker",
-        ("PostprocWorker", "PostprocWorkerConfig", "PostprocArgs", "postproc_worker_main"),
+        (
+            "PostprocWorker",
+            "PostprocWorkerConfig",
+            "PostprocArgs",
+            "PostprocParams",
+            "postproc_worker_main",
+        ),
     ),
     (
         "tensorrt_llm.executor.postprocessor_hook",
@@ -657,15 +663,23 @@ def test_no_old_path_imports() -> None:
 
 
 def test_legacy_executor_submodule_attributes_in_fresh_interpreter(tmp_path) -> None:
-    """Fresh imports of tensorrt_llm.executor preserve legacy submodule attribute lookups."""
+    """Fresh imports preserve legacy submodule attribute lookups on executor, llmapi, and _torch."""
     script = (
-        "import warnings\n"
+        "import importlib, warnings\n"
         "warnings.simplefilter('ignore', FutureWarning)\n"
         "import tensorrt_llm.executor as ex\n"
+        "import tensorrt_llm.llmapi as llmapi\n"
+        "import tensorrt_llm._torch as torch_pkg\n"
+        "assert {'llm', 'llm_utils', 'mm_encoder'}.issubset(set(dir(llmapi)))\n"
+        "assert 'llm' in dir(torch_pkg)\n"
         "res_cls = ex.result.GenerationResult\n"
         "exec_cls = ex.executor.GenerationExecutor\n"
         "pw_cls = ex.postproc_worker.PostprocWorker\n"
         "hook_cls = ex.postprocessor_hook.PostProcessorHookChunk\n"
+        "llmapi_llm_mod = llmapi.llm\n"
+        "llmapi_utils_mod = llmapi.llm_utils\n"
+        "llmapi_mm_mod = llmapi.mm_encoder\n"
+        "torch_llm_mod = torch_pkg.llm\n"
         "from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor\n"
         "from tensorrt_llm.llmapi.engine_client.postproc_worker import PostprocWorker\n"
         "from tensorrt_llm.llmapi.engine_client.postprocessor_hook import PostProcessorHookChunk\n"
@@ -674,6 +688,10 @@ def test_legacy_executor_submodule_attributes_in_fresh_interpreter(tmp_path) -> 
         "assert exec_cls is GenerationExecutor\n"
         "assert pw_cls is PostprocWorker\n"
         "assert hook_cls is PostProcessorHookChunk\n"
+        "assert llmapi_llm_mod is importlib.import_module('tensorrt_llm.llmapi.llm')\n"
+        "assert llmapi_utils_mod is importlib.import_module('tensorrt_llm.llmapi.llm_utils')\n"
+        "assert llmapi_mm_mod is importlib.import_module('tensorrt_llm.llmapi.mm_encoder')\n"
+        "assert torch_llm_mod is importlib.import_module('tensorrt_llm._torch.llm')\n"
     )
     existing_pythonpath = os.environ.get("PYTHONPATH")
     pythonpath = (

@@ -112,6 +112,7 @@ def test_lora_config_uses_restricted_serialization():
 def test_moved_classes_use_restricted_serialization(old_module: str,
                                                     new_module: str,
                                                     name: str) -> None:
+    import re
     from importlib import import_module
     from operator import attrgetter
 
@@ -121,10 +122,13 @@ def test_moved_classes_use_restricted_serialization(old_module: str,
     # Protocol 4 GLOBAL references can contain a qualified class name.
     legacy_global = b"\x80\x04c" + f"{old_module}\n{name}\n.".encode("ascii")
     current_payload = serialization.dumps(expected)
+    new_pattern = [f"^{re.escape(new_module)}$"]
     assert serialization.loads(legacy_global,
                                approved_imports=approved) is expected
     assert serialization.loads(current_payload,
                                approved_imports=approved) is expected
+    assert serialization.loads(legacy_global,
+                               approved_module_patterns=new_pattern) is expected
 
     with pytest.raises(ValueError, match="is not allowed"):
         serialization.loads(legacy_global,
@@ -136,6 +140,10 @@ def test_moved_classes_use_restricted_serialization(old_module: str,
     with pytest.raises(ValueError, match="is not allowed"):
         serialization.loads(current_payload,
                             approved_imports=approved,
+                            disallowed_imports={old_module: [name]})
+    with pytest.raises(ValueError, match="is not allowed"):
+        serialization.loads(legacy_global,
+                            approved_module_patterns=new_pattern,
                             disallowed_imports={old_module: [name]})
 
 

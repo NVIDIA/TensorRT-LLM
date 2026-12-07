@@ -21,7 +21,7 @@ DO NOT ADD ANYTHING TO THIS FILE.
 
 import warnings
 
-from tensorrt_llm.executor.request import PostprocArgs
+from tensorrt_llm.executor.request import PostprocArgs, PostprocParams
 from tensorrt_llm.executor.utils import PostprocWorkerConfig
 from tensorrt_llm.llmapi.engine_client.postproc_worker import PostprocWorker, postproc_worker_main
 
@@ -36,5 +36,6 @@ __all__ = [
     "PostprocWorker",
     "PostprocWorkerConfig",
     "PostprocArgs",
+    "PostprocParams",
     "postproc_worker_main",
 ]

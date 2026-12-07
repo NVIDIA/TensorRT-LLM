@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 __all__ = [
     "PostprocWorker",
     "PostprocWorkerConfig",
+    "postproc_worker_main",
 ]
 
 

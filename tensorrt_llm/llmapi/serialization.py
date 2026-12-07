@@ -187,9 +187,10 @@ class Unpickler(pickle.Unpickler):
         if name in self.approved_imports.get(module, []):
             return super().find_class(resolved_module, name)
 
-        # Check regex pattern match in approved_module_patterns
+        # Check regex pattern match in approved_module_patterns across both
+        # legacy and relocated module paths.
         for pattern in self.approved_module_patterns:
-            if re.match(pattern, module):
+            if re.match(pattern, module) or re.match(pattern, resolved_module):
                 return super().find_class(resolved_module, name)
 
         # If this is triggered when it shouldn't be, then the module
