@@ -4,10 +4,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import torch
 from torch.nn import functional as F
+
+from tensorrt_llm._torch.moe.fused_moe.triton_dequant_nvfp4 import build_active_expert_mask
 
 
 def routing_weights(
@@ -54,6 +57,55 @@ def grouped_experts(
     result = torch.where((ordered < num_local)[:, None], result, 0)
     slots = torch.empty_like(result).index_copy_(0, perm, result)
     return slots.view(x.shape[0], expert_ids.shape[1], x.shape[1]).float().sum(1)
+
+
+def grouped_chunked_experts(
+    x: torch.Tensor,
+    expert_ids: torch.Tensor,
+    scores: torch.Tensor,
+    num_local: int,
+    dequant_up: Callable[[int, int, torch.Tensor], torch.Tensor],
+    dequant_down: Callable[[int, int, torch.Tensor], torch.Tensor],
+    ep_rank: int,
+    clamp: float,
+    chunk_size: int = 64,
+) -> torch.Tensor:
+    """Dequantize only active local experts in bounded chunks and run ungated grouped_mm."""
+    if x.shape[0] == 0:
+        return x.float()
+    local = expert_ids - ep_rank * num_local
+    is_local = (local >= 0) & (local < num_local)
+    # Keep active-mask scatter CUDA-graph-safe by routing remote IDs to a trailing sentinel slot.
+    safe_ids = torch.where(is_local, local, num_local)
+    active_mask = build_active_expert_mask(safe_ids, num_local + 1)[:num_local]
+    local_flat = local.flatten()
+    scores_flat = scores.flatten()
+    topk = expert_ids.shape[1]
+    slots: torch.Tensor | None = None
+    for start in range(0, num_local, chunk_size):
+        end = min(start + chunk_size, num_local)
+        chunk = end - start
+        in_chunk = (local_flat >= start) & (local_flat < end)
+        chunk_local = torch.where(in_chunk, local_flat - start, chunk)
+        ordered, perm = chunk_local.sort(stable=True)
+        groups = torch.arange(chunk, device=x.device, dtype=ordered.dtype)
+        ends = torch.searchsorted(ordered, groups, right=True, out_int32=True)
+        tokens = perm // topk
+        rows = F.pad(x[tokens], (0, 0, 0, 1))
+        chunk_active = active_mask[start:end]
+        up_bf16 = dequant_up(start, end, chunk_active)
+        hidden = F.grouped_mm(rows, up_bf16.transpose(1, 2), offs=ends)
+        del up_bf16
+        scale = F.pad(scores_flat[perm], (0, 1))
+        hidden = (clamped_relu2(hidden, clamp).float() * scale[:, None]).to(x.dtype)
+        down_bf16 = dequant_down(start, end, chunk_active)
+        result = F.grouped_mm(hidden, down_bf16.transpose(1, 2), offs=ends)[:-1]
+        del down_bf16
+        result = torch.where((ordered < chunk)[:, None], result, 0)
+        chunk_slots = torch.empty_like(result).index_copy_(0, perm, result)
+        slots = chunk_slots if slots is None else slots.add_(chunk_slots)
+    assert slots is not None
+    return slots.view(x.shape[0], topk, x.shape[1]).float().sum(1)
 
 
 def grouped_quantized_experts(

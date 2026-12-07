@@ -12,8 +12,14 @@ import torch
 import triton
 
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_paged_kv_store_bf16 import (
+    qsa_paged_kv_store_bf16,
+)
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_paged_kv_store_nvfp4 import (
     qsa_paged_kv_store_nvfp4,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_paged_sparse_gqa_bf16 import (
+    qsa_paged_sparse_gqa_bf16,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_paged_sparse_gqa_nvfp4 import (
     qsa_paged_sparse_gqa_nvfp4,
@@ -37,11 +43,18 @@ class _Layout:
     """The physical index-key views and K/V page addressing for one cache manager."""
 
     def __init__(
-        self, manager: Any, md: Any, layers: list[int], index_dim: int, nvfp4_kv: bool
+        self,
+        manager: Any,
+        md: Any,
+        layers: list[int],
+        index_dim: int,
+        nvfp4_kv: bool,
+        bf16_triton_kv: bool = False,
     ) -> None:
         self.manager = weakref.ref(manager)
         self.views = {}
         self.nvfp4_planes = {}
+        self.bf16_planes = {}
         self.layer_in_pool = {}
         pools = set()
         for layer in layers:
@@ -54,6 +67,19 @@ class _Layout:
             if nvfp4_kv:
                 data, scales = manager.get_nvfp4_kv_buffers(layer)
                 self.nvfp4_planes[layer] = (data[:, 0], data[:, 1], scales[:, 0], scales[:, 1])
+            elif bf16_triton_kv:
+                from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
+
+                local = manager.layer_offsets[layer]
+                heads = manager.num_kv_heads_per_layer[local]
+                dim = manager.head_dim_per_layer[local]
+                buf = manager._get_view_by_role_and_layer(
+                    layer,
+                    (Role.KEY, Role.VALUE),
+                    dtype=torch.bfloat16,
+                    page_shape=[heads, manager.tokens_per_block, dim],
+                )
+                self.bf16_planes[layer] = (buf[:, 0], buf[:, 1])
             row = manager.layer_offsets[layer]
             pool, offset = md.host_kv_cache_pool_mapping[row].tolist()
             pools.add(pool)
@@ -110,7 +136,11 @@ class IndexPlan:
         self.buffers = buffers
         self.batch_invariant = batch_invariant
         self.causal_indices = None
-        self.block_table = offsets[:, 0] // layout.slot_scale if layout.nvfp4_planes else None
+        self.block_table = (
+            offsets[:, 0] // layout.slot_scale
+            if (layout.nvfp4_planes or getattr(layout, "bf16_planes", None))
+            else None
+        )
         if (verify_width > 1 or self.block_table is not None) and not passes:
             # Every key fits. Each query attends to its own causal prefix.
             cols = torch.arange(topk, dtype=torch.int32, device=positions.device)
@@ -230,6 +260,35 @@ class IndexPlan:
             batch_invariant=self.batch_invariant,
         ).flatten(1)
 
+    def attend_bf16(self, layer: int, qkv: torch.Tensor, index_q: torch.Tensor) -> torch.Tensor:
+        """Append BF16 K/V into HND pages and attend to the selected logical token indices."""
+        k_cache, v_cache = self.layout.bf16_planes[layer]
+        _, kv_heads, page_size, head_dim = k_cache.shape
+        heads = qkv.view(qkv.shape[0], -1, head_dim)
+        q, k, v = heads.split((heads.shape[1] - 2 * kv_heads, kv_heads, kv_heads), dim=1)
+        qsa_paged_kv_store_bf16(
+            k,
+            v,
+            k_cache,
+            v_cache,
+            self.requests,
+            self.positions,
+            self.block_table,
+            page_size,
+        )
+        selected = self.select(layer, index_q)
+        return qsa_paged_sparse_gqa_bf16(
+            q,
+            k_cache,
+            v_cache,
+            self.block_table,
+            selected,
+            self.requests,
+            page_size,
+            head_dim**-0.5,
+            batch_invariant=self.batch_invariant,
+        ).flatten(1)
+
     def attend(self, qkv: torch.Tensor, out: torch.Tensor, rows: torch.Tensor, args: dict) -> None:
         """Run the context and generation portions using their own token-sparse dispatcher."""
         n_ctx = self.num_ctx_tokens
@@ -266,6 +325,7 @@ class IndexState:
         index_dim: int,
         batch_invariant: bool = False,
         nvfp4_kv: bool = False,
+        bf16_triton_kv: bool = False,
     ) -> None:
         if topk <= 0 or topk % 4:
             raise ValueError("Token-sparse attention requires a positive top-k divisible by four")
@@ -275,6 +335,7 @@ class IndexState:
         self.num_sms = num_sms
         self.batch_invariant = batch_invariant
         self.nvfp4_kv = nvfp4_kv
+        self.bf16_triton_kv = bf16_triton_kv and not nvfp4_kv
         self._layouts: weakref.WeakKeyDictionary[object, _Layout] = weakref.WeakKeyDictionary()
         self._rows: torch.Tensor | None = None
         self._width = 0
@@ -300,7 +361,7 @@ class IndexState:
         self._buffers = _DecodeBuffers(
             torch.empty(rows, self.topk, dtype=torch.int32, device=device),
             None
-            if self.nvfp4_kv
+            if (self.nvfp4_kv or self.bf16_triton_kv)
             else torch.empty(1, rows, 2, self.topk, dtype=torch.int32, device=device),
             torch.empty(score_rows, triton.cdiv(width, 4) * 4, dtype=torch.float32, device=device)[
                 :, :width
@@ -311,7 +372,9 @@ class IndexState:
         manager = md.kv_cache_manager
         layout = self._layouts.get(manager)
         if layout is None:
-            layout = _Layout(manager, md, self.layers, self.index_dim, self.nvfp4_kv)
+            layout = _Layout(
+                manager, md, self.layers, self.index_dim, self.nvfp4_kv, self.bf16_triton_kv
+            )
             self._layouts[manager] = layout
         return layout
 
