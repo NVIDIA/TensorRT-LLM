@@ -44,6 +44,8 @@ CTA must be resident at once on every rank (one 192-thread CTA a row).
 
 from __future__ import annotations
 
+import os
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -62,6 +64,23 @@ _PING_PONG = _rt._PING_PONG
 #: Two marker lanes in one word.
 _NZ_WORD = -2147450880  # 0x80008000
 _raw_stream = torch._C._cuda_getCurrentRawStream
+
+
+@dsl_user_op
+def _prefetch_l2(addr: Int64, *, loc=None, ip=None) -> None:
+    from cutlass._mlir.dialects import llvm
+
+    llvm.inline_asm(
+        None,
+        [addr.ir_value(loc=loc, ip=ip)],
+        "prefetch.global.L2 [$0];",
+        "l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
@@ -196,10 +215,13 @@ def _pack_kernel(
     x_ptr: Int64,
     a_stride: Int32,
     lg_ptr: Int64,
+    lg_stride: Int32,
     gs_ptr: Int64,
     xq_ptr: Int64,
     xsf_ptr: Int64,
     lgo_ptr: Int64,
+    pf_base: Int64,
+    pf_bytes: Int32,
     buffers: list[cute.Tensor],
     signal_state: cute.Tensor,
     launch_index: Int32,
@@ -210,6 +232,7 @@ def _pack_kernel(
     HIDDEN: cutlass.Constexpr[int],
     EXPERTS: cutlass.Constexpr[int],
     OWNK: cutlass.Constexpr[bool],
+    PF_LINES: cutlass.Constexpr[int],
 ):
     """One CTA a row: warps [0, s0 / 32) code units (thread u < H / 32), then scale receivers,
     then logit units (E / 8 lanes), or with `OWNK` one routing warp (its lanes 0..2 the routing
@@ -291,7 +314,7 @@ def _pack_kernel(
     elif (u >= Int32(l0)) & (u < Int32(l0 + (32 if OWNK else lv))):
         if const_expr(OWNK):
             # The whole warp routes the owner's row over its sanitized logits (16 a lane).
-            src = lg_ptr + (Int64(row) * Int64(EXPERTS) + Int64(lane_id) * Int64(16)) * Int64(2)
+            src = lg_ptr + (Int64(row) * Int64(lg_stride) + Int64(lane_id) * Int64(16)) * Int64(2)
             m0, m1, m2, m3 = _mdf._ld_v4(src)
             m4, m5, m6, m7 = _mdf._ld_v4(src + Int64(16))
             packed = tuple(_clean(m) for m in (m0, m1, m2, m3, m4, m5, m6, m7))
@@ -299,7 +322,8 @@ def _pack_kernel(
             c0, c1, c2, c3 = _routing_words(sel, w, lane_id)
         else:
             m0, m1, m2, m3 = _mdf._ld_v4(
-                lg_ptr + (Int64(row) * Int64(EXPERTS) + Int64(u - Int32(l0)) * Int64(8)) * Int64(2)
+                lg_ptr
+                + (Int64(row) * Int64(lg_stride) + Int64(u - Int32(l0)) * Int64(8)) * Int64(2)
             )
             c0 = _clean(m0)
             c1 = _clean(m1)
@@ -429,6 +453,15 @@ def _pack_kernel(
             WORLD_SIZE,
             PEER_ORDER,
         )
+    else:
+        if const_expr(PF_LINES > 0):
+            if pf_base != Int64(0):
+                _pf_tid = row * Int32(bdim) + u
+                _pf_stride = rows * Int32(bdim)
+                for _pfi in cutlass.range_constexpr(PF_LINES):
+                    _pf_off = Int64(_pf_tid + Int32(_pfi) * _pf_stride) * Int64(128)
+                    if _pf_off < Int64(pf_bytes):
+                        _prefetch_l2(pf_base + _pf_off)
     # Every vector was re-armed by its reader: the slot's count is 0 (CTA 0, a plain store).
     if bidx + tidx == 0:
         slot_count_ptr = (
@@ -449,10 +482,13 @@ def _pack_launch(
     x_ptr: Int64,
     a_stride: Int32,
     lg_ptr: Int64,
+    lg_stride: Int32,
     gs_ptr: Int64,
     xq_ptr: Int64,
     xsf_ptr: Int64,
     lgo_ptr: Int64,
+    pf_base: Int64,
+    pf_bytes: Int32,
     buffers: list[cute.Tensor],
     signal_state: cute.Tensor,
     launch_index: Int32,
@@ -464,15 +500,19 @@ def _pack_launch(
     HIDDEN: cutlass.Constexpr[int],
     EXPERTS: cutlass.Constexpr[int],
     OWNK: cutlass.Constexpr[bool],
+    PF_LINES: cutlass.Constexpr[int],
 ) -> None:
     _pack_kernel(
         x_ptr,
         a_stride,
         lg_ptr,
+        lg_stride,
         gs_ptr,
         xq_ptr,
         xsf_ptr,
         lgo_ptr,
+        pf_base,
+        pf_bytes,
         buffers,
         signal_state,
         launch_index,
@@ -483,6 +523,7 @@ def _pack_launch(
         HIDDEN,
         EXPERTS,
         OWNK,
+        PF_LINES,
     ).launch(grid=(rows, 1, 1), block=(threads(HIDDEN, EXPERTS, OWNK), 1, 1), stream=stream)
 
 
@@ -514,8 +555,9 @@ class PackGather:
         assert not ownk or experts == 512, "the owner's top-k is the route front's (512 experts)"
         self.trip, self.hidden, self.experts, self.ownk = trip, hidden, experts, bool(ownk)
         self.vpr = vectors_a_row(hidden, experts, ownk)
+        self.pf_lines = int(os.environ.get("TRTLLM_QWEN4_EXP_PACK_PF_LINES", "0"))
         dev = trip.buffer.device.index
-        key = (trip.rank, trip.world, dev, hidden, experts, self.ownk)
+        key = (trip.rank, trip.world, dev, hidden, experts, self.ownk, self.pf_lines)
         fn = _COMPILED.get(key)
         if fn is None:
             cutlass.cuda.initialize_cuda_context(dev)
@@ -539,10 +581,13 @@ class PackGather:
                 z,
                 zi,
                 z,
+                zi,
                 z,
                 z,
                 z,
                 z,
+                z,
+                zi,
                 fake_buffers,
                 fake_state,
                 zi,
@@ -554,6 +599,7 @@ class PackGather:
                 hidden,
                 experts,
                 self.ownk,
+                self.pf_lines,
                 options="--enable-tvm-ffi",
             )
             _COMPILED[key] = fn
@@ -573,7 +619,14 @@ class PackGather:
             and x.data_ptr() % 16 == 0
         )
 
-    def __call__(self, x: torch.Tensor, logits: torch.Tensor, global_scale: torch.Tensor):
+    def __call__(
+        self,
+        x: torch.Tensor,
+        logits: torch.Tensor,
+        global_scale: torch.Tensor,
+        pf_ptr: int = 0,
+        pf_bytes: int = 0,
+    ):
         trip = self.trip
         rows, w, dev = x.shape[0], trip.world, x.device
         xq = torch.empty((w * rows, self.hidden // 2), dtype=torch.uint8, device=dev)
@@ -588,10 +641,13 @@ class PackGather:
             x.data_ptr(),
             x.stride(0),
             logits.data_ptr(),
+            logits.stride(0),
             global_scale.data_ptr(),
             xq.data_ptr(),
             xsf.data_ptr(),
             lg.data_ptr(),
+            int(pf_ptr),
+            int(pf_bytes),
             self.buffers,
             trip.state,
             0 if index is None else index,
@@ -661,7 +717,11 @@ class DepLamportPackGather(OpWrapper):
     def is_valid(self, x, logits, global_scale, pack: PackGather) -> None:
         rows = x.shape[0]
         assert pack.takes(rows, x), (tuple(x.shape), x.dtype, x.stride())
-        assert logits.dtype is torch.bfloat16 and logits.is_contiguous()
+        assert (
+            logits.dtype is torch.bfloat16
+            and logits.is_contiguous()
+            and logits.data_ptr() % 16 == 0
+        )
         assert tuple(logits.shape) == (rows, pack.experts)
         assert global_scale.dtype is torch.float32 and global_scale.numel() == 1
 

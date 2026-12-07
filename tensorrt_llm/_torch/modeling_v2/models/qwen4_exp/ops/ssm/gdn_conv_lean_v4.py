@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU1: 128-bit `v4` REGISTER-RESIDENT `_conv_lean_v4` (ZERO smem, ZERO sync_threads, 3x `v4` loads for 8 channels x 3 taps = 48 B!)
-targeting `0.313 ms -> ~0.11-0.13 ms` (-0.19 ms FREE, bit_mism=0!) on exact D16b96 (N=96, T=4, C=10240, x_stride=16480)!"""
+"""GPU1: 128-bit `v4` REGISTER-RESIDENT `_conv_lean_v4` (ZERO smem, ZERO sync_threads, 3x `v4` loads
+ for 8 channels x 3 taps = 48 B!)
+targeting `0.313 ms -> ~0.11-0.13 ms` (-0.19 ms FREE, bit_mism=0!) on exact D16b96 (N=96, T=4, C=102
+40, x_stride=16480)!"""
 
 import json
 import statistics
@@ -115,7 +117,7 @@ def _bf16_mul_f32(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
         llvm.inline_asm(
             _T.f32(),
             [a.ir_value(loc=loc, ip=ip), b.ir_value(loc=loc, ip=ip)],
-            "{ .reg .b16 ah, bh, ch; cvt.rn.bf16.f32 ah, $1; cvt.rn.bf16.f32 bh, $2; mul.rn.bf16 ch, ah, bh; cvt.f32.bf16 $0, ch; }",
+            "{ .reg .b16 ah, bh, ch; cvt.rn.bf16.f32 ah, $1; cvt.rn.bf16.f32 bh, $2; mul.rn.bf16 ch, ah, bh; cvt.f32.bf16 $0, ch; }",  # noqa: E501
             "=f,f,f",
             has_side_effects=False,
             is_align_stack=False,
@@ -132,7 +134,7 @@ def _silu_f32(x: Float32, *, loc=None, ip=None) -> Float32:
         llvm.inline_asm(
             _T.f32(),
             [x.ir_value(loc=loc, ip=ip)],
-            "{ .reg .f32 nx, e, d, r; neg.f32 nx, $1; mul.f32 nx, nx, 0f3FB8AA3B; ex2.approx.ftz.f32 e, nx; add.f32 d, 0f3F800000, e; div.approx.f32 r, $1, d; mov.f32 $0, r; }",
+            "{ .reg .f32 nx, e, d, r; neg.f32 nx, $1; mul.f32 nx, nx, 0f3FB8AA3B; ex2.approx.ftz.f32 e, nx; add.f32 d, 0f3F800000, e; div.approx.f32 r, $1, d; mov.f32 $0, r; }",  # noqa: E501
             "=f,f",
             has_side_effects=False,
             is_align_stack=False,
@@ -207,7 +209,7 @@ def _conv_lean_v4_kernel(
         if cutlass.const_expr(PDL):
             cute.arch.griddepcontrol_wait()
 
-        # Stream T_LEN=4 tokens: 1 v4 read from x, compute exact bf16-product conv+silu, 1 v4 write to out + 1 v4 write to xsave!
+        # Stream T_LEN=4 tokens: 1 v4 read from x, compute exact bf16-product conv+silu, 1 v4 write to out + 1 v4 write to xsave!  # noqa: E501
         for t in cutlass.range_constexpr(T_LEN):
             row_in = Int64(b * Int32(T_LEN) + Int32(t))
             xw = _ldg_v4(x_base + (row_in * x_stride + c0_64) * 2)

@@ -513,11 +513,11 @@ def _qsa_index_scores_fp8_ctx_tile(
 _FLAT_PROGRAMS_PER_SM = 4
 _FLAT_HEADS = 4
 _FLAT_MAX_GROUP_ROWS = 4
-_WIDE384_FLAT = os.environ.get("TRTLLM_QWEN4_EXP_DP_WIDE384", "").strip().lower() in (
-    "1",
-    "true",
-    "yes",
-    "on",
+_WIDE384_FLAT = os.environ.get("TRTLLM_QWEN4_EXP_DP_WIDE384", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
 )
 _FLAT_MAX_ROWS = 512 if _WIDE384_FLAT else 256
 _FLAT_MAX_RUNS = 128 if _WIDE384_FLAT else 64
@@ -868,6 +868,28 @@ def _qsa_index_scores_flat(
     prefetch (module docstring)."""
     rows, heads, dim = q.shape
     max_blocks = block_table.shape[1] * tokens_per_block // compress_ratio
+    if (
+        os.environ.get("TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+        and rows_per_request == 4
+        and heads == 4
+        and dim == 128
+        and compress_ratio == 4
+        and triton.cdiv(rows, 4) <= 128
+    ):
+        from .qsa_index_scores_fp8_cute_flat import qsa_index_scores_fp8_cute_flat
+
+        return qsa_index_scores_fp8_cute_flat(
+            q,
+            index_cache,
+            block_table,
+            query_positions,
+            request_indices,
+            tokens_per_block,
+            compress_ratio,
+            rows_per_request=4,
+            early=early,
+        )
     output = torch.empty((rows, max_blocks), dtype=torch.float32, device=q.device)
     cache8 = _fp8_view(index_cache)
     runs = triton.cdiv(rows, rows_per_request)
@@ -899,7 +921,13 @@ def _qsa_index_scores_flat(
         BLOCK_N=_GROUP_BLOCK_N,
         MAX_GROUPS=16 if runs <= 16 else 32 if runs <= 32 else 64 if runs <= 64 else 128,
         PROGRAMS=programs,
-        ROW_BY_ROW=rows_per_request > 1,
+        ROW_BY_ROW=(
+            rows_per_request > 1
+            and not (
+                rows_per_request == 4
+                and os.environ.get("TRTLLM_QWEN4_EXP_INDEX_SHARED_RPR4", "0") != "0"
+            )
+        ),
         EARLY=bool(early),
         PF_TILES=_EARLY_PF_TILES if early and not 0 < _EARLY_PF_ROWS < rows else 0,
         num_warps=_FLAT_WARPS,

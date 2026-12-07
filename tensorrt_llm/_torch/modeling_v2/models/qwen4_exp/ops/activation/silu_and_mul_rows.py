@@ -10,6 +10,12 @@ row (the same GEMM also forms the per-token gate logit) and are read in place.
 
 from __future__ import annotations
 
+import os as _os_sm
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from cutlass import Int32, Int64
+
 import torch
 import torch.nn.functional as F
 import triton
@@ -35,8 +41,6 @@ def _silu_and_mul_rows_kernel(x_ptr, out_ptr, stride_x, INTER: tl.constexpr, BLO
     tl.store(out_ptr + row * INTER + cols, y.to(out_ptr.dtype.element_ty), mask=mask)
 
 
-import os as _os_sm
-
 _SILU_V4_CACHE: dict = {}
 _SILU_V4_BUILT = False
 _SILU_V4_ENTRY = None
@@ -50,11 +54,16 @@ def _build_silu_v4():
     import cuda.bindings.driver as _cuda_sm
     import cutlass as _cut_sm
     import cutlass.cute as _cute_sm
+
+    cuda = _cuda_sm
+    cutlass = _cut_sm
+    cute = _cute_sm
     from cutlass._mlir.dialects import llvm as _llvm_sm
     from cutlass.cutlass_dsl import T as _T_sm
     from cutlass.cutlass_dsl import dsl_user_op as _uop_sm
 
-    # Expose types in module globals so CuTe DSL's annotation resolver finds them under `from __future__ import annotations`.
+    # Expose types in module globals so CuTe DSL's annotation resolver finds them
+    # under `from __future__ import annotations`.
     g = globals()
     g["Int64"] = _cut_sm.Int64
     g["Int32"] = _cut_sm.Int32
@@ -151,7 +160,7 @@ def _build_silu_v4():
             _llvm_sm.inline_asm(
                 _T_sm.f32(),
                 [a.ir_value(loc=loc, ip=ip), u.ir_value(loc=loc, ip=ip)],
-                "{ .reg .f32 ng, e, d, s; neg.f32 ng, $1; mul.f32 ng, ng, 0f3FB8AA3B; ex2.approx.ftz.f32 e, ng; add.f32 d, 0f3F800000, e; div.approx.f32 s, $1, d; mul.f32 $0, s, $2; }",
+                "{ .reg .f32 ng, e, d, s; neg.f32 ng, $1; mul.f32 ng, ng, 0f3FB8AA3B; ex2.approx.ftz.f32 e, ng; add.f32 d, 0f3F800000, e; div.approx.f32 s, $1, d; mul.f32 $0, s, $2; }",  # noqa: E501
                 "=f,f,f",
                 has_side_effects=False,
                 is_align_stack=False,

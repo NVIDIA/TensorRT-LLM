@@ -2194,9 +2194,10 @@ class _BalPlanKernel:
     four-token groups its valid rows select, / `GPT`, at least 1) to `est`, for
     `_GroupedKernel._bal_schedule`."""
 
-    def __init__(self, *, rpr, width, words, num_requests, pdl):
+    def __init__(self, *, rpr, width, words, num_requests, pdl, packed_quads=False):
         self.T, self.width, self.words = rpr, width, words
         self.num_requests, self.pdl = num_requests, pdl
+        self.packed_quads = packed_quads
 
     @cute.jit
     def __call__(
@@ -2239,6 +2240,7 @@ class _BalPlanKernel:
         rpr: cutlass.Constexpr = self.T
         width: cutlass.Constexpr = self.width
         words: cutlass.Constexpr = self.words
+        pq: cutlass.Constexpr = self.packed_quads
         n_q: cutlass.Constexpr = -(-width // 4)
         n_i: cutlass.Constexpr = -(-n_q // PLAN_THREADS)
         nwarps: cutlass.Constexpr = PLAN_THREADS // 32
@@ -2254,30 +2256,52 @@ class _BalPlanKernel:
         if const_expr(self.pdl):
             cute.arch.griddepcontrol_wait()
             cute.arch.griddepcontrol_launch_dependents()
-        # the first valid token of a quad names its four-token group
-        nu: cutlass.Constexpr = PLAN_QUAD
-        toks = []
-        oks = []
-        for t in cutlass.range_constexpr(rpr):
-            row = r0 + t
-            xr = cutlass.Int64(mReq[cutlass.min(row, rows - 1)])
-            oks.append((row < rows) & (xr >= 0) & (xr < self.num_requests))
-            row_sel = sel_base + cutlass.Int64(cutlass.min(row, rows - 1)) * sel_stride * 4
-            for i in cutlass.range_constexpr(n_i):
-                for u in cutlass.range_constexpr(nu):
-                    colc = cutlass.min(4 * (tidx + i * PLAN_THREADS) + u, width - 1)
+        if const_expr(pq):
+            toks = []
+            oks = []
+            for t in cutlass.range_constexpr(rpr):
+                row = r0 + t
+                xr = cutlass.Int64(mReq[cutlass.min(row, rows - 1)])
+                oks.append((row < rows) & (xr >= 0) & (xr < self.num_requests))
+                row_sel = sel_base + cutlass.Int64(cutlass.min(row, rows - 1)) * sel_stride * 4
+                for i in cutlass.range_constexpr(n_i):
+                    colc = cutlass.min(tidx + i * PLAN_THREADS, n_q - 1)
                     toks.append(_ldg1(row_sel + cutlass.Int64(colc * 4)))
-        cute.arch.sync_threads()
-        for t in cutlass.range_constexpr(rpr):
-            for i in cutlass.range_constexpr(n_i):
-                q4 = tidx + i * PLAN_THREADS
-                gid = cutlass.Int32(-1)
-                for u in cutlass.range_constexpr(nu):
-                    tok = toks[(t * n_i + i) * nu + u]
-                    ok = oks[t] & (4 * q4 + u < width) & (tok >= 0)
-                    gid = cutlass.Int32(cutlass.select_(ok & (gid < 0), tok >> 2, gid))
-                if (gid >= 0) & (gid < words * 32):
-                    _red_or_shared(s_bm + (gid >> 5) * 4, cutlass.Int32(1) << (gid & 31))
+            cute.arch.sync_threads()
+            for t in cutlass.range_constexpr(rpr):
+                for i in cutlass.range_constexpr(n_i):
+                    q4 = tidx + i * PLAN_THREADS
+                    desc = toks[t * n_i + i]
+                    m4 = desc & 15
+                    ok = oks[t] & (q4 < n_q) & (m4 != 0)
+                    gid = cutlass.Int32(cutlass.select_(ok, desc >> 4, cutlass.Int32(-1)))
+                    if (gid >= 0) & (gid < words * 32):
+                        _red_or_shared(s_bm + (gid >> 5) * 4, cutlass.Int32(1) << (gid & 31))
+        else:
+            # the first valid token of a quad names its four-token group
+            nu: cutlass.Constexpr = PLAN_QUAD
+            toks = []
+            oks = []
+            for t in cutlass.range_constexpr(rpr):
+                row = r0 + t
+                xr = cutlass.Int64(mReq[cutlass.min(row, rows - 1)])
+                oks.append((row < rows) & (xr >= 0) & (xr < self.num_requests))
+                row_sel = sel_base + cutlass.Int64(cutlass.min(row, rows - 1)) * sel_stride * 4
+                for i in cutlass.range_constexpr(n_i):
+                    for u in cutlass.range_constexpr(nu):
+                        colc = cutlass.min(4 * (tidx + i * PLAN_THREADS) + u, width - 1)
+                        toks.append(_ldg1(row_sel + cutlass.Int64(colc * 4)))
+            cute.arch.sync_threads()
+            for t in cutlass.range_constexpr(rpr):
+                for i in cutlass.range_constexpr(n_i):
+                    q4 = tidx + i * PLAN_THREADS
+                    gid = cutlass.Int32(-1)
+                    for u in cutlass.range_constexpr(nu):
+                        tok = toks[(t * n_i + i) * nu + u]
+                        ok = oks[t] & (4 * q4 + u < width) & (tok >= 0)
+                        gid = cutlass.Int32(cutlass.select_(ok & (gid < 0), tok >> 2, gid))
+                    if (gid >= 0) & (gid < words * 32):
+                        _red_or_shared(s_bm + (gid >> 5) * 4, cutlass.Int32(1) << (gid & 31))
         cute.arch.sync_threads()
         cnt = cutlass.Int32(0)
         for i in cutlass.range_constexpr(-(-words // PLAN_THREADS)):
@@ -2585,9 +2609,14 @@ def sparse_gqa_grouped(
     cnt_addr = tab_addr + 4 * (4 * n_sms)
     est_addr = tab_addr + 4 * (5 * n_sms + 4)
     plan_kw = dict(
-        rpr=rpr, width=width, words=words, num_requests=block_table.shape[0], pdl=use_pdl
+        rpr=rpr,
+        width=width,
+        words=words,
+        num_requests=block_table.shape[0],
+        pdl=use_pdl,
+        packed_quads=pq,
     )
-    pkey = ("balplan", rpr, width, words, block_table.shape[0], req64, use_pdl)
+    pkey = ("balplan", rpr, width, words, block_table.shape[0], req64, use_pdl, pq)
     plan_args = (
         from_dlpack(selected_tokens, assumed_align=4).mark_layout_dynamic(leading_dim=1),
         _ptr(request_indices, cutlass.Int64 if req64 else cutlass.Int32, 8 if req64 else 4),

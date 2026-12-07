@@ -125,21 +125,24 @@ def _route6144_pass1_kernel(
     bidx, _, _ = cute.arch.block_idx()
 
     smem = cutlass.utils.SmemAllocator()
-    s_cnt = smem.allocate_tensor(Int32, cute.make_layout((64,)), byte_alignment=16)
+    s_cnt = smem.allocate_tensor(Int32, cute.make_layout((128,)), byte_alignment=16)
     if tidx < NL:
         s_cnt[tidx] = Int32(0)
     cute.arch.sync_threads()
 
     s_cnt_addr = Int32(s_cnt.iterator.toint())
     CH4: cutlass.Constexpr = (ROWS * K) // (NCTA * 4)
+    NIT: cutlass.Constexpr = (CH4 + 255) // 256
     base4 = bidx * Int32(CH4)
-    if tidx < CH4:
-        v0, v1, v2, v3 = _ldg_v4(ids_base + Int64(base4 + tidx) * 16)
-        for v in (v0, v1, v2, v3):
-            e = v - local_off
-            if e >= 0:
-                if e < NL:
-                    _ = _s_atom_add(s_cnt_addr + e * 4, Int32(1))
+    for _it in cutlass.range_constexpr(NIT):
+        idx4 = tidx + Int32(_it * 256)
+        if idx4 < CH4:
+            v0, v1, v2, v3 = _ldg_v4(ids_base + Int64(base4 + idx4) * 16)
+            for v in (v0, v1, v2, v3):
+                e = v - local_off
+                if e >= 0:
+                    if e < NL:
+                        _ = _s_atom_add(s_cnt_addr + e * 4, Int32(1))
     cute.arch.sync_threads()
 
     if tidx < NL:
@@ -175,43 +178,48 @@ def _route6144_pass2_kernel(
     OFF_NPD: cutlass.Constexpr = OFF_NCT + 1
 
     smem = cutlass.utils.SmemAllocator()
-    s_cur = smem.allocate_tensor(Int32, cute.make_layout((64,)), byte_alignment=16)
+    s_cur = smem.allocate_tensor(Int32, cute.make_layout((128,)), byte_alignment=16)
     s_wt = smem.allocate_tensor(Int32, cute.make_layout((4,)), byte_alignment=16)
 
     if cutlass.const_expr(NL <= 32):
-        if tidx < NL:
+        if tidx < 32:
             e = tidx
             pre = Int32(0)
             tot = Int32(0)
-            for c in cutlass.range_constexpr(NCTA):
-                v = _ldg_i32(part_base + Int64(c * NL + e) * 4)
-                if Int32(c) < bidx:
-                    pre = pre + v
-                tot = tot + v
-            n_t = (tot + Int32(TILE - 1)) // Int32(TILE)
+            n_t = Int32(0)
+            if e < NL:
+                for c in cutlass.range_constexpr(NCTA):
+                    v = _ldg_i32(part_base + Int64(c * NL + e) * 4)
+                    if Int32(c) < bidx:
+                        pre = pre + v
+                    tot = tot + v
+                n_t = (tot + Int32(TILE - 1)) // Int32(TILE)
             excl_t = n_t
             for off in (1, 2, 4, 8, 16):
                 sh = cute.arch.shuffle_sync_up(excl_t, off)
                 if e >= off:
                     excl_t = excl_t + sh
             tot_ctas = cute.arch.shuffle_sync(excl_t, NL - 1)
-            cta0 = excl_t - n_t
-            base_row = cta0 * Int32(TILE)
-            s_cur[e] = base_row + pre
-            if bidx == 0:
-                if e == 0:
-                    _stg_i32(tab_base + Int64(OFF_NCT) * 4, tot_ctas)
-                    _stg_i32(tab_base + Int64(OFF_NPD) * 4, tot_ctas * Int32(TILE))
-                for k_c in cutlass.range(n_t, unroll=1):
-                    cid = cta0 + k_c
-                    _stg_i32(tab_base + Int64(OFF_CTE + cid) * 4, e)
-                    _stg_i32(
-                        tab_base + Int64(OFF_CTL + cid) * 4,
-                        cutlass.min((cid + Int32(1)) * Int32(TILE), base_row + tot),
-                    )
+            if e < NL:
+                cta0 = excl_t - n_t
+                base_row = cta0 * Int32(TILE)
+                s_cur[e] = base_row + pre
+                if bidx == 0:
+                    if e == 0:
+                        _stg_i32(tab_base + Int64(OFF_NCT) * 4, tot_ctas)
+                        _stg_i32(tab_base + Int64(OFF_NPD) * 4, tot_ctas * Int32(TILE))
+                    for k_c in cutlass.range(n_t, unroll=1):
+                        cid = cta0 + k_c
+                        _stg_i32(tab_base + Int64(OFF_CTE + cid) * 4, e)
+                        _stg_i32(
+                            tab_base + Int64(OFF_CTL + cid) * 4,
+                            cutlass.min((cid + Int32(1)) * Int32(TILE), base_row + tot),
+                        )
         cute.arch.sync_threads()
     else:
-        # 2-warp scan supporting NL in 33..64 (ALL 64 threads participate in shuffle_sync_up -> ZERO warp divergence!)
+        # Multi-warp scan supporting NL in 33..128 (2 warps if NL<=64, 4 warps if NL<=128)
+        N_SCAN_W: cutlass.Constexpr = 2 if NL <= 64 else 4
+        N_SCAN_T: cutlass.Constexpr = N_SCAN_W * 32
         lane = tidx & Int32(31)
         warp = tidx >> Int32(5)
         pre = Int32(0)
@@ -226,7 +234,7 @@ def _route6144_pass2_kernel(
                 tot = tot + v
             n_t = (tot + Int32(TILE - 1)) // Int32(TILE)
         inc = n_t
-        if tidx < 64:
+        if tidx < N_SCAN_T:
             for off in (1, 2, 4, 8, 16):
                 sh = cute.arch.shuffle_sync_up(inc, off)
                 if lane >= off:
@@ -236,13 +244,18 @@ def _route6144_pass2_kernel(
         cute.arch.sync_threads()
         if tidx < NL:
             e = tidx
-            w_base = s_wt[0] if warp == 1 else Int32(0)
+            w_base = Int32(0)
+            for wk in cutlass.range_constexpr(N_SCAN_W):
+                if Int32(wk) < warp:
+                    w_base = w_base + s_wt[wk]
             cta0 = w_base + inc - n_t
             base_row = cta0 * Int32(TILE)
             s_cur[e] = base_row + pre
             if bidx == 0:
                 if e == 0:
-                    tot_ctas = s_wt[0] + s_wt[1]
+                    tot_ctas = Int32(0)
+                    for wk in cutlass.range_constexpr(N_SCAN_W):
+                        tot_ctas = tot_ctas + s_wt[wk]
                     _stg_i32(tab_base + Int64(OFF_NCT) * 4, tot_ctas)
                     _stg_i32(tab_base + Int64(OFF_NPD) * 4, tot_ctas * Int32(TILE))
                 for k_c in cutlass.range(n_t, unroll=1):
@@ -256,24 +269,27 @@ def _route6144_pass2_kernel(
 
     s_cur_addr = Int32(s_cur.iterator.toint())
     CH4: cutlass.Constexpr = (ROWS * K) // (NCTA * 4)
+    NIT: cutlass.Constexpr = (CH4 + 255) // 256
     base4 = bidx * Int32(CH4)
-    if tidx < CH4:
-        g4 = (base4 + tidx) * Int32(4)
-        v0, v1, v2, v3 = _ldg_v4(ids_base + Int64(base4 + tidx) * 16)
-        outs = []
-        vs = [v0, v1, v2, v3]
-        for j in cutlass.range_constexpr(4):
-            e = vs[j] - local_off
-            p = Int32(-1)
-            if e >= 0:
-                if e < NL:
-                    p = _s_atom_add(s_cur_addr + e * 4, Int32(1))
-                    if cutlass.const_expr(EXPANDED_P2E):
-                        _stg_i32(tab_base + Int64(OFF_P2T + p) * 4, g4 + Int32(j))
-                    else:
-                        _stg_i32(tab_base + Int64(OFF_P2T + p) * 4, (g4 + Int32(j)) // Int32(K))
-            outs.append(p)
-        _stg_v4(tab_base + Int64(g4) * 4, outs[0], outs[1], outs[2], outs[3])
+    for _it in cutlass.range_constexpr(NIT):
+        idx4 = tidx + Int32(_it * 256)
+        if idx4 < CH4:
+            g4 = (base4 + idx4) * Int32(4)
+            v0, v1, v2, v3 = _ldg_v4(ids_base + Int64(base4 + idx4) * 16)
+            outs = []
+            vs = [v0, v1, v2, v3]
+            for j in cutlass.range_constexpr(4):
+                e = vs[j] - local_off
+                p = Int32(-1)
+                if e >= 0:
+                    if e < NL:
+                        p = _s_atom_add(s_cur_addr + e * 4, Int32(1))
+                        if cutlass.const_expr(EXPANDED_P2E):
+                            _stg_i32(tab_base + Int64(OFF_P2T + p) * 4, g4 + Int32(j))
+                        else:
+                            _stg_i32(tab_base + Int64(OFF_P2T + p) * 4, (g4 + Int32(j)) // Int32(K))
+                outs.append(p)
+            _stg_v4(tab_base + Int64(g4) * 4, outs[0], outs[1], outs[2], outs[3])
     if cutlass.const_expr(PDL):
         cute.arch.griddepcontrol_launch_dependents()
 
@@ -354,7 +370,7 @@ def route6144_ids32_fast(
     """Drop-in vectorized 128-bit 64-CTA routing front (`NL=32/34`, `expanded_p2e=True` for CUTEDSL,
     `skip_pass1=True` when `disp_poll` already populated `part_buf[64, NL]` inline!)."""
     rows, k = int(ids.shape[0]), int(ids.shape[1])
-    assert (rows * k) % (ncta * 4) == 0 and 1 <= num_local <= 64
+    assert (rows * k) % (ncta * 4) == 0 and 1 <= num_local <= 128
     dev_idx = ids.device.index
     pdl = bool(get_env_enable_pdl())
     key = (dev_idx, rows, k, num_local, tile, ncta, pdl, bool(expanded_p2e))

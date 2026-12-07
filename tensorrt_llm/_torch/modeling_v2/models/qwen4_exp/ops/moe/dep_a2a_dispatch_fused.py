@@ -405,7 +405,7 @@ def _a2a_dispatch_kernel(
     s_ids = cutlass.Array(Int32, 4 * IDSV, space=cutlass.AddressSpace.smem, alignment=16)
     s_wts = cutlass.Array(Int32, 4 * IDSV, space=cutlass.AddressSpace.smem, alignment=16)
     s_meta = cutlass.Array(Int32, 8, space=cutlass.AddressSpace.smem, alignment=16)
-    s_sources = cutlass.Array(Int32, 16, space=cutlass.AddressSpace.smem, alignment=16)
+    s_sources = cutlass.Array(Int32, W, space=cutlass.AddressSpace.smem, alignment=16)
     s_sf_bytes = cutlass.Array(Int32, PV_CTA * 2, space=cutlass.AddressSpace.smem, alignment=16)
 
     # ---------------- D1 (routing) + fused NVFP4 quantization in parallel ----------------
@@ -566,7 +566,7 @@ def _a2a_dispatch_kernel(
     own_recv_row = Int64(ME) * T64 + t64
     land_row_me = t64 * Int64(W) + Int64(ME)
 
-    # ---------------- D2 + D3: push payload/scales (threads 0..NV_CTA-1) AND ids/weights (cta 0, threads 64..64+W*IDSV-1) ----------------
+    # ---------------- D2 + D3: push payload/scales (threads 0..NV_CTA-1) AND ids/weights (cta 0, threads 64..64+W*IDSV-1) ----------------  # noqa: E501
     # Rotate peer push order by ME so all ranks spread NVLink writes evenly (no incast on rank 0).
     if tidx < NV_CTA:
         if tmask != 0:
@@ -923,6 +923,14 @@ class A2aDispatchFused:
     state_off: int
     tgt_off: int
     invalid_id: int
+    zc_mem: object = None
+    zc_ws: object = None
+    zc_base: int = 0
+    zc_stride: int = 0
+    zc_pay_sz: int = 0
+    zc_sf_sz: int = 0
+    zc_wt_sz: int = 0
+    zc_set: int = 0
 
     def compiled(self, fused_route: bool, spc: int = 1):
         return _compile(
@@ -954,14 +962,38 @@ class A2aDispatchFused:
         lut_buf=None,
         pf_ptr=0,
         pf_bytes=0,
+        zc_par=0,
     ):
         """Fused top-10 + NVFP4 quant + single-phase 16-src parallel dispatch."""
         import os as _os2k
 
-        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and slots > 152:
+        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and (
+            slots >= 64 or lut_buf is not None or self.world > 16
+        ):
             if not hasattr(self, "_tmask_buf") or self._tmask_buf.shape[0] < slots:
                 self._tmask_buf = torch.empty(
                     (max(slots, 512),), dtype=torch.int32, device=x.device
+                )
+            if (
+                self.zc_ws is not None
+                and _os2k.environ.get("TRTLLM_QWEN4_EXP_DISP2K_ZC", "0") != "0"
+            ):
+                return run_disp_2k_zc(
+                    self,
+                    self._tmask_buf,
+                    True,
+                    logits,
+                    x,
+                    global_scale,
+                    None,
+                    slots,
+                    rids,
+                    zc_par=int(zc_par),
+                    between_fn=between_fn,
+                    part_buf=part_buf,
+                    lut_buf=lut_buf,
+                    pf_ptr=pf_ptr,
+                    pf_bytes=pf_bytes,
                 )
             _cp = int(_os2k.environ.get("TRTLLM_QWEN4_EXP_DISP2K_CPOLL", "1"))
             return run_disp_2k(
@@ -1030,7 +1062,9 @@ class A2aDispatchFused:
         """Drop-in single-phase 16-src parallel dispatch over pre-quantized NVFP4 inputs."""
         import os as _os2k
 
-        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and slots > 152:
+        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and (
+            slots >= 64 or self.world > 16
+        ):
             if not hasattr(self, "_tmask_buf") or self._tmask_buf.shape[0] < slots:
                 self._tmask_buf = torch.empty(
                     (max(slots, 512),), dtype=torch.int32, device=xq.device
@@ -1116,6 +1150,21 @@ def build(
     ids_set = _al(rows * topk_row)
     combine_off = int(meta[ix("SENTINEL_COMBINE_LANDING_OFFSET")])
     assert ids_off + 2 * ids_set == combine_off, (ids_off, ids_set, combine_off)
+    import os as _os_zc
+
+    zc_mem = zc_ws = None
+    zc_base = zc_stride = zc_pay_sz = zc_sf_sz = zc_wt_sz = zc_set = 0
+    if _os_zc.environ.get("TRTLLM_QWEN4_EXP_DISP2K_ZC", "0") != "0":
+        from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+
+        zc_pay_sz = _al(rows * hidden // 2)
+        zc_sf_sz = _al(rows * hidden // 16)
+        zc_wt_sz = _al(rows * topk * 2)
+        zc_set = zc_pay_sz + zc_sf_sz + zc_wt_sz
+        zc_mem = MnnvlMemory(comm.mapping, 2 * zc_set)
+        zc_ws = zc_mem.as_torch_strided_tensor(torch.uint8)
+        zc_base = zc_ws.data_ptr()
+        zc_stride = zc_ws.stride(0) * zc_ws.element_size()
     return A2aDispatchFused(
         comm=comm,
         rank=rank,
@@ -1135,6 +1184,14 @@ def build(
         state_off=int(meta[ix("SENTINEL_STATE_OFFSET")]),
         tgt_off=int(meta[ix("TOPK_TARGET_RANKS_OFFSET")]),
         invalid_id=int(invalid_id),
+        zc_mem=zc_mem,
+        zc_ws=zc_ws,
+        zc_base=zc_base,
+        zc_stride=zc_stride,
+        zc_pay_sz=zc_pay_sz,
+        zc_sf_sz=zc_sf_sz,
+        zc_wt_sz=zc_wt_sz,
+        zc_set=zc_set,
     )
 
 
@@ -1421,67 +1478,76 @@ def _a2a_disp_push_kernel(
     own_recv_row = Int64(ME) * T64 + t64
     land_row_me = t64 * Int64(W) + Int64(ME)
 
-    item = tidx - Int32(64)
-    if item >= 0:
-        if item < W * IDSV:
-            peer_ord = item // Int32(IDSV)
-            if cutlass.const_expr(C_PUSH == 1) or ((peer_ord % Int32(C_PUSH)) == cta_p):
-                peer = (Int32(ME) + peer_ord) % Int32(W)
-                iv = item % Int32(IDSV)
-                is_tgt = (tmask >> peer) & one
-                id0 = _sel_i(is_tgt, s_ids[iv * 4 + 0], invalid_id)
-                id1 = _sel_i(is_tgt, s_ids[iv * 4 + 1], invalid_id)
-                id2 = _sel_i(is_tgt, s_ids[iv * 4 + 2], invalid_id)
-                id3 = _sel_i(is_tgt, s_ids[iv * 4 + 3], invalid_id)
-                wt0 = s_wts[iv * 4 + 0]
-                wt1 = s_wts[iv * 4 + 1]
-                wt2 = s_wts[iv * 4 + 2]
-                wt3 = s_wts[iv * 4 + 3]
-                if peer == ME:
-                    r_id_row = rids_base + own_recv_row * Int64(TOPK * 4)
-                    r_wt_row = rwts_base + own_recv_row * Int64(TOPK * 2)
-                    base_k = iv * Int32(4)
-                    _st_s32p(
-                        r_id_row + Int64(base_k + 0) * 4, _flag(base_k + 0, Int32(TOPK), "lt"), id0
-                    )
-                    _st_s32p(
-                        r_id_row + Int64(base_k + 1) * 4, _flag(base_k + 1, Int32(TOPK), "lt"), id1
-                    )
-                    _st_s32p(
-                        r_id_row + Int64(base_k + 2) * 4, _flag(base_k + 2, Int32(TOPK), "lt"), id2
-                    )
-                    _st_s32p(
-                        r_id_row + Int64(base_k + 3) * 4, _flag(base_k + 3, Int32(TOPK), "lt"), id3
-                    )
-                    _st_u16p(
-                        r_wt_row + Int64(base_k + 0) * 2,
-                        is_tgt * _flag(base_k + 0, Int32(TOPK), "lt"),
-                        wt0 >> Int32(16),
-                    )
-                    _st_u16p(
-                        r_wt_row + Int64(base_k + 1) * 2,
-                        is_tgt * _flag(base_k + 1, Int32(TOPK), "lt"),
-                        wt1 >> Int32(16),
-                    )
-                    _st_u16p(
-                        r_wt_row + Int64(base_k + 2) * 2,
-                        is_tgt * _flag(base_k + 2, Int32(TOPK), "lt"),
-                        wt2 >> Int32(16),
-                    )
-                    _st_u16p(
-                        r_wt_row + Int64(base_k + 3) * 2,
-                        is_tgt * _flag(base_k + 3, Int32(TOPK), "lt"),
-                        wt3 >> Int32(16),
-                    )
-                else:
-                    peer_off = (
-                        ws_base
-                        + Int64(peer) * ws_stride
-                        + land_row_me * Int64(IDS_ROW_B)
-                        + Int64(iv * 16)
-                    )
-                    _stv_v4(peer_off + ids_off + ids_set_off, one, id0, id1, id2, id3)
-                    _stv_v4(peer_off + wt_off, is_tgt, wt0, wt1, wt2, wt3)
+    for _ic in cutlass.range_constexpr((W * IDSV + 63) // 64):
+        item = (tidx - Int32(64)) + Int32(_ic * 64)
+        if tidx >= 64:
+            if item < W * IDSV:
+                peer_ord = item // Int32(IDSV)
+                if cutlass.const_expr(C_PUSH == 1) or ((peer_ord % Int32(C_PUSH)) == cta_p):
+                    peer = (Int32(ME) + peer_ord) % Int32(W)
+                    iv = item % Int32(IDSV)
+                    is_tgt = (tmask >> peer) & one
+                    id0 = _sel_i(is_tgt, s_ids[iv * 4 + 0], invalid_id)
+                    id1 = _sel_i(is_tgt, s_ids[iv * 4 + 1], invalid_id)
+                    id2 = _sel_i(is_tgt, s_ids[iv * 4 + 2], invalid_id)
+                    id3 = _sel_i(is_tgt, s_ids[iv * 4 + 3], invalid_id)
+                    wt0 = s_wts[iv * 4 + 0]
+                    wt1 = s_wts[iv * 4 + 1]
+                    wt2 = s_wts[iv * 4 + 2]
+                    wt3 = s_wts[iv * 4 + 3]
+                    if peer == ME:
+                        r_id_row = rids_base + own_recv_row * Int64(TOPK * 4)
+                        r_wt_row = rwts_base + own_recv_row * Int64(TOPK * 2)
+                        base_k = iv * Int32(4)
+                        _st_s32p(
+                            r_id_row + Int64(base_k + 0) * 4,
+                            _flag(base_k + 0, Int32(TOPK), "lt"),
+                            id0,
+                        )
+                        _st_s32p(
+                            r_id_row + Int64(base_k + 1) * 4,
+                            _flag(base_k + 1, Int32(TOPK), "lt"),
+                            id1,
+                        )
+                        _st_s32p(
+                            r_id_row + Int64(base_k + 2) * 4,
+                            _flag(base_k + 2, Int32(TOPK), "lt"),
+                            id2,
+                        )
+                        _st_s32p(
+                            r_id_row + Int64(base_k + 3) * 4,
+                            _flag(base_k + 3, Int32(TOPK), "lt"),
+                            id3,
+                        )
+                        _st_u16p(
+                            r_wt_row + Int64(base_k + 0) * 2,
+                            is_tgt * _flag(base_k + 0, Int32(TOPK), "lt"),
+                            wt0 >> Int32(16),
+                        )
+                        _st_u16p(
+                            r_wt_row + Int64(base_k + 1) * 2,
+                            is_tgt * _flag(base_k + 1, Int32(TOPK), "lt"),
+                            wt1 >> Int32(16),
+                        )
+                        _st_u16p(
+                            r_wt_row + Int64(base_k + 2) * 2,
+                            is_tgt * _flag(base_k + 2, Int32(TOPK), "lt"),
+                            wt2 >> Int32(16),
+                        )
+                        _st_u16p(
+                            r_wt_row + Int64(base_k + 3) * 2,
+                            is_tgt * _flag(base_k + 3, Int32(TOPK), "lt"),
+                            wt3 >> Int32(16),
+                        )
+                    else:
+                        peer_off = (
+                            ws_base
+                            + Int64(peer) * ws_stride
+                            + land_row_me * Int64(IDS_ROW_B)
+                            + Int64(iv * 16)
+                        )
+                        _stv_v4(peer_off + ids_off + ids_set_off, one, id0, id1, id2, id3)
+                        _stv_v4(peer_off + wt_off, is_tgt, wt0, wt1, wt2, wt3)
 
     if tidx < NV_CTA:
         if tmask != 0:
@@ -1588,7 +1654,7 @@ def _a2a_disp_poll_kernel(
     svec_i = cta * Int32(SV_CTA) + (tidx - Int32(PV_CTA))
 
     s_meta = cutlass.Array(Int32, 8, space=cutlass.AddressSpace.smem, alignment=16)
-    s_sources = cutlass.Array(Int32, 16, space=cutlass.AddressSpace.smem, alignment=16)
+    s_sources = cutlass.Array(Int32, W, space=cutlass.AddressSpace.smem, alignment=16)
     if tidx == 0:
         s_meta[0] = _ld_epoch_set(rs_base)
         s_meta[1] = _ld_s32p(tmask_base + t64 * Int64(4), one, zero)
@@ -1631,7 +1697,8 @@ def _a2a_disp_poll_kernel(
         if cutlass.const_expr(INLINE_P1):
             if cta == 0:
                 base_k = iv * Int32(4)
-                p_row = src * Int32(4) + (t // Int32(96))
+                CPS: cutlass.Constexpr = 64 // W
+                p_row = src * Int32(CPS) + (t // (slots // Int32(CPS)))
                 loc_off = Int32(ME * EPR)
                 c0 = i0
                 c1 = i1
@@ -1711,34 +1778,82 @@ def _a2a_disp_poll_kernel(
         reg_base = me_ws + pay_off * Int64(is_p) + sf_off * Int64(one - is_p) + Int64(col_off)
         out_base = rxq_base * Int64(is_p) + rxsf_base * Int64(one - is_p) + Int64(col_off)
         row_b64 = Int64(row_b)
-        addrs = []
-        rems = []
-        probes = []
-        srcs = []
-        for j in cutlass.range_constexpr(MAX_REM):
-            valid = _flag(Int32(j), num_src, "lt")
-            s_rk = _sel_i(valid, s_sources[j], zero)
-            a = reg_base + (t64 * Int64(W) + Int64(s_rk)) * row_b64
-            addrs.append(a)
-            rems.append(valid)
-            srcs.append(s_rk)
-            probes.append(_ldv_v4(a, valid))
-        poller = _get_poller(MAX_REM)
-        flat = poller(*addrs, *rems, *[x for pr in probes for x in pr])
-        for j in cutlass.range_constexpr(MAX_REM):
-            if rems[j] == 1:
-                w0 = flat[4 * j + 0]
-                w1 = flat[4 * j + 1]
-                w2 = flat[4 * j + 2]
-                w3 = flat[4 * j + 3]
-                if is_p == 1:
-                    w0 = w0 ^ xor_c
-                    w1 = w1 ^ xor_c
-                    w2 = w2 ^ xor_c
-                    w3 = w3 ^ xor_c
-                dst_row = Int64(srcs[j]) * T64 + t64
-                _hn._stg_v4(out_base + dst_row * row_b64, one, w0, w1, w2, w3)
-                _stv_v4(addrs[j], one, neg, neg, neg, neg)
+        if cutlass.const_expr(MAX_REM <= 15):
+            addrs = []
+            rems = []
+            probes = []
+            srcs = []
+            for j in cutlass.range_constexpr(MAX_REM):
+                valid = _flag(Int32(j), num_src, "lt")
+                s_rk = _sel_i(valid, s_sources[j], zero)
+                a = reg_base + (t64 * Int64(W) + Int64(s_rk)) * row_b64
+                addrs.append(a)
+                rems.append(valid)
+                srcs.append(s_rk)
+                probes.append(_ldv_v4(a, valid))
+            poller = _get_poller(MAX_REM)
+            flat = poller(*addrs, *rems, *[x for pr in probes for x in pr])
+            for j in cutlass.range_constexpr(MAX_REM):
+                if rems[j] == 1:
+                    w0 = flat[4 * j + 0]
+                    w1 = flat[4 * j + 1]
+                    w2 = flat[4 * j + 2]
+                    w3 = flat[4 * j + 3]
+                    if is_p == 1:
+                        w0 = w0 ^ xor_c
+                        w1 = w1 ^ xor_c
+                        w2 = w2 ^ xor_c
+                        w3 = w3 ^ xor_c
+                    dst_row = Int64(srcs[j]) * T64 + t64
+                    _hn._stg_v4(out_base + dst_row * row_b64, one, w0, w1, w2, w3)
+                    _stv_v4(addrs[j], one, neg, neg, neg, neg)
+        else:
+            for _b0 in cutlass.range_constexpr(0, MAX_REM, 15):
+                _b_n: cutlass.Constexpr = 15 if (_b0 + 15 <= MAX_REM) else (MAX_REM - _b0)
+                if cutlass.const_expr(_b_n == 1):
+                    valid = _flag(Int32(_b0), num_src, "lt")
+                    s_rk = _sel_i(valid, s_sources[_b0], zero)
+                    a = reg_base + (t64 * Int64(W) + Int64(s_rk)) * row_b64
+                    w0, w1, w2, w3 = _poll_one(a, valid, neg)
+                    if valid == 1:
+                        if is_p == 1:
+                            w0 = w0 ^ xor_c
+                            w1 = w1 ^ xor_c
+                            w2 = w2 ^ xor_c
+                            w3 = w3 ^ xor_c
+                        dst_row = Int64(s_rk) * T64 + t64
+                        _hn._stg_v4(out_base + dst_row * row_b64, one, w0, w1, w2, w3)
+                        _stv_v4(a, one, neg, neg, neg, neg)
+                else:
+                    addrs = []
+                    rems = []
+                    probes = []
+                    srcs = []
+                    for _bj in cutlass.range_constexpr(_b_n):
+                        j_idx: cutlass.Constexpr = _b0 + _bj
+                        valid = _flag(Int32(j_idx), num_src, "lt")
+                        s_rk = _sel_i(valid, s_sources[j_idx], zero)
+                        a = reg_base + (t64 * Int64(W) + Int64(s_rk)) * row_b64
+                        addrs.append(a)
+                        rems.append(valid)
+                        srcs.append(s_rk)
+                        probes.append(_ldv_v4(a, valid))
+                    poller = _get_poller(_b_n)
+                    flat = poller(*addrs, *rems, *[x for pr in probes for x in pr])
+                    for _bj in cutlass.range_constexpr(_b_n):
+                        if rems[_bj] == 1:
+                            w0 = flat[4 * _bj + 0]
+                            w1 = flat[4 * _bj + 1]
+                            w2 = flat[4 * _bj + 2]
+                            w3 = flat[4 * _bj + 3]
+                            if is_p == 1:
+                                w0 = w0 ^ xor_c
+                                w1 = w1 ^ xor_c
+                                w2 = w2 ^ xor_c
+                                w3 = w3 ^ xor_c
+                            dst_row = Int64(srcs[_bj]) * T64 + t64
+                            _hn._stg_v4(out_base + dst_row * row_b64, one, w0, w1, w2, w3)
+                            _stv_v4(addrs[_bj], one, neg, neg, neg, neg)
 
     if cta == 0:
         # With block=(160,1,1) when C_POLL==1 (70 >= 45 weight threads), ALL 45 weight vectors poll in 1 SINGLE PASS!
@@ -2146,3 +2261,716 @@ def run_disp_2k(
         stream,
     )
     return rxq, rxsf, rids, rwts
+
+
+# ==============================================================================================
+# ZERO-COPY EVEN/ODD DOUBLE-BUFFERED DISPATCH (`TRTLLM_QWEN4_EXP_DISP2K_ZC=1`):
+# Landing buffer IS rxq/rxsf/rwts in [W, slots, ...] layout -> ZERO copy, ZERO sentinel reset!
+# ==============================================================================================
+
+
+@dsl_user_op
+def _fence_acq_rel_sys(*, loc=None, ip=None) -> None:
+    _hn._asm(None, [], "fence.acq_rel.sys;", "", loc, ip, side_effects=True)
+
+
+@cute.kernel
+def _a2a_disp_push_zc_kernel(
+    ws_base: Int64,
+    ws_stride: Int64,
+    ids_off: Int64,
+    ids_set: Int64,
+    zc_base: Int64,
+    zc_stride: Int64,
+    zc_set_off: Int64,
+    zc_pay_sz: Int64,
+    zc_sf_sz: Int64,
+    rs_base: Int64,
+    tgt_base: Int64,
+    tmask_base: Int64,
+    in0_base: Int64,
+    in1_base: Int64,
+    in2_base: Int64,
+    x_stride: Int32,
+    l_stride: Int32,
+    rids_base: Int64,
+    part_base: Int64,
+    lut_base: Int64,
+    slots: Int32,
+    local: Int32,
+    invalid_id: Int32,
+    H: cutlass.Constexpr[int],
+    ME: cutlass.Constexpr[int],
+    W: cutlass.Constexpr[int],
+    E: cutlass.Constexpr[int],
+    TOPK: cutlass.Constexpr[int],
+    PDL: cutlass.Constexpr[bool],
+    INLINE_P1: cutlass.Constexpr[bool],
+    USE_LUT: cutlass.Constexpr[bool],
+):
+    """Zero-copy Push: writes RAW NVFP4 payload + SF + BF16 weights directly into peer's
+    `zc_ws[peer, zc_par][ME * slots + t]`, fences `.sys`, then releases `ids`."""
+    if cutlass.const_expr(PDL):
+        cute.arch.griddepcontrol_wait()
+    tidx, _, _ = cute.arch.thread_idx()
+    _, t, _ = cute.arch.block_idx()
+
+    PVEC: cutlass.Constexpr = H // 32
+    SVEC: cutlass.Constexpr = H // 256
+    NV_CTA: cutlass.Constexpr = PVEC + SVEC
+    IDSV: cutlass.Constexpr = (TOPK + 3) // 4
+    EPR: cutlass.Constexpr = E // W
+    PAY_ROW_B: cutlass.Constexpr = H // 2
+    SF_ROW_B: cutlass.Constexpr = H // 16
+    IDS_ROW_B: cutlass.Constexpr = 16 * IDSV
+
+    one = Int32(1)
+    zero = Int32(0)
+    t64 = Int64(t)
+    T64 = Int64(slots)
+    in_tok = _flag(t, local, "lt")
+    is_pay = _flag(tidx, Int32(PVEC), "lt")
+    is_sf = _flag(tidx, Int32(PVEC), "ge") * _flag(tidx, Int32(NV_CTA), "lt")
+    pvec_i = tidx
+    svec_i = tidx - Int32(PVEC)
+
+    s_ids = cutlass.Array(Int32, 4 * IDSV, space=cutlass.AddressSpace.smem, alignment=16)
+    s_wts = cutlass.Array(Int32, 4 * IDSV, space=cutlass.AddressSpace.smem, alignment=16)
+    s_meta = cutlass.Array(Int32, 4, space=cutlass.AddressSpace.smem, alignment=16)
+    s_sf_bytes = cutlass.Array(Int32, 2 * PVEC, space=cutlass.AddressSpace.smem, alignment=16)
+
+    if cutlass.const_expr(INLINE_P1):
+        if t < 64:
+            if tidx < EPR:
+                _st_s32p(part_base + Int64(t * Int32(EPR) + tidx) * 4, one, zero)
+
+    vw0 = zero
+    vw1 = zero
+    vw2 = zero
+    vw3 = zero
+    if tidx < PVEC:
+        gs_val = _ld_f32(in2_base)
+        x_row = in1_base + (t64 * Int64(x_stride) + Int64(tidx) * Int64(32)) * Int64(2)
+        a0, a1, a2, a3 = _hn._ldg_v4(x_row, in_tok)
+        a4, a5, a6, a7 = _hn._ldg_v4(x_row + Int64(16), in_tok)
+        b0, b1, b2, b3 = _hn._ldg_v4(x_row + Int64(32), in_tok)
+        b4, b5, b6, b7 = _hn._ldg_v4(x_row + Int64(48), in_tok)
+        u0, v0, sf0 = _nvfp4_block(a0, a1, a2, a3, a4, a5, a6, a7, gs_val)
+        u1, v1, sf1 = _nvfp4_block(b0, b1, b2, b3, b4, b5, b6, b7, gs_val)
+        vw0 = u0
+        vw1 = v0
+        vw2 = u1
+        vw3 = v1
+        s_sf_bytes[tidx * 2] = sf0
+        s_sf_bytes[tidx * 2 + 1] = sf1
+    if tidx >= 96:
+        lane = tidx - Int32(96)
+        l_addr = in0_base + (t64 * Int64(l_stride) + Int64(lane) * Int64(16)) * Int64(2)
+        p0, p1, p2, p3 = _hn._ldg_v4(l_addr, in_tok)
+        p4, p5, p6, p7 = _hn._ldg_v4(l_addr + Int64(16), in_tok)
+        packed = cute.make_rmem_tensor(cute.make_layout((8,)), Int32)
+        packed[0] = p0
+        packed[1] = p1
+        packed[2] = p2
+        packed[3] = p3
+        packed[4] = p4
+        packed[5] = p5
+        packed[6] = p6
+        packed[7] = p7
+        my_sel, my_w = route_one_token(packed, lane, TOPK)
+        if cutlass.const_expr(USE_LUT):
+            is_k_lut = in_tok * _flag(lane, Int32(TOPK), "lt")
+            lut_v = _ld_u64_nc(lut_base + Int64(my_sel) * Int64(8), is_k_lut)
+            n_rep = Int32((lut_v >> Int64(48)) & Int64(7))
+            s0_l = Int32(lut_v & Int64(0xFFF))
+            s1_l = Int32((lut_v >> Int64(12)) & Int64(0xFFF))
+            s2_l = Int32((lut_v >> Int64(24)) & Int64(0xFFF))
+            s3_l = Int32((lut_v >> Int64(36)) & Int64(0xFFF))
+            rep_i = (Int32(ME) + t + my_sel) % cutlass.max(n_rep, one)
+            phys_e = Int32((lut_v >> Int64(rep_i * Int32(12))) & Int64(0xFFF))
+            if (s0_l // Int32(EPR)) == Int32(ME):
+                phys_e = s0_l
+            elif n_rep > Int32(1) and (s1_l // Int32(EPR)) == Int32(ME):
+                phys_e = s1_l
+            elif n_rep > Int32(2) and (s2_l // Int32(EPR)) == Int32(ME):
+                phys_e = s2_l
+            elif n_rep > Int32(3) and (s3_l // Int32(EPR)) == Int32(ME):
+                phys_e = s3_l
+            my_sel = _sel_i(is_k_lut, phys_e, my_sel)
+        eid = _sel_i(in_tok * _flag(lane, Int32(TOPK), "lt"), my_sel, Int32(-1))
+        ok_e = _flag(eid, zero, "ge") * _flag(eid, Int32(E), "lt")
+        rk = _sel_i(ok_e, eid // Int32(EPR), Int32(-1))
+        same = _match_any_sync(rk)
+        first_l = _ctz(same)
+        is_first = _flag(rk, zero, "ge") * _flag(first_l, lane, "eq")
+        tgt_rk = _sel_i(is_first, rk, Int32(-1))
+        rk_bit = _sel_i(_flag(rk, zero, "ge"), one << rk, zero)
+        tmask = _redux_or(rk_bit)
+        if lane < 4 * IDSV:
+            is_k = _flag(lane, Int32(TOPK), "lt")
+            s_ids[lane] = _sel_i(is_k, _canon_id(eid, invalid_id), invalid_id)
+            s_wts[lane] = _sel_i(in_tok * is_k, my_w, zero)
+        _st_s32p(
+            tgt_base + (t64 * Int64(TOPK) + Int64(lane)) * Int64(4),
+            in_tok * _flag(lane, Int32(TOPK), "lt"),
+            tgt_rk,
+        )
+        if lane == 0:
+            s_meta[0] = _ld_epoch_set(rs_base)
+            s_meta[1] = tmask
+            _st_s32p(tmask_base + t64 * Int64(4), one, tmask)
+    cute.arch.sync_threads()
+
+    if is_sf == 1:
+        sb0 = (tidx - Int32(PVEC)) * Int32(16)
+        vw0 = (
+            s_sf_bytes[sb0]
+            | (s_sf_bytes[sb0 + 1] << Int32(8))
+            | (s_sf_bytes[sb0 + 2] << Int32(16))
+            | (s_sf_bytes[sb0 + 3] << Int32(24))
+        )
+        vw1 = (
+            s_sf_bytes[sb0 + 4]
+            | (s_sf_bytes[sb0 + 5] << Int32(8))
+            | (s_sf_bytes[sb0 + 6] << Int32(16))
+            | (s_sf_bytes[sb0 + 7] << Int32(24))
+        )
+        vw2 = (
+            s_sf_bytes[sb0 + 8]
+            | (s_sf_bytes[sb0 + 9] << Int32(8))
+            | (s_sf_bytes[sb0 + 10] << Int32(16))
+            | (s_sf_bytes[sb0 + 11] << Int32(24))
+        )
+        vw3 = (
+            s_sf_bytes[sb0 + 12]
+            | (s_sf_bytes[sb0 + 13] << Int32(8))
+            | (s_sf_bytes[sb0 + 14] << Int32(16))
+            | (s_sf_bytes[sb0 + 15] << Int32(24))
+        )
+
+    landing_set = s_meta[0]
+    tmask = s_meta[1]
+    ids_set_off = Int64(landing_set) * ids_set
+    own_recv_row = Int64(ME) * T64 + t64
+    land_row_me = t64 * Int64(W) + Int64(ME)
+
+    # 1. Push RAW payload + SF + BF16 weights directly into zc_ws[peer, par, ME*slots + t] (incl. ME!)
+    if tmask != 0:
+        if is_pay == 1:
+            row_off = zc_set_off + own_recv_row * Int64(PAY_ROW_B) + Int64(pvec_i) * Int64(16)
+            for step_p in cutlass.range_constexpr(W):
+                peer: cutlass.Constexpr = (ME + step_p) % W
+                _hn._stg_v4(
+                    zc_base + Int64(peer) * zc_stride + row_off,
+                    (tmask >> Int32(peer)) & one,
+                    vw0,
+                    vw1,
+                    vw2,
+                    vw3,
+                )
+        elif is_sf == 1:
+            row_off = (
+                zc_set_off + zc_pay_sz + own_recv_row * Int64(SF_ROW_B) + Int64(svec_i) * Int64(16)
+            )
+            for step_p in cutlass.range_constexpr(W):
+                peer: cutlass.Constexpr = (ME + step_p) % W
+                _hn._stg_v4(
+                    zc_base + Int64(peer) * zc_stride + row_off,
+                    (tmask >> Int32(peer)) & one,
+                    vw0,
+                    vw1,
+                    vw2,
+                    vw3,
+                )
+        else:
+            # Threads 85..127 (43 threads >= W for all W <= 32): 1 thread per target peer writes TOPK bf16 weights!
+            p_ord = tidx - Int32(NV_CTA)
+            if p_ord < W:
+                peer = (Int32(ME) + p_ord) % Int32(W)
+                if ((tmask >> peer) & one) != 0:
+                    w_dst = (
+                        zc_base
+                        + Int64(peer) * zc_stride
+                        + zc_set_off
+                        + zc_pay_sz
+                        + zc_sf_sz
+                        + own_recv_row * Int64(TOPK * 2)
+                    )
+                    for kw in cutlass.range_constexpr(TOPK):
+                        _st_u16p(w_dst + Int64(kw * 2), one, s_wts[kw])
+
+    # 2. System-scope release fence + block sync: ALL pay/sf/wt stores visible at peers BEFORE ids!
+    _fence_acq_rel_sys()
+    cute.arch.sync_threads()
+
+    # 3. Release `ids` (existing double-buffered sentinel handshake!)
+    for _ic in cutlass.range_constexpr((W * IDSV + 63) // 64):
+        item = (tidx - Int32(64)) + Int32(_ic * 64)
+        if tidx >= 64:
+            if item < W * IDSV:
+                peer_ord = item // Int32(IDSV)
+                peer = (Int32(ME) + peer_ord) % Int32(W)
+                iv = item % Int32(IDSV)
+                is_tgt = (tmask >> peer) & one
+                id0 = _sel_i(is_tgt, s_ids[iv * 4 + 0], invalid_id)
+                id1 = _sel_i(is_tgt, s_ids[iv * 4 + 1], invalid_id)
+                id2 = _sel_i(is_tgt, s_ids[iv * 4 + 2], invalid_id)
+                id3 = _sel_i(is_tgt, s_ids[iv * 4 + 3], invalid_id)
+                if peer == ME:
+                    r_id_row = rids_base + own_recv_row * Int64(TOPK * 4)
+                    base_k = iv * Int32(4)
+                    _st_s32p(
+                        r_id_row + Int64(base_k + 0) * 4, _flag(base_k + 0, Int32(TOPK), "lt"), id0
+                    )
+                    _st_s32p(
+                        r_id_row + Int64(base_k + 1) * 4, _flag(base_k + 1, Int32(TOPK), "lt"), id1
+                    )
+                    _st_s32p(
+                        r_id_row + Int64(base_k + 2) * 4, _flag(base_k + 2, Int32(TOPK), "lt"), id2
+                    )
+                    _st_s32p(
+                        r_id_row + Int64(base_k + 3) * 4, _flag(base_k + 3, Int32(TOPK), "lt"), id3
+                    )
+                else:
+                    peer_off = (
+                        ws_base
+                        + Int64(peer) * ws_stride
+                        + land_row_me * Int64(IDS_ROW_B)
+                        + Int64(iv * 16)
+                    )
+                    _stv_v4(peer_off + ids_off + ids_set_off, one, id0, id1, id2, id3)
+
+    if cutlass.const_expr(PDL):
+        cute.arch.griddepcontrol_launch_dependents()
+
+
+@cute.kernel
+def _a2a_disp_poll_zc_kernel(
+    ws_base: Int64,
+    ws_stride: Int64,
+    ids_off: Int64,
+    ids_set: Int64,
+    rs_base: Int64,
+    mask_base: Int64,
+    tmask_base: Int64,
+    rids_base: Int64,
+    part_base: Int64,
+    pf_base: Int64,
+    pf_bytes: Int32,
+    slots: Int32,
+    invalid_id: Int32,
+    H: cutlass.Constexpr[int],
+    ME: cutlass.Constexpr[int],
+    W: cutlass.Constexpr[int],
+    TOPK: cutlass.Constexpr[int],
+    PDL: cutlass.Constexpr[bool],
+    EPR: cutlass.Constexpr[int],
+    INLINE_P1: cutlass.Constexpr[bool],
+    PF_LINES: cutlass.Constexpr[int],
+):
+    """Zero-copy Poll: ONLY polls `ids` (48B/peer) + inline route pass1 + FC1 weight L2 prefetch!
+    ZERO payload/sf/wt polling, ZERO 8.85MB copy, ZERO 8.85MB sentinel reset!"""
+    if cutlass.const_expr(PDL):
+        cute.arch.griddepcontrol_wait()
+    tidx, _, _ = cute.arch.thread_idx()
+    _, t, _ = cute.arch.block_idx()
+
+    IDSV: cutlass.Constexpr = (TOPK + 3) // 4
+    IDS_ROW_B: cutlass.Constexpr = 16 * IDSV
+    N_ID_TH: cutlass.Constexpr = W * IDSV
+
+    one = Int32(1)
+    zero = Int32(0)
+    t64 = Int64(t)
+    T64 = Int64(slots)
+    me_ws = ws_base + Int64(ME) * ws_stride
+
+    s_meta = cutlass.Array(Int32, 8, space=cutlass.AddressSpace.smem, alignment=16)
+    if tidx == 0:
+        s_meta[0] = _ld_epoch_set(rs_base)
+        s_meta[1] = _ld_s32p(tmask_base + t64 * Int64(4), one, zero)
+    if tidx < 8:
+        if tidx >= 2:
+            s_meta[tidx] = zero
+    cute.arch.sync_threads()
+    landing_set = s_meta[0]
+    tmask = s_meta[1]
+    ids_set_off = Int64(landing_set) * ids_set
+
+    my_src_bit = zero
+    if tidx == 0:
+        if ((tmask >> Int32(ME)) & one) != 0:
+            my_src_bit = one << Int32(ME)
+
+    if tidx < N_ID_TH:
+        src = tidx // Int32(IDSV)
+        iv = tidx % Int32(IDSV)
+        do_poll = _flag(src, Int32(ME), "ne")
+        id_addr = (
+            me_ws
+            + ids_off
+            + ids_set_off
+            + (t64 * Int64(W) + Int64(src)) * Int64(IDS_ROW_B)
+            + Int64(iv * 16)
+        )
+        i0, i1, i2, i3 = _poll_one(id_addr, do_poll, Int32(_IDS_SENTINEL))
+        if do_poll == 1:
+            if _any_ne4(i0, i1, i2, i3, invalid_id) == 1:
+                my_src_bit = my_src_bit | (one << src)
+            recv_row = Int64(src) * T64 + t64
+            r_id_row = rids_base + recv_row * Int64(TOPK * 4)
+            base_k = iv * Int32(4)
+            _st_s32p(r_id_row + Int64(base_k + 0) * 4, _flag(base_k + 0, Int32(TOPK), "lt"), i0)
+            _st_s32p(r_id_row + Int64(base_k + 1) * 4, _flag(base_k + 1, Int32(TOPK), "lt"), i1)
+            _st_s32p(r_id_row + Int64(base_k + 2) * 4, _flag(base_k + 2, Int32(TOPK), "lt"), i2)
+            _st_s32p(r_id_row + Int64(base_k + 3) * 4, _flag(base_k + 3, Int32(TOPK), "lt"), i3)
+        if cutlass.const_expr(INLINE_P1):
+            base_k = iv * Int32(4)
+            CPS: cutlass.Constexpr = 64 // W
+            p_row = src * Int32(CPS) + (t // (slots // Int32(CPS)))
+            loc_off = Int32(ME * EPR)
+            c0 = i0
+            c1 = i1
+            c2 = i2
+            c3 = i3
+            if do_poll == 0:
+                recv_me = Int64(ME) * T64 + t64
+                me_id_row = rids_base + recv_me * Int64(TOPK * 4)
+                c0 = _ld_s32p(
+                    me_id_row + Int64(base_k + 0) * 4,
+                    _flag(base_k + 0, Int32(TOPK), "lt"),
+                    Int32(-1),
+                )
+                c1 = _ld_s32p(
+                    me_id_row + Int64(base_k + 1) * 4,
+                    _flag(base_k + 1, Int32(TOPK), "lt"),
+                    Int32(-1),
+                )
+                c2 = _ld_s32p(
+                    me_id_row + Int64(base_k + 2) * 4,
+                    _flag(base_k + 2, Int32(TOPK), "lt"),
+                    Int32(-1),
+                )
+                c3 = _ld_s32p(
+                    me_id_row + Int64(base_k + 3) * 4,
+                    _flag(base_k + 3, Int32(TOPK), "lt"),
+                    Int32(-1),
+                )
+            for j_c, cv in ((0, c0), (1, c1), (2, c2), (3, c3)):
+                if base_k + Int32(j_c) < TOPK:
+                    le = cv - loc_off
+                    if le >= 0:
+                        if le < EPR:
+                            _ = _atom_add_g(part_base + Int64(p_row * Int32(EPR) + le) * 4, one)
+    else:
+        if cutlass.const_expr(PF_LINES > 0):
+            if pf_base != Int64(0):
+                _pf_th = Int32(128 - N_ID_TH)
+                _pf_tid = t * _pf_th + (tidx - Int32(N_ID_TH))
+                _pf_stride = slots * _pf_th
+                for _pfi in cutlass.range_constexpr(PF_LINES):
+                    _pf_off = Int64(_pf_tid + Int32(_pfi) * _pf_stride) * Int64(128)
+                    if _pf_off < Int64(pf_bytes):
+                        _prefetch_l2(pf_base + _pf_off)
+
+    warp_or = _redux_or(my_src_bit)
+    if (tidx & Int32(31)) == 0:
+        s_meta[4 + (tidx >> Int32(5))] = warp_or
+    cute.arch.sync_threads()
+    if tidx == 0:
+        recv_mask = s_meta[4] | s_meta[5] | s_meta[6] | s_meta[7]
+        _st_u64p(mask_base + t64 * Int64(8), one, recv_mask, zero)
+    _fence_acq_rel_sys()
+    if cutlass.const_expr(PDL):
+        cute.arch.griddepcontrol_launch_dependents()
+
+
+@cute.jit
+def _a2a_disp_push_zc_entry(
+    ws_base: Int64,
+    ws_stride: Int64,
+    ids_off: Int64,
+    ids_set: Int64,
+    zc_base: Int64,
+    zc_stride: Int64,
+    zc_set_off: Int64,
+    zc_pay_sz: Int64,
+    zc_sf_sz: Int64,
+    rs_base: Int64,
+    tgt_base: Int64,
+    tmask_base: Int64,
+    in0_base: Int64,
+    in1_base: Int64,
+    in2_base: Int64,
+    x_stride: Int32,
+    l_stride: Int32,
+    rids_base: Int64,
+    part_base: Int64,
+    lut_base: Int64,
+    slots: Int32,
+    local: Int32,
+    invalid_id: Int32,
+    stream: cuda.CUstream,
+    H: cutlass.Constexpr[int],
+    ME: cutlass.Constexpr[int],
+    W: cutlass.Constexpr[int],
+    E: cutlass.Constexpr[int],
+    TOPK: cutlass.Constexpr[int],
+    PDL: cutlass.Constexpr[bool],
+    INLINE_P1: cutlass.Constexpr[bool],
+    USE_LUT: cutlass.Constexpr[bool],
+) -> None:
+    _a2a_disp_push_zc_kernel(
+        ws_base,
+        ws_stride,
+        ids_off,
+        ids_set,
+        zc_base,
+        zc_stride,
+        zc_set_off,
+        zc_pay_sz,
+        zc_sf_sz,
+        rs_base,
+        tgt_base,
+        tmask_base,
+        in0_base,
+        in1_base,
+        in2_base,
+        x_stride,
+        l_stride,
+        rids_base,
+        part_base,
+        lut_base,
+        slots,
+        local,
+        invalid_id,
+        H,
+        ME,
+        W,
+        E,
+        TOPK,
+        PDL,
+        INLINE_P1,
+        USE_LUT,
+    ).launch(grid=(1, slots, 1), block=(128, 1, 1), stream=stream, use_pdl=PDL)
+
+
+@cute.jit
+def _a2a_disp_poll_zc_entry(
+    ws_base: Int64,
+    ws_stride: Int64,
+    ids_off: Int64,
+    ids_set: Int64,
+    rs_base: Int64,
+    mask_base: Int64,
+    tmask_base: Int64,
+    rids_base: Int64,
+    part_base: Int64,
+    pf_base: Int64,
+    pf_bytes: Int32,
+    slots: Int32,
+    invalid_id: Int32,
+    stream: cuda.CUstream,
+    H: cutlass.Constexpr[int],
+    ME: cutlass.Constexpr[int],
+    W: cutlass.Constexpr[int],
+    TOPK: cutlass.Constexpr[int],
+    PDL: cutlass.Constexpr[bool],
+    EPR: cutlass.Constexpr[int],
+    INLINE_P1: cutlass.Constexpr[bool],
+    PF_LINES: cutlass.Constexpr[int],
+) -> None:
+    _a2a_disp_poll_zc_kernel(
+        ws_base,
+        ws_stride,
+        ids_off,
+        ids_set,
+        rs_base,
+        mask_base,
+        tmask_base,
+        rids_base,
+        part_base,
+        pf_base,
+        pf_bytes,
+        slots,
+        invalid_id,
+        H,
+        ME,
+        W,
+        TOPK,
+        PDL,
+        EPR,
+        INLINE_P1,
+        PF_LINES,
+    ).launch(grid=(1, slots, 1), block=(128, 1, 1), stream=stream, use_pdl=PDL)
+
+
+def _compile_dpush_zc(key):
+    fn = _COMPILED_D2K.get(("push_zc", key))
+    if fn is not None:
+        return fn
+    rank, world, dev_idx, hidden, num_experts, topk, pdl, inline_p1, use_lut = key
+    cutlass.cuda.initialize_cuda_context(dev_idx)
+    i64 = Int64(1 << 20)
+    fn = cute.compile(
+        _a2a_disp_push_zc_entry,
+        *([i64] * 15),
+        Int32(hidden),
+        Int32(num_experts),
+        *([i64] * 3),
+        Int32(1),
+        Int32(1),
+        Int32(-1),
+        make_fake_stream(),
+        hidden,
+        rank,
+        world,
+        num_experts,
+        topk,
+        bool(pdl),
+        bool(inline_p1),
+        bool(use_lut),
+        options="--enable-tvm-ffi",
+    )
+    _COMPILED_D2K[("push_zc", key)] = fn
+    return fn
+
+
+def _compile_dpoll_zc(key):
+    fn = _COMPILED_D2K.get(("poll_zc", key))
+    if fn is not None:
+        return fn
+    rank, world, dev_idx, hidden, topk, pdl, epr, inline_p1, pf_lines = key
+    cutlass.cuda.initialize_cuda_context(dev_idx)
+    i64 = Int64(1 << 20)
+    fn = cute.compile(
+        _a2a_disp_poll_zc_entry,
+        *([i64] * 10),
+        Int32(0),
+        Int32(1),
+        Int32(-1),
+        make_fake_stream(),
+        hidden,
+        rank,
+        world,
+        topk,
+        bool(pdl),
+        int(epr),
+        bool(inline_p1),
+        int(pf_lines),
+        options="--enable-tvm-ffi",
+    )
+    _COMPILED_D2K[("poll_zc", key)] = fn
+    return fn
+
+
+def run_disp_2k_zc(
+    disp,
+    tmask_buf,
+    fused_route,
+    in0,
+    in1,
+    in2,
+    in3,
+    slots,
+    rids,
+    zc_par=0,
+    between_fn=None,
+    part_buf=None,
+    lut_buf=None,
+    pf_ptr=0,
+    pf_bytes=0,
+):
+    assert fused_route, "zero-copy dispatch requires fused_route=True"
+    dev_idx = torch.cuda.current_device()
+    stream = _raw_stream(dev_idx)
+    ws = disp.ws_base + disp.rank * disp.ws_stride
+    local = int(in1.shape[0])
+    x_st = int(in1.stride(0))
+    l_st = int(in0.stride(0))
+    inline_p1 = part_buf is not None
+    use_lut = lut_buf is not None
+    e_phys = disp.num_experts
+    epr = e_phys // disp.world
+    import os as _os_zc2
+
+    pf_lines = int(_os_zc2.environ.get("TRTLLM_QWEN4_EXP_DISP_PF_LINES", "14")) if pf_ptr else 0
+    par = int(zc_par) & 1
+    zc_set_off = par * disp.zc_set
+    fp = _compile_dpush_zc(
+        (
+            disp.rank,
+            disp.world,
+            dev_idx,
+            disp.hidden,
+            e_phys,
+            disp.topk,
+            disp.pdl,
+            inline_p1,
+            use_lut,
+        )
+    )
+    fq = _compile_dpoll_zc(
+        (disp.rank, disp.world, dev_idx, disp.hidden, disp.topk, disp.pdl, epr, inline_p1, pf_lines)
+    )
+    fp(
+        disp.ws_base,
+        disp.ws_stride,
+        disp.ids_off,
+        disp.ids_set,
+        disp.zc_base,
+        disp.zc_stride,
+        zc_set_off,
+        disp.zc_pay_sz,
+        disp.zc_sf_sz,
+        ws + disp.state_off,
+        ws + disp.tgt_off,
+        tmask_buf.data_ptr(),
+        in0.data_ptr(),
+        in1.data_ptr(),
+        in2.data_ptr(),
+        x_st,
+        l_st,
+        rids.data_ptr(),
+        0 if part_buf is None else part_buf.data_ptr(),
+        0 if lut_buf is None else lut_buf.data_ptr(),
+        int(slots),
+        local,
+        int(disp.invalid_id),
+        stream,
+    )
+    if between_fn is not None:
+        between_fn()
+    fq(
+        disp.ws_base,
+        disp.ws_stride,
+        disp.ids_off,
+        disp.ids_set,
+        ws + disp.state_off,
+        ws + disp.state_off + 128,
+        tmask_buf.data_ptr(),
+        rids.data_ptr(),
+        0 if part_buf is None else part_buf.data_ptr(),
+        int(pf_ptr),
+        int(pf_bytes),
+        int(slots),
+        int(disp.invalid_id),
+        stream,
+    )
+    g = disp.world * int(slots)
+    loc_u8 = disp.zc_ws[disp.rank]
+    zc_rxq = loc_u8[zc_set_off : zc_set_off + g * (disp.hidden // 2)].view(g, disp.hidden // 2)
+    zc_rxsf = loc_u8[
+        zc_set_off + disp.zc_pay_sz : zc_set_off + disp.zc_pay_sz + g * (disp.hidden // 16)
+    ].view(g, disp.hidden // 16)
+    zc_rwts = (
+        loc_u8[
+            zc_set_off + disp.zc_pay_sz + disp.zc_sf_sz : zc_set_off
+            + disp.zc_pay_sz
+            + disp.zc_sf_sz
+            + g * disp.topk * 2
+        ]
+        .view(torch.bfloat16)
+        .view(g, disp.topk)
+    )
+    return zc_rxq, zc_rxsf, rids, zc_rwts

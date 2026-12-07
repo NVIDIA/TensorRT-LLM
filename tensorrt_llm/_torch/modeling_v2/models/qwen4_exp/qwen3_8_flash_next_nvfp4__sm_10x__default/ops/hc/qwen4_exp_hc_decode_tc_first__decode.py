@@ -1541,7 +1541,15 @@ class Qwen4ExpHcDecodeTcFirst(OpWrapper):
             assert normed.shape[0] <= TILE64_MAX_ROWS, normed.shape
             return hc_decode_tc_first(normed, first, rank, hc_count, with_inject, *_TILE64, 64)
         assert tm == 128, tm
-        if os.environ.get("TRTLLM_QWEN4_EXP_HC1_384_TM64", "1") != "0" and normed.shape[0] >= 256:
+        _hc1_p = os.environ.get("TRTLLM_QWEN4_EXP_HC1_384_PLAN", "").strip()
+        if _hc1_p and normed.shape[0] > 256:
+            _pbn, _pks, _ptm = (int(v) for v in _hc1_p.split(":"))
+            return hc_decode_tc_first(normed, first, rank, hc_count, with_inject, _pbn, _pks, _ptm)
+        if (
+            os.environ.get("TRTLLM_QWEN4_EXP_HC1_384_TM64", "1") != "0" and normed.shape[0] > 256
+        ) or (
+            os.environ.get("TRTLLM_QWEN4_EXP_HC1_256_TM64", "0") != "0" and normed.shape[0] > 128
+        ):
             return hc_decode_tc_first(normed, first, rank, hc_count, with_inject, 64, 4, 64)
         return hc_decode_tc_first(
             normed, first, rank, hc_count, with_inject, *_tile(normed.shape[0])

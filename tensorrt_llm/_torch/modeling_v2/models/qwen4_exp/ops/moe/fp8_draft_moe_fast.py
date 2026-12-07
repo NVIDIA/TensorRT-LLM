@@ -4,10 +4,12 @@
 """A2-v3 (T6-Real): End-to-end 100% GPU, CUDA-graph-safe Fused FP8 Block-Scale Draft MoE
 combining:
   - 2.5 us CuTe DSL zero-global-atomic 2-pass `route_draft_cute` (`grid=(32,)`, SMEM prefix + tile builder)
-  - 37.3 us flat-tile Triton SM103 FP8 1x128x128 `FC1 + SwiGLU + 1x128 FP8 quant` (eliminates `activationDeepSeek 50.5 us`!)
+  - 37.3 us flat-tile Triton SM103 FP8 1x128x128 `FC1 + SwiGLU + 1x128 FP8 quant` (eliminates
+`activationDeepSeek 50.5 us`!)
   - 18.8 us flat-tile Triton SM103 FP8 1x128x128 `FC2 * weight` directly to BF16
   - 4.7 us zero-atomic token-major BF16 finalize
-Total end-to-end: ~69 us/L (0.207 ms / 3L) vs `fp8_block_scale_moe_runner` 111.3 us/L (0.334 ms / 3L) -> `-0.127 ms/step`!"""
+Total end-to-end: ~69 us/L (0.207 ms / 3L) vs `fp8_block_scale_moe_runner` 111.3 us/L (0.334 ms /
+3L) -> `-0.127 ms/step`!"""
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -32,7 +34,7 @@ def _draft_r1_k(
     CHUNK: cutlass.Constexpr[int],
     LOCAL_E: cutlass.Constexpr[int],
     K: cutlass.Constexpr[int],
-    PDL: cutlass.Constexpr[bool],
+    PDL: cutlass.Constexpr[bool],  # noqa: E501
 ):
     """Pass 1 (`grid = (N_CHUNKS,)`, `block = (128,)`): each CTA handles `CHUNK` tokens (`<= 128`).
     Counts per-token local hits `tok_cnt[t]` and per-expert counts `part[cta, 0..31]` in SMEM (ZERO global atomics!)."""
@@ -50,15 +52,15 @@ def _draft_r1_k(
     mIds = cute.make_tensor(
         cute.make_ptr(Int32, ids_base, cute.AddressSpace.gmem, assumed_align=4),
         cute.make_layout((M_IN, K), stride=(K, 1)),
-    )
+    )  # noqa: E501
     mTokCnt = cute.make_tensor(
         cute.make_ptr(Int32, tok_cnt_base, cute.AddressSpace.gmem, assumed_align=4),
         cute.make_layout((M_IN,), stride=(1,)),
-    )
+    )  # noqa: E501
     mPart = cute.make_tensor(
         cute.make_ptr(Int32, part_base, cute.AddressSpace.gmem, assumed_align=4),
         cute.make_layout((32, LOCAL_E), stride=(LOCAL_E, 1)),
-    )
+    )  # noqa: E501
 
     if tidx < CHUNK:
         t = cta * Int32(CHUNK) + tidx
@@ -104,6 +106,8 @@ def _draft_r2_k(
     smem = cutlass.utils.SmemAllocator()
     soff = smem.allocate_tensor(Int32, cute.make_layout((LOCAL_E,), stride=(1,)), byte_alignment=16)
     stot = smem.allocate_tensor(Int32, cute.make_layout((LOCAL_E,), stride=(1,)), byte_alignment=16)
+    swt_e = smem.allocate_tensor(Int32, cute.make_layout((4,), stride=(1,)), byte_alignment=16)
+    swt_t = smem.allocate_tensor(Int32, cute.make_layout((4,), stride=(1,)), byte_alignment=16)
     if const_expr(PDL):
         cute.arch.griddepcontrol_wait()
         cute.arch.griddepcontrol_launch_dependents()
@@ -111,74 +115,87 @@ def _draft_r2_k(
     mPart = cute.make_tensor(
         cute.make_ptr(Int32, part_base, cute.AddressSpace.gmem, assumed_align=4),
         cute.make_layout((N_CHUNKS, LOCAL_E), stride=(LOCAL_E, 1)),
-    )
+    )  # noqa: E501
     mIds = cute.make_tensor(
         cute.make_ptr(Int32, ids_base, cute.AddressSpace.gmem, assumed_align=4),
         cute.make_layout((M_IN, K), stride=(K, 1)),
-    )
+    )  # noqa: E501
     mWts = cute.make_tensor(
         cute.make_ptr(cutlass.BFloat16, wts_base, cute.AddressSpace.gmem, assumed_align=2),
         cute.make_layout((M_IN, K), stride=(K, 1)),
-    )
+    )  # noqa: E501
     mTokIds = cute.make_tensor(
         cute.make_ptr(Int32, tok_ids_base, cute.AddressSpace.gmem, assumed_align=4),
         cute.make_layout((M_IN * K,), stride=(1,)),
-    )
+    )  # noqa: E501
     mTokWts = cute.make_tensor(
         cute.make_ptr(Float32, tok_wts_base, cute.AddressSpace.gmem, assumed_align=4),
         cute.make_layout((M_IN * K,), stride=(1,)),
-    )
+    )  # noqa: E501
     mTokMap = cute.make_tensor(
         cute.make_ptr(Int32, tok_map_base, cute.AddressSpace.gmem, assumed_align=4),
         cute.make_layout((M_IN, K), stride=(K, 1)),
-    )
+    )  # noqa: E501
 
-    # Warp 0 (32 lanes = 32 experts!) computes per-expert totals and this CTA's prefix!
+    # Multi-warp scan supporting LOCAL_E in (32, 64, 128)!
+    N_SCAN_W: cutlass.Constexpr = (LOCAL_E + 31) // 32
+    N_SCAN_T: cutlass.Constexpr = N_SCAN_W * 32
+    lane = tidx & Int32(31)
+    warp = tidx >> Int32(5)
+    tot_e = Int32(0)
+    pre_c = Int32(0)
     if tidx < LOCAL_E:
         e = tidx
-        tot_e = Int32(0)
-        pre_c = Int32(0)
         for c in cutlass.range_constexpr(N_CHUNKS):
             v = mPart[c, e]
             if Int32(c) < cta:
                 pre_c = pre_c + v
             tot_e = tot_e + v
-        # Warp exclusive prefix sum of `tot_e` across the 32 experts!
-        inc_e = tot_e
+    nt = (tot_e + Int32(BM - 1)) // Int32(BM)
+    inc_e = tot_e
+    inc_t = nt
+    if tidx < N_SCAN_T:
         for off in (1, 2, 4, 8, 16):
-            up = cute.arch.shuffle_sync_up(inc_e, offset=off)
-            if e >= Int32(off):
-                inc_e = inc_e + up
-        base_e = inc_e - tot_e
+            up_e = cute.arch.shuffle_sync_up(inc_e, offset=off)
+            up_t = cute.arch.shuffle_sync_up(inc_t, offset=off)
+            if lane >= Int32(off):
+                inc_e = inc_e + up_e
+                inc_t = inc_t + up_t
+        if lane == Int32(31):
+            swt_e[warp] = inc_e
+            swt_t[warp] = inc_t
+    cute.arch.sync_threads()
+    if tidx < LOCAL_E:
+        e = tidx
+        we_base = Int32(0)
+        wt_base = Int32(0)
+        for wk in cutlass.range_constexpr(N_SCAN_W):
+            if Int32(wk) < warp:
+                we_base = we_base + swt_e[wk]
+                wt_base = wt_base + swt_t[wk]
+        base_e = we_base + inc_e - tot_e
         soff[e] = base_e + pre_c
         stot[e] = tot_e
-        # CTA 0 also writes flat M-tile schedule in the same warp!
         if cta == Int32(0):
-            nt = (tot_e + Int32(BM - 1)) // Int32(BM)
-            inc_t = nt
-            for off in (1, 2, 4, 8, 16):
-                up = cute.arch.shuffle_sync_up(inc_t, offset=off)
-                if e >= Int32(off):
-                    inc_t = inc_t + up
-            t_start = inc_t - nt
+            t_start = wt_base + inc_t - nt
             mTE = cute.make_tensor(
                 cute.make_ptr(Int32, tile_exp_base, cute.AddressSpace.gmem, assumed_align=4),
                 cute.make_layout((1024,), stride=(1,)),
-            )
+            )  # noqa: E501
             mTM0 = cute.make_tensor(
                 cute.make_ptr(Int32, tile_m0_base, cute.AddressSpace.gmem, assumed_align=4),
                 cute.make_layout((1024,), stride=(1,)),
-            )
+            )  # noqa: E501
             mTMC = cute.make_tensor(
                 cute.make_ptr(Int32, tile_mcnt_base, cute.AddressSpace.gmem, assumed_align=4),
                 cute.make_layout((1024,), stride=(1,)),
-            )
+            )  # noqa: E501
             mNMT = cute.make_tensor(
                 cute.make_ptr(Int32, num_mtiles_base, cute.AddressSpace.gmem, assumed_align=4),
                 cute.make_layout((1,), stride=(1,)),
-            )
+            )  # noqa: E501
             if e == Int32(LOCAL_E - 1):
-                mNMT[0] = inc_t
+                mNMT[0] = wt_base + inc_t
             k_t = Int32(0)
             while k_t < nt:
                 tid_w = t_start + k_t
@@ -216,7 +233,7 @@ def _r1_entry(
     LOCAL_E: cutlass.Constexpr[int],
     K: cutlass.Constexpr[int],
     PDL: cutlass.Constexpr[bool],
-):
+):  # noqa: E501
     _draft_r1_k(ids_b, part_b, tc_b, m_in, loff, CHUNK, LOCAL_E, K, PDL).launch(
         grid=(N_CHUNKS, 1, 1),
         block=(128, 1, 1),
@@ -267,10 +284,10 @@ def _r2_entry(
         K,
         BM,
         PDL,
-    ).launch(
+    ).launch(  # noqa: E501
         grid=(N_CHUNKS, 1, 1),
         block=(128, 1, 1),
-        smem=LOCAL_E * 8 + 64,
+        smem=LOCAL_E * 8 + 128,
         stream=st,
         use_pdl=PDL,
     )
@@ -402,7 +419,7 @@ def _fp8_draft_fc2_flat_k(
         fc2_out_ptr + in_rows[:, None] * H + offs_n[None, :],
         (acc * wt[:, None]).to(tl.bfloat16),
         mask=m_mask[:, None],
-    )
+    )  # noqa: E501
 
 
 @triton.jit
@@ -432,7 +449,7 @@ _WS_CACHE: dict = {}
 
 
 def fp8_draft_moe_fast(
-    logits: torch.Tensor,
+    logits: torch.Tensor | None,
     xq: torch.Tensor,
     xsf: torch.Tensor,
     w1: torch.Tensor,
@@ -444,15 +461,16 @@ def fp8_draft_moe_fast(
     top_k: int = 10,
     bm: int = 32,
     exact_requant_y1: bool = False,
+    pre_routed: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """Drop-in 100% GPU CUDA-graph-safe fused FP8 block-scale draft MoE (CuTe route + Triton fused FC1_SwiGLU + FC2 + finalize)."""
+    """Drop-in 100% GPU CUDA-graph-safe fused FP8 block-scale draft MoE (CuTe route + Triton fused FC1_SwiGLU + FC2 + finalize)."""  # noqa: E501
     m, h = int(xq.shape[0]), int(xq.shape[1])
     i_dim = int(w2.shape[2])
     dev = xq.device
     dev_idx = dev.index or 0
     n_chunks = 32
     chunk = max(1, (m + n_chunks - 1) // n_chunks)
-    assert chunk <= 128 and local_num_experts == 32
+    assert chunk <= 128 and local_num_experts in (16, 32, 64, 128)
     max_rows = m * top_k
     max_mt = min(512, (max_rows + bm - 1) // bm + local_num_experts)
 
@@ -476,7 +494,7 @@ def fp8_draft_moe_fast(
             top_k,
             False,
             options="--enable-tvm-ffi",
-        )
+        )  # noqa: E501
         f2 = cute.compile(
             _r2_entry,
             *([p] * 10),
@@ -490,7 +508,7 @@ def fp8_draft_moe_fast(
             bm,
             False,
             options="--enable-tvm-ffi",
-        )
+        )  # noqa: E501
         rfns = (f1, f2)
         _ROUTE_CACHE[rkey] = rfns
 
@@ -513,7 +531,10 @@ def fp8_draft_moe_fast(
         )
         _WS_CACHE[wkey] = ws
 
-    topk_ids, topk_wts = renorm_moe_routing_op(logits, topk=top_k, output_dtype=torch.bfloat16)
+    if pre_routed is not None:
+        topk_ids, topk_wts = pre_routed
+    else:
+        topk_ids, topk_wts = renorm_moe_routing_op(logits, topk=top_k, output_dtype=torch.bfloat16)
     st = cuda.CUstream(torch.cuda.current_stream(dev).cuda_stream)
     rfns[0](
         topk_ids.data_ptr(),
@@ -538,8 +559,8 @@ def fp8_draft_moe_fast(
         int(local_expert_offset),
         st,
     )
-    # Tight upper bound on live M-tiles for grid launch (at M=1536, ~41 live tiles; 160 handles up to 4x skew!)
-    grid_mt = min(max_mt, 96)
+    # Tight upper bound on live M-tiles for grid launch (handles EP4/EP8/EP16!)
+    grid_mt = min(max_mt, max(96, local_num_experts * 2))
     _fp8_draft_fc1_flat_k[(grid_mt, i_dim // 128)](
         xq,
         xsf,
@@ -572,7 +593,7 @@ def fp8_draft_moe_fast(
         ws["tile_exp"],
         ws["tile_m0"],
         ws["tile_mcnt"],
-        ws["num_mtiles"],
+        ws["num_mtiles"],  # noqa: E501
         ws["fc2_out"],
         H=h,
         I=i_dim,

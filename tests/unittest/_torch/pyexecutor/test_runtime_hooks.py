@@ -1038,6 +1038,8 @@ def test_integer_hook_policy_is_decided_only_from_known_values(expression, expec
 
 @pytest.mark.cpu_only
 def test_cold_page_codec_receives_unstripped_kv_cache_config(monkeypatch):
+    from types import SimpleNamespace
+
     from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
     from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 

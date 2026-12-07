@@ -43,7 +43,8 @@ is a one-thread kernel on the same stream behind the fold, which the next dispat
 Grid `(C, T)` of `hidden / 8` threads (a thread a 16-byte vector of the row), the `C` CTAs of a slot
 one cluster: peer ordinal `j` (rank `(rank + j) % W`) is pushed by CTA `(j - 1) % C`; with `inject`
 every CTA of the slot polls the same rows and forms the row, and holds `C_hc / C` streams, and CTA 0
-re-arms them after a cluster barrier; without it CTA 0 alone receives and re-arms. Every CTA pushes before it polls, so the whole grid must be resident at once on
+re-arms them after a cluster barrier; without it CTA 0 alone receives and re-arms. Every CTA pushes
+before it polls, so the whole grid must be resident at once on
 every rank (`resident`); it is compiled for `CTAS_PER_SM` CTAs an SM.
 
 Collective: every rank of the group launches a combine (this one or the stock one) of the same
@@ -1768,8 +1769,8 @@ class A2aFold:
     ):
         import os as _os2k
 
-        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and slots > 152:
-            _cp = int(_os2k.environ.get("TRTLLM_QWEN4_EXP_FOLD2K_CPUSH", "15"))
+        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and slots >= 64:
+            _cp = int(_os2k.environ.get("TRTLLM_QWEN4_EXP_FOLD2K_CPUSH", str(self.world - 1)))
             return run_2k(
                 self,
                 slots,
@@ -1973,9 +1974,9 @@ def build(comm, rank: int, world: int, hidden: int, topk: int, hc_count: int, pd
     )
 
 
-import os as _os_2k
+import os as _os_2k  # noqa: E402
 
-from cutlass._mlir.dialects import llvm as llvm
+from cutlass._mlir.dialects import llvm as llvm  # noqa: E402
 
 # ==============================================================================================
 # 2-KERNEL PDL-OVERLAPPED COMBINE+FINALIZE+INJECT (100% DEADLOCK-FREE AT ANY SLOTS = 384..4096!)
@@ -2023,7 +2024,7 @@ def _a2a_fold_push_kernel(
     s_cw = cutlass.Array(cutlass.Float32, MP * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
 
     # Proven `fold_push_v1` (1024749: 16.822 ms, fold_poll=0.882 ms, 51.55 us/L!):
-    # Only tidx == 0 reads mask_base (avoids 320x L1 broadcast traffic across 5,760 CTAs!), then early-exits empty peers!
+    # Only tidx == 0 reads mask_base (avoids 320x L1 broadcast traffic across 5,760 CTAs!), then early-exits empty peers!  # noqa: E501
     if tidx == 0:
         lo, hi = _ld_mask(mask_base + t64 * 8, one)
         s_m[0] = lo

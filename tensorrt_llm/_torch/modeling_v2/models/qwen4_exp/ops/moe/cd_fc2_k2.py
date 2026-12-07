@@ -988,7 +988,9 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
         else:
             self.cta_sync_barrier.arrive_and_wait()
 
-        griddepcontrol_wait()
+        # Pre-wait B/SFB TMA overlap: sched_warp reads pre-computed tile metadata and
+        # tma_warp fires first B/SFB weight loads before griddepcontrol_wait() guards A/SFA.
+        griddepcontrol_launch_dependents()
 
         #
         # Specialized Schedule warp
@@ -1123,6 +1125,7 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
             tile_info_pipeline.consumer_release(tile_info_consumer_state)
             tile_info_consumer_state.advance()
 
+            pdl_waited = cutlass.Boolean(0)
             while is_valid_tile:
                 mma_tile_coord_mnl = (
                     tile_info[0] // cute.size(tiled_mma.thr_id.shape),
@@ -1170,7 +1173,24 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                     # Conditionally wait for AB buffer empty
                     ab_pipeline.producer_acquire(ab_producer_state, peek_ab_empty_status)
 
-                    # TMA load A/B
+                    # TMA load B/SFB weights FIRST (independent of FC1 output), then wait for FC1 before A/SFA!
+                    cute.copy(
+                        tma_atom_b,
+                        tBgB_k,
+                        tBsB_pipe,
+                        tma_bar_ptr=tma_bar,
+                        mcast_mask=b_full_mcast_mask,
+                    )
+                    cute.copy(
+                        tma_atom_sfb,
+                        tBgSFB_k,
+                        tBsSFB_pipe,
+                        tma_bar_ptr=tma_bar,
+                        mcast_mask=sfb_full_mcast_mask,
+                    )
+                    if not pdl_waited:
+                        griddepcontrol_wait()
+                        pdl_waited = cutlass.Boolean(1)
                     cute.copy(
                         tma_atom_a,
                         tAgA_k,
@@ -1179,26 +1199,11 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                         mcast_mask=a_full_mcast_mask,
                     )
                     cute.copy(
-                        tma_atom_b,
-                        tBgB_k,
-                        tBsB_pipe,
-                        tma_bar_ptr=tma_bar,
-                        mcast_mask=b_full_mcast_mask,
-                    )
-
-                    cute.copy(
                         tma_atom_sfa,
                         tAgSFA_k,
                         tAsSFA_pipe,
                         tma_bar_ptr=tma_bar,
                         mcast_mask=sfa_full_mcast_mask,
-                    )
-                    cute.copy(
-                        tma_atom_sfb,
-                        tBgSFB_k,
-                        tBsSFB_pipe,
-                        tma_bar_ptr=tma_bar,
-                        mcast_mask=sfb_full_mcast_mask,
                     )
 
                     # Peek (try_wait) AB buffer empty for k_tile = prefetch_k_tile_cnt + k_tile + 1
@@ -1715,8 +1720,6 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
             # Wait for C store complete
             #
             c_pipeline.producer_tail()
-
-        griddepcontrol_launch_dependents()
 
     def epilog_tmem_copy_and_partition(
         self,

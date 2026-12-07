@@ -528,8 +528,13 @@ class GroupShardedVerify:
         from tensorrt_llm._utils import mpi_disabled
 
         spans_nodes = group_size > mapping.gpus_per_node
+        _allowed_gs = (
+            (2, 4, 8, 16)
+            if os.environ.get("TRTLLM_QWEN4_EXP_DP_HEAD_SHARD_16", "0") != "0"
+            else (2, 4, 8)
+        )
         if (
-            group_size not in (2, 4, 8)
+            group_size not in _allowed_gs
             or (mpi_disabled() and group_size != mapping.tp_size)
             or mapping.tp_size % group_size
             or (
@@ -617,7 +622,7 @@ class GroupShardedVerify:
         g = self.group_size
         total = g * count
         params = self.params[:total]
-        if os.environ.get("TRTLLM_QWEN4_EXP_GSS_1CTA", "1") != "0" and total >= 256:
+        if os.environ.get("TRTLLM_QWEN4_EXP_GSS_1CTA", "1") != "0" and total >= 512:
             _slice_stats_1cta_kernel[(total,)](
                 slice_logits,
                 slice_logits.stride(0),

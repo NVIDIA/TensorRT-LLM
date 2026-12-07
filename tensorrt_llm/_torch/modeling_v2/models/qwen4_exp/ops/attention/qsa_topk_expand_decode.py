@@ -497,6 +497,7 @@ class _TopkExpandWideKernel:
         window_cache=True,
         lane_bound=False,
         packed_quads=False,
+        top4_bound=False,
     ):
         self.width, self.key_stride, self.k, self.cr, self.token_topk, self.pdl = (
             width,
@@ -521,6 +522,7 @@ class _TopkExpandWideKernel:
         self.prefilter = bool(prefilter) and self.per_warp <= 32
         # The bound from all lanes needs a lane maximum for each of the k keys it ranks.
         self.lane_bound = bool(lane_bound)
+        self.top4_bound = bool(top4_bound) and self.lane_bound
         assert not self.lane_bound or (self.prefilter and threads >= block_topk), (
             threads,
             block_topk,
@@ -1080,13 +1082,22 @@ class _TopkExpandWideKernel:
         # the lower lane, so exactly one lane holds each rank), then their minimum.
         keys = cute.make_rmem_tensor(cute.make_layout((KPT,), stride=(1,)), cutlass.Int32)
         tmax = cutlass.Int32(-1)
+        pos_cnt = cutlass.Int32(0)
         for s in cutlass.range(nslabs):
             self._slab(keys, gK, sK, row, s, tidx, n, cutlass.Int32(0), ld_keys)
             for c in cutlass.range_constexpr(KPT):
-                tmax = cutlass.max(tmax, keys[c])
+                v = keys[c]
+                tmax = cutlass.max(tmax, v)
+                if const_expr(self.top4_bound):
+                    if v > 0:
+                        pos_cnt = pos_cnt + 1
         kmax = cute.arch.warp_reduction_max(tmax)
         if lane == 0:
             wa[warp] = kmax
+        if const_expr(self.top4_bound):
+            wpos = cute.arch.warp_reduction_sum(pos_cnt)
+            if lane == 0:
+                wc[warp] = wpos
         if const_expr(self.prefilter and not self.lane_bound):
             ahead = cutlass.Int32(0)
             for i in cutlass.range_constexpr(32):
@@ -1100,147 +1111,228 @@ class _TopkExpandWideKernel:
         if lane < nw:
             gmax = wa[lane]
         gmax = cute.arch.warp_reduction_max(gmax)
+        total_pos = cutlass.Int32(k)
+        if const_expr(self.top4_bound):
+            tp_lane = cutlass.Int32(0)
+            if lane < nw:
+                tp_lane = wc[lane]
+            total_pos = cute.arch.warp_reduction_sum(tp_lane)
         # Keys below `lo` are no candidates; all are when the window holds at most k.
         lo = cutlass.Int32(0)
-        if const_expr(self.lane_bound):
-            # The bound from ALL lanes. Every lane's largest key is a distinct key of the
-            # window, and a window of more than one slab gives every lane a key, so the radix
-            # bin of the k-th largest of the `nt >= k` lane maxima starts at a value (`lo`, the
-            # bin's prefix) that at least k keys reach: the k-th largest key, every key tied
-            # with it and everything above are at or above `lo`. A window of at most one slab
-            # keeps `lo` 0: its keys all fit the list.
-            k2 = cute.make_rmem_tensor(cute.make_layout((KPT,), stride=(1,)), cutlass.Int32)
-            k2.fill(-1)
-            k2[0] = tmax
-            hb2 = cutlass.Int32(-1)
-            if gmax > 0:
-                hb2 = 31 - cutlass.Int32(cute.arch.clz(gmax))
-            low2 = (cutlass.Int64(1) << cutlass.Int64(hb2 + 1)) - 1
-            mask2 = cutlass.Int32(cutlass.Int64(_I32_MAX) & (cutlass.Int64(-1) ^ low2))
-            if tidx == 0:
-                state[0] = cutlass.Int32(0)  # the bound's prefix
-                state[1] = mask2  # its mask
-                state[2] = cutlass.Int32(k)  # the k-th largest lane maximum
-                state[3] = cutlass.Int32(nt)
-                state[4] = cutlass.Int32(1)  # narrowing done
-                state[6] = cutlass.max(hb2 - 10, 0)
+        fast_done = cutlass.Int32(0)
+        if const_expr(self.top4_bound):
+            if n > k and total_pos < k:
+                # Zero-radix exact fast path: take every positive key (> 0) and the last
+                # `k - total_pos` zero keys (highest indices win ties), in block order!
+                skip_z = n - k
+                carry_p = cutlass.Int32(0)
+                carry_z = cutlass.Int32(0)
+                for s in cutlass.range(nslabs):
+                    self._slab(keys, gK, sK, row, s, tidx, n, cutlass.Int32(0), ld_keys)
+                    e0 = (s * nt + tidx) * KPT
+                    cp = cutlass.Int32(0)
+                    cz = cutlass.Int32(0)
+                    for c in cutlass.range_constexpr(KPT):
+                        if keys[c] > 0:
+                            cp = cp + 1
+                        elif keys[c] == 0:
+                            cz = cz + 1
+                    packed = cp + (cz << 16)
+                    incl = packed
+                    for off in (1, 2, 4, 8, 16):
+                        up = cute.arch.shuffle_sync_up(incl, offset=off)
+                        if lane >= off:
+                            incl = incl + up
+                    half = (s & 1) * 32
+                    if lane == 31:
+                        wsc[half + warp] = incl
+                    cute.arch.sync_threads()
+                    above = cutlass.Int32(0)
+                    if lane < warp:
+                        above = wsc[half + lane]
+                    ab_sum = cute.arch.warp_reduction_sum(above)
+                    before = ab_sum + incl - packed
+                    slab_tot = cutlass.Int32(0)
+                    if lane < nw:
+                        slab_tot = wsc[half + lane]
+                    slab_tot = cute.arch.warp_reduction_sum(slab_tot)
+                    pb = carry_p + (before & 0xFFFF)
+                    zb = carry_z + (before >> 16)
+                    for c in cutlass.range_constexpr(KPT):
+                        e = e0 + c
+                        if keys[c] > 0:
+                            out_p = pb + cutlass.max(zb - skip_z, 0)
+                            mTopk[row, out_p] = e
+                            if const_expr(self.packed_quads):
+                                cnt_q = cutlass.min(cutlass.max(seqlen - e * 4, 0), 4)
+                                mSel[row, out_p] = (e << 4) | ((cutlass.Int32(1) << cnt_q) - 1)
+                            else:
+                                for j in cutlass.range_constexpr(self.cr):
+                                    tok = e * self.cr + j
+                                    mSel[row, out_p * self.cr + j] = cutlass.Int32(
+                                        cutlass.select_(tok < seqlen, tok, -1)
+                                    )
+                            pb = pb + 1
+                        elif keys[c] == 0:
+                            if zb >= skip_z:
+                                out_p = pb + (zb - skip_z)
+                                mTopk[row, out_p] = e
+                                if const_expr(self.packed_quads):
+                                    cnt_q = cutlass.min(cutlass.max(seqlen - e * 4, 0), 4)
+                                    mSel[row, out_p] = (e << 4) | ((cutlass.Int32(1) << cnt_q) - 1)
+                                else:
+                                    for j in cutlass.range_constexpr(self.cr):
+                                        tok = e * self.cr + j
+                                        mSel[row, out_p * self.cr + j] = cutlass.Int32(
+                                            cutlass.select_(tok < seqlen, tok, -1)
+                                        )
+                            zb = zb + 1
+                    carry_p = carry_p + (slab_tot & 0xFFFF)
+                    carry_z = carry_z + (slab_tot >> 16)
+                fast_done = cutlass.Int32(1)
+        if fast_done == 0:
+            if const_expr(self.lane_bound):
+                # The bound from ALL lanes. Every lane's largest key is a distinct key of the
+                # window, and a window of more than one slab gives every lane a key, so the radix
+                # bin of the k-th largest of the `nt >= k` lane maxima starts at a value (`lo`, the
+                # bin's prefix) that at least k keys reach: the k-th largest key, every key tied
+                # with it and everything above are at or above `lo`. A window of at most one slab
+                # keeps `lo` 0: its keys all fit the list.
+                k2 = cute.make_rmem_tensor(cute.make_layout((KPT,), stride=(1,)), cutlass.Int32)
+                k2.fill(-1)
+                k2[0] = tmax
+                hb2 = cutlass.Int32(-1)
+                if gmax > 0:
+                    hb2 = 31 - cutlass.Int32(cute.arch.clz(gmax))
+                low2 = (cutlass.Int64(1) << cutlass.Int64(hb2 + 1)) - 1
+                mask2 = cutlass.Int32(cutlass.Int64(_I32_MAX) & (cutlass.Int64(-1) ^ low2))
+                if tidx == 0:
+                    state[0] = cutlass.Int32(0)  # the bound's prefix
+                    state[1] = mask2  # its mask
+                    state[2] = cutlass.Int32(k)  # the k-th largest lane maximum
+                    state[3] = cutlass.Int32(nt)
+                    state[4] = cutlass.Int32(1)  # narrowing done
+                    state[6] = cutlass.max(hb2 - 10, 0)
+                    if n > slab:
+                        if hb2 >= 0:
+                            state[4] = cutlass.Int32(0)
+                cute.arch.sync_threads()
+                self._bound_passes(k2, tidx, warp, lane, hist, wb, state)
                 if n > slab:
-                    if hb2 >= 0:
+                    lo = state[0]
+                    if const_expr(self.top4_bound):
+                        if total_pos >= k:
+                            lo = cutlass.max(lo, cutlass.Int32(1))
+            if const_expr(self.prefilter and not self.lane_bound):
+                if n > k:
+                    bound = cutlass.Int32(_I32_MAX)
+                    if lane < nw:
+                        bound = wc[lane]
+                    bound = cute.arch.warp_reduction(bound, lambda x, y: cutlass.min(x, y))
+                    lo = cutlass.max(bound, cutlass.Int32(0))
+
+            # 3. The candidates, compacted in block order: a scan of each slab's counts (warp
+            # totals alternating between two halves of `wsc`, one barrier a slab), carried
+            # from slab to slab. `m` counts them all, kept or not.
+            cflat_key = cute.make_tensor(ckey.iterator, cute.make_layout((KPT * nt,), stride=(1,)))
+            cflat_idx = cute.make_tensor(cidx.iterator, cute.make_layout((KPT * nt,), stride=(1,)))
+            carry = cutlass.Int32(0)
+            for s in cutlass.range(nslabs):
+                self._slab(keys, gK, sK, row, s, tidx, n, lo, ld_keys)
+                e0 = (s * nt + tidx) * KPT
+                cnt = cutlass.Int32(0)
+                for c in cutlass.range_constexpr(KPT):
+                    if keys[c] >= 0:
+                        cnt = cnt + 1
+                incl = cnt
+                for off in (1, 2, 4, 8, 16):
+                    up = cute.arch.shuffle_sync_up(incl, offset=off)
+                    if lane >= off:
+                        incl = incl + up
+                half = (s & 1) * 32
+                if lane == 31:
+                    wsc[half + warp] = incl
+                cute.arch.sync_threads()
+                above = cutlass.Int32(0)
+                if lane < warp:
+                    above = wsc[half + lane]
+                pos = carry + cute.arch.warp_reduction_sum(above) + incl - cnt
+                slab_total = cutlass.Int32(0)
+                if lane < nw:
+                    slab_total = wsc[half + lane]
+                slab_total = cute.arch.warp_reduction_sum(slab_total)
+                for c in cutlass.range_constexpr(KPT):
+                    if keys[c] >= 0:
+                        if pos < KPT * nt:
+                            cflat_key[pos] = keys[c]
+                            cflat_idx[pos] = e0 + c
+                        pos = pos + 1
+                carry = carry + slab_total
+            m = carry
+            cute.arch.sync_threads()
+
+            # 4. The narrow kernel's selection over the list, or over the window when the list
+            # cannot hold every candidate.
+            diff = gmax ^ lo
+            hb = cutlass.Int32(-1)
+            if diff != 0:
+                hb = 31 - cutlass.Int32(cute.arch.clz(diff))
+            low = (cutlass.Int64(1) << cutlass.Int64(hb + 1)) - 1
+            mask0 = cutlass.Int32(cutlass.Int64(_I32_MAX) & (cutlass.Int64(-1) ^ low))
+            if tidx == 0:
+                state[0] = gmax & mask0  # threshold prefix
+                state[1] = mask0  # its mask
+                state[2] = cutlass.Int32(k)  # still needed at the threshold
+                state[3] = m  # keys in the threshold's bin
+                state[4] = cutlass.Int32(1)  # narrowing done
+                state[6] = cutlass.max(hb - 10, 0)  # the next pass's shift
+                if m > k:
+                    if hb >= 0:
                         state[4] = cutlass.Int32(0)
             cute.arch.sync_threads()
-            self._bound_passes(k2, tidx, warp, lane, hist, wb, state)
-            if n > slab:
-                lo = state[0]
-        if const_expr(self.prefilter and not self.lane_bound):
-            if n > k:
-                bound = cutlass.Int32(_I32_MAX)
-                if lane < nw:
-                    bound = wc[lane]
-                bound = cute.arch.warp_reduction(bound, lambda x, y: cutlass.min(x, y))
-                lo = cutlass.max(bound, cutlass.Int32(0))
-
-        # 3. The candidates, compacted in block order: a scan of each slab's counts (warp
-        # totals alternating between two halves of `wsc`, one barrier a slab), carried
-        # from slab to slab. `m` counts them all, kept or not.
-        cflat_key = cute.make_tensor(ckey.iterator, cute.make_layout((KPT * nt,), stride=(1,)))
-        cflat_idx = cute.make_tensor(cidx.iterator, cute.make_layout((KPT * nt,), stride=(1,)))
-        carry = cutlass.Int32(0)
-        for s in cutlass.range(nslabs):
-            self._slab(keys, gK, sK, row, s, tidx, n, lo, ld_keys)
-            e0 = (s * nt + tidx) * KPT
-            cnt = cutlass.Int32(0)
-            for c in cutlass.range_constexpr(KPT):
-                if keys[c] >= 0:
-                    cnt = cnt + 1
-            incl = cnt
-            for off in (1, 2, 4, 8, 16):
-                up = cute.arch.shuffle_sync_up(incl, offset=off)
-                if lane >= off:
-                    incl = incl + up
-            half = (s & 1) * 32
-            if lane == 31:
-                wsc[half + warp] = incl
-            cute.arch.sync_threads()
-            above = cutlass.Int32(0)
-            if lane < warp:
-                above = wsc[half + lane]
-            pos = carry + cute.arch.warp_reduction_sum(above) + incl - cnt
-            slab_total = cutlass.Int32(0)
-            if lane < nw:
-                slab_total = wsc[half + lane]
-            slab_total = cute.arch.warp_reduction_sum(slab_total)
-            for c in cutlass.range_constexpr(KPT):
-                if keys[c] >= 0:
-                    if pos < KPT * nt:
-                        cflat_key[pos] = keys[c]
-                        cflat_idx[pos] = e0 + c
-                    pos = pos + 1
-            carry = carry + slab_total
-        m = carry
-        cute.arch.sync_threads()
-
-        # 4. The narrow kernel's selection over the list, or over the window when the list
-        # cannot hold every candidate.
-        diff = gmax ^ lo
-        hb = cutlass.Int32(-1)
-        if diff != 0:
-            hb = 31 - cutlass.Int32(cute.arch.clz(diff))
-        low = (cutlass.Int64(1) << cutlass.Int64(hb + 1)) - 1
-        mask0 = cutlass.Int32(cutlass.Int64(_I32_MAX) & (cutlass.Int64(-1) ^ low))
-        if tidx == 0:
-            state[0] = gmax & mask0  # threshold prefix
-            state[1] = mask0  # its mask
-            state[2] = cutlass.Int32(k)  # still needed at the threshold
-            state[3] = m  # keys in the threshold's bin
-            state[4] = cutlass.Int32(1)  # narrowing done
-            state[6] = cutlass.max(hb - 10, 0)  # the next pass's shift
-            if m > k:
-                if hb >= 0:
-                    state[4] = cutlass.Int32(0)
-        cute.arch.sync_threads()
-        if m <= KPT * nt:
-            self._select_listed(
-                ckey,
-                cidx,
-                keys,
-                row,
-                tidx,
-                warp,
-                lane,
-                m,
-                seqlen,
-                hist,
-                cand_key,
-                cand_idx,
-                wb,
-                state,
-                mTopk,
-                mSel,
-            )
-        else:
-            self._select_window(
-                keys,
-                gK,
-                sK,
-                row,
-                tidx,
-                warp,
-                lane,
-                n,
-                nslabs,
-                lo,
-                m,
-                seqlen,
-                hist,
-                cand_key,
-                cand_idx,
-                wa,
-                wsc,
-                state,
-                mTopk,
-                mSel,
-                ld_keys,
-            )
+            if m <= KPT * nt:
+                self._select_listed(
+                    ckey,
+                    cidx,
+                    keys,
+                    row,
+                    tidx,
+                    warp,
+                    lane,
+                    m,
+                    seqlen,
+                    hist,
+                    cand_key,
+                    cand_idx,
+                    wb,
+                    state,
+                    mTopk,
+                    mSel,
+                )
+            else:
+                self._select_window(
+                    keys,
+                    gK,
+                    sK,
+                    row,
+                    tidx,
+                    warp,
+                    lane,
+                    n,
+                    nslabs,
+                    lo,
+                    m,
+                    seqlen,
+                    hist,
+                    cand_key,
+                    cand_idx,
+                    wa,
+                    wsc,
+                    state,
+                    mTopk,
+                    mSel,
+                    ld_keys,
+                )
 
         # 5. Padding of the block list; the causal tail after the selected tokens, then -1.
         total = n
@@ -1308,9 +1400,10 @@ def _wide_config(
     takes the shortest windows: one CTA an SM up to two waves, two past them. A `context` call
     (`takes_context`) runs `CONTEXT_CTAS` CTAs of `CONTEXT_THREADS` an SM without the window
     cache, the bound from all lanes. The same selection every way."""
+    _w768_min = 305 if os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_256_CACHE", "0") != "0" else 192
     if (
         os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_768", "1") != "0"
-        and rows > CONTEXT_MIN_ROWS
+        and rows >= _w768_min
         and 768 >= block_topk
     ):
         return (768, 2, True, ordered, True)
@@ -1373,12 +1466,13 @@ def launch(
     _w768 = (
         os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_768", "1") != "0"
         and width > MAX_WIDTH
-        and rows > CONTEXT_MIN_ROWS
+        and rows >= 192
         and 768 >= block_topk
     )
     context = False if _w768 else (bool(context) and takes_context(scores, block_topk))
     if context:
         row_order = None
+    t4b = os.environ.get("TRTLLM_QWEN4_EXP_TOPK_TOP4_BOUND", "0") != "0"
     key = (
         width,
         scores.stride(0),
@@ -1389,6 +1483,7 @@ def launch(
         sequence_lengths.dtype,
         pdl,
         pq,
+        t4b,
         None
         if width <= MAX_WIDTH
         else _wide_config(rows, scores.device, row_order is not None, context, block_topk),
@@ -1425,6 +1520,7 @@ def launch(
                 window_cache=not ctx,
                 lane_bound=ctx,
                 packed_quads=pq,
+                top4_bound=t4b,
             )
         fn = _COMPILED[key] = cute.compile(
             kernel,

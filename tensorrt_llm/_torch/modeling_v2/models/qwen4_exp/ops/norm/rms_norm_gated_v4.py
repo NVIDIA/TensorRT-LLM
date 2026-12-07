@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU2: Ultra-fast CuTe warp-per-head `rms_norm_gated_v4` (ZERO smem, ZERO sync_threads, warp-shuffle only!)
+"""CuTe warp-per-head `rms_norm_gated_v4` (ZERO smem, ZERO sync_threads, warp-shuffle only!)
 replacing `_rms_norm_gated_fwd_multirow_kernel` (`0.151 ms` for 36L at M=384, HV=48, D=128) -> target `~0.08 ms`!"""
 
 import json
@@ -112,7 +112,7 @@ def _sigmoid_f32(x: Float32, *, loc=None, ip=None) -> Float32:
         llvm.inline_asm(
             _T.f32(),
             [x.ir_value(loc=loc, ip=ip)],
-            "{ .reg .f32 nx, e, d, r; neg.f32 nx, $1; mul.f32 nx, nx, 0f3FB8AA3B; ex2.approx.ftz.f32 e, nx; add.f32 d, 0f3F800000, e; rcp.approx.ftz.f32 r, d; mov.f32 $0, r; }",
+            "{ .reg .f32 nx, e, d, r; neg.f32 nx, $1; mul.f32 nx, nx, 0f3FB8AA3B; ex2.approx.ftz.f32 e, nx; add.f32 d, 0f3F800000, e; rcp.approx.ftz.f32 r, d; mov.f32 $0, r; }",  # noqa: E501
             "=f,f",
             has_side_effects=False,
             is_align_stack=False,
