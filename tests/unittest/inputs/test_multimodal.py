@@ -262,6 +262,38 @@ def test_uuid_count_is_checked_before_processing(mocker):
     assert extra["multimodal_input"].multimodal_uuids == ["first"]
 
 
+def test_whisper_request_returns_encoder_features_without_decoder_identity(mocker):
+    from tensorrt_llm._torch.models.modeling_whisper import WhisperInputProcessor
+    from tensorrt_llm.llmapi.llm import BaseLLM
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    processor = WhisperInputProcessor.__new__(WhisperInputProcessor)
+    processor.config = SimpleNamespace(max_target_positions=448)
+    processor._decoder_prompt = [50258, 50259, 50359, 50363]
+    processor.sampling_rate = 16000
+    processor.n_samples = 4
+    processor.encoder_output_len = 2
+    samples = np.array([0.25, -0.5], dtype=np.float32)
+    request = {"prompt": "", "multi_modal_data": {"audio": [(samples, 16000)]}}
+
+    llm = mocker.Mock(spec=BaseLLM)
+    llm.args = SimpleNamespace(kv_cache_config=SimpleNamespace(enable_block_reuse=True))
+    llm.input_processor = processor
+    llm._copy_prompt_inputs.side_effect = BaseLLM._copy_prompt_inputs
+    llm._is_encoder_decoder_model.return_value = True
+
+    ids, _, params, encoder_ids = BaseLLM._preprocess(llm, request, SamplingParams(max_tokens=1))
+
+    assert ids == processor._decoder_prompt
+    assert params is not None and params.multimodal_data is not None
+    assert encoder_ids is None and params.multimodal_input is None
+    assert set(params.multimodal_data) == {"audio"}
+    params.to_tensor("multimodal_data")
+    audio = params.multimodal_data["audio"]
+    assert audio["encoder_output_len"] == 2
+    torch.testing.assert_close(audio["encoder_input_features"], torch.tensor([[0.25, -0.5, 0, 0]]))
+
+
 @pytest.mark.parametrize("filename", ["oriented.jpg", "transparent.png"])
 def test_raw_image_locator_matches_server_pixels_and_identity(tmp_path, filename, mocker):
     from blake3 import blake3
@@ -748,6 +780,38 @@ def test_mixed_hashing_uses_processor_metadata_without_frontend_order(mocker) ->
     assert metadata.item_refs == (("video", 0), ("image", 0))
     assert metadata.encoder_token_lengths == (16, 8)
     assert metadata.output_embedding_lengths == (2, 2)
+
+
+def test_media_scales_are_checked_per_modality_with_reuse_disabled(mocker, tmp_path) -> None:
+    from tensorrt_llm.inputs import registry
+    from tensorrt_llm.llmapi.llm import BaseLLM
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    llm = mocker.Mock(spec=BaseLLM)
+    llm.args = SimpleNamespace(kv_cache_config=SimpleNamespace(enable_block_reuse=False))
+    llm.input_processor = _KwargsHashFakeProcessor()
+    llm._copy_prompt_inputs.side_effect = BaseLLM._copy_prompt_inputs
+    llm._is_encoder_decoder_model.return_value = False
+    image = torch.zeros(3, 4, 8)
+    frame = Image.new("RGB", (8, 4))
+    media = {"image": [image], "video": [VideoData([frame], {})]}
+    inputs = {"prompt": "", "multi_modal_data": media}
+    ids, _, _, _ = BaseLLM._preprocess(llm, inputs, SamplingParams())
+    assert ids == [10, 101, 102, 20]
+
+    # A PNG path is checked as the PIL image it decodes to.
+    path = tmp_path / "frame.png"
+    frame.save(path)
+    media["image"] = [image, path]
+    with pytest.raises(ValueError, match="image inputs in one request must use one"):
+        BaseLLM._preprocess(llm, inputs, SamplingParams())
+
+    # An encoded clip is checked as the frames it decodes to.
+    mocker.patch.object(registry._VideoDecoder, "load_bytes", return_value=VideoData([frame], {}))
+    media["image"] = [image]
+    media["video"] = [VideoData([image], {}), b"clip"]
+    with pytest.raises(ValueError, match="video inputs in one request must use one"):
+        BaseLLM._preprocess(llm, inputs, SamplingParams())
 
 
 @pytest.mark.parametrize("hashing_enabled", [False, True])

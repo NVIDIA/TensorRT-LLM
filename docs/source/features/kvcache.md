@@ -341,6 +341,8 @@ The KV cache and encoder cache use the same identity for each media item. When t
 
 For decoded media supplied by the caller, preprocessing hashes the image, audio samples or video frames at submission. A `VideoData` that carries `raw_bytes_hash`, such as one returned by `load_video` or the Python prompt builders, is hashed by that digest and its sampling metadata instead of its frames, so editing its frames does not change the item digest. Editing image pixels, or the frames of a video without `raw_bytes_hash`, changes the digest.
 
+With `kv_cache_config.enable_block_reuse` enabled or disabled, a request that carries item digests is rejected if handoff values conflict or if token runs are out of order, extend past the prompt, or disagree with the embedding mask.
+
 You can optionally supply a UUID string for each item through `multi_modal_uuids`. Both caches compute the item digest from its content, its processing settings and any UUID you supply. For attached embeddings, the content includes the tensor bytes and item metadata such as an image grid. If the processing settings cannot be serialized, the item gets a random digest and shares no cache entries.
 
 **Usage Example:**

@@ -322,7 +322,6 @@ def merge_helix_requests(
             locality_domain_id=req_item.locality_domain_id,
             vocab_size=vocab_size,
         )
-        req.seqlen_this_rank_cp = len(input_ids_this_rank)
         # The prompt tokens a multi-token stop word ending at the first
         # generated token can span, which this rank's slice may not hold.
         tail_len = max((len(word) - 1 for word in req.py_stop_words_list or ()), default=0)
@@ -330,6 +329,7 @@ def merge_helix_requests(
         # The children hold this rank's slice too; give them the whole length.
         for request in (req, *req.child_requests):
             request.total_input_len_cp = input_len
+            request.seqlen_this_rank_cp = len(input_ids_this_rank)
             request.py_helix_prompt_tail = prompt_tail
         req_with_children.append(req)
         if req.child_requests:

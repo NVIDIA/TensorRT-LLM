@@ -90,6 +90,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
 )
 from tensorrt_llm.bindings.executor import KvCacheRetentionConfig, RequestType
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
+from tensorrt_llm.disaggregated_params import DisaggregatedParams
 from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
 from tensorrt_llm.llmapi import DisaggScheduleStyle
 from tensorrt_llm.llmapi.llm_args import (
@@ -1013,6 +1014,159 @@ def test_embedding_bias_rejection_is_per_request(bad_id: int) -> None:
     executor._handle_errors.assert_called_once_with(
         "Embedding bias index must be in [0, 9]", requests=[requests[1]], charge_budget=False
     )
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) -> None:
+    from tensorrt_llm._torch.pyexecutor.llm_request import executor_request_to_llm_request
+    from tensorrt_llm.bindings.executor import MultimodalInput, Request
+
+    def decode(request_id, identity=None, **handoff):
+        params = DisaggregatedParams(
+            request_type="generation_only",
+            ctx_request_id=request_id,
+            first_gen_tokens=[1],
+            **handoff,
+        )
+        native = Request(
+            [5, 7, 5, 7, 5],
+            1,
+            type=params.get_request_type(),
+            context_phase_params=params.get_context_phase_params(),
+        )
+        if identity is not None:
+            native.multimodal_input = identity
+        envelope = ExecutorRequest.adapt(native)
+        envelope.inputs.disaggregated_params = params
+        envelope.inputs.multimodal_data = {}
+        return executor_request_to_llm_request(request_id, envelope, [], False)
+
+    def request(request_id, **options):
+        return LlmRequest(
+            request_id=request_id,
+            max_new_tokens=1,
+            input_tokens=[5, 7, 5, 7, 5],
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+            **options,
+        )
+
+    record = dict(
+        multimodal_hashes=[[1] * 8],
+        multimodal_positions=[1],
+        multimodal_lengths=[2],
+        multimodal_item_run_cu_offsets=[0, 2],
+        multimodal_run_positions=[1, 3],
+        multimodal_run_lengths=[1, 1],
+    )
+    mask = torch.tensor([0, 1, 1, 2, 2])
+    sparse = request(1, py_multimodal_data={"multimodal_embed_mask_cumsum": mask}, **record)
+    missing = request(2, py_multimodal_data={"multimodal_embedding": [{"tensor_size": (2, 4)}]})
+    generation_only = LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
+    gen = decode(3, multimodal_positions=[1], multimodal_lengths=[2])
+    # Without digests the empty payload still marks media for KV sharing.
+    assert gen.py_multimodal_data == {}
+    assert decode(11, MultimodalInput([[1] * 8], [1], [2])).py_multimodal_data is None
+    wrong_runs = request(
+        4,
+        py_multimodal_data={"multimodal_embed_mask_cumsum": mask},
+        **{**record, "multimodal_run_positions": [1, 2]},
+    )
+    prepared = request(6, py_multimodal_data={"image": {"pixel_values": torch.zeros(1)}}, **record)
+    keyed_conflict = request(13, **record)
+    keyed_conflict.py_disaggregated_params = DisaggregatedParams(
+        request_type="generation_only", multimodal_hashes=[[2] * 8]
+    )
+    framing = {
+        "special_token_offsets": [0],
+        "multimodal_embed_mask_cumsum": torch.tensor([0, 0, 0, 1, 1]),
+    }
+    framed = request(8, py_multimodal_data=framing, **record)
+    text = request(
+        9,
+        llm_request_type=generation_only,
+        py_multimodal_data={
+            "mrope_config": {},
+            "multimodal_embed_mask_cumsum": torch.zeros_like(mask),
+        },
+    )
+    missing_runs = request(10, **{**record, "multimodal_run_lengths": None})
+    requests = [
+        sparse,
+        missing,
+        gen,
+        wrong_runs,
+        prepared,
+        keyed_conflict,
+        framed,
+        text,
+        missing_runs,
+    ]
+    executor = _make_admission_executor(None, requests)
+    executor.enable_kv_cache_reuse = reuse
+
+    admitted = PyExecutor._fetch_and_activate_new_requests(executor)
+    errors = {
+        call.kwargs["requests"][0].request_id: call.args[0]
+        for call in executor._handle_errors.call_args_list
+    }
+    rejected = [wrong_runs, keyed_conflict]
+    assert admitted == [req for req in requests if req not in rejected], errors
+    assert "embedding slots" in errors[wrong_runs.request_id]
+    assert "multimodal_hashes" in errors[keyed_conflict.request_id]
+    # Requests without complete item identities are admitted as before.
+    assert all(req.cache_salt is None for req in admitted)
+
+
+def test_helix_generation_ranks_admit_full_prompt_media_runs() -> None:
+    from tensorrt_llm._torch.pyexecutor.request_utils import merge_helix_requests
+    from tensorrt_llm.bindings.executor import MultimodalInput, Request
+    from tensorrt_llm.bindings.executor import SamplingConfig as NativeSamplingConfig
+    from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
+
+    tokens = list(range(1, 17))
+    params = DisaggregatedParams(
+        request_type="generation_only",
+        ctx_request_id=1,
+        first_gen_tokens=[1],
+        multimodal_input_layout=MultimodalInputLayout(
+            prompt_token_ids=tokens,
+            multimodal_positions=[10],
+            multimodal_lengths=[4],
+            multimodal_embedding_lengths=[4],
+            multimodal_item_run_cu_offsets=[0, 1],
+            multimodal_run_positions=[10],
+            multimodal_run_lengths=[4],
+        ),
+    )
+    native = Request(
+        tokens,
+        1,
+        sampling_config=NativeSamplingConfig(num_return_sequences=2),
+        type=params.get_request_type(),
+        context_phase_params=params.get_context_phase_params(),
+    )
+    # Decode binds the context's item identity to the full prompt.
+    native.multimodal_input = MultimodalInput([[1] * 8], [10], [4], None, [0, 1], [10], [4])
+    envelope = ExecutorRequest.adapt(native)
+    envelope.inputs.disaggregated_params = params
+    item = RequestQueueItem(1, envelope, child_req_ids=[2])
+
+    # Each of four ranks holds 4 prompt tokens; the item starts at prompt position 10.
+    for rank in range(4):
+        requests = merge_helix_requests(
+            [item],
+            cp_rank=rank,
+            cp_size=4,
+            tokens_per_block=4,
+            exclude_last_generation_logits=False,
+        )
+        assert len(requests) == 2
+        assert all(req.multimodal_hashes == [[1] * 8] for req in requests)
+        assert all(req.total_input_len_cp == len(tokens) for req in requests)
+        executor = _make_admission_executor(None, requests)
+        assert PyExecutor._fetch_and_activate_new_requests(executor) == requests
+        executor._handle_errors.assert_not_called()
 
 
 def test_model_validation_fails_only_the_request_it_rejects() -> None:

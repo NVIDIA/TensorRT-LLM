@@ -15,8 +15,8 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from itertools import accumulate
 from operator import itemgetter
-from typing import (Any, Container, Dict, Hashable, List, NamedTuple, Optional,
-                    Sequence, Tuple, Union, cast)
+from typing import (Any, Container, Dict, Hashable, Iterable, List, NamedTuple,
+                    Optional, Sequence, Tuple, Union, cast)
 
 import numpy as np
 import torch
@@ -32,6 +32,21 @@ from .multimodal_data import VideoData as VideoData  # noqa: F401
 
 _INT32_MAX = 2**31 - 1
 MULTIMODAL_ENCODER_ITEM_METADATA_KEY = "multimodal_encoder_item_metadata"
+
+_MM_SPAN_FIELDS = ("multimodal_positions", "multimodal_lengths")
+_MM_OCCURRENCE_FIELDS = (*_MM_SPAN_FIELDS, "multimodal_item_run_cu_offsets",
+                         "multimodal_run_positions", "multimodal_run_lengths")
+
+
+def _conflicting_mm_field(
+        bound,
+        supplied,
+        fields: Iterable[str] = _MM_OCCURRENCE_FIELDS) -> str | None:
+    for name in fields:
+        actual, expected = getattr(bound, name), getattr(supplied, name)
+        if actual is not None and expected is not None and actual != expected:
+            return name
+    return None
 
 
 class MultimodalItemPartition(NamedTuple):
@@ -624,6 +639,31 @@ def _validate_multimodal_runs(
                 raise ValueError(
                     "multimodal runs must be ordered and non-overlapping "
                     "within each item")
+
+
+def _validate_multimodal_run_order(positions: list[int] | None,
+                                   offsets: list[int] | None,
+                                   starts: list[int] | None,
+                                   sizes: list[int] | None,
+                                   prompt_len: int) -> None:
+    if starts is None:
+        return
+    if sizes is not None and len(starts) != len(sizes):
+        raise ValueError(
+            "Multimodal run positions and lengths must have the same size")
+    previous_end = 0
+    for i, start in enumerate(starts):
+        size = sizes[i] if sizes is not None else 1
+        if size <= 0 or start < previous_end or start + size > prompt_len:
+            raise ValueError(
+                "Multimodal token runs must follow prompt order within the prompt: "
+                f"run {i} starts at {start} with length {size}, "
+                f"previous end {previous_end}, prompt length {prompt_len}")
+        previous_end = start + size
+    if positions is not None and offsets is not None and sizes is not None:
+        if positions != [starts[i] for i in offsets[:-1]]:
+            raise ValueError(
+                "Multimodal token runs must start at their item positions")
 
 
 def strip_mm_data_for_generation(mm_data: Dict[str, Any]) -> None:

@@ -8,7 +8,7 @@ import os
 import threading
 from collections.abc import AsyncIterator, Callable, Coroutine
 from concurrent.futures import Executor
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 from contextvars import copy_context
 from functools import partial
 from typing import Any
@@ -50,7 +50,7 @@ from .errors import (
 from .formatting import _engine_error_response, _stop_texts
 from .kv_events import data_parallel_size
 from .metrics import OpenEngineMetrics, RequestMetrics
-from .preparation import _decode_preparation, _prepared_decode_from_request
+from .preparation import _DECODE_PREPARATION_KEY, _decode_preparation, _prepared_decode_from_request
 from .request_mapping import (
     _load_prepared_input,
     _metadata_from_context,
@@ -515,30 +515,43 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 capture_decode_state = getattr(
                     self._llm.input_processor, "capture_decode_state", None
                 )
-                if (
+                context_handoff = (
                     disaggregated_params is not None
                     and disaggregated_params.request_type == "context_only"
-                    and callable(capture_decode_state)
-                ):
-                    with capture_decode_state() as capture:
-                        result = prepare()
-                    try:
-                        local_request.decode_preparation = _decode_preparation(
-                            request, self._llm, capture, result
-                        )
-                        if encoder_action == "consume" and local_request.decode_preparation is None:
-                            raise UnsupportedFeatureError(
-                                "encoder prefill requires portable decode preparation"
-                            )
-                    except Exception:
-                        _PreprocessingWork._release(result)
-                        raise
+                )
+                capture_state = (
+                    capture_decode_state()
+                    if context_handoff and callable(capture_decode_state)
+                    else nullcontext({})
+                )
+                with capture_state as capture:
+                    result = prepare()
+                if not context_handoff:
                     return result
-                return prepare()
+                try:
+                    local_request.decode_preparation = _decode_preparation(
+                        request, self._llm, capture, result
+                    )
+                    if encoder_action == "consume" and local_request.decode_preparation is None:
+                        raise UnsupportedFeatureError(
+                            "encoder prefill requires portable decode preparation"
+                        )
+                except Exception:
+                    _PreprocessingWork._release(result)
+                    raise
+                return result
 
             async def prepare_inputs() -> Any:
                 nonlocal disaggregated_params
-                if not prepared_input.media:
+                decode_handoff = (
+                    disaggregated_params is not None
+                    and disaggregated_params.request_type == "generation_only"
+                )
+                has_preparation = (
+                    decode_handoff
+                    and _DECODE_PREPARATION_KEY in request.kv.session.attributes_struct.fields
+                )
+                if not prepared_input.media and not has_preparation:
                     return await _load_prepared_input(prepared_input, self._llm)
                 await self._media_admission.acquire()
                 lease = _PreparationLease(self._media_admission)
@@ -564,10 +577,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                             work.run,
                             partial(prepare_with_decode_state, prepare_encoder_input),
                         )
-                    if (
-                        disaggregated_params is not None
-                        and disaggregated_params.request_type == "generation_only"
-                    ):
+                    if has_preparation:
                         work = local_request.preprocessing = _PreprocessingWork()
                         reused = await lease.run(
                             self._input_executor,
