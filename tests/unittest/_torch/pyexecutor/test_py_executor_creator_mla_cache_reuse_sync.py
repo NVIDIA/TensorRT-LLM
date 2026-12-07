@@ -205,8 +205,10 @@ class _DummyModelEngine:
         self.max_seq_len = max_seq_len
         self.max_num_tokens = 128
         self.max_num_seq_slots = 4
-        # Built with the checkpoint loaded, so the creator runs no rehearsal.
+        # Built with the checkpoint loaded and no builds beside it, so the creator runs no
+        # rehearsal and waits for no load-time builds.
         self.has_deferred_checkpoint = False
+        self.has_load_builds = False
         sparse_attention_config = (
             SimpleNamespace(algorithm=sparse_algorithm) if sparse_algorithm is not None else None
         )
@@ -655,6 +657,9 @@ def test_executor_startup_releases_encoder_profile_after_failure(
             metrics={},
             set_warmup_purpose=lambda purpose: None,
             spec_config=None,
+            # Loaded with the checkpoint and no builds beside it.
+            has_deferred_checkpoint=False,
+            has_load_builds=False,
         )
 
     output_refs = []

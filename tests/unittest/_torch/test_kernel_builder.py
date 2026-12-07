@@ -54,6 +54,19 @@ def builder(monkeypatch, tmp_path):
     rank.stop()
 
 
+@pytest.fixture
+def cpu_autotuner(monkeypatch):
+    """A fresh AutoTuner for the Rehearsal to join the builds of. Its profiling cache records
+    the device, which a CPU-only run has none of."""
+    import torch
+
+    from tensorrt_llm._torch.autotuner import AutoTuner
+
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda *args, **kwargs: "cpu")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args, **kwargs: (0, 0))
+    monkeypatch.setattr(AutoTuner, "_instance", AutoTuner())
+
+
 def _lister(tmp_path, calls):
     """A list_builds that records the shapes it is asked for and builds one file per shape."""
 
@@ -298,6 +311,7 @@ def test_in_a_rehearsal_a_function_off_the_build_pool_compiles_in_its_calls(buil
     assert in_rank(70).pid == os.getpid()
 
 
+@pytest.mark.usefixtures("cpu_autotuner")
 def test_a_rehearsal_that_fails_ends_its_builds_and_forgets_them(builder, tmp_path):
     from tensorrt_llm._torch.pyexecutor.rehearsal import Rehearsal
 
@@ -313,6 +327,7 @@ def test_a_rehearsal_that_fails_ends_its_builds_and_forgets_them(builder, tmp_pa
     assert builder._pending == [] and builder.stats("op").built == 0
 
 
+@pytest.mark.usefixtures("cpu_autotuner")
 def test_rehearsal_join_refuses_builds_when_free_memory_stays_below_margin(
     builder, monkeypatch, tmp_path
 ):

@@ -1166,21 +1166,11 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
             and output.is_contiguous()
         )
 
-    @staticmethod
-    def _rehearsing(params: FmhaParams) -> bool:
-        """In a KernelBuilder rehearsal no trtllm-gen kernel runs: the call queues the build of
-        their module on the rank's worker processes, and the output holds zeros."""
-        if not KernelBuilder.get().rehearsing():
-            return False
-        queue_trtllm_gen_fmha_module_build()
-        params.output.zero_()
-        return True
-
     def run_context(
         self,
         params: FmhaParams,
     ) -> None:
-        if self._rehearsing(params):
+        if _rehearsing(params):
             return
         attention_input = params.qkv_input if params.qkv_input is not None else params.query_input
         if attention_input is None:
@@ -1393,7 +1383,7 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
         self,
         params: FmhaParams,
     ) -> None:
-        if self._rehearsing(params):
+        if _rehearsing(params):
             return
         attention_input = params.qkv_input if params.qkv_input is not None else params.query_input
         if attention_input is None:
@@ -1567,7 +1557,7 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
         params: FmhaParams,
     ) -> None:
         """MLA generation decode using flashinfer MLA kernel."""
-        if self._rehearsing(params):
+        if _rehearsing(params):
             return
         attn = params.attn
         meta = params.meta
@@ -1679,3 +1669,13 @@ def queue_trtllm_gen_fmha_module_build() -> None:
     from flashinfer.jit import gen_trtllm_gen_fmha_module
 
     queue_flashinfer_module_build("trtllm_gen_fmha", gen_trtllm_gen_fmha_module)
+
+
+def _rehearsing(params: FmhaParams) -> bool:
+    """In a KernelBuilder rehearsal no trtllm-gen kernel runs: the call queues the build of their
+    module on the rank's worker processes, and the output holds zeros."""
+    if not KernelBuilder.get().rehearsing():
+        return False
+    queue_trtllm_gen_fmha_module_build()
+    params.output.zero_()
+    return True

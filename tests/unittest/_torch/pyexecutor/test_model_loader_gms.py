@@ -885,7 +885,7 @@ def test_load_releases_localized_weights_when_a_step_after_construction_fails(mo
     localized = _LocalizedSpy(released)
     model = nn.Sequential(localized)
 
-    def timed_load(checkpoint_dir, checkpoint_loader):
+    def timed_load(checkpoint_dir, checkpoint_loader, defer_checkpoint=False):
         loader._model_in_load = model
         return model, None
 
@@ -905,7 +905,7 @@ def test_load_keeps_the_load_error_when_the_release_also_fails(monkeypatch):
     released = []
     localized = _LocalizedSpy(released, RuntimeError("unmap failed"))
 
-    def timed_load(checkpoint_dir, checkpoint_loader):
+    def timed_load(checkpoint_dir, checkpoint_loader, defer_checkpoint=False):
         loader._model_in_load = nn.Sequential(localized)
         raise ValueError("manifest step failed")
 

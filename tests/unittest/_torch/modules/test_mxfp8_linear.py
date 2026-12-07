@@ -1501,6 +1501,9 @@ def test_flashinfer_mxfp8_builds_are_queued_in_the_build_state_only(
         "queue_flashinfer_module_build",
         lambda name, gen_spec: queued.append((name, gen_spec)),
     )
+    # A tuner's profiling cache records the device, which a CPU-only run has none of.
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda *args, **kwargs: "cpu")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args, **kwargs: (0, 0))
     tuner = AutoTuner()
     monkeypatch.setattr(AutoTuner, "_instance", tuner)
     chosen = []
