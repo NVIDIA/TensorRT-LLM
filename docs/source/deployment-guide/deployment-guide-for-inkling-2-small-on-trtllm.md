@@ -15,7 +15,7 @@ TensorRT LLM runs the model (`model_type: inkling2`, architecture `Inkling2ForCo
 
 ## Prerequisites
 
-* GPU: 4x NVIDIA GB300 GPUs (`SM103`) on one node. This guide was validated on a GB300 NVL tray.
+* GPU: 4x NVIDIA GB300 GPUs (`SM103`) on one node. This guide was validated on a GB300 NVL tray. TensorRT LLM also builds the model on B300, the other `SM103` GPU, which was not validated.
 * OS: Linux
 * Drivers: CUDA Driver 580 or later
 * Container runtime with NVIDIA GPU support
@@ -30,8 +30,12 @@ The examples below serve the model by its Hub id. Replace it with a local checkp
 ## Feature Support Notes
 
 * **The validated deployment is attention TP4 with MoE EP4 on one GB300 tray** (`tensor_parallel_size: 4`, `moe_expert_parallel_size: 4`), text input only, with a BF16 KV cache, on the default KV cache manager (v2). The forward runs eagerly.
-* **TensorRT LLM builds the model only for that deployment.** The settings below are required: `cuda_graph_config: null`, `disable_overlap_scheduler: true`, `enable_chunked_prefill: false`, `kv_cache_config.enable_block_reuse: false`, and an explicit `max_seq_len` of at most 262,144. Any other deployment fails at startup; see [Troubleshooting Tips](#troubleshooting-tips) for how to read the reason.
-* **Not supported yet:** CUDA graphs, the overlap scheduler, chunked prefill, KV-cache block reuse, speculative decoding (DSpark), disaggregated serving, image input, GPUs other than GB300, and the MXFP8 variant of the checkpoint.
+* **TensorRT LLM builds the model only for that deployment.** It needs these settings, which differ from the defaults: `cuda_graph_config: null`, `disable_overlap_scheduler: true`, `enable_chunked_prefill: false`, `kv_cache_config.enable_block_reuse: false`, and an explicit `max_seq_len` of at most 262,144. It also refuses these changes to the defaults:
+  * in `kv_cache_config`: `use_kv_cache_manager_v2` other than `true` (`auto` included), a `dtype` other than `auto` (`bfloat16` included; the KV cache is BF16 already), `enable_swa_scratch_reuse: true`, a `max_attention_window` other than the model's windows, and a `pool_ratio` without one entry per window (two);
+  * beam search (`max_beam_width` above 1), LoRA, `torch_compile_config`, prefill CUDA graphs (`prefill_cuda_graph_backend`), a KV cache connector (`kv_connector_config`), routed experts in the output (`enable_return_routed_experts`), speculative decoding, disaggregated serving, and pipeline, context or attention-data parallelism.
+
+  Any other deployment fails at startup; see [Troubleshooting Tips](#troubleshooting-tips) for how to read the reason.
+* **Not supported yet:** CUDA graphs, the overlap scheduler, chunked prefill, KV-cache block reuse, beam search, speculative decoding (DSpark), disaggregated serving, image input, GPUs other than `SM103`, and the MXFP8 variant of the checkpoint.
 * **Without chunked prefill, a prompt must fit in `max_num_tokens`.** The configuration below sets `max_num_tokens` equal to `max_seq_len`.
 * **Reasoning and tool calling are supported** with the `inkling` reasoning and tool parsers.
 * **Performance:** this deployment is the functional baseline. Eager decode is host-bound; CUDA graphs and the overlap scheduler come next.
@@ -221,7 +225,7 @@ At `none`, the model answers without reasoning, and `reasoning_content` is empty
 
 A thinking budget is not supported: a request that sets `thinking_token_budget`, or an Anthropic Messages request with `thinking.budget_tokens`, is rejected, because a tool call can follow the thought where a budget expects the answer. Anthropic clients send `thinking` as `adaptive` or set the effort in `output_config`; `disabled` changes nothing, since the chat template reads only the reasoning effort.
 
-Structured output (a `response_format` other than a structural tag, a Responses `text.format`, or an Anthropic `output_config.format`) constrains the answer, which follows a thinking block, so such a request opens with one even at reasoning effort `none`.
+Structured output needs `guided_decoding_backend: xgrammar` in the YAML file and is untested with this model (the feature matrix lists guided decoding as untested). Without it, a `response_format`, a Responses `text.format` or an Anthropic `output_config.format` is accepted but not enforced. With it, such a constraint (other than a structural tag) applies to the answer, which follows a thinking block, so the request opens with one even at reasoning effort `none`.
 
 ### Tool Calling Test
 
@@ -294,13 +298,14 @@ The InferenceX protocol sends each problem through the chat template at the defa
 * **Startup fails with `'Inkling2ForConditionalGeneration' has no built-in fallback, and no modeling_v2 target matches this deployment`:** the deployment differs from the validated one, so the Modeling V2 target declined it, and TensorRT LLM has no other implementation of this model. The rest of the message names the unmet conditions; without `cuda_graph_config: null`, for example:
 
   ```text
-  the inkling2 target is Inkling-2-Small on GB300 with attention TP4 and MoE EP4, text only and eager; this deployment lacks: no CUDA graphs (the forward runs eagerly) (...)
+  the inkling2 target is Inkling-2-Small on sm_103 (validated on GB300) with attention TP4 and MoE EP4, text only and eager; this deployment lacks: no CUDA graphs (the forward runs eagerly) (...)
   ```
 
   With `modeling_v2: require` in the YAML file, the error reads `modeling_v2='require', but no target fits 'Inkling2ForConditionalGeneration': ...`, with the same conditions.
-* **A request fails with `The prompt length (...) should not exceed max_num_tokens (...)`:** raise `max_num_tokens`; chunked prefill is not available.
+* **The unmet condition is `KV cache manager V2 (use_kv_cache_manager_v2 true, not auto)`:** the YAML file sets `kv_cache_config.use_kv_cache_manager_v2` to `auto` or `false`. Remove it, or set it to `true`.
+* **A request fails with `The prompt length (...) should not exceed max_num_tokens (...)`:** raise `max_num_tokens`, and `max_seq_len` with it, since the prompt and its output must also fit in `max_seq_len`; chunked prefill is not available.
 * **`content` is empty and `finish_reason` is `length`:** the reasoning used up `max_tokens`. Raise `max_tokens` or lower the reasoning effort.
 * **Reasoning effort has no effect:** pass it as `chat_template_kwargs.reasoning_effort`. The request-level `reasoning_effort` field is accepted but does not reach this model's chat template.
-* **A request with an image fails with `Unknown modality: image` (HTTP 400):** this deployment takes text input only.
+* **A request with an image fails with `Unknown modality: image` (HTTP 400):** this deployment takes text input only. The LLM API does not reject images: it drops a prompt's `multi_modal_data` and runs the request on its text alone.
 * **Tool calls or reasoning content not parsed:** pass `--tool_parser inkling` and `--reasoning_parser inkling` on the `trtllm-serve` command line; `auto` resolves to `inkling` only for a local checkpoint directory.
 * **CUDA out-of-memory errors:** reduce `kv_cache_config.free_gpu_memory_fraction`, `max_batch_size`, or `max_seq_len`.
