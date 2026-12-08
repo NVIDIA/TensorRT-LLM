@@ -41,6 +41,7 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from ..distributed.peer_buffers import PeerBuffers, PeerTransport
@@ -561,9 +562,44 @@ class GroupShardedVerify:
         rows = rows.contiguous()
         self._count = count
         g = self.group_size
+        total_rows = g * count
         row_words = self.hidden // 2
         sampled = temperatures is not None
         self._sampled = sampled
+        use_fused = False
+        if not sampled and self._local_keys is not None:
+            from ..kernels.blackwell.argmax_epilogue import (
+                bf16_head_argmax_keys,
+                is_bf16_argmax_ready,
+            )
+
+            use_fused = is_bf16_argmax_ready(total_rows, self.local_vocab, self.weight.device)
+            if not use_fused and not torch.cuda.is_current_stream_capturing():
+                # Resolve any eager JIT cache miss before _gather_kernel commits this rank to
+                # the shared round; if compilation fails, fall back cleanly to torch.mm so
+                # peers never hang in _select_kernel waiting for unpublished stats.
+                try:
+                    x_zero = torch.zeros(
+                        (total_rows, self.hidden), dtype=torch.bfloat16, device=self.weight.device
+                    )
+                    tmp_keys = torch.zeros(
+                        (total_rows,), dtype=torch.int64, device=self.weight.device
+                    )
+                    bf16_head_argmax_keys(
+                        x_zero,
+                        self.weight,
+                        tmp_keys,
+                        valid_n=self.local_vocab,
+                        vocab_offset=self.vocab_offset,
+                    )
+                    use_fused = is_bf16_argmax_ready(
+                        total_rows, self.local_vocab, self.weight.device
+                    )
+                except Exception as e:
+                    logger.warning(
+                        f"GroupShardedVerify fused BF16 argmax compile failed for rows={total_rows}; "
+                        f"falling back to materialized logits: {type(e).__name__}: {e}"
+                    )
         dummy = self.calls
         _gather_kernel[(triton.cdiv(count * row_words, _PUSH_WORDS),)](
             rows.view(torch.int32),
@@ -587,26 +623,20 @@ class GroupShardedVerify:
             SAMPLED=sampled,
         )
         _wait_kernel[(1,)](self.arrival, self.calls, NRANKS=g)
-        total_rows = g * count
         self._fused_argmax_active = False
-        if not sampled and self._local_keys is not None:
-            from ..kernels.blackwell.argmax_epilogue import (
-                bf16_head_argmax_keys,
-                is_bf16_argmax_ready,
-            )
+        if use_fused:
+            assert self._local_keys is not None
+            from ..kernels.blackwell.argmax_epilogue import bf16_head_argmax_keys
 
-            if not torch.cuda.is_current_stream_capturing() or is_bf16_argmax_ready(
-                total_rows, self.local_vocab, self.weight.device
-            ):
-                bf16_head_argmax_keys(
-                    self.rows[:total_rows],
-                    self.weight,
-                    self._local_keys,
-                    valid_n=self.local_vocab,
-                    vocab_offset=self.vocab_offset,
-                )
-                self._fused_argmax_active = True
-                return self.slice_logits[:total_rows, :0]
+            bf16_head_argmax_keys(
+                self.rows[:total_rows],
+                self.weight,
+                self._local_keys,
+                valid_n=self.local_vocab,
+                vocab_offset=self.vocab_offset,
+            )
+            self._fused_argmax_active = True
+            return self.slice_logits[:total_rows, :0]
         out = self.slice_logits[:total_rows]
         torch.mm(self.rows[:total_rows], self.weight.t(), out=out)
         return out

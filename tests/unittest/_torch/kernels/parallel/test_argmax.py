@@ -355,6 +355,10 @@ def test_persistent_gemm_gumbel_greedy_and_boundaries():
     # Row 70: distinct positive-overflow blocks (+2.5e38 at col 0 vs +max_bf16 at col 32) at T=1.
     b_bf16[0, 10] = 2.5e38
     b_bf16[32, 10] = max_bf16
+    # Rows 71..72: tied extreme maxima (max_bf16 at cols 0 and 1, 0 elsewhere) at T=1.441
+    # (m_b ~= 3.3935e38 >= 3.39e38); fixed offsets 2/3 sample opposite sides of the 2-way CDF.
+    b_bf16[0, 11] = max_bf16
+    b_bf16[1, 11] = max_bf16
     a_bf16[:, 0] = 1.0
     a_bf16[0, 0] = float("-inf")  # row 0: all logits -inf -> must resolve to vocab_offset
     a_bf16[1, 0] = 0.0
@@ -374,18 +378,24 @@ def test_persistent_gemm_gumbel_greedy_and_boundaries():
     a_bf16[68, 8] = 2.0
     a_bf16[69, 9] = 2.0
     a_bf16[70, 10] = 1.0
-    # Rows 71..127: 32 equal huge finite logits (3 * 2**31) at T=1.0 with cols >= 32 at -inf.
-    a_bf16[71:128, 0] = 0.0
-    a_bf16[71:128, 5] = 1.0
-    a_bf16[71:128, 6] = 2.0
+    # Rows 71..72: tied extreme maxima at T=1.441 (offset 2 -> u1~=0.131 -> col 0; offset 3 -> u1~=0.769 -> col 1).
+    a_bf16[71:73, 0] = 0.0
+    a_bf16[71:73, 11] = 1.0
+    # Rows 73..127: 32 equal huge finite logits (3 * 2**31) at T=1.0 with cols >= 32 at -inf.
+    a_bf16[73:128, 0] = 0.0
+    a_bf16[73:128, 5] = 1.0
+    a_bf16[73:128, 6] = 2.0
 
     keys_bf16 = torch.zeros((bm,), dtype=torch.int64, device=device)
     temps_bf16 = torch.ones((bm,), dtype=torch.float32, device=device)
     temps_bf16[4:68] = float("inf")
+    temps_bf16[71:73] = 1.441
     seeds_bf16 = torch.full((bm,), -1, dtype=torch.int64, device=device)
     offsets_bf16 = torch.full((bm,), (1 << 32) - 1, dtype=torch.int64, device=device)
     offsets_bf16[4:68] = torch.arange(64, dtype=torch.int64, device=device) + ((1 << 32) - 32)
-    offsets_bf16[71:128] = torch.arange(57, dtype=torch.int64, device=device) + 1000
+    offsets_bf16[71] = 2
+    offsets_bf16[72] = 3
+    offsets_bf16[73:128] = torch.arange(55, dtype=torch.int64, device=device) + 1000
 
     gemm_bf16 = PersistentDenseGemmKernel(
         cutlass.Float32, False, (128, 128), (1, 1), argmax_gumbel=True
@@ -419,10 +429,12 @@ def test_persistent_gemm_gumbel_greedy_and_boundaries():
     assert out_bf16[68].item() == vocab_offset + 32
     assert out_bf16[69].item() == vocab_offset + 32
     assert out_bf16[70].item() == vocab_offset + 32
+    assert out_bf16[71].item() == vocab_offset + 0
+    assert out_bf16[72].item() == vocab_offset + 1
     inf_local = out_bf16[4:68] - vocab_offset
     assert torch.all((inf_local >= 0) & (inf_local < 64))
     assert bool((inf_local < 32).any()) and bool((inf_local >= 32).any())
-    huge_local = out_bf16[71:128] - vocab_offset
+    huge_local = out_bf16[73:128] - vocab_offset
     assert torch.all((huge_local >= 0) & (huge_local < 32))
     assert len(set(huge_local.tolist())) > 4
 
@@ -487,18 +499,45 @@ def test_persistent_gemm_gumbel_greedy_and_boundaries():
 
     # Same-stream lock-pinning regression: pause caller A after it acquires stream s_a's lock
     # (before _key_scratch), force cache eviction from another stream, then launch caller B on
-    # s_a with a different winner. B must wait on the pinned lock and both must decode cleanly.
+    # s_a with a different winner. Deterministically verify slot retention AND that B reaches and
+    # blocks on A's exact pinned lock before A is released, with zero sleep-based timing.
     import threading
 
     a_at_scratch = threading.Event()
     release_a = threading.Event()
+    b_reached_lock = threading.Event()
+    b_acquired_lock = threading.Event()
     b_done = threading.Event()
     s_evict = torch.cuda.Stream()
     out_race_a = torch.empty((4,), dtype=torch.int64, device=device)
     out_race_b = torch.empty((4,), dtype=torch.int64, device=device)
     out_evict = torch.empty((4,), dtype=torch.int64, device=device)
     a_tid = [0]
+    b_tid = [0]
+    b_seen_locks: list[object] = []
     race_errors: list[BaseException] = []
+
+    class _TrackedLock:
+        def __init__(self) -> None:
+            self._inner = threading.Lock()
+
+        def __enter__(self) -> "_TrackedLock":
+            if threading.get_ident() == b_tid[0]:
+                b_seen_locks.append(self)
+                b_reached_lock.set()
+            self._inner.acquire()
+            if threading.get_ident() == b_tid[0]:
+                b_acquired_lock.set()
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> bool:
+            self._inner.release()
+            return False
+
+    class _TrackedSlot(ae_mod._StreamKeySlot):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lock = _TrackedLock()  # type: ignore[assignment]
 
     def _pausing_key_scratch(rows_arg, dev_arg):
         if threading.get_ident() == a_tid[0] and not a_at_scratch.is_set():
@@ -516,6 +555,7 @@ def test_persistent_gemm_gumbel_greedy_and_boundaries():
 
     def _run_b():
         try:
+            b_tid[0] = threading.get_ident()
             with torch.cuda.stream(s_a):
                 bf16_head_argmax(x_lo, w_lo, tokens=out_race_b)
         except BaseException as exc:  # pragma: no cover
@@ -523,23 +563,42 @@ def test_persistent_gemm_gumbel_greedy_and_boundaries():
         finally:
             b_done.set()
 
+    cache_key = (ae_mod._device_index(device), s_a.cuda_stream)
+    with ae_mod._KEY_SCRATCH_META_LOCK:
+        ae_mod._KEY_SCRATCH.pop(cache_key, None)
+        ae_mod._KEY_SCRATCH_SLOTS.pop(cache_key, None)
+
     with (
+        patch.object(ae_mod, "_StreamKeySlot", _TrackedSlot),
         patch.object(ae_mod, "_MAX_STREAM_SCRATCH_ENTRIES", 1),
         patch.object(ae_mod, "_key_scratch", side_effect=_pausing_key_scratch),
     ):
         t_a = threading.Thread(target=_run_a)
         t_a.start()
         assert a_at_scratch.wait(timeout=10.0)
+        with ae_mod._KEY_SCRATCH_META_LOCK:
+            slot_before = ae_mod._KEY_SCRATCH_SLOTS[cache_key]
+            assert slot_before.active == 1
         with torch.cuda.stream(s_evict):
             bf16_head_argmax(x_lo, w_lo, tokens=out_evict)
+        with ae_mod._KEY_SCRATCH_META_LOCK:
+            assert ae_mod._KEY_SCRATCH_SLOTS.get(cache_key) is slot_before
         t_b = threading.Thread(target=_run_b)
         t_b.start()
-        # B must remain blocked on s_a's pinned lock while A is still inside its workspace context.
-        assert not b_done.wait(timeout=0.1)
+        assert b_reached_lock.wait(timeout=10.0)
+        # B selected A's pinned lock, incremented active to 2, and is blocked while A holds it.
+        assert b_seen_locks == [slot_before.lock]
+        assert not b_acquired_lock.is_set() and not b_done.is_set()
+        with ae_mod._KEY_SCRATCH_META_LOCK:
+            assert slot_before.active == 2
         release_a.set()
         t_a.join(timeout=10.0)
         t_b.join(timeout=10.0)
     assert not t_a.is_alive() and not t_b.is_alive() and not race_errors
+    assert b_acquired_lock.is_set() and b_done.is_set() and slot_before.active == 0
+    with ae_mod._KEY_SCRATCH_META_LOCK:
+        ae_mod._KEY_SCRATCH.pop(cache_key, None)
+        ae_mod._KEY_SCRATCH_SLOTS.pop(cache_key, None)
     torch.cuda.synchronize()
     assert torch.all(out_race_a == 9) and torch.all(out_race_b == 3) and torch.all(out_evict == 3)
 

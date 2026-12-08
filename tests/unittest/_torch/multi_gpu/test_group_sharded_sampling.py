@@ -280,6 +280,32 @@ def _run(world: int, group_size: int) -> bool:
             cold_graph.replay()
             torch.cuda.synchronize()
             results.append(torch.equal(warm_toks, cold_toks))
+
+            # Eager cache-miss compile failure on one rank (rank 0 only) must fall back to
+            # materialized logits before entering the round so peers never hang in _select_kernel.
+            fail_h, _ = inputs(1, 3700)
+            fail_norm = norm(fail_h)
+            if rank == 0:
+                with (
+                    patch.object(argmax_epilogue, "is_bf16_argmax_ready", lambda *a, **kw: False),
+                    patch.object(
+                        argmax_epilogue,
+                        "bf16_head_argmax_keys",
+                        side_effect=RuntimeError("injected eager compile failure"),
+                    ),
+                ):
+                    asym_logits = group_obj.logits(fail_norm)
+                    asym_toks = group_obj.sample(asym_logits)
+                results.append(
+                    asym_logits.shape == (group_size * fail_h.shape[0], group_obj.local_vocab)
+                )
+            else:
+                asym_logits = group_obj.logits(fail_norm)
+                asym_toks = group_obj.sample(asym_logits)
+                results.append(asym_logits.shape == (group_size * fail_h.shape[0], 0))
+            ref_toks = head(fail_norm).argmax(dim=-1)
+            torch.cuda.synchronize()
+            results.append(torch.equal(asym_toks, ref_toks))
         for step in range(STEPS):
             graph, hidden, draft, got = graphs[(1, 25)[step % 2]]
             new_hidden, new_draft = inputs(draft.shape[0], 4000 + step)

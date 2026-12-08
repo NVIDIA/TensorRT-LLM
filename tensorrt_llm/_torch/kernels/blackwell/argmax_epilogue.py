@@ -923,16 +923,43 @@ def argmax_fold_gumbel_row(
         m_b = max_z * inv_temp_log2
         if (m_b >= cutlass.Float32(3.39e38)) | (m_b <= cutlass.Float32(-3.39e38)):
             # Finite max_z overflowed (or approached) FP32 limits (|m_b| >= 3.39e38): non-maximal
-            # BF16 lanes differ by >= 2^107 so probability mass concentrates on max_z without
-            # inf-inf NaN. Encode max_z into the reserved extreme finite key bands so distinct
-            # extreme blocks stay strictly ordered against each other, normal blocks, and +-inf.
+            # BF16 lanes differ by >= 2^107 so probability mass concentrates uniformly on lanes
+            # equal to max_z without inf-inf NaN. Encode max_z into the reserved extreme finite
+            # key bands so distinct extreme blocks stay strictly ordered against each other,
+            # normal blocks, and +-inf, while sampling among tied maxima via the block Philox draw.
+            eq_cnt = cutlass.Float32(0.0)
             idx = cutlass.Int32(0)
-            for ii in cutlass.range_constexpr(half):
-                i = half - 1 - ii
-                hi_v = _bf16x2_unpack_hi_f32(pairs[i])
+            for i in cutlass.range_constexpr(half):
                 lo_v = _bf16x2_unpack_lo_f32(pairs[i])
-                idx = _pick_eq_or_nan(hi_v, max_z, cutlass.Int32(2 * i + 1), idx)
-                idx = _pick_eq_or_nan(lo_v, max_z, cutlass.Int32(2 * i), idx)
+                hi_v = _bf16x2_unpack_hi_f32(pairs[i])
+                if lo_v == max_z:
+                    eq_cnt = eq_cnt + cutlass.Float32(1.0)
+                    idx = cutlass.Int32(2 * i)
+                if hi_v == max_z:
+                    eq_cnt = eq_cnt + cutlass.Float32(1.0)
+                    idx = cutlass.Int32(2 * i + 1)
+            if eq_cnt > cutlass.Float32(1.0):
+                block_col = cutlass.Uint32(col0 + vocab_offset)
+                rnd_pair = _philox4x32_10_pair(block_col, off_lo, off_hi, seed_lo, seed_hi)
+                r_pick = i64_hi_u32(rnd_pair)
+                target = _u32_to_uniform01(r_pick) * eq_cnt
+                cum = cutlass.Float32(0.0)
+                found = cutlass.Int32(0)
+                for i in cutlass.range_constexpr(half):
+                    lo_v = _bf16x2_unpack_lo_f32(pairs[i])
+                    hi_v = _bf16x2_unpack_hi_f32(pairs[i])
+                    if lo_v == max_z:
+                        cum = cum + cutlass.Float32(1.0)
+                        if found == cutlass.Int32(0):
+                            if cum > target:
+                                idx = cutlass.Int32(2 * i)
+                                found = cutlass.Int32(1)
+                    if hi_v == max_z:
+                        cum = cum + cutlass.Float32(1.0)
+                        if found == cutlass.Int32(0):
+                            if cum > target:
+                                idx = cutlass.Int32(2 * i + 1)
+                                found = cutlass.Int32(1)
             best[0] = _make_key_max_offset(
                 _extreme_bf16_ordered_key(max_z), col0 + idx, vocab_offset, best[0], n
             )

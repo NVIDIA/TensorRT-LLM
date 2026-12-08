@@ -364,9 +364,11 @@ def test_persistent_gemm_path_handles_large_batches_and_graph_replay():
             self.tp_mode = TensorParallelMode.COLUMN
 
     def _veto_all_reduce(tensor, op=None):
+        assert op == torch.distributed.ReduceOp.MIN
         tensor.zero_()
 
     def _pass_all_reduce(tensor, op=None):
+        assert op == torch.distributed.ReduceOp.MIN
         return None
 
     # Empty final shard: global vocab == local_vocab leaves rank 1 with 0 valid rows.
