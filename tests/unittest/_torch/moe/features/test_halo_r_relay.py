@@ -74,7 +74,7 @@ import cloudpickle
 import pytest
 import torch
 import torch.distributed as dist
-from _torch.moe import halo_r_reference
+from _torch.moe.features import halo_r_reference
 from mpi4py import MPI
 from mpi4py.futures import MPIPoolExecutor
 

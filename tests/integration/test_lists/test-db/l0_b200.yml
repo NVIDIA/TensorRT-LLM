@@ -143,7 +143,7 @@ l0_b200:
   - unittest/_torch/speculative/test_spec_sampler_step_fold.py
   - unittest/_torch/speculative/test_verify_logits_dtype.py
   # Fused DS-V4 routing and activation quantization for the TRTLLM and MegaMoE backends.
-  - unittest/_torch/moe/test_moe_warmup_placement.py::test_count_routing_early_exit_mask_and_cuda_graph
+  - unittest/_torch/moe/features/test_moe_warmup_placement.py::test_count_routing_early_exit_mask_and_cuda_graph
   - unittest/_torch/moe/test_moe_module.py::test_dsv4_fused_route_quant_matches_separate_launches
   - unittest/_torch/moe/test_moe_module.py::test_dspark_draft_fused_route_quant_matches_separate_launches
   - unittest/_torch/modules/test_gated_mlp.py::test_fp8_block_scale_mlp_small_m_matches_deep_gemm
@@ -243,8 +243,8 @@ l0_b200:
   # Pre-merge runs the SM-agnostic MoE checks on one GPU type each: the load balancer and
   # the fused DeepGEMM helpers here; test_moe_routing.py, the test_cutlass_moe_* checks and
   # test_kimi_k3_mlp.py on H100 (l0_h100), and post-merge here.
-  - unittest/_torch/moe/test_moe_load_balancer.py
-  - unittest/_torch/moe/test_moe_comm_timeout_guard.py
+  - unittest/_torch/moe/features/test_moe_load_balancer.py
+  - unittest/_torch/moe/features/test_comm_timeout_guard.py
   - unittest/_torch/moe/impls/test_deepgemm_cuda_grouped_gemm.py
   # ------------- MoE: test_moe_impl (by impl) ---------------
   - unittest/_torch/moe/test_moe_impl.py::test_cutlass_nvfp4_skewed_routing

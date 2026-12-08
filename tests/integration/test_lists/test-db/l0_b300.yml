@@ -340,7 +340,7 @@ l0_b300:
   # l0_dgx_b300.
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4 --ignore=unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/comm/test_modeling_v2_mhc_ar_boundary.py
   - unittest/_torch/moe/kernels/serial
-  - unittest/_torch/moe/test_moe_load_balancer.py
+  - unittest/_torch/moe/features/test_moe_load_balancer.py
   - unittest/_torch/moe/test_moe_routing.py
   - unittest/_torch/moe/impls/test_deepgemm_cuda_grouped_gemm.py
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "(trtllm.cutlass.grouped_gemm. or deepgemm.cuda.hopper_grouped_gemm. or trtllm.triton.fp8_act_grouped_gemm. or trtllm.triton.grouped_gemm.) and not None"

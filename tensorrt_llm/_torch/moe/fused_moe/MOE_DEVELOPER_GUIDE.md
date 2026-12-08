@@ -217,7 +217,10 @@ Place Python MoE tests under `tests/unittest/_torch/moe/` (or `tests/unittest/_t
 | Shared `MoEImplBase` contracts (weight loading, numerical parity) | `test_moe_impl.py` |
 | Single-implementation kernel dispatch or tuning | `impls/test_<provider>_<technique>_<kernel_name>.py` |
 | `ConfigurableMoE` integration (Impl × Comm × EPLB) | `test_moe_module.py` |
-| Communication, routing, load balancer, CuteDSL ops, multi-GPU | `test_moe_comm.py`, `test_moe_routing.py`, `test_moe_load_balancer.py`, `kernels/`, `multi_gpu/` |
+| Communication, routing, CuteDSL ops, multi-GPU | `test_moe_comm.py`, `test_moe_routing.py`, `kernels/`, `multi_gpu/` |
+| Load balancer, host expert sharing and EPLB weight migration | `features/test_moe_load_balancer.py` |
+
+Place independent feature tests in `features/`, including four-rank tests for per-layer dynamic EPLB, HALO and warmup placement. Keep helpers with their callers, such as `features/halo_r_reference.py` for the HALO planner and relay tests. MXFP8 partial weight refit is covered by `test_mxfp8_moe_partial_refit.py`.
 
 Do **not** add new tests to legacy `tests/unittest/_torch/moe/test_fused_moe.py`; keep shared matrices/skips in `moe_test_utils.py` and `quantize_utils.py` aligned with `can_implement()`. Mark CPU-only tests with `cpu_only`. For `test_moe_module.py` and single-GPU `-k` filters in `l0_b200.yml` / `l0_b300.yml`, keep pre-merge representatives to non-CUTLASS `NVFP4`, `W4A8_NVFP4_FP8`, `W4A8_MXFP4_MXFP8`, or `W4A8_MXFP4_FP8` cases (plus NVBug regressions from the past 3 months); schedule CUTLASS, unquantized, and other formats post-merge. Pre-merge DGX stages run `test_moe_multi_gpu_premerge` from `_MULTI_GPU_PREMERGE_CASES` in `test_moe_module.py`; waiving a listed case must name both `test_configurable_moe_multi_gpu[<id>]` and `test_moe_multi_gpu_premerge[tier=<tier>-<id>]`.
 

@@ -31,6 +31,8 @@ l0_dgx_h100:
   - unittest/llmapi/test_llm_prompt_embeds.py -m "gpu2"
   - unittest/_torch/multi_gpu -m "not post_merge" TIMEOUT (90)
   - unittest/_torch/moe/multi_gpu -m "not post_merge" TIMEOUT (90)
+  - unittest/_torch/moe/features/test_halo_r_breakable_graph.py -m "not post_merge" TIMEOUT (90)
+  - unittest/_torch/moe/features/test_halo_r_relay.py -m "not post_merge" TIMEOUT (90)
   - unittest/_torch/modeling/test_modeling_pixtral.py::test_tensor_parallelism
   - unittest/_torch/modeling/test_modeling_qwen3vl.py::test_qwen_vision_parallel_combinations
   - kv_cache/test_final_single_token_context_cuda_graph.py::test_final_token_reuse_cuda_graph_tp2[v2]
