@@ -302,13 +302,16 @@ def test_context_result_preserves_multimodal_spans() -> None:
         )._disaggregated_params.multimodal_input_layout
         assert layout.multimodal_embedding_lengths == [1, 1]
     handoff = replace(params, request_type="generation_only")
-    for inputs in (ids, {
+    for inputs, text in ((ids, None), ({
             "prompt": "<image>",
             "multi_modal_data": {
                 "image": ["expired.png"]
             }
-    }):
-        _, _, restored, _ = llm._preprocess(inputs, sampling_params, handoff)
+    }, "<image>")):
+        _, prompt, restored, _ = llm._preprocess(inputs, sampling_params,
+                                                 handoff)
+        # The context's token ids replace the caller's, but not its text.
+        assert prompt == text
         assert restored is not None and restored.multimodal_input is not None
         assert restored.multimodal_input.multimodal_hashes == [[0] * 8, [1] * 8]
         assert restored.multimodal_input.multimodal_run_positions == [1, 3, 5]
