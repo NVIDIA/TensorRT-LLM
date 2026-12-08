@@ -333,13 +333,15 @@ def install_eager_nccl_window_tensor_scopes(
             # from the same operations, so all ranks start scoping at the same call and scope
             # every call after it.
             if not window_buffers_requested:
-                window_buffers_requested = torch.ops.trtllm.has_requested_nccl_window_buffers()
+                if torch.ops.trtllm.has_requested_nccl_window_buffers():
+                    window_buffers_requested = True
                 if not window_buffers_requested:
                     output = forward(*args, **kwargs)
-                    if not window_buffers_requested:
-                        window_buffers_requested = (
-                            torch.ops.trtllm.has_requested_nccl_window_buffers()
-                        )
+                    if (
+                        not window_buffers_requested
+                        and torch.ops.trtllm.has_requested_nccl_window_buffers()
+                    ):
+                        window_buffers_requested = True
                     if window_buffers_requested:
                         # This call made the first request. Its window temporaries are released
                         # now, as its layer scope would have released them, so the next layers
