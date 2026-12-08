@@ -362,39 +362,93 @@ class _NativeServicerContext:
 class _QueueAsyncIterator(AsyncIterator[ProtoMessage]):
     """Async iterator fed from C++ event-pump threads via ``loop.call_soon_threadsafe``."""
 
-    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        on_release_budget: Callable[[int, int], None] | None = None,
+    ) -> None:
         self._loop = loop
-        self._queue: asyncio.Queue[ProtoMessage | object] = asyncio.Queue()
+        self._queue: asyncio.Queue[tuple[ProtoMessage, int, int] | object] = asyncio.Queue()
         self._sentinel = object()
         self._closed = False
+        self._on_release_budget = on_release_budget
 
-    def push_threadsafe(self, item: ProtoMessage) -> None:
-        if not self._closed:
-            self._loop.call_soon_threadsafe(self._queue.put_nowait, item)
+    def _release_credit(self, items: int, nbytes: int) -> None:
+        if self._on_release_budget is not None and (items > 0 or nbytes > 0):
+            self._on_release_budget(items, nbytes)
+
+    def push_threadsafe(
+        self,
+        item: ProtoMessage,
+        *,
+        budget_items: int = 0,
+        budget_bytes: int = 0,
+    ) -> bool:
+        """Enqueue ``item`` with optional intake-budget credit; returns True if accepted."""
+        if self._closed:
+            return False
+        try:
+            self._loop.call_soon_threadsafe(self._enqueue_on_loop, item, budget_items, budget_bytes)
+            return True
+        except RuntimeError:
+            return False
+
+    def push_on_loop(
+        self,
+        item: ProtoMessage,
+        *,
+        budget_items: int = 0,
+        budget_bytes: int = 0,
+    ) -> bool:
+        """Enqueue ``item`` directly on the owning event loop; returns True if accepted."""
+        if self._closed:
+            return False
+        self._queue.put_nowait((item, budget_items, budget_bytes))
+        return True
+
+    def _enqueue_on_loop(self, item: ProtoMessage, budget_items: int, budget_bytes: int) -> None:
+        if self._closed:
+            self._release_credit(budget_items, budget_bytes)
+            return
+        self._queue.put_nowait((item, budget_items, budget_bytes))
 
     def close_threadsafe(self) -> None:
         if not self._closed:
             self._closed = True
-            self._loop.call_soon_threadsafe(self._queue.put_nowait, self._sentinel)
+            try:
+                self._loop.call_soon_threadsafe(self._queue.put_nowait, self._sentinel)
+            except RuntimeError:
+                pass
 
     def clear_and_close(self) -> None:
         """Close the iterator and drop any buffered items (must run on the owning event loop)."""
         self._closed = True
+        dropped_items = 0
+        dropped_bytes = 0
         while not self._queue.empty():
             try:
-                self._queue.get_nowait()
+                entry = self._queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
+            if entry is not self._sentinel and isinstance(entry, tuple):
+                dropped_items += entry[1]
+                dropped_bytes += entry[2]
+        self._release_credit(dropped_items, dropped_bytes)
         self._queue.put_nowait(self._sentinel)
 
     def __aiter__(self) -> _QueueAsyncIterator:
         return self
 
     async def __anext__(self) -> ProtoMessage:
-        item = await self._queue.get()
-        if item is self._sentinel:
+        entry = await self._queue.get()
+        if entry is self._sentinel:
             raise StopAsyncIteration
-        return cast(ProtoMessage, item)
+        if isinstance(entry, tuple):
+            msg, items, nbytes = entry
+            self._release_credit(items, nbytes)
+            return cast(ProtoMessage, msg)
+        return cast(ProtoMessage, entry)
 
 
 def _build_dispatch_tables(
@@ -584,6 +638,7 @@ class NativeEngineTransport:
         self._draining = False
         self._stopping = False
         self._stopped = False
+        self._start_failed = False
         self._stop_task: asyncio.Task[None] | None = None
         self._session_thread: threading.Thread | None = None
         self._control_thread: threading.Thread | None = None
@@ -746,6 +801,8 @@ class NativeEngineTransport:
         self.set_load_snapshot(load, _refresh_steady_ts=False)
 
     async def start(self) -> None:
+        if self._start_failed:
+            raise RuntimeError("NativeEngineTransport cannot be restarted after a failed start")
         if self._stopping or self._stopped:
             return
         if self._started:
@@ -768,19 +825,68 @@ class NativeEngineTransport:
             self._load_refresh_task = asyncio.create_task(self._refresh_load_snapshot_loop())
         except BaseException:
             self._started = False
+            self._start_failed = True
             self._stopping = True
             self._stopped = True
             cpp = self._cpp
             if cpp is not None:
                 try:
-                    await asyncio.to_thread(cpp.stop, 0.0)
+                    await self._run_on_dedicated_thread(
+                        "engine-grpc-native-stop-rollback",
+                        cpp.stop,
+                        0.0,
+                    )
                 except Exception as stop_exc:
                     logger.debug("Native C++ stop during start() rollback failed: %s", stop_exc)
                 self._cpp = None
             await self._teardown_started_workers()
+            self._terminated.set()
             raise
         if self._stopping or self._stopped:
             await self._teardown_started_workers()
+
+    @staticmethod
+    async def _run_on_dedicated_thread(
+        name: str,
+        fn: Callable[..., object],
+        *args: object,
+    ) -> object:
+        """Run a blocking shutdown/join call on a dedicated daemon thread outside the default pool.
+
+        Avoids head-of-line deadlock when default ThreadPoolExecutor workers are blocked on
+        C++ backpressure waits (e.g. ``send_server_stream`` waiting on ``serverStreamWriteCv``)
+        that only ``cpp.stop()`` can wake.
+        """
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[object] = loop.create_future()
+
+        def _set_future_exception(captured: BaseException) -> None:
+            if not fut.done():
+                fut.set_exception(captured)
+
+        def _set_future_result(value: object) -> None:
+            if not fut.done():
+                fut.set_result(value)
+
+        def _worker() -> None:
+            try:
+                res = fn(*args)
+            except BaseException as err:
+                if not loop.is_closed():
+                    try:
+                        loop.call_soon_threadsafe(_set_future_exception, err)
+                    except RuntimeError:
+                        pass
+            else:
+                if not loop.is_closed():
+                    try:
+                        loop.call_soon_threadsafe(_set_future_result, res)
+                    except RuntimeError:
+                        pass
+
+        t = threading.Thread(target=_worker, name=name, daemon=True)
+        t.start()
+        return await asyncio.shield(fut)
 
     async def _teardown_started_workers(self) -> None:
         """Tear down pump threads and refresh task if stop() raced with start()."""
@@ -794,7 +900,11 @@ class NativeEngineTransport:
         for thread_attr in ("_session_thread", "_control_thread"):
             t = getattr(self, thread_attr)
             if t is not None and t.is_alive():
-                await asyncio.to_thread(t.join, 2.0)
+                await self._run_on_dedicated_thread(
+                    f"engine-grpc-join-{thread_attr.lstrip('_')}",
+                    t.join,
+                    2.0,
+                )
             setattr(self, thread_attr, None)
 
     async def _refresh_load_snapshot_loop(self) -> None:
@@ -815,7 +925,7 @@ class NativeEngineTransport:
     def _run_event_pump(
         self,
         take_events: Callable[[float], list[_RawEvent] | None],
-        dispatch: Callable[[list[_RawEvent]], None],
+        dispatch: Callable[[list[_RawEvent]], tuple[int, int] | None],
         label: str,
         *,
         drain_after_stop: bool,
@@ -847,10 +957,17 @@ class NativeEngineTransport:
                     n_items: int = batch_items,
                     n_bytes: int = batch_bytes,
                 ) -> None:
+                    transferred_items = 0
+                    transferred_bytes = 0
                     try:
-                        dispatch(items_batch)
+                        transferred = dispatch(items_batch)
+                        if transferred is not None:
+                            transferred_items, transferred_bytes = transferred
                     finally:
-                        budget.release(n_items, n_bytes)
+                        rem_items = max(0, n_items - transferred_items)
+                        rem_bytes = max(0, n_bytes - transferred_bytes)
+                        if rem_items > 0 or rem_bytes > 0:
+                            budget.release(rem_items, rem_bytes)
 
                 try:
                     loop.call_soon_threadsafe(_accept_batch)
@@ -1145,11 +1262,13 @@ class NativeEngineTransport:
         finally:
             ctx._fire_done_callbacks()
 
-    def _dispatch_session_events(self, batch: list[_RawEvent]) -> None:
+    def _dispatch_session_events(self, batch: list[_RawEvent]) -> tuple[int, int]:
         assert self._loop is not None
         mod = self._mod
         unsent_evt_kind = getattr(mod, "EVT_SESSION_UNSENT_FRAME", None)
         unsent_batch: list[bytes] = []
+        transferred_items = 0
+        transferred_bytes = 0
         for kind, stream_id, _method, payload, metadata in batch:
             if unsent_evt_kind is not None and kind == unsent_evt_kind:
                 if payload:
@@ -1166,7 +1285,10 @@ class NativeEngineTransport:
                         "server shutting down",
                     )
                     continue
-                q_iter = _QueueAsyncIterator(self._loop)
+                q_iter = _QueueAsyncIterator(
+                    self._loop,
+                    on_release_budget=self._session_intake_budget.release,
+                )
                 ctx = _NativeServicerContext(metadata)
                 task: asyncio.Task[object] = self._loop.create_task(
                     self._run_session_stream(stream_id, q_iter, ctx)
@@ -1188,14 +1310,17 @@ class NativeEngineTransport:
                         ctx.set_code(grpc.StatusCode.INVALID_ARGUMENT)
                         ctx.set_details("malformed ClientMessage")
                         ctx.mark_cancelled()
-                        q_iter.close_threadsafe()
+                        q_iter.clear_and_close()
                         cpp.finish_session(
                             stream_id,
                             _status_code_int(grpc.StatusCode.INVALID_ARGUMENT),
                             "malformed ClientMessage",
                         )
                         continue
-                    entry[0].push_threadsafe(msg)
+                    msg_bytes = len(payload)
+                    if entry[0].push_on_loop(msg, budget_items=1, budget_bytes=msg_bytes):
+                        transferred_items += 1
+                        transferred_bytes += msg_bytes
             elif kind == mod.EVT_SESSION_CLIENT_EOF:
                 entry = self._session_streams.get(stream_id)
                 if entry is not None:
@@ -1207,13 +1332,16 @@ class NativeEngineTransport:
                     entry[0].close_threadsafe()
         if unsent_batch:
             self._schedule_release_undelivered_raw(unsent_batch)
+        return transferred_items, transferred_bytes
 
-    def _dispatch_control_events(self, batch: list[_RawEvent]) -> None:
+    def _dispatch_control_events(self, batch: list[_RawEvent]) -> tuple[int, int]:
         assert self._loop is not None
         cpp = self._cpp
         if cpp is None or self._stopped:
-            return
+            return 0, 0
         mod = self._mod
+        transferred_items = 0
+        transferred_bytes = 0
         for kind, call_id, raw_method, payload, metadata in batch:
             method = _normalize_event_method(raw_method)
             if kind == mod.EVT_UNARY_CALL:
@@ -1257,7 +1385,7 @@ class NativeEngineTransport:
                         ctx.set_code(grpc.StatusCode.INVALID_ARGUMENT)
                         ctx.set_details(f"malformed request for {method}")
                         ctx.mark_cancelled()
-                        q_iter.close_threadsafe()
+                        q_iter.clear_and_close()
                         existing_task.cancel()
                     cpp.fail_call(
                         call_id,
@@ -1267,7 +1395,10 @@ class NativeEngineTransport:
                     continue
                 entry = self._client_streams.get(call_id)
                 if entry is None:
-                    q_iter = _QueueAsyncIterator(self._loop)
+                    q_iter = _QueueAsyncIterator(
+                        self._loop,
+                        on_release_budget=self._control_intake_budget.release,
+                    )
                     ctx = _NativeServicerContext(metadata)
                     task = self._loop.create_task(
                         self._run_client_stream(call_id, method, q_iter, ctx)
@@ -1280,7 +1411,10 @@ class NativeEngineTransport:
                         header_sid = int(getattr(header_msg, "session_id", 0) or 0)
                         if header_sid > 0:
                             self._client_stream_upload_sessions[call_id] = header_sid
-                entry[0].push_threadsafe(req)
+                msg_bytes = len(payload)
+                if entry[0].push_on_loop(req, budget_items=1, budget_bytes=msg_bytes):
+                    transferred_items += 1
+                    transferred_bytes += msg_bytes
             elif kind == mod.EVT_CLIENT_STREAM_EOF:
                 if call_id in self._aborted_client_streams:
                     self._aborted_client_streams.discard(call_id)
@@ -1316,6 +1450,7 @@ class NativeEngineTransport:
                 committed_upload = self._recent_upload_commits.pop(call_id, None)
                 if committed_upload is not None:
                     self._rollback_upload_blob_ids(committed_upload[0], committed_upload[1])
+        return transferred_items, transferred_bytes
 
     def _finish_session_status(
         self, stream_id: int, code: grpc.StatusCode | int, details: str
@@ -1428,7 +1563,7 @@ class NativeEngineTransport:
                     await cast(Callable[[], Awaitable[object]], stream_aclose)()
                 except BaseException:
                     pass
-            q_iter.close_threadsafe()
+            q_iter.clear_and_close()
             self._session_streams.pop(stream_id, None)
             # Only drain queued C++ outbox frames synchronously on non-OK / cancelled termination;
             # on clean Status::OK close, SessionReactor must finish flushing its in-flight outbox,
@@ -1597,7 +1732,7 @@ class NativeEngineTransport:
                 call_id, method, "client-stream", ctx, lambda: handler(q_iter, ctx)
             )
         finally:
-            q_iter.close_threadsafe()
+            q_iter.clear_and_close()
             self._client_streams.pop(call_id, None)
             self._client_stream_upload_sessions.pop(call_id, None)
 
@@ -1677,7 +1812,11 @@ class NativeEngineTransport:
         self._control_intake_budget.close()
         cpp = self._cpp
         if cpp is not None:
-            await asyncio.to_thread(cpp.stop, float(remaining_grace))
+            await self._run_on_dedicated_thread(
+                "engine-grpc-native-stop",
+                cpp.stop,
+                float(remaining_grace),
+            )
             try:
                 self._cached_port = int(cpp.port)
             except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
@@ -1691,10 +1830,10 @@ class NativeEngineTransport:
         # after C++ shutdown has completed (or timed out its grace deadline).
         for q_iter, ctx, _task in list(self._session_streams.values()):
             ctx.mark_cancelled()
-            q_iter.close_threadsafe()
+            q_iter.clear_and_close()
         for q_iter, ctx, _task in list(self._client_streams.values()):
             ctx.mark_cancelled()
-            q_iter.close_threadsafe()
+            q_iter.clear_and_close()
         for ctx, _task in list(self._server_streams.values()):
             ctx.mark_cancelled()
         for ctx, _task in list(self._unary_calls.values()):
@@ -1702,7 +1841,11 @@ class NativeEngineTransport:
 
         for pump_thread in (self._session_thread, self._control_thread):
             if pump_thread is not None and pump_thread.is_alive():
-                await asyncio.to_thread(pump_thread.join, 2.0)
+                await self._run_on_dedicated_thread(
+                    "engine-grpc-native-pump-join",
+                    pump_thread.join,
+                    2.0,
+                )
 
         cleanup_budget = max(0.05, float(self._cleanup_timeout_s))
         cleanup_deadline = time.monotonic() + cleanup_budget

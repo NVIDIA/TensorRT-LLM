@@ -762,7 +762,7 @@ void appendCsrOffsets(std::string& dst, std::string const& src)
     {
         return;
     }
-    if (dst.empty())
+    if (dst.size() < 4)
     {
         dst = src;
         return;
@@ -1078,11 +1078,15 @@ bool coalesceFrameInto(pb::Frame& dst, pb::Frame const& src, uint32_t maxRows, u
         return false;
     }
 
-    // Attempt in-row pure-decode folding when both frames have rows and valid columnar layouts.
+    // Validate both frames' columnar layouts before coalescing so malformed columns never reach
+    // the append-only or folded merge paths.
     FrameColumnsView dstView;
     FrameColumnsView srcView;
-    bool const viewsValid
-        = (n1 > 0 && n2 > 0) && initFrameColumnsView(dst, &dstView) && initFrameColumnsView(src, &srcView);
+    if (!initFrameColumnsView(dst, &dstView) || !initFrameColumnsView(src, &srcView))
+    {
+        return false;
+    }
+    bool const viewsValid = (n1 > 0 && n2 > 0);
 
     // Build fold plan across both dst->src and within-src consecutive pure-decode rows.
     // For each row j in src:
@@ -1209,8 +1213,12 @@ bool coalesceFrameInto(pb::Frame& dst, pb::Frame const& src, uint32_t maxRows, u
         return false;
     }
 
-    // Estimate resulting byte size conservatively against maxBytes before mutating `dst`.
-    if (maxBytes > 0)
+    // Estimate resulting byte size conservatively against maxBytes (and protobuf's 2 GiB INT_MAX
+    // wire limit) before mutating `dst`.
+    constexpr size_t kProtobufFramingMargin = 128;
+    constexpr size_t kProtobufHardMaxBytes = static_cast<size_t>(std::numeric_limits<int>::max());
+    size_t const effectiveMaxBytes
+        = (maxBytes > 0) ? std::min(static_cast<size_t>(maxBytes), kProtobufHardMaxBytes) : kProtobufHardMaxBytes;
     {
         size_t padBytes = 0;
         auto addOptionalRowPad = [&](std::string const& d, std::string const& s, size_t elemBytes)
@@ -1274,9 +1282,11 @@ bool coalesceFrameInto(pb::Frame& dst, pb::Frame const& src, uint32_t maxRows, u
         }
 
         // Reserve margin for protobuf field tags, varint length growth, and outer ServerMessage framing.
-        constexpr size_t kProtobufFramingMargin = 128;
-        size_t const estBytes = dst.ByteSizeLong() + src.ByteSizeLong() + padBytes + kProtobufFramingMargin;
-        if (estBytes > maxBytes)
+        size_t const dstSz = dst.ByteSizeLong();
+        size_t const srcSz = src.ByteSizeLong();
+        if (dstSz > effectiveMaxBytes || srcSz > effectiveMaxBytes - dstSz
+            || padBytes > effectiveMaxBytes - dstSz - srcSz
+            || kProtobufFramingMargin > effectiveMaxBytes - dstSz - srcSz - padBytes)
         {
             return false;
         }
@@ -1895,6 +1905,7 @@ struct SharedState
     uint64_t cachedLoadUpdatedSteadyNs = 0;
 
     std::string grpcCoreAffinity;
+    size_t maxSendMsgBytes = static_cast<size_t>(kMaxGrpcMessageBytes);
     size_t serverStreamMaxOutboxBytes = kServerStreamMaxOutboxBytes;
     std::atomic<uint64_t> coalescedFrameCount{0};
 };
@@ -2964,29 +2975,38 @@ public:
 
             // C++ backlog frame coalescing: if multiple Frame messages sit back-to-back ahead of
             // any barrier and backlog exceeds merge threshold, pop them for off-lock merging.
+            constexpr size_t kProtoHardCap = static_cast<size_t>(std::numeric_limits<int>::max());
+            size_t const sendCap = (mState->maxSendMsgBytes > 0) ? mState->maxSendMsgBytes : kProtoHardCap;
+            size_t effectiveMaxFrameBytes = std::min(sendCap, kProtoHardCap);
+            if (mSlot->maxFrameBytes > 0)
+            {
+                effectiveMaxFrameBytes = std::min(effectiveMaxFrameBytes, static_cast<size_t>(mSlot->maxFrameBytes));
+            }
             uint64_t const unconsumedFrames = (mSlot->emittedFrameSeq > mSlot->consumedFrameSeq)
                 ? (mSlot->emittedFrameSeq - mSlot->consumedFrameSeq)
                 : 0;
             size_t const unconsumedBytes
                 = mSlot->outboxBytes + mSlot->unackedBytes + mSlot->encodingBytes + item.byteSize;
             bool const shouldCoalesce = item.isFrame && !mSlot->outbox.empty() && mSlot->outbox.front().isFrame
-                && (mSlot->maxFrameBytes == 0 || item.byteSize + mSlot->outbox.front().byteSize <= mSlot->maxFrameBytes)
+                && (item.byteSize <= effectiveMaxFrameBytes
+                    && mSlot->outbox.front().byteSize <= effectiveMaxFrameBytes - item.byteSize)
                 && ((mSlot->mergeUnconsumedFrames > 0 && unconsumedFrames > mSlot->mergeUnconsumedFrames)
                     || (mSlot->mergeUnconsumedBytes > 0 && unconsumedBytes >= mSlot->mergeUnconsumedBytes));
 
             if (shouldCoalesce && coalesceBatch != nullptr)
             {
-                // Pop consecutive Frame messages up to maxFrameBytes (conservative pre-bound) and
+                // Pop consecutive Frame messages up to effectiveMaxFrameBytes (conservative pre-bound) and
                 // release mSlot->mu before running protobuf ParseFromString / coalesceFrameInto /
-                // SerializeAsString so concurrent session progress/enqueue stays responsive.
+                // SerializeToString so concurrent session progress/enqueue stays responsive.
                 coalesceBatch->maxRowsPerFrame = mSlot->maxRowsPerFrame;
-                coalesceBatch->maxFrameBytes = mSlot->maxFrameBytes;
+                coalesceBatch->maxFrameBytes = static_cast<uint32_t>(effectiveMaxFrameBytes);
                 coalesceBatch->emittedFrameSeqSnapshot = mSlot->emittedFrameSeq;
                 size_t accumBytes = item.byteSize;
                 coalesceBatch->items.push_back(std::move(item));
                 while (!mSlot->outbox.empty() && mSlot->outbox.front().isFrame)
                 {
-                    if (mSlot->maxFrameBytes > 0 && accumBytes + mSlot->outbox.front().byteSize > mSlot->maxFrameBytes
+                    if ((mSlot->outbox.front().byteSize > effectiveMaxFrameBytes
+                            || accumBytes > effectiveMaxFrameBytes - mSlot->outbox.front().byteSize)
                         && coalesceBatch->items.size() >= 2)
                     {
                         break;
@@ -3129,25 +3149,57 @@ public:
                 maxSeq = std::max(maxSeq, nextMsg.frame().frame_seq());
                 ++mergedCount;
             }
-            for (; idx < batch.items.size(); ++idx)
-            {
-                unmerged.push_back(std::move(batch.items[idx]));
-            }
             uint64_t seq = (maxSeq > 0) ? maxSeq : (batch.emittedFrameSeqSnapshot + 1);
+            bool serializeOk = true;
             if (mergedCount > 0)
             {
-                mState->coalescedFrameCount.fetch_add(mergedCount, std::memory_order_relaxed);
                 baseMsg.mutable_frame()->set_frame_seq(seq);
-                item.serialized = baseMsg.SerializeAsString();
-                item.byteSize = item.serialized.size();
+                std::string serialized;
+                if (baseMsg.SerializeToString(&serialized)
+                    && (batch.maxFrameBytes == 0 || serialized.size() <= static_cast<size_t>(batch.maxFrameBytes)))
+                {
+                    mState->coalescedFrameCount.fetch_add(mergedCount, std::memory_order_relaxed);
+                    item.serialized = std::move(serialized);
+                    item.byteSize = item.serialized.size();
+                    item.frameSeq = seq;
+                }
+                else
+                {
+                    // Serialization failed or exceeded the wire cap: abort the merge and push all
+                    // absorbed frames back into unmerged so no frame is dropped or sent empty.
+                    serializeOk = false;
+                    mergedCount = 0;
+                    idx = 1;
+                }
             }
             else if (baseMsg.frame().frame_seq() != seq)
             {
                 baseMsg.mutable_frame()->set_frame_seq(seq);
-                item.serialized = baseMsg.SerializeAsString();
-                item.byteSize = item.serialized.size();
+                std::string serialized;
+                if (baseMsg.SerializeToString(&serialized))
+                {
+                    item.serialized = std::move(serialized);
+                    item.byteSize = item.serialized.size();
+                    item.frameSeq = seq;
+                }
+                else
+                {
+                    serializeOk = false;
+                }
             }
-            item.frameSeq = seq;
+            else
+            {
+                item.frameSeq = seq;
+            }
+            if (!serializeOk && item.frameSeq == 0)
+            {
+                uint64_t const origSeq = baseMsg.frame().frame_seq();
+                item.frameSeq = (origSeq > 0) ? origSeq : (batch.emittedFrameSeqSnapshot + 1);
+            }
+            for (; idx < batch.items.size(); ++idx)
+            {
+                unmerged.push_back(std::move(batch.items[idx]));
+            }
         }
         else
         {
@@ -3928,6 +3980,7 @@ public:
         {
             mWriteBuf = toBuffer(data);
             mInflightWriteBytes = dataBytes;
+            mWriteStartNs = steadyNowNs();
             mWriting = true;
             addHold();
             *shouldWrite = true;
@@ -3938,7 +3991,8 @@ public:
         return true;
     }
 
-    void requestFinishLocked(Status status, bool* shouldFinish, bool* shouldCancelCtx = nullptr)
+    void requestFinishLocked(
+        Status status, bool* shouldFinish, bool* shouldCancelCtx = nullptr, bool forceImmediateCancel = false)
     {
         *shouldFinish = false;
         if (shouldCancelCtx != nullptr)
@@ -3960,6 +4014,10 @@ public:
             // Non-OK aborts/shutdown must not drain stale queued chunks before delivering error.
             mOutbox.clear();
             mOutboxBytes = 0;
+            if (mNonOkPendingSinceNs == 0)
+            {
+                mNonOkPendingSinceNs = steadyNowNs();
+            }
         }
         if (!mReading && !mWriting)
         {
@@ -3972,10 +4030,43 @@ public:
         }
         else if (!mFinishStatus.ok() && shouldCancelCtx != nullptr && !mCancelRequested && mCtxAlive && mCtx != nullptr)
         {
+            // Only cancel the gRPC context immediately on explicit shutdown/force-cancel or if an
+            // in-flight write has already stalled past kMaxNonOkWriteCancelGraceMs; otherwise let
+            // OnWriteDone() commit Finish(mFinishStatus) so the application status code/message
+            // is preserved instead of being overwritten with GRPC_STATUS_CANCELLED.
+            uint64_t const curNs = steadyNowNs();
+            bool const writeStalled = mWriting && mWriteStartNs > 0 && curNs > mWriteStartNs
+                && (curNs - mWriteStartNs) >= kMaxNonOkWriteCancelGraceMs * 1000000ULL;
+            if (forceImmediateCancel || writeStalled)
+            {
+                mCancelRequested = true;
+                addHold();
+                *shouldCancelCtx = true;
+            }
+        }
+    }
+
+    bool checkPendingNonOkStalledLocked(bool* shouldCancelCtx)
+    {
+        *shouldCancelCtx = false;
+        if (mFinished || !mFinishPending || mFinishStatus.ok() || mCancelRequested || !mCtxAlive || mCtx == nullptr)
+        {
+            return false;
+        }
+        if (!mWriting && !mReading)
+        {
+            return false;
+        }
+        uint64_t const curNs = steadyNowNs();
+        uint64_t const refNs = (mNonOkPendingSinceNs > 0) ? mNonOkPendingSinceNs : mWriteStartNs;
+        if (refNs > 0 && curNs > refNs && (curNs - refNs) >= kMaxNonOkWriteCancelGraceMs * 1000000ULL)
+        {
             mCancelRequested = true;
             addHold();
             *shouldCancelCtx = true;
+            return true;
         }
+        return false;
     }
 
     void startPreparedWrite()
@@ -3998,6 +4089,7 @@ public:
         {
             std::lock_guard lock(mState->mutex);
             mWriting = false;
+            mWriteStartNs = 0;
             mInflightWriteBytes = 0;
             if (!ok || mCancelled)
             {
@@ -4028,6 +4120,7 @@ public:
                 mOutbox.pop_front();
                 mOutboxBytes = (mOutboxBytes > nextBytes) ? (mOutboxBytes - nextBytes) : 0;
                 mInflightWriteBytes = nextBytes;
+                mWriteStartNs = steadyNowNs();
                 mWriting = true;
                 writeAgain = true;
                 notifyWriteWaiters = true;
@@ -4136,6 +4229,8 @@ private:
     std::deque<std::string> mOutbox;
     size_t mOutboxBytes = 0;
     size_t mInflightWriteBytes = 0;
+    uint64_t mWriteStartNs = 0;
+    uint64_t mNonOkPendingSinceNs = 0;
     bool mWriting = false;
     bool mFinishPending = false;
     Status mFinishStatus = Status::OK;
@@ -4684,6 +4779,7 @@ public:
         mState->grpcCoreAffinity = coreAffinity;
         int const maxRecvBytes = (maxReceiveMessageBytes > 0) ? maxReceiveMessageBytes : kMaxGrpcMessageBytes;
         int const maxSendBytes = (maxSendMessageBytes > 0) ? maxSendMessageBytes : maxRecvBytes;
+        mState->maxSendMsgBytes = static_cast<size_t>(maxSendBytes);
 
         grpc::ServerBuilder builder;
         builder.AddListeningPort(bindAddress, grpc::InsecureServerCredentials(), &mBoundPort);
@@ -5110,6 +5206,7 @@ public:
     {
         std::deque<EventItem> batch;
         std::vector<ClientStreamReactor*> readersToResume;
+        std::vector<ServerStreamReactor*> stalledServerStreams;
         bool stoppedEmpty = false;
         {
             nb::gil_scoped_release release;
@@ -5124,6 +5221,17 @@ public:
                 else
                 {
                     mState->controlCv.wait(lock, pred);
+                }
+                if (!mState->stopped.load(std::memory_order_relaxed))
+                {
+                    for (auto& [id, r] : mState->serverStreams)
+                    {
+                        bool cancelCtx = false;
+                        if (r->checkPendingNonOkStalledLocked(&cancelCtx) && cancelCtx)
+                        {
+                            stalledServerStreams.push_back(r);
+                        }
+                    }
                 }
                 if (mState->controlEvents.empty() && mState->stopped.load())
                 {
@@ -5152,6 +5260,11 @@ public:
             for (auto* r : readersToResume)
             {
                 r->resumePausedRead();
+            }
+            for (auto* r : stalledServerStreams)
+            {
+                r->tryCancelContext();
+                r->removeHold();
             }
         }
         if (stoppedEmpty)
@@ -5587,7 +5700,7 @@ public:
             {
                 bool fin = false;
                 bool cancelCtx = false;
-                r->requestFinishLocked(shutdownStatus, &fin, &cancelCtx);
+                r->requestFinishLocked(shutdownStatus, &fin, &cancelCtx, /*forceImmediateCancel=*/true);
                 if (fin)
                 {
                     sstreamsToFinish.emplace_back(r, shutdownStatus);

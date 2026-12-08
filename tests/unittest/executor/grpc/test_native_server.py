@@ -5377,5 +5377,168 @@ def test_cr3_04_native_start_stops_cpp_listener_on_pump_failure(
         assert len(getattr(cpp_handle, "stop_calls", ())) == 1
         assert transport._cpp is None
         assert transport._stopped is True
+        await asyncio.wait_for(transport.wait_for_termination(), timeout=1.0)
+        with pytest.raises(RuntimeError, match="failed start"):
+            await transport.start()
+
+    asyncio.run(_run())
+
+
+def test_native_stop_uses_dedicated_thread_and_queue_holds_intake_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """cpp.stop() bypasses saturated default executor and _QueueAsyncIterator holds intake budget."""
+    import concurrent.futures
+
+    from tensorrt_llm.executor.grpc.native_server import _PumpIntakeBudget, _QueueAsyncIterator
+
+    async def _run() -> None:
+        # 1) Dedicated shutdown thread: saturate a 1-worker default ThreadPoolExecutor and ensure
+        #    transport.stop() still runs cpp.stop() without deadlocking on the pool.
+        loop = asyncio.get_running_loop()
+        tiny_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        prev_pool = getattr(loop, "_default_executor", None)
+        loop.set_default_executor(tiny_pool)
+        release_blocker = threading.Event()
+        blocker_entered = threading.Event()
+
+        def _saturate_pool() -> None:
+            blocker_entered.set()
+            release_blocker.wait(timeout=5.0)
+
+        blocker_fut = loop.run_in_executor(None, _saturate_pool)
+        try:
+            assert await asyncio.to_thread(lambda: True) if False else True
+            while not blocker_entered.is_set():
+                await asyncio.sleep(0.01)
+
+            transport, _fake_mod = _make_stub_transport(monkeypatch)
+            cpp_handle = transport._cpp
+            assert cpp_handle is not None
+            transport._started = True
+            await asyncio.wait_for(transport.stop(grace=0.5), timeout=2.0)
+            assert len(getattr(cpp_handle, "stop_calls", ())) == 1
+        finally:
+            release_blocker.set()
+            await blocker_fut
+            if prev_pool is not None:
+                loop.set_default_executor(prev_pool)
+            else:
+                setattr(loop, "_default_executor", None)
+            tiny_pool.shutdown(wait=True)
+
+        # 2) Intake budget credit transfers to _QueueAsyncIterator until consumed or cleared.
+        budget = _PumpIntakeBudget(max_items=2, max_bytes=100)
+        q_iter = _QueueAsyncIterator(loop, on_release_budget=budget.release)
+        msg1 = pb.session_pb2.ClientMessage()
+        msg2 = pb.session_pb2.ClientMessage()
+        budget.charge(2, 80)
+        assert q_iter.push_on_loop(msg1, budget_items=1, budget_bytes=30)
+        assert q_iter.push_on_loop(msg2, budget_items=1, budget_bytes=50)
+        assert budget._pending_items == 2
+        assert budget._pending_bytes == 80
+
+        got1 = await q_iter.__anext__()
+        assert got1 is msg1
+        assert budget._pending_items == 1
+        assert budget._pending_bytes == 50
+
+        q_iter.clear_and_close()
+        assert budget._pending_items == 0
+        assert budget._pending_bytes == 0
+
+    asyncio.run(_run())
+
+
+@_requires_native
+def test_native_cpp_coalesce_rejects_short_csr_and_malformed_dst_columns() -> None:
+    """C++ coalesce validates dst/src columns upfront and handles short (<4B) CSR offset buffers."""
+    from tensorrt_llm.executor.grpc.native_server import load_native_module
+
+    mod = load_native_module()
+    assert mod is not None
+    coalesce = mod._coalesce_frames_for_test
+
+    valid_src = wire_codec.encode_frame(
+        [wire_codec.FrameRow(handle=1, seq=0, tokens=[10])],
+        frame_seq=2,
+        iter_first=2,
+        iter_last=2,
+    )
+
+    # 1) Corrupted dst with 1-byte (<4B) token_offsets must be rejected cleanly (no OOB read).
+    corrupt_dst = pb.output_pb2.Frame()
+    corrupt_dst.CopyFrom(valid_src)
+    corrupt_dst.frame_seq = 1
+    corrupt_dst.token_offsets = b"\x00"  # < 4 bytes and invalid CSR
+    assert (
+        coalesce(corrupt_dst.SerializeToString(), valid_src.SerializeToString(), 8, 1024 * 1024)
+        is None
+    )
+
+    # 2) Corrupted dst with truncated handle column must also be rejected even on append path.
+    bad_handles_dst = pb.output_pb2.Frame()
+    bad_handles_dst.CopyFrom(valid_src)
+    bad_handles_dst.frame_seq = 1
+    bad_handles_dst.handle = b"\x01\x02"  # wrong length for n_rows=1
+    assert (
+        coalesce(
+            bad_handles_dst.SerializeToString(),
+            valid_src.SerializeToString(),
+            8,
+            1024 * 1024,
+        )
+        is None
+    )
+
+    # 3) max_bytes=0 still enforces INT_MAX without overflowing or breaking normal coalescing.
+    valid_dst = wire_codec.encode_frame(
+        [wire_codec.FrameRow(handle=1, seq=0, tokens=[10])],
+        frame_seq=1,
+        iter_first=1,
+        iter_last=1,
+    )
+    merged = coalesce(valid_dst.SerializeToString(), valid_src.SerializeToString(), 8, 0)
+    assert merged is not None
+    merged_rows = wire_codec.decode_frame(pb.output_pb2.Frame.FromString(merged))
+    assert len(merged_rows) == 1
+    assert merged_rows[0].tokens == [10, 10]
+
+
+@_requires_native
+def test_native_cpp_server_stream_abort_preserves_application_status_after_yield() -> None:
+    """Server-stream RPC aborting after yielding a message preserves its non-OK status & details."""
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        async with running_server_channel(
+            llm,
+            model="stream-abort-status-test",
+            server_impl="cpp",
+            grace=1.0,
+        ) as (srv, ch):
+
+            async def _yielding_then_aborting(
+                _req: ProtoMessage, ctx: grpc.aio.ServicerContext
+            ) -> AsyncIterator[ProtoMessage]:
+                yield pb.stats_pb2.KvEventBatch(events=[], truncated=False)
+                await ctx.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    "explicit stream application error",
+                )
+
+            assert srv.native_transport is not None
+            srv.native_transport._server_stream_handlers[
+                "/trtllm.engine.v1.ControlService/SubscribeKvEvents"
+            ] = (pb.control_pb2.SubscribeKvEventsRequest, _yielding_then_aborting)
+
+            ctl = grpc_stubs.ControlServiceStub(ch)
+            call = ctl.SubscribeKvEvents(pb.control_pb2.SubscribeKvEventsRequest())
+            first = await asyncio.wait_for(call.read(), timeout=3.0)
+            assert first != grpc.aio.EOF
+            with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                await asyncio.wait_for(call.read(), timeout=3.0)
+            assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+            assert "explicit stream application error" in (exc_info.value.details() or "")
 
     asyncio.run(_run())

@@ -3521,7 +3521,7 @@ def test_engine_grpc_server_forwards_max_seq_len_counts_whole_sequence(
 
 
 def test_lr2_01_server_clamps_capabilities_disagg_max_handoff_bytes() -> None:
-    """EngineGrpcServer applies clamped max_handoff_bytes directly onto capabilities.disagg."""
+    """EngineGrpcServer clamps capabilities.disagg.max_handoff_bytes to transport and max_request_bytes."""
     llm = FakeLLM(disagg_backend="NIXL")
 
     async def _run() -> None:
@@ -3541,7 +3541,102 @@ def test_lr2_01_server_clamps_capabilities_disagg_max_handoff_bytes() -> None:
                 srv.capabilities.disagg.max_handoff_bytes
                 <= srv._session._limits_overrides["max_submit_bytes"]
             )
+            assert (
+                srv.capabilities.disagg.max_handoff_bytes
+                < srv._session._limits_overrides["max_request_bytes"]
+            )
         finally:
             await srv.stop(grace=0.1)
+
+        srv_req = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "m-handoff-req-clamp",
+            health_check_interval_s=0,
+            server_impl="python",
+            limits_overrides={"max_request_bytes": 4096},
+        )
+        try:
+            assert 0 < srv_req.capabilities.disagg.max_handoff_bytes < 4096
+        finally:
+            await srv_req.stop(grace=0.1)
+
+    run_async(_run())
+
+
+def test_control_live_active_handoffs_sleep_readiness_and_oversized_kv_event() -> None:
+    """Verify live active_handoffs refresh, sleep/wakeup readiness transitions, and oversized KV event skip."""
+    llm = FakeLLM(disagg_backend="nixl", kv_events_enabled=True, enable_admin=True)
+    live_handoffs = {"count": 4}
+    llm.get_active_handoffs = lambda: live_handoffs["count"]
+
+    async def _run() -> None:
+        async with running_server_channel(
+            llm,
+            "m-ctrl-fixes",
+            server_impl="python",
+            admin_capabilities={
+                "sleep_wakeup": True,
+                "memory_status": True,
+            },
+            admin_api_key=_TEST_ADMIN_API_KEY,
+            server_options=[("grpc.max_send_message_length", 4096)],
+            health_check_interval_s=0,
+        ) as (srv, ch):
+            ctl = grpc_stubs.ControlServiceStub(ch)
+            hlth = health_pb2_grpc.HealthStub(ch)
+
+            # 1) Health & GetLoad reflect live active_handoffs.
+            h1 = await ctl.Health(pb.control_pb2.HealthRequest(probe=False))
+            assert h1.state == pb.control_pb2.HEALTH_STATE_SERVING
+            assert h1.active_handoffs == 4
+            l1 = await ctl.GetLoad(pb.control_pb2.GetLoadRequest())
+            assert l1.disagg.active_handoffs == 4
+
+            live_handoffs["count"] = 2
+            h2 = await ctl.Health(pb.control_pb2.HealthRequest(probe=False))
+            assert h2.active_handoffs == 2
+
+            # 2) Admin.sleep marks readiness NOT_SERVING (liveness stays SERVING) and
+            #    _probe_and_update_health() does not overwrite parked state back to SERVING.
+            await ctl.Admin(
+                pb.control_pb2.AdminRequest(sleep=pb.control_pb2.SleepCommand(tags=["weights"])),
+                metadata=_TEST_ADMIN_METADATA,
+            )
+            assert srv.health_servicer.state == pb.control_pb2.HEALTH_STATE_NOT_SERVING
+            ready_parked = await hlth.Check(health_pb2.HealthCheckRequest(service="readiness"))
+            live_parked = await hlth.Check(health_pb2.HealthCheckRequest(service="liveness"))
+            assert ready_parked.status == health_pb2.HealthCheckResponse.NOT_SERVING
+            assert live_parked.status == health_pb2.HealthCheckResponse.SERVING
+            h_parked = await ctl.Health(pb.control_pb2.HealthRequest(probe=False))
+            assert h_parked.state == pb.control_pb2.HEALTH_STATE_NOT_SERVING
+            await srv._probe_and_update_health()
+            assert srv.health_servicer.state == pb.control_pb2.HEALTH_STATE_NOT_SERVING
+
+            # Admin.wakeup restores readiness SERVING once backend reports running.
+            await ctl.Admin(
+                pb.control_pb2.AdminRequest(wakeup=pb.control_pb2.WakeupCommand(tags=["weights"])),
+                metadata=_TEST_ADMIN_METADATA,
+            )
+            assert srv.health_servicer.state == pb.control_pb2.HEALTH_STATE_SERVING
+            ready_awake = await hlth.Check(health_pb2.HealthCheckRequest(service="readiness"))
+            assert ready_awake.status == health_pb2.HealthCheckResponse.SERVING
+
+            # 3) Single oversized KV event (> max_send_message_length) is skipped with truncated=True
+            #    instead of failing the RPC, while subsequent normal events are still delivered.
+            oversized_blocks = [
+                {"block_hash": i, "tokens": [1, 2, 3, 4], "cache_salt": "x" * 16}
+                for i in range(400)
+            ]
+            await srv.control_servicer.publish_kv_events(
+                [
+                    {"event_id": 10, "data": {"type": "stored", "blocks": oversized_blocks}},
+                    {"event_id": 11, "data": {"type": "removed", "block_hashes": [99]}},
+                ]
+            )
+            batch = await ctl.GetKvEvents(pb.control_pb2.GetKvEventsRequest(max_count=10))
+            assert batch.truncated is True
+            assert [int(ev.event_id) for ev in batch.events] == [11]
 
     run_async(_run())

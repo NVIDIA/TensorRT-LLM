@@ -1337,16 +1337,58 @@ class _CudaIpcEventKeepalive:
         self.close()
 
 
+class _CudaIpcAllocationKeepalive:
+    """Owns a dedicated ``cudaMalloc`` buffer exported via CUDA IPC until released."""
+
+    def __init__(
+        self,
+        free_fn: Callable[[object], object],
+        dev_ptr: object,
+        *,
+        device_index: int | None = None,
+    ) -> None:
+        self._free_fn = free_fn
+        self._dev_ptr: object | None = dev_ptr
+        self._device_index = device_index
+        self._lock = threading.Lock()
+
+    def close(self) -> None:
+        with self._lock:
+            ptr = self._dev_ptr
+            if ptr is None:
+                return
+            self._dev_ptr = None
+        dev_idx = self._device_index
+        try:
+            if dev_idx is not None:
+                torch_mod = sys.modules.get("torch")
+                cuda_mod = getattr(torch_mod, "cuda", None) if torch_mod is not None else None
+                if (
+                    cuda_mod is not None
+                    and callable(getattr(cuda_mod, "is_initialized", None))
+                    and cuda_mod.is_initialized()
+                ):
+                    with cuda_mod.device(dev_idx):
+                        self._free_fn(ptr)
+                    return
+            self._free_fn(ptr)
+        except Exception as exc:
+            logger.debug("Failed to free dedicated CUDA IPC buffer during cleanup: %s", exc)
+
+    def __del__(self) -> None:
+        self.close()
+
+
 def close_cuda_ipc_keepalive(keepalive: object) -> None:
-    """Explicitly close any ``_CudaIpcEventKeepalive`` carried by a ``make_cuda_ipc_ref`` keepalive."""
+    """Explicitly close any CUDA IPC event/allocation keepalives carried by ``make_cuda_ipc_ref``."""
     if keepalive is None:
         return
-    if isinstance(keepalive, _CudaIpcEventKeepalive):
+    if isinstance(keepalive, (_CudaIpcEventKeepalive, _CudaIpcAllocationKeepalive)):
         keepalive.close()
         return
     if isinstance(keepalive, tuple):
         for item in keepalive:
-            if isinstance(item, _CudaIpcEventKeepalive):
+            if isinstance(item, (_CudaIpcEventKeepalive, _CudaIpcAllocationKeepalive)):
                 item.close()
 
 
@@ -1413,6 +1455,8 @@ class _CudaIpcBackend:
             setattr(fn, "argtypes", argtypes)
             setattr(fn, "restype", ctypes.c_int)
 
+        _bind_rt("cudaMalloc", [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t])
+        _bind_rt("cudaFree", [ctypes.c_void_p])
         _bind_rt("cudaIpcGetMemHandle", [ctypes.c_void_p, ctypes.c_void_p])
         _bind_rt(
             "cudaIpcOpenMemHandle",
@@ -1637,10 +1681,38 @@ class _CudaIpcBackend:
         finally:
             self._destroy_event_best_effort(destroy_fn, ev, "opened CUDA IPC event")
 
-    def memcpy_d2d_and_sync(self, dst_ptr: int, src_ptr: int, nbytes: int, stream_ptr: int) -> None:
+    def alloc_ipc_buffer(
+        self, nbytes: int, *, device_index: int | None = None
+    ) -> tuple[int, _CudaIpcAllocationKeepalive]:
+        """Allocate a dedicated ``cudaMalloc`` buffer scoped strictly to one exported tensor.
+
+        Isolates exported IPC memory from PyTorch's caching allocator pool so a peer process
+        calling ``cudaIpcOpenMemHandle`` can only map this tensor's exact bytes and cannot read
+        neighboring tensors sharing the same caching-allocator segment.
+        """
+        self._ensure_loaded()
+        malloc_fn = getattr(self._cudart, "cudaMalloc")
+        free_fn = getattr(self._cudart, "cudaFree")
+        if self._mode == "cuda_bindings":
+            err, raw_ptr = malloc_fn(int(nbytes))
+            self._check_cuda_err(err, "cudaMalloc")
+            ptr_int = int(raw_ptr)
+            if not ptr_int:
+                raise RuntimeError("cudaMalloc returned null pointer")
+            return ptr_int, _CudaIpcAllocationKeepalive(free_fn, ptr_int, device_index=device_index)
+        dev_ptr = ctypes.c_void_p(0)
+        err = malloc_fn(ctypes.byref(dev_ptr), ctypes.c_size_t(int(nbytes)))
+        self._check_cuda_err(err, "cudaMalloc")
+        ptr_int = int(dev_ptr.value or 0)
+        if not ptr_int:
+            raise RuntimeError("cudaMalloc returned null pointer")
+        return ptr_int, _CudaIpcAllocationKeepalive(
+            free_fn, ctypes.c_void_p(ptr_int), device_index=device_index
+        )
+
+    def memcpy_d2d_async(self, dst_ptr: int, src_ptr: int, nbytes: int, stream_ptr: int) -> None:
         self._ensure_loaded()
         memcpy_fn = getattr(self._cudart, "cudaMemcpyAsync")
-        sync_fn = getattr(self._cudart, "cudaStreamSynchronize")
         if self._mode == "cuda_bindings":
             memcpy_kind = getattr(self._cudart, "cudaMemcpyKind")
             (err,) = memcpy_fn(
@@ -1651,8 +1723,6 @@ class _CudaIpcBackend:
                 int(stream_ptr),
             )
             self._check_cuda_err(err, "cudaMemcpyAsync")
-            (err,) = sync_fn(int(stream_ptr))
-            self._check_cuda_err(err, "cudaStreamSynchronize")
             return
         err = memcpy_fn(
             ctypes.c_void_p(int(dst_ptr)),
@@ -1662,6 +1732,15 @@ class _CudaIpcBackend:
             ctypes.c_void_p(int(stream_ptr)),
         )
         self._check_cuda_err(err, "cudaMemcpyAsync")
+
+    def memcpy_d2d_and_sync(self, dst_ptr: int, src_ptr: int, nbytes: int, stream_ptr: int) -> None:
+        self._ensure_loaded()
+        self.memcpy_d2d_async(dst_ptr, src_ptr, nbytes, stream_ptr)
+        sync_fn = getattr(self._cudart, "cudaStreamSynchronize")
+        if self._mode == "cuda_bindings":
+            (err,) = sync_fn(int(stream_ptr))
+            self._check_cuda_err(err, "cudaStreamSynchronize")
+            return
         err = sync_fn(ctypes.c_void_p(int(stream_ptr)))
         self._check_cuda_err(err, "cudaStreamSynchronize")
 
@@ -1678,11 +1757,13 @@ def make_cuda_ipc_ref(tensor: object) -> tuple[ProtoMessage, object] | None:
     """Create a TensorRef using raw CUDA Runtime IPC if ``tensor`` is a CUDA torch.Tensor.
 
     Returns ``(TensorRef, keepalive)`` or ``None`` if CUDA IPC is unavailable, where ``keepalive``
-    is an opaque reference (the tensor for zero-byte tensors, or ``(tensor, event_keepalive)`` for
-    non-empty tensors). The caller MUST keep ``keepalive`` alive until the consumer releases it
-    (e.g., via ``BlobService.ReleaseBlobs`` or session teardown) and should call
-    ``close_cuda_ipc_keepalive(keepalive)`` when releasing it so the producer CUDA event is
-    destroyed promptly on the originating device.
+    is an opaque reference (the tensor for zero-byte tensors, or
+    ``(tensor, alloc_keepalive, event_keepalive)`` for non-empty tensors). Non-empty tensors are
+    copied into a dedicated ``cudaMalloc`` buffer before exporting the IPC handle so peers never
+    gain access to neighboring tensors inside PyTorch's caching allocator. The caller MUST keep
+    ``keepalive`` alive until the consumer releases it (e.g., via ``BlobService.ReleaseBlobs`` or
+    session teardown) and should call ``close_cuda_ipc_keepalive(keepalive)`` when releasing it so
+    both the dedicated buffer and producer CUDA event are freed promptly on the originating device.
     """
     if not (hasattr(tensor, "is_cuda") and tensor.is_cuda):
         return None
@@ -1713,24 +1794,24 @@ def make_cuda_ipc_ref(tensor: object) -> tuple[ProtoMessage, object] | None:
         return ref, t
 
     data_ptr = int(t.data_ptr())
+    alloc_keepalive: _CudaIpcAllocationKeepalive | None = None
     event_keepalive: _CudaIpcEventKeepalive | None = None
     try:
         with torch.cuda.device(dev_idx):
-            base_ptr, base_size = _CUDA_IPC.get_address_range(data_ptr)
-            offset_bytes = data_ptr - base_ptr
-            if offset_bytes < 0 or offset_bytes + nbytes > base_size:
-                raise RuntimeError(
-                    f"CUDA tensor ptr {data_ptr:#x} (+{nbytes}) outside allocation "
-                    f"[{base_ptr:#x}, {base_ptr + base_size:#x})"
-                )
-            mem_handle = _CUDA_IPC.get_mem_handle(base_ptr)
+            # Export a dedicated cudaMalloc allocation scoped strictly to this tensor's bytes so
+            # cudaIpcOpenMemHandle cannot expose neighboring tensors in PyTorch's caching allocator.
+            export_ptr, alloc_keepalive = _CUDA_IPC.alloc_ipc_buffer(nbytes, device_index=dev_idx)
             stream_ptr = int(torch.cuda.current_stream(dev_idx).cuda_stream)
+            _CUDA_IPC.memcpy_d2d_async(export_ptr, data_ptr, nbytes, stream_ptr)
+            mem_handle = _CUDA_IPC.get_mem_handle(export_ptr)
             event_handle, event_keepalive = _CUDA_IPC.record_ipc_event(
                 stream_ptr, device_index=dev_idx
             )
-    except (RuntimeError, OSError, ValueError) as exc:
+    except (RuntimeError, OSError, ValueError, AttributeError) as exc:
         if event_keepalive is not None:
             event_keepalive.close()
+        if alloc_keepalive is not None:
+            alloc_keepalive.close()
         logger.debug("Raw CUDA IPC handle export unavailable: %s", exc)
         return None
 
@@ -1740,13 +1821,13 @@ def make_cuda_ipc_ref(tensor: object) -> tuple[ProtoMessage, object] | None:
         cuda_ipc=pb.common_pb2.CudaIpcLocation(
             device=dev_idx,
             mem_handle=mem_handle,
-            offset=offset_bytes,
+            offset=0,
             size=nbytes,
             event_handle=event_handle,
         ),
         device=dev_idx,
     )
-    return ref, (t, event_keepalive)
+    return ref, (t, alloc_keepalive, event_keepalive)
 
 
 def open_cuda_ipc_ref(
@@ -1869,9 +1950,9 @@ def python_to_typed_value(
     """Convert a Python scalar/bytes/list/JSON value to common_pb2.TypedValue.
 
     When ``value`` is an empty list/tuple, ``expected_kind`` disambiguates between ``I64List``
-    (``TYPED_VALUE_KIND_I64_LIST``), ``F64List`` (``TYPED_VALUE_KIND_F64_LIST``), and JSON;
-    without a list hint, an empty list encodes as canonical JSON ``"[]"`` rather than vacuously
-    defaulting to ``I64List``.
+    (``TYPED_VALUE_KIND_I64_LIST``), ``F64List`` (``TYPED_VALUE_KIND_F64_LIST``), and JSON
+    (``TYPED_VALUE_KIND_JSON``); when ``expected_kind`` is omitted, an empty list defaults to
+    ``I64List`` to preserve backwards compatibility with existing callers.
     """
     if expected_kind == pb.common_pb2.TYPED_VALUE_KIND_JSON:
         return pb.common_pb2.TypedValue(
@@ -1891,11 +1972,9 @@ def python_to_typed_value(
         return pb.common_pb2.TypedValue(bytes_value=bytes(value))
     if isinstance(value, (list, tuple)):
         if len(value) == 0:
-            if expected_kind == pb.common_pb2.TYPED_VALUE_KIND_I64_LIST:
-                return pb.common_pb2.TypedValue(i64_list=pb.common_pb2.I64List(values=[]))
             if expected_kind == pb.common_pb2.TYPED_VALUE_KIND_F64_LIST:
                 return pb.common_pb2.TypedValue(f64_list=pb.common_pb2.F64List(values=[]))
-            return pb.common_pb2.TypedValue(json="[]")
+            return pb.common_pb2.TypedValue(i64_list=pb.common_pb2.I64List(values=[]))
         if expected_kind == pb.common_pb2.TYPED_VALUE_KIND_F64_LIST and all(
             isinstance(x, (int, float)) and not isinstance(x, bool) for x in value
         ):

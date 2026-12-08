@@ -7875,3 +7875,174 @@ def test_cr3_prompt_logprobs_partial_spill_rollback() -> None:
         assert store.host_used_bytes == 0
     finally:
         store.release_all()
+
+
+def test_additional_context_outputs_suffix_token_range_and_cancel_during_offloop_map(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify additional_context_outputs suffix alignment and cancel cleanup of off-loop mapped handles."""
+    import threading
+
+    import tensorrt_llm.executor.grpc.session_servicer as ss_mod
+    from tensorrt_llm.executor.grpc.blob_store import BlobStore
+    from tensorrt_llm.executor.grpc.capabilities import build_capabilities, build_session_limits
+
+    # 1) additional_context_outputs returning suffix rows (len=2 for prompt_len=5 under KV reuse)
+    #    encodes token_begin=3, token_end=5 instead of [0, 5).
+    async def _run_suffix() -> None:
+        llm = FakeLLM()
+        add_specs = [
+            pb.capabilities_pb2.AdditionalOutputSpec(
+                name="hidden_states",
+                axis=pb.capabilities_pb2.ADDITIONAL_OUTPUT_AXIS_CONTEXT,
+                dtype=pb.common_pb2.DTYPE_F32,
+            )
+        ]
+
+        def _handler(inputs: dict[str, list[int]], **_kw: object) -> FakeRequestHandle:
+            return FakeRequestHandle(
+                [
+                    FakeResult(
+                        prompt_token_ids=list(inputs["prompt_token_ids"]),
+                        iter=1,
+                        decoding_iter=1,
+                        finished=True,
+                        outputs=[
+                            FakeOutput(
+                                index=0,
+                                token_ids=[10],
+                                finish_reason="stop",
+                                additional_context_outputs={
+                                    "hidden_states": {
+                                        "dtype": pb.common_pb2.DTYPE_F32,
+                                        "shape": [2, 2],
+                                        "raw_bytes": struct.pack("<4f", 1.0, 2.0, 3.0, 4.0),
+                                    }
+                                },
+                            )
+                        ],
+                    )
+                ]
+            )
+
+        llm.custom_handler = _handler
+        async with running_server_channel(
+            llm,
+            "m-add-ctx-suffix",
+            server_impl="python",
+            additional_outputs=add_specs,
+        ) as (_server, ch):
+            stub = grpc_stubs.SessionServiceStub(ch)
+            call, _open_ack = await _open_session(stub)
+            req = make_basic_request(
+                handle=1,
+                prompt_tokens=[1, 2, 3, 4, 5],
+                max_tokens=1,
+                output=pb.request_pb2.OutputOptions(
+                    tensors=pb.request_pb2.TensorOutputRequest(additional_context=["hidden_states"])
+                ),
+            )
+            await _submit_requests(call, [req])
+            rows, rej = await _collect_rows_until_done(call, expected_handles=1, timeout=3.0)
+            assert rej == []
+            pi_tensors = [
+                t
+                for r in rows
+                if r.extra is not None and r.extra.HasField("prompt_info")
+                for t in r.extra.prompt_info.tensors
+                if t.kind == pb.output_pb2.OUTPUT_TENSOR_KIND_ADDITIONAL_CONTEXT
+                and t.name == "hidden_states"
+            ]
+            assert len(pi_tensors) == 1
+            assert int(pi_tensors[0].token_range.begin) == 3
+            assert int(pi_tensors[0].token_range.end) == 5
+            await _close_session_and_expect_eof(call, timeout=3.0)
+
+    run_async(_run_suffix())
+
+    # 2) Cancelling _handle_submit_batch mid-offloop CUDA IPC mapping releases both previously
+    #    staged MappedRequests and the in-flight worker's result.
+    async def _run_cancel() -> None:
+        released: list[int] = []
+        entered_second = threading.Event()
+        release_second = threading.Event()
+        call_count = 0
+
+        llm = FakeLLM(modalities=("image",))
+        caps = build_capabilities(llm, enable_cuda_ipc=True)
+        limits = build_session_limits(capabilities=caps)
+        store = BlobStore(enable_cuda_ipc=True)
+        try:
+            servicer = ss_mod.SessionServiceServicer(
+                llm,
+                capabilities=caps,
+                blob_store=store,
+            )
+            sess = ss_mod._SessionState(
+                servicer,
+                session_id=1,
+                frontend_label="cancel-map-test",
+                effective_minor=pb.PROTOCOL_MINOR,
+                capabilities=caps,
+                limits=limits,
+                preferred_deliveries=(
+                    pb.common_pb2.TENSOR_DELIVERY_INLINE,
+                    pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC,
+                ),
+                want_iteration_stats=False,
+            )
+
+            orig_release = ss_mod._release_mapped_mrope_handles
+
+            def _spy_release(mapped_obj: object) -> None:
+                released.append(int(getattr(mapped_obj, "handle", -1)))
+                orig_release(mapped_obj)
+
+            monkeypatch.setattr(ss_mod, "_release_mapped_mrope_handles", _spy_release)
+            monkeypatch.setattr(ss_mod, "validate_request", lambda *_a, **_kw: None)
+            monkeypatch.setattr(ss_mod, "_request_has_cuda_ipc", lambda _r: True)
+
+            def _fake_map(
+                self_mapper: object, req_m: ProtoMessage, *, session_id: int = 0
+            ) -> object:
+                nonlocal call_count
+                del self_mapper, session_id
+                call_count += 1
+                h = int(req_m.handle)
+                if call_count == 2:
+                    entered_second.set()
+                    release_second.wait(timeout=5.0)
+                return types.SimpleNamespace(
+                    handle=h,
+                    phase=pb.common_pb2.PHASE_AGGREGATED,
+                    disaggregated_params=None,
+                    lora_request=None,
+                    mrope_handles=(),
+                )
+
+            monkeypatch.setattr(ss_mod.RequestMapper, "map", _fake_map)
+
+            batch = pb.session_pb2.SubmitBatch(
+                requests=[
+                    make_basic_request(handle=11, prompt_tokens=[1, 2]),
+                    make_basic_request(handle=12, prompt_tokens=[1, 2]),
+                ]
+            )
+            task = asyncio.create_task(servicer._handle_submit_batch(sess, batch))
+            while not entered_second.is_set():
+                await asyncio.sleep(0.01)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert 11 in released
+            release_second.set()
+            # Give the worker thread a moment to run its post-cancel release hook.
+            for _ in range(50):
+                if 12 in released:
+                    break
+                await asyncio.sleep(0.02)
+            assert 12 in released
+        finally:
+            store.release_all()
+
+    run_async(_run_cancel())

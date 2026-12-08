@@ -30,6 +30,7 @@ import re
 import secrets
 import struct
 import sys
+import threading
 import time
 from collections import deque
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Mapping, Sequence
@@ -3582,14 +3583,24 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 _track_output_tensor_alloc(enc_t)
                 pi.tensors.append(enc_t)
             add_ctx = getattr(output, "additional_context_outputs", None) or {}
+            prompt_len_total = len(prompt_toks)
             for name in mapped.want_additional_context:
                 if name in add_ctx and add_ctx[name] is not None:
+                    add_ctx_val = add_ctx[name]
+                    returned_rows = _tensor_axis0_len(add_ctx_val)
+                    # HandleAdditionalOutputs collects only uncached suffix context chunks when
+                    # KV prefix reuse prepopulated earlier prompt tokens. Align token_begin with
+                    # the returned suffix length when 0 <= returned_rows <= prompt_len_total.
+                    if returned_rows is not None and 0 <= returned_rows <= prompt_len_total:
+                        add_ctx_begin = prompt_len_total - returned_rows
+                    else:
+                        add_ctx_begin = 0
                     add_ctx_t = encode_output_tensor(
-                        add_ctx[name],
+                        add_ctx_val,
                         kind=pb.output_pb2.OUTPUT_TENSOR_KIND_ADDITIONAL_CONTEXT,
                         name=name,
-                        token_begin=0,
-                        token_end=len(prompt_toks),
+                        token_begin=add_ctx_begin,
+                        token_end=prompt_len_total,
                         blob_store=self._blob_store,
                         session_id=sess.session_id,
                         handle=handle,
@@ -4972,385 +4983,420 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         )
 
         # Phase 1: Validate every request in the batch before launching any engine task (O1).
-        for idx, req in enumerate(batch.requests):
-            if not req.HasField("handle"):
-                rejected.append(
-                    _make_rejected_request(
-                        idx,
-                        0,
-                        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-                        "request.handle is required",
-                        field="handle",
+        # Wrap staging/mapping/revalidation so cancellation or any unexpected BaseException during
+        # off-loop asyncio.to_thread(mapper.map, ...) releases all already-opened CUDA IPC handles
+        # (both previously staged entries and any in-flight worker result).
+        transferred_to_inflight = False
+        try:
+            for idx, req in enumerate(batch.requests):
+                if not req.HasField("handle"):
+                    rejected.append(
+                        _make_rejected_request(
+                            idx,
+                            0,
+                            pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                            "request.handle is required",
+                            field="handle",
+                        )
                     )
-                )
-                continue
+                    continue
 
-            handle = int(req.handle)
-            phase = int(req.phase)
+                handle = int(req.handle)
+                phase = int(req.phase)
 
-            # Handles remain unique for the lifetime of the session and are never reused after
-            # REQUEST_DONE or rejection (request.proto:28-31).
-            try:
-                claimed = handle not in sess.inflight and sess.claim_handle(handle)
-            except _HandleTrackerOverflowError as exc:
-                rejected.append(
-                    _make_rejected_request(
-                        idx,
-                        handle,
-                        pb.common_pb2.ERROR_CODE_OVERLOADED,
-                        str(exc),
-                        retry_scope=_submit_retry_scope_for_phase(phase),
-                        field="handle",
-                    )
-                )
-                continue
-            if not claimed:
-                rejected.append(
-                    _make_rejected_request(
-                        idx,
-                        handle,
-                        pb.common_pb2.ERROR_CODE_DUPLICATE_HANDLE,
-                        f"duplicate handle {handle} in session",
-                        field="handle",
-                    )
-                )
-                continue
-
-            if self._engine_dead:
-                rejected.append(
-                    _make_rejected_request(
-                        idx,
-                        handle,
-                        pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
-                        self._engine_dead_reason or "engine dead",
-                        retry_scope=_submit_retry_scope_for_phase(phase),
-                        engine_fatal=True,
-                    )
-                )
-                continue
-
-            if self._draining:
-                rejected.append(
-                    _make_rejected_request(
-                        idx,
-                        handle,
-                        pb.common_pb2.ERROR_CODE_DRAINING,
-                        "server is draining",
-                        retry_scope=_submit_retry_scope_for_phase(phase),
-                    )
-                )
-                continue
-
-            if sess.is_soft_overloaded():
-                rejected.append(
-                    _make_rejected_request(
-                        idx,
-                        handle,
-                        pb.common_pb2.ERROR_CODE_OVERLOADED,
-                        (
-                            f"session soft unconsumed bytes exceeded "
-                            f"({sess.unconsumed_bytes} > {sess.limits.session_soft_unconsumed_bytes})"
-                        ),
-                        retry_scope=_submit_retry_scope_for_phase(phase),
-                    )
-                )
-                continue
-
-            max_inflight = int(sess.limits.max_inflight_requests)
-            if max_inflight > 0 and (len(sess.inflight) + len(accepted_pairs)) >= max_inflight:
-                rejected.append(
-                    _make_rejected_request(
-                        idx,
-                        handle,
-                        pb.common_pb2.ERROR_CODE_OVERLOADED,
-                        f"session max_inflight_requests ({max_inflight}) reached",
-                        retry_scope=_submit_retry_scope_for_phase(phase),
-                    )
-                )
-                continue
-
-            # Canonicalize per-request LoRA path once BEFORE validate_request so containment
-            # checks, LoraRegistry.check_path_conflict, register_on_demand, and RequestMapper
-            # all observe the exact same resolved path (no symlink / trailing-slash drift).
-            req_for_validate = req
-            canonical_lora_path: str | None = None
-            if (
-                req.HasField("lora")
-                and req.lora.HasField("path")
-                and req.lora.path
-                and sess.capabilities.HasField("lora")
-                and sess.capabilities.lora.path_loading
-            ):
-                raw_lora_path = str(req.lora.path)
-                resolved_lora, lora_dir_err = _resolve_lora_path(
-                    raw_lora_path,
-                    self._allowed_lora_dir,
-                    self._lora_registry,
-                    field_label="lora.path",
-                )
-                if lora_dir_err is not None or resolved_lora is None:
+                # Handles remain unique for the lifetime of the session and are never reused after
+                # REQUEST_DONE or rejection (request.proto:28-31).
+                try:
+                    claimed = handle not in sess.inflight and sess.claim_handle(handle)
+                except _HandleTrackerOverflowError as exc:
                     rejected.append(
                         _make_rejected_request(
                             idx,
                             handle,
-                            pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-                            lora_dir_err or "invalid lora.path",
-                            field="lora.path",
+                            pb.common_pb2.ERROR_CODE_OVERLOADED,
+                            str(exc),
+                            retry_scope=_submit_retry_scope_for_phase(phase),
+                            field="handle",
                         )
                     )
                     continue
-                canonical_lora_path = resolved_lora
-
-                if canonical_lora_path != raw_lora_path:
-                    req_copy = pb.request_pb2.Request()
-                    req_copy.CopyFrom(req)
-                    req_copy.lora.path = canonical_lora_path
-                    req_for_validate = req_copy
-
-            err = validate_request(
-                req_for_validate,
-                sess.capabilities,
-                sess.limits,
-                effective_minor=sess.effective_minor,
-                blob_store=self._blob_store,
-                session_id=sess.session_id,
-                lora_registry=self._lora_registry,
-                active_disagg_ids=set(self._active_disagg_ids) | batch_disagg_ids,
-                negotiated_deliveries=sess.preferred_deliveries,
-                allowed_kv_offload_dir=self._allowed_kv_offload_dir,
-                allowed_lora_dir=self._allowed_lora_dir,
-                max_seq_len_counts_whole_sequence=self._max_seq_len_counts_whole_sequence,
-            )
-            if err is not None:
-                rejected.append(pb.common_pb2.RejectedRequest(index=idx, handle=handle, error=err))
-                continue
-
-            # T07: enforce effective server-wide concurrent distinct LoRA adapter limit
-            # across all sessions + already admitted requests in this batch.
-            req_lora_id = _extract_request_lora_adapter_id(req_for_validate)
-            if req_lora_id is not None and max_concurrent_loras > 0:
-                if (
-                    req_lora_id not in self._active_lora_refcounts
-                    and req_lora_id not in batch_lora_ids
-                ):
-                    active_distinct = len(set(self._active_lora_refcounts) | batch_lora_ids)
-                    if active_distinct >= max_concurrent_loras:
-                        rejected.append(
-                            _make_rejected_request(
-                                idx,
-                                handle,
-                                pb.common_pb2.ERROR_CODE_OVERLOADED,
-                                (
-                                    f"concurrent active LoRA adapter limit "
-                                    f"({max_concurrent_loras}) reached"
-                                ),
-                                retry_scope=_submit_retry_scope_for_phase(phase),
-                                field="lora",
-                            )
+                if not claimed:
+                    rejected.append(
+                        _make_rejected_request(
+                            idx,
+                            handle,
+                            pb.common_pb2.ERROR_CODE_DUPLICATE_HANDLE,
+                            f"duplicate handle {handle} in session",
+                            field="handle",
                         )
-                        continue
-
-            req_for_map = req_for_validate
-
-            # Map the request BEFORE mutating LoraRegistry so any mapper failure (SamplingParams,
-            # TensorRef/blob/SHM decode, etc.) never leaks a LoRA slot or broadcasts LoraSetChanged.
-            # T20: offload map() via asyncio.to_thread when any TensorRef uses cuda_ipc so
-            # open_cuda_ipc_ref never blocks the asyncio event loop.
-            try:
-                if _request_has_cuda_ipc(req_for_map):
-                    had_offloop_map = True
-                    mapped = await asyncio.to_thread(
-                        mapper.map, req_for_map, session_id=sess.session_id
                     )
-                else:
-                    mapped = mapper.map(req_for_map, session_id=sess.session_id)
-            except Exception as exc:
-                rejected.append(
-                    _make_rejected_request(
-                        idx,
-                        handle,
-                        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-                        str(exc),
+                    continue
+
+                if self._engine_dead:
+                    rejected.append(
+                        _make_rejected_request(
+                            idx,
+                            handle,
+                            pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
+                            self._engine_dead_reason or "engine dead",
+                            retry_scope=_submit_retry_scope_for_phase(phase),
+                            engine_fatal=True,
+                        )
                     )
-                )
-                continue
+                    continue
 
-            # Re-check global LoRA concurrency cap after an off-loop await (another concurrent
-            # SubmitBatch may have admitted an adapter while asyncio.to_thread ran).
-            if req_lora_id is not None and max_concurrent_loras > 0:
+                if self._draining:
+                    rejected.append(
+                        _make_rejected_request(
+                            idx,
+                            handle,
+                            pb.common_pb2.ERROR_CODE_DRAINING,
+                            "server is draining",
+                            retry_scope=_submit_retry_scope_for_phase(phase),
+                        )
+                    )
+                    continue
+
+                if sess.is_soft_overloaded():
+                    rejected.append(
+                        _make_rejected_request(
+                            idx,
+                            handle,
+                            pb.common_pb2.ERROR_CODE_OVERLOADED,
+                            (
+                                f"session soft unconsumed bytes exceeded "
+                                f"({sess.unconsumed_bytes} > {sess.limits.session_soft_unconsumed_bytes})"
+                            ),
+                            retry_scope=_submit_retry_scope_for_phase(phase),
+                        )
+                    )
+                    continue
+
+                max_inflight = int(sess.limits.max_inflight_requests)
+                if max_inflight > 0 and (len(sess.inflight) + len(accepted_pairs)) >= max_inflight:
+                    rejected.append(
+                        _make_rejected_request(
+                            idx,
+                            handle,
+                            pb.common_pb2.ERROR_CODE_OVERLOADED,
+                            f"session max_inflight_requests ({max_inflight}) reached",
+                            retry_scope=_submit_retry_scope_for_phase(phase),
+                        )
+                    )
+                    continue
+
+                # Canonicalize per-request LoRA path once BEFORE validate_request so containment
+                # checks, LoraRegistry.check_path_conflict, register_on_demand, and RequestMapper
+                # all observe the exact same resolved path (no symlink / trailing-slash drift).
+                req_for_validate = req
+                canonical_lora_path: str | None = None
                 if (
-                    req_lora_id not in self._active_lora_refcounts
-                    and req_lora_id not in batch_lora_ids
+                    req.HasField("lora")
+                    and req.lora.HasField("path")
+                    and req.lora.path
+                    and sess.capabilities.HasField("lora")
+                    and sess.capabilities.lora.path_loading
                 ):
-                    active_distinct = len(set(self._active_lora_refcounts) | batch_lora_ids)
-                    if active_distinct >= max_concurrent_loras:
-                        _release_mapped_mrope_handles(mapped)
-                        rejected.append(
-                            _make_rejected_request(
-                                idx,
-                                handle,
-                                pb.common_pb2.ERROR_CODE_OVERLOADED,
-                                (
-                                    f"concurrent active LoRA adapter limit "
-                                    f"({max_concurrent_loras}) reached"
-                                ),
-                                retry_scope=_submit_retry_scope_for_phase(phase),
-                                field="lora",
-                            )
-                        )
-                        continue
-
-            # Register on-demand LoRA path AFTER mapping succeeds; defer LoraSetChanged broadcast
-            # until AFTER SubmitAck (O1). Update mapped.lora_request if the registry returns a
-            # canonicalized/bound path distinct from req_for_map.lora.path.
-            if (
-                req_for_map.HasField("lora")
-                and req_for_map.lora.HasField("path")
-                and self._lora_registry is not None
-            ):
-                register_on_demand = getattr(self._lora_registry, "register_on_demand", None)
-                if callable(register_on_demand):
-                    try:
-                        info, added = register_on_demand(
-                            int(req_for_map.lora.adapter_id),
-                            req_for_map.lora.name or f"lora-{req_for_map.lora.adapter_id}",
-                            canonical_lora_path or req_for_map.lora.path,
-                            int(req_for_map.lora.format),
-                        )
-                        if added:
-                            pending_lora_added.append(info)
-                        info_path = getattr(info, "path", None)
-                        if (
-                            isinstance(info_path, str)
-                            and info_path
-                            and info_path != req_for_map.lora.path
-                        ):
-                            if req_for_map is req:
-                                req_copy = pb.request_pb2.Request()
-                                req_copy.CopyFrom(req)
-                                req_for_map = req_copy
-                            req_for_map.lora.path = info_path
-                            if mapped.lora_request is not None and hasattr(
-                                mapped.lora_request, "lora_path"
-                            ):
-                                setattr(mapped.lora_request, "lora_path", info_path)
-                    except ValueError as exc:
-                        _release_mapped_mrope_handles(mapped)
-                        err_code = (
-                            pb.common_pb2.ERROR_CODE_LORA_CONFLICT
-                            if _is_lora_conflict_error(exc)
-                            else pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
-                        )
-                        rejected.append(
-                            _make_rejected_request(idx, handle, err_code, str(exc), field="lora")
-                        )
-                        continue
-                    except OverflowError as exc:
-                        _release_mapped_mrope_handles(mapped)
-                        rejected.append(
-                            _make_rejected_request(
-                                idx,
-                                handle,
-                                pb.common_pb2.ERROR_CODE_OVERLOADED,
-                                str(exc),
-                                retry_scope=_submit_retry_scope_for_phase(phase),
-                                field="lora",
-                            )
-                        )
-                        continue
-                    except (FileNotFoundError, OSError) as exc:
-                        _release_mapped_mrope_handles(mapped)
+                    raw_lora_path = str(req.lora.path)
+                    resolved_lora, lora_dir_err = _resolve_lora_path(
+                        raw_lora_path,
+                        self._allowed_lora_dir,
+                        self._lora_registry,
+                        field_label="lora.path",
+                    )
+                    if lora_dir_err is not None or resolved_lora is None:
                         rejected.append(
                             _make_rejected_request(
                                 idx,
                                 handle,
                                 pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-                                str(exc),
+                                lora_dir_err or "invalid lora.path",
                                 field="lora.path",
                             )
                         )
                         continue
+                    canonical_lora_path = resolved_lora
 
-            if (
-                phase == pb.common_pb2.PHASE_CONTEXT_ONLY
-                and mapped.disaggregated_params is not None
-                and getattr(mapped.disaggregated_params, "disagg_request_id", None) is not None
-            ):
-                batch_disagg_ids.add(int(mapped.disaggregated_params.disagg_request_id))
-            if req_lora_id is not None:
-                batch_lora_ids.add(req_lora_id)
-            input_blob_ids = _extract_input_blob_ids(req_for_map)
-            accepted_pairs.append((idx, req_for_map, mapped, req_lora_id, input_blob_ids))
+                    if canonical_lora_path != raw_lora_path:
+                        req_copy = pb.request_pb2.Request()
+                        req_copy.CopyFrom(req)
+                        req_copy.lora.path = canonical_lora_path
+                        req_for_validate = req_copy
 
-        # Revalidate staged entries after any off-loop CUDA IPC mapping yield so another session
-        # cannot claim a staged disagg_request_id or exceed the global LoRA concurrency cap.
-        if had_offloop_map and accepted_pairs:
-            revalidated_pairs: list[
-                tuple[int, ProtoMessage, MappedRequest, int | None, list[int]]
-            ] = []
-            reval_disagg_ids: set[int] = set()
-            reval_lora_ids: set[int] = set()
-            for req_idx, req_for_map, mapped, req_lora_id, input_blob_ids in accepted_pairs:
-                reval_phase = int(mapped.phase)
-                reval_did: int | None = None
-                if (
-                    reval_phase == pb.common_pb2.PHASE_CONTEXT_ONLY
-                    and mapped.disaggregated_params is not None
-                    and getattr(mapped.disaggregated_params, "disagg_request_id", None) is not None
-                ):
-                    reval_did = int(mapped.disaggregated_params.disagg_request_id)
-                    if reval_did in self._active_disagg_ids or reval_did in reval_disagg_ids:
-                        _release_mapped_mrope_handles(mapped)
-                        rejected.append(
-                            _make_rejected_request(
-                                req_idx,
-                                mapped.handle,
-                                pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-                                f"disagg.request_id {reval_did} is already active",
-                                field="disagg.request_id",
-                            )
-                        )
-                        continue
+                err = validate_request(
+                    req_for_validate,
+                    sess.capabilities,
+                    sess.limits,
+                    effective_minor=sess.effective_minor,
+                    blob_store=self._blob_store,
+                    session_id=sess.session_id,
+                    lora_registry=self._lora_registry,
+                    active_disagg_ids=set(self._active_disagg_ids) | batch_disagg_ids,
+                    negotiated_deliveries=sess.preferred_deliveries,
+                    allowed_kv_offload_dir=self._allowed_kv_offload_dir,
+                    allowed_lora_dir=self._allowed_lora_dir,
+                    max_seq_len_counts_whole_sequence=self._max_seq_len_counts_whole_sequence,
+                )
+                if err is not None:
+                    rejected.append(
+                        pb.common_pb2.RejectedRequest(index=idx, handle=handle, error=err)
+                    )
+                    continue
+
+                # T07: enforce effective server-wide concurrent distinct LoRA adapter limit
+                # across all sessions + already admitted requests in this batch.
+                req_lora_id = _extract_request_lora_adapter_id(req_for_validate)
                 if req_lora_id is not None and max_concurrent_loras > 0:
                     if (
                         req_lora_id not in self._active_lora_refcounts
-                        and req_lora_id not in reval_lora_ids
+                        and req_lora_id not in batch_lora_ids
                     ):
-                        active_distinct = len(set(self._active_lora_refcounts) | reval_lora_ids)
+                        active_distinct = len(set(self._active_lora_refcounts) | batch_lora_ids)
                         if active_distinct >= max_concurrent_loras:
-                            _release_mapped_mrope_handles(mapped)
                             rejected.append(
                                 _make_rejected_request(
-                                    req_idx,
-                                    mapped.handle,
+                                    idx,
+                                    handle,
                                     pb.common_pb2.ERROR_CODE_OVERLOADED,
                                     (
                                         f"concurrent active LoRA adapter limit "
                                         f"({max_concurrent_loras}) reached"
                                     ),
-                                    retry_scope=_submit_retry_scope_for_phase(reval_phase),
+                                    retry_scope=_submit_retry_scope_for_phase(phase),
                                     field="lora",
                                 )
                             )
                             continue
-                if reval_did is not None:
-                    reval_disagg_ids.add(reval_did)
+
+                req_for_map = req_for_validate
+
+                # Map the request BEFORE mutating LoraRegistry so any mapper failure (SamplingParams,
+                # TensorRef/blob/SHM decode, etc.) never leaks a LoRA slot or broadcasts LoraSetChanged.
+                # T20: offload map() via asyncio.to_thread when any TensorRef uses cuda_ipc so
+                # open_cuda_ipc_ref never blocks the asyncio event loop.
+                try:
+                    if _request_has_cuda_ipc(req_for_map):
+                        had_offloop_map = True
+                        map_lock = threading.Lock()
+                        map_cancelled = False
+
+                        def _map_guarded(
+                            _req_m: ProtoMessage = req_for_map,
+                            _sid_m: int = sess.session_id,
+                            _lock: threading.Lock = map_lock,
+                        ) -> MappedRequest:
+                            result = mapper.map(_req_m, session_id=_sid_m)
+                            with _lock:
+                                if map_cancelled:
+                                    _release_mapped_mrope_handles(result)
+                            return result
+
+                        try:
+                            mapped = await asyncio.to_thread(_map_guarded)
+                        except BaseException:
+                            with map_lock:
+                                map_cancelled = True
+                            raise
+                    else:
+                        mapped = mapper.map(req_for_map, session_id=sess.session_id)
+                except Exception as exc:
+                    rejected.append(
+                        _make_rejected_request(
+                            idx,
+                            handle,
+                            pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                            str(exc),
+                        )
+                    )
+                    continue
+
+                # Re-check global LoRA concurrency cap after an off-loop await (another concurrent
+                # SubmitBatch may have admitted an adapter while asyncio.to_thread ran).
+                if req_lora_id is not None and max_concurrent_loras > 0:
+                    if (
+                        req_lora_id not in self._active_lora_refcounts
+                        and req_lora_id not in batch_lora_ids
+                    ):
+                        active_distinct = len(set(self._active_lora_refcounts) | batch_lora_ids)
+                        if active_distinct >= max_concurrent_loras:
+                            _release_mapped_mrope_handles(mapped)
+                            rejected.append(
+                                _make_rejected_request(
+                                    idx,
+                                    handle,
+                                    pb.common_pb2.ERROR_CODE_OVERLOADED,
+                                    (
+                                        f"concurrent active LoRA adapter limit "
+                                        f"({max_concurrent_loras}) reached"
+                                    ),
+                                    retry_scope=_submit_retry_scope_for_phase(phase),
+                                    field="lora",
+                                )
+                            )
+                            continue
+
+                # Register on-demand LoRA path AFTER mapping succeeds; defer LoraSetChanged broadcast
+                # until AFTER SubmitAck (O1). Update mapped.lora_request if the registry returns a
+                # canonicalized/bound path distinct from req_for_map.lora.path.
+                if (
+                    req_for_map.HasField("lora")
+                    and req_for_map.lora.HasField("path")
+                    and self._lora_registry is not None
+                ):
+                    register_on_demand = getattr(self._lora_registry, "register_on_demand", None)
+                    if callable(register_on_demand):
+                        try:
+                            info, added = register_on_demand(
+                                int(req_for_map.lora.adapter_id),
+                                req_for_map.lora.name or f"lora-{req_for_map.lora.adapter_id}",
+                                canonical_lora_path or req_for_map.lora.path,
+                                int(req_for_map.lora.format),
+                            )
+                            if added:
+                                pending_lora_added.append(info)
+                            info_path = getattr(info, "path", None)
+                            if (
+                                isinstance(info_path, str)
+                                and info_path
+                                and info_path != req_for_map.lora.path
+                            ):
+                                if req_for_map is req:
+                                    req_copy = pb.request_pb2.Request()
+                                    req_copy.CopyFrom(req)
+                                    req_for_map = req_copy
+                                req_for_map.lora.path = info_path
+                                if mapped.lora_request is not None and hasattr(
+                                    mapped.lora_request, "lora_path"
+                                ):
+                                    setattr(mapped.lora_request, "lora_path", info_path)
+                        except ValueError as exc:
+                            _release_mapped_mrope_handles(mapped)
+                            err_code = (
+                                pb.common_pb2.ERROR_CODE_LORA_CONFLICT
+                                if _is_lora_conflict_error(exc)
+                                else pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+                            )
+                            rejected.append(
+                                _make_rejected_request(
+                                    idx, handle, err_code, str(exc), field="lora"
+                                )
+                            )
+                            continue
+                        except OverflowError as exc:
+                            _release_mapped_mrope_handles(mapped)
+                            rejected.append(
+                                _make_rejected_request(
+                                    idx,
+                                    handle,
+                                    pb.common_pb2.ERROR_CODE_OVERLOADED,
+                                    str(exc),
+                                    retry_scope=_submit_retry_scope_for_phase(phase),
+                                    field="lora",
+                                )
+                            )
+                            continue
+                        except (FileNotFoundError, OSError) as exc:
+                            _release_mapped_mrope_handles(mapped)
+                            rejected.append(
+                                _make_rejected_request(
+                                    idx,
+                                    handle,
+                                    pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                                    str(exc),
+                                    field="lora.path",
+                                )
+                            )
+                            continue
+
+                if (
+                    phase == pb.common_pb2.PHASE_CONTEXT_ONLY
+                    and mapped.disaggregated_params is not None
+                    and getattr(mapped.disaggregated_params, "disagg_request_id", None) is not None
+                ):
+                    batch_disagg_ids.add(int(mapped.disaggregated_params.disagg_request_id))
                 if req_lora_id is not None:
-                    reval_lora_ids.add(req_lora_id)
-                revalidated_pairs.append(
-                    (req_idx, req_for_map, mapped, req_lora_id, input_blob_ids)
+                    batch_lora_ids.add(req_lora_id)
+                input_blob_ids = _extract_input_blob_ids(req_for_map)
+                accepted_pairs.append((idx, req_for_map, mapped, req_lora_id, input_blob_ids))
+
+            # Revalidate staged entries after any off-loop CUDA IPC mapping yield so another session
+            # cannot claim a staged disagg_request_id or exceed the global LoRA concurrency cap.
+            if had_offloop_map and accepted_pairs:
+                revalidated_pairs: list[
+                    tuple[int, ProtoMessage, MappedRequest, int | None, list[int]]
+                ] = []
+                reval_disagg_ids: set[int] = set()
+                reval_lora_ids: set[int] = set()
+                for req_idx, req_for_map, mapped, req_lora_id, input_blob_ids in accepted_pairs:
+                    reval_phase = int(mapped.phase)
+                    reval_did: int | None = None
+                    if (
+                        reval_phase == pb.common_pb2.PHASE_CONTEXT_ONLY
+                        and mapped.disaggregated_params is not None
+                        and getattr(mapped.disaggregated_params, "disagg_request_id", None)
+                        is not None
+                    ):
+                        reval_did = int(mapped.disaggregated_params.disagg_request_id)
+                        if reval_did in self._active_disagg_ids or reval_did in reval_disagg_ids:
+                            _release_mapped_mrope_handles(mapped)
+                            rejected.append(
+                                _make_rejected_request(
+                                    req_idx,
+                                    mapped.handle,
+                                    pb.common_pb2.ERROR_CODE_ALREADY_EXISTS,
+                                    f"disagg.request_id={reval_did} is already active on this ctx instance",
+                                    retry_scope=pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID,
+                                    field="disagg.request_id",
+                                )
+                            )
+                            continue
+                    if req_lora_id is not None and max_concurrent_loras > 0:
+                        if (
+                            req_lora_id not in self._active_lora_refcounts
+                            and req_lora_id not in reval_lora_ids
+                        ):
+                            active_distinct = len(set(self._active_lora_refcounts) | reval_lora_ids)
+                            if active_distinct >= max_concurrent_loras:
+                                _release_mapped_mrope_handles(mapped)
+                                rejected.append(
+                                    _make_rejected_request(
+                                        req_idx,
+                                        mapped.handle,
+                                        pb.common_pb2.ERROR_CODE_OVERLOADED,
+                                        (
+                                            f"concurrent active LoRA adapter limit "
+                                            f"({max_concurrent_loras}) reached"
+                                        ),
+                                        retry_scope=_submit_retry_scope_for_phase(reval_phase),
+                                        field="lora",
+                                    )
+                                )
+                                continue
+                    if reval_did is not None:
+                        reval_disagg_ids.add(reval_did)
+                    if req_lora_id is not None:
+                        reval_lora_ids.add(req_lora_id)
+                    revalidated_pairs.append(
+                        (req_idx, req_for_map, mapped, req_lora_id, input_blob_ids)
+                    )
+                accepted_pairs = revalidated_pairs
+                rejected.sort(key=lambda r: int(r.index))
+
+            # Phase 2 (O1 invariant): Enqueue SubmitAck BEFORE LoraSetChanged and before launching tasks.
+            ack = pb.common_pb2.SubmitAck(batch_seq=batch_seq, rejected=rejected)
+            sess.enqueue_ack(ack)
+            if pending_lora_added:
+                self.broadcast_lora_set_changed(
+                    pb.common_pb2.LoraSetChanged(added=pending_lora_added)
                 )
-            accepted_pairs = revalidated_pairs
-            rejected.sort(key=lambda r: int(r.index))
 
-        # Phase 2 (O1 invariant): Enqueue SubmitAck BEFORE LoraSetChanged and before launching tasks.
-        ack = pb.common_pb2.SubmitAck(batch_seq=batch_seq, rejected=rejected)
-        sess.enqueue_ack(ack)
-        if pending_lora_added:
-            self.broadcast_lora_set_changed(pb.common_pb2.LoraSetChanged(added=pending_lora_added))
-
-        # Phase 3: Register inflight state and spawn per-request tasks (engine submission + media
-        # loading runs inside _run_request so _reader never blocks on slow remote media downloads).
+            # Phase 3: Register inflight state and spawn per-request tasks (engine submission + media
+            # loading runs inside _run_request so _reader never blocks on slow remote media downloads).
+            transferred_to_inflight = True
+        finally:
+            if not transferred_to_inflight:
+                for _req_idx, _req, mapped, _req_lora_id, _input_blob_ids in accepted_pairs:
+                    _release_mapped_mrope_handles(mapped)
         for _req_idx, _req, mapped, req_lora_id, input_blob_ids in accepted_pairs:
             if input_blob_ids:
                 sess.input_blob_ids.update(input_blob_ids)

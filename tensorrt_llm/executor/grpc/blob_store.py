@@ -153,11 +153,15 @@ class BlobFetchReader:
         self._on_close = on_close
         self._pos = 0
         self._closed = False
+        self._state_lock = threading.Lock()
+        self._reading_in_flight = False
+        self._close_requested = False
         self._hasher = None if cached_digest else hashlib.sha256()
 
     @property
     def is_shm(self) -> bool:
-        return self._shm_fd >= 0
+        with self._state_lock:
+            return self._shm_fd >= 0
 
     @property
     def remaining(self) -> int:
@@ -175,52 +179,70 @@ class BlobFetchReader:
             raise ValueError("shared memory slice exceeds segment bounds")
 
     def read_chunk(self, max_bytes: int) -> tuple[bytes, int, bool, bytes]:
-        """Read the next bounded chunk and return ``(data, offset, eof, digest_if_eof)``."""
-        if self._closed:
-            raise RuntimeError("BlobFetchReader is closed")
-        chunk_cap = max(1, int(max_bytes))
-        if self.total_len == 0:
-            digest = self.cached_digest if self.cached_digest else self.finalize_digest()
-            return b"", self.base_offset, True, digest
+        """Read the next bounded chunk and return ``(data, offset, eof, digest_if_eof)``.
 
-        cur_pos = self._pos
-        read_len = min(self.total_len - cur_pos, chunk_cap)
-        if read_len <= 0:
-            return b"", self.base_offset + cur_pos, True, self.finalize_digest()
+        Coordinates with concurrent ``close()`` (for example, when ``FetchBlob`` is cancelled
+        while ``asyncio.to_thread(reader.read_chunk, ...)`` is running) so ``_shm_fd`` and the
+        ``_on_close`` reader-pin callback are only finalized once no ``os.pread`` is active.
+        """
+        with self._state_lock:
+            if self._closed or self._close_requested:
+                raise RuntimeError("BlobFetchReader is closed")
+            self._reading_in_flight = True
+            data_ref = self._data_ref
+            shm_fd = self._shm_fd
+        try:
+            chunk_cap = max(1, int(max_bytes))
+            if self.total_len == 0:
+                digest = self.cached_digest if self.cached_digest else self.finalize_digest()
+                return b"", self.base_offset, True, digest
 
-        if self._data_ref is not None:
-            start = self._data_start + cur_pos
-            end = start + read_len
-            if self._data_lock is not None:
-                with self._data_lock:
-                    mv = memoryview(self._data_ref)
+            cur_pos = self._pos
+            read_len = min(self.total_len - cur_pos, chunk_cap)
+            if read_len <= 0:
+                return b"", self.base_offset + cur_pos, True, self.finalize_digest()
+
+            if data_ref is not None:
+                start = self._data_start + cur_pos
+                end = start + read_len
+                if self._data_lock is not None:
+                    with self._data_lock:
+                        mv = memoryview(data_ref)
+                        try:
+                            chunk = bytes(mv[start:end])
+                        finally:
+                            mv.release()
+                else:
+                    mv = memoryview(data_ref)
                     try:
                         chunk = bytes(mv[start:end])
                     finally:
                         mv.release()
+                # If a concurrent truncate_blob shortened a pinned append-only blob before
+                # this chunk, clamp self._pos and finish cleanly rather than looping forever.
+                if len(chunk) < read_len:
+                    self._pos = self.total_len
+                else:
+                    self._pos = cur_pos + read_len
             else:
-                mv = memoryview(self._data_ref)
-                try:
-                    chunk = bytes(mv[start:end])
-                finally:
-                    mv.release()
-            # If a concurrent truncate_blob shortened a pinned append-only blob before
-            # this chunk, clamp self._pos and finish cleanly rather than looping forever.
-            if len(chunk) < read_len:
-                self._pos = self.total_len
-            else:
+                chunk = self._read_shm_pread(shm_fd, self._shm_offset + cur_pos, read_len)
                 self._pos = cur_pos + read_len
-        else:
-            chunk = self._read_shm_pread(self._shm_offset + cur_pos, read_len)
-            self._pos = cur_pos + read_len
 
-        if self._hasher is not None:
-            self._hasher.update(chunk)
-        is_last = self._pos >= self.total_len
-        digest = self.finalize_digest() if is_last else b""
-        return chunk, self.base_offset + cur_pos, is_last, digest
+            if self._hasher is not None:
+                self._hasher.update(chunk)
+            is_last = self._pos >= self.total_len
+            digest = self.finalize_digest() if is_last else b""
+            return chunk, self.base_offset + cur_pos, is_last, digest
+        finally:
+            fd_to_close = -1
+            on_close_cb: Callable[[], None] | None = None
+            with self._state_lock:
+                self._reading_in_flight = False
+                if self._close_requested and not self._closed:
+                    fd_to_close, on_close_cb = self._detach_resources_locked()
+            self._finalize_detached(fd_to_close, on_close_cb)
 
-    def _read_shm_pread(self, file_offset: int, size: int) -> bytes:
+    def _read_shm_pread(self, shm_fd: int, file_offset: int, size: int) -> bytes:
         if size == 0:
             return b""
         buf = bytearray(size)
@@ -228,7 +250,7 @@ class BlobFetchReader:
         nread = 0
         try:
             while nread < size:
-                chunk = os.pread(self._shm_fd, size - nread, file_offset + nread)
+                chunk = os.pread(shm_fd, size - nread, file_offset + nread)
                 if not chunk:
                     raise ValueError("shared memory short read")
                 mv[nread : nread + len(chunk)] = chunk
@@ -245,22 +267,37 @@ class BlobFetchReader:
         assert self._hasher is not None
         return self._hasher.digest()
 
-    def close(self) -> None:
-        if self._closed:
-            return
+    def _detach_resources_locked(self) -> tuple[int, Callable[[], None] | None]:
         self._closed = True
         self._data_ref = None
-        if self._shm_fd >= 0:
-            fd = self._shm_fd
-            self._shm_fd = -1
+        fd = self._shm_fd
+        self._shm_fd = -1
+        on_close = self._on_close
+        self._on_close = None
+        return fd, on_close
+
+    @staticmethod
+    def _finalize_detached(fd: int, on_close: Callable[[], None] | None) -> None:
+        if fd >= 0:
             try:
                 os.close(fd)
             except OSError:
                 pass
-        on_close = self._on_close
-        self._on_close = None
         if on_close is not None:
             on_close()
+
+    def close(self) -> None:
+        fd_to_close = -1
+        on_close_cb: Callable[[], None] | None = None
+        with self._state_lock:
+            if self._closed:
+                return
+            self._close_requested = True
+            if self._reading_in_flight:
+                # Defer os.close(fd) and _on_close() until the in-flight worker finishes read_chunk.
+                return
+            fd_to_close, on_close_cb = self._detach_resources_locked()
+        self._finalize_detached(fd_to_close, on_close_cb)
 
     def __enter__(self) -> BlobFetchReader:
         return self

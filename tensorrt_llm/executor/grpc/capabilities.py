@@ -605,6 +605,89 @@ def _is_valid_token_id(tid: int, vocab_size: int) -> bool:
     return tid >= 0 and (vocab_size <= 0 or tid < vocab_size)
 
 
+def _extract_preprocessed_mm_placeholder_spans(
+    req: ProtoMessage,
+    prompt_len: int,
+) -> list[tuple[int, int]]:
+    """Return sorted ``(start, end)`` placeholder token spans from ``req.mm.items`` (PREPROCESSED)."""
+    if not req.HasField("mm") or req.mm.mode != pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED:
+        return []
+    spans: list[tuple[int, int]] = []
+    for it in req.mm.items:
+        if it.run_positions and len(it.run_positions) == len(it.run_lengths):
+            for rp_raw, rl_raw in zip(it.run_positions, it.run_lengths):
+                rp = int(rp_raw)
+                rl = int(rl_raw)
+                if rl > 0 and 0 <= rp and rp + rl <= prompt_len:
+                    spans.append((rp, rp + rl))
+        else:
+            pos = int(it.position)
+            length = int(it.length)
+            if length > 0 and 0 <= pos and pos + length <= prompt_len:
+                spans.append((pos, pos + length))
+    spans.sort()
+    return spans
+
+
+def _extract_handoff_mm_placeholder_spans(
+    handoff: ProtoMessage,
+    prompt_len: int,
+) -> list[tuple[int, int]]:
+    """Return sorted ``(start, end)`` placeholder token spans from ``handoff.multimodal``."""
+    if not handoff.HasField("multimodal"):
+        return []
+    mm_ho = handoff.multimodal
+    if len(mm_ho.positions) != len(mm_ho.lengths):
+        return []
+    spans: list[tuple[int, int]] = []
+    for pos_raw, len_raw in zip(mm_ho.positions, mm_ho.lengths):
+        pos = int(pos_raw)
+        length = int(len_raw)
+        if length > 0 and 0 <= pos and pos + length <= prompt_len:
+            spans.append((pos, pos + length))
+    spans.sort()
+    return spans
+
+
+def _validate_token_sequence_with_mm_spans(
+    tokens: Sequence[int],
+    vocab_size: int,
+    *,
+    mm_spans: Sequence[tuple[int, int]] = (),
+    allow_oov_mm_tokens: bool = False,
+) -> int | None:
+    """Validate token IDs in ``tokens``, permitting OOV multimodal sentinels at declared positions.
+
+    Returns the first offending token ID, or ``None`` if all tokens are valid.
+    When ``mm_spans`` is non-empty, only indices inside those spans may carry out-of-vocabulary
+    multimodal placeholder IDs (``vocab_size <= tid <= _INT32_MAX``). When ``allow_oov_mm_tokens``
+    is True without explicit spans (e.g. PREPROCESSED embeddings or GENERATION_ONLY handoffs where
+    expanded prompt tokens carry model-assigned OOV placeholder IDs), any non-negative int32
+    placeholder token ID is accepted.
+    """
+    if not mm_spans:
+        for raw_tid in tokens:
+            tid = int(raw_tid)
+            if tid < 0 or tid > _INT32_MAX:
+                return tid
+            if not allow_oov_mm_tokens and not _is_valid_token_id(tid, vocab_size):
+                return tid
+        return None
+
+    span_idx = 0
+    num_spans = len(mm_spans)
+    for pos, raw_tid in enumerate(tokens):
+        tid = int(raw_tid)
+        if tid < 0 or tid > _INT32_MAX:
+            return tid
+        while span_idx < num_spans and mm_spans[span_idx][1] <= pos:
+            span_idx += 1
+        in_mm_span = span_idx < num_spans and mm_spans[span_idx][0] <= pos < mm_spans[span_idx][1]
+        if not in_mm_span and not _is_valid_token_id(tid, vocab_size):
+            return tid
+    return None
+
+
 def _make_float_domain(
     kind: int,
     *,
@@ -2890,13 +2973,52 @@ def validate_request(
             field="prompt_tokens",
         )
     vocab_size = int(capabilities.model.vocab_size) if capabilities.HasField("model") else 0
-    for tid in req.prompt_tokens:
-        if not _is_valid_token_id(int(tid), vocab_size):
-            return _err(
-                EC.ERROR_CODE_INVALID_ARGUMENT,
-                f"prompt token id {tid} out of vocabulary range [0, {vocab_size})",
-                field="prompt_tokens",
-            )
+    has_preprocessed_mm = (
+        req.HasField("mm") and req.mm.mode == pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED
+    )
+    prompt_mm_spans: list[tuple[int, int]] = []
+    if has_preprocessed_mm:
+        prompt_mm_spans = _extract_preprocessed_mm_placeholder_spans(req, len(req.prompt_tokens))
+    # In MULTIMODAL_MODE_PREPROCESSED, TRT-LLM VLM processors place OOV placeholder token IDs
+    # (>= vocab_size) inside prompt_tokens at multimodal embedding positions (or throughout when
+    # embeddings/model_inputs are supplied without explicit mm.items offsets). For
+    # PHASE_GENERATION_ONLY with a multimodal handoff, the caller may also echo the expanded
+    # prompt tokens directly in req.prompt_tokens with OOV placeholders at handoff.multimodal spans.
+    allow_oov_prompt_mm = (
+        has_preprocessed_mm
+        and not prompt_mm_spans
+        and bool(req.mm.embeddings or req.mm.model_inputs)
+    )
+    if (
+        not has_preprocessed_mm
+        and int(req.phase) == EC.PHASE_GENERATION_ONLY
+        and req.HasField("disagg")
+        and req.disagg.HasField("handoff")
+        and req.disagg.handoff.handoff_bytes
+    ):
+        try:
+            _ho_preview = pb.disagg_pb2.KvHandoff()
+            _ho_preview.ParseFromString(req.disagg.handoff.handoff_bytes)
+            if _ho_preview.HasField("multimodal"):
+                prompt_mm_spans = _extract_handoff_mm_placeholder_spans(
+                    _ho_preview, len(req.prompt_tokens)
+                )
+                if not prompt_mm_spans:
+                    allow_oov_prompt_mm = True
+        except ProtoDecodeError:
+            pass
+    bad_prompt_tid = _validate_token_sequence_with_mm_spans(
+        req.prompt_tokens,
+        vocab_size,
+        mm_spans=prompt_mm_spans,
+        allow_oov_mm_tokens=allow_oov_prompt_mm,
+    )
+    if bad_prompt_tid is not None:
+        return _err(
+            EC.ERROR_CODE_INVALID_ARGUMENT,
+            f"prompt token id {bad_prompt_tid} out of vocabulary range [0, {vocab_size})",
+            field="prompt_tokens",
+        )
     if req.encoder_input_tokens:
         if not (capabilities.HasField("model") and capabilities.model.is_encoder_decoder):
             return _err(
@@ -4346,13 +4468,21 @@ def validate_request(
                 handoff.expanded_prompt_tokens.tokens
             )
             if has_expanded:
-                for tid in handoff.expanded_prompt_tokens.tokens:
-                    if not _is_valid_token_id(int(tid), vocab_size):
-                        return _err(
-                            EC.ERROR_CODE_HANDOFF_INVALID,
-                            f"handoff.expanded_prompt_tokens id {tid} out of vocabulary range [0, {vocab_size})",
-                            field="disagg.handoff",
-                        )
+                exp_tokens = handoff.expanded_prompt_tokens.tokens
+                ho_mm_spans = _extract_handoff_mm_placeholder_spans(handoff, len(exp_tokens))
+                allow_oov_ho_mm = handoff.HasField("multimodal") and not ho_mm_spans
+                bad_ho_tid = _validate_token_sequence_with_mm_spans(
+                    exp_tokens,
+                    vocab_size,
+                    mm_spans=ho_mm_spans,
+                    allow_oov_mm_tokens=allow_oov_ho_mm,
+                )
+                if bad_ho_tid is not None:
+                    return _err(
+                        EC.ERROR_CODE_HANDOFF_INVALID,
+                        f"handoff.expanded_prompt_tokens id {bad_ho_tid} out of vocabulary range [0, {vocab_size})",
+                        field="disagg.handoff",
+                    )
             ho_prompt_len = (
                 len(handoff.expanded_prompt_tokens.tokens)
                 if has_expanded

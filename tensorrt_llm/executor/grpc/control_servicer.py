@@ -896,14 +896,21 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         self._kv_events_pull_evicted_seq_seen = 0
         self._kv_events_cond = asyncio.Condition()
         self._probe_future: asyncio.Future[ProtoMessage] | None = None
+        self._runtime_parked = False
+        self._runtime_parked_tags: set[str] = set()
 
     def _effective_kv_batch_max_bytes(self) -> int:
         budget = _MAX_KV_EVENT_BATCH_BYTES
-        if self._max_send_message_bytes is not None:
-            headroom = min(_OUTBOUND_MESSAGE_HEADROOM_BYTES, self._max_send_message_bytes // 4)
-            send_cap = max(1024, self._max_send_message_bytes - headroom)
+        send_cap = self._effective_kv_send_limit_bytes()
+        if send_cap is not None:
             budget = min(budget, send_cap)
         return budget
+
+    def _effective_kv_send_limit_bytes(self) -> int | None:
+        if self._max_send_message_bytes is None:
+            return None
+        headroom = min(_OUTBOUND_MESSAGE_HEADROOM_BYTES, self._max_send_message_bytes // 4)
+        return max(1024, self._max_send_message_bytes - headroom)
 
     @staticmethod
     def _kv_event_wire_bytes(ev: ProtoMessage) -> int:
@@ -1169,6 +1176,89 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             resp.diag.CopyFrom(wire_codec.dict_to_typed_extension("diag", self._diag_info))
         return resp
 
+    @property
+    def is_runtime_parked(self) -> bool:
+        """Return True while the runtime is parking/parked/waking via Admin sleep/wakeup."""
+        return self._runtime_parked
+
+    async def _query_backend_runtime_parked(self) -> bool | None:
+        """Query live backend memory status when sleep_config is enabled.
+
+        Returns True when parked/parking/waking, False when running, or None if unavailable.
+        """
+        if not _sleep_config_enabled(getattr(self._llm, "args", None)):
+            return None
+        executor = getattr(self._llm, "_executor", None)
+        status_fn = self._find_backend_method("get_memory_status", executor)
+        if status_fn is None:
+            return None
+        try:
+            raw = await _maybe_call(status_fn)
+            info = self._convert_runtime_memory_status(raw)
+        except Exception as exc:
+            logger.debug("runtime memory status probe failed: %s", exc)
+            return None
+        st = int(info.state)
+        parked = st in (
+            pb.control_pb2.RUNTIME_MEMORY_STATE_PARKING,
+            pb.control_pb2.RUNTIME_MEMORY_STATE_PARKED,
+            pb.control_pb2.RUNTIME_MEMORY_STATE_WAKING,
+        ) or bool(info.parked_tags)
+        self._runtime_parked = parked
+        return parked
+
+    async def refresh_active_handoffs(
+        self, load_snapshot: Mapping[str, object] | None = None
+    ) -> int:
+        """Refresh ``disagg_counters.active_handoffs`` from live backend state when available."""
+        executor = getattr(self._llm, "_executor", None)
+        raw_val: object | None = None
+
+        if isinstance(load_snapshot, Mapping):
+            raw_val = _first_present(load_snapshot, "activeHandoffs", "active_handoffs")
+
+        if raw_val is None:
+            for owner in (self._llm, executor):
+                if owner is None:
+                    continue
+                getter = getattr(owner, "get_active_handoffs", None)
+                if callable(getter):
+                    try:
+                        raw_val = await _maybe_call(getter)
+                        break
+                    except Exception as exc:
+                        logger.debug("get_active_handoffs failed: %s", exc)
+                stats_getter = getattr(owner, "get_disagg_stats", None)
+                if callable(stats_getter):
+                    try:
+                        stats_res = await _maybe_call(stats_getter)
+                        if isinstance(stats_res, Mapping):
+                            raw_val = _first_present(stats_res, "activeHandoffs", "active_handoffs")
+                        else:
+                            raw_val = getattr(stats_res, "active_handoffs", None)
+                        if raw_val is not None:
+                            break
+                    except Exception as exc:
+                        logger.debug("get_disagg_stats failed: %s", exc)
+
+        if raw_val is None and load_snapshot is None:
+            for owner in (executor, self._llm):
+                if owner is None:
+                    continue
+                attr = getattr(owner, "active_handoffs", None)
+                if isinstance(attr, _INT_LIKE_TYPES) and not isinstance(attr, bool):
+                    raw_val = attr
+                    break
+
+        if isinstance(raw_val, _INT_LIKE_TYPES) and not isinstance(raw_val, bool):
+            val = max(0, int(raw_val))
+            prev = int(self._session.disagg_counters.active_handoffs)
+            self._session.disagg_counters.active_handoffs = val
+            if val != prev:
+                self._session.notify_counters_changed()
+            return val
+        return max(0, int(self._session.disagg_counters.active_handoffs))
+
     # ---- CTL-02 Health ----
 
     async def Health(
@@ -1202,8 +1292,19 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                 )
             )
 
+        backend_parked = await self._query_backend_runtime_parked()
+        parked = self._runtime_parked if backend_parked is None else backend_parked
+        if parked:
+            checks.append(
+                pb.control_pb2.HealthCheckItem(
+                    name="runtime_memory",
+                    ok=False,
+                    message="runtime parked",
+                )
+            )
+
         probe_ok = True
-        if request.probe and engine_ok and not self._session.is_draining:
+        if request.probe and engine_ok and not self._session.is_draining and not parked:
             probe_item = await self._run_shared_probe()
             checks.append(probe_item)
             probe_ok = probe_item.ok
@@ -1212,7 +1313,7 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             state = pb.control_pb2.HEALTH_STATE_DEAD
         elif not engine_ok:
             state = pb.control_pb2.HEALTH_STATE_NOT_SERVING
-        elif self._session.is_draining:
+        elif self._session.is_draining or parked:
             state = pb.control_pb2.HEALTH_STATE_NOT_SERVING
         elif not probe_ok:
             state = pb.control_pb2.HEALTH_STATE_DEGRADED
@@ -1224,10 +1325,11 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             ):
                 state = pb.control_pb2.HEALTH_STATE_SERVING
 
+        active_handoffs = await self.refresh_active_handoffs()
         return pb.control_pb2.HealthResponse(
             state=state,
             checks=checks,
-            active_handoffs=self._session.disagg_counters.active_handoffs,
+            active_handoffs=active_handoffs,
         )
 
     async def _run_shared_probe(self) -> ProtoMessage:
@@ -1476,6 +1578,7 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                 if rk_ts > 0:
                     rk_msg.sampled_at_unix_nanos = rk_ts
 
+        await self.refresh_active_handoffs(load_snapshot=snapshot)
         dc = self._session.disagg_counters
         if self._session.capabilities.disagg.transfer_backend or dc.has_activity():
             load.disagg.CopyFrom(dc.to_proto())
@@ -1610,6 +1713,7 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         *,
         max_count: int = 0,
         max_bytes: int = 0,
+        hard_max_bytes: int = 0,
         pending_gap: bool = False,
         min_event_id: int | None = None,
     ) -> tuple[list[ProtoMessage], bool, int | None, int, int, bool]:
@@ -1649,7 +1753,9 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             eligible_entries = unseen_entries
 
         count_limited = eligible_entries[:max_count] if max_count > 0 else eligible_entries
-        if max_bytes > 0 and count_limited:
+        oversized_skipped = False
+        last_consumed_seq: int | None = None
+        if (max_bytes > 0 or hard_max_bytes > 0) and count_limited:
             selected: list[_KvRingEntry] = []
             used_bytes = _KV_EVENT_BATCH_BASE_OVERHEAD_BYTES
             for entry in count_limited:
@@ -1658,20 +1764,44 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                     if entry.wire_bytes > 0
                     else self._kv_event_wire_bytes(entry.event)
                 )
-                if selected and used_bytes + ev_bytes > max_bytes:
+                # Enforce transport hard send limit on every event (even the first), so a single
+                # event exceeding max_send_message_bytes never produces an unsendable KvEventBatch.
+                if (
+                    hard_max_bytes > 0
+                    and _KV_EVENT_BATCH_BASE_OVERHEAD_BYTES + ev_bytes > hard_max_bytes
+                ):
+                    if selected:
+                        break
+                    oversized_skipped = True
+                    last_consumed_seq = entry.ring_seq
+                    logger.warning(
+                        "Skipping oversized KV event event_id=%s (%d bytes > send limit %d); "
+                        "marking KvEventBatch truncated",
+                        int(entry.event.event_id),
+                        ev_bytes,
+                        hard_max_bytes,
+                    )
+                    continue
+                if selected and max_bytes > 0 and used_bytes + ev_bytes > max_bytes:
                     break
                 selected.append(entry)
+                last_consumed_seq = entry.ring_seq
                 used_bytes += ev_bytes
         else:
             selected = count_limited
+            if selected:
+                last_consumed_seq = selected[-1].ring_seq
 
-        has_more = len(selected) < len(eligible_entries)
+        if last_consumed_seq is not None:
+            has_more = any(entry.ring_seq > last_consumed_seq for entry in eligible_entries)
+        else:
+            has_more = len(selected) < len(eligible_entries)
         events = [entry.event for entry in selected]
-        trunc = bool(pending_gap or eviction_gap or explicit_trunc)
+        trunc = bool(pending_gap or eviction_gap or explicit_trunc or oversized_skipped)
 
         next_cursor_seq = cursor_seq
-        if selected:
-            next_cursor_seq = selected[-1].ring_seq
+        if last_consumed_seq is not None:
+            next_cursor_seq = last_consumed_seq
         elif unseen_entries:
             next_cursor_seq = unseen_entries[-1].ring_seq
         elif self._kv_ring_seq > 0 and (cursor_seq is None or self._kv_ring_seq > cursor_seq):
@@ -1711,6 +1841,7 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         await self._poll_backend_kv_events()
 
         max_batch_bytes = self._effective_kv_batch_max_bytes()
+        hard_send_bytes = self._effective_kv_send_limit_bytes() or 0
         async with self._kv_events_cond:
             pending_gap = False
             min_event_id: int | None = None
@@ -1742,6 +1873,7 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                     trunc_epoch_seen,
                     evicted_seq_seen,
                     max_bytes=max_batch_bytes,
+                    hard_max_bytes=hard_send_bytes,
                     pending_gap=pending_gap,
                     min_event_id=min_event_id,
                 )
@@ -1815,6 +1947,7 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
 
         max_count = int(request.max_count)
         max_batch_bytes = self._effective_kv_batch_max_bytes()
+        hard_send_bytes = self._effective_kv_send_limit_bytes() or 0
         async with self._kv_events_cond:
             if context.cancelled():
                 return pb.stats_pb2.KvEventBatch()
@@ -1831,6 +1964,7 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                 self._kv_events_pull_evicted_seq_seen,
                 max_count=max_count,
                 max_bytes=max_batch_bytes,
+                hard_max_bytes=hard_send_bytes,
             )
             self._kv_events_pull_cursor_seq = next_cursor_seq
             self._kv_events_pull_trunc_epoch_seen = next_epoch_seen
@@ -2243,6 +2377,41 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             parked_tags=parked_tags,
         )
 
+    async def _sync_health_after_sleep_wakeup(
+        self,
+        *,
+        is_sleep: bool,
+        tags_list: Sequence[str] = (),
+        rollback: bool = False,
+    ) -> None:
+        """Keep readiness health synchronized with runtime sleep/wakeup transitions."""
+        if is_sleep:
+            self._runtime_parked = True
+            if tags_list:
+                self._runtime_parked_tags.update(str(t) for t in tags_list)
+            else:
+                self._runtime_parked_tags.update(self._default_sleep_tags())
+            if not self._session.is_engine_dead:
+                await self._health.set_state(pb.control_pb2.HEALTH_STATE_NOT_SERVING)
+            return
+
+        if rollback:
+            backend_parked = await self._query_backend_runtime_parked()
+            still_parked = False if backend_parked is None else backend_parked
+        elif tags_list:
+            self._runtime_parked_tags.difference_update(str(t) for t in tags_list)
+            still_parked = bool(self._runtime_parked_tags)
+        else:
+            self._runtime_parked_tags.clear()
+            still_parked = False
+        self._runtime_parked = still_parked
+        if self._session.is_engine_dead:
+            return
+        if still_parked or self._session.is_draining:
+            await self._health.set_state(pb.control_pb2.HEALTH_STATE_NOT_SERVING)
+        elif await self._check_engine_health_bounded():
+            await self._health.set_state(pb.control_pb2.HEALTH_STATE_SERVING)
+
     async def _dispatch_sleep_or_wakeup(
         self,
         *,
@@ -2259,14 +2428,32 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             await context.abort(grpc.StatusCode.UNIMPLEMENTED, unavailable_msg)
             return pb.control_pb2.AdminResponse()
 
+        is_sleep = llm_method == "sleep"
         primary_fn = self._find_backend_method(primary_method, executor)
         if primary_fn is not None:
-            await _maybe_call(primary_fn, tags_list or None)
+            if is_sleep:
+                # Publish NOT_SERVING readiness before parking weights/KV cache.
+                await self._sync_health_after_sleep_wakeup(is_sleep=True, tags_list=tags_list)
+            try:
+                await _maybe_call(primary_fn, tags_list or None)
+            except BaseException:
+                if is_sleep:
+                    await self._sync_health_after_sleep_wakeup(is_sleep=False, rollback=True)
+                raise
+            await self._sync_health_after_sleep_wakeup(is_sleep=is_sleep, tags_list=tags_list)
             return pb.control_pb2.AdminResponse(message="ok")
 
         llm_fn = getattr(self._llm, llm_method, None)
         if callable(llm_fn):
-            await _maybe_call(llm_fn, tags_list or None)
+            if is_sleep:
+                await self._sync_health_after_sleep_wakeup(is_sleep=True, tags_list=tags_list)
+            try:
+                await _maybe_call(llm_fn, tags_list or None)
+            except BaseException:
+                if is_sleep:
+                    await self._sync_health_after_sleep_wakeup(is_sleep=False, rollback=True)
+                raise
+            await self._sync_health_after_sleep_wakeup(is_sleep=is_sleep, tags_list=tags_list)
             return pb.control_pb2.AdminResponse(message="ok")
 
         exec_fn = getattr(executor, exec_async_method, None) or getattr(
@@ -2277,10 +2464,19 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             # and reject None.
             default_tags = (
                 self._default_sleep_tags()
-                if llm_method == "sleep"
+                if is_sleep
                 else await self._default_wakeup_tags(executor)
             )
-            await _maybe_call(exec_fn, tags_list or default_tags)
+            eff_tags = tags_list or default_tags
+            if is_sleep:
+                await self._sync_health_after_sleep_wakeup(is_sleep=True, tags_list=eff_tags)
+            try:
+                await _maybe_call(exec_fn, eff_tags)
+            except BaseException:
+                if is_sleep:
+                    await self._sync_health_after_sleep_wakeup(is_sleep=False, rollback=True)
+                raise
+            await self._sync_health_after_sleep_wakeup(is_sleep=is_sleep, tags_list=eff_tags)
             return pb.control_pb2.AdminResponse(message="ok")
 
         await context.abort(grpc.StatusCode.UNIMPLEMENTED, unavailable_msg)
@@ -2490,6 +2686,12 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                     return pb.control_pb2.AdminResponse()
                 raw = await _maybe_call(fn)
                 mem_info = self._convert_runtime_memory_status(raw)
+                self._runtime_parked_tags = set(str(t) for t in mem_info.parked_tags)
+                self._runtime_parked = int(mem_info.state) in (
+                    pb.control_pb2.RUNTIME_MEMORY_STATE_PARKING,
+                    pb.control_pb2.RUNTIME_MEMORY_STATE_PARKED,
+                    pb.control_pb2.RUNTIME_MEMORY_STATE_WAKING,
+                ) or bool(self._runtime_parked_tags)
                 return pb.control_pb2.AdminResponse(message="ok", memory_status=mem_info)
 
             if cmd_name == "get_memory_report":

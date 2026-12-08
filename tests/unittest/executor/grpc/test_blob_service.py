@@ -2912,3 +2912,65 @@ def test_lr2_04_upload_blob_allows_unlimited_when_both_quotas_zero() -> None:
         run_async(_run())
     finally:
         store.release_all()
+
+
+def test_blob_fetch_reader_defers_close_until_inflight_pread_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent close() during off-loop read_chunk() defers os.close(fd) and on_close()."""
+    from tensorrt_llm.executor.grpc.blob_store import BlobStore
+
+    monkeypatch.setattr(wire_codec, "_shm_root_dir", lambda: tmp_path)
+    store = BlobStore(session_quota_bytes=64 * 1024, host_quota_bytes=64 * 1024, enable_shm=True)
+    try:
+        payload = b"A" * 128
+        loc = wire_codec.write_shm_bytes(payload)
+        bid = store.register_shm(1, loc, handle=1)
+        reader = store.open_fetch_reader(bid, session_id=1, offset=0, length=0)
+        assert reader.is_shm
+
+        entered = threading.Event()
+        release = threading.Event()
+        orig_pread = os.pread
+        seen_fd_valid = False
+
+        def _slow_pread(fd: int, n: int, off: int) -> bytes:
+            nonlocal seen_fd_valid
+            entered.set()
+            release.wait(timeout=5.0)
+            data = orig_pread(fd, n, off)
+            seen_fd_valid = len(data) == n
+            return data
+
+        monkeypatch.setattr(os, "pread", _slow_pread)
+
+        result_holder: list[tuple[bytes, int, bool, bytes]] = []
+        err_holder: list[BaseException] = []
+
+        def _worker() -> None:
+            try:
+                result_holder.append(reader.read_chunk(128))
+            except BaseException as exc:
+                err_holder.append(exc)
+
+        t = threading.Thread(target=_worker)
+        t.start()
+        assert entered.wait(timeout=2.0)
+
+        # Call close() while os.pread is active: fd and active_readers must stay alive.
+        reader.close()
+        assert reader._shm_fd >= 0
+        with store._lock:
+            assert store._records[bid].active_readers == 1
+
+        release.set()
+        t.join(timeout=2.0)
+        assert not err_holder
+        assert seen_fd_valid is True
+        assert result_holder and result_holder[0][0] == payload
+        # Once read_chunk exits, deferred close completes cleanly.
+        assert reader._shm_fd == -1
+        with store._lock:
+            assert store._records[bid].active_readers == 0
+    finally:
+        store.release_all()

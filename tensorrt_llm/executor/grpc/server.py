@@ -272,13 +272,16 @@ def _clamp_session_limits_overrides(
     eff_inner_cap = min(
         inner_cap, max(1, eff_submit - min(_INNER_SUBMIT_FRAMING_MARGIN_BYTES, eff_submit // 8))
     )
-    out["max_request_bytes"] = _effective_limit(
+    eff_request = _effective_limit(
         "max_request_bytes", _DEFAULT_LIMIT_MAX_REQUEST_BYTES, eff_inner_cap
     )
+    out["max_request_bytes"] = eff_request
 
     if disagg_enabled:
+        handoff_margin = min(_INNER_SUBMIT_FRAMING_MARGIN_BYTES, eff_request // 8)
+        eff_handoff_cap = max(1, eff_request - handoff_margin)
         out["max_handoff_bytes"] = _effective_limit(
-            "max_handoff_bytes", _DEFAULT_LIMIT_MAX_HANDOFF_BYTES, eff_inner_cap
+            "max_handoff_bytes", _DEFAULT_LIMIT_MAX_HANDOFF_BYTES, eff_handoff_cap
         )
     else:
         out["max_handoff_bytes"] = 0
@@ -698,11 +701,12 @@ class EngineGrpcServer:
             self._last_engine_ok = False
             await self._health.set_state(pb.control_pb2.HEALTH_STATE_DEAD)
             return False
-        if self._session.is_draining or not ok:
+        if self._session.is_draining or not ok or self._control.is_runtime_parked:
             target_state = pb.control_pb2.HEALTH_STATE_NOT_SERVING
         else:
             target_state = pb.control_pb2.HEALTH_STATE_SERVING
         await self._health.set_state(target_state)
+        await self._control.refresh_active_handoffs()
         if ok != prev_ok:
             self._sync_native_health_state(self._health.state)
         return True
@@ -717,6 +721,8 @@ class EngineGrpcServer:
         )
         if state == pb.control_pb2.HEALTH_STATE_DEAD:
             msg = "engine dead"
+        elif state == pb.control_pb2.HEALTH_STATE_NOT_SERVING and self._control.is_runtime_parked:
+            msg = "runtime parked"
         elif state == pb.control_pb2.HEALTH_STATE_NOT_SERVING and not engine_ok:
             msg = "executor unhealthy"
         else:

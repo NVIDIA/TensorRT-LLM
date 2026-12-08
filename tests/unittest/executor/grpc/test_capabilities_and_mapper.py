@@ -4545,3 +4545,84 @@ def test_cr3_02_kv_hints_json_recursion_error_rejected_cleanly(
     assert err is not None
     assert err.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
     assert err.field == "kv.hints"
+
+
+def test_multimodal_oov_placeholder_tokens_allowed_at_declared_spans_only() -> None:
+    """OOV multimodal placeholder IDs (>= vocab_size) are allowed only inside declared MM spans."""
+    caps = build_capabilities(
+        FakeLLM(vocab_size=100, max_seq_len=64, disagg_backend="nixl", modalities=("image",))
+    )
+
+    # 1) PREPROCESSED prompt_tokens: OOV sentinel 1000 inside mm.items span [1, 3) is accepted.
+    req_ok = make_basic_request(
+        prompt_tokens=[1, 1000, 1001, 2],
+        mm=pb.request_pb2.MultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            items=[
+                pb.request_pb2.MultimodalItem(
+                    hash=b"\x01" * 32,
+                    position=1,
+                    length=2,
+                )
+            ],
+        ),
+    )
+    assert validate_request(req_ok, caps) is None
+
+    # OOV token outside declared mm.items span [1, 3) is still rejected.
+    req_bad_pos = make_basic_request(
+        prompt_tokens=[1000, 1000, 1001, 2],
+        mm=pb.request_pb2.MultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            items=[
+                pb.request_pb2.MultimodalItem(
+                    hash=b"\x01" * 32,
+                    position=1,
+                    length=2,
+                )
+            ],
+        ),
+    )
+    _assert_rejected(
+        req_bad_pos,
+        caps,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        expected_field="prompt_tokens",
+    )
+
+    # Plain text request without multimodal still rejects OOV token IDs.
+    _assert_rejected(
+        make_basic_request(prompt_tokens=[1, 1000, 2]),
+        caps,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        expected_field="prompt_tokens",
+    )
+
+    # 2) GEN_ONLY handoff.expanded_prompt_tokens: OOV sentinel inside handoff.multimodal span passes.
+    ho_mm_ok = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=980,
+        ctx_endpoint="127.0.0.1:9000",
+        expanded_prompt_tokens=pb.common_pb2.TokenSeq(tokens=[1, 1000, 1001, 2]),
+        multimodal=pb.disagg_pb2.MultimodalHandoff(positions=[1], lengths=[2]),
+    )
+    assert (
+        validate_request(
+            _make_gen_only_request(ho_mm_ok, request_id=980, prompt_tokens=[1, 2]),
+            caps,
+        )
+        is None
+    )
+
+    # OOV token outside handoff.multimodal span is rejected with HANDOFF_INVALID.
+    ho_mm_bad = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=981,
+        ctx_endpoint="127.0.0.1:9000",
+        expanded_prompt_tokens=pb.common_pb2.TokenSeq(tokens=[1, 1000, 1001, 1002]),
+        multimodal=pb.disagg_pb2.MultimodalHandoff(positions=[1], lengths=[2]),
+    )
+    _assert_rejected(
+        _make_gen_only_request(ho_mm_bad, request_id=981, prompt_tokens=[1, 2]),
+        caps,
+        pb.common_pb2.ERROR_CODE_HANDOFF_INVALID,
+        expected_field="disagg.handoff",
+    )

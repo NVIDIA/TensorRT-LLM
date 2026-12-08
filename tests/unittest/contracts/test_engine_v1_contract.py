@@ -578,6 +578,8 @@ def test_make_cuda_ipc_ref_raw_export_and_zero_byte_tensor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     destroyed: list[object] = []
+    freed: list[object] = []
+    copies: list[tuple[int, int, int, int]] = []
 
     fake_torch = types.ModuleType("torch")
     setattr(
@@ -592,12 +594,22 @@ def test_make_cuda_ipc_ref_raw_export_and_zero_byte_tensor(
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
 
     class _FakeExportBackend:
-        def get_address_range(self, ptr: int) -> tuple[int, int]:
-            assert ptr == 0x10008
-            return 0x10000, 64
+        def alloc_ipc_buffer(
+            self, nbytes: int, *, device_index: int | None = None
+        ) -> tuple[int, wc._CudaIpcAllocationKeepalive]:
+            assert nbytes == 16
+            return (
+                0x20000,
+                wc._CudaIpcAllocationKeepalive(freed.append, 0x20000, device_index=device_index),
+            )
+
+        def memcpy_d2d_async(
+            self, dst_ptr: int, src_ptr: int, nbytes: int, stream_ptr: int
+        ) -> None:
+            copies.append((dst_ptr, src_ptr, nbytes, stream_ptr))
 
         def get_mem_handle(self, base_ptr: int) -> bytes:
-            assert base_ptr == 0x10000
+            assert base_ptr == 0x20000
             return b"\x11" * 64
 
         def record_ipc_event(
@@ -611,7 +623,8 @@ def test_make_cuda_ipc_ref_raw_export_and_zero_byte_tensor(
 
     monkeypatch.setattr(wc, "_CUDA_IPC", _FakeExportBackend())
 
-    # Non-empty tensor exports raw CUDA IPC mem_handle + event_handle + keepalive tuple.
+    # Non-empty tensor copies into a dedicated cudaMalloc buffer (offset=0) so peers cannot
+    # map neighboring allocations in PyTorch's caching allocator.
     tensor = _FakeCudaTensor(shape=(4,), ptr=0x10008, device_index=0)
     res = wc.make_cuda_ipc_ref(tensor)
     assert res is not None
@@ -620,13 +633,29 @@ def test_make_cuda_ipc_ref_raw_export_and_zero_byte_tensor(
     assert ref.WhichOneof("location") == "cuda_ipc"
     assert ref.cuda_ipc.device == 0
     assert ref.cuda_ipc.mem_handle == b"\x11" * 64
-    assert ref.cuda_ipc.offset == 8
+    assert ref.cuda_ipc.offset == 0
     assert ref.cuda_ipc.size == 16
     assert ref.cuda_ipc.event_handle == b"\x22" * 64
+    assert copies == [(0x20000, 0x10008, 16, 0x5555)]
     wc.close_cuda_ipc_keepalive(keepalive)
+    assert freed == [0x20000]
     assert destroyed == ["ev-export"]
 
+    # Partial failure after alloc_ipc_buffer must free the dedicated buffer immediately.
+    freed.clear()
+    destroyed.clear()
+
+    class _FailHandleBackend(_FakeExportBackend):
+        def get_mem_handle(self, _base_ptr: int) -> bytes:
+            raise RuntimeError("cudaIpcGetMemHandle failed")
+
+    monkeypatch.setattr(wc, "_CUDA_IPC", _FailHandleBackend())
+    assert wc.make_cuda_ipc_ref(tensor) is None
+    assert freed == [0x20000]
+    assert destroyed == []
+
     # Zero-byte tensor skips CUDA IPC handle export and returns zeroed 64B mem_handle.
+    monkeypatch.setattr(wc, "_CUDA_IPC", _FakeExportBackend())
     empty_tensor = _FakeCudaTensor(shape=(0, 4), ptr=0, device_index=0)
     empty_res = wc.make_cuda_ipc_ref(empty_tensor)
     assert empty_res is not None
@@ -893,6 +922,8 @@ def test_cuda_ipc_ctypes_handle_struct_and_event_keepalive(
         **{
             fn: types.SimpleNamespace()
             for fn in (
+                "cudaMalloc",
+                "cudaFree",
                 "cudaIpcGetMemHandle",
                 "cudaIpcOpenMemHandle",
                 "cudaIpcCloseMemHandle",
@@ -1397,10 +1428,10 @@ def test_raw_bytes_to_tensor_numpy_bf16_fp8_preserves_shape(
 
 
 def test_python_to_typed_value_empty_list_and_expected_kind() -> None:
-    # Default (no expected_kind): empty list encodes as JSON "[]" instead of I64List.
+    # Default (no expected_kind): empty list preserves origin/main I64List behavior.
     tv_default = wc.python_to_typed_value([])
-    assert tv_default.WhichOneof("value") == "json"
-    assert tv_default.json == "[]"
+    assert tv_default.WhichOneof("value") == "i64_list"
+    assert list(tv_default.i64_list.values) == []
     assert wc.typed_value_to_python(tv_default) == []
 
     # Explicit I64_LIST hint.
@@ -1429,14 +1460,20 @@ def test_python_to_typed_value_empty_list_and_expected_kind() -> None:
     # dict_to_typed_extension propagates key_kinds.
     ext = wc.dict_to_typed_extension(
         "mm.io",
-        {"ints": [], "floats": [], "any": []},
+        {"ints": [], "floats": [], "any": [], "json_list": []},
         key_kinds={
             "ints": pb.common_pb2.TYPED_VALUE_KIND_I64_LIST,
             "floats": pb.common_pb2.TYPED_VALUE_KIND_F64_LIST,
+            "json_list": pb.common_pb2.TYPED_VALUE_KIND_JSON,
         },
     )
     by_key = {e.key: e.value.WhichOneof("value") for e in ext.entries}
-    assert by_key == {"any": "json", "floats": "f64_list", "ints": "i64_list"}
+    assert by_key == {
+        "any": "i64_list",
+        "floats": "f64_list",
+        "ints": "i64_list",
+        "json_list": "json",
+    }
 
 
 @pytest.mark.parametrize("backend", ["python", "auto"])
@@ -2928,6 +2965,8 @@ def test_cuda_ipc_backend_ensure_loaded_double_checked_locking(
         **{
             fn: types.SimpleNamespace()
             for fn in (
+                "cudaMalloc",
+                "cudaFree",
                 "cudaIpcGetMemHandle",
                 "cudaIpcOpenMemHandle",
                 "cudaIpcCloseMemHandle",
