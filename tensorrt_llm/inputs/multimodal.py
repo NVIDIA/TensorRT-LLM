@@ -368,6 +368,17 @@ def split_multimodal_embedding_items(
     return tensors, metadata
 
 
+def own_storage(tensor: torch.Tensor) -> torch.Tensor:
+    """Return `tensor`, copied if it is a view of a larger storage.
+
+    Sharing, pickling or `torch.save` of a view carries its whole storage,
+    such as the rest of the batch it was split from.
+    """
+    if tensor.numel() and tensor.untyped_storage().nbytes() > tensor.nbytes:
+        return tensor.clone(memory_format=torch.contiguous_format)
+    return tensor
+
+
 class MultimodalEncoderProgress(Enum):
     """Python-only progress derived from request-local MM item outputs.
 

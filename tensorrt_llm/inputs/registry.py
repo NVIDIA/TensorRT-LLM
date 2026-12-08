@@ -52,8 +52,8 @@ from .multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalInput,
                          _find_mm_token_start_pos_from_masks, apply_mm_hashes,
                          attached_embedding_hasher, default_hasher,
                          find_mm_token_lengths, get_multimodal_item_metadata,
-                         hexdigest_to_int32, split_multimodal_embedding_items,
-                         validate_mm_inputs)
+                         hexdigest_to_int32, own_storage,
+                         split_multimodal_embedding_items, validate_mm_inputs)
 # yapf: enable
 from .multimodal_data import MEDIA_MODALITIES, _to_host, serialize_item
 from .prefix_token_cache import (OffsetTokenizer, PrefixTokenCache,
@@ -105,8 +105,7 @@ def _validate_embedding_items(items: Any) -> Any:
                                  "and have magnitude at most "
                                  f"{_MAX_EMBEDDING_MAGNITUDE}")
         # A request retaining a slice needs only the slice's storage.
-        if tensor.untyped_storage().nbytes() > tensor.nbytes:
-            tensor = tensor.clone(memory_format=torch.contiguous_format)
+        tensor = own_storage(tensor)
         validated.append({
             "mm_embeddings": tensor,
             **extra
