@@ -19,7 +19,8 @@ process runs them on the same inputs with it set, and the test compares what the
 append kernel (into an NVFP4 ``fp8rope`` record cache, for a fresh and a cached-prefix request) and
 the generation kernel (into an unquantized cache, with and without MTP), each with BF16 and FP16
 inputs, multiply the rotated RoPE part of Q and K by the mixing matrix and leave everything else
-alone.
+alone. For BF16 inputs the child also appends into an NVFP4 cache in the ``residual`` layout, and its
+reader returns the mixed K.
 
 The child also checks that the paths in ``REFUSALS`` refuse the switch, each naming what it refused
 (the fused kv-norm kernels, which need the DeepSeek-V4 layout, are not run), and that MLA attention
@@ -54,12 +55,16 @@ INPUT_LENS = (TOKENS_PER_BLOCK + 7, 2 * TOKENS_PER_BLOCK + 5)
 # Generation: the tokens before the new ones, the first ending at a page boundary.
 GEN_CACHED_LENS = (TOKENS_PER_BLOCK - 1, 2 * TOKENS_PER_BLOCK + 3)
 GEN_TOKENS_PER_SEQ = (1, 4)
+# Positions the RoPE table covers, enough for the append and the generation kernels.
+ROPE_POSITIONS = max(GEN_CACHED_LENS) + max(GEN_TOKENS_PER_SEQ) + max(INPUT_LENS) + 1
 # The input dtypes the mixing covers.
 INPUT_DTYPES = {"BF16": torch.bfloat16, "FP16": torch.float16}
 # The fp8rope record: 256 B of E2M1 NoPE, the 64 RoPE values as E4M3, then the 32 NoPE block scales.
 RECORD_RESIDUAL_DIM = 2 * ROPE_DIM
 RECORD_BYTES = (LATENT_DIM + ROPE_DIM + RECORD_RESIDUAL_DIM) // 2
 RECORD_ROPE = slice(LATENT_DIM // 2, LATENT_DIM // 2 + ROPE_DIM)
+# The residual layout: the RoPE part as a main and a residual E2M1 code, block scales in the scale pool.
+RESIDUAL_LAYOUT_DIM = ROPE_DIM
 
 SWITCH = "TRTLLM_MLA_ROPE_HADAMARD"
 UNITTEST_ROOT = Path(__file__).resolve().parents[2]
@@ -110,12 +115,37 @@ def _page_table(totals: list[int]) -> tuple[torch.Tensor, int]:
     return block_offsets, num_blocks
 
 
+def _pool_row(block_offsets: torch.Tensor, request: int, position: int) -> int:
+    """The row a token at ``position`` of ``request`` occupies in a pool, counted over all pages."""
+    page = block_offsets[0, request, 0, position // TOKENS_PER_BLOCK].item()
+    return page * TOKENS_PER_BLOCK + position % TOKENS_PER_BLOCK
+
+
 def _cache_row(
     data: torch.Tensor, block_offsets: torch.Tensor, request: int, position: int
 ) -> torch.Tensor:
     """The row a token at ``position`` of ``request`` occupies in the pool ``data``."""
-    page = block_offsets[0, request, 0, position // TOKENS_PER_BLOCK].item()
-    return data[page, position % TOKENS_PER_BLOCK]
+    return data.flatten(0, 1)[_pool_row(block_offsets, request, position)]
+
+
+def _read_residual_rows(data: torch.Tensor, scales: torch.Tensor, rows: list[int]) -> torch.Tensor:
+    """Pool rows ``rows`` of an NVFP4 cache in the ``residual`` layout, as its reader dequantizes them
+    to E4M3: ``[len(rows), LATENT_DIM + ROPE_DIM]``."""
+    num_pool_rows = data.shape[0] * data.shape[1]
+    indices = torch.tensor(rows, dtype=torch.int32, device="cuda").view(-1, 1)
+    out = torch.empty(
+        (len(rows), 1, LATENT_DIM + ROPE_DIM), dtype=torch.float8_e4m3fn, device="cuda"
+    )
+    torch.ops.trtllm.nvfp4_mla_kv_cache_gather_direct(
+        data.view(num_pool_rows, -1),
+        scales.view(torch.float8_e4m3fn).view(num_pool_rows, -1),
+        indices,
+        out,
+        torch.ones(1, dtype=torch.float32, device="cuda"),
+        RESIDUAL_LAYOUT_DIM,
+        num_pool_rows,
+    )
+    return out[:, 0]
 
 
 def _append(
@@ -124,17 +154,19 @@ def _append(
     cos_sin: torch.Tensor,
     *,
     lora_size: int = LATENT_DIM,
-    record_cache: bool = True,
+    residual_dim: int | None = RECORD_RESIDUAL_DIM,
 ) -> dict[str, torch.Tensor]:
-    """Run the context append kernel and return Q and the latent rows as it left them and, with
-    ``record_cache``, the NVFP4 ``fp8rope`` records it wrote. Without it the cache is unquantized, in
-    the inputs' dtype."""
+    """Run the context append kernel and return Q and the latent rows as it left them, and what the
+    NVFP4 cache holds for the appended tokens: with ``RECORD_RESIDUAL_DIM`` the ``fp8rope`` records it
+    wrote (``records``), with ``RESIDUAL_LAYOUT_DIM`` the ``residual`` layout rows as its reader
+    returns them (``read``). With ``residual_dim=None`` the cache is unquantized, in the inputs'
+    dtype."""
     from tensorrt_llm.quantization import QuantMode
 
     totals = [cached + new for cached, new in zip(CACHED_LENS, INPUT_LENS)]
     block_offsets, num_blocks = _page_table(totals)
-    if record_cache:
-        storage_dim = lora_size + ROPE_DIM + RECORD_RESIDUAL_DIM
+    if residual_dim is not None:
+        storage_dim = lora_size + ROPE_DIM + residual_dim
         data = torch.zeros(
             (num_blocks, TOKENS_PER_BLOCK, storage_dim // 2), dtype=torch.uint8, device="cuda"
         )
@@ -144,7 +176,7 @@ def _append(
         pools = [[data.data_ptr(), scales.data_ptr()], [0, 0]]
         quant = {
             "kv_scale_orig_quant": torch.tensor([1.0], dtype=torch.float32, device="cuda"),
-            "residual_dim": RECORD_RESIDUAL_DIM,
+            "residual_dim": residual_dim,
             "quant_mode": int(QuantMode.NVFP4_KV_CACHE),
         }
     else:
@@ -179,14 +211,18 @@ def _append(
     )
     torch.cuda.synchronize()
     result = {"q": q_out.cpu(), "latent": latent_out.cpu()}
-    if record_cache:
+    appended = [
+        (request, position)
+        for request, (cached, total) in enumerate(zip(CACHED_LENS, totals))
+        for position in range(cached, total)
+    ]
+    if residual_dim == RECORD_RESIDUAL_DIM:
         result["records"] = torch.stack(
-            [
-                _cache_row(data, block_offsets, request, position)
-                for request, (cached, total) in enumerate(zip(CACHED_LENS, totals))
-                for position in range(cached, total)
-            ]
+            [_cache_row(data, block_offsets, *token) for token in appended]
         ).cpu()
+    elif residual_dim == RESIDUAL_LAYOUT_DIM:
+        rows = [_pool_row(block_offsets, *token) for token in appended]
+        result["read"] = _read_residual_rows(data, scales, rows).cpu()
     return result
 
 
@@ -273,7 +309,7 @@ def _kernel_outputs(dtype: torch.dtype) -> dict:
     num_tokens = sum(INPUT_LENS)
     q = randn(num_tokens, NUM_HEADS * (NOPE_HEAD_DIM + ROPE_DIM))
     latent = randn(num_tokens, LATENT_DIM + ROPE_DIM)
-    cos_sin = _rope_table(max(GEN_CACHED_LENS) + max(GEN_TOKENS_PER_SEQ) + max(INPUT_LENS) + 1)
+    cos_sin = _rope_table(ROPE_POSITIONS)
     result = {"q_in": q.cpu(), "latent_in": latent.cpu(), **_append(q, latent, cos_sin)}
     for tokens_per_seq in GEN_TOKENS_PER_SEQ:
         rows = len(GEN_CACHED_LENS) * tokens_per_seq
@@ -373,6 +409,14 @@ def _child(out_path: str) -> None:
     from tensorrt_llm._torch.attention.mla_rope_hadamard import mla_rope_hadamard_enabled
 
     result = {"kernels": {name: _kernel_outputs(dtype) for name, dtype in INPUT_DTYPES.items()}}
+    # The BF16 inputs of the kernel checks, appended into the residual layout and read back.
+    bf16 = result["kernels"]["BF16"]
+    result["residual_layout_read"] = _append(
+        bf16["q_in"].cuda(),
+        bf16["latent_in"].cuda(),
+        _rope_table(ROPE_POSITIONS),
+        residual_dim=RESIDUAL_LAYOUT_DIM,
+    )["read"]
     # The kernels have read the switch; nothing reads the environment again.
     os.environ[SWITCH] = "0"
     mla_rope_hadamard_enabled.cache_clear()
@@ -394,7 +438,7 @@ def _child(out_path: str) -> None:
     latent = torch.randn(num_tokens, LATENT_DIM + ROPE_DIM, device="cuda", generator=generator).to(
         torch.bfloat16
     )
-    cos_sin = _rope_table(max(GEN_CACHED_LENS) + max(GEN_TOKENS_PER_SEQ) + max(INPUT_LENS) + 1)
+    cos_sin = _rope_table(ROPE_POSITIONS)
     positions = torch.arange(num_tokens, dtype=torch.int32, device="cuda")
     rows = len(GEN_CACHED_LENS)
     calls = {
@@ -411,7 +455,7 @@ def _child(out_path: str) -> None:
         "448 + 64 latent": lambda: _append(
             q, latent[:, ROPE_DIM:].contiguous(), cos_sin, lora_size=448
         ),
-        "FP32 inputs": lambda: _append(q.float(), latent.float(), cos_sin, record_cache=False),
+        "FP32 inputs": lambda: _append(q.float(), latent.float(), cos_sin, residual_dim=None),
         "generation with q_rope_applied": lambda: _generate(
             q.new_zeros(rows, NUM_HEADS, LATENT_DIM + ROPE_DIM),
             q.new_zeros(rows, NUM_HEADS, ROPE_DIM),
@@ -557,6 +601,21 @@ def _check_kernels(off: dict, on: dict, inputs: str) -> None:
         )
 
 
+def _check_residual_layout(off: dict, read: torch.Tensor) -> None:
+    """The ``residual`` layout read of the BF16 inputs (``read``) holds the RoPE part of K that the
+    kernel returned without the switch (``off``) times the mixing matrix, up to the NVFP4 and E4M3
+    rounding."""
+    what = "BF16 inputs, append kernel, residual layout"
+    k_off = off["latent"][:, LATENT_DIM:].double()
+    expected = (k_off @ mixing_matrix().T).float().to(torch.float8_e4m3fn).float()
+    unmixed = k_off.float().to(torch.float8_e4m3fn).float()
+    stored = read[:, LATENT_DIM:].float()
+    # The main and residual E2M1 codes and the E4M3 read leave about 2.5% on N(0, 1) inputs; the
+    # unmixed K is about 140% away.
+    assert _relative(stored - expected, expected) < 0.06, what
+    assert _relative(stored - unmixed, expected) > 0.5, f"{what}: not mixed"
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @skip_pre_blackwell
 def test_mla_rope_hadamard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -576,6 +635,7 @@ def test_mla_rope_hadamard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
 
     for inputs in INPUT_DTYPES:
         _check_kernels(off[inputs], on["kernels"][inputs], inputs)
+    _check_residual_layout(off["BF16"], on["residual_layout_read"])
 
     # Every path that cannot mix refuses the switch and names what it refused.
     for what, fragment in REFUSALS.items():
