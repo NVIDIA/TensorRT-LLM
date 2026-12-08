@@ -1364,6 +1364,10 @@ class DeepseekV4MTPHead(nn.Module):
 
 
 class DeepseekV4LogitsProcessor(nn.Module):
+    # Calls ``lm_head(x)`` once on a 2-D ``[rows, hidden]`` tensor and returns the result
+    # untouched when ``keep_lm_head_dtype=True``, so fused target-head closures are safe.
+    supports_fused_target_head: bool = True
+
     def __init__(
         self,
         model_config: ModelConfig[PretrainedConfig],
