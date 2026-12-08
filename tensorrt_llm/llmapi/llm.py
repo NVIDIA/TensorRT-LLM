@@ -1522,7 +1522,6 @@ class BaseLLM:
                     "Multimodal handoff differs from the processed prompt or item runs"
                 )
             if (is_gen_only and mm_input is None and hashes
-                    and layout.multimodal_item_run_cu_offsets is not None
                     and self.args.kv_cache_config.enable_block_reuse):
                 supplied = MultimodalInput(multimodal_hashes=hashes,
                                            **{
