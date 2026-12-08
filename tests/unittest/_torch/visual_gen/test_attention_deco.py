@@ -811,12 +811,13 @@ def _spectrum_tokens(
 def _basis_gaps(
     q: torch.Tensor,
     k: torch.Tensor,
-    rows: torch.Tensor,
+    rows: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     basis: tuple[torch.Tensor, ...],
     terms: list[tuple[float, tuple[int, ...]]],
 ) -> tuple[float, float]:
     """Hold a basis of the preparation against ``torch.linalg.eigh`` on the same rows.
 
+    * rows: One row set for both operands, or a pair with the Q rows first.
     * Reference: the float64 Gram matrices of the sampled tokens of Q and of K in the rotated
       frame, each over its trace, summed per basis tensor with its weight of Q.
     * terms: Per basis tensor, the weight of Q and the channels of the terms that take its
@@ -829,8 +830,8 @@ def _basis_gaps(
     """
     rotation = deco_attention.inputs.hadamard(q.device).double()
     grams = []
-    for x in (q, k):
-        tokens = x[:, rows.long()].double().transpose(1, 2) @ rotation
+    for x, x_rows in zip((q, k), rows if isinstance(rows, tuple) else (rows, rows)):
+        tokens = x[:, x_rows.long()].double().transpose(1, 2) @ rotation
         gram = tokens.transpose(2, 3) @ tokens
         grams.append(gram / gram.diagonal(dim1=2, dim2=3).sum(-1)[..., None, None])
     return _basis_gaps_from_grams(grams, basis, terms)
@@ -869,7 +870,9 @@ def test_deco_basis_spans_the_leading_eigenspace(
     """The compensation basis of the preparation holds against ``torch.linalg.eigh`` on the
     same rows: the directions of every term are orthonormal and carry the share of the trace
     of as many leading eigenvectors. The rows give a Gram matrix whose nearly equal eigenvalues
-    run across the last direction of a term, and then fewer distinct rows than directions."""
+    run across the last direction of a term, and then fewer distinct rows than directions. Two
+    further cases give each operand its own row set and exceed one Gram part in both kernel
+    families."""
     device = require_deco_kernels()
     max_channels = deco_attention.max_comp_channels()
     r_q, r_k = rank or (max_channels // 2, max_channels // 2)
@@ -886,7 +889,8 @@ def test_deco_basis_spans_the_leading_eigenspace(
     )
     workspace = torch.empty(num_bytes, dtype=torch.uint8, device=device)
     rounds = torch.arange(3 * HEAD_DIM, dtype=torch.int32, device=device)
-    for rows in (rounds, rounds % 5):
+    many_rounds = torch.arange(52 * HEAD_DIM, dtype=torch.int32, device=device) % seq_len
+    for rows in (rounds, rounds % 5, (rounds, rounds[: HEAD_DIM // 2]), many_rounds):
         operands = deco_attention.prepare(q, k, v, workspace, "fp8", rank, rows=rows, bases=bases)
         basis = operands.basis if isinstance(operands.basis, tuple) else (operands.basis,)
         share_gap, deviation = _basis_gaps(q, k, rows, basis, terms)
