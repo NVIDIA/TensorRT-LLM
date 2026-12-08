@@ -23,10 +23,12 @@ import pytest
 import yaml
 
 __extra_import_path__ = ["~/jenkins/scripts/cbts"]
-from cbts.blocks import YAMLIndex, parse_stages_from_groovy, write_filtered_test_db
+from cbts.blocks import Stage, YAMLIndex, parse_stages_from_groovy, write_filtered_test_db
 from cbts.command.report_decision import _stage_group
 from cbts.coverage.selection.touch_db import stage_family
 from cbts.coverage.tier import write_coverage_test_db
+from cbts.rules.base import PRInputs
+from cbts.rules.waives import WAIVES_FILE, WaivesRule
 
 pytestmark = pytest.mark.cpu_only
 
@@ -105,10 +107,57 @@ def test_yaml_index_loads_every_context_of_a_file(tmp_path: Path) -> None:
         "l0_x_multi_nodes_perf_sanity_b": ["perf/test_b.py::test_one"],
         "l0_x": ["unit/test_c.py"],
     }
-    match = index.find_match_for_waive("perf/test_b.py::test_one")
-    assert match is not None and [b.yaml_stem for b in match[1]] == [
-        "l0_x_multi_nodes_perf_sanity_b"
-    ]
+    matches = index.find_matches_for_waive("perf/test_b.py::test_one")
+    assert [block.yaml_stem for block, _ in matches] == ["l0_x_multi_nodes_perf_sanity_b"]
+
+
+def test_waive_selects_most_specific_entry_in_each_context(tmp_path: Path) -> None:
+    """PR #23436 removes one waive for a test registered at different depths."""
+    sparse = "unittest/_torch/attention/sparse"
+    csa2 = f"{sparse}/csa2"
+    waive = f"{csa2}/test_module.py::test_fused_native_index_q_and_graph"
+    b200_entry = f"{sparse} --ignore={sparse}/dsa"
+    excludes_csa2 = f"{sparse} --ignore={csa2}"
+    test_db = tmp_path / "test-db"
+    test_db.mkdir()
+    for stem, entries in {
+        "l0_b200": [b200_entry, "unittest/_torch/attention"],
+        "l0_b300": [excludes_csa2, csa2],
+        "l0_excluded": [excludes_csa2],
+    }.items():
+        (test_db / f"{stem}.yml").write_text(
+            yaml.safe_dump({stem: [{"tests": [entry]} for entry in entries]})
+        )
+    stages = {
+        name: Stage(name, stem, "x86_64", 1, 1)
+        for name, stem in {
+            "DGX_B200-PyTorch-1": "l0_b200",
+            "DGX_B300-PyTorch-1": "l0_b300",
+            "Excluded-PyTorch-1": "l0_excluded",
+        }.items()
+    }
+    pr = PRInputs(
+        changed_files=[WAIVES_FILE],
+        diffs={WAIVES_FILE: f"@@ -1 +0,0 @@\n-{waive} SKIP (https://nvbugs/7039506)\n"},
+    )
+
+    result = WaivesRule(YAMLIndex.load(test_db), stages).apply(pr)
+
+    assert result is not None
+    assert result.scope == "waiveonly"
+    assert result.affected_stages == {"DGX_B200-PyTorch-1", "DGX_B300-PyTorch-1"}
+    assert result.block_filters == {
+        ("l0_b200", 0): {sparse: {waive}},
+        ("l0_b300", 1): {csa2: {waive}},
+    }
+    filtered = tmp_path / "filtered"
+    write_filtered_test_db(test_db, filtered, result.block_filters)
+    assert yaml.safe_load((filtered / "l0_b200.yml").read_text()) == {
+        "l0_b200": [{"tests": [b200_entry]}]
+    }
+    assert yaml.safe_load((filtered / "l0_b300.yml").read_text()) == {
+        "l0_b300": [{"tests": [csa2]}]
+    }
 
 
 def test_narrowed_test_db_has_one_file_per_context(tmp_path: Path) -> None:
