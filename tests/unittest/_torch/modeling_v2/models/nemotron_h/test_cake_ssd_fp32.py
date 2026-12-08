@@ -199,7 +199,10 @@ def test_cached_calls_keep_prior_final_states_and_read_new_values(certifying):  
     ],
 )
 def test_warmed_side_stream_graph_reads_changed_values(
-    lengths, dt_strided, dt_fp32, certifying  # noqa: F811
+    lengths,
+    dt_strided,
+    dt_fp32,
+    certifying,  # noqa: F811
 ):
     certifying(op)
     args = _inputs(lengths, carried=True, strided=True, dt_strided=dt_strided, dt_fp32=dt_fp32)
