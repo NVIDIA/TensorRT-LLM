@@ -160,6 +160,33 @@ def test_an_entry_named_like_a_flow_test_changes_it_and_enabled_false_drops_it(t
     assert not any(key.startswith("core:e2e") for key in off)
 
 
+def test_a_run_whose_e2e_runs_pytest_delivers_that_test_as_its_ci_test(tmp_path):
+    from agent_flow.workflows.trtllm_modeling_v2.run.validation import completion
+
+    assert contract_mod.generates_e2e(
+        contract_mod.compile_contract(_load(tmp_path, _spec(tmp_path)), 4)
+    )
+    data = _load(tmp_path, _spec(tmp_path, {"core": {"e2e": {"pytest": LONG}}}))
+    assert not contract_mod.generates_e2e(contract_mod.compile_contract(data, 4))
+    [(feature, nodes)] = contract_mod.e2e_pytest_nodes(data, 4).items()
+    assert feature == "core" and set(nodes) == {LONG.format(member=m) for m in ("tep4", "dep4")}
+    # Delivery holds the pytest test to the CI registration, not the e2e test the run never writes.
+    workflow = _workflow(tmp_path, data)
+    workflow._gate_env = lambda: _environment(world_size=4)
+    workflow._git = lambda *_a, **_k: ""
+    found = {c.name: c for c in completion.delivery_report(workflow).checks}
+    assert found["tests:accuracy-file"].detail == "missing: tests/x/test_a.py"
+    assert "no test-db list can name it" in found["tests:test-db"].detail
+    # Preflight says what the target's CI test is, and refuses a run that would have none.
+    [said] = preflight.check_ci_test(data, 4)
+    assert said.startswith("CI test: no test of datasets is owed") and "`core.e2e`" in said
+    off = _load(tmp_path, _spec(tmp_path, {"core": {"e2e": {"enabled": False}}}))
+    with pytest.raises(preflight.PreflightError, match="its target would have no CI test"):
+        preflight.check_ci_test(off, 4)
+    assert preflight.check_ci_test(_load(tmp_path, _spec(tmp_path)), 4) == []
+    assert preflight.check_ci_test(_load(tmp_path, _spec(tmp_path, profile="smoke")), 4) == []
+
+
 @pytest.mark.parametrize(
     "tests, says",
     [

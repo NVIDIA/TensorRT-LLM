@@ -70,6 +70,7 @@ from ...spec.verification import (
     ORIGIN_FLOW,
     RUN_DATASETS,
     RUN_DISAGG,
+    RUN_PYTEST,
     RUN_SERVE,
     SERVE,
     SERVE_ONE_RANK,
@@ -670,6 +671,34 @@ def run_tests(
         return verification_mod.apply(flow_tests(task_data, world_size, notes), task_data)
     except ValueError as exc:
         raise TaskSchemaError(str(exc)) from exc
+
+
+def generates_e2e(contract: Contract) -> bool:
+    """Whether the run writes the target's e2e test (``run/startup/e2e_tests.py``).
+
+    It does when it owes a check of a test of datasets: each such check is a case of it.
+    """
+    return any(c.runner == RUN_DATASETS for c in contract.checks)
+
+
+def e2e_pytest_nodes(task_data: Mapping[str, Any], world_size: int) -> dict[str, tuple[str, ...]]:
+    """The pytest nodes each feature's ``e2e`` test runs instead of datasets, by feature.
+
+    A run that writes no e2e test (:func:`generates_e2e`) delivers these as its
+    target's CI test (``checks/delivery.check_ci_test_registration``).
+    """
+    out: dict[str, tuple[str, ...]] = {}
+    for test in run_tests(task_data, world_size):
+        if test.name != E2E or test.runner != RUN_PYTEST:
+            continue
+        nodes = dict.fromkeys(
+            node
+            for member in test_members(task_data, test, world_size)
+            for node in test.node_ids(member)
+        )
+        if nodes:
+            out[test.feature] = tuple(nodes)
+    return out
 
 
 def _built(task_data: Mapping[str, Any], units: Sequence[str], feature: str) -> list[str]:
@@ -1422,7 +1451,9 @@ __all__ = [
     "compile_contract",
     "DEFAULT_BENCHMARK",
     "E2E_TIMEOUT_S",
+    "e2e_pytest_nodes",
     "flow_tests",
+    "generates_e2e",
     "run_tests",
     "test_members",
     "evaluate",

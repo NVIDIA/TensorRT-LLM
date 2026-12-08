@@ -158,10 +158,73 @@ def _lines(directory):
     return [*(line for line in script if line.startswith("{ ")), script[script.index("rc=$?") - 1]]
 
 
+def _client_protocol(client):
+    """The protocol a client line hands the driver (``--protocol``), and the benchmark after it."""
+    start = client.index("{", client.index("--protocol "))
+    protocol, end = json.JSONDecoder().raw_decode(client, start)
+    benchmark = re.match(r"[\'\"]*\s+(\w+)", client[end:])
+    assert benchmark, client
+    return protocol, benchmark.group(1)
+
+
 def _disagg_test(task, name="e2e", world=4):
     return next(
         t for t in contract_mod.run_tests(task, world) if t.feature == "disagg" and t.name == name
     )
+
+
+def test_the_client_gives_each_option_of_the_protocol_as_its_command_declares_it():
+    click = pytest.importorskip("click")
+    drv = disagg.disagg_driver
+
+    # The kinds of boolean `trtllm-eval` commands declare: LongBenchV1's `--apply_chat_template`
+    # takes a value, LongBenchV2's is a flag that defaults true, most are flags that default false.
+    @click.command("bench")
+    @click.option("--dataset_path", type=str, default=None)
+    @click.option("--num_samples", type=int, default=None)
+    @click.option("--apply_chat_template", type=click.BOOL, default=True)
+    @click.option("--templated", is_flag=True, default=True)
+    @click.option("--cot", is_flag=True, default=False)
+    @click.option(
+        "--chat_template_kwargs",
+        type=str,
+        default=None,
+        callback=lambda ctx, param, value: json.loads(value) if value else None,
+    )
+    def bench(**kwargs):
+        return kwargs
+
+    def parsed(protocol):
+        given, defaults = drv.eval_arguments(bench, protocol)
+        return bench.main(
+            args=["--dataset_path=/d", *given], standalone_mode=False, default_map=defaults or None
+        )
+
+    assert (parsed({})["apply_chat_template"], parsed({})["templated"], parsed({})["cot"]) == (
+        True,
+        True,
+        False,
+    )
+    for value in (True, False):
+        got = parsed(
+            {
+                "apply_chat_template": value,
+                "templated": value,
+                "cot": value,
+                "num_samples": 7,
+                "chat_template_kwargs": {"enable_thinking": False},
+            }
+        )
+        assert (got["apply_chat_template"], got["templated"], got["cot"]) == (value,) * 3
+        assert got["num_samples"] == 7 and got["chat_template_kwargs"] == {"enable_thinking": False}
+    assert drv.eval_arguments(bench, {"apply_chat_template": False, "num_samples": None}) == (
+        ["--apply_chat_template", "false"],
+        {},
+    )
+    with pytest.raises(ValueError, match="takes no option 'num_fewshot'"):
+        drv.eval_arguments(bench, {"num_fewshot": 3})
+    with pytest.raises(ValueError, match="is a flag"):
+        drv.eval_arguments(bench, {"cot": "yes"})
 
 
 def test_a_spec_states_a_deployment_and_its_layout(site):
@@ -550,7 +613,8 @@ def test_a_deployment_on_one_node_is_served_and_scored_with_no_lead_and_no_step(
     # Its side's file with the gate's mode.
     config = yaml.safe_load((directory / "options.gen.yaml").read_text())
     assert config == dict(tensor_parallel_size=2, moe_expert_parallel_size=2, modeling_v2="require")
-    assert "--servers ctx0,gen0 --timeout 120 gsm8k --num_samples 1319'" in client
+    assert "--servers ctx0,gen0 --timeout 120 --protocol " in client
+    assert _client_protocol(client) == ({"num_samples": 1319}, "gsm8k")
     # The evaluator returns its unrounded score alongside human-readable logs.
     turns = {
         **task["accuracy"],
@@ -564,8 +628,7 @@ def test_a_deployment_on_one_node_is_served_and_scored_with_no_lead_and_no_step(
     row = gate(rows + _measurement(41.70152), task={**task, "accuracy": turns})
     assert row.passed and row.measured == 41.70152, row.detail
     client = _lines(directory)[-1]
-    assert " gsm8k --apply_chat_template --fewshot_as_multiturn --chat_template_kwargs " in client
-    assert '{"enable_thinking": false}' in client
+    assert _client_protocol(client) == ({**turns["evaluator_kwargs"], "num_samples": 1319}, "gsm8k")
     # What the client says of servers that did not come up, or of a benchmark that failed, is the verdict.
     why = "ctx0 ended with 3 before every server was healthy; its log says: Failed to create NIXL backend"
     down = gate(
@@ -1053,7 +1116,7 @@ def test_verification_unifies_custom_disagg_deployments_gang_pytests_and_serve(s
         ).value
     )
     client = _lines(tmp_path / "gates" / "alt_mmlu.disagg.tep4")[-1]
-    assert " mmlu --apply_chat_template --num_samples 16'" in client
+    assert _client_protocol(client) == ({"apply_chat_template": True, "num_samples": 16}, "mmlu")
     # Custom gang pytest has nodes=2 and lead=False.
     gang_test = tests[("disagg", "two_node_hop")]
     assert disagg.job_span(task, gang_test, 1) == (2, False)
@@ -1106,7 +1169,9 @@ def test_explicit_threshold_forwards_row_sample_limit_without_a_task_constant(
     )
     assert not result.passed and result.measured == 71.92949 and result.samples == 15
     assert result.floor == row["threshold"]
-    assert "--num_samples 16" in _lines(tmp_path / "gates" / "e2e.disagg.tep4")[-1]
+    assert (
+        _client_protocol(_lines(tmp_path / "gates" / "e2e.disagg.tep4")[-1])[0]["num_samples"] == 16
+    )
     del row["threshold"]
     assert eval_score.hypothesis_threshold(repo, "GSM8K", 73.0, row=row).samples == 16
 

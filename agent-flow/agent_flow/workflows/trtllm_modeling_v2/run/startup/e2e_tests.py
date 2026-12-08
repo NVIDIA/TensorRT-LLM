@@ -87,7 +87,7 @@ def write(workflow, log) -> list[str]:
 
     Nothing is written when the run owes no test of datasets, or on a dry run.
     """
-    if not any(c.runner == RUN_DATASETS for c in workflow._contract.checks):
+    if not contract_mod.generates_e2e(workflow._contract):
         return []
     preflight = workflow._preflight
     document = cases(workflow)

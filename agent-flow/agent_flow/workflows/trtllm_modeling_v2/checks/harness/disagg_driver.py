@@ -6,12 +6,14 @@
 
 Usage (under the tree's interpreter, the client of ``infra/compute/steps.servers_script``)::
 
-    disagg_driver.py --directory D --config C --model M --servers ctx0,gen0 <benchmark> [...]
+    disagg_driver.py --directory D --config C --model M --servers ctx0,gen0 \
+        [--protocol JSON] <benchmark> [...]
 
 It waits for each server's ``address.<name>`` in ``D`` (``exit.<name>`` says one ended), starts
 ``trtllm-serve disaggregated`` over them with the deployment's own config ``C``, and runs the
 tree's ``trtllm-eval`` command of ``<benchmark>`` with an ``LLM`` that sends each prompt to
-the proxy as ``tests/integration/defs/accuracy/test_disaggregated_serving.py`` does. One JSON
+the proxy as ``tests/integration/defs/accuracy/test_disaggregated_serving.py`` does, under the
+protocol ``JSON`` gives (:func:`eval_arguments`). One JSON
 line behind ``MV2FLOW_SESSION`` says what happened. Exits 0 when the benchmark ran to its end.
 """
 
@@ -148,8 +150,46 @@ def _late(signum, frame):  # noqa: ARG001
     raise SystemExit("the timeout was up before the benchmark ended")
 
 
-def score(url: str, model: str, name: str, arguments: list[str]) -> tuple[float, int]:
-    """``trtllm-eval``'s command of benchmark ``name``, its ``LLM`` the endpoint at ``url``."""
+def eval_arguments(command: Any, protocol: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
+    """``command``'s arguments for ``protocol`` (the test's ``evaluator_kwargs``), as it declares each.
+
+    A ``click.BOOL`` option is given ``true`` or ``false``. A flag's value is its default
+    instead (Click's ``default_map``, the second item): ``--flag`` sets one value only, so a
+    flag that defaults true could never be given false. A mapping or a list is JSON, anything
+    else its text, ``None`` left out. A key the command does not take is refused.
+    """
+    import click
+
+    options = {p.name: p for p in command.params if isinstance(p, click.Option)}
+    arguments: list[str] = []
+    defaults: dict[str, Any] = {}
+    for key, value in protocol.items():
+        if value is None:
+            continue
+        option = options.get(key)
+        if option is None:
+            raise ValueError(f"trtllm-eval {command.name} takes no option {key!r}")
+        flag = option.opts[0]
+        if option.is_flag:
+            if not isinstance(value, bool):
+                raise ValueError(f"{flag} of trtllm-eval {command.name} is a flag, not {value!r}")
+            defaults[key] = value
+        elif isinstance(option.type, click.types.BoolParamType) and isinstance(value, bool):
+            arguments += [flag, "true" if value else "false"]
+        elif isinstance(value, (dict, list, tuple)):
+            arguments += [flag, json.dumps(value, sort_keys=True)]
+        else:
+            arguments += [flag, str(value)]
+    return arguments, defaults
+
+
+def score(
+    url: str, model: str, name: str, arguments: list[str], protocol: dict[str, Any] | None = None
+) -> tuple[float, int]:
+    """``trtllm-eval``'s command of benchmark ``name``, its ``LLM`` the endpoint at ``url``.
+
+    ``arguments`` go to the command as they are, ``protocol`` through :func:`eval_arguments`.
+    """
     from tensorrt_llm.commands.eval import main as trtllm_eval
     from tensorrt_llm.llmapi.tokenizer import load_hf_tokenizer
     from tensorrt_llm.logger import logger
@@ -158,9 +198,16 @@ def score(url: str, model: str, name: str, arguments: list[str]) -> tuple[float,
     command = trtllm_eval.commands.get(name)
     if command is None:
         raise ValueError(f"trtllm-eval has no command for {name!r}")
+    given, defaults = eval_arguments(command, protocol or {})
     llm = EndpointLLM(url, model, load_hf_tokenizer(model), token_ids=name == "longbench_v2")
     try:
-        returned = command.main(args=arguments, prog_name=name, obj=llm, standalone_mode=False)
+        returned = command.main(
+            args=[*arguments, *given],
+            prog_name=name,
+            obj=llm,
+            standalone_mode=False,
+            default_map=defaults or None,
+        )
     finally:
         llm.shutdown()
     if not isinstance(returned, tuple) or len(returned) != 2:
@@ -220,7 +267,11 @@ def run(options: argparse.Namespace) -> int:
         report.update(started=True, url="http://" + healthy("proxy"))
         signal.alarm(int(left()))
         measured, samples = score(
-            report["url"], options.model, *options.benchmark[:1], options.benchmark[1:]
+            report["url"],
+            options.model,
+            *options.benchmark[:1],
+            options.benchmark[1:],
+            options.protocol,
         )
         report.update(score=measured, samples=samples)
     except ValueError as exc:
@@ -250,6 +301,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", required=True, help="the checkpoint directory")
     parser.add_argument("--servers", required=True, help="their names, context first")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="seconds in all")
+    parser.add_argument(
+        "--protocol", type=json.loads, default={}, help="the test's evaluator_kwargs, as JSON"
+    )
     parser.add_argument("benchmark", nargs=argparse.REMAINDER, help="of trtllm-eval, and its own")
     return run(parser.parse_args(argv))
 

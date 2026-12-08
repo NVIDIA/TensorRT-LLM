@@ -174,6 +174,12 @@ def delivery_report(workflow, *, run_tests: bool = False) -> DeliveryReport:
     gate_env = getattr(workflow, "_gate_env", None)
     world_size = gate_env().world_size if callable(gate_env) else 1
     accuracy = workflow.task_data.get("accuracy") or {}
+    contract = getattr(workflow, "_contract", None)
+    ci_nodes = (
+        None
+        if contract is None or contract_mod.generates_e2e(contract)
+        else contract_mod.e2e_pytest_nodes(workflow.task_data, world_size)
+    )
     report = verify_delivery(
         repo_root=workflow.task_data["trtllm_repo_path"],
         target_rel=workflow._preflight.target_rel,
@@ -192,6 +198,7 @@ def delivery_report(workflow, *, run_tests: bool = False) -> DeliveryReport:
         commit_policy=commit_policy,
         task_data=workflow.task_data,
         world_size=world_size,
+        ci_nodes=ci_nodes,
     )
     waiver = ci_waiver(workflow.task_data)
     if waiver:

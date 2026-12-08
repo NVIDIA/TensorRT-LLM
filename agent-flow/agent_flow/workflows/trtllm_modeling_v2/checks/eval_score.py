@@ -4,16 +4,16 @@
 """A ``trtllm-eval`` score held to its threshold: how a stated disaggregated deployment is judged.
 
 The served disagg gate (``checks/disagg.py``) runs ``trtllm-eval`` through the deployment's
-proxy. It runs it under the test's protocol, its ``evaluator_kwargs`` as ``trtllm-eval``
-flags (:func:`eval_arguments`), reads the score and sample count returned by the evaluator
-and holds it to the threshold the tree's ``accuracy_core`` holds the same references row to
-(:func:`hypothesis_threshold`), so a score passes here exactly when it passes the e2e test.
+proxy. It runs it under the test's protocol, its ``evaluator_kwargs`` as the options of
+the ``trtllm-eval`` command (``harness/disagg_driver.eval_arguments``), reads the score and
+sample count returned by the evaluator and holds it to the threshold the tree's
+``accuracy_core`` holds the same references row to (:func:`hypothesis_threshold`), so a
+score passes here exactly when it passes the e2e test.
 """
 
 from __future__ import annotations
 
 import ast
-import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -119,26 +119,6 @@ def hypothesis_threshold(
     return Threshold(value, reference, alpha, sigma, samples, higher, explicit=explicit is not None)
 
 
-def eval_arguments(evaluator_kwargs: Mapping[str, Any] | None) -> list[str]:
-    """``trtllm-eval``'s flags for ``accuracy.evaluator_kwargs``, the protocol ``accuracy_core`` passes.
-
-    A true value is ``--name``, a false one is left out, a mapping or a list is
-    ``--name <JSON>``, anything else ``--name <value>``. A key ``trtllm-eval`` does not
-    take fails the run, which the verdict then says.
-    """
-    out: list[str] = []
-    for name, value in (evaluator_kwargs or {}).items():
-        if value is None or value is False:
-            continue
-        if value is True:
-            out.append(f"--{name}")
-        elif isinstance(value, (Mapping, list, tuple)):
-            out += [f"--{name}", json.dumps(value, sort_keys=True)]
-        else:
-            out += [f"--{name}", str(value)]
-    return out
-
-
 def judge_score(
     measured: float,
     threshold: Threshold | None,
@@ -172,7 +152,6 @@ def judge_score(
 __all__ = [
     "ACCURACY_CORE",
     "Threshold",
-    "eval_arguments",
     "hypothesis_threshold",
     "judge_score",
     "task_constants",

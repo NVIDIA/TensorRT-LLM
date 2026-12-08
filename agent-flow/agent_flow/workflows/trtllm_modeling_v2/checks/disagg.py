@@ -17,6 +17,7 @@ pytest test of the spec (``checks/user_tests.py``).
 
 from __future__ import annotations
 
+import json
 import shlex
 import time
 from dataclasses import dataclass, replace
@@ -40,7 +41,7 @@ from ..spec.verification import (
 )
 from . import check_config
 from .check_runtime import MODE_REQUIRE, ShellRunner, default_shell_runner, gate_workdir, with_mode
-from .eval_score import eval_arguments, hypothesis_threshold, judge_score
+from .eval_score import hypothesis_threshold, judge_score
 from .harness import disagg_driver, workload_io
 from .verdict import GateResult, inspect_tree, lost_session, verdict_factory
 
@@ -255,7 +256,6 @@ def run_served_gate(
             passed=False, detail=f"missing hypothesis test constants for {task}", **common
         )
     protocol["num_samples"] = threshold.samples
-    arguments = eval_arguments(protocol)
     common["reference"] = reference
     model = str(task_data["checkpoint_path"])
     directory = gate_workdir(Path(workdir) / f"{gate_name}.{unit or 'unit'}.{member or 'member'}")
@@ -286,7 +286,8 @@ def run_served_gate(
             *("env", "HF_DATASETS_OFFLINE=1", "HF_HUB_OFFLINE=1", env.python, str(DISAGG_DRIVER)),
             *("--directory", str(directory), "--config", spec.config, "--model", model),
             *("--servers", ",".join(w.name for w in worlds), "--timeout", str(spec.timeout)),
-            *(benchmark, *where, *arguments),
+            *("--protocol", json.dumps(protocol, sort_keys=True)),
+            *(benchmark, *where),
         ]
     )
     launch = env.step if nodes > 1 else env.world

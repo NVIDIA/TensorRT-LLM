@@ -898,6 +898,105 @@ def check_test_registration(repo_root: Path, accuracy_test: str) -> list[Check]:
     return checks
 
 
+#: Where test-db entries name tests from: the integration defs root, and the unit tests below it.
+_TEST_DB_ROOTS: tuple[tuple[str, str], ...] = (
+    (f"{Path(ACCURACY_TESTS_DIR).parent.as_posix()}/", ""),
+    ("tests/unittest/", "unittest/"),
+)
+
+
+def _test_db_name(node: str) -> str:
+    """Repository-relative pytest ``node`` as a test-db entry names it; ``""`` outside both roots."""
+    for prefix, name in _TEST_DB_ROOTS:
+        if node.startswith(prefix):
+            return name + node[len(prefix) :]
+    return ""
+
+
+def _selects(entry: str, node: str) -> bool:
+    """Whether test-db ``entry`` selects ``node``, both named as test-db names them.
+
+    By a directory above the node's file, by the file, or by the node or a class or
+    test it is under; a node that is a whole file is selected by any entry of the file.
+    """
+    path, _, chosen = entry.partition("::")
+    file, _, rest = node.partition("::")
+    path = path.rstrip("/")
+    if file != path:
+        return file.startswith(f"{path}/") and not chosen
+    return (
+        not chosen or not rest or rest == chosen or rest.startswith((f"{chosen}::", f"{chosen}["))
+    )
+
+
+def check_ci_test_registration(repo_root: Path, nodes: Mapping[str, Sequence[str]]) -> list[Check]:
+    """The target's CI test when the run writes no e2e test: each feature's ``e2e`` pytest test.
+
+    A run that owes no test of datasets writes no ``test_e2e.py``
+    (``run/startup/e2e_tests.py``). Each feature's ``e2e`` test the spec gives as
+    pytest nodes (``nodes``, by feature) is then in the tree, and a list CI reads
+    selects at least one of its nodes.
+    """
+    if not nodes:
+        return [
+            Check(
+                name="tests:accuracy-file",
+                passed=False,
+                detail=(
+                    "the run owes no test of datasets, so it writes no e2e test, and no "
+                    "feature's `e2e` runs a pytest test instead: the target has no CI test"
+                ),
+            )
+        ]
+    files = list(dict.fromkeys(node.partition("::")[0] for ids in nodes.values() for node in ids))
+    missing = [f for f in files if not (repo_root / f).is_file()]
+    checks = [
+        Check(
+            name="tests:accuracy-file",
+            passed=not missing,
+            detail=f"missing: {', '.join(missing)}" if missing else ", ".join(files),
+        )
+    ]
+    db = repo_root / TEST_DB_DIR
+    lists = sorted(db.glob("*.yml")) if db.is_dir() else []
+    listed: list[str] = []
+    problems: list[str] = []
+    for feature, ids in nodes.items():
+        hits: list[str] = []
+        unnamed: list[str] = []
+        for node in ids:
+            name = _test_db_name(node)
+            if not name:
+                unnamed.append(node)
+                continue
+            for yml in lists:
+                try:
+                    matches = _test_db_matches(yml, name.partition("::")[0])
+                except ValueError as exc:
+                    return [*checks, Check(name="tests:test-db", passed=False, detail=str(exc))]
+                hits += [f"{yml.name}:{entry}" for _, entry in matches if _selects(entry, name)]
+        if hits:
+            listed.append(f"`{feature}.e2e` is listed in {', '.join(dict.fromkeys(hits))}")
+        elif unnamed:
+            problems.append(
+                f"`{feature}.e2e` runs {', '.join(unnamed)}, under neither "
+                f"{_TEST_DB_ROOTS[0][0]} nor {_TEST_DB_ROOTS[1][0]}: no test-db list can name it"
+            )
+        else:
+            problems.append(
+                f"`{feature}.e2e` runs {', '.join(ids)} instead of a generated e2e test, and no "
+                f"{TEST_DB_DIR}/*.yml selects any of it; CI would never run it"
+            )
+    checks.append(
+        Check(
+            name="tests:test-db",
+            passed=not problems,
+            detail="; ".join(problems) if problems else "; ".join(listed),
+        )
+    )
+    return checks
+
+
 def check_tree_committed(repo_root: Path, paths: Sequence[str]) -> list[Check]:
     """Whether the delivered trees are in git, not just on somebody's disk.
 
@@ -987,8 +1086,14 @@ def verify_delivery(
     commit_policy: CommitPolicy | None = None,
     task_data: Mapping[str, Any] | None = None,
     world_size: int = 1,
+    ci_nodes: Mapping[str, Sequence[str]] | None = None,
 ) -> DeliveryReport:
-    """Run every mechanical delivery check and return the report."""
+    """Run every mechanical delivery check and return the report.
+
+    ``ci_nodes`` is given when the run writes no e2e test: the pytest nodes its
+    features' ``e2e`` tests run instead, which are then the target's CI test
+    (:func:`check_ci_test_registration`) in place of ``accuracy_test``.
+    """
     root = Path(repo_root)
     checks: list[Check] = []
 
@@ -1000,7 +1105,11 @@ def verify_delivery(
             root, reference_yaml, model_key, task_data=task_data, world_size=world_size
         )
     )
-    checks.extend(check_test_registration(root, accuracy_test))
+    checks.extend(
+        check_test_registration(root, accuracy_test)
+        if ci_nodes is None
+        else check_ci_test_registration(root, ci_nodes)
+    )
     checks.extend(check_tree_committed(root, (target_rel, MODELING_V2_PACKAGE, CATALOG_TESTS_DIR)))
     if commit_policy is not None:
         checks.extend(check_commit_hygiene(root, commit_policy))
@@ -1022,6 +1131,7 @@ __all__ = [
     "check_model_ops",
     "check_routing",
     "check_target",
+    "check_ci_test_registration",
     "check_test_registration",
     "check_tree_committed",
     "entry_contract",

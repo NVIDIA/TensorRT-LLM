@@ -56,6 +56,7 @@ from ...spec.task_schema import (
 from ...spec.variants import base_unit
 from ...spec.variants import variants as variants_of
 from ..validation import contract as contract_mod
+from ..validation.completion import ci_waiver
 
 # A device is claimable when it is this close to empty. Not 100%: a healthy
 # idle card still shows a little in use (ECC tables, the driver's own context).
@@ -572,6 +573,33 @@ def check_tests(
     return notes
 
 
+def check_ci_test(task_data: Mapping[str, Any], world_size: int) -> list[str]:
+    """The run delivers a CI test for its target, unless its profile owes none (``completion.ci_waiver``).
+
+    The run writes the target's e2e test when it owes a test of datasets
+    (``run/startup/e2e_tests.py``). One that owes none delivers each feature's ``e2e``
+    test instead, as the pytest test the spec gives it, and one with neither could
+    never pass delivery's ``tests:accuracy-file``.
+    """
+    if ci_waiver(task_data):
+        return []
+    if contract_mod.generates_e2e(contract_mod.compile_contract(task_data, world_size)):
+        return []
+    nodes = contract_mod.e2e_pytest_nodes(task_data, world_size)
+    if not nodes:
+        raise PreflightError(
+            "the run owes no test of datasets, so it writes no e2e test, and no feature's "
+            "`e2e` runs a pytest test instead: its target would have no CI test, and delivery "
+            "could never pass `tests:accuracy-file`. Keep `verification.core.e2e`, give it "
+            "`pytest:` nodes of the tree, or run the smoke or bringup profile, which owes no CI test."
+        )
+    return [
+        f"CI test: no test of datasets is owed, so no e2e test is written; delivery registers "
+        f"`{feature}.e2e` ({', '.join(ids)}) instead"
+        for feature, ids in nodes.items()
+    ]
+
+
 def _check_sparse_topk_precondition(
     task_data: Mapping[str, Any], test: verification_mod.Test
 ) -> str:
@@ -1034,6 +1062,7 @@ def run_preflight(
     notes.extend(check_disagg_placement(task_data, world_size))
     family, target_rel = resolve_target_identity(task_data, checkpoint_config)
     notes.extend(check_tests(task_data, world_size, family=family, target_rel=target_rel))
+    notes.extend(check_ci_test(task_data, world_size))
     notes.extend(check_gate_budgets(task_data))
     notes.extend(check_speculation_support(task_data))
     notes.extend(check_capture_lists(task_data))
@@ -1157,6 +1186,7 @@ __all__ = [
     "check_capture_lists",
     "check_disagg_placement",
     "check_gate_budgets",
+    "check_ci_test",
     "check_tests",
     "check_variant_anchors",
     "check_kv_cache_configs",

@@ -340,6 +340,57 @@ def test_the_ci_accuracy_test_is_the_generated_e2e_test_and_test_db_is_read_by_p
     assert checks == {"tests:accuracy-file": True, "tests:test-db": True}
 
 
+def test_a_run_that_writes_no_e2e_test_registers_each_e2e_pytest_test_instead(tmp_path):
+    node = "tests/integration/defs/accuracy/test_m.py::TestM::test_long[tep4]"
+    nodes = {"core": (node, node.replace("tep4", "dep4"))}
+    absent = {c.name: c for c in delivery.check_ci_test_registration(tmp_path, nodes)}
+    assert not absent["tests:accuracy-file"].passed
+    assert (
+        absent["tests:accuracy-file"].detail == "missing: tests/integration/defs/accuracy/test_m.py"
+    )
+    assert (
+        not absent["tests:test-db"].passed
+        and "CI would never run it" in absent["tests:test-db"].detail
+    )
+    test_file = tmp_path / "tests/integration/defs/accuracy/test_m.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text("class TestM:\n    def test_long(self): pass\n")
+    db = tmp_path / delivery.TEST_DB_DIR
+    db.mkdir(parents=True)
+
+    def listed(entry: str, wanted=nodes) -> dict[str, bool]:
+        (db / "l0_x.yml").write_text(
+            yaml.safe_dump({"version": "0.0.1", "l0_x": [{"tests": [entry]}]}), encoding="utf-8"
+        )
+        return {c.name: c.passed for c in delivery.check_ci_test_registration(tmp_path, wanted)}
+
+    # Another test of the file does not select it; the node, its test, class, file or directory does.
+    assert listed("accuracy/test_m.py::TestM::test_short") == {
+        "tests:accuracy-file": True,
+        "tests:test-db": False,
+    }
+    for entry in (
+        "accuracy/test_m.py::TestM::test_long[dep4] TIMEOUT (90)",
+        "accuracy/test_m.py::TestM::test_long",
+        "accuracy/test_m.py::TestM",
+        "accuracy/test_m.py",
+        "accuracy",
+    ):
+        assert listed(entry) == {"tests:accuracy-file": True, "tests:test-db": True}, entry
+    # A unit test is named from its own root; a node under neither root cannot be listed.
+    unit = {"core": ("tests/unittest/_torch/test_u.py::test_u",)}
+    (tmp_path / "tests/unittest/_torch").mkdir(parents=True)
+    (tmp_path / "tests/unittest/_torch/test_u.py").write_text("def test_u(): pass\n")
+    assert listed("unittest/_torch/test_u.py", unit)["tests:test-db"]
+    elsewhere = {"core": ("tests/x/test_a.py::TestA::test_long",)}
+    [_, unnamed] = delivery.check_ci_test_registration(tmp_path, elsewhere)
+    assert not unnamed.passed and "no test-db list can name it" in unnamed.detail
+    # No e2e test written and none run instead: the target has no CI test.
+    [nothing] = delivery.check_ci_test_registration(tmp_path, {})
+    assert nothing.name == "tests:accuracy-file" and not nothing.passed
+    assert "the target has no CI test" in nothing.detail
+
+
 def test_e2e_registration_rejects_whole_file_past_two_cases_and_reports_stages(tmp_path):
     accuracy_test = "modeling_v2/qwen/qwen3__sm_103__default/test_e2e.py"
     test_file = tmp_path / delivery.ACCURACY_TESTS_DIR / accuracy_test
