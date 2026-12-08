@@ -54,7 +54,7 @@ def _backend(heads: int, device):
             attn = _BACKENDS[key] = create_attention(
                 "TRTLLM", 0, heads, HEAD_DIM, num_kv_heads=1, is_mla_enable=True, q_lora_rank=1280, kv_lora_rank=448,
                 qk_nope_head_dim=448, qk_rope_head_dim=64, v_head_dim=512, rope_append=False,
-                sparse_params=CSA2Params(), kv_cache_dtype="fp8",
+                sparse_params=CSA2Params(), kv_cache_dtype="fp8_ds_mla",
             )  # fmt: skip
         assert attn.native_fp8 and not attn.fused_context, "a native FP8, unfused context backend"
     return attn

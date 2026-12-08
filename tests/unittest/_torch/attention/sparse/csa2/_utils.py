@@ -32,25 +32,26 @@ from tensorrt_llm.mapping import Mapping
 
 
 def _assert_allocation_free(run: Callable[[], object]) -> None:
-    """Assert that ``run`` neither allocates nor frees CUDA memory.
+    """Assert that ``run`` makes no CUDA allocation, not even one it frees again.
 
-    The allocator's counters are process-wide, and the cyclic collector can free earlier tests'
-    tensors at any allocation, so it runs first and stays off while ``run`` is measured.
+    The allocator's cumulative allocation counts only grow, so another tensor's release cannot
+    move them, while a temporary allocation does. The cyclic collector, whose finalizers could
+    run inside ``run``, runs first and stays off while it is measured.
     """
+    counters = ("allocation.all.allocated", "allocated_bytes.all.allocated")
     gc.collect()
     collecting = gc.isenabled()
     gc.disable()
     try:
         torch.cuda.synchronize()
-        allocated = torch.cuda.memory_allocated()
-        torch.cuda.reset_peak_memory_stats()
+        before = torch.cuda.memory_stats()
         run()
         torch.cuda.synchronize()
-        assert torch.cuda.memory_allocated() == allocated
-        assert torch.cuda.max_memory_allocated() == allocated
+        after = torch.cuda.memory_stats()
     finally:
         if collecting:
             gc.enable()
+    assert {key: after[key] for key in counters} == {key: before[key] for key in counters}
 
 
 def _index_pages(rows: int, device="cpu") -> torch.Tensor:

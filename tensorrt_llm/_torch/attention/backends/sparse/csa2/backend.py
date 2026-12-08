@@ -36,7 +36,6 @@ from .params import (
     CSA2Params,
     resolve_swa_cache_format,
     select_csa2_backend,
-    swa_scale_exponent,
 )
 
 if TYPE_CHECKING:
@@ -482,10 +481,8 @@ class CSA2TrtllmAttention(TrtllmAttention):
         projecting, to leave the query RoPE to the launch. The launch decodes either SWA format;
         native FP8 staging takes it for legacy scaled SWA records only (payload-only FP8 uses
         the format-aware staging path), and PrimTS, which reads the packed pools too, for both.
-
-        The launch decodes MAIN into BF16, while PrimTS's packed kernels decode it into the SWA
-        rows' domain, where it saturates at ``448 * 2**e``. PrimTS therefore takes it only at a
-        unit storage scale, the one scale at which its NVFP4 MAIN kernel serves as well.
+        For PrimTS the launch saturates the keys as its packed kernels do (``saturate``), so a
+        request attends the same keys whatever its step's row count.
         """
         from .direct_decode import MAX_ROWS, direct_decode_device_supported, direct_decode_fits
 
@@ -495,7 +492,6 @@ class CSA2TrtllmAttention(TrtllmAttention):
                 or (
                     self.compute_backend == "prims_ts"
                     and self.swa_cache_format in ("swa", "swa_fp8")
-                    and swa_scale_exponent(self.swa_cache_format) == 0
                 )
             )
             and not self.sparse_params.use_packed_sparse_attention
@@ -638,6 +634,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
             slots_out=slots_out,
             rows_out=row_images if slots_out is not None else None,
             rows_in=row_images if main_ready else None,
+            saturate=self.compute_backend == "prims_ts",
         )
         return result.flatten(1)
 

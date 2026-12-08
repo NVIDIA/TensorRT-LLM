@@ -761,24 +761,42 @@ def test_prims_ts_generation_main_values_independent_of_tile_rows(
 
 
 @skip_prims_ts_unsupported
-@pytest.mark.parametrize(("exponent", "value"), [(-2, 256.0), (2, 2048.0)])
+@pytest.mark.parametrize(
+    ("heads", "kv_cache_dtype", "exponent", "role", "value"),
+    [
+        pytest.param(16, "fp8", -2, "main", 256.0, id="fp8-e-2"),
+        pytest.param(16, "fp8", 0, "main", 768.0, id="fp8-unit"),
+        pytest.param(8, "fp8", 0, "main", 768.0, id="fp8-unit-8heads"),
+        pytest.param(16, "fp8", 2, "main", 2048.0, id="fp8-e2"),
+        pytest.param(16, "fp8_ds_mla", 0, "main", 768.0, id="scaled-main"),
+        pytest.param(16, "fp8_ds_mla", 0, "swa", 768.0, id="scaled-swa"),
+    ],
+)
 @torch.inference_mode()
-def test_prims_ts_generation_main_values_across_direct_decode_rows(
-    exponent: int, value: float, swa_fp8_storage_exponent, monkeypatch: pytest.MonkeyPatch
+def test_prims_ts_generation_keys_agree_across_direct_decode_rows(
+    heads: int,
+    kv_cache_dtype: str,
+    exponent: int,
+    role: str,
+    value: float,
+    swa_fp8_storage_exponent,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """At a non-unit swa_fp8 storage scale a request attends the same MAIN values in a 16-row
-    generation step, the most rows the direct decode takes at a unit scale, and in a 17-row one.
+    """A request attends the same keys in a 16-row generation step, which takes the direct
+    decode, and in a 17-row one, which takes PrimTS's packed kernels.
 
-    Request 0 weights one MAIN row of ``value``s, which the packed kernels saturate in the SWA
-    rows' domain at ``448 * 2**e`` and the direct decode, keeping MAIN in BF16, would not.
+    Request 0 weights one key row of ``value``s. The packed kernels round it RN/satfinite to
+    E4M3 in the SWA rows' domain, saturating at ``448 * 2**e``, and the direct decode clamps it
+    there for PrimTS; its other keys differ by E4M3 rounding only.
     """
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import direct_decode
     from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
     from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
 
     swa_fp8_storage_exponent(exponent)
-    heads, rows = 16, direct_decode.MAX_ROWS
-    attn = _backend(heads, compute_backend="prims_ts", kv_cache_dtype="fp8")
+    rows = direct_decode.MAX_ROWS
+    attn = _backend(heads, compute_backend="prims_ts", kv_cache_dtype=kv_cache_dtype)
+    limit = 448.0 * 2.0 ** (exponent if attn.swa_cache_format == "swa_fp8" else 0)
     sink = torch.linspace(-1.0, 1.0, heads, device="cuda")
     direct = []
     forward_direct = CSA2TrtllmAttention._forward_direct
@@ -802,9 +820,9 @@ def test_prims_ts_generation_main_values_across_direct_decode_rows(
     direct_step, packed_step = step(rows, 531), step(rows + 1, 532)
     for packed, alone in zip(packed_step, direct_step):
         packed[0].copy_(alone[0])
-    # Request 0's Q reads only those 16 channels, so that MAIN row dominates its softmax.
-    for q, _, main, _, _ in (direct_step, packed_step):
-        main[0, 5, :16] = value
+    # Request 0's Q reads only those 16 channels, so that key row dominates its softmax.
+    for q, swa, main, _, _ in (direct_step, packed_step):
+        (main if role == "main" else swa)[0, 5, :16] = value
         q[0] = 0.0
         q[0, :, :16] = 0.25
 
@@ -822,14 +840,14 @@ def test_prims_ts_generation_main_values_across_direct_decode_rows(
         return out.view(q.shape[0], heads, 512)[0].float()
 
     expected = request_zero(packed_step)
-    saturated = torch.full_like(expected[:, :16], 448.0 * 2.0**exponent)
-    torch.testing.assert_close(expected[:, :16], saturated, atol=0, rtol=2e-2)
-    torch.testing.assert_close(request_zero(direct_step), expected, atol=5e-2, rtol=2e-2)
     assert direct == []
-    # At a unit scale the 16-row step takes the direct decode.
-    swa_fp8_storage_exponent(0)
-    request_zero(direct_step)
+    actual = request_zero(direct_step)
     assert direct == [rows]
+    saturated = torch.full_like(expected[:, :16], limit)
+    torch.testing.assert_close(expected[:, :16], saturated, atol=0, rtol=1e-2)
+    torch.testing.assert_close(actual[:, :16], saturated, atol=0, rtol=1e-2)
+    error = (actual - expected).norm() / expected.norm()
+    assert error < 0.05, error
 
 
 @skip_prims_ts_unsupported
@@ -3307,11 +3325,11 @@ def test_prims_ts_direct_decode_serves_every_layer_mode(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("exponent", [-2, 0, 2])
-def test_prims_ts_direct_decode_needs_unit_swa_storage_scale(
+def test_prims_ts_direct_decode_serves_every_swa_storage_scale(
     monkeypatch: pytest.MonkeyPatch, exponent: int, swa_fp8_storage_exponent
 ) -> None:
-    """PrimTS takes the direct decode, which keeps MAIN in BF16, over swa_fp8 rows only at a unit
-    storage scale; over scaled swa records, and for native FP8 staging, the scale is no matter."""
+    """The direct decode saturates PrimTS's keys as its packed kernels do, so PrimTS takes it over
+    swa_fp8 rows at every storage scale, as it does over scaled SWA records."""
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import direct_decode
@@ -3332,7 +3350,7 @@ def test_prims_ts_direct_decode_needs_unit_swa_storage_scale(
             attn, direct_decode.MAX_ROWS, 0, 512, torch.device("cpu")
         )
 
-    assert serves("prims_ts", False, "swa_fp8") is (exponent == 0)
+    assert serves("prims_ts", False, "swa_fp8")
     assert serves("prims_ts", False, "swa")
     assert serves("trtllm", True, "swa")
 

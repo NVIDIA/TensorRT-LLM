@@ -444,7 +444,8 @@ model, at three parallel layouts:
 | `flash_nvfp4__sm_103__dep` | 8 or 32 ranks, attention DP, MoE EP over every rank; DSpark or no speculation |
 | `flash_nvfp4__sm_103__tep8_moe_tp4_ep2` | 8 ranks, tensor-parallel attention, MoE TP4 x EP2; DSpark or no speculation |
 
-They need an FP8 KV cache (`kv_cache_config.dtype: fp8`) with 128-token blocks,
+They need an FP8 KV cache of 528-byte scaled SWA records
+(`kv_cache_config.dtype: fp8_ds_mla`) with 128-token blocks,
 and a checkpoint with a vision tower only with `disable_mm_encoder: true`
 (image requests are then refused). A deployment with a setting a target does
 not implement runs the built-in model instead, with a log line naming the

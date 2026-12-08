@@ -191,6 +191,8 @@ CASES = [
           model=dict(quant_config=QuantConfig(quant_algo=QuantAlgo.NVFP4, kv_cache_quant_algo=QuantAlgo.FP8),
                      quant_config_dict=None)),
     _case("kv-dtype-argument-overrides-checkpoint", "dep2", model=dict(quant_config=QuantConfig())),
+    _case("auto-kv-dtype-fp8-checkpoint", "dep2",
+          args=dict(kv_cache_config=KvCacheConfig(dtype="auto", tokens_per_block=128))),
     _case("dep2-cutedsl-backend", "dep2", args=dict(moe_config={"backend": "CUTEDSL"})),
     _case("tep8-trtllm-backend", "tep8", args=dict(moe_config={"backend": "TRTLLM"})),
     _case("dep8-megamoe", "dep8", mapping=dict(enable_lm_head_tp_in_adp=True), args=_megamoe(max_num_tokens=1280)),
@@ -233,10 +235,12 @@ CASES = [
           args=dict(kv_cache_config=KvCacheConfig(dtype="auto", tokens_per_block=128))),
     _case("nvfp4-kv-cache", "dep8", "KV cache",
           args=dict(kv_cache_config=KvCacheConfig(dtype="nvfp4", tokens_per_block=128))),
+    _case("fp8-e4m3-swa-rows", "dep8", r"dtype='fp8', whose SWA cache holds 512-byte.*'fp8_ds_mla'",
+          args=dict(kv_cache_config=KvCacheConfig(dtype="fp8", tokens_per_block=128))),
     _case("pages-of-64-rows", "dep2", "tokens_per_block 64",
-          args=dict(kv_cache_config=KvCacheConfig(dtype="fp8", tokens_per_block=64))),
+          args=dict(kv_cache_config=KvCacheConfig(dtype="fp8_ds_mla", tokens_per_block=64))),
     _case("pages-of-256-rows", "dep32", "tokens_per_block 256",
-          args=dict(kv_cache_config=KvCacheConfig(dtype="fp8", tokens_per_block=256))),
+          args=dict(kv_cache_config=KvCacheConfig(dtype="fp8_ds_mla", tokens_per_block=256))),
     _case("no-csa2", "dep2", "CSA2CacheManager", model=dict(sparse_attention_config=None)),
     # ---- MoE settings the targets do not run -------------------------------------------------------------------
     _case("dep2-trtllm-backend", "dep2", "moe_config.backend TRTLLM", args=dict(moe_config={"backend": "TRTLLM"})),
@@ -285,7 +289,7 @@ def _llm_args(mode, case) -> TorchLlmArgs:
     """``mode`` is the ``modeling_v2`` option (``"unset"``: left at its default, as a deployment that never names
     it); ``fields`` are set past the argument validators (routing reads only the values)."""
     kwargs = dict(case["args"])
-    kwargs.setdefault("kv_cache_config", KvCacheConfig(dtype="fp8", tokens_per_block=128))
+    kwargs.setdefault("kv_cache_config", KvCacheConfig(dtype="fp8_ds_mla", tokens_per_block=128))
     if mode != "unset":
         kwargs["modeling_v2"] = mode
     args = TorchLlmArgs(model=_DUMMY_MODEL, **kwargs)

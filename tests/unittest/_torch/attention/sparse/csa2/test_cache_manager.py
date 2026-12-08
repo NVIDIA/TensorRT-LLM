@@ -591,6 +591,33 @@ def test_swa_publication_matches_persistent_dtype_bytes(manager, swa_dtype):
 
 
 @skip_pre_blackwell
+def test_modeling_v2_targets_read_the_swa_rows_of_the_dtypes_they_admit(manager, swa_dtype):
+    """The DeepSeek-V4.1 ModelingV2 targets view a layer's SWA pool as 528-byte scaled records,
+    so their router admits fp8_ds_mla and refuses fp8, whose manager allocates 512-byte rows.
+    Two neighboring rows an admitted manager writes read back through the targets' pool
+    accessor as those records."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import pack_rows
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.common import KvPools
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__tep8_moe_tp4_ep2.ops.attention.csa2_staged_context import (  # noqa: E501
+        SWA_ROW,
+    )
+
+    if swa_dtype == "fp8":
+        assert manager.swa_row_bytes != SWA_ROW
+        return
+    assert manager.swa_row_bytes == SWA_ROW
+    allocate(manager, 13, [], 128)
+    page = manager.get_cache_indices(13, 0, CSA2CacheRole.SWA)[0]
+    first = page * manager.tokens_per_block
+    slots = torch.tensor([first, first + 1], device="cuda")
+    torch.manual_seed(13)
+    values = torch.randn(2, 512, device="cuda", dtype=torch.bfloat16) * 100
+    manager.write_swa(0, slots, values)
+    rows = KvPools(manager, None).pool(0, "SWA").view(-1, SWA_ROW)
+    torch.testing.assert_close(rows[first : first + 2], pack_rows(values, "swa"), rtol=0, atol=0)
+
+
+@skip_pre_blackwell
 def test_prefix_reuse_preserves_combined_records(manager):
     tokens = list(range(512))
     first = allocate(manager, 20, [], len(tokens))

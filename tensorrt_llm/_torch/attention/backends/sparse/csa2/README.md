@@ -447,11 +447,11 @@ set the same value: KV transfers copy the bytes. Writers divide by `2**e` before
 rounding, and native staging, the gather and the direct decode multiply it back exactly.
 PrimTS's gather and producer kernels decode MAIN into the SWA rows' domain (`decode_main_*`
 banks and `PackedKvProducer.main_scale_exponent`), where it saturates at `448 * 2**e`, and
-scale Q.K and the output by `2**e`. Its NVFP4 MAIN kernel decodes MAIN at unit scale, and
-the direct decode of generation steps of up to 16 rows keeps MAIN in BF16, so PrimTS selects
-both only at `e = 0`. At any other scale every tile takes the gather or producer kernels,
-and a MAIN record decodes to the same value whatever a step's row count. At `e = 0` the
-direct decode keeps MAIN magnitudes above 448, which the other kernels saturate.
+scale Q.K and the output by `2**e`. Its NVFP4 MAIN kernel decodes MAIN at unit scale, so
+PrimTS selects it only at `e = 0`. The direct decode of generation steps of up to 16 rows
+decodes keys into BF16, and for PrimTS clamps them where those kernels saturate: MAIN to
+`±448 * 2**e` and scaled SWA records to `±448`. At every scale a key then decodes to the same
+value, up to E4M3 rounding, whatever a step's row count.
 
 PrimTS's E4M3 Q likewise holds E4M3(q / 2**e_q) at one process-wide power-of-two scale:
 `TRTLLM_CSA2_Q_FP8_AMAX` (default 448, so `e_q = 0`) is the largest query magnitude, and
