@@ -17,8 +17,9 @@ timeouts:
   post_stress_warmup: 30
   peer_completion: 300
 
-# Overrides of deepseek_v41_serving.model_kwargs(attention_dp=True).
+# Overrides of the shared DeepSeek serving recipe.
 worker_config:
+  enable_attention_dp: true
   scheduler_config:
     capacity_scheduler_policy: MAX_UTILIZATION
   max_batch_size: 128
