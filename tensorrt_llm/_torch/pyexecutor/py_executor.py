@@ -7036,11 +7036,17 @@ class PyExecutor:
             # Vote over TP x CP. The helix CP ranks of one DP rank run each
             # forward together, but their batch sizes can differ: one CP rank
             # can pad a dummy request that its peer failed to allocate. With
-            # cp_size == 1 this is the TP gather.
+            # cp_size == 1 this is the TP gather. With CP, the pace group's
+            # votes ride it too: it reaches every rank, and the loop head's TP
+            # allgather reaches only this rank's CP slice.
+            pace_columns = (self.disagg.pace_vote_columns()
+                            if self.dist.cp_size > 1 else [])
             rows = self.dist.tp_cp_allgather_int64(
-                [scheduled_batch.batch_size] + mm_column)
+                [scheduled_batch.batch_size] + mm_column + pace_columns)
             if mm_column:
-                self._mm_encoder_work_possible = bool(rows[:, -1].any())
+                self._mm_encoder_work_possible = bool(rows[:, 1].any())
+            if pace_columns:
+                self.disagg.take_pace_vote_columns(rows[:, 1 + len(mm_column):])
             batch_sizes = rows[:, 0]
             can_queue = bool(batch_sizes.all())
             # Rows are TP-major, CP-minor. The CP peers of this DP rank decide

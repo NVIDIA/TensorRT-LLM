@@ -664,7 +664,8 @@ def group_pace(executor: PyExecutor) -> Iterator[None]:
     executor.disagg.set_pace_group(group)
     requests = executor.executor_request_queue
     # Without attention DP the leader's vote rides the request count; with it,
-    # every rank's rides the loop-head vote (DisaggTransferCoordinator).
+    # every rank's rides the loop head's TP allgather, or with CP the executor's
+    # batch-size allgather over TP and CP (DisaggTransferCoordinator).
     broadcaster = executor.request_broadcaster
     if not executor.enable_attention_dp and broadcaster is not None:
         broadcaster.pace = executor.disagg

@@ -99,15 +99,17 @@ def paces_on_transfer_progress(
     multi-rank world starts with collectives, so a woken rank would wait in them
     for ranks still pacing. With ``group``, the multi-rank form instead: the
     group pace (``pyexecutor/pace_group.py``) ends every rank's pace together.
-    Its vote must reach every rank. With ``attention_dp`` it rides the loop
-    head's TP allgather, so the TP group must be the whole world: with CP, the
-    ranks outside the leader's TP group would never see its gate.
+    Its vote must reach every rank. With ``attention_dp`` every rank votes: on
+    the loop head's TP allgather when the TP group is the whole world, else, with
+    CP, on ``PyExecutor._can_queue``'s batch-size allgather over TP and CP. So TP
+    and CP together must make the whole world (pipeline parallelism keeps the
+    sleep).
     """
     return (
         transceiver is not None
         and transceiver.rings_transfer_progress is True
         and (dist.world_size > 1 if group else dist.world_size == 1)
-        and not (group and attention_dp and dist.tp_size != dist.world_size)
+        and not (group and attention_dp and dist.tp_size * dist.cp_size != dist.world_size)
         and uses_async_gen_transfer()
         and not has_kv_connector
         and TransferProgress.supported()
@@ -341,6 +343,16 @@ class DisaggTransferCoordinator:
         if self._pace_group is not None:
             self._paces_on_progress = True
 
+    @property
+    def _pace_rides_batch_gather(self) -> bool:
+        """Whether every rank's pace vote rides ``PyExecutor._can_queue``'s batch-size allgather.
+
+        With attention DP and CP, the loop head's TP allgather reaches only this
+        rank's CP slice, while the batch-size allgather spans TP and CP. Every
+        rank has the same layout, so every rank votes on the same allgather.
+        """
+        return self._enable_attention_dp and self._dist.cp_size > 1
+
     # -- loop head -----------------------------------------------------------
 
     @nvtx_range("handle_errors_synced")
@@ -406,14 +418,14 @@ class DisaggTransferCoordinator:
         }
         if self._retiring_gen_receives:
             local_vote["retiring_gen_receives"] = True
-        if self._pace_group is not None:
-            local_vote["pace"] = self.pace_vote()
+        pace = self.loop_head_pace_vote()
+        if pace is not None:
+            local_vote["pace"] = pace
         all_votes = self._dist.tp_allgather(local_vote)
         self._fleet_has_retiring_gen_receives = any(
             vote.get("retiring_gen_receives", False) for vote in all_votes
         )
-        if self._pace_group is not None:
-            self.take_pace_votes([vote.get("pace", (0, 0)) for vote in all_votes])
+        self.take_loop_head_pace_votes([vote.get("pace") for vote in all_votes])
         voted_error_ids = {rid for vote in all_votes for rid in vote["error_ids"]}
         blocked_error_ids = {rid for vote in all_votes for rid in vote["blocked_ids"]}
         ready_error_ids = voted_error_ids - blocked_error_ids
@@ -2259,7 +2271,9 @@ class DisaggTransferCoordinator:
         A closed gate on the leader alone means no rank parks, so the leader
         then votes 0 and checks nothing else: at high ring rates this runs on
         every pass. The executor carries the leader's vote on the request count
-        broadcast; with attention DP every rank's rides the loop-head vote.
+        broadcast. With attention DP every rank votes, on the loop head's TP
+        allgather (``loop_head_pace_vote``) or, with CP, on the batch-size
+        allgather over TP and CP (``pace_vote_columns``).
         """
         rings = TRANSFER_PROGRESS.rings()
         bits = 0
@@ -2278,16 +2292,46 @@ class DisaggTransferCoordinator:
         """Decide this pass's pace from the leader's vote, or every rank's: the same everywhere.
 
         The group parks when the leader's gate is open, some rank waits on a
-        transfer, and no rank has work that only polling advances. With every
-        rank's vote, the leader's gate counts the whole world's rings.
+        transfer, and no rank has work that only polling advances. Only the
+        leader sets the gate bit, so its vote counts wherever the allgather puts
+        it. With every rank's vote, the leader's gate counts the whole world's
+        rings.
         """
         self._pace_verdict = (
-            bool(votes[0][0] & 2)
+            any(vote[0] & 2 for vote in votes)
             and any(vote[0] & 1 for vote in votes)
             and not any(vote[0] & 4 for vote in votes)
         )
         if len(votes) > 1 and self._pace_leader:
             self._pace_world_rings = sum(vote[1] for vote in votes)
+
+    def loop_head_pace_vote(self) -> Optional[Tuple[int, int]]:
+        """This rank's pace vote for the loop head's TP allgather, or None when that does not carry it."""
+        if self._pace_group is None or self._pace_rides_batch_gather:
+            return None
+        return self.pace_vote()
+
+    def take_loop_head_pace_votes(self, votes: List[Optional[Tuple[int, int]]]) -> None:
+        """Decide this pass's pace from the loop head's TP allgather, when that carries the votes."""
+        if self._pace_group is None or self._pace_rides_batch_gather:
+            return
+        self.take_pace_votes([(0, 0) if vote is None else vote for vote in votes])
+
+    def pace_vote_columns(self) -> List[int]:
+        """This rank's pace vote as columns of the batch-size allgather, or none.
+
+        ``PyExecutor._can_queue`` appends them to its row with attention DP and
+        CP (``_pace_rides_batch_gather``); every rank appends the same number.
+        """
+        if self._pace_group is None or not self._pace_rides_batch_gather:
+            return []
+        return list(self.pace_vote())
+
+    def take_pace_vote_columns(self, rows) -> None:
+        """Decide this pass's pace from every rank's ``pace_vote_columns``, one row per rank."""
+        if self._pace_group is None or not self._pace_rides_batch_gather:
+            return
+        self.take_pace_votes([(int(row[0]), int(row[1])) for row in rows])
 
     def _pace_as_group(self, group) -> None:
         """Pace together: every rank parks until the leader's go, or none does.
@@ -2551,4 +2595,16 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
         return 0, 0
 
     def take_pace_votes(self, votes: List[Tuple[int, int]]) -> None:
+        return None
+
+    def loop_head_pace_vote(self) -> Optional[Tuple[int, int]]:
+        return None
+
+    def take_loop_head_pace_votes(self, votes: List[Optional[Tuple[int, int]]]) -> None:
+        return None
+
+    def pace_vote_columns(self) -> List[int]:
+        return []
+
+    def take_pace_vote_columns(self, rows) -> None:
         return None
