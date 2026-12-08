@@ -408,7 +408,8 @@ class DisaggCoordinatorService(DisaggCoordinator):
         async with self._reservation_lock(reservation_key):
             if self._disarm_reservation(
                 reservation_key,
-                wake_if_empty=reservation_key[0] == "context" and self._context_cancellation_enabled,
+                wake_if_empty=reservation_key[0] == "context"
+                and self._context_cancellation_enabled,
             ):
                 await router.finish_request_by_id(req_id, False)
             if (
