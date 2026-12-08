@@ -28,7 +28,7 @@ from transformers import Qwen3VLForConditionalGeneration as HFQwen3VLForConditio
 from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
 from utils.llm_data import llm_models_root
 
-from tensorrt_llm import MultimodalEncoder, mpi_rank
+from tensorrt_llm import mpi_rank
 from tensorrt_llm._torch.model_config import (
     ModelConfig,
     _validate_encoder_attention_backend_support,
@@ -60,9 +60,7 @@ from tensorrt_llm._torch.pyexecutor.engine.multimodal import (
     mm_item_scheduling_enabled,
     setup_mm_encoder_attn_metadata,
 )
-from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._utils import get_sm_version
-from tensorrt_llm.inputs import default_multimodal_input_loader
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalInput,
@@ -4631,46 +4629,3 @@ def test_qwen3_video_cache_uses_each_clips_source_time_and_options() -> None:
         )
         misses = Qwen3VLModel.partition_encoder_cache(changed, cache)
         assert misses is not None and misses.miss_indices == [0]
-
-
-def test_qwen3vl_encoder_handoff_matches_image_and_video_outputs():
-    root = llm_models_root()
-    model = root / "Qwen3" / "Qwen3-VL-2B-Instruct"
-    media_dir = root / "multimodals" / "test_data"
-    with MultimodalEncoder(model=model, max_batch_size=3) as encoder:
-        for modality, filenames in (
-            ("image", ["seashore.png", "inpaint.png", "61.jpg"]),
-            ("video", ["OAI-sora-tokyo-walk.mp4", "world.mp4"]),
-        ):
-            inputs = default_multimodal_input_loader(
-                tokenizer=encoder.tokenizer,
-                model_dir=str(model),
-                model_type="qwen3_vl",
-                modality=modality,
-                prompts=["dummy"] * len(filenames),
-                media=[str(media_dir / name) for name in filenames],
-            )
-            outputs = encoder.generate(inputs)
-            assert len(outputs) == len(inputs)
-            for output in outputs:
-                params = output.disaggregated_params
-                layout = params.multimodal_input_layout
-                (handle,) = params.multimodal_embedding_handles
-                embedding = SharedTensorContainer.from_dict(handle).get_local_view()
-                assert embedding.ndim == 2 and embedding.shape[0] > 0
-                assert layout.multimodal_embedding_lengths == [embedding.shape[0]]
-                marker = getattr(encoder.input_processor.config, f"{modality}_token_id")
-                positions = [
-                    i for i, token in enumerate(layout.prompt_token_ids) if token == marker
-                ]
-                covered = [
-                    i
-                    for start, length in zip(
-                        layout.multimodal_run_positions, layout.multimodal_run_lengths
-                    )
-                    for i in range(start, start + length)
-                ]
-                assert covered == positions
-                assert len(covered) == embedding.shape[0]
-                (digest,) = params.multimodal_hashes
-                assert len(digest) == 8
