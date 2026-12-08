@@ -526,6 +526,61 @@ target_link_libraries(consumer PRIVATE product)
     assert " T backend()" not in symbols
 
 
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_modeling_v2_skipped_component_dependencies(
+    tmp_path: Path, shared: bool, enabled: bool
+) -> None:
+    if not all(shutil.which(tool) for tool in ("cmake", "ninja", "c++")):
+        pytest.skip("CMake, Ninja, and a C++ compiler are required")
+    family = tmp_path / "models/example/csrc"
+    target = tmp_path / "models/example/unit/csrc"
+    family.mkdir(parents=True)
+    target.mkdir(parents=True)
+    (family / "shared.cpp").write_text("int shared_value() { return 0; }\n")
+    (target / "unit.cpp").write_text("int unit_value() { return 0; }\n")
+    dependency = "DEPS tllm::kernel_custom_all_reduce REQUIRES MULTI_DEVICE"
+    declarations = "add_modeling_v2_family(example)\n"
+    if shared:
+        declarations += (
+            f"add_modeling_v2_shared(example ARCHS 80 SOURCES shared.cpp {dependency})\n"
+            "add_modeling_v2_target(example unit ARCHS 80 SOURCES unit.cpp)\n"
+        )
+    else:
+        declarations += (
+            f"add_modeling_v2_target(example unit ARCHS 80 SOURCES unit.cpp {dependency})\n"
+        )
+    (family / "CMakeLists.txt").write_text(declarations)
+    (tmp_path / "CMakeLists.txt").write_text(
+        f'''cmake_minimum_required(VERSION 3.27)
+project(skipped_native_component LANGUAGES CXX)
+list(APPEND CMAKE_MODULE_PATH "{(_REPO_ROOT / "cpp/cmake/modules").as_posix()}")
+include(modeling_v2)
+set(CMAKE_CUDA_ARCHITECTURES_ORIG 80)
+set(ENABLE_MULTI_DEVICE {"ON" if enabled else "OFF"})
+set(PROJECT_SOURCE_DIR "{(_REPO_ROOT / "cpp").as_posix()}")
+set(SHARED_TARGET facade)
+add_library(facade INTERFACE)
+add_library(th_utils INTERFACE)
+add_custom_target(modeling_v2_libs)
+add_subdirectory(models/example/csrc)
+add_modeling_v2_family_libraries()
+'''
+    )
+    result = subprocess.run(
+        ["cmake", "-S", str(tmp_path), "-B", str(tmp_path / "build"), "-G", "Ninja"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if enabled:
+        assert result.returncode
+        assert "unknown kernel component 'tllm::kernel_custom_all_reduce'" in result.stderr
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "built with ENABLE_MULTI_DEVICE=OFF" in result.stdout
+
+
 @pytest.mark.parametrize("modeling_first", [True, False])
 def test_visual_gen_component_dependencies(tmp_path: Path, modeling_first: bool) -> None:
     if not all(shutil.which(tool) for tool in ("cmake", "ninja", "c++", "g++")):
@@ -541,9 +596,18 @@ def test_visual_gen_component_dependencies(tmp_path: Path, modeling_first: bool)
 set(CMAKE_CXX_COMPILER_ID Clang)
 set(CMAKE_CUDA_HOST_COMPILER /original/clang++)
 set(CMAKE_CUDA_FLAGS "-lineinfo -Xcompiler=-fclang-abi-compat=17 --use_fast_math")
+find_program(expected_host NAMES g++ REQUIRED)
+function(add_library)
+  if(ARGV0 STREQUAL "visual_gen.catalog.example.bindings")
+    if(NOT CMAKE_CUDA_HOST_COMPILER STREQUAL expected_host
+       OR NOT CMAKE_CUDA_FLAGS STREQUAL "-lineinfo  --use_fast_math")
+      message(FATAL_ERROR "CUDA compiler overrides must apply when objects are created")
+    endif()
+  endif()
+  _add_library(${ARGV})
+endfunction()
 add_visual_gen_native(ARCHS 80 SOURCES binding.cpp
   DEPS tllm::kernel_example cublas flashmla)
-find_program(expected_host NAMES g++ REQUIRED)
 if(NOT CMAKE_CUDA_HOST_COMPILER STREQUAL expected_host)
   message(FATAL_ERROR "CUDA host compiler override did not reach the caller")
 endif()

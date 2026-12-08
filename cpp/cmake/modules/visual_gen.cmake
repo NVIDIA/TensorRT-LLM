@@ -119,6 +119,8 @@ function(add_visual_gen_native)
 
   _modeling_v2_host_compiler(host_compiler cuda_flags ${arg_DEPS})
   if(host_compiler)
+    set(CMAKE_CUDA_HOST_COMPILER "${host_compiler}")
+    set(CMAKE_CUDA_FLAGS "${cuda_flags}")
     set(CMAKE_CUDA_HOST_COMPILER
         "${host_compiler}"
         PARENT_SCOPE)
