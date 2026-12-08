@@ -445,7 +445,7 @@ def test_streaming_n2_single_call_stop_finishes_only_the_matching_choice():
 
     sampling_params = SamplingParams(n=2, temperature=0.7)
     assert _stop_after_first_tool_call(sampling_params, V41_STOPS)
-    sampling_params._setup(_FakeTokenizer(), hf_model_config=None, generation_config=None)
+    sampling_params._setup(_FakeTokenizer(), config_eos_token_id=None, generation_config=None)
 
     result = DetokenizedGenerationResultBase(
         id=7,
@@ -599,7 +599,7 @@ def test_streaming_n2_incremental_decoder_does_not_refeed_other_choice():
     tok = _IncrementalTokenizer()
     sampling_params = SamplingParams(n=2, temperature=0.7)
     assert _stop_after_first_tool_call(sampling_params, V41_STOPS)
-    sampling_params._setup(tok, hf_model_config=None, generation_config=None)
+    sampling_params._setup(tok, config_eos_token_id=None, generation_config=None)
 
     result = DetokenizedGenerationResultBase(
         id=8, sampling_params=sampling_params, tokenizer=tok, streaming=True
@@ -656,7 +656,7 @@ def test_request_output_from_generation_result_aborts_when_all_choices_string_st
 
     sampling_params = SamplingParams(n=2, temperature=0.7)
     assert _stop_after_first_tool_call(sampling_params, V41_STOPS)
-    sampling_params._setup(_FakeTokenizer(), hf_model_config=None, generation_config=None)
+    sampling_params._setup(_FakeTokenizer(), config_eos_token_id=None, generation_config=None)
 
     gen_req = SimpleNamespace(
         id=42,
@@ -704,7 +704,7 @@ def test_best_of_greater_than_n_waits_for_all_underlying_candidates():
 
     sampling_params = SamplingParams(n=1, best_of=2, temperature=0.7)
     assert _stop_after_first_tool_call(sampling_params, V41_STOPS)
-    sampling_params._setup(_FakeTokenizer(), hf_model_config=None, generation_config=None)
+    sampling_params._setup(_FakeTokenizer(), config_eos_token_id=None, generation_config=None)
 
     result = DetokenizedGenerationResultBase(
         id=9, sampling_params=sampling_params, tokenizer=_FakeTokenizer(), streaming=True
@@ -772,7 +772,7 @@ def test_streaming_best_of_preserves_spec_decode_stats_on_late_stopped_response(
 
     sampling_params = SamplingParams(n=1, best_of=2, temperature=0.7)
     assert _stop_after_first_tool_call(sampling_params, V41_STOPS)
-    sampling_params._setup(_FakeTokenizer(), hf_model_config=None, generation_config=None)
+    sampling_params._setup(_FakeTokenizer(), config_eos_token_id=None, generation_config=None)
 
     result = DetokenizedGenerationResultBase(
         id=12, sampling_params=sampling_params, tokenizer=_FakeTokenizer(), streaming=True
@@ -856,7 +856,7 @@ def test_beam_search_hidden_beam_does_not_terminate_visible_answer():
 
     sampling_params = SamplingParams(n=1, best_of=2, use_beam_search=True)
     assert _stop_after_first_tool_call(sampling_params, V41_STOPS)
-    sampling_params._setup(_FakeTokenizer(), hf_model_config=None, generation_config=None)
+    sampling_params._setup(_FakeTokenizer(), config_eos_token_id=None, generation_config=None)
 
     result = DetokenizedGenerationResultBase(
         id=10, sampling_params=sampling_params, tokenizer=_FakeTokenizer(), streaming=False
@@ -897,7 +897,7 @@ def test_completion_stream_n2_emits_finish_reason_once_per_choice():
 
     sampling_params = SamplingParams(n=2, temperature=0.7)
     assert _stop_after_first_tool_call(sampling_params, V41_STOPS)
-    sampling_params._setup(_FakeTokenizer(), hf_model_config=None, generation_config=None)
+    sampling_params._setup(_FakeTokenizer(), config_eos_token_id=None, generation_config=None)
 
     result = DetokenizedGenerationResultBase(
         id=11, sampling_params=sampling_params, tokenizer=_FakeTokenizer(), streaming=True
@@ -939,7 +939,7 @@ def test_postproc_worker_discards_late_inflight_responses_after_local_stop():
 
     sampling_params = SamplingParams(n=1, temperature=0.7)
     assert _stop_after_first_tool_call(sampling_params, V41_STOPS)
-    sampling_params._setup(_FakeTokenizer(), hf_model_config=None, generation_config=None)
+    sampling_params._setup(_FakeTokenizer(), config_eos_token_id=None, generation_config=None)
 
     def _rsp(token_ids, finish_reason, is_final=False):
         r = _make_llm_response(0, token_ids, finish_reason, is_final=is_final)
