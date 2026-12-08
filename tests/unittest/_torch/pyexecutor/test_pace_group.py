@@ -1384,6 +1384,7 @@ def test_the_leaders_closed_gate_votes_no_park_and_checks_nothing_else():
         ([2], False),
         ([7], False),
         ([2, 1], True),
+        ([1, 3], True),  # the leader's gate counts wherever the allgather puts its vote
         ([2, 0], False),
         ([0, 1], False),
         ([3, 4], False),
@@ -1624,14 +1625,15 @@ def test_the_group_pace_rings_on_request_queue_puts_only_while_its_group_is_up(m
 
 
 @pytest.mark.parametrize(
-    "world_size, tp_size, attention_dp, governor, paces, group",
+    "world_size, tp_size, cp_size, attention_dp, governor, paces, group",
     [
-        (1, 1, False, False, True, False),
-        (1, 1, False, True, False, False),
-        (4, 4, True, False, False, True),
-        (4, 4, True, True, False, False),
-        (4, 2, True, False, False, False),
-        (4, 2, False, False, False, True),
+        (1, 1, 1, False, False, True, False),
+        (1, 1, 1, False, True, False, False),
+        (4, 4, 1, True, False, False, True),
+        (4, 4, 1, True, True, False, False),
+        (4, 2, 2, True, False, False, True),
+        (4, 2, 1, True, False, False, False),
+        (4, 2, 2, False, False, False, True),
     ],
     ids=[
         "one_rank",
@@ -1639,17 +1641,19 @@ def test_the_group_pace_rings_on_request_queue_puts_only_while_its_group_is_up(m
         "attention_dp_tp4",
         "attention_dp_tp4_resource_governor",
         "attention_dp_tp2_cp2",
+        "attention_dp_tp2_of_4",
         "tp2_cp2",
     ],
 )
 def test_the_paces_keep_the_sleep_where_a_change_rings_nothing_or_the_vote_misses_ranks(
-    monkeypatch, world_size, tp_size, attention_dp, governor, paces, group
+    monkeypatch, world_size, tp_size, cp_size, attention_dp, governor, paces, group
 ):
     """The executor's exact statements. A put on the resource governor's own queue rings nothing,
-    so with it neither pace waits on progress. With attention DP the group's vote rides the loop
-    head's TP allgather, which reaches the whole world only without CP: with TP2 in a world of 4,
-    every rank keeps the fixed sleep. Without attention DP the vote rides the request count
-    broadcast, which reaches every rank."""
+    so with it neither pace waits on progress. With attention DP every rank's vote must reach
+    every rank: the loop head's TP allgather does when TP is the whole world, and the batch-size
+    allgather over TP and CP does with CP. With TP2 of a world of 4 and no CP (pipeline stages)
+    neither does, so every rank keeps the fixed sleep. Without attention DP the vote rides the
+    request count broadcast, which reaches every rank."""
     from tensorrt_llm._torch.disaggregation.orchestration.coordinator import (
         paces_on_transfer_progress,
     )
@@ -1663,7 +1667,7 @@ def test_the_paces_keep_the_sleep_where_a_change_rings_nothing_or_the_vote_misse
     ):
         monkeypatch.delenv(name, raising=False)
     owner = SimpleNamespace(
-        dist=SimpleNamespace(rank=0, world_size=world_size, tp_size=tp_size),
+        dist=SimpleNamespace(rank=0, world_size=world_size, tp_size=tp_size, cp_size=cp_size),
         kv_cache_transceiver=SimpleNamespace(rings_transfer_progress=True),
         kv_connector_manager=None,
         enable_attention_dp=attention_dp,
@@ -1685,3 +1689,117 @@ def test_the_paces_keep_the_sleep_where_a_change_rings_nothing_or_the_vote_misse
     supported = TransferProgress.supported()
     assert owner._paces_on_transfer_progress is (paces and supported)
     assert owner._pace_group_eligible is (group and supported)
+
+
+@pytest.mark.parametrize("veto", [False, True], ids=["no_veto", "veto_on_the_last_rank"])
+@pytest.mark.parametrize("tp_size, cp_size", [(4, 1), (2, 2)], ids=["tp4", "tp2_cp2"])
+def test_attention_dp_takes_one_pace_verdict_on_every_rank(monkeypatch, tp_size, cp_size, veto):
+    """Attention DP on four ranks run as threads (PP1): TP4, or TP2 with CP2. With TP4 every
+    rank's pace vote rides the loop head's TP allgather. With CP that allgather reaches only a
+    rank's own CP slice, so it carries no pace vote; every rank's vote rides
+    ``PyExecutor._can_queue``'s batch-size allgather over TP and CP instead. Each pass runs the
+    coordinator's loop head (``handle_errors_synced``), the executor's ``_can_queue`` and
+    ``pace_idle``. Every rank then paces together or none does, and every rank keeps the same
+    epoch: with a transfer waiting everywhere they all pace, and work that only polling advances,
+    on the last rank alone (with CP, in the other CP slice), keeps every rank on the fixed
+    sleep."""
+    import numpy as np
+
+    from tensorrt_llm._torch.disaggregation.orchestration import coordinator
+    from tensorrt_llm._torch.disaggregation.orchestration.coordinator import (
+        paces_on_transfer_progress,
+    )
+    from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
+    from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import idle_notification_opted_out
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    if not TransferProgress.supported():
+        pytest.skip("no eventfd: no layout sets up a group pace here")
+    for name in (
+        "TLLM_MPI_IDLE_NOTIFICATION",
+        "TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP",
+        "TRTLLM_DISAGG_BENCHMARK_GEN_ONLY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(coordinator.time, "sleep", lambda seconds: None)
+    world_size = tp_size * cp_size
+
+    def body(rank, comm):
+        # TP varies fastest: with CP2 the TP groups are {0, 1} and {2, 3}, one per CP slice.
+        tp_rank, cp_rank = rank % tp_size, rank // tp_size
+
+        def tp_allgather(value):  # the loop head's TP group: this rank's CP slice
+            return comm.allgather(value)[cp_rank * tp_size : (cp_rank + 1) * tp_size]
+
+        def tp_cp_allgather_int64(values):  # TP-major, then CP, as the executor reads its rows
+            rows = comm.allgather(list(values))
+            return np.array(
+                [rows[cp * tp_size + tp] for tp in range(tp_size) for cp in range(cp_size)],
+                dtype=np.int64,
+            )
+
+        dist = SimpleNamespace(
+            rank=rank,
+            world_size=world_size,
+            tp_size=tp_size,
+            cp_size=cp_size,
+            pp_size=1,
+            tp_rank=tp_rank,
+            cp_rank=cp_rank,
+            tp_allgather=tp_allgather,
+            tp_cp_allgather_int64=tp_cp_allgather_int64,
+        )
+        owner = SimpleNamespace(
+            dist=dist,
+            kv_cache_transceiver=SimpleNamespace(rings_transfer_progress=True),
+            kv_connector_manager=None,
+            enable_attention_dp=True,
+            _gen_admission=SimpleNamespace(enabled=False),
+            _waiting_queue_needs_clock=False,
+            enable_iter_perf_stats=False,
+            batch_wait_timeout_ms=0,
+        )
+        exec(
+            compile(_request_queue_statements(), "PyExecutor", "exec"),
+            dict(
+                self=owner,
+                max_batch_size=8,
+                resource_governor_queue=None,
+                paces_on_transfer_progress=paces_on_transfer_progress,
+                idle_notification_opted_out=idle_notification_opted_out,
+                TRANSFER_PROGRESS=TransferProgress(),
+                ExecutorRequestQueue=ExecutorRequestQueue,
+            ),
+        )
+        # A transfer waits on every rank; with the veto, polled-only work only on the last rank.
+        c = _coordinator(leader=rank == 0, polled_only=veto and rank == world_size - 1)
+        c._enable_attention_dp, c._dist = True, dist
+        if not owner._pace_group_eligible:  # group_pace installs a group only where eligible
+            c._pace_group, c._pace_leader = None, False
+        c._paces_on_progress = c._pace_group is not None  # as set_pace_group leaves it
+        # The loop head's error vote finds no failed or retiring transfer.
+        c.take_pending_context_failures = Mock(return_value=set())
+        c.inflight_cancel_active = Mock(return_value=False)
+        c._registry.active_requests = Mock(return_value=[])
+        c._retiring_gen_receives = {}
+        executor = object.__new__(PyExecutor)
+        executor.dist, executor.enable_attention_dp = dist, True
+        executor._disagg_coordinator = c  # what the executor's disagg property returns
+        executor.model_engine = SimpleNamespace(cuda_graph_runner=None)
+        paths, epochs = [], []
+        for _ in range(2):
+            assert c.handle_errors_synced() is False  # the loop head, with its TP allgather
+            can_queue, _ = executor._can_queue(SimpleNamespace(batch_size=0))
+            assert can_queue is False
+            paced = 0 if c._pace_group is None else c._pace_group.pace.call_count
+            c.pace_idle()
+            paced_now = c._pace_group is not None and c._pace_group.pace.call_count > paced
+            paths.append("pace" if paced_now else "sleep")
+            epochs.append(c._pace_epoch)
+        return paths, epochs
+
+    results = _run_ranks(world_size, body)
+    want = "sleep" if veto else "pace"
+    assert [paths for paths, _ in results] == [[want, want]] * world_size
+    assert len({tuple(epochs) for _, epochs in results}) == 1
+    assert results[0][1] == ([0, 0] if veto else [1, 2])
