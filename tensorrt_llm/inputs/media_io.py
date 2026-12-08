@@ -892,7 +892,7 @@ def _iso_video_seek_anchors(
         headers = 0
 
         def read_at(start: int, size: int, end: int) -> bytes:
-            if start + size > end:
+            if size < 0 or start + size > end:
                 raise ValueError("short MP4 metadata")
             reader.seek(start)
             data = reader.read(size)
