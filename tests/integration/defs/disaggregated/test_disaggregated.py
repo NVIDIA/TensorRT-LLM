@@ -440,6 +440,12 @@ def get_test_config(test_desc, example_dir, test_root):
         f"{test_configs_root}/disagg_config_ctxtp4ep4_gentp4ep4_glm5_nvfp4_dp_tllm.yaml",
         "qwen3_32b_fp8_stress":
         f"{test_configs_root}/disagg_config_ctxtp1_gentp4_qwen3_32b_fp8.yaml",
+        "glm5_2_nvfp4_tp4_ep4_dp_mtp_stress":
+        f"{test_configs_root}/disagg_config_ctxtp4ep4_gentp4ep4_glm5_2_nvfp4_dp_mtp_tllm.yaml",
+        "deepseek_v4_flash_stress":
+        f"{test_configs_root}/disagg_config_ctxtp2_gentp2_deepseek_v4_flash_tllm.yaml",
+        "minimax_m3_nvfp4_eagle3_stress":
+        f"{test_configs_root}/disagg_config_ctxtp2_gentp4_minimax_m3_nvfp4_eagle3.yaml",
         "req120-conc64-qwen3_32b_fp8_mixed_stress":
         f"{test_configs_root}/disagg_config_ctxtp1_gentp4_qwen3_32b_fp8.yaml",
         "req10k-conc512-qwen3_32b_fp8_mixed_stress":
@@ -3362,8 +3368,9 @@ def _check_deepseek_v41_gsm8k(server_url: str, model_dir: str, tokenizer,
     return seen_ids
 
 
-# The configs these Blackwell cases load pin moe_config.tactic trtllm_gen, whose
-# implementations run on the SM100 family only.
+# The configs these Blackwell cases load pin MoE implementations (trtllm_gen,
+# cutedsl.grouped_gemm, or the built-in MiniMax-M3 model's CUTLASS backend)
+# that are exercised on the SM100 family only.
 @pytest.mark.timeout(12600)
 @pytest.mark.parametrize("test_config", [
     pytest.param(TestConfig(model_path='DeepSeek-R1/DeepSeek-R1-0528-FP4-v2',
@@ -3441,6 +3448,34 @@ def _check_deepseek_v41_gsm8k(server_url: str, model_dir: str, tokenizer,
         cancellation_rate=10,
         cancellation_delay=0.5),
                  marks=(pytest.mark.skip_less_device(8), skip_pre_hopper)),
+    pytest.param(
+        TestConfig(model_path='GLM-5.2-NVFP4',
+                   test_desc='glm5_2_nvfp4_tp4_ep4_dp_mtp_stress',
+                   request_count=35000,
+                   accuracy_threshold=0.85,
+                   cancellation_rate=10,
+                   cancellation_delay=0.5),
+        marks=(pytest.mark.skip_less_device(8),
+               pytest.mark.skip_less_device_memory(80000), skip_no_sm100f)),
+    pytest.param(
+        TestConfig(model_path='DeepSeek-V4-Flash',
+                   test_desc='deepseek_v4_flash_stress',
+                   request_count=35000,
+                   accuracy_threshold=0.90,
+                   cancellation_rate=10,
+                   cancellation_delay=0.5),
+        marks=(pytest.mark.skip_less_device(4),
+               pytest.mark.skip_less_device_memory(140000), skip_no_sm100f)),
+    pytest.param(
+        TestConfig(model_path='MiniMax-M3-NVFP4',
+                   test_desc='minimax_m3_nvfp4_eagle3_stress',
+                   request_count=10000,
+                   accuracy_threshold=0.80,
+                   speculative_model_path='MiniMax-M3-EAGLE3-GQA',
+                   cancellation_rate=10,
+                   cancellation_delay=0.5),
+        marks=(pytest.mark.skip_less_device(6),
+               pytest.mark.skip_less_device_memory(140000), skip_no_sm100f)),
 ],
                          ids=lambda x: x.test_desc)
 @pytest.mark.parametrize("concurrency", [512], ids=lambda x: f"conc{x}")
