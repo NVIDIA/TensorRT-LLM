@@ -47,12 +47,12 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 import aiohttp
 import msgpack
 
+from tensorrt_llm.disaggregated_params import get_global_disagg_request_id
 from tensorrt_llm.llmapi.disagg_utils import (
     DisaggServerConfig,
     MetadataServerConfig,
     ServerRole,
     get_ctx_gen_server_addrs,
-    get_global_disagg_request_id,
     worker_local_process_id,  # noqa: F401
 )
 from tensorrt_llm.logger import logger
@@ -1073,7 +1073,7 @@ class CoordinatorClient(DisaggCoordinator):
     async def get_disagg_request_id(self) -> int:
         # Generate locally: the snowflake id is self-contained (not shared state),
         # so the per-worker (node_id, process_id) avoids collisions without any HTTP
-        # hop. See disagg_utils.get_global_disagg_request_id.
+        # hop. See disaggregated_params.get_global_disagg_request_id.
         return get_global_disagg_request_id(self._node_id, self._process_id)
 
     async def _output_length_call(self, body: Dict[str, Any]) -> Dict[str, Any]:

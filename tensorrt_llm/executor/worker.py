@@ -31,17 +31,17 @@ from tensorrt_llm.logger import logger
 
 from .._startup_errors import classify_startup_error, wrap_worker_startup_error
 from .._utils import mpi_comm, mpi_rank, print_all_stacks
-from ..llmapi._load_balance_env import (LAUNCH_QUEUES_ENV,
-                                        configure_moe_launch_queues,
-                                        uses_collective_shutdown)
+from ..llmapi.engine_client.postproc_worker import (PostprocWorker,
+                                                    postproc_worker_main)
 from ..llmapi.llm_args import BaseLlmArgs, TorchLlmArgs
-from ..llmapi.mpi_session import set_mpi_session_cpp
 from ..llmapi.tokenizer import TokenizerBase
 from ..llmapi.tracer import VizTracer, set_global_tracer
 from ..llmapi.utils import ManagedThread, logger_debug, print_traceback_on_error
+from ._load_balance_env import (LAUNCH_QUEUES_ENV, configure_moe_launch_queues,
+                                uses_collective_shutdown)
 from .base_worker import BaseWorker, _init_hf_modules, pack_final_responses
 from .ipc import FusedIpcQueue, IpcQueue, RawServeEngineFrame
-from .postproc_worker import PostprocWorker, postproc_worker_main
+from .mpi_session import set_mpi_session_cpp
 from .request import (CancellingRequest, GenerationRequest, StartProfileRequest,
                       StopProfileRequest)
 from .rpc_worker_mixin import RpcWorkerMixin
@@ -432,6 +432,7 @@ def worker_main(
     llm_args: Optional[BaseLlmArgs] = None,
     rpc_addr: Optional[str] = None,
     hmac_key: bytes = b"",
+    control_addr: Optional[str] = None,
 ) -> None:
 
     launch_queues = os.environ.get(LAUNCH_QUEUES_ENV)
@@ -810,6 +811,7 @@ def worker_main(
             import torch._dynamo.config
             torch._dynamo.config.run_gc_after_compile = False
 
+    control_server = None
     try:
         with worker:
             try:
@@ -850,6 +852,13 @@ def worker_main(
                         # Only these ZeroMQ IPC result queues carry serve_engine.v1 frames.
                         worker._await_response_helper.serve_engine_wire_mode = (
                             serve_engine_wire_mode)
+
+                    if control_addr is not None and serve_engine_wire_mode != "off":
+                        from .zmq_wire.control import ZmqControlServer
+
+                        control_server = ZmqControlServer(
+                            worker, control_addr, hmac_key)
+                        control_server.start()
 
                     # Send ready signal with confirmation
                     if response_shm_token is not None:
@@ -943,6 +952,9 @@ def worker_main(
                 logger.error(traceback.format_exc())
                 # This will be captured by mpi4py and handled by future.done_callback
                 raise e
+            finally:
+                if control_server is not None:
+                    control_server.close()
     finally:
         if is_leader and response_shm_token is not None:
             resp_thread = getattr(worker, "await_response_thread", None)

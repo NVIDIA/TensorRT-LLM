@@ -347,7 +347,8 @@ enum MediaSourceKind {
   MEDIA_SOURCE_KIND_BLOB = 3;
 }
 
-// Value kind of a preprocessed model input (one-to-one with the ModelInput.value branches).
+// Value kind of a registered preprocessed model input. Embedding indexes are
+// internal to the embedding structure and are not registered model inputs.
 enum ModelInputValueKind {
   MODEL_INPUT_VALUE_KIND_UNSPECIFIED = 0;
   MODEL_INPUT_VALUE_KIND_TENSOR = 1;
@@ -357,6 +358,11 @@ enum ModelInputValueKind {
   MODEL_INPUT_VALUE_KIND_I64 = 5;
   MODEL_INPUT_VALUE_KIND_F64 = 6;
   MODEL_INPUT_VALUE_KIND_STRING = 7;
+  MODEL_INPUT_VALUE_KIND_SEQUENCE = 8;
+  MODEL_INPUT_VALUE_KIND_MAPPING = 9;
+  MODEL_INPUT_VALUE_KIND_NULL = 10;
+  MODEL_INPUT_VALUE_KIND_EXTERNAL_TENSOR = 11;
+  MODEL_INPUT_VALUE_KIND_BYTES = 12;
 }
 
 // Type registration of one preprocessed model input path (ModelInput).
@@ -372,7 +378,7 @@ message ModelInputSpec {
 
 // Multimodal capabilities (Capabilities.mm).
 message MultimodalCapabilities {
-  // Supported modes (MEDIA / PREPROCESSED); empty = multimodal unsupported.
+  // Supported modes (MEDIA / PREPROCESSED / EMBEDDINGS); empty = multimodal unsupported.
   repeated MultimodalMode modes = 1;
   repeated Modality modalities = 2;
   repeated MediaSourceKind media_sources = 3;

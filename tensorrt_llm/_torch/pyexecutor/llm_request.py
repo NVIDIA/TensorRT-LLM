@@ -854,7 +854,7 @@ class PyResult:
 
 
 def release_exported_handles(result: "PyResult | LlmResult") -> None:
-    """Consume a result's CUDA IPC handles that no consumer will open.
+    """Consume a result's shared tensor handles that no consumer will open.
 
     The producer cannot free an exported allocation until each of its handles is opened
     and released, or consumed here.
@@ -872,12 +872,19 @@ def release_exported_handles(result: "PyResult | LlmResult") -> None:
 def release_undelivered_response(response: Any) -> None:
     """Consume the exported handles of a response that no client will receive.
 
-    Takes the executor's responses, also when the worker has wrapped them; error
-    responses and other records carry no ``LlmResult`` and export nothing.
+    Handles both native responses and responses decoded from the ZMQ wire.
     """
     result = getattr(response, "result", None)
     if isinstance(result, LlmResult):
         release_exported_handles(result)
+    elif result is not None:
+        from tensorrt_llm.executor.zmq_wire.codec import ZmqStepResult
+        from tensorrt_llm.executor.zmq_wire.tensor_handles import (
+            release_external_tensor_handle, result_tensor_handles)
+
+        if isinstance(result, ZmqStepResult):
+            for handle in result_tensor_handles(result):
+                release_external_tensor_handle(handle)
 
 
 class LlmResult:
@@ -1186,7 +1193,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.py_no_repeat_ngram_size = None
         self.py_kv_hints: Optional[KvHintsSnapshot] = None
         # The largest id of a prompt the prompt-tail transport restored
-        # (executor/prompt_tail.py) when recorded; None: admission scans it.
+        # (llmapi/engine_client/prompt_tail.py) when recorded; None: admission scans it.
         self.py_prompt_token_bound: Optional[int] = None
         # Set once decoder-tail batching has held this context's final window for a pass.
         self.py_ctx_decoder_held = False
@@ -1954,7 +1961,7 @@ def executor_request_to_llm_request(
     # The int32 array skips a Python int per prompt token.
     input_tokens = (input_token_ids if input_token_ids is not None else
                     executor_request.get_input_token_ids_array())
-    # A frontend may have sent only the prompt tail (executor/prompt_tail.py); the
+    # A frontend may have sent only the prompt tail (llmapi/engine_client/prompt_tail.py); the
     # ids delivered to an attention-DP owner rank are that same tail.
     trimmed_prefix = inputs.prompt_trimmed_prefix
     prompt_token_bound = None

@@ -411,6 +411,9 @@ l0_cpu:
   - unittest/contracts/test_engine_v1_contract.py
   - unittest/executor/test_zmq_wire.py
   - unittest/executor/test_zmq_wire_disagg.py
+  - unittest/executor/test_zmq_wire_multimodal.py
+  - unittest/executor/test_zmq_wire_postproc_and_control.py
+  - unittest/executor/test_zmq_wire_remaining_strict.py
   - unittest/disaggregated
   - unittest/docs/test_llmapi_reference_docs.py
   - unittest/dynamo

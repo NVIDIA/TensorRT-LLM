@@ -1,16 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
+
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 
-from .._torch.async_llm import AsyncLLM
 from ..conversation_params import ConversationParams
 from ..disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
-from ..executor import CompletionOutput, LoRARequest, RequestError
 from ..kv_hints import KvHintAction, KvHintsEnvelope, KvHintsInput
 from ..sampling_params import GuidedDecodingParams, SamplingParams
 from ..scheduling_params import SchedulingParams
-from .llm import LLM, RequestOutput
 # yapf: disable
 from .llm_args import (AttentionDpConfig, AutoDecodingConfig,
                        AutoTunerNvMMHConfig, BlockReuseConfig,
@@ -37,11 +37,56 @@ from .llm_args import (AttentionDpConfig, AutoDecodingConfig,
                        SparseKvCacheOffloadConfig, TorchCompileConfig,
                        TorchLlmArgs, TriAttentionKvCacheCompressionConfig,
                        UserProvidedDecodingConfig)
-from .llm_utils import KvCacheRetentionConfig, QuantAlgo, QuantConfig
-from .mm_encoder import MultimodalEncoder
-from .mpi_session import MpiCommSession
+# yapf: enable
 from .thinking_budget import (ThinkingBudgetLogitsProcessor,
                               add_thinking_budget_logits_processor)
+
+if TYPE_CHECKING:
+    from ..executor.mpi_session import MpiCommSession
+    from ..executor.request import LoRARequest
+    from ..executor.utils import RequestError
+    from .async_llm import AsyncLLM
+    from .engine_client.result import CompletionOutput
+    from .llm import LLM, RequestOutput
+    from .llm_utils import KvCacheRetentionConfig, QuantAlgo, QuantConfig
+    from .mm_encoder import MultimodalEncoder
+
+# Engine modules import llmapi utilities during startup. Resolve re-exports that
+# depend on the engine only when requested, so either layer can be imported first.
+_LAZY_EXPORTS = {
+    "AsyncLLM": ".async_llm",
+    "CompletionOutput": ".engine_client.result",
+    "KvCacheRetentionConfig": ".llm_utils",
+    "LLM": ".llm",
+    "LoRARequest": "..executor.request",
+    "MpiCommSession": "..executor.mpi_session",
+    "MultimodalEncoder": ".mm_encoder",
+    "QuantAlgo": ".llm_utils",
+    "QuantConfig": ".llm_utils",
+    "RequestError": "..executor.utils",
+    "RequestOutput": ".llm",
+}
+
+
+def __getattr__(name: str) -> Any:
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    try:
+        module = import_module(module_name, __name__)
+        value = getattr(module, name)
+    except AttributeError as exc:
+        raise ImportError(
+            f"cannot import name {name!r} from {__name__!r}: {exc}",
+            name=__name__,
+        ) from exc
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | _LAZY_EXPORTS.keys())
+
 
 __all__ = [
     'LLM',

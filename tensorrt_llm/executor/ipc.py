@@ -40,7 +40,7 @@ CLOSE_LINGER_MS = 1000
 # serve_engine.v1 frames (tensorrt_llm/executor/zmq_wire/transport.py) start with this
 # magic byte and one of these channel tags; pickled messages start with 0x80.
 SERVE_ENGINE_FRAME_MAGIC = 0x53
-SERVE_ENGINE_CHANNEL_TAGS = frozenset((1, 2, 3, 4, 5))
+SERVE_ENGINE_CHANNEL_TAGS = frozenset((1, 2, 3, 4, 5, 6))
 # 6-byte header + 32-byte HMAC-SHA256.
 SERVE_ENGINE_MIN_FRAME_SIZE = 38
 
