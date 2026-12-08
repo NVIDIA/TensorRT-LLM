@@ -52,6 +52,7 @@ typedef struct {
 _Static_assert(sizeof(niql__kwaitv) == 24, "futex_waitv ABI");
 #elif defined(__APPLE__)
 #include <fcntl.h>
+#include <limits.h>
 #include <sys/event.h>
 #include <os/clock.h>
 #include <os/os_sync_wait_on_address.h>
@@ -424,17 +425,35 @@ niql__mirror_drain(int rfd) {
     while (read(rfd, buf, sizeof buf) > 0) {}
 }
 
+#if NIQL_TEST_HOOKS
+static int g_poll_cap_ms = INT_MAX; /* niql_test_set_poll_cap_ms */
+#define POLL_CAP_MS g_poll_cap_ms
+#else
+#define POLL_CAP_MS INT_MAX
+#endif
+
+/* poll() takes an int of milliseconds: a deadline further away than INT_MAX ms (about 24.8 days) is
+ * waited in rounds of at most that, until the deadline, so a long finite wait never wraps to an
+ * infinite one. */
 int
 niql__poll(struct pollfd *fds, unsigned n, uint64_t deadline_ns) {
-    int ms = -1;
-    if (deadline_ns != NIQL_FOREVER) {
-        uint64_t now = niql__monotonic_ns();
-        uint64_t left = deadline_ns > now ? deadline_ns - now : 0;
-        ms = (int)((left + 999999ull) / 1000000ull);
+    for (;;) {
+        int ms = -1;
+        if (deadline_ns != NIQL_FOREVER) {
+            uint64_t now = niql__monotonic_ns();
+            uint64_t left = deadline_ns > now ? deadline_ns - now : 0;
+            uint64_t left_ms = (left + 999999ull) / 1000000ull;
+            ms = left_ms > (uint64_t)POLL_CAP_MS ? POLL_CAP_MS : (int)left_ms;
+        }
+        SYS_COUNT(poll);
+        int r = poll(fds, (nfds_t)n, ms);
+        if (r < 0) {
+            return -errno;
+        }
+        if (r > 0 || ms < POLL_CAP_MS) {
+            return r; /* an event, or this round ended at the deadline */
+        }
     }
-    SYS_COUNT(poll);
-    int r = poll(fds, (nfds_t)n, ms);
-    return r < 0 ? -errno : r;
 }
 
 /* Test backend only: one kqueue per thread in fd[0], one-shot EVFILT_TIMER
@@ -539,15 +558,37 @@ niql__slice_clock(void) {
     g_slice_clock_reads++;
     return g_slice_clock ? g_slice_clock() : niql__monotonic_ns();
 }
+
+static _Thread_local int g_alloc_fail; /* the marked allocations left until the failing one */
+
+NIQL_API void
+niql_test_set_alloc_fail(int nth) {
+    g_alloc_fail = nth > 0 ? nth : 0;
+}
+
+int
+niql__test_alloc_ok(void) {
+    return !(g_alloc_fail > 0 && --g_alloc_fail == 0);
+}
 #if defined(__linux__)
 NIQL_API void
 niql_test_set_waitv_disabled(int disabled) {
     atomic_store_explicit(&g_waitv_state, disabled ? 2 : 1, memory_order_relaxed);
 }
+
+NIQL_API void
+niql_test_set_poll_cap_ms(int ms) {
+    (void)ms; /* ppoll takes a timespec: nothing to cap */
+}
 #else
 NIQL_API void
 niql_test_set_waitv_disabled(int disabled) {
     (void)disabled;
+}
+
+NIQL_API void
+niql_test_set_poll_cap_ms(int ms) {
+    g_poll_cap_ms = ms > 0 ? ms : INT_MAX;
 }
 
 /* The pipe backend's drain keeps its loop: it has no EINTR hook. */

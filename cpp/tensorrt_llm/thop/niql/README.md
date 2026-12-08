@@ -11,8 +11,9 @@ in it.
 
 This directory is NIQL's `remote` profile. NIQL is not published separately: engines vendor pinned, immutable
 snapshots of it, whole or as a profile (a subset). `NIQL_VERSION` pins this copy's release: the tag, the version and
-ABI, the snapshot's sha256s, and the sha256 of every file here, so the checksum gate fails on a changed, missing or
-extra file. Do not edit these files: changes go into NIQL and arrive with a new tag.
+ABI, the snapshot's sha256s, and the sha256 of every file here, so a check against it finds a changed, missing or
+extra file. NIQL's vendoring tool runs that check; an engine's own hooks may skip this directory. Do not edit these
+files: changes go into NIQL and arrive with a new tag.
 
 This copy holds these files:
 
@@ -86,10 +87,11 @@ The event still wakes the waiter at once, and the waiting thread does not poll.
   and anything else is an error. Each engine documents its sites and defaults.
 - The off path is unchanged: no extra clock read, timer or syscall.
 
-Bounds: `niql_slice_policy_from(residency_us, exit_us, &policy)` gives one policy for every slicing site. Where the
-deepest idle state's exit costs something and a slice can avoid it (exit at least 100 us, residency R at least
-8 ms), the bounds are fractions of R: a read linger's cap 7R/8 and a step slice R/2. Elsewhere, or with no
-idle-state table, the fixed bounds stay (35 and 20 ms; 8 linger slices); no bound is below 1 ms.
+Bounds: `niql_slice_policy_from(residency_us, exit_us, &policy)` gives one policy for every slicing site, after
+`niql_slice_policy policy = {.size = sizeof policy};` (a smaller size is -EINVAL). Where the deepest idle state's exit
+costs something and a slice can avoid it (exit at least 100 us, residency R at least 8 ms), the bounds are fractions
+of R: a read linger's cap 7R/8 and a step slice R/2. Elsewhere, or with no idle-state table, the fixed bounds stay
+(35 and 20 ms; 8 linger slices); no bound is below 1 ms.
 `niql_idle_deepest` reads the deepest state that a set of CPUs shares.
 
 A site fits when the wait is on a latency path with work in flight, usually ends within the deep state's residency,
@@ -110,10 +112,10 @@ object, and senders make no wake syscall:
 Every receive is check, arm, re-check, sleep, drain. The API: `niql_remote_domain_open` (probes sysfs and procfs,
 needs no root, loads the libraries), `niql_remote_open`, `niql_remote_local_info` and `niql_remote_connect` (the blob
 travels over the caller's own trusted channel; both sides pick the transport by one symmetric rule),
-`niql_remote_send`, `niql_remote_recv`, `niql_remote_flush` (every earlier send has reached the peer, so a close loses
-none), `niql_remote_arm` with `niql_remote_wait_fd` (for the caller's own poll), `niql_remote_set_watch_fd` and
-`niql_remote_set_liveness` (liveness), `niql_remote_close_ordered`, `niql_remote_info_get`, `niql_remote_stats_get`,
-and out-of-band helpers over a stream socket.
+`niql_remote_send`, `niql_remote_recv`, `niql_remote_flush` (every earlier send has reached the peer on VERBS, or the
+kernel on TCP, so a close loses none), `niql_remote_arm` with `niql_remote_wait_fd` (for the caller's own poll),
+`niql_remote_set_watch_fd` and `niql_remote_set_liveness` (liveness), `niql_remote_close_ordered`,
+`niql_remote_info_get`, `niql_remote_stats_get`, and out-of-band helpers over a stream socket.
 
 `niql_remote_send_batch` sends one message to each of N endpoints in one call, for a leader that
 wakes many followers at once. It tries every endpoint and gives each its own result. On VERBS, the send-CQ poll of a
@@ -138,7 +140,11 @@ own sockets, such as a TCP fallback or a control channel. `niql_remote_path_rule
 address's path takes (the device that holds it, else the main routing table's longest match) and the rules it meets.
 That branch reads the main table only, so a caller judges a connection by the source address the kernel picks for it:
 `niql_remote_egress_addr` (a connected UDP socket's local address, which follows policy routing), or the address it
-binds inside a VRF. IPv4 only. With a sys_root (tests), the host's addresses come from `<sys_root>/niql-ifaddrs`.
+binds inside a VRF. For a TCP connection, `niql_remote_egress_tcp` asks the kernel for the route with the protocol,
+the port and, for a pinned end, the output device, so a rule that selects by any of them answers as it would for the
+connection; a kernel that cannot take those attributes (before Linux 4.17) gets the UDP query's answer, and the
+call returns 1 to say so. IPv4 only. With a sys_root (tests), the host's addresses come from
+`<sys_root>/niql-ifaddrs`.
 
 `NIQL_REMOTE_RULE_STORAGE` is a second card rule, chosen per call (`rule` in the topology,
 domain and path options). The default stays the evidence rule above. The storage rule judges each card by the storage use found on it, the same way for InfiniBand and
@@ -158,7 +164,7 @@ mounted whose client shows on no card. A check that cannot run keeps the cards i
 `cufile.json`, or such a file system mounted while the resource table cannot be read whole. A card with no storage use
 qualifies with InfiniBand or a RoCE v2 IPv4 address; tiers, lists and the choice are the evidence rule's. Each card
 carries its reason and its unclassified owners, and `niql_remote_path_check` applies the same checks to a socket's
-path. A smaller topology struct (one without `rule`) is still accepted and gets the default rule.
+path. The options struct is this build's: a smaller one is refused (-EINVAL).
 
 `niql_remote_measure_time` and `niql_remote_measure_answer_n` choose between a pair's endpoint and the
 caller's own socket to the same peer by measurement at setup. Probes go out interleaved on each; the answering side
@@ -193,6 +199,9 @@ idle state, which need not rank them as real gaps do.
 an inline VERBS post, or one `MSG_DONTWAIT` send of a whole TCP frame. A frame the kernel takes in part stays in the
 endpoint for `niql_remote_send_complete`, and a frame not sent at all (`-EAGAIN`) goes by `niql_remote_send`, so a
 caller that must not wait (holding the GIL, say) sends without waiting and finishes the rare rest where it may wait.
+`niql_remote_send_by` is `niql_remote_send` with a deadline, for a caller that must have control back by a time:
+a TCP frame with no room by then is `-ETIMEDOUT` with nothing of it written, or torn (a positive result, finished by
+`niql_remote_send_complete`), and the endpoint stays usable.
 
 `niql_remote_set_liveness` covers a VERBS receive with no control socket: while it sleeps for the idle gap,
 NIQL sends the peer one flush marker, which the peer's NIQL discards. A dead peer fails it after the HCA's retries, even
@@ -246,7 +255,7 @@ One place decides how a source thread wakes or messages a destination thread:
 
 The selector recommends; it never changes a thread's affinity or opens a connection. Tiers are guaranteed by
 placement:
-- T1: the same process.
+- T1: the same process: the same PID, start time and PID namespace, each known.
 - T2: both allowed masks inside one physical core.
 - T3: inside one package.
 - T4: the same node otherwise.
@@ -278,7 +287,9 @@ That bind filters what the socket receives too, so both ends of a pair pin or ne
   - no other local port in the subnet can answer ARP for the card's address: each is on another L2 (for
     InfiniBand, another subnet prefix) or answers only for its own addresses (`arp_ignore` 1 or more). Where a
     port's L2 cannot be read (Ethernet, RoCE) and it may answer, the gate is unknown, and the pair does not pin.
-- **Opening:** the engine opens its endpoints with `niql_remote_open_ep` and the choice's `bind_device`.
+- **Opening:** the engine opens both ends with `niql_remote_open_ep`, the choice's `bind_device` and
+  `NIQL_REMOTE_EP_PIN`. A VRF card's bind is `""`, and the flag is what makes that end take part: as receiver, its
+  listener in the VRF is its pinned one; as dialer, it tries the peer's pinned listener first.
 - **The safety net:** a receiving end keeps its plain listener beside the pinned one, and a dialer tries the pinned
   one first. A pin that fails at setup leaves the pair connected unpinned, with the reason in
   `niql_remote_info.tcp_pin_why`.
