@@ -6,8 +6,8 @@ from itertools import product
 import pytest
 import torch
 
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.trtllm_attention import (
-    H3TrtllmAttention,
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.prims_routed_attention import (
+    H3PrimsRoutedAttention,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.vsa import (
     build_h3_vsa_metadata,
@@ -48,12 +48,11 @@ def test_h3_vsa_backends_masked_reference(sparsity, batch, segments):
         torch.randn(batch, seq_len, 2, 128, device="cuda", dtype=torch.bfloat16) for _ in range(3)
     ]
     gate = torch.randn_like(q) * 0.1
-    backend = H3TrtllmAttention(
+    backend = H3PrimsRoutedAttention(
         layer_idx=0,
         num_heads=2,
         num_kv_heads=2,
         head_dim=128,
-        dtype=torch.bfloat16,
         attention_metadata_state={},
     )
     reference = []

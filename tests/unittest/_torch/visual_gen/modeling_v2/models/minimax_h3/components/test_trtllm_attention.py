@@ -6,8 +6,19 @@ import torch
 from torch.nn import functional as F
 
 from tensorrt_llm._torch.visual_gen.attention.backends.trtllm import TrtllmAttention
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.trtllm_attention import (
-    H3TrtllmAttention,
+from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.dense_attention import (
+    create_h3_attention,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.prims_dense_attention import (
+    H3PrimsDenseAttention,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.prims_routed_attention import (
+    H3PrimsRoutedAttention,
+    H3TrtllmSolAttention,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.trtllm_context_attention import (
+    H3TrtllmContextAttention,
 )
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
@@ -29,7 +40,7 @@ def test_h3_uneven_padded_prefix():
         torch.randn(2, seq, heads, 128, device="cuda", dtype=torch.bfloat16) for _ in range(3)
     ]
     v[:, valid:].fill_(100)
-    attn = H3TrtllmAttention(num_heads=heads, head_dim=128, attention_metadata_state={})
+    attn = H3TrtllmContextAttention(num_heads=heads, head_dim=128, attention_metadata_state={})
     actual = attn.forward(
         q, k, v, batch_size=2, seq_len=seq, discard_padded_queries=True, valid_seq_len=valid
     )
@@ -59,7 +70,7 @@ def test_h3_sage_key_smoothing():
     )
     args = dict(num_heads=heads, num_kv_heads=heads, head_dim=dim, dtype=q.dtype)
     inputs = dict(batch_size=batch, seq_len=seq)
-    candidate = H3TrtllmAttention(
+    candidate = H3TrtllmContextAttention(
         **args,
         attention_metadata_state={},
         attention_config=AttentionConfig(backend="TRTLLM", quant_attention_config=cfg),
@@ -80,9 +91,19 @@ def _attention_pair(config, num_heads=1, *, v1_sparse=None, v2_sparse=None):
         sparse_params=v1_sparse,
         attention_metadata_state={},
     )
-    v2 = H3TrtllmAttention(
-        **options, attention_config=config, sparse_params=v2_sparse, attention_metadata_state={}
-    )
+    if v2_sparse is not None:
+        v2 = H3PrimsRoutedAttention(
+            num_heads=num_heads,
+            head_dim=128,
+            recipe=config.quant_attention_config,
+            attention_metadata_state={},
+            sparse_params=v2_sparse,
+        )
+    else:
+        model_config = DiffusionModelConfig(attention=config, attention_metadata_state={})
+        v2 = create_h3_attention(
+            model_config, num_heads=num_heads, head_dim=128, layer_idx=0, module_name="attn"
+        )
     return v1, v2
 
 
@@ -151,7 +172,11 @@ def test_h3_per_tensor_fp8_dense_and_routed(monkeypatch, qk_dtype):
 
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
     recipe = QuantAttentionConfig(qk_dtype=qk_dtype, v_dtype="fp8")
-    v1, v2 = _attention_pair(AttentionConfig(backend="TRTLLM", quant_attention_config=recipe))
+    v1, v2_dense = _attention_pair(AttentionConfig(backend="TRTLLM", quant_attention_config=recipe))
+    assert isinstance(v2_dense, H3PrimsDenseAttention)
+    v2_routed = H3PrimsRoutedAttention(
+        num_heads=1, head_dim=128, recipe=recipe, attention_metadata_state={}
+    )
     rng = torch.Generator(device="cuda").manual_seed(42)
     q, k, v = [
         torch.randn(1, 256, 1, 128, device="cuda", dtype=torch.bfloat16, generator=rng)
@@ -159,7 +184,7 @@ def test_h3_per_tensor_fp8_dense_and_routed(monkeypatch, qk_dtype):
     ]
     inputs = dict(batch_size=1, seq_len=256)
     expected = v1.forward(q, k, v, **inputs)
-    torch.testing.assert_close(v2.forward(q, k, v, **inputs), expected, rtol=0, atol=0)
+    torch.testing.assert_close(v2_dense.forward(q, k, v, **inputs), expected, rtol=0, atol=0)
     routes = PrimsRoutes(
         q_block_size=128,
         kv_block_size=128,
@@ -169,7 +194,9 @@ def test_h3_per_tensor_fp8_dense_and_routed(monkeypatch, qk_dtype):
     )
     v1_routes = SparseBackendForwardArgs(block_sparse_inputs=BlockSparseForwardInputs(**routes))
     routed = v1.forward(q, k, v, **inputs, sparse_backend_args=v1_routes)
-    torch.testing.assert_close(v2.forward(q, k, v, **inputs, routes=routes), routed, rtol=0, atol=0)
+    torch.testing.assert_close(
+        v2_routed.forward(q, k, v, **inputs, routes=routes), routed, rtol=0, atol=0
+    )
     assert not torch.equal(routed, expected)
 
 
@@ -247,6 +274,7 @@ def test_sol_trtllm_predictor_and_dense_prefix():
     attention = create_h3_attention(
         config, num_heads=2, head_dim=128, layer_idx=1, module_name="attn"
     )
+    assert isinstance(attention, H3TrtllmSolAttention)
     rng = torch.Generator(device="cuda").manual_seed(39)
     q, k, v = [
         (torch.randint(-16, 17, (1, 321, 2, 128), device="cuda", generator=rng) / 16).bfloat16()

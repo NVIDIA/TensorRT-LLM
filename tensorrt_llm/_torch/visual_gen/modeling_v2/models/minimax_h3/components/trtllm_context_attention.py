@@ -1,10 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Uncached full and block-sparse TRTLLM attention for H3."""
+"""Uncached dense, skip-softmax, and key-smoothed Sage TRTLLM context attention for H3."""
 
-import math
+from __future__ import annotations
+
 import os
+from collections.abc import Callable
 
 import torch
 from torch.nn import functional as F
@@ -12,53 +14,117 @@ from torch.nn import functional as F
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
-    BaseQuantAttentionConfig,
+    QuantAttentionConfig,
     SageQuantAttentionConfig,
+    VCQuantAttentionConfig,
 )
-from tensorrt_llm.visual_gen.sparse_attention import (
-    SkipSoftmaxAttentionConfig,
-    SolAttentionConfig,
-    VideoSparseAttentionConfig,
-)
+from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig, SolAttentionConfig
 
 from ....catalog.attention import KeyPadding
-from ....catalog.attention.prims_routed_attention import PrimsRoutes
 from ....catalog.attention.trtllm_context_attention import (
     TrtllmContextWorkspace,
     trtllm_context_attention,
 )
+from .fmha_registry import H3FmhaRegistry
 from .skip_softmax_threshold import H3SkipSoftmax, dense_prefix
-from .trtllm_attention_prims import H3PrimTS
 
 
 @torch.compile
-def _pack(q, k, v):
+def _pack(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     return torch.cat((q.flatten(2), k.flatten(2), v.flatten(2)), dim=-1).flatten(0, 1)
 
 
 @torch.compile
-def _compact(q, k, v):
+def _compact(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return q.contiguous(), k.contiguous(), v.contiguous()
 
 
-class H3TrtllmAttention:
-    """Full self-attention on NHD activations with one host prefix length per batch."""
+def resolve_skip_softmax_params(config, *, module_name: str) -> H3SkipSoftmax | None:
+    sparse = config.attention.sparse_attention_config
+    if not isinstance(sparse, SkipSoftmaxAttentionConfig):
+        return None
+    prefix = config.component_name
+    qualified = (
+        f"{prefix}.{module_name}"
+        if prefix and not module_name.startswith(prefix + ".")
+        else module_name
+    )
+    return H3SkipSoftmax.from_config(sparse, qualified, config.pretrained_config)
+
+
+def trim_host_prefix(
+    q: torch.Tensor,
+    k: torch.Tensor | None,
+    v: torch.Tensor | None,
+    *,
+    batch_size: int,
+    seq_len: int,
+    valid_seq_len: int | None,
+    out_dim: int,
+    run_trimmed: Callable[
+        [torch.Tensor, torch.Tensor | None, torch.Tensor | None, int], torch.Tensor
+    ],
+) -> torch.Tensor | None:
+    """Trim trailing padding using a host ``valid_seq_len`` and pad output back to ``seq_len``."""
+    if type(valid_seq_len) is not int or not 0 <= valid_seq_len <= seq_len:
+        raise ValueError("valid_seq_len must be a host integer in [0, sequence length].")
+    if valid_seq_len == seq_len:
+        return None
+    if valid_seq_len == 0:
+        return q.new_zeros((batch_size, seq_len, out_dim))
+    out = run_trimmed(
+        q[:, :valid_seq_len].contiguous(),
+        k[:, :valid_seq_len].contiguous() if k is not None else None,
+        v[:, :valid_seq_len].contiguous() if v is not None else None,
+        valid_seq_len,
+    )
+    return F.pad(out, (0, 0, 0, seq_len - valid_seq_len))
+
+
+class H3TrtllmContextAttention:
+    """Full self-attention on NHD activations via ``trtllm_context_attention``."""
 
     heads_first = False
+    takes_token_tags = False
 
     @staticmethod
-    def key_padding(
-        recipe: BaseQuantAttentionConfig | None,
-        sparse_config: SkipSoftmaxAttentionConfig
-        | SolAttentionConfig
-        | VideoSparseAttentionConfig
-        | None,
-    ) -> KeyPadding:
-        """Dense and SOL calls trim padding to one prefix length shared by the batch; quantized
-        and skip-softmax calls take no padding."""
-        if recipe is not None or isinstance(sparse_config, SkipSoftmaxAttentionConfig):
+    def claims(attention_config: AttentionConfig) -> bool:
+        if attention_config.backend != "TRTLLM":
+            return False
+        if isinstance(
+            getattr(attention_config, "sparse_attention_config", None), SolAttentionConfig
+        ):
+            return False
+        recipe = getattr(attention_config, "quant_attention_config", None)
+        if isinstance(recipe, (VCQuantAttentionConfig, QuantAttentionConfig)):
+            return False
+        if isinstance(recipe, SageQuantAttentionConfig) and recipe.smooth_v:
+            return False
+        return True
+
+    @staticmethod
+    def key_padding(attention_config: AttentionConfig) -> KeyPadding:
+        recipe = getattr(attention_config, "quant_attention_config", None)
+        sparse = getattr(attention_config, "sparse_attention_config", None)
+        if recipe is not None or isinstance(sparse, SkipSoftmaxAttentionConfig):
             return KeyPadding.NONE
         return KeyPadding.PREFIX
+
+    @classmethod
+    def build(cls, config, *, num_heads: int, head_dim: int, layer_idx: int, module_name: str):
+        return cls(
+            layer_idx=layer_idx,
+            num_heads=num_heads,
+            num_kv_heads=num_heads,
+            head_dim=head_dim,
+            quant_config=config.quant_config,
+            dtype=config.torch_dtype,
+            attention_config=config.attention,
+            attention_metadata_state=config.attention_metadata_state,
+            sparse_params=resolve_skip_softmax_params(config, module_name=module_name),
+        )
 
     def __init__(
         self,
@@ -71,8 +137,9 @@ class H3TrtllmAttention:
         quant_config: QuantConfig | None = None,
         dtype: torch.dtype | None = None,
         attention_config: AttentionConfig | None = None,
-        sparse_params: SolAttentionConfig | H3SkipSoftmax | None = None,
+        sparse_params: H3SkipSoftmax | None = None,
     ):
+        del dtype
         if attention_metadata_state is None:
             raise ValueError("TRTLLM attention requires model-scoped attention metadata state.")
         self.num_heads = num_heads
@@ -82,18 +149,17 @@ class H3TrtllmAttention:
         self.quant_mode = int(quant_config.layer_quant_mode) if quant_config is not None else 0
         self.recipe = attention_config.quant_attention_config if attention_config else None
         self.sparse = sparse_params
-        self.sol = isinstance(sparse_params, SolAttentionConfig)
         self.skip_softmax = isinstance(sparse_params, H3SkipSoftmax)
         self.state = attention_metadata_state
-        self.prims = H3PrimTS(self.recipe, attention_metadata_state)
+        self.fmha = H3FmhaRegistry()
         self.skip_stats = None
         self.print_stats = os.getenv("TRTLLM_PRINT_SKIP_SOFTMAX_STAT") == "1"
 
     def support_fused_qkv(self) -> bool:
-        return self.recipe is None and not self.sol
+        return self.recipe is None
 
     @torch.compiler.disable
-    def _skip_threshold(self, timestep):
+    def _skip_threshold(self, timestep) -> float:
         assert isinstance(self.sparse, H3SkipSoftmax)
         return (
             0.0
@@ -102,33 +168,8 @@ class H3TrtllmAttention:
         )
 
     @torch.compiler.disable
-    def _sol_routes(self, q, k, v, timestep):
-        from ....catalog.attention.sol_predictor import SOL_BLOCK_SIZE, sol_predictor
-
-        assert isinstance(self.sparse, SolAttentionConfig)
-        if self.layer_idx in (self.sparse.dense_layers or ()):
-            return None
-        if dense_prefix(timestep, self.sparse.disabled_until_timestep):
-            return None
-        bits, keys, values = sol_predictor(
-            q,
-            k,
-            v,
-            tau=self.sparse.tau,
-            sm_scale=1.0 / math.sqrt(self.head_dim),
-            thresh_type=self.sparse.thresh_type,
-        )
-        return PrimsRoutes(
-            q_block_size=SOL_BLOCK_SIZE,
-            kv_block_size=SOL_BLOCK_SIZE,
-            exact_block_bits=bits,
-            k_summary=keys,
-            v_summary=values,
-        )
-
-    @torch.compiler.disable
-    def _thop(self, q, k, v, batch, length, threshold):
-        if not self.prims.fallback_enabled:
+    def _thop(self, q, k, v, batch: int, length: int, threshold: float | None) -> torch.Tensor:
+        if not self.fmha.fallback_enabled:
             raise RuntimeError("Uncached H3 context attention requires the fallback FMHA library.")
         cache = self.state.setdefault("h3_thop", {})
         key = (q.device, batch, length)
@@ -177,65 +218,43 @@ class H3TrtllmAttention:
         discard_padded_queries: bool = False,
         key_padding_mask: torch.Tensor | None = None,
         timestep: torch.Tensor | None = None,
-        routes: PrimsRoutes | None = None,
         attention_mask: str = "full",
         **kwargs,
     ) -> torch.Tensor:
+        del kwargs
         if seq_len_kv not in (None, seq_len) or attention_mask != "full":
             raise ValueError("H3 TRTLLM attention requires full self-attention.")
         if discard_padded_queries and (valid_seq_len is not None or key_padding_mask is not None):
-            if (
-                self.recipe is not None
-                or (self.sparse is not None and not self.sol)
-                or routes is not None
-            ):
+            if self.recipe is not None or self.sparse is not None:
                 raise ValueError(
                     "TRTLLM padding requires dense self-attention with discarded padded queries."
                 )
-            if type(valid_seq_len) is not int or not 0 <= valid_seq_len <= seq_len:
-                raise ValueError("valid_seq_len must be a host integer in [0, sequence length].")
-            if valid_seq_len < seq_len:
-                if valid_seq_len == 0:
-                    return q.new_zeros((batch_size, seq_len, self.num_heads * self.head_dim))
-                out = self.forward(
-                    q[:, :valid_seq_len].contiguous(),
-                    k[:, :valid_seq_len].contiguous() if k is not None else None,
-                    v[:, :valid_seq_len].contiguous() if v is not None else None,
-                    batch_size=batch_size,
-                    seq_len=valid_seq_len,
-                    timestep=timestep,
-                )
-                return F.pad(out, (0, 0, 0, seq_len - valid_seq_len))
+            trimmed = trim_host_prefix(
+                q,
+                k,
+                v,
+                batch_size=batch_size,
+                seq_len=seq_len,
+                valid_seq_len=valid_seq_len,
+                out_dim=self.num_heads * self.head_dim,
+                run_trimmed=lambda qt, kt, vt, length: self.forward(
+                    qt, kt, vt, batch_size=batch_size, seq_len=length, timestep=timestep
+                ),
+            )
+            if trimmed is not None:
+                return trimmed
         threshold = self._skip_threshold(timestep) if self.skip_softmax else None
-        if self.sol or routes is not None or self.recipe is not None:
+        if self.recipe is not None:
             if k is None or v is None:
                 raise ValueError("Quantized and sparse H3 attention require separate Q, K and V.")
             q, k, v = _compact(q, k, v)
-            if self.sol:
-                routes = self._sol_routes(q, k, v, timestep)
-            if routes is not None or self.recipe is not None:
-                out = self.prims(
-                    q,
-                    k,
-                    v,
-                    routes,
-                    skip_softmax=self.skip_softmax,
-                    skip_threshold_active=bool(threshold),
-                )
-                if out is not None:
-                    return out.flatten(2)
-                if routes is not None:
-                    raise RuntimeError(
-                        "H3 block-sparse attention requires PrimTS block-sparse FMHA."
-                    )
-            if self.recipe:
-                return self._thop(
-                    q.flatten(0, 1).flatten(1),
-                    k.flatten(0, 1).flatten(1),
-                    v.flatten(0, 1).flatten(1),
-                    batch_size,
-                    seq_len,
-                    threshold,
-                )
+            return self._thop(
+                q.flatten(0, 1).flatten(1),
+                k.flatten(0, 1).flatten(1),
+                v.flatten(0, 1).flatten(1),
+                batch_size,
+                seq_len,
+                threshold,
+            )
         qkv = q.reshape(batch_size * seq_len, -1) if k is None else _pack(q, k, v)
         return self._thop(qkv, None, None, batch_size, seq_len, threshold)

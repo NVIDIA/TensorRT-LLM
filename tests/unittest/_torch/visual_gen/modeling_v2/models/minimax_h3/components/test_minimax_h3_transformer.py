@@ -45,7 +45,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
     QKVMode,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.dense_attention import (
-    H3DenseAttention,
+    H3DeCoAttention,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.weights import (
     remap_feed_forward_weights,
@@ -1087,7 +1087,7 @@ def test_padding_support_tracks_attention_backend(backend: str, mask: bool, trai
     assert model._supports_key_padding_mask is mask
     assert model.token_refiner._supports_key_padding_mask is mask
     assert model._requires_trailing_padding is trailing
-    assert model._uses_deco is (backend == "DECO")
+    assert model._takes_token_tags is (backend == "DECO")
 
 
 @requires_cuda
@@ -1136,7 +1136,7 @@ def test_deco_recipe_selects_deco_in_every_attention_layer(require_deco_kernels)
     assert len(blocks) == 2
     for block in blocks:
         assert isinstance(block, (h3.MiniMaxH3TransformerBlock, h3.MiniMaxH3TokenRefinerBlock))
-        assert isinstance(block.attn.attn, H3DenseAttention) and block.attn.attn.deco
+        assert isinstance(block.attn.attn, H3DeCoAttention)
 
 
 @requires_cuda
@@ -1149,11 +1149,12 @@ def test_deco_blocks_share_the_token_tags_and_the_padding_mask(monkeypatch) -> N
     _initialize_weights(model)
     calls = []
 
-    def record(self, q, k, v, key_padding_mask, token_tags):
+    def record(self, q, k, v, *, key_padding_mask=None, token_tags=None, **kwargs):
+        del k, v, kwargs
         calls.append((key_padding_mask, token_tags))
         return q
 
-    monkeypatch.setattr(H3DenseAttention, "_deco_forward", record)
+    monkeypatch.setattr(H3DeCoAttention, "forward", record)
     # A trailing padded row gives the joint blocks a key padding mask.
     inputs = _model_inputs("cuda") | {
         "timestep_indices": torch.tensor([0, 1, 1, 0, 0], device="cuda"),

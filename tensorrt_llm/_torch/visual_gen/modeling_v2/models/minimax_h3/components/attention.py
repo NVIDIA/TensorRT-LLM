@@ -172,7 +172,7 @@ class MiniMaxH3Attention(nn.Module):
             ]
         )
         dense = _dense_attention_model_config(model_config)
-        inner = create_h3_attention(
+        inner = self._build_inner_attention(
             dense,
             num_heads=self.local_num_attention_heads // u,
             head_dim=attention_head_dim,
@@ -181,6 +181,23 @@ class MiniMaxH3Attention(nn.Module):
         )
         self.attn = wrap_parallel_attention(
             inner, visual_gen_mapping=vgm, async_ulysses=self.use_async_ulysses, config=model_config
+        )
+
+    def _build_inner_attention(
+        self,
+        config: DiffusionModelConfig,
+        *,
+        num_heads: int,
+        head_dim: int,
+        layer_idx: int,
+        module_name: str,
+    ):
+        return create_h3_attention(
+            config,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            layer_idx=layer_idx,
+            module_name=module_name,
         )
 
     def get_qkv(self, x):
@@ -348,6 +365,9 @@ class MiniMaxH3VSAAttention(MiniMaxH3Attention):
         mapping = model_config.visual_gen_mapping or model_config.mapping
         if mapping.world_size != 1:
             raise ValueError("MiniMax-H3 VSA currently supports a single GPU.")
+        self._vsa_backend = model_config.attention.backend
+        if self._vsa_backend not in ("TRTLLM", "CUTEDSL"):
+            raise ValueError("MiniMax-H3 VSA requires the TRTLLM or CUTEDSL backend.")
         super().__init__(
             model_config=model_config,
             hidden_size=hidden_size,
@@ -355,9 +375,6 @@ class MiniMaxH3VSAAttention(MiniMaxH3Attention):
             attention_head_dim=attention_head_dim,
             **kwargs,
         )
-        self._vsa_backend = model_config.attention.backend
-        if self._vsa_backend not in ("TRTLLM", "CUTEDSL"):
-            raise ValueError("MiniMax-H3 VSA requires the TRTLLM or CUTEDSL backend.")
         self.to_gate_compress = Linear(
             hidden_size,
             num_attention_heads * attention_head_dim,
@@ -365,6 +382,34 @@ class MiniMaxH3VSAAttention(MiniMaxH3Attention):
             dtype=model_config.torch_dtype,
             mapping=model_config.mapping,
             skip_create_weights_in_init=model_config.skip_create_weights_in_init,
+        )
+
+    def _build_inner_attention(
+        self,
+        config: DiffusionModelConfig,
+        *,
+        num_heads: int,
+        head_dim: int,
+        layer_idx: int,
+        module_name: str,
+    ):
+        if self._vsa_backend == "TRTLLM":
+            from .prims_routed_attention import H3PrimsRoutedAttention
+
+            return H3PrimsRoutedAttention(
+                layer_idx=layer_idx,
+                num_heads=num_heads,
+                num_kv_heads=num_heads,
+                head_dim=head_dim,
+                recipe=config.attention.quant_attention_config,
+                attention_metadata_state=config.attention_metadata_state,
+            )
+        return super()._build_inner_attention(
+            config,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            layer_idx=layer_idx,
+            module_name=module_name,
         )
 
     def forward(

@@ -103,13 +103,13 @@ def test_unconfigured_and_ignored_layers_skip_calibration():
 
 
 def test_trtllm_native_skip_threshold_tracks_timestep(monkeypatch):
-    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.trtllm_attention import (
-        H3TrtllmAttention,
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.trtllm_context_attention import (
+        H3TrtllmContextAttention,
     )
     from tensorrt_llm.bindings.internal import thop
 
     monkeypatch.setenv("TLLM_FMHA_LIBS", "fallback")
-    attn = H3TrtllmAttention(
+    attn = H3TrtllmContextAttention(
         num_heads=2,
         head_dim=128,
         attention_metadata_state={},

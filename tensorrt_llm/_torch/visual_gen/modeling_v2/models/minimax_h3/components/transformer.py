@@ -43,7 +43,7 @@ from .attention import (
     MiniMaxH3VSAAttention,
     _dense_attention_model_config,
 )
-from .dense_attention import key_padding, uses_deco_attention
+from .dense_attention import key_padding, takes_token_tags
 from .linear import Linear
 from .mlp import GatedMLP
 from .norm import RMSNorm
@@ -457,7 +457,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         padding = key_padding(model_config.attention)
         self._supports_key_padding_mask = padding is not KeyPadding.NONE
         self._requires_trailing_padding = padding is KeyPadding.PREFIX
-        self._uses_deco = uses_deco_attention(model_config.attention)
+        self._takes_token_tags = takes_token_tags(model_config.attention)
         quant_algo = model_config.quant_config.quant_algo
         if quant_algo is not None and not (
             quant_algo in (QuantAlgo.FP8, QuantAlgo.FP8_BLOCK_SCALES, QuantAlgo.NVFP4)
@@ -760,7 +760,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         )
 
         attention_inputs = {} if vsa_metadata is None else {"vsa_metadata": vsa_metadata}
-        if self._uses_deco:
+        if self._takes_token_tags:
             attention_inputs["token_tags"] = padded_token_tags
         for block in self.transformer_blocks:
             packed_hidden_states = block(
