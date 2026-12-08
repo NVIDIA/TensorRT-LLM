@@ -9446,7 +9446,7 @@ def test_free_resources_flushes_deferred_generation_commit_before_close(
 def test_free_resources_disposes_cache_when_poisoned_runtime_rejects_flush(
     defer_close: bool,
 ) -> None:
-    """A poisoned runtime rejects the flush's commit(); the cache must still unmap and close."""
+    """A poisoned runtime rejects commit() and discard_pending_stats(); removal must still finish."""
     request = _generation_request(
         max_beam_num_tokens=7, is_generation_only_request=defer_close, is_dummy=False
     )
@@ -9454,7 +9454,9 @@ def test_free_resources_disposes_cache_when_poisoned_runtime_rejects_flush(
     manager = _make_freeing_manager(request, kv_cache)
     manager._defer_close_enabled = defer_close
     manager.try_commit_generation_blocks(request)
-    kv_cache.commit = Mock(side_effect=CorruptedError("the KV cache runtime is poisoned"))
+    poisoned = CorruptedError("the KV cache runtime is poisoned")
+    kv_cache.commit = Mock(side_effect=poisoned)
+    kv_cache.discard_pending_stats = Mock(side_effect=poisoned)
 
     manager.free_resources(request)
     if defer_close:
@@ -9464,6 +9466,7 @@ def test_free_resources_disposes_cache_when_poisoned_runtime_rejects_flush(
         manager.index_mapper.remove_sequence.assert_called_once_with(request.py_request_id)
 
     kv_cache.commit.assert_called_once()
+    kv_cache.discard_pending_stats.assert_called_once()
     assert kv_cache.calls == [("close", [])]
     assert request.py_request_id not in manager.kv_cache_map
     assert not manager._deferred_generation_commits

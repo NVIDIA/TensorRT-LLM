@@ -10256,12 +10256,21 @@ class KVCacheManagerV2(BaseResourceManager):
             try:
                 self._commit_generation_tokens(request, kv_cache, start, end, is_end=False)
             except CorruptedError as error:
-                # Removal must still unmap and close(), which disposes on a poisoned runtime;
-                # suspend() and stop_committing() raise this again themselves.
+                # Removal must still unmap the cache, free its index slot and close it (a no-op
+                # on a poisoned runtime); suspend() and stop_committing() raise this again.
                 logger.warning(
                     f"KVCacheManagerV2: dropping the deferred generation commit of request "
                     f"{request_id} on a poisoned runtime: {error!r}"
                 )
+
+    @staticmethod
+    def _discard_pending_stats(kv_cache: _KVCache) -> None:
+        try:
+            kv_cache.discard_pending_stats()
+        except CorruptedError:
+            # A poisoned runtime rejects it, and commit_pending_stats() too, so these stats could
+            # never be reported; removal goes on.
+            pass
 
     def _stop_committing(self, request_id: int, kv_cache: _KVCache) -> None:
         """stop_committing() after flushing a deferred generation commit, which it would reject."""
@@ -10297,7 +10306,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if kv_cache is None:
             self.impl.clear_stats_excluded(request_id)
             return
-        kv_cache.discard_pending_stats()
+        self._discard_pending_stats(kv_cache)
         if self._sharing is not None:
             self._sharing._on_free(request_id, kv_cache)
         self._mixed_precision_low_prefix_len.pop(request_id, None)
@@ -10438,7 +10447,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # Nothing of the id is left to free, so a new request with the same id takes the normal path.
         self._early_freed_index_requests.discard(request_id)
         self.kv_cache_map.pop(request_id, None)
-        kv_cache.discard_pending_stats()
+        self._discard_pending_stats(kv_cache)
         self._deferred_closes.append((request_id, kv_cache))
         return True
 

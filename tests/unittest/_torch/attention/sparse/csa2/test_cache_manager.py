@@ -1099,14 +1099,14 @@ def test_fresh_fill_preserves_deferred_generation_tokens(monkeypatch: pytest.Mon
     manager.get_cache_indices = lambda request, layer, role: page_tables[
         manager._cache_role_key(layer, role)
     ]
-    manager._get_page_index_converter = lambda *args: SimpleNamespace(expansion=2)
+    manager._get_page_index_converter = lambda *args: SimpleNamespace(expansion=1)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
 
     manager._fill_fresh_kv_pages(1)
 
     for buffer in buffers.values():
-        assert torch.all(buffer[[1, 2, 3, 4]] == 7)  # ceil(129 / 128) * expansion
-        assert torch.all(buffer[[5, 6]] == 0)
+        assert torch.all(buffer[[1, 2]] == 7)  # ceil(129 / 128) blocks, one page each
+        assert torch.all(buffer[[3, 4, 5, 6]] == 0)
 
 
 @skip_pre_blackwell
