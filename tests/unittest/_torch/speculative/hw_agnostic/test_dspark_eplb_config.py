@@ -69,6 +69,7 @@ def _model_config(lb_config=None, num_hidden_layers=NUM_HIDDEN_LAYERS):
         mapping=Mapping(),
         max_num_tokens=8192,
         moe_max_num_tokens=8192,
+        cuda_graph_batch_sizes=(),
         use_cute_dsl_blockscaling_mm=False,
         # Forwarded to the drafter so its position table is sized by what the
         # runtime serves rather than max_position_embeddings. A real
@@ -252,8 +253,8 @@ def test_standalone_dspark_drafter_loads_its_own_checkpoint_with_the_draft_tacti
     assert (kwargs["moe_backend"], kwargs["moe_tactic"]) == ("AUTO", "grouped_gemm")
 
 
-@pytest.mark.parametrize("use_cuda_graph", [False, True])
-def test_embedded_dspark_builder_selects_under_the_targets_eplb(monkeypatch, use_cuda_graph):
+@pytest.mark.parametrize("batch_sizes", [(), (2, 4), (1, 4)])
+def test_embedded_dspark_builder_selects_under_the_targets_eplb(monkeypatch, batch_sizes):
     model_config = _per_layer_dynamic_model_config("trtllm.cutedsl.mega_moe.nvfp4")
     model_config.spec_config = SimpleNamespace(
         spec_dec_mode=SpeculativeDecodingMode.DSPARK,
@@ -263,7 +264,7 @@ def test_embedded_dspark_builder_selects_under_the_targets_eplb(monkeypatch, use
         moe_backend=None,
         moe_tactic=None,
     )
-    model_config.use_cuda_graph = use_cuda_graph
+    model_config.cuda_graph_batch_sizes = batch_sizes
     draft_config = SimpleNamespace(pretrained_config=SimpleNamespace(model_type="deepseek_v4"))
     built = SimpleNamespace(dspark_model=SimpleNamespace())
     draft_cls = Mock(return_value=built)
@@ -274,7 +275,7 @@ def test_embedded_dspark_builder_selects_under_the_targets_eplb(monkeypatch, use
     draft = modeling_dspark._build_dspark_draft(model_config, draft_config, None, SimpleNamespace())
 
     assert draft is built
-    assert draft.dspark_model.captures_cuda_graphs is use_cuda_graph
+    assert draft.dspark_model.captures_batch_one_graph is (1 in batch_sizes)
     assert draft_cls.call_args.kwargs["draft_moe_selection"] == MoESelection(
         backend="MEGAMOE_CUTEDSL"
     )

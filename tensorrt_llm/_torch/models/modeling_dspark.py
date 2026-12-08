@@ -2423,8 +2423,8 @@ class DSv4DSparkDraftModel(nn.Module):
     confidence_uses_normalized_hidden = True
     # Set by _prepare_tp_attention once every stage can run dspark_attention_forward_tp.
     _tp_attention_ready = False
-    # The engine's CUDA-graph setting, which the drafter's own ModelConfig does not carry.
-    captures_cuda_graphs = False
+    # Set from the target's generation capture plan when the draft is built.
+    captures_batch_one_graph = False
     # Native FP8 copies for the captured-row projections (set by _cache_fp8_prep_weights).
     _backfill_wkv_fp8: Optional[tuple] = None
     _main_proj_shard: Optional[tuple] = None
@@ -2701,8 +2701,7 @@ class DSv4DSparkDraftModel(nn.Module):
             and has_fused_allreduce
             and _stage0_table_enabled()
             and get_sm_version() in (100, 103)
-            and self.captures_cuda_graphs
-            and 1 in self.model_config.cuda_graph_batch_sizes
+            and self.captures_batch_one_graph
             and type(self.mtp_layers[-1].markov_head) in (type(None), VanillaMarkov)
             and all(stage._mhc_coeff_stream is not None for stage in self.mtp_layers)
             and mhc_split_enabled(self.block_size, self.config.hidden_size, self.hc_mult)
@@ -6528,7 +6527,10 @@ def _build_dspark_draft(model_config, draft_config, lm_head, model):
             ),
             **draft_kwargs,
         )
-        draft.dspark_model.captures_cuda_graphs = model_config.use_cuda_graph
+        draft.dspark_model.captures_batch_one_graph = (
+            not draft_kwargs.get("is_context_worker", False)
+            and 1 in model_config.cuda_graph_batch_sizes
+        )
         return draft
 
     # Dispatch on the attention shape, not on model_type: the block decode is

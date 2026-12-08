@@ -89,8 +89,7 @@ def test_stage0_table_allocation_requires_eligible_capture(
 ):
     from tensorrt_llm import _ipc_utils
     from tensorrt_llm._torch.distributed import ops
-    from tensorrt_llm._torch.models import dspark_stage0_table
-    from tensorrt_llm._torch.models.modeling_dspark_v41 import DSv41DSparkBlock
+    from tensorrt_llm._torch.models import dspark_stage0_table, modeling_dspark_v41
     from tensorrt_llm._torch.modules import low_m_gemm
     from tensorrt_llm._torch.modules.mhc import mhc_lowm
 
@@ -118,15 +117,15 @@ def test_stage0_table_allocation_requires_eligible_capture(
         enable_attention_dp=False, tp_size=4, tp_rank=0, is_multi_node=lambda: False
     )
     model.model_config = SimpleNamespace(
+        pretrained_config=SimpleNamespace(model_type="deepseek_v41"),
         mapping=mapping,
         allreduce_strategy=getattr(ops.AllReduceStrategy, strategy),
-        cuda_graph_batch_sizes=batch_sizes,
+        cuda_graph_batch_sizes=(),
     )
     model.config = SimpleNamespace(vocab_size=64, hidden_size=256)
     model._attn_params = dict(head_dim=512, rope_head_dim=64, window_size=128)
     model.block_size = 5
     model.hc_mult = 4
-    model.captures_cuda_graphs = True
     model.embed_tokens = SimpleNamespace(tp_size=1)
     model._stage0_table = model._stage0_ready = None
     model._stage0_disabled_for_refit = False
@@ -157,10 +156,38 @@ def test_stage0_table_allocation_requires_eligible_capture(
             _mhc_split=lambda rows: True,
             markov_head=markov,
         )
-        stage._mhc_fused_allreduce = MethodType(DSv41DSparkBlock._mhc_fused_allreduce, stage)
+        stage._mhc_fused_allreduce = MethodType(
+            modeling_dspark_v41.DSv41DSparkBlock._mhc_fused_allreduce, stage
+        )
         model.mtp_layers.append(stage)
 
-    model._prepare_tp_attention()
+    # The loader keeps the capture plan on the target config. Exercise the
+    # builder's handoff before the draft prepares its stage-0 table.
+    target = SimpleNamespace(
+        use_cuda_graph=True,
+        cuda_graph_batch_sizes=batch_sizes,
+        moe_load_balancer=None,
+        spec_config=SimpleNamespace(
+            spec_dec_mode=SpeculativeDecodingMode.DSPARK,
+            draft_is_embedded_in_target=True,
+            speculative_model="unused-checkpoint",
+            block_size=model.block_size,
+        ),
+    )
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation")
+    monkeypatch.setattr(modeling_dspark, "count_dspark_stages", Mock(return_value=2))
+    monkeypatch.setattr(modeling_dspark, "validate_dspark_eplb_layer_base", Mock())
+    monkeypatch.setattr(modeling_dspark, "_draft_moe_selection", Mock(return_value=None))
+    monkeypatch.setattr(
+        modeling_dspark_v41,
+        "DSv41DSparkForCausalLM",
+        Mock(return_value=SimpleNamespace(dspark_model=model)),
+    )
+    wrapper = modeling_dspark._build_dspark_draft(
+        target, model.model_config, None, SimpleNamespace()
+    )
+    assert model.model_config.cuda_graph_batch_sizes == ()
+    wrapper.dspark_model._prepare_tp_attention()
 
     assert model._tp_attention_ready
     assert allocate_table.call_count == int(expect_table)
@@ -1202,7 +1229,8 @@ def test_v41_context_draft_uses_target_spec_when_draft_config_clears_it(
 
     monkeypatch.setattr(modeling_dspark.DSv4DSparkForCausalLM, "__init__", init_draft)
     target = SimpleNamespace(
-        use_cuda_graph=False,
+        use_cuda_graph=True,
+        cuda_graph_batch_sizes=(1, 4),
         moe_load_balancer=None,
         spec_config=SimpleNamespace(
             spec_dec_mode=SpeculativeDecodingMode.DSPARK,
@@ -1222,3 +1250,4 @@ def test_v41_context_draft_uses_target_spec_when_draft_config_clears_it(
     selected_draft.assert_called_once_with(expected)
     assert wrapper.is_dspark_context_worker is (role == "context")
     assert wrapper.context_kv_only is slim
+    assert wrapper.dspark_model.captures_batch_one_graph is (role == "generation")
