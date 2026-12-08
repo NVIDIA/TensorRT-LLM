@@ -22,24 +22,8 @@ _TYPED_STORAGE_TOKEN = object()
 _SIZE_TOKEN = object()
 
 _REBUILD_CUDA_TENSOR_ARITY = 15
-_IPC_HANDLE_PICKLE_OPS = frozenset(
+_IPC_HANDLE_LITERAL_OPS = frozenset(
     {
-        "PROTO",
-        "FRAME",
-        "STOP",
-        "MARK",
-        "LIST",
-        "EMPTY_LIST",
-        "APPEND",
-        "APPENDS",
-        "EMPTY_TUPLE",
-        "TUPLE",
-        "TUPLE1",
-        "TUPLE2",
-        "TUPLE3",
-        "NONE",
-        "NEWFALSE",
-        "NEWTRUE",
         "INT",
         "BININT",
         "BININT1",
@@ -54,16 +38,6 @@ _IPC_HANDLE_PICKLE_OPS = frozenset(
         "SHORT_BINBYTES",
         "BINBYTES",
         "BINBYTES8",
-        "PUT",
-        "BINPUT",
-        "LONG_BINPUT",
-        "MEMOIZE",
-        "GET",
-        "BINGET",
-        "LONG_BINGET",
-        "GLOBAL",
-        "STACK_GLOBAL",
-        "REDUCE",
     }
 )
 _IPC_WEIGHT_HANDLE_GLOBALS = {
@@ -92,115 +66,112 @@ def _replay_ipc_weight_handles_pickle(pickled: bytes) -> object:
     frame_end = 0
     prev_pos = -1
 
-    try:
-        for opcode, arg, pos in pickletools.genops(pickled):
-            if prev_pos < frame_end < pos:
+    for opcode, arg, pos in pickletools.genops(pickled):
+        if prev_pos < frame_end < pos:
+            raise ValueError("Serialized weight handles pickle is malformed")
+        prev_pos = pos
+
+        name = opcode.name
+        if name == "PROTO":
+            if pos != 0 or not 0 <= arg <= 5:
                 raise ValueError("Serialized weight handles pickle is malformed")
-            prev_pos = pos
+            continue
+        if name == "STOP":
+            if pos + 1 != len(pickled):
+                raise ValueError("Serialized weight handles pickle is malformed")
+            break
+        if name == "FRAME":
+            if pos < frame_end or pos + 9 + arg > len(pickled):
+                raise ValueError("Serialized weight handles pickle is malformed")
+            frame_end = pos + 9 + arg
+            continue
 
-            name = opcode.name
-            if name not in _IPC_HANDLE_PICKLE_OPS:
-                raise ValueError(f"Serialized weight handles use unsupported pickle opcode {name}")
-            if name == "PROTO":
-                if pos != 0 or not 0 <= arg <= 5:
-                    raise ValueError("Serialized weight handles pickle is malformed")
-                continue
-            if name == "STOP":
-                if pos + 1 != len(pickled):
-                    raise ValueError("Serialized weight handles pickle is malformed")
-                break
-            if name == "FRAME":
-                if pos < frame_end or pos + 9 + arg > len(pickled):
-                    raise ValueError("Serialized weight handles pickle is malformed")
-                frame_end = pos + 9 + arg
-                continue
-
-            floor = marks[-1] if marks else 0
-            if name in ("PUT", "BINPUT", "LONG_BINPUT"):
-                if arg < 0 or len(stack) <= floor:
-                    raise ValueError("Serialized weight handles pickle is malformed")
-                memo[arg] = stack[-1]
-            elif name == "MEMOIZE":
-                if len(stack) <= floor:
-                    raise ValueError("Serialized weight handles pickle is malformed")
-                memo[len(memo)] = stack[-1]
-            elif name in ("GET", "BINGET", "LONG_BINGET"):
-                if arg not in memo:
-                    raise ValueError("Serialized weight handles pickle is malformed")
-                stack.append(memo[arg])
-            elif name == "MARK":
-                marks.append(len(stack))
-            elif name == "EMPTY_LIST":
-                stack.append([])
-            elif name == "APPEND":
-                if len(stack) - floor < 2 or type(stack[-2]) is not list:
-                    raise ValueError("Serialized weight handles pickle is malformed")
-                stack[-2].append(stack.pop())
-            elif name == "APPENDS":
-                if not marks:
-                    raise ValueError("Serialized weight handles pickle is malformed")
-                mark_idx = marks.pop()
-                if mark_idx == 0 or type(stack[mark_idx - 1]) is not list:
-                    raise ValueError("Serialized weight handles pickle is malformed")
-                stack[mark_idx - 1].extend(stack[mark_idx:])
-                del stack[mark_idx:]
-            elif name == "EMPTY_TUPLE":
-                stack.append(())
-            elif name in ("TUPLE1", "TUPLE2", "TUPLE3"):
-                count = int(name[-1])
-                if len(stack) - floor < count:
-                    raise ValueError("Serialized weight handles pickle is malformed")
-                items = tuple(stack[-count:])
-                del stack[-count:]
-                stack.append(items)
-            elif name in ("LIST", "TUPLE"):
-                if not marks:
-                    raise ValueError("Serialized weight handles pickle is malformed")
-                mark_idx = marks.pop()
-                items = stack[mark_idx:] if name == "LIST" else tuple(stack[mark_idx:])
-                del stack[mark_idx:]
-                stack.append(items)
-            elif name == "NONE":
-                stack.append(None)
-            elif name == "NEWFALSE":
-                stack.append(False)
-            elif name == "NEWTRUE":
-                stack.append(True)
-            elif name in ("GLOBAL", "STACK_GLOBAL"):
-                if name == "STACK_GLOBAL":
-                    if len(stack) - floor < 2:
-                        raise ValueError("Serialized weight handles pickle is malformed")
-                    qualname = stack.pop()
-                    module = stack.pop()
-                    if not (type(module) is str and type(qualname) is str):
-                        raise ValueError("Serialized weight handles pickle is malformed")
-                else:
-                    nl1 = pickled.index(b"\n", pos + 1)
-                    nl2 = pickled.index(b"\n", nl1 + 1)
-                    if pickled[pos + 1 : nl2 + 1] != (arg.replace(" ", "\n", 1) + "\n").encode():
-                        raise ValueError("Serialized weight handles pickle is malformed")
-                    module, qualname = arg.split(" ", 1)
-                resolved = _IPC_WEIGHT_HANDLE_GLOBALS.get((module, qualname))
-                if resolved is None:
-                    raise ValueError(f"Import {module} | {qualname} is not allowed")
-                stack.append(resolved)
-            elif name == "REDUCE":
+        floor = marks[-1] if marks else 0
+        if name in ("PUT", "BINPUT", "LONG_BINPUT"):
+            if arg < 0 or len(stack) <= floor:
+                raise ValueError("Serialized weight handles pickle is malformed")
+            memo[arg] = stack[-1]
+        elif name == "MEMOIZE":
+            if len(stack) <= floor:
+                raise ValueError("Serialized weight handles pickle is malformed")
+            memo[len(memo)] = stack[-1]
+        elif name in ("GET", "BINGET", "LONG_BINGET"):
+            if arg not in memo:
+                raise ValueError("Serialized weight handles pickle is malformed")
+            stack.append(memo[arg])
+        elif name == "MARK":
+            marks.append(len(stack))
+        elif name == "EMPTY_LIST":
+            stack.append([])
+        elif name == "APPEND":
+            if len(stack) - floor < 2 or type(stack[-2]) is not list:
+                raise ValueError("Serialized weight handles pickle is malformed")
+            stack[-2].append(stack.pop())
+        elif name == "APPENDS":
+            if not marks:
+                raise ValueError("Serialized weight handles pickle is malformed")
+            mark_idx = marks.pop()
+            if mark_idx == 0 or type(stack[mark_idx - 1]) is not list:
+                raise ValueError("Serialized weight handles pickle is malformed")
+            stack[mark_idx - 1].extend(stack[mark_idx:])
+            del stack[mark_idx:]
+        elif name == "EMPTY_TUPLE":
+            stack.append(())
+        elif name in ("TUPLE1", "TUPLE2", "TUPLE3"):
+            count = int(name[-1])
+            if len(stack) - floor < count:
+                raise ValueError("Serialized weight handles pickle is malformed")
+            items = tuple(stack[-count:])
+            del stack[-count:]
+            stack.append(items)
+        elif name in ("LIST", "TUPLE"):
+            if not marks:
+                raise ValueError("Serialized weight handles pickle is malformed")
+            mark_idx = marks.pop()
+            items = stack[mark_idx:] if name == "LIST" else tuple(stack[mark_idx:])
+            del stack[mark_idx:]
+            stack.append(items)
+        elif name == "NONE":
+            stack.append(None)
+        elif name == "NEWFALSE":
+            stack.append(False)
+        elif name == "NEWTRUE":
+            stack.append(True)
+        elif name in ("GLOBAL", "STACK_GLOBAL"):
+            if name == "STACK_GLOBAL":
                 if len(stack) - floor < 2:
                     raise ValueError("Serialized weight handles pickle is malformed")
-                call_args = stack.pop()
-                func_token = stack.pop()
-                if (
-                    func_token is not _SIZE_TOKEN
-                    or type(call_args) is not tuple
-                    or len(call_args) != 1
-                    or not _is_nonneg_int_tuple(call_args[0])
-                ):
-                    raise ValueError("Unsupported REDUCE in serialized weight handles")
-                stack.append(torch.Size(call_args[0]))
+                qualname = stack.pop()
+                module = stack.pop()
+                if not (type(module) is str and type(qualname) is str):
+                    raise ValueError("Serialized weight handles pickle is malformed")
             else:
-                stack.append(arg)
-    except IndexError as exc:
-        raise ValueError("Serialized weight handles pickle is malformed") from exc
+                nl1 = pickled.index(b"\n", pos + 1)
+                nl2 = pickled.index(b"\n", nl1 + 1)
+                if pickled[pos + 1 : nl2 + 1] != (arg.replace(" ", "\n", 1) + "\n").encode():
+                    raise ValueError("Serialized weight handles pickle is malformed")
+                module, qualname = arg.split(" ", 1)
+            resolved = _IPC_WEIGHT_HANDLE_GLOBALS.get((module, qualname))
+            if resolved is None:
+                raise ValueError(f"Import {module} | {qualname} is not allowed")
+            stack.append(resolved)
+        elif name == "REDUCE":
+            if len(stack) - floor < 2:
+                raise ValueError("Serialized weight handles pickle is malformed")
+            call_args = stack.pop()
+            func_token = stack.pop()
+            if (
+                func_token is not _SIZE_TOKEN
+                or type(call_args) is not tuple
+                or len(call_args) != 1
+                or not _is_nonneg_int_tuple(call_args[0])
+            ):
+                raise ValueError("Unsupported REDUCE in serialized weight handles")
+            stack.append(torch.Size(call_args[0]))
+        elif name in _IPC_HANDLE_LITERAL_OPS:
+            stack.append(arg)
+        else:
+            raise ValueError(f"Serialized weight handles use unsupported pickle opcode {name}")
 
     if marks or len(stack) != 1:
         raise ValueError("Serialized weight handles pickle is malformed")
@@ -432,11 +403,15 @@ class WorkerExtension:
         updating weights.
 
         Args:
-            ipc_handles: Dictionary mapping device UUIDs to lists of (param_name, tensor_handle) tuples.
-                        Each tensor_handle is a tuple of (func, args) for reconstructing the tensor.
+            ipc_handles: Dictionary mapping device UUIDs to either lists of
+                        ``(param_name, tensor_handle)`` tuples or base64-encoded pickle strings
+                        encoding ``reduce_tensor`` CUDA IPC handles (protocol 3+ when carrying
+                        byte handles, decoded as inert data without ``pickle.Unpickler``).
+                        Each ``tensor_handle`` is a ``(func, args)`` pair.
 
         Raises:
-            ValueError: If the current device's UUID is not found in ipc_handles.
+            ValueError: If the current device's UUID is not found in ``ipc_handles`` or a
+                        serialized handle payload is malformed or fails validation.
             Exception: Re-raises any exception encountered during weight update.
         """
         try:

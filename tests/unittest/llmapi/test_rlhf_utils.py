@@ -126,6 +126,7 @@ def _make_cuda_handle_args(
     tensor_cls: object = torch.Tensor,
     tensor_size: object = None,
     tensor_stride: object = (2, 1),
+    tensor_offset: int = 0,
     storage_cls: object = torch.storage.TypedStorage,
     dtype: object = torch.bfloat16,
     storage_device: int = 99,
@@ -133,6 +134,7 @@ def _make_cuda_handle_args(
     storage_size_bytes: int = 16,
     requires_grad: bool = False,
     ref_counter_handle: bytes | None = b"\xee" * 64,
+    ref_counter_offset: int = 0,
     event_handle: bytes | None = b"\xdd" * 64,
 ) -> tuple:
     has_storage = storage_handle is not None and storage_size_bytes > 0
@@ -140,16 +142,16 @@ def _make_cuda_handle_args(
         tensor_cls,
         torch.Size([2, 2]) if tensor_size is None else tensor_size,
         tensor_stride,
-        0,
+        tensor_offset,
         storage_cls,
         dtype,
         storage_device,
         storage_handle,
         storage_size_bytes if has_storage else 0,
-        0 if has_storage else None,
+        0,
         requires_grad,
         ref_counter_handle if has_storage else None,
-        0 if has_storage else None,
+        ref_counter_offset,
         event_handle if has_storage else None,
         False if has_storage else None,
     )
@@ -160,6 +162,7 @@ def _assert_update_weights_rejected(
     *,
     payload_bytes: bytes | None = None,
     protocol: int = 4,
+    match: str | None = None,
 ) -> None:
     extension, model, model_loader = _make_worker_extension()
     device_uuid = "GPU-test-uuid"
@@ -170,12 +173,8 @@ def _assert_update_weights_rejected(
         patch("tensorrt_llm.llmapi.rlhf_utils.get_device_uuid", return_value=device_uuid),
         patch("torch.cuda._lazy_init") as mock_cuda_init,
         patch.object(torch.storage.TypedStorage, "_new_shared_cuda") as mock_open,
-        patch.object(
-            torch.storage.TypedStorage,
-            "__init__",
-            wraps=torch.storage.TypedStorage.__init__,
-        ) as mock_storage_init,
-        pytest.raises(ValueError),
+        patch.object(torch.storage.TypedStorage, "__init__") as mock_storage_init,
+        pytest.raises(ValueError, match=match),
     ):
         extension.update_weights({device_uuid: serialized})
 
@@ -188,12 +187,12 @@ def _assert_update_weights_rejected(
 
 
 class _EagerRebuildHandle:
-    def __reduce__(self):
+    def __reduce__(self) -> tuple[object, tuple[object, ...]]:
         return (rebuild_cuda_tensor, _make_cuda_handle_args(storage_handle=b"\x77" * 64))
 
 
 class _EagerStorageAllocation:
-    def __reduce__(self):
+    def __reduce__(self) -> tuple[object, tuple[object, ...]]:
         return (torch.storage.TypedStorage, (4,))
 
 
@@ -222,7 +221,6 @@ def test_update_weights_accepts_serialized_cuda_ipc_handles(
         (torch.Size([0, 2]), (2, 1)),
     ]
     handles = []
-    cache_keys = []
     expected_handles = []
     seen_devices = []
     seen_handles = []
@@ -230,17 +228,22 @@ def test_update_weights_accepts_serialized_cuda_ipc_handles(
         storage_handle = bytes([index + 1]) * 64
         ref_counter_handle = bytes([0x80 + index]) * 64
         event_handle = bytes([0xC0 + index]) * 64
-        cache_keys.append((storage_handle, 0))
         expected_handles.append((storage_handle, ref_counter_handle, event_handle))
         shape, stride = shapes_and_strides[index]
+        tensor_offset = 1 if index == 2 else 0
+        requires_grad = index == 2
         args = _make_cuda_handle_args(
             tensor_cls=tensor_cls,
             tensor_size=shape,
             tensor_stride=stride,
+            tensor_offset=tensor_offset,
             dtype=dtype,
-            storage_device=99,
+            storage_device=-1 if index == 0 else 99,
             storage_handle=storage_handle,
+            storage_size_bytes=2**31 if index == 0 else 32,
+            requires_grad=requires_grad,
             ref_counter_handle=ref_counter_handle,
+            ref_counter_offset=1000 if index == 0 else 0,
             event_handle=event_handle,
         )
         handles.append((f"layer.{index}.weight", (rebuild_cuda_tensor, args)))
@@ -248,34 +251,31 @@ def test_update_weights_accepts_serialized_cuda_ipc_handles(
     serialized = base64.b64encode(pickle.dumps(handles, protocol=protocol)).decode("ascii")
 
     def fake_new_shared_cuda(
-        device,
-        storage_handle,
-        _storage_size_bytes,
-        _storage_offset_bytes,
-        ref_counter_handle,
-        _ref_counter_offset,
-        event_handle,
-        _event_sync_required,
-    ):
+        device: int,
+        storage_handle: bytes,
+        _storage_size_bytes: int,
+        _storage_offset_bytes: int,
+        ref_counter_handle: bytes,
+        _ref_counter_offset: int,
+        event_handle: bytes,
+        _event_sync_required: bool,
+    ) -> torch.UntypedStorage:
         seen_devices.append(device)
         seen_handles.append((storage_handle, ref_counter_handle, event_handle))
-        return torch.UntypedStorage(16)
+        return torch.UntypedStorage(32)
 
-    try:
-        with (
-            patch("tensorrt_llm.llmapi.rlhf_utils.get_device_uuid", return_value=device_uuid),
-            patch("torch.cuda._lazy_init"),
-            patch("torch.cuda.ipc_collect"),
-            patch.object(
-                torch.storage.TypedStorage,
-                "_new_shared_cuda",
-                side_effect=fake_new_shared_cuda,
-            ),
-        ):
-            extension.update_weights({device_uuid: serialized})
-    finally:
-        for key in cache_keys:
-            shared_cache.pop(key, None)
+    with (
+        patch.dict(shared_cache),
+        patch("tensorrt_llm.llmapi.rlhf_utils.get_device_uuid", return_value=device_uuid),
+        patch("torch.cuda._lazy_init"),
+        patch("torch.cuda.ipc_collect"),
+        patch.object(
+            torch.storage.TypedStorage,
+            "_new_shared_cuda",
+            side_effect=fake_new_shared_cuda,
+        ),
+    ):
+        extension.update_weights({device_uuid: serialized})
 
     model_loader.begin_update_weights.assert_called_once_with()
     model_loader.reload.assert_called_once()
@@ -291,6 +291,8 @@ def test_update_weights_accepts_serialized_cuda_ipc_handles(
         assert tensor.dtype == dtype
         assert tensor.shape == shapes_and_strides[index][0]
         assert tensor.stride() == shapes_and_strides[index][1]
+        assert tensor.storage_offset() == (1 if index == 2 else 0)
+        assert tensor.requires_grad is (index == 2)
 
 
 @pytest.mark.parametrize("protocol", [0, 1, 4])
@@ -328,7 +330,12 @@ def test_update_weights_accepts_empty_and_zero_size_handles_across_protocols(
     orig_typed_storage_init = torch.storage.TypedStorage.__init__
     seen_devices = []
 
-    def fake_typed_storage_init(self, *args, device=None, **kwargs):
+    def fake_typed_storage_init(
+        self: torch.storage.TypedStorage,
+        *args: object,
+        device: object = None,
+        **kwargs: object,
+    ) -> None:
         if device is not None:
             seen_devices.append(device)
             device = "cpu"
@@ -357,7 +364,11 @@ def test_update_weights_accepts_empty_and_zero_size_handles_across_protocols(
     model_loader.abort_update_weights.assert_not_called()
 
 
-def test_update_weights_rejects_unlisted_torch_module_without_resolving(monkeypatch) -> None:
+@pytest.mark.parametrize("protocol", [2, 4])
+def test_update_weights_rejects_unlisted_torch_module_without_resolving(
+    monkeypatch: pytest.MonkeyPatch,
+    protocol: int,
+) -> None:
     module_name = "torch_neutral_probe_mod"
     seed_module = types.ModuleType(module_name)
 
@@ -368,14 +379,17 @@ def test_update_weights_rejects_unlisted_torch_module_without_resolving(monkeypa
     _SampleSymbol.__qualname__ = "_SampleSymbol"
     seed_module._SampleSymbol = _SampleSymbol
     monkeypatch.setitem(sys.modules, module_name, seed_module)
-    payload_bytes = pickle.dumps([_SampleSymbol], protocol=4)
+    payload_bytes = pickle.dumps([_SampleSymbol], protocol=protocol)
 
     lookups: list[str] = []
     probe_module = types.ModuleType(module_name)
     probe_module.__getattr__ = lambda attr: (lookups.append(attr), object())[1]
     monkeypatch.setitem(sys.modules, module_name, probe_module)
 
-    _assert_update_weights_rejected(payload_bytes=payload_bytes)
+    _assert_update_weights_rejected(
+        payload_bytes=payload_bytes,
+        match=r"Import torch_neutral_probe_mod \| _SampleSymbol is not allowed",
+    )
 
     assert lookups == []
 
@@ -387,17 +401,28 @@ def test_update_weights_rejects_unlisted_torch_module_without_resolving(monkeypa
         pytest.param([_EagerStorageAllocation()], id="eager_typed_storage"),
     ],
 )
-def test_update_weights_blocks_reconstruction_during_deserialization(payload_obj) -> None:
-    _assert_update_weights_rejected(payload_obj)
+def test_update_weights_blocks_reconstruction_during_deserialization(
+    payload_obj: list[object],
+) -> None:
+    _assert_update_weights_rejected(payload_obj, match="Unsupported REDUCE")
 
 
 @pytest.mark.parametrize(
-    "payload_obj",
+    ("payload_obj", "match"),
     [
-        pytest.param([(123, (rebuild_cuda_tensor, _make_cuda_handle_args()))], id="non_str_name"),
-        pytest.param([("weight", (torch.Tensor, (0,) * 15))], id="disallowed_callable"),
+        pytest.param(
+            [(123, (rebuild_cuda_tensor, _make_cuda_handle_args()))],
+            "must be a str",
+            id="non_str_name",
+        ),
+        pytest.param(
+            [("weight", (torch.Tensor, (0,) * 15))],
+            "disallowed callable",
+            id="disallowed_callable",
+        ),
         pytest.param(
             [("weight", (rebuild_cuda_tensor, (torch.Tensor,) * 7))],
+            "invalid args length",
             id="wrong_args_length",
         ),
         pytest.param(
@@ -410,14 +435,17 @@ def test_update_weights_blocks_reconstruction_during_deserialization(payload_obj
                     ),
                 )
             ],
+            "disallowed tensor class",
             id="disallowed_tensor_cls",
         ),
         pytest.param(
             [("weight", (rebuild_cuda_tensor, _make_cuda_handle_args(storage_cls=torch.Tensor)))],
+            "disallowed storage class",
             id="disallowed_storage_cls",
         ),
         pytest.param(
             [("weight", (rebuild_cuda_tensor, _make_cuda_handle_args(dtype="invalid")))],
+            "invalid metadata",
             id="invalid_dtype",
         ),
         pytest.param(
@@ -428,6 +456,7 @@ def test_update_weights_blocks_reconstruction_during_deserialization(payload_obj
                 ),
                 ("invalid_second", (torch.Tensor, (0,) * 15)),
             ],
+            "disallowed callable",
             id="valid_entry_before_invalid_entry",
         ),
         pytest.param(
@@ -448,10 +477,12 @@ def test_update_weights_blocks_reconstruction_during_deserialization(payload_obj
                     ),
                 ),
             ],
+            "invalid metadata",
             id="valid_entry_before_rank_mismatch_entry",
         ),
         pytest.param(
             [("weight", (rebuild_cuda_tensor, _make_cuda_handle_args(tensor_cls=[])))],
+            "disallowed tensor class",
             id="unhashable_tensor_cls",
         ),
         pytest.param(
@@ -468,6 +499,7 @@ def test_update_weights_blocks_reconstruction_during_deserialization(payload_obj
                     ),
                 )
             ],
+            "invalid metadata",
             id="nonempty_shape_without_storage",
         ),
         *[
@@ -485,24 +517,47 @@ def test_update_weights_blocks_reconstruction_during_deserialization(payload_obj
                         ),
                     ),
                 ],
+                "invalid metadata",
                 id=f"valid_entry_before_missing_{field}",
             )
             for field in ("ref_counter_handle", "event_handle")
         ],
     ],
 )
-def test_update_weights_rejects_invalid_handle_metadata_before_reconstruction(payload_obj) -> None:
-    _assert_update_weights_rejected(payload_obj)
+def test_update_weights_rejects_invalid_handle_metadata_before_reconstruction(
+    payload_obj: list[object],
+    match: str,
+) -> None:
+    _assert_update_weights_rejected(payload_obj, match=match)
 
 
 @pytest.mark.parametrize(
-    "payload_bytes",
+    ("payload_bytes", "match"),
     [
-        pytest.param(b"\x80\x04h\x00.", id="missing_memo"),
-        pytest.param(b"\x80\x04a.", id="append_underflow"),
-        pytest.param(b"\x80\x04\x95\xff\x00\x00\x00\x00\x00\x00\x00].", id="oversized_frame"),
-        pytest.param(pickle.dumps([], protocol=4) + b"\x00", id="trailing_bytes_after_stop"),
+        pytest.param(
+            pickle.dumps({}, protocol=4), "unsupported pickle opcode", id="unsupported_opcode"
+        ),
+        pytest.param(b"\x80\x04h\x00.", "pickle is malformed", id="missing_memo"),
+        pytest.param(b"\x80\x04a.", "pickle is malformed", id="append_underflow"),
+        pytest.param(
+            b"\x80\x04\x95\xff\x00\x00\x00\x00\x00\x00\x00].",
+            "pickle is malformed",
+            id="oversized_frame",
+        ),
+        pytest.param(
+            b"\x80\x04\x95\x01\x00\x00\x00\x00\x00\x00\x00K\x01.",
+            "pickle is malformed",
+            id="frame_crossing",
+        ),
+        pytest.param(
+            pickle.dumps([], protocol=4) + b"\x00",
+            "pickle is malformed",
+            id="trailing_bytes_after_stop",
+        ),
     ],
 )
-def test_update_weights_rejects_malformed_pickle_streams(payload_bytes: bytes) -> None:
-    _assert_update_weights_rejected(payload_bytes=payload_bytes)
+def test_update_weights_rejects_malformed_pickle_streams(
+    payload_bytes: bytes,
+    match: str,
+) -> None:
+    _assert_update_weights_rejected(payload_bytes=payload_bytes, match=match)
