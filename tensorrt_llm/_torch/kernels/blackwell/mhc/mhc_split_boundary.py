@@ -1513,6 +1513,13 @@ class MhcPostCollapseNormKernel:
             stg_u8(sf_addr + Int64(tok) * Int64(self.hidden // 16) + Int64(vi // 2), sf)
 
 
+MhcPostCollapseNormKernel.kernel.set_name_prefix(
+    MhcPostCollapseNormKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
     """One-shot all-reduce of the sublayer's TP partial output fused with the boundary's critical half.
 

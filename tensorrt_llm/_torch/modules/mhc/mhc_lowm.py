@@ -333,7 +333,7 @@ class MoeCombinePlane:
 
     shared: torch.Tensor
     combine_plane: torch.Tensor
-    topk_idx: torch.Tensor
+    topk_idx: torch.Tensor | None
     num_experts: int
     topk_score: torch.Tensor | None = None
     single_round: bool = False
@@ -390,7 +390,8 @@ class MoeCombinePlane:
         if not (0 < topk <= 32):
             return None
         if self.num_experts > 0 and (
-            idx.ndim != 2
+            idx is None
+            or idx.ndim != 2
             or idx.shape[0] < m
             or idx.shape[1] < topk
             or idx.device != dev
@@ -426,7 +427,7 @@ class MoeCombinePlane:
             topk,
             scores is not None,
             int(self.num_experts),
-            idx.dtype == torch.int32,
+            bool(self.num_experts > 0 and idx is not None and idx.dtype == torch.int32),
             word is not None,
         )
 
@@ -438,6 +439,8 @@ class MoeCombinePlane:
         topk = int(plane.shape[1])
         acc = torch.zeros((m, hidden), dtype=torch.float32, device=self.shared.device)
         if self.num_experts > 0:
+            if self.topk_idx is None:
+                raise ValueError("topk_idx is required when num_experts > 0")
             idx = self.topk_idx[:m, :topk]
             valid = (idx >= 0) & (idx < self.num_experts)
         else:
@@ -859,6 +862,7 @@ def mhc_post_collapse_norm(
                 assert x_prev.topk_score is not None
                 scores_addr = x_prev.topk_score.data_ptr()
             if fold_num_experts > 0:
+                assert x_prev.topk_idx is not None
                 idx_addr = x_prev.topk_idx.data_ptr()
                 idx_row_elems = int(x_prev.topk_idx.stride(0))
             if fold_shared_live_rows:

@@ -2956,6 +2956,7 @@ def test_post_collapse_norm_lossless_fold_bitwise() -> None:
     for bf_idx, bf_ne, bf_sc in (
         (idx_i64, num_experts, scores_tensor[:m_v2].contiguous()),
         (idx[:m_v2].contiguous(), 0, scores2_valid),
+        (None, 0, scores2_valid),
     ):
         bf_p = MoeCombinePlane(
             shared=x2,
@@ -2970,7 +2971,7 @@ def test_post_collapse_norm_lossless_fold_bitwise() -> None:
             topk,
             True,
             bf_ne,
-            bf_idx.dtype == torch.int32,
+            bool(bf_ne > 0 and bf_idx is not None and bf_idx.dtype == torch.int32),
             False,
         )
         out_res, out_li = mhc_post_collapse_norm(
@@ -3247,6 +3248,7 @@ def test_deepseek_v4_moe_deferred_fold_wiring() -> None:
     from tensorrt_llm._torch.models.modeling_deepseekv4 import DeepseekV4MoE
     from tensorrt_llm._torch.modules.mhc.hyper_connection import HCState
     from tensorrt_llm._torch.modules.mhc.mhc_lowm import MoeCombinePlane, MoeSharedAdd
+    from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
     from tensorrt_llm._torch.moe import live_rows
     from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import MegaMoEUnreducedBF16
     from tensorrt_llm._torch.utils import EventType
@@ -3295,14 +3297,20 @@ def test_deepseek_v4_moe_deferred_fold_wiring() -> None:
             finally:
                 self.slot = None
 
-    def _make_stub_moe(*, expose_plane: bool, fused_shared: bool) -> DeepseekV4MoE:
+    def _make_stub_moe(
+        *,
+        expose_plane: bool,
+        fused_shared: bool,
+        aux_stream: torch.cuda.Stream | None = None,
+    ) -> DeepseekV4MoE:
         moe = object.__new__(DeepseekV4MoE)
         torch.nn.Module.__init__(moe)
         backend = _FakeMegaBackend(expose_plane=expose_plane, fused_shared=fused_shared)
         moe.use_dp = True
         moe.mapping = SimpleNamespace(tp_size=1)
         moe.top_k = topk
-        moe.aux_stream = None
+        moe.aux_stream = aux_stream
+        moe._post_routing_event = torch.cuda.Event()
         moe.event_dict = {
             EventType["Main"]: torch.cuda.Event(),
             EventType["MoeShared"]: torch.cuda.Event(),
@@ -3312,11 +3320,16 @@ def test_deepseek_v4_moe_deferred_fold_wiring() -> None:
         moe._full_tp_shared_piece = None
         moe.shared_output_scale = None
         moe.experts = SimpleNamespace(backend=backend, comm=None)
+        shared_clean = torch.nan_to_num(shared_out, nan=0.0)
         moe.shared_experts = (
-            None if fused_shared else (lambda _x: torch.nan_to_num(shared_out, nan=0.0))
+            None
+            if fused_shared
+            else (lambda x_arg: (x_arg * 0.25 + shared_clean).to(torch.bfloat16))
         )
 
-        def _compute_routed(*_args, **_kwargs):
+        def _compute_routed(*_args, moe_hooks=None, **_kwargs):
+            if moe_hooks is not None and moe_hooks.post_routing is not None:
+                moe_hooks.post_routing()
             if backend.slot is not None:
                 backend.slot[0] = MegaMoEUnreducedBF16(
                     combine_plane=plane_bf16,
@@ -3363,6 +3376,41 @@ def test_deepseek_v4_moe_deferred_fold_wiring() -> None:
         out_plain = hc.split_hc_lagged(plain, res, post, comb, pre, weight, V41_RMS_NORM_EPS)
         assert torch.equal(out_folded[0], out_plain[0])
         assert torch.equal(out_folded[4], out_plain[4])
+
+    # Active aux_stream under with_multi_stream(True), both eager and inside CUDA graph capture,
+    # covering the forked-stream separate-shared MoeSharedAdd and MoeCombinePlane paths.
+    aux_stream = torch.cuda.Stream()
+    warmup_stream = torch.cuda.Stream()
+    for expose_plane, expect_type in ((False, MoeSharedAdd), (True, MoeCombinePlane)):
+        moe_ms = _make_stub_moe(
+            expose_plane=expose_plane, fused_shared=False, aux_stream=aux_stream
+        )
+        with with_multi_stream(True):
+            folded_ms = moe_ms.forward(x_in, defer_moe_fold=True)
+            plain_ms = moe_ms.forward(x_in, defer_moe_fold=False)
+            assert isinstance(folded_ms, expect_type)
+            assert isinstance(plain_ms, torch.Tensor)
+            eager_f = hc.split_hc_lagged(folded_ms, res, post, comb, pre, weight, V41_RMS_NORM_EPS)
+            eager_p = hc.split_hc_lagged(plain_ms, res, post, comb, pre, weight, V41_RMS_NORM_EPS)
+            assert torch.equal(eager_f[0], eager_p[0]) and torch.equal(eager_f[4], eager_p[4])
+
+            warmup_stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(warmup_stream):
+                w_folded = moe_ms.forward(x_in, defer_moe_fold=True)
+                hc.split_hc_lagged(w_folded, res, post, comb, pre, weight, V41_RMS_NORM_EPS)
+            torch.cuda.current_stream().wait_stream(warmup_stream)
+
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                cg_wrapped = moe_ms.forward(x_in, defer_moe_fold=True)
+                cg_out = hc.split_hc_lagged(
+                    cg_wrapped, res, post, comb, pre, weight, V41_RMS_NORM_EPS
+                )
+            cg_out[0].fill_(float("nan"))
+            cg_out[4].fill_(float("nan"))
+            g.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(cg_out[0], eager_p[0]) and torch.equal(cg_out[4], eager_p[4])
 
 
 @skip_pre_blackwell

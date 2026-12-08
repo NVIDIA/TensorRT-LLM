@@ -2512,11 +2512,14 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         )
         defer_slot = self._pending_unreduced_slot
         if defer_slot is not None and defer_slot[0] is not None:
-            # Multi-chunk guard: a second chunk inside the same scope invalidates deferred capture.
-            defer_slot[0] = None
-            defer_slot = None
+            raise RuntimeError(
+                "MegaMoE-CuteDSL: defer_bf16_topk_reduce() supports only a single chunk per "
+                "forward; a second launch arrived after an earlier chunk already skipped "
+                "TopkReduce."
+            )
         can_capture_unreduced = (
             defer_slot is not None
+            and not live_rows.in_part_of_the_forward()
             and not torch.compiler.is_compiling()
             and num_tokens > 0
             and self.combine_format == "bf16"

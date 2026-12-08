@@ -2359,7 +2359,8 @@ class DeepseekV4MoE(nn.Module):
         # NOTE: define compiled helpers at module scope to avoid defining decorators inside compiled frames
 
         def _add_shared_output(routed_output: torch.Tensor, shared_output: torch.Tensor) -> Any:
-            # Must return a new tensor: the shared output may be in the aux stream's pool.
+            # When called from maybe_execute_in_parallel_and_combine (not fold_eligible), must
+            # return a new tensor: the shared output may be in the aux stream's pool.
             if routed_output.dim() == 3:
                 assert shared_output.numel() * self.top_k == routed_output.numel(), (
                     "unmatched tensor shape"
@@ -2369,8 +2370,6 @@ class DeepseekV4MoE(nn.Module):
             if unreduced_plane[0] is not None:
                 from ..modules.mhc.mhc_lowm import MoeCombinePlane
 
-                if not torch.cuda.is_current_stream_capturing():
-                    shared_output.record_stream(torch.cuda.current_stream())
                 u = unreduced_plane[0]
                 return MoeCombinePlane(
                     shared=shared_output,
@@ -2389,8 +2388,6 @@ class DeepseekV4MoE(nn.Module):
             ):
                 from ..modules.mhc.mhc_lowm import MoeSharedAdd
 
-                if not torch.cuda.is_current_stream_capturing():
-                    shared_output.record_stream(torch.cuda.current_stream())
                 return MoeSharedAdd(shared=shared_output, routed=routed_output)
             return shared_output + routed_output
 
@@ -2453,21 +2450,35 @@ class DeepseekV4MoE(nn.Module):
                     self.aux_stream is not None and forks_now(fork_in_eager),
                 )
             routed_fn, shared_fn = _compute_routed_output, _compute_shared_output
-            if (
+            will_fork = (
                 self.aux_stream is not None
                 and not torch.compiler.is_compiling()
-                and forks_now(fork_in_eager)
-            ):
-                routed_fn, shared_fn = self._fork_after_routing(routed_fn, shared_fn)
-            final_hidden_states = maybe_execute_in_parallel_and_combine(
-                routed_fn,
-                shared_fn,
-                _add_shared_output,
-                self.event_dict[EventType.Main],
-                self.event_dict[EventType.MoeShared],
-                self.aux_stream,
-                fork_in_eager=fork_in_eager,
+                and (do_multi_stream() if fold_eligible else forks_now(fork_in_eager))
             )
+            if will_fork:
+                routed_fn, shared_fn = self._fork_after_routing(routed_fn, shared_fn)
+            if fold_eligible:
+                # Deferred wrappers return shared_output directly for the downstream mHC boundary
+                # to consume, so use maybe_execute_in_parallel() (which records shared_output on
+                # the calling stream outside capture/compile and omits the eager aux-stream wait).
+                routed_output, shared_output = maybe_execute_in_parallel(
+                    routed_fn,
+                    shared_fn,
+                    self.event_dict[EventType.Main],
+                    self.event_dict[EventType.MoeShared],
+                    self.aux_stream,
+                )
+                final_hidden_states = _add_shared_output(routed_output, shared_output)
+            else:
+                final_hidden_states = maybe_execute_in_parallel_and_combine(
+                    routed_fn,
+                    shared_fn,
+                    _add_shared_output,
+                    self.event_dict[EventType.Main],
+                    self.event_dict[EventType.MoeShared],
+                    self.aux_stream,
+                    fork_in_eager=fork_in_eager,
+                )
 
             if not self.use_dp and self.mapping.tp_size > 1:
                 final_hidden_states = self.allreduce(
