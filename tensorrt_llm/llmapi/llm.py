@@ -1669,6 +1669,11 @@ class BaseLLM:
                 if not multimodal_params.has_content():
                     multimodal_params = None
                 else:
+                    if is_gen_only:
+                        # Before the export: a rejected request leaves none.
+                        self._check_generation_only_inputs(
+                            prompt_token_ids, multimodal_params,
+                            disaggregated_params)
                     multimodal_params.to_handle("multimodal_data")
         else:
             raise TypeError(

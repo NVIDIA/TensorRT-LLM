@@ -37,6 +37,13 @@ class PlainRopeProcessor(Processor):
     uses_mrope = False
 
 
+class MediaProcessor(PlainRopeProcessor):
+    """Processes a request's own media, which gets no cache identity."""
+
+    def __call__(self, *args, **kwargs):
+        return [1, 91, 2], {"multimodal_data": {"image": {"pixel_values": torch.zeros(1)}}}
+
+
 class VocabProcessor(Processor):
     """Reports no media token IDs; media tokens are at or above the vocabulary size."""
 
@@ -545,6 +552,44 @@ def test_native_handoff_is_bounded_by_the_workers_rotary_table(llm):
     for max_tokens in (None, 1):
         with pytest.raises(RequestError, match="mRoPE decode positions exceed"):
             handoff(32, max_tokens)
+
+
+@pytest.mark.parametrize("entry", ["generate_async", "preprocess"])
+def test_rejected_generation_only_media_is_not_exported(llm, monkeypatch, entry):
+    # Under generation_first this worker processes the request's media and
+    # exports it for the executor. A request the checks reject is not
+    # exported: nothing would consume or release the export.
+    from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
+
+    exported, released = [], []
+    monkeypatch.setattr(MultimodalParams, "to_handle", lambda self, element: exported.append(self))
+    monkeypatch.setattr(MultimodalParams, "release_handles", released.append)
+    llm.input_processor = MediaProcessor()
+    disagg = DisaggregatedParams(
+        request_type="generation_only", schedule_style=DisaggScheduleStyle.GENERATION_FIRST
+    )
+
+    def run():
+        inputs = "describe"
+        if entry == "preprocess":
+            # As trtllm-serve does for chat: preprocess, then submit.
+            inputs = llm.preprocess(inputs, SamplingParams(max_tokens=4), disagg)
+        return submit(llm, inputs, disagg)
+
+    with pytest.raises(ValueError, match="KV reuse requires cache identity"):
+        run()
+    assert exported == [] and llm._executor.requests == []
+    # An accepted request hands its one export to the executor.
+    llm.args.kv_cache_config.enable_block_reuse = False
+    submitted = run()
+    assert len(exported) == 1 and submitted is exported[0]
+    # Inputs prepared without the request's parameters stay the caller's.
+    llm.args.kv_cache_config.enable_block_reuse = True
+    prepared = llm.preprocess("describe")
+    with pytest.raises(ValueError, match="KV reuse requires cache identity"):
+        submit(llm, prepared, disagg)
+    assert exported[-1] is prepared.multimodal_params and released == []
 
 
 @pytest.mark.parametrize("path", ["llm_api", "grpc"])
