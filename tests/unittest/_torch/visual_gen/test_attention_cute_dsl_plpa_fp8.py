@@ -115,8 +115,8 @@ ERROR_BOUNDS = {
     "zero_rows": (0.09, 0.09),
     "offset": (0.1, 0.12),
 }
-# Query counts from 2 to 32: both kernels return wrong output there.
-FEW_QUERIES = [2, 5, 16, 32]
+# Query counts up to one row past the 32 rows of one output store box.
+FEW_QUERIES = list(range(2, 34))
 KERNELS = [False, True]
 
 
@@ -137,15 +137,25 @@ def test_kernel_matches_fp64_shapes(shape, long) -> None:
     _assert_close("gaussian", shape, long)
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="Wrong output for 2 to 32 queries, varies between runs; present in the source package.",
-)
 @pytest.mark.parametrize("long", KERNELS, ids=_kernel_id)
 @pytest.mark.parametrize("queries", FEW_QUERIES)
 def test_kernel_matches_fp64_few_queries(queries, long) -> None:
     _require_blackwell()
     _assert_close("gaussian", (1, queries, 64, 2, 1), long)
+
+
+@pytest.mark.parametrize("long", KERNELS, ids=_kernel_id)
+@pytest.mark.parametrize("queries", FEW_QUERIES)
+def test_few_queries_repeat_bit_identical(queries, long) -> None:
+    _require_blackwell()
+    q, k, v = _inputs("gaussian", 1, queries, 64, 2, 1, seed=5)
+    outputs = []
+    for _ in range(4):
+        out = torch.zeros(q.shape, dtype=torch.bfloat16, device=q.device)
+        cute_dsl_fmha_plpa_fp8_fwd(q, k, v, out, long=long)
+        torch.cuda.synchronize()
+        outputs.append(out)
+    assert all(torch.equal(outputs[0], other) for other in outputs[1:])
 
 
 @pytest.mark.parametrize("long", KERNELS, ids=_kernel_id)

@@ -420,9 +420,15 @@ class BlackwellRotatedFp8Attention:
         out,
         stream: cuda.CUstream,
     ):
+        # One box of the output store: the rows of one warp, half of the channels.
+        output_tile = (32, 64)
         rows = self.queries
-        if cutlass.const_expr(self.queries == 1):
-            rows = Int32(1)
+        # A compile-time row count that fits in one store box divides into a single box, and
+        # every box index then addresses that box. Such a count is a run-time value: the
+        # boxes of the warps whose rows lie past the end then start outside the output, where
+        # the copy engine drops them.
+        if cutlass.const_expr(self.queries <= output_tile[0]):
+            rows = Int32(self.queries)
         heads = ((self.query_group, self.kv_heads), 1)
         layout = cute.make_layout(
             (rows, TILE, heads),
@@ -442,7 +448,6 @@ class BlackwellRotatedFp8Attention:
         )
         out_tma = None
         if cutlass.const_expr(self.tma_store):
-            output_tile = (32, 64)
             output_layout = sm100_utils.make_smem_layout_epi(
                 cutlass.BFloat16, utils.LayoutEnum.ROW_MAJOR, output_tile, 1
             )
