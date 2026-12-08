@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
-from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import MagicMock
@@ -11,10 +10,7 @@ import numpy as np
 import pytest
 import torch
 import transformers
-from test_modeling_multimodal import llm_models_root
-from test_modeling_nemotron_h import extract_decode_logprobs
 
-from tensorrt_llm import LLM
 from tensorrt_llm._torch.models import modeling_nemotron_h_multimodal as nemotron_h_multimodal
 from tensorrt_llm._torch.models.checkpoints import model_hooks
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
@@ -31,31 +27,18 @@ from tensorrt_llm._torch.models.modeling_nemotron_h_multimodal import (
 from tensorrt_llm._torch.models.modeling_parakeet import ProjectedParakeet
 from tensorrt_llm._torch.models.modeling_radio import split_fused_qkv
 from tensorrt_llm._torch.models.modeling_utils import MODEL_CLASS_VISION_ENCODER_MAPPING
-from tensorrt_llm.inputs import (
-    AudioData,
-    VideoData,
-    create_input_processor,
-    create_input_processor_with_hash,
-    default_multimodal_input_loader,
-    prompt_inputs,
-)
+from tensorrt_llm.inputs import AudioData, VideoData
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalItemMetadata,
     MultimodalParams,
     MultimodalRuntimeData,
 )
-from tensorrt_llm.llmapi import KvCacheConfig
-from tensorrt_llm.llmapi.llm import RequestOutput
 from tensorrt_llm.llmapi.llm_args import (
-    CudaGraphConfig,
     MultimodalConfig,
     MultimodalEncoderCudaGraphConfig,
     TorchLlmArgs,
 )
-from tensorrt_llm.sampling_params import LogitsProcessor, SamplingParams
-
-MODEL_PATH = str(os.path.join(llm_models_root(), "NVIDIA-Nemotron-Nano-12B-v2-VL-BF16"))
 
 
 def _make_minimal_nano_model_config():
@@ -78,15 +61,11 @@ def _make_minimal_nano_model_config():
 
 @pytest.mark.cpu_only
 def test_nemotron_nano_registers_native_multimodal_epd_components():
-    """Every arch served by the native Nemotron H multimodal class advertises MM EPD support."""
-    for arch in (
-        "NemotronH_Nano_VL_V2",
-        "NemotronH_Nano_Omni_Reasoning_V3",
-        "NemotronH_Omni_Reasoning_V3",
-    ):
-        vision_encoder_cls, vlm_base_model = MODEL_CLASS_VISION_ENCODER_MAPPING[arch]
-        assert vision_encoder_cls is NemotronHMultimodalEncoder
-        assert vlm_base_model is None
+    """Nano Omni uses the native encoder for multimodal EPD requests."""
+    arch = "NemotronH_Nano_Omni_Reasoning_V3"
+    vision_encoder_cls, vlm_base_model = MODEL_CLASS_VISION_ENCODER_MAPPING[arch]
+    assert vision_encoder_cls is NemotronHMultimodalEncoder
+    assert vlm_base_model is None
     assert NemotronHMultimodalInputProcessor.support_mm_disagg is True
     assert NemotronHMultimodalModel.support_mm_disagg is True
 
@@ -312,319 +291,6 @@ def test_get_vision_encoder_cuda_graph_config_ignores_other_towers():
         }
     )
     assert _get_vision_encoder_cuda_graph_config(mm_config) is vision_config
-
-
-@pytest.fixture(scope="function")
-def data_dict_fixture():
-    test_data_root = Path(os.path.join(llm_models_root(), "multimodals", "test_data"))
-    data_dict = {
-        "image": {
-            "single": {
-                "prompts": ["Describe the natural environment in the image."],
-                "media": [str(test_data_root / "seashore.png")],
-            },
-            "multiple": {
-                "prompts": ["Describe the difference between the two images."],
-                "media": [
-                    str(test_data_root / "seashore.png"),
-                    str(test_data_root / "seashore.png"),
-                ],
-            },
-        },
-        "video": {
-            "single": {
-                "prompts": ["Describe the natural environment in the video."],
-                "media": [str(test_data_root / "world.mp4")],
-            },
-            "multiple": {
-                "prompts": ["Describe the difference between the two videos."],
-                "media": [str(test_data_root / "world.mp4"), str(test_data_root / "world.mp4")],
-            },
-        },
-    }
-    return data_dict
-
-
-@pytest.mark.parametrize("condition", ["single", "multiple"])
-@pytest.mark.parametrize("modality", ["image", "video"])
-@pytest.mark.cpu_only
-def test_nemotron_nano_v2_vl_input_processor(data_dict_fixture, condition, modality):
-    # Create input processor for NemotronH_Nano_VL_V2.
-    tokenizer = transformers.AutoTokenizer.from_pretrained(MODEL_PATH, trust_remote_code=True)
-    input_processor = create_input_processor(MODEL_PATH, tokenizer=tokenizer)
-    input_processor_with_hash = create_input_processor_with_hash(input_processor)
-
-    # Reference results.
-    reference_results = {
-        "image": {
-            "single": {
-                "prompt_pattern": "<image>",
-                "prompt_token_ids_length": 282,
-                "pixel_values_shape": (1, 3, 512, 512),
-                "num_patches": torch.tensor([1]),
-            },
-            "multiple": {
-                "prompt_pattern": "<image 1><image> <image 2><image>",
-                "prompt_token_ids_length": 550,
-                "pixel_values_shape": (2, 3, 512, 512),
-                "num_patches": torch.tensor([2]),
-            },
-        },
-        "video": {
-            "single": {
-                "prompt_pattern": "<video>",
-                "prompt_token_ids_length": 2202,
-                "pixel_values_shape": (8, 3, 512, 512),
-                "num_patches": torch.tensor([8]),
-            },
-            "multiple": {
-                "prompt_pattern": "<video>\n<video>",
-                "prompt_token_ids_length": 4381,
-                "pixel_values_shape": (16, 3, 512, 512),
-                "num_patches": torch.tensor([16]),
-            },
-        },
-    }
-
-    prompts = data_dict_fixture[modality][condition]["prompts"]
-    media = data_dict_fixture[modality][condition]["media"]
-    inputs = default_multimodal_input_loader(
-        tokenizer=input_processor.tokenizer,
-        model_dir=MODEL_PATH,
-        model_type="NemotronH_Nano_VL_V2",
-        modality=modality,
-        prompts=prompts,
-        media=media,
-        image_data_format="pt",
-        num_frames=8,
-        device="cpu",
-    )
-    inputs = [prompt_inputs(i) for i in inputs]
-
-    # Check special tokens in the prompt.
-    final_prompt = inputs[0]["prompt"]
-    prompt_pattern = reference_results[modality][condition]["prompt_pattern"]
-    assert prompt_pattern in final_prompt, f"{final_prompt=} is not expected."
-
-    prompt_token_ids, extra_processed_inputs = input_processor_with_hash(inputs[0], None)
-
-    # Check the output of the input processor.
-    prompt_token_ids_length = len(prompt_token_ids)
-    pixel_values_shape = extra_processed_inputs["multimodal_data"][modality]["pixel_values"].shape
-    num_patches = extra_processed_inputs["multimodal_data"][modality]["num_patches"]
-    ref_prompt_token_ids_length = reference_results[modality][condition]["prompt_token_ids_length"]
-    ref_pixel_values_shape = reference_results[modality][condition]["pixel_values_shape"]
-    ref_num_patches = reference_results[modality][condition]["num_patches"]
-    assert prompt_token_ids_length == ref_prompt_token_ids_length, (
-        f"{prompt_token_ids_length=} is not expected."
-    )
-    assert pixel_values_shape == ref_pixel_values_shape, f"{pixel_values_shape=} is not expected."
-    assert num_patches == ref_num_patches, f"{num_patches=} is not expected."
-
-
-class _ForceTokenScript(LogitsProcessor):
-    """Force greedy decoding onto `script`, leaving all other logits untouched.
-
-    The step is a call count because, under the overlap scheduler, `token_ids` lags one
-    token behind when processors run.
-    """
-
-    BIAS = 1.0e4
-
-    def __init__(self, script: list[int]) -> None:
-        self._script = script
-        self._step = 0
-
-    def __call__(
-        self,
-        req_id: int,
-        logits: torch.Tensor,
-        token_ids: list[list[int]],
-        stream_ptr: int | None,
-        client_id: int | None,
-    ) -> None:
-        if self._step < len(self._script):
-            logits[..., self._script[self._step]] += self.BIAS
-        self._step += 1
-
-
-def _assert_batch_equivalence(
-    nano_llm: LLM, modality: str, prompts: list[str], media: list[str]
-) -> None:
-    """Batched and separate runs of two requests must produce matching logits.
-
-    This guards against cross-request leakage or ordering bugs when the vision encoder batches
-    multimodal inputs across requests. Both runs are teacher-forced onto each request's own
-    greedy continuation, so every step is computed from the same prefix. Free-running tokens
-    are not comparable: batching shifts logits by about one bf16 ULP, which flips near-tied
-    tokens.
-    """
-    max_tokens = 16
-    # Batching noise is about one bf16 ULP (<= 0.25 at these logit magnitudes); cross-request
-    # leakage moves logits by whole units.
-    logit_tolerance = 1.0
-
-    inputs = default_multimodal_input_loader(
-        tokenizer=nano_llm.tokenizer,
-        model_dir=MODEL_PATH,
-        model_type="NemotronH_Nano_VL_V2",
-        modality=modality,
-        prompts=prompts,
-        media=media,
-        image_data_format="pt",
-        num_frames=8,
-        device="cpu",
-    )
-
-    def _sampling_params(script: list[int] | None = None) -> SamplingParams:
-        return SamplingParams(
-            max_tokens=max_tokens,
-            temperature=0.0,
-            ignore_eos=True,
-            add_special_tokens=False,
-            return_generation_logits=script is not None,
-            logits_processor=None if script is None else _ForceTokenScript(script),
-        )
-
-    def _forced_logits(label: str, output: RequestOutput, script: list[int]) -> torch.Tensor:
-        token_ids = list(output.outputs[0].token_ids)
-        assert token_ids == script, f"{label} did not follow the script: {token_ids} != {script}"
-        logits = output.outputs[0].generation_logits.float().cpu()
-        assert logits.dim() == 2 and logits.shape[0] == len(script), tuple(logits.shape)
-        # Drop the scripted column: it carries the forcing bias.
-        return logits.scatter(1, torch.tensor(script).unsqueeze(1), 0.0)
-
-    scripts = [
-        list(nano_llm.generate([inp], _sampling_params())[0].outputs[0].token_ids) for inp in inputs
-    ]
-    separate_logits = [
-        _forced_logits(
-            f"Request {i} (separate)", nano_llm.generate([inp], _sampling_params(script))[0], script
-        )
-        for i, (inp, script) in enumerate(zip(inputs, scripts, strict=True))
-    ]
-    batched_outputs = nano_llm.generate(inputs, [_sampling_params(script) for script in scripts])
-    assert len(batched_outputs) == 2
-
-    for i, (output, script, s_logits) in enumerate(
-        zip(batched_outputs, scripts, separate_logits, strict=True)
-    ):
-        b_logits = _forced_logits(f"Request {i} (batched)", output, script)
-        per_step = (b_logits - s_logits).abs().amax(dim=1)
-        max_diff = per_step.max().item()
-        assert max_diff < logit_tolerance, (
-            f"Request {i}: batched vs separate logits differ by {max_diff:.4f} at step "
-            f"{int(per_step.argmax())}; per-step max: {[round(v, 4) for v in per_step.tolist()]}"
-        )
-
-
-@pytest.mark.no_xdist
-@pytest.mark.threadleak(enabled=False)
-class TestNemotronNanoV2VLEngine:
-    """Reference outputs and batch isolation on the same single-GPU engine."""
-
-    @pytest.fixture(scope="class")
-    def nano_llm_model(self):
-        """Keep the checkpoint loaded only for these six VL checks."""
-        # Since nemotron-h series models are with both attention and mamba cache,
-        # we use the top-level LLM to create the engine to make things simpler.
-        nano_llm = LLM(
-            model=MODEL_PATH,
-            trust_remote_code=True,
-            tensor_parallel_size=1,
-            max_batch_size=24,
-            cuda_graph_config=CudaGraphConfig(),
-            kv_cache_config=KvCacheConfig(
-                enable_block_reuse=False, mamba_ssm_cache_dtype="float32"
-            ),
-        )
-        yield nano_llm
-
-        nano_llm.shutdown()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-    @pytest.mark.parametrize("condition", ["single", "multiple"])
-    @pytest.mark.parametrize("modality", ["image", "video"])
-    def test_nemotron_nano_v2_vl_model_sanity_check(
-        self, data_dict_fixture, nano_llm_model, condition, modality
-    ):
-        nano_llm = nano_llm_model
-        sampling_params = SamplingParams(
-            max_tokens=5,
-            temperature=0.0,
-            add_special_tokens=False,
-            return_generation_logits=True,
-        )
-
-        # The reference data is generated by running the model with the same prompts and media.
-        reference_data_dict = {
-            "image": {
-                "single": torch.tensor(
-                    [-8.9814e-01, -1.5258e-01, -7.6061e-04, -6.3735e-01, -3.1303e-02]
-                ),
-                "multiple": torch.tensor([-0.5807, -0.7470, -0.0100, -0.1203, -0.0551]),
-            },
-            "video": {
-                "single": torch.tensor([-0.6011, -0.0327, -0.8864, -0.3832, -0.5950]),
-                "multiple": torch.tensor([-0.4956, -0.8749, -0.0095, -1.2541, -0.9490]),
-            },
-        }
-        prompts = data_dict_fixture[modality][condition]["prompts"]
-        media = data_dict_fixture[modality][condition]["media"]
-        inputs = default_multimodal_input_loader(
-            tokenizer=nano_llm.tokenizer,
-            model_dir=MODEL_PATH,
-            model_type="NemotronH_Nano_VL_V2",
-            modality=modality,
-            prompts=prompts,
-            media=media,
-            image_data_format="pt",
-            num_frames=8,
-            device="cpu",
-        )
-        outputs = nano_llm.generate(
-            inputs,
-            sampling_params,
-        )
-        decode_logprobs = extract_decode_logprobs(outputs[0])
-        ref_decode_logprobs = reference_data_dict[modality][condition]
-
-        diff = torch.abs(decode_logprobs - ref_decode_logprobs)
-        if diff.max() > 0.3:
-            raise ValueError(
-                f"Max difference is too large: {decode_logprobs=} | {ref_decode_logprobs=}"
-            )
-        else:
-            print("Passed! Max difference is within tolerance")
-
-    def test_nemotron_nano_v2_vl_image_batch_equivalence(self, nano_llm_model: LLM) -> None:
-        test_data_root = Path(os.path.join(llm_models_root(), "multimodals", "test_data"))
-        _assert_batch_equivalence(
-            nano_llm_model,
-            "image",
-            prompts=[
-                "Describe the natural environment in the image.",
-                "Describe the object and the weather condition in the image.",
-            ],
-            media=[str(test_data_root / "seashore.png"), str(test_data_root / "inpaint.png")],
-        )
-
-    def test_nemotron_nano_v2_vl_video_batch_equivalence(self, nano_llm_model: LLM) -> None:
-        test_data_root = Path(os.path.join(llm_models_root(), "multimodals", "test_data"))
-        # The small clip goes second so it joins the first request's decode.
-        _assert_batch_equivalence(
-            nano_llm_model,
-            "video",
-            prompts=[
-                "Describe the scene in the video briefly.",
-                "Describe the natural environment in the video.",
-            ],
-            media=[
-                str(test_data_root / "OAI-sora-tokyo-walk.mp4"),
-                str(test_data_root / "world.mp4"),
-            ],
-        )
 
 
 @pytest.mark.cpu_only

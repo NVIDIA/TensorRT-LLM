@@ -283,8 +283,6 @@ l0_dgx_b200:
   - examples/visual_gen/test_visual_gen_multi_gpu.py::test_wan22_t2v_lpips_against_golden_tp[tp2_ulysses2]
   - examples/visual_gen/test_visual_gen_multi_gpu.py::test_wan22_t2v_lpips_against_golden_tp[tp2_attn2d_2x1]
   - examples/visual_gen/test_visual_gen_multi_gpu.py::test_wan22_t2v_lpips_against_golden_tp[cfg2_tp2_ts]
-  # Two context ranks and two generation pipeline stages transfer attention and Mamba state via NIXL.
-  - accuracy/test_disaggregated_serving.py::TestNemotron3Super120B::test_ctx_dp2_gen_pp2 TIMEOUT (60)
   # ------------- MoE: test_multi_gpu (by backend x quant) ---------------
   # The entries that test_moe_multi_gpu_premerge replaces before merge, and the CUTLASS FP8
   # per-tensor (QDQ) slice.

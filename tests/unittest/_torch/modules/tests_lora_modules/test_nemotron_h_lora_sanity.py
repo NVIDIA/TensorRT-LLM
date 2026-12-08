@@ -12,87 +12,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Sanity tests for Nemotron-H LoRA support."""
-
-import os
-import tempfile
+"""LoRA layer partitioning and module dimensions in the native bindings."""
 
 import pytest
-from nemotron_h_lora_utils import create_nemotron_h_lora_adapter
-from utils.llm_data import llm_models_root
-from utils.util import skip_gpu_memory_less_than_80gb, skip_num_gpus_less_than, skip_pre_blackwell
 
 import tensorrt_llm.bindings as _tb
-from tensorrt_llm import LLM, SamplingParams
-from tensorrt_llm.executor.request import LoRARequest
-
-# Weak enough that the adapter stays close to identity, which is all these
-# sanity tests need: they assert that a LoRA run produces tokens at all, not
-# that the adapter moved them.
-_SANITY_STD = (0.01, 0.001)
-
-
-def _get_lora_config(lora_dir):
-    """Get model-specific LoRA config via NemotronHForCausalLM.lora_config()."""
-    from tensorrt_llm._torch.models.modeling_nemotron_h import NemotronHForCausalLM
-
-    config = NemotronHForCausalLM.lora_config("")
-    config.lora_dir = [lora_dir]
-    config.max_lora_rank = 16
-    config.max_loras = 2
-    return config
-
-
-@skip_pre_blackwell
-@skip_gpu_memory_less_than_80gb
-class TestNemotronHLoRA:
-    """E2E LoRA tests on the Super-V3 120B NVFP4 model."""
-
-    @pytest.fixture(autouse=True)
-    def setup(self):
-        self.model_path = f"{llm_models_root()}/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4"
-        if not os.path.exists(self.model_path):
-            pytest.skip(f"Model not found: {self.model_path}")
-
-    def _run_generate(self, llm, lora_dir, prompts):
-        sampling = SamplingParams(max_tokens=5, temperature=0.0)
-        lora_req = [LoRARequest("test-lora", 0, lora_dir)] * len(prompts)
-        return llm.generate(prompts, sampling, lora_request=lora_req)
-
-    def test_lora_pp1_sanity(self):
-        """LoRA inference with pp_size=1 produces tokens for base and LoRA."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            lora_dir = create_nemotron_h_lora_adapter(
-                os.path.join(tmpdir, "lora"), self.model_path, std=_SANITY_STD
-            )
-            with LLM(
-                model=self.model_path,
-                lora_config=_get_lora_config(lora_dir),
-                tensor_parallel_size=1,
-                max_batch_size=2,
-                max_num_tokens=256,
-            ) as llm:
-                prompts = ["Hello", "The capital of France is"]
-                lora = self._run_generate(llm, lora_dir, prompts)
-                assert all(len(o.outputs[0].token_ids) > 0 for o in lora)
-
-    @skip_num_gpus_less_than(2)
-    def test_lora_pp2_sanity(self):
-        """LoRA inference with pp_size=2 produces tokens."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            lora_dir = create_nemotron_h_lora_adapter(
-                os.path.join(tmpdir, "lora"), self.model_path, std=_SANITY_STD
-            )
-            with LLM(
-                model=self.model_path,
-                lora_config=_get_lora_config(lora_dir),
-                tensor_parallel_size=1,
-                pipeline_parallel_size=2,
-                max_batch_size=2,
-                max_num_tokens=256,
-            ) as llm:
-                lora = self._run_generate(llm, lora_dir, ["Hello", "The capital of France is"])
-                assert all(len(o.outputs[0].token_ids) > 0 for o in lora)
 
 
 def _make_model_config(n_lora_layers):

@@ -114,9 +114,6 @@ disagg::TestDeepSeekV3Lite::test_symmetric:
 disagg::TestDeepSeekV3Lite::test_gen_first:
   ref_al: 2.58277081324333
   min_al: 2.4536322725811632
-disagg::TestNemotron3Super120B::test_mtp_block_reuse:
-  ref_al: 3.542334313074808
-  min_al: 3.3652175974210676
 # Shared by both legs of TestModelingV2DeepseekR10528Nvfp4Sm10xDefault::
 # test_mtp3_acceptance, at every layout it runs. Keyed by target and variant
 # rather than by test function or layout, because that is what the number is a

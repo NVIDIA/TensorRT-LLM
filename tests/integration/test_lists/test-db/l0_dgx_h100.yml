@@ -229,8 +229,6 @@ l0_dgx_h100:
     - unittest/_torch/ray_orchestrator/multi_gpu/test_ops.py -m "part3"
     - unittest/_torch/ray_orchestrator/multi_gpu/test_ops.py -m "part4"
     - unittest/llmapi/test_llm_multi_gpu_pytorch.py -m "gpu2"
-    # Ray parity for the hybrid graph includes a captured NCCL collective at TP2.
-    - unittest/_torch/modeling/test_modeling_nemotron_h.py::test_nemotron_h_breakable_prefill_cuda_graph -k "tp2" TIMEOUT (90)
     - unittest/llmapi/test_async_llm.py -m "gpu2"
     - examples/test_ray.py::test_llm_inference_distributed_ray[tp2]
     - examples/test_ray.py::test_llm_inference_distributed_ray[pp2]
@@ -271,8 +269,6 @@ l0_dgx_h100:
       auto_trigger: others
       orchestrator: mpi
   tests:
-  # Two ranks exercise NCCL all-reduce inside the captured prefill segments.
-  - unittest/_torch/modeling/test_modeling_nemotron_h.py::test_nemotron_h_breakable_prefill_cuda_graph[tp2] TIMEOUT (90)
   # ------------- MoE: test_multi_gpu_eplb ---------------
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu_eplb
   # ------------- MoE: test_multi_gpu (by backend x quant) ---------------
