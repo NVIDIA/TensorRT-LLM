@@ -25,6 +25,7 @@ from utils.llm_data import get_checkpoint
 
 from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
+from tensorrt_llm._torch.visual_gen.models.cosmos3 import transformer_cosmos3
 from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import fill_pretrained_config
 from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
     Cosmos3VFMTransformer,
@@ -765,6 +766,40 @@ class TestCosmos3TransformerCheckpoint:
 
 # Distinguishes "attribute absent" from "attribute present and None".
 _OMITTED = object()
+
+
+class TestPlpaAttentionSwitch:
+    @pytest.mark.parametrize(
+        "value, expected",
+        [(None, ""), ("", ""), ("plpa", "PLPA"), (" PLPA_FP8 ", "PLPA_FP8")],
+    )
+    def test_accepted_values(self, monkeypatch, value, expected):
+        if value is None:
+            monkeypatch.delenv(transformer_cosmos3.COSMOS3_ATTENTION_ENV, raising=False)
+        else:
+            monkeypatch.setenv(transformer_cosmos3.COSMOS3_ATTENTION_ENV, value)
+        assert transformer_cosmos3._plpa_attention_requested() == expected
+
+    def test_rejects_an_unknown_value(self, monkeypatch):
+        monkeypatch.setenv(transformer_cosmos3.COSMOS3_ATTENTION_ENV, "FP8")
+        with pytest.raises(ValueError, match="PLPA_FP8"):
+            transformer_cosmos3._plpa_attention_requested()
+
+    @pytest.mark.parametrize(
+        "board, long_work",
+        [
+            ("NVIDIA B300 SXM6 AC", transformer_cosmos3.PLPA_FP8_LONG_WORK_B300),
+            ("NVIDIA GB200", transformer_cosmos3.PLPA_FP8_LONG_WORK),
+        ],
+    )
+    def test_fp8_long_kernel_starts_at_the_work_of_the_board(self, monkeypatch, board, long_work):
+        monkeypatch.setattr(torch.cuda, "get_device_name", lambda device: board)
+        heads, keys = 64, 50000
+        queries = -(-int(long_work) // (heads * keys))
+        assert transformer_cosmos3._plpa_fp8_long(torch.device("cuda"), heads, queries, keys)
+        assert not transformer_cosmos3._plpa_fp8_long(
+            torch.device("cuda"), heads, queries - 1, keys
+        )
 
 
 class TestConfigCompatDefaults:

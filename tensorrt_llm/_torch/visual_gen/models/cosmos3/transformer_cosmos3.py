@@ -91,14 +91,26 @@ def _cosmos3_cute_dsl_backend(quant_attention_config: Optional[Any]) -> str:
 
 
 COSMOS3_ATTENTION_ENV = "TRTLLM_COSMOS3_ATTENTION"
+# Query heads x queries x keys of one batch entry from which the long FP8 PLPA kernel is the
+# faster of the two: on a B300, and on the other boards.
+PLPA_FP8_LONG_WORK_B300 = 4.0e9
+PLPA_FP8_LONG_WORK = 1.65e10
 
 
-def _plpa_attention_requested() -> bool:
-    """Whether the environment opts the generation attention into the PLPA Attention kernels."""
+def _plpa_attention_requested() -> str:
+    """The PLPA Attention kernels the environment opts the generation attention into: "PLPA"
+    (NVFP4 operands), "PLPA_FP8" (FP8 operands), or "" for none."""
     value = os.environ.get(COSMOS3_ATTENTION_ENV, "").strip().upper()
-    if value not in ("", "PLPA"):
-        raise ValueError(f"{COSMOS3_ATTENTION_ENV} must be unset or PLPA, got {value!r}.")
-    return value == "PLPA"
+    if value not in ("", "PLPA", "PLPA_FP8"):
+        raise ValueError(f"{COSMOS3_ATTENTION_ENV} must be unset, PLPA or PLPA_FP8, got {value!r}.")
+    return value
+
+
+def _plpa_fp8_long(device: torch.device, heads: int, queries: int, keys: int) -> bool:
+    """Whether the long FP8 PLPA kernel runs a batch entry of this size on `device`."""
+    on_b300 = "B300" in torch.cuda.get_device_name(device)
+    long_work = PLPA_FP8_LONG_WORK_B300 if on_b300 else PLPA_FP8_LONG_WORK
+    return heads * queries * keys >= long_work
 
 
 def _resolve_cosmos3_cross_attention_backend(
@@ -890,7 +902,8 @@ class Cosmos3CrossAttention(Attention):
         if self._plpa_attention:
             if self._sequence_parallel or static_fp8 or head_dim != 128:
                 raise ValueError(
-                    f"{COSMOS3_ATTENTION_ENV}=PLPA needs unsharded BF16 attention with head "
+                    f"{COSMOS3_ATTENTION_ENV}={self._plpa_attention} needs unsharded BF16 "
+                    f"attention with head "
                     f"dimension 128 (sequence parallel: {self._sequence_parallel}, static FP8: "
                     f"{static_fp8}, head dimension: {head_dim})."
                 )
@@ -912,12 +925,20 @@ class Cosmos3CrossAttention(Attention):
             return self._attn_impl(
                 q, k, v, attention_mask=PredefinedAttentionMask.FULL, timestep=timestep
             )
+        out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
+        if self._plpa_attention == "PLPA_FP8":
+            from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha_plpa_fp8 import (
+                cute_dsl_fmha_plpa_fp8_fwd,
+            )
+
+            long = _plpa_fp8_long(q.device, q.shape[2], q.shape[1], k.shape[1])
+            cute_dsl_fmha_plpa_fp8_fwd(q, k, v, out, long)
+            return out.flatten(2)
         from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha_plpa import (
             cute_dsl_fmha_plpa_fwd,
             plpa_prepare,
         )
 
-        out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
         inputs = plpa_prepare(q, k, v, bias_in_values=True, v3=True)
         cute_dsl_fmha_plpa_fwd(inputs, out, exact_keys=0, v2=True, v3=True)
         return out.flatten(2)
