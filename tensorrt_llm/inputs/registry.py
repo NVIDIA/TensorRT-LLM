@@ -518,6 +518,19 @@ class BaseMultimodalInputProcessor(ABC):
             raise ValueError("multi_modal_embeddings items must have one "
                              f"width, got {sorted(widths)}")
 
+        _, embed_mask, _ = _compute_mm_masks(
+            _as_cpu_tensor(prompt_token_ids),
+            vocab_size=self.get_vocab_size(),
+            mm_token_ids=self.get_mm_token_ids(),
+            mm_special_token_ids=self.get_mm_special_token_ids(),
+        )
+        # Raise rather than assert, so that `python -O` keeps the check.
+        num_slots = int(embed_mask.sum())
+        if num_slots != sum(item_lengths):
+            raise ValueError(f"Prompt has {num_slots} embedding slots, but "
+                             f"multi_modal_embeddings items {item_refs} hold "
+                             f"{item_lengths} embedding vectors")
+
         item_extras = {
             modality: split_multimodal_embedding_items(items)[1]
             for modality, items in attached_items.items()
@@ -540,19 +553,7 @@ class BaseMultimodalInputProcessor(ABC):
         uuids = (None if mm_hashes.uuids is None else
                  [mm_hashes.uuids[m][i] for m, i in item_refs])
 
-        _, embed_mask, _ = _compute_mm_masks(
-            _as_cpu_tensor(prompt_token_ids),
-            vocab_size=self.get_vocab_size(),
-            mm_token_ids=self.get_mm_token_ids(),
-            mm_special_token_ids=self.get_mm_special_token_ids(),
-        )
         _cache_mm_embed_cumsum(multimodal_data, embed_mask)
-        # Raise rather than assert, so that `python -O` keeps the check.
-        num_slots = int(embed_mask.sum())
-        if num_slots != sum(item_lengths):
-            raise ValueError(f"Prompt has {num_slots} embedding slots, but "
-                             f"multi_modal_embeddings items {item_refs} hold "
-                             f"{item_lengths} embedding vectors")
         start_positions, _ = _find_mm_token_start_pos_from_masks(
             embed_mask, None, item_lengths)
         item_run_cu_offsets, run_positions, run_lengths = (
