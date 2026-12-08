@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch import host_completion
+from tensorrt_llm._torch.distributed.communicator import MPIDist, TorchDist
 from tensorrt_llm._torch.host_completion import (
     HOST_COMPLETION_KINDS,
     host_completion_blocking,
@@ -20,6 +21,7 @@ from tensorrt_llm._torch.host_completion import (
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2
 from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import AsyncWorkerMixin
+from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
 
@@ -78,6 +80,17 @@ def test_invalid_value_is_rejected(monkeypatch: pytest.MonkeyPatch, value: str) 
     monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", value)
     with pytest.raises(ValueError, match="TLLM_HOST_COMPLETION_EVENTS"):
         host_completion_policy()
+
+
+@pytest.mark.parametrize("dist_class", [MPIDist, TorchDist])
+def test_communicator_setup_rejects_an_invalid_value(
+    monkeypatch: pytest.MonkeyPatch, dist_class: type
+) -> None:
+    # Every rank sets up its communicator before any collective, so a bad
+    # value stops all ranks there, not one rank inside a collective.
+    monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", "blocking")
+    with pytest.raises(ValueError, match="TLLM_HOST_COMPLETION_EVENTS"):
+        dist_class(Mapping())
 
 
 @pytest.mark.parametrize(
@@ -209,6 +222,42 @@ def test_blocking_stream_wait_records_at_the_tail_then_waits(
     synchronize_stream(stream, "result")
 
     assert operations == [("record", stream), "host-wait"] * 2
+
+
+def test_blocking_stream_wait_falls_back_to_the_stream_without_a_tail_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A caller may release memory the stream's work reads once the wait
+    # returns, so a tail event that fails must not end the wait early.
+    broken, working = Mock(name="broken"), Mock(name="working")
+    broken.record.side_effect = RuntimeError("CUDA error: out of memory")
+    monkeypatch.setattr(torch.cuda, "Event", Mock(side_effect=[broken, working]))
+    stream = _stream(11)
+
+    synchronize_stream(stream, "background")
+    stream.synchronize.assert_called_once_with()
+    broken.synchronize.assert_not_called()
+
+    # The failed event is dropped, so the next wait records a new one.
+    synchronize_stream(stream, "background")
+    working.record.assert_called_once_with(stream)
+    working.synchronize.assert_called_once_with()
+    stream.synchronize.assert_called_once_with()
+
+
+def test_fallback_stream_wait_raises_the_stream_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A sticky CUDA error fails the record and the stream wait alike; the
+    # caller gets the stream's error, as from Stream.synchronize() alone.
+    event = Mock()
+    event.record.side_effect = RuntimeError("CUDA error: an illegal memory access was encountered")
+    monkeypatch.setattr(torch.cuda, "Event", Mock(return_value=event))
+    stream = _stream(12)
+    stream_error = RuntimeError("CUDA error: an illegal memory access was encountered")
+    stream.synchronize.side_effect = stream_error
+
+    with pytest.raises(RuntimeError) as raised:
+        synchronize_stream(stream, "result")
+    assert raised.value is stream_error
 
 
 @pytest.mark.parametrize("mode", ["auto", "default"])

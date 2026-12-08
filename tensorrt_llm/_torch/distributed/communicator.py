@@ -42,7 +42,8 @@ from tensorrt_llm._profiler import (MISSING_METADATA, MetadataValue,
                                     record_function_metadata_scope,
                                     tensor_metadata)
 from tensorrt_llm._torch.distributed.mnnvl_memory import init_helix_cp_comm
-from tensorrt_llm._torch.host_completion import host_completion_event
+from tensorrt_llm._torch.host_completion import (host_completion_event,
+                                                 host_completion_policy)
 from tensorrt_llm._torch.memory.monitor import names as monitor_names
 from tensorrt_llm._torch.memory.monitor import startup as monitor_startup
 from tensorrt_llm._utils import (local_mpi_size, mpi_allgather, mpi_barrier,
@@ -214,6 +215,10 @@ class Distributed(ABC):
 
     def __init__(self, mapping: Mapping):
         self.mapping = mapping
+        # Read TLLM_HOST_COMPLETION_EVENTS before any collective: a bad value
+        # then stops every rank here, not one rank inside a collective that
+        # its peers have already entered.
+        host_completion_policy()
 
     @staticmethod
     @lru_cache(maxsize=None)
