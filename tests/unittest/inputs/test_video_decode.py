@@ -214,6 +214,7 @@ def _sample_sparse_video(
     mismatch: str | None = None,
     decoded_memory_reserver: _ReservationLog | None = None,
     captures: list[_SparseVideoCapture] | None = None,
+    enable_fast_seek: bool = False,
     **index: Any,
 ) -> tuple[VideoData, list[_SparseVideoCapture]]:
     frame_count = 1024
@@ -233,14 +234,22 @@ def _sample_sparse_video(
         fps=-1,
         cv2_backend=cv2.CAP_FFMPEG,
         decoded_memory_reserver=decoded_memory_reserver,
+        # Leave the option out to test the loader's default.
+        **({"enable_fast_seek": True} if enable_fast_seek else {}),
     )
     return video, captures
 
 
-def test_sparse_seek_matches_sequential_frames(monkeypatch: pytest.MonkeyPatch) -> None:
-    expected, _ = _sample_sparse_video(monkeypatch, with_sync_table=False)
-    actual, [capture] = _sample_sparse_video(monkeypatch)
+def test_sparse_seek_is_opt_in_and_matches_sequential_frames(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # By default the loader does not read the MP4 index and decodes every frame.
+    with patch.object(media_io, "_iso_video_seek_anchors", side_effect=AssertionError):
+        expected, [sequential] = _sample_sparse_video(monkeypatch)
+    actual, [capture] = _sample_sparse_video(monkeypatch, enable_fast_seek=True)
 
+    assert sequential.seeks == []
+    assert sequential.grabbed == list(range(sequential.frame_count))
     assert capture.seeks == [511, 1023]
     assert capture.grabbed == [0, 1, 511, 1023]
     assert (
@@ -290,10 +299,10 @@ def test_seek_anchors_use_presentation_order(
 def test_sparse_video_without_safe_seek_stays_sequential(
     monkeypatch: pytest.MonkeyPatch, options: dict[str, Any]
 ) -> None:
-    expected, [capture] = _sample_sparse_video(monkeypatch)
+    expected, [capture] = _sample_sparse_video(monkeypatch, enable_fast_seek=True)
     assert capture.seeks
 
-    actual, [capture] = _sample_sparse_video(monkeypatch, **options)
+    actual, [capture] = _sample_sparse_video(monkeypatch, enable_fast_seek=True, **options)
     assert capture.seeks == []
     assert capture.grabbed == list(range(capture.frame_count))
     assert actual.metadata["frames_indices"] == [0, 511, 1023]
@@ -307,7 +316,7 @@ def test_sparse_seek_mismatch_restarts_sequentially(
     expected, _ = _sample_sparse_video(monkeypatch, with_sync_table=False)
     reservations = _ReservationLog()
     actual, [initial, replay] = _sample_sparse_video(
-        monkeypatch, mismatch=mismatch, decoded_memory_reserver=reservations
+        monkeypatch, mismatch=mismatch, decoded_memory_reserver=reservations, enable_fast_seek=True
     )
 
     assert initial.seeks == [511, 1023]
@@ -337,6 +346,7 @@ def test_cancelled_sparse_seek_does_not_restart(monkeypatch: pytest.MonkeyPatch)
             mismatch="position",
             decoded_memory_reserver=reservations,
             captures=captures,
+            enable_fast_seek=True,
         )
     assert len(captures) == 1
     assert reservations.events == ["reserve", "release"]
