@@ -820,6 +820,7 @@ def test_stable_greedy_cache_key_includes_sequence_slots(monkeypatch: pytest.Mon
             _,
             _,
             single_step_greedy,
+            _,
         ) = sampler._process_requests(
             scheduled_requests,
             {"logits": logits},
@@ -858,7 +859,7 @@ def test_greedy_no_repeat_ngram_uses_token_ban_path():
     scheduled_requests.generation_requests = [request]
     logits = torch.tensor([[0.0, 0.0, 10.0, 9.0]], device="cuda")
 
-    *_, new_tokens_host, single_step_greedy = sampler._process_requests(
+    *_, new_tokens_host, single_step_greedy, _ = sampler._process_requests(
         scheduled_requests,
         {"logits": logits},
         sampler.store.new_tokens,
@@ -915,7 +916,7 @@ def test_greedy_occurrence_penalties_bypass_stable_path(penalty_name: str, penal
     scheduled_requests.generation_requests = [request]
     logits = torch.tensor([[0.0, 10.0, 9.0]], device="cuda")
 
-    *_, new_tokens_host, single_step_greedy = sampler._process_requests(
+    *_, new_tokens_host, single_step_greedy, _ = sampler._process_requests(
         scheduled_requests,
         {"logits": logits},
         sampler.store.new_tokens,

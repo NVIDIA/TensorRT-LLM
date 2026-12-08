@@ -1,0 +1,147 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""TorchSampler stops only the requests whose logits hold NaN or +inf."""
+
+import pytest
+import torch
+
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
+from tensorrt_llm._torch.pyexecutor.sampler.sampler import (
+    NonfiniteLogitRows,
+    SampleStateTorch,
+    TorchSampler,
+)
+from tensorrt_llm._torch.pyexecutor.sampler.sampler_common import SampleType
+from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+from tensorrt_llm.bindings import SamplingConfig
+from tensorrt_llm.sampling_params import SamplingParams
+
+VOCAB_SIZE = 16
+NUM_REQUESTS = 3
+BAD_REQUEST = 1
+
+
+def _sampler() -> TorchSampler:
+    return TorchSampler(
+        TorchSampler.Args(
+            max_seq_len=32,
+            max_draft_len=0,
+            max_num_sequences=NUM_REQUESTS,
+            max_beam_width=1,
+            max_total_draft_tokens=0,
+            disable_overlap_scheduler=True,
+        )
+    )
+
+
+def _requests(params: SamplingParams, no_repeat_ngram_size: int | None = None) -> list[LlmRequest]:
+    requests = [
+        LlmRequest(
+            request_id=i,
+            max_new_tokens=8,
+            input_tokens=[1, 2, 3],
+            sampling_config=SamplingConfig(params._get_sampling_config()),
+            seq_slot=i,
+            is_streaming=False,
+        )
+        for i in range(NUM_REQUESTS)
+    ]
+    for request in requests:
+        request.py_no_repeat_ngram_size = no_repeat_ngram_size
+    return requests
+
+
+def _logits(bad_value: float) -> torch.Tensor:
+    logits = torch.randn(NUM_REQUESTS, VOCAB_SIZE, device="cuda")
+    logits[BAD_REQUEST, 5] = bad_value
+    return logits
+
+
+def _admit(sampler: TorchSampler, requests: list[LlmRequest]) -> None:
+    admission = ScheduledRequests()
+    admission.context_requests_last_chunk = list(requests)
+    sampler.setup_sampler_step(admission)
+
+
+def _sample(
+    sampler: TorchSampler, requests: list[LlmRequest], logits: torch.Tensor, *, in_graph: bool
+) -> SampleStateTorch:
+    _admit(sampler, requests)
+    batch = ScheduledRequests()
+    batch.generation_requests = list(requests)
+    outputs = {"logits": logits}
+    if in_graph:
+        sampler.stage_in_graph_sampling(batch, SampleType.FAST)
+        sampler.sample_in_graph(outputs, SampleType.FAST)
+    state = sampler.sample_async(batch, outputs, num_context_logits_prefix_sum=[0])
+    sampler.update_requests(state)
+    return state
+
+
+def _assert_only_bad_request_stopped(state: SampleStateTorch, requests: list[LlmRequest]) -> None:
+    assert state.nonfinite_requests == [requests[BAD_REQUEST]]
+    assert requests[BAD_REQUEST].state == LlmRequestState.GENERATION_COMPLETE
+    assert requests[BAD_REQUEST].get_num_tokens(0) == 3
+    for i, request in enumerate(requests):
+        if i == BAD_REQUEST:
+            continue
+        assert request.state != LlmRequestState.GENERATION_COMPLETE
+        assert request.get_num_tokens(0) == 4
+        assert 0 <= request.get_last_tokens(0) < VOCAB_SIZE
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf")], ids=["nan", "inf"])
+@pytest.mark.parametrize(
+    ("params", "no_repeat_ngram_size", "in_graph"),
+    [
+        pytest.param(SamplingParams(), None, False, id="stable_greedy"),
+        # The n-gram ban takes the batch off the stable path onto the general greedy one.
+        pytest.param(SamplingParams(), 2, False, id="general_greedy"),
+        pytest.param(SamplingParams(temperature=0.8, top_p=0.9), None, False, id="fused"),
+        pytest.param(SamplingParams(temperature=0.8, top_k=8), None, True, id="in_graph_fused"),
+    ],
+)
+def test_only_the_request_with_nonfinite_logits_stops(
+    params: SamplingParams, no_repeat_ngram_size: int | None, in_graph: bool, bad_value: float
+) -> None:
+    requests = _requests(params, no_repeat_ngram_size)
+
+    state = _sample(_sampler(), requests, _logits(bad_value), in_graph=in_graph)
+    # A device-side assert would surface here and poison the context for good.
+    torch.cuda.synchronize()
+
+    _assert_only_bad_request_stopped(state, requests)
+
+
+def test_negative_infinity_is_a_legal_mask_value() -> None:
+    requests = _requests(SamplingParams(temperature=0.8))
+
+    state = _sample(_sampler(), requests, _logits(float("-inf")), in_graph=False)
+
+    assert state.nonfinite_requests == []
+    assert all(request.get_num_tokens(0) == 4 for request in requests)
+
+
+def test_flagged_rows_map_to_their_requests() -> None:
+    rows = NonfiniteLogitRows(
+        flags=torch.tensor([False, False, False, True, True, False]),
+        rows_per_request=torch.tensor([1, 2, 3], dtype=torch.int32),
+    )
+    assert rows.request_indices() == [2]
+
+    rows = NonfiniteLogitRows(flags=torch.tensor([True, False, True]))
+    assert rows.request_indices() == [0, 2]
+
+    assert NonfiniteLogitRows(flags=torch.zeros(4, dtype=torch.bool)).request_indices() == []

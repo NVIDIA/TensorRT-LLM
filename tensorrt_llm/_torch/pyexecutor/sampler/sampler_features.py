@@ -77,6 +77,8 @@ __all__ = [
     "max_token_room",
     "meet_max_token_stop_criteria",
     "meet_stop_token_criteria",
+    "nonfinite_logit_rows",
+    "nonfinite_row_max",
     "scatter_new_tokens",
 ]
 
@@ -499,18 +501,34 @@ def fast_greedy_sample_kernel(
     new_tokens_cuda: torch.Tensor,
     batch_dest_indices: torch.Tensor,
     max_beam_width: int,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Applies fast greedy sampling to the logits.
 
-    Performs argmax and scatters tokens into the output buffer. All operations
-    are in-place.
+    Performs argmax and scatters tokens into the output buffer in place.
+    Returns the tokens and the per-row flags of ``nonfinite_row_max``.
     """
-    # Simple argmax for greedy sampling
-    next_tokens = torch.argmax(logits_cuda, dim=-1).to(dtype=new_tokens_cuda.dtype)
+    # Same token and tie-break as argmax; the row maxima come from the same
+    # reduction and flag the non-finite rows at no extra pass.
+    row_max, next_tokens = torch.max(logits_cuda, dim=-1)
+    next_tokens = next_tokens.to(dtype=new_tokens_cuda.dtype)
 
     # Scatter tokens into output buffer
     scatter_new_tokens(next_tokens, new_tokens_cuda, batch_dest_indices, max_beam_width)
-    return next_tokens
+    return next_tokens, nonfinite_row_max(row_max)
+
+
+def nonfinite_row_max(row_max: torch.Tensor) -> torch.Tensor:
+    """Flag the rows whose maximum is NaN or +inf.
+
+    The maximum propagates NaN, so one reduction covers both. -inf stays
+    legal: bans and filters mask tokens with it.
+    """
+    return ~(row_max < float("inf"))
+
+
+def nonfinite_logit_rows(logits_cuda: torch.Tensor) -> torch.Tensor:
+    """Flag the rows of ``logits_cuda`` holding NaN or +inf, without a host sync."""
+    return nonfinite_row_max(logits_cuda.amax(dim=-1))
 
 
 class EmbeddingBiasCache:

@@ -168,8 +168,8 @@ from .resource_manager import (BaseResourceManager, KVCacheManager,
                                request_context)
 from .response_utils import prepare_response, publish_execution_metadata
 from .runtime_hooks import ExecutorEvents, RuntimeHooks, runtime_hooks_of
-from .sampler import (AsyncWorkerMixin, Sampler, SamplerEvent, SampleState,
-                      SampleStateTensors)
+from .sampler import (NONFINITE_LOGITS_ERROR, AsyncWorkerMixin, Sampler,
+                      SamplerEvent, SampleState, SampleStateTensors)
 from .sampler.sampler_common import SampleType
 from .sampler.sampler_features import first_stop_reason
 from .scheduler import (RequestScheduler, ScheduledRequests,
@@ -13823,6 +13823,17 @@ class PyExecutor:
             error_msg = str(e)
             logger.error(f"Encountered an error in sampling: {error_msg}")
             self._handle_errors(error_msg)
+            return
+        if sample_state.nonfinite_requests:
+            # Caused by one request's inputs, not by server health: fail only
+            # those requests and leave the error budget alone.
+            logger.warning(
+                "Failing request(s) "
+                f"{[r.py_request_id for r in sample_state.nonfinite_requests]}: "
+                "non-finite logits")
+            self._handle_errors(NONFINITE_LOGITS_ERROR,
+                                requests=sample_state.nonfinite_requests,
+                                charge_budget=False)
 
     def _accumulate_spec_dec_stats(self, sample_state: SampleState) -> None:
         """Accumulate per-request spec-decode acceptance stats for one step.

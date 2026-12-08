@@ -72,7 +72,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
     NoFreeSlotsError,
     ResourceManagerType,
 )
-from tensorrt_llm._torch.pyexecutor.sampler.sampler import SampleState
+from tensorrt_llm._torch.pyexecutor.sampler.sampler import NONFINITE_LOGITS_ERROR, SampleState
 from tensorrt_llm._torch.pyexecutor.scheduler import (
     FCFSWaitingQueue,
     KVCacheV2Scheduler,
@@ -1089,6 +1089,52 @@ def test_encoder_input_above_max_num_tokens_fails_only_that_request() -> None:
     (error_msg,), kwargs = executor._handle_errors.call_args
     assert "The number of encoder tokens (17) exceeds the limit value (16)" in error_msg
     assert kwargs == {"requests": [requests[1]], "charge_budget": False}
+
+
+def _nonfinite_logits_executor(requests: list, update_requests: Mock) -> PyExecutor:
+    responses = []
+    return make_partial_executor(
+        sampler=Mock(update_requests=update_requests),
+        active_requests=list(requests),
+        _error_budget=Mock(),
+        _fatal_error=None,
+        _pending_transfer_responses=[],
+        _pending_response_terminations=[],
+        _enqueue_responses=Mock(side_effect=responses.extend),
+        _terminate_request=Mock(),
+        _wait_for_model_engine_input_copy=Mock(),
+        _transfer_owns_request_blocks=Mock(return_value=False),
+        _accumulate_spec_dec_stats=Mock(),
+        responses=responses,
+    )
+
+
+def test_nonfinite_logits_fail_only_the_flagged_request() -> None:
+    requests = [_make_admission_request(i) for i in range(3)]
+    state = SampleState(requests=requests)
+
+    def update_requests(sample_state: SampleState, resource_manager: object) -> None:
+        sample_state.nonfinite_requests.append(requests[1])
+
+    executor = _nonfinite_logits_executor(requests, Mock(side_effect=update_requests))
+
+    executor._update_requests(state)
+
+    assert [(rid, r.error_msg) for rid, r in executor.responses] == [(1, NONFINITE_LOGITS_ERROR)]
+    assert executor.active_requests == [requests[0], requests[2]]
+    executor._terminate_request.assert_called_once_with(requests[1])
+    executor._error_budget.consume.assert_not_called()
+
+
+def test_sampler_error_fails_the_batch_once() -> None:
+    requests = [_make_admission_request(i) for i in range(2)]
+    state = SampleState(requests=requests, nonfinite_requests=[requests[0]])
+    executor = _nonfinite_logits_executor(requests, Mock(side_effect=RuntimeError("boom")))
+    executor._handle_errors = Mock()
+
+    executor._update_requests(state)
+
+    executor._handle_errors.assert_called_once_with("boom")
 
 
 def test_model_validation_runs_after_the_sampler_and_before_the_budget() -> None:

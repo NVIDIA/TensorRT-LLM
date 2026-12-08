@@ -171,6 +171,7 @@ class TestStableGreedyFromGreedyTokens:
                 _,
                 new_tokens_host,
                 single_step_greedy,
+                _,
             ) = sampler._process_requests(batch, outputs, sampler.store.new_tokens, [0])
             torch.cuda.synchronize()
 
