@@ -259,8 +259,10 @@ class TestTransformersGuard:
 # ---------------------------------------------------------------------------
 # Per-video token counts without the processor's replacement offsets
 # ---------------------------------------------------------------------------
+# transformers 5.23 and later set valid_processor_kwargs without _defaults.
+@pytest.mark.parametrize("kwargs_without_defaults", [False, True])
 @pytest.mark.parametrize("use_image_id", [True, False])
-def test_video_token_counts_do_not_need_local_ids(use_image_id):
+def test_video_token_counts_do_not_need_local_ids(use_image_id, kwargs_without_defaults):
     from tensorrt_llm._torch.models.modeling_minicpmv4_6 import MiniCPMV4_6InputProcessor
     from tensorrt_llm.inputs.multimodal import MultimodalParams
     from tensorrt_llm.inputs.multimodal_data import VideoData
@@ -279,11 +281,13 @@ def test_video_token_counts_do_not_need_local_ids(use_image_id):
     processor.tllm_multimodal_token_id = 99
     processor._tokenizer = mock.Mock()
     processor._tokenizer.convert_tokens_to_ids = {"<image>": start, "<image_id>": id_start}.get
+    attributes = {"image_start_token": "<image>", "image_id_start_token": "<image_id>"}
+    if kwargs_without_defaults:
+        attributes["valid_processor_kwargs"] = type("Kwargs", (dict,), {})
     processor._processor = mock.Mock(
-        spec=["__call__", "image_start_token", "image_id_start_token"],
-        image_start_token="<image>",
-        image_id_start_token="<image_id>",
+        spec=["__call__", *attributes],
         return_value={"input_ids": torch.tensor([ids])},
+        **attributes,
     )
     clips = [VideoData([torch.zeros(3, 4, 4)] * frames, {}) for frames in (2, 1)]
 
