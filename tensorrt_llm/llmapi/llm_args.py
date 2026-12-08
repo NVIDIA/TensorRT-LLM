@@ -2369,7 +2369,7 @@ class MoeLoadBalancerConfig(_MoeLoadBalancerConfigBase):
         description=
         "Initial expert placement keyed by MoE layer index. Each value has `num_slots` entries, gives the expert ID held by each global slot, and covers every expert."
     )
-    layer_updates_per_iter: int = Field(
+    layer_updates_per_iter: NonNegativeInt = Field(
         default=0,
         description=
         "Number of MoE layers whose expert placement is updated per iteration. 0 keeps the initial placement (static EPLB); a positive value enables online EPLB."
