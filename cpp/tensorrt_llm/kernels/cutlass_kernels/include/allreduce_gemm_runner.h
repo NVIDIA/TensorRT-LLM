@@ -210,6 +210,13 @@ public:
     {
         return {};
     };
+
+    // Launch config used when the caller does not pick one. It depends only on the problem shape, so every rank of
+    // a group sees the same choice, which the shared tile barriers require.
+    virtual LaunchConfig getDefaultLaunchConfig(int /*M*/, int /*N*/, int /*K*/) const
+    {
+        return getSupportedLaunchConfigs().at(0);
+    }
 };
 
 template <typename ElementA_, typename ElementB_, typename ElementC_, typename ElementD_, typename ElementSFA_,
@@ -248,6 +255,8 @@ public:
     int run(ProblemArgs const& problem, cudaStream_t stream) override;
 
     std::vector<LaunchConfig> getSupportedLaunchConfigs() const override;
+
+    LaunchConfig getDefaultLaunchConfig(int M, int N, int K) const override;
 
 private:
     ProblemArgs swapAB(ProblemArgs const& problem) const;

@@ -297,6 +297,39 @@ GemmAllReduceImplRunner<GemmTraits>::getSupportedLaunchConfigs() const
     return configs;
 }
 
+template <typename GemmTraits>
+GemmAllReduceImplInterface::LaunchConfig GemmAllReduceImplRunner<GemmTraits>::getDefaultLaunchConfig(
+    int M, int N, int K) const
+{
+    auto const configs = getSupportedLaunchConfigs();
+    TLLM_CHECK_WITH_INFO(!configs.empty(), "No cutlass gemm impl found.");
+    // The tile extent along M decides how many tiles a skinny problem pads to. Transposed configs run the swapped
+    // problem, so their tile N spans M. Take the smallest extent that covers M, else the largest one.
+    auto extentAlongM = [](LaunchConfig const& config)
+    {
+        auto const [tileM, tileN, tileK] = enum_to_shape_tuple(config.tile_shape);
+        return config.transposed ? tileN : tileM;
+    };
+    LaunchConfig const* best = nullptr;
+    for (auto const& config : configs)
+    {
+        int const extent = extentAlongM(config);
+        if (best == nullptr)
+        {
+            best = &config;
+            continue;
+        }
+        int const bestExtent = extentAlongM(*best);
+        bool const covers = extent >= M;
+        bool const bestCovers = bestExtent >= M;
+        if ((covers && (!bestCovers || extent < bestExtent)) || (!covers && !bestCovers && extent > bestExtent))
+        {
+            best = &config;
+        }
+    }
+    return *best;
+}
+
 ///////////////////////////////////////
 // Private Methods
 ///////////////////////////////////////

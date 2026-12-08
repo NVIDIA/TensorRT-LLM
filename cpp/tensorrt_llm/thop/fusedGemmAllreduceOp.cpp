@@ -256,6 +256,19 @@ at::Tensor runGemmImpl(GemmAllReduceImplInterface* runner, GemmAllReduceImplInte
         D.data_ptr(), reinterpret_cast<void const*>(handle->uc_ptr), dSize, cudaMemcpyDeviceToDevice, stream));
     return D;
 }
+
+// A negative configIdx asks the runner for its shape-based default.
+GemmAllReduceImplInterface::LaunchConfig selectLaunchConfig(GemmAllReduceImplInterface const& runner,
+    std::vector<GemmAllReduceImplInterface::LaunchConfig> const& configs, int64_t configIdx, int64_t M, int64_t N,
+    int64_t K)
+{
+    if (configIdx < 0)
+    {
+        return runner.getDefaultLaunchConfig(M, N, K);
+    }
+    TORCH_CHECK(configIdx < static_cast<int64_t>(configs.size()), "configIdx out of bounds");
+    return configs[configIdx];
+}
 } // namespace
 
 namespace torch_ext
@@ -292,12 +305,6 @@ public:
     at::Tensor runGemm(at::Tensor const& mat1, at::Tensor const& mat2, at::Tensor const& mat1Scale,
         at::Tensor const& mat2Scale, at::Tensor const& alpha, int64_t configIdx) const
     {
-        if (configIdx < 0)
-        {
-            configIdx = 0;
-        }
-
-        TORCH_CHECK(configIdx < int64_t(mConfigs.size()), "configIdx out of bounds");
         const int64_t M = mat1.size(0);
         const int64_t N = mat2.size(0);
         const int64_t K = mat1.size(1) * 2;
@@ -312,7 +319,7 @@ public:
             .argAlphaPtr(reinterpret_cast<float const*>(alpha.const_data_ptr()))
             .argBeta(0.f)
             .argRanks(mRank, mGroup)
-            .argLaunchConfig(mConfigs[configIdx]);
+            .argLaunchConfig(selectLaunchConfig(*mRunner, mConfigs, configIdx, M, N, K));
 
         auto stream = at::cuda::getCurrentCUDAStream(mat1.get_device());
         return runGemmImpl(mRunner.get(), problemArgs, mat1.scalar_type(), mOutputDtype, stream, mRendezvous);
@@ -428,11 +435,6 @@ public:
             mat1Scale.numel() >= paddedM * kBlocks, "SM90 FP8 activation scale tensor is too small for the GEMM shape");
         TORCH_CHECK(
             mat2Scale.numel() >= nBlocks * kBlocks, "SM90 FP8 weight scale tensor is too small for the GEMM shape");
-        if (configIdx < 0)
-        {
-            configIdx = 0;
-        }
-        TORCH_CHECK(configIdx < static_cast<int64_t>(mConfigs.size()), "configIdx out of bounds");
 
         GemmAllReduceImplInterface::ProblemArgs problemArgs;
         problemArgs.argProblemShape(mat1.size(0), mat2.size(0), mat1.size(1), 1)
@@ -444,7 +446,7 @@ public:
             .argAlpha(1.0F)
             .argBeta(0.0F)
             .argRanks(mRank, mGroup)
-            .argLaunchConfig(mConfigs[configIdx]);
+            .argLaunchConfig(selectLaunchConfig(*mRunner, mConfigs, configIdx, m, n, mat1.size(1)));
 
         auto stream = at::cuda::getCurrentCUDAStream(mat1.get_device());
         return runGemmImpl(mRunner.get(), problemArgs, at::ScalarType::Float8_e4m3fn, mOutputDtype, stream, mRendezvous,
@@ -525,11 +527,6 @@ public:
             "GEMM+allreduce operand dtypes must match the runner input dtype");
         TORCH_CHECK(mat1.is_contiguous() && mat2.is_contiguous(), "GEMM+allreduce inputs must be contiguous");
         TORCH_CHECK(mat1.size(1) == mat2.size(1), "GEMM+allreduce K dimensions must match");
-        if (configIdx < 0)
-        {
-            configIdx = 0;
-        }
-        TORCH_CHECK(configIdx < static_cast<int64_t>(mConfigs.size()), "configIdx out of bounds");
 
         int64_t const M = mat1.size(0);
         int64_t const N = mat2.size(0);
@@ -543,7 +540,7 @@ public:
             .argAlpha(1.0F)
             .argBeta(0.0F)
             .argRanks(mRank, mGroup)
-            .argLaunchConfig(mConfigs[configIdx]);
+            .argLaunchConfig(selectLaunchConfig(*mRunner, mConfigs, configIdx, M, N, K));
 
         auto stream = at::cuda::getCurrentCUDAStream(mat1.get_device());
         return runGemmImpl(mRunner.get(), problemArgs, mInputDtype, mOutputDtype, stream, mRendezvous);
