@@ -290,8 +290,10 @@ def test_prepared_decode_preserves_multimodal_cache_identity_and_item_layout():
     finally:
         restored.multimodal_params.release_handles()
 
+    # Without its decode positions, a Qwen processor writes no record.
+    assert _decode_preparation(request, llm, {}, preprocessed) is None
     # An earlier context worker recorded the identity but omitted Qwen positions.
-    _handoff(request, _decode_preparation(request, llm, {}, preprocessed))
+    _handoff(request, {**json.loads(payload), "version": 2, "state": {}})
     assert _prepared_decode_from_request(request, llm) is None
 
 
