@@ -285,12 +285,17 @@ class VideoData(BaseModalityData):
             the source anchor in `update_hash` — combined with the
             sampling metadata, it uniquely identifies the decoded frame
             content without walking pixels.
+        decode_mode: Set by the media loader when the frames did not come
+            from an in-order decode (`"fast_seek"`). Such a decode can return
+            other pixels for the same source bytes, so `update_hash` adds it
+            to the source anchor.
     """
 
     frames: list[Image.Image] | list[torch.Tensor] | np.ndarray
     metadata: dict[str, Any]
     audio: AudioData | None = None
     raw_bytes_hash: str | None = None
+    decode_mode: str | None = None
 
     def __post_init__(self) -> None:
         if len(self.frames) == 0:
@@ -312,6 +317,10 @@ class VideoData(BaseModalityData):
             # given source bytes and sampling is captured in `meta`.
             hasher.update(b"<raw_bytes>")
             hasher.update(self.raw_bytes_hash.encode("utf-8"))
+            if self.decode_mode is not None:
+                # A seek can return other pixels than the in-order decode of this source.
+                hasher.update(b"<decode_mode>")
+                _hash_serialized_item(hasher, self.decode_mode)
         else:
             # No source anchor available (frame list constructed directly).
             for frame in self.frames:
