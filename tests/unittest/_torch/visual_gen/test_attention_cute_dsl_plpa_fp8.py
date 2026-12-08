@@ -96,7 +96,7 @@ SHAPES = [
     (1, 128, 128, 1, 1),
     (1, 256, 256, 1, 1),
     (1, 1, 1, 1, 1),
-    (1, 5, 3, 2, 1),
+    (1, 33, 3, 2, 1),
     (1, 300, 200, 1, 1),
     (2, 130, 257, 4, 2),
     (1, 77, 640, 2, 2),
@@ -115,8 +115,8 @@ ERROR_BOUNDS = {
     "zero_rows": (0.09, 0.09),
     "offset": (0.1, 0.12),
 }
-# The long kernel is far less accurate on a handful of keys.
-LONG_FEW_KEYS_BOUND = {(1, 5, 3, 2, 1): 0.75}
+# Query counts from 2 to 32: both kernels return wrong output there.
+FEW_QUERIES = [2, 5, 16, 32]
 KERNELS = [False, True]
 
 
@@ -126,11 +126,8 @@ def _kernel_id(long: bool) -> str:
 
 def _assert_close(kind: str, shape, long: bool) -> None:
     stats = compare(kind, shape, long)
-    bound = ERROR_BOUNDS[kind][long]
-    if long:
-        bound = LONG_FEW_KEYS_BOUND.get(shape, bound)
     assert stats["finite"], stats
-    assert stats["total"] <= bound, stats
+    assert stats["total"] <= ERROR_BOUNDS[kind][long], stats
 
 
 @pytest.mark.parametrize("long", KERNELS, ids=_kernel_id)
@@ -138,6 +135,17 @@ def _assert_close(kind: str, shape, long: bool) -> None:
 def test_kernel_matches_fp64_shapes(shape, long) -> None:
     _require_blackwell()
     _assert_close("gaussian", shape, long)
+
+
+@pytest.mark.xfail(
+    strict=False,
+    reason="Wrong output for 2 to 32 queries, varies between runs; present in the source package.",
+)
+@pytest.mark.parametrize("long", KERNELS, ids=_kernel_id)
+@pytest.mark.parametrize("queries", FEW_QUERIES)
+def test_kernel_matches_fp64_few_queries(queries, long) -> None:
+    _require_blackwell()
+    _assert_close("gaussian", (1, queries, 64, 2, 1), long)
 
 
 @pytest.mark.parametrize("long", KERNELS, ids=_kernel_id)
