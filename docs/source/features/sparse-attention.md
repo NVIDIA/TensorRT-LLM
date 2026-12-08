@@ -330,7 +330,36 @@ See the
 for model precision, hardware, parallelism, MTP, chunked-prefill, cache-reuse,
 and disaggregated-serving support.
 
+On a disaggregated generation worker of a DSA model such as GLM-5.2, or of
+DeepSeek-V4, `enable_kv_cache_offload: true` keeps the sparse KV history in
+host memory and fetches the blocks each decode step selects into a bounded GPU
+cache. Offload supports one-model MTP-Eagle drafting a linear chain with a fixed
+draft length D (`decoding_type: MTP` without `use_mtp_vanilla` or
+`use_dynamic_tree`): each step resolves the selections of its 1 + D query
+tokens together on a single beam. By default, single-query decode retains two
+selections and MTP retains one per query token. Set `gpu_cache_factor` to choose
+how many selections each query token retains. For top-k `K`, an MTP generation
+worker needs at least `(1 + D) * K` entries per request for potentially disjoint
+selections, plus one entry per in-flight unit. A factor of 1 requests that
+capacity, rounded up to whole pages. A smaller positive factor can work if page
+rounding still provides enough entries. Startup rejects a cache below this
+minimum. Increase the factor if the requested cache is too small. If the device
+limit is below the minimum, reduce the draft length. Single-query decode
+requires a factor of at least 1.
+Offload rejects Eagle3, vanilla MTP, dynamic trees, a variable draft length
+(`draft_len_schedule` or the acceptance-rate fallback), pipeline parallelism,
+and speculative decoding with MiniMax-M3.
+
+With MTP and sparse KV offload, the generation worker warms up the configured
+decode shapes using a temporary cache. It accounts for activation and CUDA graph
+memory before applying `free_gpu_memory_fraction` and captures the serving
+graphs again with the final cache. The capacity report gives the number of
+requests whose histories fit at the reported sequence length. Shorter requests
+can use larger graph batches.
+
 #### DeepSeek-V4 Hybrid Sparse Attention
+
+For generation-worker offload and MTP constraints, see the [KV cache offload section](#deepseek-sparse-attention).
 
 DeepSeek-V4 interleaves three model-native attention modes:
 
@@ -520,8 +549,9 @@ sparse_attention_config:
 
 Enable offload only on the generation worker and use matching KV precision
 on the context worker. An offloading worker serves only generation requests, so
-it requires a `cache_transceiver_config`. Offload requires single-token,
-single-beam generation, pipeline parallel size 1, and no speculative decoding.
+it requires a `cache_transceiver_config`. MiniMax-M3 offload requires
+single-token, single-beam generation, pipeline parallel size 1, and no
+speculative decoding.
 `gpu_cache_factor` multiplies the maximum union size (`sparse_topk_blocks`, which
 MSA fixes at 16, times local KV heads), with one additional block reserved for
 writing. A larger factor

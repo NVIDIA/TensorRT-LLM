@@ -933,6 +933,7 @@ class PyExecutor:
     _uses_torch_compile = False
     # TLLM_BENCHMARK_REQ_QUEUES_SIZE schedule state; see _configure_benchmark_req_queues_size.
     _benchmark_sweep = False
+    _benchmark_stage_error: Optional[str] = None
     _benchmark_stage_base_fetch = 0
     _benchmark_gate_rearm_pending = False
     # Whether the KV cache manager is a KVCacheManagerV2; set at construction.
@@ -6844,9 +6845,8 @@ class PyExecutor:
         local_no_fit = (local_has_stuck
                         and not scheduler_fitting_disagg_gen_init_requests
                         and not wait_for_disagg_gen_transfer_progress)
-        # A terminal vote exits every rank. Allow a rank's receive to settle
-        # first, even if only a peer is short of KV: error cleanup otherwise
-        # parks the request and the loop exits before its response or release.
+        # Allow every rank's receives to settle before failing the fill, so
+        # error cleanup can respond and release KV even on a fitting peer.
         # A live vote also owes a poll even if it never acquired local pages.
         transceiver = self.kv_cache_transceiver
         drain_pending = False
@@ -7033,16 +7033,21 @@ class PyExecutor:
                     f"{BENCHMARK_REQ_QUEUES_SIZE_ENV_VAR_NAME} (currently "
                     f"{self.benchmark_req_queues_size}).")
                 logger.error(error_msg)
-                # Fail all active and waiting requests on every rank so every
-                # client receives an error instead of hanging.
-                self._handle_errors(error_msg, requests=self.active_requests)
+                self._handle_errors(error_msg,
+                                    requests=self.active_requests,
+                                    charge_budget=not self._benchmark_sweep)
                 if (self.is_shutdown
                         and self.disagg.supports_group_receive_cancellation
                         and self.disagg.has_retiring_gen_receives):
-                    # Return no model work while the usual receive poll drains
-                    # the failed destinations before the worker exits.
+                    # Poll retiring destinations before shutdown.
                     return ScheduledRequests(), iter_stats
-                return None, None
+                if self.is_shutdown or not self._benchmark_sweep:
+                    return None, None
+                # A stage can have more requests than its fill target. Fail
+                # later admissions up to its budget and keep polling until
+                # all ranks have drained it. None would stop the event loop.
+                self._benchmark_stage_error = error_msg
+                scheduled_batch = ScheduledRequests()
 
         if self._packed_sync_enabled:
             # Executed on every pass that reaches this point (also
@@ -7686,7 +7691,8 @@ class PyExecutor:
             keepalive = getattr(self, "_gpu_keepalive", None)
             if can_forward:
                 if self._benchmark_sweep:
-                    self._log_benchmark_stage("gate_open")
+                    event = "failed" if self._benchmark_stage_error else "gate_open"
+                    self._log_benchmark_stage(event)
                 self._benchmark_fill_phase_active = False
                 self._fill_admit_cap = 0
                 self._benchmark_fill_stall_since = None
@@ -10878,6 +10884,7 @@ class PyExecutor:
             return
         self._log_benchmark_stage("drained")
         self._benchmark_stage_index += 1
+        self._benchmark_stage_error = None
         self._benchmark_stage_draining = False
         self._benchmark_stage_base_fetch = self.num_fetch_requests
         if self._benchmark_stage_index == len(self._benchmark_stages):
@@ -11490,6 +11497,11 @@ class PyExecutor:
 
         new_requests_cur_rank = self._fetch_new_requests(
             self.waiting_queue, self.active_requests)
+        if self._benchmark_stage_error is not None and new_requests_cur_rank:
+            self._handle_errors(self._benchmark_stage_error,
+                                requests=new_requests_cur_rank,
+                                charge_budget=False)
+            return []
 
         validated_requests = [
             request for request in new_requests_cur_rank
@@ -12574,7 +12586,7 @@ class PyExecutor:
         the fill phase would never be cleaned up (termination only runs
         after a forward pass), permanently wasting KV cache slots.
 
-        Once the fill phase completes and the gate opens, the flag is
+        Once a fill succeeds and the gate opens, the flag is
         cleared and this method stops skipping — the normal dummy
         add-forward-terminate lifecycle handles taper-down correctly
         (e.g., when ranks empty out at different rates due to varied
@@ -12587,6 +12599,10 @@ class PyExecutor:
         Returns:
             True if dummy insertion should be skipped for this iteration.
         """
+        # Every rank rejects the rest of a failed stage. There is no peer
+        # forward to pad, even if the router just assigned it more requests.
+        if self._benchmark_stage_error is not None:
+            return True
         if not self._benchmark_fill_phase_active or self.is_warmup:
             return False
 
@@ -13609,9 +13625,13 @@ class PyExecutor:
                     self._stream_ordering_events[1])
 
             if self._is_kv_manager_v2:
+                # The outputs go along for a manager that advances history by
+                # what the forward itself kept, before the host has read it.
                 self.kv_cache_manager.update_forward_resources(
                     scheduled_requests,
-                    wait_for_input_copy=self._wait_for_model_engine_input_copy)
+                    wait_for_input_copy=self._wait_for_model_engine_input_copy,
+                    forward_outputs=outputs
+                    if isinstance(outputs, dict) else None)
 
             self._kv_connector_wait_for_save()
             if route_capture is not None:

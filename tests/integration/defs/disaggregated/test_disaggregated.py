@@ -1448,7 +1448,9 @@ def test_disaggregated_router(disaggregated_test_root,
 
 def test_disaggregated_benchmark_gen_only_insufficient_kv(
         disaggregated_test_root, disaggregated_example_root, llm_venv):
-    """Test that gen-only benchmark mode raises an error when KV cache is too small to hold all benchmark requests, instead of hanging forever."""
+    """The same worker must serve a fitting stage after it reports an oversized fill."""
+    from concurrent.futures import ThreadPoolExecutor
+
     import openai
 
     qwen_model_root = os.path.join(llm_models_root(), "Qwen3", "Qwen3-0.6B")
@@ -1459,7 +1461,6 @@ def test_disaggregated_benchmark_gen_only_insufficient_kv(
 
     env = llm_venv._new_env.copy()
     env['TRTLLM_DISAGG_BENCHMARK_GEN_ONLY'] = '1'
-    env['TLLM_BENCHMARK_REQ_QUEUES_SIZE'] = '64'
 
     config_file = get_test_config("gen_only_insufficient_kv",
                                   disaggregated_example_root,
@@ -1471,42 +1472,35 @@ def test_disaggregated_benchmark_gen_only_insufficient_kv(
                              cwd=llm_venv.get_working_directory())
 
     try:
-        client = openai.OpenAI(api_key="tensorrt_llm",
-                               base_url=f"http://localhost:{server_port}/v1")
+        with openai.OpenAI(api_key="tensorrt_llm",
+                           base_url=f"http://localhost:{server_port}/v1",
+                           timeout=90,
+                           max_retries=0) as client, ThreadPoolExecutor(
+                               max_workers=64) as pool:
 
-        # Send 64 concurrent requests to trigger the benchmark fill loop
-        # and the insufficient KV cache error.
-        import concurrent.futures
+            def send_request():
+                with client.completions.create(
+                        model="Qwen3/Qwen3-0.6B",
+                        prompt="What is the capital of Germany?",
+                        max_tokens=10,
+                        temperature=0.0,
+                        extra_body={"ignore_eos": True},
+                        stream=True) as stream:
+                    finish_reason = None
+                    for chunk in stream:
+                        finish_reason = chunk.choices[0].finish_reason
+                    return finish_reason
 
-        def send_request():
-            try:
-                stream = client.completions.create(
-                    model="Qwen3/Qwen3-0.6B",
-                    prompt="What is the capital of Germany?",
-                    max_tokens=10,
-                    temperature=0.0,
-                    stream=True)
-                # Must iterate the stream to receive SSE error chunks
-                chunks = []
-                for chunk in stream:
-                    chunks.append(chunk.choices[0].text)
-                return "".join(chunks)
-            except Exception as e:
-                return e
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=64) as pool:
-            futures = [pool.submit(send_request) for _ in range(64)]
-            results = [f.result(timeout=120) for f in futures]
-
-        errors = [r for r in results if isinstance(r, Exception)]
-        # The executor's fail-fast message must reach a client; any other
-        # exception (connection refused, worker crash) is a different failure.
-        fail_fast_errors = [
-            e for e in errors
-            if "Insufficient KV cache for gen-only benchmark mode" in str(e)
-        ]
-        assert fail_fast_errors, \
-            f"Expected the insufficient-KV fail-fast error, got: {errors!r}"
+            for count in (4, 64, 4):
+                futures = [pool.submit(send_request) for _ in range(count)]
+                for future in futures:
+                    if count == 64:
+                        with pytest.raises(
+                                openai.APIError,
+                                match="Insufficient KV cache for gen-only"):
+                            future.result(timeout=120)
+                    else:
+                        assert future.result(timeout=120) == "length"
     finally:
         terminate(*ctx_workers, *gen_workers, disagg_server)
         shutil.rmtree(work_dir, ignore_errors=True)

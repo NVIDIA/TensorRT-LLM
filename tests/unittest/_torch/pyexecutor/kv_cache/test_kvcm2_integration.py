@@ -420,7 +420,7 @@ def _make_cache_config_for_test(
     cache_manager = make_host_cache_manager()
     cache_manager.layer_specs = None
     cache_manager._sparse_kv_offload = sparse_kv_offload
-
+    cache_manager._sparse_max_in_flight_tokens = 1
     cache_manager.kv_connector_manager = None
     cache_manager.max_beam_width = 1
     cache_manager.kv_cache_type = kv_cache_type
@@ -6871,7 +6871,11 @@ def test_sparse_batch_buffers_come_from_a_provisional_config(offload: bool) -> N
         return
     # 17 tokens of 16 and the decode step's one span five pages, padded to eight.
     batch = sparse_batch_shape(
-        config.layers, tokens_per_block=TOKENS_PER_BLOCK, max_batch_size=2, max_blocks_per_seq=8
+        config.layers,
+        tokens_per_block=TOKENS_PER_BLOCK,
+        max_batch_size=2,
+        max_blocks_per_seq=8,
+        max_in_flight_tokens=1,
     )
     assert batch.num_life_cycles == 2
     assert batch.selection_widths == (1,)
@@ -6992,6 +6996,24 @@ def _gen_init_request(request_id: int, prompt_len: int, max_new_tokens: int):
 
 
 @pytest.mark.cpu_only
+def test_plain_v2_gen_init_leaves_draft_slots_to_first_decode_step() -> None:
+    manager = _gen_init_manager(host_capacity_blocks=None)
+    manager.num_extra_kv_tokens = 1
+    request = _gen_init_request(7, 31, 8)
+    request.py_draft_tokens = [1, 2, 3]
+    cache = Mock(capacity=0)
+    manager.kv_cache_map[7] = cache
+    with (
+        patch.object(manager, "prepare_context_cache", return_value=0),
+        patch.object(manager, "_fill_fresh_kv_pages"),
+        patch.object(manager, "_log_window_crossing"),
+        patch("torch.cuda.Event"),
+    ):
+        assert manager.prepare_disagg_gen_init(request)
+    cache.resize.assert_called_once_with(32, 31)
+
+
+@pytest.mark.cpu_only
 def test_gen_init_reserves_host_history_to_completion() -> None:
     manager = _gen_init_manager(host_capacity_blocks=10)
     reservations = manager._host_history_reservations
@@ -7025,6 +7047,39 @@ def test_gen_init_reserves_host_history_to_completion() -> None:
         # A request whose cache could not be prepared reserves nothing.
         assert not manager.prepare_disagg_gen_init(_gen_init_request(4, 128, 0))
     assert reservations.reserved_blocks == 7
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("prompt_len", "num_extra_kv_tokens", "max_in_flight_tokens", "blocks"),
+    [
+        # Without speculation a step takes one token: 124 prompt and 2 output tokens.
+        (124, 0, 1, 1),
+        # MTP3. The last step starts at history 124 with a token still to generate and
+        # reserves 2D = 6 past it, to 130, beyond the 128 its last token and the drafter's
+        # two extra KV positions reach.
+        (124, 2, 6, 2),
+        (120, 2, 6, 1),
+        # With the overlap scheduler the next step's 1 + D tokens follow before this one
+        # settles: from history 120 to 130.
+        (120, 2, 10, 2),
+    ],
+)
+def test_gen_init_reserves_the_pages_its_last_step_reaches(
+    prompt_len: int, num_extra_kv_tokens: int, max_in_flight_tokens: int, blocks: int
+) -> None:
+    manager = _gen_init_manager(host_capacity_blocks=10)
+    manager.num_extra_kv_tokens = num_extra_kv_tokens
+    manager._sparse_max_in_flight_tokens = max_in_flight_tokens
+    manager._host_history_capacity_blocks = 10
+    request = _gen_init_request(1, prompt_len, 2)
+
+    assert manager.get_request_kv_block_budget(request) == (blocks, 10)
+    with patch.object(KVCacheManagerV2, "_prepare_disagg_gen_init_cache", return_value=True):
+        assert manager.prepare_disagg_gen_init(request)
+    reservations = manager._host_history_reservations
+    assert reservations is not None
+    assert reservations.reserved_blocks == blocks
 
 
 @pytest.mark.cpu_only
@@ -7389,6 +7444,89 @@ def test_sparse_kv_offload_rejects_speculative_decoding() -> None:
             KvCacheConfig(enable_block_reuse=False),
             Mapping(),
             spec_config=MTPDecodingConfig(max_draft_len=1),
+        )
+    # A backend that reads several query tokens per request takes a fixed draft
+    # length, but not a variable one: padding would need more than one dummy.
+    KVCacheManagerV2._check_sparse_kv_offload_config(
+        SparseKvCacheOffloadConfig(),
+        KvCacheConfig(enable_block_reuse=False),
+        Mapping(),
+        spec_config=MTPDecodingConfig(max_draft_len=3),
+        allow_speculation=True,
+    )
+    with pytest.raises(ValueError, match="draft_len_schedule"):
+        KVCacheManagerV2._check_sparse_kv_offload_config(
+            SparseKvCacheOffloadConfig(),
+            KvCacheConfig(),
+            Mapping(),
+            spec_config=MTPDecodingConfig(max_draft_len=3, draft_len_schedule={1: 3, 2: 1}),
+            allow_speculation=True,
+            max_batch_size=2,
+        )
+    for cutoff, expected_field in [(1, "max_concurrency"), (2, None)]:
+
+        def check_cutoff():
+            KVCacheManagerV2._check_sparse_kv_offload_config(
+                SparseKvCacheOffloadConfig(),
+                KvCacheConfig(),
+                Mapping(),
+                spec_config=MTPDecodingConfig(max_draft_len=3, max_concurrency=cutoff),
+                allow_speculation=True,
+                max_batch_size=2,
+            )
+
+        if expected_field is None:
+            check_cutoff()
+        else:
+            with pytest.raises(ValueError, match=expected_field):
+                check_cutoff()
+    with pytest.raises(ValueError, match="variable draft length"):
+        KVCacheManagerV2._check_sparse_kv_offload_config(
+            SparseKvCacheOffloadConfig(),
+            KvCacheConfig(enable_block_reuse=False),
+            Mapping(),
+            spec_config=MTPDecodingConfig(
+                max_draft_len=3, acceptance_rate_window_size=8, acceptance_rate_threshold=0.5
+            ),
+            allow_speculation=True,
+        )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "spec_config",
+    [
+        # Siblings share a position, and the accepted path is not a prefix of the step.
+        pytest.param(
+            lambda: MTPDecodingConfig(
+                max_draft_len=3, use_dynamic_tree=True, dynamic_tree_max_topK=2
+            ),
+            id="mtp_dynamic_tree",
+        ),
+        # Vanilla MTP drafts through its own worker and spec metadata.
+        pytest.param(
+            lambda: MTPDecodingConfig(max_draft_len=1, use_mtp_vanilla=True), id="mtp_vanilla"
+        ),
+        # A step also feeds mask tokens past the drafts.
+        pytest.param(
+            lambda: PARDDecodingConfig(max_draft_len=3, speculative_model="draft"), id="pard"
+        ),
+        pytest.param(
+            lambda: Eagle3DecodingConfig(max_draft_len=3, speculative_model="draft"),
+            id="eagle3",
+        ),
+    ],
+)
+def test_sparse_kv_offload_takes_only_linear_mtp_eagle_drafts(spec_config) -> None:
+    # Offload writes a step's tokens at consecutive positions and keeps the prefix the
+    # step accepts, which one-model MTP-Eagle drafting a linear chain guarantees.
+    with pytest.raises(ValueError, match="only with one-model MTP-Eagle drafting a linear chain"):
+        KVCacheManagerV2._check_sparse_kv_offload_config(
+            SparseKvCacheOffloadConfig(),
+            KvCacheConfig(enable_block_reuse=False),
+            Mapping(),
+            spec_config=spec_config(),
+            allow_speculation=True,
         )
 
 

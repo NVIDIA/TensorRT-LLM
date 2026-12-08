@@ -37,7 +37,11 @@ from tensorrt_llm._torch.pyexecutor.scheduler.prefix_wait_planner import (
     MAX_WAIT_PASSES,
     MIN_GAIN_BLOCKS,
 )
-from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import BudgetTracker, ScheduleAction
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import (
+    BudgetTracker,
+    KVCacheV2Scheduler,
+    ScheduleAction,
+)
 from tensorrt_llm.llmapi.llm_args import (
     CapacitySchedulerPolicy,
     ContextChunkingPolicy,
@@ -590,6 +594,7 @@ def make_kv_cache_manager(
 
     mgr.preempt_request.side_effect = preempt_request
     # A bare Mock would answer truthily and suppress every stall check.
+    mgr.defers_generation_resume.return_value = False
     mgr.has_pending_preemption.return_value = False
     # No deferred close is pending unless a test queues one.
     mgr.flush_deferred_closes.return_value = False
@@ -639,9 +644,8 @@ def make_scheduler(
     context_starvation_iterations: int | None = None,
     recover_lost_kv_per_rank: bool = True,
     **scheduler_kwargs,
-) -> object:
+) -> KVCacheV2Scheduler:
     """Create KVCacheV2Scheduler, patching isinstance check for mock mgr."""
-    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 
     with patch(
         "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.KVCacheManagerV2",
@@ -1044,6 +1048,18 @@ class TestKVCacheFailuresGen:
         reqs = [make_gen_request(i) for i in range(3)]
         out = sched.schedule_request(reqs, set())
         assert len(out.generation_requests) == 3
+
+    def test_deferred_resume_skips_allocation_and_admits_following_requests(self):
+        mgr = make_kv_cache_manager(can_evict=True)
+        sched = make_scheduler(mgr, max_num_tokens=100)
+        waiting, ready = make_gen_request(0), make_gen_request(1)
+        mgr.defers_generation_resume.side_effect = lambda req: req is waiting
+        out = sched.schedule_request([waiting, ready], set())
+        assert ids(out.generation_requests) == [1]
+        mgr.try_allocate_generation.assert_called_once_with(ready)
+        mgr.suspend_request.assert_not_called()
+        mgr.defers_generation_resume.side_effect = None
+        assert ids(sched.schedule_request([waiting], set()).generation_requests) == [0]
 
     def test_gen_alloc_fails_no_victim(self):
         call_count = [0]

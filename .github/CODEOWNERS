@@ -338,6 +338,7 @@
 # rule must stay below the directory rule above, so it cannot live in the KV
 # CACHE MANAGER section.
 /tensorrt_llm/_torch/attention/backends/sparse/*/cache_manager.py @NVIDIA/trt-llm-kv-cache-manager-devs
+/tensorrt_llm/_torch/attention/backends/sparse/offload.py @NVIDIA/trt-llm-torch-attention-devs @NVIDIA/trt-llm-kv-cache-manager-devs
 /tensorrt_llm/_torch/modules/fla @NVIDIA/trt-llm-torch-attention-devs
 /tests/microbenchmarks/cute_dsl_kernels/paged_mqa_logits @NVIDIA/trt-llm-torch-attention-devs
 /scripts/trtllm_gen_fmha_stage_kv @NVIDIA/trt-llm-torch-attention-devs

@@ -1032,14 +1032,15 @@ Each offloaded layer runs three steps in a generation step:
 1. **Write.** The new latent row goes to the request's reserved arena row, not
    to the paged cache. DSA passes an `MlaLatentWriteTarget`
    (`backends/trtllm.py`) to `mla_rope_generation`. Pool 0 starts at the
-   arena, each request owns a one-token page whose block offset is its row,
-   and `write_slots` is -1 for padding tokens. An NVFP4 latent's pointers also
+   arena. Each of a request's Q query tokens has a one-token page. Its block
+   offset names its reserved arena row and its write slot selects the page
+   within the request. Padding takes slot -1. An NVFP4 latent's pointers also
    name the scale arena. The DeepSeek-V4 compressor writes compressed rows
    through the state's write indices. Attention raises unless
    `sparse_offload_state.write_layer` is the current layer.
 2. **Fetch.** `fetch_sparse_indices` makes the selected history resident in
-   the arena and returns arena rows. These rows, merged with the row written
-   this step, replace the global KV-pool indices that the predictor would
+   the arena using one row of Q × K selections per request. Shared ordinals
+   resolve once. The fetched rows, merged with the in-flight write rows, replace the global KV-pool indices that the predictor would
    otherwise hand to attention.
 3. **Attend.** `sparse_runtime_params.aux_kv_cache_pool_ptr` names the arena
    base of the layer's data buffer, so the sparse MLA kernel reads arena rows
