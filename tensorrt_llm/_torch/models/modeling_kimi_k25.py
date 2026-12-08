@@ -1212,8 +1212,11 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
                 item_media["video", i] = chunks
                 video_prompt_parts.append(vid_prompt)
 
-        # The shared marker gets its modality from the request manifest. An
-        # explicit video marker also identifies that occurrence in the text.
+        # The shared marker gets its modality from the request manifest.
+        # Without one it is an image when the request has images and a video
+        # otherwise. An explicit marker names its modality in the text. A
+        # prompt with none of these markers is used as written and must hold
+        # one <|media_pad|> per media chunk.
         image_pattern = r"<\|media_(?:begin|start)\|>(?:image<\|media_content\|>)?<\|media_pad\|><\|media_end\|>"
         video_marker = getattr(self._config, "video_placeholder", "<|kimi_k25_video_placeholder|>")
         pattern = re.compile(f"{image_pattern}|{re.escape(video_marker)}")
@@ -1225,19 +1228,26 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
             counts = {"video": 0, "image": 0}
             ordered = []
             for marker in markers:
-                modality = "video" if marker == video_marker else "image"
+                modality = "video" if marker == video_marker or not images else "image"
                 ordered.append((modality, counts[modality]))
                 counts[modality] += 1
             refs = tuple(ordered)
         refs = refs or tuple(item_media)
+        if markers and len(markers) != len(item_media):
+            raise ValueError(
+                f"Kimi prompt has {len(markers)} media markers for {len(item_media)} media items; "
+                "mark every image and video (an image with <|media_begin|>image"
+                f"<|media_content|><|media_pad|><|media_end|>, a video with {video_marker}) "
+                "or none of them, and without markers write one <|media_pad|> per image and "
+                "per video chunk"
+            )
         if (
             len(refs) != len(item_media)
             or set(refs) != item_media.keys()
-            or (videos and len(markers) != len(refs))
             or any(
                 (marker == video_marker) != (modality == "video")
                 for marker, (modality, _) in zip(markers, refs)
-                if typed or "image" in marker
+                if marker == video_marker or "image" in marker
             )
         ):
             raise ValueError("Kimi media order and placeholders must match the supplied items")

@@ -50,12 +50,19 @@ clip is present. Temporal padding can give both selections the same grid and
 cache key. For clips already sampled by the caller, set
 `mm_processor_kwargs={"do_sample_frames": False}` or submit them separately.
 
-Kimi K2.5 matches the items of a request with both images and videos to the
-markers in its prompt. Each image needs the framed marker that the chat
-template writes, `<|media_begin|>image<|media_content|><|media_pad|><|media_end|>`,
-and each video needs the model's video placeholder. The markers must follow
-`mm_item_order` when the request gives one; otherwise the markers set the
-order. A request whose markers and items disagree is rejected.
+Kimi K2.5 matches the items of a request with a video to the markers in its
+prompt. The prompt marks every image and video, or none of them. An image has
+the framed marker that the chat template writes,
+`<|media_begin|>image<|media_content|><|media_pad|><|media_end|>`, and a video
+has the model's video placeholder. The shared marker
+`<|media_begin|><|media_pad|><|media_end|>`, which `trtllm-serve` writes for
+both, takes its modality from `mm_item_order`; without an item order it is an
+image when the request has images and a video otherwise. The markers must
+follow `mm_item_order` when the request gives one; otherwise the markers set
+the order. A prompt without these markers is used as written: it must hold one
+`<|media_pad|>` per image and per video chunk, and a request with both images
+and videos must give `mm_item_order`. A request whose markers and items
+disagree is rejected.
 
 Nemotron-H dynamic tiling divides the available token budget among the
 images. Adding an image can change another image's target size. The cache
