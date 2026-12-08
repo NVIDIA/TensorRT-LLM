@@ -222,6 +222,7 @@ def _sample_sparse_video(
     captures: list[_SparseVideoCapture] | None = None,
     enable_fast_seek: bool = False,
     capture_options: str = "",
+    raw_bytes_hash: str | None = None,
     **index: Any,
 ) -> tuple[VideoData, list[_SparseVideoCapture]]:
     frame_count = 1024
@@ -241,6 +242,7 @@ def _sample_sparse_video(
         num_frames=3,
         fps=-1,
         cv2_backend=cv2.CAP_FFMPEG,
+        raw_bytes_hash=raw_bytes_hash,
         decoded_memory_reserver=decoded_memory_reserver,
         # Leave the option out to test the loader's default.
         **({"enable_fast_seek": True} if enable_fast_seek else {}),
@@ -377,6 +379,23 @@ def test_sparse_seek_mismatch_restarts_sequentially(
     assert reservations.events == ["reserve", "release", "reserve", "commit"]
     assert actual.metadata["frames_indices"] == expected.metadata["frames_indices"]
     np.testing.assert_array_equal(actual.frames, expected.frames)
+
+
+def test_frames_kept_from_a_seek_get_their_own_cache_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    def key(**options: Any) -> str:
+        video, _ = _sample_sparse_video(monkeypatch, raw_bytes_hash="ab" * 32, **options)
+        hasher = default_hasher()
+        video.update_hash(hasher)
+        return hasher.hexdigest()
+
+    in_order = key()
+    # An in-order decode keeps the key it had before the decode mode was added.
+    assert in_order == "ad77c02027eb409fc7661f7b69081346e9ce81b32c3d446d963b216bc5324605"
+    # A rejected plan and a failed seek both return the in-order decode.
+    assert key(enable_fast_seek=True, mismatch="grid") == in_order
+    assert key(enable_fast_seek=True, mismatch="position") == in_order
+    # A real decoder can return other pixels after a seek than in order.
+    assert key(enable_fast_seek=True) != in_order
 
 
 def test_cancelled_sparse_seek_does_not_restart(monkeypatch: pytest.MonkeyPatch) -> None:

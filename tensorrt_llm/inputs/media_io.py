@@ -1206,6 +1206,8 @@ def _load_video_by_cv2(
     skipped samples carry. A failed position check restarts decoding
     sequentially. Enable it only for trusted inputs: header checks cannot
     stop a crafted file from making one seek decode most of the file again.
+    A result that keeps frames from a seek has `decode_mode="fast_seek"`,
+    which the cache key adds to `raw_bytes_hash`.
 
     `format` controls the return type:
       `"pt"`  - list[torch.Tensor], dtype=float32, shape=(C, H, W), range
@@ -1421,6 +1423,8 @@ def _load_video_by_cv2(
 
         if stacked_rgb is None or not valid_indices:
             raise ValueError("Video has no readable frames.")
+        # A frame at or after the first seek target was decoded after a seek.
+        seek_frames_kept = seek_plan is not None and valid_indices[-1] >= min(seek_plan.values())
         if format == "np" and len(valid_indices) < num_frames_to_sample:
             stacked_rgb = stacked_rgb[: len(valid_indices)].copy()
         else:
@@ -1462,6 +1466,7 @@ def _load_video_by_cv2(
         frames=loaded_frames,
         metadata=metadata,
         raw_bytes_hash=raw_bytes_hash,
+        decode_mode="fast_seek" if seek_frames_kept else None,
     )
     try:
         frame_bytes = (
