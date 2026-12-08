@@ -77,19 +77,6 @@ def fixed_params() -> dict[str, Any]:
     return {"max_tokens": 8, "max_beam_width": 2}
 
 
-@contextmanager
-def _single_process_context() -> Generator[None, None, None]:
-    prev = os.environ.get("TLLM_WORKER_USE_SINGLE_PROCESS")
-    os.environ["TLLM_WORKER_USE_SINGLE_PROCESS"] = "1"
-    try:
-        yield
-    finally:
-        if prev is None:
-            os.environ.pop("TLLM_WORKER_USE_SINGLE_PROCESS", None)
-        else:
-            os.environ["TLLM_WORKER_USE_SINGLE_PROCESS"] = prev
-
-
 def _build_llm(
     fixed_params: dict[str, Any],
     input_prompts: list[list[int]],
@@ -119,7 +106,8 @@ def reference_outputs(
 ) -> dict[tuple[int, ...] | None, list[GenerationResult]]:
     """Run the default (non-speculative) beam-search path once per stop-token config."""
     gc.collect(2)
-    with _single_process_context():
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
         llm = _build_llm(fixed_params, input_prompts, enable_speculative_beam_history_d2h=False)
     with llm:
         outputs = {
@@ -141,13 +129,15 @@ def speculative_llm(
     Depends on ``reference_outputs`` so the baseline engine is shut down before
     this in-process engine starts, avoiding concurrent ``LLM`` instances.
     """
-    del reference_outputs
     gc.collect(2)
-    with _single_process_context():
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
         llm = _build_llm(fixed_params, input_prompts, enable_speculative_beam_history_d2h=True)
     with llm:
-        # Warm up once before any test attaches method patches.
-        _generate(llm, input_prompts, _make_sampling_params(fixed_params, None))
+        # Warm up once on the freshly built engine and verify first-generate parity
+        # before any test attaches method patches.
+        warmup = _generate(llm, input_prompts, _make_sampling_params(fixed_params, None))
+        _assert_outputs_equal(warmup, reference_outputs[None])
         yield llm
     gc.collect(2)
 
