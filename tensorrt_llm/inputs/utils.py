@@ -54,8 +54,8 @@ from tensorrt_llm.tokenizer.deepseek_v41 import DeepseekV41Tokenizer
 
 from .media_io import (MEDIA_IO_REGISTRY, BaseMediaIO, VideoFrameSelector,
                        VideoMediaIO, _decode_base64_with_limit,
-                       _load_and_convert_image, _safe_aiohttp_get,
-                       _safe_request_get)
+                       _load_and_convert_image, _normalize_file_uri,
+                       _safe_aiohttp_get, _safe_request_get)
 from .media_io import convert_image_mode as convert_image_mode
 from .media_io import read_media_bytes
 
@@ -70,7 +70,7 @@ def load_base64_image(parsed_url: str) -> Image.Image:
         msg = "Only base64 data URLs are supported for now."
         raise NotImplementedError(msg)
 
-    content = _decode_base64_with_limit(data)
+    content = base64.b64decode(data)
     image = _load_and_convert_image(BytesIO(content))
     return image
 
@@ -627,7 +627,10 @@ def load_image(image: Union[str, Image.Image],
     if isinstance(image, Image.Image):
         return image.convert('RGB')
 
-    image = _load_and_convert_image(BytesIO(read_media_bytes(image)))
+    if isinstance(image, str) and urlparse(image).scheme in ("", "file"):
+        image = _load_and_convert_image(Path(_normalize_file_uri(image)))
+    else:
+        image = _load_and_convert_image(BytesIO(read_media_bytes(image)))
 
     if format == "pt":
         return ToTensor()(image).to(device=device)
@@ -692,6 +695,11 @@ def load_video(
                             device=device,
                             extract_audio=extract_audio,
                             select_video_frames=select_video_frames)
+    scheme = urlparse(video).scheme
+    if scheme in ("", "file"):
+        return video_io.load_file(video)
+    if scheme == "data":
+        return video_io.load_bytes(load_base64_video(video))
     return video_io.load_bytes(read_media_bytes(video))
 
 
@@ -713,9 +721,10 @@ async def async_load_video(
                       "pil"), "format must be one of 'pt', 'np', 'pil'"
 
     if urlparse(video).scheme == "data":
-        return await VideoMediaIO._run_in_executor(
-            load_video, video, num_frames, fps, format, device, extract_audio,
-            select_video_frames)
+        return await VideoMediaIO._run_in_executor(load_video, video,
+                                                   num_frames, fps, format,
+                                                   device, extract_audio,
+                                                   select_video_frames)
 
     video_io = VideoMediaIO(num_frames=num_frames,
                             fps=fps,
@@ -734,6 +743,9 @@ def load_audio(
     scheme = urlparse(audio).scheme
     if scheme == "data":
         raise ValueError(f"Unsupported URL scheme: {scheme!r}")
+    if scheme in ("", "file"):
+        return soundfile.read(
+            _normalize_file_uri(audio) if scheme == "file" else audio)
     return soundfile.read(BytesIO(read_media_bytes(audio)))
 
 
@@ -745,7 +757,7 @@ async def async_load_audio(
 ) -> Tuple[np.ndarray, int]:
     if is_base64:
         return await asyncio.to_thread(
-            lambda: soundfile.read(BytesIO(_decode_base64_with_limit(audio))))
+            lambda: soundfile.read(BytesIO(base64.b64decode(audio))))
     if urlparse(audio).scheme not in ("http", "https"):
         return await asyncio.to_thread(load_audio, audio, format, device)
     audio_data = await _safe_aiohttp_get(audio)
