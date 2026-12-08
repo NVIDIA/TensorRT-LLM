@@ -843,17 +843,24 @@ class MiniCPMV4_6InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
             video_metadata = [getattr(vd, "metadata", None) for vd in video_datas]
         items = images or video_datas or []
         processor = self.processor
-        # transformers 5.23 and later define no _defaults on these kwargs.
-        defaults = getattr(getattr(processor, "valid_processor_kwargs", None), "_defaults", {})
-        if len(items) > 1 and "return_text_replacement_offsets" in defaults.get("text_kwargs", {}):
+        # transformers 5.23 and later take the offsets switch as a processor
+        # kwarg and define no _defaults; 5.15 to 5.22 default it in text_kwargs.
+        switch = "return_text_replacement_offsets"
+        kwargs_cls = getattr(processor, "valid_processor_kwargs", None)
+        top_level = switch in getattr(kwargs_cls, "__annotations__", {})
+        defaults = getattr(kwargs_cls, "_defaults", {})
+        if len(items) > 1 and (top_level or switch in defaults.get("text_kwargs", {})):
+            # transformers rejects two different values of the switch.
+            text_kwargs = dict(mm_processor_kwargs.get("text_kwargs", {}))
+            text_kwargs.pop(switch, None)
             mm_processor_kwargs = {
-                **mm_processor_kwargs,
-                "text_kwargs": {
-                    **mm_processor_kwargs.get("text_kwargs", {}),
-                    "return_text_replacement_offsets": True,
-                },
+                name: value
+                for name, value in mm_processor_kwargs.items()
+                if name not in (switch, "text_kwargs")
             }
-            mm_processor_kwargs.pop("return_text_replacement_offsets", None)
+            (mm_processor_kwargs if top_level else text_kwargs)[switch] = True
+            if text_kwargs:
+                mm_processor_kwargs["text_kwargs"] = text_kwargs
         processed_inputs = self._preprocess(
             text_prompt, images, videos, video_metadata, mm_processor_kwargs
         )
@@ -887,15 +894,21 @@ class MiniCPMV4_6InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
             else:
                 # Older processors open each image and each video frame with one start marker.
                 marker = getattr(processor, "image_start_token", None)
+                placeholder = getattr(processor, f"{modality}_token", None)
                 frames = [1] * len(items) if images else [len(video.frames) for video in items]
                 lengths = []
-                if isinstance(marker, str) and marker not in text_prompt:
+                # They expand what the text holds, so it must name each item once.
+                if (
+                    isinstance(marker, str)
+                    and isinstance(placeholder, str)
+                    and text_prompt.count(placeholder) == len(items)
+                ):
                     marker_id = self.tokenizer.convert_tokens_to_ids(marker)
-                    starts = torch.where(input_ids == marker_id)[0]
+                    token_id = self.config.image_token_id if images else self.config.video_token_id
+                    # A marker typed into the text is not followed by a media token.
+                    opens = (input_ids[:-1] == marker_id) & (input_ids[1:] == token_id)
+                    starts = torch.where(opens)[0]
                     if all(frames) and len(starts) == sum(frames):
-                        token_id = (
-                            self.config.image_token_id if images else self.config.video_token_id
-                        )
                         counts = (input_ids == token_id).cumsum(0)
                         starts = starts[torch.tensor([0, *frames[:-1]]).cumsum(0)]
                         lengths = torch.diff(counts[starts], append=counts[-1:]).tolist()
