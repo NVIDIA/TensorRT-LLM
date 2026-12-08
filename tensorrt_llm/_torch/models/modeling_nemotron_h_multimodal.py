@@ -1841,14 +1841,14 @@ class NemotronHMultimodalInputProcessor(
             # If audio was extracted from this video, append <so_start><so_embedding>*M<so_end>
             # so the prompt has placeholder slots for audio embeddings produced by
             # _interleave_video_audio_embeddings at forward time. Reuse
-            # _get_num_tokens_per_audio (which returns M + 2) and derive M; this keeps
+            # _get_num_tokens_per_audio for M; this keeps
             # the count consistent with audio expansion and avoids
             # an unnecessary librosa.resample (we only need the resampled length, not
             # the resampled samples themselves).
             # Audio is NOT pruned by EVS, so both streams need identical audio slots.
             if audio is not None and self._audio_extractor is not None:
-                num_audio_context = (
-                    self._get_num_tokens_per_audio(audio=(audio.samples, audio.sample_rate)) - 2
+                num_audio_context = self._get_num_tokens_per_audio(
+                    audio=(audio.samples, audio.sample_rate)
                 )
                 audio_ids = (
                     [self._sound_start_token_id]
@@ -2727,9 +2727,9 @@ class NemotronHMultimodalInputProcessor(
         audio: Union[np.ndarray, Tuple[np.ndarray, int]],
         **kwargs,
     ) -> int:
-        """Return the total number of MM tokens for a single audio item.
+        """Return the number of audio feature tokens for a single audio item.
 
-        The count includes the `<so_start>` and `<so_end>` special tokens.
+        The count excludes the `<so_start>` and `<so_end>` special tokens.
         The audio is resampled to the extractor's sampling rate when
         provided as a `(np.ndarray, int)` tuple, so the returned count matches
         what `extractor.audio_token_count` would produce in the full path
@@ -2744,9 +2744,9 @@ class NemotronHMultimodalInputProcessor(
             **kwargs: Additional processor arguments are ignored.
 
         Returns:
-            int: The total number of MM tokens (feature tokens + 2 for
-                `<so_start>` and `<so_end>`) that a single audio item expands
-                to in the prompt.
+            int: The number of `<so_embedding>` tokens that a single audio
+                item expands to in the prompt, between `<so_start>` and
+                `<so_end>`.
         """
         if self._audio_extractor is None:
             raise ValueError(
@@ -2768,9 +2768,7 @@ class NemotronHMultimodalInputProcessor(
         if orig_sr != target_sr:
             audio_length = math.ceil(audio_length * (target_sr / orig_sr))
 
-        num_context_tokens = extractor.audio_token_count(audio_length)
-        # +2 for <so_start> and <so_end>
-        return num_context_tokens + 2
+        return extractor.audio_token_count(audio_length)
 
     @staticmethod
     def _resample_audios(
