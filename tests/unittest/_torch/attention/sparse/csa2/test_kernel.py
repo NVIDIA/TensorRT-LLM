@@ -1661,7 +1661,7 @@ def test_unfused_fp8_staging_matches_fused_bytes(monkeypatch):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @torch.inference_mode()
-def test_shared_active_rows_preserve_compaction_and_decode_once(dtype):
+def test_shared_active_rows_preserve_compaction_and_decode_once(dtype, monkeypatch):
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.attention.backends.sparse.csa2.kernel import stage_shared_rows
@@ -1807,7 +1807,10 @@ def test_shared_active_rows_preserve_compaction_and_decode_once(dtype):
             bank[selected_main].view(torch.uint8), expected_main.view(torch.uint8), atol=0, rtol=0
         )
         if getattr(torch.ops.trtllm, "csa2_aux_sm103_supported", lambda: False)():
+            kg = stage_shared_rows.__globals__
             main_a = pack_rows(torch.randn(32, 512, device="cuda", dtype=torch.bfloat16), "main")
+            assert not kg["can_use_dec_bank_v3"](bank, swa, main_a, plan, metadata, 5)
+            monkeypatch.setitem(kg, "_DEC_BANK_V3_MIN_MAIN_ROWS", 1)
             b_rows = [[0, 1, 3, -1], [2, 3, 0, -1], [-1] * 4, [0, 2, 3, -1], [0] * 4]
             log_b = torch.tensor(b_rows, device="cuda", dtype=torch.int32)
             vis_m, np2 = torch.full((5,), 4, device="cuda"), torch.tensor([0.3], device="cuda")
@@ -1818,10 +1821,10 @@ def test_shared_active_rows_preserve_compaction_and_decode_once(dtype):
                 it = vars(metadata).items()
                 d = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in it}
                 d.pop("_csa2_wl_rows", None)
+                z2, z17 = (torch.zeros(n, device="cuda", dtype=torch.int32) for n in (2, 17))
                 d["shared_pool"], d["_csa2_shared_format"] = torch.zeros_like(bank), None
                 d["_csa2_shared_selected"] = torch.zeros_like(metadata._csa2_shared_selected)
-                d["_csa2_shared_main_scales"] = torch.zeros(2, device="cuda", dtype=torch.int32)
-                d["_csa2_stage_scale_bitmap"] = torch.zeros(17, device="cuda", dtype=torch.int32)
+                d["_csa2_shared_main_scales"], d["_csa2_stage_scale_bitmap"] = z2, z17
                 d["_csa2_stage_kv_dequant"], d["_csa2_stage_kv_quant"] = unit.clone(), unit.clone()
                 return SimpleNamespace(**d)
 
@@ -1849,16 +1852,15 @@ def test_shared_active_rows_preserve_compaction_and_decode_once(dtype):
             for m, v3 in ((rm, False), (vm, True)):
                 st(m, v3, swa, None, log_b, np2.reciprocal(), np2, reuse_main=v3, **kw1)
             eq(vm, rm)
-            om._csa2_wl_rows = torch.empty(1, dtype=torch.int32, device="cuda")
-            om._csa2_wl_slots, om._csa2_wl_cap = om._csa2_wl_rows.clone(), 100
+            om._csa2_wl_rows = z1 = torch.empty(1, dtype=torch.int32, device="cuda")
+            om._csa2_wl_slots, om._csa2_wl_cap = z1.clone(), 100
             om._csa2_wl_meta = torch.zeros(4, dtype=torch.int32, device="cuda")
-            st(om, True)
-            st(rm0, False)
-            st(rm2, False, other_swa, main_slots, logical, 2 * unit, unit / 2)
-            assert om._csa2_wl_meta[3].item() == 1
-            eq(om, rm0)
             s2, f1 = (other_swa, main_slots, logical, 2 * unit, unit / 2), dict(compact=False)
             f1["parity"] = 1
+            for m, a in ((om, (True,)), (rm0, (False,)), (rm2, (False, *s2)), (gm, (True,))):
+                st(m, *a)
+            assert om._csa2_wl_meta[3].item() == 1
+            eq(om, rm0)
             for a, kw, fmt, ref in (
                 ((False,), {}, "fallback", rm0),
                 ((True, *s2), f1, "fallback", rm2),
@@ -1873,7 +1875,6 @@ def test_shared_active_rows_preserve_compaction_and_decode_once(dtype):
                 st(um, True)
             assert getattr(um, "_csa2_wl_rows", None) is None
             assert um._csa2_shared_format == "fallback"
-            st(gm, True)
             cg, swa_bk, ref_g = torch.cuda.CUDAGraph(), swa.clone(), cm()
             with torch.cuda.graph(cg):
                 st(gm, True)
@@ -2757,7 +2758,7 @@ def test_prefix_gather_matches_reference(visible_dtype, monkeypatch):
         assert torch.equal(bounds.cpu(), expected[3])
         assert expected[2].any() and not expected[2].all()
     if getattr(torch.ops.trtllm, "csa2_aux_sm103_supported", lambda: False)():
-        g = torch.cuda.CUDAGraph()
+        g, fb = torch.cuda.CUDAGraph(), [t.clone() for t in (data, scales, valid, bounds)]
         with torch.cuda.graph(g):
             gather_prefix_keys_(
                 pages, table, visible, descriptors, page_size, 90, data, scales, valid, bounds
@@ -2765,9 +2766,9 @@ def test_prefix_gather_matches_reference(visible_dtype, monkeypatch):
         visible.fill_(30)
         pages.bitwise_xor_(0x3C)
         g.replay()
-        fb = [t.clone() for t in (data, scales, valid, bounds)]
         with monkeypatch.context() as mp:
-            mp.setattr(torch.ops.trtllm, "csa2_aux_sm103_supported", lambda: False)
+            mp.setattr(torch.ops.trtllm, "csa2_prefix_gather_v4", None)
+            mp.setitem(gather_prefix_keys_.__globals__, "_PREFIX_GATHER_V4_MAX_KEYS", keys - 1)
             gather_prefix_keys_(pages, table, visible, descriptors, page_size, 90, *fb)
         assert all(torch.equal(a, b) for a, b in zip((data, scales, valid, bounds), fb))
 
@@ -3348,16 +3349,14 @@ def test_sm103_gather_rmsnorm_bf16_d512():
     """gather_rmsnorm_bf16_d512: int32/int64, strided, empty, CUDA Graph & bad-stride rejection."""
     op = torch.ops.trtllm.csa2_gather_rmsnorm_bf16_d512
     src = torch.randn(512, 1024, device="cuda", dtype=torch.bfloat16)[:, :512]
-    w = torch.randn(512, device="cuda", dtype=torch.bfloat16)
+    w, cg = torch.randn(512, device="cuda", dtype=torch.bfloat16), torch.cuda.CUDAGraph()
     for dt in (torch.int32, torch.int64):
         idx = torch.randint(0, 512, (385,), device="cuda", dtype=dt)
-        act = op(src, idx, w, 1e-20)
-        gr = src.index_select(0, idx.long()).float()
+        act, gr = op(src, idx, w, 1e-20), src.index_select(0, idx.long()).float()
         exp = (gr * torch.rsqrt(gr.pow(2).mean(-1, keepdim=True) + 1e-20) * w.float()).bfloat16()
         cos = torch.nn.functional.cosine_similarity(act.float().flatten(), exp.float().flatten(), 0)
         assert cos > 0.99999
         torch.testing.assert_close(act, exp, atol=2e-2, rtol=2e-2)
-    cg = torch.cuda.CUDAGraph()
     with torch.cuda.graph(cg):
         g_out = op(src, idx, w, 1e-20)
     cg.replay()

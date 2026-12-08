@@ -3179,6 +3179,7 @@ def map_selection_(
 
 
 _SM103_AUX_SUPPORT_CACHE: dict[int, tuple[object, bool]] = {}
+_PREFIX_GATHER_V4_MAX_KEYS, _DEC_BANK_V3_MIN_MAIN_ROWS = 65536, 32768
 
 
 def sm103_aux_supported(device_index: int | None) -> bool:
@@ -3213,14 +3214,14 @@ def _wl_ready(m, device: torch.device, need: int) -> bool:
 
 def can_use_dec_bank_v3(bank, swa_pool, main_pool, plan, metadata, count: int) -> bool:
     """Whether DecBank20 V3 can serve this shared-bank FP8 staging call."""
-    ok = bank.dtype == torch.float8_e4m3fn and main_pool is not None and plan.main_rows > 0
-    ok = ok and bank.stride(0) == 512 and bank.data_ptr() % 32 == 0
+    ok = bank.dtype == torch.float8_e4m3fn and main_pool is not None and bank.stride(0) == 512
+    ok = ok and plan.main_rows >= _DEC_BANK_V3_MIN_MAIN_ROWS and bank.data_ptr() % 32 == 0
     ok = ok and swa_pool.data_ptr() % 16 == 0 and int(swa_pool.stride(0)) % 16 == 0
     ok = ok and main_pool.data_ptr() % 16 == 0 and int(main_pool.stride(0)) % 16 == 0
     ok = ok and sm103_aux_supported(bank.device.index)
-    if not ok or not torch.cuda.is_current_stream_capturing():
-        return ok
-    return _wl_ready(metadata, bank.device, _dec_bank_v3_wl_cap(plan.main_rows, count))
+    if ok and torch.cuda.is_current_stream_capturing():
+        return _wl_ready(metadata, bank.device, _dec_bank_v3_wl_cap(plan.main_rows, count))
+    return ok
 
 
 def gather_prefix_keys_(
@@ -3270,7 +3271,8 @@ def gather_prefix_keys_(
     _check(
         pages.data_ptr() % 16 == 0 and keys.data_ptr() % 16 == 0, "16-byte aligned pages and keys"
     )
-    if int(descriptors.shape[0]) > 0 and page_size > 0 and sm103_aux_supported(pages.device.index):
+    ok_v4 = int(descriptors.shape[0]) > 0 and total_keys <= _PREFIX_GATHER_V4_MAX_KEYS
+    if ok_v4 and page_size > 0 and sm103_aux_supported(pages.device.index):
         args = (pages, table, visible, descriptors, keys, scales, valid, rows_out)
         torch.ops.trtllm.csa2_prefix_gather_v4(*args, int(page_size), int(max_positions))
         return
