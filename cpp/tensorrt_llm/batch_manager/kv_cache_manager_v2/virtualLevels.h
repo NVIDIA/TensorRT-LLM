@@ -114,40 +114,22 @@ struct LevelTransitionCell
 //! Per cache level: the level its evicted pages fall into, or nullopt when they are dropped.
 using LevelSuccessors = TypedVec<CacheLevel, std::optional<CacheLevel>>;
 
-namespace level_table_detail
-{
-inline std::optional<CacheLevel> nextLevelOfPrecision(
-    TypedVec<CacheLevel, CachePrecision> const& precisions, CacheLevel after, CachePrecision precision)
-{
-    for (CacheLevel next = after + 1; next < precisions.size(); ++next)
-    {
-        if (precisions[next] == precision)
-        {
-            return next;
-        }
-    }
-    return std::nullopt;
-}
-
-//! The base default: a level hands its pages on unchanged, so only to the next deeper level of its own precision
-//! (level 0 is HIGH); levels of the other precision in between are passed by. Memory pressure never changes a
-//! precision.
-inline std::optional<CacheLevel> defaultEvictionSuccessor(
-    TypedVec<CacheLevel, CachePrecision> const& precisions, CacheLevel level)
-{
-    return nextLevelOfPrecision(precisions, level, level == kHotLevel ? CachePrecision::HIGH : precisions[level]);
-}
-} // namespace level_table_detail
-
-//! The base default. Every level, level 0 included: the next deeper level of its own precision. A level without
-//! one ends its chain: a page nobody holds is dropped there and a held page stays. With only HIGH levels every
-//! successor is the next level, which is main's manager.
+//! The base default. Every level, level 0 included: the next deeper level of its own precision (level 0 is HIGH).
+//! A level without one ends its chain: a page nobody holds is dropped there and a held page stays.
 [[nodiscard]] inline LevelSuccessors defaultEvictionSuccessors(TypedVec<CacheLevel, CachePrecision> const& precisions)
 {
     LevelSuccessors successors(precisions.size(), std::nullopt);
     for (CacheLevel level{0}; level < precisions.size(); ++level)
     {
-        successors[level] = level_table_detail::defaultEvictionSuccessor(precisions, level);
+        CachePrecision const target = level == kHotLevel ? CachePrecision::HIGH : precisions[level];
+        for (CacheLevel next = level + 1; next < precisions.size(); ++next)
+        {
+            if (precisions[next] == target)
+            {
+                successors[level] = next;
+                break;
+            }
+        }
     }
     return successors;
 }

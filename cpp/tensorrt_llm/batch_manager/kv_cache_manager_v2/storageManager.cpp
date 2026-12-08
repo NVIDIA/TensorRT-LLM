@@ -4203,7 +4203,7 @@ TypedVec<PoolGroupIndex, float> StorageManager::getUtilization(
     for (PoolGroupIndex pgIdx{0}; pgIdx < numPoolGroups(level); ++pgIdx)
     {
         auto const s = getStatistics(level, pgIdx, localityDomainId);
-        if (s.total == 0)
+        if (mHasVirtualLevels && s.total == 0)
         {
             // No slots: a skipped pool group (none by configuration), or one with a fixed slot count of zero.
             // Nothing is in use there, and nothing can be: it never holds a resume back.
@@ -4861,14 +4861,6 @@ TypedVec<PoolGroupIndex, float> StorageManager::projectPoolGroupRatio(
             * static_cast<double>(dstBytesPerSlot) / static_cast<double>(srcBytesPerSlot);
     }
     return normalizeToRatio(dstPoolGroupWeights);
-}
-
-TypedVec<LifeCycleId, float> StorageManager::ratioFromBatch(BatchDesc const& batch, int tokensPerBlock,
-    std::optional<SwaScratchReuseConfig> const& swaScratchReuse, size_t deviceGranularity,
-    TypedVec<PoolGroupIndex, std::vector<PoolIndex>> const& sparsePools) const
-{
-    return normalizeToRatio(
-        slotsToBytes(typicalSlotsForBatch(batch, tokensPerBlock, swaScratchReuse), deviceGranularity, sparsePools));
 }
 
 TypedVec<LifeCycleId, SlotCount> StorageManager::typicalSlotsForBatch(

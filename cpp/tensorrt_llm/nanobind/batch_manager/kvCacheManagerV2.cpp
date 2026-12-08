@@ -346,6 +346,28 @@ static std::vector<kv::LayerGroupId> toLayerGroupIds(std::optional<std::vector<i
     return result;
 }
 
+static std::vector<kv::BlockOrdinal> toBlockOrdinals(std::vector<int> const& blocks)
+{
+    std::vector<kv::BlockOrdinal> ordinals;
+    ordinals.reserve(blocks.size());
+    for (int const block : blocks)
+    {
+        ordinals.emplace_back(block);
+    }
+    return ordinals;
+}
+
+static std::vector<std::vector<kv::BlockOrdinal>> toBlockOrdinalLists(std::vector<std::vector<int>> const& lists)
+{
+    std::vector<std::vector<kv::BlockOrdinal>> result;
+    result.reserve(lists.size());
+    for (auto const& blocks : lists)
+    {
+        result.push_back(toBlockOrdinals(blocks));
+    }
+    return result;
+}
+
 //! The whole transition matrix as rows[src][dst] = (TransitionKind, LevelConversion).
 static std::vector<std::vector<std::pair<kv::TransitionKind, kv::LevelConversion>>> transitionMatrixRows(
     kv::LevelTransitionMatrix const& matrix)
@@ -2555,12 +2577,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             [](kv::KvCache& self, std::vector<int> const& blocks, std::optional<int> level,
                 std::optional<std::vector<int>> layerGroupIds)
             {
-                std::vector<kv::BlockOrdinal> ordinals;
-                ordinals.reserve(blocks.size());
-                for (int const block : blocks)
-                {
-                    ordinals.emplace_back(block);
-                }
+                auto const ordinals = toBlockOrdinals(blocks);
                 auto const layerGroups = toLayerGroupIds(layerGroupIds);
                 nb::gil_scoped_release release;
                 return self.markBlockPressureLevel(ordinals,
@@ -2581,15 +2598,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             [](kv::KvCache& self, std::optional<int> capacity, std::optional<int> historyLength,
                 std::vector<std::vector<int>> const& inPlaceBlocks)
             {
-                std::vector<std::vector<kv::BlockOrdinal>> ordinals(inPlaceBlocks.size());
-                for (size_t layerGroup = 0; layerGroup < inPlaceBlocks.size(); ++layerGroup)
-                {
-                    ordinals[layerGroup].reserve(inPlaceBlocks[layerGroup].size());
-                    for (int const block : inPlaceBlocks[layerGroup])
-                    {
-                        ordinals[layerGroup].emplace_back(block);
-                    }
-                }
+                auto const ordinals = toBlockOrdinalLists(inPlaceBlocks);
                 nb::gil_scoped_release release;
                 return self.resizeWithIncomingLevels(capacity, historyLength, ordinals);
             },
@@ -4185,14 +4194,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 {
                     caches.push_back(kvCache.get());
                 }
-                std::vector<std::vector<kv::BlockOrdinal>> ordinals(blocks.size());
-                for (size_t request = 0; request < blocks.size(); ++request)
-                {
-                    for (int const block : blocks[request])
-                    {
-                        ordinals[request].emplace_back(block);
-                    }
-                }
+                auto const ordinals = toBlockOrdinalLists(blocks);
                 auto const layerGroups = toLayerGroupIds(layerGroupIds);
                 nb::gil_scoped_release release;
                 return kv::KvCache::transferBlocks(

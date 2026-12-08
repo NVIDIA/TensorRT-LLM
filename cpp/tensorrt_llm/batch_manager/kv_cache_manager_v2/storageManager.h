@@ -753,9 +753,6 @@ private:
     TypedVec<LifeCycleId, SlotCount> computeSlotsFromConstraints(std::vector<BatchDesc> const& constraints,
         int tokensPerBlock, std::optional<SwaScratchReuseConfig> const& swaScratchReuse,
         float maxUtilForResume = 1.0f) const;
-    TypedVec<LifeCycleId, float> ratioFromBatch(BatchDesc const& batch, int tokensPerBlock,
-        std::optional<SwaScratchReuseConfig> const& swaScratchReuse, size_t deviceGranularity,
-        TypedVec<PoolGroupIndex, std::vector<PoolIndex>> const& sparsePools) const;
     // Slots a typical batch weighs a life cycle with: its pages plus one optional endpoint per request.
     TypedVec<LifeCycleId, SlotCount> typicalSlotsForBatch(
         BatchDesc const& batch, int tokensPerBlock, std::optional<SwaScratchReuseConfig> const& swaScratchReuse) const;
