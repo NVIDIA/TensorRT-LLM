@@ -1243,7 +1243,7 @@ def _drop_page_cache_of_dirs(checkpoint_dirs: list[str],
 
 
 def _release_checkpoint_page_cache(
-        checkpoint_dirs: list[str]) -> Optional[float]:
+        checkpoint_dirs: list[str | os.PathLike[str]]) -> Optional[float]:
     """Drop the page cache of the checkpoint files this server read on this node.
 
     Controlled by ``TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE``:
@@ -1307,7 +1307,7 @@ def _release_checkpoint_page_cache(
 
     start = time.monotonic()
     checkpoint_dirs = sorted(
-        {directory
+        {os.fspath(directory)
          for directory in checkpoint_dirs if directory})
     node_comm = None
     is_dropper = True
@@ -1627,7 +1627,7 @@ class ModelLoader:
         # Reset before the total timer starts: the timer writes into this dict.
         self._metrics = {}
         # Directories _timed_load read checkpoint files from.
-        self._checkpoint_dirs_read: list[str] = []
+        self._checkpoint_dirs_read: list[str | os.PathLike[str]] = []
         # Track the model until it is returned: localized MoE banks are driver
         # mappings that outlive it, so any failure before then must release them.
         self._model_in_load = None

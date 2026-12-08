@@ -5822,11 +5822,12 @@ class PerfSanityTestConfig:
             timeout = disagg_config.timeout
             disagg_serving_type = disagg_config.disagg_serving_type
 
-            # Opt single-node co-located CTX and GEN servers out of page-cache
-            # release: both processes run on the same host and read the same
-            # checkpoint files.
+            # Use the job's value if exported; else "1" on short-lock GB300 nodes
+            # (both servers release during startup so lock-expiry compaction stays
+            # out of the measurement, at the cost of a re-read by the slower loader);
+            # else "0" so co-located servers do not drop each other's shared pages.
             disagg_page_cache_default = (
-                os.environ.get(RELEASE_CHECKPOINT_PAGE_CACHE_ENV, "0")
+                (self.page_cache_release_default or "0")
                 if local_launch
                 else self.page_cache_release_default
             )

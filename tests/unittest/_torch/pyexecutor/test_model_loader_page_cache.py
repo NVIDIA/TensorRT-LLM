@@ -501,3 +501,18 @@ def test_auto_mode_returns_none_when_drop_skips_on_os_error(
 
     assert model_loader._release_checkpoint_page_cache([str(ckpt_dir)]) is None
     assert calls == ["allgather", "barrier", "bcast"]
+
+
+def test_release_normalizes_mixed_str_and_path_checkpoint_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[str]
+) -> None:
+    ckpt_dir = tmp_path / "ckpt"
+    draft_dir = tmp_path / "draft"
+    comm = _FakeNodeComm(0, [], calls)
+    monkeypatch.setattr(model_loader, "local_mpi_comm", lambda: comm)
+
+    seconds = model_loader._release_checkpoint_page_cache([str(ckpt_dir), draft_dir])
+
+    expected = sorted([str(ckpt_dir), str(draft_dir)])
+    assert calls == ["allgather", f"drop {expected}", "barrier"]
+    assert seconds is not None and seconds >= 0

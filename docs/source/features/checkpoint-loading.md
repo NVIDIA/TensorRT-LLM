@@ -523,11 +523,17 @@ node (which defaults to `0`). Encoder subcommands (`embeddings`, `rerank`, and
 `mm_embedding_serve`) keep `ModelLoader`'s default of `0`. If you launch multiple
 separate `trtllm-serve` processes on one physical host (for example, single-node
 disaggregated serving with separate processes or multiple replicas sharing a
-checkpoint), set `TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE=0` so one server does not
-drop pages another is still reading. Perf-sanity sets `1` for its GB300 servers
-on short-lock Lustre nodes (`lru_max_age <= 600000` ms) and defaults DWDP context
-instances and single-node disaggregated (`hardware.single_node: true`) servers to
-`0` unless the job's environment sets `TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE`. A
+checkpoint), setting `TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE=0` prevents one
+server from dropping pages another is still reading (at the risk of a
+lock-expiry drop ~10 minutes into serving on short-lock Lustre), whereas `1` or
+`auto` moves the drop into startup for co-launched servers at the cost of a
+re-read by the slower loader (a server started while another is already serving
+runs its release during that peer's serving). Perf-sanity sets `1` for its GB300
+servers on short-lock Lustre nodes (`lru_max_age <= 600000` ms), defaults DWDP
+context instances to `0` unless the job's environment sets
+`TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE`, and gives single-node disaggregated
+(`hardware.single_node: true`) servers the job's value if exported, else `1` on
+short-lock GB300 nodes, else `0`. A
 server's YAML `env_vars` / `env_overrides`, then the job's environment, take
 precedence.
 
