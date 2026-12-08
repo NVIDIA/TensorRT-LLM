@@ -125,7 +125,7 @@ def test_the_codec_state_names_every_attention_layer(monkeypatch):
 
 def test_cold_provider_run_noop_on_zero_pages(monkeypatch):
     """`_run` returns immediately for `num_pages == 0` without calling `_pairs`."""
-    provider = P.QsaColdIndexProvider()
+    provider = object.__new__(P.QsaColdIndexPages)
     monkeypatch.setattr(
         P, "_pairs", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("called"))
     )
