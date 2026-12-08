@@ -334,6 +334,7 @@ def test_the_engine_tokenizes_the_text_unless_the_native_renderers_ids_are_the_p
         ("audio", "device", "cpu"),
         # Only the server can enable a seek, since a crafted file makes it slow.
         ("video", "enable_fast_seek", True),
+        ("video", "enable_fast_seek", False),
     ],
 )
 def test_chat_rejects_media_option_even_without_media(tmp_path, modality, option, value):
@@ -348,3 +349,4 @@ def test_chat_rejects_media_option_even_without_media(tmp_path, modality, option
     )
     assert response.status_code == 400
     assert f"media_io_kwargs.{modality}.{option}" in response.text
+    assert "Remove this key" in response.text
