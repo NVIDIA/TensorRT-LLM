@@ -49,9 +49,13 @@ Qwen3-VL and Cosmos3 can also change which frames they select when another
 clip is present. Temporal padding can give both selections the same grid and
 cache key. For clips already sampled by the caller, set
 `mm_processor_kwargs={"do_sample_frames": False}` or submit them separately.
-The loader change proposed in [#22831](https://github.com/NVIDIA/TensorRT-LLM/pull/22831)
-removes this Qwen3-VL case by selecting frames per video and passing them to
-the processor without a second sampling pass.
+
+Kimi K2.5 matches the items of a request with both images and videos to the
+markers in its prompt. Each image needs the framed marker that the chat
+template writes, `<|media_begin|>image<|media_content|><|media_pad|><|media_end|>`,
+and each video needs the model's video placeholder. The markers must follow
+`mm_item_order` when the request gives one; otherwise the markers set the
+order. A request whose markers and items disagree is rejected.
 
 Nemotron-H dynamic tiling divides the available token budget among the
 images. Adding an image can change another image's target size. The cache
@@ -59,7 +63,7 @@ key includes the chosen size.
 
 The Python API decodes image file paths, HTTP(S) URLs and base64 data URLs
 with the server image loader. For RGB output it preserves the stored
-orientation and composites transparency onto white. `load_image` and
+orientation and composites RGBA transparency onto white. `load_image` and
 `load_video` return editable media. A video from `load_video` carries
 a digest of its source file in `raw_bytes_hash`, and its cache key uses
 that digest and the sampling metadata instead of the frames. Set

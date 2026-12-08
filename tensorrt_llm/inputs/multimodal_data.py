@@ -75,7 +75,7 @@ class MMHashResult(NamedTuple):
 
     uuids: dict[str, list[str | None]] | None
     """Modality -> list of original UUID strings. `None` entries mark
-    items that fell back to content-only hashing. The whole dict is
+    items hashed without a UUID. The whole dict is
     `None` when the caller supplied no UUIDs at all."""
 
 
