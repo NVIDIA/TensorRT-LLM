@@ -7766,3 +7766,33 @@ class TestDwdpLaunch:
         assert message.startswith("Dense DWDP (dwdp_config.enable_dense) ")
         assert message.endswith("Change the launch configuration or set "
                                 "dwdp_config.enable_dense=False.")
+
+
+@pytest.mark.cpu_only
+def test_explicit_gpus_per_node_wins_over_ray_local_world_size(
+        tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("RAY_LOCAL_WORLD_SIZE", "4")
+    args = TorchLlmArgs(model=tmp_path,
+                        skip_tokenizer_init=True,
+                        orchestrator_type="ray",
+                        tensor_parallel_size=8,
+                        gpus_per_node=4)
+
+    mapping = args.parallel_config.to_mapping()
+
+    assert args.gpus_per_node == 4
+    assert mapping.gpus_per_node == 4
+    assert mapping.is_multi_node()
+    assert mapping.get_node_rank(4) == 1
+
+
+@pytest.mark.cpu_only
+def test_ray_local_world_size_still_fills_in_unset_gpus_per_node(
+        tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("RAY_LOCAL_WORLD_SIZE", "4")
+    args = TorchLlmArgs(model=tmp_path,
+                        skip_tokenizer_init=True,
+                        orchestrator_type="ray",
+                        tensor_parallel_size=8)
+
+    assert args.gpus_per_node == 8
