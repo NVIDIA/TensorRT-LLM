@@ -1,12 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Source timing for model processors that consume sampled video frames."""
+"""The video frame plan that the media loader and the model processors share."""
 
+import copy
+import inspect
 import math
 import operator
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, fields
+from functools import partial
 from itertools import pairwise
 from typing import Any, Optional
 
@@ -154,6 +157,141 @@ def validate_video_frame_indices(indices: list[int], frame_count: int, frame_bud
         raise ValueError("Selected video frame indices must be ordered integers within the source.")
 
 
+@dataclass(frozen=True)
+class VideoSource:
+    """The source timeline that frame indices refer to."""
+
+    total_num_frames: int
+    fps: Optional[float]
+    duration: Optional[float] = None
+    # None for an encoded file. Otherwise the source indices of the delivered frames.
+    available: Optional[tuple[int, ...]] = None
+
+
+class VideoFrameSampler:
+    """A model's frame rule. The default runs the checkpoint's HF ``sample_frames``.
+
+    The rule runs on a copy of the HF video processor, with the request's options in HF
+    meanings. The frame cap lowers the rule's own ``max_frames`` and ``num_frames``, so the
+    rule still places the frames. A rate needs the source clock: a clip whose record has
+    neither FPS nor duration keeps its frames, unless the HF rule has a default clock. Declare
+    only a rule whose cost scales with the frames it selects: the source frame count comes
+    from the container header.
+    """
+
+    def __init__(self, *, default_enabled: Optional[bool] = None) -> None:
+        # None follows the checkpoint's do_sample_frames.
+        self.default_enabled = default_enabled
+
+    def select(
+        self, video_processor: Any, spec: VideoSamplingSpec, source: VideoSource, cap: int
+    ) -> list[int]:
+        from transformers.video_processing_utils import BaseVideoProcessor
+        from transformers.video_utils import VideoMetadata
+
+        component = copy.copy(video_processor)
+        num_frames, fps = spec.num_frames, spec.fps
+        if num_frames is None and fps is None:
+            num_frames = getattr(component, "num_frames", None)
+            fps = None if num_frames is not None else getattr(component, "fps", None)
+        # A target of one kind replaces the checkpoint's target of the other kind.
+        component.num_frames, component.fps = num_frames, fps
+        if hasattr(component, "max_frames"):
+            max_frames = spec.max_frames or component.max_frames
+            component.max_frames = cap if max_frames is None else min(max_frames, cap)
+            min_frames = spec.min_frames or getattr(component, "min_frames", None)
+            if min_frames is not None:
+                component.min_frames = min(min_frames, component.max_frames)
+        if num_frames is None and fps is None:
+            num_frames = cap
+        elif num_frames is not None:
+            num_frames = min(num_frames, cap)
+        sample = component.sample_frames
+        if type(component).sample_frames is BaseVideoProcessor.sample_frames:
+            # HF's uniform sampler: count the frames here, within the cap.
+            if num_frames is None and source.fps:
+                num_frames = int(min(source.total_num_frames / source.fps * fps, cap))
+        elif (
+            num_frames is not None and "temporal_patch_size" in inspect.signature(sample).parameters
+        ):
+            # This rule rounds a frame count to whole temporal patches. Round within the cap.
+            patch = component.temporal_patch_size
+            num_frames = min(round(num_frames / patch), cap // patch) * patch
+        metadata = VideoMetadata(total_num_frames=source.total_num_frames, fps=source.fps)
+        try:
+            if num_frames is None:
+                indices = sample(metadata=metadata, fps=fps)
+            else:
+                indices = sample(metadata=metadata, num_frames=num_frames)
+        except ZeroDivisionError:
+            # The rule rounded its frame count to zero. Deliver the first frame.
+            return [0]
+        except ValueError:
+            if num_frames is not None or source.fps or source.available is None:
+                raise
+            # The rule has no default clock for a rate. Keep the clip's frames.
+            return list(source.available)
+        # A float step can emit the source end as one frame more than the rule counted.
+        selected = [i for i in map(int, indices) if i < source.total_num_frames]
+        return selected[: num_frames or cap]
+
+
+def plan_video_frames(
+    video_processor: Any,
+    sampler: Optional[VideoFrameSampler],
+    spec: VideoSamplingSpec,
+    source: VideoSource,
+    cap: int,
+) -> list[int]:
+    """The one decision of which source frames a clip delivers, at most ``cap``.
+
+    The loader calls it before decoding a file. ``prepare_video_inputs`` calls it on a
+    complete clip that arrives decoded. Without a model rule, or with sampling off, a file gets
+    the loader's uniform schedule and a clip keeps its delivered frames.
+    """
+    if not _sampling_on(video_processor, sampler, spec):
+        if source.available is None:
+            return uniform_video_frame_indices(source.total_num_frames, cap)
+        return list(source.available)
+    assert sampler is not None
+    indices = sampler.select(video_processor, spec, source, cap)
+    validate_video_frame_indices(indices, source.total_num_frames, cap)
+    return indices
+
+
+def _sampling_on(
+    video_processor: Any, sampler: Optional[VideoFrameSampler], spec: VideoSamplingSpec
+) -> bool:
+    return (
+        sampler is not None
+        and video_processor is not None
+        and spec.enabled(video_processor, sampler.default_enabled)
+    )
+
+
+def _plan_encoded_video(
+    video_processor: Any,
+    sampler: VideoFrameSampler,
+    spec: VideoSamplingSpec,
+    total_num_frames: int,
+    source_fps: Optional[float],
+    cap: int,
+) -> list[int]:
+    # The loader records this duration with the decoded frames.
+    duration = total_num_frames / source_fps if source_fps else None
+    source = VideoSource(total_num_frames, source_fps, duration)
+    return plan_video_frames(video_processor, sampler, spec, source, cap)
+
+
+def bind_video_frame_plan(
+    video_processor: Any, sampler: Optional[VideoFrameSampler], spec: VideoSamplingSpec
+) -> Optional[Callable[[int, Optional[float], int], list[int]]]:
+    """The loader's selector for one request, or None to keep its uniform schedule."""
+    if not _sampling_on(video_processor, sampler, spec):
+        return None
+    return partial(_plan_encoded_video, video_processor, sampler, spec)
+
+
 def _source_metadata(record: Mapping[str, Any], count: int) -> dict[str, Any]:
     total = record.get("total_num_frames")
     indices = record.get("frames_indices")
@@ -235,9 +373,13 @@ def prepare_video_inputs(
     videos: Sequence[VideoData],
     kwargs: Mapping[str, Any],
     video_processor: Any = None,
-    selector: Callable[[Any, VideoSamplingSpec, int, float | None, int], list[int]] | None = None,
+    sampler: Optional[VideoFrameSampler] = None,
 ) -> tuple[list, dict[str, Any]]:
-    """Select within the delivered frame count of a full clip and preserve sparse clips."""
+    """Plan a complete clip as the loader plans a file, and keep a sparse clip as delivered.
+
+    Return the frames and the HF processor kwargs: source records as ``video_metadata`` and
+    ``do_sample_frames=False``, so the HF processor does not sample again.
+    """
     spec = VideoSamplingSpec.from_kwargs(kwargs)
     records = spec.video_metadata
     if records is None:
@@ -255,16 +397,15 @@ def prepare_video_inputs(
         pixels = getattr(video, "frames", video)
         count = len(pixels)
         source = _source_metadata(record, count)
+        delivered = tuple(range(count))
         if (
-            selector is not None
-            and spec.enabled(video_processor)
-            and record.get("total_num_frames") in (None, count)
-            and all(index == i for i, index in enumerate(source["frames_indices"]))
+            record.get("total_num_frames") in (None, count)
+            and tuple(source["frames_indices"]) == delivered
         ):
-            indices = selector(
-                video_processor, replace(spec, video_metadata=source), count, source["fps"], count
-            )
-            validate_video_frame_indices(indices, count, count)
+            # A complete clip lasts count / fps, the duration the loader records for a file.
+            duration = source["duration"] or (count / source["fps"] if source["fps"] else None)
+            clip = VideoSource(count, source["fps"], duration, available=delivered)
+            indices = plan_video_frames(video_processor, sampler, spec, clip, count)
             if indices != source["frames_indices"]:
                 if isinstance(pixels, (np.ndarray, torch.Tensor)):
                     pixels = pixels[indices]
