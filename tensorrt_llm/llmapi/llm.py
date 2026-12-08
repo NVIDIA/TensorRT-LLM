@@ -1328,17 +1328,21 @@ class BaseLLM:
                 raise ValueError(
                     "Context mRoPE shape is required to verify the decode prompt"
                 )
+        # The context's token ids replace the caller's, but not its text.
+        text_prompt = None
         if is_gen_only and layout is not None and (
                 raw_media or inputs.get("prompt_token_ids") is None):
+            text_prompt = inputs.get("prompt")
             inputs = TokensPrompt(prompt_token_ids=layout.prompt_token_ids)
         elif (raw_media and decode_mrope_shape is not None
               and inputs.get("prompt_token_ids") is not None
               and tuple(decode_mrope_shape)
               == (3, 1, len(inputs["prompt_token_ids"]))):
+            text_prompt = inputs.get("prompt")
             inputs = TokensPrompt(prompt_token_ids=inputs["prompt_token_ids"])
 
         multimodal_params = None
-        prompt = None
+        prompt = text_prompt
         export_handles = False
         restore_mrope = raw_media and layout is None and decode_mrope_shape is not None
 
