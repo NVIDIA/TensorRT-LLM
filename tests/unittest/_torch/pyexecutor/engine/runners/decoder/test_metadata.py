@@ -139,3 +139,48 @@ def test_forward_selects_current_speculative_rows(
         torch.testing.assert_close(outputs["hidden_states"], logits + 100)
         if dspark:
             assert metadata._requires_all_context_logits is None
+
+
+@pytest.mark.parametrize("model_names_a_mapping", [False, True])
+def test_setup_attention_takes_the_model_attention_metadata_mapping(
+    monkeypatch, model_names_a_mapping: bool
+) -> None:
+    """A model whose attention runs on a sub-group of the engine's ranks names that mapping
+    (``attention_metadata_mapping``) and the attention metadata is built with it; any other
+    model's metadata gets the engine's mapping."""
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import metadata as metadata_mod
+
+    captured = {}
+
+    def fake_build(model_config, **kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(kv_cache_manager=kwargs["kv_cache_manager"])
+
+    monkeypatch.setattr(metadata_mod, "build_attention_metadata", fake_build)
+    monkeypatch.setattr(metadata_mod, "resolve_mamba_metadata_cls", lambda model, kv: None)
+    monkeypatch.setattr(
+        metadata_mod.DecoderMetadata, "_ragged_verification_enabled", False, raising=False
+    )
+    monkeypatch.setattr(metadata_mod.DecoderMetadata, "_arm_msa_policy", lambda self, kv: None)
+    engine_mapping, replica_mapping = object(), object()
+    model = SimpleNamespace(model_config=SimpleNamespace(pretrained_config=SimpleNamespace()))
+    if model_names_a_mapping:
+        model.attention_metadata_mapping = replica_mapping
+    md = metadata_mod.DecoderMetadata.__new__(metadata_mod.DecoderMetadata)
+    md.attn_metadata = None
+    md.mapping = engine_mapping
+    md.model = model
+    md._config = SimpleNamespace(
+        max_batch_size=1,
+        max_num_tokens=8,
+        max_beam_width=1,
+        attention_backend=SimpleNamespace(Metadata=object),
+        max_total_draft_tokens=0,
+    )
+    md._attention_runtime_features = None
+    md._buffers = SimpleNamespace(cache_indirection=None)
+    md._host_uploader = None
+
+    md.setup_attention(object())
+
+    assert captured["mapping"] is (replica_mapping if model_names_a_mapping else engine_mapping)
