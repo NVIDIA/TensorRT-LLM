@@ -321,21 +321,29 @@ def test_context_result_preserves_multimodal_spans() -> None:
         assert restored.multimodal_input.multimodal_run_positions == [1, 3, 5]
     # A context identity without runs is bound too; the KV key reads each
     # item as one span.
-    span_only = replace(handoff.multimodal_input_layout,
-                        multimodal_item_run_cu_offsets=None,
-                        multimodal_run_positions=None,
-                        multimodal_run_lengths=None)
-    span_handoff = replace(handoff, multimodal_input_layout=span_only)
-    _, _, restored, _ = llm._preprocess(ids, sampling_params, span_handoff)
+    span_ids = [7, 20, 20, 7, 24]
+    span_only = MultimodalInputLayout(span_ids, [2, 1], [1, 4], [2, 1])
+    span_handoff = replace(handoff,
+                           multimodal_positions=[1, 4],
+                           multimodal_input_layout=span_only)
+    _, _, restored, _ = llm._preprocess(span_ids, sampling_params, span_handoff)
     assert restored is not None and restored.multimodal_input is not None
     assert restored.multimodal_input.multimodal_hashes == [[0] * 8, [1] * 8]
-    assert restored.multimodal_input.multimodal_positions == [1, 5]
+    assert restored.multimodal_input.multimodal_positions == [1, 4]
+    assert restored.multimodal_input.multimodal_lengths == [2, 1]
     assert restored.multimodal_input.multimodal_run_positions is None
     llm.args.kv_cache_config.enable_block_reuse = False
     with pytest.raises(ValueError, match="processed prompt"):
         llm._preprocess([9], sampling_params, handoff)
     _, _, restored, _ = llm._preprocess(ids, sampling_params, handoff)
     assert restored is None
+    # A span past the prompt is rejected without runs and without reuse too.
+    _, _, restored, _ = llm._preprocess(span_ids, sampling_params, span_handoff)
+    assert restored is None
+    overrun = replace(span_only, multimodal_positions=[1, 5])
+    with pytest.raises(ValueError, match="within the prompt"):
+        llm._preprocess(span_ids, sampling_params,
+                        replace(span_handoff, multimodal_input_layout=overrun))
 
 
 @pytest.mark.parametrize("prompt", [{
