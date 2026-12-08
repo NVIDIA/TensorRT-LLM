@@ -129,4 +129,4 @@ def test_cold_provider_run_noop_on_zero_pages(monkeypatch):
     monkeypatch.setattr(
         P, "_pairs", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("called"))
     )
-    provider._run(None, 0, 0, 0, 0, 0, encode=True)
+    provider._run(True, None, 0, 0, 0, 0, 0)
