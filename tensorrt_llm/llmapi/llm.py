@@ -1009,6 +1009,7 @@ class BaseLLM:
         cache_salt: Optional[str] = None,
         priority: float = DEFAULT_REQUEST_PRIORITY,
         kv_hints: Optional[KvHintsInput] = None,
+        _keep_prompt_int32: bool = False,
     ) -> RequestOutput:
         """Generate output for the given prompt in the asynchronous mode.
         Asynchronous generation accepts single prompt only.
@@ -1152,6 +1153,7 @@ class BaseLLM:
             priority=priority,
             kv_hints=kv_hints,
             prompt_embeds=prompt_embeds,
+            keep_prompt_int32=_keep_prompt_int32,
         )
 
         if sampling_params.return_perf_metrics:

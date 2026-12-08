@@ -533,11 +533,23 @@ def _decode_prompt_token_ids_b64(prompt_token_ids_b64: str):
     return np.frombuffer(base64.b64decode(prompt_token_ids_b64), dtype=np.int32)
 
 
+def _relays_prompt_token_ids_b64(request) -> bool:
+    """Whether this response returns its prompt as base64 int32 bytes.
+
+    The disaggregated orchestrator asks a context server for that encoding
+    (``return_prompt_token_ids_b64``); a streamed response never carries it.
+    """
+    params = request.disaggregated_params
+    return bool(params is not None and params.return_prompt_token_ids_b64
+                and not request.stream)
+
+
 def _encode_prompt_token_ids_b64(promise, prompt_token_ids) -> str:
     """Base64 of the prompt as int32, for the disaggregated orchestrator.
 
-    Reuses the int32 array the request already encoded for its worker, so a
-    context server converts its prompt from Python ints once, not twice.
+    Reuses the int32 array the request kept when it was submitted with
+    ``_keep_prompt_int32``, so a context server converts its prompt from
+    Python ints once, not twice.
     """
     import numpy as np
     to_int32 = getattr(promise, "_prompt_token_ids_int32", None)
@@ -3251,6 +3263,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 trace_headers=trace_headers,
                 scheduling_params=scheduling_params,
                 **self._priority_kwargs(request),
+                _keep_prompt_int32=_relays_prompt_token_ids_b64(request),
             )
             _record_input_processing("total", input_started)
             input_started = None
@@ -3281,8 +3294,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 # int32 buffer (one string) so the disagg orchestrator relays it
                 # without materializing the int list on its event loop. The encode
                 # runs here on the context worker (1-of-N), not the orchestrator.
-                if (request.disaggregated_params is not None and
-                        request.disaggregated_params.return_prompt_token_ids_b64
+                if (_relays_prompt_token_ids_b64(request)
                         and response.prompt_token_ids is not None):
                     response.prompt_token_ids_b64 = _encode_prompt_token_ids_b64(
                         promise, response.prompt_token_ids)
@@ -4467,6 +4479,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 kv_hints=request.kv_hints,
                 _postproc_params=postproc_params
                 if self.postproc_worker_enabled else None,
+                _keep_prompt_int32=_relays_prompt_token_ids_b64(request),
             )
             _record_input_processing("total", input_started)
             input_started = None
@@ -4495,8 +4508,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 response = await create_response(promise, postproc_params)
                 # Context-only: the orchestrator may ask for the prompt as a
                 # base64 int32 buffer, as on the chat path.
-                if (request.disaggregated_params is not None and
-                        request.disaggregated_params.return_prompt_token_ids_b64
+                if (_relays_prompt_token_ids_b64(request)
                         and response.prompt_token_ids is not None):
                     response.prompt_token_ids_b64 = _encode_prompt_token_ids_b64(
                         promise, response.prompt_token_ids)

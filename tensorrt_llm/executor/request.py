@@ -169,6 +169,7 @@ class GenerationRequest:
         priority: float = DEFAULT_REQUEST_PRIORITY,
         kv_hints: Optional[KvHintsInput] = None,
         prompt_embeds: Optional[PromptEmbeds] = None,
+        keep_prompt_int32: bool = False,
     ):
         if prompt_adapter_request is not None:
             warnings.warn(
@@ -215,6 +216,9 @@ class GenerationRequest:
         self.conversation_params = conversation_params
         self.kv_hints = snapshot_kv_hints(kv_hints)
         self.prompt_embeds = prompt_embeds
+        # The caller will relay the prompt as int32 bytes, so __getstate__
+        # keeps the array it builds for the worker.
+        self._keep_prompt_int32 = keep_prompt_int32
         self._checkpoint_validation_token: str | None = None
         if cache_salt is not None:
             if not isinstance(cache_salt, str):
@@ -385,6 +389,7 @@ class GenerationRequest:
         state = self.__dict__.copy()
         buf = state.pop("_prompt_token_ids_i32", None)
         state.pop("_prompt_token_ids_wire", None)
+        keep = state.pop("_keep_prompt_int32", False)
         tail = state.pop("_prompt_tail_tokens", 0)
         ptids = state.get("_prompt_token_ids")
         if tail:
@@ -401,11 +406,11 @@ class GenerationRequest:
             else:
                 state["_prompt_token_ids"] = (GenerationRequest._I32,
                                               wire.tobytes())
-                # A context-only request may relay its prompt back to the
-                # orchestrator (prompt_token_ids_int32): keep this array so
-                # that relay sends the same bytes without a second conversion.
-                params = self.__dict__.get("disaggregated_params")
-                if getattr(params, "request_type", None) == "context_only":
+                # A request whose caller relays the prompt as int32 bytes
+                # (prompt_token_ids_int32) keeps this array, so the relay sends
+                # the same bytes without a second conversion; no other request
+                # keeps it.
+                if keep:
                     self._prompt_token_ids_wire = wire
         elif buf is not None:
             # not yet materialized -> encode the buffer's bytes directly

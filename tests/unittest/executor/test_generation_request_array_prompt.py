@@ -222,8 +222,11 @@ def test_context_relay_reuses_the_wire_encoding(monkeypatch):
         prompt_token_ids=ids,
         sampling_params=SamplingParams(max_tokens=1),
         disaggregated_params=DisaggregatedParams(request_type="context_only"),
+        keep_prompt_int32=True,
     )
-    _, raw = req.__getstate__()["_prompt_token_ids"]  # submitting pickles it once
+    state = req.__getstate__()  # submitting pickles it once
+    _, raw = state["_prompt_token_ids"]
+    assert "_keep_prompt_int32" not in state  # the worker gets the request as before
     wire = req.__dict__["_prompt_token_ids_wire"]
     assert wire.tobytes() == raw
     result = GenerationResult(req)
@@ -270,9 +273,16 @@ def test_postprocessed_response_counts_the_prompt_without_building_the_list():
     assert req.__dict__["_prompt_token_ids"] is None
 
 
-def test_only_context_requests_keep_the_wire_encoding():
+@pytest.mark.parametrize("request_type", [None, "context_only"])
+def test_a_request_keeps_the_wire_encoding_only_when_asked(request_type):
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    params = DisaggregatedParams(request_type=request_type) if request_type else None
+    # Without the caller's ask, not even a context-only request keeps the array its pickle built.
     req = GenerationRequest(
-        prompt_token_ids=_ids().tolist(), sampling_params=SamplingParams(max_tokens=1)
+        prompt_token_ids=_ids().tolist(),
+        sampling_params=SamplingParams(max_tokens=1),
+        disaggregated_params=params,
     )
     req.__getstate__()
     assert "_prompt_token_ids_wire" not in req.__dict__
@@ -280,3 +290,19 @@ def test_only_context_requests_keep_the_wire_encoding():
     req.prompt_token_ids = [6, 7, 8]
     assert "_prompt_token_ids_wire" not in req.__dict__
     np.testing.assert_array_equal(req.prompt_token_ids_int32(), np.array([6, 7, 8], dtype=np.int32))
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_the_executor_passes_the_keep_flag_to_the_request(keep):
+    from tensorrt_llm.executor.executor import GenerationExecutor
+
+    submitted = []
+    executor = SimpleNamespace(
+        _maybe_initialize_iteration_results=lambda: None, submit=submitted.append
+    )
+    GenerationExecutor.generate_async(
+        executor, _ids().tolist(), SamplingParams(max_tokens=1), keep_prompt_int32=keep
+    )
+    (req,) = submitted
+    req.__getstate__()
+    assert ("_prompt_token_ids_wire" in req.__dict__) is keep
