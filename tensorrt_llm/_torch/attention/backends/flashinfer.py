@@ -3401,15 +3401,15 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
                 flashinfer_backend=self.flashinfer_backend,
             )
             wrappers = metadata._plan_params_to_wrappers[plan]
-            compact_statistics = (softmax_stats_tensor is not None
-                                  and softmax_stats_tensor.shape[-1] == 1)
-            if not compact_statistics and wrappers.helix_lse is None:
-                wrappers.helix_lse = torch.empty(
-                    (metadata.max_num_requests, self.num_heads),
-                    dtype=torch.float32,
-                    device=q.device)
-            lse = (softmax_stats_tensor[..., 0] if compact_statistics else
-                   wrappers.helix_lse[:metadata.num_generations])
+            if softmax_stats_tensor is not None:
+                lse = softmax_stats_tensor[..., 0]
+            else:
+                if wrappers.helix_lse is None:
+                    wrappers.helix_lse = torch.empty(
+                        (metadata.max_num_requests, self.num_heads),
+                        dtype=torch.float32,
+                        device=q.device)
+                lse = wrappers.helix_lse[:metadata.num_generations]
             wrapper = (wrappers.helix_window_wrapper
                        if attention_window_size is not None
                        and attention_window_size >= 0 else
@@ -3427,12 +3427,7 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
             output.view(-1, self.num_heads,
                         self.head_dim).masked_fill_(empty[..., None], 0)
             if softmax_stats_tensor is not None:
-                if compact_statistics:
-                    lse.masked_fill_(empty, float("-inf"))
-                else:
-                    softmax_stats_tensor[..., 0].copy_(
-                        (lse * math.log(2)).masked_fill(empty, float("-inf")))
-                    softmax_stats_tensor[..., 1].copy_(~empty)
+                lse.masked_fill_(empty, float("-inf"))
             return
 
         # Triton prefill fallback: trtllm-gen cannot handle custom

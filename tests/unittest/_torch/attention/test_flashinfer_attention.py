@@ -15,6 +15,7 @@ from unittest import mock
 import flashinfer
 import pytest
 import torch
+from _torch.attention.kv_cache_utils import fill_kv_cache_logical
 from _torch.pyexecutor.engine.runners.decoder.utils import (decoder_config,
                                                             input_preparer)
 from _torch.pyexecutor.engine_test_utils import DummyModel
@@ -81,10 +82,9 @@ class _HelixCase:
 
 def _helix_log_normalizer(forward_args: AttentionForwardArgs) -> torch.Tensor:
     stats = forward_args.softmax_stats
-    assert stats is not None
-    if forward_args.softmax_stats_is_lse:
-        return stats[..., 0] * math.log(2)
-    return stats[..., 0] + stats[..., 1].log()
+    assert forward_args.softmax_stats_is_lse
+    assert stats is not None and stats.shape[-1] == 1
+    return stats[..., 0] * math.log(2)
 
 
 @pytest.mark.parametrize("num_contexts, attention_window_size", [
@@ -577,21 +577,21 @@ def test_helix_global_window(window_size: int, capture_graph: bool,
                 range(batch_size)), [128] * batch_size,
                                                              is_gen=True)
             assert generation_requests is not None
-            cache = manager.get_buffers(0, kv_layout="HND")
-            cache.zero_()
-            page_ids = manager.get_batch_cache_indices(list(range(batch_size)))
-            for request_index, position in enumerate(positions):
-                local_index = 0
-                for global_index in range(position):
-                    if not owns_token(request_index, global_index):
-                        continue
-                    page = page_ids[request_index][local_index // page_size]
-                    slot = local_index % page_size
-                    cache[page, 0, :, slot].copy_(keys[request_index,
-                                                       global_index])
-                    cache[page, 1, :, slot].copy_(values[request_index,
-                                                         global_index])
-                    local_index += 1
+            owned_positions = [[
+                global_index for global_index in range(position)
+                if owns_token(request_index, global_index)
+            ] for request_index, position in enumerate(positions)]
+            fill_kv_cache_logical(
+                manager,
+                0,
+                list(range(batch_size)), [
+                    keys[request_index, history]
+                    for request_index, history in enumerate(owned_positions)
+                ], [
+                    values[request_index, history]
+                    for request_index, history in enumerate(owned_positions)
+                ],
+                kv_layout="HND")
             local_before = [
                 sum(
                     owns_token(request_index, token_position)
@@ -969,19 +969,23 @@ def test_helix_v1_scheduled_window(overlap: bool) -> None:
                 return batch
 
             manager.prepare_resources(schedule())
-            cache = manager.get_buffers(0, kv_layout="HND")
-            cache.zero_()
-            page_ids = manager.get_batch_cache_indices(list(range(batch_size)))
+            owned_positions = []
+            for request in requests:
+                position_ids = request.py_position_ids
+                assert position_ids is not None
+                owned_positions.append(position_ids)
+            fill_kv_cache_logical(
+                manager,
+                0,
+                list(range(batch_size)), [
+                    keys[request_index, history]
+                    for request_index, history in enumerate(owned_positions)
+                ], [
+                    values[request_index, history]
+                    for request_index, history in enumerate(owned_positions)
+                ],
+                kv_layout="HND")
             for request_index, request in enumerate(requests):
-                assert request.py_position_ids is not None
-                for local_index, global_index in enumerate(
-                        request.py_position_ids):
-                    page = page_ids[request_index][local_index // page_size]
-                    slot = local_index % page_size
-                    cache[page, 0, :, slot].copy_(keys[request_index,
-                                                       global_index])
-                    cache[page, 1, :, slot].copy_(values[request_index,
-                                                         global_index])
                 request.context_current_position = request.prompt_len
                 request.state = LlmRequestState.GENERATION_IN_PROGRESS
                 request.add_new_token(1, 0)
