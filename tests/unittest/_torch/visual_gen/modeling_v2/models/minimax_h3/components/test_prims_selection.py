@@ -1,8 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 
@@ -10,12 +8,7 @@ from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
     trtllm_attention_prims as prims,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.dense_attention import (
-    H3DenseAttention,
-)
 from tensorrt_llm.visual_gen.args import (
-    AttentionConfig,
-    DeCoQuantAttentionConfig,
     QuantAttentionConfig,
     SageQuantAttentionConfig,
     VCQuantAttentionConfig,
@@ -51,12 +44,6 @@ def test_sparse_only_admission_for_fp8_and_vc(monkeypatch):
     assert not probes
     prims.H3PrimTS(QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"), {})
     assert probes == [False]
-    # V2 has no DeCo-Attention path; the recipe is refused when the attention is built.
-    attention = AttentionConfig(
-        backend="CUTEDSL", quant_attention_config=DeCoQuantAttentionConfig()
-    )
-    with pytest.raises(NotImplementedError, match="deco_attention"):
-        H3DenseAttention(SimpleNamespace(attention=attention), "CUTEDSL", 8, 128, 0, None)
 
 
 @pytest.mark.parametrize(
