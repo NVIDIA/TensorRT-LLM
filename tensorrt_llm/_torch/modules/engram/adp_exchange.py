@@ -92,18 +92,6 @@ def _supports_sm103_fast_exchange(nranks: int, dim: int, block_size: int = 32) -
     )
 
 
-class _CudaArrayView:
-    """Zero-copy __cuda_array_interface__ wrapper over a live device pointer."""
-
-    def __init__(self, ptr: int, shape: tuple[int, ...], typestr: str = "|u2"):
-        self.__cuda_array_interface__ = {
-            "shape": shape,
-            "typestr": typestr,
-            "data": (int(ptr), False),
-            "version": 3,
-        }
-
-
 @triton.jit
 def _mul_rn(a, b):
     """FP32 ``a * b`` rounded to nearest, subnormals kept (as the lookup kernel's ``mul.rn.f32``)."""
@@ -471,14 +459,12 @@ class EngramAdpExchange:
             self._fast_row_flags_byte_base,
             _,
         ) = self._fast_layout(nranks, capacity, heads, dim, num_layers)
-        self._local_raw_bf16: list[torch.Tensor] = []
+        self._local_raw_ptrs: list[int] = []
         if self._use_sm103_cuda:
             base_ptr = int(local_ptr) if local_ptr is not None else int(peer_ptrs[rank])
             for li in range(num_layers):
-                layer_ptr = base_ptr + self._fast_row_byte_base + li * self._fast_layer_row_bytes
-                view = _CudaArrayView(layer_ptr, (capacity, heads * dim), typestr="|u2")
-                self._local_raw_bf16.append(
-                    torch.as_tensor(view, device=device).view(torch.bfloat16)
+                self._local_raw_ptrs.append(
+                    base_ptr + self._fast_row_byte_base + li * self._fast_layer_row_bytes
                 )
 
     @staticmethod
@@ -735,7 +721,6 @@ class EngramAdpExchange:
         valid until this rank enters the next ``exchange_hashes`` round.
         """
         if self._use_sm103_cuda:
-            local_buf = self._local_raw_bf16[layer_index]
             if round_.local_count == 0:
                 return torch.empty(
                     (0, self.heads * self.dim),
@@ -743,15 +728,17 @@ class EngramAdpExchange:
                     device=round_.gathered.device,
                 )
             flags_byte_base = self._fast_row_flags_byte_base + layer_index * self.nranks * 4
-            torch.ops.trtllm.engram_adp_receive_wait(
+            rows = torch.ops.trtllm.engram_adp_receive_wait(
                 self._state,
                 self._peers,
+                self._local_raw_ptrs[layer_index],
                 flags_byte_base,
+                int(round_.local_count),
+                self.heads * self.dim,
                 self.rank,
                 self.nranks,
                 _SM103_RECV_SLEEP_NS,
             )
-            rows = local_buf[: round_.local_count]
             return rows if zero_copy else rows.clone()
         out = torch.empty(
             (round_.local_count, self.heads * self.dim),
