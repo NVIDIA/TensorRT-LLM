@@ -12,7 +12,6 @@ import sys
 import threading
 import time
 import traceback
-from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from enum import IntEnum
@@ -1358,10 +1357,6 @@ class PyExecutor:
             threshold = getattr(spec_config, 'acceptance_rate_threshold', None)
             if window and threshold is not None:
                 self.speculation_gate = SpeculationGate(window, threshold)
-
-        # Draft lengths of the last two steps; their shorter one is the width
-        # the V2 scheduler sized this step's KV growth from.
-        self._recent_runtime_draft_lens: deque[int] = deque(maxlen=2)
 
         self._dspark_cost_profiler = None
         if getattr(self.model_engine, "_dspark_confidence_enabled", False):
@@ -4580,24 +4575,26 @@ class PyExecutor:
 
     def _grow_kv_for_longer_drafts(self,
                                    scheduled_batch: ScheduledRequests) -> None:
-        """Give drafts padded past the scheduled width their KV slots.
+        """Give drafts padded past a request's scheduled width their KV slots.
 
         The V2 scheduler sizes a generation step's KV growth from the drafts a
-        request holds when it is scheduled. A step whose draft length grew
-        afterwards pads the drafts, and without the extra slots a request that
-        accepts the padded positions outgrows its capacity. If the pool cannot
-        hold the extra slots, the step drafts the length it was sized for.
+        request holds when it is scheduled, and the step's draft length is
+        picked afterwards. A request that accepts padded positions it has no
+        slots for outgrows its capacity. Each request is compared with its own
+        allocation, because one can hold fewer drafts than the step uses even
+        when the length did not change, for example after it was suspended
+        while the length grew. If the pool cannot hold the extra slots, the
+        step drafts the longest length every request was sized for.
         """
-        recent = self._recent_runtime_draft_lens
-        if (recent and self.runtime_draft_len > min(recent)
-                and self._is_kv_manager_v2
-                and not self._extend_kv_to_drafts(scheduled_batch)):
-            # Requests extended before the pool ran out give the unused slots
-            # back when the step is reconciled.
-            self.runtime_draft_len = update_draft_len(self.model_engine,
-                                                      scheduled_batch,
-                                                      draft_len=min(recent))
-        recent.append(self.runtime_draft_len)
+        if not self._is_kv_manager_v2 or self._extend_kv_to_drafts(
+                scheduled_batch):
+            return
+        # Requests extended before the pool ran out give the unused slots back
+        # when the step is reconciled.
+        self.runtime_draft_len = update_draft_len(
+            self.model_engine,
+            scheduled_batch,
+            draft_len=self._allocated_draft_len(scheduled_batch))
 
     def _extend_kv_to_drafts(self, scheduled_batch: ScheduledRequests) -> bool:
         """Extend each generation request's KV to its drafts; False if one does not fit."""
@@ -4608,6 +4605,17 @@ class PyExecutor:
                 if not manager.try_extend_capacity_for_tokens(request):
                     return False
         return True
+
+    def _allocated_draft_len(self, scheduled_batch: ScheduledRequests) -> int:
+        """The longest draft length every generation request has KV slots for."""
+        allocated = [
+            draft_len
+            for manager in (self.kv_cache_manager, self.draft_kv_cache_manager)
+            if manager is not None
+            for request in scheduled_batch.generation_requests
+            if (draft_len := manager.allocated_draft_len(request)) is not None
+        ]
+        return min(allocated, default=self.runtime_draft_len)
 
     def _update_batch_acceptance_rate(
             self,
