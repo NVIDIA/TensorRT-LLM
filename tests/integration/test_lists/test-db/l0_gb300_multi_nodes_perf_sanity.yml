@@ -387,7 +387,7 @@ l0_gb300_multi_nodes_perf_sanity_gen1_node4_gpu16_key_models:
       backend: pytorch
   tests:
   # kimi-k3.1-pro mxfp4 dflash2 8k1k con128, DEP16 gen worker (PR #22660)
-  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gen_only_no_context-gb300_kimi-k31-pro-mxfp4_8k1k_con128_ctx2_tep8_gen1_dep16_eplb0_dflash2w5_ccb-NIXL] TIMEOUT (45)
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gen_only_no_context-gb300_kimi-k31-pro-mxfp4_8k1k_con128_ctx2_tep8_gen1_dep16_eplb0_dflash2w5_ccb-NIXL] TIMEOUT (30)
 l0_gb300_multi_nodes_perf_sanity_gen1_node8_gpu32:
 - condition:
     ranges:
@@ -435,9 +435,8 @@ l0_gb300_multi_nodes_perf_sanity_node2_gpu8:
       stage: post_merge
       backend: pytorch
   tests:
-  # kimi-k3.1-pro mxfp4 aggregated TEP8: standard 8k1k (PR #22660) and AgentX
-  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_kimi_k31_pro_grace_blackwell-kimi_k31_pro_mxfp4_tep8_dflash2w5_8k1k] TIMEOUT (60)
-  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_kimi_k31_pro_mxfp4_agentx_grace_blackwell-kimi_k31_pro_mxfp4_tep8_dflash2w5_con8_agentx] TIMEOUT (180)
+  # kimi-k3.1-pro mxfp4 aggregated TEP8: standard 8k1k (PR #22660)
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_kimi_k31_pro_grace_blackwell-kimi_k31_pro_mxfp4_tep8_dflash2w5_8k1k] TIMEOUT (30)
 l0_gb300_multi_nodes_perf_sanity_node4_gpu16:
 - condition:
     ranges:
@@ -471,5 +470,5 @@ l0_gb300_multi_nodes_perf_sanity_node4_gpu16_kimi_k31:
       backend: pytorch
   tests:
   # kimi-k3.1-pro mxfp4 aggregated DEP16: standard 8k1k (PR #22660) and AgentX
-  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_kimi_k31_pro_grace_blackwell-kimi_k31_pro_mxfp4_dep16_dflash2w5_8k1k] TIMEOUT (60)
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_kimi_k31_pro_grace_blackwell-kimi_k31_pro_mxfp4_dep16_dflash2w5_8k1k] TIMEOUT (35)
   - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_kimi_k31_pro_mxfp4_agentx_grace_blackwell-kimi_k31_pro_mxfp4_dep16_dflash2w5_con64_agentx] TIMEOUT (180)

@@ -7385,7 +7385,7 @@ def buildMultiNodeSBSAConfigs() {
         "GB300-8_GPUs-2_Nodes-PyTorch-PerfSanity-Node2-GPU8-Post-Merge-{split}_of_4",
         "auto:gb300-flex",
         "l0_gb300_multi_nodes_perf_sanity_node2_gpu8",
-        2,
+        1,
         8,
         2
     )
