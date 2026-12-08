@@ -104,6 +104,7 @@ from tensorrt_llm._torch.distributed.allreduce_helper import CustomAllReduceHelp
 from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import (
     NoTarget,
     engine_kv_cache_quant_algo,
@@ -291,6 +292,7 @@ from tensorrt_llm._torch.speculative import get_spec_worker, should_use_separate
 from tensorrt_llm._torch.utils import is_gdn_flashinfer_replay_enabled, is_gdn_replay_enabled
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
+from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -4182,6 +4184,18 @@ class _PrefillStep(NamedTuple):
     gen_order: _RowOrder | None = None
 
 
+def _prefill_cuda_graph_supported(feature: PrefillCudaGraph) -> bool:
+    """The breakable prefill graph under attention TP.
+
+    'piecewise' makes the engine torch.compile the model, which the target does not implement.
+    Under attention DP the engine pads every rank to one prefill bucket, so a rank holding only
+    generation requests is handed more rows than its batch, which the target's decode step
+    refuses.
+    """
+    return feature.backend == PrefillCudaGraphBackend.BREAKABLE and not feature.attention_dp
+
+
+@PrefillCudaGraph.supported(when=_prefill_cuda_graph_supported)
 class PrefillTarget:
     """Any batch with context rows (`num_contexts > 0`), possibly with generation rows."""
 
@@ -5784,6 +5798,13 @@ def _on_decode_stream(core, rows, step, *args, **kwargs):
     return out
 
 
+def _decode_left_uncompiled(feature: PrefillCudaGraph) -> bool:
+    """A prefill graph that leaves the steps without context rows uncompiled; the target does not
+    run under torch.compile."""
+    return not feature.compiles_decode
+
+
+@PrefillCudaGraph.supported(when=_decode_left_uncompiled)
 class DecodeTarget:
     """Generation-only batches (no context rows), every op inside the captured decode graph."""
 
@@ -6899,6 +6920,9 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
 ):
     """Qwen3.8-Flash-Next-FP8 at tp1, tp2, tep2, dep2, tp4, tep4, dep4, or dep8 across nodes."""
 
+    #: The step targets ``_select_target`` hands the steps to.
+    step_targets = (PrefillTarget, DecodeTarget)
+
     # Keeps a requested NVFP4 KV pool, which the engine otherwise turns into FP8 on sm_107.
     supports_nvfp4_kv_cache = True
 
@@ -7029,19 +7053,6 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
                     "the manager lays the replay history out for the FlashInfer ring kernel, "
                     "which the verify step does not run"
                 )
-        prefill_graph = str(llm_args.prefill_cuda_graph_backend.value)
-        if prefill_graph == "piecewise":
-            raise NoTarget(
-                "prefill_cuda_graph_backend='piecewise' makes the engine torch.compile the model, "
-                "which the target does not implement; 'breakable' runs the prefill step as a "
-                "breakable CUDA graph"
-            )
-        if mapping.enable_attention_dp and prefill_graph == "breakable":
-            raise NoTarget(
-                f"prefill_cuda_graph_backend='breakable' with attention DP ({layout}): the engine "
-                "pads every rank to one prefill bucket, so a rank holding only generation "
-                "requests is handed more rows than its batch, which the decode step refuses"
-            )
         # Unset, max_seq_len is inferred after the build from the text tower's
         # max_position_embeddings (the pinned rope declares no scaling factor).
         windows = llm_args.kv_cache_config.max_attention_window
