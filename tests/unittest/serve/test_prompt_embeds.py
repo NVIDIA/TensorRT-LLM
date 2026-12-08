@@ -24,6 +24,7 @@ from tensorrt_llm.serve.prompt_embeds import (
     DISABLED_MESSAGE,
     PROMPT_EMBEDS_MAX_BYTES_ENV,
     ChatPromptEmbedsPart,
+    decode_prompt_embeds,
     model_hidden_size,
 )
 from tensorrt_llm.serve.render.chat import render_chat
@@ -139,6 +140,12 @@ def test_completion_bad_tensor(serve_env: ServeTestEnv, tensor: torch.Tensor, ma
     assert server.generator.generate_calls == []
 
 
+def test_zero_width_payload_refused_without_hidden_size() -> None:
+    """Empty storage does not bound the rows, so a zero width is refused even when the width is unknown."""
+    with pytest.raises(ValueError, match="has no columns"):
+        decode_prompt_embeds([_b64(torch.zeros(10**6, 0))], max_bytes=1 << 20)
+
+
 def test_completion_malformed_payload(serve_env: ServeTestEnv) -> None:
     """A payload that is not base64 torch.save is a client error."""
     server, client = _client(serve_env)
@@ -197,7 +204,7 @@ def test_completion_byte_limit_counts_whole_archive(serve_env: ServeTestEnv, mon
         assert len(server.generator.generate_calls) == (2 if status == 200 else 0)
 
 
-@pytest.mark.parametrize("value", ["256MiB", "", "0", "-1"])
+@pytest.mark.parametrize("value", ["256MiB", "", "0", "-1", str(2**64)])
 def test_bad_byte_limit_fails_startup(
     serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch, value: str
 ) -> None:

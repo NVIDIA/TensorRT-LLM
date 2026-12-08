@@ -16,6 +16,7 @@ and runs off the event loop.
 """
 
 import os
+import sys
 import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional, Sequence
@@ -57,7 +58,7 @@ def prompt_embeds_max_bytes() -> int:
 
     Raises:
         ValueError: ``TRTLLM_PROMPT_EMBEDS_MAX_BYTES`` is set but is not a
-            positive integer.
+            positive integer of at most ``sys.maxsize``.
     """
     value = os.environ.get(PROMPT_EMBEDS_MAX_BYTES_ENV)
     if value is None:
@@ -66,9 +67,10 @@ def prompt_embeds_max_bytes() -> int:
         limit = int(value)
     except ValueError:
         limit = 0
-    if limit <= 0:
+    if not 0 < limit <= sys.maxsize:
         raise ValueError(
-            f"{PROMPT_EMBEDS_MAX_BYTES_ENV} must be a positive integer byte count, got {value!r}."
+            f"{PROMPT_EMBEDS_MAX_BYTES_ENV} must be a positive integer byte count of at "
+            f"most {sys.maxsize}, got {value!r}."
         )
     return limit
 
@@ -132,6 +134,9 @@ def decode_prompt_embeds(
             )
         if tensor.shape[0] == 0:
             raise ValueError(f"prompt_embeds[{index}] has no rows.")
+        if tensor.shape[1] == 0:
+            # An empty storage would otherwise leave the row count unbounded.
+            raise ValueError(f"prompt_embeds[{index}] has no columns.")
         if hidden_size is not None and tensor.shape[1] != hidden_size:
             raise ValueError(
                 f"prompt_embeds[{index}] has hidden size {tensor.shape[1]}; the "
