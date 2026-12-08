@@ -335,10 +335,16 @@ def llm_get_stats_async_test_harness(
         async def task1(repetition_index: int, first_output: asyncio.Event):
             results = []
             await first_output.wait()
-            async for stats in llm.get_stats_async(10):  # it will return immediately
+            stats_stream = llm.get_stats_async(10)
+            async for stats in stats_stream:
                 results.append(stats)
+                if pytorch_backend and stats["numCompletedRequests"]:
+                    # Drain trailing records and let the iterator mark itself done before reuse.
+                    stats_stream.set_timeout(0.5)
 
             assert results
+            if pytorch_backend:
+                assert sum(r["numCompletedRequests"] for r in results) == 1
             if not use_overlap:
                 validate_stats(
                     results=results,
@@ -357,6 +363,9 @@ def llm_get_stats_async_test_harness(
         async def main():
             for repetition_index in range(2):  # test recurrent usage
                 first_output = asyncio.Event()
-                await asyncio.gather(task0(first_output), task1(repetition_index, first_output))
+                await asyncio.wait_for(
+                    asyncio.gather(task0(first_output), task1(repetition_index, first_output)),
+                    timeout=60,
+                )
 
         asyncio.run(main())
