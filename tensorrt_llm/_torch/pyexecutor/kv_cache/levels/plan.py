@@ -675,12 +675,12 @@ def _native_cells(plan: LevelPlan) -> list:
 # ---- the layer groups that skip a level, from the configuration before the one build ------------------------------
 
 
-def _chain(layout: object, level: int) -> List[int]:
+def _chain(successors: Sequence[Optional[int]], level: int) -> List[int]:
     """The levels the pages evicted from ``level`` fall through, in order."""
-    chain, following = [], layout.eviction_successors[level]
+    chain, following = [], successors[level]
     while following is not None:
         chain.append(int(following))
-        following = layout.eviction_successors[int(following)]
+        following = successors[int(following)]
     return chain
 
 
@@ -693,7 +693,7 @@ def _unread_skips(layout: object, plan: LevelPlan) -> Tuple[Optional[list], List
     skip = [group for group, is_read in enumerate(read) if not is_read]
     if not skip or not any(read):
         return None, []
-    chain = _chain(layout, 0)
+    chain = _chain(layout.eviction_successors, 0)
     if level in chain and chain[-1] == level:
         logger.warning(
             f"Cache levels: layer group(s) {skip} are never read in gpu.lo but keep their slots there: no level is "
@@ -716,13 +716,15 @@ def _marked_level_skips(layout: object, plan: LevelPlan) -> Optional[list]:
     from tensorrt_llm.runtime.kv_cache_manager_v2 import TransitionKind
 
     count = len(plan.levels)
-    ordinary = set(_chain(layout, 0))
+    ordinary = set(_chain(layout.eviction_successors, 0))
     marked_only = set()
     for src in range(count):
         for dst in range(count):
             if src != dst and layout.kinds[src][dst] == TransitionKind.PAGE_PRESSURE:
                 marked_only.update(
-                    level for level in (dst, *_chain(layout, dst)) if level not in ordinary
+                    level
+                    for level in (dst, *_chain(layout.eviction_successors, dst))
+                    if level not in ordinary
                 )
     full = [group for group, is_full in enumerate(layout.full_history) if is_full]
     pools = [int(pool) for pool in layout.high_pool_groups]

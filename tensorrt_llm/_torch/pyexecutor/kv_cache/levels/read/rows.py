@@ -10,7 +10,11 @@ from typing import Optional, Sequence
 import numpy as np
 import torch
 
-from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import ColdPageCodecProvider
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import (
+    ColdPageCodecProvider,
+    _merge_regions,
+    _Region,
+)
 from tensorrt_llm._utils import TensorWrapper, binding_to_torch_dtype, convert_to_torch_tensor
 from tensorrt_llm.logger import logger
 
@@ -66,24 +70,6 @@ class RowPageLayout:
 # ---- nvfp4_rows: main's row record, written by main's conversion kernel -----------------------------------------
 
 
-@dataclass(frozen=True)
-class _HotBuffer:
-    """One K or V buffer of a layer at level 0."""
-
-    base: int  # address of the buffer in slot 0
-    slot_bytes: int  # the level-0 pool's slot stride
-
-
-@dataclass(frozen=True)
-class _CopyRun:
-    """A run of level-0 buffers that is copied unchanged."""
-
-    base: int
-    slot_bytes: int
-    nbytes: int
-    cold_offset: int
-
-
 @dataclass
 class _RowCodecState:
     """State of one native codec (one KV cache manager)."""
@@ -94,9 +80,10 @@ class _RowCodecState:
     #: Manager layer id -> (heads, head_dim).
     geometry: dict[int, tuple[int, int]]
     layouts: tuple[RowPageLayout, ...] = ()
-    #: Per layout: (layer layout, its K / V buffers at level 0) of every converted layer, and the copied runs.
+    #: Per layout: (layer layout, its K / V (base, slot_bytes) at level 0) of every converted layer, and copied runs.
     plans: tuple[
-        tuple[tuple[tuple[RowLayerLayout, tuple[_HotBuffer, ...]], ...], tuple[_CopyRun, ...]], ...
+        tuple[tuple[tuple[RowLayerLayout, tuple[tuple[int, int], ...]], ...], tuple[_Region, ...]],
+        ...,
     ] = ()
 
 
@@ -238,10 +225,7 @@ class CacheLevelsRowCodecProvider(ColdPageCodecProvider):
                 (
                     layer,
                     tuple(
-                        _HotBuffer(
-                            base=int(roles[role].raw_base),
-                            slot_bytes=int(roles[role].raw_slot_bytes),
-                        )
+                        (int(roles[role].raw_base), int(roles[role].raw_slot_bytes))
                         for role in data_roles
                     ),
                 )
@@ -253,19 +237,16 @@ class CacheLevelsRowCodecProvider(ColdPageCodecProvider):
                 others.append(
                     (layer_id, role, int(hot.raw_base), int(hot.raw_slot_bytes), int(hot.raw_bytes))
                 )
-        other_buffers, runs = [], []
-        for layer_id, role, base, slot_bytes, nbytes in others:
-            other_buffers.append((layer_id, role, offset, nbytes))
-            if (
-                runs
-                and runs[-1].slot_bytes == slot_bytes
-                and runs[-1].base + runs[-1].nbytes == base
-            ):
-                last = runs[-1]
-                runs[-1] = _CopyRun(last.base, slot_bytes, last.nbytes + nbytes, last.cold_offset)
-            else:
-                runs.append(_CopyRun(base, slot_bytes, nbytes, offset))
-            offset += nbytes
+        other_buffers = []
+        buf_offset = offset
+        for layer_id, role, _, _, nbytes in others:
+            other_buffers.append((layer_id, role, buf_offset, nbytes))
+            buf_offset += nbytes
+        runs, offset = _merge_regions(
+            [(base, slot_bytes, nbytes) for _, _, base, slot_bytes, nbytes in others],
+            offset,
+            (1, 1),
+        )
         layout = RowPageLayout(
             life_cycle_id=int(getattr(lifecycle, "life_cycle_id", -1)),
             low_format=NVFP4_ROWS,
@@ -310,7 +291,7 @@ class CacheLevelsRowCodecProvider(ColdPageCodecProvider):
             cold_buf_bytes = layer.rows * layer.row_bytes
             chunk = max(1, min(self.chunk_bytes // (hot_bytes * kv_n), _MAX_PAGES_PER_LAUNCH))
             hot_runs = [
-                self._view(buf.base, buf.slot_bytes, num_hot)[:, :hot_bytes] for buf in buffers
+                self._view(base, slot_bytes, num_hot)[:, :hot_bytes] for base, slot_bytes in buffers
             ]
             low = torch.as_strided(
                 cold_bytes,

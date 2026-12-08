@@ -614,7 +614,7 @@ class ColdPageCodecProvider:
             cold_offs = torch.tensor(
                 [r.cold_offset for r in regions], dtype=torch.int64, device=device
             )
-            nbytes_list = [int(getattr(r, "hot_bytes", getattr(r, "nbytes", 0))) for r in regions]
+            nbytes_list = [int(r.hot_bytes) for r in regions]
             reg_bytes = torch.tensor(nbytes_list, dtype=torch.int64, device=device)
             desc = (hot_bases, hot_slots, cold_offs, reg_bytes, max(nbytes_list))
             self._region_descs[(cache_key, device)] = desc

@@ -414,9 +414,7 @@ class CacheLevelsBatch:
         # Made here, before any graph capture: making it copies host values to the device.
         self._decode_table = reader.decode_table(self.block_table.device)
         # Per-step cached tensors for decode_logits (enabled by prepare(), shared across all layers).
-        self._gen_decode_cache: Optional[
-            dict[tuple, tuple[torch.Tensor, Optional[torch.Tensor]]]
-        ] = None
+        self._gen_decode_cache: Optional[dict[tuple, torch.Tensor]] = None
         # Whether a context / generation request of the batch has a block in the read-in-place level.
         self.ctx_has_level1 = False
         self.gen_has_level1 = False
@@ -728,20 +726,17 @@ class CacheLevelsBatch:
             assert rows % num_generations == 0, (rows, num_generations)
             return table.repeat_interleave(rows // num_generations, dim=0)
 
-        decode_cache = getattr(self, "_gen_decode_cache", None)
+        cache = self._gen_decode_cache if self._gen_decode_cache is not None else {}
         cache_key = (
             kernel_rows,
             metadata.num_contexts,
             metadata.num_seqs,
             bool(metadata.is_ragged_verify),
         )
-        cached = None if decode_cache is None else decode_cache.get(cache_key)
-        if cached is None:
+        kernel_table1 = cache.get(cache_key)
+        if kernel_table1 is None:
             kernel_table1 = expand_requests(table1.clamp(min=0), kernel_rows)
-            if decode_cache is not None:
-                decode_cache[cache_key] = (kernel_table1, None)
-        else:
-            kernel_table1 = cached[0]
+            cache[cache_key] = kernel_table1
         # CuTe DSL scorers write into a shared named arena and require cloning the first pass;
         # DeepGEMM allocates a fresh output tensor per call and can skip the clone.
         level1_logits = run_logits(self.indexer_key_view(indexer, metadata), kernel_table1)
@@ -750,8 +745,8 @@ class CacheLevelsBatch:
         logits = run_logits(k_cache, block_table)
         rows, columns = logits.shape
         mask_key = (cache_key, rows, columns)
-        mask_entry = None if decode_cache is None else decode_cache.get(mask_key)
-        if mask_entry is None:
+        expanded_in_level1 = cache.get(mask_key)
+        if expanded_in_level1 is None:
             # Per KV position: whether its block is in the read-in-place level.
             if self.level1_columns is not None and columns <= self.level1_columns.shape[1]:
                 in_level1 = self.level1_columns[metadata.num_contexts : metadata.num_seqs, :columns]
@@ -760,11 +755,7 @@ class CacheLevelsBatch:
                 in_table = block < table1.shape[1]
                 in_level1 = (table1[:, block.clamp(max=table1.shape[1] - 1)] >= 0) & in_table
             expanded_in_level1 = expand_requests(in_level1, rows)
-            if decode_cache is not None:
-                decode_cache[mask_key] = (kernel_table1, expanded_in_level1)
-        else:
-            expanded_in_level1 = mask_entry[1]
-            assert expanded_in_level1 is not None
+            cache[mask_key] = expanded_in_level1
         return torch.where(expanded_in_level1, level1_logits, logits, out=logits)
 
     def split_context_key_mappings(

@@ -9332,13 +9332,14 @@ class KVCacheManagerV2(BaseResourceManager):
         """Whether a hardware of this manager holds a high AND a low level (gpu.hi + gpu.lo, host.hi + host.lo, ...):
         only then do statistics, metrics and events name the precision of a level."""
         plan = self._level_plan
-        if plan is None or not plan.uses_level_table:
+        if (
+            plan is None
+            or not plan.uses_level_table
+            or not getattr(self.impl, "has_virtual_levels", False)
+        ):
             return False
-        precisions = self._stats_cache_level_precisions()
-        by_tier: dict = {}
-        for tier, precision in zip(self.impl.cache_tier_list, precisions):
-            by_tier.setdefault(tier, set()).add(precision)
-        return any(len(found) > 1 for found in by_tier.values())
+        tiers = self.impl.cache_tier_list
+        return len(set(tiers)) != len(tiers)
 
     def _stats_life_cycle_metadata(self) -> dict[int, tuple[int, Optional[int], str]]:
         # life cycle (== layer group) -> pool group is static structure exposed by
@@ -9833,13 +9834,9 @@ class KVCacheManagerV2(BaseResourceManager):
         ]
         # A high AND a low host level: one entry each ("host" the high one, "host_low" the low one; without this
         # the last level overwrote "host"). One host level, whatever its precision, and main's layouts: "host".
-        low_host_levels = set()
-        if len(host_levels) > 1 and self._stats_levels_by_precision():
-            precisions = self._stats_cache_level_precisions()
-            if {precisions[level] for level in host_levels} == {"high", "low"}:
-                low_host_levels = {level for level in host_levels if precisions[level] == "low"}
-        for level in host_levels:
-            pool_utilization["host_low" if level in low_host_levels else "host"] = [
+        split_host = len(host_levels) == 2 and self._stats_levels_by_precision()
+        for idx, level in enumerate(host_levels):
+            pool_utilization["host_low" if (split_host and idx == 1) else "host"] = [
                 self._utilization(stat.total, stat.free)
                 for stat in self._get_storage_statistics(CacheLevel(level))
             ]

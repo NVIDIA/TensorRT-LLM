@@ -17,6 +17,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
     MIXED_DTYPE,
     TRACE_ENV,
     LevelPlan,
+    _chain,
     window_blocks,
 )
 
@@ -131,18 +132,13 @@ def _matrix_dict(native: object, names: Sequence[str]) -> dict:
     read_in_place = None if in_place is None else int(in_place)
     count = len(names)
 
-    def succ(src: int) -> Optional[int]:
-        return next(
-            (dst for dst, (k, _) in enumerate(rows[src]) if k in ("PRESSURE", "BOTH")), None
-        )
+    successors = [
+        next((dst for dst, (k, _) in enumerate(row) if k in ("PRESSURE", "BOTH")), None)
+        for row in rows
+    ]
 
     def chain(src: int) -> List[str]:
-        out, lv = [names[src]], succ(src)
-        while lv is not None:
-            out.append(names[lv])
-            lv = succ(lv)
-        out.append("drop")
-        return out
+        return [names[src], *(names[dst] for dst in _chain(successors, src)), "drop"]
 
     return {
         "levels": [
@@ -264,19 +260,9 @@ def life_cycle_rules(
 
 @dataclass(frozen=True)
 class CacheLevelsCapacity:
-    """Slots of the two GPU levels; built once at start-up."""
+    """Read-in-place GPU level index; built once at start-up."""
 
-    level0_blocks: int
-    level1_blocks: int
-    other_level0_blocks: int
     level1: int
-    level1_pool_groups: Tuple[int, ...]
-
-    def level1_counts(self, native: object) -> Tuple[int, int, int]:
-        stats = native.get_storage_statistics(_level(self.level1))
-        total = sum(int(stats[g].total) for g in self.level1_pool_groups)
-        avail = sum(int(stats[g].available) for g in self.level1_pool_groups)
-        return total - avail, avail, total
 
 
 def gpu_capacity(manager: "KVCacheManagerV2") -> Optional[CacheLevelsCapacity]:
@@ -284,23 +270,7 @@ def gpu_capacity(manager: "KVCacheManagerV2") -> Optional[CacheLevelsCapacity]:
     level1 = getattr(native, "read_in_place_level", None)
     if level1 is None or level1 == 0:
         return None
-    level1 = int(level1)
-    groups0 = native.get_life_cycle_pool_group_indices(_level(0))
-    groups1 = native.get_life_cycle_pool_group_indices(_level(level1))
-    read0, read1 = set(), set()
-    for g, (p0, p1) in enumerate(zip(groups0, groups1)):
-        if native.is_read_in_place_layer_group(g):
-            read0.add(int(p0))
-            read1.add(int(p1))
-    stats0 = native.get_storage_statistics(_level(0))
-    stats1 = native.get_storage_statistics(_level(level1))
-    return CacheLevelsCapacity(
-        level0_blocks=sum(int(stats0[g].total) for g in read0),
-        level1_blocks=sum(int(stats1[g].total) for g in read1),
-        other_level0_blocks=sum(int(s.total) for g, s in enumerate(stats0) if g not in read0),
-        level1=level1,
-        level1_pool_groups=tuple(sorted(read1)),
-    )
+    return CacheLevelsCapacity(level1=int(level1))
 
 
 def chunked_window_rule(manager: "KVCacheManagerV2") -> bool:
