@@ -291,6 +291,7 @@ def test_quantize_static_fp8_and_unpack_u4_output_match_reference() -> None:
 
 def _check_u4_transport_worker(rank: int, init_method: str) -> None:
     torch.cuda.set_device(rank)
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.fp8_qkv import fp8_qkv
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.fp8_u4_output_exchange import (
         exchange_bf16_output,
         exchange_prequantized_fp8_output,
@@ -405,20 +406,44 @@ def _check_u4_transport_worker(rank: int, init_method: str) -> None:
             ref_plane = expected_send[:, :valid_rows, plane].float() * expected_descales[plane]
             torch.testing.assert_close(actual_plane, ref_plane, rtol=0.05, atol=0.05)
 
-        # Static Q/K + dynamic V pack (pack_qkstatic_u4) matches reference:
+        # Static Q/K + dynamic V pack (pack_qkstatic_u4) matches reference on the same static grid:
         static_send, static_descales = pack_qkstatic_u4(
             per_rank_raw[rank], wq, wk, cos, sin, 1e-6, valid_rows, dist.group.WORLD
         )
         assert static_send.shape == (4, rows, 3, 14, 128) and static_send.dtype == torch.float8_e4m3fn
-        torch.testing.assert_close(
-            static_descales[:2],
-            torch.tensor([_QK_STATIC_DESCALE_128, _QK_STATIC_DESCALE_128], device=rank),
+        expected_static = torch.tensor(
+            [_QK_STATIC_DESCALE_128, _QK_STATIC_DESCALE_128], device=rank
         )
+        torch.testing.assert_close(static_descales[:2], expected_static)
         torch.testing.assert_close(static_descales[2], expected_descales[2], rtol=1e-2, atol=1e-4)
+        ref_static_send, _ = fp8_qkv.reference(
+            per_rank_raw[rank],
+            wq,
+            wk,
+            cos,
+            sin,
+            static_descales,
+            1e-6,
+            56,
+            128,
+            valid_len=torch.tensor([valid_rows], device=rank, dtype=torch.int32),
+            ulysses=4,
+            scale_mode="qkstatic",
+        )
         for plane in range(2):
-            actual_qk = static_send[:, :valid_rows, plane].float() * static_descales[plane]
-            ref_qk = expected_send[:, :valid_rows, plane].float() * expected_descales[plane]
-            torch.testing.assert_close(actual_qk, ref_qk, rtol=0.05, atol=0.05)
+            actual_codes = static_send[:, :valid_rows, plane]
+            ref_codes = ref_static_send[:, :valid_rows, plane]
+            torch.testing.assert_close(
+                actual_codes.float(), ref_codes.float(), rtol=0.15, atol=0.125
+            )
+            got, ref = actual_codes.view(torch.uint8).int(), ref_codes.view(torch.uint8).int()
+            got_m, ref_m = got & 0x7F, ref & 0x7F
+            same_sign = (got & 0x80) == (ref & 0x80)
+            one_step = ((got_m - ref_m).abs() <= 1) & same_sign
+            zero_and_smallest = (torch.minimum(got_m, ref_m) == 0) & (
+                torch.maximum(got_m, ref_m) <= 1
+            )
+            assert bool((one_step | zero_and_smallest).all())
         assert torch.equal(
             static_send[:, :valid_rows, 2].view(torch.uint8),
             expected_send[:, :valid_rows, 2].view(torch.uint8),
