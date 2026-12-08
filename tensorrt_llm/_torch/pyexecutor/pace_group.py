@@ -48,13 +48,15 @@ import socket
 import threading
 import time
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Iterator, Optional, Sequence
+from typing import TYPE_CHECKING, Iterator, Optional, Sequence, cast
 
 from ..disaggregation.progress import TRANSFER_PROGRESS, TransferProgress
 from . import remote_wake
 from .cpu_wake import NodeWakeGroup, WakeTier
 
 if TYPE_CHECKING:
+    from mpi4py import MPI
+
     from .idle_notification_runtime import IdleNotificationRuntime
     from .py_executor import PyExecutor
 
@@ -384,6 +386,9 @@ def _pass_eventfd(
                     break
                 with conn:
                     try:
+                        # An accepted socket starts blocking: bound its token read, so a peer
+                        # that connects and sends nothing cannot hold the leader.
+                        conn.settimeout(_HANDOFF_S)
                         creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
                         uid = int.from_bytes(creds[4:8], "little")
                         if uid != os.geteuid() or conn.recv(64) != offer[1]:
@@ -576,7 +581,11 @@ def prepare_pace_group(
                             None, "no relay address", None, None, None
                         )
                     receives_at = addresses[hosts[follower]]
-                pair = comm.Create_group(world.Incl([follower, 0]), tag=follower)
+                # Idle notification's communicator is the executor's world, an
+                # intracommunicator: the kind Create_group belongs to.
+                pair = cast("MPI.Intracomm", comm).Create_group(
+                    world.Incl([follower, 0]), tag=follower
+                )
                 try:
                     p_uses, p_reasons, p_links = _runtime_like(
                         runtime, pair, [WakeTier.REMOTE, WakeTier.REMOTE], receives_at

@@ -3,6 +3,7 @@
 """CPU-only tests of the doorbell the executor's idle pacing waits on, and of two of its ring sites."""
 
 import contextlib
+import errno
 import os
 import select
 import threading
@@ -45,6 +46,22 @@ def test_nothing_rings_before_start():
     progress = TransferProgress()
     progress.ring()
     progress.wake_by(time.monotonic())
+    assert not progress.started and progress.rings() == 0
+
+
+def test_a_doorbell_that_cannot_open_its_eventfd_does_not_start(monkeypatch):
+    """Out of descriptors, start() reports that the loop cannot pace on progress, so the
+    executor keeps the fixed sleep instead of failing to construct."""
+    if not TransferProgress.supported():
+        pytest.skip("needs eventfd and poll")
+
+    def refuse(*args):
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    monkeypatch.setattr(progress_module.os, "eventfd", refuse)
+    progress = TransferProgress()
+    assert progress.start() is False
+    progress.ring()
     assert not progress.started and progress.rings() == 0
 
 
