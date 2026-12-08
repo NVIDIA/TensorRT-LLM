@@ -332,6 +332,7 @@ def minimax_m3_trtllm_gen_dense_decode(
         )
 
     from tensorrt_llm._torch.attention.backends.fmha.phased import FmhaParams
+    from tensorrt_llm._torch.attention.backends.fmha.utils import pdl_wait_barrier
     from tensorrt_llm._torch.attention.backends.interface import (
         AttentionForwardArgs,
         AttentionInputType,
@@ -354,6 +355,7 @@ def minimax_m3_trtllm_gen_dense_decode(
     # M3 dense layers are fully causal: a window covering both the page table
     # and the length bound never slides.
     window = max(int(staged_subpage_table.shape[-1]) * tokens_per_block, int(max_seq_len))
+    pdl_wait_barrier(staged_subpage_table)
     fmha.run_generation(
         FmhaParams(
             attn=attn,
