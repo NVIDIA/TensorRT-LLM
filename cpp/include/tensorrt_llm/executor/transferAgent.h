@@ -283,9 +283,11 @@ public:
 
     /// Optional registered DRAM regions advertised by this agent for safe contiguous DRAM coalescing.
     /// This table is a point-in-time snapshot captured at getLocalAgentDesc(): registered host DRAM
-    /// layouts must remain stable for the lifetime of an exchanged AgentDesc, or callers must
-    /// re-exchange and reload AgentDesc via loadRemoteAgent() after deregistering/re-registering
-    /// host buffers so peers do not coalesce against stale region bounds.
+    /// layouts must remain stable for the lifetime of an exchanged AgentDesc. If host memory is
+    /// re-registered (especially at the same address/length with a new registration key, where NIXL
+    /// rejects an in-place loadRemoteMD() with NIXL_ERR_NOT_ALLOWED), callers must drain in-flight
+    /// transfers to that peer, call invalidateRemoteAgent(), and then call loadRemoteAgent() with
+    /// the freshly exchanged AgentDesc.
     [[nodiscard]] std::vector<VramRegionMeta> const& getDramRegions() const noexcept
     {
         return mDramRegions;

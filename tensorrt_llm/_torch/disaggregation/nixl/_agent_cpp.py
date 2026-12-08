@@ -158,10 +158,11 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         Args:
             progress_thread_delay_us: Event-wait timeout in microseconds for the NIXL progress
                 thread (0..INT_MAX). Default 0 keeps zero-timeout polling.
-            num_workers: Number of shared UCX workers to configure. On UCX with ``num_threads > 0``,
-                added on top of ``num_threads`` dedicated workers so the plugin creates the
-                requested shared worker count. Accepts a positive int or decimal string; ``None``
-                defers to ``TRTLLM_NIXL_NUM_WORKERS`` (raw plugin total) or backend default.
+            num_workers: Total UCX worker count passed directly to ``BaseAgentConfig.num_workers``
+                (matching legacy direct callers and ``TRTLLM_NIXL_NUM_WORKERS``). Accepts a
+                positive int or decimal string; ``None`` defers to ``TRTLLM_NIXL_NUM_WORKERS`` or
+                the backend default. Note: ``CacheTransceiverConfig.nixl_num_workers`` specifies
+                shared UCX workers and is converted to total workers in ``_create_nixl_agent``.
             enable_numa_affinity: Temporarily pin NIXL agent/backend initialization to the GPU's
                 local host NUMA node (intersected with the calling thread's CPU mask). Defaults
                 to ``False``.
@@ -203,21 +204,11 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         backend_params["num_threads"] = str(num_threads)
 
         # Resolve total UCX workers for BaseAgentConfig::numWorkers: explicit num_workers
-        # (shared UCX worker count, added on top of num_threads dedicated workers on UCX) >
-        # TRTLLM_NIXL_NUM_WORKERS env var (raw plugin total) > backend default (0 -> unset).
+        # (raw plugin total, preserving legacy direct-caller units) > TRTLLM_NIXL_NUM_WORKERS
+        # env var (raw plugin total) > backend default (0 -> unset).
         resolved_num_workers = 0
         if parsed_num_workers is not None:
-            backend = self.normalize_backend(os.environ.get("TRTLLM_NIXL_KVCACHE_BACKEND", "UCX"))
-            if backend == "UCX" and num_threads > 0:
-                total_workers = num_threads + parsed_num_workers
-                if total_workers > _MAX_UINT32:
-                    raise ValueError(
-                        f"num_threads ({num_threads}) + num_workers ({parsed_num_workers}) "
-                        f"exceeds uint32_t limit ({_MAX_UINT32})"
-                    )
-                resolved_num_workers = total_workers
-            else:
-                resolved_num_workers = parsed_num_workers
+            resolved_num_workers = parsed_num_workers
         else:
             nixl_num_workers = os.environ.get("TRTLLM_NIXL_NUM_WORKERS")
             if nixl_num_workers is not None:

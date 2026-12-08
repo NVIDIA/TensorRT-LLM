@@ -6410,6 +6410,11 @@ def _create_nixl_agent(
                 f"{effective_delay_us} us on each idle progress-thread pass, which can add "
                 "transfer latency; consider setting it to 0 or None on LIBFABRIC/EFA."
             )
+    resolved_num_workers = num_workers
+    if num_workers is not None and backend == "UCX" and num_threads > 0:
+        # CacheTransceiverConfig.nixl_num_workers specifies shared UCX workers; add num_threads
+        # dedicated workers so NIXL UCX's nixlUcxEngine builds the requested shared worker count.
+        resolved_num_workers = num_threads + num_workers
     kwargs = {}
     if "TRTLLM_NIXL_SPLIT_BATCH_SIZE" in os.environ:
         kwargs["split_batch_size"] = int(os.environ["TRTLLM_NIXL_SPLIT_BATCH_SIZE"])
@@ -6422,7 +6427,7 @@ def _create_nixl_agent(
         agent_buffer_size_mb=agent_buffer_size_mb,
         agent_bounce_params=agent_bounce_params,
         progress_thread_delay_us=effective_delay_us,
-        num_workers=num_workers,
+        num_workers=resolved_num_workers,
         enable_numa_affinity=enable_numa_affinity,
         **kwargs,
     )
