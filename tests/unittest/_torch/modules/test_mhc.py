@@ -1759,7 +1759,7 @@ def test_mhc_fused_hc_force_deterministic(
 @pytest.mark.parametrize(
     "deterministic_env", ["FORCE_DETERMINISTIC", "FORCE_MHC_KERNEL_DETERMINISTIC"]
 )
-@pytest.mark.parametrize("n_out,expected_tile_n", [(24, 6), (8, 4), (10, 2), (7, 1)])
+@pytest.mark.parametrize("n_out,expected_tile_n", [(24, 6), (8, 4), (15, 3), (10, 2), (7, 1)])
 def test_mhc_pre_mapping_force_deterministic_dispatch(
     monkeypatch: pytest.MonkeyPatch,
     deterministic_env: str,

@@ -100,6 +100,7 @@ from .modeling_deepseekv4 import (
     DeepseekV4WeightLoader,
     _deepseek_v4_layer_compress_ratio,
     _deepseek_v4_pos_embd_params,
+    _has_raw_deepseek_v4_keys,
     _remap_deepseek_v4_checkpoint_keys,
     weight_dequant,
 )
@@ -3599,7 +3600,7 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
         allow_partial_loading: bool = False,
     ) -> None:
         """Load CSA2 subtrees locally, then reuse V4's walk for other modules."""
-        if any(key == "embed.weight" or key.startswith("layers.") for key in weights):
+        if _has_raw_deepseek_v4_keys(weights):
             remapped = self.remap_checkpoint_keys(
                 weights,
                 num_hidden_layers=self.config.num_hidden_layers,
@@ -3663,9 +3664,10 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
         skip_modules: List[str] = [],
         allow_partial_loading: bool = False,
     ):
-        for module in self.model.modules():
-            if isinstance(module, DeepseekV41Engram):
-                module._gate_norm_product = None
+        if not allow_partial_loading:
+            for module in self.model.modules():
+                if isinstance(module, DeepseekV41Engram):
+                    module._gate_norm_product = None
         if allow_partial_loading:
             result = super().load_weights(
                 weights, skip_modules=skip_modules, allow_partial_loading=True

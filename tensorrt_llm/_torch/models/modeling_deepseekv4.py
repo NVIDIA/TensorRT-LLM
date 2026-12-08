@@ -29,6 +29,7 @@
 # --------------------------------------------------
 
 import copy
+import inspect
 import math
 import os
 from collections.abc import Callable
@@ -622,6 +623,47 @@ def _remap_deepseek_v4_checkpoint_keys(
     return out
 
 
+def _has_raw_deepseek_v4_keys(weights: Dict) -> bool:
+    """Return True if ``weights`` contains un-remapped DS-V4/V4.1 checkpoint keys."""
+    return any(
+        k in ("embed.weight", "head.weight", "norm.weight")
+        or k.startswith(("layers.", "mtp.", "hc_head_"))
+        for k in weights
+    )
+
+
+def _call_child_load_weights(
+    module: nn.Module,
+    weight_groups: List[Dict],
+    *,
+    allow_partial_loading: bool = False,
+) -> None:
+    """Forward ``allow_partial_loading`` to child loaders that support it."""
+    if not allow_partial_loading:
+        module.load_weights(weights=weight_groups)
+        return
+    if "allow_partial_loading" not in inspect.getfullargspec(module.load_weights).args:
+        module.load_weights(weights=weight_groups)
+        return
+    quant_method = getattr(module, "quant_method", None)
+    if quant_method is None and hasattr(module, "backend"):
+        quant_method = getattr(module.backend, "quant_method", None)
+    if quant_method is not None:
+        from ..moe.fused_moe.quantization import (
+            MXFP4WeightFusedMoEMethod,
+            W4A8MXFP4MXFP8MegaMoEDeepGemmMethod,
+        )
+
+        if isinstance(
+            quant_method, (MXFP4WeightFusedMoEMethod, W4A8MXFP4MXFP8MegaMoEDeepGemmMethod)
+        ):
+            # MXFP4 MoE quant methods do not implement partial expert subsets;
+            # keep whole-layer MoE loads working under outer partial reloads.
+            module.load_weights(weights=weight_groups)
+            return
+    module.load_weights(weights=weight_groups, allow_partial_loading=True)
+
+
 class DeepseekV4WeightLoader:
     # Subclass hook: rewrites raw checkpoint keys to the model's parameter names.
     # V4.1 renames a different set of modules and has to dequantize its block-32
@@ -659,11 +701,10 @@ class DeepseekV4WeightLoader:
         allow_partial_loading: bool = False,
     ):
         # If the checkpoint uses raw DS-V4 keys (layers.X.attn.wkv.weight,
-        # mtp.0.*, embed.weight, head.weight), rewrite them to the model's
-        # named-parameter keys before iterating modules. The detection is by
-        # presence of any top-level "layers." key; HF-style checkpoints use
-        # "model.layers." and skip this branch.
-        if any(k == "embed.weight" or k.startswith("layers.") for k in weights):
+        # mtp.0.*, embed.weight, head.weight, norm.weight, hc_head_*), rewrite
+        # them to the model's named-parameter keys before iterating modules;
+        # HF-style checkpoints use "model.*" / "lm_head.*" and skip this branch.
+        if _has_raw_deepseek_v4_keys(weights):
             remapped_weights = self.remap_checkpoint_keys(
                 weights,
                 num_hidden_layers=self.config.num_hidden_layers,
@@ -956,9 +997,10 @@ class DeepseekV4WeightLoader:
             else:
                 return False
             keys = {a: f"{stem}_{a}" for a in ("fn", "base", "scale")}
-            if not all(k in weights for k in keys.values()):
+            present = {attr: key for attr, key in keys.items() if key in weights}
+            if not present or (not allow_partial_loading and len(present) != len(keys)):
                 return False
-            for attr, key in keys.items():
+            for attr, key in present.items():
                 getattr(module, attr).data.copy_(weights[key][:])
             return True
 
@@ -1071,11 +1113,19 @@ class DeepseekV4WeightLoader:
                     if mark_consumed:
                         weights.mark_consumed(name)
                 elif names[-1] == "kv_a_proj_with_mqa":
-                    if (
-                        allow_partial_loading
-                        and f"{'.'.join(names[:-1])}.kv_a_proj_with_mqa.weight" not in weights
-                    ):
-                        continue
+                    parent_prefix = ".".join(names[:-1])
+                    kv_a_key = f"{parent_prefix}.kv_a_proj_with_mqa.weight"
+                    q_a_key = f"{parent_prefix}.q_a_proj.weight"
+                    if allow_partial_loading:
+                        has_kv_a = kv_a_key in weights
+                        has_q_a = not is_lite and q_a_key in weights
+                        if not has_kv_a and not has_q_a:
+                            continue
+                        if not is_lite and has_kv_a != has_q_a:
+                            raise ValueError(
+                                f"DeepSeek-V4 partial load for {name!r} requires both "
+                                f"{kv_a_key!r} and {q_a_key!r}"
+                            )
                     nvfp4_fused_a = (
                         self.model_config.get_quant_config().layer_quant_mode.has_nvfp4()
                         and weights[f"{'.'.join(names[:-1])}.kv_a_proj_with_mqa.weight"].dtype
@@ -1218,9 +1268,17 @@ class DeepseekV4WeightLoader:
                         module_weights.append(
                             filter_weights(".".join(names[:-1] + [new_name]), weights)
                         )
-                    if allow_partial_loading and not any(module_weights):
-                        continue
-                    module.load_weights(weights=module_weights)
+                    if allow_partial_loading:
+                        if not any(module_weights):
+                            continue
+                        if not all(module_weights):
+                            raise ValueError(
+                                f"DeepSeek-V4 partial load for {name!r} requires all fused "
+                                f"source parts {params_map[names[-1]]}"
+                            )
+                    _call_child_load_weights(
+                        module, module_weights, allow_partial_loading=allow_partial_loading
+                    )
                     if mark_consumed:
                         for src_name in params_map[names[-1]]:
                             weights.mark_consumed(".".join(names[:-1] + [src_name]))
@@ -1236,7 +1294,9 @@ class DeepseekV4WeightLoader:
                             "gate_proj": "w1",
                         },
                     )
-                    module.load_weights(weights=[module_weights])
+                    _call_child_load_weights(
+                        module, [module_weights], allow_partial_loading=allow_partial_loading
+                    )
                     if mark_consumed:
                         weights.mark_consumed(name)
                 elif names[-1] == "backend" and is_moe_weight_owner(module):
@@ -1258,7 +1318,9 @@ class DeepseekV4WeightLoader:
                             "gate_proj": "w1",
                         },
                     )
-                    module.load_weights(weights=[module_weights])
+                    _call_child_load_weights(
+                        module, [module_weights], allow_partial_loading=allow_partial_loading
+                    )
                     if mark_consumed:
                         weights.mark_consumed(parent_name)
                 elif names[-1] == "self_attn":
@@ -1303,9 +1365,13 @@ class DeepseekV4WeightLoader:
                     # V4-Flash ships no engram tensors at all, so this loop body
                     # is inert for V4 and only fires for V4.1.
                     module_weights = filter_weights(name, weights)
+                    updated_engram = False
                     for pname, param in module._parameters.items():
                         if param is not None and pname in module_weights:
                             param.data.copy_(module_weights[pname][:])
+                            updated_engram = True
+                    if updated_engram and hasattr(module, "_gate_norm_product"):
+                        module._gate_norm_product = None
                     continue
                 else:
                     module_weights = filter_weights(name, weights)
@@ -1313,7 +1379,11 @@ class DeepseekV4WeightLoader:
                         continue
                     if hasattr(module, "load_weights"):
                         try:
-                            module.load_weights(weights=[module_weights])
+                            _call_child_load_weights(
+                                module,
+                                [module_weights],
+                                allow_partial_loading=allow_partial_loading,
+                            )
                         except (AssertionError, KeyError) as error:
                             raise RuntimeError(
                                 f"Failed loading {name} ({type(module).__name__}); "

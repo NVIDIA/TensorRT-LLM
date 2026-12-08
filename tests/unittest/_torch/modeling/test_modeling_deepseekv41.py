@@ -3772,8 +3772,12 @@ def test_decoder_skip_bf16_gated_to_decode_only_swa_reuse(
 def test_deepseek_v41_partial_loading_skips_missing_modules_and_keeps_unexpected_audit(
     monkeypatch,
 ):
-    """allow_partial_loading=True updates only supplied modules, resets Engram cache, and still rejects unexpected keys."""
+    """allow_partial_loading=True updates present modules, scopes Engram cache reset, and rejects unexpected keys."""
     from tensorrt_llm._torch.models.checkpoints import model_hooks
+    from tensorrt_llm._torch.models.modeling_deepseekv41_multimodal import (
+        DeepseekV41ForConditionalGeneration,
+    )
+    from tensorrt_llm.mapping import Mapping
 
     class _FakeNorm(nn.Module):
         def __init__(self, init_val: float):
@@ -3783,28 +3787,43 @@ def test_deepseek_v41_partial_loading_skips_missing_modules_and_keeps_unexpected
     class _FakeEngram(v41.DeepseekV41Engram):
         def __init__(self):
             nn.Module.__init__(self)
+            self.query_norm_weight = nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
+            self.key_norm_weight = nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
             self._gate_norm_product = torch.ones(4)
 
     class _FakeModel(v41.DeepseekV41ForCausalLM):
+        def __post_init__(self):
+            pass
+
+        def __pp_init__(self):
+            pass
+
         def __init__(self):
             nn.Module.__init__(self)
-            self.config = SimpleNamespace(
+            self.spec_config = None
+            cfg = SimpleNamespace(
                 num_hidden_layers=2,
                 kv_lora_rank=448,
+                q_lora_rank=1536,
                 num_nextn_predict_layers=0,
+                num_attention_heads=16,
+                qk_nope_head_dim=128,
+                v_head_dim=128,
             )
             self.model_config = SimpleNamespace(
-                pretrained_config=self.config,
-                mapping=SimpleNamespace(
-                    tp_size=1, tp_rank=0, cp_size=1, cp_rank=0, enable_attention_dp=False
-                ),
+                pretrained_config=cfg,
+                mapping=Mapping(),
+                extra_attrs={},
             )
             self.model = nn.Module()
             self.model.norm = _FakeNorm(0.0)
             self.model.untouched = _FakeNorm(1.0)
             self.model.engram = _FakeEngram()
+            self.lm_head = _FakeNorm(0.0)
 
     model = _FakeModel()
+
+    # 1. Partial HF-key update leaves untouched modules and untouched Engram cache intact.
     weights = {"model.norm.weight": torch.full((4,), 2.5, dtype=torch.bfloat16)}
     model_hooks.call_load_weights(model.load_weights, weights, None, allow_partial_loading=True)
 
@@ -3812,9 +3831,28 @@ def test_deepseek_v41_partial_loading_skips_missing_modules_and_keeps_unexpected
     assert torch.equal(
         model.model.untouched.weight.data, torch.full((4,), 1.0, dtype=torch.bfloat16)
     )
+    assert model.model.engram._gate_norm_product is not None
+
+    # 2. Updating Engram norm weights invalidates only that Engram's cached product.
+    engram_weights = {"model.engram.query_norm_weight": torch.full((4,), 3.0, dtype=torch.bfloat16)}
+    model_hooks.call_load_weights(
+        model.load_weights, engram_weights, None, allow_partial_loading=True
+    )
+    assert torch.equal(
+        model.model.engram.query_norm_weight.data, torch.full((4,), 3.0, dtype=torch.bfloat16)
+    )
     assert model.model.engram._gate_norm_product is None
 
-    # assert_load_complete(allow_partial_loading=True) permits unfed params but still rejects unexpected keys.
+    # 3. Partial raw DS-V4.1 top-level bucket (head.weight / norm.weight without embed/layers) remaps.
+    raw_head = {
+        "head.weight": torch.full((4,), 4.0, dtype=torch.bfloat16),
+        "norm.weight": torch.full((4,), 5.0, dtype=torch.bfloat16),
+    }
+    model_hooks.call_load_weights(model.load_weights, raw_head, None, allow_partial_loading=True)
+    assert torch.equal(model.lm_head.weight.data, torch.full((4,), 4.0, dtype=torch.bfloat16))
+    assert torch.equal(model.model.norm.weight.data, torch.full((4,), 5.0, dtype=torch.bfloat16))
+
+    # 4. assert_load_complete(allow_partial_loading=True) permits unfed params but rejects unexpected keys.
     loader = v41.DeepseekV41WeightLoader(model)
     loader._forwarded = SimpleNamespace(
         all_keys={"model.norm.weight"},
@@ -3833,3 +3871,12 @@ def test_deepseek_v41_partial_loading_skips_missing_modules_and_keeps_unexpected
     )
     with pytest.raises(ValueError, match="no module would load"):
         loader.assert_load_complete(allow_partial_loading=True)
+
+    # 5. V4.1 multimodal wrapper skips absent vision weights under allow_partial_loading=True.
+    vlm = DeepseekV41ForConditionalGeneration.__new__(DeepseekV41ForConditionalGeneration)
+    nn.Module.__init__(vlm)
+    vlm.vision = _FakeNorm(1.0)
+    vlm.aligner = _FakeNorm(1.0)
+    vlm.llm = SimpleNamespace(load_weights=Mock())
+    model_hooks.call_load_weights(vlm.load_weights, raw_head, None, allow_partial_loading=True)
+    vlm.llm.load_weights.assert_called_once_with(raw_head, allow_partial_loading=True)
