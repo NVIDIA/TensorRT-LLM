@@ -52,6 +52,10 @@ l0_cpu:
   - disaggregated/test_server_start_timeout.py::test_start_etcd_rejects_foreign_health_endpoint
   - disaggregated/test_server_start_timeout.py::test_wait_for_disagg_server_ready_fails_fast_on_exited_process
   - disaggregated/test_server_start_timeout.py::test_terminate_kills_process_group
+  - disaggregated/test_server_start_timeout.py::test_shared_startup_deadline_carries_remaining_budget_across_phases
+  - disaggregated/test_server_start_timeout.py::test_shared_startup_deadline_expires_at_budget_and_runs_teardown
+  - disaggregated/test_server_start_timeout.py::test_poll_disagg_server_caps_final_probe_and_wait_for_port_released_honors_timeout
+  - disaggregated/test_server_start_timeout.py::test_http_status_probe_enforces_total_timeout_on_trickle_response
   # Kimi K3 disagg parity harness self-test (comparison logic only, no GPUs).
   - test_kimi_k3_specdec.py::test_kimi_k3_disagg_parity_selftest
   # Disagg cancellation stress harness: marathon config validation and attach-mode
@@ -141,12 +145,15 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default
   - unittest/_torch/modeling_v2/models/glm5_next/test_glm5_next_routing.py
   - unittest/_torch/modeling_v2/models/glm5_next/test_glm5_next_generic_calls_audit.py
-  # GLM-5.3-Flash targets' cpu_only checks: UNCERTIFIED_GENERIC_CALLS against the sources, and the text-only
-  # admission hook.
+  # GLM-5.3-Flash targets' cpu_only checks: UNCERTIFIED_GENERIC_CALLS against the sources, text-only
+  # admission hook, and layer-prefix schedule checks.
+  - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/test_glm53_flash_fp8_layer_prefix.py
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default/test_glm53_flash_default_uncertified_generic_calls.py
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default/test_glm53_flash_default_text_only.py
+  - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default/test_glm53_flash_default_layer_prefix.py
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default_mtp_fused/test_glm53_flash_default_mtp_fused_uncertified_generic_calls.py
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default_mtp_fused/test_glm53_flash_default_mtp_fused_text_only.py
+  - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default_mtp_fused/test_glm53_flash_default_mtp_fused_layer_prefix.py
   # Qwen3.8-27B routing, checkpoint mapping, state-pool geometry, cache manager and admission hook
   # use synthetic configs and tensors on the CPU.
   - unittest/_torch/modeling_v2/models/qwen3_5/test_routing.py
@@ -154,9 +161,18 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_modeling_v2_state_pool.py
   - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_modeling_v2_cache_manager.py
   - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_modeling_v2_validate_request.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_routing.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_image_input.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_prefill_cuda_graph.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_engram_hash.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_swa_tables.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_launch.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_step_hooks.py
+  # DeepSeek-V4.1-Flash dep (8 and 32 ranks) MegaMoE build-time decisions (slots, ladder, placement, refusals): synthetic engine configs.
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_config.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/engram/engram_table/test_modeling_v2_engram_node_share.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_nvfp4_fc1_scale_fold.py
   - unittest/_torch/pyexecutor
-  - unittest/_torch/modules/kimi_kda/test_kimi_kda_bcg_init.py
-  - unittest/_torch/moe/test_moe_graph_padding.py
   - unittest/_torch/executor/test_handle_responses_fast_path.py
   - unittest/_torch/sampler/test_stop_criteria.py
   # Kimi K3.1 family: pytest_ignore_collect keeps only the files marked cpu_only (routing, config, the DFlash
@@ -278,9 +294,6 @@ l0_cpu:
   - unittest/_torch/modules
   - unittest/_torch/moe
   - unittest/_torch/multimodal
-  # Every test in it is cpu_only, so l0_b200's unittest/_torch/kv_cache_compression entry
-  # (-m "not cpu_only") runs none of them.
-  - unittest/_torch/kv_cache_compression/test_quantization_for_cold_page.py
   - unittest/_torch/speculative/hw_agnostic
   - unittest/_torch/speculative/test_device_window_sampling_layout.py
   # l0_h100 selects with -m "not cpu_only", so this entry is what runs it.
@@ -315,6 +328,7 @@ l0_cpu:
   - unittest/_torch/visual_gen/sparse_attention/sol/test_sol_predictor.py
   - unittest/_torch/visual_gen/sparse_attention/sol/test_sol_token_order.py
   - unittest/_torch/visual_gen/sparse_attention/sol/test_sol_predictor_kernels.py
+  - unittest/_torch/visual_gen/test_attention_deco.py::test_deco_standalone_sample_rows_cpu
   - unittest/_torch/visual_gen/test_attention_flashinfer.py::test_flashinfer_backend_is_registered
   - unittest/_torch/visual_gen/test_attention_integration.py
   - unittest/_torch/visual_gen/test_cache_dit.py
@@ -413,8 +427,6 @@ l0_cpu:
   - unittest/executor/test_sleep_collective_rpc_guards.py
   - unittest/executor/test_checkpoint_lifecycle.py
   - unittest/llmapi/test_checkpoint_serving.py
-  - unittest/_torch/pyexecutor/test_executor_request_queue.py
-  - unittest/_torch/pyexecutor/test_checkpoint_control.py
   - unittest/executor/test_shutdown_retry_contracts.py
   - unittest/executor/test_rpc_proxy_submit_order.py
   - unittest/executor/test_stats_serializer.py

@@ -13,7 +13,6 @@ cuda-python>=13
 diffusers>=0.40.0,<0.41
 safetensors>=0.8.0
 ftfy
-lark
 lazy_loader~=0.5
 mpi4py
 numpy>=2.0.0,<2.4 # numba 0.63.1 requires numpy<2.4
@@ -23,7 +22,8 @@ polygraphy
 psutil
 nvidia-ml-py>=13
 pandas
-h5py==3.12.1
+h5py==3.12.1; python_version < "3.14"
+h5py==3.16.0; python_version >= "3.14"
 StrEnum
 # sentencepiece>=0.2.3 bundles protobuf 7.36.1 gencode that fails to import on the protobuf<7
 # runtime below; it does not declare this, so pip cannot resolve around it. Lift with the protobuf pin.
@@ -46,12 +46,10 @@ prometheus_client
 # and can no longer resolve against the starlette floor below.
 prometheus_fastapi_instrumentator>=8.1.0
 pydantic>=2.9.1
-pydantic-settings[yaml]
+pyyaml>=6.0.1
 msgspec
-omegaconf
 pillow
 PyNvVideoCodec>=2.2.0
-optimum
 datasets
 evaluate
 mpmath>=1.3.0
@@ -100,14 +98,14 @@ plotly
 numexpr
 partial_json_parser
 mcp>=1.30.0,<2.0.0 # 2.0.0 removed mcp.server.fastmcp; scaffolding still uses the 1.x APIs
-apache-tvm-ffi==0.1.13.post2 # required by the CUTLASS DSL TVM-FFI provider
+apache-tvm-ffi==0.1.13.post2; python_version < "3.14" # required by the CUTLASS DSL TVM-FFI provider
+apache-tvm-ffi==0.1.13.post3; python_version >= "3.14"
 torch-c-dlpack-ext==0.1.5 # used for reduce nvidia-cutlass-dsl host overhead, optional package for improved torch tensor calling perf
 flash-attn-4==4.0.0b19
 mistral-common[opencv]>=1.13.0; python_version >= "3.11"
 mistral-common[opencv]>=1.12.0; python_version < "3.11" # 1.13.0 requires Python 3.11+
 torchao>=0.14.1,<0.16.0
 cuda-core
-llist
 cuda-tile>=1.0.1
 nvidia-cuda-tileiras>=13.1,<13.2
 nvidia-cudnn-frontend>=1.32.0,<1.33
