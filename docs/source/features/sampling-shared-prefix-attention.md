@@ -21,7 +21,9 @@ This feature is a prototype: its settings and metrics may change.
 
 ## Support
 
-- H100 (SM90) and GB200/B200 (SM100) GPUs. Other GPUs run the regular attention.
+- H100 (SM90) and GB200/B200 (SM100) GPUs run FlashAttention-4 kernels. Other NVIDIA GPUs with bf16
+  tensor cores (SM80 and newer, such as RTX PRO 6000 Blackwell, SM120) run a Triton paged-attention
+  kernel without split-KV; see `TLLM_SAMPLING_SHARED_PREFIX_BACKEND`.
 - PyTorch backend, KV cache manager V2 (`use_kv_cache_manager_v2: true`), KV cache block
   reuse, bf16 KV cache.
 - Dense MHA/GQA models with head size 64 or 128 and no sliding window, such as Qwen2 and Qwen3.
@@ -51,6 +53,7 @@ sample attended on its own.
 | `TLLM_SAMPLING_SHARED_PREFIX_MIN_GROUP` | `2` | Fewest samples in a group. |
 | `TLLM_SAMPLING_SHARED_PREFIX_MIN_SHARED_TOKENS` | unset | Fewest shared prefix tokens of a group, counted in full KV pages. When unset, a group with full multi-head attention shares only if it saves enough KV reads; a GQA group always shares. |
 | `TLLM_SAMPLING_SHARED_PREFIX_MAX_GROUPS` | `8` | Most groups that share in one step; further groups are attended as usual. |
+| `TLLM_SAMPLING_SHARED_PREFIX_BACKEND` | `auto` | Kernels of the shared and private pages: `fa4` (FlashAttention-4, SM90 and SM100), `triton` (any GPU with bf16 tensor cores, no split-KV), or `auto` (FlashAttention-4 where it runs, Triton otherwise). |
 
 ## Metrics
 

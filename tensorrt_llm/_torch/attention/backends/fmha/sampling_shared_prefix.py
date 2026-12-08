@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared-prompt generation attention for ``n``-sample requests with speculative decoding (SM90, SM100).
+"""Shared-prompt generation attention for ``n``-sample requests with speculative decoding.
 
 The children of an ``n``-sample request (``beam_width == 1``) are independent requests that map
 the same leading prompt pages when KV-cache block reuse lets them share the parent's blocks. The
@@ -22,10 +22,12 @@ dominates the step.
 
 This library splits a generation step into two parts and merges them by log-sum-exp. Rows whose
 block tables start with identical pages form a group; the group's common full pages are read once
-for all of its queries (``Fa4Prefix``, FlashAttention-4, no mask: every shared token precedes every
-query), and every row attends its own remaining pages (``Fa4Tail``, causal). The step's K/V is
+for all of its queries (``Fa4Prefix``, no mask: every shared token precedes every query), and
+every row attends its own remaining pages (``Fa4Tail``, causal); both run through FlashAttention-4
+(SM90, SM100) or through Triton (``TritonPrefix`` and ``TritonTail``, any bf16 tensor-core GPU). The step's K/V is
 written into the row's own pages at ``kv_len - q_len + j``, exactly as the regular kernel does, so
-the two paths are interchangeable step by step. Kernels: ``shared_prefix_fa4``.
+the two paths are interchangeable step by step. Kernels: ``shared_prefix_fa4``,
+``shared_prefix_triton``.
 
 Scope: generation-only batches with a linear draft (``q_len = 1 + K`` tokens per row, ``q_len >=
 MIN_Q_LEN``) of a dense GQA/MHA model on SM90 or SM100, bf16 paged KV cache of KV cache manager V2, no
@@ -96,6 +98,7 @@ from .shared_prefix_fa4 import (
     fa4_supported,
     prefix_request_tables,
 )
+from .shared_prefix_triton import TritonPrefix, TritonTail, triton_prefix_splits, triton_supported
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import (
@@ -123,6 +126,24 @@ DEFAULT_MIN_GROUP = 2
 MIN_SHARED_ENV = "TLLM_SAMPLING_SHARED_PREFIX_MIN_SHARED_TOKENS"
 """Fixed smallest shared prefix (tokens) of a sharing group; replaces the cost model. 0 keeps
 every group, a very large value none."""
+BACKEND_ENV = "TLLM_SAMPLING_SHARED_PREFIX_BACKEND"
+"""Kernels of the shared and private pages: ``fa4`` (FlashAttention-4, SM90 and SM100), ``triton``
+(paged attention in Triton, any GPU with bf16 tensor cores, no split-KV), or ``auto`` (the default):
+FlashAttention-4 where it runs, Triton otherwise."""
+BACKENDS = ("auto", "fa4", "triton")
+
+
+def _kernel_backend(head_dim: int, dtype: torch.dtype, device) -> Optional[str]:
+    """The kernel backend of this GPU and attention shape, or None when none can run."""
+    choice = os.environ.get(BACKEND_ENV, "auto").strip().lower() or "auto"
+    if choice not in BACKENDS:
+        raise ValueError(f"{BACKEND_ENV}={choice!r}: expected one of {BACKENDS}.")
+    if choice in ("auto", "fa4") and fa4_supported(head_dim, dtype, device):
+        return "fa4"
+    if choice in ("auto", "triton") and triton_supported(head_dim, dtype, device):
+        return "triton"
+    return None
+
 
 COST_MODEL = dict(mha_min_saved_bytes=8.0e6, gqa_min_saved_bytes=0.0)
 """Size gate of a sharing group: the group shares its prefix when the KV bytes it saves per layer,
@@ -623,6 +644,8 @@ class _StepBuffers:
     copied: torch.cuda.Event
     pending: bool = False
     uploaded_version: int = -1
+    backend: str = "fa4"
+    """Kernel backend of ``prefix`` and ``tail`` (``fa4`` or ``triton``)."""
 
     @classmethod
     def create(
@@ -634,25 +657,34 @@ class _StepBuffers:
         max_pages: int,
         tokens_per_block: int,
         device: torch.device,
+        backend: str = "fa4",
     ) -> "_StepBuffers":
         num_heads, num_kv_heads, head_dim = shape
         num_sms = torch.cuda.get_device_properties(device).multi_processor_count
         num_groups = min(max_groups, rows // 2) + 1
         tokens = rows * q_len
-        splits = fa4_prefix_splits(rows, q_len, num_heads, num_kv_heads, num_sms)
-        prefix = Fa4Prefix(
+        if backend == "triton":
+            prefix_cls, tail_cls, tail_splits = TritonPrefix, TritonTail, 1  # tail: no split-KV
+            splits = triton_prefix_splits(
+                prefix_cls.num_requests_for(num_groups, tokens, q_len), num_heads, num_sms
+            )
+        else:
+            prefix_cls, tail_cls = Fa4Prefix, Fa4Tail
+            splits = fa4_prefix_splits(rows, q_len, num_heads, num_kv_heads, num_sms)
+            tail_splits = generation_splits(rows, num_heads, num_kv_heads, q_len, num_sms)
+        prefix = prefix_cls(
             tokens,
             num_heads,
             head_dim,
             q_len,
-            Fa4Prefix.num_requests_for(num_groups, tokens, q_len) * splits,
+            prefix_cls.num_requests_for(num_groups, tokens, q_len) * splits,
             max_pages,
             torch.bfloat16,
             device,
             tokens_per_block,
             splits=splits,
         )
-        tail = Fa4Tail(
+        tail = tail_cls(
             rows,
             q_len,
             num_heads,
@@ -660,7 +692,7 @@ class _StepBuffers:
             max_pages,
             torch.bfloat16,
             device,
-            splits=generation_splits(rows, num_heads, num_kv_heads, q_len, num_sms),
+            splits=tail_splits,
         )
         perm = torch.zeros((rows,), dtype=torch.int64, device=device)
         shared = torch.zeros((rows,), dtype=torch.int32, device=device)
@@ -680,6 +712,7 @@ class _StepBuffers:
             empty=empty,
             staging=staging,
             copied=torch.cuda.Event(),
+            backend=backend,
         )
 
     def upload(self, grouping: _Grouping) -> None:
@@ -933,11 +966,14 @@ def _plan_sampling_step(metadata: "TrtllmAttentionMetadata") -> None:
             manager_ref=weakref.ref(kv_cache_manager),
         )
         metadata.fmha_plan_caches[SAMPLING_KEY] = state
-    if not fa4_supported(state.shape[2], state.kv_dtype, device):
+    backend = _kernel_backend(state.shape[2], state.kv_dtype, device)
+    if backend is None:
         return
     eager = not metadata.is_cuda_graph
     buffers = state.buffers
-    if buffers is not None and (rows != buffers.rows or q_len != buffers.tail.q_len):
+    if buffers is not None and (
+        rows != buffers.rows or q_len != buffers.tail.q_len or backend != buffers.backend
+    ):
         if not eager:
             raise RuntimeError(
                 f"{LIB_NAME}: CUDA graph metadata planned for {buffers.rows} rows got {rows}."
@@ -952,6 +988,7 @@ def _plan_sampling_step(metadata: "TrtllmAttentionMetadata") -> None:
             int(host_offsets.size(-1)),
             tokens_per_block,
             device,
+            backend,
         )
         state.grouping = None
     state.step_counter += 1
@@ -1269,7 +1306,10 @@ class SamplingSharedPrefixFmha(PhasedFmha):
         )
         if not state.ran:
             state.ran = True
-            logger.info(f"{LIB_NAME}: first n-sample attention call (layer {attn.layer_idx})")
+            logger.info(
+                f"{LIB_NAME}: first n-sample attention call (layer {attn.layer_idx}, "
+                f"{buffers.backend} kernels)"
+            )
 
 
 __all__ = [
