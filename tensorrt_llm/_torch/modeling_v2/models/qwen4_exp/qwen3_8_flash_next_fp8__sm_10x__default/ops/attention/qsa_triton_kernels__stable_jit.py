@@ -625,7 +625,8 @@ def _qsa_splitk_stable_kernel(
         scores *= softmax_scale * _LOG2_E
         scores = tl.where(valid[None, :], scores, -float("inf"))
         next_max = tl.maximum(running_max, tl.max(scores, axis=1))
-        correction = tl.math.exp2(running_max - next_max)
+        # Until the split meets a valid token both maxima are -inf, and their difference is NaN.
+        correction = tl.where(next_max == -float("inf"), 1.0, tl.math.exp2(running_max - next_max))
         probabilities = tl.where(
             valid[None, :],
             tl.math.exp2(scores - next_max[:, None]),
@@ -861,6 +862,8 @@ def _qsa_paged_sparse_gqa(
 
     base_programs = rows * num_kv_heads
     if query_positions is not None and base_programs > 512:
+        if output_gate is not None:
+            raise ValueError("QSA causal-prefix launch cannot fuse an output gate")
         final_topk = selected_tokens.shape[1]
         token_topk = final_topk - compress_ratio + 1
         if token_topk <= 0 or token_topk % compress_ratio:
