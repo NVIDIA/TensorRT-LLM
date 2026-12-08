@@ -27,6 +27,7 @@ from tensorrt_llm._torch.pyexecutor.runtime_hooks import (
     DEFAULT_RUNTIME_HOOKS,
     ExecutorEvents,
     MsaRuntimePolicy,
+    QsaRuntimePolicy,
     RuntimeHooks,
     runtime_hooks_of,
 )
@@ -964,8 +965,15 @@ def test_m3_hooks_are_immutable_once_declared():
         (RuntimeHooks(pack_step_inputs=True, skip_greedy_rng_upload=True), False),
         (RuntimeHooks(skip_unchanged_h2d=True), True),
         (RuntimeHooks(msa=MsaRuntimePolicy(skip_unchanged_block_offsets=True)), True),
+        (RuntimeHooks(qsa=QsaRuntimePolicy(steady_decode=True)), True),
     ],
-    ids=["default", "no_skip_of_metadata", "h2d_skip", "msa_block_offset_skip"],
+    ids=[
+        "default",
+        "no_skip_of_metadata",
+        "h2d_skip",
+        "msa_block_offset_skip",
+        "qsa_steady_decode_skip",
+    ],
 )
 def test_m3_every_metadata_upload_skip_asks_for_private_metadata_buffers(hooks, skips):
     assert hooks.skips_unchanged_metadata_uploads is skips
