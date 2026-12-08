@@ -24,6 +24,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.quantization.fp8_quantiz
     native_fp8_per_tensor_quantize,
     native_static_fp8_per_tensor_quantize,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.quantization.fp8_static_quantize import (
+    fp8_static_quantize,
+)
 from tensorrt_llm._utils import get_sm_version, is_sm_100f, mpi_disabled
 from tensorrt_llm.bindings import ipc_nvls_supported
 from tensorrt_llm.bindings.internal.thop import BufferKind
@@ -32,7 +35,6 @@ from tensorrt_llm.mapping import Mapping, MpiTopology
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from ..kernels.fp8_static_quant import h3_fp8_static_quant
 from ..ops.nvfp4_gemm_allreduce import nvfp4_gemm_allreduce
 from ..ops.quantized_gemm import fp8_block_gemm, fp8_scaled_gemm, low_m_limit, tunable_fp4_quantize
 from .projection_weights import load_projection
@@ -368,7 +370,7 @@ class Linear(nn.Module):
                 and scale.numel() == 1
                 and x.numel() >= 1 << 20
             ):
-                x = h3_fp8_static_quant(x, scale)
+                x = fp8_static_quantize(x, scale)
             else:
                 x = native_static_fp8_per_tensor_quantize(x, scale)
         kind, group = self._output_allocation()

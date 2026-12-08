@@ -638,19 +638,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         hidden_size = hidden_states.shape[-1]
         mod = precomputed_mod if precomputed_mod is not None else self.adaln_proj.table(temb)
-        qkv_proj = getattr(self.attn, "qkv_proj", None)
-        qkv_input_scale = (
-            qkv_proj.input_scale
-            if (
-                qkv_proj is not None
-                and not getattr(self.attn, "use_async_ulysses", False)
-                and not hasattr(self.attn, "to_gate_compress")
-                and qkv_proj.has_fp8_qdq
-                and not qkv_proj.force_dynamic_quantization
-                and qkv_proj.input_scale is not None
-            )
-            else None
-        )
+        qkv_input_scale = self.attn.prequant_fp8_input_scale()
         if prev_ff_output is not None:
             if prev_gate_mlp is None:
                 raise ValueError("prev_gate_mlp is required when prev_ff_output is provided.")
@@ -710,16 +698,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
             vsa_metadata=vsa_metadata,
             token_tags=token_tags,
         )
-        ff_proj = self.ff.gate_up_proj
-        ff_input_scale = (
-            ff_proj.input_scale
-            if (
-                ff_proj.has_fp8_qdq
-                and not ff_proj.force_dynamic_quantization
-                and ff_proj.input_scale is not None
-            )
-            else None
-        )
+        ff_input_scale = self.ff.prequant_fp8_input_scale()
         if ff_input_scale is not None:
             hidden_states, norm_hidden_states = h3_gate_res_norm_mod_fp8(
                 hidden_states,
@@ -988,9 +967,9 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
                 )
 
         for block in self.transformer_blocks:
-            block.ff.refresh_bf16_gate_up_swiglu()
+            block.ff.refresh_quantization_fusions()
             if isinstance(block.attn, MiniMaxH3Attention):
-                block.attn.refresh_qkv_qk_epilogue()
+                block.attn.refresh_quantization_fusions()
 
     @property
     def device(self) -> torch.device:
