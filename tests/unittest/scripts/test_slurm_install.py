@@ -1694,3 +1694,83 @@ def test_fat_build_inline_forwards_pip_index_url_to_enroot_start(
         assert start_args[start_args.index("--env") + 1] == "PIP_INDEX_URL"
     else:
         assert "--env" not in start_args
+
+
+def test_slurm_run_canonicalizes_fat_sqsh_symlink_rootdir(tmp_path: Path) -> None:
+    """When fat_sqsh links resourcePathNode/TensorRT-LLM, slurm_run.sh canonicalizes --rootdir."""
+    slurm_run = REPO_ROOT / "jenkins" / "scripts" / "slurm_run.sh"
+    real_src = tmp_path / "opt-trtllm-fat" / "TensorRT-LLM" / "src"
+    (real_src / "tensorrt_llm" / "llmapi").mkdir(parents=True)
+    (real_src / "tensorrt_llm" / "llmapi" / "trtllm-llmapi-launch").write_text("#!/bin/bash\n")
+    (real_src / "tests" / "integration" / "defs").mkdir(parents=True)
+    (real_src / "jenkins" / "scripts").mkdir(parents=True)
+    (real_src / "jenkins" / "scripts" / "slurm_env_setup.sh").write_text(
+        "slurm_setup_runtime_env() { export LD_LIBRARY_PATH=/tmp/lib; }\n"
+    )
+    (real_src / "jenkins" / "scripts" / "run_tests.py").write_text("import sys; sys.exit(0)\n")
+    (real_src / "tests" / "test_common").mkdir(parents=True)
+    (real_src / "tests" / "test_common" / "s3_output.py").write_text("import sys; sys.exit(0)\n")
+
+    resource_dir = tmp_path / "resource"
+    resource_dir.mkdir()
+    (resource_dir / "TensorRT-LLM").symlink_to(real_src.parent)
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    run_copy = workspace / f"{JOB_PREFIX}slurm_run.sh"
+    shutil.copy(slurm_run, run_copy)
+    (workspace / f"{JOB_PREFIX}slurm_install.sh").write_text("slurm_install_setup() { :; }\n")
+    (workspace / ".coveragerc").write_text("")
+    test_list = workspace / "l0_a100.txt"
+    test_list.write_text("")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    capture_log = tmp_path / "run_tests_argv.json"
+    _write_executable(bin_dir / "pip3", f'#!/bin/bash\necho "Location: {tmp_path}/site"\n')
+    _write_executable(
+        bin_dir / "python3",
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        'if sys.argv[1].endswith("run_tests.py"):\n'
+        '    with open(os.environ["TEST_CAPTURE_LOG"], "w", encoding="utf-8") as fp:\n'
+        '        json.dump({"argv": sys.argv[1:], "cwd": os.getcwd()}, fp)\n'
+        "sys.exit(0)\n",
+    )
+
+    symlink_src = str(resource_dir / "TensorRT-LLM" / "src")
+    env = {k: v for k, v in os.environ.items() if k != "BASH_ENV" and not k.startswith("SLURM_")}
+    env.update(
+        {
+            "PATH": os.pathsep.join((str(bin_dir), env.get("PATH", os.defpath))),
+            "HOME": str(tmp_path),
+            "SLURM_PROCID": "0",
+            "SLURM_JOB_NUM_NODES": "1",
+            "SLURM_NTASKS": "1",
+            "resourcePathNode": str(resource_dir),
+            "jobWorkspace": str(workspace),
+            "stageName": "DGX_A100-PyTorch-1",
+            "useRunTests": "true",
+            "testListPathNode": str(test_list),
+            "testSplits": "1",
+            "testGroup": "1",
+            "coverageConfigFile": str(workspace / ".coveragerc"),
+            "pytestCommand": (
+                f"LLM_ROOT={symlink_src} pytest --rootdir {symlink_src}/tests/integration/defs"
+            ),
+            "TEST_CAPTURE_LOG": str(capture_log),
+        }
+    )
+    proc = subprocess.run(
+        ["bash", str(run_copy)], env=env, capture_output=True, text=True, timeout=60
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    captured = json.loads(capture_log.read_text(encoding="utf-8"))
+    real_src_str = str(real_src.resolve())
+    assert captured["cwd"] == f"{real_src_str}/tests/integration/defs"
+    argv = captured["argv"]
+    assert argv[argv.index("--working-dir") + 1] == f"{real_src_str}/tests/integration/defs"
+    base_cmd = argv[argv.index("--pytest-base-cmd") + 1]
+    assert f"--rootdir {real_src_str}/tests/integration/defs" in base_cmd
+    assert f"LLM_ROOT={real_src_str}" in base_cmd
+    assert symlink_src not in base_cmd
