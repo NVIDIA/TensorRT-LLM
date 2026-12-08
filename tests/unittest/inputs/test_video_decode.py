@@ -414,6 +414,22 @@ def test_sparse_seek_reads_a_bounded_number_of_sync_samples(
     assert capture.grabbed == list(range(capture.frame_count))
 
 
+def test_seek_planner_does_not_read_past_a_short_size_table() -> None:
+    class Reader(BytesIO):
+        def read(self, size: int = -1) -> bytes:
+            assert size >= 0  # a negative size reads to the end of the file
+            return super().read(size)
+
+    index = _sparse_mp4_index(1024)
+    assert media_io._iso_video_seek_anchors(Reader(index), 1024, [0, 511, 1023]) is not None
+    # Cut `stsz` down to two payload bytes; a `free` box takes the rest.
+    start = index.index(b"stsz") - 4
+    rest = int.from_bytes(index[start : start + 4], "big") - 10
+    short = index[:start] + b"\0\0\0\x0astsz\0\0" + rest.to_bytes(4, "big") + b"free"
+    short += index[start + 18 :]
+    assert media_io._iso_video_seek_anchors(Reader(short), 1024, [0, 511, 1023]) is None
+
+
 @pytest.mark.parametrize("mismatch", ["position", "pts", "msec"])
 def test_sparse_seek_mismatch_restarts_sequentially(
     monkeypatch: pytest.MonkeyPatch, mismatch: str
