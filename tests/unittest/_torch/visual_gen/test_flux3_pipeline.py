@@ -37,6 +37,7 @@ from tensorrt_llm._torch.visual_gen import models  # noqa: F401
 from tensorrt_llm._torch.visual_gen.attention.backends import trtllm as visual_trtllm
 from tensorrt_llm._torch.visual_gen.attention.backends.sparse.sol.backend import SOLTrtllmAttention
 from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
+from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunner, CUDAGraphRunnerConfig
 from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
 from tensorrt_llm._torch.visual_gen.models.flux3 import pipeline_flux3
 from tensorrt_llm._torch.visual_gen.models.flux3.pipeline_flux3 import (
@@ -119,7 +120,7 @@ def config_stub(flow_map: bool = False, **overrides) -> SimpleNamespace:
         attention=SimpleNamespace(sparse_attention_config=None, quant_attention_config=None),
         quant_config=SimpleNamespace(quant_algo=None),
         dynamic_weight_quant=False,
-        extra_attrs={"variant": None},
+        extra_attrs={"variant": None, "warmup_text_windows": None},
         runtime_lora=None,
         visual_gen_mapping=None,
         torch_dtype=torch.bfloat16,
@@ -170,6 +171,7 @@ def bare_pipeline(cls=Flux3Pipeline, config=None) -> Flux3Pipeline:
     pipeline._parallel_vae_enabled = False
     pipeline._warmed_up_shapes = set()
     pipeline._warmup_reference_keys = set()
+    pipeline._warmup_layouts = set()
     pipeline.transformer = pipeline.text_encoder = pipeline.vae = None
     return pipeline
 
@@ -219,7 +221,7 @@ def test_pipelines_are_registered_and_listed():
         assert entry.pipeline_cls is pipeline_cls
         assert entry.hf_ids == [hf_id]
         assert hf_id in VisualGen.supported_models()
-        assert VisualGen.pipeline_config(hf_id) == {"variant": None}
+        assert VisualGen.pipeline_config(hf_id) == {"variant": None, "warmup_text_windows": None}
 
 
 @pytest.mark.cpu_only
@@ -416,6 +418,19 @@ def test_sequence_parallel_sizes_that_divide_heads_and_text_windows_load(ulysses
                 torch_compile=SimpleNamespace(enable=False),
             )
         )
+
+
+@pytest.mark.cpu_only
+def test_warmup_text_windows_are_checked_before_loading():
+    def check(windows):
+        config = config_stub(extra_attrs={"variant": None, "warmup_text_windows": windows})
+        Flux3Pipeline._check_pipeline_config(config)
+
+    for windows in (None, [], [240, 80], (8192,)):
+        check(windows)
+    for windows in ([100], [0], [8240], [True], ["160"], 240, "240"):
+        with pytest.raises(ValueError, match="multiples of 80 tokens up to 8160, or 8192"):
+            check(windows)
 
 
 # Cache-DiT with CUDA graphs, which captures each block as its own graph.
@@ -1193,6 +1208,106 @@ def warm_up(pipeline: Flux3Pipeline) -> None:
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
+    "cls, texts",
+    [
+        pytest.param(Flux3Pipeline, [(80, 80), (160, 80), (240, 80), (320, 80)], id="base"),
+        pytest.param(Flux3DistilledPipeline, [(80,), (160,), (240,), (320,)], id="klein"),
+    ],
+)
+def test_warmup_covers_configured_windows_for_text_to_image_only(cls, texts):
+    """Configured windows warm text-to-image but not edits, and enter the block graph keys."""
+    extra_attrs = {"variant": None, "warmup_text_windows": (320, 240)}
+    pipeline = cpu_pipeline(cls, config_stub(cls.flow_map, extra_attrs=extra_attrs, **BLOCK_GRAPHS))
+    warm_up(pipeline)
+    num_samples = len(texts[0])
+    covered = [
+        (dict(call["layout"])["image_cond"], dict(call["layout"])["text"])
+        for call in pipeline.transformer.calls
+    ]
+    expected = [((0,) * num_samples, text) for text in texts for _ in range(2)]
+    expected += [((20,) * num_samples, text) for text in texts[:2] for _ in range(2)]
+    assert covered == expected
+    edit = (64, 80, 1, ((64, 80),))
+    assert pipeline._warmed_up_shapes == {(64, 80, text) for text in texts} | {edit}
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("window", [80, 160, 640, 8192])
+def test_warmup_prompt_is_the_shortest_prompt_of_each_window(window):
+    pipeline = cpu_pipeline(Flux3DistilledPipeline)
+
+    def text_window(words):
+        return pipeline._tokenize(" ".join(words))[0].shape[1]
+
+    words = pipeline._warmup_prompt(window).split()
+    assert set(words) == {"warmup"}
+    assert text_window(words) == window
+    assert len(words) == 1 or text_window(words[1:]) < window
+    # Doubling, then bisecting: at most 32 tokenizer calls even for 8192 tokens.
+    assert len(pipeline.text_encoder.tokenized) <= 32
+
+
+@pytest.mark.cpu_only
+def test_cuda_graphs_captured_after_warmup_are_capped(monkeypatch):
+    """Warmed layouts never count toward the cap; later layouts past it run eagerly and warn."""
+    monkeypatch.setattr(pipeline_flux3, "MAX_LAZY_CUDA_GRAPHS", 2)
+    warnings = []
+    monkeypatch.setattr(
+        pipeline_flux3.logger, "warning_once", lambda *message, key: warnings.append(key)
+    )
+
+    def setup_cuda_graphs(self):
+        runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+        # Keyed as Flux3Transformer2DModel.register_cuda_graph_extra_key_fns keys its graphs.
+        runner.register_extra_key_fn("flux3_layout", lambda *args, **kwargs: kwargs.get("layout"))
+        self._cuda_graph_runners["transformer"] = runner
+
+    monkeypatch.setattr(BasePipeline, "_setup_cuda_graphs", setup_cuda_graphs)
+
+    def graphed_pipeline():
+        pipeline = bare_pipeline(Flux3DistilledPipeline)
+        pipeline._setup_cuda_graphs()
+        runner = pipeline._cuda_graph_runners["transformer"]
+
+        def capture(key, fn, args, kwargs):
+            runner.graphs[key] = MagicMock()
+            runner.graph_outputs[key] = kwargs["layout"]
+
+        monkeypatch.setattr(runner, "capture", capture)
+        monkeypatch.setattr(runner, "replay", lambda key, args, kwargs: runner.graph_outputs[key])
+        eager = []
+        return pipeline, runner, runner.wrap(lambda *, layout: eager.append(layout)), eager
+
+    def layout(window):
+        return (("image", (20,)), ("image_cond", (0,)), ("text", (window,)))
+
+    pipeline, runner, forward, eager = graphed_pipeline()
+    pipeline._is_warmup = True
+    for window in (80, 160):
+        forward(layout=layout(window))
+    pipeline._is_warmup = False
+    for window in (80, 240, 320, 400, 80, 160, 240, 320):
+        forward(layout=layout(window))
+    assert [dict(key) for key in runner.graphs] == [
+        {"flux3_layout": layout(80)},
+        {"flux3_layout": layout(160)},
+        {"flux3_layout": layout(240), "flux3_after_warmup": True},
+        {"flux3_layout": layout(320), "flux3_after_warmup": True},
+    ]
+    assert eager == [layout(400)]
+    assert warnings == ["flux3 lazy cuda graph cap"]
+
+    # Without warmup, every graph counts.
+    pipeline, runner, forward, eager = graphed_pipeline()
+    pipeline._is_warmup = False
+    for window in (80, 160, 240):
+        forward(layout=layout(window))
+    assert [dict(key).get("flux3_after_warmup") for key in runner.graphs] == [True, True]
+    assert eager == [layout(240)]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
     "cls, windows",
     [
         pytest.param(Flux3Pipeline, [(80, 80), (160, 80)], id="base"),
@@ -1476,6 +1591,37 @@ def test_cuda_graphs_match_eager_and_warmed_keys_replay(tmp_path, monkeypatch, f
             actual = graphed.forward("a red fox", **kwargs).image
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         assert len(runner.graphs) == len(WARMUP_TEXT_WINDOWS)
+    finally:
+        runner.clear()
+
+
+@requires_cuda
+@pytest.mark.parametrize("flow_map", FLOW_MAP)
+def test_cuda_graphs_cap_lazy_windows_and_match_eager(tmp_path, monkeypatch, flow_map):
+    monkeypatch.setattr(pipeline_flux3, "MAX_LAZY_CUDA_GRAPHS", 1)
+    write_gpu_checkpoint(tmp_path, flow_map)
+    eager = load_gpu_pipeline(tmp_path, monkeypatch)
+    graphed = load_gpu_pipeline(
+        tmp_path,
+        monkeypatch,
+        cuda_graph_config=CudaGraphConfig(enable=True),
+        compilation_config=CompilationConfig(resolutions=[(64, 64)]),
+        pipeline_config={"warmup_text_windows": [240]},
+    )
+    runner = graphed._cuda_graph_runners["transformer"]
+    try:
+        graphed.warmup()
+        assert len(runner.graphs) == len(WARMUP_TEXT_WINDOWS) + 1
+        # 240 replays its warmup graph, 320 captures the one graph the cap allows, 400 runs
+        # eagerly and 80 still replays.
+        for window, num_graphs in ((240, 3), (320, 4), (400, 4), (80, 4)):
+            prompt = graphed._warmup_prompt(window)
+            kwargs = dict(height=64, width=64, num_inference_steps=2, seed=0)
+            expected = eager.forward(prompt, **kwargs).image
+            actual = graphed.forward(prompt, **kwargs).image
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            assert len(runner.graphs) == num_graphs
+        assert sum(("flux3_after_warmup", True) in key for key in runner.graphs) == 1
     finally:
         runner.clear()
 

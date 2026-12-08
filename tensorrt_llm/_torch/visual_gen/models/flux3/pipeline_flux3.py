@@ -7,6 +7,7 @@ Klein Base samples with classifier-free guidance; Klein is a step-distilled flow
 """
 
 import dataclasses
+import functools
 import math
 import os
 import time
@@ -68,8 +69,14 @@ TEXT_MAX_TOKENS = 8192
 PADDING_POSITION_ID = 1
 # Every padded text length is a multiple of this, so the sequence-parallel size must divide it.
 TEXT_TOKEN_MULTIPLE = math.gcd(TEXT_PAD_MULTIPLE, TEXT_MAX_TOKENS)
-# Text windows that warmup compiles and captures, for t2i and the edit at each resolution.
+# Text windows that warmup always runs, for t2i and the edit at each resolution;
+# pipeline_config.warmup_text_windows adds t2i windows.
 WARMUP_TEXT_WINDOWS = (TEXT_PAD_MULTIPLE, 2 * TEXT_PAD_MULTIPLE)
+# Each prompt window, negative prompt window and size first seen after warmup captures its own
+# whole-forward graphs. Bound how many each runner retains.
+MAX_LAZY_CUDA_GRAPHS = 16
+# Graph key part of the graphs captured after warmup, which count toward MAX_LAZY_CUDA_GRAPHS.
+_LAZY_GRAPH_KEY = "flux3_after_warmup"
 
 _TRANSFORMER_PATTERN = "transformer/*"
 _DOWNLOAD_PATTERNS = [
@@ -316,7 +323,7 @@ def _transformer_inputs(inputs: Dict[str, Any], prepared: Dict[str, Tensor]) -> 
 @register_pipeline(
     "Flux3ModularPipeline",
     hf_ids=["black-forest-labs/flux-3-image-klein-base"],
-    defaults={"variant": None},
+    defaults={"variant": None, "warmup_text_windows": None},
     download_patterns=_DOWNLOAD_PATTERNS,
     doc="Black Forest Labs FLUX 3 Klein Base (text-to-image and reference-image generation).",
 )
@@ -338,6 +345,7 @@ class Flux3Pipeline(BasePipeline):
         super().__init__(pipeline_config)
         self.processor: Optional[Any] = None
         self._warmup_reference_keys: Set[tuple] = set()
+        self._warmup_layouts: Set[tuple] = set()
 
     @classmethod
     def _check_pipeline_config(cls, config: Any) -> None:
@@ -430,6 +438,23 @@ class Flux3Pipeline(BasePipeline):
                 f"multiples of {TEXT_PAD_MULTIPLE} tokens (at most {TEXT_MAX_TOKENS}) across "
                 f"ranks, so ulysses_size must be {choices}; got {seq_size}."
             )
+        windows = config.extra_attrs.get("warmup_text_windows")
+        if windows is not None and not (
+            isinstance(windows, (list, tuple))
+            and all(
+                isinstance(window, int)
+                and not isinstance(window, bool)
+                and window >= 1
+                and padded_text_length(window) == window
+                for window in windows
+            )
+        ):
+            raise ValueError(
+                "FLUX 3 pipeline_config.warmup_text_windows must be null or a list of padded "
+                f"prompt lengths: multiples of {TEXT_PAD_MULTIPLE} tokens up to "
+                f"{TEXT_MAX_TOKENS // TEXT_PAD_MULTIPLE * TEXT_PAD_MULTIPLE}, or "
+                f"{TEXT_MAX_TOKENS}; got {windows!r}."
+            )
 
     # -------------------------------------------------------------------------
     # Loading
@@ -495,6 +520,43 @@ class Flux3Pipeline(BasePipeline):
             )
         if PipelineComponent.SCHEDULER not in skip_components:
             self.scheduler = flux3_scheduler()
+
+    def _setup_cuda_graphs(self) -> None:
+        """Also cap the whole-forward graphs each runner captures after warmup."""
+        super()._setup_cuda_graphs()
+        for runner in self._cuda_graph_runners.values():
+            runner.register_extra_key_fn(
+                _LAZY_GRAPH_KEY,
+                functools.partial(self._lazy_graph_key, runner),
+                max_graphs=MAX_LAZY_CUDA_GRAPHS,
+            )
+
+    def _lazy_graph_key(
+        self, runner: Any, *args: Any, layout: Optional[tuple] = None, **kwargs: Any
+    ) -> Optional[bool]:
+        """Tag graphs of layouts warmup did not run, which count toward MAX_LAZY_CUDA_GRAPHS.
+
+        Warmup runs once per load, so after it the tag depends on the layout alone.
+        """
+        if layout is None:
+            return None
+        if self._is_warmup:
+            self._warmup_layouts.add(layout)
+            return None
+        if layout in self._warmup_layouts:
+            return None
+        lazy = [key for key in runner.graphs if (_LAZY_GRAPH_KEY, True) in key]
+        if len(lazy) >= MAX_LAZY_CUDA_GRAPHS and not any(
+            ("flux3_layout", layout) in key for key in lazy
+        ):
+            logger.warning_once(
+                f"FLUX 3 captured its limit of {MAX_LAZY_CUDA_GRAPHS} CUDA graphs after warmup; "
+                "text-to-image requests with other prompt lengths, negative prompts or sizes now "
+                "run without CUDA graphs. List their padded prompt lengths in "
+                "pipeline_config.warmup_text_windows to capture them during warmup.",
+                key="flux3 lazy cuda graph cap",
+            )
+        return True
 
     # -------------------------------------------------------------------------
     # Request contract
@@ -606,6 +668,12 @@ class Flux3Pipeline(BasePipeline):
     # Warmup
     # -------------------------------------------------------------------------
 
+    @property
+    def _warmup_text_windows(self) -> Tuple[int, ...]:
+        """Text-to-image warmup windows: WARMUP_TEXT_WINDOWS and pipeline_config's."""
+        configured = self.pipeline_config.extra_attrs.get("warmup_text_windows") or ()
+        return tuple(sorted({*WARMUP_TEXT_WINDOWS, *configured}))
+
     def warmup(self) -> None:
         self._warmup_reference_keys = set()
         super().warmup()
@@ -613,7 +681,7 @@ class Flux3Pipeline(BasePipeline):
             # Block graph keys also hold the text windows of the prompts _run_warmup ran.
             windows = {
                 self._text_windows(self._warmup_prompt(window), None, None)
-                for window in WARMUP_TEXT_WINDOWS
+                for window in self._warmup_text_windows
             }
             self._warmed_up_shapes = {
                 (*key, text) for key in self._warmed_up_shapes for text in windows
@@ -626,7 +694,8 @@ class Flux3Pipeline(BasePipeline):
     def _run_warmup(self, height: int, width: int, num_frames: int, steps: int) -> None:
         """Warm text-to-image and a same-size single-reference edit at each warmup text window.
 
-        Klein Base pairs each window with the 80-token empty negative prompt: (80, 80), (160, 80).
+        Edits run without CUDA graphs, so they warm only WARMUP_TEXT_WINDOWS. Klein Base pairs
+        each window with the 80-token empty negative prompt: (80, 80), (160, 80).
         """
         reference = PIL.Image.new("RGB", (width, height), (128, 128, 128))
         references, _, _ = self._prepare_references([reference], height, width)
@@ -639,11 +708,12 @@ class Flux3Pipeline(BasePipeline):
         else:
             self._warmup_reference_keys.add(self._reference_cache_key(height, width, references))
             images.append(references)
-        prompts = [self._warmup_prompt(window) for window in WARMUP_TEXT_WINDOWS]
+        text_to_image = [self._warmup_prompt(window) for window in self._warmup_text_windows]
+        edit = [self._warmup_prompt(window) for window in WARMUP_TEXT_WINDOWS]
 
         def run() -> None:
             for image in images:
-                for prompt in prompts:
+                for prompt in text_to_image if image is None else edit:
                     self.forward(
                         prompt,
                         height=height,
@@ -665,10 +735,24 @@ class Flux3Pipeline(BasePipeline):
 
     def _warmup_prompt(self, window: int) -> str:
         """The shortest prompt of repeated "warmup" words whose text window is ``window``."""
-        words = ["warmup"]
-        while self._tokenize(" ".join(words))[0].shape[1] < window:
-            words.append("warmup")
-        return " ".join(words)
+
+        def prompt(num_words: int) -> str:
+            return " ".join(["warmup"] * num_words)
+
+        def reaches(num_words: int) -> bool:
+            return self._tokenize(prompt(num_words))[0].shape[1] >= window
+
+        # The window grows with the word count, so double the count, then bisect.
+        low, high = 0, 1
+        while not reaches(high):
+            low, high = high, 2 * high
+        while high - low > 1:
+            middle = (low + high) // 2
+            if reaches(middle):
+                high = middle
+            else:
+                low = middle
+        return prompt(high)
 
     # -------------------------------------------------------------------------
     # Generation
@@ -1026,7 +1110,7 @@ class Flux3Pipeline(BasePipeline):
 @register_pipeline(
     "Flux3DistilledModularPipeline",
     hf_ids=["black-forest-labs/flux-3-image-klein"],
-    defaults={"variant": None},
+    defaults={"variant": None, "warmup_text_windows": None},
     download_patterns=_DOWNLOAD_PATTERNS,
     doc="Black Forest Labs FLUX 3 Klein, step-distilled (text-to-image and reference-image "
     "generation).",

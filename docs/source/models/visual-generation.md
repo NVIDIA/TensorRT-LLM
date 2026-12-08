@@ -208,13 +208,17 @@ The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/
   and requests are not dynamically batched.
 - Under Ulysses, `ulysses_size` must divide the output and total reference token counts (one
   token per 16x16 pixels, after reference resizing).
-- With Cache-DiT and `cuda_graph_config.enable`, warmup captures each block of a text-to-image
-  step as its own CUDA graph, for the warmed sizes and the two text windows warmup runs: prompts
-  of at most 160 tokens with the chat template (Klein Base: also negative prompts of at most 80
-  tokens and `guidance_scale` other than 1). Other text-to-image requests run their blocks
-  without graphs and log a warning; edits always run without CUDA graphs. Block graphs pay off
-  only when the host limits the GPU, as with Klein at 1024x1024; GPU-bound runs (Klein Base,
-  2048x2048) can be slightly slower than Cache-DiT without CUDA graphs.
+- `cuda_graph_config.enable` captures text-to-image CUDA graphs during warmup for the warmed
+  sizes, short prompts and the padded prompt lengths in `pipeline_config.warmup_text_windows`,
+  for example for upsampled captions; prompts are padded to multiples of 80 tokens with the chat
+  template. On Klein Base, warmup covers only negative prompts of at most 80 tokens and
+  `guidance_scale` other than 1. Without Cache-DiT, other text-to-image requests capture a bounded
+  number of graphs on first use, then run without CUDA graphs and log a warning. Edits always run
+  without CUDA graphs.
+- With Cache-DiT, warmup captures each block of the warmed text-to-image steps as its own CUDA
+  graph instead, and other text-to-image requests run their blocks without graphs and log a
+  warning. Block graphs pay off only when the host limits the GPU, as with Klein at 1024x1024;
+  GPU-bound runs (Klein Base, 2048x2048) can be slightly slower than Cache-DiT without CUDA graphs.
 
 ## Optimizations
 
