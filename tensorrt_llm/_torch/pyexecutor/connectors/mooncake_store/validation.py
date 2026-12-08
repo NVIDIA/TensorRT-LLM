@@ -104,6 +104,7 @@ def validate_node_budget(
     ranks_on_node: Optional[int] = None,
     available_bytes: Optional[int] = None,
     may_encode_pages: bool = False,
+    staging_bytes_per_direction: Optional[int] = None,
 ) -> None:
     """Reject a segment size this node cannot afford once every rank asks.
 
@@ -123,6 +124,10 @@ def validate_node_budget(
             codec, whose arenas are pinned staging of the same ceiling whether
             or not `stage_through_host` is set. Only the cache knows once it is
             built, so a caller that cannot rule it out passes True.
+        staging_bytes_per_direction: Override for the pinned staging size per
+            active direction per rank. Defaults to ``MAX_STAGING_BUFFER_BYTES``;
+            used to re-check oversized encoded arenas whose single-page floor
+            exceeds the default ceiling.
     """
     from tensorrt_llm._utils import local_mpi_size
 
@@ -139,9 +144,14 @@ def validate_node_budget(
     if config.stage_through_host or may_encode_pages:
         from .staging import MAX_STAGING_BUFFER_BYTES
 
+        per_direction = (
+            MAX_STAGING_BUFFER_BYTES
+            if staging_bytes_per_direction is None
+            else int(staging_bytes_per_direction)
+        )
         # One pool per direction, and a capacity-only rank opens neither.
         directions = int(config.role.loads) + int(config.role.saves)
-        staging_claim = ranks_on_node * directions * MAX_STAGING_BUFFER_BYTES
+        staging_claim = ranks_on_node * directions * per_direction
 
     claimed = segment_claim + staging_claim
     if claimed <= 0:

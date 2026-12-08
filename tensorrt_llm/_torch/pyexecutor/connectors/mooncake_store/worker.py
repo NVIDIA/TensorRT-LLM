@@ -238,6 +238,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._rank = mpi_rank()
         self._world_size = mpi_world_size()
         self._model_key = self._config.resolve_model_key(llm_args.model)
+        self._attn_backend = str(getattr(llm_args, "attn_backend", "") or "").upper()
 
         self._addressing: Optional[PageAddressing] = None
         # Namespaces for this rank, used for both directions of transfer.
@@ -411,7 +412,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 encoding = None
             else:
                 bytes_per_page = codec.page_bytes(layer_group_id)
-                encoding = codec.encoding(layer_group_id)
+                if self._attn_backend == "VANILLA":
+                    encoding = codec.encoding(layer_group_id, kv_layout="NHD")
+                else:
+                    encoding = codec.encoding(layer_group_id)
             self._namespaces[layer_group_id] = self._namespace(
                 self._rank, layer_group_id, bytes_per_page, encoding
             )
@@ -566,6 +570,15 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         )
         half = max(aligned, min(wanted_half, MAX_STAGING_BUFFER_BYTES // 2))
         half = pad_up(half, ENCODED_GROUP_ALIGNMENT)
+        capacity = 2 * half
+        if capacity > MAX_STAGING_BUFFER_BYTES:
+            # Startup budgeted MAX_STAGING_BUFFER_BYTES per direction; re-check
+            # the oversized arena across all ranks and both directions first.
+            validate_node_budget(
+                self._config,
+                may_encode_pages=True,
+                staging_bytes_per_direction=capacity,
+            )
         if half < wanted_half:
             logger.warning(
                 f"mooncake-store rank {self._rank} stages fewer than "
@@ -575,13 +588,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             )
         if self._config.role.loads:
             self._load_arena = EncodedStagingArena(
-                capacity_bytes=2 * half, store=self._store, label="load"
+                capacity_bytes=capacity, store=self._store, label="load"
             )
             if torch.cuda.is_available():
                 self._load_stream = torch.cuda.Stream()
         if self._config.role.saves:
             self._save_arena = EncodedStagingArena(
-                capacity_bytes=2 * half, store=self._store, label="save"
+                capacity_bytes=capacity, store=self._store, label="save"
             )
 
     def _namespace(
@@ -765,11 +778,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 plan_encoded_batches(items, self._codec.page_bytes, 0, half, self._batch_size)
             ):
                 which = index % 2
-                base = arena.base + which * half
+                host_base = arena.base + which * half
+                device_base = arena.device_base + which * half
                 _wait_event(self._load_half_ready[which])
                 results = self._store.batch_get_into_multi_buffers(
                     batch.keys,
-                    [[base + address] for address in batch.addresses],
+                    [[host_base + address] for address in batch.addresses],
                     [[size] for size in batch.sizes],
                 )
                 # An encoded page has exactly one size, so a short read is as
@@ -793,7 +807,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     for group in batch.groups:
                         self._codec.decode(
                             group.layer_group_id,
-                            base + group.base,
+                            device_base + group.base,
                             group.pages,
                             group.slots,
                             handle,
@@ -1012,10 +1026,16 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             for index, batch in enumerate(
                 plan_encoded_batches(pending, self._codec.page_bytes, 0, half, self._batch_size)
             ):
-                base = arena.base + (index % 2) * half
+                offset = (index % 2) * half
+                host_base = arena.base + offset
+                device_base = arena.device_base + offset
                 for group in batch.groups:
                     self._codec.encode(
-                        group.layer_group_id, base + group.base, group.slots, group.pages, handle
+                        group.layer_group_id,
+                        device_base + group.base,
+                        group.slots,
+                        group.pages,
+                        handle,
                     )
                 encoded = _record_event(self._save_stream)
                 if written is not None:
@@ -1023,7 +1043,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     self._put_staged(*written)
                 # The store reads the arena on this thread, so the encode must be done.
                 _wait_event(encoded)
-                written = (batch, base)
+                written = (batch, host_base)
             self._put_staged(*written)
         finally:
             # If `_put_staged` raised on the previous batch, the encode queued

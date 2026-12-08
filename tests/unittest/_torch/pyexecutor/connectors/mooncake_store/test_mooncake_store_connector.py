@@ -1959,6 +1959,7 @@ def test_encoded_staging_arena_closes_buffer_when_store_registration_fails(monke
         def __init__(self, nbytes: int):
             self.nbytes = nbytes
             self.address = 0x20000
+            self.device_address = 0x20000
             self.numa_node = 0
 
         def close(self):
@@ -2070,6 +2071,147 @@ def test_the_worker_tells_the_node_check_whether_pages_may_be_encoded(
     fake_store.workers.append(worker)
     worker.shutdown()
     assert seen == [{"may_encode_pages": expected}]
+
+
+def test_codec_keys_separate_incompatible_kv_row_orders(store_config, fake_store):
+    """Holding model key, codec fingerprint, dtype, and page sizes fixed, HND and NHD never share keys."""
+    from tensorrt_llm._torch.pyexecutor.connectors.page_codec import KvCachePageCodec
+
+    class _FakeCache:
+        def cold_page_bytes(self, _lg):
+            return 24
+
+        def cold_page_index_location(self, _lg):
+            return 0
+
+        def encode_cold_pages(self, *_args):
+            return True
+
+        def decode_cold_pages(self, *_args):
+            return True
+
+    hnd_codec = KvCachePageCodec(
+        _FakeCache(),
+        identity="quantization_for_cold_page-abc",
+        layer_group_ids=[0],
+        raw_bytes_per_page={0: 64},
+        kv_dtype="FP8",
+        kv_layout="HND",
+    )
+    nhd_codec = KvCachePageCodec(
+        _FakeCache(),
+        identity="quantization_for_cold_page-abc",
+        layer_group_ids=[0],
+        raw_bytes_per_page={0: 64},
+        kv_dtype="FP8",
+        kv_layout="NHD",
+    )
+    block_hash = b"\x33" * 16
+    with make_worker(fake_store, layout=codec_layout(hnd_codec)) as writer:
+        fake_store.objects.add(writer._namespaces[0].key(block_hash))
+        assert writer.count_prefix_hit([block_hash]) == 1
+    with make_worker(fake_store, layout=codec_layout(nhd_codec)) as nhd_reader:
+        assert nhd_reader.count_prefix_hit([block_hash]) == 0
+    # VANILLA attention backend stores NHD even when the base cache manager reports HND.
+    vanilla_args = make_llm_args()
+    vanilla_args.attn_backend = "VANILLA"
+    vanilla_worker = MooncakeStoreConnectorWorker(vanilla_args)
+    fake_store.workers.append(vanilla_worker)
+    vanilla_worker.register_kv_cache_layout(codec_layout(hnd_codec))
+    try:
+        assert vanilla_worker.count_prefix_hit([block_hash]) == 0
+        assert ".NHD/" in vanilla_worker._namespaces[0].key(block_hash)
+    finally:
+        vanilla_worker.shutdown()
+
+
+def test_codec_transfers_use_host_base_for_store_and_device_base_for_codec(
+    store_config, fake_store, monkeypatch
+):
+    """Mooncake always receives the host-mapped address; codec calls always receive the device alias."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import codec_staging
+
+    pairs = iter([(0x100000, 0x900000), (0x200000, 0xA00000)])
+
+    class AliasedPinnedBuffer:
+        def __init__(self, nbytes: int):
+            self.nbytes = nbytes
+            self.address, self.device_address = next(pairs)
+            self.numa_node = 0
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(codec_staging, "PinnedHostBuffer", AliasedPinnedBuffer)
+    codec = FakeCodec({0: 24})
+    block_hash = b"\x44" * 16
+    with make_worker(fake_store, layout=codec_layout(codec)) as worker:
+        load_host, load_dev = worker._load_arena.base, worker._load_arena.device_base
+        save_host, save_dev = worker._save_arena.base, worker._save_arena.device_base
+        assert load_host != load_dev and save_host != save_dev
+        assert [addr for addr, _ in fake_store.registered] == [load_host, save_host]
+
+        worker._put([RequestTransfers(1, [PageTransfer(block_hash, 0, 3)])])
+        assert fake_store.put_calls[-1][1] == [[save_host]]
+        assert codec.calls[-1][0] == "encode" and codec.calls[-1][2] == save_dev
+
+        fake_store.objects.add(worker._namespaces[0].key(block_hash))
+        worker.bind_allocation_fence(AllocationFence(fake_store))
+        worker.bind_connector_meta(
+            SimpleNamespace(
+                loads=[RequestTransfers(2, [PageTransfer(block_hash, 0, 5)])],
+                saves=[],
+            )
+        )
+        worker.start_load_kv(None)
+        assert fake_store.get_calls[-1][1] == [[load_host]]
+        assert codec.calls[-1][0] == "decode" and codec.calls[-1][2] == load_dev
+
+
+def test_oversized_codec_arena_rechecks_node_budget_for_both_directions(
+    store_config, fake_store, monkeypatch
+):
+    """When one aligned encoded page forces an arena above MAX_STAGING_BUFFER_BYTES, registration
+    re-checks the node budget with the actual oversized per-direction size across both directions."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import validation
+
+    set_pool_setting(store_config, global_segment_size=0)
+    monkeypatch.setattr(staging_module, "MAX_STAGING_BUFFER_BYTES", 1024)
+    monkeypatch.setattr(worker_module, "MAX_STAGING_BUFFER_BYTES", 1024)
+    # Startup budget for a `both` rank is 2 * 1024 = 2048 B, whereas a 600 B encoded page needs
+    # 2 * 768 = 1536 B per direction (3072 B across both directions).
+    tight_available = validation.NODE_BUDGET_RESERVE_BYTES + 2 * 1024
+    monkeypatch.setattr(
+        worker_module,
+        "validate_node_budget",
+        lambda config, **kwargs: validation.validate_node_budget(
+            config, ranks_on_node=1, available_bytes=tight_available, **kwargs
+        ),
+    )
+    codec = FakeCodec({0: 600})
+    llm_args = make_llm_args()
+    llm_args.kv_cache_compression_config = "configured"
+    worker = MooncakeStoreConnectorWorker(llm_args)
+    fake_store.workers.append(worker)
+    try:
+        with pytest.raises(ValueError, match="cannot afford"):
+            worker.register_kv_cache_layout(codec_layout(codec))
+        assert fake_store.registered == []
+    finally:
+        worker.shutdown()
+
+    # With room for both oversized directions (2 * 1536 = 3072 B), registration succeeds.
+    enough_available = validation.NODE_BUDGET_RESERVE_BYTES + 2 * 1536
+    monkeypatch.setattr(
+        worker_module,
+        "validate_node_budget",
+        lambda config, **kwargs: validation.validate_node_budget(
+            config, ranks_on_node=1, available_bytes=enough_available, **kwargs
+        ),
+    )
+    with make_worker(fake_store, layout=codec_layout(codec)) as ok_worker:
+        assert ok_worker._load_arena.capacity == 1536
+        assert ok_worker._save_arena.capacity == 1536
 
 
 def test_node_budget_counts_codec_arenas_without_stage_through_host():

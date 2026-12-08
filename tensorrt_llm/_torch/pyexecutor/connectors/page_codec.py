@@ -47,6 +47,31 @@ _INDEX_IN_HOST_MEMORY = 0
 _INDEX_IN_DEVICE_MEMORY = 1
 
 
+def _manager_kv_layout(manager: Any) -> Optional[str]:
+    """Effective physical row order (``"HND"`` or ``"NHD"``) of `manager`'s K/V cache, or None."""
+    page_table_spec = getattr(manager, "page_table_spec", None)
+    if callable(page_table_spec):
+        try:
+            spec = page_table_spec()
+            layout_of = getattr(spec, "layout_of", None)
+            if callable(layout_of):
+                from ..kv_cache.kv_cache_manager_v2 import Role
+
+                key_layout = layout_of(str(Role.KEY))
+                token_major = getattr(key_layout, "token_major", None)
+                if isinstance(token_major, bool):
+                    return "NHD" if token_major else "HND"
+        except Exception:  # noqa: BLE001 - mock managers may omit full storage state
+            pass
+    layout_name = getattr(manager, "_main_kv_layout_name", None)
+    if callable(layout_name):
+        return str(layout_name()).upper()
+    kv_layout = getattr(manager, "kv_layout", None)
+    if kv_layout is not None:
+        return str(kv_layout).upper()
+    return None
+
+
 class KvCachePageCodec:
     """Encodes and decodes one cache manager's pages with its cold-page codec.
 
@@ -64,6 +89,7 @@ class KvCachePageCodec:
         raw_bytes_per_page: Optional[Dict[int, int]] = None,
         kv_dtype: Optional[str] = None,
         num_slots: Optional[Dict[int, int]] = None,
+        kv_layout: Optional[str] = None,
     ):
         """Bind to a cache manager's native handle.
 
@@ -79,6 +105,9 @@ class KvCachePageCodec:
                 :meth:`encoding`: pages of the same size can hold FP16 or BF16.
             num_slots: GPU page slots per layer group. A hot page index at or
                 past it is refused, since the codec writes through it unchecked.
+            kv_layout: Physical K/V row order (``"HND"`` or ``"NHD"``), folded
+                into :meth:`encoding` so codecs that encode rows in physical
+                order never share keys across incompatible row orders.
         """
         missing = [
             name
@@ -104,6 +133,7 @@ class KvCachePageCodec:
         self._index_on_device: Dict[int, bool] = {}
         self._raw_bytes = dict(raw_bytes_per_page or {})
         self._kv_dtype = kv_dtype
+        self._kv_layout = str(kv_layout).upper() if kv_layout is not None else None
         self._num_slots = {int(key): int(value) for key, value in (num_slots or {}).items()}
         self._closed = False
         for layer_group_id in layer_group_ids:
@@ -148,6 +178,7 @@ class KvCachePageCodec:
             raw_bytes_per_page=raw_bytes_per_page,
             kv_dtype=getattr(getattr(manager, "dtype", None), "name", None),
             num_slots=num_slots,
+            kv_layout=_manager_kv_layout(manager),
         )
 
     @property
@@ -169,13 +200,13 @@ class KvCachePageCodec:
         """Bytes of one encoded page of `layer_group_id`."""
         return self._page_bytes[layer_group_id]
 
-    def encoding(self, layer_group_id: int) -> str:
+    def encoding(self, layer_group_id: int, *, kv_layout: Optional[str] = None) -> str:
         """What a stored page of `layer_group_id` holds, for a store key.
 
-        The codec identity plus the hot cache's element type and unencoded page
-        size: cold pages of the same size can come from different hot layouts,
-        for example the same method over BF16 and over FP8 KV, and decoding one
-        into the other is wrong.
+        The codec identity plus the hot cache's element type, unencoded page
+        size, and physical K/V row order: cold pages of the same size can come
+        from different hot dtypes or row orders (for example HND vs NHD), and
+        decoding one into the other would restore rows into the wrong positions.
         """
         encoding = self._identity
         if self._kv_dtype is not None:
@@ -183,6 +214,9 @@ class KvCachePageCodec:
         raw = self._raw_bytes.get(layer_group_id)
         if raw is not None:
             encoding += f".r{raw}"
+        effective_layout = str(kv_layout).upper() if kv_layout is not None else self._kv_layout
+        if effective_layout is not None:
+            encoding += f".{effective_layout}"
         return encoding
 
     def close(self) -> None:

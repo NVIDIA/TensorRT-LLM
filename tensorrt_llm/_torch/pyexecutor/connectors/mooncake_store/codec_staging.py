@@ -231,6 +231,17 @@ class PinnedHostBuffer:
             self.nbytes, dtype=torch.uint8, pin_memory=torch.cuda.is_available()
         )
         self.address = int(self._tensor.data_ptr())
+        if torch.cuda.is_available():
+            status, dev_ptr = cudart.cudaHostGetDevicePointer(self.address, 0)
+            if status != cudart.cudaError_t.cudaSuccess:
+                cudart.cudaGetLastError()
+                self._tensor = None
+                raise RuntimeError(
+                    f"cudaHostGetDevicePointer for pinned fallback buffer failed with {status}"
+                )
+            self.device_address = int(dev_ptr)
+        else:
+            self.device_address = self.address
 
     def _map_on_gpu_node(self) -> None:
         size = pad_up(self.nbytes, _HUGE_PAGE_BYTES)
@@ -254,6 +265,11 @@ class PinnedHostBuffer:
             cudart.cudaGetLastError()
             raise RuntimeError(f"cudaHostRegister of {size} B failed with {status}")
         self._registered = size
+        status, dev_ptr = cudart.cudaHostGetDevicePointer(self.address, 0)
+        if status != cudart.cudaError_t.cudaSuccess:
+            cudart.cudaGetLastError()
+            raise RuntimeError(f"cudaHostGetDevicePointer of {size} B failed with {status}")
+        self.device_address = int(dev_ptr)
         if bound:
             placed = resident_numa_nodes(self.address, size)
             if placed == {node}:
@@ -304,6 +320,7 @@ class EncodedStagingArena:
         self._buffer: Optional[PinnedHostBuffer] = PinnedHostBuffer(int(capacity_bytes))
         self._capacity = int(capacity_bytes)
         self._base = self._buffer.address
+        self._device_base = self._buffer.device_address
         status = store.register_buffer(self._base, self._capacity)
         if status != 0:
             self._buffer.close()
@@ -321,8 +338,13 @@ class EncodedStagingArena:
 
     @property
     def base(self) -> int:
-        """Address of the arena's first byte."""
+        """Host-accessible address of the arena's first byte (for Mooncake I/O)."""
         return self._base
+
+    @property
+    def device_base(self) -> int:
+        """Device-accessible address of the arena's first byte (for GPU codec kernels)."""
+        return self._device_base
 
     @property
     def capacity(self) -> int:

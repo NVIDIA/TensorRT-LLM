@@ -215,6 +215,31 @@ def test_from_manager_folds_in_the_managers_element_type():
     assert KvCachePageCodec.from_manager(manager, {0: 512}).encoding(0) == "nvfp4-abc.BF16.r512"
 
 
+def test_the_encoding_names_the_physical_kv_row_order():
+    """Engines sharing checkpoint, dtype, codec and page sizes but differing in HND vs NHD must
+    get distinct encodings (e.g. MiniMax-M3 MSA vs Triton FP8)."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import ByHead, PageTableSpec
+
+    hnd_manager = SimpleNamespace(
+        cold_page_encoding_fingerprint="quantization_for_cold_page-abc",
+        impl=FakeCache({0: 256}),
+        dtype=SimpleNamespace(name="FP8"),
+        page_table_spec=lambda: PageTableSpec(default_layout=ByHead(token_major=False)),
+    )
+    nhd_manager = SimpleNamespace(
+        cold_page_encoding_fingerprint="quantization_for_cold_page-abc",
+        impl=FakeCache({0: 256}),
+        dtype=SimpleNamespace(name="FP8"),
+        page_table_spec=lambda: PageTableSpec(default_layout=ByHead(token_major=True)),
+    )
+    hnd = KvCachePageCodec.from_manager(hnd_manager, {0: 512})
+    nhd = KvCachePageCodec.from_manager(nhd_manager, {0: 512})
+    assert hnd.encoding(0) == "quantization_for_cold_page-abc.FP8.r512.HND"
+    assert nhd.encoding(0) == "quantization_for_cold_page-abc.FP8.r512.NHD"
+    assert hnd.encoding(0) != nhd.encoding(0)
+    assert hnd.encoding(0, kv_layout="NHD") == nhd.encoding(0)
+
+
 def test_a_layer_group_the_codec_was_not_bound_to_is_refused():
     cache = FakeCache({0: 96, 1: 96})
     codec = make_codec(cache, layer_group_ids=[0])

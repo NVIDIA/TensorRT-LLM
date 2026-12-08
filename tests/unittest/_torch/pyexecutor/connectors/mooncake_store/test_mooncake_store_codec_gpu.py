@@ -451,7 +451,7 @@ def test_the_codec_identity_reaches_the_keys(memory_store, quant):
         assert identity.startswith("quantization_for_cold_page-")
         with make_worker(memory_store, layout) as worker:
             key = worker._namespaces[0].key(b"\x00" * 16)
-        assert f"/e{identity}.BF16.r{layout.groups[0].bytes_per_page}/" in key
+        assert f"/e{identity}.BF16.r{layout.groups[0].bytes_per_page}.HND/" in key
 
 
 @pytest.mark.parametrize("quant", QUANTS)
@@ -879,6 +879,7 @@ def test_staging_falls_back_to_pinned_memory_when_registration_fails(monkeypatch
     try:
         assert buffer.numa_node is None
         assert buffer._map is None, "the mapping is released with the failed registration"
+        assert buffer.device_address != 0
         assert clear_calls == [cudart.cudaError_t.cudaErrorMemoryAllocation]
         assert pending_error[0] == cudart.cudaError_t.cudaSuccess
         values = torch.arange(1024, dtype=torch.int32, device="cuda")
