@@ -12,7 +12,21 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Regression tests for production nvshmem_transport_ibgda device enumeration and cleanup."""
+"""Regression tests for production nvshmem_transport_ibgda device enumeration and cleanup.
+
+Exercises the prebuilt ``nvshmem_transport_ibgda.so.<abi>`` plugin directly using two
+lightweight C harnesses compiled once per module:
+
+- CPU-only tests (``cpu_only``, collected via ``l0_cpu.yml``): prepend stub
+  ``libibverbs.so.1`` and ``libmlx5.so.1`` via ``LD_LIBRARY_PATH`` with
+  ``CUDA_VISIBLE_DEVICES=""`` to verify >16 HCA enumeration, the zero-device boundary,
+  and mid-enumeration error cleanup without GPU or InfiniBand hardware.
+- Live-mlx5 GPU tests (registered in ``l0_gb300.yml``): intercept ``dlopen("libibverbs.so.1")``
+  via ``LD_PRELOAD`` to route through a thin forwarding shim (linked against the system
+  ``libibverbs.so.1`` so only the instrumented verbs are overridden). Before running the
+  fault-injection cases, the fixture probes active ``mlx5_*`` devices with accessible
+  ``/dev/infiniband/uverbs*`` nodes to find one that initializes IBGDA cleanly on the host.
+"""
 
 from __future__ import annotations
 
@@ -21,8 +35,14 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
+
+# NVSHMEMX_ERROR_INTERNAL from NVSHMEM 3.2.5 (src/include/non_abi/nvshmemx_error.h).
+_NVSHMEMX_ERROR_INTERNAL = 7
+_DEV_INFINIBAND = Path("/dev/infiniband")
+_SYS_INFINIBAND_VERBS = Path("/sys/class/infiniband_verbs")
 
 _STUB_IBV_C = r"""
 #include <stdio.h>
@@ -129,8 +149,6 @@ void *ibv_create_cq(void *ctx, int cqe, void *cctx, void *ch, int vec) {
     (void)ctx; (void)cqe; (void)cctx; (void)ch; (void)vec; return NULL;
 }
 void *ibv_create_qp(void *pd, void *attr) { (void)pd; (void)attr; return NULL; }
-void *ibv_create_srq(void *pd, void *attr) { (void)pd; (void)attr; return NULL; }
-int ibv_dealloc_pd(void *pd) { (void)pd; return 0; }
 int ibv_modify_qp(void *qp, void *attr, int mask) {
     (void)qp; (void)attr; (void)mask; return 0;
 }
@@ -142,8 +160,9 @@ int ibv_destroy_cq(void *cq) { (void)cq; return 0; }
 int ibv_destroy_srq(void *srq) { (void)srq; return 0; }
 int ibv_destroy_ah(void *ah) { (void)ah; return 0; }
 
-__attribute__((destructor)) static void report_stats(void) {
-    printf("IBV_STATS get_list=%d free_list=%d open=%d close=%d bad_close=%d query_dev=%d max_idx=%d\n",
+__attribute__((destructor)) static void report_ibv_stats(void) {
+    printf("IBV_STATS get_list=%d free_list=%d open=%d close=%d bad_close=%d "
+           "query_dev=%d max_idx=%d\n",
            g_get_list, g_free_list, g_open, g_close, g_bad_close, g_query_dev, g_max_idx);
     fflush(stdout);
 }
@@ -151,9 +170,15 @@ __attribute__((destructor)) static void report_stats(void) {
 
 _STUB_MLX5_C = r"""
 #include <stddef.h>
+
+int mlx5dv_is_supported(void *dev) { (void)dev; return 0; }
 int mlx5dv_init_obj(void *obj, unsigned long long type) { (void)obj; (void)type; return -1; }
-void *mlx5dv_create_qp(void *ctx, void *qp, void *attr) { (void)ctx; (void)qp; (void)attr; return NULL; }
-void *mlx5dv_devx_alloc_uar(void *ctx, unsigned int flags) { (void)ctx; (void)flags; return NULL; }
+void *mlx5dv_create_qp(void *ctx, void *qp, void *mlx5) {
+    (void)ctx; (void)qp; (void)mlx5; return NULL;
+}
+void *mlx5dv_devx_alloc_uar(void *ctx, unsigned int flags) {
+    (void)ctx; (void)flags; return NULL;
+}
 void mlx5dv_devx_free_uar(void *uar) { (void)uar; }
 int mlx5dv_devx_general_cmd(void *ctx, const void *in, size_t inlen, void *out, size_t outlen) {
     (void)ctx; (void)in; (void)inlen; (void)out; (void)outlen; return -1;
@@ -175,60 +200,17 @@ void *mlx5dv_devx_umem_reg(void *ctx, void *addr, size_t size, unsigned int acce
 void *mlx5dv_devx_umem_reg_ex(void *ctx, void *in) { (void)ctx; (void)in; return NULL; }
 """
 
-_STUB_MLX5_MAP = """\
+_STUB_MLX5_MAP = r"""
 MLX5_1.2 { global: mlx5dv_init_obj; };
 MLX5_1.3 { global: mlx5dv_create_qp; } MLX5_1.2;
 MLX5_1.7 {
     global:
-        mlx5dv_devx_alloc_uar; mlx5dv_devx_free_uar; mlx5dv_devx_general_cmd;
+        mlx5dv_is_supported; mlx5dv_devx_alloc_uar; mlx5dv_devx_free_uar;
+        mlx5dv_devx_general_cmd;
         mlx5dv_devx_obj_create; mlx5dv_devx_obj_destroy; mlx5dv_devx_obj_modify;
         mlx5dv_devx_query_eqn; mlx5dv_devx_umem_dereg; mlx5dv_devx_umem_reg;
 } MLX5_1.3;
 MLX5_1.19 { global: mlx5dv_devx_umem_reg_ex; } MLX5_1.7;
-"""
-
-_DRIVER_C = r"""
-#include <dlfcn.h>
-#include <stdio.h>
-#include <stdlib.h>
-
-typedef int (*nvshmemt_init_fn)(void **transport, void *cuda_fn_table, int api_version);
-
-static int stub_cu_ctx_get_device(int *dev) { *dev = 0; return 0; }
-static int stub_cu_device_get_attribute(int *pi, int attrib, int dev) {
-    (void)attrib; (void)dev; *pi = 1; return 0;
-}
-
-int main(int argc, char **argv) {
-    if (argc != 3) return 2;
-    void *handle = dlopen(argv[1], RTLD_LAZY);
-    if (!handle) {
-        fprintf(stderr, "dlopen(%s) failed: %s\n", argv[1], dlerror());
-        return 3;
-    }
-    nvshmemt_init_fn init_fn = (nvshmemt_init_fn)dlsym(handle, "nvshmemt_init");
-    if (!init_fn) {
-        fprintf(stderr, "dlsym(nvshmemt_init) failed: %s\n", dlerror());
-        return 4;
-    }
-
-    void *cuda_fn_table[64] = {0};
-    cuda_fn_table[0] = (void *)stub_cu_ctx_get_device;
-    cuda_fn_table[3] = (void *)stub_cu_device_get_attribute;
-
-    void *transport = NULL;
-    int rc = init_fn(&transport, cuda_fn_table, atoi(argv[2]));
-
-    void *still_loaded = dlopen("libibverbs.so.1", RTLD_LAZY | RTLD_NOLOAD);
-    int ibv_loaded = still_loaded != NULL;
-    if (still_loaded) dlclose(still_loaded);
-
-    printf("DRIVER_RESULT rc=%d transport_null=%d ibv_loaded=%d\n",
-           rc, transport == NULL ? 1 : 0, ibv_loaded);
-    fflush(stdout);
-    dlclose(handle);
-    return 0;
-}
 """
 
 _FWD_IBV_C = r"""
@@ -237,8 +219,6 @@ _FWD_IBV_C = r"""
 #include <errno.h>
 #include <infiniband/verbs.h>
 #undef ibv_query_port
-#undef ibv_reg_mr
-#undef ibv_reg_dmabuf_mr
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -327,11 +307,6 @@ void ibv_free_device_list(struct ibv_device **list) {
     if (fn) fn(list);
 }
 
-const char *ibv_get_device_name(struct ibv_device *dev) {
-    const char *(*fn)(struct ibv_device *) = real_sym("ibv_get_device_name");
-    return fn ? fn(dev) : NULL;
-}
-
 struct ibv_context *ibv_open_device(struct ibv_device *dev) {
     struct ibv_context *(*fn)(struct ibv_device *) = real_sym("ibv_open_device");
     struct ibv_context *ctx = fn ? fn(dev) : NULL;
@@ -402,67 +377,6 @@ int ibv_dealloc_pd(struct ibv_pd *pd) {
     return rc;
 }
 
-int ibv_fork_init(void) {
-    int (*fn)(void) = real_sym("ibv_fork_init");
-    return fn ? fn() : 0;
-}
-struct ibv_ah *ibv_create_ah(struct ibv_pd *pd, struct ibv_ah_attr *attr) {
-    struct ibv_ah *(*fn)(struct ibv_pd *, struct ibv_ah_attr *) = real_sym("ibv_create_ah");
-    return fn ? fn(pd, attr) : NULL;
-}
-struct ibv_mr *ibv_reg_mr(struct ibv_pd *pd, void *addr, size_t len, int acc) {
-    struct ibv_mr *(*fn)(struct ibv_pd *, void *, size_t, int) = real_sym("ibv_reg_mr");
-    return fn ? fn(pd, addr, len, acc) : NULL;
-}
-struct ibv_mr *ibv_reg_dmabuf_mr(struct ibv_pd *pd, uint64_t off, size_t len, uint64_t iova,
-                                 int fd, int acc) {
-    struct ibv_mr *(*fn)(struct ibv_pd *, uint64_t, size_t, uint64_t, int, int) =
-        real_sym("ibv_reg_dmabuf_mr");
-    return fn ? fn(pd, off, len, iova, fd, acc) : NULL;
-}
-int ibv_dereg_mr(struct ibv_mr *mr) {
-    int (*fn)(struct ibv_mr *) = real_sym("ibv_dereg_mr");
-    return fn ? fn(mr) : 0;
-}
-struct ibv_cq *ibv_create_cq(struct ibv_context *ctx, int cqe, void *cctx,
-                             struct ibv_comp_channel *ch, int vec) {
-    struct ibv_cq *(*fn)(struct ibv_context *, int, void *, struct ibv_comp_channel *, int) =
-        real_sym("ibv_create_cq");
-    return fn ? fn(ctx, cqe, cctx, ch, vec) : NULL;
-}
-struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *attr) {
-    struct ibv_qp *(*fn)(struct ibv_pd *, struct ibv_qp_init_attr *) = real_sym("ibv_create_qp");
-    return fn ? fn(pd, attr) : NULL;
-}
-struct ibv_srq *ibv_create_srq(struct ibv_pd *pd, struct ibv_srq_init_attr *attr) {
-    struct ibv_srq *(*fn)(struct ibv_pd *, struct ibv_srq_init_attr *) = real_sym("ibv_create_srq");
-    return fn ? fn(pd, attr) : NULL;
-}
-int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *attr, int mask) {
-    int (*fn)(struct ibv_qp *, struct ibv_qp_attr *, int) = real_sym("ibv_modify_qp");
-    return fn ? fn(qp, attr, mask) : 0;
-}
-int ibv_query_gid(struct ibv_context *ctx, uint8_t port, int idx, union ibv_gid *gid) {
-    int (*fn)(struct ibv_context *, uint8_t, int, union ibv_gid *) = real_sym("ibv_query_gid");
-    return fn ? fn(ctx, port, idx, gid) : -1;
-}
-int ibv_destroy_qp(struct ibv_qp *qp) {
-    int (*fn)(struct ibv_qp *) = real_sym("ibv_destroy_qp");
-    return fn ? fn(qp) : 0;
-}
-int ibv_destroy_cq(struct ibv_cq *cq) {
-    int (*fn)(struct ibv_cq *) = real_sym("ibv_destroy_cq");
-    return fn ? fn(cq) : 0;
-}
-int ibv_destroy_srq(struct ibv_srq *srq) {
-    int (*fn)(struct ibv_srq *) = real_sym("ibv_destroy_srq");
-    return fn ? fn(srq) : 0;
-}
-int ibv_destroy_ah(struct ibv_ah *ah) {
-    int (*fn)(struct ibv_ah *) = real_sym("ibv_destroy_ah");
-    return fn ? fn(ah) : 0;
-}
-
 __attribute__((destructor)) static void report_fwd_stats(void) {
     printf("FWD_STATS get_list=%d free_list=%d open=%d close=%d alloc_pd=%d "
            "dealloc_pd_attempts=%d dealloc_pd_ok=%d max_port=%d "
@@ -492,10 +406,17 @@ void *dlopen(const char *filename, int flags) {
 }
 """
 
-_MLX5_DRIVER_C = r"""
+# Private ABI layout mirrors vendored NVSHMEM 3.2.5 (nvshmem_src_3.2.5-1.txz):
+# - struct nvshmem_transport_host_ops & struct nvshmem_transport:
+#     src/include/internal/host_transport/transport.h
+# - struct nvshmemi_cuda_fn_table (first 15 driver API function pointer slots):
+#     src/include/internal/host_transport/cudawrap.h
+# Update this driver if DeepEP upgrades NVSHMEM past 3.2.5.
+_DRIVER_C = r"""
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 struct nvshmem_transport_host_ops_pub {
     void *can_reach_peer;
@@ -530,38 +451,50 @@ struct nvshmem_transport_pub {
 
 typedef int (*nvshmemt_init_fn)(void **transport, void *cuda_fn_table, int api_version);
 
+static int stub_cu_ctx_get_device(int *dev) { *dev = 0; return 0; }
+static int stub_cu_device_get_attribute(int *pi, int attrib, int dev) {
+    (void)attrib; (void)dev; *pi = 1; return 0;
+}
+
 int main(int argc, char **argv) {
-    if (argc != 4) return 2;
+    if (argc < 4) return 2;
     const char *so_path = argv[1];
     int api_version = atoi(argv[2]);
-    const char *fwd_so = argv[3];
-
-    void *libcuda = dlopen("libcuda.so.1", RTLD_LAZY);
-    if (!libcuda) {
-        fprintf(stderr, "dlopen(libcuda.so.1) failed: %s\n", dlerror());
-        return 3;
-    }
-    int (*cuInit_fn)(unsigned int) = dlsym(libcuda, "cuInit");
-    int (*cuDeviceGet_fn)(int *, int) = dlsym(libcuda, "cuDeviceGet");
-    int (*cuPrimaryRetain_fn)(void **, int) = dlsym(libcuda, "cuDevicePrimaryCtxRetain");
-    int (*cuCtxSetCurrent_fn)(void *) = dlsym(libcuda, "cuCtxSetCurrent");
-    int dev = 0;
-    void *ctx = NULL;
-    if (!cuInit_fn || cuInit_fn(0) != 0 || cuDeviceGet_fn(&dev, 0) != 0 ||
-        cuPrimaryRetain_fn(&ctx, dev) != 0 || cuCtxSetCurrent_fn(ctx) != 0) {
-        fprintf(stderr, "CUDA primary context init failed\n");
-        return 4;
-    }
-
-    const char *syms[15] = {
-        "cuCtxGetDevice", "cuCtxSynchronize", "cuDeviceGet", "cuDeviceGetAttribute",
-        "cuPointerSetAttribute", "cuModuleGetGlobal", "cuGetErrorString", "cuGetErrorName",
-        "cuCtxSetCurrent", "cuDevicePrimaryCtxRetain", "cuCtxGetCurrent", "cuCtxGetFlags",
-        "cuCtxSetFlags", "cuFlushGPUDirectRDMAWrites", "cuMemGetHandleForAddressRange",
-    };
+    int mlx5_mode = strcmp(argv[3], "mlx5") == 0;
+    const char *check_lib = "libibverbs.so.1";
     void *cuda_fn_table[64] = {0};
-    for (int idx = 0; idx < 15; idx++) {
-        cuda_fn_table[idx] = dlsym(libcuda, syms[idx]);
+
+    if (mlx5_mode) {
+        if (argc != 5) return 2;
+        check_lib = argv[4];
+        void *libcuda = dlopen("libcuda.so.1", RTLD_LAZY);
+        if (!libcuda) {
+            fprintf(stderr, "dlopen(libcuda.so.1) failed: %s\n", dlerror());
+            return 3;
+        }
+        int (*cuInit_fn)(unsigned int) = dlsym(libcuda, "cuInit");
+        int (*cuDeviceGet_fn)(int *, int) = dlsym(libcuda, "cuDeviceGet");
+        int (*cuPrimaryRetain_fn)(void **, int) = dlsym(libcuda, "cuDevicePrimaryCtxRetain");
+        int (*cuCtxSetCurrent_fn)(void *) = dlsym(libcuda, "cuCtxSetCurrent");
+        int dev = 0;
+        void *ctx = NULL;
+        if (!cuInit_fn || cuInit_fn(0) != 0 || cuDeviceGet_fn(&dev, 0) != 0 ||
+            cuPrimaryRetain_fn(&ctx, dev) != 0 || cuCtxSetCurrent_fn(ctx) != 0) {
+            fprintf(stderr, "CUDA primary context init failed\n");
+            return 4;
+        }
+        const char *syms[15] = {
+            "cuCtxGetDevice", "cuCtxSynchronize", "cuDeviceGet", "cuDeviceGetAttribute",
+            "cuPointerSetAttribute", "cuModuleGetGlobal", "cuGetErrorString", "cuGetErrorName",
+            "cuCtxSetCurrent", "cuDevicePrimaryCtxRetain", "cuCtxGetCurrent", "cuCtxGetFlags",
+            "cuCtxSetFlags", "cuFlushGPUDirectRDMAWrites", "cuMemGetHandleForAddressRange",
+        };
+        for (int idx = 0; idx < 15; idx++) {
+            cuda_fn_table[idx] = dlsym(libcuda, syms[idx]);
+        }
+    } else {
+        cuda_fn_table[0] = (void *)stub_cu_ctx_get_device;
+        cuda_fn_table[3] = (void *)stub_cu_device_get_attribute;
     }
 
     void *handle = dlopen(so_path, RTLD_LAZY);
@@ -576,26 +509,59 @@ int main(int argc, char **argv) {
     }
 
     void *transport = NULL;
-    int init_rc = init_fn(&transport, cuda_fn_table, api_version);
+    int rc = init_fn(&transport, cuda_fn_table, api_version);
     int n_devices = -1;
     int finalize_rc = -999;
-    if (init_rc == 0 && transport != NULL) {
+    if (mlx5_mode && rc == 0 && transport != NULL) {
         struct nvshmem_transport_pub *pub = (struct nvshmem_transport_pub *)transport;
         n_devices = pub->n_devices;
         finalize_rc = pub->host_ops.finalize(transport);
     }
 
-    void *still_loaded = dlopen(fwd_so, RTLD_LAZY | RTLD_NOLOAD);
+    void *still_loaded = dlopen(check_lib, RTLD_LAZY | RTLD_NOLOAD);
     int ibv_loaded = still_loaded != NULL;
     if (still_loaded) dlclose(still_loaded);
 
-    printf("MLX5_RESULT init_rc=%d n_devices=%d finalize_rc=%d ibv_loaded=%d\n",
-           init_rc, n_devices, finalize_rc, ibv_loaded);
+    if (mlx5_mode) {
+        printf("MLX5_RESULT init_rc=%d n_devices=%d finalize_rc=%d ibv_loaded=%d\n",
+               rc, n_devices, finalize_rc, ibv_loaded);
+    } else {
+        printf("DRIVER_RESULT rc=%d transport_null=%d ibv_loaded=%d\n",
+               rc, transport == NULL ? 1 : 0, ibv_loaded);
+    }
     fflush(stdout);
     dlclose(handle);
     return 0;
 }
 """
+
+
+class IbgdaHarness(NamedTuple):
+    driver_bin: Path
+    stub_dir: Path
+    so_path: Path
+    api_version: int
+
+
+class Mlx5Harness(NamedTuple):
+    driver_bin: Path
+    fwd_so: Path
+    redir_so: Path
+    so_path: Path
+    api_version: int
+    real_ibv: str
+    dev0: str
+
+
+def _require_compiler() -> str:
+    compiler = shutil.which("cc") or shutil.which("gcc")
+    if compiler is None:
+        pytest.skip("C compiler not available")
+    return compiler
+
+
+def _compile(compiler: str, *args: str | Path) -> None:
+    subprocess.run([compiler, *(str(arg) for arg in args)], check=True)
 
 
 def _find_production_ibgda_so() -> tuple[Path, int]:
@@ -608,7 +574,33 @@ def _find_production_ibgda_so() -> tuple[Path, int]:
     so_path = candidates[0]
     match = re.search(r"\.so\.(\d+)$", so_path.name)
     assert match is not None, f"Unexpected transport plugin filename: {so_path.name}"
+    # Transport plugin SOVERSION maps to NVSHMEM_TRANSPORT_INTERFACE_VERSION
+    # (major * 10000 in src/include/internal/host_transport/transport.h).
     return so_path, int(match.group(1)) * 10000
+
+
+def _uverbs_accessible(ib_sysfs_dir: Path) -> bool:
+    nodes: set[str] = set()
+    uverbs_dir = ib_sysfs_dir / "device" / "infiniband_verbs"
+    if uverbs_dir.is_dir():
+        nodes.update(
+            entry.name for entry in uverbs_dir.iterdir() if entry.name.startswith("uverbs")
+        )
+    if not nodes and _SYS_INFINIBAND_VERBS.is_dir():
+        dev_name = ib_sysfs_dir.name
+        for entry in _SYS_INFINIBAND_VERBS.iterdir():
+            ibdev_file = entry / "ibdev"
+            if entry.name.startswith("uverbs") and ibdev_file.is_file():
+                if ibdev_file.read_text(encoding="utf-8", errors="ignore").strip() == dev_name:
+                    nodes.add(entry.name)
+    for node in sorted(nodes):
+        try:
+            fd = os.open(_DEV_INFINIBAND / node, os.O_RDWR | os.O_CLOEXEC)
+        except OSError:
+            continue
+        os.close(fd)
+        return True
+    return False
 
 
 def _active_mlx5_devices() -> list[str]:
@@ -626,31 +618,32 @@ def _active_mlx5_devices() -> list[str]:
             continue
         state = state_file.read_text(encoding="utf-8", errors="ignore")
         link = link_file.read_text(encoding="utf-8", errors="ignore").strip()
-        if "ACTIVE" in state and link in ("InfiniBand", "Ethernet"):
+        if "ACTIVE" in state and link in ("InfiniBand", "Ethernet") and _uverbs_accessible(entry):
             active.append(name)
     return active
 
 
-def _find_real_libibverbs(
-    candidates: tuple[str, ...] = (
-        "/usr/lib/x86_64-linux-gnu/libibverbs.so.1",
-        "/usr/lib/aarch64-linux-gnu/libibverbs.so.1",
-        "/usr/lib64/libibverbs.so.1",
-    ),
-) -> str:
-    for candidate in candidates:
-        path = Path(candidate)
-        if path.is_absolute() and path.is_file():
+def _find_system_library(soname: str) -> str | None:
+    for lib_dir in ("/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/usr/lib64"):
+        path = Path(lib_dir) / soname
+        if path.is_file():
             return str(path.resolve())
     ldconfig = shutil.which("ldconfig") or "/sbin/ldconfig"
     if Path(ldconfig).is_file():
         res = subprocess.run([ldconfig, "-p"], capture_output=True, text=True, check=False)
         for line in res.stdout.splitlines():
-            if "libibverbs.so.1 " in line and "=>" in line:
+            if f"{soname} " in line and "=>" in line:
                 resolved = Path(line.split("=>", 1)[1].strip())
                 if resolved.is_absolute() and resolved.is_file():
                     return str(resolved.resolve())
-    pytest.skip("Absolute path to system libibverbs.so.1 not found")
+    return None
+
+
+def _find_real_libibverbs() -> str:
+    resolved = _find_system_library("libibverbs.so.1")
+    if resolved is None:
+        pytest.skip("Absolute path to system libibverbs.so.1 not found")
+    return resolved
 
 
 def _parse_kv_output(stdout: str, prefixes: tuple[str, ...]) -> dict[str, int]:
@@ -663,12 +656,181 @@ def _parse_kv_output(stdout: str, prefixes: tuple[str, ...]) -> dict[str, int]:
     return parsed
 
 
-@pytest.fixture(scope="module")
-def ibgda_harness(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, Path, int]:
-    compiler = shutil.which("cc") or shutil.which("gcc")
-    if compiler is None:
-        pytest.skip("C compiler not available")
+def _run_driver(
+    argv: list[str],
+    *,
+    env: dict[str, str],
+    timeout: int,
+    prefixes: tuple[str, ...],
+    required_keys: tuple[str, ...],
+    check: bool = True,
+) -> tuple[int, dict[str, int], str, str]:
+    proc = subprocess.run(
+        argv,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=timeout,
+    )
+    parsed = _parse_kv_output(proc.stdout, prefixes)
+    if check:
+        assert proc.returncode == 0, (
+            f"driver exited with {proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+        assert all(key in parsed for key in required_keys), (
+            f"Missing expected output markers {required_keys}\n"
+            f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+    return proc.returncode, parsed, proc.stdout, proc.stderr
 
+
+def _build_mlx5_env(
+    *,
+    real_ibv: str,
+    fwd_so: Path,
+    redir_so: Path,
+    extra_env: dict[str, str],
+    malloc_debug: str | None = None,
+) -> dict[str, str]:
+    env = os.environ.copy()
+    for key in (
+        "NVSHMEM_HCA_LIST",
+        "NVSHMEM_HCA_PE_MAPPING",
+        "FWD_DUP_DEV",
+        "FWD_FAKE_PORTS",
+        "FWD_FAIL_FIRST_PD",
+    ):
+        env.pop(key, None)
+    env["FWD_REAL_IBV_PATH"] = real_ibv
+    env["FWD_IBV_SO_PATH"] = str(fwd_so)
+    preloads = [str(redir_so)]
+    if malloc_debug:
+        preloads.append(malloc_debug)
+        env["GLIBC_TUNABLES"] = "glibc.malloc.check=3"
+    existing_preload = env.get("LD_PRELOAD", "")
+    if existing_preload:
+        preloads.append(existing_preload)
+    env["LD_PRELOAD"] = ":".join(preloads)
+    env.update(extra_env)
+    return env
+
+
+def _run_enum_case(
+    harness: IbgdaHarness,
+    *,
+    num_devices: int,
+    fail_query_idx: int = -1,
+) -> dict[str, int]:
+    env = os.environ.copy()
+    existing_ld = env.get("LD_LIBRARY_PATH", "")
+    env["LD_LIBRARY_PATH"] = (
+        f"{harness.stub_dir}:{existing_ld}" if existing_ld else str(harness.stub_dir)
+    )
+    malloc_debug = _find_system_library("libc_malloc_debug.so.0")
+    if malloc_debug:
+        existing_preload = env.get("LD_PRELOAD", "")
+        env["LD_PRELOAD"] = (
+            f"{malloc_debug}:{existing_preload}" if existing_preload else malloc_debug
+        )
+        env["GLIBC_TUNABLES"] = "glibc.malloc.check=3"
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    env["STUB_IBV_NUM_DEVICES"] = str(num_devices)
+    env["STUB_IBV_FAIL_QUERY_IDX"] = str(fail_query_idx)
+
+    _, parsed, _, _ = _run_driver(
+        [str(harness.driver_bin), str(harness.so_path), str(harness.api_version), "cpu"],
+        env=env,
+        timeout=30,
+        prefixes=("DRIVER_RESULT ", "IBV_STATS "),
+        required_keys=("rc", "get_list"),
+    )
+    return parsed
+
+
+def _run_mlx5_case(
+    harness: Mlx5Harness,
+    *,
+    extra_env: dict[str, str],
+    check: bool = True,
+) -> tuple[int, dict[str, int], str, str]:
+    malloc_debug = _find_system_library("libc_malloc_debug.so.0")
+    env = _build_mlx5_env(
+        real_ibv=harness.real_ibv,
+        fwd_so=harness.fwd_so,
+        redir_so=harness.redir_so,
+        extra_env=extra_env,
+        malloc_debug=malloc_debug,
+    )
+    return _run_driver(
+        [
+            str(harness.driver_bin),
+            str(harness.so_path),
+            str(harness.api_version),
+            "mlx5",
+            str(harness.fwd_so),
+        ],
+        env=env,
+        timeout=60,
+        prefixes=("MLX5_RESULT ", "FWD_STATS "),
+        required_keys=("init_rc", "get_list"),
+        check=check,
+    )
+
+
+def _probe_usable_mlx5_device(
+    driver_bin: Path,
+    fwd_so: Path,
+    redir_so: Path,
+    so_path: Path,
+    api_version: int,
+    real_ibv: str,
+    devices: list[str],
+) -> str:
+    skipped: list[str] = []
+    for dev in devices:
+        probe_harness = Mlx5Harness(
+            driver_bin, fwd_so, redir_so, so_path, api_version, real_ibv, dev
+        )
+        rc, stats, stdout, stderr = _run_mlx5_case(
+            probe_harness,
+            extra_env={"NVSHMEM_HCA_LIST": f"{dev}:1"},
+            check=False,
+        )
+        if rc != 0 or "init_rc" not in stats or "get_list" not in stats:
+            pytest.fail(
+                f"IBGDA probe for {dev} exited with {rc} or missed markers\n"
+                f"stdout:\n{stdout}\nstderr:\n{stderr}"
+            )
+        if stats["init_rc"] == 0:
+            if stats.get("finalize_rc") != 0:
+                pytest.fail(
+                    f"IBGDA probe for {dev} initialized but finalize failed "
+                    f"(finalize_rc={stats.get('finalize_rc')})\n"
+                    f"stdout:\n{stdout}\nstderr:\n{stderr}"
+                )
+            return dev
+        combined = f"{stdout}\n{stderr}"
+        if stats["init_rc"] == _NVSHMEMX_ERROR_INTERNAL:
+            if "neither nv_peer_mem, or nvidia_peermem detected" in combined:
+                pytest.skip("IBGDA transport unavailable on host (no DMA-BUF or nvidia_peermem)")
+            if (
+                re.search(rf"\bdevice {re.escape(dev)}\b[^\n]*Skipping", combined)
+                or "found inactive port or port with non IB/RoCE link layer protocol, skipping..."
+                in combined
+            ):
+                skipped.append(dev)
+                continue
+        pytest.fail(
+            f"IBGDA probe for {dev} failed with unexpected init_rc={stats['init_rc']}\n"
+            f"stdout:\n{stdout}\nstderr:\n{stderr}"
+        )
+    pytest.skip(f"No IBGDA-usable mlx5 device found on this host (rejected: {', '.join(skipped)})")
+
+
+@pytest.fixture(scope="module")
+def ibgda_harness(tmp_path_factory: pytest.TempPathFactory) -> IbgdaHarness:
+    compiler = _require_compiler()
     so_path, api_version = _find_production_ibgda_so()
     work_dir = tmp_path_factory.mktemp("ibgda_enum_harness")
 
@@ -681,52 +843,42 @@ def ibgda_harness(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path,
     mlx5_map.write_text(_STUB_MLX5_MAP, encoding="utf-8")
     driver_c.write_text(_DRIVER_C, encoding="utf-8")
 
-    subprocess.run(
-        [
-            compiler,
-            "-shared",
-            "-fPIC",
-            "-Wl,-soname,libibverbs.so.1",
-            str(ibv_c),
-            "-o",
-            str(work_dir / "libibverbs.so.1"),
-        ],
-        check=True,
+    _compile(
+        compiler,
+        "-shared",
+        "-fPIC",
+        "-Wl,-soname,libibverbs.so.1",
+        ibv_c,
+        "-o",
+        work_dir / "libibverbs.so.1",
     )
-    subprocess.run(
-        [
-            compiler,
-            "-shared",
-            "-fPIC",
-            "-Wl,-soname,libmlx5.so.1",
-            f"-Wl,--version-script,{mlx5_map}",
-            str(mlx5_c),
-            "-o",
-            str(work_dir / "libmlx5.so.1"),
-        ],
-        check=True,
+    _compile(
+        compiler,
+        "-shared",
+        "-fPIC",
+        "-Wl,-soname,libmlx5.so.1",
+        f"-Wl,--version-script,{mlx5_map}",
+        mlx5_c,
+        "-o",
+        work_dir / "libmlx5.so.1",
     )
     driver_bin = work_dir / "driver"
-    subprocess.run([compiler, str(driver_c), "-ldl", "-o", str(driver_bin)], check=True)
-    return driver_bin, work_dir, so_path, api_version
+    _compile(compiler, driver_c, "-ldl", "-o", driver_bin)
+    return IbgdaHarness(driver_bin, work_dir, so_path, api_version)
 
 
 @pytest.fixture(scope="module")
-def mlx5_harness(
-    tmp_path_factory: pytest.TempPathFactory,
-) -> tuple[Path, Path, Path, Path, int, str, list[str]]:
+def mlx5_harness(tmp_path_factory: pytest.TempPathFactory) -> Mlx5Harness:
     import torch
 
     if not torch.cuda.is_available():
         pytest.skip("CUDA GPU required for live mlx5 IBGDA tests")
     devices = _active_mlx5_devices()
     if not devices:
-        pytest.skip("No active mlx5 InfiniBand/RoCE device available on this host")
+        pytest.skip("No active, accessible mlx5 InfiniBand/RoCE device available on this host")
     if not Path("/usr/include/infiniband/verbs.h").is_file():
         pytest.skip("infiniband/verbs.h header not available")
-    compiler = shutil.which("cc") or shutil.which("gcc")
-    if compiler is None:
-        pytest.skip("C compiler not available")
+    compiler = _require_compiler()
 
     real_ibv = _find_real_libibverbs()
     so_path, api_version = _find_production_ibgda_so()
@@ -734,143 +886,68 @@ def mlx5_harness(
 
     fwd_c = work_dir / "fwd_ibv.c"
     redir_c = work_dir / "dl_redirect.c"
-    drv_c = work_dir / "mlx5_driver.c"
+    driver_c = work_dir / "driver.c"
     fwd_c.write_text(_FWD_IBV_C, encoding="utf-8")
     redir_c.write_text(_DL_REDIRECT_C, encoding="utf-8")
-    drv_c.write_text(_MLX5_DRIVER_C, encoding="utf-8")
+    driver_c.write_text(_DRIVER_C, encoding="utf-8")
 
     fwd_so = work_dir / "libibv_fwd.so"
     redir_so = work_dir / "libdl_redirect.so"
-    drv_bin = work_dir / "mlx5_driver"
-    subprocess.run(
-        [compiler, "-shared", "-fPIC", str(fwd_c), "-ldl", "-o", str(fwd_so)],
-        check=True,
+    driver_bin = work_dir / "driver"
+    _compile(
+        compiler, "-shared", "-fPIC", fwd_c, "-Wl,--no-as-needed", real_ibv, "-ldl", "-o", fwd_so
     )
-    subprocess.run(
-        [compiler, "-shared", "-fPIC", str(redir_c), "-ldl", "-o", str(redir_so)],
-        check=True,
+    _compile(compiler, "-shared", "-fPIC", redir_c, "-ldl", "-o", redir_so)
+    _compile(compiler, driver_c, "-ldl", "-o", driver_bin)
+
+    dev0 = _probe_usable_mlx5_device(
+        driver_bin, fwd_so, redir_so, so_path, api_version, real_ibv, devices
     )
-    subprocess.run([compiler, str(drv_c), "-ldl", "-o", str(drv_bin)], check=True)
-    return drv_bin, fwd_so, redir_so, so_path, api_version, real_ibv, devices
+    return Mlx5Harness(driver_bin, fwd_so, redir_so, so_path, api_version, real_ibv, dev0)
 
 
-def _run_enum_case(
-    ibgda_harness: tuple[Path, Path, Path, int],
-    *,
-    num_devices: int,
-    fail_query_idx: int = -1,
-) -> dict[str, int]:
-    driver_bin, stub_dir, so_path, api_version = ibgda_harness
-    env = os.environ.copy()
-    existing_ld = env.get("LD_LIBRARY_PATH", "")
-    env["LD_LIBRARY_PATH"] = f"{stub_dir}:{existing_ld}" if existing_ld else str(stub_dir)
-    env["CUDA_VISIBLE_DEVICES"] = ""
-    env["STUB_IBV_NUM_DEVICES"] = str(num_devices)
-    env["STUB_IBV_FAIL_QUERY_IDX"] = str(fail_query_idx)
-
-    proc = subprocess.run(
-        [str(driver_bin), str(so_path), str(api_version)],
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=30,
-    )
-    assert proc.returncode == 0, (
-        f"driver exited with {proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-    )
-
-    parsed = _parse_kv_output(proc.stdout, ("DRIVER_RESULT ", "IBV_STATS "))
-    assert "rc" in parsed and "get_list" in parsed, (
-        f"Missing expected output markers\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-    )
-    return parsed
-
-
-def _run_mlx5_case(
-    mlx5_harness: tuple[Path, Path, Path, Path, int, str, list[str]],
-    *,
-    extra_env: dict[str, str],
-) -> dict[str, int]:
-    drv_bin, fwd_so, redir_so, so_path, api_version, real_ibv, _ = mlx5_harness
-    env = os.environ.copy()
-    env.pop("NVSHMEM_HCA_LIST", None)
-    env.pop("NVSHMEM_HCA_PE_MAPPING", None)
-    env.pop("FWD_DUP_DEV", None)
-    env.pop("FWD_FAKE_PORTS", None)
-    env.pop("FWD_FAIL_FIRST_PD", None)
-    env["FWD_REAL_IBV_PATH"] = real_ibv
-    env["FWD_IBV_SO_PATH"] = str(fwd_so)
-    existing_preload = env.get("LD_PRELOAD", "")
-    env["LD_PRELOAD"] = f"{redir_so}:{existing_preload}" if existing_preload else str(redir_so)
-    env.update(extra_env)
-
-    proc = subprocess.run(
-        [str(drv_bin), str(so_path), str(api_version), str(fwd_so)],
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=60,
-    )
-    assert proc.returncode == 0, (
-        f"mlx5_driver exited with {proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-    )
-    parsed = _parse_kv_output(proc.stdout, ("MLX5_RESULT ", "FWD_STATS "))
-    assert "init_rc" in parsed and "get_list" in parsed, (
-        f"Missing expected output markers\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-    )
-    return parsed
-
-
-def _assert_clean_fallback(stats: dict[str, int]) -> None:
-    assert stats["rc"] != 0
-    assert stats["transport_null"] == 1
-    assert stats["bad_close"] == 0
-    assert stats["open"] == stats["close"]
-    assert stats["get_list"] >= 1
-    assert stats["free_list"] == stats["get_list"]
+def _assert_verbs_released(stats: dict[str, int]) -> None:
+    assert stats["get_list"] == 1
+    assert stats["free_list"] == 1
     assert stats["ibv_loaded"] == 0
 
 
+def _assert_clean_fallback(stats: dict[str, int]) -> None:
+    assert stats["rc"] == _NVSHMEMX_ERROR_INTERNAL
+    assert stats["transport_null"] == 1
+    assert stats["bad_close"] == 0
+    assert stats["open"] == stats["close"]
+    _assert_verbs_released(stats)
+
+
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("num_devices", [0, 64])
 def test_more_than_max_hcas_fallback_cleans_up(
-    ibgda_harness: tuple[Path, Path, Path, int],
+    ibgda_harness: IbgdaHarness,
+    num_devices: int,
 ) -> None:
-    """Hosts with >16 non-mlx5 RDMA devices must fail cleanly without overflow or leaks."""
-    stats = _run_enum_case(ibgda_harness, num_devices=64)
+    """Zero or >16 non-mlx5 RDMA devices must fail cleanly without overflow or resource leaks."""
+    stats = _run_enum_case(ibgda_harness, num_devices=num_devices)
     _assert_clean_fallback(stats)
-    assert stats["max_idx"] == 63
+    assert stats["open"] == num_devices
+    assert stats["max_idx"] == num_devices - 1
 
 
 @pytest.mark.cpu_only
-def test_mid_enumeration_error_cleans_up(
-    ibgda_harness: tuple[Path, Path, Path, int],
-) -> None:
+def test_mid_enumeration_error_cleans_up(ibgda_harness: IbgdaHarness) -> None:
     """An ibv_query_device failure past index 15 must release opened handles and device list."""
     stats = _run_enum_case(ibgda_harness, num_devices=24, fail_query_idx=18)
     _assert_clean_fallback(stats)
-    assert stats["query_dev"] >= 1
-    assert stats["open"] >= 1
-    assert stats["max_idx"] >= 18
+    assert stats["query_dev"] == 1
+    assert stats["open"] == 19
+    assert stats["max_idx"] == 18
 
 
-@pytest.mark.cpu_only
-def test_small_device_count_releases_enumeration_resources(
-    ibgda_harness: tuple[Path, Path, Path, int],
-) -> None:
-    """Fallback with <=16 devices must still free the device list and unload libibverbs."""
-    stats = _run_enum_case(ibgda_harness, num_devices=4)
-    _assert_clean_fallback(stats)
-    assert stats["max_idx"] == 3
-
-
-def test_mlx5_port_clamp_and_finalize(
-    mlx5_harness: tuple[Path, Path, Path, Path, int, str, list[str]],
-) -> None:
+def test_mlx5_port_clamp_and_finalize(mlx5_harness: Mlx5Harness) -> None:
     """A device reporting >MAX_NUM_PORTS (4) must clamp port queries to 4 and finalize cleanly."""
-    dev0 = mlx5_harness[6][0]
-    stats = _run_mlx5_case(
+    _, stats, _, _ = _run_mlx5_case(
         mlx5_harness,
-        extra_env={"NVSHMEM_HCA_LIST": dev0, "FWD_FAKE_PORTS": "6"},
+        extra_env={"NVSHMEM_HCA_LIST": mlx5_harness.dev0, "FWD_FAKE_PORTS": "6"},
     )
     assert stats["init_rc"] == 0
     assert stats["max_port"] == 4
@@ -879,19 +956,14 @@ def test_mlx5_port_clamp_and_finalize(
     assert stats["alloc_pd"] == 1
     assert stats["dealloc_pd_ok"] == 1
     assert stats["open"] == stats["close"]
-    assert stats["get_list"] >= 1
-    assert stats["free_list"] == stats["get_list"]
-    assert stats["ibv_loaded"] == 0
+    _assert_verbs_released(stats)
 
 
-def test_mlx5_mapping_growth_and_finalize(
-    mlx5_harness: tuple[Path, Path, Path, Path, int, str, list[str]],
-) -> None:
+def test_mlx5_mapping_growth_and_finalize(mlx5_harness: Mlx5Harness) -> None:
     """Replicated HCA-to-PE mappings above MAX_NUM_PES_PER_NODE (32) must grow and finalize once."""
-    dev0 = mlx5_harness[6][0]
-    stats = _run_mlx5_case(
+    _, stats, _, _ = _run_mlx5_case(
         mlx5_harness,
-        extra_env={"NVSHMEM_HCA_PE_MAPPING": f"{dev0}:1:40"},
+        extra_env={"NVSHMEM_HCA_PE_MAPPING": f"{mlx5_harness.dev0}:1:40"},
     )
     assert stats["init_rc"] == 0
     assert stats["n_devices"] == 40
@@ -900,36 +972,25 @@ def test_mlx5_mapping_growth_and_finalize(
     assert stats["dealloc_pd_attempts"] == 1
     assert stats["dealloc_pd_ok"] == 1
     assert stats["open"] == stats["close"]
-    assert stats["get_list"] >= 1
-    assert stats["free_list"] == stats["get_list"]
-    assert stats["ibv_loaded"] == 0
+    _assert_verbs_released(stats)
 
 
-def test_mlx5_finalize_error_cleans_up_remaining_devices(
-    mlx5_harness: tuple[Path, Path, Path, Path, int, str, list[str]],
-) -> None:
+def test_mlx5_finalize_error_cleans_up_remaining_devices(mlx5_harness: Mlx5Harness) -> None:
     """A dealloc_pd failure on one device must still preserve error and clean up independent ones."""
-    devices = mlx5_harness[6]
-    if len(devices) >= 2:
-        extra_env = {
-            "NVSHMEM_HCA_LIST": f"{devices[0]}:1,{devices[1]}:1",
+    _, stats, _, _ = _run_mlx5_case(
+        mlx5_harness,
+        extra_env={
+            "NVSHMEM_HCA_LIST": f"{mlx5_harness.dev0}:1",
+            "FWD_DUP_DEV": mlx5_harness.dev0,
             "FWD_FAIL_FIRST_PD": "1",
-        }
-    else:
-        extra_env = {
-            "NVSHMEM_HCA_LIST": f"{devices[0]}:1",
-            "FWD_DUP_DEV": devices[0],
-            "FWD_FAIL_FIRST_PD": "1",
-        }
-    stats = _run_mlx5_case(mlx5_harness, extra_env=extra_env)
+        },
+    )
     assert stats["init_rc"] == 0
     assert stats["n_devices"] == 2
-    assert stats["finalize_rc"] != 0
+    assert stats["finalize_rc"] == _NVSHMEMX_ERROR_INTERNAL
     assert stats["alloc_pd"] == 2
     assert stats["dealloc_pd_attempts"] == 2
     assert stats["dealloc_pd_ok"] == 1
     assert stats["close"] == stats["open"] - 1
     assert stats["failed_pd_ctx_close_attempts"] == 0
-    assert stats["get_list"] >= 1
-    assert stats["free_list"] == stats["get_list"]
-    assert stats["ibv_loaded"] == 0
+    _assert_verbs_released(stats)
