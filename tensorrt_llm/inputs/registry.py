@@ -1244,10 +1244,10 @@ class MultimodalPlaceholderMetadata:
             Fixed modality-major order the chat template emits placeholders in
             when it regroups them (e.g. Nano's Jinja counts modalities and
             emits image → video → audio regardless of chat-part send order).
-            When set, `MultimodalDataTracker.item_order()` returns items sorted
-            by this priority so the framework's `mm_item_order == prompt order`
-            invariant holds. `None` (default) keeps chat-part send order for
-            templates that preserve it.
+            When set, `MultimodalDataTracker.item_order()` returns the items
+            of each chat message sorted by this priority so the framework's
+            `mm_item_order == prompt order` invariant holds. `None` (default)
+            keeps chat-part send order for templates that preserve it.
     """
     placeholder_map: Dict[str, str] = field(default_factory=dict)
     placeholder_placement: MultimodalPlaceholderPlacement = MultimodalPlaceholderPlacement.AFTER_TEXT
