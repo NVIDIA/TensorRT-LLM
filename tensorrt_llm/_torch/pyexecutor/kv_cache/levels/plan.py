@@ -58,7 +58,6 @@ RECORD_PROVIDER = "CacheLevelsRecordCodecProvider"
 NVFP4_ROWS_PROVIDER = "CacheLevelsRowCodecProvider"
 COLD_PAGE_BLOB_PROVIDER = "ColdPageQuantizationCompression"
 SPARSE_FAMILIES = ("dsa", "deepseek_v4")
-TRACE_ENV = "TRTLLM_KV_CACHE_LEVELS_TRACE"
 SHORT_SEQ_MHA_ENV = "TRTLLM_MLA_SHORT_SEQ_MHA_THRESHOLD"
 #: The model class attribute of a Modeling V2 target that names the KV cache manager class the levels run on, and what
 #: that class says in its OWN body when the target's attention code reads gpu.lo (the reader kind).
@@ -402,24 +401,6 @@ class LevelPlan:
     @property
     def uses_level_table(self) -> bool:
         return any(spec.precision is Precision.LO for spec in self.levels)
-
-    def share_rows(self) -> List[dict]:
-        by_hardware = {hardware: (share, source) for hardware, share, source in self.shares}
-        rows = []
-        for spec in self.levels:
-            if spec.hardware.value in by_hardware:
-                low, source = by_hardware[spec.hardware.value]
-                share = low if spec.precision is Precision.LO else 1.0 - low
-                rows.append(
-                    {
-                        "level": spec.name,
-                        "share": round(share, 6),
-                        "of": spec.hardware.value,
-                        "source": source,
-                        "bytes": int(spec.quota),
-                    }
-                )
-        return rows
 
 
 def _share_left_by_gpu_hi(manager: object, tokens: int) -> Tuple[Optional[float], Optional[int]]:

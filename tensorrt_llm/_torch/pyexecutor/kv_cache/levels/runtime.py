@@ -4,9 +4,6 @@
 
 from __future__ import annotations
 
-import json
-import os
-import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -15,23 +12,13 @@ import numpy as np
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
     GPU_LO,
     MIXED_DTYPE,
-    TRACE_ENV,
     LevelPlan,
-    _chain,
     window_blocks,
 )
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
-_KIND_LETTER = {
-    "FORBIDDEN": "-",
-    "PRESSURE": "P",
-    "ALGORITHM": "A",
-    "BOTH": "B",
-    "RETURN": "R",
-    "PAGE_PRESSURE": "T",
-}
 _CONVERSION = {
     "RAW_COPY": "copy",
     "ENCODE_HIGH": "pack",
@@ -39,20 +26,6 @@ _CONVERSION = {
     "ENCODE_LOW": "encode",
     "DECODE_LOW": "decode",
 }
-_SHORT = {"copy": "copy", "pack": "pack", "unpack": "unpack", "encode": "enc", "decode": "dec"}
-_ROUTE_WORDS = {
-    "RAW_COPY": "plain copy",
-    "ENCODE_HIGH": "lossless pack",
-    "DECODE_HIGH": "lossless unpack",
-    "ENCODE_LOW": "encode to low precision",
-    "DECODE_LOW": "decode from low precision",
-}
-ADMISSION_RULE = "a request must fit {level0} by itself; the policy moves blocks when it can"
-CHUNKED_ADMISSION_RULE = (
-    "a request's first N / last N window and current chunk must fit {level0}, "
-    "the rest of it {level1}"
-)
-_TIER_HARDWARE = {"GPU_MEM": "gpu", "HOST_MEM": "host", "DISK": "disk", "REMOTE": "remote"}
 
 
 def _level(level: int) -> object:
@@ -124,138 +97,6 @@ def layer_group_kinds(manager: "KVCacheManagerV2") -> List[dict]:
             }
         )
     return kinds
-
-
-def _matrix_dict(native: object, names: Sequence[str]) -> dict:
-    rows = [[(k.name, o.name) for k, o in row] for row in native.transition_matrix()]
-    in_place = native.read_in_place_level
-    read_in_place = None if in_place is None else int(in_place)
-    count = len(names)
-
-    successors = [
-        next((dst for dst, (k, _) in enumerate(row) if k in ("PRESSURE", "BOTH")), None)
-        for row in rows
-    ]
-
-    def chain(src: int) -> List[str]:
-        return [names[src], *(names[dst] for dst in _chain(successors, src)), "drop"]
-
-    return {
-        "levels": [
-            {
-                "name": n,
-                "hardware": n.split(".")[0],
-                "precision": n.split(".")[-1],
-                "read_in_place": i == read_in_place,
-            }
-            for i, n in enumerate(names)
-        ],
-        "precision_list": bool(getattr(native, "has_virtual_levels", False)),
-        "table": [
-            [
-                "."
-                if s == d
-                else (
-                    "-"
-                    if rows[s][d][0] == "FORBIDDEN"
-                    else f"{_KIND_LETTER[rows[s][d][0]]} {_SHORT[_CONVERSION[rows[s][d][1]]]}"
-                )
-                for d in range(count)
-            ]
-            for s in range(count)
-        ],
-        "entries": {
-            f"{names[s]}->{names[d]}": {
-                "kind": rows[s][d][0].lower(),
-                "op": _CONVERSION.get(rows[s][d][1]),
-            }
-            for s in range(count)
-            for d in range(count)
-            if s != d
-        },
-        "pressure_chains": [chain(s) for s in range(count)],
-        "returns": {
-            names[s]: [
-                names[d]
-                for d in sorted(
-                    (d for d in range(count) if rows[s][d][0] == "RETURN"),
-                    key=lambda d: (rows[s][d][1] != "RAW_COPY", -d),
-                )
-            ]
-            for s in range(1, count)
-        },
-        "rule": "defined_cells",
-    }
-
-
-def life_cycle_rules(
-    manager: "KVCacheManagerV2", names: Sequence[str], reader_groups: Sequence[int]
-) -> List[dict]:
-    """Per layer group: levels holding slots, pressure route and return route from native C++ queries."""
-    native, count = manager.impl, len(names)
-    in_place = native.read_in_place_level
-    in_place = None if in_place is None else int(in_place)
-    reader_set = {int(g) for g in reader_groups}
-    rows_raw = native.transition_matrix()
-
-    def hop(src: int, dst: int, group: int) -> dict:
-        op_name = rows_raw[src][dst][1].name
-        return {
-            "from": names[src],
-            "to": names[dst],
-            "conversion": _ROUTE_WORDS.get(op_name, op_name),
-            "changes_size": _page_bytes(native, src, group) != _page_bytes(native, dst, group),
-        }
-
-    rules = []
-    for row in layer_group_kinds(manager):
-        group = row["layer_group"]
-        read_in_place = in_place is not None and bool(native.is_read_in_place_layer_group(group))
-        holds, route, returns = [], [], []
-        for level in range(count):
-            if not native.holds_layer_group(_level(level), group):
-                continue
-            pg = int(native.get_life_cycle_pool_group_indices(_level(level))[group])
-            st = native.get_storage_statistics(_level(level))[pg]
-            holds.append(
-                {
-                    "level": names[level],
-                    "pool_group": pg,
-                    "page_bytes": sum(int(s) for s in st.slot_sizes),
-                    "slots": int(st.total),
-                }
-            )
-            dst = native.pressure_target(_level(level), group)
-            route.append(
-                {"from": names[level], "to": "drop", "conversion": "dropped", "changes_size": False}
-                if dst is None
-                else hop(level, int(dst), group)
-            )
-            if level > 0:
-                if read_in_place and level == in_place:
-                    returns.append(
-                        {
-                            "from": names[level],
-                            "to": names[level],
-                            "conversion": "read where it is",
-                            "changes_size": False,
-                        }
-                    )
-                else:
-                    returns.append(
-                        hop(level, int(native.return_level(_level(level), group)), group)
-                    )
-        rules.append(
-            {
-                **row,
-                "read_in_place": read_in_place,
-                "has_reader": group in reader_set,
-                "holds": holds,
-                "pressure_route": route,
-                "return_route": returns,
-            }
-        )
-    return rules
 
 
 @dataclass(frozen=True)
@@ -349,14 +190,7 @@ class CacheLevelsRuntime:
             self.keep_last = max(1, window[1] + self.rewind_tail_tokens)
         self._covered_end: Dict[int, int] = {}
         self._retry: Dict[int, Tuple[int, int]] = {}
-        self.window_steps = self.last_steps = self.steps = 0
-        self.pages_moved = self.move_calls = self.shared_move_calls = self.pages_moved_shared = 0
-        self.move_seconds = 0.0
-        self._trace = None
-        prefix = os.environ.get(TRACE_ENV, "").strip()
-        if prefix:
-            self._trace = open(f"{prefix}.rank{manager.mapping.rank}.jsonl", "a", buffering=1)
-            self._write_rules(prefix)
+        self.window_steps = 0
 
     def transition(self, src: str, dst: str) -> Tuple[str, Optional[str]]:
         kind, op = self.manager.impl.transition_matrix()[self.level_names.index(src)][
@@ -390,48 +224,6 @@ class CacheLevelsRuntime:
         )
         full = [r["layer_group"] for r in kinds if r["kind"] == "full history"]
         return tuple(sorted(groups or full or [0], key=lambda g: (g not in full, g)))
-
-    def _write_rules(self, prefix: str) -> None:
-        manager, names, choice = self.manager, self.level_names, self.plan.choice
-        rules = life_cycle_rules(manager, names, self.reader_layer_groups)
-
-        def dump(m: Optional[object]) -> Optional[object]:
-            if m is None:
-                return None
-            return m.model_dump(exclude_unset=True) if hasattr(m, "model_dump") else repr(m)
-
-        summary = {
-            "time": round(time.time(), 3),
-            "manager": type(manager).__name__,
-            "requested_mode": choice.mode,
-            "mode": choice.mode,
-            "low_format": choice.low_format,
-            "reasons": list(choice.reasons),
-            "levels": list(names),
-            "configuration": {
-                "kv_cache_compression_config": dump(getattr(self.method, "config", None)),
-                "level_method_class": None if self.method is None else type(self.method).__name__,
-                "cache_levels": dump(
-                    getattr(manager._cache_levels_kv_cache_config, "cache_levels", None)
-                ),
-                "old_configuration": choice.feature,
-            },
-            "shares": self.plan.share_rows(),
-            "admission": (
-                CHUNKED_ADMISSION_RULE if chunked_window_rule(manager) else ADMISSION_RULE
-            ).format(level0=names[0], level1=GPU_LO),
-            "life_cycles": rules,
-            "warnings": [],
-            "transition_matrix": {
-                **_matrix_dict(manager.impl, names),
-                "policy_classes": [
-                    type(self.method).__name__ if self.method is not None else "KVCacheManagerV2"
-                ],
-                "policy_driver": "executor" if self.method is not None else "manager",
-            },
-        }
-        with open(f"{prefix}.rank{manager.mapping.rank}.rules.json", "w") as f:
-            json.dump(summary, f, indent=1)
 
     def kv_cache(self, request: object) -> Optional[object]:
         req_id = request if isinstance(request, int) else int(request.py_request_id)
@@ -491,22 +283,13 @@ class CacheLevelsRuntime:
             if clean:
                 caches.append(manager.kv_cache_map[other_id])
                 lists.append(clean)
-        t0 = time.perf_counter()
         answers = (
             manager.impl.transfer_blocks(caches, lists, _level(self.level_names.index(level)))[0]
             if handed
             else []
         )
-        self.move_seconds += time.perf_counter() - t0
-        self.move_calls += 1
         by_block = dict(zip(handed, answers))
-        result = [TransferResult.BUSY if b in busy else by_block[b] for b in blocks]
-        moved = sum(1 for a in result if a == TransferResult.MOVED)
-        self.pages_moved += moved
-        if len(caches) > 1:
-            self.shared_move_calls += 1
-            self.pages_moved_shared += moved
-        return result
+        return [TransferResult.BUSY if b in busy else by_block[b] for b in blocks]
 
     def set_pressure_target(
         self, request: object, blocks: Sequence[int], level: Optional[str], layer_groups
@@ -571,12 +354,8 @@ class CacheLevelsRuntime:
         self.window_steps += 1
 
     def after_step(self, requests: Sequence[object]) -> None:
-        before = self.pages_moved
         if self.window is not None:
             self._move_window(requests)
-        self.steps += 1
-        if self._trace is not None:
-            self.record(self.pages_moved - before)
 
     def request_freed(self, request: object) -> None:
         if (
@@ -590,7 +369,6 @@ class CacheLevelsRuntime:
             and (request.is_finished_without_error or request.is_finished_due_to_cancellation)
         )
         if ended:
-            self.last_steps += 1
             self._move_window([request])
 
     def note(self, hook: str, *args) -> None:
@@ -601,90 +379,7 @@ class CacheLevelsRuntime:
         if call is not None:
             call(*args)
 
-    def state(self) -> dict:
-        native = self.manager.impl
-        state: dict = {
-            "step": self.steps,
-            "mode": self.plan.choice.mode,
-            "tiers": [str(n) for n in self.manager._stats_cache_level_tier_names()],
-            "levels": list(self.level_names),
-            "layer_group": self.layer_group_id,
-            "layer_groups": list(self.layer_group_ids),
-            "pages_moved": self.pages_moved,
-            "move_calls": self.move_calls,
-            "move_ms": round(1000 * self.move_seconds, 2),
-            "shared_move_calls": self.shared_move_calls,
-            "pages_moved_shared": self.pages_moved_shared,
-            "policy": "first_last_n"
-            if self.window is not None
-            else str(
-                getattr(getattr(self.method, "config", None), "algorithm", None) or "cold_page"
-            ),
-            "policy_driver": "manager" if self.window is not None else "executor",
-            "executor_last_steps": self.last_steps,
-        }
-        other_groups = []
-        for lv in range(len(self.level_names)):
-            own = int(native.get_life_cycle_pool_group_indices(_level(lv))[self.layer_group_id])
-            for pg, st in enumerate(native.get_storage_statistics(_level(lv))):
-                in_use = int(st.total) - int(st.free)
-                if pg != own:
-                    other_groups.append(
-                        [
-                            lv,
-                            pg,
-                            in_use,
-                            int(st.total),
-                            int(st.evicted_blocks),
-                            int(st.restored_blocks),
-                        ]
-                    )
-                else:
-                    state[f"level{lv}_pages_in_use"] = in_use
-                    state[f"level{lv}_pages_total"] = int(st.total)
-                    state[f"level{lv}_pages_evictable"] = int(st.evictable)
-                    state[f"level{lv}_restored_pages"] = int(st.restored_blocks)
-                    state[f"level{lv}_evicted_pages"] = int(st.evicted_blocks)
-        state["other_groups"] = other_groups
-        stats_fn = getattr(self.method, "stats", None)
-        if stats_fn is not None:
-            state.update(stats_fn())
-        if getattr(native, "has_virtual_levels", False):
-            state["migration_op_pages"] = {
-                str(k): int(v) for k, v in native.conversion_pages(self.layer_group_id).items()
-            }
-            state["migration_op_pages_all"] = {
-                str(k): int(v) for k, v in native.conversion_pages().items()
-            }
-            state["device_level_moves"] = [int(c) for c in native.device_level_moves()]
-            counted = native.get_level_counters()
-            by_cause: dict = {}
-            for src, dst, _, cause, pages in counted["moved"]:
-                causes = by_cause.setdefault(
-                    f"{self.level_names[int(src)]}->{self.level_names[int(dst)]}", {}
-                )
-                causes[str(cause)] = causes.get(str(cause), 0) + int(pages)
-            state["moved_by_cause"] = by_cause
-            dropped: dict = {}
-            for lv, _, pages in counted["dropped"]:
-                k = self.level_names[int(lv)]
-                dropped[k] = dropped.get(k, 0) + int(pages)
-            state["dropped_pages"] = dropped
-        if self.reader is not None:
-            state["read_kind"] = self.reader.kind
-        return state
-
-    def record(self, moved_now: int = 0) -> None:
-        if self._trace is not None:
-            self._trace.write(
-                json.dumps({"time": round(time.time(), 3), **self.state(), "moved_now": moved_now})
-                + "\n"
-            )
-
     def close(self) -> None:
-        if self._trace is not None:
-            self._trace.close()
-            self._trace = None
         if self.reader is not None:
             self.reader.release()
             self.reader = None
