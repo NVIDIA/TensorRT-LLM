@@ -171,7 +171,7 @@ class DeCoAttention(AttentionBackend):
                 self._note_unquantized(reason)
         if q.is_cuda and not torch.compiler.is_compiling():
             assert deco_attention is not None
-            deco_attention.inputs._capture_graph(q.device)
+            deco_attention.capture_graph(q.device)
         if key_padding_mask is not None:
             kwargs["key_padding_mask"] = key_padding_mask.to(device=q.device, dtype=torch.bool)
         return self._delegate(q, k, v, **kwargs)
@@ -277,7 +277,7 @@ class DeCoAttention(AttentionBackend):
         """Prepare operands and launch attention outside the compiled caller."""
         kernels = deco_attention
         assert kernels is not None
-        kernels.inputs._capture_graph(q.device)
+        kernels.capture_graph(q.device)
         batch_size, seq_len, num_heads, _ = q.shape
         if token_tags is not None and token_tags.numel() != seq_len:
             raise ValueError(

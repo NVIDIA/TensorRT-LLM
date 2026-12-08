@@ -15,7 +15,7 @@
 """Inputs of the DeCo preparation shared by all kernel families: rank_pair, sample_rows, modality_grams, hadamard
 and the record of the compensation of a call that the host API hands to a family (Compensation). What the
 functions need is built on first use and kept: the default rows per sequence length, row count and device,
-the priorities of the drawn tokens and the rotation per device. Building them is not capturable, so a first use under
+the priorities of a tagged sequence and the rotation per device. Building them is not capturable, so a first use under
 CUDA graph capture raises (the rule of a capture: api.py). The last two draws of given tokens are kept as well, for
 the calls of a forward that pass the same tensors."""
 
@@ -31,7 +31,7 @@ from . import target
 from .constants import HEAD_DIM, MIN_SAMPLE_ROWS, QK_BLOCK, SAMPLE_FRAC
 from .runtime import Basis, not_under_capture
 
-# Key of a position that a draw of given tokens does not take, above every priority.
+# Sort key of a position outside the order of a tagged sequence. The key exceeds every priority.
 _NOT_DRAWN = 1 << 30
 # Smallest number of positions a priority table is built for.
 _MIN_PRIORITIES = 1 << 16
@@ -148,7 +148,7 @@ def _version(tensor: torch.Tensor | None) -> int | None:
     return None if tensor is None or tensor.is_inference() else tensor._version
 
 
-def _capture_graph(device: torch.device) -> torch.cuda.CUDAGraph | None:
+def capture_graph(device: torch.device) -> torch.cuda.CUDAGraph | None:
     """Get the capturing PyTorch graph that owns temporary allocations, or None in eager mode."""
     if device.type != "cuda" or not torch.cuda.current_stream(device).is_capturing():
         return None
@@ -173,18 +173,6 @@ def _on_current_stream(cached: tuple[torch.Tensor, torch.cuda.Event | None]) -> 
         if not stream.is_capturing():
             stream.wait_event(ready)
     return tensor
-
-
-def _tags_and_priorities(
-    token_tags: torch.Tensor, s: int, device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return the flat modality tags and the seeded priority of every position."""
-    if token_tags.numel() != s:
-        raise ValueError(f"token_tags must hold {s} tags, got {tuple(token_tags.shape)}")
-    tags = token_tags.to(device).reshape(-1)
-    capacity = max(_MIN_PRIORITIES, 1 << (s - 1).bit_length())
-    priority = _on_current_stream(_priorities(device, capacity))
-    return tags, priority[:s]
 
 
 def sample_rows(
@@ -214,7 +202,7 @@ def sample_rows(
       or the minimum sampling floor with no rank, independent of GPU architecture.
     """
     device = _indexed(device)
-    graph = _capture_graph(device) if s == 0 or tokens is not None else None
+    graph = capture_graph(device) if s == 0 or tokens is not None else None
     if device.type == "cpu":
         pair = (0, 0) if rank is None else _explicit_rank(rank, None)
         m = _sample_count(s, pair, rate, min_rows)
@@ -273,7 +261,7 @@ def _priorities(
 ) -> tuple[torch.Tensor, torch.cuda.Event | None]:
     """Return the int32 priorities below `capacity` and their CUDA ready event. Position i has the same distinct
     30-bit priority whatever the capacity, so a tagged sequence orders its visual rows the same in every process."""
-    not_under_capture(device, "priorities of the drawn tokens")
+    not_under_capture(device, "priorities of a tagged sequence")
     # Every step is a bijection of the 30-bit integers.
     mask = _NOT_DRAWN - 1
     x = (torch.arange(capacity, dtype=torch.int64, device=device) + 0x9E3779B9) & mask
@@ -340,7 +328,9 @@ def _ordered_rows(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pack all valid text/audio in sequence order, then valid visuals in priority order."""
     seq_len = tags.numel()
-    tags, priority = _tags_and_priorities(tags, seq_len, device)
+    tags = tags.to(device).reshape(-1)
+    capacity = max(_MIN_PRIORITIES, 1 << (seq_len - 1).bit_length())
+    priority = _on_current_stream(_priorities(device, capacity))[:seq_len]
     keys = torch.where(tags == 0, priority, _NOT_DRAWN).masked_fill(tags > 0, -1)[None]
     if tokens is not None:
         keys = torch.where(tokens.to(device), keys, _NOT_DRAWN)
@@ -469,7 +459,7 @@ def modality_grams(
         raise ValueError(f"tokens must be a bool tensor of shape {(batch, seq_len)}")
     if any(type(budget) is not int or budget < 0 for budget in (q_rows, k_rows)):
         raise ValueError("q_rows and k_rows must be nonnegative integer visual row budgets")
-    _capture_graph(q.device)
+    capture_graph(q.device)
     shape = (2, batch, heads, dim, dim)
     if not q.numel():
         return torch.zeros(shape, dtype=torch.float32, device=q.device)

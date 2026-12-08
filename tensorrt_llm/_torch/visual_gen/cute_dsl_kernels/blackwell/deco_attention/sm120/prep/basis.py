@@ -890,20 +890,12 @@ def _eig(
         # the row address a lane gives a transposed ldmatrix: row r8 of matrix jm
         st.jm = st.lane >> 3
         st.r8 = st.lane & 7
-        # the first part, then the further parts (rows beyond GRAM_PART_ROWS)
+        # Each part holds GRAM_PART_ROWS rows. A call without rounds closes one empty part.
         part_rounds = GRAM_PART_ROWS // 48
-        for rd in cutlass.range(cutlass.min(nrounds, part_rounds), unroll=1):
-            cute.arch.cp_async_wait_group(1)
-            cute.arch.sync_threads()  # publishes round rd: every thread has waited for its copies
-            buf = sb + (rd & 1) * 26112
-            gram_round(st, part, buf)
-            cute.arch.sync_threads()  # every warp is done with the buffer
-            refill(st, buf, rd)
-        close_part(part, acc)
-        for first in cutlass.range(part_rounds, nrounds, part_rounds, unroll=1):
+        for first in cutlass.range(0, cutlass.max(nrounds, 1), part_rounds, unroll=1):
             for rd in cutlass.range(first, cutlass.min(first + part_rounds, nrounds), unroll=1):
                 cute.arch.cp_async_wait_group(1)
-                cute.arch.sync_threads()  # publishes round rd
+                cute.arch.sync_threads()  # publishes round rd: every thread has waited for its copies
                 buf = sb + (rd & 1) * 26112
                 gram_round(st, part, buf)
                 cute.arch.sync_threads()  # every warp is done with the buffer

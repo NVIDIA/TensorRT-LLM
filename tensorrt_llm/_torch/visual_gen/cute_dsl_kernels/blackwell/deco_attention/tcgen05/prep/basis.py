@@ -33,7 +33,7 @@
 Per-call words of gmax (float32, cleared by the clear launch):
     0..2, 3..5  maxima of the three scale groups of Q' and of K' (head channels, Q-residual term, K-residual term)
     6           maximum of |V - mean| of the V scan
-    7           the units of the V scan that its CTAs have taken (a count)
+    7           the pieces of the V scan that its CTAs have taken (a count)
 """
 
 import functools
@@ -1256,9 +1256,9 @@ def _cluster_repair(st, span: Float32):
 
 
 @cute.jit
-def _orthonormalize(st, PASSES: cutlass.Constexpr = 1):
+def _orthonormalize(st):
     """Orthonormalize the vectors in eigenvalue order, all slots at once, after the barrier that publishes z:
-    z_j <- z_j - sum over the slots i above j of (z_i . z_j) z_i, then unit norm; PASSES times.
+    z_j <- z_j - sum over the slots i above j of (z_i . z_j) z_i, then unit norm.
 
     * The twisted vectors of close eigenvalues are not orthogonal to each other. A slot and the slots above it
       span what they spanned before, so the space of every leading run of directions is kept.
@@ -1274,66 +1274,65 @@ def _orthonormalize(st, PASSES: cutlass.Constexpr = 1):
     nslot = st.DIRECTIONS
     slot = st.tidx >> st.tpe_log2
     sub = st.tidx & (st.tpe - 1)
-    for _ in cutlass.range_constexpr(PASSES):
-        if st.tidx < 256:
-            offset_stop = nslot // 2 + Int32(slot < nslot // 2)
-            for o in cutlass.range(1 + sub, offset_stop, st.tpe):
-                other = (slot + o) & (nslot - 1)
-                d0 = Float32(0.0)
-                d1 = Float32(0.0)
-                for ii in cutlass.range(0, 128, 2, unroll=4):
-                    pair = cute.arch.fma_packed_f32x2(
-                        (sZ[ii, slot], sZ[ii + 1, slot]),
-                        (sZ[ii, other], sZ[ii + 1, other]),
-                        (d0, d1),
-                    )
-                    d0 = pair[0]
-                    d1 = pair[1]
-                at = cutlass.min(slot, other) * 128 + cutlass.max(slot, other)
-                cute.arch.store(sptr(Float32, st.dmb + at * 4), d0 + d1)
-            if sub == 0:
-                for back in cutlass.range_constexpr(4):
-                    own = slot * 128 + cutlass.max(slot - back, Int32(0))
-                    cute.arch.store(sptr(Float32, st.dmb + own * 4), Float32(0.0))
-        cute.arch.sync_threads()
-        if st.tidx < 128:
-            zrow = st.zbb + st.tidx * (_ZS * 4)
-            for j in cutlass.range(0, nslot - 1):
-                crow = st.dmb + j * 512
-                z0 = Float32(sZ[st.tidx, j])
-                z1 = Float32(0.0)
-                z2 = Float32(0.0)
-                z3 = Float32(0.0)
-                for g in cutlass.range((j + 1) >> 2, nslot >> 2):
-                    c4 = load_vector(sptr(Uint32, crow + g * 16, 16), 4)
-                    ya = load_vector(sptr(Uint32, zrow + g * 16, 8), 2)
-                    yb = load_vector(sptr(Uint32, zrow + g * 16 + 8, 8), 2)
-                    pa = cute.arch.fma_packed_f32x2(
-                        (-u2f(c4[0]), -u2f(c4[1])), (u2f(ya[0]), u2f(ya[1])), (z0, z1)
-                    )
-                    pb = cute.arch.fma_packed_f32x2(
-                        (-u2f(c4[2]), -u2f(c4[3])), (u2f(yb[0]), u2f(yb[1])), (z2, z3)
-                    )
-                    z0 = pa[0]
-                    z1 = pa[1]
-                    z2 = pb[0]
-                    z3 = pb[1]
-                sZ[st.tidx, j] = (z0 + z1) + (z2 + z3)
-        cute.arch.sync_threads()
-        if st.tidx < nslot:
-            n0 = Float32(0.0)
-            n1 = Float32(0.0)
+    if st.tidx < 256:
+        offset_stop = nslot // 2 + Int32(slot < nslot // 2)
+        for o in cutlass.range(1 + sub, offset_stop, st.tpe):
+            other = (slot + o) & (nslot - 1)
+            d0 = Float32(0.0)
+            d1 = Float32(0.0)
             for ii in cutlass.range(0, 128, 2, unroll=4):
-                n0 = cute.fma(sZ[ii, st.tidx], sZ[ii, st.tidx], n0)
-                n1 = cute.fma(sZ[ii + 1, st.tidx], sZ[ii + 1, st.tidx], n1)
-            sNorm2[0, st.tidx] = Float32(1.0) / cute.math.sqrt(
-                cute.arch.fmax(n0 + n1, Float32(1e-30)), rounding=RN
-            )
-        cute.arch.sync_threads()
-        if st.tidx < 128:
-            for j in cutlass.range(0, nslot, unroll=4):
-                sZ[st.tidx, j] = sZ[st.tidx, j] * sNorm2[0, j]
-        cute.arch.sync_threads()
+                pair = cute.arch.fma_packed_f32x2(
+                    (sZ[ii, slot], sZ[ii + 1, slot]),
+                    (sZ[ii, other], sZ[ii + 1, other]),
+                    (d0, d1),
+                )
+                d0 = pair[0]
+                d1 = pair[1]
+            at = cutlass.min(slot, other) * 128 + cutlass.max(slot, other)
+            cute.arch.store(sptr(Float32, st.dmb + at * 4), d0 + d1)
+        if sub == 0:
+            for back in cutlass.range_constexpr(4):
+                own = slot * 128 + cutlass.max(slot - back, Int32(0))
+                cute.arch.store(sptr(Float32, st.dmb + own * 4), Float32(0.0))
+    cute.arch.sync_threads()
+    if st.tidx < 128:
+        zrow = st.zbb + st.tidx * (_ZS * 4)
+        for j in cutlass.range(0, nslot - 1):
+            crow = st.dmb + j * 512
+            z0 = Float32(sZ[st.tidx, j])
+            z1 = Float32(0.0)
+            z2 = Float32(0.0)
+            z3 = Float32(0.0)
+            for g in cutlass.range((j + 1) >> 2, nslot >> 2):
+                c4 = load_vector(sptr(Uint32, crow + g * 16, 16), 4)
+                ya = load_vector(sptr(Uint32, zrow + g * 16, 8), 2)
+                yb = load_vector(sptr(Uint32, zrow + g * 16 + 8, 8), 2)
+                pa = cute.arch.fma_packed_f32x2(
+                    (-u2f(c4[0]), -u2f(c4[1])), (u2f(ya[0]), u2f(ya[1])), (z0, z1)
+                )
+                pb = cute.arch.fma_packed_f32x2(
+                    (-u2f(c4[2]), -u2f(c4[3])), (u2f(yb[0]), u2f(yb[1])), (z2, z3)
+                )
+                z0 = pa[0]
+                z1 = pa[1]
+                z2 = pb[0]
+                z3 = pb[1]
+            sZ[st.tidx, j] = (z0 + z1) + (z2 + z3)
+    cute.arch.sync_threads()
+    if st.tidx < nslot:
+        n0 = Float32(0.0)
+        n1 = Float32(0.0)
+        for ii in cutlass.range(0, 128, 2, unroll=4):
+            n0 = cute.fma(sZ[ii, st.tidx], sZ[ii, st.tidx], n0)
+            n1 = cute.fma(sZ[ii + 1, st.tidx], sZ[ii + 1, st.tidx], n1)
+        sNorm2[0, st.tidx] = Float32(1.0) / cute.math.sqrt(
+            cute.arch.fmax(n0 + n1, Float32(1e-30)), rounding=RN
+        )
+    cute.arch.sync_threads()
+    if st.tidx < 128:
+        for j in cutlass.range(0, nslot, unroll=4):
+            sZ[st.tidx, j] = sZ[st.tidx, j] * sNorm2[0, j]
+    cute.arch.sync_threads()
 
 
 # ---------------------------------------------------------------- eigensolver: back-transform and U

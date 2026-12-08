@@ -26,12 +26,13 @@ from .api import (
     token_rows,
     workspace_size,
 )
-from .inputs import modality_grams, sample_count, sample_rows
+from .inputs import capture_graph, modality_grams, sample_count, sample_rows
 from .target import default_rank
 
 __all__ = [
     "TENSOR_ALIGNMENT",
     "attention",
+    "capture_graph",
     "default_rank",
     "max_comp_channels",
     "min_seq_len",
