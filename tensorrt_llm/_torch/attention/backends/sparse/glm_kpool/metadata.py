@@ -35,6 +35,7 @@ class Glm5NextMamba2Metadata(KimiK3MambaMetadata):
         self._glm_block_tables_cpu: torch.Tensor | None = None
         self.glm_cached_lens_host: list[int] = []
         self.glm_ctx_cu_seqlens: list[int] = [0]
+        self._glm_staged_num_blocks = None
 
     def _glm_ensure_tables(self, width: int) -> None:
         width = max(1, int(width))
@@ -116,15 +117,22 @@ class Glm5NextMamba2Metadata(KimiK3MambaMetadata):
         staged = self._glm_staged_num_blocks
         manager = attn_metadata.kv_cache_manager
         request_ids = attn_metadata.request_ids
-        if not staged or manager is None or request_ids is None:
+        if not staged or self.glm_block_tables is None or manager is None or request_ids is None:
             return
+        kv_params = getattr(attn_metadata, "kv_cache_params", None)
+        if kv_params is not None and kv_params.num_cached_tokens_per_seq is not None:
+            cached_src = kv_params.num_cached_tokens_per_seq
+            if isinstance(cached_src, torch.Tensor):
+                self.glm_cached_lens_host = [int(x) for x in cached_src[: len(staged)]]
+            else:
+                self.glm_cached_lens_host = [int(cached_src[i]) for i in range(len(staged))]
         batch_request_ids = list(request_ids)[: len(staged)]
         num_blocks = self._glm_num_blocks(manager, batch_request_ids)
-        grown = [row for row, blocks in enumerate(num_blocks) if blocks != staged[row]]
-        if not grown:
+        changed = [row for row, blocks in enumerate(num_blocks) if blocks != staged[row]]
+        if not changed:
             return
-        pages = manager.get_batch_slot_tables([batch_request_ids[row] for row in grown])
-        for row, page_ids in zip(grown, pages):
+        pages = manager.get_batch_slot_tables([batch_request_ids[row] for row in changed])
+        for row, page_ids in zip(changed, pages):
             if page_ids:
                 # A fresh pinned source: a later prepare cannot overwrite an
                 # in-flight transfer, and the decode loop does not wait for it.
@@ -132,4 +140,6 @@ class Glm5NextMamba2Metadata(KimiK3MambaMetadata):
                     page_ids, dtype=torch.long, device="cpu", pin_memory=prefer_pinned()
                 )
                 self.glm_block_tables[row, : len(page_ids)].copy_(host_row, non_blocking=True)
+            if len(page_ids) < staged[row]:
+                self.glm_block_tables[row, len(page_ids) : staged[row]].zero_()
             staged[row] = num_blocks[row]

@@ -483,15 +483,24 @@ def test_steady_gen_step_restages_slot_rows_of_requests_that_start_a_block():
         # Request 9 starts its second block in a steady decode step.
         slots[9].append(31)
         manager.kv_cache_map[9].num_blocks = 2
+        metadata.kv_cache_params = SimpleNamespace(num_cached_tokens_per_seq=[42, 33])
         prepared.prepare_steady_gen_step(metadata)
         manager.get_batch_slot_tables.assert_called_once_with([9])
         assert prepared.glm_block_tables[:2, :3].tolist() == [[20, 21, 0], [30, 31, 0]]
+        assert prepared.glm_cached_lens_host == [42, 33]
 
         # The row is current again: the next step leaves it alone.
         manager.get_batch_slot_tables.reset_mock()
         prepared.prepare_steady_gen_step(metadata)
         manager.get_batch_slot_tables.assert_not_called()
-        assert base_step.call_count == 3
+
+        # Shrinking a row zeroes trailing slots so stale IDs cannot linger.
+        slots[9].pop()
+        manager.kv_cache_map[9].num_blocks = 1
+        prepared.prepare_steady_gen_step(metadata)
+        manager.get_batch_slot_tables.assert_called_once_with([9])
+        assert prepared.glm_block_tables[:2, :3].tolist() == [[20, 21, 0], [30, 0, 0]]
+        assert base_step.call_count == 4
 
 
 def test_steady_gen_step_is_a_no_op_before_the_tables_are_staged():
