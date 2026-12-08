@@ -19,6 +19,7 @@ and the routing cluster only builds the masks, picks and tables from them.
 
 from __future__ import annotations
 
+import os
 from typing import Optional, Union
 
 import cutlass
@@ -99,10 +100,14 @@ ROUTE_THREADS = 1024
 # uses 3 quantization clusters, so the grid stays at 64 CTAs. 513..1024 tokens: TPC <= 64, two tokens per warp
 # (the full-sort routing path) and two-word per-expert token masks. 1025..2048 tokens (`WIDE_MAX_ROWS`): TPC <= 128,
 # three or four tokens per warp (only on the one-token fast path, ``fast2``, or over routed rows, ``ids_in``) and three
-# or four mask words per expert.
+# or four mask words per expert. Over routed rows only (``ids_in``), 2049..4096 tokens (`IDS_MAX_ROWS`): TPC <= 256,
+# five to eight tokens per warp and five to eight mask words per expert (the routing warps only store a row's slots
+# and set its mask bits, so a warp takes more tokens with the same statements).
 ROUTE_CLUSTER_WIDE = 16
 #: The most rows a launch takes (clusters of 16, four tokens a warp, four mask words an expert).
 WIDE_MAX_ROWS = 2048
+#: The most routed rows (``ids_in``) a launch takes (clusters of 16, eight tokens a warp, eight mask words an expert).
+IDS_MAX_ROWS = 4096
 
 
 @dsl_user_op
@@ -180,6 +185,21 @@ def _ld_u16(addr: Int64, *, loc=None, ip=None) -> Int32:
             T.i32(),
             [_i64(addr, loc, ip)],
             "{\n\t.reg .u16 h;\n\tld.global.u16 h, [$1];\n\tcvt.u32.u16 $0, h;\n\t}",
+            "=r,l,~{memory}",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_b32(addr: Int64, *, loc=None, ip=None) -> Int32:
+    """The 32-bit word at ``addr`` (after the dependency wait: its producer is an earlier grid)."""
+    return Int32(
+        _asm(
+            T.i32(),
+            [_i64(addr, loc, ip)],
+            "ld.global.b32 $0, [$1];",
             "=r,l,~{memory}",
             loc=loc,
             ip=ip,
@@ -353,6 +373,7 @@ def _shape_error(
     lean: bool = False,
     route_only: bool = False,
     ids_in: bool = False,
+    ids32: bool = False,
     fast2: Union[bool, int] = False,
 ) -> Optional[str]:
     """Why :class:`MoeRouteFrontKernel` does not take these arguments, or None."""
@@ -360,8 +381,19 @@ def _shape_error(
         return f"threads={threads} must be a multiple of 32 in [256, 1024]"
     if cluster not in (ROUTE_CLUSTER, ROUTE_CLUSTER_WIDE):
         return f"cluster={cluster} must be {ROUTE_CLUSTER} or {ROUTE_CLUSTER_WIDE}"
-    # token-mask words per expert: up to 4 / 1
-    max_tpc = 128 if cluster == ROUTE_CLUSTER_WIDE else 32
+    # token-mask words per expert: up to 4 / 1 (routed rows: up to 8 with clusters of 16)
+    max_tpc = (256 if ids_in else 128) if cluster == ROUTE_CLUSTER_WIDE else 32
+    # DEP16 at 96 requests: 12 pre-routed tokens per warp, 384 mask words per CTA.
+    extended = (
+        num_rows == 6144
+        and num_local == 32
+        and ids_in
+        and cluster == ROUTE_CLUSTER_WIDE
+        and threads == ROUTE_THREADS
+        and os.environ.get("TRTLLM_QWEN4_EXP_DEP16_ROUTE_6144") == "1"
+    )
+    if extended:
+        max_tpc = 384
     if not 1 <= num_rows <= cluster * max_tpc:
         return f"num_rows={num_rows} must be in [1, {cluster * max_tpc}] with clusters of {cluster}"
     if top_k != 10:
@@ -381,14 +413,16 @@ def _shape_error(
     if num_local * mw > threads:
         return "one thread per token-mask word: num_local * ceil(TPC / 32) <= threads"
     tpw = -(-tpc // (threads // 32))
-    if tpw > 4:
-        return "at most four tokens per warp"
+    if tpw > (8 if ids_in else 4) and not extended:
+        return "at most four tokens per warp (eight over routed rows, ids_in)"
     if tpw > 2 and not (ids_in or int(fast2)):
         return "three or four tokens a warp only on the one-token fast path (fast2) or over routed rows (ids_in)"
     if lean and (cluster != ROUTE_CLUSTER or mw != 1 or tpw != 1):
         return "the lean table build takes clusters of 8 with one token per warp (<= 256 rows)"
     if ids_in and not route_only:
         return "routed rows (ids_in) take the routing-only launch"
+    if ids32 and not ids_in:
+        return "ids32 is a form of the routed-rows input (ids_in)"
     if int(fast2) not in (0, 1, 2):
         return f"fast2={fast2!r} must be 0 / False, 1 / True or 2"
     if ids_in and lean:
@@ -439,7 +473,13 @@ class MoeRouteFrontKernel:
     ``ids_in`` (with ``route_only``, not ``lean``): ``logits_ptr`` holds each token's routing, not its logits: a row
     of ``IDS_ROW_SLOTS`` 16-bit slots (experts, then their BF16 weight bits) that :func:`route_one_token` formed
     from the token's logits. Each routing warp stores them out and runs the same mask / pick statements, so the
-    experts, weights and tables are the bits the routing warps write from those logits."""
+    experts, weights and tables are the bits the routing warps write from those logits.
+
+    ``ids32`` (with ``ids_in``): the same routing read from two tensors instead of one row of slots, as an
+    all-to-all dispatch receives it: ``logits_ptr`` the experts ``[M, top_k]`` int32 and ``x_ptr`` their weights
+    ``[M, top_k]`` BF16. The mask / pick statements take the expert's low 16 bits, the value the 16-bit slot of
+    ``ids_in`` carries (an empty slot's -1 is 65535 there too, outside every window); the experts are stored out
+    as they came (-1 stays -1), the weights' bits as they came."""
 
     @staticmethod
     def supports(**kw: Union[int, bool]) -> bool:
@@ -468,6 +508,7 @@ class MoeRouteFrontKernel:
         ids_in: bool = False,
         early: bool = False,
         lean_wait: bool = False,
+        ids32: bool = False,
     ) -> None:
         err = _shape_error(
             num_rows=num_rows,
@@ -483,6 +524,7 @@ class MoeRouteFrontKernel:
             lean=lean,
             route_only=route_only,
             ids_in=ids_in,
+            ids32=ids32,
             fast2=fast2,
         )
         if err is not None:
@@ -513,6 +555,7 @@ class MoeRouteFrontKernel:
         self.quant_clusters = quant_clusters
         self.route_only = route_only
         self.ids_in = ids_in
+        self.ids32 = ids32
         self.ctas = cluster if route_only else cluster * (1 + quant_clusters)
         self.q_ctas = cluster * quant_clusters
         self.blocks = num_rows * (k_extent // 16)
@@ -536,6 +579,16 @@ class MoeRouteFrontKernel:
         self.o_wsum = (mw + 4) * nl
         self.o_pick = (mw + 4) * nl + 32
         self.smem_words = self.o_pick + self.tpc * top_k + 16
+        self.word_prefix = (
+            ids32
+            and route_only
+            and num_rows == 6144
+            and num_local == 32
+            and os.environ.get("TRTLLM_QWEN4_EXP_DEP16_ROUTE_PREFIX") == "1"
+        )
+        self.o_word_prefix = self.smem_words
+        if self.word_prefix:
+            self.smem_words += mw * nl
         self.lean = lean
         if lean:
             # receive buffer: cluster x num_local count words (16-byte aligned), then the mbarrier (8-byte aligned)
@@ -629,7 +682,7 @@ class MoeRouteFrontKernel:
             base = _smem_addr(buf.iterator)
             if bidx < self.cluster:
                 self._route_cta(
-                    logits_ptr, ids_ptr, wts_ptr, tab_ptr, local_start, base, bidx, tidx
+                    logits_ptr, ids_ptr, wts_ptr, tab_ptr, local_start, base, bidx, tidx, x_ptr
                 )
             else:
                 self._quant_cta(x_ptr, gs_ptr, xq_ptr, xsf_ptr, bidx - self.cluster, tidx)
@@ -674,6 +727,7 @@ class MoeRouteFrontKernel:
         base: Int32,
         c,
         tidx,
+        wsrc_ptr: Int64,
     ) -> None:
         num_local: cutlass.Constexpr = self.num_local
         top_k: cutlass.Constexpr = self.top_k
@@ -707,17 +761,24 @@ class MoeRouteFrontKernel:
             for rr in cutlass.range_constexpr(self.tpw):
                 ids_tok = warp + Int32(self.warps * rr)
                 if lane < self.top_k and ids_tok < n_tok:
-                    row = logits_ptr + Int64(t_first + ids_tok) * Int64(IDS_ROW_BYTES)
-                    sel_buf[rr] = _ld_u16(row + Int64(lane) * Int64(2))
-                    wt_buf[rr] = _ld_u16(row + (Int64(self.top_k) + Int64(lane)) * Int64(2))
+                    if const_expr(self.ids32):
+                        o = Int64(t_first + ids_tok) * Int64(self.top_k) + Int64(lane)
+                        sel_buf[rr] = _ld_b32(logits_ptr + o * Int64(4))
+                        wt_buf[rr] = _ld_u16(wsrc_ptr + o * Int64(2))
+                    else:
+                        row = logits_ptr + Int64(t_first + ids_tok) * Int64(IDS_ROW_BYTES)
+                        sel_buf[rr] = _ld_u16(row + Int64(lane) * Int64(2))
+                        wt_buf[rr] = _ld_u16(row + (Int64(self.top_k) + Int64(lane)) * Int64(2))
             for rr in cutlass.range_constexpr(self.tpw):
                 ids_tok = warp + Int32(self.warps * rr)
                 if lane < self.top_k and ids_tok < n_tok:
-                    my_sel = sel_buf[rr]
+                    raw = sel_buf[rr]
                     my_w = wt_buf[rr]
                     o = Int64(t_first + ids_tok) * Int64(self.top_k) + Int64(lane)
-                    _st_b32(ids_ptr + o * Int64(4), my_sel)
+                    _st_b32(ids_ptr + o * Int64(4), raw)
                     _st_b16(wts_ptr + o * Int64(2), my_w)
+                    # For ids32, mask to the 16-bit slot value (-1 -> 65535, outside every window).
+                    my_sel = (raw & Int32(65535)) if const_expr(self.ids32) else raw
                     lid = my_sel - local_start
                     pick = _sel_lt(lid, Int32(num_local), lid, Int32(-1))
                     if pick >= Int32(0):
@@ -805,7 +866,11 @@ class MoeRouteFrontKernel:
                 # three or four mask words an expert (past 1024 rows)
                 wcnt = Int32(0)
                 for wi in cutlass.range_constexpr(mw):
-                    wcnt = wcnt + _popc(_ld_shared(smask + (tidx * Int32(mw) + Int32(wi)) * 4))
+                    word = tidx * Int32(mw) + Int32(wi)
+                    if const_expr(self.word_prefix):
+                        # Exclusive count before this mask word, shared by every pick of the expert.
+                        _st_shared(base + (Int32(self.o_word_prefix) + word) * 4, wcnt)
+                    wcnt = wcnt + _popc(_ld_shared(smask + word * 4))
                 _st_shared(scnt + tidx * 4, wcnt)
         # The 8 CTAs' counts through distributed shared memory.
         _cluster_arrive_release()
@@ -875,6 +940,15 @@ class MoeRouteFrontKernel:
                     if const_expr(mw == 1):
                         rank = _ld_shared(spre + pick * 4) + _popc(
                             _ld_shared(smask + pick * 4) & _below(tl)
+                        )
+                    elif const_expr(self.word_prefix):
+                        word = pick * Int32(mw) + tl // Int32(32)
+                        prior = _ld_shared(base + (Int32(self.o_word_prefix) + word) * 4)
+                        mask = _ld_shared(smask + word * 4)
+                        rank = (
+                            _ld_shared(spre + pick * 4)
+                            + prior
+                            + _popc(mask & _below(tl % Int32(32)))
                         )
                     elif const_expr(mw > 2):
                         # tokens before tl over three or four words: every word below tl // 32 whole,
@@ -1105,6 +1179,7 @@ class MoeRouteFrontKernel:
     def _route_warp_ids(
         self,
         idw_ptr: Int64,
+        wsrc_ptr: Int64,
         ids_ptr: Int64,
         wts_ptr: Int64,
         local_start: Int32,
@@ -1115,15 +1190,23 @@ class MoeRouteFrontKernel:
         lane,
     ) -> None:
         """``ids_in``: token ``t_first + tl``'s experts and weight bits from its row of slots
-        (``IDS_ROW_SLOTS``), stored out, then the routing warps' mask / pick statements."""
+        (``IDS_ROW_SLOTS``; ``ids32``: from the int32 experts at ``idw_ptr`` and the BF16 weights at
+        ``wsrc_ptr``), stored out, then the routing warps' mask / pick statements."""
         top_k: cutlass.Constexpr = self.top_k
         num_local: cutlass.Constexpr = self.num_local
         if lane < top_k:
-            row = idw_ptr + Int64(t_first + tl) * Int64(IDS_ROW_BYTES)
-            my_sel = _ld_u16(row + Int64(lane) * Int64(2))
-            my_w = _ld_u16(row + (Int64(top_k) + Int64(lane)) * Int64(2))
             o = Int64(t_first + tl) * Int64(top_k) + Int64(lane)
-            _st_b32(ids_ptr + o * Int64(4), my_sel)
+            if const_expr(self.ids32):
+                raw = _ld_b32(idw_ptr + o * Int64(4))
+                # the 16-bit slot's value: -1 -> 65535, outside every window as in `ids_in`
+                my_sel = raw & Int32(65535)
+                my_w = _ld_u16(wsrc_ptr + o * Int64(2))
+                _st_b32(ids_ptr + o * Int64(4), raw)
+            else:
+                row = idw_ptr + Int64(t_first + tl) * Int64(IDS_ROW_BYTES)
+                my_sel = _ld_u16(row + Int64(lane) * Int64(2))
+                my_w = _ld_u16(row + (Int64(top_k) + Int64(lane)) * Int64(2))
+                _st_b32(ids_ptr + o * Int64(4), my_sel)
             _st_b16(wts_ptr + o * Int64(2), my_w)
             lid = my_sel - local_start
             pick = _sel_lt(lid, Int32(num_local), lid, Int32(-1))

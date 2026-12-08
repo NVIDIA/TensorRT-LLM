@@ -521,3 +521,107 @@ def test_lean_wait_releases_after_the_wait(tmp_path, rows, local, tile, route_on
         assert first_rel > first_wait
     else:
         assert first_rel < first_wait
+
+
+@_GPU
+@pytest.mark.parametrize(
+    "rows, local_offset, num_local, tile",
+    [
+        (16, 128, 128, 8),
+        (64, 0, 64, 16),
+    ],
+    ids=["small_16_w128", "small_64_w64"],
+)
+def test_small_logits_bucket_compiles_and_matches_reference(rows, local_offset, num_local, tile):
+    """A small ordinary logits bucket through the real wrapper compiles and matches the reference
+    codes, scales, experts, weights, and pre-routed tables."""
+    device = torch.device("cuda")
+    spec = dict(
+        rows=rows,
+        hidden=2560,
+        local_offset=local_offset,
+        num_local=num_local,
+        tile=tile,
+    )
+    logits, x, global_scale, tables = _operands(spec, 8100 + rows, device)
+    assert op.compile_front(rows, spec["hidden"], x.stride(0), num_local, tile)
+    got = op.moe_route_front(logits, x, global_scale, tables, tile, local_offset, num_local)
+    torch.cuda.synchronize()
+    _assert_matches(spec, logits, x, global_scale, tables, got)
+
+
+@_GPU
+@pytest.mark.parametrize(
+    "rows, local_offset, num_local, tile",
+    [
+        (64, 64, 64, 16),
+        (512, 32, 32, 32),
+    ],
+    ids=["ids32_small_64", "ids32_wide_512"],
+)
+def test_ids32_routing_only_matches_reference(rows, local_offset, num_local, tile):
+    """The int32 pre-routed fallback (`ids32=True`) compiles through the real wrapper, preserves
+    the int32 experts (including `-1` empty slots) and separate BF16 `wts_in` weights bitwise, and
+    builds routing tables matching the reference contract."""
+    device = torch.device("cuda")
+    hidden = 2560
+    gen = torch.Generator(device=device).manual_seed(8200 + rows)
+    # Build distinct experts per row with a mix of in-window, out-of-window, and -1 empty slots.
+    perm = torch.argsort(torch.rand((rows, op.NUM_EXPERTS), generator=gen, device=device), dim=1)
+    ids_in = perm[:, : op.TOP_K].to(torch.int32).contiguous()
+    ids_in[::3, -2:] = -1
+    wts_in = (torch.randn((rows, op.TOP_K), generator=gen, device=device) * 0.5).to(torch.bfloat16)
+    n = sum(op.table_sizes(rows, op.TOP_K, num_local, tile))
+    tables = torch.full((n,), -7, dtype=torch.int32, device=device)
+
+    assert not op.compile_front(
+        rows, hidden, hidden, num_local, tile, False, True, False, False, True
+    )
+    assert op.compile_front(rows, hidden, hidden, num_local, tile, False, True, True, False, True)
+    got_ids, got_wts = op.route_front_only(
+        ids_in,
+        tables,
+        tile,
+        local_offset,
+        num_local,
+        hidden,
+        ids_in=True,
+        ids32=True,
+        wts_in=wts_in,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(got_ids, ids_in)
+    assert torch.equal(got_wts.view(torch.int16), wts_in.view(torch.int16))
+    views = op.table_views(tables, rows, op.TOP_K, num_local, tile)
+    why = op.check_tables(views, got_ids, local_offset, num_local, tile)
+    assert not why, why
+
+    # On non-empty slots at rows > LEAN_MAX_ROWS, ids32 must match packed ids_in tables bitwise.
+    if rows > op.LEAN_MAX_ROWS:
+        ids_nonempty = torch.where(ids_in >= 0, ids_in, torch.full_like(ids_in, op.NUM_EXPERTS - 1))
+        t_ids32 = torch.full((n,), -7, dtype=torch.int32, device=device)
+        t_ids16 = torch.full((n,), -7, dtype=torch.int32, device=device)
+        assert op.compile_front(rows, hidden, hidden, num_local, tile, False, True, True)
+        g32, w32 = op.route_front_only(
+            ids_nonempty,
+            t_ids32,
+            tile,
+            local_offset,
+            num_local,
+            hidden,
+            ids_in=True,
+            ids32=True,
+            wts_in=wts_in,
+        )
+        g16, w16 = op.route_front_only(
+            op.routed_rows(ids_nonempty, wts_in),
+            t_ids16,
+            tile,
+            local_offset,
+            num_local,
+            hidden,
+            ids_in=True,
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(g32, g16) and torch.equal(w32.view(torch.int16), w16.view(torch.int16))
+        assert torch.equal(t_ids32, t_ids16)

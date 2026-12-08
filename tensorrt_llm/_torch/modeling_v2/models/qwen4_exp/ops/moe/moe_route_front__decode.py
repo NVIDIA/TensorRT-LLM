@@ -208,7 +208,7 @@ def compile_front(
         or (ids_in and not route_only)
         or (ids32 and not ids_in)
         or not MoeRouteFrontKernel.supports(
-            route_only=route_only, ids_in=ids_in, fast2=int(key[6]), **config
+            route_only=route_only, ids_in=ids_in, ids32=ids32, fast2=int(key[6]), **config
         )
     ):
         _COMPILED[key] = None
