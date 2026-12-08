@@ -156,6 +156,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             "token_back_ready_granularity": OptionalRequirement(str),
             "reduce_topk_in_kernel": bool,
             "skip_topk_reduce": OptionalRequirement(bool),
+            "skip_topk_reduce_clear_invalid": OptionalRequirement(bool),
             "helper_expert_count": OptionalRequirement(int),
             "ready_generation_from_device": OptionalRequirement(bool),
             # > 0: the router maps this many experts' staged ids to slots and counts them (adaptive load balancer;
@@ -266,6 +267,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         # ring, which applies the router's limits with the settings the router gets.
         self.comm_stage_depths = tuple(impl_desc.get("comm_stage_depths", (1, 1)))
         self.skip_topk_reduce = impl_desc.get("skip_topk_reduce", False)
+        self.skip_topk_reduce_clear_invalid = impl_desc.get("skip_topk_reduce_clear_invalid", True)
         self.helper_expert_count = impl_desc.get("helper_expert_count", 0)
         self.ready_generation_from_device = impl_desc.get("ready_generation_from_device", False)
         if type(self.ready_generation_from_device) is not bool:
@@ -1182,7 +1184,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             f"combine{self.combine_format.name}_clamp{self.gate_up_clamp}_"
             # The SiTU betas are codegen-time constants, so they must key the compiled kernel.
             f"situ{self.situ_beta}x{self.situ_linear_beta}_"
-            f"swiglu{self.swiglu_alpha}x{self.swiglu_beta}_skipreduce{self.skip_topk_reduce}_"
+            f"swiglu{self.swiglu_alpha}x{self.swiglu_beta}_skipreduce{self.skip_topk_reduce}"
+            f"{'_noclear' if self.skip_topk_reduce and not self.skip_topk_reduce_clear_invalid else ''}_"
             f"persistent{self.topk_reduce_persistent}_"
             f"{'apply_topk_fc1' if self.apply_topk_at_fc1 else 'apply_topk_fc2'}_"
             f"{'inkernel_redg' if self.reduce_topk_in_kernel else 'separate_reduce'}"
@@ -1648,8 +1651,12 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         self._device_workspace.assign_device_members(
             local_workspace, shared_workspace, tmp_buffer, read_epoch=False
         )
-        # Only external partial-output consumers need invalid rows cleared.
-        if cutlass.const_expr(not self.reduce_topk_in_kernel and self.skip_topk_reduce):
+        # Only external partial-output consumers that do not mask routes need invalid rows cleared.
+        if cutlass.const_expr(
+            not self.reduce_topk_in_kernel
+            and self.skip_topk_reduce
+            and self.skip_topk_reduce_clear_invalid
+        ):
             self._route_reset(
                 topk_indices,
                 self.token_comm.pre_reduced_activation_tensor(self._device_workspace),
