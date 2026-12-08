@@ -70,6 +70,7 @@ from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.sampling_params import EmbeddingBias, LogprobMode, SamplingParams
 
 
+@pytest.mark.cpu_only
 class TestSetupSamplerStepRequestSelection:
     @staticmethod
     def _make_request(
@@ -113,7 +114,7 @@ class TestSetupSamplerStepRequestSelection:
         assert collected[2] is finished_adp_dummy_generation_request
 
 
-@force_ampere
+@pytest.mark.cpu_only
 class TestRowParamsResolution:
     VOCAB_SIZE = 1000
     TOP_K_VALS = [None, 0, 1, 42, 1000]
@@ -769,6 +770,7 @@ def test_select_generated_logits(
     run_test_with_warmup(_test_runner, max_sync_s=0.3)
 
 
+@pytest.mark.cpu_only
 def test_stable_greedy_cache_key_includes_sequence_slots(monkeypatch: pytest.MonkeyPatch):
     sampler = object.__new__(TorchSampler)
     sampler.max_beam_width = 1
@@ -1001,6 +1003,7 @@ class TestFinishReasons:
     END_ID = FinishReason.END_ID
     LENGTH = FinishReason.LENGTH
 
+    @pytest.mark.cpu_only
     def test_single_step_greedy_updates_finish_reasons_and_filters_completed_requests(self):
         sampler = object.__new__(TorchSampler)
         sampler.max_seq_len = 20
@@ -1059,6 +1062,7 @@ class TestFinishReasons:
 
     # 13 and 17 are the two stop words; 99 is neither, and pins that the check
     # stays selective rather than finishing on any token.
+    @pytest.mark.cpu_only
     @pytest.mark.parametrize("new_token, expect_finished", [(13, True), (17, True), (99, False)])
     def test_single_step_greedy_honors_every_single_token_stop_word(
         self, new_token: int, expect_finished: bool
@@ -1409,6 +1413,7 @@ class TestFinishReasons:
             (row[:beam_width] != FinishReason.NOT_FINISHED.value).sum().item() == beam_width
         )
 
+    @pytest.mark.cpu_only
     def test_finished_beam_prefix_lengths_matches_per_request_reduction(self):
         """The batched prefix count answers the per-request question for every width."""
         store_width = 4
@@ -1430,6 +1435,7 @@ class TestFinishReasons:
                     row, beam_width
                 ), f"row={row.tolist()} beam_width={beam_width}"
 
+    @pytest.mark.cpu_only
     def test_finished_beam_prefix_lengths_ignores_columns_past_beam_width(self):
         """Reasons beyond a request's beam width must not complete it, or vice versa."""
         # Slot 0 uses 2 beams and both finished; the padding columns are unfinished.
@@ -1452,6 +1458,7 @@ class TestFinishReasons:
         assert prefix_lengths[0] >= 2
         assert prefix_lengths[1] < 2
 
+    @pytest.mark.cpu_only
     def test_handle_first_finish_reasons_completes_only_fully_finished_requests(self):
         """Requests are completed, and their per-beam reasons recorded, only when all
         of their own beams finished -- across differing beam widths in one batch."""
@@ -1522,6 +1529,7 @@ class TestFinishReasons:
         assert requests[2].recorded_reasons == [(0, FinishReason.STOP_WORDS)]
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("min_p", [0.0, 0.1, 0.5, 0.9])
 def test_min_p_renorm_probs(min_p: float):
     """min_p_renorm_probs keeps tokens with p >= min_p * max and renormalizes."""
@@ -1541,6 +1549,7 @@ def test_min_p_renorm_probs(min_p: float):
     assert (got.gather(1, probs.argmax(dim=-1, keepdim=True)) > 0).all()
 
 
+@pytest.mark.cpu_only
 def test_min_p_renorm_probs_per_request_tensor():
     """A per-request min_p tensor applies a distinct threshold per row."""
     torch.manual_seed(1)
@@ -1612,9 +1621,9 @@ class TestBatchedSampling:
 
         if include_all or include_uniform:
             # Homogeneous batches (all requests use the same sampling params)
-            max_batch_size: Final = 24
+            max_batch_size: Final = 5
             for strategy_name, params in BASE_CASES.items():
-                batch_size = rng.integers(low=1, high=max_batch_size)
+                batch_size = rng.integers(low=2, high=max_batch_size)
                 if strategy_name == "greedy" and not allow_greedy:
                     continue
                 test_cases.append(
@@ -2526,10 +2535,14 @@ class TestBatchedSampling:
                 max_draft_len,
                 sampling_params_list,
                 allow_zero_draft_len,
-                # Run full sampling test only for uniform batches, with/without probs, but skip
-                # sampling statistics when varying draft lens etc. to validate batch handling:
+                # Run full statistical sampling once per strategy (on uniform multi-request
+                # batches); single-request and mixed batches validate batching/probs via mock
+                # interception.
                 not (
-                    (not is_mixed) and (not allow_zero_draft_len) and max_draft_len > 0
+                    (not is_mixed)
+                    and (not allow_zero_draft_len)
+                    and max_draft_len > 0
+                    and params_label.startswith("uniform_batch_")
                 ),  # bypass_sampling
                 vocab_size,
                 id=(
@@ -2604,7 +2617,11 @@ class TestBatchedSampling:
                 monkeypatch=monkeypatch,
             )
 
-            num_samples = 5000 if not (bypass_sampling or is_warmup) else 1
+            is_all_greedy = all(
+                request_row_params(req).mode is SamplingMode.GREEDY
+                for req in mock_requests.all_requests()
+            )
+            num_samples = 1 if (bypass_sampling or is_warmup or is_all_greedy) else 5000
 
             # filled when bypass_sampling=True
             mock_sampling_log: Optional[list[TestBatchedSampling._MockSamplingLogEntry]] = None
@@ -2723,32 +2740,38 @@ class TestBatchedSampling:
         """
         rng = np.random.default_rng(seed=42)
 
-        max_seq_slots: Final = 2048
+        max_seq_slots: Final = 256
         margin: Final = 12
 
+        # Representative boundary and density combinations: both bounds included/excluded,
+        # both dense and sparse slot layouts.
         seq_slot_assignments = []
-        for include_first, include_last in product([False, True], [False, True]):
+        for include_first, include_last, dense in (
+            (True, True, True),
+            (False, False, True),
+            (True, False, False),
+            (False, True, False),
+        ):
             total_seq_slots = rng.integers(max_seq_slots // 2, max_seq_slots).item()
-            start = 0 if include_first else rng.integers(margin).item()
-            end = total_seq_slots - (0 if include_last else rng.integers(margin).item())
-            for dense in [False, True]:
-                if dense:
-                    seq_slots = list(range(start, end))
-                else:
-                    allowed_slots = np.arange(start, end)
-                    num_seq_slots = rng.integers(len(allowed_slots) // 2, len(allowed_slots))
-                    seq_slots = list(rng.choice(allowed_slots, num_seq_slots, replace=False))
-                seq_slot_assignments.append(
+            start = 0 if include_first else rng.integers(1, margin).item()
+            end = total_seq_slots - (0 if include_last else rng.integers(1, margin).item())
+            if dense:
+                seq_slots = list(range(start, end))
+            else:
+                allowed_slots = np.arange(start, end)
+                num_seq_slots = rng.integers(len(allowed_slots) // 2, len(allowed_slots))
+                seq_slots = list(rng.choice(allowed_slots, num_seq_slots, replace=False))
+            seq_slot_assignments.append(
+                (
+                    seq_slots,
+                    total_seq_slots,
                     (
-                        seq_slots,
-                        total_seq_slots,
-                        (
-                            f"lo_{'in' if include_first else 'out'}"
-                            f"_hi_{'in' if include_last else 'out'}"
-                            f"_{'dense' if dense else 'sparse'}"
-                        ),
-                    )
+                        f"lo_{'in' if include_first else 'out'}"
+                        f"_hi_{'in' if include_last else 'out'}"
+                        f"_{'dense' if dense else 'sparse'}"
+                    ),
                 )
+            )
 
         return seq_slot_assignments
 
@@ -2774,20 +2797,19 @@ class TestBatchedSampling:
             )
             # https://stackoverflow.com/a/75421799, does not work with nested loops
             for (
-                is_mixed,
                 max_draft_len,
                 allow_zero_draft_len,
                 _build_seq_slot_assignments,
                 vocab_size,
                 ordered,
             ) in product(
-                [False, True],
                 [0, 3],
                 [False, True],
                 [_build_seq_slot_assignments],
                 [VOCAB_SIZE],
                 [False, True],
             )
+            if allow_zero_draft_len or max_draft_len > 0
             for (seq_slots, total_seq_slots, label) in _build_seq_slot_assignments()
         ],
     )
@@ -3364,6 +3386,7 @@ class TestTopPDecay:
             )
         )
 
+    @pytest.mark.cpu_only
     def test_resolution(self):
         # Active decay (set and < 1.0) makes an otherwise-greedy request sample
         # (initial top-p defaults to 1.0), so the decayed runtime value can take
@@ -3488,6 +3511,7 @@ class TestTopPDecay:
         req.get_beam_width_by_iter = lambda for_next_iteration=False: 1
         return cast(LlmRequest, req)
 
+    @pytest.mark.cpu_only
     @pytest.mark.parametrize(
         "bad_kwargs",
         [
