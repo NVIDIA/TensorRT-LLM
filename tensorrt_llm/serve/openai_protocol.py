@@ -377,7 +377,7 @@ class DisaggregatedParams(OpenAIBaseModel):
     mrope_position_deltas_handle: Optional[TensorBytesHandle] = Field(
         default=None,
         description="mRoPE position deltas of the context request.")
-    # TODO(TRTLLM-12407): Multimodal E/PD over trtllm-serve also needs the
+    # TODO(TRTLLM-7893): Multimodal E/PD over trtllm-serve also needs the
     # encoder -> context handoff: encoder embedding handles, with their hashes
     # and prompt layout. Add them here and in to_disaggregated_params() /
     # to_llm_disaggregated_params().
