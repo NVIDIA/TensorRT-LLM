@@ -28,15 +28,17 @@ from tensorrt_llm.inputs.registry import (
     create_input_processor_with_hash,
     maybe_compute_mm_embed_cumsum,
 )
-from tensorrt_llm.inputs.video import prepare_video_inputs, video_sampling_options
+from tensorrt_llm.inputs.video import VideoSamplingSpec, prepare_video_inputs
 
 pytestmark = pytest.mark.cpu_only
 
 
-def test_video_sampling_options_reject_null_nested_options() -> None:
-    assert video_sampling_options({"num_frames": 4}) == {"num_frames": 4}
+def test_video_sampling_spec_reads_null_nested_options_as_omitted() -> None:
+    flat = VideoSamplingSpec.from_kwargs({"num_frames": 4})
+    assert flat == VideoSamplingSpec.from_kwargs({"num_frames": 4, "videos_kwargs": None})
+    assert flat == VideoSamplingSpec.from_kwargs({"videos_kwargs": {"num_frames": 4}})
     with pytest.raises(ValueError, match="videos_kwargs must be a mapping"):
-        video_sampling_options({"num_frames": 4, "videos_kwargs": None})
+        VideoSamplingSpec.from_kwargs({"num_frames": 4, "videos_kwargs": [4]})
 
 
 def test_null_video_metadata_preserves_attached_source_timing() -> None:
@@ -1093,6 +1095,33 @@ def test_ignored_video_metadata_keeps_hashing_enabled() -> None:
     inputs["mm_processor_kwargs"] = {}
     _, valid = process(inputs, None)
     assert valid["multimodal_data"]["mm_processor_kwargs_hash"] is not None
+
+
+def test_video_option_spellings_share_one_item_hash() -> None:
+    class Processor(_KwargsHashFakeProcessor):
+        def get_num_tokens_per_video(self, **kwargs: object) -> int:
+            return 2
+
+    process = create_input_processor_with_hash(Processor(), encoder_cache_enabled=True)
+
+    def keys(options: dict) -> tuple:
+        video = VideoData(np.zeros((2, 4, 4, 3), np.uint8), {})
+        inputs = {"prompt": "", "multi_modal_data": {"video": [video]}}
+        _, extra = process({**inputs, "mm_processor_kwargs": options}, None)
+        data = extra["multimodal_data"]
+        return extra["multimodal_input"].multimodal_hashes, data["mm_processor_kwargs_hash"]
+
+    assert keys({"num_frames": 4}) == keys({"videos_kwargs": {"num_frames": 4}})
+    assert keys({"do_sample_frames": None}) == keys({"videos_kwargs": {"do_sample_frames": False}})
+    # Null or empty options leave the item hash as it is without options.
+    assert keys({"videos_kwargs": None}) == keys({"video_metadata": None}) == keys({})
+    assert keys({"num_frames": 4}) != keys({})
+    # With a videos_kwargs mapping, HF does not apply the direct options to videos.
+    resize = {"do_resize": False}
+    assert keys({**resize, "fps": 2}) != keys({**resize, "videos_kwargs": {"fps": 2}})
+    assert keys(resize) != keys({**resize, "videos_kwargs": {}})
+    # A processor outside the video contract still reads an fps too large for a float.
+    assert keys({"fps": 10**400})[0] != keys({})[0]
 
 
 def test_disabled_encoder_cache_skips_mm_processor_kwargs_hash():

@@ -431,19 +431,21 @@ def test_gemma4_video_prompt_uses_source_times(
     video_class: type[Gemma4VideoProcessor] | type[Gemma4UnifiedVideoProcessor],
 ) -> None:
     from tensorrt_llm.inputs.multimodal_data import VideoData
+    from tensorrt_llm.inputs.video import VideoSamplingSpec
 
     processor = _make_normalization_processor(None)
     processor._processor = SimpleNamespace(video_processor=video_class(do_resize=False))
     processor._tokenizer = mock.Mock(wraps=processor._tokenizer)
+    spec = VideoSamplingSpec()
     # At a four-frame budget, the uniform half-open sample ends at 75% of the source.
-    indices = processor.select_video_frames(processor._video_processor, {}, 120, 10.0, 4)
+    indices = processor.select_video_frames(processor._video_processor, spec, 120, 10.0, 4)
     assert indices == [0, 30, 60, 90]
     fps_component = video_class(num_frames=None, fps=1)
-    assert processor.select_video_frames(fps_component, {}, 240, 30.0, 10) == list(
+    assert processor.select_video_frames(fps_component, spec, 240, 30.0, 10) == list(
         range(0, 240, 30)
     )
     with pytest.raises(ValueError, match="requires source fps or duration"):
-        processor.select_video_frames(fps_component, {}, 240, None, 10)
+        processor.select_video_frames(fps_component, spec, 240, None, 10)
     frames = [Image.new("RGB", (96, 48))] * len(indices)
     video = VideoData(frames, {"fps": 10.0, "total_num_frames": 120, "frames_indices": indices})
     processor.call_with_text_prompt(
