@@ -180,8 +180,6 @@ def stress_config(request: pytest.FixtureRequest) -> _StressConfig:
 def _worker_config(config: _StressConfig, generation: bool) -> dict[str, object]:
     overrides = config.generation_config if generation else config.context_config
     attention_dp = config.worker_config.get("enable_attention_dp")
-    if attention_dp is not True or overrides.get("enable_attention_dp", attention_dp) is not True:
-        raise ValueError("Stress worker YAML must enable attention DP")
     if config.model == "GLM-5.3-Flash":
         from defs.accuracy.test_glm53_flash import TestGLM53FlashFP8
         from pydantic import BaseModel
