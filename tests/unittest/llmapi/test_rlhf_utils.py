@@ -13,12 +13,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import base64
+import pickle
+import sys
+import types
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 from torch import nn
+from torch.multiprocessing.reductions import rebuild_cuda_tensor, shared_cache
 
 from tensorrt_llm.llmapi.rlhf_utils import WorkerExtension
 
@@ -92,3 +98,330 @@ def test_finalize_weight_update_refreshes_post_load_state() -> None:
         atol=0.0,
         rtol=0.0,
     )
+
+
+def _make_worker_extension(device_id: int = 0) -> tuple[WorkerExtension, nn.Module, MagicMock]:
+    model = nn.Module()
+    model_loader = MagicMock()
+    model_engine = SimpleNamespace(
+        model=model,
+        model_loader=model_loader,
+        unwrap_compiled_model_for_refit=MagicMock(),
+        restore_compiled_model_after_refit=MagicMock(),
+    )
+    extension = WorkerExtension()
+    extension.device_id = device_id
+    extension.engine = SimpleNamespace(
+        model_engine=model_engine,
+        control_action=lambda drain=True: nullcontext(),
+        invalidate_multimodal_encoder_cache=MagicMock(),
+        reset_prefix_cache=MagicMock(),
+        resource_manager=object(),
+    )
+    return extension, model, model_loader
+
+
+def _make_cuda_handle_args(
+    *,
+    tensor_cls: object = torch.Tensor,
+    tensor_size: object = None,
+    tensor_stride: object = (2, 1),
+    storage_cls: object = torch.storage.TypedStorage,
+    dtype: object = torch.bfloat16,
+    storage_device: int = 99,
+    storage_handle: bytes | None = b"\x01" * 64,
+    storage_size_bytes: int = 16,
+    requires_grad: bool = False,
+) -> tuple:
+    has_storage = storage_handle is not None
+    return (
+        tensor_cls,
+        torch.Size([2, 2]) if tensor_size is None else tensor_size,
+        tensor_stride,
+        0,
+        storage_cls,
+        dtype,
+        storage_device,
+        storage_handle,
+        storage_size_bytes if has_storage else 0,
+        0 if has_storage else None,
+        requires_grad,
+        b"\xee" * 64 if has_storage else None,
+        0 if has_storage else None,
+        None,
+        False if has_storage else None,
+    )
+
+
+def _assert_update_weights_rejected(
+    payload_obj: object = None,
+    *,
+    payload_bytes: bytes | None = None,
+    protocol: int = 4,
+) -> None:
+    extension, model, model_loader = _make_worker_extension()
+    device_uuid = "GPU-test-uuid"
+    raw = pickle.dumps(payload_obj, protocol=protocol) if payload_bytes is None else payload_bytes
+    serialized = base64.b64encode(raw).decode("ascii")
+
+    with (
+        patch("tensorrt_llm.llmapi.rlhf_utils.get_device_uuid", return_value=device_uuid),
+        patch("torch.cuda._lazy_init") as mock_cuda_init,
+        patch.object(torch.storage.TypedStorage, "_new_shared_cuda") as mock_open,
+        patch.object(
+            torch.storage.TypedStorage,
+            "__init__",
+            wraps=torch.storage.TypedStorage.__init__,
+        ) as mock_storage_init,
+        pytest.raises(ValueError),
+    ):
+        extension.update_weights({device_uuid: serialized})
+
+    mock_cuda_init.assert_not_called()
+    mock_open.assert_not_called()
+    mock_storage_init.assert_not_called()
+    model_loader.abort_update_weights.assert_called_once_with()
+    model_loader.reload.assert_not_called()
+    assert not hasattr(model, "first_pre_reload_weights")
+
+
+class _EagerRebuildHandle:
+    def __reduce__(self):
+        return (rebuild_cuda_tensor, _make_cuda_handle_args(storage_handle=b"\x77" * 64))
+
+
+class _EagerStorageAllocation:
+    def __reduce__(self):
+        return (torch.storage.TypedStorage, (4,))
+
+
+@pytest.mark.parametrize("protocol", [3, 4, 5])
+@pytest.mark.parametrize("tensor_cls", [torch.Tensor, nn.Parameter])
+def test_update_weights_accepts_serialized_cuda_ipc_handles(
+    protocol: int,
+    tensor_cls: type,
+) -> None:
+    extension, model, model_loader = _make_worker_extension(device_id=3)
+    device_uuid = "GPU-test-uuid"
+    dtypes = [torch.bfloat16, torch.float16, torch.float32, torch.float8_e4m3fn, torch.uint8]
+    shapes_and_strides = [
+        (torch.Size([]), ()),
+        (torch.Size([4]), (1,)),
+        (torch.Size([2, 2]), (2, 1)),
+        (torch.Size([1, 2, 2]), (4, 2, 1)),
+        (torch.Size([1, 1, 2, 2]), (4, 4, 2, 1)),
+    ]
+    handles = []
+    cache_keys = []
+    seen_devices = []
+    for index, dtype in enumerate(dtypes):
+        storage_handle = bytes([index + 1]) * 64
+        cache_keys.append((storage_handle, 0))
+        shape, stride = shapes_and_strides[index]
+        args = _make_cuda_handle_args(
+            tensor_cls=tensor_cls,
+            tensor_size=shape,
+            tensor_stride=stride,
+            dtype=dtype,
+            storage_device=99,
+            storage_handle=storage_handle,
+        )
+        handles.append((f"layer.{index}.weight", (rebuild_cuda_tensor, args)))
+
+    serialized = base64.b64encode(pickle.dumps(handles, protocol=protocol)).decode("ascii")
+
+    def fake_new_shared_cuda(device, *_args):
+        seen_devices.append(device)
+        return torch.UntypedStorage(16)
+
+    try:
+        with (
+            patch("tensorrt_llm.llmapi.rlhf_utils.get_device_uuid", return_value=device_uuid),
+            patch("torch.cuda._lazy_init"),
+            patch("torch.cuda.ipc_collect"),
+            patch.object(
+                torch.storage.TypedStorage,
+                "_new_shared_cuda",
+                side_effect=fake_new_shared_cuda,
+            ),
+        ):
+            extension.update_weights({device_uuid: serialized})
+    finally:
+        for key in cache_keys:
+            shared_cache.pop(key, None)
+
+    model_loader.begin_update_weights.assert_called_once_with()
+    model_loader.reload.assert_called_once()
+    model_loader.abort_update_weights.assert_not_called()
+    assert hasattr(model, "first_pre_reload_weights")
+    assert seen_devices == [3] * len(dtypes)
+    reloaded_weights = model_loader.reload.call_args.args[1]
+    assert len(reloaded_weights) == len(dtypes)
+    for index, dtype in enumerate(dtypes):
+        tensor = reloaded_weights[f"layer.{index}.weight"]
+        assert isinstance(tensor, tensor_cls)
+        assert tensor.dtype == dtype
+        assert tensor.shape == shapes_and_strides[index][0]
+
+
+@pytest.mark.parametrize("protocol", [0, 1, 4])
+def test_update_weights_accepts_empty_and_zero_size_handles_across_protocols(
+    protocol: int,
+) -> None:
+    device_uuid = "GPU-test-uuid"
+    handles = [
+        (
+            "layer.0.empty",
+            (
+                rebuild_cuda_tensor,
+                _make_cuda_handle_args(
+                    tensor_size=torch.Size([0]),
+                    tensor_stride=(1,),
+                    storage_handle=None,
+                ),
+            ),
+        ),
+        (
+            "layer.1.empty_param",
+            (
+                rebuild_cuda_tensor,
+                _make_cuda_handle_args(
+                    tensor_cls=nn.Parameter,
+                    tensor_size=torch.Size([0, 2]),
+                    tensor_stride=(2, 1),
+                    dtype=torch.float16,
+                    storage_handle=None,
+                    requires_grad=True,
+                ),
+            ),
+        ),
+    ]
+    orig_typed_storage_init = torch.storage.TypedStorage.__init__
+    seen_devices = []
+
+    def fake_typed_storage_init(self, *args, device=None, **kwargs):
+        if device is not None:
+            seen_devices.append(device)
+            device = "cpu"
+        orig_typed_storage_init(self, *args, device=device, **kwargs)
+
+    extension, _model, model_loader = _make_worker_extension(device_id=3)
+    with (
+        patch("tensorrt_llm.llmapi.rlhf_utils.get_device_uuid", return_value=device_uuid),
+        patch("torch.cuda.ipc_collect"),
+        patch.object(torch.storage.TypedStorage, "__init__", fake_typed_storage_init),
+    ):
+        for payload in ([], handles):
+            serialized = base64.b64encode(pickle.dumps(payload, protocol=protocol)).decode("ascii")
+            extension.update_weights({device_uuid: serialized})
+
+    assert model_loader.reload.call_count == 2
+    assert model_loader.reload.call_args_list[0].args[1] == {}
+    reloaded = model_loader.reload.call_args_list[1].args[1]
+    assert seen_devices == [3, 3]
+    for name, expected in (
+        ("layer.0.empty", (torch.Tensor, torch.Size([0]), torch.bfloat16, False)),
+        ("layer.1.empty_param", (nn.Parameter, torch.Size([0, 2]), torch.float16, True)),
+    ):
+        tensor = reloaded[name]
+        assert (type(tensor), tensor.shape, tensor.dtype, tensor.requires_grad) == expected
+    model_loader.abort_update_weights.assert_not_called()
+
+
+def test_update_weights_rejects_unlisted_torch_module_without_resolving(monkeypatch) -> None:
+    module_name = "torch_neutral_probe_mod"
+    seed_module = types.ModuleType(module_name)
+
+    class _SampleSymbol:
+        pass
+
+    _SampleSymbol.__module__ = module_name
+    _SampleSymbol.__qualname__ = "_SampleSymbol"
+    seed_module._SampleSymbol = _SampleSymbol
+    monkeypatch.setitem(sys.modules, module_name, seed_module)
+    payload_bytes = pickle.dumps([_SampleSymbol], protocol=4)
+
+    lookups: list[str] = []
+    probe_module = types.ModuleType(module_name)
+    probe_module.__getattr__ = lambda attr: (lookups.append(attr), object())[1]
+    monkeypatch.setitem(sys.modules, module_name, probe_module)
+
+    _assert_update_weights_rejected(payload_bytes=payload_bytes)
+
+    assert lookups == []
+
+
+@pytest.mark.parametrize(
+    "payload_obj",
+    [
+        pytest.param([_EagerRebuildHandle()], id="eager_rebuild_cuda_tensor"),
+        pytest.param([_EagerStorageAllocation()], id="eager_typed_storage"),
+    ],
+)
+def test_update_weights_blocks_reconstruction_during_deserialization(payload_obj) -> None:
+    _assert_update_weights_rejected(payload_obj)
+
+
+@pytest.mark.parametrize(
+    "payload_obj",
+    [
+        pytest.param([(123, (rebuild_cuda_tensor, _make_cuda_handle_args()))], id="non_str_name"),
+        pytest.param([("weight", (torch.Tensor, (0,) * 15))], id="disallowed_callable"),
+        pytest.param(
+            [("weight", (rebuild_cuda_tensor, (torch.Tensor,) * 7))],
+            id="wrong_args_length",
+        ),
+        pytest.param(
+            [
+                (
+                    "weight",
+                    (
+                        rebuild_cuda_tensor,
+                        _make_cuda_handle_args(tensor_cls=torch.storage.TypedStorage),
+                    ),
+                )
+            ],
+            id="disallowed_tensor_cls",
+        ),
+        pytest.param(
+            [("weight", (rebuild_cuda_tensor, _make_cuda_handle_args(storage_cls=torch.Tensor)))],
+            id="disallowed_storage_cls",
+        ),
+        pytest.param(
+            [("weight", (rebuild_cuda_tensor, _make_cuda_handle_args(dtype="invalid")))],
+            id="invalid_dtype",
+        ),
+        pytest.param(
+            [
+                (
+                    "valid_first",
+                    (rebuild_cuda_tensor, _make_cuda_handle_args(storage_handle=b"\x55" * 64)),
+                ),
+                ("invalid_second", (torch.Tensor, (0,) * 15)),
+            ],
+            id="valid_entry_before_invalid_entry",
+        ),
+        pytest.param(
+            [
+                (
+                    "valid_first",
+                    (rebuild_cuda_tensor, _make_cuda_handle_args(storage_handle=b"\x56" * 64)),
+                ),
+                (
+                    "rank_mismatch_second",
+                    (
+                        rebuild_cuda_tensor,
+                        _make_cuda_handle_args(
+                            tensor_size=torch.Size([2, 2]),
+                            tensor_stride=(2,),
+                            storage_handle=b"\x57" * 64,
+                        ),
+                    ),
+                ),
+            ],
+            id="valid_entry_before_rank_mismatch_entry",
+        ),
+    ],
+)
+def test_update_weights_rejects_invalid_handle_metadata_before_reconstruction(payload_obj) -> None:
+    _assert_update_weights_rejected(payload_obj)

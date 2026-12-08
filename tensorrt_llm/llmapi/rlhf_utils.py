@@ -4,15 +4,311 @@
 import base64
 import gc
 import os
+import pickletools
 from typing import Optional
 
 import torch
+from torch.multiprocessing.reductions import rebuild_cuda_tensor
 
 from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import BaseMoeLoadBalancer
 from tensorrt_llm._torch.utils import get_device_uuid
 from tensorrt_llm.executor.ray.utils import control_action_decorator
-from tensorrt_llm.llmapi import serialization
 from tensorrt_llm.logger import logger
+
+_REBUILD_CUDA_TENSOR_TOKEN = object()
+_TENSOR_CLASS_TOKEN = object()
+_PARAMETER_CLASS_TOKEN = object()
+_TYPED_STORAGE_TOKEN = object()
+_SIZE_TOKEN = object()
+
+_TOKEN_TO_TENSOR_CLASS = {
+    _TENSOR_CLASS_TOKEN: torch.Tensor,
+    _PARAMETER_CLASS_TOKEN: torch.nn.parameter.Parameter,
+}
+_REBUILD_CUDA_TENSOR_ARITY = 15
+_IPC_HANDLE_PICKLE_OPS = frozenset(
+    {
+        "PROTO",
+        "FRAME",
+        "STOP",
+        "MARK",
+        "LIST",
+        "EMPTY_LIST",
+        "APPEND",
+        "APPENDS",
+        "EMPTY_TUPLE",
+        "TUPLE",
+        "TUPLE1",
+        "TUPLE2",
+        "TUPLE3",
+        "NONE",
+        "NEWFALSE",
+        "NEWTRUE",
+        "INT",
+        "BININT",
+        "BININT1",
+        "BININT2",
+        "LONG",
+        "LONG1",
+        "LONG4",
+        "UNICODE",
+        "SHORT_BINUNICODE",
+        "BINUNICODE",
+        "BINUNICODE8",
+        "SHORT_BINBYTES",
+        "BINBYTES",
+        "BINBYTES8",
+        "PUT",
+        "BINPUT",
+        "LONG_BINPUT",
+        "MEMOIZE",
+        "GET",
+        "BINGET",
+        "LONG_BINGET",
+        "GLOBAL",
+        "STACK_GLOBAL",
+        "REDUCE",
+    }
+)
+_IPC_WEIGHT_HANDLE_GLOBALS = {
+    ("torch.multiprocessing.reductions", "rebuild_cuda_tensor"): _REBUILD_CUDA_TENSOR_TOKEN,
+    ("torch", "Tensor"): _TENSOR_CLASS_TOKEN,
+    ("torch.nn.parameter", "Parameter"): _PARAMETER_CLASS_TOKEN,
+    ("torch.storage", "TypedStorage"): _TYPED_STORAGE_TOKEN,
+    ("torch", "Size"): _SIZE_TOKEN,
+    **{
+        ("torch", name): value
+        for name, value in vars(torch).items()
+        if isinstance(value, torch.dtype)
+    },
+}
+
+
+def _is_nonneg_int_tuple(value: object) -> bool:
+    return isinstance(value, tuple) and all(type(item) is int and item >= 0 for item in value)
+
+
+def _replay_ipc_weight_handles_pickle(pickled: bytes) -> object:
+    """Stream-replay serialized CUDA IPC handle metadata as inert data."""
+    stack: list[object] = []
+    marks: list[int] = []
+    memo: dict[int, object] = {}
+    frame_end = 0
+    prev_pos = -1
+
+    try:
+        for opcode, arg, pos in pickletools.genops(pickled):
+            if prev_pos < frame_end < pos:
+                raise ValueError("Serialized weight handles pickle is malformed")
+            prev_pos = pos
+
+            name = opcode.name
+            if name not in _IPC_HANDLE_PICKLE_OPS:
+                raise ValueError(f"Serialized weight handles use unsupported pickle opcode {name}")
+            if name == "PROTO":
+                if pos != 0 or not 0 <= arg <= 5:
+                    raise ValueError("Serialized weight handles pickle is malformed")
+                continue
+            if name == "STOP":
+                if pos + 1 != len(pickled):
+                    raise ValueError("Serialized weight handles pickle is malformed")
+                break
+            if name == "FRAME":
+                if pos < frame_end or pos + 9 + arg > len(pickled):
+                    raise ValueError("Serialized weight handles pickle is malformed")
+                frame_end = pos + 9 + arg
+                continue
+
+            floor = marks[-1] if marks else 0
+            if name in ("PUT", "BINPUT", "LONG_BINPUT"):
+                if arg < 0 or len(stack) <= floor:
+                    raise ValueError("Serialized weight handles pickle is malformed")
+                memo[arg] = stack[-1]
+            elif name == "MEMOIZE":
+                if len(stack) <= floor:
+                    raise ValueError("Serialized weight handles pickle is malformed")
+                memo[len(memo)] = stack[-1]
+            elif name in ("GET", "BINGET", "LONG_BINGET"):
+                if arg not in memo:
+                    raise ValueError("Serialized weight handles pickle is malformed")
+                stack.append(memo[arg])
+            elif name == "MARK":
+                marks.append(len(stack))
+            elif name == "EMPTY_LIST":
+                stack.append([])
+            elif name == "APPEND":
+                if len(stack) - floor < 2 or type(stack[-2]) is not list:
+                    raise ValueError("Serialized weight handles pickle is malformed")
+                stack[-2].append(stack.pop())
+            elif name == "APPENDS":
+                if not marks:
+                    raise ValueError("Serialized weight handles pickle is malformed")
+                mark_idx = marks.pop()
+                if mark_idx == 0 or type(stack[mark_idx - 1]) is not list:
+                    raise ValueError("Serialized weight handles pickle is malformed")
+                stack[mark_idx - 1].extend(stack[mark_idx:])
+                del stack[mark_idx:]
+            elif name == "EMPTY_TUPLE":
+                stack.append(())
+            elif name in ("TUPLE1", "TUPLE2", "TUPLE3"):
+                count = int(name[-1])
+                if len(stack) - floor < count:
+                    raise ValueError("Serialized weight handles pickle is malformed")
+                items = tuple(stack[-count:])
+                del stack[-count:]
+                stack.append(items)
+            elif name in ("LIST", "TUPLE"):
+                if not marks:
+                    raise ValueError("Serialized weight handles pickle is malformed")
+                mark_idx = marks.pop()
+                items = stack[mark_idx:] if name == "LIST" else tuple(stack[mark_idx:])
+                del stack[mark_idx:]
+                stack.append(items)
+            elif name == "NONE":
+                stack.append(None)
+            elif name == "NEWFALSE":
+                stack.append(False)
+            elif name == "NEWTRUE":
+                stack.append(True)
+            elif name in ("GLOBAL", "STACK_GLOBAL"):
+                if name == "STACK_GLOBAL":
+                    if len(stack) - floor < 2:
+                        raise ValueError("Serialized weight handles pickle is malformed")
+                    qualname = stack.pop()
+                    module = stack.pop()
+                    if not (type(module) is str and type(qualname) is str):
+                        raise ValueError("Serialized weight handles pickle is malformed")
+                else:
+                    nl1 = pickled.index(b"\n", pos + 1)
+                    nl2 = pickled.index(b"\n", nl1 + 1)
+                    if pickled[pos + 1 : nl2 + 1] != (arg.replace(" ", "\n", 1) + "\n").encode():
+                        raise ValueError("Serialized weight handles pickle is malformed")
+                    module, qualname = arg.split(" ", 1)
+                resolved = _IPC_WEIGHT_HANDLE_GLOBALS.get((module, qualname))
+                if resolved is None:
+                    raise ValueError(f"Import {module} | {qualname} is not allowed")
+                stack.append(resolved)
+            elif name == "REDUCE":
+                if len(stack) - floor < 2:
+                    raise ValueError("Serialized weight handles pickle is malformed")
+                call_args = stack.pop()
+                func_token = stack.pop()
+                if (
+                    func_token is not _SIZE_TOKEN
+                    or type(call_args) is not tuple
+                    or len(call_args) != 1
+                    or not _is_nonneg_int_tuple(call_args[0])
+                ):
+                    raise ValueError("Unsupported REDUCE in serialized weight handles")
+                stack.append(torch.Size(call_args[0]))
+            else:
+                stack.append(arg)
+    except IndexError as exc:
+        raise ValueError("Serialized weight handles pickle is malformed") from exc
+
+    if marks or len(stack) != 1:
+        raise ValueError("Serialized weight handles pickle is malformed")
+    return stack[0]
+
+
+def _deserialize_ipc_weight_handles(serialized_handles: str) -> list:
+    decoded_data = base64.b64decode(serialized_handles)
+    raw_handles = _replay_ipc_weight_handles_pickle(decoded_data)
+
+    if not isinstance(raw_handles, list):
+        raise ValueError(
+            f"Deserialized data must be a list, got {type(raw_handles).__name__} instead"
+        )
+
+    validated_handles = []
+    for index, entry in enumerate(raw_handles):
+        if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+            raise ValueError(
+                f"Weight handle at index {index} must be a (param_name, tensor_handle) pair"
+            )
+        param_name, tensor_handle = entry
+        if not isinstance(param_name, str):
+            raise ValueError(
+                f"Weight handle name at index {index} must be a str, got {type(param_name).__name__}"
+            )
+        if not isinstance(tensor_handle, (tuple, list)) or len(tensor_handle) != 2:
+            raise ValueError(f"Tensor handle for {param_name!r} must be a (func, args) pair")
+        func_token, args = tensor_handle
+        if func_token is not _REBUILD_CUDA_TENSOR_TOKEN:
+            raise ValueError(f"Tensor handle for {param_name!r} uses disallowed callable")
+        if not isinstance(args, (tuple, list)) or len(args) != _REBUILD_CUDA_TENSOR_ARITY:
+            raise ValueError(f"Tensor handle for {param_name!r} has invalid args length")
+        (
+            tensor_cls_token,
+            tensor_size,
+            tensor_stride,
+            tensor_offset,
+            storage_cls_token,
+            dtype,
+            storage_device,
+            storage_handle,
+            storage_size_bytes,
+            storage_offset_bytes,
+            requires_grad,
+            ref_counter_handle,
+            ref_counter_offset,
+            event_handle,
+            event_sync_required,
+        ) = args
+        tensor_cls = _TOKEN_TO_TENSOR_CLASS.get(tensor_cls_token)
+        if tensor_cls is None:
+            raise ValueError(f"Tensor handle for {param_name!r} uses disallowed tensor class")
+        if storage_cls_token is not _TYPED_STORAGE_TOKEN:
+            raise ValueError(f"Tensor handle for {param_name!r} uses disallowed storage class")
+        if not (
+            _is_nonneg_int_tuple(tensor_size)
+            and _is_nonneg_int_tuple(tensor_stride)
+            and len(tensor_size) == len(tensor_stride)
+            and type(tensor_offset) is int
+            and tensor_offset >= 0
+            and isinstance(dtype, torch.dtype)
+            and type(storage_device) is int
+            and (storage_handle is None or isinstance(storage_handle, bytes))
+            and type(storage_size_bytes) is int
+            and storage_size_bytes >= 0
+            and (
+                (storage_handle is None and storage_offset_bytes is None)
+                or (type(storage_offset_bytes) is int and storage_offset_bytes >= 0)
+            )
+            and isinstance(requires_grad, bool)
+            and (ref_counter_handle is None or isinstance(ref_counter_handle, bytes))
+            and (
+                (storage_handle is None and ref_counter_offset is None)
+                or (type(ref_counter_offset) is int and ref_counter_offset >= 0)
+            )
+            and (event_handle is None or isinstance(event_handle, bytes))
+            and (
+                (storage_handle is None and event_sync_required is None)
+                or isinstance(event_sync_required, bool)
+            )
+        ):
+            raise ValueError(f"Tensor handle for {param_name!r} has invalid metadata")
+
+        resolved_args = (
+            tensor_cls,
+            tensor_size,
+            tensor_stride,
+            tensor_offset,
+            torch.storage.TypedStorage,
+            dtype,
+            storage_device,
+            storage_handle,
+            storage_size_bytes,
+            storage_offset_bytes,
+            requires_grad,
+            ref_counter_handle,
+            ref_counter_offset,
+            event_handle,
+            event_sync_required,
+        )
+        validated_handles.append((param_name, (rebuild_cuda_tensor, resolved_args)))
+
+    return validated_handles
 
 
 class WorkerExtension:
@@ -144,45 +440,8 @@ class WorkerExtension:
 
                 serialized_handles = ipc_handles[device_uuid]
                 if isinstance(serialized_handles, str):
-                    # Data is base64-encoded pickled bytes - deserialize it
-                    # using restricted unpickler from tensorrt_llm.llmapi.serialization
                     logger.info("Deserializing base64-encoded weight handles")
-                    decoded_data = base64.b64decode(serialized_handles)
-                    disallowed_imports = {
-                        "torch.storage": ["_load_from_bytes"],
-                        "torch.hub": ["_load_local"],
-                        "torch": ["save"],
-                    }
-                    # CUDA IPC tensor handles serialize torch rebuild helpers.
-                    # Keep deserialization default-deny by allowing only this
-                    # call site to import torch symbols, with disallowed imports
-                    # still taking precedence in serialization.Unpickler.
-                    approved_imports = {
-                        "builtins": [
-                            "list",
-                            "tuple",
-                            "str",
-                            "int",
-                            "float",
-                            "bool",
-                            "bytes",
-                            "dict",
-                            "NoneType",
-                            "type",
-                        ],
-                    }
-                    all_handles = serialization.loads(
-                        decoded_data,
-                        approved_imports=approved_imports,
-                        approved_module_patterns=[r"^torch.*"],
-                        disallowed_imports=disallowed_imports,
-                    )
-
-                    # Verify the result is a list as expected
-                    if not isinstance(all_handles, list):
-                        raise ValueError(
-                            f"Deserialized data must be a list, got {type(all_handles).__name__} instead"
-                        )
+                    all_handles = _deserialize_ipc_weight_handles(serialized_handles)
                 else:
                     # Data is already in the correct format (backward compatibility)
                     all_handles = serialized_handles
