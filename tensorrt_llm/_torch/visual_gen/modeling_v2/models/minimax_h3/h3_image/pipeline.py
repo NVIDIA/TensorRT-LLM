@@ -12,20 +12,17 @@ import torch
 from PIL import Image
 from transformers import Qwen2TokenizerFast
 
-from ...checkpoints import WeightLoader
-from ...output import CudaPhaseTimer, PipelineOutput
-from ...pipeline import BasePipeline, ExtraParamSchema
-from ...pipeline_registry import register_pipeline
-from ..minimax_h3.packing import (
-    MINIMAX_H3_PIXEL_MEAN,
-    MINIMAX_H3_PIXEL_STD,
-    unpatchify_video_tokens,
-)
+from tensorrt_llm._torch.visual_gen.checkpoints import WeightLoader
+from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
+from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, ExtraParamSchema
+from tensorrt_llm._torch.visual_gen.pipeline_registry import register_pipeline
+
+from ..packing import MINIMAX_H3_PIXEL_MEAN, MINIMAX_H3_PIXEL_STD, unpatchify_video_tokens
 from .image_decoder import MiniMaxH3ImageDecoder
 from .packing import DEFAULT_MIN_AREA, MIN_AREA_RANGE, generation_canvas, text_image_positions
 from .schedule import NUM_PDD_STEPS, ImagePDDSchedule
 from .text_encoder import MiniMaxH3ImageTextEncoder
-from .transformer_minimax_h3_image import MiniMaxH3ImageTransformer2DModel
+from .transformer import MiniMaxH3ImageTransformer2DModel
 
 
 @register_pipeline("MiniMaxH3ImageModularPipeline")

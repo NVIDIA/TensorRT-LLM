@@ -22,10 +22,10 @@ from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flas
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.activation.swiglu import swiglu
 from tensorrt_llm.functional import AllReduceStrategy
 
-from ..components.linear import Linear, TensorParallelSubgroup, TensorParallelSum, shard_bounds
+from ..ops.text_attention import text_causal_attention
+from ..ops.text_qk_norm_rope import text_qk_norm_rope
 from ..packing import MINIMAX_H3_TEXT_ENCODER_LAYER
-from .ops.text_attention import text_causal_attention
-from .ops.text_qk_norm_rope import text_qk_norm_rope
+from .linear import Linear, TensorParallelSubgroup, TensorParallelSum, shard_bounds
 
 
 def _norm(x, residual, weight, eps):

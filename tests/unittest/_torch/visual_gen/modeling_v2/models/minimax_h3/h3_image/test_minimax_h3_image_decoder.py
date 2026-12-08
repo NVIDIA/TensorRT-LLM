@@ -8,7 +8,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from tensorrt_llm._torch.visual_gen.models.minimax_h3_image.image_decoder import (
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_image.image_decoder import (
     MiniMaxH3ImageDecoder,
     _DecoderBlock,
 )
