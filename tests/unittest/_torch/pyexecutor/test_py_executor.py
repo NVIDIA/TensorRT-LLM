@@ -1122,13 +1122,14 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
     admitted = PyExecutor._fetch_and_activate_new_requests(executor)
     calls = executor._handle_errors.call_args_list
     errors = {call.kwargs["requests"][0].request_id: call.args[0] for call in calls}
-    rejected = [wrong_runs, keyed_conflict, past_prompt, legacy]
+    rejected = [wrong_runs, keyed_conflict, missing_runs, past_prompt, legacy]
     assert admitted == [req for req in requests if req not in rejected], errors
     assert [call.kwargs for call in calls] == [
         {"requests": [req], "charge_budget": False} for req in rejected
     ]
     assert "embedding slots" in errors[wrong_runs.request_id]
     assert "multimodal_hashes" in errors[keyed_conflict.request_id]
+    assert "provided together" in errors[missing_runs.request_id]
     assert all("within the prompt" in errors[req.request_id] for req in (past_prompt, legacy))
     # Requests without complete item identities are admitted as before.
     assert all(req.cache_salt is None for req in admitted)

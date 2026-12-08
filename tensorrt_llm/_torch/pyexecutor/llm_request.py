@@ -2058,9 +2058,9 @@ def _check_mm_identity(req: LlmRequest, prompt_len: int) -> None:
         _validate_multimodal_positions_and_lengths(
             positions, lengths,
             len(hashes) if hashes else len(positions), "multimodal items")
-        if offsets is not None and starts is not None and sizes is not None:
-            _validate_multimodal_runs(len(positions), lengths, offsets, starts,
-                                      sizes, "multimodal items")
+        # Run fields come all together or not at all, as the KV key needs.
+        _validate_multimodal_runs(len(positions), lengths, offsets, starts,
+                                  sizes, "multimodal items")
     _validate_multimodal_run_order(positions, offsets, starts, sizes,
                                    prompt_len)
     if starts is None or sizes is None:
