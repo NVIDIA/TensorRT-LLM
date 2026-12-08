@@ -1093,6 +1093,14 @@ def test_processor_settings_scope_item_identity(monkeypatch, tmp_path):
     changed_sibling = identity({})
     assert changed_sibling[0] == homogeneous[0]
     assert changed_sibling[1] != homogeneous[1]
+    # A decoded file and a converted copy of it have one identity.
+    jpeg = tmp_path / "image.jpg"
+    Image.new("RGB", (8, 8), (10, 20, 30)).save(jpeg)
+    request["multi_modal_data"]["image"] = [jpeg]
+    from_file = identity({})
+    with Image.open(jpeg) as opened:
+        request["multi_modal_data"]["image"] = [opened.convert("RGB")]
+    assert identity({}) == from_file
 
     # A channel-ambiguous clip can inherit its layout from the first clip.
     clips = {
