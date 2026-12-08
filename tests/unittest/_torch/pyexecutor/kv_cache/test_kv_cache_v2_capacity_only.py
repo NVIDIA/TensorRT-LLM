@@ -8,6 +8,7 @@ import pytest
 
 import tensorrt_llm
 import tensorrt_llm.bindings
+from tensorrt_llm._torch.distributed.communicator import ReduceOp
 from tensorrt_llm._torch.pyexecutor._util import _get_num_reserved_index_slots
 from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv_cache_v2_module
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
@@ -546,12 +547,28 @@ def test_index_mapper_reservation_tracks_confidence_scheduling(
     assert _get_num_reserved_index_slots(spec_config, estimating_kv_cache) == expected
 
 
+class _Ranks:
+    """``Distributed`` stand-in for this rank and peers that can hold ``peer_draft_len`` drafts."""
+
+    def __init__(self, world_size: int = 1, peer_draft_len: int = 0):
+        self.world_size = world_size
+        self.peer_draft_len = peer_draft_len
+        self.sent = []
+
+    def allreduce(self, obj, op):
+        assert self.world_size > 1, "a single rank has no peers to agree with"
+        assert op == ReduceOp.MIN
+        self.sent.append(obj)
+        return min(obj, self.peer_draft_len)
+
+
 def _draft_len_executor(
     *,
     runtime_draft_len: int,
     target: object,
     draft: object = None,
     spec_config: object = None,
+    dist: _Ranks = None,
 ):
     """A PyExecutor holding only what draft length growth reads."""
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
@@ -561,6 +578,7 @@ def _draft_len_executor(
     executor.kv_cache_manager = target
     executor.draft_kv_cache_manager = draft
     executor.runtime_draft_len = runtime_draft_len
+    executor.dist = dist if dist is not None else _Ranks()
     executor.model_engine = SimpleNamespace(
         spec_config=spec_config,
         max_draft_len=spec_config.max_draft_len if spec_config is not None else 0,
@@ -699,6 +717,26 @@ def test_extend_capacity_for_tokens_raises_when_the_pool_is_full() -> None:
     assert manager._inflight_draft_lens == {12: [1]}
 
 
+def test_extending_for_longer_drafts_fills_the_new_pages() -> None:
+    """TRTLLM_KV_FRESH_PAGE_FILL follows every resize that can add pages."""
+    manager, cache = _generation_manager(draft_len=1)
+    request = _generation_request(14, committed=101)
+    manager.kv_cache_map[request.py_request_id] = cache
+    assert manager.try_allocate_generation(request)
+    manager._fill_fresh_kv_pages = MagicMock()
+    request.py_draft_tokens = [0, 0, 0]
+
+    assert manager.try_extend_capacity_for_tokens(request)
+    manager._fill_fresh_kv_pages.assert_called_once_with(14)
+
+    # A refused resize adds no pages.
+    manager._fill_fresh_kv_pages.reset_mock()
+    cache.resize.side_effect = lambda new_capacity, history_length=None: False
+    request.py_draft_tokens = [0, 0, 0, 0]
+    assert not manager.try_extend_capacity_for_tokens(request)
+    manager._fill_fresh_kv_pages.assert_not_called()
+
+
 def _uneven_generation_batch(
     full_pool: bool = False,
 ) -> tuple[KVCacheManagerV2, SimpleNamespace, SimpleNamespace, MagicMock, MagicMock]:
@@ -773,3 +811,59 @@ def test_a_full_pool_drafts_a_length_every_request_was_sized_for(
     manager.update_resources(batch)
     assert steady_cache.capacity == steady.max_beam_num_tokens - 1
     assert resumed_cache.capacity == resumed.max_beam_num_tokens - 1
+
+
+@pytest.mark.parametrize(
+    ("pool_full_here", "peer_draft_len", "offered"),
+    [(False, 1, 3), (True, 3, 1)],
+    ids=["a_peer_runs_out", "this_rank_runs_out"],
+)
+def test_every_rank_drafts_the_shortest_length_any_rank_holds(
+    monkeypatch: pytest.MonkeyPatch, pool_full_here: bool, peer_draft_len: int, offered: int
+) -> None:
+    """With attention DP each rank grows its own pool, and one can run out alone."""
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
+
+    manager, cache = _generation_manager(draft_len=1)
+    _, other_cache = _generation_manager(draft_len=1)
+    if pool_full_here:
+
+        def resize_up_to_102(new_capacity, history_length=None):
+            if new_capacity is not None:
+                if new_capacity > 102:
+                    return False
+                other_cache.capacity = new_capacity
+            return True
+
+        other_cache.resize.side_effect = resize_up_to_102
+    first = _generation_request(30, committed=101)
+    second = _generation_request(31, committed=101)
+    manager.kv_cache_map[first.py_request_id] = cache
+    manager.kv_cache_map[second.py_request_id] = other_cache
+    batch = SimpleNamespace(generation_requests=[first, second])
+    assert manager.try_allocate_generation(first)
+    assert manager.try_allocate_generation(second)
+    first.py_draft_tokens = [0, 0, 0]
+    second.py_draft_tokens = [0, 0, 0]
+
+    def update_draft_len(model_engine, scheduled_batch, *, draft_len):
+        for generation_request in scheduled_batch.generation_requests:
+            del generation_request.py_draft_tokens[draft_len:]
+        return draft_len
+
+    monkeypatch.setattr(py_executor_module, "update_draft_len", update_draft_len)
+    ranks = _Ranks(world_size=2, peer_draft_len=peer_draft_len)
+    executor = _draft_len_executor(runtime_draft_len=3, target=manager, dist=ranks)
+    executor._grow_kv_for_longer_drafts(batch)
+
+    # This rank offers the length it holds slots for, and both ranks draft one token.
+    assert ranks.sent == [offered]
+    assert executor.runtime_draft_len == 1
+    assert first.py_draft_tokens == second.py_draft_tokens == [0]
+
+    # Slots extended past the agreed length are given back when the step is reconciled.
+    for generation_request in (first, second):
+        _finish_step(generation_request, draft_len=1, accepted=1)
+    manager.update_resources(batch)
+    assert cache.capacity == first.max_beam_num_tokens - 1
+    assert other_cache.capacity == second.max_beam_num_tokens - 1
