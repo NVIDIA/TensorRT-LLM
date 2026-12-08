@@ -277,8 +277,8 @@ class SampleStateTensorsSpec(SampleStateTensors):
 class SampleStateSpec(SampleState):
     """Sample state for speculative decoding."""
 
-    device: SampleStateTensorsSpec
-    host: SampleStateTensorsSpec
+    device: Optional[SampleStateTensorsSpec] = None
+    host: Optional[SampleStateTensorsSpec] = None
     # Per-request draft-token counts of the step this state samples, captured
     # in sample_async before dummy draft tokens are added (index-aligned with
     # `requests`; 0 for finished-context requests). update_requests pairs

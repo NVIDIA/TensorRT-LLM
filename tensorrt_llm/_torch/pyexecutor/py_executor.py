@@ -755,6 +755,7 @@ class BatchState:
 @dataclasses.dataclass
 class BatchStatePP(BatchState):
     microbatch_id: int = -1
+    pp_mamba_commit_draft_len: int = 0
 
 
 @dataclasses.dataclass
@@ -905,6 +906,9 @@ class PyExecutor:
     # True while the overlap loop runs with the execution stream current
     # (_overlap_loop_stream_scope).
     _loop_on_execution_stream = False
+    # Whether this non-last PP stage commits deferred speculative Mamba states
+    # when acceptance returns from the last PP stage.
+    _has_pp_speculative_mamba_commit = False
     # Whether the model opted into running the overlap loop on the execution
     # stream (RuntimeHooks.loop_on_execution_stream); read once at construction.
     _execution_stream_loop_armed = False
@@ -1584,6 +1588,7 @@ class PyExecutor:
         # into a PP deadlock by GIL-holding native calls. "0": relay inline.
         self.pp_async_broadcast_sample_state = os.environ.get(
             "TLLM_PP_ASYNC_BROADCAST_SAMPLE_STATE", "0") == "1"
+        self._configure_pp_mamba_speculative_commit()
 
         # list of requests in each PP micro batch
         # The synchronous relay retires each microbatch within its own
@@ -5221,7 +5226,18 @@ class PyExecutor:
                     # categories so trtllm-serve /start_profile output exposes
                     # per-iteration boundaries to downstream trace viewers.
                     # Elided entirely when no profile window is active.
+                    pp_mamba_commit_draft_len = 0
                     if not self.dist.is_last_pp_rank:
+                        if self._has_pp_speculative_mamba_commit:
+                            with CudaStreamScope(self.execution_stream):
+                                self.kv_cache_manager.select_pp_speculative_bank(
+                                    microbatch_id)
+                            if (self.enable_spec_decode
+                                    and self.runtime_draft_len > 0 and any(
+                                        get_draft_token_length(req) > 0
+                                        for req in
+                                        scheduled_batch.generation_requests)):
+                                pp_mamba_commit_draft_len = self.runtime_draft_len
                         with torch.cuda.nvtx.range(
                                 f"_forward_step_inter_pp pp_rank {self.dist.pp_rank}"
                         ), self._step_scope(scheduled_batch):
@@ -5310,6 +5326,7 @@ class PyExecutor:
                         gpu_forward_events_from_perf_pool,
                         guided_batch_id=self._capturable_guided_batch_id(),
                         microbatch_id=microbatch_id,
+                        pp_mamba_commit_draft_len=pp_mamba_commit_draft_len,
                     )
 
                     self.micro_batches[microbatch_id] = batch_state
@@ -5870,6 +5887,7 @@ class PyExecutor:
         if executed_batch is not None:
             with torch.cuda.nvtx.range("_handle_executed_batch_pp"):
                 self._update_requests(executed_batch.sample_state)
+                self._commit_pp_mamba_speculative_states(executed_batch)
                 if self.speculation_gate is not None:
                     self._update_batch_acceptance_rate(
                         executed_batch.scheduled_requests,
@@ -9715,11 +9733,57 @@ class PyExecutor:
         sampler_event.record()
         self._update_request_states(scheduled_batch)
         sampling_requests = scheduled_batch.context_requests_last_chunk + scheduled_batch.generation_requests
-        return self.sampler.SampleState(
-            requests=sampling_requests,
-            sampler_event=SamplerEvent(cuda_event=sampler_event),
-            runtime_draft_len=self.runtime_draft_len,
-        )
+        state_kwargs: dict[str, object] = {
+            "requests": sampling_requests,
+            "sampler_event": SamplerEvent(cuda_event=sampler_event),
+            "runtime_draft_len": self.runtime_draft_len,
+        }
+        if isinstance(self.sampler, SpecSampler):
+            state_kwargs["draft_lens"] = [
+                min(r.py_draft_tokens_effective_len, get_draft_token_length(r))
+                if r.py_draft_tokens_effective_len is not None else
+                get_draft_token_length(r) for r in sampling_requests
+            ]
+        return self.sampler.SampleState(**state_kwargs)
+
+    def _configure_pp_mamba_speculative_commit(self) -> None:
+        self._has_pp_speculative_mamba_commit = (
+            self.dist.pp_size > 1 and not self.dist.is_last_pp_rank
+            and self.model_engine.spec_config is not None and bool(
+                getattr(self.kv_cache_manager,
+                        "supports_pp_speculative_state_commit", False)))
+        if (self.dist.pp_size > 1 and self.model_engine.spec_config is not None
+                and bool(
+                    getattr(self.kv_cache_manager,
+                            "uses_pp_speculative_state_banks", False))
+                and self.pp_async_broadcast_sample_state):
+            # Bound in-flight microbatches to pp_size on every PP rank when any
+            # non-last stage allocates pp_size-banked speculative Mamba scratch.
+            logger.warning(
+                "Disabling TLLM_PP_ASYNC_BROADCAST_SAMPLE_STATE because "
+                "non-last PP stages use pp_size-banked speculative Mamba state "
+                "buffers.")
+            self.pp_async_broadcast_sample_state = False
+
+    def _commit_pp_mamba_speculative_states(
+            self, executed_batch: BatchStatePP) -> None:
+        if (not self._has_pp_speculative_mamba_commit
+                or executed_batch.pp_mamba_commit_draft_len <= 0):
+            return
+        gen_requests = executed_batch.scheduled_requests.generation_requests
+        if not gen_requests:
+            return
+        host = executed_batch.sample_state.host
+        if host is None or not hasattr(host, "new_tokens_lens"):
+            return
+        new_tokens_lens = host.new_tokens_lens.tolist()
+        accepted_lens = [
+            int(new_tokens_lens[req.py_seq_slot])
+            if req.py_seq_slot is not None else 1 for req in gen_requests
+        ]
+        with CudaStreamScope(self.execution_stream):
+            self.kv_cache_manager.commit_pp_speculative_states(
+                executed_batch.microbatch_id, gen_requests, accepted_lens)
 
     def _validate_token_id_range(self, request: LlmRequest) -> None:
         if self._num_embeddings is None:
