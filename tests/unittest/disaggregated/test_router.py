@@ -3876,6 +3876,15 @@ async def test_coordinator_finish_batch_boundaries_and_pooled_rejection():
             return_value=msgpack.packb(payload, use_bin_type=True))
         return req
 
+    mixed = {
+        "role": "context",
+        "items": [[10, False]],
+        "context_admission": "old"
+    }
+    assert (await server.finish(_raw(mixed))).status_code == 400
+    coord.finish_batch.assert_not_awaited()
+    coord.finish.assert_not_awaited()
+
     assert (await server.finish(_raw({
         "role": "generation",
         "items": [],
@@ -4380,7 +4389,8 @@ async def test_coordinator_reaper_yields_during_large_stale_heap_drain(
         due_dl = time.monotonic() - 1.0
         key = ("generation", 0)
         entry = mixed_coord._reservation_deadlines[key]
-        mixed_coord._reservation_deadlines[key] = entry._replace(deadline=due_dl)
+        mixed_coord._reservation_deadlines[key] = entry._replace(
+            deadline=due_dl)
         mixed_coord._reservation_heap[:] = [
             (due_dl, seq, key)
             for _dl, seq, key in mixed_coord._reservation_heap
