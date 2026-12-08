@@ -40,6 +40,8 @@ from types import MappingProxyType
 
 import torch
 
+from tensorrt_llm.logger import logger
+
 HOST_COMPLETION_KINDS = ("result", "background", "fence")
 _MODES = {
     "auto": frozenset({"result", "background"}),
@@ -101,7 +103,9 @@ def synchronize_stream(
     When ``kind`` blocks, the wait records a blocking event at the stream's
     tail and synchronizes on it. That is the same completion point as
     ``stream.synchronize()``. Each thread reuses one event per stream, so no
-    event is created per call.
+    event is created per call. If the event cannot be created or recorded,
+    the wait calls ``stream.synchronize()`` instead, so it never returns
+    before the stream's work completes.
 
     Args:
         stream: The CUDA stream to wait for, or its raw handle.
@@ -117,8 +121,20 @@ def synchronize_stream(
     if events is None:
         events = _tail_events.events = {}
     key = (stream.device_index, stream.cuda_stream)
-    event = events.get(key)
-    if event is None:
-        event = events[key] = torch.cuda.Event(blocking=True)
-    event.record(stream)
+    try:
+        event = events.get(key)
+        if event is None:
+            event = events[key] = torch.cuda.Event(blocking=True)
+        event.record(stream)
+    except RuntimeError as error:
+        # Callers release memory the queued work reads, such as KV pages a
+        # copy is still gathering, once this returns. Without a recorded
+        # event, wait on the stream itself.
+        events.pop(key, None)
+        logger.warning_once(
+            f"Could not record a host-completion event; waiting on the stream instead: {error}",
+            key="host_completion_tail_event",
+        )
+        stream.synchronize()
+        return
     event.synchronize()

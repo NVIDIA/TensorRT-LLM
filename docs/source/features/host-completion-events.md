@@ -39,7 +39,8 @@ it in every rank's environment through the launcher.
 
 `default` turns the feature off. It is named after CUDA's default event; the
 default setting is `auto`. Any other value raises a `ValueError` that names the
-accepted values when the backend first creates one of these events.
+accepted values. Each rank checks the value when it sets up its communicator,
+before any collective, so a bad value stops every rank at the same point.
 
 ## Trade-off
 
