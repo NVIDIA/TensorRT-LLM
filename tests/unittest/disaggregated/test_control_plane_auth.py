@@ -10,14 +10,14 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from tensorrt_llm._torch.disaggregation.native.messenger import CurveAuth
+from tensorrt_llm._torch.disaggregation.native.messenger import CurveAuth, ZMQMessenger
 from tensorrt_llm._torch.disaggregation.native.rank_info import NATIVE_TRANSFER_PROTOCOL_VERSION
 from tensorrt_llm._torch.disaggregation.native.transfer import (
+    MessageType,
     RankInfoAuthenticationError,
     RankInfoServer,
     Receiver,
     _make_native_curve_auth,
-    _make_rank_info_auth_key,
 )
 
 pytestmark = pytest.mark.cpu_only
@@ -28,15 +28,11 @@ _TRANSFER_MODULE = "tensorrt_llm._torch.disaggregation.native.transfer"
 _RECEIVER_ENDPOINT = "tcp://127.0.0.1:40100"
 
 
-def test_derived_keys_are_distinct_per_use() -> None:
-    rank_info_key = _make_rank_info_auth_key(_MASTER_KEY)
-    assert rank_info_key != _MASTER_KEY
-    assert rank_info_key != _make_rank_info_auth_key(_OTHER_MASTER_KEY)
+def test_curve_credentials_are_separated_from_the_master_key() -> None:
     auth = _make_native_curve_auth(_MASTER_KEY)
-    for key in (rank_info_key, _MASTER_KEY):
-        other = CurveAuth(key)
-        assert auth.client_public_key != other.client_public_key
-        assert auth.server_public_key != other.server_public_key
+    direct = CurveAuth(_MASTER_KEY)
+    assert auth.client_public_key != direct.client_public_key
+    assert auth.server_public_key != direct.server_public_key
 
 
 def test_curve_auth_only_when_key_configured() -> None:
@@ -49,7 +45,6 @@ def _make_receiver(master_key: Optional[bytes]) -> Receiver:
     receiver._sessions_lock = threading.Lock()
     receiver._shutdown = True
     receiver._rank_info_timeout_s = 2.0
-    receiver._rank_info_auth_key = _make_rank_info_auth_key(master_key)
     receiver._curve_auth = _make_native_curve_auth(master_key)
     receiver._messenger = Mock(endpoint=_RECEIVER_ENDPOINT)
     receiver._incompatible_peers = {}
@@ -66,7 +61,6 @@ def _rank_info_server(master_key: Optional[bytes]) -> Iterator[RankInfoServer]:
     with patch(f"{_TRANSFER_MODULE}.get_local_ip", return_value="127.0.0.1"):
         server = RankInfoServer(
             rank_info,
-            rank_info_auth_key=_make_rank_info_auth_key(master_key),
             curve_auth=_make_native_curve_auth(master_key),
         )
     try:
@@ -107,3 +101,17 @@ def test_rank_info_exchange_rejects_key_mismatch(receiver_key, server_key) -> No
         # An invalid connection must not prevent subsequent valid registration.
         _fetch(_make_receiver(server_key), server)
     assert not receiver._incompatible_peers
+
+
+def test_authenticated_rank_info_connection_rejects_wrong_target_and_remains_usable() -> None:
+    with _rank_info_server(_MASTER_KEY) as server:
+        with ZMQMessenger(
+            "DEALER", server.endpoint, auth=_make_native_curve_auth(_MASTER_KEY)
+        ) as client:
+            client.send([MessageType.REQUEST_INSTANCE_INFO, b"tcp://127.0.0.1:1"])
+            assert client.receive(timeout_ms=2000) == [
+                MessageType.RANK_INFO_ERROR,
+                b"RankInfo target endpoint mismatch",
+            ]
+            client.send([MessageType.REQUEST_INSTANCE_INFO, server.endpoint.encode()])
+            assert client.receive(timeout_ms=2000) == [MessageType.RANK_INFO_RESPONSE, b"rank-info"]

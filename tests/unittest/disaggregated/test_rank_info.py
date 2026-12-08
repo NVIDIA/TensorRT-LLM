@@ -373,6 +373,11 @@ def test_from_bytes_rejects_another_protocol_version_before_decoding_fields():
     with pytest.raises(ValueError, match=f"peer={_LEGACY_PROTOCOL_VERSION}"):
         RankInfo.from_bytes(msgpack.packb(older))
 
+    previous = msgpack.unpackb(ri.to_bytes(), strict_map_key=False)
+    previous["protocol_version"] = NATIVE_TRANSFER_PROTOCOL_VERSION - 1
+    with pytest.raises(ValueError, match=f"peer={NATIVE_TRANSFER_PROTOCOL_VERSION - 1}"):
+        RankInfo.from_bytes(msgpack.packb(previous))
+
     # A newer peer may add fields this release does not define; the version
     # mismatch is reported instead of a TypeError from the dataclass.
     newer = msgpack.unpackb(ri.to_bytes(), strict_map_key=False)

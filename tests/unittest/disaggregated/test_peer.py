@@ -639,11 +639,15 @@ def _make_receiver_for_view_validation(
         mode: str,
         endpoint: str | None = None,
         auth: transfer_module.CurveAuth | None = None,
+        monitor_auth_failures: bool = False,
     ) -> Mock:
         messenger = Mock()
         messenger.endpoint = endpoint or "tcp://receiver"
         if endpoint in sender_infos:
-            messenger.receive.return_value = [sender_infos[endpoint].to_bytes()]
+            messenger.receive.return_value = [
+                transfer_module.MessageType.RANK_INFO_RESPONSE,
+                sender_infos[endpoint].to_bytes(),
+            ]
         messengers[endpoint] = messenger
         return messenger
 
@@ -742,7 +746,9 @@ def test_receiver_rejects_view_mismatch_before_registration(
         assert receiver._dealers == {}
         assert messenger_factory.call_count == 2  # Receiver listener and one info lookup.
         receiver._request_sender_data.assert_not_called()
-        messengers[bad_endpoint].send.assert_called_once_with([MessageType.REQUEST_INSTANCE_INFO])
+        messengers[bad_endpoint].send.assert_called_once_with(
+            [MessageType.REQUEST_INSTANCE_INFO, bad_endpoint.encode()]
+        )
         messengers[bad_endpoint].receive.assert_called_once_with(timeout_ms=ANY)
         messengers[bad_endpoint].stop.assert_called_once_with()
         with pytest.raises(KeyError):
@@ -963,13 +969,16 @@ def test_peer_registrar_incompatible_peer_raises():
         reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
 
 
-def test_peer_registrar_rejects_mismatched_protocol_version():
+@pytest.mark.parametrize(
+    "peer_version", [NATIVE_TRANSFER_PROTOCOL_VERSION - 1, NATIVE_TRANSFER_PROTOCOL_VERSION + 1]
+)
+def test_peer_registrar_rejects_mismatched_protocol_version(peer_version):
     # A peer whose native transfer protocol version differs is rejected at
     # registration, before any other RankInfo field is trusted.
     self_rankinfo = make_rankinfo(instance_name="local")
     reg = _make_peer_registrar(self_rankinfo)
     peer_ri = make_rankinfo(instance_name="peer", instance_rank=4, page_table=make_page_table())
-    peer_ri.protocol_version = NATIVE_TRANSFER_PROTOCOL_VERSION + 1
+    peer_ri.protocol_version = peer_version
     with pytest.raises(ValueError, match="protocol version"):
         reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
 

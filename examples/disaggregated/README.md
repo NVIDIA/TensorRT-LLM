@@ -319,8 +319,10 @@ transceiver (`cache_transceiver_config.transceiver_runtime: CPP`) do not use
 these CURVE credentials. A worker warns when authentication and the bounce buffer
 are both enabled; securing that internal C++ channel is follow-up work.
 
-Upgrade communicating context and generation workers together before enabling
-native authentication. CURVE connections are incompatible with older native
+Upgrade communicating context and generation workers together, whether native
+authentication is enabled or disabled. RankInfo protocol version 5 uses typed
+discovery replies and target endpoints; mixed discovery versions are rejected.
+CURVE connections are incompatible with older native
 HMAC-over-frames authentication. Existing deployments that already set
 `internal_request_auth_key` for HTTP hand-off signing enable native authentication
 on upgrade as well. Native transfer workers require at least 16 bytes; replace
@@ -330,13 +332,12 @@ that names `internal_request_auth_key`; an unavailable peer can instead reach th
 RankInfo deadline. HTTP hand-off signing continues to use its existing key path.
 
 For gRPC, `internal_request_auth_key` is accepted and forwarded to native transfer
-workers. The existing RankInfo challenge/proof exchange remains inside the CURVE
-connection and uses a separate derived key. One configured KV transfer deadline
-covers both replies (60 seconds for direct callers without a transfer timeout).
-The server retains at most 4096 pending challenges, each valid for 10 seconds.
-Only clients authenticated with the deployment's CURVE credentials can submit
-RankInfo requests to this cache. Trusted clients can still exhaust it, causing
-new registrations to fail with "server busy" until capacity becomes available.
+workers. RankInfo requests and replies use the native connection directly, protected
+by CURVE when the key is configured.
+Each request includes the expected target endpoint, which the server checks against
+its own bound endpoint before returning metadata. The application keeps no pending
+authentication-challenge table. RankInfo does not require a second independent
+credential in addition to the CURVE credentials.
 
 Clients can then send requests to the disaggregated server at `localhost:8000`, which is an OpenAI API compatible endpoint.
 Set `internal_request_auth_key` to the same non-empty secret in the disaggregated

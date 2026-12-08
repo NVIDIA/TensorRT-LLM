@@ -223,7 +223,9 @@ def test_curve_rejects_mismatched_credentials(client_key, server_key) -> None:
     client_auth = CurveAuth(client_key) if client_key else None
     server_auth = CurveAuth(server_key) if server_key else None
     with ZMQMessenger("ROUTER", "tcp://127.0.0.1:*", auth=server_auth) as router:
-        with ZMQMessenger("DEALER", router.endpoint, auth=client_auth) as dealer:
+        with ZMQMessenger(
+            "DEALER", router.endpoint, auth=client_auth, monitor_auth_failures=True
+        ) as dealer:
             dealer.send([b"REQUEST_DATA"])
             with pytest.raises(ConnectionAuthenticationError, match="internal_request_auth_key"):
                 dealer.receive(timeout_ms=2000)
@@ -264,7 +266,9 @@ def test_curve_listener_survives_rejected_connection(curve_pair) -> None:
 
     with router:
         router.start_listener(on_message)
-        with ZMQMessenger("DEALER", router.endpoint, auth=None) as plain:
+        with ZMQMessenger(
+            "DEALER", router.endpoint, auth=None, monitor_auth_failures=True
+        ) as plain:
             plain.send([b"UNAUTHORIZED"])
             with pytest.raises(ConnectionAuthenticationError):
                 plain.receive(timeout_ms=2000)
@@ -275,7 +279,9 @@ def test_curve_listener_survives_rejected_connection(curve_pair) -> None:
 
 
 @contextmanager
-def _curve_tcp_proxy(endpoint: str, expected_frames: int) -> Iterator[tuple[str, threading.Event]]:
+def _curve_tcp_proxy(
+    endpoint: str, expected_frames: int, *, reset_handshakes: int = 0
+) -> Iterator[tuple[str, threading.Event]]:
     """Keep old inbound traffic readable and observe ZMTP frames before reconnecting."""
     forwarded = threading.Event()
     stop = threading.Event()
@@ -292,6 +298,7 @@ def _curve_tcp_proxy(endpoint: str, expected_frames: int) -> Iterator[tuple[str,
             client_buffers = {}
             greetings = set()
             frame_count = 0
+            remaining_resets = reset_handshakes
             with ExitStack() as connections:
                 try:
                     while not stop.is_set():
@@ -299,6 +306,13 @@ def _curve_tcp_proxy(endpoint: str, expected_frames: int) -> Iterator[tuple[str,
                         for source in readable:
                             if source is listener:
                                 client, _ = listener.accept()
+                                if remaining_resets:
+                                    with client:
+                                        client.settimeout(2)
+                                        # Count only connections that started ZMTP negotiation.
+                                        if client.recv(1):
+                                            remaining_resets -= 1
+                                    continue
                                 connections.enter_context(client)
                                 upstream = connections.enter_context(
                                     socket.create_connection((host, int(port)), timeout=2)
@@ -348,6 +362,25 @@ def _curve_tcp_proxy(endpoint: str, expected_frames: int) -> Iterator[tuple[str,
             thread.join(5)
             assert not thread.is_alive()
             assert not errors
+
+
+def test_send_only_curve_connection_recovers_after_handshake_failures() -> None:
+    payload = [b"REQUEST_DATA", b"recover-after-handshake-resets"]
+    with ZMQMessenger("ROUTER", "tcp://127.0.0.1:*", auth=CurveAuth(_KEY)) as router:
+        # Exceed both default 1000-message monitor pipe queues without reading
+        # replies or monitor events from the send-only connection.
+        with _curve_tcp_proxy(
+            router.endpoint, expected_frames=len(payload), reset_handshakes=2500
+        ) as (endpoint, forwarded):
+            with ZMQMessenger("DEALER", endpoint, auth=CurveAuth(_KEY)) as dealer:
+                dealer._socket.disconnect(endpoint)
+                dealer._socket.reconnect_ivl = 1
+                dealer._socket.connect(endpoint)
+                dealer.send(payload)
+                assert forwarded.wait(20), (
+                    "Control connection did not recover after handshake resets"
+                )
+                assert router.receive(timeout_ms=2000)[1:] == payload
 
 
 def test_curve_messages_unread_at_reconnect_are_all_delivered() -> None:

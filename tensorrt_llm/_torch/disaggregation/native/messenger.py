@@ -127,6 +127,10 @@ class ZMQMessenger(MessengerInterface):
 
     Each messenger owns its context, sockets and (for authenticated ROUTERs)
     ZAP authenticator thread. ``stop()`` releases all of them.
+
+    DEALERs that consume replies can set ``monitor_auth_failures=True`` to
+    report failed handshakes from ``receive()``. Send-only connections leave
+    it disabled so unread monitor events cannot block transport recovery.
     """
 
     SOCKET_MODES = {
@@ -148,6 +152,7 @@ class ZMQMessenger(MessengerInterface):
         endpoint: Optional[str] = None,
         *,
         auth: Optional[CurveAuth],
+        monitor_auth_failures: bool = False,
     ) -> None:
         if mode not in self.SOCKET_MODES:
             raise ValueError(
@@ -190,9 +195,11 @@ class ZMQMessenger(MessengerInterface):
                     self._socket.curve_publickey = auth.client_public_key
                     self._socket.curve_secretkey = auth.client_secret_key
                     self._socket.curve_serverkey = auth.server_public_key
-            # Monitor plain DEALERs too, so mixed security configurations fail
-            # at the handshake instead of waiting out the RankInfo deadline.
-            if auth is not None or mode == "DEALER":
+            # ROUTER listeners consume monitor events. Request/reply DEALERs
+            # opt in, including plain clients talking to authenticated peers.
+            if (auth is not None and mode == "ROUTER") or (
+                mode == "DEALER" and monitor_auth_failures
+            ):
                 self._monitor = self._socket.get_monitor_socket(events=self._AUTH_FAILURE_EVENTS)
                 resources.callback(self._monitor.close, linger=0)
             self._initialize_control_sockets(resources)
