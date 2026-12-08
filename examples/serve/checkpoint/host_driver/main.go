@@ -40,6 +40,12 @@ import (
 )
 
 const snapshotRevision = "4b1300a82c6676df020c201fa884cc602251e12e"
+
+const (
+	brokerNotStarted = "not_started"
+	brokerUnknown    = "unknown"
+	brokerCommitted  = "committed"
+)
 const attemptLabel = "com.nvidia.trtllm.snapshot.attempt"
 
 var hexID = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -146,10 +152,11 @@ type containerInfo struct {
 // dockerRuntime restricts every operation to one caller-owned immutable target.
 // Docker provides ownership/image identity; containerd provides the actual OCI spec.
 type dockerRuntime struct {
-	request  request
-	deadline operationDeadline
-	client   *containerd.Client
-	http     *http.Client
+	request       request
+	deadline      operationDeadline
+	client        *containerd.Client
+	http          *http.Client
+	verifiedImage string
 }
 
 func newRuntime(r request, deadline operationDeadline) (*dockerRuntime, error) {
@@ -328,9 +335,11 @@ func claimTarget(ctx context.Context, deadline operationDeadline, root, target s
 	return dir.Sync()
 }
 
-func (r *dockerRuntime) ResolveContainerImageID(ctx context.Context, id string) (string, error) {
-	info, err := r.inspect(ctx, id)
-	return info.Image, err
+func (r *dockerRuntime) ResolveContainerImageID(_ context.Context, id string) (string, error) {
+	if id != r.request.Container || r.verifiedImage == "" {
+		return "", errors.New("no verified image for this container")
+	}
+	return r.verifiedImage, nil
 }
 
 func (*dockerRuntime) ResolveContainerPodUID(context.Context, string) (string, error) {
@@ -409,58 +418,70 @@ func configuration(timeout int) *types.AgentConfig {
 	}
 }
 
-func execute(ctx context.Context, r request, deadline operationDeadline) (result map[string]any, retErr error) {
+// A helper failure may follow a committed broker transaction. Report the broker
+// outcome independently; it authorizes cleanup, never publication.
+func trackedBrokerCall[T any](result map[string]any, call func() (T, error)) (T, error) {
+	result["broker_outcome"] = brokerUnknown
+	value, err := call()
+	if err == nil {
+		result["broker_outcome"] = brokerCommitted
+	}
+	return value, err
+}
+
+func execute(ctx context.Context, r request, deadline operationDeadline, result map[string]any) error {
 	if err := deadline.check(ctx); err != nil {
-		return nil, err
+		return err
 	}
 	observed := &observations{}
 	log := logr.New(&evidenceSink{LogSink: logging.ConfigureLogger("stderr").GetSink(), observed: observed})
 	defer func() {
-		if result != nil {
-			result["upstream_events"] = observed.events
-		}
+		observed.mu.Lock()
+		defer observed.mu.Unlock()
+		result["upstream_events"] = slices.Clone(observed.events)
 	}()
 	rt, err := newRuntime(r, deadline)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rt.Close()
 	pid, spec, err := rt.ResolveContainer(ctx, r.Container)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	result = map[string]any{"snapshot_revision": snapshotRevision, "operation": r.Operation, "attempt": r.Attempt, "artifact": r.Artifact, "container": r.Container, "host_pid": pid}
+	result["host_pid"] = pid
 	if r.Operation == "inspect" {
-		return result, nil
+		return nil
 	}
 	if r.Operation == "restore" && !slices.Equal(spec.Process.Args, []string{"/bin/sleep", "infinity"}) {
-		return result, errors.New("restore destination must run only /bin/sleep infinity")
+		return errors.New("restore destination must run only /bin/sleep infinity")
 	}
 	cfg := configuration(r.TimeoutSeconds)
 	if err := cfg.Validate(); err != nil {
-		return result, err
+		return err
 	}
 	cfg.HostKernelVersion, err = snapshotruntime.ReadKernelVersion(snapshotruntime.HostProcPath)
 	if err != nil {
-		return result, err
+		return err
 	}
 	cfg.HostCPUFeatures, err = snapshotruntime.ReadCPUFeatures(snapshotruntime.HostProcPath)
 	if err != nil {
-		return result, err
+		return err
 	}
 	info, err := rt.inspect(ctx, r.Container)
 	if err != nil {
-		return result, err
+		return err
 	}
+	rt.verifiedImage = info.Image
 	env, err := environment(info, cfg)
 	if err != nil {
-		return result, err
+		return err
 	}
 	result["environment"] = env
 	broker := pagebroker.Client{ControlSocketPath: cfg.PageBroker.ControlSocketPath}
 	caps, err := broker.Capabilities(ctx)
 	if err != nil {
-		return result, err
+		return err
 	}
 	cfg.CustomStorageAvailable = caps.CustomStorageAvailable
 	result["custom_storage"] = caps.CustomStorageAvailable
@@ -468,17 +489,19 @@ func execute(ctx context.Context, r request, deadline operationDeadline) (result
 	if r.Operation == "capture" {
 		ready, err := snapshotruntime.ControlSentinelExists(pid, podcontract.ReadyForSnapshotFile)
 		if err != nil {
-			return result, err
+			return err
 		}
 		if !ready {
-			return result, errors.New("workload has not reached its clean capture boundary")
+			return errors.New("workload has not reached its clean capture boundary")
 		}
 		err = deadline.start(ctx, claim, cfg.Checkpoint.CheckpointTimeoutSeconds, func() error {
-			artifact, err := executor.Checkpoint(ctx, rt, log, executor.CheckpointRequest{
-				ContainerID: r.Container, ContainerName: "main", ContentUID: r.Artifact,
-				StartedAt: time.Now(), NodeName: "standalone", Pod: env,
-				CuInterposeRequested: r.Interpose,
-			}, cfg)
+			artifact, err := trackedBrokerCall(result, func() (*pagebroker.PublishedArtifact, error) {
+				return executor.Checkpoint(ctx, rt, log, executor.CheckpointRequest{
+					ContainerID: r.Container, ContainerName: "main", ContentUID: r.Artifact,
+					StartedAt: time.Now(), NodeName: "standalone", Pod: env,
+					CuInterposeRequested: r.Interpose,
+				}, cfg)
+			})
 			if err != nil {
 				return err
 			}
@@ -490,49 +513,51 @@ func execute(ctx context.Context, r request, deadline operationDeadline) (result
 			return nil
 		})
 		if err != nil {
-			return result, err
+			return err
 		}
 		artifactPath, err := nsmount.ResolveArtifactPath(cfg.Storage.BasePath, r.Artifact, "main")
 		if err != nil {
-			return result, err
+			return err
 		}
 		result["legacy_artifact_path"] = artifactPath
 		result["source_terminated"] = true
-		return result, nil
+		return nil
 	}
 	for _, sentinel := range []string{podcontract.RestoreCompleteFile, podcontract.RestoreFailedFile, podcontract.ReadyForSnapshotFile} {
 		exists, err := snapshotruntime.ControlSentinelExists(pid, sentinel)
 		if err != nil {
-			return result, err
+			return err
 		}
 		if exists {
-			return result, fmt.Errorf("destination has stale %s; use a fresh container and control mount", sentinel)
+			return fmt.Errorf("destination has stale %s; use a fresh container and control mount", sentinel)
 		}
 	}
 	artifactPath, err := nsmount.ResolveArtifactPath(cfg.Storage.BasePath, r.Artifact, "main")
 	if err != nil {
-		return result, err
+		return err
 	}
 	manifest, err := types.ReadManifest(artifactPath)
 	if err != nil {
-		return result, err
+		return err
 	}
 	if manifest.Host.KernelVersion == "" || manifest.Host.CPUArch == "" || len(manifest.Host.CPUFeatures) == 0 {
-		return result, errors.New("artifact lacks required host compatibility evidence")
+		return errors.New("artifact lacks required host compatibility evidence")
 	}
 	if mismatch := compat.Compare(compat.GatePreflight, manifest.CompatEnvironment(), env); len(mismatch) != 0 {
-		return result, compat.NewIncompatibleError(compat.GatePreflight, mismatch)
+		return compat.NewIncompatibleError(compat.GatePreflight, mismatch)
 	}
 	if manifest.K8s.CPULimit != env.CPULimit || manifest.K8s.MemoryLimit != env.MemoryLimit {
-		return result, errors.New("experiment requires identical source/destination CPU and memory limits")
+		return errors.New("experiment requires identical source/destination CPU and memory limits")
 	}
 	err = deadline.start(ctx, claim, &cfg.Restore.RestoreTimeoutSeconds, func() error {
-		restored, err := executor.Restore(ctx, rt, log, executor.RestoreRequest{
-			ContentUID: r.Artifact, BasePath: cfg.Storage.BasePath, ContainerID: r.Container,
-			StartedAt: time.Now(), ArtifactContainerName: "main", DestinationContainerName: "main",
-			CustomStorageAvailable: cfg.CustomStorageAvailable, PageBrokerControlSocketPath: cfg.PageBroker.ControlSocketPath,
-			PageBrokerRestoreMode: cfg.PageBroker.RestoreMode, WithoutProxy: true,
-		}, nsmount.New(log))
+		restored, err := trackedBrokerCall(result, func() (executor.RestoreResult, error) {
+			return executor.Restore(ctx, rt, log, executor.RestoreRequest{
+				ContentUID: r.Artifact, BasePath: cfg.Storage.BasePath, ContainerID: r.Container,
+				StartedAt: time.Now(), ArtifactContainerName: "main", DestinationContainerName: "main",
+				CustomStorageAvailable: cfg.CustomStorageAvailable, PageBrokerControlSocketPath: cfg.PageBroker.ControlSocketPath,
+				PageBrokerRestoreMode: cfg.PageBroker.RestoreMode, WithoutProxy: true,
+			}, nsmount.New(log))
+		})
 		if err != nil {
 			// A successful memory restore with incomplete host cleanup is not publishable.
 			return err
@@ -548,7 +573,7 @@ func execute(ctx context.Context, r request, deadline operationDeadline) (result
 		result["memory_ready"] = true
 		return nil
 	})
-	return result, err
+	return err
 }
 
 func failureKind(err error) string {
@@ -577,6 +602,12 @@ func main() {
 	if err == nil {
 		err = r.validate()
 	}
+	result := map[string]any{"snapshot_revision": snapshotRevision, "status": "FAIL"}
+	if err == nil {
+		result["operation"], result["attempt"] = r.Operation, r.Attempt
+		result["artifact"], result["container"] = r.Artifact, r.Container
+		result["broker_outcome"] = brokerNotStarted
+	}
 	if err == nil && os.Geteuid() != 0 {
 		err = errors.New("run only in the authorized privileged host-driver container")
 	}
@@ -587,17 +618,12 @@ func main() {
 	if err == nil {
 		deadline, err = bindDeadline(r.DeadlineMonotonic, r.TimeoutSeconds, time.Now, hostMonotonic)
 	}
-	result := map[string]any{"snapshot_revision": snapshotRevision, "status": "FAIL"}
 	if err == nil {
 		ctx, cancel := context.WithDeadline(context.Background(), deadline.end)
 		defer cancel()
-		var observed map[string]any
-		observed, err = execute(ctx, r, deadline)
+		err = execute(ctx, r, deadline, result)
 		if err == nil {
 			err = deadline.check(ctx)
-		}
-		for key, value := range observed {
-			result[key] = value
 		}
 	}
 	if err != nil {

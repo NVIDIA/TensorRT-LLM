@@ -32,11 +32,14 @@ from pathlib import Path
 
 import deployment
 import yaml
-from coordinator import _check_driver, _private_dir, _remaining, _save, _sync_dir
+from coordinator import _check_driver, _entry_exists, _private_dir, _remaining, _save, _sync_dir
 from engine_client import _FLAGS, _READY, _check_result, _docker_exchange
 
 PORT = 8000
 LABEL = "com.nvidia.trtllm.snapshot.attempt"
+_HELPER_TOKEN = "com.nvidia.trtllm.snapshot.helper-token"
+_FAIL_IDENTITY = ("operation", "attempt", "artifact", "container", "snapshot_revision")
+_CONFIRMED_BROKER_OUTCOMES = ("not_started", "committed")
 LAUNCHER = "/tmp/snapshot-cuda/cuinterpose-launch"
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 _ID = re.compile("[0-9a-f]{64}")
@@ -81,23 +84,39 @@ def _json(raw: bytes) -> dict:
     return value
 
 
+class _NotDispatched(TimeoutError):
+    """The live adapter did not invoke the Docker CLI."""
+
+
+class _HelperFailed(RuntimeError):
+    def __init__(self, message: str, receipt: dict) -> None:
+        super().__init__(message)
+        self.receipt = receipt
+
+
 def _run(args: list[str], deadline: float, data: bytes = b"") -> bytes:
     _require(tuple(args[:2]) == deployment.DOCKER, "Expected the fixed local Docker daemon")
     attached = args[2:4] == ["start", "--attach"]
     with tempfile.TemporaryDirectory() as config:
+        try:
+            timeout = _remaining(deadline)
+        except TimeoutError as exc:
+            raise _NotDispatched("Checkpoint deadline expired before Docker dispatch") from exc
         result = subprocess.run(
             [*deployment.DOCKER, "--config", config, *args[2:]],
             input=data,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL if attached else None,
             check=not attached,
-            timeout=_remaining(deadline),
+            timeout=timeout,
             env={"PATH": os.defpath, "HOME": config},
             # A non-TTY docker start --attach proxies terminal signals to the helper.
             start_new_session=attached,
         )
+    _remaining(deadline)
     if attached and result.returncode:
         kind = None
+        receipt = {}
         if len(result.stdout) <= 128 * 1024:
             try:
                 report = _json(result.stdout)
@@ -106,10 +125,14 @@ def _run(args: list[str], deadline: float, data: bytes = b"") -> bytes:
             else:
                 if report.get("status") == "FAIL":
                     kind = report.get("failure_kind")
-        if kind in ("deadline", "restore_cleanup", "host_operation"):
-            raise RuntimeError(f"Snapshot helper failed: {kind}")
-        raise RuntimeError("Snapshot helper failed")
-    _remaining(deadline)
+                    if (
+                        result.returncode == 1
+                        and kind != "restore_cleanup"
+                        and report.get("broker_outcome") in _CONFIRMED_BROKER_OUTCOMES
+                    ):
+                        receipt = {k: report.get(k) for k in _FAIL_IDENTITY}
+        suffix = f": {kind}" if kind in ("deadline", "restore_cleanup", "host_operation") else ""
+        raise _HelperFailed(f"Snapshot helper failed{suffix}", receipt)
     return result.stdout
 
 
@@ -236,7 +259,8 @@ class Adapter:
             and not h["CapAdd"]
             and not h["Devices"]
             and not h["VolumesFrom"]
-            and not h["SecurityOpt"]
+            and "SecurityOpt" in h
+            and h["SecurityOpt"] in (None, [])
             and not h.get("Tmpfs")
             and not h.get("DeviceCgroupRules")
             and h.get("UTSMode", "") == ""
@@ -329,6 +353,20 @@ class Adapter:
     def read(self, name: str) -> dict:
         return _json((self.journal / name).read_bytes())
 
+    def dispatch_docker(self, marker: str, evidence: dict, *args: str, data: bytes = b"") -> bytes:
+        try:
+            return self.docker(*args, data=data)
+        except _NotDispatched:
+            # Safety evidence only. No Docker operation is allowed on the expired budget.
+            _save(self.journal / marker, evidence)
+            raise
+
+    def unsent(self, marker: str, expected: dict) -> bool:
+        if not _entry_exists(self.journal / marker):
+            return False
+        _require(self.read(marker) == expected, "Mismatched non-dispatch evidence")
+        return True
+
     def process_stamp(self, obj: dict) -> dict:
         return {
             "container": obj["id"],
@@ -365,8 +403,16 @@ class Adapter:
         }
 
     def retire_helper(
-        self, helper: str, *, unrecorded: dict | None = None, broker_pass: dict | None = None
+        self,
+        helper: str,
+        intent: dict,
+        *,
+        never_started: bool = False,
+        confirmed_exit: int | None = None,
     ) -> dict:
+        _require(self.read("helper-pending") == intent, "Mismatched pending helper")
+        token = intent["token"]
+        _require(_matches(_ATTEMPT, token), "Invalid pending helper token")
         info = self.inspect(helper)
         state = info["state"]
         created = state["Status"] == "created"
@@ -374,37 +420,38 @@ class Adapter:
             info["image"] == self.config.host_image
             and info["labels"].get(LABEL) == self.attempt
             and info["labels"].get(deployment._LABEL) == self.config.deployment_id
+            and ("attempt" not in intent or info["labels"].get(_HELPER_TOKEN) == token)
             and state["Running"] is False
             and state["Pid"] == 0
-            and (created or (unrecorded is None and state["Status"] == "exited")),
+            and (created or (not never_started and state["Status"] == "exited")),
             "Snapshot helper exit unconfirmed; reconcile outstanding helper",
         )
-        clear_broker = broker_pass is not None
-        if unrecorded is not None and self.broker_pending.exists():
-            # A matching, gated intent precedes the durable helper ID. A legacy fence
-            # or a created helper alone cannot rule out an outstanding start RPC.
+        broker = self.broker_record(intent, helper)
+        clear_broker = confirmed_exit is not None
+        if never_started and _entry_exists(self.broker_pending):
+            # Only the missing durable start gate or the live caller's unsent receipt
+            # rules out an outstanding start RPC. A created helper alone does not.
             _require(
-                unrecorded["op"] in ("capture", "restore")
-                and _json(self.broker_pending.read_bytes())
-                == self.broker_record(unrecorded, helper),
+                intent["op"] in ("capture", "restore")
+                and _json(self.broker_pending.read_bytes()) == broker,
                 "PageBroker transaction unconfirmed",
             )
             clear_broker = True
-        if broker_pass is not None:
-            # At the pinned revision a clean executor return includes broker commit and cleanup.
-            # An exited helper alone says nothing about transactions held by the separate broker.
+        if confirmed_exit is not None:
             _require(
                 not created
-                and state["ExitCode"] == 0
+                and type(state["ExitCode"]) is int
+                and state["ExitCode"] == confirmed_exit
                 and state["OOMKilled"] is False
-                and _json(self.broker_pending.read_bytes()) == broker_pass,
+                and self.read("helper-" + token) == {"helper": helper}
+                and _json(self.broker_pending.read_bytes()) == broker,
                 "Snapshot helper did not confirm the pending PageBroker operation",
             )
         if clear_broker:
             self.broker_pending.unlink()
             _sync_dir(self.state)
-        if unrecorded is not None:
-            self.save("helper-" + unrecorded["token"], {"helper": helper})
+        if never_started and not _entry_exists(self.journal / ("helper-" + token)):
+            self.save("helper-" + token, {"helper": helper})
         _require(self.docker("rm", helper).strip() == helper.encode(), "Removal unconfirmed")
         (self.journal / "helper-pending").unlink()
         _sync_dir(self.journal)
@@ -414,20 +461,38 @@ class Adapter:
         intent = self.read("helper-pending")
         token = intent["token"]
         _require(_matches(_ATTEMPT, token), "Invalid pending helper token")
-        try:
-            (self.journal / ("helper-" + token)).lstat()
-        except FileNotFoundError:
-            helper = self.lookup(
-                f"label={LABEL}={self.attempt}",
-                f"label={deployment._LABEL}={self.config.deployment_id}",
+        labels = [
+            f"label={LABEL}={self.attempt}",
+            f"label={deployment._LABEL}={self.config.deployment_id}",
+        ]
+        if "attempt" in intent:
+            _require(
+                intent["attempt"] == self.attempt and intent["template"] == self.template,
+                "Mismatched helper intent",
             )
+            labels.append(f"label={_HELPER_TOKEN}={token}")
+        if not _entry_exists(self.journal / ("helper-" + token)):
+            helper = self.lookup(*labels)
+            if self.unsent("helper-create-unsent-" + token, intent):
+                _require(
+                    helper is None
+                    and not _entry_exists(self.broker_pending)
+                    and "attempt" in intent,
+                    "Conflicting helper create evidence",
+                )
+                (self.journal / "helper-pending").unlink()
+                _sync_dir(self.journal)
+                return
             if helper is None:
                 raise ValueError("Helper create outcome unknown; reconcile outstanding helper")
-            self.retire_helper(helper, unrecorded=intent)
+            self.retire_helper(helper, intent, never_started=True)
         else:
             helper = self.read("helper-" + token)["helper"]
             if self.present(helper):
-                self.retire_helper(helper)
+                unsent = self.unsent(
+                    "helper-start-unsent-" + token, self.broker_record(intent, helper)
+                )
+                self.retire_helper(helper, intent, never_started=unsent)
             else:
                 (self.journal / "helper-pending").unlink()
                 _sync_dir(self.journal)
@@ -436,21 +501,32 @@ class Adapter:
         # The intent fences late daemon work even if this adapter is killed mid-RPC.
         token = secrets.token_hex(16)
         _require(_remaining(self.deadline) >= 1, "Insufficient Snapshot budget")
-        intent = {"op": op, "container": obj["id"], "token": token}
+        intent = {
+            "attempt": self.attempt,
+            "template": self.template,
+            "op": op,
+            "container": obj["id"],
+            "token": token,
+        }
         self.save("helper-pending", intent)
         argv = deployment.host_helper_args(self.config, self.attempt)
-        helper = _run(argv, self.deadline).strip().decode()
+        argv[-1:-1] = ["--label", f"{_HELPER_TOKEN}={token}"]
+        helper = (
+            self.dispatch_docker("helper-create-unsent-" + token, intent, *argv[2:])
+            .strip()
+            .decode()
+        )
         _require(_matches(_ID, helper), "No immutable helper ID")
         seconds = int(_remaining(self.deadline))
         if seconds < 1:
-            self.retire_helper(helper, unrecorded=intent)
+            self.retire_helper(helper, intent, never_started=True)
             raise ValueError("Insufficient Snapshot budget")
         mutating = op in ("capture", "restore")
         broker_op = self.broker_record(intent, helper)
         if mutating:
             _save(self.broker_pending, broker_op, deadline=self.deadline)
         self.save("helper-" + token, {"helper": helper})
-        broker_pass = None
+        confirmed_exit = None
         try:
             request = {
                 "operation": op,
@@ -463,8 +539,14 @@ class Adapter:
                 "timeout_seconds": seconds,
                 "deadline_monotonic": self.deadline,
             }
-            raw = self.docker(
-                "start", "--attach", "--interactive", helper, data=json.dumps(request).encode()
+            raw = self.dispatch_docker(
+                "helper-start-unsent-" + token,
+                broker_op,
+                "start",
+                "--attach",
+                "--interactive",
+                helper,
+                data=json.dumps(request).encode(),
             )
             result = _json(raw)
             _check_driver({"snapshot": result}, op, self.attempt, self.template, obj["id"])
@@ -484,10 +566,21 @@ class Adapter:
                     ),
                     "Incomplete Snapshot transaction result",
                 )
-                broker_pass = broker_op
+                confirmed_exit = 0
+        except _HelperFailed as exc:
+            if mutating and exc.receipt == {
+                "operation": op,
+                "attempt": self.attempt,
+                "artifact": self.template,
+                "container": obj["id"],
+                "snapshot_revision": deployment.SNAPSHOT_REVISION,
+            }:
+                confirmed_exit = 1
+            raise
         finally:
             # A timeout is not an exit. Never remove a running helper or claim containment.
-            state = self.retire_helper(helper, broker_pass=broker_pass)
+            _remaining(self.deadline)
+            state = self.retire_helper(helper, intent, confirmed_exit=confirmed_exit)
         _require(
             state["Status"] == "exited" and state["ExitCode"] == 0 and not state["OOMKilled"],
             "Snapshot helper failed",
@@ -558,15 +651,15 @@ class Adapter:
         )
         deployment.check_health(self.config, deadline=self.deadline)
         _require(
-            not any((self.journal / n).exists() for n in ("capture-intent", "helper-pending")),
+            not any(_entry_exists(self.journal / n) for n in ("capture-intent", "helper-pending")),
             "Source was already claimed",
         )
         obj = self.profile(source, source=True)
         stamp = self.stamp(obj)
         self.fresh()
         _require(
-            not os.path.lexists(self.config.root / "checkpoints" / "artifacts" / self.template)
-            and not os.path.lexists(self.config.root / "checkpoints" / ".attempts" / source),
+            not _entry_exists(self.config.root / "checkpoints" / "artifacts" / self.template)
+            and not _entry_exists(self.config.root / "checkpoints" / ".attempts" / source),
             "Stale Snapshot source or artifact",
         )
         self.driver("inspect", obj)
@@ -576,7 +669,7 @@ class Adapter:
         )
         self.control_binding(source, listener=True)
         path = self.journal / "binding.json"
-        if path.exists():
+        if _entry_exists(path):
             _require(self.read("binding.json")["stamp"] == stamp, "Different source already bound")
             path.unlink()
         self.save("binding.json", {"stamp": stamp, "deadline": self.deadline})
@@ -590,9 +683,10 @@ class Adapter:
         _require(self.stamp(obj) == binding["stamp"], "Expired or changed source binding")
         self.fresh()
         tree = self.config.root / "checkpoints" / "artifacts" / self.template
-        _require(not os.path.lexists(tree), "Refusing to capture over an existing artifact")
+        _require(not _entry_exists(tree), "Refusing to capture over an existing artifact")
         state_digest = self.status(source, status_headers, identity, serving=False)
         self.save("capture-intent", {"source": source})
+        _remaining(self.deadline)
         # Only after a fresh, corroborated capture-safe reply in this exact namespace.
         with (self.control / "ready-for-snapshot").open("xb") as stream:
             stream.flush()
@@ -635,9 +729,16 @@ class Adapter:
             "Captured artifact changed",
         )
         self.control.mkdir(mode=0o700)
-        self.save("create-intent", {"template": self.template})
+        intent = {
+            "attempt": self.attempt,
+            "template": self.template,
+            "token": secrets.token_hex(16),
+        }
+        self.save("create-intent", intent)
         cid = (
-            self.docker(
+            self.dispatch_docker(
+                "target-create-unsent",
+                intent,
                 "create",
                 "--pull=never",
                 "--name",
@@ -646,10 +747,7 @@ class Adapter:
                 "--restart=no",
                 "--no-healthcheck",
                 "--ipc=private",
-                "--shm-size=1g",
-                "--cpus=16",
-                "--memory=128g",
-                "--memory-swap=128g",
+                *deployment.RESIDENT_RESOURCE_ARGS,
                 "--gpus",
                 f"device={self.config.gpu}",
                 "--env",
@@ -792,50 +890,66 @@ class Adapter:
         """Fence a late bind, then retire only a stopped helper from source inspection."""
         _require(
             not any(
-                (self.journal / n).exists()
+                _entry_exists(self.journal / n)
                 for n in ("capture-intent", "discard-intent", "discarded.json", "published.json")
             )
-            and not self.broker_pending.exists(),
+            and not _entry_exists(self.broker_pending),
             "Preflight retirement cannot confirm a mutating attempt",
         )
-        pending = (self.journal / "helper-pending").exists()
+        pending = _entry_exists(self.journal / "helper-pending")
         if pending:
             _require(self.read("helper-pending").get("op") == "inspect", "Not an inspect helper")
-        if not (self.journal / "preflight-retire-intent").exists():
+        if not _entry_exists(self.journal / "preflight-retire-intent"):
             self.save("preflight-retire-intent", {"template": self.template})
         if pending:
             self.reconcile_helper()
         return {"preflight_retired": True}
 
     def discard(self) -> dict:
-        _require(not (self.journal / "published.json").exists(), "Cannot discard published target")
-        if (self.journal / "discarded.json").exists():
-            _require(not self.broker_pending.exists(), "PageBroker transaction unconfirmed")
+        _require(
+            not _entry_exists(self.journal / "published.json"), "Cannot discard published target"
+        )
+        if _entry_exists(self.journal / "discarded.json"):
+            _require(not _entry_exists(self.broker_pending), "PageBroker transaction unconfirmed")
             _require(self.read("discarded.json") == {"template": self.template}, "Invalid receipt")
             return {"contained": True}
-        if not (self.journal / "discard-intent").exists():
+        if not _entry_exists(self.journal / "discard-intent"):
             self.save("discard-intent", {"template": self.template})
-        if (self.journal / "helper-pending").exists():
+        if _entry_exists(self.journal / "helper-pending"):
             self.reconcile_helper()
         # The broker may still own CUDA mappings even after the helper exits.
-        _require(not self.broker_pending.exists(), "PageBroker transaction unconfirmed")
+        _require(not _entry_exists(self.broker_pending), "PageBroker transaction unconfirmed")
         source = self.attempt == self.template
         unrecorded = False
         if source:
-            if (self.journal / "binding.json").exists():
+            if _entry_exists(self.journal / "binding.json"):
                 container = self.read("binding.json")["stamp"]["container"]
                 _require(_matches(_ID, container), "Invalid bound source")
             else:
-                _require(not (self.journal / "capture-intent").exists(), "Missing source binding")
+                _require(
+                    not _entry_exists(self.journal / "capture-intent"), "Missing source binding"
+                )
                 container = None
-        elif (self.journal / "create-intent").exists():
-            if (self.journal / "target.json").exists():
+        elif _entry_exists(self.journal / "create-intent"):
+            if _entry_exists(self.journal / "target.json"):
                 container = self.read("target.json")["target"]
                 _require(_matches(_ID, container), "Invalid recorded target")
             else:
                 container = self.lookup(f"name=^/warp-target-{self.attempt}$")
-                _require(container is not None, "Target create outcome unknown; reconcile attempt")
-                unrecorded = True
+                intent = self.read("create-intent")
+                if self.unsent("target-create-unsent", intent):
+                    _require(
+                        intent.get("attempt") == self.attempt
+                        and intent["template"] == self.template
+                        and _matches(_ATTEMPT, intent.get("token"))
+                        and container is None,
+                        "Conflicting target create evidence",
+                    )
+                else:
+                    _require(
+                        container is not None, "Target create outcome unknown; reconcile attempt"
+                    )
+                    unrecorded = True
         else:
             container = None
         if container and (unrecorded or self.present(container)):
@@ -871,11 +985,11 @@ class Adapter:
                 )
             elif obj["state"]["Running"]:
                 current = self.profile(container, source=source)
-                if source or (self.journal / "restored.json").exists():
+                if source or _entry_exists(self.journal / "restored.json"):
                     stamp = self.read("binding.json" if source else "restored.json")["stamp"]
                 else:
                     _require(
-                        (self.journal / "target-process.json").is_file(),
+                        _entry_exists(self.journal / "target-process.json", regular=True),
                         "Target start outcome unknown; reconcile process identity",
                     )
                     stamp = self.read("target-process.json")
@@ -941,7 +1055,7 @@ def dispatch(config: deployment.Deployment, request: dict) -> dict:
     lock = os.open(backend.state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if backend.broker_pending.exists() and action != "resolve":
+        if _entry_exists(backend.broker_pending) and action != "resolve":
             pending = _json(backend.broker_pending.read_bytes())
             _require(
                 action == "discard"
@@ -949,7 +1063,7 @@ def dispatch(config: deployment.Deployment, request: dict) -> dict:
                 and pending["template"] == template,
                 "PageBroker transaction unconfirmed",
             )
-        if not backend.journal.exists():
+        if not _entry_exists(backend.journal):
             _require(
                 action in ("bind_source", "restore", "discard", "retire_preflight"),
                 "Unbound attempt",
@@ -963,7 +1077,7 @@ def dispatch(config: deployment.Deployment, request: dict) -> dict:
         _require(backend.read("owner.json") == {"template": template}, "Wrong template for attempt")
         if action != "retire_preflight":
             _require(
-                not (backend.journal / "preflight-retire-intent").exists(),
+                not _entry_exists(backend.journal / "preflight-retire-intent"),
                 "Preflight retired or retiring",
             )
         if action == "retire_preflight":
@@ -971,9 +1085,9 @@ def dispatch(config: deployment.Deployment, request: dict) -> dict:
         elif action == "discard":
             result = backend.discard()
         else:
-            _require(not (backend.journal / "discarded.json").exists(), "Attempt was discarded")
+            _require(not _entry_exists(backend.journal / "discarded.json"), "Attempt was discarded")
             _require(
-                not (backend.journal / "discard-intent").exists(),
+                not _entry_exists(backend.journal / "discard-intent"),
                 "Discard pending; reconcile attempt",
             )
             operations = {

@@ -64,37 +64,57 @@ class Host:
             raise RuntimeError("The private control channel does not match the owned container")
         return EngineClient(port, key, container=expected)
 
+    def check_environment(self) -> None:
+        """Refuse managed environments before claiming or launching bundled operations."""
+        if self.bundled and any(
+            k in os.environ for k in ("SLURM_JOB_ID", "KUBERNETES_SERVICE_HOST")
+        ):
+            raise ValueError("Run the bundled adapter from an authorized standalone host")
+
     def call(
-        self, action: str, attempt: str, template: str, deadline: float, **fields: object
+        self,
+        action: str,
+        attempt: str,
+        template: str,
+        deadline: float,
+        *,
+        on_launch: Callable[[], None] | None = None,
+        **fields: object,
     ) -> dict:
         """Request one bounded host operation and verify its final receipt.
 
         Args:
             action: Operation in the local host-adapter contract.
-            attempt: Fresh identifier for this capture or restore.
+            attempt: Template ID for source operations, or the destination attempt ID for restore.
             template: Immutable template identifier.
             deadline: Local host monotonic deadline, shared with the adapter.
+            on_launch: Mark possible dispatch after local checks, just before subprocess launch.
             **fields: Operation-specific inputs, never engine credentials.
 
         Returns:
             The correlated final result, not a progress marker.
 
         Raises:
-            RuntimeError: The adapter failed or returned an unrelated receipt.
+            subprocess.CalledProcessError: The adapter exited unsuccessfully.
+            subprocess.TimeoutExpired: The adapter did not exit within its budget.
+            TimeoutError: The operation deadline expired.
+            ValueError: The environment or receipt is invalid.
+            RuntimeError: The receipt does not identify this operation.
         """
         envelope = {"version": 1, "action": action, "attempt": attempt, "template": template}
         request = {**envelope, "deadline_monotonic": deadline, "input": fields}
-        if self.bundled and any(
-            k in os.environ for k in ("SLURM_JOB_ID", "KUBERNETES_SERVICE_HOST")
-        ):
-            raise ValueError("Run the bundled adapter from an authorized standalone host")
+        self.check_environment()
+        payload = json.dumps(request).encode()
+        timeout = _remaining(deadline)
+        if on_launch is not None:
+            on_launch()
         run = subprocess.run(
             self.command,
-            input=json.dumps(request).encode(),
+            input=payload,
             stdout=subprocess.PIPE,
             env={"PATH": os.defpath},
             start_new_session=True,
-            timeout=_remaining(deadline),
+            timeout=timeout,
             check=True,
         )
         _remaining(deadline)
@@ -107,6 +127,17 @@ class Host:
         ):
             raise RuntimeError(f"No matching final host receipt for {action}")
         return receipt["result"]
+
+
+def _entry_exists(path: Path, *, regular: bool = False) -> bool:
+    """Only a missing directory entry is absent; unreadable state must keep the fence."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if regular and not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"Expected a regular checkpoint record: {path}")
+    return True
 
 
 def _private_dir(path: Path) -> None:
@@ -219,18 +250,11 @@ def _contain(host: Host, attempt: str, template: str) -> bool:
     return False
 
 
-def _committed_manifest(directory: Path, template: str) -> dict:
-    """Require positive evidence of this artifact's on-time commit, even without a pending marker."""
+def _committed_manifest(directory: Path, template: str) -> dict | None:
+    """Validate the manifest; return it only with positive evidence of an on-time commit."""
     manifest = json.loads((directory / "manifest.json").read_bytes())
     commit = directory / "capture-committed.json"
     digest = manifest["artifact_digest"]
-    if (
-        (directory / "pending-capture.json").exists()
-        or not commit.is_file()
-        or not _digest(digest)
-        or json.loads(commit.read_bytes()) != {"attempt": template, "artifact_digest": digest}
-    ):
-        raise RuntimeError("Capture publication is unconfirmed; reconcile the source attempt")
     identity = manifest["identity"]
     if (
         type(manifest["version"]) is not int
@@ -243,9 +267,19 @@ def _committed_manifest(directory: Path, template: str) -> dict:
         or not _digest(identity["profile_digest"])
         or not _digest(identity["cohort_digest"])
         or not _digest(manifest["source"])
+        or not _digest(digest)
     ):
         raise ValueError("Invalid template manifest")
     validate_probe(manifest["probe"])
+    if not _entry_exists(commit) or json.loads(commit.read_bytes()) != {
+        "attempt": template,
+        "artifact_digest": digest,
+    }:
+        return None
+    if _entry_exists(directory / "pending-capture.json") or _entry_exists(
+        directory / "contained-capture.json"
+    ):
+        raise RuntimeError("Capture commit conflicts with pending work or containment")
     return manifest
 
 
@@ -276,19 +310,22 @@ def capture(
     if not _digest(source):
         raise ValueError("Expected a full immutable source container ID")
     validate_probe(probe)
-    if directory.exists():
+    if _entry_exists(directory):
         raise FileExistsError(directory)
     # The source is already warm. Its immutable host ownership label was set at launch.
     attempt = template
     pending = directory / "pending-capture.json"
+    journaled = False
     dispatched = False
     manifest_saved = False
 
     def before_dispatch() -> None:
         """Claim the template once, after read-only preflight and before any mutation."""
+        nonlocal journaled
         directory.mkdir(mode=0o700)
         _sync_dir(state)
         _save(pending, {"attempt": attempt, "source": source})
+        journaled = True
         if claim is not None:
             claim(attempt, "capture")
 
@@ -349,7 +386,7 @@ def capture(
             deadline,
         )
     finally:
-        if not dispatched and host.bundled and claim is not None and pending.exists():
+        if journaled and not dispatched:
             _save(directory / "prepare-not-sent.json", {"attempt": attempt})
         if dispatched and not manifest_saved and _contain(host, attempt, template):
             _save(directory / "contained-capture.json", {"attempt": attempt})
@@ -380,11 +417,13 @@ def restore(
     directory, deadline = _start(state, template, budget)
     _private_dir(directory)
     manifest = _committed_manifest(directory, template)
+    if manifest is None:
+        raise RuntimeError("Capture publication is unconfirmed; reconcile the source attempt")
     identity = manifest["identity"]
     source, digest = manifest["source"], manifest["artifact_digest"]
     attempt = secrets.token_hex(16)
     active = directory / "active-restore.json"
-    if active.exists():
+    if _entry_exists(active):
         raise FileExistsError(active)
     if claim is not None:
         claim(attempt, "restore_pre_dispatch")
@@ -398,6 +437,11 @@ def restore(
     intent = journal / "publishing.json"
     publishing = False
     retired = False
+
+    def on_publish_launch() -> None:
+        nonlocal publishing
+        publishing = True
+
     try:
         result = host.call(
             "restore",
@@ -427,12 +471,19 @@ def restore(
         engine.validate_and_activate(
             identity, attempt, attempt, manifest["probe"], _remaining(deadline)
         )
-        # A lost publish reply can mean the target is already serving. Never destroy it on timeout.
+        # After possible dispatch, only the bundled adapter can guard discard against publication.
         _save(intent, {"target": target})
         proof = {"status_headers": engine.status_headers()} if host.bundled else {}
         _remaining(deadline)
-        publishing = True
-        result = host.call("publish", attempt, template, deadline, target=target, **proof)
+        result = host.call(
+            "publish",
+            attempt,
+            template,
+            deadline,
+            on_launch=on_publish_launch,
+            target=target,
+            **proof,
+        )
         if result.get("target") != target or result.get("published") is not True:
             raise RuntimeError("Host publication is unconfirmed")
         _save(journal / "published.json", {"target": target}, deadline=deadline)
@@ -450,7 +501,7 @@ def restore(
                 file=sys.stderr,
             )
         elif not retired:
-            if intent.exists():
+            if _entry_exists(intent):
                 # Only this live attempt knows it never entered the adapter's publish call.
                 intent.rename(journal / "publish-not-sent.json")
                 _sync_dir(journal)
@@ -465,7 +516,7 @@ def restore(
 def _acknowledged_target(journal: Path) -> str | None:
     """Return only a target with matching intent, publication and on-time acknowledgment."""
     ack = journal / "publication-acknowledged.json"
-    if not ack.is_file() or (journal / "publish-not-sent.json").exists():
+    if not _entry_exists(ack, regular=True) or _entry_exists(journal / "publish-not-sent.json"):
         return None
     receipt = json.loads(ack.read_bytes())
     if not isinstance(receipt, dict):
@@ -475,7 +526,9 @@ def _acknowledged_target(journal: Path) -> str | None:
         return None
     for name in ("publishing.json", "published.json"):
         path = journal / name
-        if not path.is_file() or json.loads(path.read_bytes()) != {"target": target}:
+        if not _entry_exists(path, regular=True) or json.loads(path.read_bytes()) != {
+            "target": target
+        }:
             return None
     return target
 
@@ -511,7 +564,7 @@ def generate(
     if not host.bundled or not _digest(target):
         raise ValueError("Generation requires the bundled adapter and a full destination ID")
     _private_dir(directory)
-    if (directory / "active-restore.json").exists():
+    if _entry_exists(directory / "active-restore.json"):
         raise RuntimeError("Restore transaction is unconfirmed; generation is blocked")
     for journal in directory.iterdir():
         if not re.fullmatch(r"[0-9a-f]{32}", journal.name):
@@ -528,7 +581,7 @@ def generate(
 
 @contextmanager
 def _transaction(
-    root: Path, state: Path, template: str, command: str, budget: float
+    root: Path, state: Path, template: str, command: str, budget: float, *, bundled: bool
 ) -> Iterator[Callable[[str, str], None]]:
     """Serialize CLI operations before preflight; retain unconfirmed work across CLI exits."""
     directory, _ = _start(state, template, budget)
@@ -542,6 +595,7 @@ def _transaction(
         info = state.stat()
         record = {
             "command": phase,
+            "bundled": bundled,
             "template": template,
             "state": str(state.resolve()),
             "state_inode": [info.st_dev, info.st_ino],
@@ -564,7 +618,7 @@ def _transaction(
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as e:
             raise RuntimeError("Deployment is busy; no operation was started") from e
-        if command != "reconcile" and pending.exists():
+        if command != "reconcile" and _entry_exists(pending):
             raise RuntimeError("Unconfirmed deployment operation; reconcile it before retrying")
         completed = False
         try:
@@ -579,16 +633,25 @@ def _transaction(
                     if command == "capture"
                     else directory / claimed / "contained.json"
                 )
-                contained = receipt.exists() and json.loads(receipt.read_bytes()) == {
+                contained = _entry_exists(receipt) and json.loads(receipt.read_bytes()) == {
                     "attempt": claimed
                 }
-                if command == "restore" and (directory / "active-restore.json").exists():
+                if command == "restore" and _entry_exists(directory / "active-restore.json"):
                     contained = False
+                if command == "capture" and not bundled and _prepare_not_sent(directory, claimed):
+                    contained = True
             if (completed and (claimed or command == "reconcile")) or contained:
                 pending.unlink()
                 _sync_dir(root)
     finally:
         os.close(fd)
+
+
+def _prepare_not_sent(directory: Path, attempt: str) -> bool:
+    marker = directory / "prepare-not-sent.json"
+    return _entry_exists(marker, regular=True) and json.loads(marker.read_bytes()) == {
+        "attempt": attempt
+    }
 
 
 def _reconcile(root: Path, state: Path, template: str, budget: float, host: Host) -> str:
@@ -605,42 +668,45 @@ def _reconcile(root: Path, state: Path, template: str, budget: float, host: Host
         or not re.fullmatch(r"[0-9a-f]{32}", attempt)
     ):
         raise RuntimeError("The pending operation belongs to another state root or template")
-    not_sent = directory / "prepare-not-sent.json"
+    if "bundled" in record and record["bundled"] is not host.bundled:
+        raise RuntimeError("Reconcile with the backend that owns the pending operation")
     preflight_only = record["command"] == "source_preflight" or (
-        record["command"] == "capture"
-        and not_sent.exists()
-        and json.loads(not_sent.read_bytes()) == {"attempt": attempt}
+        record["command"] == "capture" and _prepare_not_sent(directory, attempt)
     )
-    if preflight_only and attempt == template and host.bundled:
+    if preflight_only and attempt == template:
+        if not host.bundled:
+            if record["command"] != "capture" or record.get("bundled") is not False:
+                raise RuntimeError("A bundled preflight requires the bundled adapter")
+            return "prepare not sent; template retired"
         result = host.call("retire_preflight", attempt, template, deadline)
         if result.get("preflight_retired") is not True:
             raise RuntimeError(
                 "Host preflight retirement is unconfirmed; keep the deployment fenced"
             )
-        return "preflight retired; source was not prepared"
+        return "preflight retired; source was not prepared; use a new source and template"
+    outcome = "contained"
     if record["command"] == "capture" and attempt == template:
         pending = directory / "pending-capture.json"
-        if not pending.exists():
-            if (directory / "manifest.json").is_file():
-                _committed_manifest(directory, template)
+        if _entry_exists(pending) and json.loads(pending.read_bytes()).get("attempt") != attempt:
+            raise RuntimeError("Capture journal does not match the claimed attempt")
+        if _entry_exists(directory / "manifest.json"):
+            if _committed_manifest(directory, template) is not None:
                 _sync_dir(directory)
                 return "capture committed"
+            outcome = "capture not committed; template unusable"
+        elif not _entry_exists(pending):
             raise RuntimeError("Capture journal is missing; keep the deployment fenced")
-        if json.loads(pending.read_bytes()).get("attempt") != attempt:
-            raise RuntimeError("Capture journal does not match the claimed attempt")
-        if (directory / "manifest.json").exists():
-            raise RuntimeError("Capture publication is ambiguous; template remains fenced")
         contained = directory / "contained-capture.json"
     elif record["command"] in ("restore_pre_dispatch", "restore") and attempt != template:
         active = directory / "active-restore.json"
         journal = directory / attempt
-        if active.exists() and json.loads(active.read_bytes()) != {"attempt": attempt}:
+        if _entry_exists(active) and json.loads(active.read_bytes()) != {"attempt": attempt}:
             raise RuntimeError("Another restore owns this template")
         if record["command"] == "restore_pre_dispatch":
             active.unlink(missing_ok=True)
             _sync_dir(directory)
             return "restore not dispatched"
-        if not active.exists() and not journal.exists():
+        if not _entry_exists(active) and not _entry_exists(journal):
             raise RuntimeError("Restore journal is missing; keep the deployment fenced")
         _private_dir(journal)
         if json.loads((journal / "restore.json").read_bytes()) != {
@@ -649,23 +715,56 @@ def _reconcile(root: Path, state: Path, template: str, budget: float, host: Host
         }:
             raise RuntimeError("Restore journal does not match the claimed attempt")
         if any(
-            (journal / name).exists()
+            _entry_exists(journal / name)
             for name in ("publishing.json", "published.json", "publication-acknowledged.json")
         ):
+            # An untagged claim in a shared state/deployment root cannot identify the adapter.
+            shared_legacy_root = (
+                "bundled" not in record
+                and root.samefile(state)
+                and _entry_exists(root / "deployment.json")
+            )
             target = _acknowledged_target(journal)
-            if target is None:
+            if target is not None:
+                _sync_dir(journal)
+                if host.bundled:
+                    _resolve_publication(host, attempt, template, deadline, target)
+                elif shared_legacy_root:
+                    raise RuntimeError(
+                        "Cannot identify the publication backend; keep the attempt fenced"
+                    )
+                active.unlink(missing_ok=True)
+                _sync_dir(directory)
+                if host.bundled:
+                    return f"confirmed existing publication: {target}"
+                return f"confirmed existing publication from coordinator records: {target}"
+            # Only a lone intent can be settled by the bundled adapter's guarded discard.
+            if (
+                not host.bundled
+                or shared_legacy_root
+                or any(
+                    _entry_exists(journal / name)
+                    for name in (
+                        "published.json",
+                        "publication-acknowledged.json",
+                        "publish-not-sent.json",
+                    )
+                )
+            ):
                 raise RuntimeError(
                     "Publication not confirmed within its original deadline; keep the attempt fenced"
                 )
-            _sync_dir(journal)
-            _resolve_publication(host, attempt, template, deadline, target)
-            active.unlink(missing_ok=True)
-            _sync_dir(directory)
-            return f"confirmed existing publication: {target}"
+            intent = json.loads((journal / "publishing.json").read_bytes())
+            if (
+                not isinstance(intent, dict)
+                or set(intent) != {"target"}
+                or not _digest(intent["target"])
+            ):
+                raise RuntimeError("Invalid publication intent; keep the attempt fenced")
         contained = journal / "contained.json"
     else:
         raise RuntimeError("Deployment claim is inconsistent")
-    if not contained.exists():
+    if not _entry_exists(contained):
         result = host.call("discard", attempt, template, deadline)
         if result.get("contained") is not True:
             raise RuntimeError("Host could not confirm containment; keep the attempt fenced")
@@ -675,7 +774,7 @@ def _reconcile(root: Path, state: Path, template: str, budget: float, host: Host
     if record["command"] == "restore":
         active.unlink(missing_ok=True)
         _sync_dir(directory)
-    return "contained"
+    return outcome
 
 
 def main() -> None:
@@ -706,13 +805,16 @@ def main() -> None:
     inference.add_argument("--max-tokens", type=int, default=4)
     args = parser.parse_args()
     host = Host(args.host_adapter, deployment=args.deployment)
+    host.check_environment()
     if host.bundled:
         from deployment import load_deployment
 
         root = load_deployment(Path(host.command[-1])).root
     else:
         root = args.state
-    with _transaction(root, args.state, args.template, args.command, args.budget) as claim:
+    with _transaction(
+        root, args.state, args.template, args.command, args.budget, bundled=host.bundled
+    ) as claim:
         _execute(args, host, parser, claim, root)
 
 

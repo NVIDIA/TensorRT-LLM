@@ -179,9 +179,17 @@ def _docker_exchange(
         child.close()
         try:
             channel.settimeout(_remaining(deadline))
-            _require(
-                channel.recv(1) == b"R", "Private exec did not confirm the checkpoint connection."
-            )
+            ready = channel.recv(1)
+            if ready != b"R":
+                channel.close()
+                try:
+                    code = proc.wait(timeout=min(0.25, _remaining(deadline)))
+                except subprocess.TimeoutExpired:
+                    code = None
+                if code in (126, 127):
+                    # The image cannot run the helper. Waiting for HTTP readiness cannot fix it.
+                    raise subprocess.CalledProcessError(code, ["docker", "exec", "python3"])
+                raise RuntimeError("Private exec did not confirm the checkpoint connection.")
             # The helper started its clock *before* this observation. No shared clock epoch
             # is required, and a delayed request cannot acquire a fresh engine send budget.
             ready_budget = _remaining(deadline)
@@ -626,8 +634,8 @@ class EngineClient:
             identity: Independently verified captured source and artifact identity.
                 Any source remaining_seconds is *not* a destination deadline.
             session_id: Fresh destination attempt bound by the host.
-            result_id: Independently verified, final successful host result for
-                this destination and artifact. Not a marker or an engine result.
+            result_id: Identifier from the verified final host restore receipt.
+                An attempt ID alone does not establish host success.
             probe: Artifact-bound prompt_token_ids and exact expected_token_ids.
             budget: One relative deadline covering validation through activation.
         """

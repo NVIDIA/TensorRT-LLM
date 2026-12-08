@@ -170,6 +170,16 @@ def test_private_warm_source(launcher: ModuleType, site: Mock, tmp_path: Path) -
     ]
 
 
+def test_unavailable_interpreter_stops_readiness_poll(launcher: ModuleType, site: Mock) -> None:
+    exchange = site.engine.return_value._exchange
+    exchange.side_effect = subprocess.CalledProcessError(127, ["docker", "exec", "python3"])
+    with pytest.raises(subprocess.CalledProcessError):
+        launcher.launch(site.config, TEMPLATE, PIN, KEY, 60)
+    exchange.assert_called_once_with("/ready", ANY)
+    site.create.assert_called_once()
+    site.start.assert_called_once_with(CID)
+
+
 def test_wait_for_source_readiness_without_relaunch(
     launcher: ModuleType, site: Mock, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -33,15 +33,18 @@ is useful only if its host owner permits this setup or provisions it in advance.
 
 This prototype targets **one allocated physical GPU on a Linux x86-64 host**
 with local rootful Docker, the `overlay2` storage driver, cgroup v2, securityfs,
-Buildx and the NVIDIA container runtime. Run as the authorized host administrator.
+Buildx and the NVIDIA container runtime. Run the setup, source launcher and
+bundled coordinator as the authorized host-root operator. The adapter must
+read the root-owned checkpoint files; the worker does not need host-root access.
 The bundled adapter requires dockerd to manage containerd at
 `/run/docker/containerd/containerd.sock`; a systemd-managed containerd at a
 different socket is not supported. The workload seccomp policy must block
 io_uring. Do not disable it to get through preflight. The example does not target a remote Docker context, a Kubernetes
 workload pod or an unapproved shared node. Source and destination use the same
-16-CPU and 128-GiB workload limits. The host-side Python adapter needs PyYAML.
-Use a compatible workload image
-containing the engine controls and the local model and kernel assets. The
+16-CPU and 128-GiB workload limits. Use Python 3.12 or later with PyYAML on
+the host. Use a workload image built from the engine merge commit above or a
+compatible later revision. Check for the checkpoint controls in that image;
+no published release image has been qualified here. Include local model and kernel assets. The
 setup step needs access to the pinned source, container registries and Go modules
 (or a populated build cache). The host Python interpreter must be able to import
 PyYAML with `-E -s`. Restore must not depend on downloading model weights.
@@ -53,7 +56,7 @@ export WARP_ROOT=/var/lib/trtllm-warp
 # Set GPU_UUID to the allocated physical GPU UUID, WORKLOAD_IMAGE to its immutable
 # image reference, and PRIVATE_STATE to a separate operator-owned 0700 directory.
 # Export TRTLLM_RUNTIME_CONTROL_API_KEY before launching the source. Use a test key.
-# WARP_ROOT must be an existing, operator-owned, private (0700) directory.
+# For a new deployment, use an empty, operator-owned directory with mode 0700.
 python examples/serve/checkpoint/deployment.py setup --root "$WARP_ROOT" \
   --gpu "$GPU_UUID" --allow-privileged-host-driver
 python examples/serve/checkpoint/deployment.py health \
@@ -67,6 +70,11 @@ deployment and queries the broker's capabilities; it does **not** prove a CUDA
 restore. If the site disallows this deployment, stop before preparing a source.
 If the initial host check fails before setup creates any resources, correct the
 host configuration and retry with the same empty deployment directory.
+If setup created resources, preserve the directory and its setup report. Rerun
+setup only with matching build inputs and a matching deployment receipt. After
+a checkout change or reboot, do not adopt existing resources by name or restart
+the broker to clear a failure. The broker does not restart automatically.
+Have the host owner verify resource ownership and isolation before reprovisioning.
 
 ## Run one capture and restore
 
@@ -77,7 +85,8 @@ host configuration and retry with the same empty deployment directory.
    Treat the artifact as sensitive: a resident process image can contain model
    weights and the source's control key. Do not share it or use a production key
    for this experiment.
-2. Prepare a trusted local image containing the merged engine controls, model and tokenizer at
+2. Prepare a trusted local image containing Python 3.10 or later on the executable
+   path as `python3` for readiness and listener checks. Include the merged engine controls, model and tokenizer at
    `/model`, populated runtime/kernel caches, and this [resident TP1 configuration](resident-tp1.yaml)
    at `/etc/trtllm/resident-tp1.yaml`. Pin the image by digest. Choose a new
    template ID and supply the engine key in the operator environment. The launcher
@@ -195,7 +204,10 @@ Use the same private state directory for each custom-adapter deployment.
 Run setup and source launch separately; do not administer containers during a transaction.
 The bundled coordinator records its claim before the inspection helper starts.
 A separate prepare claim distinguishes that inspection from engine mutation. A rejected source
-preflight does not stop the worker. Once prepare may have been dispatched, an
+preflight does not stop the worker. Retiring a bundled preflight permanently retires its
+template so a delayed bind cannot act on a retry. Use a new source and template for a
+new capture. If a custom adapter's prepare was never sent, do not discard the source.
+Once prepare may have been dispatched, an
 uncertain result requires containment. A manifest alone is not usable. Restore
 also requires the coordinator's record of an on-time capture commit. On failure the bundled
 coordinator keeps the attempt fenced for operator reconciliation. A custom adapter can
@@ -212,12 +224,25 @@ python examples/serve/checkpoint/coordinator.py \
 Reconciliation never starts a new restore or publishes a candidate. It can verify an
 already confirmed publication or request containment of a recorded attempt. A host
 publication without an on-time coordinator acknowledgment is not enough.
+An uncommitted capture manifest cannot be used, even after containment succeeds.
+For a bundled publish with no confirmed receipt, the adapter can contain an
+unpublished target under its deployment lock. It refuses to discard a target it
+already published. For a custom adapter, reconcile uses matching coordinator records
+to confirm an acknowledged publication; it cannot resolve a live route or safely
+discard a target after a potentially successful publish.
 If the helper is still live, PageBroker transaction cleanup is uncertain, ownership
 is unknown, or a publish cannot be verified, keep the deployment isolated.
-A stopped target alone is not proof that the broker finished. If broker cleanup is
-unknown, leave a live target isolated; do not terminate it to clear the fence. Do not delete receipts or force-remove
-containers. Inspect the host journal under `$WARP_ROOT/warp-state` with the
-platform owner. A contained, failed capture still needs a new source and template.
+A stopped target alone is not proof that the broker finished. A matching helper
+failure report can establish that the executor never started or that it already
+committed the broker transaction. This is evidence for cleanup only, not success
+of capture or restore. A missing report, an OOM kill, or an executor error without
+confirmed cleanup does not establish either fact. If broker cleanup is
+unknown, leave a live target isolated. This blocks the entire deployment,
+including operations on other templates. S4 has no manual release for an
+unknown broker transaction. Do not terminate the target, delete receipts or
+force-remove containers to clear the fence. Inspect the host journal under
+`$WARP_ROOT/warp-state` with the platform owner. A contained, failed capture
+still needs a new source and template.
 
 The capture-safe interval is a hard deadline for accepting the result, not a
 guarantee that work already sent stops on time. The engine starts a relative
@@ -225,8 +250,10 @@ budget when it receives a mutation. The pinned Snapshot dump cannot cancel and
 reap an in-flight CRIU operation at this deadline. A restore marker can release
 the application's wait without authorizing inference. Keep an uncertain target
 isolated; do not use any of these events as permission to publish or reuse it.
-Size the budget for dump, storage
-I/O, hashing the full artifact, validation and the final receipt. Do not extend
+Before selecting a capture budget, measure dump and storage I/O, full-artifact
+hashing, validation and final receipt latency on the target host. Record artifact
+bytes and repeat under representative storage load. The CLI default is not a
+measured budget for this profile. Do not extend
 the safe interval to finish hashing. A missing signed acknowledgment or a late
 result can cost the warm source without producing a usable template. A Snapshot
 restore error, including a cleanup error after memory restore, is not serving
@@ -243,5 +270,8 @@ the profile qualified:
 3. After activation and publication, send a new prompt and compare its tokens
    with the cold baseline. Collect logs/traces showing replay of the warmed graphs
    without weight loading, transformation or graph recapture.
-4. Repeat the cycle. Record time to first successful generation against cold startup,
+4. Repeat on a clean deployment with the GPU available. A new template ID does
+   not free a running target. Keep the first run's artifacts and journals until the
+   host owner completes disposition; this example has no automated teardown.
+   Record time to first successful generation against cold startup,
    and exercise stale artifacts, timeouts and coordinator loss. Qualify TP2 separately.

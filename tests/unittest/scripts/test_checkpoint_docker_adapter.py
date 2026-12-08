@@ -15,14 +15,17 @@
 """Exercise the real local host transaction without Docker, a GPU or privilege."""
 
 import copy
+import errno
 import importlib
 import json
+import re
 import runpy
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from os import stat_result
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -40,6 +43,7 @@ finally:
     sys.path.remove(str(HERE))
 
 pytestmark = pytest.mark.cpu_only
+RUN_DOCKER = adapter._run
 TEMPLATE, ATTEMPT = "a" * 32, "b" * 32
 SOURCE, TARGET, HELPER = "1" * 64, "2" * 64, "3" * 64
 IMAGE, DRIVER = "sha256:" + "4" * 64, "sha256:" + "5" * 64
@@ -60,6 +64,18 @@ LIBRARIES = {
 
 def status_headers() -> dict[str, str]:
     return AUTH["build_runtime_control_auth_headers"](KEY, "GET", "/checkpoint/status", b"")
+
+
+def test_terminal_broker_outcomes_match_host_driver() -> None:
+    source = (deployment.DRIVER / "main.go").read_text()
+    outcomes = dict(
+        re.findall(r'^\s*broker(NotStarted|Unknown|Committed)\s*= "([^"]+)"$', source, re.M)
+    )
+    assert outcomes["Unknown"] not in adapter._CONFIRMED_BROKER_OUTCOMES
+    assert set(adapter._CONFIRMED_BROKER_OUTCOMES) == {
+        outcomes["NotStarted"],
+        outcomes["Committed"],
+    }
 
 
 def status(serving: bool) -> dict:
@@ -272,16 +288,24 @@ class ExternalHost:
         if cmd[0] == "create" and cmd[-1] == DRIVER:
             assert "--privileged" in cmd
             owner = next(x.split("=")[1] for x in cmd if x.startswith(adapter.LABEL + "="))
+            token = next(x.split("=")[1] for x in cmd if x.startswith(adapter._HELPER_TOKEN + "="))
             self.objects[HELPER] = {
                 "id": HELPER,
                 "image": DRIVER,
-                "labels": {adapter.LABEL: owner, deployment._LABEL: self.cfg.deployment_id},
+                "labels": {
+                    adapter.LABEL: owner,
+                    deployment._LABEL: self.cfg.deployment_id,
+                    adapter._HELPER_TOKEN: token,
+                },
                 "state": {"Status": "created", "Running": False, "Pid": 0},
             }
             return HELPER.encode()
         if cmd[0] == "create":
             assert cmd[-3:] == ["/bin/sleep", IMAGE, "infinity"] and "--privileged" not in cmd
             assert "--network=none" in cmd and f"{adapter.LABEL}={ATTEMPT}" in cmd
+            assert {"--shm-size=1g", "--cpus=16", "--memory=128g", "--memory-swap=128g"} <= set(
+                cmd[: cmd.index(IMAGE)]
+            )
             self.objects[TARGET] = self.obj(TARGET, False)
             self.objects[TARGET]["name"] = f"/warp-target-{ATTEMPT}"
             self.objects[TARGET]["state"].update(Status="created", Running=False, Pid=0)
@@ -405,6 +429,72 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ExternalHost:
     return ExternalHost(tmp_path, monkeypatch)
 
 
+@pytest.mark.parametrize("setting", ["missing", "custom", "empty"])
+def test_bind_requires_known_security_options(host: ExternalHost, setting: str) -> None:
+    config = host.objects[SOURCE]["host"]
+    if setting == "empty":
+        config["SecurityOpt"] = []
+        assert host.call("bind_source", source=SOURCE)["source"] == SOURCE
+        return
+    if setting == "missing":
+        del config["SecurityOpt"]
+    else:
+        config["SecurityOpt"] = ["label=custom"]
+    with pytest.raises(ValueError, match="Unsupported workload isolation"):
+        host.call("bind_source", source=SOURCE)
+
+
+def use_docker_cli(
+    host: ExternalHost,
+    patch: pytest.MonkeyPatch,
+    attached: Callable[[list[str], dict], subprocess.CompletedProcess] | None = None,
+) -> None:
+    def run(
+        cmd: list[str], *, input: bytes, timeout: float, **kwargs: object
+    ) -> subprocess.CompletedProcess:
+        assert cmd[:3] == [*deployment.DOCKER, "--config"]
+        argv = [*cmd[:2], *cmd[4:]]
+        deadline = time.monotonic() + timeout
+        if argv[2:4] == ["start", "--attach"]:
+            request = json.loads(input)
+            if attached is not None:
+                assert argv[-1] == HELPER
+                return attached(argv, request)
+            deadline = request["deadline_monotonic"]
+        return subprocess.CompletedProcess(cmd, 0, host.run(argv, deadline, input))
+
+    patch.setattr(adapter, "_run", RUN_DOCKER)
+    patch.setattr(adapter.subprocess, "run", run)
+
+
+@contextmanager
+def lookup_eio(patch: pytest.MonkeyPatch, entry: Path, *, after: int = 0) -> Iterator[None]:
+    """Model Python 3.14's exists() suppressing even EIO; lstat() still reports the error."""
+    exists, lstat = Path.exists, Path.lstat
+
+    def checked(path: Path) -> stat_result:
+        nonlocal after
+        if path == entry:
+            if not after:
+                raise OSError(errno.EIO, "injected lookup error", str(entry))
+            after -= 1
+        return lstat(path)
+
+    def quiet(path: Path, **kwargs: bool) -> bool:
+        if path != entry:
+            return exists(path, **kwargs)
+        try:
+            checked(path)
+        except OSError:
+            return False
+        return True
+
+    with patch.context() as scoped:
+        scoped.setattr(Path, "lstat", checked)
+        scoped.setattr(Path, "exists", quiet)
+        yield
+
+
 @contextmanager
 def expire_on_sync(monkeypatch: pytest.MonkeyPatch, entry: Path) -> Iterator[None]:
     now = time.monotonic()
@@ -501,6 +591,43 @@ def test_bundled_coordinator_round_trip(
         3
     ]
     assert actions == ["bind_source", "capture", "restore", "publish", "resolve"]
+    with (
+        lookup_eio(monkeypatch, state / TEMPLATE / "active-restore.json"),
+        pytest.raises(OSError) as exc,
+    ):
+        coordinator.generate(state, TEMPLATE, target, backend, "resident-tp1", [42], 1, 60)
+    assert exc.value.errno == errno.EIO
+    assert actions.count("resolve") == 1
+
+
+def test_claim_requires_readable_fences(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pending = tmp_path / "pending-operation.json"
+    with lookup_eio(monkeypatch, pending), pytest.raises(OSError) as exc:
+        with coordinator._transaction(tmp_path, tmp_path, TEMPLATE, "capture", 60, bundled=True):
+            pytest.fail("admitted a new operation with an unreadable deployment fence")
+    assert exc.value.errno == errno.EIO and not pending.exists()
+
+    directory = tmp_path / TEMPLATE
+    journal = directory / ATTEMPT
+    journal.mkdir(parents=True)
+    (journal / "contained.json").write_text(json.dumps({"attempt": ATTEMPT}))
+    active = directory / "active-restore.json"
+    active.write_text(json.dumps({"attempt": ATTEMPT}))
+    with lookup_eio(monkeypatch, active), pytest.raises(OSError) as exc:
+        with coordinator._transaction(
+            tmp_path, tmp_path, TEMPLATE, "restore", 60, bundled=True
+        ) as claim:
+            claim(ATTEMPT, "restore")
+            raise RuntimeError("interrupted restore")
+    assert exc.value.errno == errno.EIO
+    assert json.loads(pending.read_bytes())["attempt"] == ATTEMPT and active.is_file()
+
+
+def test_dangling_claim_is_not_absent(tmp_path: Path) -> None:
+    (tmp_path / "pending-operation.json").symlink_to(tmp_path / "missing")
+    with pytest.raises(RuntimeError, match="Unconfirmed deployment"):
+        with coordinator._transaction(tmp_path, tmp_path, TEMPLATE, "capture", 60, bundled=True):
+            pytest.fail("admitted a new operation despite a dangling deployment fence")
 
 
 def test_helper_attach_isolated_from_terminal_signals(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -706,6 +833,15 @@ def test_restore_rejects_modified_artifact_before_create(host: ExternalHost, fau
     assert TARGET not in host.objects
 
 
+def test_restore_rejects_changed_runtime_constraints(host: ExternalHost) -> None:
+    captured = host.capture()
+    host.objects[SOURCE]["host"]["ReadonlyRootfs"] = True
+    host.calls.clear()
+    with pytest.raises(ValueError, match="runtime constraints changed"):
+        host.restore(captured)
+    assert ["start", "--attach", "--interactive", HELPER] not in host.calls
+
+
 def test_reject_non_inert_target_and_contain_only_owned_target(host: ExternalHost) -> None:
     captured = host.capture()
     host.top += b"\n132"
@@ -722,6 +858,53 @@ def test_reject_non_inert_target_and_contain_only_owned_target(host: ExternalHos
     assert (host.cfg.root / "warp-state" / TEMPLATE / "artifact.json").exists()
     with pytest.raises(ValueError, match="discarded"):
         host.restore(captured)
+
+
+def test_capture_intent_sync_cannot_authorize_a_late_ready_marker(
+    host: ExternalHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host.call("bind_source", source=SOURCE)
+    intent = host.cfg.root / "warp-state" / TEMPLATE / "capture-intent"
+    host.calls.clear()
+    with expire_on_sync(monkeypatch, intent), pytest.raises(TimeoutError):
+        host.call("capture", source=SOURCE, identity=IDENTITY, status_headers=status_headers())
+    assert json.loads(intent.read_bytes()) == {"source": SOURCE}
+    assert not (host.cfg.root / "controls" / TEMPLATE / "ready-for-snapshot").exists()
+    assert host.objects[SOURCE]["state"]["Running"]
+    assert not any(cmd[0] in ("create", "start", "kill", "rm") for cmd in host.calls)
+
+
+@pytest.mark.parametrize("broker", [True, False], ids=["broker", "published"])
+def test_discard_requires_readable_fence_after_helper_exit(
+    host: ExternalHost, monkeypatch: pytest.MonkeyPatch, broker: bool
+) -> None:
+    state = host.cfg.root / "warp-state"
+    journal = state / ATTEMPT
+    captured = host.capture()
+    if broker:
+        host.helper_updates["attempt"] = TEMPLATE
+        with pytest.raises(RuntimeError, match="stale Snapshot"):
+            host.restore(captured)
+        fence = state / "broker-pending.json"
+    else:
+        host.restore(captured)
+        assert host.call("publish", target=TARGET, status_headers=status_headers())["published"]
+        fence = journal / "published.json"
+    original = fence.read_bytes()
+    assert HELPER not in host.objects
+    host.calls.clear()
+    if broker:
+        other = "c" * 32
+        with lookup_eio(monkeypatch, fence), pytest.raises(OSError) as exc:
+            host.call("bind_source", template=other, source=SOURCE)
+        assert exc.value.errno == errno.EIO and not (state / other).exists()
+    # Admit the owning discard through dispatch, then fail its independent cleanup guard.
+    with lookup_eio(monkeypatch, fence, after=int(broker)), pytest.raises(OSError) as exc:
+        host.call("discard")
+    assert exc.value.errno == errno.EIO
+    assert fence.read_bytes() == original and host.objects[TARGET]["state"]["Running"]
+    assert not (journal / "discarded.json").exists()
+    assert not any(cmd[0] in ("kill", "rm") for cmd in host.calls)
 
 
 def test_late_helper_does_not_imply_containment(host: ExternalHost) -> None:
@@ -812,6 +995,159 @@ def test_unconfirmed_broker_transaction_survives_workload_exit(
     with pytest.raises(ValueError, match="PageBroker transaction unconfirmed"):
         host.call("bind_source", template="c" * 32, source=SOURCE)
     assert not (state / ("c" * 32)).exists()
+
+
+@pytest.mark.parametrize("stage", ["helper-create", "helper-start", "target-create"])
+def test_known_unsent_after_link_fsync(
+    host: ExternalHost, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    captured = None if stage == "helper-create" else host.capture()
+    owner = TEMPLATE if captured is None else ATTEMPT
+    state = host.cfg.root / "warp-state"
+    journal = state / owner
+    token = "8" * 32
+    marker = {
+        "helper-create": "helper-pending",
+        "helper-start": "helper-" + token,
+        "target-create": "create-intent",
+    }[stage]
+    host.calls.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(adapter, "secrets", SimpleNamespace(token_hex=lambda n: token))
+        use_docker_cli(host, patch)
+        with expire_on_sync(patch, journal / marker), pytest.raises(TimeoutError):
+            if captured is None:
+                host.call("bind_source", source=SOURCE)
+            else:
+                host.restore(captured)
+    assert (journal / marker).is_file()
+    assert not any(cmd[:2] == ["start", "--attach"] for cmd in host.calls)
+    if stage == "helper-start":
+        assert json.loads((journal / marker).read_bytes()) == {"helper": HELPER}
+        assert (state / "broker-pending.json").is_file()
+        assert host.objects[HELPER]["state"]["Status"] == "created"
+    else:
+        assert not any(cmd[0] == "create" for cmd in host.calls)
+        assert HELPER not in host.objects and TARGET not in host.objects
+    action = "retire_preflight" if captured is None else "discard"
+    outcome = {"preflight_retired": True} if captured is None else {"contained": True}
+    # Evidence from a different generation must not release even an empty lookup.
+    (evidence,) = journal.glob("*-unsent*")
+    original = evidence.read_bytes()
+    evidence.write_text(json.dumps({**json.loads(original), "token": "9" * 32}))
+    with pytest.raises(ValueError, match="Mismatched non-dispatch"):
+        host.call(action, owner)
+    evidence.write_bytes(original)
+    assert host.call(action, owner) == outcome
+    assert HELPER not in host.objects and not (state / "broker-pending.json").exists()
+    if captured is None:
+        assert host.objects[SOURCE]["state"]["Running"] and ["kill", SOURCE] not in host.calls
+    elif stage == "helper-start":
+        assert not host.objects[TARGET]["state"]["Running"]
+
+
+@pytest.mark.parametrize(
+    ("op", "outcome", "fault"),
+    [
+        ("restore", "not_started", ""),
+        ("capture", "committed", ""),
+        ("restore", "unknown", ""),
+        ("restore", "committed", "cleanup"),
+        ("restore", "not_started", "missing-outcome"),
+        ("restore", "committed", "late"),
+        ("restore", "not_started", "lost"),
+        ("restore", "not_started", "cli-exit"),
+        ("restore", "committed", "container-exit"),
+        ("restore", "committed", "oom"),
+        ("restore", "committed", "generation"),
+        ("restore", "not_started", "broker-journal"),
+        *(
+            ("restore", "not_started", key)
+            for key in ("operation", "attempt", "artifact", "container", "snapshot_revision")
+        ),
+    ],
+)
+def test_attached_fail_only_releases_proven_broker_outcome(
+    host: ExternalHost,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture,
+    op: str,
+    outcome: str,
+    fault: str,
+) -> None:
+    captured = host.capture() if op == "restore" else None
+    if captured is None:
+        host.call("bind_source", source=SOURCE)
+    owner, cid = (ATTEMPT, TARGET) if captured else (TEMPLATE, SOURCE)
+    state = host.cfg.root / "warp-state"
+    pending = state / "broker-pending.json"
+    with monkeypatch.context() as patch:
+
+        def fail(argv: list[str], request: dict) -> subprocess.CompletedProcess:
+            assert request["operation"] == op and pending.is_file()
+            host.objects[HELPER]["state"].update(
+                Status="exited",
+                Running=False,
+                Pid=0,
+                ExitCode=137 if fault == "container-exit" else 1,
+                OOMKilled=fault == "oom",
+            )
+            if fault == "lost":
+                raise subprocess.TimeoutExpired(argv, 1)
+            if fault == "late":
+                patch.setattr(
+                    coordinator,
+                    "time",
+                    SimpleNamespace(monotonic=lambda: request["deadline_monotonic"] + 1),
+                )
+            if fault == "generation":
+                host.objects[HELPER]["labels"][adapter._HELPER_TOKEN] = "9" * 32
+            if fault == "broker-journal":
+                record = json.loads(pending.read_bytes())
+                pending.write_text(json.dumps({**record, "token": "9" * 32}))
+            report = {k: request[k] for k in ("operation", "attempt", "artifact", "container")}
+            report.update(
+                status="FAIL",
+                snapshot_revision=deployment.SNAPSHOT_REVISION,
+                error="private detail",
+                failure_kind="restore_cleanup" if fault == "cleanup" else "host_operation",
+                broker_outcome=outcome,
+            )
+            if fault in report:
+                report[fault] = "different"
+            if fault == "missing-outcome":
+                del report["broker_outcome"]
+            return subprocess.CompletedProcess(
+                argv, 125 if fault == "cli-exit" else 1, json.dumps(report).encode()
+            )
+
+        use_docker_cli(host, patch, fail)
+        with pytest.raises(
+            (RuntimeError, ValueError, TimeoutError, subprocess.TimeoutExpired)
+        ) as exc:
+            if captured:
+                host.restore(captured)
+            else:
+                host.call(
+                    "capture", source=SOURCE, identity=IDENTITY, status_headers=status_headers()
+                )
+    assert "private detail" not in str(exc.value)
+    assert "private detail" not in "".join(capfd.readouterr())
+    assert not any(
+        (state / owner / name).exists()
+        for name in ("artifact.json", "restored.json", "published.json", "discarded.json")
+    )
+    assert host.objects[cid]["state"]["Running"]
+    if fault or outcome == "unknown":
+        assert pending.is_file()
+        with pytest.raises(ValueError):
+            host.call("discard", owner)
+        assert pending.is_file() and host.objects[cid]["state"]["Running"]
+    else:
+        assert str(exc.value) == "Snapshot helper failed: host_operation"
+        assert not pending.exists() and HELPER not in host.objects
+        assert host.call("discard", owner) == {"contained": True}
+        assert not host.objects[cid]["state"]["Running"]
 
 
 @pytest.mark.parametrize("legacy_fence", [False, True])
