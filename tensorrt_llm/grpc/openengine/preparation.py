@@ -48,6 +48,9 @@ def _decode_preparation(
         and mm_input is not None
         and isinstance(llm.input_processor, BaseMultimodalInputProcessor)
         and not (params and params.multimodal_data.get("mrope_config"))
+        # The reader ignores a record without state for processors that restore one.
+        and type(llm.input_processor).restore_decode_state
+        is BaseMultimodalInputProcessor.restore_decode_state
     ):
         tokens = preprocessed.prompt_token_ids
     else:
