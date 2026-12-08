@@ -1078,7 +1078,7 @@ def test_failed_sequence_group_gets_one_error_response(
 
 
 def test_sequence_group_drains_in_publication_order() -> None:
-    """A child's error published after the group's tokens drains after them."""
+    """A child's error drains after the group's tokens, and nothing drains after it."""
     group = SequenceGroupState()
 
     def sequence(request_id: int, parent_id: int | None) -> types.SimpleNamespace:
@@ -1120,6 +1120,8 @@ def test_sequence_group_drains_in_publication_order() -> None:
             executor, types.SimpleNamespace(generation_requests=[parent, child])
         )
     PyExecutor._handle_errors(executor, "bad grammar", requests=[child], charge_budget=False)
+    # The surviving parent's last token, published in the same pass.
+    channel.publish([(1, token(parent))])
     drained = channel.await_any(0, is_shutdown=lambda: False)
 
     assert [(r.request_id, r.error_msg, getattr(r.result, "sequence", None)) for r in drained] == [

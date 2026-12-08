@@ -89,9 +89,19 @@ class ResponseChannel:
                 return
             for req_id, resp, result_wait_queue in routed:
                 # A sequence group's responses all carry its parent's id; one
-                # bucket keeps them in delivery order, ahead of its error.
+                # bucket keeps them in delivery order, ahead of its error. The
+                # error ends the client's result, so no token follows it.
                 key = resp.request_id if type(resp) is LlmResponse else req_id
-                self.responses.setdefault(key, []).append(resp)
+                bucket = self.responses.setdefault(key, [])
+                if (
+                    type(resp) is LlmResponse
+                    and not resp.has_error()
+                    and bucket
+                    and type(bucket[-1]) is LlmResponse
+                    and bucket[-1].has_error()
+                ):
+                    continue
+                bucket.append(resp)
                 if type(resp) is LlmResponse and result_wait_queue is not None:
                     result_wait_queue.put_response.remote(resp.client_id, resp)
             self.response_cv.notify_all()
