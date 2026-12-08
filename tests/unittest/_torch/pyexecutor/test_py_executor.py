@@ -972,24 +972,48 @@ def test_sparse_offload_admission_fails_only_prefill_request(
 
 
 @pytest.mark.parametrize(
-    ("vocab_size", "bad_id", "expected_error"),
+    ("vocab_source", "valid_high_id", "bad_entry", "expected_error"),
     [
-        (10, -1, "Embedding bias index must be in [0, 9]"),
-        (10, 10, "Embedding bias index must be in [0, 9]"),
-        (None, -1, "Embedding bias index must be non-negative"),
+        ("attr_10", 9, (-1, 1.0), "Embedding bias index must be in [0, 9]"),
+        ("attr_10", 9, (10, 1.0), "Embedding bias index must be in [0, 9]"),
+        (
+            "resized_wrapper_no_contract",
+            151649,
+            (-1, 1.0),
+            "Embedding bias index must be non-negative",
+        ),
+        (
+            "resized_wrapper_no_contract",
+            151649,
+            (5, float("nan")),
+            "Embedding bias values must be finite",
+        ),
+        (
+            "resized_wrapper_with_contract",
+            151649,
+            (151651, 1.0),
+            "Embedding bias index must be in [0, 151650]",
+        ),
     ],
 )
 def test_embedding_bias_rejection_is_per_request(
-    vocab_size: int | None, bad_id: int, expected_error: str
+    vocab_source: str, valid_high_id: int, bad_entry: tuple[int, float], expected_error: str
 ) -> None:
-    model = (
-        types.SimpleNamespace(embedding_bias_vocab_size=vocab_size)
-        if vocab_size is not None
-        else types.SimpleNamespace()
-    )
+    wrapper_cfg = types.SimpleNamespace(pretrained_config=types.SimpleNamespace(vocab_size=32000))
+    stale_inner_llm = types.SimpleNamespace(lm_head=types.SimpleNamespace(num_embeddings=151648))
+    if vocab_source == "attr_10":
+        model = types.SimpleNamespace(embedding_bias_vocab_size=10)
+    elif vocab_source == "resized_wrapper_with_contract":
+        model = types.SimpleNamespace(
+            model_config=wrapper_cfg,
+            llm=stale_inner_llm,
+            embedding_bias_vocab_size=151651,
+        )
+    else:
+        model = types.SimpleNamespace(model_config=wrapper_cfg, llm=stale_inner_llm)
     requests = [_make_admission_request(i) for i in range(3)]
-    for request, token_id in zip(requests, (0, bad_id, 9)):
-        request.py_embedding_bias = ((token_id, 1.0),)
+    for request, entry in zip(requests, ((0, 1.0), bad_entry, (valid_high_id, 1.0))):
+        request.py_embedding_bias = (entry,)
     executor = _make_admission_executor(model, requests)
     executor._num_embeddings = None
     executor._validate_embedding_bias = types.MethodType(

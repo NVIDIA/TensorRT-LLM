@@ -360,6 +360,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
 
     # Text-watermark state; set by __init__ when the engine configures a watermark.
     _watermark: WatermarkHandler | None = None
+    _embedding_bias_cache: EmbeddingBiasCache | None = None
 
     @override
     def get_cache_indirection(self) -> torch.Tensor | None:
@@ -2660,7 +2661,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         self._embedding_bias_cache.apply_bias(
             logits_cuda,
             sampling_requests,
-            sampling_requests_metadata.req_num_steps,
+            sampling_requests_metadata.req_num_generated_tokens,
         )
 
         # Apply repetition/presence/frequency penalties in place, before the greedy fast

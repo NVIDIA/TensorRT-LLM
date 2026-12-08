@@ -3629,8 +3629,11 @@ def _make_embedding_bias_request(
     request_id: int,
     slot: int,
     embedding_bias: EmbeddingBias | None = None,
+    beam_width: int = 1,
 ) -> LlmRequest:
-    params = SamplingParams(temperature=0.0, max_tokens=8)
+    params = SamplingParams(
+        temperature=0.0, max_tokens=8, best_of=beam_width, use_beam_search=beam_width > 1
+    )
     return LlmRequest(
         request_id=request_id,
         max_new_tokens=8,
@@ -3643,13 +3646,13 @@ def _make_embedding_bias_request(
 
 
 def _make_embedding_bias_sampler(
-    *, max_num_sequences: int, max_total_draft_tokens: int = 0
+    *, max_num_sequences: int, max_total_draft_tokens: int = 0, max_beam_width: int = 1
 ) -> TorchSampler:
     return TorchSampler(
         TorchSampler.Args(
             max_seq_len=32,
             max_draft_len=max_total_draft_tokens,
-            max_beam_width=1,
+            max_beam_width=max_beam_width,
             max_num_sequences=max_num_sequences,
             max_total_draft_tokens=max_total_draft_tokens,
             disable_overlap_scheduler=True,
@@ -3664,7 +3667,7 @@ def _count_cpu_to_cuda_uploads(
     orig_to = torch.Tensor.to
     counts = [0]
 
-    def _track_to(self, *args, **kwargs):
+    def _track_to(self: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
         if self.device.type == "cpu" and self.numel() >= min_numel:
             counts[0] += 1
         return orig_to(self, *args, **kwargs)
@@ -3680,6 +3683,7 @@ def _run_embedding_bias_step(
     *,
     vocab_size: int,
     is_context: bool,
+    logits: torch.Tensor | None = None,
 ) -> list[int]:
     scheduled = ScheduledRequests()
     if is_context:
@@ -3691,10 +3695,12 @@ def _run_embedding_bias_step(
             req.state = LlmRequestState.GENERATION_IN_PROGRESS
         scheduled.generation_requests = requests
         prefix_sum = [0]
-        total_rows = sum(1 + get_draft_token_length(req) for req in requests)
+        total_rows = sum((1 + get_draft_token_length(req)) * req.py_beam_width for req in requests)
 
-    logits = torch.zeros((total_rows, vocab_size), dtype=torch.float32, device="cuda")
-    logits[:, 0] = 1.0
+    owns_logits = logits is None
+    if logits is None:
+        logits = torch.zeros((total_rows, vocab_size), dtype=torch.float32, device="cuda")
+        logits[:, 0] = 1.0
     sampler.setup_sampler_step(scheduled)
     state = sampler.sample_async(
         scheduled,
@@ -3714,18 +3720,20 @@ def _run_embedding_bias_step(
             for req in requests
             for step in range(1 + (0 if is_context else get_draft_token_length(req)))
         ]
-    del state, logits
+    del state
+    if owns_logits:
+        del logits
     return tokens
 
 
-def test_embedding_bias_cache_lazy_and_bounded_allocation(monkeypatch: pytest.MonkeyPatch):
+def test_embedding_bias_cache_lazy_and_bounded_allocation(monkeypatch: pytest.MonkeyPatch) -> None:
     vocab_size = 65536
     sampler = _make_embedding_bias_sampler(max_num_sequences=4096)
     gc.collect()
     torch.cuda.synchronize()
     baseline_bytes = torch.cuda.memory_allocated()
 
-    # Unbiased step retains 0 bytes instead of eagerly allocating a dense table.
+    # An unbiased step allocates no embedding-bias storage.
     req_unbiased = _make_embedding_bias_request(request_id=1, slot=0, embedding_bias=None)
     assert _run_embedding_bias_step(
         sampler, [req_unbiased], vocab_size=vocab_size, is_context=True
@@ -3735,18 +3743,17 @@ def test_embedding_bias_cache_lazy_and_bounded_allocation(monkeypatch: pytest.Mo
     torch.cuda.synchronize()
     assert torch.cuda.memory_allocated() - baseline_bytes == 0
 
-    # Sparse biased request on a high slot allocates only its sparse payload and reclaims on release.
-    large_sparse_bias = tuple((tok, 10.0 if tok == 123 else 0.25) for tok in range(1, 16385))
-    req_biased = _make_embedding_bias_request(
-        request_id=2, slot=3000, embedding_bias=large_sparse_bias
-    )
+    # Sparse biased request on a high slot stays strictly below one dense row (256 KiB)
+    # and reclaims to 0 on release.
+    sparse_bias = tuple((tok, 10.0 if tok == 123 else 0.25) for tok in range(1, 1025))
+    req_biased = _make_embedding_bias_request(request_id=2, slot=3000, embedding_bias=sparse_bias)
     assert _run_embedding_bias_step(
         sampler, [req_biased], vocab_size=vocab_size, is_context=True
     ) == [123]
     gc.collect()
     torch.cuda.synchronize()
     retained_while_active = torch.cuda.memory_allocated() - baseline_bytes
-    assert 0 < retained_while_active < 4 * 1024 * 1024
+    assert 0 < retained_while_active < 64 * 1024
 
     sampler.release_request(req_biased)
     gc.collect()
@@ -3825,59 +3832,133 @@ def test_embedding_bias_cache_lazy_and_bounded_allocation(monkeypatch: pytest.Mo
     assert uploads[0] == 0
 
 
-def test_embedding_bias_cache_rejects_negative_and_oob_indices():
+@pytest.mark.parametrize("bad_idx", [-1, 64])
+def test_embedding_bias_cache_rejects_negative_and_oob_indices(bad_idx: int) -> None:
     vocab_size = 64
     sampler = _make_embedding_bias_sampler(max_num_sequences=8)
-    for bad_idx in (-1, vocab_size):
-        req = _make_embedding_bias_request(
-            request_id=10 + abs(bad_idx), slot=0, embedding_bias=((bad_idx, 3.0),)
-        )
-        with pytest.raises(ValueError, match="Embedding bias index must be in"):
-            _run_embedding_bias_step(sampler, [req], vocab_size=vocab_size, is_context=True)
-
-
-def test_embedding_bias_cache_splits_oversized_row_across_flushes(monkeypatch: pytest.MonkeyPatch):
-    vocab_size = 600000
-    max_flush_entries = 1 << 18
-    num_entries = max_flush_entries + 4096
-    target_token = num_entries - 1
-    sampler = _make_embedding_bias_sampler(max_num_sequences=2, max_total_draft_tokens=1)
     req = _make_embedding_bias_request(
-        request_id=1,
-        slot=0,
-        embedding_bias=tuple(
-            (idx, 10.0 if idx == target_token else 0.5) for idx in range(num_entries)
-        ),
+        request_id=10 + abs(bad_idx), slot=0, embedding_bias=((bad_idx, 3.0),)
     )
+    with pytest.raises(ValueError, match=r"Embedding bias index must be in \[0, 63\]"):
+        _run_embedding_bias_step(sampler, [req], vocab_size=vocab_size, is_context=True)
+
+
+def test_embedding_bias_cache_bounded_flushes_and_logits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Mixed batch [unbiased multi-step, sparse, dense multi-step]: check every post-bias logit.
+    vocab_size = 1024
+    sampler = _make_embedding_bias_sampler(max_num_sequences=8, max_total_draft_tokens=1)
+    req_unbiased = _make_embedding_bias_request(request_id=1, slot=0, embedding_bias=None)
+    req_unbiased.py_draft_tokens = [0]
+    sparse_bias = ((7, 2.5), (19, 10.0))
+    req_sparse = _make_embedding_bias_request(request_id=2, slot=1, embedding_bias=sparse_bias)
+    # >= vocab_size // 8 entries so req_dense naturally takes the dense path.
+    dense_bias = tuple((tok, 10.0 if tok == 42 else 0.25) for tok in range(vocab_size // 4))
+    req_dense = _make_embedding_bias_request(request_id=3, slot=2, embedding_bias=dense_bias)
+    req_dense.py_draft_tokens = [0]
+
+    logits = torch.zeros((5, vocab_size), dtype=torch.float32, device="cuda")
+    logits[:, 0] = 1.0
+    expected = logits.clone()
+    for tok, val in sparse_bias:
+        expected[2, tok] += val
+    for tok, val in dense_bias:
+        expected[3:5, tok] += val
+
+    tokens = _run_embedding_bias_step(
+        sampler,
+        [req_unbiased, req_sparse, req_dense],
+        vocab_size=vocab_size,
+        is_context=False,
+        logits=logits,
+    )
+    assert tokens == [0, 0, 19, 42, 42]
+    torch.testing.assert_close(logits, expected)
+
+    # 2. Non-contiguous (strided) logits with multiple sparse requests match dense reference.
+    backing = torch.zeros((2, vocab_size + 32), dtype=torch.float32, device="cuda")
+    strided_logits = backing[:, :vocab_size]
+    strided_logits[:, 0] = 1.0
+    assert not strided_logits.is_contiguous()
+    req_s1 = _make_embedding_bias_request(request_id=4, slot=3, embedding_bias=((11, 5.0),))
+    req_s2 = _make_embedding_bias_request(request_id=5, slot=4, embedding_bias=((22, 6.0),))
+    expected_strided = strided_logits.clone()
+    expected_strided[0, 11] += 5.0
+    expected_strided[1, 22] += 6.0
+    assert _run_embedding_bias_step(
+        sampler, [req_s1, req_s2], vocab_size=vocab_size, is_context=True, logits=strided_logits
+    ) == [11, 22]
+    torch.testing.assert_close(strided_logits, expected_strided)
+
+    # 3. Naturally sparse rows whose combined entries exceed _MAX_FLUSH_ENTRIES stay bounded
+    # per flush through TorchSampler.sample_async and match the dense reference.
+    cap = EmbeddingBiasCache._MAX_FLUSH_ENTRIES
+    big_vocab = 300000  # production _dense_threshold = 37,500
+    num_sparse_reqs = 9
+    entries_per_req = 30000  # naturally sparse (< 37,500); total 270,000 > 262,144
+    big_sampler = _make_embedding_bias_sampler(max_num_sequences=16)
+    big_reqs = [
+        _make_embedding_bias_request(
+            request_id=10 + i,
+            slot=i,
+            embedding_bias=tuple(
+                (tok, 10.0 if tok == (entries_per_req - 1 - i) else 0.5)
+                for tok in range(entries_per_req)
+            ),
+        )
+        for i in range(num_sparse_reqs)
+    ]
+    big_logits = torch.zeros((num_sparse_reqs, big_vocab), dtype=torch.float32, device="cuda")
+    big_logits[:, 0] = 1.0
+    expected_big = big_logits.clone()
+    for i in range(num_sparse_reqs):
+        expected_big[i, :entries_per_req] += 0.5
+        expected_big[i, entries_per_req - 1 - i] += 9.5
 
     orig_index_put = torch.Tensor.index_put_
     observed_sizes: list[int] = []
 
-    def _track_index_put(self, indices, values, accumulate=False):
-        if accumulate and self.device.type == "cuda":
+    def _track_index_put(
+        self: torch.Tensor,
+        indices: tuple[torch.Tensor, ...],
+        values: torch.Tensor,
+        accumulate: bool = False,
+    ) -> torch.Tensor:
+        if self.untyped_storage().data_ptr() == big_logits.untyped_storage().data_ptr():
             observed_sizes.append(values.numel())
         return orig_index_put(self, indices, values, accumulate=accumulate)
 
     with monkeypatch.context() as patcher:
         patcher.setattr(torch.Tensor, "index_put_", _track_index_put)
-        assert _run_embedding_bias_step(sampler, [req], vocab_size=vocab_size, is_context=True) == [
-            target_token
-        ]
-        assert observed_sizes
-        assert all(0 < size <= max_flush_entries for size in observed_sizes)
-        assert sum(observed_sizes) == num_entries
+        got_tokens = _run_embedding_bias_step(
+            big_sampler, big_reqs, vocab_size=big_vocab, is_context=True, logits=big_logits
+        )
+    assert got_tokens == [entries_per_req - 1 - i for i in range(num_sparse_reqs)]
+    assert len(observed_sizes) >= 2
+    assert all(0 < size <= cap for size in observed_sizes)
+    assert sum(observed_sizes) == num_sparse_reqs * entries_per_req
+    torch.testing.assert_close(big_logits, expected_big)
 
-        observed_sizes.clear()
-        req.py_draft_tokens = [0]
-        assert _run_embedding_bias_step(
-            sampler, [req], vocab_size=vocab_size, is_context=False
-        ) == [target_token, target_token]
-        assert observed_sizes
-        assert all(0 < size <= max_flush_entries for size in observed_sizes)
-        assert sum(observed_sizes) == 2 * num_entries
+    # 4. Beam search (beam_width=2): bias offsets align with steps * beam_width rows.
+    beam_vocab = 128
+    beam_sampler = _make_embedding_bias_sampler(max_num_sequences=4, max_beam_width=2)
+    req_a = _make_embedding_bias_request(request_id=20, slot=0, embedding_bias=None, beam_width=2)
+    req_b = _make_embedding_bias_request(
+        request_id=21, slot=1, embedding_bias=((33, 7.0),), beam_width=2
+    )
+    _run_embedding_bias_step(beam_sampler, [req_a, req_b], vocab_size=beam_vocab, is_context=True)
+    beam_logits = torch.zeros((4, beam_vocab), dtype=torch.float32, device="cuda")
+    beam_logits[:, 0] = 1.0
+    expected_beam = beam_logits.clone()
+    expected_beam[2:4, 33] += 7.0
+    _run_embedding_bias_step(
+        beam_sampler, [req_a, req_b], vocab_size=beam_vocab, is_context=False, logits=beam_logits
+    )
+    torch.testing.assert_close(beam_logits, expected_beam)
 
 
-def test_embedding_bias_cache_oom_preserves_state(monkeypatch: pytest.MonkeyPatch):
+def test_embedding_bias_cache_oom_preserves_state(monkeypatch: pytest.MonkeyPatch) -> None:
     vocab_size = 16384
     sampler = _make_embedding_bias_sampler(max_num_sequences=16)
     payload_len_existing = 4096
@@ -3901,7 +3982,9 @@ def test_embedding_bias_cache_oom_preserves_state(monkeypatch: pytest.MonkeyPatc
     orig_to = torch.Tensor.to
     first_new_uploads = 0
 
-    def fail_on_later_request_upload(self, *args, **kwargs):
+    def fail_on_later_request_upload(
+        self: torch.Tensor, *args: object, **kwargs: object
+    ) -> torch.Tensor:
         nonlocal first_new_uploads
         if self.device.type == "cpu":
             if self.numel() == payload_len_first_new:

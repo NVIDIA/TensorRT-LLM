@@ -9817,20 +9817,21 @@ class PyExecutor:
 
         vocab_size = self._num_embeddings
         if vocab_size is None:
-            # Targets without lm_head can expose their unpadded output vocabulary.
+            # Targets without a top-level lm_head can expose their authoritative
+            # output vocabulary via embedding_bias_vocab_size. Otherwise leave
+            # vocab_size unknown here (wrapper configs and inner lm_head fields
+            # can lag post-load resizes such as VILA) and defer upper-bound
+            # checks to EmbeddingBiasCache._update against runtime logits.size(-1).
             vocab_size = getattr(self.model_engine.model,
                                  "embedding_bias_vocab_size", None)
 
         for idx, val in embedding_bias:
-            if idx < 0:
+            if idx < 0 or (vocab_size is not None and idx >= vocab_size):
                 if vocab_size is not None:
                     raise ValueError(
                         f"Embedding bias index must be in [0, {vocab_size - 1}]"
                     )
                 raise ValueError("Embedding bias index must be non-negative")
-            if vocab_size is not None and idx >= vocab_size:
-                raise ValueError(
-                    f"Embedding bias index must be in [0, {vocab_size - 1}]")
             if not math.isfinite(val):
                 raise ValueError("Embedding bias values must be finite")
 

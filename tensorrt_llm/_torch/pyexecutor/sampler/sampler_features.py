@@ -43,6 +43,7 @@ import torch
 
 from tensorrt_llm._utils import (
     CudaStreamScope,
+    async_tensor_h2d,
     current_cuda_stream,
     nvtx_range,
     prefer_pinned,
@@ -511,19 +512,33 @@ def fast_greedy_sample_kernel(
 
 
 class EmbeddingBiasCache:
-    # Cap transient index/value staging per apply_bias flush so large batches or
-    # oversized sparse rows stay bounded in temporary GPU memory while typical
-    # sparse batches run in a single batched update.
+    """Lazy per-slot cache for request embedding biases.
+
+    Allocates no GPU memory until a request with an ``embedding_bias`` is
+    sampled. Active biased slots retain at most one dense ``[vocab_size]``
+    vector (allocated from ``free_gpu_memory_fraction`` headroom) and are
+    freed by :meth:`release_request`.
+
+    Args:
+        logit_dtype: Dtype of the logits tensor modified in place.
+        vocab_size: Vocabulary dimension (last axis) of the logits tensor.
+        device: Target device for cached bias tensors.
+    """
+
+    # Cap transient index/value staging per sparse flush so large batches stay
+    # bounded in temporary GPU memory while typical sparse batches run in one
+    # batched update.
     _MAX_FLUSH_ENTRIES: int = 1 << 18
 
-    def __init__(self, *, logit_dtype: torch.dtype, vocab_size: int, device: torch.device):
+    def __init__(self, *, logit_dtype: torch.dtype, vocab_size: int, device: torch.device) -> None:
         self._device = device
         self._logit_dtype = logit_dtype
         self._vocab_size = vocab_size
-        elem_bytes = torch.empty((), dtype=logit_dtype).element_size()
-        # Store a dense [vocab_size] vector once sparse (int32 index + value)
-        # storage would match or exceed a single dense row.
-        self._dense_threshold = (vocab_size * elem_bytes) // (4 + elem_bytes)
+        # Promote moderately dense biases to a 1D [vocab_size] vector so
+        # decode-step application uses a single fused _foreach_add_ kernel,
+        # retained storage stays <= 1 dense row per active biased slot, and
+        # every sparse row fits within one _MAX_FLUSH_ENTRIES flush.
+        self._dense_threshold = min(max(1, vocab_size // 8), self._MAX_FLUSH_ENTRIES)
 
         # Slots can be reused, but request_id is quasi unique (cf. MIN_GLOBAL_ID).
         # Map each cached seq_slot to (request_id, token_indices_cuda | None, bias_values_cuda).
@@ -531,6 +546,7 @@ class EmbeddingBiasCache:
         self._slot_to_entry: dict[int, tuple[int, torch.Tensor | None, torch.Tensor]] = {}
 
     def release_request(self, request: LlmRequest) -> None:
+        """Free the cached bias entry owned by ``request``, ignoring stale slot occupants."""
         seq_slot = request.py_seq_slot
         if seq_slot is None:
             return
@@ -554,9 +570,9 @@ class EmbeddingBiasCache:
         if not reqs_needing_update:
             return
 
-        pin = prefer_pinned() and self._device.type == "cuda"
         bias_to_tensors: dict[EmbeddingBias, tuple[torch.Tensor | None, torch.Tensor]] = {}
         staged_entries: dict[int, tuple[int, torch.Tensor | None, torch.Tensor]] = {}
+        # Cache tensors persist beyond the caller's inference_mode() sampling step.
         with torch.inference_mode(False):
             for req in reqs_needing_update:
                 req_bias = req.py_embedding_bias
@@ -574,12 +590,8 @@ class EmbeddingBiasCache:
                             )
                         indices.append(logit_idx)
                         values.append(bias_value)
-                    indices_cuda = torch.tensor(indices, pin_memory=pin, dtype=torch.int32).to(
-                        self._device, non_blocking=True
-                    )
-                    values_cuda = torch.tensor(values, pin_memory=pin, dtype=self._logit_dtype).to(
-                        self._device, non_blocking=True
-                    )
+                    indices_cuda = async_tensor_h2d(indices, torch.int32, self._device)
+                    values_cuda = async_tensor_h2d(values, self._logit_dtype, self._device)
                     if len(indices) >= self._dense_threshold:
                         dense_values_cuda = torch.zeros(
                             self._vocab_size, dtype=self._logit_dtype, device=self._device
@@ -597,37 +609,39 @@ class EmbeddingBiasCache:
         self,
         logits: torch.Tensor,
         requests: list[LlmRequest],
-        request_steps: torch.Tensor,
+        request_num_rows: torch.Tensor,
     ) -> None:
-        """Apply embedding bias (aka logit bias) to logits.
+        """Apply embedding bias (aka logit bias) to logits in place.
 
-        Arguments:
-        request_steps: Number of steps/tokens for each request.
-
-        Modifies logits in-place.
+        Args:
+            logits: 2D ``[total_rows, vocab_size]`` logits tensor modified in place.
+            requests: Requests corresponding to contiguous slices of ``logits``.
+            request_num_rows: Number of logit rows owned by each request
+                (``steps * beam_width``).
         """
-        request_steps_list: list[int] | None = None
+        request_rows_list: list[int] | None = None
         row_offset = 0
         reqs_using_bias: list[LlmRequest] = []
         reqs_row_ranges: list[tuple[int, int]] = []
         for req_idx, req in enumerate(requests):
             if req.py_embedding_bias:
-                if request_steps_list is None:
-                    request_steps_list = request_steps.tolist()
-                    row_offset = sum(request_steps_list[:req_idx])
-                steps = request_steps_list[req_idx]
+                if request_rows_list is None:
+                    request_rows_list = request_num_rows.tolist()
+                    row_offset = sum(request_rows_list[:req_idx])
+                num_rows = request_rows_list[req_idx]
                 reqs_using_bias.append(req)
-                reqs_row_ranges.append((row_offset, steps))
-                row_offset += steps
-            elif request_steps_list is not None:
-                row_offset += request_steps_list[req_idx]
+                reqs_row_ranges.append((row_offset, num_rows))
+                row_offset += num_rows
+            elif request_rows_list is not None:
+                row_offset += request_rows_list[req_idx]
 
         if not reqs_using_bias:
             return
 
         self._update(reqs_using_bias)
 
-        pin = prefer_pinned() and logits.device.type == "cuda"
+        dense_row_views: list[torch.Tensor] = []
+        dense_vals: list[torch.Tensor] = []
         pending_idx: list[torch.Tensor] = []
         pending_val: list[torch.Tensor] = []
         pending_rows: list[int] = []
@@ -639,23 +653,23 @@ class EmbeddingBiasCache:
             if not pending_idx:
                 return
             if len(pending_idx) == 1:
-                logits[pending_rows[0]].index_put_(
-                    (pending_idx[0],), pending_val[0], accumulate=True
-                )
+                row_logits = logits[pending_rows[0]]
+                idx = pending_idx[0]
+                row_logits.index_put_((idx,), row_logits[idx] + pending_val[0])
             else:
-                rows_cuda = torch.tensor(pending_rows, pin_memory=pin, dtype=torch.int32).to(
-                    logits.device, non_blocking=True
-                )
-                counts_cuda = torch.tensor(pending_counts, pin_memory=pin, dtype=torch.int64).to(
-                    logits.device, non_blocking=True
-                )
+                rows_cuda = async_tensor_h2d(pending_rows, torch.int32, logits.device)
+                counts_cuda = async_tensor_h2d(pending_counts, torch.int64, logits.device)
                 row_idx_cuda = torch.repeat_interleave(
                     rows_cuda, counts_cuda, output_size=pending_entries
                 )
+                col_idx_cuda = torch.cat(pending_idx)
+                vals_cuda = torch.cat(pending_val)
+                # Plain gather-add-put avoids CUDA's sort-based accumulate kernel
+                # and avoids copying strided logits views; (row, col) pairs are
+                # unique within a flush for valid unique-ID biases.
                 logits.index_put_(
-                    (row_idx_cuda, torch.cat(pending_idx)),
-                    torch.cat(pending_val),
-                    accumulate=True,
+                    (row_idx_cuda, col_idx_cuda),
+                    logits[row_idx_cuda, col_idx_cuda] + vals_cuda,
                 )
             pending_idx.clear()
             pending_val.clear()
@@ -663,34 +677,26 @@ class EmbeddingBiasCache:
             pending_counts.clear()
             pending_entries = 0
 
-        for req, (row_start, steps) in zip(reqs_using_bias, reqs_row_ranges):
+        for req, (row_start, num_rows) in zip(reqs_using_bias, reqs_row_ranges):
             seq_slot = req.py_seq_slot
             assert seq_slot is not None
             _, idx_cuda, val_cuda = self._slot_to_entry[seq_slot]
             if idx_cuda is None:
-                logits[row_start : row_start + steps].add_(val_cuda)
+                for offset in range(num_rows):
+                    dense_row_views.append(logits[row_start + offset])
+                    dense_vals.append(val_cuda)
                 continue
             num_entries = idx_cuda.numel()
-            for step_offset in range(steps):
-                for start in range(0, num_entries, self._MAX_FLUSH_ENTRIES):
-                    end = min(start + self._MAX_FLUSH_ENTRIES, num_entries)
-                    chunk_len = end - start
-                    if (
-                        pending_entries > 0
-                        and pending_entries + chunk_len > self._MAX_FLUSH_ENTRIES
-                    ):
-                        _flush()
-                    idx_slice = (
-                        idx_cuda if (start == 0 and end == num_entries) else idx_cuda[start:end]
-                    )
-                    val_slice = (
-                        val_cuda if (start == 0 and end == num_entries) else val_cuda[start:end]
-                    )
-                    pending_idx.append(idx_slice)
-                    pending_val.append(val_slice)
-                    pending_rows.append(row_start + step_offset)
-                    pending_counts.append(chunk_len)
-                    pending_entries += chunk_len
+            for offset in range(num_rows):
+                if pending_entries + num_entries > self._MAX_FLUSH_ENTRIES:
+                    _flush()
+                pending_idx.append(idx_cuda)
+                pending_val.append(val_cuda)
+                pending_rows.append(row_start + offset)
+                pending_counts.append(num_entries)
+                pending_entries += num_entries
+        if dense_row_views:
+            torch._foreach_add_(dense_row_views, dense_vals)
         _flush()
 
 
