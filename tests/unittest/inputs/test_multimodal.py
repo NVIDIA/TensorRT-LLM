@@ -3,6 +3,7 @@
 """Tests for MultimodalRuntimeData cumsum math and the flat-mask producer."""
 
 import asyncio
+import copy
 import sys
 from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
@@ -170,7 +171,7 @@ class _KwargsHashFakeProcessor(SimpleNamespace, BaseMultimodalInputProcessor):
     processor = config = tokenizer = dtype = None
 
     def call_with_text_prompt(self, inputs, sampling_params):
-        return [10, 101, 102, 20], {"multimodal_data": {}}
+        return [10, 101, 102, 20], {"multimodal_data": {"image": {}}}
 
     def get_vocab_size(self):
         return 100
@@ -729,13 +730,15 @@ def test_hashing_probe_latches_off_only_when_the_basic_path_alone_succeeds() -> 
         wrapped(inputs, None)
     assert processor.multimodal_hashing_supported is None
     processor.reject = False
-    # Items missing from the prompt run without an identity and keep the latch,
-    # before and after a successful probe.
+    # Items missing from the prompt are rejected and keep the latch, before and
+    # after a successful probe.
     for latch in (None, True):
         # The span check comes first, so a hashing error cannot change the latch.
         processor.media_tokens, processor.hash_error = False, True
-        _, extra = wrapped(inputs, None)
-        assert "multimodal_input" not in extra
+        with pytest.raises(
+            ValueError, match=r"Processor cannot place the media items \[\('image', 0\)\]"
+        ):
+            wrapped(inputs, None)
         assert processor.multimodal_hashing_supported is latch
         processor.media_tokens, processor.hash_error = True, False
         _, extra = wrapped(inputs, None)
@@ -755,21 +758,30 @@ def test_hashing_probe_latches_off_only_when_the_basic_path_alone_succeeds() -> 
     processor.concurrent_probe = True
     wrapped(inputs, None)
     assert processor.multimodal_hashing_supported is True
-    # Mixed media the search cannot place runs without an identity before a
-    # successful probe and is rejected after one.
+    # Mixed media without an item order cannot be placed either.
     processor.hash_error = processor.concurrent_probe = False
     video = VideoData(frames=[np.full((2, 2, 3), 2, dtype=np.uint8)], metadata={})
     mixed = {
         "prompt": "unused",
         "multi_modal_data": {**inputs["multi_modal_data"], "video": [video]},
     }
-    processor.multimodal_hashing_supported = None
-    _, extra = wrapped(mixed, None)
-    assert "multimodal_input" not in extra
-    assert processor.multimodal_hashing_supported is None
-    processor.multimodal_hashing_supported = True
-    with pytest.raises(ValueError, match="Mixed multimodal inputs require prompt-ordered"):
+    with pytest.raises(ValueError, match="cannot place the media items"):
         wrapped(mixed, None)
+
+
+@pytest.mark.parametrize("extra", [{}, {"multimodal_data": {}}])
+def test_media_the_processor_does_not_use_is_rejected(extra: dict) -> None:
+    class Processor(_KwargsHashFakeProcessor):
+        def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
+            # The prompt keeps two placeholders of the media left out.
+            return [10, 101, 20, 102], copy.deepcopy(extra)
+
+    wrapped = create_input_processor_with_hash(Processor())
+    video = VideoData(frames=[np.full((2, 2, 3), 2, dtype=np.uint8)], metadata={})
+    with pytest.raises(ValueError, match=r"Processor did not use the \['video'\] input"):
+        wrapped({"prompt": "unused", "multi_modal_data": {"video": [video]}}, None)
+    ids, _ = wrapped({"prompt": "unused", "multi_modal_data": {"video": []}}, None)
+    assert ids == [10, 101, 20, 102]
 
 
 def test_mixed_hashing_uses_processor_metadata_without_frontend_order(mocker) -> None:
@@ -822,7 +834,8 @@ def test_media_scales_are_checked_per_modality_with_reuse_disabled(mocker, tmp_p
     image = torch.zeros(3, 4, 8)
     frame = Image.new("RGB", (8, 4))
     media = {"image": [image], "video": [VideoData([frame], {})]}
-    inputs = {"prompt": "", "multi_modal_data": media}
+    order = [{"modality": modality, "index": 0} for modality in media]
+    inputs = {"prompt": "", "multi_modal_data": media, "mm_item_order": order}
     ids, _, _, _ = BaseLLM._preprocess(llm, inputs, SamplingParams())
     assert ids == [10, 101, 102, 20]
 

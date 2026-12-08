@@ -394,6 +394,16 @@ def test_kimi_chat_template_image_with_video(opening):
     assert metadata.output_embedding_lengths == (2, 1)
     assert ids == [99] * 3
 
+    # Two shared markers do not say which one is the video.
+    with pytest.raises(ValueError, match="pass mm_item_order or mark each video with"):
+        processor.call_with_text_prompt(
+            {
+                "prompt": f"<|{opening}|><|media_pad|><|media_end|>" * 2,
+                "multi_modal_data": {"image": [frame], "video": [[frame]]},
+            },
+            sampling_params=None,
+        )
+
 
 @pytest.mark.cpu_only
 def test_kimi_rejects_images_without_placeholders():

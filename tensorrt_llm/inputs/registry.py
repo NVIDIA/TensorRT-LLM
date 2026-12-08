@@ -1846,11 +1846,17 @@ def create_input_processor_with_hash(
         hashing_supported = input_processor.multimodal_hashing_supported
         with MultimodalHasher.capture_settings(decoded_media) as settings:
             prompt_ids, extra = input_processor(inputs, sampling_params)
+        # Read the processor's own output, before the wrapper adds to it.
+        processed = extra.get("multimodal_data") if extra else None
+        used = isinstance(processed, dict) and bool(processed)
+        if any(item_counts.values()) and not used:
+            raise ValueError(
+                f"{type(input_processor).__name__} did not use the "
+                f"{sorted(m for m, n in item_counts.items() if n)} input")
         masks = maybe_compute_mm_embed_cumsum(prompt_ids, extra,
                                               input_processor)
-        if extra is None or not isinstance(extra.get("multimodal_data"), dict):
+        if not isinstance(processed, dict):
             return prompt_ids, extra
-        processed = extra["multimodal_data"]
         refs = tuple(
             (m, i) for m, count in item_counts.items() for i in range(count))
         manifest = inputs.get("mm_item_order")
@@ -1901,13 +1907,9 @@ def create_input_processor_with_hash(
                 item_run_cu_offsets=item_run_cu_offsets,
                 prompt_masks=masks)
         if spans is None:
-            # Items that cannot be matched to the prompt run without an
-            # identity, and the latch stays as is. Once hashing works for this
-            # processor, mixed media is rejected instead.
-            if hashing_supported and len({m for m, _ in refs}) > 1:
-                raise ValueError("Mixed multimodal inputs require "
-                                 "prompt-ordered item metadata")
-            return prompt_ids, extra
+            raise ValueError(
+                f"{type(input_processor).__name__} cannot place the media "
+                f"items {list(refs)} in the prompt")
         refs, layout = spans
         try:
             item_scopes = MultimodalHasher.item_scopes(input_processor, inputs,
