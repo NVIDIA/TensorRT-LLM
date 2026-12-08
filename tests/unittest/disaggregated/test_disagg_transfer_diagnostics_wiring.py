@@ -1648,6 +1648,7 @@ def test_resource_release_event_follows_successful_manager_cleanup(
         is_generation_only_request=True,
         py_request_id=51,
         request_id=51,
+        py_request_resources_released=False,
         py_disaggregated_params=SimpleNamespace(disagg_request_id=5051),
         py_kv_transfer_timed_out=False,
         state=SimpleNamespace(name="GENERATION_COMPLETE"),
@@ -1681,11 +1682,14 @@ def test_resource_release_event_follows_successful_manager_cleanup(
     if release_fails:
         with pytest.raises(RuntimeError, match="did not release"):
             executor._free_request_resources(request)
+        assert not request.py_request_resources_released
         assert [call.args[0] for call in emit.call_args_list] == [
             "request_resource_release_started"
         ]
         assert emit.call_args.kwargs["transceiver_inflight"] is True
     else:
+        executor._free_request_resources(request)
+        assert request.py_request_resources_released
         executor._free_request_resources(request)
         assert [call.args[0] for call in emit.call_args_list] == [
             "request_resource_release_started",

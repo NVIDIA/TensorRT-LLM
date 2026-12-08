@@ -343,10 +343,11 @@ def test_shutdown_recovery_attributes_the_expired_session(
     monkeypatch.setattr(transceiver, "time", SimpleNamespace(monotonic=Mock(side_effect=[0, 2])))
     session = Mock(spec=session_type)
     session._enforce_physical_ownership = False
+    session.request_id = 128
     with pytest.raises(RuntimeError, match="shutdown retirement timed out"):
-        runtime._close_session_or_raise(session, 12, "shutdown")
+        runtime._close_session_or_raise(session, 0, "shutdown")
     (event,) = fatal.call_args.args
-    assert (event.request_id, event.direction) == (12, direction)
+    assert (event.request_id, event.direction) == (128, direction)
     session.close.assert_not_called()
 
 
