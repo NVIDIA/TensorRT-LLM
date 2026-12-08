@@ -1051,6 +1051,7 @@ def test_deco_kernel_api_host_checks(
             "combined",
         ),
         (dict(grams=grams, rank=0), "requires compensation channels"),
+        (dict(rows=torch.zeros(16, dtype=torch.int32, device=device), rank=0), "takes no rows"),
         (dict(grams=grams[0]), "contiguous FP32 tensor"),
         (dict(grams=grams.to(torch.bfloat16)), "contiguous FP32 tensor"),
         (dict(grams=inside), "overlaps the preparation workspace"),

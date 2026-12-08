@@ -378,6 +378,8 @@ def prepare(
         else:
             _check_rows("rows", rows, shape, device, lens is not None)
             rows_q = rows_k = rows
+    elif rows is not None:
+        raise ValueError(f"rank {rank} has no compensation channels and takes no rows")
     map_rows = rows_q is not None and rows is None and lens is not None
     comp = Compensation(rank, bases, q_weight, rows_q, rows_k, map_rows, basis, grams)
     buffers = family.prepare(q, k, v, workspace, pv, lens, comp)
