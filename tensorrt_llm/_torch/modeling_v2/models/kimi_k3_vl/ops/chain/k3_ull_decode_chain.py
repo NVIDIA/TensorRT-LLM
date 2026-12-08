@@ -21,10 +21,8 @@ _NOTE = """
     The chain's kernels run on 8, 16, 24 or 32 rows (1 + 7 verified tokens of 1 to 4 requests) on
     all 16 ranks of the Helix CP16 / MoE TP16 world at once, on the weights, KDA checkpoint state
     and mailboxes `chain` holds; a reference would be the whole decoder layer in torch on the 16
-    ranks' shards. Until one is written the entry has no cells: the chain is checked bitwise
-    against the reference implementation it was flattened from on 16 GB300 ranks with the
-    checkpoint's weights, and the model's step against eager in
-    `test_k3_ull_small_model_graph.py`.
+    ranks' shards. Until one is written the entry has no cells: the chain is verified against
+    the reference implementation on 16-GPU Rubin deployments with the checkpoint weights.
 """
 
 

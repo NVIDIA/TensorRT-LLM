@@ -530,6 +530,92 @@ def test_ull_declines_cute_dsl_mla_projection_options():
     mc.pretrained_config.llama_4_scaling = True
     with pytest.raises(NoTarget, match="llama_4_scaling"):
         _route_name(mc, _ull_args())
+    mc_nested = _model_config(_helix16_moetp16())
+    mc_nested.pretrained_config.text_config.llama_4_scaling = {}
+    with pytest.raises(NoTarget, match="llama_4_scaling"):
+        _route_name(mc_nested, _ull_args())
+
+
+def test_ull_declines_runtime_and_checkpoint_mismatches(tmp_path):
+    # Positive control: unmodified ULL recipe routes cleanly.
+    assert _route_name(_model_config(_helix16_moetp16()), _ull_args()).endswith(
+        "__helix16_moetp16ep1"
+    )
+    # F1: fused V transpose omits the packed-V pool required by ULL FP4 append.
+    with pytest.raises(NoTarget, match="TRTLLM_FP4_MLA_CUTEDSL_FUSED_V_TRANSPOSE"):
+        _route_name(
+            _model_config(_helix16_moetp16()),
+            _ull_args(env_overrides=_ull_env(TRTLLM_FP4_MLA_CUTEDSL_FUSED_V_TRANSPOSE="1")),
+        )
+    # F2: non-CUTEDSL drafter backend or non-MLA / markov_rank=0 drafter checkpoint.
+    with pytest.raises(NoTarget, match="attention_backend='VANILLA'"):
+        _route_name(
+            _model_config(_helix16_moetp16()),
+            _ull_args(
+                speculative_config=SimpleNamespace(max_draft_len=7, attention_backend="VANILLA")
+            ),
+        )
+    bad_gqa = tmp_path / "gqa_drafter"
+    bad_gqa.mkdir()
+    (bad_gqa / "config.json").write_text('{"model_type": "dspark"}', encoding="utf-8")
+    with pytest.raises(NoTarget, match="kv_lora_rank"):
+        _route_name(
+            _model_config(_helix16_moetp16()),
+            _ull_args(
+                speculative_config=SimpleNamespace(max_draft_len=7, speculative_model=str(bad_gqa))
+            ),
+        )
+    no_markov = tmp_path / "no_markov_drafter"
+    no_markov.mkdir()
+    (no_markov / "config.json").write_text(
+        '{"kv_lora_rank": 512, "dspark_config": {"markov_rank": 0}}', encoding="utf-8"
+    )
+    with pytest.raises(NoTarget, match="markov_rank=0"):
+        _route_name(
+            _model_config(_helix16_moetp16()),
+            _ull_args(
+                speculative_config=SimpleNamespace(
+                    max_draft_len=7, speculative_model=str(no_markov)
+                )
+            ),
+        )
+    good_drafter = tmp_path / "good_drafter"
+    good_drafter.mkdir()
+    (good_drafter / "config.json").write_text(
+        '{"kv_lora_rank": 512, "dspark_config": {"markov_rank": 64}}', encoding="utf-8"
+    )
+    assert _route_name(
+        _model_config(_helix16_moetp16()),
+        _ull_args(
+            speculative_config=SimpleNamespace(
+                max_draft_len=7, attention_backend="CUTEDSL", speculative_model=str(good_drafter)
+            )
+        ),
+    ).endswith("__helix16_moetp16ep1")
+    # F3: Ray orchestrator is unsupported by ULL repurposed collectives.
+    with pytest.raises(NoTarget, match="orchestrator_type='ray'"):
+        _route_name(_model_config(_helix16_moetp16()), _ull_args(orchestrator_type="ray"))
+    # F5: TLLM_OVERRIDE_LAYER_NUM truncates past the fixed 93-layer K3 schedule.
+    with pytest.raises(NoTarget, match="TLLM_OVERRIDE_LAYER_NUM='91'"):
+        _route_name(
+            _model_config(_helix16_moetp16()),
+            _ull_args(env_overrides=_ull_env(TLLM_OVERRIDE_LAYER_NUM="91")),
+        )
+    assert _route_name(
+        _model_config(_helix16_moetp16()),
+        _ull_args(env_overrides=_ull_env(TLLM_OVERRIDE_LAYER_NUM="93")),
+    ).endswith("__helix16_moetp16ep1")
+    # F6: disabled MLA output gate or BF16 layer-0 KDA projections.
+    mc_nogate = _model_config(_helix16_moetp16())
+    mc_nogate.pretrained_config.text_config.mla_use_output_gate = False
+    with pytest.raises(NoTarget, match="mla_use_output_gate"):
+        _route_name(mc_nogate, _ull_args())
+    mc_bf16_kda = _model_config(_helix16_moetp16())
+    mc_bf16_kda.quant_config_dict = {
+        "language_model.model.layers.0.self_attn.o_proj": SimpleNamespace(quant_algo=None)
+    }
+    with pytest.raises(NoTarget, match="layer-0 KDA projections"):
+        _route_name(mc_bf16_kda, _ull_args())
 
 
 def test_ull_declines_disabled_shared_draft_kv(monkeypatch):

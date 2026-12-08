@@ -283,9 +283,14 @@ def _readers():
 
 
 def test_every_feature_field_is_read():
-    """No profile field without a reader in the target or the family code it runs."""
-    text = "\n".join(p.read_text() for p in _readers())
-    unread = [f.name for f in dataclasses.fields(features.K3Features) if f".{f.name}" not in text]
+    """No profile field without an executable attribute reader in the target or family code."""
+    attrs = {
+        node.attr
+        for p in _readers()
+        for node in ast.walk(ast.parse(p.read_text()))
+        if isinstance(node, ast.Attribute)
+    }
+    unread = [f.name for f in dataclasses.fields(features.K3Features) if f.name not in attrs]
     assert unread == []
 
 

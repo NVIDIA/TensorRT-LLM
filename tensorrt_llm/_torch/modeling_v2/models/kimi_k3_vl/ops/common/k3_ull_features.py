@@ -38,7 +38,6 @@ class K3Features:
     ull_oproj_sandwich: bool = False  # TRTLLM_K3_ULL_OPROJ_SANDWICH
     ull_tail_sandwich: bool = False  # TRTLLM_K3_ULL_TAIL_SANDWICH
     ull2_coll_cp_tail: bool = False  # TRTLLM_K3_ULL2_COLL_CP_TAIL and TRTLLM_K3_ULL_TAIL1
-    ull4_mla_plan_early: bool = False  # TRTLLM_K3_ULL4_MLA_PLAN_EARLY
     # MLA (mla.py)
     ull2_mla_tail: bool = False  # TRTLLM_K3_ULL2_MLA_TAIL
     mla_q_norm_pdl: bool = False  # TRTLLM_K3_MLA_Q_NORM_PDL
@@ -86,7 +85,6 @@ PROFILE = K3Features(
     ull2_draft_store=True,
     ull2_mla_tail=True,
     ull3_mla_gate_at="exchange:16,start",
-    ull4_mla_plan_early=True,
     ull_oproj_sandwich=True,
     ull_tail_sandwich=True,
     # The target's own fields, matching the reference generation process environment:
@@ -111,7 +109,6 @@ _FIELD_ENV = {
     "cute_carveout_fix": "TRTLLM_K3_CUTE_CARVEOUT_FIX",
     "ull_oproj_sandwich": "TRTLLM_K3_ULL_OPROJ_SANDWICH",
     "ull_tail_sandwich": "TRTLLM_K3_ULL_TAIL_SANDWICH",
-    "ull4_mla_plan_early": "TRTLLM_K3_ULL4_MLA_PLAN_EARLY",
     "ull2_mla_tail": "TRTLLM_K3_ULL2_MLA_TAIL",
     "mla_q_norm_pdl": "TRTLLM_K3_MLA_Q_NORM_PDL",
     "ull3_mla_gate_at": "TRTLLM_K3_ULL3_MLA_GATE_AT",
@@ -128,6 +125,7 @@ _FIELD_ENV = {
 # Variables nothing reads: the code they switched runs wherever it is reached, or no deployment runs it.
 _FIXED_ENV = (
     "TRTLLM_K3_ATTN_RES_PDL",
+    "TRTLLM_K3_ULL4_MLA_PLAN_EARLY",
     "TRTLLM_K3_DRAFT3_GLUE",
     "TLLM_DSPARK_DRAFT_GEMM",
     "TRTLLM_K3_FUSE_MOE_RESIDUAL",
