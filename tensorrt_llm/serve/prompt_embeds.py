@@ -4,9 +4,10 @@
 
 Completions take ``prompt_embeds`` as one or more base64 ``torch.save`` payloads,
 each a whole prompt of ``[L, hidden_size]`` rows. Chat takes a content part
-``{"type": "prompt_embeds", "prompt_embeds": {"data": <base64>}}``: the part
-renders as a unique marker, and ``serve.render.prompt_embeds`` turns each marker
-into a run of placeholder ids whose positions take the part's rows.
+``{"type": "prompt_embeds", "prompt_embeds": {"data": <base64>}}``, or vLLM's
+``{"type": "prompt_embeds", "data": <base64>}``: the part renders as a unique
+marker, and ``serve.render.prompt_embeds`` turns each marker into a run of
+placeholder ids whose positions take the part's rows.
 
 Tensor payloads from clients are untrusted, so the server accepts them only when
 started with ``--enable_prompt_embeds``. Decoding is bounded by
@@ -65,12 +66,14 @@ def prompt_embeds_max_bytes() -> int:
 
 def new_chat_part(part: Dict[str, Any]) -> ChatPromptEmbedsPart:
     """Validate a ``prompt_embeds`` content part without decoding it."""
+    if "data" in part and PROMPT_EMBEDS_PART_TYPE in part:
+        raise ValueError("A prompt_embeds content part takes data or prompt_embeds.data, not both.")
     body = part.get(PROMPT_EMBEDS_PART_TYPE)
-    data = body.get("data") if isinstance(body, dict) else None
+    data = body.get("data") if isinstance(body, dict) else part.get("data")
     if not isinstance(data, str) or not data:
         raise ValueError(
-            "A prompt_embeds content part needs prompt_embeds.data: a base64 "
-            "torch.save of a [num_tokens, hidden_size] tensor."
+            "A prompt_embeds content part needs data (or prompt_embeds.data): a "
+            "base64 torch.save of a [num_tokens, hidden_size] tensor."
         )
     return ChatPromptEmbedsPart(marker=f"<|prompt_embeds:{uuid.uuid4().hex}|>", data=data)
 

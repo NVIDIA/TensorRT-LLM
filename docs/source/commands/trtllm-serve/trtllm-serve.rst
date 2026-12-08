@@ -184,6 +184,8 @@ The Chat API takes a ``prompt_embeds`` content part. The chat template renders t
         {"type": "prompt_embeds", "prompt_embeds": {"data": "{embeddings_base64}"}}
     ]}
 
+The part also accepts the payload at the top level, ``{"type": "prompt_embeds", "data": "{embeddings_base64}"}``, as vLLM's chat API sends it.
+
 Chat requests with ``prompt_embeds`` parts cannot also carry multimodal parts, ``prompt_token_ids`` or ``truncate_prompt_tokens``. Disaggregated serving does not support ``prompt_embeds`` yet.
 
 

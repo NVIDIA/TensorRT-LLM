@@ -344,7 +344,24 @@ def test_chat_part_without_data(serve_env: ServeTestEnv) -> None:
             client, [{"role": "user", "content": [{"type": "prompt_embeds", "prompt_embeds": {}}]}]
         )
     assert response.status_code == 400
+    assert "needs data (or prompt_embeds.data)" in response.json()["message"]
     assert server.generator.generate_calls == []
+
+
+def test_chat_flat_part(serve_env: ServeTestEnv) -> None:
+    """The flat part shape vLLM uses carries the payload under data."""
+    rows = torch.randn(2, HIDDEN)
+    server, client = _client(serve_env)
+    with client:
+        response = _chat(
+            client, [{"role": "user", "content": [{"type": "prompt_embeds", "data": _b64(rows)}]}]
+        )
+        both = _chat(client, [{"role": "user", "content": [{**_part(rows), "data": None}]}])
+    assert response.status_code == 200, response.text
+    (call,) = server.generator.generate_calls
+    assert torch.equal(call.inputs["prompt_embeds"].embeds, rows)
+    assert both.status_code == 400
+    assert "not both" in both.json()["message"]
 
 
 def test_render_chat_refuses_parts(serve_env: ServeTestEnv) -> None:
