@@ -5,7 +5,7 @@ import os
 import unittest
 import weakref
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -120,6 +120,7 @@ class TestEagerWorkspaceReclaimer(unittest.TestCase):
                 self.assertEqual(self.reclaimer.policy.remaining, remaining)
                 if remaining != 3:
                     self.assertIsNotNone(self.metadata.context_plan)
+        self.assertIn("context_plan", {f.name for f in fields(TrtllmAttentionMetadata)})
         self.assertEqual(alloc_observations, [(True, True)])
         self.assertIsNone(self.metadata.context_plan)
         self.assertIsNone(previous())
