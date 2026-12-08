@@ -12752,7 +12752,7 @@ class DecodeTarget:
                 md,
                 draft,
                 torch.reshape(head[:, : core.q_width], [n, core.heads_q, core.head_dim]),
-                head[:, core.qkv_width :],
+                torch.reshape(head[:, core.qkv_width :], [n, core.heads_q, core.head_dim]),
                 None if reuse else q_index,
                 req_idx,
                 logical,
@@ -13785,15 +13785,16 @@ class DecodeTarget:
             )
             if share:
                 self._capture_selection(md, topk_indices, visible_blocks, gen_seqs, p)
+        gate_2d = gate.reshape(n, core.q_width) if gate.dim() == 3 else gate
         attn = _sparse_gqa_decode(
-            core, kv, q, block_table, selected, q_req_idx, tokens_per_block, gate,
+            core, kv, q, block_table, selected, q_req_idx, tokens_per_block, gate_2d,
             p if cont is None else 1,
         )  # fmt: skip
         if attn is not None:
             return torch.reshape(attn, [n, core.q_width])
         attn = _sparse_gqa(core, kv, q, block_table, selected, q_req_idx, tokens_per_block, None)
         attn = torch.reshape(attn, [n, core.q_width])
-        fused_sigmoid_mul_inplace(attn, gate)
+        fused_sigmoid_mul_inplace(attn, gate_2d)
         return attn
 
 
