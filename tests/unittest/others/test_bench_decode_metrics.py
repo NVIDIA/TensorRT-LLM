@@ -11,7 +11,7 @@ import pytest
 from tensorrt_llm.bench.dataclasses.configuration import RuntimeConfig
 from tensorrt_llm.bench.dataclasses.general import DatasetMetadata
 from tensorrt_llm.bench.dataclasses.reporting import PerfItemTuple, ReportUtility, StatsKeeper
-from tensorrt_llm.bench.dataclasses.statistics import PercentileStats
+from tensorrt_llm.bench.dataclasses.statistics import PercentileStats, RequestRecord
 
 __extra_import_path__ = ["~/tests/integration"]
 pytestmark = pytest.mark.cpu_only
@@ -51,6 +51,27 @@ def test_decode_metrics_exclude_unmeasurable_requests(
     assert keeper.requests[1].generation_token_throughput is None
     assert stats.num_requests == 2
     assert stats.total_output_tokens == 4 + output_tokens
+
+
+@pytest.mark.parametrize(
+    ("first_token_ns", "expected_tpot_ns", "expected_generation_throughput"),
+    [(99, None, None), (100, 300.0, 3 / 900)],
+    ids=["before-start", "at-start"],
+)
+def test_decode_metrics_respect_first_token_lower_bound(
+    first_token_ns: int,
+    expected_tpot_ns: float | None,
+    expected_generation_throughput: float | None,
+) -> None:
+    request = RequestRecord(
+        start_timestamp=100,
+        end_timestamp=1000,
+        first_token_timestamp=first_token_ns,
+        tokens=[0, 1, 2, 3],
+    )
+
+    assert request.intertoken_latency == expected_tpot_ns
+    assert request.generation_token_throughput == expected_generation_throughput
 
 
 @pytest.fixture
