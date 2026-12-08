@@ -122,6 +122,43 @@ def _merge(inputs: list[Path], output: Path) -> None:
     validate_database(output)
 
 
+@pytest.mark.parametrize("full_html", [False, True])
+def test_html_summary_is_default_and_full_report_is_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, full_html: bool
+) -> None:
+    """Preserve publisher/history summary fields while skipping expensive pages by default."""
+    leaf = tmp_path / "leaf.sqlite"
+    write_leaf_database(
+        leaf,
+        stage="stage",
+        process_uid="coordinator",
+        touches={"test": {("tensorrt_llm/model.py", "forward")}},
+        outcomes={"test": "passed"},
+    )
+    source = tmp_path / "tensorrt_llm"
+    source.mkdir()
+    (source / "model.py").write_text("def forward(): pass\n")
+    report = tmp_path / "report"
+    if not full_html:
+
+        def fail_full_report(*args: object, **kwargs: object) -> None:
+            raise AssertionError("default summary must not generate full HTML pages")
+
+        monkeypatch.setattr(pystart_report, "write_html_tree", fail_full_report)
+    args = ["--glob", str(leaf), "--out-dir", str(report), "--source-root", str(source)]
+    if full_html:
+        args.append("--full-html")
+    result = CliRunner().invoke(pystart_report.main, args)
+    assert result.exit_code == 0, result.output
+    summary = (report / "index.html").read_text()
+    assert "1 tests · 1 product files touched · 1 data files merged." in summary
+    assert "files 1/1 (100.0%), functions 1/1 (100.0%)" in summary
+    pages = list(report.rglob("*.html"))
+    assert len(pages) == (2 if full_html else 1)
+    if full_html:
+        assert "stage/test" in next((report / "files").glob("*.html")).read_text()
+
+
 @pytest.mark.parametrize("legacy_view", [False, True])
 @pytest.mark.parametrize(
     ("outcomes", "taint_kind", "expected_outcome"),
