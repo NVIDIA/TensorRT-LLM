@@ -858,13 +858,15 @@ _VIDEO_TEMPFILE_DIR: Optional[str] = (  # nosec B108
 _VIDEO_SEEK_MIN_SKIP_FRAMES = 64
 # Require the estimated decode work to fit within this fraction of a sequential scan.
 _VIDEO_SEEK_MAX_DECODE_RATIO = 0.5
-# Only box headers, bounded index tables and the leading NAL unit headers of
-# the sync samples a seek can start from are read. An 8 MiB `ctts` table with
-# one entry per frame can describe over 9 hours at 30 fps.
+# Only box headers, bounded index tables and, in the listed sync samples, the
+# leading NAL unit headers and the parameter sets among them are read. An 8 MiB
+# `ctts` table with one entry per frame can describe over 9 hours at 30 fps.
 _ISO_MAX_BOXES = 4096
 _ISO_MAX_TABLE_BYTES = 8 * 1024 * 1024
 # Parameter sets, SEI and delimiters precede the first slice of a sample.
 _ISO_MAX_LEADING_NAL_UNITS = 16
+# Every listed sync sample is read: over 9 hours of one keyframe every 2 s.
+_ISO_MAX_SYNC_SAMPLES = 16384
 
 
 def _iso_video_seek_anchors(
@@ -876,8 +878,13 @@ def _iso_video_seek_anchors(
     last sync frame at or before each target's initial seek estimate. Return
     None if the index cannot describe that grid, if an edit list hides frames,
     if FFmpeg could decode another track or seek to samples `stss` does not
-    list, or if that sync sample or the next one does not start with an H.264
-    or HEVC IDR picture. The reader has its own cursor.
+    list, or if that sync sample or the next one, where a seek can start, does
+    not start with an H.264 or HEVC IDR picture. FFmpeg keeps the parameter
+    sets it parsed before a seek, so also return None if a sync sample after
+    the first two frames carries an SPS or a PPS before its first slice, unless
+    every such sample and every seek start carry the same ones, or if `stss`
+    lists too many samples to read. A seek does not see a parameter-set change
+    in a sample that is not a keyframe. The reader has its own cursor.
     """
     try:
         reader.seek(0, os.SEEK_END)
@@ -1034,7 +1041,12 @@ def _iso_video_seek_anchors(
         # target. It can back off further, so the plan estimates decode work.
         latest = np.asarray(targets, dtype=np.int64) - 16
         samples = read_entries(sync, ">u4") - 1
-        if samples[0] < 0 or samples[-1] >= count or np.any(np.diff(samples) <= 0):
+        if (
+            len(samples) > _ISO_MAX_SYNC_SAMPLES
+            or samples[0] < 0
+            or samples[-1] >= count
+            or np.any(np.diff(samples) <= 0)
+        ):
             return None
         sync_frames = samples + run_shifts[np.searchsorted(run_ends, samples, side="right")]
         order = np.argsort(sync_frames, kind="stable")
@@ -1048,6 +1060,10 @@ def _iso_video_seek_anchors(
         # sample must each start an IDR picture.
         checked = np.concatenate([position, position[position >= 0] + 1])
         checked = samples[order[np.unique(checked[(checked >= 0) & (checked < len(order))])]]
+        # A sync sample that a seek skips can change the parameter sets of the
+        # pictures after it, and FFmpeg keeps the sets it parsed before the
+        # seek. Frames 0 and 1 are decoded first, so read every later one too.
+        walked = np.union1d(checked, samples[samples > 1])
         stsd = one(table, b"stsd")
         ((entry, entry_start, entry_end),) = boxes(stsd[0] + 8, stsd[1])
         hevc = entry in (b"hev1", b"hvc1")
@@ -1082,29 +1098,50 @@ def _iso_video_seek_anchors(
         ):
             return None
         run_first = np.cumsum(run_samples) - run_samples
-        run = np.searchsorted(run_first, checked, side="right") - 1
-        within = checked - run_first[run]
+        run = np.searchsorted(run_first, walked, side="right") - 1
+        within = walked - run_first[run]
         sample_starts = np.cumsum(sizes) - sizes
         starts = (
             offsets[first_chunk[run] - 1 + within // per_chunk[run]]
-            + sample_starts[checked]
-            - sample_starts[checked - within % per_chunk[run]]
+            + sample_starts[walked]
+            - sample_starts[walked - within % per_chunk[run]]
         )
-        for start, end in zip(starts.tolist(), (starts + sizes[checked]).tolist()):
+        seek_starts = set(checked.tolist())
+        parameter_sets = (33, 34) if hevc else (7, 8)  # SPS and PPS; a VPS does not count
+        later_sets = set()  # the SPS and PPS units of a sync sample after frames 0 and 1
+        start_sets = set()  # and of a sample a seek can start from
+        for sample, start, end in zip(
+            walked.tolist(), starts.tolist(), (starts + sizes[walked]).tolist()
+        ):
             if start < 0 or end > source_end:
                 return None
             # Skip parameter sets, SEI and delimiters to the first slice.
+            carried = b""
             for _ in range(_ISO_MAX_LEADING_NAL_UNITS):
                 unit = read_at(start, length_size + 2, end)
-                size = int.from_bytes(unit[:length_size], "big")
-                start += length_size + size
+                size = length_size + int.from_bytes(unit[:length_size], "big")
                 head = unit[length_size:]
-                if size < 2 or start > end:
+                if size < length_size + 2 or start + size > end:
                     return None
-                if not (((head[0] >> 1) & 63) >= 32 if hevc else 6 <= (head[0] & 31) <= 18):
+                kind = (head[0] >> 1) & 63 if hevc else head[0] & 31
+                if not (kind >= 32 if hevc else 6 <= kind <= 18):
                     break
+                if kind in parameter_sets:
+                    carried += read_at(start, size, end)
+                start += size
             else:
                 return None
+            if sample > 1 and carried:
+                later_sets.add(carried)
+            if sample in seek_starts:
+                start_sets.add(carried)
+            # In order, a picture is decoded with the sets of every keyframe
+            # before it; after a seek, with those of frames 0 and 1 and of the
+            # seek start. They are the same only when all of these are alike.
+            if later_sets and len(later_sets | start_sets) > 1:
+                return None
+            if sample not in seek_starts:
+                continue
             # H.264 IDR (5) with nal_ref_idc set, or HEVC IDR (19, 20) in layer
             # 0. HEVC CRA and BLA can drop leading pictures, so they do not count.
             if hevc:
@@ -1197,10 +1234,13 @@ def _load_video_by_cv2(
 
     Frames are decoded in order unless `enable_fast_seek` is set. Then
     sparse, indexed H.264 and HEVC MP4s can seek with FFmpeg when each seek
-    starts at an IDR picture. A seek does not see parameter sets that only
-    skipped samples carry. A failed position check restarts decoding
-    sequentially. Enable it only for trusted inputs: header checks cannot
-    stop a crafted file from making one seek decode most of the file again.
+    starts at an IDR picture. A file whose later keyframes carry an SPS or a
+    PPS seeks only when those keyframes and every seek start carry the same
+    ones. A seek does not see a parameter-set change in a sample that is not a
+    keyframe, so such a stream can return other pixels than an in-order decode.
+    A failed position check restarts decoding sequentially. Enable it only for
+    trusted inputs: header checks cannot stop a crafted file from making one
+    seek decode most of the file again.
     A result that keeps frames from a seek has `decode_mode="fast_seek"`,
     which the cache key adds to `raw_bytes_hash`.
 

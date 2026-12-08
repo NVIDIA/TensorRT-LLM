@@ -1518,9 +1518,11 @@ def launch_visual_gen_server(
     "keyframe before each sampled frame instead of decoding every frame. "
     "Faster when a long video is sampled sparsely. Enable only for trusted "
     "inputs: a crafted file can make each jump decode most of the file "
-    "again. Requests cannot set it. A video decoded through fast seek is "
-    "cached under its own key, so servers with the option on and off do "
-    "not share cache entries for it.",
+    "again. A seek does not see a parameter-set change in a sample that is "
+    "not a keyframe, so such a stream can return other pixels than an "
+    "in-order decode. Requests cannot set it. A video decoded through fast "
+    "seek is cached under its own key, so servers with the option on and "
+    "off do not share cache entries for it.",
     status="prototype")
 @stability_option("--video_pruning_rate",
                   type=float,

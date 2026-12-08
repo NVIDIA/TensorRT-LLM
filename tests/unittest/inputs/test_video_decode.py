@@ -132,6 +132,10 @@ class _ReservationLog:
 
 # H.264 NAL units: an SEI, an IDR slice and a P slice.
 _SEI, _IDR_SLICE, _P_SLICE = b"\x06\x05\x00\x80", b"\x65\x88\x80", b"\x41\x9a\x80"
+# H.264 parameter sets, then an HEVC VPS, SPS, PPS and IDR slice.
+_SPS, _PPS = b"\x67\x64\x00\x1f", b"\x68\xee\x3c\x80"
+_HEVC_VPS, _HEVC_SPS, _HEVC_PPS = b"\x40\x01\x80", b"\x42\x01\x80", b"\x44\x01\x80"
+_HEVC_IDR_SLICE = b"\x26\x01\x80"
 
 
 def _sparse_mp4_index(
@@ -141,15 +145,17 @@ def _sparse_mp4_index(
     with_sync_table: bool = True,
     composition: tuple[int, list[tuple[int, int]]] | None = None,
     sync_units: tuple[bytes, ...] = (_SEI, _IDR_SLICE),
+    sync_units_at: dict[int, tuple[bytes, ...]] | None = None,
     keyframe_box: bytes | None = None,
     leading_handler: bytes = b"soun",
     edit_hides: tuple[int, int] = (0, 0),
 ) -> bytes:
     """Build an MP4 with the boxes and sample bytes the seek planner reads.
 
-    The video track has a sync sample every 8 frames, made of `sync_units`, and
-    chunks of 100 samples. `composition` is a `ctts` version and its (sample
-    count, offset in frames) runs. `keyframe_box` adds an `stps` or `sbgp`.
+    The video track has a sync sample every 8 frames, made of `sync_units` or
+    of its own entry in `sync_units_at`, and chunks of 100 samples.
+    `composition` is a `ctts` version and its (sample count, offset in frames)
+    runs. `keyframe_box` adds an `stps` or `sbgp`.
     A track with handler `leading_handler` comes before the video track. Like
     FFmpeg's output, the video track has one edit from the first presented
     frame; it hides `edit_hides` frames at the start and at the end.
@@ -166,7 +172,8 @@ def _sparse_mp4_index(
     non_sync = (b"\x02\x01\x80",) if hevc else (_P_SLICE,)
     samples = [
         b"".join(
-            len(unit).to_bytes(4, "big") + unit for unit in (non_sync if i % 8 else sync_units)
+            len(unit).to_bytes(4, "big") + unit
+            for unit in (non_sync if i % 8 else (sync_units_at or {}).get(i, sync_units))
         )
         for i in range(frame_count)
     ]
@@ -346,6 +353,20 @@ def test_seek_anchors_use_presentation_order(
         {"edit_hides": (65, 0)},
         # An edit that ends before the last frame.
         {"edit_hides": (0, 1)},
+        # A keyframe that every seek skips carries parameter sets. The seeks
+        # start at samples 488 or 496 and 1000 or 1008.
+        {"sync_units_at": {8: (_SPS, _PPS, _IDR_SLICE)}},
+        {"sync_units_at": {256: (_PPS, _IDR_SLICE)}},
+        {
+            "hevc": True,
+            "sync_units": (_HEVC_IDR_SLICE,),
+            "sync_units_at": {256: (_HEVC_SPS, _HEVC_PPS, _HEVC_IDR_SLICE)},
+        },
+        # Every keyframe carries an SPS and a PPS, but a skipped one has another PPS.
+        {
+            "sync_units": (_SPS, _PPS, _IDR_SLICE),
+            "sync_units_at": {256: (_SPS, b"\x68\xce\x3c\x80", _IDR_SLICE)},
+        },
     ],
 )
 def test_sparse_video_without_safe_seek_stays_sequential(
@@ -359,6 +380,38 @@ def test_sparse_video_without_safe_seek_stays_sequential(
     assert capture.grabbed == list(range(capture.frame_count))
     assert actual.metadata["frames_indices"] == [0, 511, 1023]
     np.testing.assert_array_equal(actual.frames, expected.frames)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        # Every keyframe carries the same parameter sets, so a seek start has them.
+        {"sync_units": (_SPS, _PPS, _IDR_SLICE)},
+        {"hevc": True, "sync_units": (_HEVC_VPS, _HEVC_SPS, _HEVC_PPS, _HEVC_IDR_SLICE)},
+        # An encoder that sends them once: frame 0 is decoded before any seek.
+        {"sync_units_at": {0: (_SPS, _PPS, _SEI, _IDR_SLICE)}},
+    ],
+)
+def test_sparse_seek_with_parameter_sets_a_seek_cannot_miss(
+    monkeypatch: pytest.MonkeyPatch, options: dict[str, Any]
+) -> None:
+    _, [capture] = _sample_sparse_video(monkeypatch, enable_fast_seek=True, **options)
+    assert capture.seeks == [511, 1023]
+    assert capture.grabbed == [0, 1, 511, 1023]
+
+
+def test_sparse_seek_reads_a_bounded_number_of_sync_samples(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The index lists 128 sync samples.
+    monkeypatch.setattr(media_io, "_ISO_MAX_SYNC_SAMPLES", 128)
+    _, [capture] = _sample_sparse_video(monkeypatch, enable_fast_seek=True)
+    assert capture.seeks == [511, 1023]
+
+    monkeypatch.setattr(media_io, "_ISO_MAX_SYNC_SAMPLES", 127)
+    _, [capture] = _sample_sparse_video(monkeypatch, enable_fast_seek=True)
+    assert capture.seeks == []
+    assert capture.grabbed == list(range(capture.frame_count))
 
 
 @pytest.mark.parametrize("mismatch", ["position", "pts", "msec"])
