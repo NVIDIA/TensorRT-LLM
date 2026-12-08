@@ -434,7 +434,7 @@ def _run_child(cfg: list[Any]) -> None:
         from tensorrt_llm.bindings.internal.shm_ring import ShmRing
 
         zctx = zmq.Context(io_threads=2)
-        base_tmp = "/tmp" if len(tempfile.gettempdir()) > 60 else None
+        base_tmp = "/tmp" if len(tempfile.gettempdir()) > 60 else None  # nosec B108
         ipc_dir = tempfile.TemporaryDirectory(prefix="trtllm_r0pp_", dir=base_tmp)
         addrs = []
         for i in range(num_workers):
