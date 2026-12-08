@@ -806,18 +806,6 @@ def get_host_memory_limits(mapping: Mapping) -> HostMemoryLimits:
     return HostMemoryLimits(local_ranks, mem_available, memlock_limit)
 
 
-def _skips_auto_host_tier(has_cp_helix: bool, is_disagg: bool, spec_config) -> bool:
-    """Whether to leave out the automatic host tier.
-
-    Suspending a DSpark request under aggregated helix is not validated yet, so
-    that combination keeps a GPU-only pool, where recompute-pause reclaims
-    pages. An explicit ``host_cache_size`` still provisions a tier.
-    """
-    return (
-        has_cp_helix and not is_disagg and getattr(spec_config, "decoding_type", None) == "DSpark"
-    )
-
-
 def _compute_auto_host_tier_quota(
     quota: int,
     local_ranks: int,
@@ -3271,12 +3259,6 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         elif kv_cache_config.host_cache_size is not None and kv_cache_config.host_cache_size >= 0:
             host_quota = kv_cache_config.host_cache_size
-        elif _skips_auto_host_tier(self._has_cp_helix, is_disagg, spec_config):
-            host_quota = 0
-            logger.info(
-                "KV cache manager v2 automatic host tier disabled under aggregated "
-                "helix with DSpark; set kv_cache_config.host_cache_size to enable one."
-            )
         else:
             # The V2 MAX_UTILIZATION scheduler relies on suspend/resume to
             # evict and later restore KV cache pages. Without a secondary
@@ -7960,6 +7942,19 @@ class KVCacheManagerV2(BaseResourceManager):
     def any_remote_level_failed(self) -> bool:
         """Whether any remote cache level of this manager failed on this rank (a transfer or its donor did)."""
         return self.impl.any_remote_level_failed
+
+    def has_evictable_gpu_pages(self) -> bool:
+        """True when some GPU page can still be evicted to make room.
+
+        Counts, across all pool groups, suspended pages still on GPU when a
+        tier below exists, and reusable cached blocks. A failed allocation
+        evicts nothing, so this can stay True with too few evictable pages to
+        help. With a live tier below GPU, False means no suspended request has
+        pages left on GPU. Every CP rank gets the same answer under aggregated
+        Helix, since one ledger block is one page per rank and quotas are
+        MIN-synced.
+        """
+        return any(stats.evictable > 0 for stats in self._get_storage_statistics(GPU_LEVEL))
 
     def has_pending_preemption(self) -> bool:
         """True while a deferred preemption is still waiting on a connector."""
