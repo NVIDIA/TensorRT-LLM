@@ -422,8 +422,8 @@ def test_a_late_report_request_says_the_ranks_are_shutting_down(teardown):
     executor._release_memory_monitor()
 
     assert executor.gather_memory_reports() == [
-        "rank 1: not gathered; shutting down",
-        "rank 2: not gathered; shutting down",
+        triggers.unavailable_report(1, "not gathered; shutting down"),
+        triggers.unavailable_report(2, "not gathered; shutting down"),
     ]
 
 
@@ -444,12 +444,13 @@ def test_a_full_mode_executor_without_rank_reports_says_why(mode):
     (line,) = executor.gather_memory_reports()
 
     if mode == "full":
-        assert line == (
-            "rank 1: not gathered; MPI does not provide MPI_THREAD_MULTIPLE, "
+        assert line["rank"] == 1 and line["status"] == "unavailable"
+        assert line["reason"] == (
+            "not gathered; MPI does not provide MPI_THREAD_MULTIPLE, "
             "which the ranks' report listeners need"
         )
     else:
-        assert "mode='full'" in line
+        assert "mode='full'" in line["reason"]
 
 
 def test_an_unmonitored_executor_says_why_it_has_no_reports(monkeypatch):
@@ -464,12 +465,20 @@ def test_an_unmonitored_executor_says_why_it_has_no_reports(monkeypatch):
     executor._memory_monitor_released = False
     executor._disable_mpi = False
     executor.dist = SimpleNamespace(rank=0, world_size=2)
-    expected = f"rank 1: {providers.NOT_MONITORED}"
-    assert executor.gather_memory_reports() == [expected]
+    rank_one = {
+        "tag": "on_demand",
+        "rank": 1,
+        "status": "unavailable",
+        "reason": providers.NOT_MONITORED,
+    }
+    assert executor.gather_memory_reports() == [rank_one]
 
     monkeypatch.setattr(triggers, "report_now", mock.Mock(side_effect=AssertionError("built")))
     worker = SimpleNamespace(engine=executor)
-    assert BaseWorker.get_memory_report(worker) == [f"rank 0: {providers.NOT_MONITORED}", expected]
+    assert BaseWorker.get_memory_report(worker) == [
+        {"tag": "on_demand", "rank": 0, "status": "unavailable", "reason": providers.NOT_MONITORED},
+        rank_one,
+    ]
 
 
 class _Comm:
@@ -539,23 +548,49 @@ def creator(monitor_state, monkeypatch):
     from tensorrt_llm._torch.pyexecutor import py_executor_creator as creator_module
 
     providers, settings = monitor_state
-    seen = SimpleNamespace(windows=[], builds=[], armed=[], full_mode_after=[])
+    seen = SimpleNamespace(
+        windows=[], snapshot_windows=[], builds=[], armed=[], full_mode_after=[], scope_events=[]
+    )
+    snapshot_active = [False]
 
     @contextlib.contextmanager
     def startup_window():
         seen.windows.append(settings.full_mode(rank=0))
-        yield
+        seen.scope_events.append("enter_tagging")
+        try:
+            yield
+        finally:
+            seen.scope_events.append("exit_tagging")
+
+    @contextlib.contextmanager
+    def startup_snapshot_window():
+        seen.snapshot_windows.append(settings.full_mode(rank=0))
+        seen.scope_events.append("enter_snapshot")
+        snapshot_active[0] = True
+        try:
+            yield
+        except Exception as exc:
+            seen.scope_events.append(("snapshot_saw_exc", type(exc).__name__))
+            raise
+        finally:
+            snapshot_active[0] = False
+            seen.scope_events.append("exit_snapshot")
 
     def build(**_):
         seen.full_mode_after.append(settings.full_mode(rank=0))
         seen.builds.append(
             SimpleNamespace(
-                recording_paused=startup._paused > 0, reporting_suspended=trig._suspended > 0
+                recording_paused=startup._paused > 0,
+                reporting_suspended=trig._suspended > 0,
+                snapshot_active=snapshot_active[0],
             )
         )
         return SimpleNamespace(device_id=0)
 
     monkeypatch.setattr(creator_module.monitor_tagging, "startup_window", startup_window)
+    monkeypatch.setattr(
+        creator_module.monitor_triggers, "startup_snapshot_window", startup_snapshot_window
+    )
     monkeypatch.setattr(
         creator_module.monitor_triggers,
         "install_oom_reporter",
@@ -596,7 +631,8 @@ def test_a_rank_filter_outside_the_job_still_records_startup(creator, monkeypatc
     assert creator.windows == [True], "the filter is ignored before startup is recorded"
 
 
-def test_only_the_first_executor_in_a_process_is_monitored(creator):
+def test_only_the_first_executor_in_a_process_is_monitored(creator, monkeypatch):
+    from tensorrt_llm._torch.pyexecutor import py_executor_creator as creator_module
     from tensorrt_llm.llmapi.llm_args import MemoryMonitorConfig
 
     first = creator.create(MemoryMonitorConfig(mode="full"))
@@ -606,11 +642,32 @@ def test_only_the_first_executor_in_a_process_is_monitored(creator):
     assert not second._memory_monitor_token.monitored
     assert creator.armed == [first._memory_monitor_token], "only the first is armed"
     assert creator.windows == [True], "only the first records its startup"
+    assert creator.snapshot_windows == [True], "only the first opens a startup snapshot window"
     assert [b.recording_paused for b in creator.builds] == [False, True]
     assert [b.reporting_suspended for b in creator.builds] == [True, False], (
         "the first executor's OOMs are still reported while the second is built"
     )
+    assert [b.snapshot_active for b in creator.builds] == [True, False]
     assert creator.full_mode_after == [True, True], "the second's config is not applied"
+
+    # Verify nesting order on an escaping build error: tagging exits before
+    # startup_snapshot_window handles the exception.
+    creator.scope_events.clear()
+    monkeypatch.setattr(
+        creator_module,
+        "_create_py_executor_impl",
+        lambda **_: (_ for _ in ()).throw(torch.OutOfMemoryError("startup oom")),
+    )
+    creator_module.monitor_providers.end_executor(first._memory_monitor_token)
+    with pytest.raises(torch.OutOfMemoryError):
+        creator.create(MemoryMonitorConfig(mode="full"))
+    assert creator.scope_events == [
+        "enter_snapshot",
+        "enter_tagging",
+        "exit_tagging",
+        ("snapshot_saw_exc", "OutOfMemoryError"),
+        "exit_snapshot",
+    ]
 
 
 @pytest.mark.parametrize(

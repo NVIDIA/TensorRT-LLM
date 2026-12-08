@@ -664,7 +664,7 @@ def test_model_engine_resolves_multimodal_prefill_graphs_before_validation(
     monkeypatch: pytest.MonkeyPatch, backend: str
 ) -> None:
     model = DummyLegacyMultimodalIndexModel()
-    model.model_config = SimpleNamespace(is_generation=True)
+    model.model_config = SimpleNamespace(is_generation=True, extra_attrs={})
     llm_args = TorchLlmArgs(model="dummy", prefill_cuda_graph_backend=backend)
     monkeypatch.setattr(model_setup, "_configure_deep_gemm_pdl", Mock())
     monkeypatch.setattr(
@@ -700,7 +700,7 @@ class _BreakableMultimodalOwner(MultimodalModelMixin, torch.nn.Module):
 
     def __init__(self, decoder: DecoderModelForCausalLM, disable_mm_encoder: bool) -> None:
         torch.nn.Module.__init__(self)
-        self.model_config = SimpleNamespace(disable_mm_encoder=disable_mm_encoder)
+        self.model_config = SimpleNamespace(disable_mm_encoder=disable_mm_encoder, extra_attrs={})
         # The encoder rule of the models that honor the flag (e.g. Qwen3-VL).
         self.mm_encoder = None if _is_mm_disagg() or disable_mm_encoder else torch.nn.Identity()
         self._decoder = decoder
@@ -1219,7 +1219,9 @@ def test_pcg_fx_fallback_policy_is_model_specific(
         model_engine_module, "resolve_mrope_position_deltas_cache", lambda model: None
     )
     monkeypatch.setattr(
-        model_engine_module, "is_hybrid_linear", lambda config: model_kind in ("gdn", "mamba")
+        model_engine_module,
+        "declares_recurrent_state",
+        lambda config: model_kind in ("gdn", "mamba"),
     )
     monkeypatch.setattr(
         model_engine_module.MultimodalItemScheduler, "maybe_create", Mock(return_value=None)

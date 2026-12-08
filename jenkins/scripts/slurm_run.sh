@@ -180,13 +180,12 @@ if [ "${useRunTests:-false}" = "true" ]; then
     for target in ${pytestTargets:-}; do
         runTestsArgs+=(--pytest-target "$target")
     done
-    "${runTestsArgs[@]}"
+    "${runTestsArgs[@]}" || pytest_exit_code=$?
 else
     # Multi-node and perf-sanity launches: pytestCommand carries the test list,
     # shard and trtllm-llmapi-launch, so every rank runs it as a single session.
-    eval $pytestCommand
+    eval "$pytestCommand || pytest_exit_code=\$?"
 fi
-pytest_exit_code=$?
 echo "Rank${SLURM_PROCID} Pytest finished execution with exit code $pytest_exit_code"
 if [ "${SLURM_PROCID:-0}" -eq 0 ]; then
     python3 "$llmSrcNode/tests/test_common/s3_output.py" \

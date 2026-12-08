@@ -1,9 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Fused pull-dispatch MegaMoE kernel composition for Blackwell."""
 
 import hashlib
 import os
 
-from typing import ClassVar, Optional, Tuple
+from typing import ClassVar, Optional, Tuple, Union
 
 import cuda.bindings.driver as cuda
 
@@ -25,6 +27,7 @@ from .....helpers.device_workspace import DeviceWorkspace
 from .....helpers.dlb_expert_count import resolve_dlb_expert_counts
 from .....helpers.fc2_ready_geometry import derive_fc2_ready_geometry
 from .....helpers.iket_compat import iket
+from .....helpers.live_rows import live_rows_at
 from .....helpers.megamoe_aot import make_megamoe_aot_callable
 from .....helpers.route_reset import ClearInvalidRoutes
 from .....helpers.smem_workspace import SmemWorkspace
@@ -154,9 +157,14 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             "reduce_topk_in_kernel": bool,
             "skip_topk_reduce": OptionalRequirement(bool),
             "helper_expert_count": OptionalRequirement(int),
+            "ready_generation_from_device": OptionalRequirement(bool),
             # > 0: the router maps this many experts' staged ids to slots and counts them (adaptive load balancer;
             # communication/nvlink_domain/adaptive_route.py). 0 (the default) builds the kernel without it.
             "adaptive_route_experts": OptionalRequirement(int),
+            # True with a fused shared expert: its tiles cover only the live rows of the forward's live-row word
+            # (helpers/live_rows.py), the shared_live_word operand, as the staged routes do; False (the default)
+            # covers all shared_num_tokens rows.
+            "shared_live_rows": OptionalRequirement(bool),
             "total_helper_slots": OptionalRequirement(int),
             # Master switch of the internode code paths (False: main's NVLink-domain kernel), the
             # component selection it implies ("nvlink" / "internode_gin") and the internode
@@ -212,6 +220,12 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         self.shared_intermediate_size = problem_desc.get("shared_intermediate_size")
         self.shared_gate_up_clamp = problem_desc.get("shared_gate_up_clamp")
         self.fuse_shared = self.shared_intermediate_size is not None
+        self.shared_live_rows = bool(impl_desc.get("shared_live_rows", False))
+        if self.shared_live_rows and not self.fuse_shared:
+            raise ValueError("shared_live_rows bounds the fused shared expert: it needs shared_intermediate_size.")
+        if self.shared_live_rows:
+            # The word's address travels with the shared expert's other kernel arguments.
+            self._shared_param_keys = type(self)._shared_param_keys + ("live_word",)
         # Set by _init_shared_expert once the scheduler is known.
         self.shared_fc2_claims = False
         # One-round push dispatch (``_OneRoundRouter``) for buckets of at most 256 tokens per rank at EP16 and
@@ -253,6 +267,11 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         self.comm_stage_depths = tuple(impl_desc.get("comm_stage_depths", (1, 1)))
         self.skip_topk_reduce = impl_desc.get("skip_topk_reduce", False)
         self.helper_expert_count = impl_desc.get("helper_expert_count", 0)
+        self.ready_generation_from_device = impl_desc.get("ready_generation_from_device", False)
+        if type(self.ready_generation_from_device) is not bool:
+            raise TypeError("ready_generation_from_device must be an exact bool")
+        if self.ready_generation_from_device and self.helper_expert_count <= 0:
+            raise ValueError("device READY generation requires helper_expert_count > 0")
         if type(self.helper_expert_count) is not int or self.helper_expert_count < 0:
             raise ValueError("helper_expert_count must be a non-negative exact int")
         # Opt-in persistent scheduler for the separate top-k reduce.
@@ -1148,7 +1167,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             f"{dtype_name(self.a_dtype)}_{dtype_name(self.b_dtype)}_{dtype_name(self.acc_dtype)}_"
             f"sfvec{self.sf_vec_size}_a{self.a_major_mode.name.lower()}_b{self.b_major_mode.name.lower()}_"
             f"e{self.expert_count}_ep{self.world_size}_topk{self.topk}_"
-            f"helpers{self.helper_expert_count}_"
+            f"helpers{self.helper_expert_count}{'_genptr' if self.ready_generation_from_device else ''}_"
             f"topkidx{dtype_name(self.topk_index_dtype)}_"
             f"h{self.hidden_size}_i{self.intermediate_gateup_size}_maxtoken{self.max_tokens_per_rank}_"
             f"tile{tile}_cluster{cluster}_{'2cta' if self.use_2cta_instrs else '1cta'}_"
@@ -1203,7 +1222,10 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
     def _shared_name_suffix(self) -> str:
         if not self.fuse_shared:
             return ""
-        return f"_sharedfp8i{self.shared_intermediate_size}clamp{self.shared_gate_up_clamp}"
+        return (
+            f"_sharedfp8i{self.shared_intermediate_size}clamp{self.shared_gate_up_clamp}"
+            + ("_live_v1" if self.shared_live_rows else "")
+        )
 
     default_dedup_poll_max_sleep_ns: ClassVar[int] = 1000
 
@@ -1301,7 +1323,10 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                     AddressSpace.gmem,
                     assumed_align=8,
                 ),
-                hot_expert_weight_ready_generation=cutlass.Uint64(1),
+                hot_expert_weight_ready_generation=(
+                    make_ptr(cutlass.Uint64, 0, AddressSpace.gmem, assumed_align=8)
+                    if self.ready_generation_from_device else cutlass.Uint64(1)
+                ),
             )
         if self.adaptive_route_experts:
             fake_arguments.update(
@@ -1346,6 +1371,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 ),
                 shared_num_tokens=Int32(0),
             )
+            if self.shared_live_rows:
+                fake_arguments.update(shared_live_word=Int64(0))
         if self.fc1_activation_per_token_scale:
             # Local (tokens,) fp32 read by the router on the source rank; only in the ABI when enabled.
             fake_arguments.update(
@@ -1424,7 +1451,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         shared_activation_sf: Optional[cute.Tensor] = None,  # (packed scale factors,)
         shared_num_tokens: Optional[Int32] = None,
         hot_expert_weight_ready_flags: Optional[cute.Pointer] = None,  # uint64[EP]
-        hot_expert_weight_ready_generation: Optional[cutlass.Uint64] = None,
+        hot_expert_weight_ready_generation: Optional[Union[cute.Pointer, cutlass.Uint64]] = None,
         gin_dev_comm=None,  # nccl.core.device.cute.DevComm; internode component with enable_nccl_gin only
         gin_window=None,  # nccl.core.device.cute.Window over the symmetric (LSA) workspace arena
         gin_shared_window_offset: Optional[Int64] = None,  # byte offset of shared_workspace inside gin_window (None: 0)
@@ -1447,8 +1474,13 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         adaptive_route_live_word: Optional[Int64] = None,
         adaptive_route_stats_tokens: Optional[Int32] = None,
         adaptive_route_stats_first: Optional[Int32] = None,
+        # Iff shared_live_rows: the device address of the forward's live-row word (int32). The shared expert's tiles
+        # and its term in the top-k reduce cover the live rows of shared_num_tokens only.
+        shared_live_word: Optional[Int64] = None,
     ) -> None:
         """Launch router, fused MegaMoE compute, and optional TopK reduce."""
+        if cutlass.const_expr((shared_live_word is not None) != self.shared_live_rows):
+            raise ValueError("shared_live_word is passed iff the kernel is built with shared_live_rows.")
         if cutlass.const_expr(self.combine_dedup):
             # TopkReduceDedup stores 256-bit rows: the caller declares 32 B (as on Rubin).
             check_reduce_operand_alignment(output_activation=output_activation)
@@ -1520,6 +1552,12 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                     f"fc1_activation_per_token_scale has {scale_rows} entries but topk_indices has {token_rows} rows."
                 )
 
+        if cutlass.const_expr(
+            self.helper_expert_count > 0
+            and self.ready_generation_from_device
+            != isinstance(hot_expert_weight_ready_generation, cute.Pointer)
+        ):
+            raise TypeError("READY generation argument does not match the kernel ABI mode")
         helper_ready_bundle = (
             hot_expert_weight_ready_flags,
             hot_expert_weight_ready_generation,
@@ -1802,6 +1840,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 self.epilogue.prepare_shared_tma_store_params(shared_tensors["fc2_b"])
             )
             shared_params["num_tokens"] = Int32(shared_num_tokens)
+            if cutlass.const_expr(self.shared_live_rows):
+                shared_params["live_word"] = Int64(shared_live_word)
             shared_params = tuple(shared_params[key] for key in self._shared_param_keys)
 
         grid = self.scheduler.get_grid_shape(max_active_clusters=self.launch_cluster_count)
@@ -1882,6 +1922,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 )
                 shared_term = self._device_workspace.tensor(self.shared_output_region)
                 self._device_workspace.remove_device_members()
+            shared_bound_args = {}
+            if cutlass.const_expr(self.shared_live_rows):
+                shared_bound_args = dict(shared_live_word=Int64(shared_live_word), shared_rows=Int32(shared_num_tokens))
             if cutlass.const_expr(self.topk_reduce_persistent):
                 # Fixed grid; the token count is read from device memory
                 # (num_valid_tokens), so one captured launch covers every T.
@@ -1895,6 +1938,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                     num_tokens_dev=num_valid_tokens,
                     topk_indices=topk_indices,
                     shared_term=shared_term,
+                    **shared_bound_args,
                 )
             else:
                 self._topk_reduce(
@@ -1908,6 +1952,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                     topk_indices=topk_indices,
                     local_rank=local_rank,
                     shared_term=shared_term,
+                    **shared_bound_args,
                 )
 
     @cute.jit
@@ -1994,7 +2039,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         fc1_norm_const: Optional[cute.Tensor],
         shared_params: Optional[tuple],
         hot_expert_weight_ready_flags: Optional[cute.Pointer],
-        hot_expert_weight_ready_generation: Optional[cutlass.Uint64],
+        hot_expert_weight_ready_generation: Optional[Union[cute.Pointer, cutlass.Uint64]],
         gin_dev_comm,
         gin_window,
         gin_shared_window_offset,  # Optional[Int64]: None without GIN resources
@@ -2028,6 +2073,10 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         shared = None
         if cutlass.const_expr(self.fuse_shared):
             shared = dict(zip(self._shared_param_keys, shared_params))
+            if cutlass.const_expr(self.shared_live_rows):
+                # Every use of the shared row count (gate/up and down tiles, the claimed down-projection tiles)
+                # reads this one bound, so no tile covers a row past it.
+                shared["num_tokens"] = live_rows_at(shared["live_word"], shared["num_tokens"])
             shared_fc1_done_counter = self._device_workspace.tensor(
                 SharedExpertTileSchedule.done_counter_region
             )

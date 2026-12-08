@@ -20,13 +20,14 @@ import mmap
 import threading
 import weakref
 from types import SimpleNamespace
-from typing import List, Set
+from typing import Callable, ContextManager, List, Set
 
 import numpy as np
 import pytest
 import torch
 from utils.util import skip_pre_blackwell
 
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.sharing import (
     Lease,
     LeaseView,
@@ -36,6 +37,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.sharing import (
     StagingOptions,
     attach_lender,
 )
+from tensorrt_llm._torch.virtual_memory import RestoreMode
 from tensorrt_llm._utils import prefer_pinned
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="allocates KV cache pools")
@@ -377,13 +379,20 @@ def test_staging_refuses_a_manager_that_commits_no_blocks(kit, real_manager, cas
 
 @pytest.mark.parametrize("capacity_only", [False, True])
 def test_staging_refuses_a_manager_with_a_kv_cache_connector(
-    kit, real_manager, capacity_only, attach=attach
-):
+    kit: SimpleNamespace,
+    real_manager: Callable[..., ContextManager[KVCacheManagerV2]],
+    capacity_only: bool,
+    attach: Callable[..., Lender] = attach,
+) -> None:
     """A KV cache connector serves a request's prefix at its first context chunk, measured from the
     committed tokens, so it cannot lower a history a windowed fetch moved, and its loads run off the
     manager's stream. Staging refuses either transfer or capacity-only connectors at the attach,
     which then changed nothing. A stand-in exposing the connector mode suffices here."""
-    connector = SimpleNamespace(capacity_only=capacity_only)
+    connector = SimpleNamespace(
+        capacity_only=capacity_only,
+        requires_block_aligned_reuse=False,
+        reports_failed_loads=False,
+    )
     with real_manager(windows=[WINDOW, 256], kv_connector_manager=connector) as mgr:
         assert mgr.kv_connector_manager is connector
         before = len(kit.retained())
@@ -3708,6 +3717,37 @@ def test_resume_bounds_waits_on_nothing_and_settles_by_being_asked(kit, real_man
 
 
 # -- a reset of the manager's reuse state ----------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", list(RestoreMode))
+@pytest.mark.parametrize("open_lease", [False, True])
+def test_sleep_refusal_preserves_a_real_lender(kit, real_manager, mode, open_lease):
+    with real_manager() as mgr:
+        source = kit.published(mgr, SOURCE, PROMPT)
+        lender = attach(mgr, tokens_per_fetch=END)
+        lease = lender.lend_read(source, 0, END) if open_lease else None
+        before = state_of(kit, mgr, lender, source)
+        version = mgr.impl.get_reuse_state_version()
+        try:
+            for operation in (
+                mgr.validate_sleep_config,
+                mgr.validate_memory_release,
+                mgr.release_memory,
+            ):
+                with pytest.raises(ValueError, match="attached KV cache lender"):
+                    operation(mode)
+                assert mgr._sleep_restore_mode is None
+                assert mgr.impl.is_memory_ready()
+                assert mgr.impl.get_reuse_state_version() == version
+                assert state_of(kit, mgr, lender, source) == before
+            if lease is None:
+                lease = lender.lend_read(source, 0, END)
+            check_staged(kit, mgr, lender, source, ready_view(lease, mgr))
+        finally:
+            if lease is not None:
+                lease.release()
+            mgr.free_resources(source)
+
 
 RESET = "reset its reuse state"
 
