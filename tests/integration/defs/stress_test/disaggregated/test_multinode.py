@@ -179,7 +179,6 @@ def stress_config(request: pytest.FixtureRequest) -> _StressConfig:
 
 def _worker_config(config: _StressConfig, generation: bool) -> dict[str, object]:
     overrides = config.generation_config if generation else config.context_config
-    attention_dp = config.worker_config.get("enable_attention_dp")
     if config.model == "GLM-5.3-Flash":
         from defs.accuracy.test_glm53_flash import TestGLM53FlashFP8
         from pydantic import BaseModel
@@ -192,7 +191,7 @@ def _worker_config(config: _StressConfig, generation: bool) -> dict[str, object]
             for key, value in baseline.items()
         }
     elif config.model == "DeepSeek-V4.1-Flash-NVFP4":
-        baseline = model_kwargs(attention_dp=attention_dp)
+        baseline = model_kwargs()
     else:
         raise ValueError(f"Unsupported stress model: {config.model}")
     common = deepcopy(config.worker_config)
