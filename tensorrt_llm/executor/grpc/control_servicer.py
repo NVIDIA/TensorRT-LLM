@@ -1068,7 +1068,8 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         if callable(check):
             try:
                 return bool(check())
-            except Exception:
+            except Exception as exc:
+                logger.debug("LLM _check_health() raised: %s", exc)
                 return False
         executor = getattr(self._llm, "_executor", None)
         if executor is not None:
@@ -1295,7 +1296,8 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                         end_id=-1,
                         temperature=0.0,
                     )
-            except Exception:
+            except Exception as exc:
+                logger.debug("Health probe falling back to MappedSamplingParams: %s", exc)
                 if max_beam_width > 1:
                     sp = MappedSamplingParams(
                         max_tokens=probe_max_tokens,
@@ -1928,7 +1930,8 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                 return 0
             try:
                 return int(task.result())
-            except Exception:
+            except Exception as exc:
+                logger.debug("Shared KV event poll failed: %s", exc)
                 return 0
 
         task = asyncio.create_task(self._drain_and_publish_kv_events(getter))
@@ -1963,7 +1966,8 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             return 0
         try:
             return int(task.result())
-        except Exception:
+        except Exception as exc:
+            logger.debug("KV event poll result failed: %s", exc)
             return 0
 
     # ---- CTL-08 ReleaseHandoffs ----
@@ -2196,7 +2200,8 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                     ExecutorMemoryType.INIT_EXTRA_RESOURCES,
                 )
             ]
-        except Exception:
+        except (ImportError, AttributeError, TypeError) as exc:
+            logger.debug("Falling back to default sleep tags: %s", exc)
             return list(_DEFAULT_RUNTIME_SLEEP_TAGS)
 
     async def _default_wakeup_tags(self, executor: object | None) -> list[str]:

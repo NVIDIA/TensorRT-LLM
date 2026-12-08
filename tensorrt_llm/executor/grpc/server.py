@@ -492,6 +492,9 @@ class EngineGrpcServer:
             max_send_bytes=max_send_bytes,
             disagg_enabled=disagg_enabled,
         )
+        clamped_handoff_bytes = effective_limits_overrides.pop("max_handoff_bytes", None)
+        if disagg_enabled and clamped_handoff_bytes is not None:
+            self._capabilities.disagg.max_handoff_bytes = int(clamped_handoff_bytes)
 
         # Servicers
         self._health = EngineHealthServicer(

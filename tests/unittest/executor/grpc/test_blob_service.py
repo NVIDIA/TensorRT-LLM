@@ -2870,3 +2870,45 @@ def test_blob_store_release_shm_names_scopes_to_session_refunds_quota_and_unlink
         assert list(tmp_path.iterdir()) == []
     finally:
         store.release_all()
+
+
+def test_lr2_04_upload_blob_allows_unlimited_when_both_quotas_zero() -> None:
+    """UploadBlob does not apply a hidden 256 MiB cap when both session and host quotas are 0."""
+    from tensorrt_llm.executor.grpc.blob_store import (
+        DEFAULT_SESSION_BLOB_QUOTA_BYTES,
+        BlobServiceServicer,
+        BlobStore,
+    )
+
+    store = BlobStore(session_quota_bytes=0, host_quota_bytes=0, enable_shm=False)
+    servicer = BlobServiceServicer(store)
+
+    class _FakeCtx:
+        def __init__(self) -> None:
+            self.aborted: tuple[grpc.StatusCode, str] | None = None
+
+        async def abort(self, code: grpc.StatusCode, details: str = "") -> object:
+            self.aborted = (code, details)
+            raise RuntimeError(f"aborted: {code} {details}")
+
+    async def _run() -> None:
+        # Declare a total_size > DEFAULT_SESSION_BLOB_QUOTA_BYTES (256 MiB) in header and
+        # assert the quota pre-check does NOT reject with RESOURCE_EXHAUSTED (header-only
+        # stream fails on size mismatch with INVALID_ARGUMENT instead).
+        big_size = DEFAULT_SESSION_BLOB_QUOTA_BYTES + 1024
+
+        async def _req_iter() -> AsyncIterator[ProtoMessage]:
+            yield pb.control_pb2.UploadBlobRequest(
+                header=pb.control_pb2.UploadBlobHeader(session_id=1, total_size=big_size)
+            )
+
+        ctx = _FakeCtx()
+        with pytest.raises(RuntimeError):
+            await servicer.UploadBlob(_req_iter(), ctx)
+        assert ctx.aborted is not None
+        assert ctx.aborted[0] == grpc.StatusCode.INVALID_ARGUMENT
+
+    try:
+        run_async(_run())
+    finally:
+        store.release_all()

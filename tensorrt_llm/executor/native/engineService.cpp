@@ -713,16 +713,18 @@ uint64_t peekClientConsumedFrameSeqWire(std::string_view raw)
             {
                 uint32_t const targetField = (fieldNum == 2) ? 2U : ((fieldNum == 3) ? 4U : 1U);
                 uint64_t subSeq = 0;
-                if (!scanSubmessageVarint(data, subBegin, subEnd, targetField, &subSeq, nullptr, /*stopOnFirst=*/false))
+                bool subFound = false;
+                if (!scanSubmessageVarint(
+                        data, subBegin, subEnd, targetField, &subSeq, &subFound, /*stopOnFirst=*/false))
                 {
                     return 0;
                 }
                 if (activePayloadField != fieldNum)
                 {
                     activePayloadField = fieldNum;
-                    consumedSeq = subSeq;
+                    consumedSeq = subFound ? subSeq : 0;
                 }
-                else if (subSeq > 0)
+                else if (subFound)
                 {
                     consumedSeq = subSeq;
                 }
@@ -3485,7 +3487,11 @@ private:
         }
         if (mState->stopped.load(std::memory_order_acquire) && !hasPendingOutboundLocked())
         {
-            requestPendingFinishLocked(Status(StatusCode::UNAVAILABLE, "server stopped"));
+            mSlot->closing = true;
+            mSlot->finishWithStatus = true;
+            mSlot->finishStatus = Status(StatusCode::UNAVAILABLE, "server stopped");
+            mSlot->drainOutboxBeforeFinish = false;
+            requestPendingFinishLocked(mSlot->finishStatus);
         }
     }
 

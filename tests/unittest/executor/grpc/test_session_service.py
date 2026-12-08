@@ -6069,12 +6069,21 @@ def test_t14_cross_boundary_stop_sequence_and_decoder_prefix() -> None:
         )
         == 1
     )
-    # Generated-only match still takes precedence when matched on completion alone.
+    # Smallest matching index wins even when index 0 is cross-boundary and index 1 is generated-only.
     assert (
         match_stop_sequence_index(
             [50, 51],
             [[99, 50, 51], [50, 51]],
             prompt_tokens=[1, 99],
+        )
+        == 0
+    )
+    # When prompt does not match index 0, generated-only index 1 still matches.
+    assert (
+        match_stop_sequence_index(
+            [50, 51],
+            [[99, 50, 51], [50, 51]],
+            prompt_tokens=[1, 88],
         )
         == 1
     )
@@ -7834,3 +7843,35 @@ def test_w2_gate2_cuda_ipc_partial_update_rollback_releases_pinned_record(
             await _close_session_and_expect_eof(call, timeout=3.0)
 
     run_async(_run())
+
+
+def test_cr3_prompt_logprobs_partial_spill_rollback() -> None:
+    """build_prompt_logprobs_chunks rolls back earlier spilled chunks if a later chunk exceeds quota."""
+    from tensorrt_llm.executor.grpc._output_builder import build_prompt_logprobs_chunks
+    from tensorrt_llm.executor.grpc.blob_store import BlobQuotaExceededError, BlobStore
+
+    # Each single-entry chunk has 100 top-k candidates (~830 B > 512 B budget floor), so both
+    # entries spill to BlobStore; 1200 B quota fits the first chunk (~830 B) and rejects the second.
+    store = BlobStore(session_quota_bytes=1200, host_quota_bytes=1200, enable_shm=False)
+    try:
+        raw_plp = [
+            {10 + i: -0.01 * i for i in range(100)},
+            {200 + i: -0.01 * i for i in range(100)},
+        ]
+        with pytest.raises(BlobQuotaExceededError):
+            build_prompt_logprobs_chunks(
+                [1, 2, 3],
+                raw_plp,
+                first_gen_token=4,
+                want_top_k=100,
+                want_rank=True,
+                max_frame_bytes=512,
+                blob_store=store,
+                session_id=7,
+                handle=1,
+                preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,),
+            )
+        assert store.session_used_bytes(7) == 0
+        assert store.host_used_bytes == 0
+    finally:
+        store.release_all()

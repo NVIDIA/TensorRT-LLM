@@ -199,16 +199,19 @@ def match_stop_sequence_index(
 ) -> int:
     """Return the minimum index in ``stop_sequences`` matching a suffix of ``tokens``, or -1.
 
-    Checks generated-only suffix matches first (fast path with O(1) tail prefilter). When
-    unmatched and ``prompt_tokens`` is supplied, checks stop sequences longer than ``tokens``
-    against the effective prompt tail (trimmed by ``decoder_prefix_len`` and capped to
-    ``max_stop_len - 1`` without copying the whole prompt) concatenated with ``tokens``.
+    Checks every configured stop sequence in index order (with O(1) last-token prefilter).
+    For sequences longer than ``tokens`` when ``prompt_tokens`` is supplied, matches against
+    the effective prompt tail (trimmed by ``decoder_prefix_len``) concatenated with ``tokens``.
     """
     if not tokens or not stop_sequences:
         return wire_codec.NO_STOP_INDEX
     n = len(tokens)
     last_tok = int(tokens[-1])
-    has_cross_boundary_candidate = False
+    eff_prompt_len = (
+        max(0, len(prompt_tokens) - max(0, int(decoder_prefix_len)))
+        if prompt_tokens is not None
+        else 0
+    )
     for idx, seq in enumerate(stop_sequences):
         m = len(seq)
         if m <= 0 or seq[-1] != last_tok:
@@ -219,30 +222,15 @@ def match_stop_sequence_index(
             start = n - m
             if all(int(tokens[start + j]) == seq[j] for j in range(m - 1)):
                 return idx
-        else:
-            has_cross_boundary_candidate = True
-
-    if not has_cross_boundary_candidate or prompt_tokens is None:
-        return wire_codec.NO_STOP_INDEX
-
-    eff_prompt_len = max(0, len(prompt_tokens) - max(0, int(decoder_prefix_len)))
-    if eff_prompt_len == 0:
-        return wire_codec.NO_STOP_INDEX
-
-    for idx, seq in enumerate(stop_sequences):
-        m = len(seq)
-        if m <= n or seq[-1] != last_tok:
-            continue
-        need_from_prompt = m - n
-        if need_from_prompt > eff_prompt_len:
-            continue
-        # Compare generated prefix tokens[0..n-2] against seq[need_from_prompt..m-2],
-        # then prompt tail prompt_tokens[eff_prompt_len - need_from_prompt .. eff_prompt_len - 1].
-        if not all(int(tokens[j]) == seq[need_from_prompt + j] for j in range(n - 1)):
-            continue
-        p_start = eff_prompt_len - need_from_prompt
-        if all(int(prompt_tokens[p_start + j]) == seq[j] for j in range(need_from_prompt)):
-            return idx
+        elif prompt_tokens is not None and eff_prompt_len > 0:
+            need_from_prompt = m - n
+            if need_from_prompt > eff_prompt_len:
+                continue
+            if not all(int(tokens[j]) == seq[need_from_prompt + j] for j in range(n - 1)):
+                continue
+            p_start = eff_prompt_len - need_from_prompt
+            if all(int(prompt_tokens[p_start + j]) == seq[j] for j in range(need_from_prompt)):
+                return idx
     return wire_codec.NO_STOP_INDEX
 
 
@@ -448,57 +436,71 @@ def build_prompt_logprobs_chunks(
     step = max(1, budget // avg_entry_bytes)
 
     chunks: list[ProtoMessage] = []
+    spilled_blob_ids: list[int] = []
+    spilled_shm_names: list[str] = []
     pos = 0
-    while pos < total:
-        hi = min(total, pos + step)
-        chunk = _pack_slice(pos, hi, has_more=(hi < total))
-        # Shrink if this specific slice had more top-k entries than average.
-        while chunk.ByteSize() > budget and hi > pos + 1:
-            hi = pos + max(1, (hi - pos) // 2)
+    try:
+        while pos < total:
+            hi = min(total, pos + step)
             chunk = _pack_slice(pos, hi, has_more=(hi < total))
-        # If even a single entry exceeds budget and blob_store is available, spill to payload_ref.
-        if chunk.ByteSize() > budget and blob_store is not None:
-            # Per output.proto:217-219, payload_ref holds serialized PromptLogprobs with fields 1-8
-            # only (has_more=False on the inner payload; outer wrapper carries has_more).
-            inner_chunk = pb.output_pb2.PromptLogprobs()
-            inner_chunk.CopyFrom(chunk)
-            inner_chunk.has_more = False
-            raw_bytes = inner_chunk.SerializeToString()
-            nbytes = len(raw_bytes)
-            spilled = False
-            for delivery in preferred_deliveries:
-                if delivery == pb.common_pb2.TENSOR_DELIVERY_SHM:
-                    loc = blob_store.put_shm_bytes(
-                        session_id,
-                        raw_bytes,
-                        handle=handle,
-                        quota_error_label="SHM prompt_logprobs chunk",
+            # Shrink if this specific slice had more top-k entries than average.
+            while chunk.ByteSize() > budget and hi > pos + 1:
+                hi = pos + max(1, (hi - pos) // 2)
+                chunk = _pack_slice(pos, hi, has_more=(hi < total))
+            # If even a single entry exceeds budget and blob_store is available, spill to payload_ref.
+            if chunk.ByteSize() > budget and blob_store is not None:
+                # Per output.proto:217-219, payload_ref holds serialized PromptLogprobs with fields 1-8
+                # only (has_more=False on the inner payload; outer wrapper carries has_more).
+                inner_chunk = pb.output_pb2.PromptLogprobs()
+                inner_chunk.CopyFrom(chunk)
+                inner_chunk.has_more = False
+                raw_bytes = inner_chunk.SerializeToString()
+                nbytes = len(raw_bytes)
+                spilled = False
+                for delivery in preferred_deliveries:
+                    if delivery == pb.common_pb2.TENSOR_DELIVERY_SHM:
+                        loc = blob_store.put_shm_bytes(
+                            session_id,
+                            raw_bytes,
+                            handle=handle,
+                            quota_error_label="SHM prompt_logprobs chunk",
+                        )
+                        if loc.name:
+                            spilled_shm_names.append(str(loc.name))
+                        chunk = pb.output_pb2.PromptLogprobs(
+                            start=start_offset + pos,
+                            count=hi - pos,
+                            has_more=(hi < total),
+                            shm=loc,
+                        )
+                        spilled = True
+                        break
+                    if delivery == pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH:
+                        loc = blob_store.put_blob(session_id, raw_bytes, handle=handle)
+                        if loc.blob_id:
+                            spilled_blob_ids.append(int(loc.blob_id))
+                        chunk = pb.output_pb2.PromptLogprobs(
+                            start=start_offset + pos,
+                            count=hi - pos,
+                            has_more=(hi < total),
+                            blob=loc,
+                        )
+                        spilled = True
+                        break
+                if not spilled:
+                    raise TensorDeliveryError(
+                        f"Cannot spill oversized prompt_logprobs chunk ({nbytes} B) under negotiated "
+                        f"deliveries {list(preferred_deliveries)}"
                     )
-                    chunk = pb.output_pb2.PromptLogprobs(
-                        start=start_offset + pos,
-                        count=hi - pos,
-                        has_more=(hi < total),
-                        shm=loc,
-                    )
-                    spilled = True
-                    break
-                if delivery == pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH:
-                    loc = blob_store.put_blob(session_id, raw_bytes, handle=handle)
-                    chunk = pb.output_pb2.PromptLogprobs(
-                        start=start_offset + pos,
-                        count=hi - pos,
-                        has_more=(hi < total),
-                        blob=loc,
-                    )
-                    spilled = True
-                    break
-            if not spilled:
-                raise TensorDeliveryError(
-                    f"Cannot spill oversized prompt_logprobs chunk ({nbytes} B) under negotiated "
-                    f"deliveries {list(preferred_deliveries)}"
-                )
-        chunks.append(chunk)
-        pos = hi
+            chunks.append(chunk)
+            pos = hi
+    except BaseException:
+        if blob_store is not None:
+            if spilled_blob_ids:
+                blob_store.release_blob_ids(session_id, spilled_blob_ids)
+            if spilled_shm_names:
+                blob_store.release_shm_names(session_id, spilled_shm_names)
+        raise
     return chunks
 
 

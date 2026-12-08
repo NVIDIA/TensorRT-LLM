@@ -5348,3 +5348,34 @@ def test_native_cpp_large_frame_skips_coalesce_when_pair_exceeds_max_frame_bytes
             sess_stream.cancel()
 
     asyncio.run(_run())
+
+
+def test_cr3_04_native_start_stops_cpp_listener_on_pump_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NativeEngineTransport.start() stops the C++ server if a pump thread fails to start."""
+    import threading
+
+    async def _run() -> None:
+        transport, _fake_mod = _make_stub_transport(monkeypatch)
+        cpp_handle = transport._cpp
+        assert cpp_handle is not None
+        orig_start = threading.Thread.start
+        calls = 0
+
+        def _fail_second_start(self_t: threading.Thread) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("simulated control pump thread failure")
+            orig_start(self_t)
+
+        monkeypatch.setattr(threading.Thread, "start", _fail_second_start)
+        with pytest.raises(RuntimeError, match="simulated control pump thread failure"):
+            await transport.start()
+
+        assert len(getattr(cpp_handle, "stop_calls", ())) == 1
+        assert transport._cpp is None
+        assert transport._stopped is True
+
+    asyncio.run(_run())

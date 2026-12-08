@@ -1439,7 +1439,8 @@ def _is_context_cancelled(context: object) -> bool:
     if callable(cancelled_fn):
         try:
             return bool(cancelled_fn())
-        except Exception:
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            logger.debug("context.cancelled() check failed: %s", exc)
             return False
     return False
 
@@ -1465,8 +1466,8 @@ def _register_upload_cancel_rollback(
 
     try:
         add_cb(_on_done)
-    except Exception:
-        pass
+    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        logger.debug("add_done_callback registration skipped for blob %d: %s", blob_id, exc)
 
 
 class BlobServiceServicer(grpc_stubs.BlobServiceServicer):
@@ -1605,11 +1606,7 @@ class BlobServiceServicer(grpc_stubs.BlobServiceServicer):
         max_blob_bytes = (
             self._store.session_quota_bytes
             if self._store.session_quota_bytes > 0
-            else (
-                self._store.host_quota_bytes
-                if self._store.host_quota_bytes > 0
-                else DEFAULT_SESSION_BLOB_QUOTA_BYTES
-            )
+            else (self._store.host_quota_bytes if self._store.host_quota_bytes > 0 else 0)
         )
 
         try:

@@ -4954,10 +4954,11 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         batch_seq = sess.batch_seq
 
         rejected: list[ProtoMessage] = []
-        accepted_pairs: list[tuple[ProtoMessage, MappedRequest, int | None, list[int]]] = []
+        accepted_pairs: list[tuple[int, ProtoMessage, MappedRequest, int | None, list[int]]] = []
         pending_lora_added: list[ProtoMessage] = []
         batch_disagg_ids: set[int] = set()
         batch_lora_ids: set[int] = set()
+        had_offloop_map = False
         max_concurrent_loras = self._effective_max_concurrent_loras(sess.capabilities)
 
         mapper = RequestMapper(
@@ -5157,6 +5158,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             # open_cuda_ipc_ref never blocks the asyncio event loop.
             try:
                 if _request_has_cuda_ipc(req_for_map):
+                    had_offloop_map = True
                     mapped = await asyncio.to_thread(
                         mapper.map, req_for_map, session_id=sess.session_id
                     )
@@ -5278,7 +5280,68 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             if req_lora_id is not None:
                 batch_lora_ids.add(req_lora_id)
             input_blob_ids = _extract_input_blob_ids(req_for_map)
-            accepted_pairs.append((req_for_map, mapped, req_lora_id, input_blob_ids))
+            accepted_pairs.append((idx, req_for_map, mapped, req_lora_id, input_blob_ids))
+
+        # Revalidate staged entries after any off-loop CUDA IPC mapping yield so another session
+        # cannot claim a staged disagg_request_id or exceed the global LoRA concurrency cap.
+        if had_offloop_map and accepted_pairs:
+            revalidated_pairs: list[
+                tuple[int, ProtoMessage, MappedRequest, int | None, list[int]]
+            ] = []
+            reval_disagg_ids: set[int] = set()
+            reval_lora_ids: set[int] = set()
+            for req_idx, req_for_map, mapped, req_lora_id, input_blob_ids in accepted_pairs:
+                reval_phase = int(mapped.phase)
+                reval_did: int | None = None
+                if (
+                    reval_phase == pb.common_pb2.PHASE_CONTEXT_ONLY
+                    and mapped.disaggregated_params is not None
+                    and getattr(mapped.disaggregated_params, "disagg_request_id", None) is not None
+                ):
+                    reval_did = int(mapped.disaggregated_params.disagg_request_id)
+                    if reval_did in self._active_disagg_ids or reval_did in reval_disagg_ids:
+                        _release_mapped_mrope_handles(mapped)
+                        rejected.append(
+                            _make_rejected_request(
+                                req_idx,
+                                mapped.handle,
+                                pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                                f"disagg.request_id {reval_did} is already active",
+                                field="disagg.request_id",
+                            )
+                        )
+                        continue
+                if req_lora_id is not None and max_concurrent_loras > 0:
+                    if (
+                        req_lora_id not in self._active_lora_refcounts
+                        and req_lora_id not in reval_lora_ids
+                    ):
+                        active_distinct = len(set(self._active_lora_refcounts) | reval_lora_ids)
+                        if active_distinct >= max_concurrent_loras:
+                            _release_mapped_mrope_handles(mapped)
+                            rejected.append(
+                                _make_rejected_request(
+                                    req_idx,
+                                    mapped.handle,
+                                    pb.common_pb2.ERROR_CODE_OVERLOADED,
+                                    (
+                                        f"concurrent active LoRA adapter limit "
+                                        f"({max_concurrent_loras}) reached"
+                                    ),
+                                    retry_scope=_submit_retry_scope_for_phase(reval_phase),
+                                    field="lora",
+                                )
+                            )
+                            continue
+                if reval_did is not None:
+                    reval_disagg_ids.add(reval_did)
+                if req_lora_id is not None:
+                    reval_lora_ids.add(req_lora_id)
+                revalidated_pairs.append(
+                    (req_idx, req_for_map, mapped, req_lora_id, input_blob_ids)
+                )
+            accepted_pairs = revalidated_pairs
+            rejected.sort(key=lambda r: int(r.index))
 
         # Phase 2 (O1 invariant): Enqueue SubmitAck BEFORE LoraSetChanged and before launching tasks.
         ack = pb.common_pb2.SubmitAck(batch_seq=batch_seq, rejected=rejected)
@@ -5288,7 +5351,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
 
         # Phase 3: Register inflight state and spawn per-request tasks (engine submission + media
         # loading runs inside _run_request so _reader never blocks on slow remote media downloads).
-        for _req, mapped, req_lora_id, input_blob_ids in accepted_pairs:
+        for _req_idx, _req, mapped, req_lora_id, input_blob_ids in accepted_pairs:
             if input_blob_ids:
                 sess.input_blob_ids.update(input_blob_ids)
             pinned_ids = self._pin_input_blobs(sess.session_id, input_blob_ids)

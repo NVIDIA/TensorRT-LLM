@@ -257,16 +257,16 @@ def load_native_module() -> _NativeModule | None:
             resolved = cast(_NativeModule, in_tree)
             _NATIVE_MOD_CACHE = resolved
             return resolved
-    except Exception:
-        pass
+    except (ImportError, OSError, AttributeError) as exc:
+        logger.debug("In-tree engine_service binding unavailable: %s", exc)
 
     # 3. Standalone _engine_service_native alongside executor/native or on sys.path.
     try:
         standalone = cast(_NativeModule, importlib.import_module("_engine_service_native"))
         _NATIVE_MOD_CACHE = standalone
         return standalone
-    except Exception:
-        pass
+    except (ImportError, OSError) as exc:
+        logger.debug("Standalone _engine_service_native unavailable on sys.path: %s", exc)
 
     native_dir = Path(__file__).resolve().parents[2] / "executor" / "native"
     for cand in sorted(native_dir.glob("_engine_service_native*.so")):
@@ -656,7 +656,8 @@ class NativeEngineTransport:
         if callable(is_draining_fn):
             try:
                 return bool(is_draining_fn())
-            except Exception:
+            except Exception as exc:
+                logger.debug("session.is_draining() raised: %s", exc)
                 return False
         return bool(getattr(self._session, "_draining", False))
 
@@ -767,6 +768,15 @@ class NativeEngineTransport:
             self._load_refresh_task = asyncio.create_task(self._refresh_load_snapshot_loop())
         except BaseException:
             self._started = False
+            self._stopping = True
+            self._stopped = True
+            cpp = self._cpp
+            if cpp is not None:
+                try:
+                    await asyncio.to_thread(cpp.stop, 0.0)
+                except Exception as stop_exc:
+                    logger.debug("Native C++ stop during start() rollback failed: %s", stop_exc)
+                self._cpp = None
             await self._teardown_started_workers()
             raise
         if self._stopping or self._stopped:
@@ -1670,12 +1680,12 @@ class NativeEngineTransport:
             await asyncio.to_thread(cpp.stop, float(remaining_grace))
             try:
                 self._cached_port = int(cpp.port)
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                logger.debug("Caching native port after stop failed: %s", exc)
             try:
                 self._cached_coalesced_frame_count = int(cpp.coalesced_frame_count)
-            except Exception:
-                pass
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                logger.debug("Caching native coalesced_frame_count after stop failed: %s", exc)
 
         # Phase 3: Now cancel any remaining active Python stream contexts and close iterators
         # after C++ shutdown has completed (or timed out its grace deadline).

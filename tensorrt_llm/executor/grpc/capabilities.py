@@ -596,8 +596,8 @@ def _is_engine_tracing_active(args: object, *, tracing_enabled: bool | None = No
             is_enabled = vars(tracing_mod).get("is_tracing_enabled")
             if callable(is_enabled) and bool(is_enabled()):
                 return True
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("tracing_mod.is_tracing_enabled probe failed: %s", exc)
     return bool(getattr(args, "otlp_traces_endpoint", None))
 
 
@@ -1012,7 +1012,10 @@ class CapabilitiesBuilder:
             if callable(_whole_fn):
                 try:
                     self._max_seq_len_counts_whole_sequence = bool(_whole_fn())
-                except Exception:
+                except Exception as exc:
+                    logger.debug(
+                        "executor._max_seq_len_counts_whole_sequence probe failed: %s", exc
+                    )
                     self._max_seq_len_counts_whole_sequence = False
             elif isinstance(getattr(llm, "max_seq_len_counts_whole_sequence", None), bool):
                 self._max_seq_len_counts_whole_sequence = bool(
@@ -1377,7 +1380,7 @@ class CapabilitiesBuilder:
                 if blp_names:
                     reg_names = [str(n) for n in blp_names]
                 elif getattr(args, "batched_logits_processor", None) is not None:
-                    reg_names = ["default"]
+                    reg_names = ["default_batched", "default"]
         cap_proc = pb.capabilities_pb2.ProcessorCapabilities(
             registered_names=reg_names,
         )
@@ -1502,7 +1505,8 @@ class CapabilitiesBuilder:
                 res = cap_getter()
                 if isinstance(res, dict):
                     kv_cap_dict = res
-            except Exception:
+            except Exception as exc:
+                logger.debug("get_kv_cache_capacity probe failed: %s", exc)
                 kv_cap_dict = {}
 
         tokens_per_block = _positive_int(
@@ -1566,8 +1570,8 @@ class CapabilitiesBuilder:
                             if dp_rank_val is not None:
                                 s_msg.dp_rank = dp_rank_val
                             event_sources.append(s_msg)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("get_openengine_discovery probe failed: %s", exc)
 
         if not block_reuse:
             hash_algo = "none"
@@ -1641,8 +1645,8 @@ class CapabilitiesBuilder:
                 getter = getattr(executor, "get_disaggregated_params", None)
                 dparams = getter() if callable(getter) else {}
                 rendezvous_list = _build_rendezvous_tickets(dparams, instance_id, transfer_backend)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("get_disaggregated_params startup probe failed: %s", exc)
 
         cap_disagg = pb.capabilities_pb2.DisaggCapabilities(
             instance_id=instance_id,
@@ -1722,9 +1726,13 @@ class CapabilitiesBuilder:
             max_inline_bytes=DEFAULT_SESSION_LIMITS["max_inline_tensor_bytes"],
             blob_ttl_ms=int(blob_ttl_ms),
             session_blob_quota_bytes=int(
-                session_quota or DEFAULT_SESSION_LIMITS["session_blob_quota_bytes"]
+                session_quota
+                if session_quota is not None
+                else DEFAULT_SESSION_LIMITS["session_blob_quota_bytes"]
             ),
-            host_blob_quota_bytes=int(host_quota or (2 * 1024 * 1024 * 1024)),
+            host_blob_quota_bytes=int(
+                host_quota if host_quota is not None else (2 * 1024 * 1024 * 1024)
+            ),
         )
 
         # CAP-18 TraceCapabilities
@@ -2641,7 +2649,7 @@ def _validate_kv_hints_json_object(raw: bytes, label: str) -> ProtoMessage | Non
     EC = pb.common_pb2
     try:
         parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
         return _err(
             EC.ERROR_CODE_INVALID_ARGUMENT,
             f"{label} must be valid UTF-8 JSON: {exc}",

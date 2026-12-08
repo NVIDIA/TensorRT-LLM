@@ -4497,3 +4497,51 @@ def test_cuda_ipc_input_quota_aligns_with_unlimited_session_quota(
         == "opened-tensor"
     )
     assert seen_max_bytes[-1] is None
+
+
+def test_lr2_04_unlimited_blob_quotas_preserved_in_capabilities() -> None:
+    """Explicit 0 session/host blob quotas are advertised as 0 (unlimited), not overwritten."""
+    store = BlobStore(session_quota_bytes=0, host_quota_bytes=0, enable_shm=False)
+    try:
+        caps = build_capabilities(FakeLLM(), blob_store=store)
+        assert caps.tensor.session_blob_quota_bytes == 0
+        assert caps.tensor.host_blob_quota_bytes == 0
+    finally:
+        store.release_all()
+
+
+def test_lr2_05_batched_logits_processor_advertises_default_batched() -> None:
+    """batched_logits_processor advertises both default_batched and default in CAP-09."""
+    llm = FakeLLM()
+    llm.registered_logits_processors = []
+    llm.args.batched_logits_processor = object()
+    caps = build_capabilities(llm)
+    assert "default_batched" in caps.proc.registered_names
+    assert "default" in caps.proc.registered_names
+
+    req = make_basic_request(handle=1, prompt_tokens=[1, 2])
+    req.logits_processors.append("default_batched")
+    assert validate_request(req, caps) is None
+    mapped = map_request(req, caps)
+    assert mapped.sampling_params.apply_batched_logits_processor is True
+
+
+def test_cr3_02_kv_hints_json_recursion_error_rejected_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Decoder RecursionError in kv.hints returns INVALID_ARGUMENT instead of escaping."""
+    import json
+
+    caps = build_capabilities(FakeLLM())
+    req = make_basic_request(handle=1, prompt_tokens=[1, 2])
+    req.kv.hints.protocol_version = "0.1"
+    req.kv.hints.extra_fields = b'{"a": 1}'
+
+    def _boom(_text: str) -> object:
+        raise RecursionError("maximum recursion depth exceeded while decoding JSON")
+
+    monkeypatch.setattr(json, "loads", _boom)
+    err = validate_request(req, caps)
+    assert err is not None
+    assert err.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    assert err.field == "kv.hints"

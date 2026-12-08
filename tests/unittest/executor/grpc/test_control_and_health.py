@@ -3518,3 +3518,30 @@ def test_engine_grpc_server_forwards_max_seq_len_counts_whole_sequence(
             await srv.stop(grace=0.1)
 
     run_async(_run())
+
+
+def test_lr2_01_server_clamps_capabilities_disagg_max_handoff_bytes() -> None:
+    """EngineGrpcServer applies clamped max_handoff_bytes directly onto capabilities.disagg."""
+    llm = FakeLLM(disagg_backend="NIXL")
+
+    async def _run() -> None:
+        srv = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "m-handoff-clamp",
+            health_check_interval_s=0,
+            server_impl="python",
+            server_options=[("grpc.max_receive_message_length", 128 * 1024)],
+        )
+        try:
+            assert srv.capabilities.disagg.max_handoff_bytes < 128 * 1024
+            assert srv.capabilities.disagg.max_handoff_bytes > 0
+            assert (
+                srv.capabilities.disagg.max_handoff_bytes
+                <= srv._session._limits_overrides["max_submit_bytes"]
+            )
+        finally:
+            await srv.stop(grace=0.1)
+
+    run_async(_run())
