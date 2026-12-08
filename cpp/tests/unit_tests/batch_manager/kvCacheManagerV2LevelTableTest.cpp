@@ -1564,6 +1564,7 @@ TEST(KvCacheManagerV2MethodTest, ColdPageWithoutRequantizationNeverDecodes)
 
 TEST(KvCacheManagerV2LevelTableTest, NonReadInPlaceLayerGroupPreservesCompressibleHotBudget)
 {
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
     // Hybrid model (e.g. Gemma-4 SWA+Full or Kimi Mamba+Attn): layer group 0 (large non-read-in-place SWA/SSM)
     // exceeds the initial hotQuota, while layer group 1 (full-attention read in gpu.lo) shares the GPU budget.
     // StorageManager must reserve group 0 in gpu.hi AND split only the remaining compressible budget between
