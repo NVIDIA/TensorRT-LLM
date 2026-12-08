@@ -5212,6 +5212,10 @@ def _create_kv_cache_manager(
             manager_extra_kwargs["bounded_replay_on_generation"] = (
                 _model_config.extra_attrs.get("bounded_replay_on_generation",
                                               False))
+        elif (getattr(sparse_attention_config, "algorithm", None) == "dsa"
+              and issubclass(kv_cache_manager_cls, KVCacheManagerV2)):
+            manager_extra_kwargs[
+                "modeling_v2_target"] = _model_config.modeling_v2_target
         kv_cache_manager = construct_manager(
             kv_cache_config,
             tensorrt_llm.bindings.internal.batch_manager.CacheType.SELFKONLY,

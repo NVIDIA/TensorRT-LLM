@@ -11,10 +11,8 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.attention import maybe_allgather_for_helix_cp
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
-from tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager import DSACacheManagerV2
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
-from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.speculative import SpecMetadata
 from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 
@@ -130,18 +128,14 @@ class Glm52Nvfp4Sm107HighThroughputCore(Glm52Model):
         )
 
 
-class _RubinDSACacheManager(DSACacheManagerV2):
-    """The owner-worklist gather uses 320-byte residual KV rows."""
-
-    _prefer_nvfp4_mla_residual_layout = True
-
-
 class ModelingV2Glm52Nvfp4Sm107HighThroughput(
     Glm52SpecDecOneEngineForCausalLM[Glm52Nvfp4Sm107HighThroughputCore, PretrainedConfig]
 ):
     """A GLM-owned decoder and MTP stack with DEP4/DEP16 checkpoint and KV layouts."""
 
     supports_nvfp4_kv_cache = True
+    # The owner-worklist gather consumes 320-byte residual KV rows.
+    prefers_nvfp4_mla_residual_layout = True
     #: The step targets ``_select_target`` hands the steps to.
     step_targets = (PrefillTarget, DecodeTarget)
 
@@ -177,8 +171,6 @@ class ModelingV2Glm52Nvfp4Sm107HighThroughput(
         model_config = _weights.normalize_model_config(model_config)
         model = Glm52Nvfp4Sm107HighThroughputCore(model_config)
         super().__init__(model, model_config, mapping)
-        if model_config.extra_attrs.get("use_aggregated_kv_cache_manager_v2"):
-            self.runtime_hooks = RuntimeHooks(kv_cache_manager_cls=_RubinDSACacheManager)
 
     def cache_derived_state(self) -> None:
         super().cache_derived_state()

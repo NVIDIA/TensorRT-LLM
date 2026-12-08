@@ -69,7 +69,7 @@ def get_requested_nvfp4_mla_kv_cache_layout() -> str:
     residual E2M1 codes for the RoPE part when ``TRTLLM_NVFP4_MLA_RESIDUAL_QUANTIZATION`` is on,
     in the data pool and their E4M3 block scales in the scale pool, all under one global scale.
     ``auto`` (default) takes ``fp8rope`` for a cache that can hold records where PrimTS reads
-    them in place, unless the cache manager prefers the residual layout.
+    them in place, unless the model target prefers the residual layout.
     :func:`resolve_nvfp4_mla_kv_cache_layout` settles it for one cache.
     """
     layout = os.environ.get(NVFP4_MLA_KV_CACHE_LAYOUT_ENV, NVFP4_MLA_AUTO_LAYOUT)
@@ -79,6 +79,14 @@ def get_requested_nvfp4_mla_kv_cache_layout() -> str:
             f"{NVFP4_MLA_RESIDUAL_LAYOUT!r} or {NVFP4_MLA_RECORD_LAYOUT!r}, got {layout!r}"
         )
     return layout
+
+
+def _prefers_nvfp4_mla_residual_layout(target: Optional[type], cache_kwargs: dict) -> bool:
+    return (
+        getattr(target, "prefers_nvfp4_mla_residual_layout", False)
+        and not cache_kwargs.get("is_draft")
+        and not cache_kwargs.get("is_disagg")
+    )
 
 
 def resolve_nvfp4_mla_kv_cache_layout(
@@ -98,7 +106,7 @@ def resolve_nvfp4_mla_kv_cache_layout(
         record_unsupported_reason: Why the cache cannot hold ``fp8rope`` records, worded as the
             predicate of a sentence about that layout; None if it can.
         mapping: The mapping the cache serves; Helix rules out the in-place read.
-        prefer_residual: Use the residual layout for ``auto`` on a manager tuned for gathering.
+        prefer_residual: Use the residual layout for ``auto`` on a model target tuned for gathering.
 
     Raises:
         ValueError: ``fp8rope`` is requested for a cache that cannot hold records.
@@ -553,7 +561,6 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
     # The history is already NVFP4 here; only the mixed-precision high layers are added.
     _supports_mixed_precision_kv = True
     _own_pool_is_mixed_precision_low = True
-    _prefer_nvfp4_mla_residual_layout = False
 
     def __init__(
         self,
@@ -575,6 +582,7 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
         max_beam_width: int = 1,
         sparse_attention_config: Optional["SparseAttentionConfig"] = None,
         pretrained_config=None,
+        modeling_v2_target: Optional[type] = None,
         **kwargs,
     ) -> None:
         if sparse_attention_config is None:
@@ -604,7 +612,7 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
                     head_dim, rope_head_dim, kv_cache_config, sparse_params.enable_kv_cache_offload
                 ),
                 mapping,
-                prefer_residual=self._prefer_nvfp4_mla_residual_layout,
+                prefer_residual=_prefers_nvfp4_mla_residual_layout(modeling_v2_target, kwargs),
             )
             if dtype == DataType.NVFP4
             else None
@@ -1151,9 +1159,8 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
             for local_layer_idx in range(self.num_local_layers)
         )
 
-    @classmethod
+    @staticmethod
     def get_cache_size_per_token(
-        cls,
         model_config: ModelConfig,
         mapping: Mapping,
         num_layers: Optional[int] = None,
@@ -1181,7 +1188,9 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
                     head_dim, rope_head_dim, kwargs.get("kv_cache_config"), False
                 ),
                 mapping,
-                prefer_residual=cls._prefer_nvfp4_mla_residual_layout,
+                prefer_residual=_prefers_nvfp4_mla_residual_layout(
+                    getattr(model_config, "modeling_v2_target", None), kwargs
+                ),
             )
             residual_dim = get_nvfp4_mla_kv_cache_storage_extra_dim(rope_head_dim, layout)
             num_attention_layers = KVCacheManager._resolve_num_attention_layers(
