@@ -4571,6 +4571,10 @@ def test_disaggregated_logprobs_serving(disaggregated_test_root,
             shutil.rmtree(work_dir, ignore_errors=True)
 
 
+# NOTE: This benchmark checks Mamba disaggregated serving with concurrency above
+# the maximum batch size. Its DGX B200 post-merge registration was removed
+# because those stages allocate four GPUs; restore it on an eight-GPU lane.
+# The QA functional list retains this test.
 @pytest.mark.skip_less_device(8)
 @skip_pre_blackwell
 @pytest.mark.parametrize("model_path",
