@@ -1806,9 +1806,13 @@ class DecoderInputPreparer:
                         leaf.record_stream(consumer_stream)
                 request.py_mm_encoder_event = None
         if multimodal_params.has_content():
-            if request.is_context_only_request and _use_mrope:
-                # Export before to_device, while the tensors are on the host. Inline handles
-                # let the generation worker rebuild them on any host.
+            if (
+                request.is_context_only_request
+                and _use_mrope
+                and request.py_result.mrope_position_ids_handle is None
+            ):
+                # Export once, before the first to_device, while the tensors are on the host.
+                # Inline handles let the generation worker rebuild them on any host.
                 mrope_config = multimodal_params.multimodal_data.get("mrope_config") or {}
                 _mrope_position_ids = mrope_config.get("mrope_position_ids")
                 _mrope_position_deltas = mrope_config.get("mrope_position_deltas")

@@ -125,6 +125,15 @@ def test_inline_roundtrip(shape, dtype):
     assert torch.equal(restored, source)
 
 
+def test_inline_rejects_empty_data_for_nonempty_shape():
+    exported = SharedTensorContainer.from_tensor(
+        torch.ones(3, 1, 5, dtype=torch.int32), inline=True
+    ).dump_to_dict()
+    exported["data"] = ""
+    with pytest.raises(ValueError, match="no data"):
+        SharedTensorContainer.from_dict(exported).get_local_view()
+
+
 def test_inline_export_of_non_contiguous_view():
     source = torch.arange(5, dtype=torch.int32).view(1, 1, 5).expand(3, 1, 5)
     exported = SharedTensorContainer.from_tensor(source, inline=True).dump_to_dict()
@@ -156,11 +165,15 @@ print(json.dumps([str(tensor.dtype), tensor.tolist()]))
     assert json.loads(result.stdout.splitlines()[-1]) == [str(source.dtype), source.tolist()]
 
 
-def test_release_inline_export_is_noop():
+def test_release_inline_export_is_noop(monkeypatch):
     exported = SharedTensorContainer.from_tensor(torch.ones(3, 1, 4), inline=True).dump_to_dict()
     before = dict(exported)
-    SharedTensorContainer.release_dict(exported)
-    SharedTensorContainer.release_dict(exported)
+    rebuilt = []
+    with monkeypatch.context() as m:
+        m.setattr(SharedTensorContainer, "get_local_view", lambda self: rebuilt.append(self))
+        SharedTensorContainer.release_dict(exported)
+        SharedTensorContainer.release_dict(exported)
+    assert rebuilt == []
     assert exported == before
     torch.testing.assert_close(
         SharedTensorContainer.from_dict(exported).get_local_view(), torch.ones(3, 1, 4)

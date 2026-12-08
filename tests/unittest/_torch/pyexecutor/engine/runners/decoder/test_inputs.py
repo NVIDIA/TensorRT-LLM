@@ -1470,18 +1470,28 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         self.assertEqual(context.py_mrope_delta_cache_slot, 0)
 
     def test_prepare_inputs_context_only_mrope_exported_inline(self) -> None:
-        """A context-only request exports its MRoPE ids and deltas as inline
+        """A context-only request exports its MRoPE ids and deltas once, as inline
         host copies that the generation worker can rebuild on any host."""
         preparer, kv_cache_manager, attn_metadata = self._setup_mrope_inputs()
         preparer.model.config.vocab_size = 1000
         context = self._make_mrope_ctx_request(
-            5, 1, 0, 30, llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY
+            4, 1, 0, 30, llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY
         )
+        context.context_chunk_size = 2
         expected = dict(context.py_multimodal_data["mrope_config"])
 
         self._prepare_prefetched_mrope_chunk(
-            preparer, kv_cache_manager, attn_metadata, context, last_chunk=True
+            preparer, kv_cache_manager, attn_metadata, context, last_chunk=False
         )
+        # The second chunk keeps the handles the first chunk exported.
+        context.context_current_position = 2
+        with patch.object(
+            SharedTensorContainer, "from_tensor", wraps=SharedTensorContainer.from_tensor
+        ) as from_tensor:
+            self._prepare_prefetched_mrope_chunk(
+                preparer, kv_cache_manager, attn_metadata, context, last_chunk=True
+            )
+        from_tensor.assert_not_called()
 
         handles = {
             "mrope_position_ids": context.py_result.mrope_position_ids_handle,
