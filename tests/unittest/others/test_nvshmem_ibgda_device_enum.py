@@ -340,8 +340,9 @@ struct ibv_context *ibv_open_device(struct ibv_device *dev) {
 
 int ibv_close_device(struct ibv_context *ctx) {
     int (*fn)(struct ibv_context *) = real_sym("ibv_close_device");
-    g_close++;
-    return fn ? fn(ctx) : -1;
+    int rc = fn ? fn(ctx) : -1;
+    if (rc == 0) g_close++;
+    return rc;
 }
 
 int ibv_query_device(struct ibv_context *ctx, struct ibv_device_attr *attr) {
