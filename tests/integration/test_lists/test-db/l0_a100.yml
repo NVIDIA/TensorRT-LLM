@@ -163,7 +163,6 @@ l0_a100:
     - disaggregated/test_workers.py::test_workers_kv_cache_aware_router_eviction
     - disaggregated/test_disaggregated_single_gpu.py::test_arbitrary_kv_cache_transfer[False-Qwen3-0.6B]
     - disaggregated/test_disaggregated_single_gpu.py::test_arbitrary_kv_cache_transfer_missing_blocks[False-Qwen3-0.6B]
-    - test_e2e.py::test_get_ci_container_port
     - test_e2e.py::test_openai_chat_multimodal_example ISOLATION
     - test_e2e.py::test_openai_mmencoder_example
     - test_e2e.py::test_openai_perf_metrics

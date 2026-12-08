@@ -225,6 +225,7 @@ def _run_slurm_install(
     *,
     cpp_bundle: bool = False,
     fat: bool = False,
+    populate_fat_dir: bool = True,
 ) -> _Run:
     """Run slurm_install.sh as a node of a Slurm job does, up to extracting the downloaded package.
 
@@ -279,6 +280,10 @@ def _run_slurm_install(
 
     resource_dir = tmp_path / "resource"
     resource_dir.mkdir()
+    fat_dir = tmp_path / "opt-trtllm-fat"
+    if fat and populate_fat_dir:
+        (fat_dir / "TensorRT-LLM" / "src").mkdir(parents=True)
+        (fat_dir / "trtllm_installed.txt").write_text(f"{ARTIFACT_PATH}\n", encoding="utf-8")
     cpp_artifact_path = ARTIFACT_PATH.rsplit("/", 1)[0] + "/cpp-tests-TensorRT-LLM.tar.gz"
     fetch_log = tmp_path / "fetch_calls.jsonl"
     env = {
@@ -298,6 +303,7 @@ def _run_slurm_install(
             "pytestCommand": "pytest",
             "cppTestTarArtifactPath": cpp_artifact_path if cpp_bundle else "",
             "SKIP_INSTALL": "1" if fat else "0",
+            "FAT_SQSH_DIR": str(fat_dir),
             "TEST_CPP_BUNDLE": "1" if cpp_bundle else "0",
             "TEST_RESOURCE_DIR": str(resource_dir),
             "INSTALL_STUB_LOG": str(tmp_path / "install_args.txt"),
@@ -371,8 +377,22 @@ def test_slurm_install_cpp_bundle_uses_existing_credentials(tmp_path: Path, fat:
     ]
     assert not run.netrc_at_extraction
     assert not run.netrc.exists()
-    if not fat:
+    if fat:
+        linked = run.archive.parent / "TensorRT-LLM"
+        assert linked.is_symlink()
+        assert linked.resolve() == (tmp_path / "opt-trtllm-fat" / "TensorRT-LLM").resolve()
+    else:
         assert "requirements-grpc-smg.txt" in (tmp_path / "install_args.txt").read_text()
+
+
+def test_slurm_install_fat_sqsh_falls_back_when_prebaked_tree_missing(tmp_path: Path) -> None:
+    run = _run_slurm_install(tmp_path, [0], fat=True, populate_fat_dir=False)
+    assert run.returncode == 42, run.output
+    assert "falling back to full install" in run.stdout
+    assert len(run.fetch_calls) == 1
+    assert run.fetch_calls[0]["args"][0] == ARTIFACT_PATH
+    assert not run.netrc_at_extraction
+    assert not run.netrc.exists()
 
 
 def test_slurm_install_missing_cpp_bundle_fails(tmp_path: Path) -> None:
