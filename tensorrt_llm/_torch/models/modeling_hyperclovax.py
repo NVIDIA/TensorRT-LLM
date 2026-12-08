@@ -725,6 +725,11 @@ class HCXVisionInputProcessor(BaseMultimodalDummyInputsBuilder,
             return fused_input_ids.to(torch.int32).tolist(), {}
 
         lengths = preprocessed_image["vision_query_lengths"][0]
+        # A pad token before an image or the decoder length cut can drop slots.
+        if int((fused_input_ids == self.tllm_multimodal_token_id
+                ).sum()) != sum(lengths):
+            raise ValueError(
+                "The prompt keeps fewer image slots than its images need")
         multimodal_data = {
             MULTIMODAL_ENCODER_ITEM_METADATA_KEY:
             MultimodalItemMetadata(
