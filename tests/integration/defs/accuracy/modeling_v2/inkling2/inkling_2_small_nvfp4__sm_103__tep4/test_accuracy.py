@@ -48,7 +48,7 @@ class TestModelingV2Inkling2SmallNvfp4Sm103Tep4(LlmapiAccuracyTestHarness):
 
     @skip_not_sm103
     @pytest.mark.skip_less_device(4)
-    def test_gsm8k(self):
+    def test_gsm8k(self) -> None:
         # Every Modeling V2 accuracy engine is built in an environment scope
         # (test_modeling_v2_env_scope.py); this one overrides nothing.
         with (
