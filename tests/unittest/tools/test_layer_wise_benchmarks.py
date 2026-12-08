@@ -12,10 +12,9 @@ from subprocess import check_call
 
 import pytest
 import torch
+import yaml
 from utils.llm_data import llm_models_root
 from utils.util import skip_pre_blackwell
-
-_LAYER_WISE_BENCHMARKS_NVBUG = pytest.mark.skip(reason="https://nvbugs/6337228")
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -76,7 +75,7 @@ def require_nsys_cuda_tracing():
                     "nsys",
                     "profile",
                     "-t",
-                    "cuda",
+                    os.environ.get("NSYS_CUDA_TRACE_MODE") or "cuda-sw",
                     "-s",
                     "none",
                     "--cpuctxsw",
@@ -133,15 +132,23 @@ def require_nsys_cuda_tracing():
         )
 
 
-# The pinned DeepSeek FP4 checkpoint requires SM100+.
+def _assert_logged_nvmmh_config(llm_root: Path, profile_dir: str, world_size: int, expected: str):
+    log_path = (
+        llm_root
+        / "examples"
+        / "layer_wise_benchmarks"
+        / profile_dir
+        / f"report_np{world_size}_rank0.log"
+    )
+    marker = f"Layer-wise benchmarks: Autotuner nvmmh_config={expected}"
+    assert marker in log_path.read_text(), f"Missing {marker!r} in {log_path}"
+
+
+# The pinned DeepSeek FP4 checkpoint requires SM100+, so this is guarded with
+# skip_pre_blackwell like its siblings below. https://nvbugs/6337228 was exactly
+# this test aborting (rc 134/1) on the A10 pre-merge stage.
 @skip_pre_blackwell
-@pytest.mark.parametrize(
-    "world_size",
-    [
-        pytest.param(1, marks=_LAYER_WISE_BENCHMARKS_NVBUG),
-        4,
-    ],
-)
+@pytest.mark.parametrize("world_size", [1, 4])
 def test_deepseek_r1_ctx_dep(llm_root, world_size):
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"needs {world_size:d} GPUs to run this test")
@@ -154,6 +161,7 @@ def test_deepseek_r1_ctx_dep(llm_root, world_size):
             "config_ctx.yaml",
             "--model",
             model_root / "DeepSeek-R1" / "DeepSeek-R1-0528-FP4-v2",
+            "--enable-autotuner-nvmmh",
         ],
         cwd=llm_root / "examples" / "layer_wise_benchmarks",
         env={
@@ -162,6 +170,7 @@ def test_deepseek_r1_ctx_dep(llm_root, world_size):
             "PROFILE_DIR": profile_dir,
         },
     )
+    _assert_logged_nvmmh_config(llm_root, profile_dir, world_size, "NvMMHConfig(max_tactics=5)")
     check_call(
         ["python3", "parse.py", "--profile-dir", profile_dir, f"--world-size={world_size}"],
         cwd=llm_root / "examples" / "layer_wise_benchmarks",
@@ -170,35 +179,35 @@ def test_deepseek_r1_ctx_dep(llm_root, world_size):
 
 # The pinned DeepSeek FP4 checkpoint requires SM100+.
 @skip_pre_blackwell
-@pytest.mark.parametrize(
-    "world_size",
-    [
-        pytest.param(1, marks=_LAYER_WISE_BENCHMARKS_NVBUG),
-        4,
-    ],
-)
-def test_deepseek_r1_ctx_tep(llm_root, world_size):
+@pytest.mark.parametrize("world_size", [1, 4])
+def test_deepseek_r1_ctx_tep(llm_root, world_size, tmp_path):
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"needs {world_size:d} GPUs to run this test")
     model_root = llm_models_root(check=True)
+    bench_dir = llm_root / "examples" / "layer_wise_benchmarks"
+    config_data = yaml.safe_load((bench_dir / "config_ctx.yaml").read_text())
+    config_data["enable_autotuner_nvmmh"] = True
+    config_path = tmp_path / "config_ctx_nvmmh.yaml"
+    config_path.write_text(yaml.safe_dump(config_data))
     profile_dir = f"profiles/test_deepseek_r1_ctx_tep_{world_size}"
     check_call(
         [
             "./mpi_launch.sh",
             "./run.sh",
-            "config_ctx.yaml",
+            str(config_path),
             "--model",
             model_root / "DeepSeek-R1" / "DeepSeek-R1-0528-FP4-v2",
             "--no-enable-attention-dp",
             "--moe-backend=TRTLLM",
         ],
-        cwd=llm_root / "examples" / "layer_wise_benchmarks",
+        cwd=bench_dir,
         env={
             **os.environ,
             "NP": f"{world_size:d}",
             "PROFILE_DIR": profile_dir,
         },
     )
+    _assert_logged_nvmmh_config(llm_root, profile_dir, world_size, "NvMMHConfig(max_tactics=5)")
     check_call(
         ["python3", "parse.py", "--profile-dir", profile_dir, f"--world-size={world_size}"],
         cwd=llm_root / "examples" / "layer_wise_benchmarks",
@@ -207,13 +216,7 @@ def test_deepseek_r1_ctx_tep(llm_root, world_size):
 
 # The pinned config (DeepSeek-V3.2 with the DEEPGEMM MoE backend) targets SM100+.
 @skip_pre_blackwell
-@pytest.mark.parametrize(
-    "world_size",
-    [
-        pytest.param(1, marks=_LAYER_WISE_BENCHMARKS_NVBUG),
-        4,
-    ],
-)
+@pytest.mark.parametrize("world_size", [1, 4])
 def test_deepseek_v32_ctx_dep(llm_root, world_size):
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"needs {world_size:d} GPUs to run this test")
@@ -295,6 +298,7 @@ def test_nemotron_gen_dep(llm_root, world_size):
             model_root / "NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
             "--layer-indices=4,5,6",
             "--mamba-ssm-cache-dtype=float16",
+            "--use-kv-cache-manager-v2",
         ],
         cwd=llm_root / "examples" / "layer_wise_benchmarks",
         env={
@@ -303,6 +307,7 @@ def test_nemotron_gen_dep(llm_root, world_size):
             "PROFILE_DIR": profile_dir,
         },
     )
+    _assert_logged_nvmmh_config(llm_root, profile_dir, world_size, "None")
     check_call(
         ["python3", "parse.py", "--profile-dir", profile_dir, f"--world-size={world_size}"],
         cwd=llm_root / "examples" / "layer_wise_benchmarks",
@@ -318,6 +323,10 @@ def test_qwen3_next_gen_tep(llm_root, world_size):
     check_call(
         [
             "./mpi_launch.sh",
+            # The TRTLLM MoE routes inside its kernel without attention DP, so the
+            # default --balance-method needs the top-k computed outside it.
+            "-x",
+            "TLLM_TRTLLMGEN_FORCE_SEPARATED_ROUTING=1",
             "./run.sh",
             "config_gen.yaml",
             "--model",
@@ -326,6 +335,7 @@ def test_qwen3_next_gen_tep(llm_root, world_size):
             "--no-enable-attention-dp",
             "--mamba-ssm-cache-dtype=float16",
             "--moe-backend=TRTLLM",
+            "--use-kv-cache-manager-v2",
         ],
         cwd=llm_root / "examples" / "layer_wise_benchmarks",
         env={
@@ -366,10 +376,9 @@ def test_kimi_k3_gen_dep(llm_root, world_size):
             model_root / "Kimi-K3",
             *layer_args,
             "--tokens-per-block=64",
-            # SiTU routed experts support no other backend, and GEN also builds
-            # a prefill runner.
+            # SiTU routed experts support no other backend. The prefill runner
+            # that GEN builds stays on its AUTO default, which resolves to TRTLLM.
             "--moe-backend=TRTLLM",
-            "--moe-backend-for-prefill=TRTLLM",
             # 1 golden + 3 draft tokens per generation step.
             "--batch-size=32",
             "--seq-len-q=4",
@@ -386,6 +395,58 @@ def test_kimi_k3_gen_dep(llm_root, world_size):
         ["python3", "parse.py", "--profile-dir", profile_dir, f"--world-size={world_size}"],
         cwd=llm_root / "examples" / "layer_wise_benchmarks",
     )
+
+
+@skip_pre_blackwell
+@pytest.mark.parametrize("world_size", [1])
+def test_gpt_oss_gen_engine(llm_root, world_size, tmp_path):
+    """The engine backend (a modeling_v2 target, first 4 of 36 layers) end to end.
+
+    Pins the decoder-runner internals the engine path builds its batch with, the loader hooks
+    that truncate the checkpoint, and the route retry: the gpt-oss route pins 36 layers.
+    """
+    if torch.cuda.device_count() < world_size:
+        pytest.skip(f"needs {world_size:d} GPUs to run this test")
+    model_root = llm_models_root(check=True)
+    config = tmp_path / "config_gen_engine.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "layer_indices": [0, 1, 2, 3],
+                "run_type": "GEN",
+                "backend": "engine",
+                "use_cuda_graph": True,
+                "batch_size": [1, 8],
+                "seq_len_q": 1,
+                "seq_len_kv_cache": 1024,
+                "llm_args": {
+                    "modeling_v2": "require",
+                    "kv_cache_config": {"free_gpu_memory_fraction": 0.5},
+                },
+            }
+        )
+    )
+    result = subprocess.run(
+        [
+            "./mpi_launch.sh",
+            "./run.sh",
+            str(config),
+            "--model",
+            model_root / "gpt_oss/gpt-oss-120b",
+        ],
+        cwd=llm_root / "examples" / "layer_wise_benchmarks",
+        env={**os.environ, "NP": f"{world_size:d}", "PROFILE": "0"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=1800,
+    )
+    print(result.stdout)
+    assert result.returncode == 0
+    # A model built whole would also run: check that 4 of the 36 layers were built.
+    assert "Layer-wise benchmarks: cut to 4 layers: num_hidden_layers" in result.stdout
+    assert re.search(r"hid [1-9]\d* checkpoint tensors of layers 4\.\.35", result.stdout)
+    assert "the route refused the 4-layer config" in result.stdout
 
 
 # The pinned DeepSeek-V3-Lite NVFP4 checkpoint requires SM100+; on older

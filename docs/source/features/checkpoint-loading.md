@@ -8,6 +8,9 @@ The PyTorch backend provides a flexible and extensible infrastructure for loadin
 3. [Built-in Checkpoint Formats](#built-in-checkpoint-formats)
 4. [Using Checkpoint Loaders](#using-checkpoint-loaders)
 5. [Creating Custom Checkpoint Loaders](#creating-custom-checkpoint-loaders)
+6. [Checkpoint I/O Policies](#checkpoint-io-policies)
+7. [Releasing the Page Cache After Loading](#releasing-the-page-cache-after-loading)
+8. [Startup Telemetry](#startup-telemetry)
 
 ## Overview
 
@@ -40,6 +43,7 @@ The `BaseCheckpointLoader` is the central base interface for all checkpoint load
 Responsible for loading model configurations from checkpoint directories and parsing them into TRTLLM `ModelConfig`:
 
 ```python
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.checkpoints.base_config_loader import BaseConfigLoader
 
 class CustomConfigLoader(BaseConfigLoader):
@@ -47,8 +51,10 @@ class CustomConfigLoader(BaseConfigLoader):
         # Load and parse configuration from your custom format
         pretrained_config = self._get_pretrained_config(checkpoint_dir, **kwargs)
 
-        return ModelConfig(pretrained_config=pretrained_config,
-                            ...)
+        return ModelConfig(
+            pretrained_config=pretrained_config,
+            # Add other ModelConfig parameters as needed
+        )
 
     def _get_pretrained_config(self, checkpoint_dir, **kwargs):
         ...
@@ -60,13 +66,15 @@ class CustomConfigLoader(BaseConfigLoader):
 Handles the loading of model weights from storage:
 
 ```python
+from typing import Any
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import BaseWeightLoader
 
 class CustomWeightLoader(BaseWeightLoader):
-    def load_weights(self, checkpoint_dir: str, mapping: Mapping) -> dict[str, Any]:
-        # Load weights from your custom format
-        # Return a dictionary mapping parameter names to tensors
-        return weights_dict
+    def load_weights(self, checkpoint_dir: str, mapping: Mapping, **kwargs) -> dict[str, Any]:
+        weights = {}
+        # Load weights from your custom format into `weights`
+        return weights
 ```
 
 ### BaseWeightMapper
@@ -75,6 +83,15 @@ Transforms weights between different naming conventions and applies model-specif
 
 ## Built-in Checkpoint Formats
 
+Select a format with `checkpoint_format` in the LLM API or the YAML config:
+
+| `checkpoint_format` | Checkpoint it loads |
+|---|---|
+| `HF` (default) | Hugging Face checkpoint |
+| `mistral` | Mistral native checkpoint |
+| `mistral_large_3` | Mistral Large 3 native checkpoint |
+| `MX` | ModelExpress peer-to-peer (P2P) weight transfer with Hugging Face checkpoint as fallback |
+
 ### HuggingFace Format
 
 Currently, HF checkpoint loader is the primary built-in format, supporting:
@@ -82,15 +99,27 @@ Currently, HF checkpoint loader is the primary built-in format, supporting:
 - **Weights loading** (`.safetensors/.bin/.pth`) - Loading HF compatible weights from disk
 - **Configuration parser** - Parsing HF stored configuration information to TRTLLM `ModelConfig` object
 - **Weights Mapping** - Converting HF weights into TRTLLM compatible representation
+- **Weights Streaming** - Support experimental weight streaming options (see [Checkpoint I/O Policies](#checkpoint-io-policies))
+
+### Mistral Native Format
+
+`checkpoint_format: mistral` loads checkpoints in Mistral's own layout: a
+`params.json` config and `consolidated*.safetensors` weights.
+
+### Mistral Large 3 Format
+
+`checkpoint_format: mistral_large_3` reads the same layout as `mistral`. It
+uses the Mistral Large 3 weight mapper for every architecture in the
+checkpoint, including the multimodal `PixtralForConditionalGeneration`
+wrapper.
 
 ### ModelExpress (MX) Loading Path
 
-The PyTorch backend can use ModelExpress (MX) for peer-to-peer weight transfer
-from a running TensorRT-LLM source instance before falling back to Hugging Face
-checkpoint loading. Selecting MX does not require an MX-specific on-disk
-checkpoint or conversion of the Hugging Face checkpoint. For installation, MX
-service deployment, and configuration details, see
-[ModelExpress (MX) Checkpoint Loading](./model-express.md).
+ModelExpress (MX) is a P2P weight transfer service that lets one GPU transfer
+its loaded weights to another, skipping slow weight loading on the second GPU from storage.
+This checkpoint option checks for MX service first for P2P weight transfer, and
+falls back to loading from HuggingFace checkpoint if MX is not available.
+For MX service details, see [ModelExpress (MX) Checkpoint Loading](./model-express.md).
 
 ## Using Checkpoint Loaders
 
@@ -174,8 +203,14 @@ class CustomCheckpointLoader(BaseCheckpointLoader):
                  weight_loader: Optional[BaseWeightLoader] = None,
                  weight_mapper: Optional[BaseWeightMapper] = None,
                  config_loader: Optional[BaseConfigLoader] = None):
-        self._weight_loader = weight_loader or self.get_default_weight_loader()
-        self._config_loader = config_loader or self.get_default_config_loader()
+        if weight_loader is None:
+            self._weight_loader = self.get_default_weight_loader()
+        else:
+            self._weight_loader = weight_loader
+        if config_loader is None:
+            self._config_loader = self.get_default_config_loader()
+        else:
+            self._config_loader = config_loader
         self._weight_mapper = weight_mapper
         self._checkpoint_format = "CUSTOM_FORMAT"
 
@@ -184,12 +219,44 @@ class CustomCheckpointLoader(BaseCheckpointLoader):
 
     def get_default_config_loader(self) -> BaseConfigLoader:
         return CustomConfigLoader()
+
+    def cleanup(self) -> None:
+        if self._weight_mapper is not None:
+            self._weight_mapper.cleanup()
+            self._weight_mapper = None
+        if self._weight_loader is not None:
+            self._weight_loader.cleanup()
+            self._weight_loader = None
+        if self._config_loader is not None:
+            self._config_loader.cleanup()
+            self._config_loader = None
+
+    @property
+    def weight_loader(self) -> BaseWeightLoader:
+        return self._weight_loader
+
+    @property
+    def weight_mapper(self) -> Optional[BaseWeightMapper]:
+        return self._weight_mapper
+
+    @weight_mapper.setter
+    def weight_mapper(self, value: BaseWeightMapper) -> None:
+        self._weight_mapper = value
+
+    @property
+    def config_loader(self) -> BaseConfigLoader:
+        return self._config_loader
+
+    @property
+    def checkpoint_format(self) -> str:
+        return self._checkpoint_format
 ```
 
 ### Step 2: Create the Checkpoint Weight Loader
 
 ```python
 from typing import Any
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import BaseWeightLoader
 from tensorrt_llm._torch.models.modeling_utils import register_checkpoint_weight_loader
 
@@ -334,3 +401,171 @@ class CustomWeightMapper(BaseWeightMapper)
 ```
 
 By setting the model name, the registered mapper will be associated with the specific model.
+
+## Checkpoint I/O Policies
+
+The experimental `checkpoint_io_policy` option controls how the built-in HF
+loader reads SafeTensors files from storage into GPU memory. It provides
+options to speed up weight loading via efficient streaming from storage.
+
+- `native`: It reads the checkpoint files into the OS page cache if there is
+  enough CPU memory. It then opens each tensor via mmap and loads them to GPU.
+  There could be many read contentions.
+- `rank_striped_read_ahead`: It divides the checkpoint files into pieces and
+  reads each piece into the OS page cache while copying tensors to GPU at the
+  same time. This assumes most tensors being copied are from the OS page cache.
+  It runs only when the whole checkpoint fits in the available host memory,
+  minus some headroom. Otherwise it falls back to `native`. Inside a
+  memory-limited cgroup, file-backed page cache charged to it, such as
+  checkpoints that earlier loads left cached, counts as available, as it does
+  for host memory, because the kernel reclaims it before the cgroup runs out
+  of memory.
+  On cgroup v2, page cache that a child of a limited cgroup protects with
+  `memory.min` or `memory.low` does not count under that limit, because
+  reclaim for the limit keeps it or takes it last.
+- `auto` (default): use `rank_striped_read_ahead` when the load supports it,
+  and `native` I/O otherwise.
+
+Apart from built-in HF checkpoint and built-in checkpoint loader, to enable
+non-native I/O policy, the following must all be true:
+- `load_format` is `auto`.
+- All of the model is set to be loaded (no partial model loading).
+- The checkpoint uses SafeTensors files.
+
+### Re-reads in `rank_striped_read_ahead`
+
+The OS can drop read-ahead pages from the page cache before their tensors are
+copied to GPU, for example when a Lustre client cancels its aged DLM locks.
+When the node then takes major page faults while copying tensors to GPU, the
+reader threads read their pieces into the page cache again. Each such re-read
+is a refresh.
+
+- Wait between refreshes: after the first refresh, the next refresh starts at
+  least 10 seconds after the previous one completes. The wait then grows to 20
+  and 40 seconds, up to 60 seconds. A warning is logged once when the wait
+  reaches 60 seconds. The wait limits how often refreshes run, not how many
+  refreshes run.
+- Fault checks during the wait: the reader still checks page faults every 5
+  seconds. A burst of faults queues one refresh, which starts when the wait
+  ends.
+- Memory check: before each refresh, the reader checks again that the
+  available host memory can hold the full checkpoint plus the startup
+  headroom. If the check fails, or the reader cannot read the memory status,
+  the refresh stays queued and the reader checks again at later polls. A
+  warning is logged once each time a refresh starts to wait on memory. This
+  check is conservative and does not reserve memory: memory charged to a
+  cgroup that is not file-backed page cache, such as process memory, can defer
+  a refresh even when only a small part of the checkpoint is missing from the
+  page cache.
+- Tensor copies to GPU continue while a refresh waits.
+
+### Logs
+
+Each rank logs one line per checkpoint read (draft checkpoint loading has
+its own line):
+
+```text
+Checkpoint I/O policy: requested=auto, selected=rank_striped_read_ahead, activated=True, effective=rank_striped_read_ahead, fallback_reason=none.
+```
+
+- `requested`: the configured policy.
+- `selected`: the policy chosen by TRTLLM before loading started. Various checks like
+config incompatibility could lead to `native` fallback.
+- `activated`: whether the background reader threads in `rank_striped_read_ahead`
+started.
+- `effective`: the final policy that read the checkpoint. If there is a runtime issue
+like communication error, it could fall back to `native`.
+- `fallback_reason`: why loading switched to native I/O.
+
+The `/server_info` response also reports these five fields in
+`startup_metrics.model_loader`: `checkpoint_io_policy` for the target
+checkpoint read, and `draft_checkpoint_io_policy` for a separate draft
+checkpoint read. The value is `null` when the built-in HF weight loader did not
+read the checkpoint from storage, for example with preloaded weights, a custom
+weight loader, or a GMS reader.
+
+## Releasing the Page Cache After Loading
+
+Once the weights are loaded, the checkpoint files stay in the host's page cache
+until the kernel needs the memory or the file system drops them. A Lustre client
+drops a file's cached pages once its lock has been idle for
+`ldlm.namespaces.*.lru_max_age`. When that is 10 minutes, the drop of a few
+hundred GB, and the kernel's compaction of the freed memory, can land about 10
+minutes into serving, where host threads that touch pages under migration stall.
+
+`TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE=1` (default: off) moves both into startup.
+Once every rank of the server on a node has finished loading, rank 0 of the node
+advises the kernel to drop (`POSIX_FADV_DONTNEED`) the page cache of the
+top-level files of every directory the load read checkpoint files from: the
+checkpoint (or a multimodal model's LLM checkpoint) and a separate draft model.
+If the files total at least 1 GiB, it then waits, up to 120 s, until page
+migration (`pgmigrate_success` in `/proc/vmstat`) settles. Loads that read no checkpoint
+files, such as GMS read-only instances and ModelExpress P2P receivers, drop
+nothing. The time spent is reported as the
+`checkpoint_page_cache_release_seconds` startup metric.
+
+- A later restart reads the checkpoint from storage again.
+- Other servers on the node that read the same files are not coordinated with.
+- The setting is ignored when MPI is disabled (`TLLM_DISABLE_MPI=1`, as under Ray).
+
+Perf-sanity turns it on for its GB300 servers on nodes whose Lustre client ages
+idle locks out within 10 minutes (`lru_max_age` of at most 600000 ms), as on
+oci-jhb and oci-aga. It sets it through `env_overrides` in the generated server
+config, which every rank applies before loading, and leaves DWDP context
+instances out. A server's YAML `env_vars`, then the job's environment, take
+precedence.
+
+## Startup Telemetry
+
+CI perf-sanity runs that upload telemetry record how each server loaded its
+checkpoint, so startup comparisons can account for the loader that ran.
+
+The primary model's finalized policy is also published as
+`startup_metrics.model_loader.checkpoint_io_policy` in `/server_info`.
+This detached snapshot is captured after weight-session finalization, before a
+separate draft checkpoint can reuse the loader. It preserves activation even
+when a subsequent advisory read failure makes the effective policy native.
+HF-derived formats such as Mistral and MX also report observed native disk
+loads; this does not enable rank-striped read-ahead for those formats.
+GMS writers using the built-in HF disk path capture the native policy after
+target materialization, before draft loading; GMS readers remain unknown.
+Unsupported, preloaded, or unobserved paths report an explicit unknown (`null`),
+not an inferred native policy. The collector prefers this structured primary
+status; only older runtimes without the field use `legacy_logs` fallback.
+Draft statuses do not override the structured primary status.
+
+Use the following fields to qualify a comparison (with `ctx_` or `gen_`
+prefixes for disaggregated server roles):
+
+- `s_checkpoint_io_policy_source`: `server_info`, `legacy_logs`, or `unknown`.
+- `b_checkpoint_io_policy_complete`: every expected server provided one valid
+  structured primary policy. Legacy log attribution is not considered complete.
+- `b_startup_metrics_timing_complete`: every expected server provided finite,
+  nonnegative preparation, population, finalization, and total model-loading
+  times. The existing collection-complete flag only checks successful fetches
+  and server counts; it does not imply these fields were present.
+
+CI records include image provenance so startup comparisons can account for
+runtime-environment differences instead of attributing them to the loader.
+This describes the benchmark environment, not which images customers deploy.
+
+The existing `s_runtime_image`, `s_runtime_image_source`,
+`s_runtime_image_digest`, and `s_runtime_image_identity_strength` fields
+describe the original OCI/base-image reference selected for the test
+container, not the Jenkins dispatcher image. A valid digest-pinned reference
+reports `digest_pinned` for that OCI reference only; a tagged reference reports
+`reference_only` with an unknown digest. Missing provenance remains `unknown`.
+
+Enroot may launch a derived fat `.sqsh` with dependencies and TRT-LLM already
+installed. These fields do not identify or verify that derived artifact or
+the environment after package installation. A tag hash or `.sqsh` cache
+filename is not a content digest. Group comparisons by the recorded base
+reference as well as model/configuration, GPU and parallelism, but do not
+treat matching base references as proof of identical runtime environments.
+Final launch-artifact provenance remains a separate follow-up.
+
+These additions do not change loader policy or add startup collectives. Timing
+remains rank-0-based per server, and failed launches are not comprehensively
+persisted. Native counterfactual eligibility, checkpoint fingerprints,
+slowest-rank timing, and process-launch-to-first-token measurement remain
+separate follow-ups.

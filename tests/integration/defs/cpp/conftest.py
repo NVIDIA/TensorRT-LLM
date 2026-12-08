@@ -1,19 +1,33 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging as _logger
 import os as _os
 import pathlib as _pl
 import shutil
 import sys as _sys
 
+# Declared above the cpp_common import: this covers every file in this
+# directory, but only for imports that run after it, and cpp_common reaches
+# build_wheel while this conftest is still executing.
+__extra_import_path__ = ["~/scripts"]
+
 import defs.cpp.cpp_common as _cpp
 import pytest
-
-build_script_dir = _pl.Path(
-    __file__).parent.resolve().parent.parent.parent.parent / "scripts"
-assert build_script_dir.is_dir()
-_sys.path.append(str(build_script_dir))
-
 from build_wheel import main as build_trt_llm
-from defs.conftest import llm_models_root
+from defs.cpp.build_targets import selected_build_targets
 
 
 @pytest.fixture(scope="session")
@@ -32,16 +46,6 @@ def build_dir(build_type):
 @pytest.fixture(scope="session")
 def cpp_resources_dir():
     return _pl.Path("cpp") / "tests" / "resources"
-
-
-@pytest.fixture(scope="session")
-def model_cache():
-    return llm_models_root()
-
-
-@pytest.fixture(scope="session")
-def model_cache_arg(model_cache):
-    return ["--model_cache", model_cache] if model_cache else []
 
 
 @pytest.fixture(scope="session")
@@ -82,17 +86,6 @@ def lora_setup(root_dir, cpp_resources_dir, python_exe):
         "--num-loras=128",
     ]
 
-    generate_gpt2_lora_data_args_tp1 = [
-        python_exe,
-        f"{cpp_script_dir}/generate_test_lora_weights.py",
-        f"--out-dir={cpp_data_dir}/lora-test-weights-gpt2-tp1",
-        "--tp-size=1",
-        "--hidden-size=768",
-        "--num-layers=12",
-        "--config-ids-filter=0",
-        "--no-generate-cache-pages",
-    ]
-
     generate_lora_data_args_prefetch_task_3 = [
         python_exe,
         f"{cpp_script_dir}/generate_test_lora_weights.py",
@@ -112,9 +105,6 @@ def lora_setup(root_dir, cpp_resources_dir, python_exe):
     _cpp.run_command(generate_lora_data_args_tp1, cwd=root_dir, timeout=100)
     _cpp.run_command(generate_lora_data_args_tp2, cwd=root_dir, timeout=100)
     _cpp.run_command(generate_multi_lora_tp2_args, cwd=root_dir, timeout=100)
-    _cpp.run_command(generate_gpt2_lora_data_args_tp1,
-                     cwd=root_dir,
-                     timeout=100)
     _cpp.run_command(generate_lora_data_args_prefetch_task_3,
                      cwd=root_dir,
                      timeout=100)
@@ -124,52 +114,156 @@ def lora_setup(root_dir, cpp_resources_dir, python_exe):
 
 
 @pytest.fixture(scope="session")
-def install_additional_requirements(python_exe, root_dir):
-
-    def _install(model_name: str):
-        if model_name == "mamba":
-            _cpp.run_command(
-                [python_exe, "-m", "pip", "install", "transformers>=4.39.0"],
-                cwd=root_dir,
-                env=_os.environ,
-                timeout=300,
-            )
-
-        elif model_name == "recurrentgemma":
-            _cpp.run_command(
-                [
-                    python_exe,
-                    "-m",
-                    "pip",
-                    "install",
-                    "-r",
-                    "examples/models/core/recurrentgemma/requirements.txt",
-                ],
-                cwd=root_dir,
-                env=_os.environ,
-                timeout=300,
-            )
-
-    return _install
-
-
-@pytest.fixture(scope="session")
 def build_google_tests(request, build_type):
 
-    cuda_arch = f"{request.param}-real"
+    if _cpp.prepare_test_bundle(build_type):
+        return
+
+    cuda_arch = f"{request.param}"
 
     _logger.info(f"Using CUDA arch: {cuda_arch}")
+    targets = selected_build_targets(request.session.items, cuda_arch)
 
     build_trt_llm(
         build_type=build_type,
         cuda_architectures=cuda_arch,
         job_count=12,
         use_ccache=True,
-        clean=True,
         generator="Ninja",
         nixl_root="/opt/nvidia/nvda_nixl",
         skip_building_wheel=True,
-        extra_make_targets=["google-tests"],
+        configure_only=True,
+        generate_fmha=True,
+        # The DLFW base image ships no libnvrtc_static.a, so the default
+        # CUDA::nvrtc_static target does not exist. The wheel builds get
+        # NVRTC_DYNAMIC_LINKING=ON implicitly (via ENABLE_BOLT_COMPATIBLE);
+        # this test-time build has no BOLT, so ask for it explicitly.
+        nvrtc_dynamic_linking=True,
+    )
+
+    build_dir = _cpp.find_build_dir(build_type)
+    _cpp.run_command(
+        [
+            "cmake", "--build",
+            str(build_dir), "--config", build_type, "--parallel", "12",
+            "--target", *targets
+        ],
+        cwd=build_dir,
+        env=_os.environ,
+    )
+
+
+# The (CUDA arch, build type) pairs _build_standalone_gtest has configured in this session.
+_configured_standalone_builds: set[tuple[str, str]] = set()
+
+
+def _build_standalone_gtest(cuda_arch: str, build_type: str,
+                            target: str) -> None:
+    """Build only the given gtest target, configuring once per CUDA arch and build type."""
+    _logger.info(f"Using CUDA arch: {cuda_arch}")
+
+    if (cuda_arch, build_type) not in _configured_standalone_builds:
+        build_trt_llm(
+            build_type=build_type,
+            cuda_architectures=cuda_arch,
+            job_count=12,
+            use_ccache=True,
+            generator="Ninja",
+            nixl_root="/opt/nvidia/nvda_nixl",
+            skip_building_wheel=True,
+            configure_only=True,
+            # Same reason as build_google_tests: no libnvrtc_static.a in the DLFW
+            # base image, and this build has no BOLT to turn dynamic linking on.
+            nvrtc_dynamic_linking=True,
+        )
+        _configured_standalone_builds.add((cuda_arch, build_type))
+
+    build_dir = _cpp.find_build_dir(build_type)
+    _cpp.run_command(
+        [
+            "cmake",
+            "--build",
+            str(build_dir),
+            "--config",
+            build_type,
+            "--parallel",
+            "12",
+            "--target",
+            target,
+        ],
+        cwd=build_dir,
+        env=_os.environ,
+        timeout=1800,
+    )
+
+
+@pytest.fixture(scope="session")
+def build_kv_cache_compression_tests(request: pytest.FixtureRequest,
+                                     build_type: str) -> None:
+    """Build only the NVFP4 cold-page kernel gtest and the libraries it links.
+
+    This skips the full-library build that build_google_tests pays for.
+    """
+    if _cpp.prepare_test_bundle(build_type):
+        return
+
+    _build_standalone_gtest(f"{request.param}", build_type,
+                            "nvfp4ColdPageKernelsTest")
+
+
+@pytest.fixture(scope="session")
+def build_haloq_planner_tests(request: pytest.FixtureRequest,
+                              build_type: str) -> None:
+    """Build only the HALO-Q planner gtest, which links just the CUDA runtime."""
+    if _cpp.prepare_test_bundle(build_type):
+        return
+
+    _build_standalone_gtest(f"{request.param}", build_type,
+                            "moeRebalanceHaloQTest")
+
+
+@pytest.fixture(scope="session")
+def build_fmha_head104_tests(request: pytest.FixtureRequest,
+                             build_type: str) -> None:
+    """Build the packed-QKV numerical regression and its native library."""
+    if _cpp.prepare_test_bundle(build_type):
+        return
+
+    cuda_arch = f"{request.param}"
+    _logger.info(f"Using CUDA arch: {cuda_arch}")
+    build_trt_llm(
+        build_type=build_type,
+        cuda_architectures=cuda_arch,
+        job_count=12,
+        use_ccache=True,
+        generator="Ninja",
+        nixl_root="/opt/nvidia/nvda_nixl",
+        skip_building_wheel=True,
+        configure_only=True,
+        # Same reason as build_google_tests: no libnvrtc_static.a in the DLFW
+        # base image, and this build has no BOLT to turn dynamic linking on.
+        nvrtc_dynamic_linking=True,
+        # This target tests the generator's head-104 kernels, so never reuse
+        # sources left by an earlier generation (unchanged files are not
+        # rewritten, so nothing rebuilds needlessly).
+        generate_fmha=True,
+    )
+    build_dir = _cpp.find_build_dir(build_type)
+    _cpp.run_command(
+        [
+            "cmake",
+            "--build",
+            str(build_dir),
+            "--config",
+            build_type,
+            "--parallel",
+            "12",
+            "--target",
+            "fmhaHead104Test",
+        ],
+        cwd=build_dir,
+        env=_os.environ,
+        timeout=2700,
     )
 
 

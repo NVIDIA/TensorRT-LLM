@@ -14,7 +14,49 @@
 # limitations under the License.
 
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple, cast
+
+
+class ConversationActivityStats(NamedTuple):
+    """Bounded-window activity snapshot; identity data stays in the owning manager."""
+
+    unique_10m: int
+    complete_10m: int
+    overflow_entries_10m: int
+    overflow_bytes_10m: int
+    unique_1h: int
+    complete_1h: int
+    overflow_entries_1h: int
+    overflow_bytes_1h: int
+    refresh_after_ms: int = 0
+
+    @classmethod
+    def wire_size(cls) -> int:
+        return len(cls._fields)
+
+    @classmethod
+    def deserialize(cls, values: list[int | float]) -> "ConversationActivityStats":
+        """Restore the activity snapshot from its integer wire fields."""
+        if len(values) != cls.wire_size() or any(
+            value < 0 or value != int(value) for value in values
+        ):
+            raise ValueError("Conversation activity requires nonnegative integer fields")
+        activity = cls(*(int(value) for value in values))
+        if activity.complete_10m not in (0, 1) or activity.complete_1h not in (0, 1):
+            raise ValueError("Conversation activity requires boolean completeness")
+        return activity
+
+    def to_dict(self) -> dict[str, dict[str, int]]:
+        return {
+            window: dict(
+                zip(
+                    ("unique", "complete", "overflowEntries", "overflowIdentityBytes"),
+                    self[offset : offset + 4],
+                )
+            )
+            for window, offset in (("10m", 0), ("1h", 4))
+        }
+
 
 KV_CACHE_ITERATION_STATS_REUSE_KEYS = (
     "iterReusedBlocks",
@@ -59,6 +101,7 @@ KV_CACHE_ITERATION_STATS_COLD_POOL_GROUP_KEYS = (
     "secondaryPeakFreeNumBlocks",
     "secondaryPeakUsedNumBlocks",
     "secondaryPeakEvictableNumBlocks",
+    "secondaryRetainedCopyNumBlocks",
 )
 
 
@@ -77,6 +120,16 @@ class KVCacheV2LifeCycleIterationStats:
     window_size: int | None
     kind: str
     stats: Any
+    # Reuse block counts split by the cache level the reused pages were resident on. Indexed by
+    # CacheLevel, so entry i is the i-th configured tier -- a deployment with a hot and a cold GPU
+    # level gets two distinct entries rather than one merged "gpu" bucket. Empty when the life
+    # cycle recorded no reuse this iteration.
+    full_reused_blocks_by_level: list[int] = field(default_factory=list)
+    partial_reused_blocks_by_level: list[int] = field(default_factory=list)
+    # The share of `stats.iter_full_reused_blocks` a KV connector loaded from an external store
+    # rather than matching on device. Those blocks sit on no cache level, so they are the part of
+    # the full reuse count that `full_reused_blocks_by_level` does not cover.
+    connector_reused_blocks: int = 0
 
 
 @dataclass(slots=True)
@@ -114,6 +167,29 @@ class KVCacheV2IterationStatsReport:
     ] = field(default_factory=dict)
     # Keyed by *cold* pool-group id, which is unrelated to the hot ids used by by_pool_group.
     by_cold_pool_group: dict[int, KVCacheV2PoolGroupIterationStats] = field(default_factory=dict)
+    # Preemption counters for this iteration. resumed_requests counts recoveries
+    # only -- a request's initial admission also drives a SUSPENDED->ACTIVE
+    # transition internally, but it is not a preemption and is excluded.
+    suspended_requests: int = 0
+    resumed_requests: int = 0
+    # Blocks the disk-prefetch mechanism actually migrated from disk to host during this
+    # iteration. Counts prefetch movement only, not reuse hits served from disk.
+    disk_prefetch_blocks: int = 0
+    # Initial current-residency cached-token attribution for requests admitted during this
+    # iteration, indexed by cache level so entry i is the i-th configured tier.
+    cached_tokens_by_level: list[int] = field(default_factory=list)
+    # Readable tier name per cache level, in level order. Lets consumers label the level-indexed
+    # counters above without hard-coding a gpu/host/disk split.
+    cache_level_tiers: list[str] = field(default_factory=list)
+    # Prompt tokens a KV connector loaded from an external store for requests admitted during
+    # this iteration. They sit on no cache level, so cached_tokens_by_level does not count them.
+    # None when no connector can serve tokens.
+    connector_cached_tokens: int | None = None
+    storage_stats: list[dict[str, int | tuple[int, ...]]] = field(default_factory=list)
+    num_conversations: int | None = None
+    # Local reuse forfeited to KV connector block alignment this iteration, as
+    # (tokens the connector served, tokens recomputed). None without alignment.
+    alignment_forfeited_tokens: tuple[int, int] | None = None
 
 
 def serialize_kv_cache_iteration_stats(stats, keys: tuple[str, ...] | None = None) -> dict:
@@ -132,6 +208,7 @@ def serialize_kv_cache_iteration_stats(stats, keys: tuple[str, ...] | None = Non
         "secondaryPeakFreeNumBlocks": stats.secondary_peak_free_num_blocks,
         "secondaryPeakUsedNumBlocks": stats.secondary_peak_used_num_blocks,
         "secondaryPeakEvictableNumBlocks": stats.secondary_peak_evictable_num_blocks,
+        "secondaryRetainedCopyNumBlocks": stats.secondary_retained_copy_num_blocks,
         "iterAllocTotalBlocks": stats.iter_alloc_total_blocks,
         "iterAllocNewBlocks": stats.iter_alloc_new_blocks,
         "iterReusedBlocks": stats.iter_reused_blocks,
@@ -203,6 +280,26 @@ def append_kv_cache_iteration_stats(stats_dict: dict, kv_iter_stats) -> None:
     if by_pool_group is None:
         return
 
+    stats_dict["iterSuspendedRequests"] = kv_iter_stats.suspended_requests
+    stats_dict["iterResumedRequests"] = kv_iter_stats.resumed_requests
+    stats_dict["iterDiskPrefetchBlocks"] = kv_iter_stats.disk_prefetch_blocks
+    stats_dict["iterCachedTokensByLevel"] = list(kv_iter_stats.cached_tokens_by_level)
+    if kv_iter_stats.cache_level_tiers:
+        stats_dict["kvCacheLevelTiers"] = list(kv_iter_stats.cache_level_tiers)
+    if kv_iter_stats.storage_stats:
+        stats_dict["kvCacheStorageStats"] = [
+            {**row, "slotSize": list(cast(tuple[int, ...], row["slotSize"]))}
+            for row in kv_iter_stats.storage_stats
+        ]
+    if kv_iter_stats.num_conversations is not None:
+        stats_dict["kvCacheNumConversations"] = kv_iter_stats.num_conversations
+    if kv_iter_stats.connector_cached_tokens is not None:
+        stats_dict["iterConnectorCachedTokens"] = kv_iter_stats.connector_cached_tokens
+    if kv_iter_stats.alignment_forfeited_tokens is not None:
+        served, recomputed = kv_iter_stats.alignment_forfeited_tokens
+        stats_dict["iterAlignmentForfeitedConnectorTokens"] = served
+        stats_dict["iterAlignmentForfeitedRecomputedTokens"] = recomputed
+
     stats_dict["kvCacheIterationStatsByPoolGroup"] = {
         str(pool_group_id): {
             "poolGroupId": stats.pool_group_id,
@@ -249,5 +346,13 @@ def append_kv_cache_iteration_stats(stats_dict: dict, kv_iter_stats) -> None:
             serialized.update(
                 serialize_kv_cache_iteration_stats(stats.stats, KV_CACHE_ITERATION_STATS_REUSE_KEYS)
             )
+            # Indexed by cache level, so the arrays are as long as the configured tier list.
+            if stats.full_reused_blocks_by_level:
+                serialized["iterFullReusedBlocksByLevel"] = list(stats.full_reused_blocks_by_level)
+            if stats.partial_reused_blocks_by_level:
+                serialized["iterPartialReusedBlocksByLevel"] = list(
+                    stats.partial_reused_blocks_by_level
+                )
+            serialized["iterConnectorReusedBlocks"] = stats.connector_reused_blocks
         stats_by_life_cycle[str(life_cycle_id)] = serialized
     stats_dict["kvCacheIterationStatsByLifecycle"] = stats_by_life_cycle

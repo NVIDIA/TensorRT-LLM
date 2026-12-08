@@ -26,29 +26,45 @@ import pytest
 import torch
 from utils.util import skip_pre_blackwell
 
-from tensorrt_llm._torch.attention_backend.interface import (
-    AttentionForwardArgs,
+from tensorrt_llm._torch.attention.backends.fmha.prims_ts_sparse_mla import (
+    PrimsTSSparseMlaFmha,
+    get_prims_ts_toolchain_unsupported_reason,
+)
+from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen import TrtllmGenFmha
+from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
     MLAParams,
     PositionalEmbeddingParams,
     RopeParams,
 )
-from tensorrt_llm._torch.attention_backend.sparse.deepseek_v4 import (
+from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4 import (
     DeepseekV4AttentionType,
     DeepseekV4CacheManager,
     DeepseekV4TrtllmAttention,
     DeepseekV4TrtllmAttentionMetadata,
 )
-from tensorrt_llm._torch.attention_backend.sparse.deepseek_v4.cache_manager import get_token_bytes
-from tensorrt_llm._torch.attention_backend.sparse.params import SparseBackendForwardArgs
+from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.indexer import DeepseekV4Indexer
+from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import DeepSeekV4Params
+from tensorrt_llm._torch.attention.backends.sparse.params import SparseBackendForwardArgs
+from tensorrt_llm._torch.attention.mla import MLA
 from tensorrt_llm._torch.metadata import KVCacheParams
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+from tensorrt_llm._torch.utils import AuxStreamType
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.bindings import DataType, SamplingConfig
 from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
 from tensorrt_llm.functional import PositionEmbeddingType, RopeEmbeddingUtils
 from tensorrt_llm.llmapi.llm_args import DeepSeekV4SparseAttentionConfig, KvCacheConfig
 from tensorrt_llm.mapping import Mapping
+
+
+@pytest.fixture(autouse=True)
+def _strict_precompile_workers(monkeypatch):
+    """A PrimTS precompile worker failure is an error here, not a logged fallback."""
+    monkeypatch.setenv("TLLM_PRIMTS_WARM_STRICT", "1")
 
 
 @dataclass(kw_only=True, frozen=True)
@@ -104,6 +120,11 @@ class RopeConfig:
 
 # Layers to test: layer 0 → compress_ratio=1, layer 1 → ratio=4, layer 2 → ratio=128
 TEST_LAYERS = [0, 1, 2]
+
+# The widest generation window the parameterized test exercises, i.e. the static
+# ceiling the DSA metadata sizes its expanded buffers from. Matches
+# DeepSeek-V4-Pro-DSpark's max_draft_len=5 -> next_n=6.
+MAX_GENERATION_SEQ_LEN_Q = 6
 
 
 # RoPE helpers
@@ -398,6 +419,33 @@ def calculate_deepseek_v4_ref_ctx_sparse(
     return torch.cat(ref_results, dim=0)
 
 
+def _seq_lens_q_or_uniform(
+    num_query_tokens: int, num_requests: int, seq_lens_q: Optional[List[int]]
+) -> List[int]:
+    """Per-request query-token counts, defaulting to the uniform split.
+
+    The reference implementations below used to derive this as
+    ``num_query_tokens // num_requests``. That is the assumption under test once
+    a scheduler can hand each request its own verify window, so it is a
+    parameter now; passing None keeps the historical behavior for callers whose
+    batches really are uniform.
+    """
+    if seq_lens_q is not None:
+        assert len(seq_lens_q) == num_requests, (
+            f"got {len(seq_lens_q)} query lengths for {num_requests} requests"
+        )
+        assert sum(seq_lens_q) == num_query_tokens, (
+            f"query lengths sum to {sum(seq_lens_q)} but {num_query_tokens} "
+            f"query tokens were supplied"
+        )
+        return [int(v) for v in seq_lens_q]
+    assert num_query_tokens % num_requests == 0, (
+        f"{num_query_tokens} query tokens do not split evenly across "
+        f"{num_requests} requests; pass seq_lens_q explicitly"
+    )
+    return [num_query_tokens // num_requests] * num_requests
+
+
 def _rotate_gen_inputs(
     fused_q: torch.Tensor,
     q_pe: torch.Tensor,
@@ -408,23 +456,27 @@ def _rotate_gen_inputs(
     num_heads: int,
     kv_lora_rank: int,
     qk_rope_head_dim: int,
+    seq_lens_q: Optional[List[int]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     fused_head_dim = kv_lora_rank + qk_rope_head_dim
     num_requests = len(seq_lens_kv)
-    seq_len_q = fused_q.shape[0] // num_requests
+    q_lens = _seq_lens_q_or_uniform(fused_q.shape[0], num_requests, seq_lens_q)
+    q_starts = [0]
+    for q_len in q_lens:
+        q_starts.append(q_starts[-1] + q_len)
 
     fused_q_rot = fused_q.clone()
     new_latent_list = []
 
     for i in range(num_requests):
         past_len = seq_lens_kv[i]
+        seq_len_q = q_lens[i]
+        lo, hi = q_starts[i], q_starts[i + 1]
 
-        fused_q_seq = fused_q_rot[i * seq_len_q : (i + 1) * seq_len_q].unflatten(
-            -1, [num_heads, fused_head_dim]
-        )
-        q_pe_seq = q_pe[i * seq_len_q : (i + 1) * seq_len_q]
-        compressed_kv_seq = compressed_kv[i * seq_len_q : (i + 1) * seq_len_q]
-        k_pe_seq = k_pe[i * seq_len_q : (i + 1) * seq_len_q].unsqueeze(-2)
+        fused_q_seq = fused_q_rot[lo:hi].unflatten(-1, [num_heads, fused_head_dim])
+        q_pe_seq = q_pe[lo:hi]
+        compressed_kv_seq = compressed_kv[lo:hi]
+        k_pe_seq = k_pe[lo:hi].unsqueeze(-2)
 
         cos, sin = rope_cos_sin[past_len : past_len + seq_len_q].chunk(2, dim=-2)
 
@@ -464,27 +516,34 @@ def calculate_deepseek_v4_ref_gen_sparse(
     q_scaling: float,
     compress_ratio: int,
     attn_sink: Optional[torch.Tensor] = None,
+    seq_lens_q: Optional[List[int]] = None,
+    return_lse: bool = False,
 ):
-    """Reference attention for DeepSeek-V4 generation phase."""
+    """Reference attention for DeepSeek-V4 generation phase.
+
+    With return_lse, also returns the per-token, per-head log-sum-exp of the logits and the sink.
+    """
     fused_head_dim = kv_lora_rank + qk_rope_head_dim
     bmm1_scale = 1 / (math.sqrt(qk_nope_head_dim + qk_rope_head_dim) * q_scaling)
     num_requests = len(seq_lens_kv)
-    seq_len_q = fused_q_rot.shape[0] // num_requests
+    q_lens = _seq_lens_q_or_uniform(fused_q_rot.shape[0], num_requests, seq_lens_q)
+    q_starts = [0]
+    for q_len in q_lens:
+        q_starts.append(q_starts[-1] + q_len)
 
     ref_results = []
+    lse_results = []
     latent_cache_list = []
     total_past_tokens = 0
     for i in range(num_requests):
         past_len = seq_lens_kv[i]
+        seq_len_q = q_lens[i]
+        lo, hi = q_starts[i], q_starts[i + 1]
 
-        fused_q_seq = fused_q_rot[i * seq_len_q : (i + 1) * seq_len_q].unflatten(
-            -1, [num_heads, fused_head_dim]
-        )
+        fused_q_seq = fused_q_rot[lo:hi].unflatten(-1, [num_heads, fused_head_dim])
 
         # New token's latent cache
-        new_token_latent = new_latent_cache[i * seq_len_q : (i + 1) * seq_len_q].unsqueeze(
-            -2
-        )  # [seq_len_q, 1, head_dim]
+        new_token_latent = new_latent_cache[lo:hi].unsqueeze(-2)  # [seq_len_q, 1, head_dim]
 
         # Past latent cache
         past_latent = latent_cache_ref[total_past_tokens : total_past_tokens + past_len].unsqueeze(
@@ -509,7 +568,7 @@ def calculate_deepseek_v4_ref_gen_sparse(
             # Compressed KV
             if compress_ratio > 1 and compressed_ref_data is not None:
                 if compress_ratio == 4 and compressed_topk_indices is not None:
-                    row = i * seq_len_q + qi
+                    row = lo + qi
                     indices_row = compressed_topk_indices[row]
                     valid = indices_row[indices_row >= 0]
                     comp_kv = compressed_ref_data[i][valid.long()]
@@ -535,6 +594,11 @@ def calculate_deepseek_v4_ref_gen_sparse(
             v_sel = all_kv[:, :v_head_dim].unsqueeze(0).expand(num_heads, -1, -1)
 
             attn_w = torch.matmul(q_tok.unsqueeze(1), k_sel.transpose(1, 2)) * bmm1_scale
+            if return_lse:
+                logits = (q_tok.float() @ all_kv.float().transpose(0, 1)) * bmm1_scale
+                if attn_sink is not None:
+                    logits = torch.cat([logits, attn_sink.float().view(-1, 1)], dim=-1)
+                lse_results.append(torch.logsumexp(logits, dim=-1))
             attn_w = _softmax_with_sink(attn_w, attn_sink, fused_q_rot.dtype)
             out = torch.matmul(attn_w, v_sel).squeeze(1)
             ref_results.append(out.reshape(1, num_heads * v_head_dim))
@@ -543,14 +607,26 @@ def calculate_deepseek_v4_ref_gen_sparse(
 
     ref_result = torch.cat(ref_results, dim=0)
     new_latent_cache_out = torch.cat(latent_cache_list).squeeze(-2)
+    if return_lse:
+        return ref_result, new_latent_cache_out, torch.stack(lse_results)
     return ref_result, new_latent_cache_out
 
 
-def _allocate_kv_cache_for_generation(cache_manager, requests: List[LlmRequest]):
-    for req in requests:
-        assert cache_manager.try_allocate_generation(req), (
-            f"Failed to allocate generation KV cache for request {req.py_request_id}"
-        )
+def _allocate_kv_cache_for_generation(
+    cache_manager, requests: List[LlmRequest], num_new_tokens: int = 1
+):
+    """Extend each request's KV allocation by ``num_new_tokens``.
+
+    One call covers one token. A speculative step appends `1 + draft_len` of
+    them, and the shortfall only bites once a request crosses a page boundary --
+    at which point the block table has no entry for the new block and the read
+    is an illegal access rather than a clean failure.
+    """
+    for _ in range(num_new_tokens):
+        for req in requests:
+            assert cache_manager.try_allocate_generation(req), (
+                f"Failed to allocate generation KV cache for request {req.py_request_id}"
+            )
 
 
 def _create_rope_config(scenario: Scenario) -> RopeConfig:
@@ -605,6 +681,294 @@ def _create_pos_embd_params(scenario: Scenario) -> PositionalEmbeddingParams:
 
 
 @skip_pre_blackwell
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_deepseek_v4_indexer_decode_start_event(monkeypatch, phase: str):
+    """Forward the real CUDA event to decode selection without delaying logits or prefill."""
+    scenario = Scenario(hidden_size=128, q_lora_rank=32, max_position_embeddings=4096)
+    context_lengths = [2048]
+    cache_manager, sparse_config = _create_cache_manager(scenario, context_lengths, 4096)
+
+    class DecodeStartEvent(torch.cuda.Event):
+        def __init__(self):
+            super().__init__()
+            self.was_waited = False
+
+        def wait(self, stream=None):
+            self.was_waited = True
+            return super().wait(stream)
+
+    try:
+        request = LlmRequest(
+            request_id=0,
+            max_new_tokens=2,
+            input_tokens=list(range(context_lengths[0])),
+            sampling_config=SamplingConfig(),
+            is_streaming=False,
+        )
+        scheduled_batch = ScheduledRequests()
+        scheduled_batch.append_context_request(request)
+        cache_manager.prepare_context(request)
+        cache_manager.resize_context(request, request.context_chunk_size)
+        indexer = DeepseekV4Indexer(
+            quant_config=None,
+            pos_embd_params=_create_pos_embd_params(scenario),
+            mla_params=MLAParams(
+                q_lora_rank=scenario.q_lora_rank,
+                qk_rope_head_dim=scenario.qk_rope_head_dim,
+                hidden_size=scenario.hidden_size,
+            ),
+            skip_create_weights_in_init=False,
+            sparse_params=DeepSeekV4Params(
+                index_n_heads=64,
+                index_head_dim=128,
+                index_topk=scenario.index_topk,
+                indexer_k_dtype=sparse_config.indexer_k_dtype,
+                compress_ratios=scenario.compress_ratios,
+                skip_indexer_for_short_seqs=False,
+                use_cute_dsl_paged_mqa_logits=False,
+            ),
+            dtype=scenario.dtype,
+            compress_ratio=4,
+            layer_idx=1,
+        ).cuda()
+        with torch.no_grad():
+            for parameter in indexer.parameters():
+                parameter.zero_()
+
+        metadata = DeepseekV4TrtllmAttentionMetadata(
+            seq_lens=torch.tensor(context_lengths, dtype=torch.int32),
+            request_ids=[0],
+            max_num_requests=1,
+            num_contexts=1,
+            prompt_lens=context_lengths,
+            max_num_tokens=context_lengths[0],
+            kv_cache_manager=cache_manager,
+            kv_cache_params=KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[0]),
+            mapping=Mapping(world_size=1, rank=0, tp_size=1),
+            sparse_attention_config=sparse_config,
+        )
+        metadata.prepare()
+        qr = torch.zeros(
+            (context_lengths[0], scenario.q_lora_rank), dtype=scenario.dtype, device="cuda"
+        )
+        hidden_states = torch.zeros(
+            (context_lengths[0], scenario.hidden_size), dtype=scenario.dtype, device="cuda"
+        )
+        position_ids = torch.arange(context_lengths[0], dtype=torch.int32, device="cuda")
+        with torch.no_grad():
+            indexer(qr, hidden_states, metadata, position_ids)
+
+        if phase == "decode":
+            request.context_current_position = context_lengths[0]
+            request.add_new_token(context_lengths[0], 0)
+            cache_manager.update_context_resources(scheduled_batch)
+            _allocate_kv_cache_for_generation(cache_manager, [request], num_new_tokens=1)
+            metadata = DeepseekV4TrtllmAttentionMetadata(
+                seq_lens=torch.tensor([1], dtype=torch.int32),
+                request_ids=[0],
+                max_num_requests=1,
+                num_contexts=0,
+                prompt_lens=context_lengths,
+                max_num_tokens=1,
+                kv_cache_manager=cache_manager,
+                kv_cache_params=KVCacheParams(
+                    use_cache=True, num_cached_tokens_per_seq=context_lengths
+                ),
+                mapping=Mapping(world_size=1, rank=0, tp_size=1),
+                sparse_attention_config=sparse_config,
+            )
+            metadata.prepare()
+            qr = qr[:1]
+            hidden_states = hidden_states[:1]
+            position_ids = torch.tensor(context_lengths, dtype=torch.int32, device="cuda")
+
+        event = DecodeStartEvent()
+        event.record()
+        selection_phases = set()
+        original_topk = indexer.top_k.forward
+        original_decode_logits = indexer._call_paged_mqa_logits
+
+        def observed_decode_logits(*args, **kwargs):
+            assert not event.was_waited, "Q completion must not delay indexer logits"
+            return original_decode_logits(*args, **kwargs)
+
+        def observed_topk(*args, **kwargs):
+            is_prefill = kwargs["is_prefill"]
+            assert event.was_waited == (not is_prefill)
+            selection_phases.add(is_prefill)
+            return original_topk(*args, **kwargs)
+
+        monkeypatch.setattr(indexer, "_call_paged_mqa_logits", observed_decode_logits)
+        monkeypatch.setattr(indexer.top_k, "forward", observed_topk)
+        with torch.no_grad():
+            result = indexer(
+                qr, hidden_states, metadata, position_ids, decode_topk_start_event=event
+            )
+        torch.cuda.synchronize()
+
+        assert selection_phases == {phase == "prefill"}
+        assert event.was_waited == (phase == "decode")
+        assert result.shape == (hidden_states.shape[0], scenario.index_topk)
+        assert (result >= 0).any()
+    finally:
+        cache_manager.shutdown()
+
+
+@skip_pre_blackwell
+def test_deepseek_v4_module_decode_start_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Enqueue Q and its completion record before dispatching the overlapping indexer."""
+    monkeypatch.setenv("TRTLLM_MLA_EXTRA_OVERLAP", "1")
+    monkeypatch.setenv("TRTLLM_MLA_Q_B_PROJ_USE_CUTE_DSL", "0")
+    scenario = Scenario(
+        hidden_size=128,
+        num_heads=16,
+        q_lora_rank=64,
+        qk_nope_head_dim=448,
+        max_position_embeddings=4096,
+    )
+    context_lengths = [2048]
+    cache_manager, sparse_config = _create_cache_manager(scenario, context_lengths, 4096)
+    try:
+        mapping = Mapping(world_size=1, rank=0, tp_size=1)
+        mla = MLA(
+            hidden_size=scenario.hidden_size,
+            num_attention_heads=scenario.num_heads,
+            num_key_value_heads=scenario.num_kv_heads,
+            qk_nope_head_dim=scenario.qk_nope_head_dim,
+            qk_rope_head_dim=scenario.qk_rope_head_dim,
+            v_head_dim=scenario.v_head_dim,
+            q_lora_rank=scenario.q_lora_rank,
+            kv_lora_rank=scenario.kv_lora_rank - scenario.qk_rope_head_dim,
+            predicted_tokens_per_seq=1,
+            max_position_embeddings=scenario.max_position_embeddings,
+            bias=False,
+            aux_stream_dict={
+                role: torch.cuda.Stream()
+                for role in (
+                    AuxStreamType.Attention,
+                    AuxStreamType.MlaCompressor,
+                    AuxStreamType.MlaIndexer,
+                    AuxStreamType.MlaIndexerAux,
+                )
+            },
+            pos_embd_params=_create_pos_embd_params(scenario),
+            layer_idx=1,
+            dtype=scenario.dtype,
+            config=ModelConfig(mapping=mapping, sparse_attention_config=sparse_config),
+            num_groups=1,
+            o_lora_rank=128,
+        ).cuda()
+        with torch.no_grad():
+            for parameter in mla.parameters():
+                parameter.zero_()
+
+        request = LlmRequest(
+            request_id=0,
+            max_new_tokens=2,
+            input_tokens=list(range(context_lengths[0])),
+            sampling_config=SamplingConfig(),
+            is_streaming=False,
+        )
+        scheduled_batch = ScheduledRequests()
+        scheduled_batch.append_context_request(request)
+        cache_manager.prepare_context(request)
+        cache_manager.resize_context(request, request.context_chunk_size)
+        metadata = DeepseekV4TrtllmAttentionMetadata(
+            seq_lens=torch.tensor(context_lengths, dtype=torch.int32),
+            request_ids=[0],
+            max_num_requests=1,
+            num_contexts=1,
+            prompt_lens=context_lengths,
+            max_num_tokens=context_lengths[0],
+            kv_cache_manager=cache_manager,
+            kv_cache_params=KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[0]),
+            mapping=mapping,
+            sparse_attention_config=sparse_config,
+        )
+        metadata.prepare()
+        hidden_states = torch.zeros(
+            (context_lengths[0], scenario.hidden_size), dtype=scenario.dtype, device="cuda"
+        )
+        position_ids = torch.arange(context_lengths[0], dtype=torch.int32, device="cuda")
+        output = torch.empty(
+            (context_lengths[0], scenario.num_heads * scenario.v_head_dim),
+            dtype=scenario.dtype,
+            device="cuda",
+        )
+        with torch.no_grad():
+            mla.forward_impl(position_ids, hidden_states, metadata, [output])
+
+        request.context_current_position = context_lengths[0]
+        request.add_new_token(context_lengths[0], 0)
+        cache_manager.update_context_resources(scheduled_batch)
+        _allocate_kv_cache_for_generation(cache_manager, [request], num_new_tokens=1)
+        metadata = DeepseekV4TrtllmAttentionMetadata(
+            seq_lens=torch.tensor([1], dtype=torch.int32),
+            request_ids=[0],
+            max_num_requests=1,
+            num_contexts=0,
+            prompt_lens=context_lengths,
+            max_num_tokens=1,
+            kv_cache_manager=cache_manager,
+            kv_cache_params=KVCacheParams(
+                use_cache=True, num_cached_tokens_per_seq=context_lengths
+            ),
+            mapping=mapping,
+            sparse_attention_config=sparse_config,
+        )
+        metadata.prepare()
+        hidden_states = hidden_states[:1]
+        position_ids = torch.tensor(context_lengths, dtype=torch.int32, device="cuda")
+        output = output[:1]
+        q_projected = False
+        indexer_entered = False
+
+        class QCompletionEvent(torch.cuda.Event):
+            def __init__(self) -> None:
+                super().__init__()
+                self.was_recorded = False
+
+            def record(self, stream: torch.cuda.Stream | None = None) -> None:
+                assert q_projected, "Q must be enqueued before its completion record"
+                result = super().record(stream)
+                self.was_recorded = True
+                return result
+
+        producer = QCompletionEvent()
+        original_q_projection = mla.q_b_proj.forward
+        original_indexer = mla.indexer.forward
+
+        def observed_q_projection(*args, **kwargs) -> torch.Tensor:
+            nonlocal q_projected
+            result = original_q_projection(*args, **kwargs)
+            q_projected = True
+            return result
+
+        def observed_indexer(*args, **kwargs) -> torch.Tensor:
+            nonlocal indexer_entered
+            assert q_projected, "Q must be enqueued before indexer entry"
+            assert producer.was_recorded, "Q completion must be recorded before indexer entry"
+            assert kwargs.get("decode_topk_start_event") is producer, (
+                "The indexer must receive the same Q completion event"
+            )
+            indexer_entered = True
+            return original_indexer(*args, **kwargs)
+
+        monkeypatch.setattr(mla, "dsv4_compressor_event", producer)
+        monkeypatch.setattr(mla.q_b_proj, "forward", observed_q_projection)
+        monkeypatch.setattr(mla.indexer, "forward", observed_indexer)
+        with torch.no_grad(), with_multi_stream(True):
+            mla.forward_impl(position_ids, hidden_states, metadata, [output])
+        torch.cuda.synchronize()
+
+        assert indexer_entered, "The decode forward must exercise indexer overlap"
+        assert torch.isfinite(output).all()
+    finally:
+        torch.cuda.synchronize()
+        cache_manager.shutdown()
+
+
+@skip_pre_blackwell
 def test_deepseek_v4_sparse_mla_single_token_tp4_local_heads_repro():
     """Reproduce the tp=4 Flash warmup sparse-MLA kernel shape.
 
@@ -619,7 +983,7 @@ def test_deepseek_v4_sparse_mla_single_token_tp4_local_heads_repro():
     torch.manual_seed(42)
 
     context_lengths = [1]
-    local_num_heads = int(os.environ.get("DSV4_REPRO_LOCAL_NUM_HEADS", "16"))
+    local_num_heads = 16
     layer_idx = 0
     ratio = scenario.compress_ratios[layer_idx]
     assert ratio == 1
@@ -670,8 +1034,7 @@ def test_deepseek_v4_sparse_mla_single_token_tp4_local_heads_repro():
     )
     layer.update_quant_config(None)
     attn_sink = torch.randn(local_num_heads, dtype=torch.float32, device=device).mul_(0.5)
-    if not os.environ.get("DSV4_REPRO_NO_SINK"):
-        layer.attn_sink = torch.nn.Parameter(attn_sink, requires_grad=False)
+    layer.attn_sink = torch.nn.Parameter(attn_sink, requires_grad=False)
 
     attn_metadata = DeepseekV4TrtllmAttentionMetadata(
         seq_lens=torch.tensor(context_lengths, dtype=torch.int),
@@ -702,75 +1065,7 @@ def test_deepseek_v4_sparse_mla_single_token_tp4_local_heads_repro():
     fused_q = torch.cat([q_nope, q_pe], dim=-1).view(1, local_num_heads * head_dim)
     latent_cache = torch.cat([compressed_kv, k_pe], dim=-1)
 
-    simple_swa_pool = None
-    if os.environ.get("DSV4_REPRO_SIMPLE_POOL"):
-        simple_swa_pool = torch.empty(
-            (cache_manager.tokens_per_block, head_dim), dtype=dtype, device=device
-        )
-        simple_swa_pool.zero_()
-        simple_swa_pool_ptr = simple_swa_pool.data_ptr()
-        cache_manager.kv_cache_pool_pointers[0, 0] = simple_swa_pool_ptr
-        attn_metadata.host_kv_cache_pool_pointers[0, 0] = simple_swa_pool_ptr
-        attn_metadata.sparse_mla_base_ptrs[1] = simple_swa_pool_ptr
-        attn_metadata.swa_buffer_ptrs[layer_idx] = simple_swa_pool_ptr
-        attn_metadata.block_tables[(1, DeepseekV4AttentionType.SWA)][0].fill_(-1)
-        attn_metadata.block_tables[(1, DeepseekV4AttentionType.SWA)][0, 0] = 0
-        torch.cuda.synchronize()
-
-    if os.environ.get("DSV4_REPRO_PRINT_PARAMS"):
-        sparse_attn_indices, _ = layer.sparse_attn_predict(
-            fused_q,
-            None,
-            attn_metadata,
-            AttentionForwardArgs(
-                attention_input_type=AttentionInputType.context_only,
-                latent_cache=latent_cache,
-                q_pe=q_pe,
-            ),
-        )
-        torch.cuda.synchronize()
-        print("DSV4_REPRO local_num_heads", local_num_heads)
-        print(
-            "DSV4_REPRO token_stride",
-            get_token_bytes(
-                head_dim,
-                sparse_config.index_head_dim,
-                ratio,
-                DeepseekV4AttentionType.SWA,
-                False,
-            ),
-        )
-        print("DSV4_REPRO tokens_per_block", cache_manager.tokens_per_block)
-        print("DSV4_REPRO max_blocks_per_seq", cache_manager.max_blocks_per_seq)
-        print("DSV4_REPRO max_seq_len", cache_manager.max_seq_len)
-        print("DSV4_REPRO metadata_max_seq_len", attn_metadata.max_seq_len)
-        print("DSV4_REPRO kv_lens_runtime", attn_metadata.kv_lens_runtime[:1].cpu().tolist())
-        print("DSV4_REPRO host_total_kv_lens", attn_metadata.host_total_kv_lens.cpu().tolist())
-        print(
-            "DSV4_REPRO prompt_lens_runtime",
-            attn_metadata.prompt_lens_cpu_runtime[:1].cpu().tolist(),
-        )
-        print("DSV4_REPRO swa_pool_base_ptr", attn_metadata.sparse_mla_base_ptrs[1])
-        print("DSV4_REPRO swa_buffer_ptr", attn_metadata.swa_buffer_ptrs[layer_idx])
-        print(
-            "DSV4_REPRO block_table_swa",
-            attn_metadata.block_tables[(1, DeepseekV4AttentionType.SWA)][:1, :4].cpu().tolist(),
-        )
-        print("DSV4_REPRO sparse_attn_indices", sparse_attn_indices.cpu().tolist())
-        print("DSV4_REPRO sparse_attn_indices_dtype", sparse_attn_indices.dtype)
-        print(
-            "DSV4_REPRO sparse_mla_topk_lens",
-            attn_metadata.sparse_mla_topk_lens[ratio][:1].cpu().tolist(),
-        )
-        print(
-            "DSV4_REPRO sparse_mla_topk_lens_dtype", attn_metadata.sparse_mla_topk_lens[ratio].dtype
-        )
-
     softmax_stats_tensor = None
-    if os.environ.get("DSV4_REPRO_SOFTMAX_STATS"):
-        softmax_stats_tensor = torch.empty(
-            (1, local_num_heads, 2), dtype=torch.float32, device=device
-        )
 
     result = layer.forward(
         fused_q.clone(),
@@ -817,10 +1112,111 @@ def test_deepseek_v4_sparse_mla_single_token_tp4_local_heads_repro():
 
 @skip_pre_blackwell
 @pytest.mark.skip_less_device_memory(80000)
-@pytest.mark.parametrize("context_lengths", [[4399], [14, 508, 3947], [2, 1406, 3327]])
-@pytest.mark.parametrize("num_generation_steps", [2])
-def test_deepseek_v4_sparse_mla(context_lengths: List[int], num_generation_steps: int):
-    generation_seq_len_q = 1
+# The query width per generation request. Speculative decoding makes this the
+# batch-wide `1 + draft_len`. Cover every context layout at width one, then the
+# lower and upper speculative widths on the heterogeneous page-boundary layout.
+# Pinning every case at width one left width-dependent strides in the DSA
+# generation path untested: buffers are laid out at the static ceiling while the
+# kernels are launched at the runtime width, and when the two disagree the result
+# is either misattributed rows or a hang, never an error.
+#
+# Coverage limit, stated because it is not obvious and it matters: this test
+# supplies `topk_indices` directly for the compress_ratio=4 layer, so
+# `Indexer.forward` -- the paged-MQA-logits plus top-k path that consumes
+# `kv_lens_expanded` / `block_table_expanded` / the DeepGEMM schedule -- never
+# runs here. Those buffers are exactly where a wrong stride misattributes rows,
+# so widening this parameterization does NOT by itself cover that. Verified
+# empirically: reverting the stride fix leaves all original Cartesian cases
+# green. What this does cover is the RoPE, KV-write, sparse-MLA and compressor
+# paths at widths other than one, which was previously nothing at all.
+@pytest.mark.parametrize(
+    "context_lengths,generation_seq_len_q",
+    [
+        ([4399], 1),
+        ([14, 508, 3947], 1),
+        ([2, 1406, 3327], 1),
+        ([14, 508, 3947], 2),
+        ([14, 508, 3947], 6),
+        ([14, 508, 3947], [1, 2, 4]),
+        ([14, 508, 3947], [2, 2, 2]),
+    ],
+)
+def test_deepseek_v4_sparse_mla(
+    context_lengths: List[int], generation_seq_len_q: int | List[int], monkeypatch
+):
+    expected_rows = (
+        sum(generation_seq_len_q)
+        if isinstance(generation_seq_len_q, list)
+        else len(context_lengths) * generation_seq_len_q
+    )
+    # On qualified SM100 the default generation backend must receive one row
+    # per query token, including draft tokens from ragged requests.
+    check_prims_rows = (
+        expected_rows > len(context_lengths)
+        and get_sm_version() == 100
+        and not os.environ.get("TLLM_FMHA_LIBS")
+        and get_prims_ts_toolchain_unsupported_reason() is None
+    )
+    rows_seen: set[int] = set()
+    if check_prims_rows:
+        original_forward = PrimsTSSparseMlaFmha.forward
+
+        def record_rows(self, q, k, v, metadata, forward_args):
+            rows_seen.add(q.shape[0])
+            return original_forward(self, q, k, v, metadata, forward_args)
+
+        monkeypatch.setattr(PrimsTSSparseMlaFmha, "forward", record_rows)
+
+    _run_deepseek_v4_sparse_mla(context_lengths, generation_seq_len_q)
+
+    if check_prims_rows:
+        assert rows_seen == {expected_rows}, "PrimTS must serve all generation query rows"
+
+
+@skip_pre_blackwell
+@pytest.mark.skip_less_device_memory(80000)
+# Large sinks hold up to most of the softmax mass; the small ones of the cases above stay below
+# the tolerance even when dropped.
+@pytest.mark.parametrize(
+    "sinks,exports_softmax_stats",
+    [("large", False), ("large", True), ("none", False), ("none", True)],
+)
+def test_deepseek_v4_sparse_mla_split_kv_reduction(
+    monkeypatch, sinks: str, exports_softmax_stats: bool
+):
+    """The TRTLLM-Gen split-KV reduction adds the sink term and exports the softmax stats.
+
+    PrimTS serves SM100 generation by default; it is turned off to keep these cases on TRTLLM-Gen.
+    """
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "-prims_ts_sparse_mla")
+    generation_fmhas: list[type] = []
+    for fmha_cls in (PrimsTSSparseMlaFmha, TrtllmGenFmha):
+
+        def spy_forward(self, q, k, v, metadata, forward_args, _forward=fmha_cls.forward):
+            if forward_args.attention_input_type == AttentionInputType.generation_only:
+                generation_fmhas.append(type(self))
+            return _forward(self, q, k, v, metadata, forward_args)
+
+        monkeypatch.setattr(fmha_cls, "forward", spy_forward)
+    _run_deepseek_v4_sparse_mla([14, 508, 3947], 2, sinks, exports_softmax_stats)
+    assert generation_fmhas and set(generation_fmhas) == {TrtllmGenFmha}, generation_fmhas
+
+
+def _run_deepseek_v4_sparse_mla(
+    context_lengths: List[int],
+    generation_seq_len_q: int | List[int],
+    sinks: str = "small",
+    exports_softmax_stats: bool = False,
+):
+    num_generation_steps = 2
+    is_ragged = isinstance(generation_seq_len_q, list)
+    generation_lens = (
+        generation_seq_len_q
+        if isinstance(generation_seq_len_q, list)
+        else [generation_seq_len_q] * len(context_lengths)
+    )
+    assert len(generation_lens) == len(context_lengths)
+    max_generation_width = max(generation_lens)
     scenario = Scenario()
     device = torch.device("cuda")
     dtype = scenario.dtype
@@ -838,7 +1234,7 @@ def test_deepseek_v4_sparse_mla(context_lengths: List[int], num_generation_steps
     num_heads = 64 if not rope_append else scenario.num_heads
     batch_size = len(context_lengths)
     max_context_len = max(context_lengths)
-    max_seq_len = max_context_len + (num_generation_steps + 1) * generation_seq_len_q
+    max_seq_len = max_context_len + (num_generation_steps + 1) * max_generation_width
     total_ctx_tokens = sum(context_lengths)
 
     torch.manual_seed(42)
@@ -910,9 +1306,15 @@ def test_deepseek_v4_sparse_mla(context_lengths: List[int], num_generation_steps
         layers[layer_idx] = layer
 
     # Install a per-layer attention sink
-    attn_sinks: Dict[int, torch.Tensor] = {}
+    attn_sinks: Dict[int, Optional[torch.Tensor]] = {}
     for layer_idx in TEST_LAYERS:
-        sink = torch.randn(num_heads, dtype=torch.float32, device=device).mul_(0.5)
+        if sinks == "none":
+            attn_sinks[layer_idx] = None
+            continue
+        if sinks == "large":
+            sink = torch.empty(num_heads, dtype=torch.float32, device=device).uniform_(3.0, 9.0)
+        else:
+            sink = torch.randn(num_heads, dtype=torch.float32, device=device).mul_(0.5)
         layers[layer_idx].attn_sink = torch.nn.Parameter(sink, requires_grad=False)
         attn_sinks[layer_idx] = sink
 
@@ -957,11 +1359,11 @@ def test_deepseek_v4_sparse_mla(context_lengths: List[int], num_generation_steps
             torch.cat(
                 [
                     torch.empty(
-                        [generation_seq_len_q, kv_lora_rank],
+                        [query_len, kv_lora_rank],
                         dtype=dtype,
                         device=device,
                     ).uniform_(-1, 1)
-                    for _ in context_lengths
+                    for query_len in generation_lens
                 ]
             )
             for _ in range(num_generation_steps)
@@ -970,11 +1372,11 @@ def test_deepseek_v4_sparse_mla(context_lengths: List[int], num_generation_steps
             torch.cat(
                 [
                     torch.empty(
-                        [generation_seq_len_q, qk_rope_head_dim],
+                        [query_len, qk_rope_head_dim],
                         dtype=dtype,
                         device=device,
                     ).uniform_(-1, 1)
-                    for _ in context_lengths
+                    for query_len in generation_lens
                 ]
             )
             for _ in range(num_generation_steps)
@@ -983,11 +1385,11 @@ def test_deepseek_v4_sparse_mla(context_lengths: List[int], num_generation_steps
             torch.cat(
                 [
                     torch.empty(
-                        [generation_seq_len_q, num_heads, kv_lora_rank],
+                        [query_len, num_heads, kv_lora_rank],
                         dtype=dtype,
                         device=device,
                     ).uniform_(-1, 1)
-                    for _ in context_lengths
+                    for query_len in generation_lens
                 ]
             )
             for _ in range(num_generation_steps)
@@ -996,11 +1398,11 @@ def test_deepseek_v4_sparse_mla(context_lengths: List[int], num_generation_steps
             torch.cat(
                 [
                     torch.empty(
-                        [generation_seq_len_q, num_heads, qk_rope_head_dim],
+                        [query_len, num_heads, qk_rope_head_dim],
                         dtype=dtype,
                         device=device,
                     ).uniform_(-1, 1)
-                    for _ in context_lengths
+                    for query_len in generation_lens
                 ]
             )
             for _ in range(num_generation_steps)
@@ -1144,10 +1546,14 @@ def test_deepseek_v4_sparse_mla(context_lengths: List[int], num_generation_steps
     # 8. Generation steps
     for step in range(num_generation_steps):
         print(f"\n=== Generation step {step + 1} ===")
-        _allocate_kv_cache_for_generation(cache_manager, requests)
+        for request, query_len in zip(requests, generation_lens):
+            _allocate_kv_cache_for_generation(cache_manager, [request], num_new_tokens=query_len)
 
-        cached_lens = [ctx_len + step * generation_seq_len_q for ctx_len in context_lengths]
-        kv_lens = [cl + generation_seq_len_q for cl in cached_lens]
+        cached_lens = [
+            ctx_len + step * query_len
+            for ctx_len, query_len in zip(context_lengths, generation_lens)
+        ]
+        kv_lens = [cl + query_len for cl, query_len in zip(cached_lens, generation_lens)]
 
         # Grow compressed ref data: as KV length increases, new compressed
         # tokens appear. Simulate this by appending random data.
@@ -1164,25 +1570,67 @@ def test_deepseek_v4_sparse_mla(context_lengths: List[int], num_generation_steps
                     compress_ref_data[layer_idx],
                 )
 
-        gen_seq_lens = torch.tensor([generation_seq_len_q] * batch_size, dtype=torch.int)
-        total_gen_tokens = batch_size * generation_seq_len_q
-        gen_metadata = DeepseekV4TrtllmAttentionMetadata(
-            seq_lens=gen_seq_lens,
-            request_ids=request_ids,
-            max_num_requests=batch_size,
-            num_contexts=0,
-            prompt_lens=context_lengths,
-            max_num_tokens=total_gen_tokens,
-            kv_cache_manager=cache_manager,
-            kv_cache_params=KVCacheParams(
-                use_cache=True,
-                num_cached_tokens_per_seq=cached_lens,
-            ),
-            mapping=mapping,
-            enable_flash_mla=torch.cuda.get_device_capability() == (9, 0),
-            sparse_attention_config=sparse_config,
+        gen_seq_lens = torch.tensor(generation_lens, dtype=torch.int)
+        total_gen_tokens = sum(generation_lens)
+
+        def create_gen_metadata(ragged: bool) -> DeepseekV4TrtllmAttentionMetadata:
+            metadata = DeepseekV4TrtllmAttentionMetadata(
+                seq_lens=gen_seq_lens,
+                request_ids=request_ids,
+                max_num_requests=batch_size,
+                num_contexts=0,
+                prompt_lens=context_lengths,
+                max_num_tokens=batch_size * MAX_GENERATION_SEQ_LEN_Q,
+                kv_cache_manager=cache_manager,
+                kv_cache_params=KVCacheParams(
+                    use_cache=True,
+                    num_cached_tokens_per_seq=cached_lens,
+                ),
+                mapping=mapping,
+                enable_flash_mla=torch.cuda.get_device_capability() == (9, 0),
+                sparse_attention_config=sparse_config,
+                enable_ragged_verification=ragged,
+            )
+            # Keep the persistent allocation ceiling independent of this
+            # step's query lengths, as in update_spec_dec_param.
+            metadata.max_draft_tokens = MAX_GENERATION_SEQ_LEN_Q - 1
+            metadata.runtime_tokens_per_gen_step = max_generation_width
+            metadata.ragged_verify_lens = generation_lens.copy() if ragged else None
+            metadata._create_kv_lens_2d_buffer()
+            metadata.create_expanded_buffers()
+            for ratio, position_ids in metadata.compressed_position_ids_cuda.items():
+                required_capacity = batch_size * math.ceil(MAX_GENERATION_SEQ_LEN_Q / ratio)
+                assert position_ids.numel() >= required_capacity
+            metadata.prepare()
+            return metadata
+
+        gen_metadata = create_gen_metadata(is_ragged)
+        if is_ragged:
+            expected_rows = torch.tensor(
+                [
+                    cl + j + 1
+                    for cl, length in zip(cached_lens, generation_lens)
+                    for j in range(length)
+                ],
+                dtype=torch.int32,
+                device=device,
+            )
+            torch.testing.assert_close(
+                gen_metadata.ragged_row_kv_lens(total_gen_tokens), expected_rows
+            )
+            torch.testing.assert_close(
+                gen_metadata.token_major_gen_view().sequence_length, expected_rows
+            )
+            gen_metadata.on_update_kv_lens()
+            torch.testing.assert_close(
+                gen_metadata.ragged_row_kv_lens(total_gen_tokens), expected_rows
+            )
+            torch.testing.assert_close(
+                gen_metadata.token_major_gen_view().sequence_length, expected_rows
+            )
+        uniform_metadata = (
+            create_gen_metadata(False) if is_ragged and len(set(generation_lens)) == 1 else None
         )
-        gen_metadata.prepare()
 
         for layer_idx in TEST_LAYERS:
             ratio = scenario.compress_ratios[layer_idx]
@@ -1195,10 +1643,21 @@ def test_deepseek_v4_sparse_mla(context_lengths: List[int], num_generation_steps
             k_pe = inp["gen_k_pe_list"][step]
             latent_cache = torch.cat([compressed_kv, k_pe], dim=-1)
 
+            uniform_q = uniform_q_pe = uniform_latent = None
+            if uniform_metadata is not None:
+                uniform_q = fused_q.clone()
+                uniform_q_pe = q_pe.clone()
+                uniform_latent = latent_cache.clone()
+
             # Prepare generation-specific tensors
-            num_seqs = gen_metadata.kv_lens_cuda_runtime.size(0)
-            cu_q_seqlens = torch.empty(num_seqs + 1, dtype=torch.int32, device=device)
-            cu_kv_seqlens = torch.empty(num_seqs + 1, dtype=torch.int32, device=device)
+            # New ragged cases use the metadata prefix hook consumed by the
+            # module; retain the existing in-kernel preparation cases too.
+            if is_ragged:
+                cu_q_seqlens, cu_kv_seqlens = gen_metadata.mla_prepare_scheduler_buffers(num_heads)
+            else:
+                num_seqs = gen_metadata.kv_lens_cuda_runtime.size(0)
+                cu_q_seqlens = torch.empty(num_seqs + 1, dtype=torch.int32, device=device)
+                cu_kv_seqlens = torch.empty(num_seqs + 1, dtype=torch.int32, device=device)
             fmha_scheduler_counter = torch.empty(1, dtype=torch.uint32, device=device)
 
             layers[layer_idx].mla_rope_generation(
@@ -1212,18 +1671,32 @@ def test_deepseek_v4_sparse_mla(context_lengths: List[int], num_generation_steps
                 None,  # mla_bmm1_scale
                 None,  # mla_bmm2_scale
                 None,  # quant_q_buffer
+                precomputed_cu_seqlens=is_ragged,
             )
 
-            # Build topk_indices for ratio=4
+            # Build topk_indices for ratio=4. One row per *query token*, not
+            # per request: query token j of a request cached at L sits at
+            # position L + j and so sees a different number of compressed
+            # tokens. Collapsing that to one row per request is the same
+            # uniform-window assumption this test is parameterized to break.
             topk_indices = None
             if ratio == 4:
                 topk_indices = _build_compressed_topk_indices(
-                    [kv - 1 for kv in kv_lens],
+                    [
+                        cached_len + j
+                        for cached_len, query_len in zip(cached_lens, generation_lens)
+                        for j in range(query_len)
+                    ],
                     ratio,
                     scenario.index_topk,
                     device,
                 )
 
+            softmax_stats = (
+                torch.empty(total_gen_tokens, num_heads, 2, dtype=torch.float32, device=device)
+                if exports_softmax_stats
+                else None
+            )
             result = layers[layer_idx].forward(
                 fused_q,
                 None,
@@ -1236,7 +1709,39 @@ def test_deepseek_v4_sparse_mla(context_lengths: List[int], num_generation_steps
                 cu_kv_seqlens=cu_kv_seqlens,
                 fmha_scheduler_counter=fmha_scheduler_counter,
                 sparse_backend_args=SparseBackendForwardArgs(topk_indices=topk_indices),
+                softmax_stats_tensor=softmax_stats,
             )
+
+            if uniform_metadata is not None:
+                uniform_cu_q = torch.empty(batch_size + 1, dtype=torch.int32, device=device)
+                uniform_cu_kv = torch.empty_like(uniform_cu_q)
+                uniform_counter = torch.empty_like(fmha_scheduler_counter)
+                layers[layer_idx].mla_rope_generation(
+                    uniform_q,
+                    uniform_q_pe,
+                    uniform_latent,
+                    uniform_metadata,
+                    uniform_cu_q,
+                    uniform_cu_kv,
+                    uniform_counter,
+                    None,
+                    None,
+                    None,
+                )
+                uniform_result = layers[layer_idx].forward(
+                    uniform_q,
+                    None,
+                    None,
+                    uniform_metadata,
+                    attention_input_type=AttentionInputType.generation_only,
+                    latent_cache=uniform_latent,
+                    q_pe=uniform_q_pe,
+                    cu_q_seqlens=uniform_cu_q,
+                    cu_kv_seqlens=uniform_cu_kv,
+                    fmha_scheduler_counter=uniform_counter,
+                    sparse_backend_args=SparseBackendForwardArgs(topk_indices=topk_indices),
+                )
+                torch.testing.assert_close(result, uniform_result, atol=0.2, rtol=0.02)
 
             # Reference: apply RoPE separately, then compute attention
             fused_q_rot, new_latent = _rotate_gen_inputs(
@@ -1249,8 +1754,9 @@ def test_deepseek_v4_sparse_mla(context_lengths: List[int], num_generation_steps
                 num_heads,
                 kv_lora_rank,
                 qk_rope_head_dim,
+                seq_lens_q=generation_lens,
             )
-            ref_result, new_latent_cache = calculate_deepseek_v4_ref_gen_sparse(
+            ref_result, new_latent_cache, ref_lse = calculate_deepseek_v4_ref_gen_sparse(
                 fused_q_rot,
                 new_latent,
                 latent_cache_ref_all[layer_idx],
@@ -1266,6 +1772,8 @@ def test_deepseek_v4_sparse_mla(context_lengths: List[int], num_generation_steps
                 q_scaling,
                 ratio,
                 attn_sink=attn_sinks[layer_idx],
+                seq_lens_q=generation_lens,
+                return_lse=True,
             )
             latent_cache_ref_all[layer_idx] = new_latent_cache
 
@@ -1285,6 +1793,15 @@ def test_deepseek_v4_sparse_mla(context_lengths: List[int], num_generation_steps
                 f"Gen step {step + 1} mismatch at layer {layer_idx} "
                 f"(ratio={ratio}): max diff={diff.max().item():.6f}"
             )
+            if sinks != "small":
+                rel_l2 = (
+                    (result.float() - ref_result.float()).norm() / ref_result.float().norm()
+                ).item()
+                assert rel_l2 <= 0.02, f"layer {layer_idx}: relative L2 error {rel_l2:.4f}"
+            if exports_softmax_stats:
+                # The stats hold the max logit and the sum of exp(logit - max), sink included.
+                lse = softmax_stats[..., 0] + softmax_stats[..., 1].log()
+                torch.testing.assert_close(lse, ref_lse, atol=1e-2, rtol=0)
             print("  PASSED")
 
     cache_manager.shutdown()
@@ -1671,4 +2188,4 @@ def test_deepseek_v4_sparse_mla_mixed_batch(context_lengths: List[int]):
 
 
 if __name__ == "__main__":
-    test_deepseek_v4_sparse_mla(context_lengths=[4399], num_generation_steps=2)
+    _run_deepseek_v4_sparse_mla(context_lengths=[4399], generation_seq_len_q=1)

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2019-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -24,6 +24,7 @@
 #include "tensorrt_llm/kernels/decoderMaskedMultiheadAttentionUtils.h"
 #include "tensorrt_llm/kernels/gptKernels.h"
 #include "tensorrt_llm/kernels/mlaKernels.h"
+#include "tensorrt_llm/kernels/quantization.cuh"
 #include <algorithm>
 #include <cstdint>
 #include <cub/cub.cuh>
@@ -37,6 +38,229 @@ TRTLLM_NAMESPACE_BEGIN
 
 namespace kernels
 {
+
+__device__ __forceinline__ void decodeMlaE2m1x8(uint32_t packed, float (&output)[8])
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    uint32_t fp16[4];
+    asm volatile(
+        "{\n"
+        ".reg .b8 byte0, byte1, byte2, byte3;\n"
+        "mov.b32 {byte0, byte1, byte2, byte3}, %4;\n"
+        "cvt.rn.f16x2.e2m1x2 %0, byte0;\n"
+        "cvt.rn.f16x2.e2m1x2 %1, byte1;\n"
+        "cvt.rn.f16x2.e2m1x2 %2, byte2;\n"
+        "cvt.rn.f16x2.e2m1x2 %3, byte3;\n"
+        "}\n"
+        : "=r"(fp16[0]), "=r"(fp16[1]), "=r"(fp16[2]), "=r"(fp16[3])
+        : "r"(packed));
+    float2 const pair0 = __half22float2(reinterpret_cast<__half2 const&>(fp16[0]));
+    float2 const pair1 = __half22float2(reinterpret_cast<__half2 const&>(fp16[1]));
+    float2 const pair2 = __half22float2(reinterpret_cast<__half2 const&>(fp16[2]));
+    float2 const pair3 = __half22float2(reinterpret_cast<__half2 const&>(fp16[3]));
+    output[0] = pair0.x;
+    output[1] = pair0.y;
+    output[2] = pair1.x;
+    output[3] = pair1.y;
+    output[4] = pair2.x;
+    output[5] = pair2.y;
+    output[6] = pair3.x;
+    output[7] = pair3.y;
+#else
+    constexpr float kMagnitude[8] = {0.F, 0.5F, 1.F, 1.5F, 2.F, 3.F, 4.F, 6.F};
+#pragma unroll
+    for (int32_t index = 0; index < 8; ++index)
+    {
+        uint8_t const value = static_cast<uint8_t>(packed >> (index * 4));
+        float const magnitude = kMagnitude[value & 0x7U];
+        output[index] = (value & 0x8U) == 0 ? magnitude : -magnitude;
+    }
+#endif
+}
+
+template <typename T>
+inline __device__ void quantizeAndWriteMlaFp4Residual(PackedVec<T> const& values, float secondLevelScale,
+    uint32_t* mainOut, uint32_t* residualOut, uint8_t* mainScaleOut, uint8_t* residualScaleOut, bool firstHalf)
+{
+    static_assert(sizeof(PackedVec<T>) == sizeof(uint4));
+    static_assert(sizeof(T) * 8 == sizeof(PackedVec<T>));
+
+    uint4 const local = reinterpret_cast<uint4 const&>(values);
+    uint32_t const activeMask = __activemask();
+    uint4 partner;
+    partner.x = __shfl_xor_sync(activeMask, local.x, 1);
+    partner.y = __shfl_xor_sync(activeMask, local.y, 1);
+    partner.z = __shfl_xor_sync(activeMask, local.z, 1);
+    partner.w = __shfl_xor_sync(activeMask, local.w, 1);
+    if (!firstHalf)
+    {
+        return;
+    }
+
+    float input[16];
+    auto const* localValues = reinterpret_cast<T const*>(&local);
+    auto const* partnerValues = reinterpret_cast<T const*>(&partner);
+#pragma unroll
+    for (int32_t index = 0; index < 8; ++index)
+    {
+        input[index] = static_cast<float>(localValues[index]) * secondLevelScale;
+        input[index + 8] = static_cast<float>(partnerValues[index]) * secondLevelScale;
+    }
+
+    float maxValue = 0.F;
+#pragma unroll
+    for (int32_t index = 0; index < 16; ++index)
+    {
+        maxValue = fmaxf(maxValue, fabsf(input[index]));
+    }
+    constexpr float kMinFp4Scale = 0.001953125F;
+    float const mainScale = fmaxf(maxValue * reciprocal_approximate_ftz(6.F), kMinFp4Scale);
+    __nv_fp8_e4m3 const storedMainScale(mainScale);
+    *mainScaleOut = storedMainScale.__x;
+    float const narrowedMainScale = static_cast<float>(storedMainScale);
+    float const mainInvScale = narrowedMainScale == 0.F ? 0.F : reciprocal_approximate_ftz(narrowedMainScale);
+
+    float mainLow[8];
+    float mainHigh[8];
+#pragma unroll
+    for (int32_t index = 0; index < 8; ++index)
+    {
+        mainLow[index] = input[index] * mainInvScale;
+        mainHigh[index] = input[index + 8] * mainInvScale;
+    }
+    uint32_t const packedMainLow = fp32_vec_to_e2m1(mainLow);
+    uint32_t const packedMainHigh = fp32_vec_to_e2m1(mainHigh);
+    mainOut[0] = packedMainLow;
+    mainOut[1] = packedMainHigh;
+
+    float dequantMainLow[8];
+    float dequantMainHigh[8];
+    decodeMlaE2m1x8(packedMainLow, dequantMainLow);
+    decodeMlaE2m1x8(packedMainHigh, dequantMainHigh);
+    float residual[16];
+#pragma unroll
+    for (int32_t index = 0; index < 8; ++index)
+    {
+        residual[index] = input[index] - dequantMainLow[index] * narrowedMainScale;
+        residual[index + 8] = input[index + 8] - dequantMainHigh[index] * narrowedMainScale;
+    }
+
+    maxValue = 0.F;
+#pragma unroll
+    for (int32_t index = 0; index < 16; ++index)
+    {
+        maxValue = fmaxf(maxValue, fabsf(residual[index]));
+    }
+    float const residualScale = fmaxf(maxValue * reciprocal_approximate_ftz(6.F), kMinFp4Scale);
+    __nv_fp8_e4m3 const storedResidualScale(residualScale);
+    *residualScaleOut = storedResidualScale.__x;
+    float const narrowedResidualScale = static_cast<float>(storedResidualScale);
+    float const residualInvScale
+        = narrowedResidualScale == 0.F ? 0.F : reciprocal_approximate_ftz(narrowedResidualScale);
+
+    float residualLow[8];
+    float residualHigh[8];
+#pragma unroll
+    for (int32_t index = 0; index < 8; ++index)
+    {
+        residualLow[index] = residual[index] * residualInvScale;
+        residualHigh[index] = residual[index + 8] * residualInvScale;
+    }
+    residualOut[0] = fp32_vec_to_e2m1(residualLow);
+    residualOut[1] = fp32_vec_to_e2m1(residualHigh);
+}
+
+template <typename T>
+inline __device__ uint2 convertMlaVecToE4m3(PackedVec<T> const& values)
+{
+    static_assert(sizeof(T) * 8 == sizeof(PackedVec<T>));
+    auto const* elements = reinterpret_cast<T const*>(&values);
+    uint2 packed;
+    auto* output = reinterpret_cast<__nv_fp8_e4m3*>(&packed);
+#pragma unroll
+    for (int32_t index = 0; index < 8; ++index)
+    {
+        output[index] = __nv_fp8_e4m3(static_cast<float>(elements[index]));
+    }
+    return packed;
+}
+
+template <typename T, int32_t kMainVecsPerToken, int32_t kResidualVecsPerToken>
+inline __device__ void quantizeAndWriteMlaFp4(KVBlockArray const& dataCache, KVBlockArray const& scaleCache,
+    int32_t batchIdx, int32_t tokenIdx, int32_t inBlockIdx, uint32_t* dst, PackedVec<T>& values, float secondLevelScale)
+{
+    static_assert(kMainVecsPerToken % 2 == 0);
+    static_assert(kResidualVecsPerToken % 2 == 0);
+    int32_t const dataBytesPerToken = dataCache.mBytesPerBlock / dataCache.mTokensPerBlock;
+    int32_t const scaleBytesPerToken = scaleCache.mBytesPerBlock / scaleCache.mTokensPerBlock;
+
+    // Inline-scale record (FlashInfer PrimTS D576 "nvfp4.fp8rope"): E2M1 NoPE codes, the last
+    // kResidualVecsPerToken vectors (RoPE) as E4M3, then the NoPE block scales with block b at
+    // 8 * (b % 4) + b / 4. The scale pool is unused, and the block scales and the RoPE values are
+    // real-valued: the second-level scale of the other layouts does not apply.
+    constexpr int32_t kNopeVecsPerToken = kMainVecsPerToken - kResidualVecsPerToken;
+    constexpr int32_t kRecordRopeOffset = kNopeVecsPerToken * static_cast<int32_t>(sizeof(uint32_t));
+    constexpr int32_t kRecordScaleOffset
+        = kRecordRopeOffset + kResidualVecsPerToken * static_cast<int32_t>(sizeof(uint2));
+    constexpr int32_t kRecordBytesPerToken = kRecordScaleOffset + kNopeVecsPerToken / 2;
+    if (dataBytesPerToken == kRecordBytesPerToken)
+    {
+        int32_t const tokenLocalIdx = inBlockIdx / kMainVecsPerToken;
+        int32_t const vecIdx = inBlockIdx % kMainVecsPerToken;
+        auto* record = reinterpret_cast<uint8_t*>(dst) + static_cast<int64_t>(tokenLocalIdx) * kRecordBytesPerToken;
+        if (vecIdx < kNopeVecsPerToken)
+        {
+            int32_t const scaleBlock = vecIdx / 2;
+            uint8_t* scaleOut
+                = (vecIdx & 1) == 0 ? record + kRecordScaleOffset + 8 * (scaleBlock % 4) + scaleBlock / 4 : nullptr;
+            reinterpret_cast<uint32_t*>(record)[vecIdx] = cvt_warp_fp16_to_fp4<T, 16, false>(values, 1.F, scaleOut);
+        }
+        else
+        {
+            reinterpret_cast<uint2*>(record + kRecordRopeOffset)[vecIdx - kNopeVecsPerToken]
+                = convertMlaVecToE4m3(values);
+        }
+        return;
+    }
+
+    constexpr int32_t kResidualDataBytesPerToken
+        = (kMainVecsPerToken + kResidualVecsPerToken) * static_cast<int32_t>(sizeof(uint32_t));
+    constexpr int32_t kResidualScaleBytesPerToken = (kMainVecsPerToken + kResidualVecsPerToken) / 2;
+    bool const useResidualQuant
+        = dataBytesPerToken == kResidualDataBytesPerToken && scaleBytesPerToken == kResidualScaleBytesPerToken;
+
+    if (!useResidualQuant)
+    {
+        uint8_t* scaleOut = nullptr;
+        if ((inBlockIdx & 1) == 0)
+        {
+            auto* blockScales = reinterpret_cast<uint8_t*>(scaleCache.getKBlockPtr(batchIdx, tokenIdx));
+            scaleOut = blockScales + inBlockIdx / 2;
+        }
+        dst[inBlockIdx] = cvt_warp_fp16_to_fp4<T, 16, false>(values, secondLevelScale, scaleOut);
+        return;
+    }
+
+    int32_t const tokenLocalIdx = inBlockIdx / kMainVecsPerToken;
+    int32_t const vecIdx = inBlockIdx % kMainVecsPerToken;
+    int32_t const dataTokenOffset = tokenLocalIdx * (kMainVecsPerToken + kResidualVecsPerToken);
+    int32_t const scaleTokenOffset = tokenLocalIdx * kResidualScaleBytesPerToken;
+    constexpr int32_t kResidualStartVec = kMainVecsPerToken - kResidualVecsPerToken;
+    auto* blockScales = reinterpret_cast<uint8_t*>(scaleCache.getKBlockPtr(batchIdx, tokenIdx));
+    if (vecIdx < kResidualStartVec)
+    {
+        uint8_t* scaleOut = (vecIdx & 1) == 0 ? blockScales + scaleTokenOffset + vecIdx / 2 : nullptr;
+        dst[dataTokenOffset + vecIdx] = cvt_warp_fp16_to_fp4<T, 16, false>(values, secondLevelScale, scaleOut);
+        return;
+    }
+
+    int32_t const residualVecIdx = vecIdx - kResidualStartVec;
+    int32_t const residualGroup = residualVecIdx / 2;
+    int32_t const groupDataOffset = dataTokenOffset + kResidualStartVec + residualGroup * 4;
+    int32_t const groupScaleOffset = scaleTokenOffset + kResidualStartVec / 2 + residualGroup * 2;
+    quantizeAndWriteMlaFp4Residual(values, secondLevelScale, dst + groupDataOffset, dst + groupDataOffset + 2,
+        blockScales + groupScaleOffset, blockScales + groupScaleOffset + 1, (residualVecIdx & 1) == 0);
+}
 
 // A stateful callback functor that maintains the running sum between consecutive scans.
 struct BlockPrefixCallbackOp
@@ -227,15 +451,16 @@ inline __device__ void dequantCopy(
 
 // `kOutputFp8Q`: when true, write the rotated Q rope segment directly to
 // `quant_q_buf` as FP8 (scaled by `*quant_scale_qkv`) and skip the bf16 STG to
-// `q_ptr`. Companion: `deepseek_v4_q_norm_fused_fp8` pre-fills the nope segment
-// of `quant_q_buf`, so the standalone quantizeCopyInputToFp8Kernel can be
-// dropped. `quant_q_buf`/`quant_scale_qkv`/bmm_scale outputs are unused when
-// `kOutputFp8Q == false`.
+// `q_ptr`. `deepseek_v4_q_norm_fused_fp8` can pre-fill the nope segment for
+// this kernel to append RoPE, while the q_b fusion can pre-fill the complete
+// rotated Q and set `q_rope_applied` to preserve it. Both paths drop the
+// standalone quantizeCopyInputToFp8Kernel. `quant_q_buf`/`quant_scale_qkv` and
+// bmm-scale outputs are unused when `kOutputFp8Q == false`.
 template <typename T, int BLOCK_SIZE, int K_DIM, int ROPE_DIM, typename KVCacheBuffer, bool kOutputFp8Q = false>
 __global__ void applyMLARopeAndAssignQKVKernelOptContext(T* q_ptr, T* q_pe, T* k_ptr, T const* fuse_buf,
     KVCacheBuffer kv_cache, int q_pe_ld, int q_pe_stride, float2 const* cos_sin_cache, size_t head_num, int head_size,
     int c_k, int* cu_q_seqlens, int32_t const* kv_cache_lengths, uint32_t max_input_seq_len, KvCacheDataType cache_type,
-    float const* quant_scale_kv, int32_t const* helix_position_offsets, bool absorption_mode,
+    float const* quant_scale_kv, int32_t const* helix_position_offsets, bool absorption_mode, bool q_rope_applied,
     __nv_fp8_e4m3* quant_q_buf = nullptr, float const* quant_scale_qkv = nullptr, float* bmm1_scale_out = nullptr,
     float* bmm2_scale_out = nullptr, float const* dequant_scale_q = nullptr, float const* dequant_scale_kv = nullptr,
     float const* quant_scale_o = nullptr, float host_bmm1_scale = 1.0f)
@@ -322,19 +547,24 @@ __global__ void applyMLARopeAndAssignQKVKernelOptContext(T* q_ptr, T* q_pe, T* k
             float2 const* rotary_coef_cache_buffer
                 = cos_sin_cache + static_cast<size_t>(ROPE_DIM) * position_id + (head_dim_idx / 2);
 
-            VecT q, k;
+            // When q_rope_applied is true, Q is already complete in the FP8
+            // output buffer. Zero-initialize the unused Q fragment so the
+            // shared GPT-J helper can still rotate K without reading q_pe.
+            VecT q{}, k;
             auto const src_k_global_offset = static_cast<size_t>(global_token_idx) * (c_k + ROPE_DIM) + c_k;
-            auto src_q_global_offset = static_cast<size_t>(global_token_idx) * head_num * (head_size + ROPE_DIM)
-                + (head_size + ROPE_DIM) * head_idx + head_size;
-            // In the absorption mode, we load pe from q_pe instead of q_ptr.
-            T* q_pe_input = q_ptr;
-            if (absorption_mode)
+            if (!q_rope_applied)
             {
-                q_pe_input = q_pe;
-                src_q_global_offset = static_cast<size_t>(global_token_idx) * q_pe_stride + q_pe_ld * head_idx;
+                auto src_q_global_offset = static_cast<size_t>(global_token_idx) * head_num * (head_size + ROPE_DIM)
+                    + (head_size + ROPE_DIM) * head_idx + head_size;
+                // In absorption mode, load the positional segment from q_pe.
+                T* q_pe_input = q_ptr;
+                if (absorption_mode)
+                {
+                    q_pe_input = q_pe;
+                    src_q_global_offset = static_cast<size_t>(global_token_idx) * q_pe_stride + q_pe_ld * head_idx;
+                }
+                q = *reinterpret_cast<VecT const*>(&q_pe_input[src_q_global_offset + head_dim_idx]);
             }
-
-            q = *reinterpret_cast<VecT const*>(&q_pe_input[src_q_global_offset + head_dim_idx]);
             k = *reinterpret_cast<VecT const*>(&fuse_buf[src_k_global_offset + head_dim_idx]);
 
             // Pack two elements into one for gptj rotary embedding.
@@ -369,14 +599,17 @@ __global__ void applyMLARopeAndAssignQKVKernelOptContext(T* q_ptr, T* q_pe, T* k
                     + head_idx * (nope_head_size_q + ROPE_DIM) + nope_head_size_q + head_dim_idx;
                 auto const dst_k_idx = static_cast<size_t>(global_token_idx) * head_num * (head_size + ROPE_DIM)
                     + head_idx * (head_size + ROPE_DIM) + head_size + head_dim_idx;
-                if constexpr (kOutputFp8Q)
+                if (!q_rope_applied)
                 {
-                    quantCopy<T, ELTS_PER_VEC>(
-                        quant_q_buf + dst_q_idx, reinterpret_cast<T const*>(&q), quant_scale_qkv_val);
-                }
-                else
-                {
-                    reinterpret_cast<VecT*>(q_ptr)[dst_q_idx / ELTS_PER_VEC] = q;
+                    if constexpr (kOutputFp8Q)
+                    {
+                        quantCopy<T, ELTS_PER_VEC>(
+                            quant_q_buf + dst_q_idx, reinterpret_cast<T const*>(&q), quant_scale_qkv_val);
+                    }
+                    else
+                    {
+                        reinterpret_cast<VecT*>(q_ptr)[dst_q_idx / ELTS_PER_VEC] = q;
+                    }
                 }
                 // Only write to k_pe to k_buf in the non-absorption mode.
                 if (!absorption_mode)
@@ -442,12 +675,13 @@ __global__ void applyMLARopeAndAssignQKVKernelOptContext(T* q_ptr, T* q_pe, T* k
 
 template <typename T, int BLOCK_SIZE, int K_DIM, int ROPE_DIM, typename KVCacheBuffer>
 __global__ void applyMLARopeAndAssignQKVKernelGeneration(T* qkv_output, T* q_pe, T const* fuse_buf, void* quant_q,
-    KVCacheBuffer kv_cache, float2 const* cos_sin_cache, size_t head_num, int c_k, int total_s_len, int seq_len,
-    int* seqQOffset, uint32_t* fmha_tile_counter, int32_t const* kv_cache_lengths, int* seqKVOffsets, int q_pe_ld,
-    int q_pe_stride, KvCacheDataType cache_type, float* bmm1_scale, float* bmm2_scale, float const* quant_scale_o,
-    float const* quant_scale_q, float const* quant_scale_kv, float const* dequant_scale_q,
+    KVCacheBuffer kv_cache, KVBlockArray kv_scale_cache, float2 const* cos_sin_cache, size_t head_num, int c_k,
+    int total_s_len, int seq_len, int* seqQOffset, uint32_t* fmha_tile_counter, int32_t const* kv_cache_lengths,
+    int* seqKVOffsets, int q_pe_ld, int q_pe_stride, KvCacheDataType cache_type, float* bmm1_scale, float* bmm2_scale,
+    float const* quant_scale_o, float const* quant_scale_q, float const* quant_scale_kv, float const* dequant_scale_q,
     float const* dequant_scale_kv, float host_bmm1_scale, int32_t const* helix_position_offsets,
-    bool const* helix_is_inactive_rank, bool precomputed_cu_seqlens = false, bool precomputed_fmha_scheduler = false)
+    bool const* helix_is_inactive_rank, int32_t const* helix_local_slots = nullptr, bool precomputed_cu_seqlens = false,
+    bool precomputed_fmha_scheduler = false, bool q_rope_applied = false)
 {
     // Constants.
     using VecT = typename VecType<T>::Type;
@@ -466,7 +700,9 @@ __global__ void applyMLARopeAndAssignQKVKernelGeneration(T* qkv_output, T* q_pe,
     constexpr auto TOTAL_VEC_PER_HEAD = VECS_PER_HEAD + K_VECS_PER_HEAD;
 
     // Block/Head idx.
-    size_t const head_idx = blockIdx.y;
+    // Remap a compact pre-rotated-Q launch directly onto the K-RoPE and
+    // KV-copy work, skipping the Q-RoPE and Q-nope quantization blocks.
+    size_t const head_idx = q_rope_applied ? blockIdx.y + head_num : blockIdx.y;
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
     cudaGridDependencySynchronize();
 #endif
@@ -483,10 +719,11 @@ __global__ void applyMLARopeAndAssignQKVKernelGeneration(T* qkv_output, T* q_pe,
         }
 
         // Calculate bmm scale for FP8 MLA
-        if (cache_type == KvCacheDataType::FP8)
+        if (cache_type == KvCacheDataType::FP8 || cache_type == KvCacheDataType::NVFP4)
         {
             float dequant_scale_q_val = dequant_scale_q ? dequant_scale_q[0] : 1.f;
-            float dequant_scale_kv_val = dequant_scale_kv ? dequant_scale_kv[0] : 1.f;
+            float dequant_scale_kv_val
+                = cache_type == KvCacheDataType::NVFP4 ? 1.f : (dequant_scale_kv ? dequant_scale_kv[0] : 1.f);
             float quant_scale_o_val = quant_scale_o ? quant_scale_o[0] : 1.f;
             if (!precomputed_fmha_scheduler && bmm1_scale)
             {
@@ -563,10 +800,18 @@ __global__ void applyMLARopeAndAssignQKVKernelGeneration(T* qkv_output, T* q_pe,
             {
                 if (head_idx == head_num)
                 {
-                    // If helix parallelism is being used, only write to KV cache if current rank is active.
-                    if (helix_is_inactive_rank == nullptr || !helix_is_inactive_rank[batch_idx])
+                    // If helix parallelism is being used, only write to KV cache if this rank owns
+                    // the token's global position. With speculative verify groups the per-token slot
+                    // table decides -- a 1 + draft_len group can straddle a ledger-page boundary and
+                    // split ownership between two ranks -- otherwise the per-sequence flag does.
+                    bool const helix_write = helix_local_slots != nullptr
+                        ? helix_local_slots[global_token_idx] >= 0
+                        : (helix_is_inactive_rank == nullptr || !helix_is_inactive_rank[batch_idx]);
+                    if (helix_write)
                     {
-                        auto const token_kv_idx = kv_cache_lengths[batch_idx] - seq_len + local_token_idx;
+                        auto const token_kv_idx = helix_local_slots != nullptr
+                            ? helix_local_slots[global_token_idx]
+                            : kv_cache_lengths[batch_idx] - seq_len + local_token_idx;
 
                         {
                             auto kDst = reinterpret_cast<T*>(kv_cache.getKBlockPtr(batch_idx, token_kv_idx));
@@ -579,6 +824,31 @@ __global__ void applyMLARopeAndAssignQKVKernelGeneration(T* qkv_output, T* q_pe,
                                     reinterpret_cast<__nv_fp8_e4m3*>(kDst) + inBlockIdx * ELTS_PER_VEC,
                                     reinterpret_cast<T const*>(&data), quant_scale_kv_val);
                             }
+                            else if (cache_type == KvCacheDataType::NVFP4)
+                            {
+                                if constexpr (!std::is_same_v<T, float>)
+                                {
+                                    auto& packed = reinterpret_cast<PackedVec<T>&>(data);
+                                    if constexpr (std::is_same_v<KVCacheBuffer, KVBlockArray>)
+                                    {
+                                        quantizeAndWriteMlaFp4<T, TOTAL_VEC_PER_HEAD, VECS_PER_HEAD>(kv_cache,
+                                            kv_scale_cache, batch_idx, token_kv_idx, inBlockIdx,
+                                            reinterpret_cast<uint32_t*>(kDst), packed, quant_scale_kv_val);
+                                    }
+                                    else
+                                    {
+                                        uint8_t* scaleOut = nullptr;
+                                        if ((inBlockIdx & 1) == 0)
+                                        {
+                                            auto* blockScales = reinterpret_cast<uint8_t*>(
+                                                kv_scale_cache.getKBlockPtr(batch_idx, token_kv_idx));
+                                            scaleOut = blockScales + inBlockIdx / 2;
+                                        }
+                                        reinterpret_cast<uint32_t*>(kDst)[inBlockIdx]
+                                            = cvt_warp_fp16_to_fp4<T, 16, false>(packed, quant_scale_kv_val, scaleOut);
+                                    }
+                                }
+                            }
                             else
                                 reinterpret_cast<VecT*>(kDst)[inBlockIdx] = data;
                         }
@@ -588,7 +858,7 @@ __global__ void applyMLARopeAndAssignQKVKernelGeneration(T* qkv_output, T* q_pe,
                 {
                     auto const dst_q_idx = static_cast<size_t>(global_token_idx) * head_num * (c_k + ROPE_DIM)
                         + head_idx * (c_k + ROPE_DIM) + c_k + head_dim_idx;
-                    if (cache_type == KvCacheDataType::FP8)
+                    if (cache_type == KvCacheDataType::FP8 || cache_type == KvCacheDataType::NVFP4)
                     {
                         quantCopy<T, ELTS_PER_VEC>(reinterpret_cast<__nv_fp8_e4m3*>(quant_q) + dst_q_idx,
                             reinterpret_cast<T const*>(&data), quant_scale_q_val);
@@ -601,7 +871,7 @@ __global__ void applyMLARopeAndAssignQKVKernelGeneration(T* qkv_output, T* q_pe,
     }
     else if (head_idx <= head_num + 8)
     {
-        int block_dim = gridDim.y - head_num - 1;
+        constexpr int block_dim = 8;
         int block_id = head_idx - head_num - 1;
         size_t const head_dim_vec_idx = (threadIdx.x % K_VECS_PER_HEAD);
         size_t const head_dim_idx = head_dim_vec_idx * ELTS_PER_VEC;
@@ -629,10 +899,17 @@ __global__ void applyMLARopeAndAssignQKVKernelGeneration(T* qkv_output, T* q_pe,
                     }
                 }
 
-                // If helix parallelism is being used, only write to KV cache if current rank is active.
-                if (helix_is_inactive_rank == nullptr || !helix_is_inactive_rank[batch_idx])
+                // If helix parallelism is being used, only write to KV cache if this rank owns the
+                // token's global position (per-token slots for speculative verify groups, the
+                // per-sequence flag otherwise; see the Q/K branch above).
+                bool const helix_write = helix_local_slots != nullptr
+                    ? helix_local_slots[global_token_idx] >= 0
+                    : (helix_is_inactive_rank == nullptr || !helix_is_inactive_rank[batch_idx]);
+                if (helix_write)
                 {
-                    auto const token_kv_idx = kv_cache_lengths[batch_idx] - seq_len + local_token_idx;
+                    auto const token_kv_idx = helix_local_slots != nullptr
+                        ? helix_local_slots[global_token_idx]
+                        : kv_cache_lengths[batch_idx] - seq_len + local_token_idx;
                     auto const src_kv_global_offset = static_cast<size_t>(global_token_idx) * (c_k + ROPE_DIM);
 
                     {
@@ -645,6 +922,33 @@ __global__ void applyMLARopeAndAssignQKVKernelGeneration(T* qkv_output, T* q_pe,
                                 reinterpret_cast<__nv_fp8_e4m3*>(kDst) + inBlockIdx * ELTS_PER_VEC,
                                 fuse_buf + src_kv_global_offset + head_dim_idx, quant_scale_kv_val);
                         }
+                        else if (cache_type == KvCacheDataType::NVFP4)
+                        {
+                            if constexpr (!std::is_same_v<T, float>)
+                            {
+                                VecT data
+                                    = *reinterpret_cast<VecT const*>(&fuse_buf[src_kv_global_offset + head_dim_idx]);
+                                auto& packed = reinterpret_cast<PackedVec<T>&>(data);
+                                if constexpr (std::is_same_v<KVCacheBuffer, KVBlockArray>)
+                                {
+                                    quantizeAndWriteMlaFp4<T, TOTAL_VEC_PER_HEAD, VECS_PER_HEAD>(kv_cache,
+                                        kv_scale_cache, batch_idx, token_kv_idx, inBlockIdx,
+                                        reinterpret_cast<uint32_t*>(kDst), packed, quant_scale_kv_val);
+                                }
+                                else
+                                {
+                                    uint8_t* scaleOut = nullptr;
+                                    if ((inBlockIdx & 1) == 0)
+                                    {
+                                        auto* blockScales = reinterpret_cast<uint8_t*>(
+                                            kv_scale_cache.getKBlockPtr(batch_idx, token_kv_idx));
+                                        scaleOut = blockScales + inBlockIdx / 2;
+                                    }
+                                    reinterpret_cast<uint32_t*>(kDst)[inBlockIdx]
+                                        = cvt_warp_fp16_to_fp4<T, 16, false>(packed, quant_scale_kv_val, scaleOut);
+                                }
+                            }
+                        }
                         else
                             reinterpret_cast<VecT*>(kDst)[inBlockIdx]
                                 = *reinterpret_cast<VecT const*>(&fuse_buf[src_kv_global_offset + head_dim_idx]);
@@ -655,7 +959,7 @@ __global__ void applyMLARopeAndAssignQKVKernelGeneration(T* qkv_output, T* q_pe,
     }
     else
     {
-        if (cache_type == KvCacheDataType::FP8)
+        if (cache_type == KvCacheDataType::FP8 || cache_type == KvCacheDataType::NVFP4)
         {
             int block_dim = gridDim.y - head_num - 1 - 8;
             int block_id = head_idx - head_num - 1 - 8;
@@ -993,9 +1297,10 @@ __global__ void loadPagedKVCacheForMLAKernel(T* compressed_kv_ptr, T* k_pe_ptr,
 // q {total_uncached_tokens, h, d_nope + d_rope}
 // latent_cache {total_uncached_tokens, d_k + d_rope}
 template <typename T, typename TCache, int BLOCK_SIZE, int K_DIM, int ROPE_DIM>
-__global__ void applyMLARopeAppendPagedKVAssignQKernel(KVBlockArray kv_cache, T* q_ptr, T* latent_cache_ptr,
-    int64_t const* cu_ctx_cached_kv_lens, int64_t const* cu_seq_lens, int const max_input_uncached_seq_len,
-    float2 const* cos_sin_cache, size_t head_num, int nope_size, float const* kv_scale_orig_quant_ptr)
+__global__ void applyMLARopeAppendPagedKVAssignQKernel(KVBlockArray kv_cache, KVBlockArray kv_scale_cache, T* q_ptr,
+    T* latent_cache_ptr, int64_t const* cu_ctx_cached_kv_lens, int64_t const* cu_seq_lens,
+    int const max_input_uncached_seq_len, float2 const* cos_sin_cache, size_t head_num, int nope_size,
+    KvCacheDataType cache_type, float const* kv_scale_orig_quant_ptr, int32_t const* kvCacheLocalSlots)
 {
     static_assert(std::is_same_v<T, TCache> || std::is_same_v<TCache, __nv_fp8_e4m3>,
         "TCache must be either the same type as T or __nv_fp8_e4m3");
@@ -1077,17 +1382,33 @@ __global__ void applyMLARopeAppendPagedKVAssignQKernel(KVBlockArray kv_cache, T*
             {
                 if (head_idx == head_num)
                 {
-                    auto kDst = reinterpret_cast<T*>(kv_cache.getKBlockPtr(batch_idx, token_idx_in_kv_cache));
-                    auto inBlockIdx = kv_cache.getKVLocalIdx(
-                        token_idx_in_kv_cache, 0, TOTAL_VECS_PER_HEAD, K_VECS_PER_HEAD + head_dim_vec_idx);
-                    if constexpr (std::is_same_v<TCache, T>)
+                    int const localSlot
+                        = kvCacheLocalSlots ? kvCacheLocalSlots[global_token_idx] : token_idx_in_kv_cache;
+                    if (localSlot >= 0)
                     {
-                        reinterpret_cast<VecT*>(kDst)[inBlockIdx] = data;
-                    }
-                    else if constexpr (std::is_same_v<TCache, __nv_fp8_e4m3>)
-                    {
-                        quantCopy<T, ELTS_PER_VEC>(reinterpret_cast<__nv_fp8_e4m3*>(kDst) + inBlockIdx * ELTS_PER_VEC,
-                            reinterpret_cast<T const*>(&data), quant_scale_kv_val);
+                        auto kDst = reinterpret_cast<T*>(kv_cache.getKBlockPtr(batch_idx, localSlot));
+                        auto inBlockIdx = kv_cache.getKVLocalIdx(
+                            localSlot, 0, TOTAL_VECS_PER_HEAD, K_VECS_PER_HEAD + head_dim_vec_idx);
+                        if (cache_type == KvCacheDataType::NVFP4)
+                        {
+                            if constexpr (!std::is_same_v<T, float>)
+                            {
+                                auto& packed = reinterpret_cast<PackedVec<T>&>(data);
+                                quantizeAndWriteMlaFp4<T, TOTAL_VECS_PER_HEAD, VECS_PER_HEAD>(kv_cache, kv_scale_cache,
+                                    batch_idx, localSlot, inBlockIdx, reinterpret_cast<uint32_t*>(kDst), packed,
+                                    quant_scale_kv_val);
+                            }
+                        }
+                        else if constexpr (std::is_same_v<TCache, T>)
+                        {
+                            reinterpret_cast<VecT*>(kDst)[inBlockIdx] = data;
+                        }
+                        else if constexpr (std::is_same_v<TCache, __nv_fp8_e4m3>)
+                        {
+                            quantCopy<T, ELTS_PER_VEC>(
+                                reinterpret_cast<__nv_fp8_e4m3*>(kDst) + inBlockIdx * ELTS_PER_VEC,
+                                reinterpret_cast<T const*>(&data), quant_scale_kv_val);
+                        }
                     }
                     // copy to latent_cache (for chunked prefill, it will not load kv cache for uncached k_pe)
                     // we only need to copy original value.
@@ -1126,12 +1447,28 @@ __global__ void applyMLARopeAppendPagedKVAssignQKernel(KVBlockArray kv_cache, T*
 
             if (valid_token)
             {
+                int const localSlot = kvCacheLocalSlots ? kvCacheLocalSlots[global_token_idx] : token_idx_in_kv_cache;
+                if (localSlot < 0)
+                {
+                    continue;
+                }
                 auto const src_k_global_offset = static_cast<size_t>(global_token_idx) * (K_DIM + ROPE_DIM);
 
-                auto kDst = reinterpret_cast<T*>(kv_cache.getKBlockPtr(batch_idx, token_idx_in_kv_cache));
-                auto inBlockIdx
-                    = kv_cache.getKVLocalIdx(token_idx_in_kv_cache, 0, TOTAL_VECS_PER_HEAD, head_dim_vec_idx);
-                if constexpr (std::is_same_v<TCache, T>)
+                auto kDst = reinterpret_cast<T*>(kv_cache.getKBlockPtr(batch_idx, localSlot));
+                auto inBlockIdx = kv_cache.getKVLocalIdx(localSlot, 0, TOTAL_VECS_PER_HEAD, head_dim_vec_idx);
+                if (cache_type == KvCacheDataType::NVFP4)
+                {
+                    if constexpr (!std::is_same_v<T, float>)
+                    {
+                        VecT data
+                            = *reinterpret_cast<VecT const*>(&latent_cache_ptr[src_k_global_offset + head_dim_idx]);
+                        auto& packed = reinterpret_cast<PackedVec<T>&>(data);
+                        quantizeAndWriteMlaFp4<T, TOTAL_VECS_PER_HEAD, VECS_PER_HEAD>(kv_cache, kv_scale_cache,
+                            batch_idx, localSlot, inBlockIdx, reinterpret_cast<uint32_t*>(kDst), packed,
+                            quant_scale_kv_val);
+                    }
+                }
+                else if constexpr (std::is_same_v<TCache, T>)
                 {
                     reinterpret_cast<VecT*>(kDst)[inBlockIdx]
                         = *reinterpret_cast<VecT const*>(&latent_cache_ptr[src_k_global_offset + head_dim_idx]);
@@ -1149,8 +1486,8 @@ __global__ void applyMLARopeAppendPagedKVAssignQKernel(KVBlockArray kv_cache, T*
 template <typename T, int BLOCK_SIZE, int QK_NOPE_HEAD_DIM, int QK_ROPE_HEAD_DIM, int V_HEAD_DIM, bool ABSORPTION_MODE>
 __global__ void quantizeCopyInputToFp8Kernel(T const* q_buf, __nv_fp8_e4m3* quant_q_buf, T const* k_buf,
     __nv_fp8_e4m3* quant_k_buf, T const* v_buf, __nv_fp8_e4m3* quant_v_buf, int total_q_len, int total_kv_len,
-    float const* quant_scale_qkv_ptr, float* bmm1_scale, float* bmm2_scale, float const* quant_scale_o,
-    float const* dequant_scale_q, float const* dequant_scale_kv, float host_bmm1_scale)
+    size_t src_v_token_stride, float const* quant_scale_qkv_ptr, float* bmm1_scale, float* bmm2_scale,
+    float const* quant_scale_o, float const* dequant_scale_q, float const* dequant_scale_kv, float host_bmm1_scale)
 {
     // Constants.
     using VecT = typename VecType<T>::Type;
@@ -1235,8 +1572,7 @@ __global__ void quantizeCopyInputToFp8Kernel(T const* q_buf, __nv_fp8_e4m3* quan
                 quantCopy<T, ELTS_PER_VEC>(quant_k_buf + dst_k_idx, &k_buf[src_k_idx], quant_scale_qkv_val);
             }
         }
-        // Quantize V, dst V is contiguous, but src V is not contiguous, so we need to calculate the stride
-        size_t const src_v_token_stride = (QK_NOPE_HEAD_DIM + V_HEAD_DIM) * head_num;
+        // Quantize V from its physical token stride into the contiguous workspace.
         for (int v_token_idx = (threadIdx.x / V_VECS_PER_HEAD) + blockIdx.x * V_TOKENS_PER_BLOCK;
              v_token_idx < v_len_loop_end; v_token_idx += V_TOKENS_PER_BLOCK * gridDim.x)
         {
@@ -1465,13 +1801,13 @@ void invokeMLARopeContext(MlaParams<T>& params, KVCacheBuffer kv_cache_buffer, c
     {
         if (useFusedFp8Q)
         {
-            applyMLARopeAndAssignQKVKernelOptContext<T, 256, 512, 64, KVCacheBuffer, true>
-                <<<grid, 256, 0, stream>>>(params.q_buf, params.q_pe, params.k_buf, params.latent_cache,
-                    kv_cache_buffer, params.q_pe_ld, params.q_pe_stride, params.cos_sin_cache, params.head_num,
-                    head_size, params.meta.kv_lora_rank, params.cu_q_seqlens, params.cache_seq_lens,
-                    params.max_input_seq_len, params.cache_type, params.quant_scale_kv, params.helix_position_offsets,
-                    params.absorption_mode, quant_q_fp8, params.quant_scale_qkv, params.bmm1_scale, params.bmm2_scale,
-                    params.dequant_scale_q, params.dequant_scale_kv, params.quant_scale_o, params.host_bmm1_scale);
+            applyMLARopeAndAssignQKVKernelOptContext<T, 256, 512, 64, KVCacheBuffer, true><<<grid, 256, 0, stream>>>(
+                params.q_buf, params.q_pe, params.k_buf, params.latent_cache, kv_cache_buffer, params.q_pe_ld,
+                params.q_pe_stride, params.cos_sin_cache, params.head_num, head_size, params.meta.kv_lora_rank,
+                params.cu_q_seqlens, params.cache_seq_lens, params.max_input_seq_len, params.cache_type,
+                params.quant_scale_kv, params.helix_position_offsets, params.absorption_mode, params.q_rope_applied,
+                quant_q_fp8, params.quant_scale_qkv, params.bmm1_scale, params.bmm2_scale, params.dequant_scale_q,
+                params.dequant_scale_kv, params.quant_scale_o, params.host_bmm1_scale);
         }
         else
         {
@@ -1479,7 +1815,7 @@ void invokeMLARopeContext(MlaParams<T>& params, KVCacheBuffer kv_cache_buffer, c
                 params.q_buf, params.q_pe, params.k_buf, params.latent_cache, kv_cache_buffer, params.q_pe_ld,
                 params.q_pe_stride, params.cos_sin_cache, params.head_num, head_size, params.meta.kv_lora_rank,
                 params.cu_q_seqlens, params.cache_seq_lens, params.max_input_seq_len, params.cache_type,
-                params.quant_scale_kv, params.helix_position_offsets, params.absorption_mode);
+                params.quant_scale_kv, params.helix_position_offsets, params.absorption_mode, params.q_rope_applied);
         }
     }
     else
@@ -1526,13 +1862,13 @@ void invokeMLARopeContext(MlaParams<T>& params, KVCacheBuffer kv_cache_buffer, c
 
         if (useFusedFp8Q)
         {
-            applyMLARopeAndAssignQKVKernelOptContext<T, 256, 448, 64, KVCacheBuffer, true>
-                <<<grid, 256, 0, stream>>>(params.q_buf, params.q_pe, params.k_buf, params.latent_cache,
-                    kv_cache_buffer, params.q_pe_ld, params.q_pe_stride, params.cos_sin_cache, params.head_num,
-                    head_size, params.meta.kv_lora_rank, params.cu_q_seqlens, params.cache_seq_lens,
-                    params.max_input_seq_len, params.cache_type, params.quant_scale_kv, params.helix_position_offsets,
-                    params.absorption_mode, quant_q_fp8, params.quant_scale_qkv, params.bmm1_scale, params.bmm2_scale,
-                    params.dequant_scale_q, params.dequant_scale_kv, params.quant_scale_o, params.host_bmm1_scale);
+            applyMLARopeAndAssignQKVKernelOptContext<T, 256, 448, 64, KVCacheBuffer, true><<<grid, 256, 0, stream>>>(
+                params.q_buf, params.q_pe, params.k_buf, params.latent_cache, kv_cache_buffer, params.q_pe_ld,
+                params.q_pe_stride, params.cos_sin_cache, params.head_num, head_size, params.meta.kv_lora_rank,
+                params.cu_q_seqlens, params.cache_seq_lens, params.max_input_seq_len, params.cache_type,
+                params.quant_scale_kv, params.helix_position_offsets, params.absorption_mode, params.q_rope_applied,
+                quant_q_fp8, params.quant_scale_qkv, params.bmm1_scale, params.bmm2_scale, params.dequant_scale_q,
+                params.dequant_scale_kv, params.quant_scale_o, params.host_bmm1_scale);
         }
         else
         {
@@ -1540,7 +1876,7 @@ void invokeMLARopeContext(MlaParams<T>& params, KVCacheBuffer kv_cache_buffer, c
                 params.q_buf, params.q_pe, params.k_buf, params.latent_cache, kv_cache_buffer, params.q_pe_ld,
                 params.q_pe_stride, params.cos_sin_cache, params.head_num, head_size, params.meta.kv_lora_rank,
                 params.cu_q_seqlens, params.cache_seq_lens, params.max_input_seq_len, params.cache_type,
-                params.quant_scale_kv, params.helix_position_offsets, params.absorption_mode);
+                params.quant_scale_kv, params.helix_position_offsets, params.absorption_mode, params.q_rope_applied);
         }
     }
 }
@@ -1548,17 +1884,25 @@ void invokeMLARopeContext(MlaParams<T>& params, KVCacheBuffer kv_cache_buffer, c
 template <typename T>
 void invokeMLAContextFp8Quantize(MlaParams<T>& params, int total_kv_len, cudaStream_t stream)
 {
-    TLLM_CHECK_WITH_INFO(params.cache_type == KvCacheDataType::FP8, "MLA Context: cache_type must be FP8");
+    TLLM_CHECK_WITH_INFO(total_kv_len >= 0, "MLA Context: total_kv_len must be nonnegative");
+    TLLM_CHECK_WITH_INFO(params.cache_type == KvCacheDataType::FP8 || params.cache_type == KvCacheDataType::NVFP4,
+        "MLA Context: cache_type must be FP8 or NVFP4");
     TLLM_CHECK_WITH_INFO(params.q_buf != nullptr, "MLA Context: q_buf must be non-null");
-    TLLM_CHECK_WITH_INFO(params.absorption_mode || params.k_buf != nullptr,
+    TLLM_CHECK_WITH_INFO(params.absorption_mode || total_kv_len == 0 || params.k_buf != nullptr,
         "MLA Context: k_buf must be non-null in non-absorption mode");
-    TLLM_CHECK_WITH_INFO(params.absorption_mode || params.v_buf != nullptr,
+    TLLM_CHECK_WITH_INFO(params.absorption_mode || total_kv_len == 0 || params.v_buf != nullptr,
         "MLA Context: v_buf must be non-null in non-absorption mode");
     TLLM_CHECK_WITH_INFO(params.quant_q_buf != nullptr, "MLA Context: quant_q_buf must be non-null");
-    TLLM_CHECK_WITH_INFO(params.absorption_mode || params.quant_k_buf != nullptr,
+    TLLM_CHECK_WITH_INFO(params.absorption_mode || total_kv_len == 0 || params.quant_k_buf != nullptr,
         "MLA Context: quant_k_buf must be non-null in non-absorption mode");
-    TLLM_CHECK_WITH_INFO(params.absorption_mode || params.quant_v_buf != nullptr,
+    TLLM_CHECK_WITH_INFO(params.absorption_mode || total_kv_len == 0 || params.quant_v_buf != nullptr,
         "MLA Context: quant_v_buf must be non-null in non-absorption mode");
+    TLLM_CHECK_WITH_INFO(params.absorption_mode || params.v_token_stride_elements >= 0,
+        "MLA Context: V token stride must be nonnegative");
+
+    size_t const srcVTokenStride = params.v_token_stride_elements > 0
+        ? static_cast<size_t>(params.v_token_stride_elements)
+        : static_cast<size_t>(params.meta.qk_nope_head_dim + params.meta.v_head_dim) * params.head_num;
 
     TLLM_LOG_DEBUG("MLA RoPE Context: Quantizing separate qkv to FP8");
 
@@ -1568,12 +1912,15 @@ void invokeMLAContextFp8Quantize(MlaParams<T>& params, int total_kv_len, cudaStr
         // Convert Q to FP8 in absorption mode.
         if (params.absorption_mode)
         {
+            // Q-sized grids can reduce idle blocks but also useful CTA parallelism.
+            static bool const useQLenForQuantGrid = getBoolEnv("TRTLLM_MLA_Q_QUANT_GRID_USE_Q_LEN");
+            int const quantGridLen = useQLenForQuantGrid ? params.acc_q_len : total_kv_len;
 
             if (params.meta.rope_append)
             {
                 constexpr int threads_per_block = 288;
                 constexpr int num_tokens_per_block = threads_per_block * 16 / 576 * sizeof(T);
-                dim3 grid(int(tensorrt_llm::common::divUp(total_kv_len, num_tokens_per_block)), 1, params.head_num);
+                dim3 grid(int(tensorrt_llm::common::divUp(quantGridLen, num_tokens_per_block)), 1, params.head_num);
 
                 TLLM_LOG_DEBUG(
                     "Launching quantizeCopyInputToFp8Kernel with grid_size: (%d, %d, %d), threads_per_block: %d, "
@@ -1585,14 +1932,14 @@ void invokeMLAContextFp8Quantize(MlaParams<T>& params, int total_kv_len, cudaStr
                         static_cast<__nv_fp8_e4m3*>(params.quant_q_buf), params.k_buf,
                         static_cast<__nv_fp8_e4m3*>(params.quant_k_buf), params.v_buf,
                         static_cast<__nv_fp8_e4m3*>(params.quant_v_buf), params.acc_q_len, total_kv_len,
-                        params.quant_scale_qkv, params.bmm1_scale, params.bmm2_scale, params.quant_scale_o,
-                        params.dequant_scale_q, params.dequant_scale_kv, params.host_bmm1_scale);
+                        srcVTokenStride, params.quant_scale_qkv, params.bmm1_scale, params.bmm2_scale,
+                        params.quant_scale_o, params.dequant_scale_q, params.dequant_scale_kv, params.host_bmm1_scale);
             }
             else
             {
                 constexpr int threads_per_block = 256;
                 constexpr int num_tokens_per_block = threads_per_block * 16 / 512 * sizeof(T);
-                dim3 grid(int(tensorrt_llm::common::divUp(total_kv_len, num_tokens_per_block)), 1, params.head_num);
+                dim3 grid(int(tensorrt_llm::common::divUp(quantGridLen, num_tokens_per_block)), 1, params.head_num);
 
                 TLLM_LOG_DEBUG(
                     "Launching quantizeCopyInputToFp8Kernel with grid_size: (%d, %d, %d), threads_per_block: %d, "
@@ -1604,31 +1951,75 @@ void invokeMLAContextFp8Quantize(MlaParams<T>& params, int total_kv_len, cudaStr
                         static_cast<__nv_fp8_e4m3*>(params.quant_q_buf), params.k_buf,
                         static_cast<__nv_fp8_e4m3*>(params.quant_k_buf), params.v_buf,
                         static_cast<__nv_fp8_e4m3*>(params.quant_v_buf), params.acc_q_len, total_kv_len,
-                        params.quant_scale_qkv, params.bmm1_scale, params.bmm2_scale, params.quant_scale_o,
-                        params.dequant_scale_q, params.dequant_scale_kv, params.host_bmm1_scale);
+                        srcVTokenStride, params.quant_scale_qkv, params.bmm1_scale, params.bmm2_scale,
+                        params.quant_scale_o, params.dequant_scale_q, params.dequant_scale_kv, params.host_bmm1_scale);
             }
         }
-        else
+        else if (params.fp8_kv_input)
         {
-            // The Q or K tensor has layout of [num_tokens, head_num, 192] in the non-absorption mode.
-            // The V tensor has layout of [num_tokens, head_num, 128] in the non-absorption mode.
-            // Convert Q, K, V to FP8 in non-absorption mode.
-
+            // K and V are FP8 already: quantize Q only, or nothing when it is FP8 too. Block 0 still
+            // writes the BMM scales.
             constexpr int threads_per_block = 384;
             constexpr int num_tokens_per_block = threads_per_block * 16 / 192 * sizeof(T);
-            dim3 grid(int(tensorrt_llm::common::divUp(total_kv_len, num_tokens_per_block)), 1, params.head_num);
+            int const q_len = params.fp8_q_input ? 0 : params.acc_q_len;
+            dim3 grid(std::max(1, int(tensorrt_llm::common::divUp(q_len, num_tokens_per_block))), 1,
+                params.fp8_q_input ? 1 : params.head_num);
 
             TLLM_LOG_DEBUG(
-                "Launching quantizeCopyInputToFp8Kernel with grid_size: (%d, %d, %d), threads_per_block: %d, "
-                "total_kv_len: %d, acc_q_len: %d, absorption_mode: %d",
-                grid.x, grid.y, grid.z, threads_per_block, total_kv_len, params.acc_q_len, params.absorption_mode);
+                "Launching quantizeCopyInputToFp8Kernel (FP8 K/V input) with grid_size: (%d, %d, %d), "
+                "threads_per_block: %d, acc_q_len: %d, fp8_q_input: %d",
+                grid.x, grid.y, grid.z, threads_per_block, params.acc_q_len, params.fp8_q_input);
 
             quantizeCopyInputToFp8Kernel<T, threads_per_block, 128, 64, 128, false>
                 <<<grid, threads_per_block, 0, stream>>>(params.q_buf, static_cast<__nv_fp8_e4m3*>(params.quant_q_buf),
-                    params.k_buf, static_cast<__nv_fp8_e4m3*>(params.quant_k_buf), params.v_buf,
-                    static_cast<__nv_fp8_e4m3*>(params.quant_v_buf), params.acc_q_len, total_kv_len,
-                    params.quant_scale_qkv, params.bmm1_scale, params.bmm2_scale, params.quant_scale_o,
-                    params.dequant_scale_q, params.dequant_scale_kv, params.host_bmm1_scale);
+                    /*k_buf=*/nullptr, /*quant_k_buf=*/nullptr, /*v_buf=*/nullptr, /*quant_v_buf=*/nullptr, q_len,
+                    /*total_kv_len=*/0, srcVTokenStride, params.quant_scale_qkv, params.bmm1_scale, params.bmm2_scale,
+                    params.quant_scale_o, params.dequant_scale_q, params.dequant_scale_kv, params.host_bmm1_scale);
+        }
+        else
+        {
+            // Expanded Q/K and V can have different widths. Keep the D192/V128
+            // launch geometry while admitting the equal-width context kernels.
+            auto launch = [&](auto nopeDimTag, auto valueDimTag, auto blockSizeTag)
+            {
+                constexpr int kNopeDim = decltype(nopeDimTag)::value;
+                constexpr int kValueDim = decltype(valueDimTag)::value;
+                constexpr int kRopeDim = 64;
+                constexpr int kQkDim = kNopeDim + kRopeDim;
+                constexpr int kThreadsPerBlock = decltype(blockSizeTag)::value;
+                constexpr int kTokensPerBlock = kThreadsPerBlock * 16 / kQkDim * sizeof(T);
+                // Empty cached partitions still need the Q quantization and scales.
+                int const tokens = std::max(params.acc_q_len, total_kv_len);
+                dim3 grid(int(tensorrt_llm::common::divUp(tokens, kTokensPerBlock)), 1, params.head_num);
+                quantizeCopyInputToFp8Kernel<T, kThreadsPerBlock, kNopeDim, kRopeDim, kValueDim, false>
+                    <<<grid, kThreadsPerBlock, 0, stream>>>(params.q_buf,
+                        static_cast<__nv_fp8_e4m3*>(params.quant_q_buf), params.k_buf,
+                        static_cast<__nv_fp8_e4m3*>(params.quant_k_buf), params.v_buf,
+                        static_cast<__nv_fp8_e4m3*>(params.quant_v_buf), params.acc_q_len, total_kv_len,
+                        srcVTokenStride, params.quant_scale_qkv, params.bmm1_scale, params.bmm2_scale,
+                        params.quant_scale_o, params.dequant_scale_q, params.dequant_scale_kv, params.host_bmm1_scale);
+            };
+            TLLM_CHECK_WITH_INFO(
+                params.meta.qk_rope_head_dim == 64, "Expanded MLA FP8 quantization requires RoPE dimension 64");
+            if (params.meta.qk_nope_head_dim == 64 && params.meta.v_head_dim == 128)
+            {
+                launch(std::integral_constant<int, 64>{}, std::integral_constant<int, 128>{},
+                    std::integral_constant<int, 256>{});
+            }
+            else if (params.meta.qk_nope_head_dim == 128 && params.meta.v_head_dim == 128)
+            {
+                launch(std::integral_constant<int, 128>{}, std::integral_constant<int, 128>{},
+                    std::integral_constant<int, 384>{});
+            }
+            else if (params.meta.qk_nope_head_dim == 192 && params.meta.v_head_dim == 256)
+            {
+                launch(std::integral_constant<int, 192>{}, std::integral_constant<int, 256>{},
+                    std::integral_constant<int, 256>{});
+            }
+            else
+            {
+                TLLM_THROW("Expanded MLA FP8 quantization supports QK/V=(128,128), (192,128) or (256,256)");
+            }
         }
     }
     else
@@ -1650,8 +2041,11 @@ void invokeMLARopeGeneration(MlaParams<T>& params, KVCacheBuffer kv_cache_buffer
     bool const useFusedFp8Q = params.fuse_q_fp8_in_rope && params.cache_type == KvCacheDataType::FP8
         && params.quant_q_buf != nullptr && params.quant_scale_qkv != nullptr;
 
-    dim3 grid(int(tensorrt_llm::common::divUp(params.acc_q_len, 32)), params.head_num + 1 + 8);
-    if (params.cache_type == KvCacheDataType::FP8 && !useFusedFp8Q)
+    dim3 grid(int(tensorrt_llm::common::divUp(params.acc_q_len, 32)),
+        params.q_rope_applied ? 1 + 8 : params.head_num + 1 + 8);
+    if (!params.q_rope_applied
+        && ((params.cache_type == KvCacheDataType::FP8 && !useFusedFp8Q)
+            || params.cache_type == KvCacheDataType::NVFP4))
         grid.y += params.head_num * 8;
     TLLM_CHECK_WITH_INFO(params.acc_q_len % params.batch_size == 0,
         "MLA can only support input sequences with the same sequence length.");
@@ -1685,17 +2079,20 @@ void invokeMLARopeGeneration(MlaParams<T>& params, KVCacheBuffer kv_cache_buffer
     float const* quant_scale_q_eff = useFusedFp8Q ? params.quant_scale_qkv : params.quant_scale_q;
 
     cudaLaunchKernelEx(&config, kernel_instance, params.q_buf, params.q_pe, params.latent_cache, params.quant_q_buf,
-        kv_cache_buffer, params.cos_sin_cache, params.head_num, params.meta.kv_lora_rank, params.acc_q_len, seq_len,
-        params.seqQOffset, params.fmha_tile_counter, params.cache_seq_lens, params.cu_kv_seqlens, params.q_pe_ld,
-        params.q_pe_stride, params.cache_type, params.bmm1_scale, params.bmm2_scale, params.quant_scale_o,
-        quant_scale_q_eff, params.quant_scale_kv, params.dequant_scale_q, params.dequant_scale_kv,
-        params.host_bmm1_scale, params.helix_position_offsets, params.helix_is_inactive_rank,
-        params.precomputed_cu_seqlens, params.precomputed_fmha_scheduler);
+        kv_cache_buffer, params.kv_cache_block_scales_buffer, params.cos_sin_cache, params.head_num,
+        params.meta.kv_lora_rank, params.acc_q_len, seq_len, params.seqQOffset, params.fmha_tile_counter,
+        params.cache_seq_lens, params.cu_kv_seqlens, params.q_pe_ld, params.q_pe_stride, params.cache_type,
+        params.bmm1_scale, params.bmm2_scale, params.quant_scale_o, quant_scale_q_eff, params.quant_scale_kv,
+        params.dequant_scale_q, params.dequant_scale_kv, params.host_bmm1_scale, params.helix_position_offsets,
+        params.helix_is_inactive_rank, params.helix_local_slots, params.precomputed_cu_seqlens,
+        params.precomputed_fmha_scheduler, params.q_rope_applied);
 }
 
 template <typename T, typename KVCacheBuffer>
 void invokeMLAKvNormRopeQuantGeneration(MlaParams<T>& params, KVCacheBuffer kv_cache_buffer, cudaStream_t stream)
 {
+    TLLM_CHECK_WITH_INFO(params.cache_type != KvCacheDataType::NVFP4,
+        "Fused generation kv-norm does not yet support writing an NVFP4 MLA cache.");
     // DSv4 layout only: the kernel describes the latent row with its K_DIM/ROPE_DIM
     // template constants, so kv_lora_rank must actually match.
     TLLM_CHECK_WITH_INFO(!params.meta.rope_append && params.meta.kv_lora_rank == 448,
@@ -1805,25 +2202,26 @@ void invokeMLALoadPagedKV(T* compressed_kv_ptr, T* k_pe_ptr, KVBlockArray& kv_ca
 }
 
 template <typename T, typename TCache>
-void invokeMLARopeAppendPagedKVAssignQ(KVBlockArray& kv_cache, T* q_ptr, T* latent_cache_ptr, int const num_requests,
-    int64_t const* cu_ctx_cached_kv_lens, int64_t const* cu_seq_lens, int const max_input_uncached_seq_len,
-    float2 const* cos_sin_cache, size_t head_num, int nope_size, int rope_size, int lora_size,
-    float const* kv_scale_orig_quant_ptr, cudaStream_t stream)
+void invokeMLARopeAppendPagedKVAssignQ(KVBlockArray& kv_cache, KVBlockArray& kv_scale_cache, T* q_ptr,
+    T* latent_cache_ptr, int const num_requests, int64_t const* cu_ctx_cached_kv_lens, int64_t const* cu_seq_lens,
+    int const max_input_uncached_seq_len, float2 const* cos_sin_cache, size_t head_num, int nope_size, int rope_size,
+    int lora_size, KvCacheDataType cache_type, float const* kv_scale_orig_quant_ptr, int32_t const* kvCacheLocalSlots,
+    cudaStream_t stream)
 {
     dim3 grid(int(tensorrt_llm::common::divUp(max_input_uncached_seq_len, 32)), num_requests, head_num + 1 + 8);
     TLLM_CHECK_WITH_INFO(lora_size == 512 || lora_size == 448, "lora_size should be equal to %d or %d", 512, 448);
     TLLM_CHECK_WITH_INFO(rope_size == 64, "rope_size should be equal to %d", 64);
     if (lora_size == 512)
     {
-        applyMLARopeAppendPagedKVAssignQKernel<T, TCache, 256, 512, 64><<<grid, 256, 0, stream>>>(kv_cache, q_ptr,
-            latent_cache_ptr, cu_ctx_cached_kv_lens, cu_seq_lens, max_input_uncached_seq_len, cos_sin_cache, head_num,
-            nope_size, kv_scale_orig_quant_ptr);
+        applyMLARopeAppendPagedKVAssignQKernel<T, TCache, 256, 512, 64><<<grid, 256, 0, stream>>>(kv_cache,
+            kv_scale_cache, q_ptr, latent_cache_ptr, cu_ctx_cached_kv_lens, cu_seq_lens, max_input_uncached_seq_len,
+            cos_sin_cache, head_num, nope_size, cache_type, kv_scale_orig_quant_ptr, kvCacheLocalSlots);
     }
     else
     {
-        applyMLARopeAppendPagedKVAssignQKernel<T, TCache, 256, 448, 64><<<grid, 256, 0, stream>>>(kv_cache, q_ptr,
-            latent_cache_ptr, cu_ctx_cached_kv_lens, cu_seq_lens, max_input_uncached_seq_len, cos_sin_cache, head_num,
-            nope_size, kv_scale_orig_quant_ptr);
+        applyMLARopeAppendPagedKVAssignQKernel<T, TCache, 256, 448, 64><<<grid, 256, 0, stream>>>(kv_cache,
+            kv_scale_cache, q_ptr, latent_cache_ptr, cu_ctx_cached_kv_lens, cu_seq_lens, max_input_uncached_seq_len,
+            cos_sin_cache, head_num, nope_size, cache_type, kv_scale_orig_quant_ptr, kvCacheLocalSlots);
     }
 }
 
@@ -1851,11 +2249,11 @@ INSTANTIATE_MLA_QUANTIZE(__nv_bfloat16);
     template void invokeMLALoadPagedKV<T, TCache>(T * compressed_kv_ptr, T * k_pe_ptr, KVBlockArray & kv_cache,        \
         int const num_contexts, int64_t const* cu_ctx_cached_kv_lens, int const max_input_seq_len,                     \
         int const lora_size, int const rope_size, float const* kv_scale_quant_orig_ptr, cudaStream_t stream);          \
-    template void invokeMLARopeAppendPagedKVAssignQ<T, TCache>(KVBlockArray & kv_cache, T * q_ptr,                     \
-        T * latent_cache_ptr, int const num_requests, int64_t const* cu_ctx_cached_kv_lens,                            \
+    template void invokeMLARopeAppendPagedKVAssignQ<T, TCache>(KVBlockArray & kv_cache, KVBlockArray & kv_scale_cache, \
+        T * q_ptr, T * latent_cache_ptr, int const num_requests, int64_t const* cu_ctx_cached_kv_lens,                 \
         int64_t const* cu_seq_lens, int const max_input_uncached_seq_len, float2 const* cos_sin_cache,                 \
-        size_t head_num, int nope_size, int rope_size, int lora_size, float const* kv_scale_orig_quant_ptr,            \
-        cudaStream_t stream);
+        size_t head_num, int nope_size, int rope_size, int lora_size, KvCacheDataType cache_type,                      \
+        float const* kv_scale_orig_quant_ptr, int32_t const* kvCacheLocalSlots, cudaStream_t stream);
 
 INSTANTIATE_RW_KVCACHE_MLA(float, float);
 INSTANTIATE_RW_KVCACHE_MLA(float, __nv_fp8_e4m3);
@@ -2008,6 +2406,78 @@ void invokeMLARoPEInplace(T* data, int32_t const* position_ids, float const* cos
 
 INSTANTIATE_MLA_ROPE_INPLACE(__nv_bfloat16);
 INSTANTIATE_MLA_ROPE_INPLACE(half);
+
+template <typename T>
+__global__ void reorderHelixMlaKVKernel(T const* gathered, T* compressedKv, T* kPe, int64_t const* cuGlobal,
+    int64_t const* globalOffsets, int64_t const* cuLocal, int64_t const* localOffsets, int64_t const* rankOffsets,
+    int numTokens, int numContexts, int cpSize, int tokensPerBlock, int loraSize, int ropeSize)
+{
+    constexpr int kWarpSize = 32;
+    constexpr int kWarpsPerBlock = 4;
+    constexpr int kElementsPerVector = sizeof(uint4) / sizeof(T);
+    int const token = blockIdx.x * kWarpsPerBlock + threadIdx.x / kWarpSize;
+    if (token >= numTokens)
+    {
+        return;
+    }
+    // Repeated boundaries represent requests with no history in this chunk.
+    int left = 0;
+    int right = numContexts;
+    while (left < right)
+    {
+        int const mid = (left + right) / 2;
+        if (cuGlobal[mid + 1] <= token)
+        {
+            left = mid + 1;
+        }
+        else
+        {
+            right = mid;
+        }
+    }
+    int const request = left;
+    int64_t const position = globalOffsets[request] + token - cuGlobal[request];
+    int const owner = (position / tokensPerBlock) % cpSize;
+    int64_t const slot
+        = position / (static_cast<int64_t>(tokensPerBlock) * cpSize) * tokensPerBlock + position % tokensPerBlock;
+    int64_t const sourceRow = rankOffsets[owner] + cuLocal[owner * (numContexts + 1) + request] + slot
+        - localOffsets[owner * numContexts + request];
+    int const kvVectors = loraSize / kElementsPerVector;
+    int const peVectors = ropeSize / kElementsPerVector;
+    auto const* source = reinterpret_cast<uint4 const*>(gathered) + sourceRow * (kvVectors + peVectors);
+    int const lane = threadIdx.x % kWarpSize;
+    for (int column = lane; column < kvVectors; column += kWarpSize)
+    {
+        reinterpret_cast<uint4*>(compressedKv)[static_cast<int64_t>(token) * kvVectors + column] = source[column];
+    }
+    for (int column = lane; column < peVectors; column += kWarpSize)
+    {
+        reinterpret_cast<uint4*>(kPe)[static_cast<int64_t>(token) * peVectors + column] = source[kvVectors + column];
+    }
+}
+
+template <typename T>
+void invokeReorderHelixMlaKV(T const* gathered, T* compressedKv, T* kPe, int64_t const* cuGlobal,
+    int64_t const* globalOffsets, int64_t const* cuLocal, int64_t const* localOffsets, int64_t const* rankOffsets,
+    int numTokens, int numContexts, int cpSize, int tokensPerBlock, int loraSize, int ropeSize, cudaStream_t stream)
+{
+    constexpr int kWarpsPerBlock = 4;
+    constexpr int kThreadsPerBlock = 128;
+    if (numTokens > 0)
+    {
+        reorderHelixMlaKVKernel<T><<<divUp(numTokens, kWarpsPerBlock), kThreadsPerBlock, 0, stream>>>(gathered,
+            compressedKv, kPe, cuGlobal, globalOffsets, cuLocal, localOffsets, rankOffsets, numTokens, numContexts,
+            cpSize, tokensPerBlock, loraSize, ropeSize);
+    }
+}
+
+template void invokeReorderHelixMlaKV<half>(half const*, half*, half*, int64_t const*, int64_t const*, int64_t const*,
+    int64_t const*, int64_t const*, int, int, int, int, int, int, cudaStream_t);
+template void invokeReorderHelixMlaKV<__nv_bfloat16>(__nv_bfloat16 const*, __nv_bfloat16*, __nv_bfloat16*,
+    int64_t const*, int64_t const*, int64_t const*, int64_t const*, int64_t const*, int, int, int, int, int, int,
+    cudaStream_t);
+template void invokeReorderHelixMlaKV<float>(float const*, float*, float*, int64_t const*, int64_t const*,
+    int64_t const*, int64_t const*, int64_t const*, int, int, int, int, int, int, cudaStream_t);
 
 } // namespace kernels
 

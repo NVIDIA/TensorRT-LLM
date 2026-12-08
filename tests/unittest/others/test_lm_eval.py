@@ -39,16 +39,21 @@ import importlib
 import os
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import click
 import pytest
+from click.testing import CliRunner
 
 from tensorrt_llm.evaluate.covost2 import CoVoST2
 from tensorrt_llm.evaluate.lm_eval import (
+    GSM8K,
     LM_EVAL_DEFAULT_IMAGE_PLACEHOLDER,
     MAX_IN_FLIGHT_ENV_VAR,
     LmEvalWrapper,
     MultimodalLmEvalWrapper,
+    _override_stop_strings,
 )
 from tensorrt_llm.evaluate.lm_eval_tasks.aime.utils import (
     is_equiv,
@@ -291,6 +296,48 @@ def test_sampling_override_no_cli_falls_back_to_yaml():
     assert out.temperature == 0.0
     assert out.max_tokens == 256
     assert out.stop == ["</s>"]
+
+
+# ===========================================================================
+# reasoning_parser: scored on the response, not its reasoning
+# ===========================================================================
+
+
+def _make_reasoning_wrapper(reasoning_parser: str | None) -> LmEvalWrapper:
+    return LmEvalWrapper(MagicMock(), reasoning_parser=reasoning_parser)
+
+
+def _output(text: str):
+    return MagicMock(outputs=[MagicMock(text=text)])
+
+
+def test_special_token_reasoning_delimiters_stay_in_the_text():
+    wrapper = _make_reasoning_wrapper("mistral_large_4")
+    out = wrapper._get_sampling_params({"max_gen_toks": 512, "until": ["</s>"]})
+    assert out.skip_special_tokens is False
+    for reasoning_parser in (None, "deepseek-r1"):
+        out = _make_reasoning_wrapper(reasoning_parser)._get_sampling_params({"max_gen_toks": 512})
+        assert out.skip_special_tokens is True
+
+
+@pytest.mark.parametrize(
+    "text, response",
+    [
+        # The answer after the reasoning block; the end of sequence is dropped.
+        ("[THINK]Option B is wrong, so C.[/THINK]Answer: C</s>", "Answer: C"),
+        # A reasoning block cut off by max_tokens leaves no response.
+        ("[THINK]Option B is wrong, so", ""),
+        # No reasoning block: the whole text is the response.
+        ("Answer: C</s>", "Answer: C"),
+    ],
+)
+def test_outputs_are_scored_on_the_response_the_parser_separates(text, response):
+    assert _make_reasoning_wrapper("mistral_large_4")._response_text(_output(text)) == response
+
+
+def test_without_a_reasoning_parser_outputs_are_scored_on_their_text():
+    text = "[THINK]reasoning[/THINK]Answer: C"
+    assert _make_reasoning_wrapper(None)._response_text(_output(text)) == text
 
 
 # ===========================================================================
@@ -1772,3 +1819,524 @@ def test_k3_channel_extracting_to_nothing_falls_back_to_cascade():
     """
     out = _k3_output("Elimination shows the answer is (B).", "** **")
     assert extract_kimi_k3_mmmu_answer(out) == "B"
+
+
+# ===========================================================================
+# _override_stop_strings — CLI override of the task yaml's ``until`` list
+# ===========================================================================
+
+
+class _FakeTaskConfig:
+    """Minimal stand-in for lm-eval's ``TaskConfig``."""
+
+    def __init__(self, generation_kwargs):
+        self.generation_kwargs = generation_kwargs
+
+
+class _FakeStopStringTask:
+    """Minimal stand-in for lm-eval's ``ConfigurableTask``."""
+
+    def __init__(self, generation_kwargs=None):
+        self.config = _FakeTaskConfig(generation_kwargs)
+
+    def set_config(self, key, value):
+        setattr(self.config, key, value)
+
+
+def test_override_stop_strings_replaces_until():
+    """The yaml's ``until`` list is replaced, not appended to."""
+    task = _FakeStopStringTask({"until": ["Question:", "</s>"]})
+    _override_stop_strings(task, ["<|im_end|>"])
+    assert task.config.generation_kwargs["until"] == ["<|im_end|>"]
+
+
+def test_override_stop_strings_preserves_other_gen_kwargs():
+    """Only ``until`` changes; max_gen_toks / do_sample survive."""
+    task = _FakeStopStringTask({"until": ["Question:"], "max_gen_toks": 256, "do_sample": False})
+    _override_stop_strings(task, ["</s>"])
+    assert task.config.generation_kwargs == {
+        "until": ["</s>"],
+        "max_gen_toks": 256,
+        "do_sample": False,
+    }
+
+
+def test_override_stop_strings_on_task_without_generation_kwargs():
+    """A task yaml with no gen_kwargs at all still gets an ``until`` list."""
+    task = _FakeStopStringTask(None)
+    _override_stop_strings(task, ["</s>"])
+    assert task.config.generation_kwargs == {"until": ["</s>"]}
+
+
+def test_override_stop_strings_empty_list_disables_stopping():
+    """An explicit empty list is honored, i.e. generate to max_gen_toks."""
+    task = _FakeStopStringTask({"until": ["Question:"]})
+    _override_stop_strings(task, [])
+    assert task.config.generation_kwargs["until"] == []
+
+
+def test_override_stop_strings_does_not_alias_caller_list():
+    """The stored list is a copy; later caller mutation must not leak in."""
+    stop_strings = ["</s>"]
+    task = _FakeStopStringTask({"until": ["Question:"]})
+    _override_stop_strings(task, stop_strings)
+    stop_strings.append("<|im_end|>")
+    assert task.config.generation_kwargs["until"] == ["</s>"]
+
+
+def test_override_stop_strings_does_not_mutate_original_gen_kwargs():
+    """The task's original gen_kwargs dict object is left untouched."""
+    original = {"until": ["Question:"], "max_gen_toks": 256}
+    task = _FakeStopStringTask(original)
+    _override_stop_strings(task, ["</s>"])
+    assert original == {"until": ["Question:"], "max_gen_toks": 256}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param('"</s>"', id="json_string"),
+        pytest.param('{"until": ["</s>"]}', id="json_object"),
+        pytest.param('["</s>", 42]', id="list_with_non_string_member"),
+    ],
+)
+def test_stop_strings_cli_rejects_non_list_of_strings(value):
+    """``--stop_strings`` rejects valid JSON that is not a list of strings.
+
+    Command-level: the real ``gsm8k`` click command is invoked, and the
+    ``_parse_stop_strings`` callback must raise ``click.BadParameter``
+    during parameter processing, before the command body runs.
+    """
+    result = CliRunner().invoke(GSM8K.command, ["--stop_strings", value], standalone_mode=False)
+    assert isinstance(result.exception, click.BadParameter)
+    assert "JSON list of strings" in result.exception.message
+
+
+# ===========================================================================
+# Mistral-native checkpoints: mistral-common renders the chat with its images
+# ===========================================================================
+
+_P = LM_EVAL_DEFAULT_IMAGE_PLACEHOLDER
+
+
+@pytest.mark.parametrize(
+    "force_single,history,sizes,expected",
+    [
+        (
+            False,
+            [
+                {"role": "user", "content": f"Before {_P} between {_P} after"},
+                {"role": "assistant", "content": "Two pictures."},
+                {"role": "user", "content": f"Compare to {_P} again."},
+            ],
+            [(84, 56), (56, 112), (84, 56)],
+            [
+                {"role": "user", "content": ["Before ", 0, " between ", 1, " after"]},
+                {"role": "assistant", "content": "Two pictures."},
+                {"role": "user", "content": ["Compare to ", 2, " again."]},
+            ],
+        ),
+        # is_force_single_image keeps the first placeholder for the one image it passes.
+        (
+            True,
+            [{"role": "user", "content": f"{_P} and {_P}: which is red?"}],
+            [(84, 56), (56, 112)],
+            [{"role": "user", "content": [0, " and ", ": which is red?"]}],
+        ),
+    ],
+    ids=["in_place", "forced_single"],
+)
+def test_native_mistral_eval_renders_the_chat_with_its_images(
+    force_single, history, sizes, expected
+):
+    """The engine gets the ids mistral-common makes of the chat with its loaded images.
+
+    The images keep the original turn and image order; ``expected`` gives each image's index.
+    """
+    import base64
+    import io
+
+    from mistral_common.protocol.instruct.request import ChatCompletionRequest
+    from PIL import Image
+    from test_common.mistral_tekken import load_tekken
+
+    pytest.importorskip("cv2")  # mistral-common's image encoder resizes with OpenCV
+    tokenizer = load_tekken("v15")  # the bundled Tekken file has no image encoder
+    images = [Image.new("RGB", size) for size in sizes]
+
+    def image_url(image):
+        buffer = io.BytesIO()
+        image.save(buffer, "PNG")
+        return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+
+    def chunk(part):
+        if isinstance(part, str):
+            return {"type": "text", "text": part}
+        return {"type": "image_url", "image_url": {"url": image_url(images[part])}}
+
+    messages = [
+        {**m, "content": [chunk(p) for p in m["content"]]} if isinstance(m["content"], list) else m
+        for m in expected
+    ]
+    expected_ids = tokenizer.mistral.encode_chat_completion(
+        ChatCompletionRequest.from_openai(messages=messages, reasoning_effort="none")
+    ).tokens
+
+    wrapper = _make_multimodal_wrapper(model_type="mistral_common")
+    wrapper.llm.tokenizer = tokenizer
+    wrapper.is_force_single_image = force_single
+    wrapper.chat_template_kwargs = {"reasoning_effort": "none"}
+    future = MagicMock()
+    future.result.return_value.outputs = [MagicMock(text="A")]
+    wrapper.llm.generate_async.return_value = future
+    request = MagicMock()
+    request.args = (wrapper.apply_chat_template(history), {}, {"visual": images})
+    assert wrapper.generate_until([request], disable_tqdm=True) == ["A"]
+
+    submitted = wrapper.llm.generate_async.call_args.args[0]
+    assert submitted["prompt_token_ids"] == expected_ids and "prompt" not in submitted
+    assert len(submitted["multi_modal_data"]["image"]) == (1 if force_single else len(images))
+
+
+def test_native_mistral_eval_continues_a_gen_prefix():
+    """A gen_prefix ends the chat with the assistant turn the model continues."""
+    from mistral_common.protocol.instruct.request import ChatCompletionRequest
+    from test_common.mistral_tekken import load_tekken
+
+    tokenizer = load_tekken("bundled")
+    wrapper = _make_multimodal_wrapper(model_type="mistral_common")
+    wrapper.llm.tokenizer = tokenizer
+    wrapper.chat_template_kwargs = None
+    history = [
+        {"role": "user", "content": "Pick a color."},
+        {"role": "assistant", "content": "The color is"},
+    ]
+    deferred = wrapper.apply_chat_template(history, add_generation_prompt=False)
+    expected = tokenizer.mistral.encode_chat_completion(
+        ChatCompletionRequest.from_openai(messages=history, continue_final_message=True)
+    ).tokens
+    assert wrapper._render_native_mistral_chat(deferred, []) == expected
+
+
+def test_native_mistral_eval_puts_leftover_images_in_the_user_turn():
+    """Images past the last placeholder join the last user message.
+
+    mistral-common takes images in user messages only, so they cannot join an assistant
+    gen_prefix.
+    """
+    import base64
+    import io
+
+    from mistral_common.protocol.instruct.request import ChatCompletionRequest
+    from PIL import Image
+    from test_common.mistral_tekken import load_tekken
+
+    pytest.importorskip("cv2")  # mistral-common's image encoder resizes with OpenCV
+    tokenizer = load_tekken("v15")  # the bundled Tekken file has no image encoder
+    image = Image.new("RGB", (64, 48))
+    buffer = io.BytesIO()
+    image.save(buffer, "PNG")
+    url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+    wrapper = _make_multimodal_wrapper(model_type="mistral_common")
+    wrapper.llm.tokenizer = tokenizer
+    wrapper.chat_template_kwargs = {"reasoning_effort": "none"}
+    history = [
+        {"role": "user", "content": "What is this?"},
+        {"role": "assistant", "content": "The answer is"},
+    ]
+    deferred = wrapper.apply_chat_template(history, add_generation_prompt=False)
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What is this?"},
+                {"type": "image_url", "image_url": {"url": url}},
+            ],
+        },
+        history[1],
+    ]
+    expected = tokenizer.mistral.encode_chat_completion(
+        ChatCompletionRequest.from_openai(
+            messages=messages, continue_final_message=True, reasoning_effort="none"
+        )
+    ).tokens
+    assert wrapper._render_native_mistral_chat(deferred, [image]) == expected
+
+
+def test_the_multimodal_wrapper_reads_the_loaded_model_type(tmp_path):
+    """Without a model_type, the wrapper takes the type the input processor was loaded with.
+
+    The trtllm-eval MMMU commands pass none. A Mistral-native checkpoint then needs no
+    config.json, and its Hugging Face config.json does not make it an HF model.
+    """
+    import json
+    from types import SimpleNamespace
+
+    def model_type():
+        return MultimodalLmEvalWrapper(llm, sampling_params=None, streaming=False).model_type
+
+    llm = MagicMock()
+    llm._hf_model_dir = str(tmp_path)
+    llm.input_processor.config = SimpleNamespace(model_type="mistral_common")
+    assert model_type() == "mistral_common"
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "mistral3"}))
+    assert model_type() == "mistral_common"
+    # A processor without a configuration leaves the type to config.json.
+    llm.input_processor.config = None
+    assert model_type() == "mistral3"
+
+
+# The config an LLM reads from a Mistral-Large-4 checkpoint, as far as lm-eval reads it.
+_MISTRAL_LARGE_4_CONFIG = SimpleNamespace(model_type="mistral_large_4")
+
+
+def _native_tokenizer():
+    """A tokenizer the wrapper reads as mistral-common's: its chats reach the engine as ids."""
+    from tensorrt_llm._torch.models.checkpoints.mistral.tokenizer import MistralTokenizer
+
+    return MagicMock(spec=MistralTokenizer)
+
+
+def test_native_mistral_eval_does_not_require_a_synthetic_hf_config():
+    from types import SimpleNamespace
+
+    wrapper = _make_multimodal_wrapper(model_type="mistral_large_4")
+    llm = SimpleNamespace(
+        input_processor=SimpleNamespace(config=_MISTRAL_LARGE_4_CONFIG),
+        _hf_model_dir="/no-config-json",
+    )
+    assert wrapper._get_model_type(llm) == "mistral_large_4"
+
+
+@pytest.mark.parametrize("prompt", [None, "[INST]Q[/INST]"])
+def test_dump_inference_results_keeps_token_id_prompts(tmp_path, prompt):
+    """A token-id prompt dumps the ids the engine received; a text prompt is re-encoded."""
+    import json
+    from types import SimpleNamespace
+
+    from tensorrt_llm.evaluate.interface import dump_inference_results
+
+    tokenizer = MagicMock()
+    tokenizer.decode.return_value = "[INST][IMG][IMG_END][/INST]"
+    tokenizer.encode.return_value = [7, 8]
+    result = SimpleNamespace(
+        prompt=prompt,
+        prompt_token_ids=[1, 3, 10, 13, 4],
+        outputs=[SimpleNamespace(token_ids=[99, 2], text="red")],
+    )
+    dump_inference_results(str(tmp_path), [result], tokenizer)
+    record = json.loads((tmp_path / "dumped_ids.json").read_text())
+    assert record["output_ids"] == [99, 2]
+    assert record["input_ids"] == ([1, 3, 10, 13, 4] if prompt is None else [7, 8])
+    if prompt is not None:
+        tokenizer.encode.assert_called_once_with(prompt)
+
+
+@pytest.mark.parametrize(
+    "window,streaming,log_samples", [(0, False, False), (2, False, False), (0, False, True)]
+)
+def test_native_text_chat_keeps_control_ids_through_harness(
+    monkeypatch, window, streaming, log_samples
+):
+    """Real harness contexts must reach generation without text re-encoding.
+
+    With log_samples, each logged sample keeps the native chat context as the
+    str envelope of the token IDs that were generated from.
+    """
+    import json
+
+    from lm_eval.evaluator import evaluate
+
+    from tensorrt_llm.evaluate.lm_eval import _NATIVE_CHAT_TOKENS_PREFIX
+
+    monkeypatch.setenv(MAX_IN_FLIGHT_ENV_VAR, str(window))
+    llm = _canned_llm(_E2E_RESPONSES)
+    llm.tokenizer = _native_tokenizer()
+    llm.tokenizer.name_or_path = "native-test"
+    llm.tokenizer.chat_template = None
+    llm.tokenizer.encode.side_effect = AssertionError("Native chat must keep token IDs")
+    expected = []
+
+    def render(history, **kwargs):
+        assert kwargs["tokenize"] is True
+        assert kwargs["return_dict"] is False
+        assert "continue_final_message" not in kwargs
+        ids = [1, 36, 1000 + len(expected), 37, 3, 4]
+        expected.append(ids)
+        return ids
+
+    llm.tokenizer.apply_chat_template.side_effect = render
+    submitted = []
+    original_generate = llm.generate_async
+
+    def generate(prompt, **kwargs):
+        submitted.append(prompt)
+        return original_generate(prompt, **kwargs)
+
+    llm.generate_async = generate
+    wrapper = LmEvalWrapper(llm, streaming=streaming)
+    # Cache serialization must not depend on a string subclass or object identity.
+    original_apply = wrapper.apply_chat_template
+    wrapper.apply_chat_template = lambda *a, **kw: json.loads(json.dumps(original_apply(*a, **kw)))
+    result = evaluate(
+        lm=wrapper,
+        task_dict={"toy_arith": _toy_task()},
+        apply_chat_template=True,
+        bootstrap_iters=0,
+        log_samples=log_samples,
+    )
+    assert result["results"]["toy_arith"]["exact_match,strict-match"] == pytest.approx(0.75)
+    assert submitted == expected
+    assert len(submitted) == 4
+    if log_samples:
+        samples = result["samples"]["toy_arith"]
+        assert len(samples) == 4
+        logged = []
+        for sample in samples:
+            context = sample["arguments"][0][0]
+            assert isinstance(context, str)
+            assert context.startswith(_NATIVE_CHAT_TOKENS_PREFIX)
+            logged.append(json.loads(context[len(_NATIVE_CHAT_TOKENS_PREFIX) :]))
+        assert sorted(logged) == sorted(submitted)
+    llm.tokenizer.encode.assert_not_called()
+
+
+def _real_tekken(source):
+    """A real tekken MistralTokenizer and the chat kwargs its instruct version accepts."""
+    from test_common.mistral_tekken import load_tekken
+
+    tokenizer = load_tekken(source)
+    if source == "bundled":
+        # Instruct v3 has no model settings, so it rejects reasoning_effort.
+        return tokenizer, [{}]
+    return tokenizer, [
+        {"reasoning_effort": "none"},
+        {"reasoning_effort": "high"},
+    ]
+
+
+@pytest.mark.parametrize("source", ["bundled", "v15"])
+def test_native_text_chat_real_tekken_keeps_control_ids(source):
+    """The envelope carries exactly mistral-common's chat tokens.
+
+    The rendered text cannot stand in for them: tekken encodes control-token
+    strings as plain text, so re-encoding it keeps no control token but BOS.
+    """
+    tokenizer, settings = _real_tekken(source)
+    from mistral_common.protocol.instruct.request import ChatCompletionRequest
+
+    special = set(tokenizer.all_special_ids)
+    history = [{"role": "user", "content": "What is 2+2?"}]
+    partial = history + [{"role": "assistant", "content": "The answer is"}]
+    llm = MagicMock()
+    llm.tokenizer = tokenizer
+    contexts = set()
+    for kwargs in settings:
+        wrapper = LmEvalWrapper(llm, chat_template_kwargs=kwargs)
+        context = wrapper.apply_chat_template(history)
+        contexts.add(context)
+        ids = wrapper.tok_encode(context)
+        expected = tokenizer.mistral.encode_chat_completion(
+            ChatCompletionRequest.from_openai(messages=history, **kwargs)
+        ).tokens
+        assert ids == expected
+        assert ids[0] == tokenizer.bos_token_id
+        assert len([token for token in ids if token in special]) >= 3
+
+        text = tokenizer.apply_chat_template(
+            history, tokenize=False, add_generation_prompt=True, **kwargs
+        )
+        # add_special_tokens=True is how the input processor encodes a text prompt.
+        for add_special_tokens in (False, True):
+            reencoded = tokenizer.encode(text, add_special_tokens=add_special_tokens)
+            assert [token for token in reencoded if token in special] == (
+                [tokenizer.bos_token_id] if add_special_tokens else []
+            )
+
+        # A partial assistant turn is continued, not closed.
+        continued = wrapper.tok_encode(
+            wrapper.apply_chat_template(partial, add_generation_prompt=False)
+        )
+        expected = tokenizer.mistral.encode_chat_completion(
+            ChatCompletionRequest.from_openai(
+                messages=partial, continue_final_message=True, **kwargs
+            )
+        ).tokens
+        assert continued == expected
+        piece = tokenizer.tokenizer.encode("The answer is", bos=False, eos=False)
+        assert continued[-len(piece) :] == piece
+        assert tokenizer.eos_token_id not in continued
+    # chat_template_kwargs reach the tokenizer: each reasoning effort renders differently.
+    assert len(contexts) == len(settings)
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_text_eval_plain_prompts_are_unchanged(native):
+    llm = _canned_llm(["ok"])
+    if native:
+        llm.tokenizer = _native_tokenizer()
+    wrapper = LmEvalWrapper(llm)
+    prompt = "<s>[INST]literal user text[/INST]"
+    assert wrapper._prepare_prompt(prompt) == prompt
+    wrapper.tok_encode(prompt, add_special_tokens=False)
+    llm.tokenizer.encode.assert_called_once_with(prompt, add_special_tokens=False)
+
+
+def test_native_text_chat_encoding_and_continuation():
+    from tensorrt_llm.evaluate.lm_eval import _NATIVE_CHAT_TOKENS_PREFIX
+
+    llm = MagicMock()
+    llm.tokenizer = _native_tokenizer()
+    llm.tokenizer.apply_chat_template.return_value = [1, 3, 1000, 4, 1001]
+    wrapper = LmEvalWrapper(llm, chat_template_kwargs={"reasoning_effort": "none"})
+    context = wrapper.apply_chat_template(
+        [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A"}],
+        add_generation_prompt=False,
+    )
+    assert context.startswith(_NATIVE_CHAT_TOKENS_PREFIX)
+    assert wrapper.tok_encode(context) == [1, 3, 1000, 4, 1001]
+    kwargs = llm.tokenizer.apply_chat_template.call_args.kwargs
+    assert kwargs["continue_final_message"] is True
+    assert kwargs["reasoning_effort"] == "none"
+    llm.tokenizer.encode.assert_not_called()
+    llm.tokenizer = MagicMock()
+    non_native = LmEvalWrapper(llm)
+    assert non_native._prepare_prompt(context) == context
+
+
+# Guards renderers that reject unknown arguments: continue_final_message is passed only when true.
+@pytest.mark.parametrize("add_generation_prompt", [True, False])
+def test_chat_rendering_passes_continue_final_message_only_when_true(add_generation_prompt):
+    """False is the default, and a tokenizer's own renderer may reject the argument."""
+    from tensorrt_llm.evaluate.lm_eval import LmEvalWrapper
+
+    fake_llm = MagicMock()
+    wrapper = LmEvalWrapper(fake_llm)
+    history = [{"role": "user", "content": "hello"}]
+    if not add_generation_prompt:
+        history.append({"role": "assistant", "content": "Hello"})
+    wrapper.apply_chat_template(history, add_generation_prompt=add_generation_prompt)
+    kwargs = fake_llm.tokenizer.apply_chat_template.call_args.kwargs
+    expected = {} if add_generation_prompt else {"continue_final_message": True}
+    assert {k: v for k, v in kwargs.items() if k == "continue_final_message"} == expected
+
+    captured = {}
+
+    def _fake_trtllm_apply(**kwargs):
+        captured.update(kwargs)
+        return "<stub>"
+
+    mm_wrapper = _make_multimodal_wrapper()
+    with (
+        patch(
+            "tensorrt_llm.evaluate.lm_eval.resolve_hf_chat_template", return_value="<stub-template>"
+        ),
+        patch(
+            "tensorrt_llm.evaluate.lm_eval._resolve_content_format",
+            return_value=ContentFormat.STRING,
+        ),
+        patch("tensorrt_llm.evaluate.lm_eval.trtllm_apply_chat_template", _fake_trtllm_apply),
+    ):
+        mm_wrapper.apply_chat_template(history, add_generation_prompt=add_generation_prompt)
+    mm_kwargs = captured["chat_template_kwargs"]
+    assert {k: v for k, v in mm_kwargs.items() if k == "continue_final_message"} == expected

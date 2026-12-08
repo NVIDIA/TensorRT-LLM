@@ -1,3 +1,17 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import copy
 import os
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
@@ -19,7 +33,9 @@ from tensorrt_llm._torch.peft.lora.loaders import HfLoraLoader
 from tensorrt_llm._utils import get_sm_version, mpi_disabled
 from tensorrt_llm.bindings import ipc_nvls_supported
 from tensorrt_llm.functional import PositionEmbeddingType
-from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
+    MultimodalParams)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.convert_utils import split_matrix_tp
 
@@ -29,25 +45,26 @@ from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        MultimodalPlaceholderPlacement, TextPrompt,
                        register_input_processor)
 from ...sampling_params import SamplingParams
-from ..attention_backend import AttentionMetadata
-from ..attention_backend.interface import (PositionalEmbeddingParams,
-                                           PredefinedAttentionMask, RopeParams)
+from ..attention.attention import Attention
+from ..attention.backends import AttentionMetadata
+from ..attention.backends.interface import (PositionalEmbeddingParams,
+                                            PredefinedAttentionMask, RopeParams)
 from ..model_config import ModelConfig
-from ..modules.attention import Attention
 from ..modules.decoder_layer import DecoderLayer
 from ..modules.embedding import Embedding
-from ..modules.fused_moe import (Llama4RenormalizeMoeRoutingMethod,
-                                 MoEWeightLoadingMode, create_moe)
 from ..modules.gated_mlp import GatedMLP
 from ..modules.linear import Linear, TensorParallelMode
 from ..modules.multi_stream_utils import maybe_execute_in_parallel
 from ..modules.rms_norm import RMSNorm
+from ..moe.fused_moe import (Llama4RenormalizeMoeRoutingMethod,
+                             MoEWeightLoadingMode, create_moe)
 from ..speculative import SpecMetadata
 from ..utils import AuxStreamType, Fp4QuantizedTensor
 from .modeling_multimodal_utils import fuse_input_embeds
 from .modeling_speculative import SpecDecOneEngineForCausalLM
 from .modeling_utils import (DecoderModel, DecoderModelForCausalLM,
-                             EagerFusionConfig, register_auto_model)
+                             EagerFusionConfig, moe_experts_quant_config,
+                             register_auto_model)
 
 DISAGG = os.getenv('TLLM_MULTIMODAL_DISAGGREGATED', '0') == '1'
 
@@ -306,6 +323,8 @@ class Llama4MoE(nn.Module):
             overridden_tp_size=1 if self.enable_attention_dp else None,
             reduce_output=False)
 
+        self.experts_quant_config = moe_experts_quant_config(
+            model_config, f"model.layers.{layer_idx}.feed_forward.experts")
         self.experts = create_moe(
             routing_method=Llama4RenormalizeMoeRoutingMethod(top_k),
             num_experts=num_experts,
@@ -316,6 +335,7 @@ class Llama4MoE(nn.Module):
             False,  # In both low latency and max-throughput scenarios, FusedMoE needs not to do allreduce inside op.
             weight_loading_mode=MoEWeightLoadingMode.FUSED_GATE_UP_PROJ,
             model_config=model_config,
+            override_quant_config=self.experts_quant_config,
             apply_router_weight_on_input=True,
             aux_stream_dict={AuxStreamType.MoeChunkingOverlap: aux_stream},
             layer_idx=layer_idx)
@@ -1135,6 +1155,14 @@ class LlamaModel(DecoderModel):
 class LlamaForCausalLM(SpecDecOneEngineForCausalLM[LlamaModel, LlamaConfig]):
 
     @classmethod
+    def get_preferred_kv_cache_manager_version(
+        cls,
+        pretrained_config: Any = None,
+    ) -> Literal["V2"]:
+        """Prefer KV cache manager V2 for Llama."""
+        return "V2"
+
+    @classmethod
     def get_preferred_transceiver_runtime(
         cls,
         pretrained_config: Any = None,
@@ -1445,9 +1473,17 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
         # positions via ``torch.isin(input_ids, mm_token_ids)`` without the
         # legacy ``vocab_size + 1`` remap.
         # Concatenate all multimodal embeddings
-        multimodal_data = {}
-        multimodal_data["multimodal_embedding"] = torch.cat(mm_embeddings,
-                                                            dim=0)
+        multimodal_data = {
+            "multimodal_embedding":
+            torch.cat(mm_embeddings, dim=0),
+            MULTIMODAL_ENCODER_ITEM_METADATA_KEY:
+            MultimodalItemMetadata(
+                [("image", i) for i in range(len(mm_embeddings))],
+                output_embedding_lengths=[
+                    len(embedding) for embedding in mm_embeddings
+                ],
+            ),
+        }
         return token_ids.tolist(), {"multimodal_data": multimodal_data}
 
     @torch.inference_mode()
@@ -1460,9 +1496,9 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
 
         if mm_data and mm_data.get("image"):
             images = mm_data["image"]
-            img_type = type(mm_data["image"][0])
-            do_rescale = (img_type == Image)
-            assert all(isinstance(img, img_type) for img in mm_data["image"])
+            do_rescale = isinstance(images[0], Image)
+            img_type = Image if do_rescale else type(images[0])
+            assert all(isinstance(img, img_type) for img in images)
 
         truncate_kwargs = {}
         if sampling_params.truncate_prompt_tokens is not None:
@@ -1505,6 +1541,25 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
 class Llama4ForConditionalGeneration(SpecDecOneEngineForCausalLM[Llama4Model,
                                                                  Llama4Config]):
 
+    # The vision encoder uses the Hugging Face implementation.
+    supported_encoder_attention_backends = {"vision": frozenset()}
+
+    @classmethod
+    def get_preferred_kv_cache_manager_version(
+        cls,
+        pretrained_config: Any = None,
+    ) -> Literal["V2"]:
+        """Prefer KV cache manager V2 for Llama4."""
+        return "V2"
+
+    @classmethod
+    def get_preferred_transceiver_runtime(
+        cls,
+        pretrained_config: Any = None,
+    ) -> Optional[Literal["CPP", "PYTHON"]]:
+        """Prefer the Python transceiver for Llama4 NIXL disaggregated serving."""
+        return "PYTHON"
+
     def __init__(
         self,
         model_config: ModelConfig[Llama4Config],
@@ -1524,7 +1579,7 @@ class Llama4ForConditionalGeneration(SpecDecOneEngineForCausalLM[Llama4Model,
             self.mm_encoder = Llama4VisionEncoder(full_model_config)
 
         # Surface the in-vocab image placeholder to the model engine's
-        # ``_prepare_multimodal_indices`` so it selects the ``torch.isin``
+        # ``runners.prepare_multimodal_indices`` so it selects the ``torch.isin``
         # predicate. Read from ``full_model_config`` (the top-level Llama4Config
         # holds ``image_token_index``; the text-only swapped config above does
         # not).

@@ -12,10 +12,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for the hang-traceback dumping in PeriodicJUnitXML.
+"""CPU-only tests for PeriodicJUnitXML reporting and hang tracebacks.
 
-These exercise the pure-Python wiring only (timeout resolution and the watchdog
-that writes output-dir/hang_traceback.txt); they need no GPU or model access.
+These exercise the pure-Python wiring only, including timeout resolution and the watchdog
+that writes output-dir/hang_traceback.txt with stderr as a fallback.
 
 The module under test lives in the integration-test helper package, which is not
 importable as a package here (its ``__init__`` pulls in torch), so it is imported
@@ -27,18 +27,19 @@ import faulthandler
 import os
 import sys
 import time
+import xml.etree.ElementTree as ET
+from io import StringIO
 from pathlib import Path
 from typing import Callable
 
 import pytest
+from _pytest.reports import TestReport
+
+__extra_import_path__ = ["~/tests/integration/defs/utils"]
+from periodic_junit import PeriodicJUnitXML
 
 pytestmark = pytest.mark.cpu_only
 
-REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
-PERIODIC_JUNIT_DIR = os.path.join(REPO_ROOT, "tests", "integration", "defs", "utils")
-sys.path.insert(0, PERIODIC_JUNIT_DIR)
-
-from periodic_junit import PeriodicJUnitXML  # noqa: E402
 
 # Bounds a stalled CI worker, not the expected latency: every wait below polls
 # for a condition that normally becomes true in milliseconds.
@@ -91,7 +92,7 @@ class _Item:
         self._marker = marker
 
     def get_closest_marker(self, name: str) -> _Marker | None:
-        return self._marker
+        return self._marker if name == "timeout" else None
 
 
 class _Report:
@@ -106,7 +107,7 @@ def _close(reporter: PeriodicJUnitXML) -> None:
     """Stop the watchdog and close the sidecar file."""
     # Timer.cancel() only stops a callback that has not started yet, so capture the
     # timer before _cancel_hang_timer() drops the reference and join it -- otherwise
-    # an in-flight _dump_hang() would write into the file closed below.
+    # an in-flight dump_hang() would write into the file closed below.
     timer = reporter._hang_timer
     reporter._cancel_hang_timer()
     if timer is not None:
@@ -157,14 +158,85 @@ def test_effective_timeout_resolution(make_reporter: ReporterFactory) -> None:
     assert reporter._effective_timeout(_Item()) is None
 
 
-def test_hang_dumps_traceback(make_reporter: ReporterFactory) -> None:
+def test_hang_dumps_traceback(
+    make_reporter: ReporterFactory, capfd: pytest.CaptureFixture[str]
+) -> None:
     reporter = make_reporter(hang_dump_fraction=0.1)
     # timeout 2s * 0.1 -> dump after ~0.2s.
     reporter.pytest_runtest_setup(_Item(timeout_opt=2.0))
-    path = reporter._hang_traceback_path()
-    assert _wait_until(lambda: "hang watchdog fired for pkg/test_x.py::test_y" in _read(path))
-    content = _read(path)
-    assert "Thread" in content or 'File "' in content
+    timer = reporter._hang_timer
+    assert timer is not None
+    timer.join(_POLL_TIMEOUT)
+    assert not timer.is_alive()
+
+    content = _read(reporter._hang_traceback_path())
+    assert "hang watchdog fired for pkg/test_x.py::test_y" in content
+    assert "dump_hang" in content
+    assert "test_hang_dumps_traceback" in content
+    assert "hang watchdog fired" not in capfd.readouterr().err
+
+
+def test_hang_watchdog_arms_when_sidecar_cannot_open(
+    tmp_path: Path, request: pytest.FixtureRequest, capfd: pytest.CaptureFixture[str]
+) -> None:
+    # A regular file where the output directory should be makes opening the
+    # sidecar fail; the watchdog must still arm and dump to stderr.
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("")
+    reporter = PeriodicJUnitXML(
+        xmlpath=str(blocker / "results.xml"),
+        dump_hang_traceback=True,
+        hang_dump_fraction=0.1,
+    )
+    reporter._setup_hang_dump()
+    request.addfinalizer(lambda: _close(reporter))
+    assert reporter._hang_file is None
+
+    reporter.pytest_runtest_setup(_Item(timeout_opt=2.0))
+    timer = reporter._hang_timer
+    assert timer is not None
+    timer.join(_POLL_TIMEOUT)
+    assert not timer.is_alive()
+    stderr = capfd.readouterr().err
+    assert "hang watchdog fired for pkg/test_x.py::test_y" in stderr
+    assert "test_hang_watchdog_arms_when_sidecar_cannot_open" in stderr
+
+
+def test_hang_dump_to_stderr_without_fileno(
+    make_reporter: ReporterFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reporter = make_reporter(hang_dump_fraction=0.1)
+    assert reporter._hang_file is not None
+    reporter._hang_file.close()
+
+    # Use a stream without fileno support alongside the suite's autouse capfd fixture.
+    stderr_stream = StringIO()
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stderr", stderr_stream)
+        reporter.pytest_runtest_setup(_Item(timeout_opt=2.0))
+        timer = reporter._hang_timer
+        assert timer is not None
+        timer.join(_POLL_TIMEOUT)
+        assert not timer.is_alive()
+
+    stderr = stderr_stream.getvalue()
+    assert "hang watchdog fired for pkg/test_x.py::test_y" in stderr
+    # The test thread is distinct from the watchdog running the no-fileno fallback.
+    assert "test_hang_dump_to_stderr_without_fileno" in stderr
+    assert 'File "' in stderr
+
+
+def test_hang_dump_reaches_stderr_when_sidecar_fails(
+    make_reporter: ReporterFactory, capfd: pytest.CaptureFixture[str]
+) -> None:
+    reporter = make_reporter()
+    assert reporter._hang_file is not None
+    reporter._hang_file.close()
+    reporter.dump_hang("pkg/test_x.py::test_y")
+    stderr = capfd.readouterr().err
+    assert "hang watchdog fired for pkg/test_x.py::test_y" in stderr
+    assert "dump_hang" in stderr
+    assert 'File "' in stderr
 
 
 def test_subsecond_timeout_arms_before_the_kill(make_reporter: ReporterFactory) -> None:
@@ -215,3 +287,215 @@ def test_hang_traceback_off_by_default(make_reporter: ReporterFactory) -> None:
     assert reporter._hang_timer is None
     assert reporter._hang_file is None
     assert not os.path.exists(reporter._hang_traceback_path())
+
+
+@pytest.fixture
+def unfinished_reporter(
+    make_reporter: ReporterFactory, request: pytest.FixtureRequest
+) -> PeriodicJUnitXML:
+    reporter = make_reporter(dump_hang_traceback=False, save_unfinished_test=True)
+    # Use pytest's real XML reporter without installing process signal handlers.
+    reporter.config = request.config
+    return reporter
+
+
+def _complete_test(reporter: PeriodicJUnitXML, nodeid: str) -> None:
+    for when in ("setup", "call", "teardown"):
+        reporter.pytest_runtest_logreport(
+            TestReport(
+                nodeid=nodeid,
+                location=("test_example.py", 0, "test_example"),
+                keywords={},
+                outcome="passed",
+                longrepr=None,
+                when=when,
+                sections=[],
+                duration=0.01,
+            )
+        )
+
+
+def test_logstart_records_test_before_reports(
+    unfinished_reporter: PeriodicJUnitXML, tmp_path: Path
+) -> None:
+    reporter = unfinished_reporter
+    reporter.pytest_runtest_logstart("test_example.py::test_setup", None)
+
+    assert (tmp_path / "unfinished_test.txt").read_text() == "test_example.py::test_setup\n"
+    assert reporter.pending_reports == []
+    assert not Path(reporter.xmlpath).exists()
+
+
+def test_logstart_keeps_records_from_other_processes(
+    unfinished_reporter: PeriodicJUnitXML, tmp_path: Path
+) -> None:
+    reporter = unfinished_reporter
+    unfinished = tmp_path / "unfinished_test.txt"
+    # The outer pytest records the wrapper test before starting the inner run.
+    unfinished.write_text("test_unittests.py::test_unittests_v2[unittest/x]\n")
+
+    reporter.pytest_runtest_logstart("test_example.py::test_inner", None)
+
+    assert unfinished.read_text().splitlines() == [
+        "test_unittests.py::test_unittests_v2[unittest/x]",
+        "test_example.py::test_inner",
+    ]
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["unfinished_test.txt"]
+
+
+def test_logstart_creates_missing_unfinished_file_and_directory(
+    make_reporter: ReporterFactory, tmp_path: Path
+) -> None:
+    unfinished = tmp_path / "nested" / "unfinished_test.txt"
+    reporter = make_reporter(
+        dump_hang_traceback=False,
+        save_unfinished_test=True,
+        unfinished_test_path=str(unfinished),
+    )
+
+    reporter.pytest_runtest_logstart("test_example.py::test_first", None)
+
+    assert unfinished.read_text() == "test_example.py::test_first\n"
+
+
+def test_logstart_records_after_invalid_utf8(
+    unfinished_reporter: PeriodicJUnitXML, tmp_path: Path
+) -> None:
+    reporter = unfinished_reporter
+    unfinished = tmp_path / "unfinished_test.txt"
+    damaged = b"test_example.py::test_other\n\xe4\xb8"
+    unfinished.write_bytes(damaged)
+
+    reporter.pytest_runtest_logstart("test_example.py::test_next", None)
+
+    assert unfinished.read_bytes() == damaged + b"test_example.py::test_next\n"
+
+
+def test_logstart_write_failure_warns_and_keeps_file(
+    unfinished_reporter: PeriodicJUnitXML,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture,
+) -> None:
+    reporter = unfinished_reporter
+    unfinished = tmp_path / "unfinished_test.txt"
+    unfinished.write_text("test_example.py::test_other\n")
+
+    def fail_replace(src: str, dst: str) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    reporter.pytest_runtest_logstart("test_example.py::test_next", None)
+
+    assert unfinished.read_text() == "test_example.py::test_other\n"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["unfinished_test.txt"]
+    assert "Error writing unfinished test test_example.py::test_next" in capfd.readouterr().out
+
+
+def test_publication_clears_completed_but_preserves_active(
+    unfinished_reporter: PeriodicJUnitXML, tmp_path: Path
+) -> None:
+    reporter = unfinished_reporter
+    completed = "test_example.py::test_completed"
+    active = "test_example.py::test_active"
+    reporter.pytest_runtest_logstart(completed, None)
+    _complete_test(reporter, completed)
+    reporter.pytest_runtest_logstart(active, None)
+    unfinished = tmp_path / "unfinished_test.txt"
+    assert unfinished.read_text().splitlines() == [completed, active]
+
+    reporter._generate_report()
+
+    assert unfinished.read_text().splitlines() == [active]
+    assert ET.parse(reporter.xmlpath).find(".//testcase") is not None
+    assert not reporter._completed_unfinished_tests
+
+
+def test_failed_xml_publication_retains_unfinished_test(
+    unfinished_reporter: PeriodicJUnitXML, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reporter = unfinished_reporter
+    nodeid = "test_example.py::test_completed"
+    reporter.pytest_runtest_logstart(nodeid, None)
+    _complete_test(reporter, nodeid)
+
+    def fail_replace(src: str, dst: str) -> None:
+        raise OSError("publication failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail_replace)
+        with pytest.raises(OSError, match="publication failed"):
+            reporter._generate_report()
+
+    assert (tmp_path / "unfinished_test.txt").read_text().splitlines() == [nodeid]
+    assert reporter._completed_unfinished_tests == {nodeid}
+    assert not Path(reporter.xmlpath).exists()
+    reporter._generate_report()
+    assert (tmp_path / "unfinished_test.txt").read_text() == ""
+
+
+def test_failed_cleanup_retries_after_successful_publication(
+    unfinished_reporter: PeriodicJUnitXML, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reporter = unfinished_reporter
+    nodeid = "test_example.py::test_completed"
+    reporter.pytest_runtest_logstart(nodeid, None)
+    _complete_test(reporter, nodeid)
+    unfinished = tmp_path / "unfinished_test.txt"
+    replace = os.replace
+
+    def fail_cleanup(src: str, dst: str) -> None:
+        if Path(dst) == unfinished:
+            raise OSError("cleanup failed")
+        replace(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail_cleanup)
+        reporter._generate_report()
+
+    assert ET.parse(reporter.xmlpath).find(".//testcase") is not None
+    assert unfinished.read_text().splitlines() == [nodeid]
+    assert reporter._completed_unfinished_tests == {nodeid}
+    assert not Path(str(unfinished) + ".tmp").exists()
+    reporter._generate_report()
+    assert unfinished.read_text() == ""
+    assert not reporter._completed_unfinished_tests
+
+
+def test_invalid_utf8_cleanup_keeps_published_xml(
+    unfinished_reporter: PeriodicJUnitXML, tmp_path: Path, capfd: pytest.CaptureFixture
+) -> None:
+    reporter = unfinished_reporter
+    nodeid = "test_example.py::test_completed"
+    reporter.pytest_runtest_logstart(nodeid, None)
+    _complete_test(reporter, nodeid)
+    unfinished = tmp_path / "unfinished_test.txt"
+    damaged = unfinished.read_bytes() + b"\xe4\xb8"
+    unfinished.write_bytes(damaged)
+
+    reporter._generate_report()
+
+    assert ET.parse(reporter.xmlpath).find(".//testcase") is not None
+    assert unfinished.read_bytes() == damaged
+    assert reporter._completed_unfinished_tests == {nodeid}
+    output = capfd.readouterr().out
+    assert "Error clearing saved tests" in output
+    assert "Error in report generation" not in output
+
+
+def test_restarted_nodeid_stays_tracked_until_second_publication(
+    unfinished_reporter: PeriodicJUnitXML, tmp_path: Path
+) -> None:
+    reporter = unfinished_reporter
+    nodeid = "test_example.py::test_retry"
+    reporter.pytest_runtest_logstart(nodeid, None)
+    _complete_test(reporter, nodeid)
+    reporter.pytest_runtest_logstart(nodeid, None)
+
+    reporter._generate_report()
+
+    unfinished = tmp_path / "unfinished_test.txt"
+    assert nodeid in unfinished.read_text().splitlines()
+    _complete_test(reporter, nodeid)
+    reporter._generate_report()
+    assert unfinished.read_text() == ""

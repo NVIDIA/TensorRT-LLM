@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2025-2026, NVIDIA CORPORATION. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -16,10 +16,8 @@ import contextlib
 import faulthandler
 import math
 import os
-import time
 import unittest
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Callable, ContextManager, Generator, Protocol
@@ -37,7 +35,7 @@ except ImportError:
 
 from parameterized import parameterized
 
-from tensorrt_llm._torch.hostfunc import hostfunc
+from tensorrt_llm._torch.hostfunc import DeviceSleepCtl, launch_sleep_hostfunc
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.llmapi.utils import get_total_gpu_memory
 
@@ -56,8 +54,17 @@ def ASSERT_DRV(err):
 # ref: https://github.com/NVIDIA/cuda-python/blob/main/examples/extra/jit_program_test.py
 def getSMVersion():
     # Init
-    err, = cuda.cuInit(0)
+    try:
+        err, = cuda.cuInit(0)
+    except RuntimeError as exc:
+        # Missing/broken driver (e.g. CPU-only collection hosts). Returning inf
+        # keeps every SM-gated parametrization, so collection sees the superset
+        # of test IDs; no GPU test can run on such a host anyway.
+        print(f"WARNING: CUDA driver init failed in getSMVersion(): {exc}")
+        return math.inf
     if err == cuda.CUresult.CUDA_ERROR_NO_DEVICE:
+        print("WARNING: CUDA reports no device in getSMVersion(). "
+              "Tests that require a GPU will be skipped.")
         return -1
     ASSERT_DRV(err)
 
@@ -84,7 +91,8 @@ def getCUDAVersion():
     try:
         cuda_version = subprocess.run(['nvcc', '--version'],
                                       stdout=subprocess.PIPE,
-                                      universal_newlines=True)
+                                      universal_newlines=True,
+                                      timeout=60)
         output = cuda_version.stdout.split()
         release_version = output[-4].replace(',', '.').split('.')
         return int(release_version[0]) * 100 + int(release_version[1])
@@ -94,7 +102,12 @@ def getCUDAVersion():
 
 def isSM100Family():
     sm = getSMVersion()
-    return sm == 100 or sm == 103
+    return sm >= 100 and sm < 110
+
+
+def isSM120Family():
+    sm = getSMVersion()
+    return sm >= 120 and sm < 130
 
 
 skip_pre_ada = pytest.mark.skipif(
@@ -110,10 +123,16 @@ skip_pre_blackwell = pytest.mark.skipif(
     getSMVersion() < 100,
     reason="This test is not supported in pre-Blackwell architecture")
 skip_blackwell = pytest.mark.skipif(
-    getSMVersion() == 100 or getSMVersion() == 103,
+    isSM100Family(),
     reason="This test is not supported in Blackwell architecture")
 skip_blackwell_geforce = pytest.mark.skipif(
-    getSMVersion() == 120, reason="This test is not supported on SM 120")
+    isSM120Family(), reason="This test is not supported on SM 120 family")
+skip_pre_rubin = pytest.mark.skipif(
+    getSMVersion() < 107,
+    reason="This test is not supported in pre-Rubin architecture")
+skip_rubin = pytest.mark.skipif(
+    100 <= getSMVersion() < 110 and getSMVersion() not in (100, 103),
+    reason="This test is not supported on non-Blackwell 100f architectures")
 
 # If used together with @parameterized, we have to use unittest.skipIf instead of pytest.mark.skipif
 skip_pre_ada_unittest = unittest.skipIf(
@@ -198,21 +217,6 @@ skip_gpu_memory_less_than_80gb = skip_gpu_memory_less_than(80 * 1000 * 1000 *
 
 skip_gpu_memory_less_than_138gb = skip_gpu_memory_less_than(138 * 1000 * 1000 *
                                                             1000)
-
-
-def modelopt_installed():
-    try:
-        # isort: off
-        import modelopt.torch.quantization as atq  # NOQA
-        from modelopt.torch.export import export_tensorrt_llm_checkpoint  # NOQA
-        # isort: on
-        return True
-    except Exception:
-        return False
-
-
-skip_no_modelopt = unittest.skipIf(not modelopt_installed(),
-                                   reason="Modelopt is not installed")
 
 
 def check_nvlink():
@@ -357,30 +361,13 @@ skip_ray = pytest.mark.skipif(
     mpi_disabled(), reason="This test is skipped for Ray orchestrator.")
 
 
-@dataclass(kw_only=True)
-class DeviceSleepCtl:
-    _cancellation_requested: bool = False
-
-    @property
-    def cancellation_requested(self):
-        return self._cancellation_requested
-
-    def cancel(self):
-        self._cancellation_requested = True
-
-
-@hostfunc
 def device_sleep(
     duration_s: float,
     *,
     ctl: DeviceSleepCtl,
     spin_s: float = 0.1,
-):
-    spin_iters = math.ceil(duration_s / spin_s)
-    for _ in range(spin_iters):
-        if ctl.cancellation_requested:
-            break
-        time.sleep(spin_s)
+) -> None:
+    launch_sleep_hostfunc(ctl, duration_s, spin_s=spin_s)
 
 
 class UutProvider(Protocol):
@@ -419,17 +406,17 @@ def assert_no_cuda_sync(
     torch_debug_mode_orig = torch.cuda.get_sync_debug_mode()
     torch.cuda.set_sync_debug_mode("error")
     try:
-        yield None
+        try:
+            yield None
+        finally:
+            torch.cuda.set_sync_debug_mode(torch_debug_mode_orig)
+        assert not sleep_finished_event.query(
+        ), """sync code should return quickly"""
     finally:
-        torch.cuda.set_sync_debug_mode(torch_debug_mode_orig)
-    scope_finished_event.record()
-
-    assert not sleep_finished_event.query(
-    ), """sync code should return quickly"""
-    faulthandler.cancel_dump_traceback_later()
-
-    sleep_ctl.cancel()
-    scope_finished_event.synchronize()
+        faulthandler.cancel_dump_traceback_later()
+        sleep_ctl.cancel()
+        scope_finished_event.record()
+        scope_finished_event.synchronize()
 
 
 def run_test_with_warmup(

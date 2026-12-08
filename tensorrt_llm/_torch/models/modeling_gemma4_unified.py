@@ -49,7 +49,6 @@ not ship them natively — the full model (text + image + audio + video) runs on
 the repo's pinned transformers.
 """
 
-import copy
 import json
 import math
 import os
@@ -70,11 +69,14 @@ from transformers.video_processing_utils import BaseVideoProcessor
 from transformers.video_utils import VideoInput
 
 from ...inputs import (
+    BaseMultimodalDummyInputsBuilder,
+    BaseMultimodalInputProcessor,
     ContentFormat,
     MultimodalPlaceholderMetadata,
     MultimodalPlaceholderPlacement,
     register_input_processor,
 )
+from ...inputs.multimodal import MultimodalItemMetadata
 from ..modules.layer_norm import LayerNorm
 from ..modules.linear import Linear
 from .modeling_gemma4 import Gemma4ForCausalLM
@@ -82,7 +84,9 @@ from .modeling_gemma4mm import (
     Gemma4InputProcessor,
     Gemma4MultimodalEmbedder,
     Gemma4MultimodalModelBase,
+    _gemma4_input_partitions,
 )
+from .modeling_multimodal_mixin import make_multimodal_encoder_model_config
 from .modeling_utils import ModelConfig, filter_weights, register_auto_model
 
 # Raw HF nn.LayerNorm default eps (the unified vision LayerNorms use this, NOT
@@ -205,6 +209,57 @@ class Gemma4UnifiedInputProcessor(Gemma4InputProcessor):
             self._processor = load_gemma4_unified_processor(self._model_path, self._tokenizer)
             self._image_processor = self._processor.image_processor
 
+    # The base class sizes encoder items for the vision tower's patch layout. The encoder-free
+    # projections take merged patches instead, so this model keeps encoder memory profiling and
+    # encoder item scheduling off.
+    def get_mm_max_tokens_per_item(
+        self, max_num_encoder_tokens: int | None = None
+    ) -> dict[str, int]:
+        return BaseMultimodalDummyInputsBuilder.get_mm_max_tokens_per_item(
+            self, max_num_encoder_tokens
+        )
+
+    def get_mm_item_metadata(
+        self,
+        prompt_token_ids: list[int],
+        multimodal_data: dict,
+        mm_item_order: list[dict] | None = None,
+    ) -> MultimodalItemMetadata | None:
+        """Keep request metadata without the tower-specific encoder costs."""
+        metadata = BaseMultimodalInputProcessor.get_mm_item_metadata(
+            self, prompt_token_ids, multimodal_data, mm_item_order
+        )
+        if metadata is None:
+            # Unhashed inputs still need lengths for the encoder-free projections.
+            lengths = {}
+            for modality in ("image", "video"):
+                data = multimodal_data.get(modality, {})
+                pixels = data.get("pixel_values")
+                if pixels is not None and pixels.ndim == 3:
+                    # Each merged patch projects directly to a text embedding.
+                    _, lengths[modality] = self._vision_item_lengths(data, pooling_area=1)
+            if (audio := multimodal_data.get("audio")) is not None:
+                mask = audio.get("audio_features_mask")
+                features = audio["audio_features"]
+                clips = len(features) if features.ndim == 3 else 1
+                lengths["audio"] = (
+                    [features.shape[-2]] * clips
+                    if mask is None
+                    else mask.reshape(clips, -1).bool().sum(dim=-1).tolist()
+                )
+            if not lengths:
+                return None
+            refs = (
+                [(entry["modality"], entry["index"]) for entry in mm_item_order]
+                if mm_item_order
+                else [(m, i) for m, counts in lengths.items() for i in range(len(counts))]
+            )
+            metadata = MultimodalItemMetadata(
+                refs, output_embedding_lengths=[lengths[m][i] for m, i in refs]
+            )
+        metadata.input_partitions.update(_gemma4_input_partitions(multimodal_data, metadata))
+        return metadata
+
 
 @register_auto_model("Gemma4UnifiedForConditionalGeneration")
 @register_input_processor(
@@ -223,6 +278,8 @@ class Gemma4UnifiedInputProcessor(Gemma4InputProcessor):
 )
 class Gemma4UnifiedForConditionalGeneration(Gemma4MultimodalModelBase):
     """Gemma 4 12B Unified model with encoder-free multimodal projections."""
+
+    supported_encoder_attention_backends = {}
 
     def __init__(self, model_config: ModelConfig):
         config = model_config.pretrained_config
@@ -263,8 +320,13 @@ class Gemma4UnifiedForConditionalGeneration(Gemma4MultimodalModelBase):
         self._mm_token_ids = torch.tensor(_mm_ids, dtype=torch.int32)
 
         # --- Text backbone (reused verbatim) ---
-        model_config_cp = copy.deepcopy(model_config)
+        model_config_cp = model_config.deepcopy_with_shared_extra_attrs()
         self.model_config = model_config_cp
+        encoder_model_config = (
+            make_multimodal_encoder_model_config(model_config_cp)
+            if config.vision_config is not None or config.audio_config is not None
+            else model_config_cp
+        )
         # Mirror the parent's quant exclude_modules remap so quantized unified
         # checkpoints exclude the right text modules.
         quant_config = model_config_cp.quant_config
@@ -294,7 +356,7 @@ class Gemma4UnifiedForConditionalGeneration(Gemma4MultimodalModelBase):
                     config.vision_config,
                     config.text_config,
                     dtype=self.model_dtype,
-                    mapping=model_config.mapping,
+                    mapping=encoder_model_config.mapping,
                 )
                 .eval()
                 .to(self._device)
@@ -309,16 +371,27 @@ class Gemma4UnifiedForConditionalGeneration(Gemma4MultimodalModelBase):
                     text_hidden_size=config.text_config.hidden_size,
                     eps=config.audio_config.rms_norm_eps,
                     dtype=self.model_dtype,
-                    mapping=model_config.mapping,
+                    mapping=encoder_model_config.mapping,
                 )
                 .eval()
                 .to(self._device)
             )
 
-        # Surface the text (LLM) config so KV-cache sizing + is_gemma4_hybrid
-        # (global head dim differs from the per-layer head dim) read the text geometry.
+        # Surface the text (LLM) config and its normalized KV-cache geometry.
         self.post_config()
         self.is_loaded = True
+
+    def validate_multimodal_request_data(self, mm_data: dict) -> None:
+        if mm_data.get("multimodal_embedding") is not None:
+            return
+        super().validate_multimodal_request_data(mm_data)
+        for modality in ("image", "video"):
+            data = mm_data.get(modality)
+            if data is not None and data.get("image_position_ids") is None:
+                raise ValueError(
+                    f"Gemma4 Unified {modality} inputs require image_position_ids "
+                    "from LLM.preprocess()."
+                )
 
     # --- Encoder-free feature extractors (override the tower-based parents) ---
 
@@ -1178,6 +1251,7 @@ class Gemma4UnifiedProcessorShim:
         videos=None,
         return_tensors: str | TensorType | None = "pt",
         do_rescale: bool | None = None,
+        do_normalize: bool | None = None,
         **kwargs,
     ) -> BatchFeature:
         if videos is not None:
@@ -1201,6 +1275,8 @@ class Gemma4UnifiedProcessorShim:
             images_kwargs = {}
             if do_rescale is not None:
                 images_kwargs["do_rescale"] = do_rescale
+            if do_normalize is not None:
+                images_kwargs["do_normalize"] = do_normalize
             processed_images = self.image_processor(
                 images, return_tensors=return_tensors, **images_kwargs
             )

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 import asyncio
@@ -11,7 +14,7 @@ from urllib.parse import urlparse
 
 from PIL import Image, UnidentifiedImageError
 
-from tensorrt_llm.inputs.media_io import is_isobmff_image_bytes, sniff_media_kind
+from tensorrt_llm.inputs.media_io import read_allowed_local_media, sniff_media_kind
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.openai_protocol import (
     ImageEditRequest,
@@ -20,14 +23,22 @@ from tensorrt_llm.serve.openai_protocol import (
 )
 
 if TYPE_CHECKING:
+    from fastapi import UploadFile
+
     # Type-only: importing tensorrt_llm.visual_gen at runtime would pull the
     # whole visual_gen tree into every LLM serving process.
     from tensorrt_llm.visual_gen import VisualGen, VisualGenParams
+    from tensorrt_llm.visual_gen.params import MediaRef
 
 IMAGE_EDIT_MAX_IMAGES = 16
 IMAGE_EDIT_MAX_IMAGE_BYTES = 50 * 1024 * 1024
 IMAGE_EDIT_MAX_TOTAL_IMAGE_BYTES = 256 * 1024 * 1024
 IMAGE_EDIT_MAX_OUTPUT_IMAGES = 64
+
+# Total bytes the ``format='path'`` references of one request may read from
+# local files. A pipeline slot may accept any number of references, so the
+# per-file media limit alone does not bound a request.
+PATH_REFERENCE_MAX_TOTAL_BYTES = 512 * 1024 * 1024
 _IMAGE_EDIT_INPUT_FORMATS = {"PNG", "JPEG"}
 _INVALID_IMAGE_EDIT_INPUT_MESSAGE = "image edit input is not a PNG/JPEG image"
 
@@ -107,21 +118,237 @@ def _merge_extra_params(
         params.extra_params = None
 
 
-def _read_reference_payload(reference) -> bytes:
-    """Read the ``input_reference`` payload (base64 JSON or multipart file).
+_PATH_RESPONSE_DISABLED_ENV = "TRTLLM_MEDIA_DISABLE_PATH_RESPONSE"
+# The switch's former name, no longer read; see `check_path_response_policy`.
+_FORMER_PATH_RESPONSE_DISABLED_ENV = "TRTLLM_DISALLOW_LOCAL_MEDIA_PATH"
 
-    Payload size is deliberately not checked here: encoded size is not part
-    of the request-validity contract, and body limits belong to the
-    proxy/ASGI deployment layer (HTTP 413). Base64 decodes strictly so
-    malformed encodings — not sizes — are rejected.
+
+def path_response_is_disabled() -> bool:
+    """Whether ``response_format='path'`` is refused at the HTTP boundary.
+
+    A ``path`` response discloses where the server wrote a file: what a
+    co-located client wants and what a remote one has no business seeing. The
+    code cannot tell the two deployments apart, so it is allowed by default
+    and turned off with ``TRTLLM_MEDIA_DISABLE_PATH_RESPONSE=1``. Any value
+    other than unset, empty or ``0`` counts as off; `check_path_response_policy`
+    refuses one that is not ``1`` at startup. A ``path`` *reference*, which has
+    the server read a file, follows ``TRTLLM_MEDIA_ALLOWED_INPUT_DIR`` instead
+    (`_reference_transport`).
     """
-    if isinstance(reference, str):
+    return os.environ.get(_PATH_RESPONSE_DISABLED_ENV, "") not in ("", "0")
+
+
+def check_path_response_policy() -> None:
+    """Check the path-response switch when a VisualGen server starts.
+
+    Raises ``ValueError`` when the switch holds a value other than ``1``,
+    ``0`` or empty, or when ``TRTLLM_DISALLOW_LOCAL_MEDIA_PATH`` is set to a
+    value other than ``0`` or empty. Logs a warning when the latter is ``0`` or
+    empty, and logs when path responses are disabled.
+    """
+    former = os.environ.get(_FORMER_PATH_RESPONSE_DISABLED_ENV)
+    if former in ("", "0"):
+        logger.warning(
+            f"{_FORMER_PATH_RESPONSE_DISABLED_ENV} is no longer read; unset it. "
+            "Path responses stay allowed."
+        )
+    elif former is not None:
+        raise ValueError(
+            f"{_FORMER_PATH_RESPONSE_DISABLED_ENV} has been renamed; unset it and "
+            f"set {_PATH_RESPONSE_DISABLED_ENV}=1 to keep path responses off."
+        )
+    raw = os.environ.get(_PATH_RESPONSE_DISABLED_ENV, "")
+    if raw not in ("", "0", "1"):
+        raise ValueError(
+            f"Unrecognized value for {_PATH_RESPONSE_DISABLED_ENV}: {raw!r}. "
+            "Expected '1' to disable path responses, or '0' or unset to allow them."
+        )
+    if raw == "1":
+        logger.info("response_format='path' is disabled (%s=1).", _PATH_RESPONSE_DISABLED_ENV)
+
+
+def _reference_transport(ref: Any) -> tuple[Any, str, Optional[str]]:
+    """Extract ``(content, format, role)`` from one raw HTTP reference.
+
+    ``ref`` is a multipart ``UploadFile`` (has ``.file``) or a
+    ``MediaReferenceItem`` exposing ``content`` / ``format`` / ``role``. An
+    upload is read to ``bytes`` here, its format implied by the transport
+    rather than declared by the client. A ``path`` reference names a file on
+    the server, so it is read to ``bytes`` here as well, under the request
+    local media policy (`read_allowed_local_media`): only a regular file inside
+    ``TRTLLM_MEDIA_ALLOWED_INPUT_DIR`` is read. ``url`` and ``base64`` pass
+    through for the engine to resolve.
+    """
+    if hasattr(ref, "file"):  # multipart UploadFile
+        return ref.file.read(), "bytes", getattr(ref, "role", None)
+    content = getattr(ref, "content", None)
+    if not isinstance(content, str):
+        raise ValueError("reference item must carry a 'content' string.")
+    if ref.format == "path":
         try:
-            return base64.b64decode(reference, validate=True)
+            data = read_allowed_local_media(content)
         except ValueError as exc:
-            # binascii.Error subclasses ValueError.
-            raise ValueError("input_reference is not valid base64 data.") from exc
-    return reference.file.read()
+            raise ValueError(f"reference format='path': {exc}") from exc
+        return data, "bytes", getattr(ref, "role", None)
+    return content, ref.format, getattr(ref, "role", None)
+
+
+def request_reads_files(
+    request: ImageGenerationRequest | ImageEditRequest | VideoGenerationRequest,
+) -> bool:
+    """Whether `parse_visual_gen_params` reads a file for ``request``.
+
+    It reads each multipart upload and each ``format='path'`` reference.
+    """
+    fields = ("image_reference", "video_reference", "audio_reference", "input_reference")
+    for field in (*fields, "image", "mask"):
+        value = getattr(request, field, None)
+        for item in value if isinstance(value, list) else [value]:
+            if hasattr(item, "file") or getattr(item, "format", None) == "path":
+                return True
+    return False
+
+
+def _validate_video_reference_counts(request: VideoGenerationRequest, generator: VisualGen) -> None:
+    """Reject unsupported or oversized explicit slots before reading uploads.
+
+    The aggregate maximum is a necessary upper bound derived from pipeline
+    metadata. Role inference and per-role minima/maxima remain engine-owned.
+    """
+    specs = getattr(getattr(generator, "executor", None), "ref_slot_specs", None)
+    if specs is None:
+        return
+    for field in ("image_reference", "video_reference", "audio_reference"):
+        value = getattr(request, field)
+        count = len(value) if isinstance(value, list) else int(value is not None)
+        if not count:
+            continue
+        spec = specs.get(field)
+        if spec is None:
+            raise ValueError(f"'{field}' is not accepted by the loaded pipeline.")
+        maxima = [role.max for role in spec.roles]
+        if all(maximum is not None for maximum in maxima):
+            limit = sum(maxima)
+            if count > limit:
+                raise ValueError(f"'{field}' accepts at most {limit} references, got {count}.")
+
+
+def _build_reference_lists(request: VideoGenerationRequest) -> Dict[str, List[MediaRef]]:
+    """Normalize the HTTP reference fields into lists of ``MediaRef`` objects.
+
+    Each of ``image_reference`` / ``video_reference`` / ``audio_reference`` is
+    None, a multipart ``UploadFile``, a ``MediaReferenceItem``, or a list of
+    those. Each entry becomes a ``MediaRef`` carrying its transport content
+    plus the declared (or, for an upload, implied) wire format. A ``path``
+    reference is read here under the local media policy; ``url`` and
+    ``base64`` are resolved later, at the engine choke point. The ``path``
+    references of one request read at most ``PATH_REFERENCE_MAX_TOTAL_BYTES``;
+    the entry counts are checked before this by
+    `_validate_video_reference_counts`. Only the fields that were set are
+    returned.
+    """
+    # Local import: the visual_gen tree is already loaded in a VisualGen serving
+    # process, and this keeps it out of every plain-LLM process (see TYPE_CHECKING).
+    from tensorrt_llm.visual_gen.params import MediaRef
+
+    lists: Dict[str, List[MediaRef]] = {}
+    path_bytes = 0
+    for field in ("image_reference", "video_reference", "audio_reference"):
+        value = getattr(request, field, None)
+        if value is None:
+            continue
+        raw_items = value if isinstance(value, list) else [value]
+        refs = []
+        for item in raw_items:
+            content, content_format, role = _reference_transport(item)
+            if getattr(item, "format", None) == "path":
+                path_bytes += len(content)
+                if path_bytes > PATH_REFERENCE_MAX_TOTAL_BYTES:
+                    raise ValueError(
+                        "reference format='path': the files of one request exceed "
+                        f"{PATH_REFERENCE_MAX_TOTAL_BYTES} bytes in total."
+                    )
+            refs.append(MediaRef(content=content, format=content_format, role=role))
+        lists[field] = refs
+    return lists
+
+
+def _read_image_edit_upload(value: Any) -> bytes:
+    """Read a multipart image-edit upload, capping it while it streams."""
+    total = 0
+    if hasattr(value.file, "seek"):
+        value.file.seek(0)
+    chunks = []
+    while True:
+        chunk = value.file.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > IMAGE_EDIT_MAX_IMAGE_BYTES:
+            raise ValueError(
+                "Image edit input exceeds the per-image byte limit "
+                f"({total} > {IMAGE_EDIT_MAX_IMAGE_BYTES})."
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _decode_image_edit_string(value: str) -> bytes:
+    """Decode one base64 image-edit input, refusing paths and URLs.
+
+    OpenAI's ``image`` field is base64 or an upload. A path or URL there would
+    ask the server to fetch on the client's behalf, which this endpoint has
+    never offered.
+    """
+    decoded = _decode_base64_media(value)
+    if decoded is not None:
+        return decoded
+    if urlparse(value).scheme in ("file", "http", "https"):
+        raise ValueError(
+            "Image edit inputs must be uploaded files or base64-encoded images; "
+            "local paths and URLs are not supported."
+        )
+    raise ValueError("String image edit inputs must be base64-encoded image data.")
+
+
+def _build_image_edit_reference_list(value: Any) -> Optional[list]:
+    """Build references from an image-edit request's OpenAI-shaped ``image``.
+
+    That field follows OpenAI's schema, which has no place to declare a wire
+    form, so each entry is decoded here — the same read a multipart upload
+    already gets — and carried on as ``bytes``. The size and PNG/JPEG checks
+    stay at the boundary because only this endpoint imposes them.
+    """
+    if value is None:
+        return None
+    from tensorrt_llm.visual_gen.params import MediaRef
+
+    refs = []
+    total_bytes = 0
+    for item in value if isinstance(value, list) else [value]:
+        if hasattr(item, "file"):  # multipart UploadFile
+            payload = _read_image_edit_upload(item)
+        elif isinstance(item, str):
+            payload = _decode_image_edit_string(item)
+        else:
+            raise ValueError(
+                "Image edit inputs must be base64-encoded images or uploaded files, "
+                f"got {type(item).__name__}."
+            )
+        if len(payload) > IMAGE_EDIT_MAX_IMAGE_BYTES:
+            raise ValueError(
+                "Image edit input exceeds the per-image byte limit "
+                f"({len(payload)} > {IMAGE_EDIT_MAX_IMAGE_BYTES})."
+            )
+        _validate_png_jpeg_image(payload)
+        total_bytes += len(payload)
+        if total_bytes > IMAGE_EDIT_MAX_TOTAL_IMAGE_BYTES:
+            raise ValueError(
+                "Image edit inputs exceed the total byte limit "
+                f"({total_bytes} > {IMAGE_EDIT_MAX_TOTAL_IMAGE_BYTES})."
+            )
+        refs.append(MediaRef(content=payload, format="bytes"))
+    return refs
 
 
 def _decode_inline_media(extra_params: dict | None, specs) -> None:
@@ -174,19 +401,6 @@ def _decode_base64_media(value: str) -> Optional[bytes]:
         return None
 
 
-def _write_bytes_with_limit(value: bytes, path: str) -> int:
-    size = len(value)
-    if size > IMAGE_EDIT_MAX_IMAGE_BYTES:
-        raise ValueError(
-            "Image edit input exceeds the per-image byte limit "
-            f"({size} > {IMAGE_EDIT_MAX_IMAGE_BYTES})."
-        )
-    _validate_png_jpeg_image(value)
-    with open(path, "wb") as f:
-        f.write(value)
-    return size
-
-
 def _validate_png_jpeg_image(value: bytes) -> None:
     try:
         with Image.open(BytesIO(value)) as image:
@@ -196,58 +410,6 @@ def _validate_png_jpeg_image(value: bytes) -> None:
         raise ValueError(_INVALID_IMAGE_EDIT_INPUT_MESSAGE) from exc
     if image_format not in _IMAGE_EDIT_INPUT_FORMATS:
         raise ValueError(_INVALID_IMAGE_EDIT_INPUT_MESSAGE)
-
-
-def _copy_upload_with_limit(value: Any, path: str) -> int:
-    total = 0
-    if hasattr(value.file, "seek"):
-        value.file.seek(0)
-    chunks = []
-    while True:
-        chunk = value.file.read(1024 * 1024)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > IMAGE_EDIT_MAX_IMAGE_BYTES:
-            raise ValueError(
-                "Image edit input exceeds the per-image byte limit "
-                f"({total} > {IMAGE_EDIT_MAX_IMAGE_BYTES})."
-            )
-        chunks.append(chunk)
-    return _write_bytes_with_limit(b"".join(chunks), path)
-
-
-def _materialize_conditioning_input(
-    value: Any,
-    path: str,
-) -> tuple[str, int]:
-    """Return a server-owned file path for upload or base64 inputs."""
-    try:
-        if isinstance(value, str):
-            decoded = _decode_base64_media(value)
-            if decoded is None:
-                parsed = urlparse(value)
-                if parsed.scheme in ("file", "http", "https"):
-                    raise ValueError(
-                        "Image edit inputs must be uploaded files or base64-encoded images; "
-                        "local paths and URLs are not supported."
-                    )
-                raise ValueError("String image edit inputs must be base64-encoded image data.")
-            return path, _write_bytes_with_limit(decoded, path)
-
-        if isinstance(value, bytes):
-            return path, _write_bytes_with_limit(value, path)
-
-        if hasattr(value, "file"):
-            return path, _copy_upload_with_limit(value, path)
-    except Exception:
-        try:
-            os.remove(path)
-        except FileNotFoundError:
-            pass
-        raise
-
-    raise ValueError(f"Unsupported conditioning input type: {type(value)}")
 
 
 def _resolve_image_edit_layer_multiplier(
@@ -296,53 +458,48 @@ def _validate_image_edit_request_limits(
     return image_count
 
 
-def _materialize_conditioning_inputs(
-    value: Any,
-    *,
-    id: str,
-    field_name: str,
-    media_storage_path: str,
-) -> str | List[str]:
-    values = value if isinstance(value, list) else [value]
-    paths = []
-    total_bytes = 0
-    try:
-        for i, item in enumerate(values):
-            path, size = _materialize_conditioning_input(
-                item,
-                os.path.join(media_storage_path, f"{id}_{field_name}_{i}.png"),
-            )
-            paths.append(path)
-            total_bytes += size
-            if total_bytes > IMAGE_EDIT_MAX_TOTAL_IMAGE_BYTES:
-                raise ValueError(
-                    "Image edit inputs exceed the total byte limit "
-                    f"({total_bytes} > {IMAGE_EDIT_MAX_TOTAL_IMAGE_BYTES})."
-                )
-    except Exception:
-        cleanup_materialized_conditioning_inputs(paths)
-        raise
-    return paths if isinstance(value, list) else paths[0]
+def _apply_deprecated_input_reference(
+    input_reference: str | UploadFile | None,
+    params: VisualGenParams,
+) -> None:
+    """Back-compat for the deprecated single ``input_reference``.
 
+    Sniff-routes the payload to ``image_reference`` (image) or ``video_reference``
+    (video), preserving the pre-typed-fields behavior. Ignored when a typed
+    image/video reference is already set — the typed fields take precedence.
+    The field has only ever carried base64 in JSON or a multipart upload, so the
+    wire form follows from the transport; routing needs the bytes, so they are
+    read here and handed to the engine like any other reference.
+    """
+    if input_reference is None:
+        return
+    logger.warning("'input_reference' is deprecated; use 'image_reference' / 'video_reference'.")
+    if params.image_reference or params.video_reference:
+        return
+    from tensorrt_llm.visual_gen.params import MediaRef
 
-def cleanup_materialized_conditioning_inputs(value: Any) -> None:
-    paths = value if isinstance(value, list) else [value]
-    for path in paths:
-        if not isinstance(path, str):
-            continue
-        try:
-            os.remove(path)
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            logger.warning("Failed to remove temporary image edit input %r: %s", path, exc)
+    if hasattr(input_reference, "file"):  # multipart upload
+        payload = input_reference.file.read()
+    else:
+        # Local import, for the reason given at the first one.
+        from tensorrt_llm.visual_gen.params import _read_reference_payload
+
+        payload = _read_reference_payload(input_reference)
+    kind = sniff_media_kind(payload)
+    if kind == "image":
+        params.image_reference = [MediaRef(content=payload, format="bytes")]
+    elif kind == "video":
+        params.video_reference = [MediaRef(content=payload, format="bytes")]
+    else:
+        raise ValueError(
+            "input_reference is not a recognized media container; supported "
+            "inputs are PNG/JPEG images and MP4/AVI video."
+        )
 
 
 def parse_visual_gen_params(
     request: ImageGenerationRequest | ImageEditRequest | VideoGenerationRequest,
-    id: str,
     generator: VisualGen,
-    media_storage_path: Optional[str] = None,
 ) -> VisualGenParams:
     """Translate an HTTP request into :class:`VisualGenParams`.
 
@@ -354,6 +511,10 @@ def parse_visual_gen_params(
     errors (400 via ``ValueError``), and the executor's
     ``validate_visual_gen_params`` for ``extra_params``
     strict-key/type/range checks (400 via ``ValueError``).
+
+    Reads every multipart upload and every ``format='path'`` reference (under
+    ``TRTLLM_MEDIA_ALLOWED_INPUT_DIR``), so it blocks for a request for which
+    `request_reads_files` is true; run that one off the event loop.
     """
     params = generator.default_params
 
@@ -391,17 +552,11 @@ def parse_visual_gen_params(
             raise ValueError("Image edit mask input is not supported yet.")
         if request.n is not None:
             params.num_images_per_prompt = request.n
-        if media_storage_path is None:
-            raise ValueError("media_storage_path is required when image edit inputs are provided")
         _validate_image_edit_request_limits(request, generator)
-        params.image = _materialize_conditioning_inputs(
-            request.image,
-            id=id,
-            field_name="image",
-            media_storage_path=media_storage_path,
-        )
+        params.image_reference = _build_image_edit_reference_list(request.image)
 
     elif isinstance(request, VideoGenerationRequest):
+        _validate_video_reference_counts(request, generator)
         if request.frame_rate is not None:
             params.frame_rate = request.frame_rate
         # num_frames wins; otherwise derive from seconds * frame_rate
@@ -426,42 +581,13 @@ def parse_visual_gen_params(
                     "directly."
                 )
             params.num_frames = derived
-        if request.input_reference is not None:
-            payload = _read_reference_payload(request.input_reference)
-            kind = sniff_media_kind(payload)
-            if kind == "image":
-                # Rejected on signature alone, not on a failed decode:
-                # whether Pillow reads HEIF/AVIF depends on optional plugins,
-                # and the worker process need not have the same ones.
-                if is_isobmff_image_bytes(payload):
-                    raise ValueError(
-                        "input_reference is a HEIF/AVIF image, which is not "
-                        "a supported reference format; convert it to PNG or "
-                        "JPEG."
-                    )
-                # I2V: the stored image file is the cross-model contract.
-                # every I2V pipeline reads ``params.image`` as a path.
-                if media_storage_path is None:
-                    raise ValueError(
-                        "media_storage_path is required when input_reference is an image"
-                    )
-                ref_path = os.path.join(media_storage_path, f"{id}_reference")
-                with open(ref_path, "wb") as f:
-                    f.write(payload)
-                params.image = ref_path
-            elif kind == "video":
-                # V2V: encoded bytes pass through untouched; the worker
-                # demuxes and NVDEC-decodes them (acceptance happens there,
-                # so corrupt content behind a valid signature still fails as
-                # a client error).
-                if params.extra_params is None:
-                    params.extra_params = {}
-                params.extra_params["video"] = payload
-            else:
-                raise ValueError(
-                    "input_reference is not a recognized media container; "
-                    "supported inputs are PNG/JPEG images and MP4/AVI video."
-                )
+        # Reference inputs: hand the pipeline a ``MediaRef`` carrying the
+        # transport content (``bytes`` for an upload or an allowed local file,
+        # the string otherwise). The engine resolves ``url`` and ``base64``.
+        for field, refs in _build_reference_lists(request).items():
+            if refs:
+                setattr(params, field, refs)
+        _apply_deprecated_input_reference(request.input_reference, params)
 
     _warn_if_set_with_no_semantic(request, getattr(generator, "model", None))
     _decode_inline_media(request.extra_params, generator.extra_param_specs)

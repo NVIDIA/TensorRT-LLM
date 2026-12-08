@@ -17,7 +17,7 @@
 
 LLM_ROOT = "llm"
 
-UBUNTU_24_04_IMAGE = "urm.nvidia.com/docker/ubuntu:24.04"
+UBUNTU_24_04_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/ubuntu:24.04"
 DURATION_FILE_PATH = "tests/integration/defs/.test_durations"
 // Target repository the updated duration file is committed straight back into.
 TARGET_REPO = "NVIDIA/TensorRT-LLM"
@@ -44,8 +44,10 @@ def sanityCheckItemCount(String oldPath, String newPath) {
 
 def createKubernetesPodConfig(image, arch = "amd64")
 {
-    def archSuffix = arch == "arm64" ? "arm" : "amd"
-    def jnlpImage = "artifactory.pdx.nvidia.com/sw-ipp-blossom-sre-docker-local/lambda/custom_jnlp_images_${archSuffix}_linux:jdk17"
+    def jnlpImageName = arch == "arm64" ?
+        "custom_jnlp_images_arm_linux:jdk17" :
+        "custom_jnlp_images_amd_linux:jdk17-java4shell-fix"
+    def jnlpImage = "artifactory.pdx.nvidia.com/sw-ipp-blossom-sre-docker-local/lambda/${jnlpImageName}"
 
     def podConfig = [
         cloud: "kubernetes-cpu",
@@ -96,7 +98,7 @@ def createKubernetesPodConfig(image, arch = "amd64")
         """.stripIndent(),
     ]
 
-    return podConfig
+    return ciNodePolicy.apply(podConfig, [pipeline: "UpdateTestDurations"])
 }
 
 pipeline {
@@ -107,9 +109,6 @@ pipeline {
         timestamps()
         timeout(time: 1, unit: 'HOURS')
         disableConcurrentBuilds(abortPrevious: true)
-    }
-    triggers {
-        cron('H 2 * * 1')
     }
     parameters {
         string(
@@ -150,7 +149,7 @@ pipeline {
                     sh """
                         apt-get update -qq && \
                         apt-get install -y -qq git python3-pip curl && \
-                        pip3 install --quiet --break-system-packages requests pyyaml
+                        pip3 install --quiet --break-system-packages 'requests>=2.32.4,<3' 'pyyaml>=6.0.1,<6.0.3'
                     """
                 }
             }

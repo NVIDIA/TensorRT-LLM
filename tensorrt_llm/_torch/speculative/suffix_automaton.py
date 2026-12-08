@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """
 Suffix Automaton Speculative Decoding Module
 
@@ -106,6 +108,7 @@ class SuffixAutomatonManager(BaseResourceManager):
         config,
         max_num_requests: int,
         max_seq_len: int = 262144,
+        num_seq_slots: Optional[int] = None,
     ):
         if _sa_native is None:
             raise RuntimeError(
@@ -144,6 +147,8 @@ class SuffixAutomatonManager(BaseResourceManager):
         self.max_seq_len = sa_config.max_seq_len
         self.enable_global_pool = sa_config.enable_global_pool
 
+        self._num_seq_slots = max(num_seq_slots or 0, max_num_requests)
+
         # Pool sizing: effective_pool_size returns max_num_requests when
         # global pool is off, or max(64, max_num_requests) / explicit
         # value when on. All slot-indexed sizing uses pool_size.
@@ -153,13 +158,19 @@ class SuffixAutomatonManager(BaseResourceManager):
                 f"global_pool_size ({self.pool_size}) must be >= "
                 f"max_batch_size ({max_num_requests})"
             )
+        if self.pool_size < self._num_seq_slots:
+            logger.warning(
+                f"Growing the SA pool from {self.pool_size} to "
+                f"{self._num_seq_slots} to cover the executor's sequence slots."
+            )
+            self.pool_size = self._num_seq_slots
 
         # Calculate per-state size based on max_seq_len
         self.state_size = _sa_native.get_state_size(self.max_seq_len)
 
         logger.info(
             f"SA pool: {self.pool_size} slots "
-            f"({self.pool_size - max_num_requests} retained capacity, "
+            f"({self.pool_size - self._num_seq_slots} retained capacity, "
             f"{self.pool_size * self.state_size / 1024 / 1024:.1f} MB total)"
         )
 
@@ -184,6 +195,7 @@ class SuffixAutomatonManager(BaseResourceManager):
         self._gpu_match_len: Optional[torch.Tensor] = None
         self._gpu_draft_tokens: Optional[torch.Tensor] = None
         self._gpu_batch_indices: Optional[torch.Tensor] = None
+        self._gpu_nondummy_mask: Optional[torch.Tensor] = None
 
         # Global pool buffers (allocated lazily in _ensure_workspace)
         self._gpu_active_slot_mask: Optional[torch.Tensor] = None
@@ -601,7 +613,7 @@ class SuffixAutomatonManager(BaseResourceManager):
     def prepare_resources(self, scheduled_batch: ScheduledRequests):
         """Prepare SA states for new context and disagg-generation requests."""
         for req in scheduled_batch.context_requests:
-            # Disaggregated serving: the executor's _prepare_disagg_gen_init
+            # Disaggregated serving: the executor's _prepare_disagg_gen_resources
             # also routes DISAGG_GENERATION_INIT requests through
             # prepare_resources as context_requests_last_chunk, BEFORE the
             # context server's first generated token has arrived (it is only
@@ -612,7 +624,7 @@ class SuffixAutomatonManager(BaseResourceManager):
             # one-shot -- and (b) pin an SA slot for the whole KV-transfer
             # duration. Defer to the generation-request loop below, which
             # runs once the request is scheduled with its full history.
-            if req.is_generation_only_request():
+            if req.is_generation_only_request:
                 continue
             if req.is_first_context_chunk:
                 if req.request_id not in self._initialized_requests:
@@ -631,7 +643,7 @@ class SuffixAutomatonManager(BaseResourceManager):
         # one-shot init; free_resources clears it on completion.
         for req in scheduled_batch.generation_requests:
             if (
-                req.is_generation_only_request()
+                req.is_generation_only_request
                 and not req.is_dummy
                 and req.request_id not in self._initialized_requests
             ):
@@ -642,7 +654,7 @@ class SuffixAutomatonManager(BaseResourceManager):
                 # confirms the automaton is built in the GENERATION schedule
                 # with the full history (prompt + ctx first token, i.e.
                 # len(history) == prompt_len + 1), not in the premature
-                # context-phase pass at _prepare_disagg_gen_init.
+                # context-phase pass at _prepare_disagg_gen_resources.
                 trtllm_logger.debug(
                     f"[SA] disagg gen-init: request {req.request_id} automaton "
                     f"built in generation schedule from {len(history)} history "
@@ -694,6 +706,9 @@ class SuffixAutomatonManager(BaseResourceManager):
         self._gpu_match_len = None
         self._gpu_draft_tokens = None
         self._gpu_batch_indices = None
+        self._gpu_nondummy_mask = None
+        self._cpu_batch_indices = None
+        self._cpu_nondummy_mask = None
         self._gpu_active_slot_mask = None
         self._gpu_match_slot = None
         self._pending_mask_updates.clear()

@@ -24,34 +24,60 @@ from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple, Union
 
 import yaml
-from pydantic import model_validator
+from pydantic import Discriminator, Tag, field_validator, model_serializer, model_validator
 
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.llmapi.llm_args import Field
 from tensorrt_llm.llmapi.utils import StrictBaseModel, set_api_status
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
-from .sparse_attention import SkipSoftmaxAttentionConfig, VideoSparseAttentionConfig
+from .sparse_attention import (
+    SkipSoftmaxAttentionConfig,
+    SolAttentionConfig,
+    VideoSparseAttentionConfig,
+)
 
 # =============================================================================
 # Type aliases
 # =============================================================================
 
-CacheBackendName = Literal["teacache", "cache_dit"]
+CacheBackendName = Literal["teacache", "cache_dit", "seacache"]
 
 # =============================================================================
 # Sub-configuration classes for VisualGenArgs
 # =============================================================================
 
 
-class QuantAttentionConfig(StrictBaseModel):
-    """Attention quantization recipe (TRTLLM / CUTEDSL backends).
+DenoiseStep = Annotated[int, Field(ge=0, strict=True)]
 
-    Specifies Q/K and V quantization formats and their optional block sizes.
 
-    Bare QuantAttentionConfig() is a valid Qk16Pv8 recipe.
-    Unsupported recipes are rejected by AttentionConfig's validator with a ValueError.
+class LinearQuantConfig(QuantConfig):
+    """Linear quantization configuration with per-step quantization exclusions."""
+
+    ignore_steps: List[DenoiseStep] = Field(
+        default_factory=list,
+        status="prototype",
+        description=(
+            "Denoising step numbers at which Linear layers run without quantization; "
+            "0 is the first step. Requires a BF16/FP16 checkpoint and load-time weight "
+            "quantization. Cannot be combined with layer exclusions."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_step_quant_algo(self) -> "LinearQuantConfig":
+        if self.ignore_steps and self.quant_algo is None:
+            raise ValueError("ignore_steps requires an explicit quant_algo")
+        return self
+
+
+class BaseQuantAttentionConfig(StrictBaseModel):
+    """Base of the quantized attention configs.
+
+    The algorithm, the Q/K and V formats and the layer and step exclusions.
     """
 
+    algorithm: str
     qk_dtype: Literal["bf16", "int8", "fp8", "mxfp8", "nvfp4"] = Field(
         "bf16",
         status="prototype",
@@ -60,36 +86,250 @@ class QuantAttentionConfig(StrictBaseModel):
             "integer and floating-point element formats; mxfp8 and nvfp4 are block-scaled formats."
         ),
     )
-    v_dtype: Literal["fp8"] = Field(
+    v_dtype: Literal["fp8", "mxfp8", "nvfp4"] = Field(
         "fp8",
         status="prototype",
-        description="V quantization dtype. The current kernels always load V in FP8 (e4m3).",
+        description=(
+            "V quantization format. fp8 is the 8-bit floating-point element format; mxfp8 and "
+            "nvfp4 are block-scaled formats."
+        ),
     )
-    q_block_size: int = Field(
-        0,
-        ge=0,
-        status="prototype",
-        description="Number of Q tokens per SageAttention quantization block; 0 otherwise.",
-    )
-    k_block_size: int = Field(
-        0,
-        ge=0,
-        status="prototype",
-        description="Number of K tokens per SageAttention quantization block; 0 otherwise.",
-    )
-    v_block_size: int = Field(
-        0,
-        ge=0,
+    ignore: List[str] = Field(
+        default_factory=list,
         status="prototype",
         description=(
-            "V quantization block size on the hidden dimension; 0 uses one tensor-wide V scale."
+            "Attention module paths excluded from attention quantization at every step. "
+            "Uses the same glob and re: patterns as Linear exclude_modules; paths may be "
+            "relative to a transformer or qualified by its component name. Cannot be combined "
+            "with nonempty Linear or attention ignore_steps lists."
+        ),
+    )
+    ignore_steps: List[DenoiseStep] = Field(
+        default_factory=list,
+        status="prototype",
+        description=(
+            "Denoising step numbers at which attention runs without quantization, using the "
+            "selected backend's BF16/FP16 path; 0 is the first step. Linear and attention "
+            "can specify different steps. Cannot be combined with layer exclusions."
+        ),
+    )
+
+    @model_serializer(mode="wrap")
+    def _keep_algorithm(self, handler):
+        # A dump that drops defaults keeps the algorithm, or it would reload as the default recipe.
+        data = handler(self)
+        return {"algorithm": self.algorithm, **data} if isinstance(data, dict) else data
+
+
+class QuantAttentionConfig(BaseQuantAttentionConfig):
+    """Attention quantization recipe (TRTLLM / CUDNN / FLASHINFER / CUTEDSL backends).
+
+    Specifies Q/K and V quantization formats and the granularity of the V scale.
+
+    Bare QuantAttentionConfig() uses the Qk16Pv8 defaults. Recipe validity is
+    backend-specific; FLASHINFER supports block-scaled MXFP8 or NVFP4 Q/K with FP8 V
+    on SM100/SM103, or NVFP4 Q/K/V on SM120/SM121. An algorithm with options of its own has
+    a config of its own, selected by ``algorithm``. Unsupported recipes are rejected by
+    AttentionConfig's validator with a ValueError.
+    """
+
+    algorithm: Literal["default"] = Field(
+        "default",
+        status="prototype",
+        description=(
+            "Quantized attention algorithm discriminator; a config without one is this recipe."
+        ),
+    )
+    qk_dtype: Literal["bf16", "fp8", "mxfp8", "nvfp4"] = Field(
+        "bf16",
+        status="prototype",
+        description=(
+            "Q/K quantization format. bf16 leaves Q/K unquantized; fp8 is the 8-bit "
+            "floating-point element format; mxfp8 and nvfp4 are block-scaled formats."
+        ),
+    )
+    v_scale_granularity: Literal["per_tensor", "per_channel"] = Field(
+        "per_tensor",
+        status="prototype",
+        description=(
+            "Granularity of the V scale. per_tensor uses one V scale; per_channel one scale per "
+            "head and channel. Only the mxfp8 and nvfp4 Q/K recipes of the CUTEDSL backend take "
+            "per_channel; the other recipes fix their V scale."
         ),
     )
 
 
+class SageQuantAttentionConfig(BaseQuantAttentionConfig):
+    """SageAttention recipe of the TRTLLM backend (``algorithm: sage_attention``).
+
+    Q/K are quantized to int8 or fp8 with one scale per token block per head, V to fp8 with
+    one scale per head and channel. Supported on Hopper (SM90) and Blackwell (SM100, SM103),
+    with a recipe table per architecture. A format or block size left unset takes the
+    recommended recipe of the GPU: int8 with block sizes (2, 16) on SM90, int8 with (1, 16)
+    on SM100, fp8 with (1, 16) on SM103.
+    """
+
+    algorithm: Literal["sage_attention"] = Field(
+        "sage_attention",
+        status="prototype",
+        description="Quantized attention algorithm discriminator.",
+    )
+    qk_dtype: Optional[Literal["int8", "fp8"]] = Field(
+        None,
+        status="prototype",
+        description=(
+            "Q/K quantization format. int8 and fp8 use 8-bit integer and floating-point element "
+            "formats with one scale per token block. Unset, the recommended format of the GPU."
+        ),
+    )
+    v_dtype: Literal["fp8"] = Field(
+        "fp8",
+        status="prototype",
+        description="V quantization format. fp8 is the 8-bit floating-point element format.",
+    )
+    q_block_size: Optional[int] = Field(
+        None,
+        ge=1,
+        status="prototype",
+        description="Number of Q tokens per quantization block. Unset, that of the GPU's recipe.",
+    )
+    k_block_size: Optional[int] = Field(
+        None,
+        ge=1,
+        status="prototype",
+        description="Number of K tokens per quantization block. Unset, that of the GPU's recipe.",
+    )
+    smooth_k: bool = Field(
+        False,
+        status="prototype",
+        description=(
+            "Subtract the per-channel K mean before quantizing K, which narrows the range the "
+            "quantized type has to cover."
+        ),
+    )
+    smooth_v: bool = Field(
+        False,
+        status="prototype",
+        description=(
+            "Subtract the per-channel V mean before quantizing V and add it back to the output. "
+            "Requires the PrimTS kernels, and attention calls they cannot serve raise an error."
+        ),
+    )
+
+
+class VCQuantAttentionConfig(BaseQuantAttentionConfig):
+    """VC-Attention recipe of the TRTLLM backend (``algorithm: vc_attention``).
+
+    V is stored as E4M3 residuals around 128-token tile means with one scale per channel;
+    fp8 Q/K are Hadamard-rotated with one scale per 128 tokens. The recipe fixes these
+    granularities, so the config names only the element formats. Requires
+    TLLM_FMHA_LIBS=+prims_ts.
+    """
+
+    algorithm: Literal["vc_attention"] = Field(
+        "vc_attention",
+        status="prototype",
+        description="Quantized attention algorithm discriminator.",
+    )
+    qk_dtype: Literal["bf16", "fp8"] = Field(
+        "bf16",
+        status="prototype",
+        description=(
+            "Q/K quantization format. bf16 leaves Q/K unquantized; fp8 quantizes the "
+            "Hadamard-rotated Q/K to the 8-bit floating-point element format with one scale per "
+            "128 tokens."
+        ),
+    )
+    v_dtype: Literal["fp8"] = Field(
+        "fp8",
+        status="prototype",
+        description=(
+            "V quantization format. fp8 is the 8-bit floating-point element format, stored as "
+            "residuals around 128-token tile means with one scale per channel."
+        ),
+    )
+    repair_budget: float = Field(
+        0.0,
+        ge=0.0,
+        lt=1.0,
+        status="prototype",
+        description=(
+            "Fraction of tokens VC-Attention appends as V repair rows instead of restoring "
+            "tile means; 0 restores the means. 0.005 to 0.02 are the useful range, 0.005 is the "
+            "fastest setting measured at unchanged quality."
+        ),
+    )
+
+
+class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
+    """DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).
+
+    nvfp4 Q/K are Hadamard-rotated and carry compensation channels for the first-order
+    quantization error of the scores; V is smoothed over blocks of keys and quantized to fp8,
+    or to nvfp4 on SM120. The recipe sets every scaling granularity itself, so the config
+    names only the element formats.
+    """
+
+    algorithm: Literal["deco_attention"] = Field(
+        "deco_attention",
+        status="prototype",
+        description="Quantized attention algorithm discriminator.",
+    )
+    qk_dtype: Literal["nvfp4"] = Field(
+        "nvfp4",
+        status="prototype",
+        description="Q/K quantization format. nvfp4 is a block-scaled format.",
+    )
+    v_dtype: Literal["fp8", "nvfp4"] = Field(
+        "fp8",
+        status="prototype",
+        description=(
+            "V quantization format. fp8 is the 8-bit floating-point element format; nvfp4 is a "
+            "block-scaled format, on SM120."
+        ),
+    )
+
+
+def _quant_attention_tag(value: Any) -> Optional[str]:
+    """Return the tag of the quantized attention config that a value selects.
+
+    Its ``algorithm``; "default", the QuantAttentionConfig recipe, for a value without one;
+    None for an ``algorithm`` that is not a string.
+    """
+    if isinstance(value, dict):
+        algorithm = value.get("algorithm")
+    else:
+        algorithm = getattr(value, "algorithm", None)
+    if algorithm is None:
+        return "default"
+    return algorithm if isinstance(algorithm, str) else None
+
+
+# Union of quantized attention configs. A config that names an algorithm is the config class of
+# that algorithm; a config without one is a QuantAttentionConfig, a recipe given by its dtypes
+# and V scale granularity. A new algorithm adds its config class and tag here.
+_QuantAttentionConfigUnion = Annotated[
+    Union[
+        Annotated[QuantAttentionConfig, Tag("default")],
+        Annotated[SageQuantAttentionConfig, Tag("sage_attention")],
+        Annotated[VCQuantAttentionConfig, Tag("vc_attention")],
+        Annotated[DeCoQuantAttentionConfig, Tag("deco_attention")],
+    ],
+    Discriminator(
+        _quant_attention_tag,
+        custom_error_type="quant_attention_algorithm",
+        custom_error_message=(
+            "Unknown quant_attention_config algorithm. Expected 'default', 'sage_attention', "
+            "'vc_attention' or 'deco_attention'; omit it for a recipe given by its dtypes and V "
+            "scale granularity."
+        ),
+    ),
+]
+
+
 # Discriminated union of sparse attention configs.
 SparseAttentionConfig = Annotated[
-    Union[SkipSoftmaxAttentionConfig, VideoSparseAttentionConfig],
+    Union[SkipSoftmaxAttentionConfig, VideoSparseAttentionConfig, SolAttentionConfig],
     Field(discriminator="algorithm"),
 ]
 
@@ -97,18 +337,18 @@ SparseAttentionConfig = Annotated[
 class AttentionConfig(StrictBaseModel):
     """Configuration for Attention layers."""
 
-    backend: Literal["VANILLA", "TRTLLM", "FA4", "CUTEDSL"] = Field(
+    backend: Literal["VANILLA", "TRTLLM", "CUDNN", "FLASHINFER", "CUTEDSL", "FA4"] = Field(
         "VANILLA",
         status="prototype",
-        description="Attention backend: VANILLA (PyTorch SDPA), TRTLLM, FA4, CUTEDSL",
+        description="Attention backend: VANILLA (PyTorch SDPA), TRTLLM, CUDNN, FLASHINFER, CUTEDSL, FA4",
     )
-    quant_attention_config: Optional[QuantAttentionConfig] = Field(
+    quant_attention_config: Optional[_QuantAttentionConfigUnion] = Field(
         None,
         status="prototype",
         description=(
-            "Quantized-attention recipe (TRTLLM / CUTEDSL backends). "
-            "Set to a QuantAttentionConfig instance to enable quantized "
-            "attention; leave as None to disable."
+            "Quantized-attention recipe (TRTLLM / CUDNN / FLASHINFER / CUTEDSL backends). "
+            "Set to a QuantAttentionConfig instance, or to the config of an algorithm selected "
+            "by its algorithm field, to enable quantized attention; leave as None to disable."
         ),
     )
     sparse_attention_config: Optional[SparseAttentionConfig] = Field(
@@ -116,56 +356,192 @@ class AttentionConfig(StrictBaseModel):
         status="prototype",
         description=(
             "Sparse attention recipe. Discriminated by algorithm: "
-            "skip_softmax (TRTLLM backend) or VSA (CUTEDSL backend)."
+            "skip_softmax (TRTLLM / CUTEDSL backends), vsa (CUTEDSL / TRTLLM backends), "
+            "or sol_attn (TRTLLM / CUTEDSL backends)."
         ),
     )
 
     @model_validator(mode="after")
     def _validate_quant_attention_config(self) -> "AttentionConfig":
-        # Recipe tuple: (qk_dtype, v_dtype, (q_block, k_block, v_block)).
+        # SAGE supports different recipes for different architectures.
         SAGE_RECIPES = {
-            ("int8", "fp8", (1, 1, 1)),
-            ("int8", "fp8", (1, 4, 1)),
-            ("int8", "fp8", (1, 16, 1)),
-            ("fp8", "fp8", (1, 1, 1)),
-            ("fp8", "fp8", (1, 4, 1)),
+            90: {
+                ("int8", "fp8", (2, 16)),
+            },
+            100: {
+                ("int8", "fp8", (1, 1)),
+                ("int8", "fp8", (1, 4)),
+                ("int8", "fp8", (1, 16)),
+                ("fp8", "fp8", (1, 1)),
+                ("fp8", "fp8", (1, 4)),
+                ("fp8", "fp8", (1, 16)),
+            },
+            103: {
+                ("fp8", "fp8", (1, 1)),
+                ("fp8", "fp8", (1, 4)),
+                ("fp8", "fp8", (1, 16)),
+            },
+        }
+        # The recipe a SageQuantAttentionConfig takes for the fields it leaves unset.
+        SAGE_RECOMMENDED = {
+            90: ("int8", (2, 16)),
+            100: ("int8", (1, 16)),
+            103: ("fp8", (1, 16)),
+        }
+        # PrimTS serves the per-tensor FP8 recipes on Blackwell (TLLM_FMHA_LIBS=+prims_ts).
+        PRIMSTS_RECIPES = {
+            100: {
+                ("bf16", "fp8", "per_tensor"),
+                ("fp8", "fp8", "per_tensor"),
+            },
+            103: {
+                ("bf16", "fp8", "per_tensor"),
+                ("fp8", "fp8", "per_tensor"),
+            },
+        }
+        # VC-Attention stores V as E4M3 residuals around tile means with one scale per channel.
+        # VC-Attention-QK16 keeps Q/K in BF16, VC-Attention-QK8 quantizes the Hadamard-rotated
+        # Q/K to E4M3 with one scale per 128 tokens. The recipe fixes these granularities, so
+        # the config names only the element formats.
+        VC_ATTENTION_RECIPES = {
+            100: {
+                ("bf16", "fp8"),
+                ("fp8", "fp8"),
+            },
+            103: {
+                ("bf16", "fp8"),
+                ("fp8", "fp8"),
+            },
+        }
+        # trtllm-gen dense FP8 context attention serves the per-tensor FP8 recipe on Rubin.
+        DENSE_FP8_RECIPES = {
+            107: {
+                ("fp8", "fp8", "per_tensor"),
+            },
+        }
+        # Other recipes verify the hardware at corresponding backend implementations.
+        CUDNN_RECIPES = {
+            ("fp8", "fp8", "per_tensor"),
+            ("mxfp8", "mxfp8", "per_tensor"),
         }
         CUTEDSL_RECIPES = {
-            ("bf16", "fp8", (0, 0, 0)),
-            ("mxfp8", "fp8", (0, 0, 0)),
-            ("mxfp8", "fp8", (0, 0, 1)),
-            ("nvfp4", "fp8", (0, 0, 0)),
-            ("nvfp4", "fp8", (0, 0, 1)),
+            ("bf16", "fp8", "per_tensor"),
+            ("fp8", "fp8", "per_tensor"),
+            ("mxfp8", "fp8", "per_tensor"),
+            ("mxfp8", "fp8", "per_channel"),
+            ("nvfp4", "fp8", "per_tensor"),
+            ("nvfp4", "fp8", "per_channel"),
+        }
+        FLASHINFER_RECIPES = {
+            ("mxfp8", "fp8", "per_tensor"),
+            ("nvfp4", "fp8", "per_tensor"),
+            ("nvfp4", "nvfp4", "per_tensor"),
         }
 
         if self.quant_attention_config is None:
             return self
 
         q_config = self.quant_attention_config
-        recipe = (
-            q_config.qk_dtype,
-            q_config.v_dtype,
-            (q_config.q_block_size, q_config.k_block_size, q_config.v_block_size),
-        )
-        if self.backend == "TRTLLM":
-            if recipe not in SAGE_RECIPES:
+        # DeCoQuantAttentionConfig names its formats and rank; the backend checks them against the
+        # kernels of the GPU.
+        if isinstance(q_config, DeCoQuantAttentionConfig):
+            if self.backend != "CUTEDSL":
+                raise ValueError(
+                    "DeCo-Attention (algorithm='deco_attention') is a CUTEDSL backend option, "
+                    f"got backend='{self.backend}'."
+                )
+            return self
+        if isinstance(q_config, VCQuantAttentionConfig):
+            if self.backend != "TRTLLM":
+                raise ValueError(
+                    "VC-Attention (algorithm='vc_attention') is a TRTLLM backend option, got "
+                    f"backend='{self.backend}'."
+                )
+            sm_version = get_sm_version()
+            recipe = (q_config.qk_dtype, q_config.v_dtype)
+            recipes = VC_ATTENTION_RECIPES.get(sm_version, set())
+            if recipe not in recipes:
                 raise ValueError(
                     f"Unsupported quant_attention_config={self.quant_attention_config!r} "
-                    f"for backend='TRTLLM'. Supported SAGE recipes "
-                    f"(qk_dtype, v_dtype, (q_block, k_block, v_block)): "
-                    f"{sorted(SAGE_RECIPES)}."
+                    f"for backend='TRTLLM' on SM{sm_version}. Supported VC-Attention recipes on "
+                    f"this device: {sorted(recipes)}; VC-Attention runs on "
+                    f"SM{sorted(VC_ATTENTION_RECIPES)}."
+                )
+            return self
+        if isinstance(q_config, SageQuantAttentionConfig):
+            if self.backend != "TRTLLM":
+                raise ValueError(
+                    "SageAttention (algorithm='sage_attention') is a TRTLLM backend option, got "
+                    f"backend='{self.backend}'."
+                )
+            sm_version = get_sm_version()
+            # A format or block size left unset takes the recommended recipe of the GPU.
+            recommended = SAGE_RECOMMENDED.get(sm_version)
+            if recommended is not None:
+                qk_dtype, (q_block_size, k_block_size) = recommended
+                if q_config.qk_dtype is None:
+                    q_config.qk_dtype = qk_dtype
+                if q_config.q_block_size is None:
+                    q_config.q_block_size = q_block_size
+                if q_config.k_block_size is None:
+                    q_config.k_block_size = k_block_size
+            block_sizes = (q_config.q_block_size, q_config.k_block_size)
+            recipe = (q_config.qk_dtype, q_config.v_dtype, block_sizes)
+            recipes = SAGE_RECIPES.get(sm_version, set())
+            if recipe not in recipes:
+                raise ValueError(
+                    f"Unsupported quant_attention_config={self.quant_attention_config!r} "
+                    f"for backend='TRTLLM' on SM{sm_version}. Supported SageAttention recipes on "
+                    f"this device: {sorted(recipes)}; SageAttention runs on "
+                    f"SM{sorted(SAGE_RECIPES)}."
+                )
+            if q_config.smooth_v and sm_version not in (100, 103):
+                raise ValueError(
+                    "smooth_v needs the PrimTS kernels, which add the V mean back to the "
+                    f"attention output and run on SM100 and SM103 only; got SM{sm_version}."
+                )
+            return self
+        recipe = (q_config.qk_dtype, q_config.v_dtype, q_config.v_scale_granularity)
+        if self.backend == "TRTLLM":
+            sm_version = get_sm_version()
+            recipes = PRIMSTS_RECIPES.get(sm_version, set()) | DENSE_FP8_RECIPES.get(
+                sm_version, set()
+            )
+            if recipe not in recipes:
+                raise ValueError(
+                    f"Unsupported quant_attention_config={self.quant_attention_config!r} "
+                    f"for backend='TRTLLM' on SM{sm_version}. Supported PrimTS and dense FP8 "
+                    f"recipes on this device: {sorted(recipes)}; they run on "
+                    f"SM{sorted(PRIMSTS_RECIPES.keys() | DENSE_FP8_RECIPES.keys())}."
                 )
         elif self.backend == "CUTEDSL":
             if recipe not in CUTEDSL_RECIPES:
                 raise ValueError(
                     f"Unsupported quant_attention_config={self.quant_attention_config!r} "
                     f"for backend='CUTEDSL'. Supported recipes "
-                    f"(qk_dtype, v_dtype, (q_block, k_block, v_block)): "
+                    f"(qk_dtype, v_dtype, v_scale_granularity): "
                     f"{sorted(CUTEDSL_RECIPES)}."
+                )
+        elif self.backend == "CUDNN":
+            if recipe not in CUDNN_RECIPES:
+                raise ValueError(
+                    f"Unsupported quant_attention_config={self.quant_attention_config!r} "
+                    f"for backend='CUDNN'. Supported recipes "
+                    f"(qk_dtype, v_dtype, v_scale_granularity): "
+                    f"{sorted(CUDNN_RECIPES)}. Omit quant_attention_config to run "
+                    f"unquantized attention."
+                )
+        elif self.backend == "FLASHINFER":
+            if recipe not in FLASHINFER_RECIPES:
+                raise ValueError(
+                    f"Unsupported quant_attention_config={self.quant_attention_config!r} "
+                    f"for backend='FLASHINFER'. Supported recipes "
+                    f"(qk_dtype, v_dtype, v_scale_granularity): "
+                    f"{sorted(FLASHINFER_RECIPES)}."
                 )
         else:
             raise ValueError(
-                f"quant_attention_config requires backend in ('TRTLLM', 'CUTEDSL'), "
+                f"quant_attention_config requires backend in ('TRTLLM', 'CUDNN', 'FLASHINFER', 'CUTEDSL'), "
                 f"got backend='{self.backend}'. Either change backend or "
                 f"remove quant_attention_config."
             )
@@ -177,34 +553,67 @@ class AttentionConfig(StrictBaseModel):
             return self
 
         algo = self.sparse_attention_config.algorithm
-        required_backend = {"skip_softmax": "TRTLLM", "vsa": "CUTEDSL"}.get(algo)
-        if required_backend is None:
+        supported_backends = {
+            "skip_softmax": ("TRTLLM", "CUTEDSL"),
+            "vsa": ("CUTEDSL", "TRTLLM"),
+            "sol_attn": ("TRTLLM", "CUTEDSL"),
+        }.get(algo)
+        if supported_backends is None:
             return self
 
-        if self.backend != required_backend:
+        if self.backend not in supported_backends:
             raise ValueError(
                 f"sparse_attention_config with algorithm='{algo}' requires "
-                f"backend='{required_backend}', got backend='{self.backend}'. "
-                f"Either set backend='{required_backend}' or remove "
+                f"backend in {supported_backends}, got backend='{self.backend}'. "
+                f"Either select a supported backend or remove "
                 f"sparse_attention_config."
             )
         return self
 
     @model_validator(mode="after")
-    def _validate_cutedsl_quant_sparse_mutex(self) -> "AttentionConfig":
-        # quant_attention_config and sparse_attention_config are mutually exclusive.
-        if (
-            self.backend == "CUTEDSL"
-            and self.quant_attention_config is not None
-            and self.sparse_attention_config is not None
-        ):
+    def _validate_quant_sparse_mutex(self) -> "AttentionConfig":
+        if self.quant_attention_config is None or self.sparse_attention_config is None:
+            return self
+
+        # VSA and SOL replace the dense attention path. On TRTLLM every call
+        # carries a SageAttention recipe to the attention kernels, which either
+        # apply it or reject the call; the per-tensor recipe quantizes the dense
+        # calls only, the routed calls run in the input dtype.
+        # The other backends never consume quant_attention_config on that path,
+        # so accepting a recipe there would silently ignore user configuration.
+        # SkipSoftmax is part of the dense path itself and can compose.
+        # VC-Attention is a dense recipe of the PrimTS kernels and is not
+        # composed with any sparse algorithm. DeCo-Attention has its own dense
+        # kernels, which take no sparse configuration either.
+        if isinstance(self.quant_attention_config, VCQuantAttentionConfig):
+            raise ValueError("VC-Attention does not compose with sparse_attention_config.")
+        if isinstance(self.quant_attention_config, DeCoQuantAttentionConfig):
+            raise ValueError("DeCo-Attention does not compose with sparse_attention_config.")
+        if self.backend == "TRTLLM":
+            return self
+        algorithm = self.sparse_attention_config.algorithm
+        if algorithm == "vsa":
             raise ValueError(
-                "CUTEDSL backend: quant_attention_config and "
-                "sparse_attention_config are mutually exclusive (the "
-                "CuTeDSLAttention dispatcher selects either the dense path "
-                "or the sparse VSA path, not both)."
+                "VSA and quant_attention_config are mutually exclusive except on backend='TRTLLM'."
+            )
+        if algorithm == "sol_attn":
+            raise ValueError(
+                "SOL and quant_attention_config are mutually exclusive except on backend='TRTLLM'."
             )
         return self
+
+
+class VAEConfig(StrictBaseModel):
+    """Configuration for the variational autoencoder."""
+
+    quant_conv_config: Optional[Union[QuantConfig, Dict[str, Any]]] = Field(
+        None,
+        status="prototype",
+        description=(
+            "Quantization config for VAE convolution operators, independent "
+            "from transformer linear-layer and attention quantization."
+        ),
+    )
 
 
 class ParallelConfig(StrictBaseModel):
@@ -278,6 +687,35 @@ class ParallelConfig(StrictBaseModel):
         status="prototype",
         description=("Tensor parallel group size. Heads are sharded across tp_size GPUs."),
     )
+    tp_layout: Optional[Literal["replicated", "token_sharded"]] = Field(
+        None,
+        status="prototype",
+        description=(
+            "Activation layout between TP projections: 'replicated' (all-reduce TP; the default "
+            "when unset) or 'token_sharded' (each TP rank holds 1/tp_size of the tokens; each "
+            "all-reduce becomes a reduce-scatter plus an all-gather). 'token_sharded' requires "
+            "tp_size > 1 and no ulysses/ring/attn2d."
+        ),
+    )
+
+    @property
+    def token_sharded_tp(self) -> bool:
+        """True iff ``tp_layout`` is ``'token_sharded'`` (test this, not the field's truthiness)."""
+        return self.tp_layout == "token_sharded"
+
+    text_encoder_tp_size: int = Field(
+        1,
+        ge=1,
+        status="prototype",
+        description=(
+            "Text encoder tensor-parallel group size. Currently MiniMax-H3 "
+            "only: text-only prompts shard the Qwen3-VL text encoder across "
+            "ranks [0, text_encoder_tp_size), while Ref2VA or FL2VA requests "
+            "with Qwen vision inputs must use text_encoder_tp_size=1. "
+            "The rank 0 worker broadcasts prompt "
+            "embeddings to the remaining ranks."
+        ),
+    )
 
     @property
     def seq_parallel_size(self) -> int:
@@ -321,10 +759,34 @@ class ParallelConfig(StrictBaseModel):
                 )
         return self
 
+    @model_validator(mode="after")
+    def _validate_tp_layout(self) -> "ParallelConfig":
+        # async_ulysses is excluded transitively (it requires ulysses_size > 1).
+        if self.token_sharded_tp:
+            if self.tp_size == 1:
+                raise ValueError(
+                    "parallel_config.tp_layout='token_sharded' requires tp_size > 1 "
+                    f"(got tp_size={self.tp_size}). Set tp_size > 1 or leave tp_layout unset."
+                )
+            if self.seq_parallel_size > 1:
+                raise ValueError(
+                    "parallel_config.tp_layout='token_sharded' cannot be combined with "
+                    f"ulysses_size/ring_size/attn2d_size yet (got ulysses_size={self.ulysses_size}, "
+                    f"ring_size={self.ring_size}, attn2d_size={tuple(self.attn2d_size)}): both "
+                    "shard the token dimension of the transformer's residual stream. Use "
+                    "cfg_size x tp_size with the token-sharded layout, or unset tp_layout."
+                )
+        return self
+
     def validate_world_size(self, world_size: int) -> None:
         if self.total_parallel_size > world_size:
             raise ValueError(
                 f"total_parallel_size ({self.total_parallel_size}) "
+                f"exceeds world_size ({world_size})"
+            )
+        if self.text_encoder_tp_size > world_size:
+            raise ValueError(
+                f"text_encoder_tp_size ({self.text_encoder_tp_size}) "
                 f"exceeds world_size ({world_size})"
             )
 
@@ -450,8 +912,49 @@ class CacheDiTConfig(BaseCacheConfig):
     )
 
 
+class SeaCacheConfig(BaseCacheConfig):
+    """SeaCache step-caching acceleration config (https://arxiv.org/abs/2602.18993).
+
+    Skips the generator transformer stack on steps whose spectrally filtered
+    input latents changed little since the last computed step, and predicts the
+    stack's residual by linear extrapolation from the last two computed steps.
+    The first ``max(max_warmup_steps, 1)`` and the last denoising steps are always
+    computed.
+    """
+
+    cache_backend: Literal["seacache"] = Field(
+        "seacache", description="Selects the SeaCache backend in `cache_config`."
+    )
+    threshold: float = Field(
+        0.25,
+        gt=0.0,
+        status="prototype",
+        description=(
+            "Accumulated relative-L1 change of the filtered latents below which a step "
+            "reuses the cache; larger values skip more steps."
+        ),
+    )
+    max_warmup_steps: int = Field(
+        12,
+        ge=0,
+        status="prototype",
+        description=(
+            "Leading denoising steps that always run the full stack; the first step always does."
+        ),
+    )
+    max_continuous_cached_steps: int = Field(
+        2,
+        ge=-1,
+        status="prototype",
+        description=(
+            "Maximum number of consecutive cached steps before a full step is forced; "
+            "-1 removes the limit and 0 disables caching."
+        ),
+    )
+
+
 CacheConfig = Annotated[
-    Union[TeaCacheConfig, CacheDiTConfig],
+    Union[TeaCacheConfig, CacheDiTConfig, SeaCacheConfig],
     Field(discriminator="cache_backend"),
 ]
 
@@ -476,6 +979,89 @@ class CudaGraphConfig(StrictBaseModel):
     """
 
     enable: bool = Field(False, status="prototype")
+
+
+class CpuOffloadConfig(StrictBaseModel):
+    """Configuration for offloading visual-generation model components to CPU.
+
+    A diffusion pipeline is a sequence of large *components* (text encoder,
+    denoising transformer, VAE, optional guardrails, ...) that run one after
+    another, so only one is needed on the GPU at any moment. Offloading
+    exploits this: weights are loaded and quantized normally, then held in
+    packed host (CPU) storage and brought onto the GPU one *stage* at a time,
+    rebinding each module's parameters/buffers to a reusable GPU arena while
+    that stage runs and evicting it back to CPU afterwards. This lowers peak
+    GPU memory to roughly the largest single stage rather than the whole
+    pipeline, letting larger models fit on limited VRAM, at the cost of
+    host<->device copies between stages (mitigated by ``pin_memory``).
+
+    Terminology (used consistently across these fields):
+
+    - **component**: a named, public sub-model of the pipeline, e.g.
+      ``text_encoder``, ``transformer``, ``vae``.
+    - **stage**: one step of the offload schedule — a single component, or a
+      group of components that are co-resident on the GPU and run together
+      before being evicted. For example, a stage ``["text_encoder", "transformer"]``
+      keeps both components on GPU until that stage completes. The ordered list
+      of stages is set by ``stages``.
+    """
+
+    enable: bool = Field(
+        False,
+        status="prototype",
+        description="Enable offloading of model components to CPU between pipeline stages.",
+    )
+    pin_memory: bool = Field(
+        True,
+        status="prototype",
+        description="Allocate pinned CPU storage for faster host-to-device copies.",
+    )
+    stages: Optional[List[Union[str, List[str]]]] = Field(
+        default=None,
+        status="prototype",
+        description=(
+            "Optional ordered list of stages, named with model-specific public component "
+            "names. Each entry is a single component, or a list of components that are "
+            "co-resident on the GPU and run together as one stage. For example, "
+            "[['text_encoder', 'transformer'], 'vae'] keeps text_encoder and "
+            "transformer co-resident before moving to vae. Example components: "
+            "['text_encoder', 'transformer', 'vae'] for Wan T2V, or "
+            "['reasoner', 'generator', 'text_guardrail', 'video_guardrail', 'vae'] for Cosmos3. "
+            "If omitted, the model chooses default stages."
+        ),
+    )
+
+
+class BatchingConfig(StrictBaseModel):
+    """Request-level dynamic batching of compatible text-to-image requests."""
+
+    max_batch_size: int = Field(
+        1,
+        ge=1,
+        status="prototype",
+        description=(
+            "Maximum generated images in a dynamic batch; 1 disables request merging. "
+            "A larger single request still runs independently."
+        ),
+    )
+    max_queue_delay_ms: float = Field(
+        0.0,
+        ge=0,
+        le=2_147_483_647,
+        allow_inf_nan=False,
+        status="prototype",
+        description=(
+            "Maximum milliseconds spent collecting compatible requests when a worker is ready; "
+            "0 merges only requests already queued."
+        ),
+    )
+
+    @field_validator("max_batch_size", mode="before")
+    @classmethod
+    def _reject_boolean_batch_size(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("max_batch_size must be an integer, not a boolean")
+        return value
 
 
 class CompilationConfig(StrictBaseModel):
@@ -602,7 +1188,7 @@ class VisualGenArgs(StrictBaseModel):
         description="HuggingFace Hub revision (branch, tag, or commit SHA) to download.",
     )
 
-    quant_config: Union[QuantConfig, Dict[str, Any]] = Field(
+    quant_config: Union[QuantConfig, LinearQuantConfig, Dict[str, Any]] = Field(
         default_factory=QuantConfig,
         status="prototype",
         description=(
@@ -611,6 +1197,11 @@ class VisualGenArgs(StrictBaseModel):
             "'dynamic': True}``). Dict-form parsing happens lazily in "
             "DiffusionPipelineConfig.from_pretrained."
         ),
+    )
+    batching_config: BatchingConfig = Field(
+        default_factory=BatchingConfig,
+        status="prototype",
+        description="Request batching limits shared by offline generation and serving.",
     )
     compilation_config: CompilationConfig = Field(
         default_factory=CompilationConfig,
@@ -624,9 +1215,18 @@ class VisualGenArgs(StrictBaseModel):
         default_factory=CudaGraphConfig,
         status="prototype",
     )
+    cpu_offload_config: CpuOffloadConfig = Field(
+        default_factory=CpuOffloadConfig,
+        status="prototype",
+    )
     attention_config: AttentionConfig = Field(
         default_factory=AttentionConfig,
         status="prototype",
+    )
+    vae_config: VAEConfig = Field(
+        default_factory=VAEConfig,
+        status="prototype",
+        description="Configuration for VAE execution.",
     )
     parallel_config: ParallelConfig = Field(
         default_factory=ParallelConfig,
@@ -657,6 +1257,45 @@ class VisualGenArgs(StrictBaseModel):
         ),
     )
 
+    @field_validator("quant_config", mode="before")
+    @classmethod
+    def _validate_quant_ignore_steps(cls, value: Any) -> Any:
+        if isinstance(value, dict) and "ignore_steps" in value:
+            LinearQuantConfig(
+                quant_algo=value.get("quant_algo"), ignore_steps=value["ignore_steps"]
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _validate_quant_ignore_combinations(self) -> "VisualGenArgs":
+        linear_quant_ignore_steps = (
+            self.quant_config.get("ignore_steps", [])
+            if isinstance(self.quant_config, dict)
+            else getattr(self.quant_config, "ignore_steps", [])
+        )
+        recipe = self.attention_config.quant_attention_config
+        attention_quant_ignore_steps = recipe.ignore_steps if recipe is not None else []
+        linear_ignore = (
+            self.quant_config.get("ignore") or self.quant_config.get("exclude_modules")
+            if isinstance(self.quant_config, dict)
+            else getattr(self.quant_config, "exclude_modules", None)
+        )
+        attention_ignore = recipe.ignore if recipe is not None else []
+        if (linear_ignore or attention_ignore) and (
+            linear_quant_ignore_steps or attention_quant_ignore_steps
+        ):
+            raise ValueError(
+                "ignore and ignore_steps are mutually exclusive across Linear and attention "
+                "quantization; choose either layer or step quantization exclusions."
+            )
+        if (
+            linear_quant_ignore_steps or attention_quant_ignore_steps
+        ) and self.cache_config is not None:
+            raise ValueError("ignore_steps cannot be combined with diffusion step caching")
+        if linear_quant_ignore_steps and self.runtime_lora_config is not None:
+            raise ValueError("Linear ignore_steps cannot be combined with runtime LoRA fusion")
+        return self
+
     @model_validator(mode="before")
     @classmethod
     def _normalize_quant_config(cls, data: Any) -> Any:
@@ -680,6 +1319,10 @@ class VisualGenArgs(StrictBaseModel):
     @property
     def cache_dit(self) -> Optional[CacheDiTConfig]:
         return self.cache_config if isinstance(self.cache_config, CacheDiTConfig) else None
+
+    @property
+    def seacache(self) -> Optional[SeaCacheConfig]:
+        return self.cache_config if isinstance(self.cache_config, SeaCacheConfig) else None
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
@@ -717,19 +1360,29 @@ class VisualGenArgs(StrictBaseModel):
 
 
 __all__ = [
+    "BaseQuantAttentionConfig",
+    "LinearQuantConfig",
     "QuantAttentionConfig",
+    "SageQuantAttentionConfig",
+    "VCQuantAttentionConfig",
+    "DeCoQuantAttentionConfig",
     "SparseAttentionConfig",
     "SkipSoftmaxAttentionConfig",
+    "SolAttentionConfig",
     "VideoSparseAttentionConfig",
+    "SolAttentionConfig",
     "AttentionConfig",
+    "VAEConfig",
     "ParallelConfig",
     "BaseCacheConfig",
     "TeaCacheConfig",
     "CacheDiTConfig",
+    "SeaCacheConfig",
     "CacheConfig",
     "TorchCompileConfig",
     "CudaGraphConfig",
     "CompilationConfig",
+    "BatchingConfig",
     "RuntimeLoRAConfig",
     "VisualGenArgs",
 ]

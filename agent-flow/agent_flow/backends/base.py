@@ -25,6 +25,8 @@ class ResultEvent:
     is_error: bool = False
     errors: list[str] = field(default_factory=list)
     permission_denials: list[Any] = field(default_factory=list)
+    # The backend's id of the session the turn ran in, when it has one.
+    session_id: str | None = None
 
 
 BackendEvent = (
@@ -53,6 +55,22 @@ class BackendClient(ABC):
         that cannot report this before a turn return ``None``; the default
         does so. ``ClaudeCodeClient`` overrides it with the SDK's local
         ``/context`` control request.
+        """
+        return None
+
+    async def list_available_skills(self) -> list[str] | None:
+        """Skill names this client's session can invoke, if knowable.
+
+        Answered **without sending a turn**: both concrete backends
+        already hold the answer by the time the client is connected —
+        Claude Code from the CLI's initialize response, Codex from the
+        ``skills_list`` RPC its client issues at creation — so a caller
+        that only wants to know what is installed never has to pay for a
+        model call to find out.
+
+        ``None`` means *the backend could not say*, which is not the same
+        as an empty list: callers must not read it as "no skills are
+        installed". The default returns ``None``.
         """
         return None
 
@@ -93,5 +111,12 @@ class Backend(ABC):
         disallowed_tools: list[str] | None = None,
         extra_mcp_servers: dict[str, Any] | None = None,
         cwd: Path | None = None,
+        fork_from: str | None = None,
     ) -> AsyncIterator[BackendClient]:
+        """Open a session; with ``fork_from``, a copy of that earlier session.
+
+        A forked session starts with the earlier session's history and gets
+        its own id; the earlier session is left as it was. Backends that
+        cannot fork raise :class:`NotImplementedError` for ``fork_from``.
+        """
         yield

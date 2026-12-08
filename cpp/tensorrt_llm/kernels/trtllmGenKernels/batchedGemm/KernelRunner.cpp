@@ -47,8 +47,7 @@ constexpr bool isSMCompatible(int gpuSM, SmVersion kernelSM)
 {
     // Blackwell family. Family-compatible (sm_100f) cubins load on any SM in
     // [100, 110); arch-specific ones are locked to the SM they were built for.
-    // The batchedGemm drop ships Sm100f, Sm100a and Sm103a only, so family
-    // members other than 100/103 are served by Sm100f alone.
+    // The batchedGemm drop ships Sm100f, Sm100a, Sm103a and Sm107a.
     // Range kept in sync with tensorrt_llm::common::isSM100Family (cudaUtils.h),
     // which is not constexpr and so cannot be reused here.
     if (gpuSM >= 100 && gpuSM < 110)
@@ -64,6 +63,10 @@ constexpr bool isSMCompatible(int gpuSM, SmVersion kernelSM)
         if (gpuSM == 103)
         {
             return kernelSM == SmVersion::Sm103a;
+        }
+        if (gpuSM == 107)
+        {
+            return kernelSM == SmVersion::Sm107a;
         }
         return false;
     }
@@ -109,6 +112,42 @@ static inline bool skipQuirks(BatchedGemmConfig const& config)
 
     return hang_c2x1_bM || hang_schedS_tmaOob_tileN64;
 }
+
+namespace
+{
+// Dynamic MoE weights are physically zero-padded. Keep the outer extent lean,
+// apart from the row-shuffle granularity, and align K for the selected TMA format.
+void alignMoeValidDimensions(BatchedGemmConfig const& config, BatchedGemmData& gemmData)
+{
+    auto const& options = config.mOptions;
+    auto const dtypeWeights = options.mTransposeMmaOutput ? options.mDtypeA : options.mDtypeB;
+    auto const dtypeAct = options.mTransposeMmaOutput ? options.mDtypeB : options.mDtypeA;
+    if (options.mIsStaticBatch || dtypeWeights != Dtype::MxE2m1)
+    {
+        return;
+    }
+
+    auto& dims = gemmData.mProblemDimensions;
+    bool const isSparseA = isSparse(options.mSparsityA);
+    if (dtypeNeedsPadding(dtypeWeights, options.mMmaKind, options.mMmaK, isSparseA))
+    {
+        dims.mValidK = tensorrt_llm::common::roundUp(dims.mValidK, 128);
+    }
+    if (dtypeAct == Dtype::MxE4m3 && !doesRouteImplUseNoRoute(options.mRouteImpl))
+    {
+        // FIXME: routeAct can read past the valid hidden extent for MxE4m3.
+        // Keep in sync with MXFP4WeightTRTLLMGenFusedMoEMethod.input_hidden_alignment.
+        dims.mValidK = tensorrt_llm::common::roundUp(dims.mValidK, 512);
+    }
+    if (options.mUseShuffledMatrix)
+    {
+        auto const shuffleBlockSize = batchedGemm::gemm::getShuffleBlockSize(options.mEpilogueTileM);
+        auto const outerAlignment = (options.mFusedAct ? 2 : 1) * shuffleBlockSize;
+        auto& validOuter = options.mTransposeMmaOutput ? dims.mValidM : dims.mValidN;
+        validOuter = tensorrt_llm::common::roundUp(validOuter, outerAlignment);
+    }
+}
+} // namespace
 
 void setProblemDimensions(BatchedGemmData& gemmData, bool transposeMmaOutput, int32_t m, int32_t n, int32_t k,
     std::vector<int32_t> const& batchedTokens, int32_t numTokens, int32_t numBatches, int32_t maxNumCtasInBatchDim,
@@ -249,31 +288,9 @@ TrtllmGenBatchedGemmRunner::TrtllmGenBatchedGemmRunner(TrtllmGenBatchedGemmRunne
             continue;
         }
 
-        auto sm = configs[i].mSm;
-        if (sm != SmVersion::Sm100f)
-        {
-            int smVersion = tensorrt_llm::common::getSMVersion();
-            if (smVersion == 100)
-            {
-                if (!acceptIf(sm == SmVersion::Sm100a,
-                        fmtstr("SM version 100 requires Sm100a (kernel has: %d)", static_cast<int>(sm))))
-                {
-                    continue;
-                }
-            }
-            else if (smVersion == 103)
-            {
-                if (!acceptIf(sm == SmVersion::Sm103a,
-                        fmtstr("SM version 103 requires Sm103a (kernel has: %d)", static_cast<int>(sm))))
-                {
-                    continue;
-                }
-            }
-        }
-
         if (options.mUseDeepSeekFp8)
         {
-            if (!acceptIf(options.mUseShuffledMatrix == false, "useShuffledMatrixA should be false for DeepSeek Fp8"))
+            if (!acceptIf(options.mUseShuffledMatrix == false, "useShuffledMatrix should be false for DeepSeek Fp8"))
             {
                 continue;
             }
@@ -298,6 +315,31 @@ TrtllmGenBatchedGemmRunner::TrtllmGenBatchedGemmRunner(TrtllmGenBatchedGemmRunne
         if (!acceptIf(options.mEpilogueTileM == mOptions.epilogueTileM,
                 fmtstr("epilogueTileM mismatch (kernel: %d, expected: %d)", options.mEpilogueTileM,
                     mOptions.epilogueTileM)))
+        {
+            continue;
+        }
+
+        if (!acceptIf(options.mFineGrainedConsumerA == mOptions.fineGrainedConsumerA,
+                fmtstr("fineGrainedConsumerA mismatch (kernel: %d, expected: %d)", options.mFineGrainedConsumerA,
+                    mOptions.fineGrainedConsumerA)))
+        {
+            continue;
+        }
+        if (!acceptIf(options.mFineGrainedConsumerB == mOptions.fineGrainedConsumerB,
+                fmtstr("fineGrainedConsumerB mismatch (kernel: %d, expected: %d)", options.mFineGrainedConsumerB,
+                    mOptions.fineGrainedConsumerB)))
+        {
+            continue;
+        }
+        if (!acceptIf(options.mFineGrainedForceValid == mOptions.fineGrainedForceValid,
+                fmtstr("fineGrainedForceValid mismatch (kernel: %d, expected: %d)", options.mFineGrainedForceValid,
+                    mOptions.fineGrainedForceValid)))
+        {
+            continue;
+        }
+        if (!acceptIf(options.mFineGrainedProducer == mOptions.fineGrainedProducer,
+                fmtstr("fineGrainedProducer mismatch (kernel: %d, expected: %d)", options.mFineGrainedProducer,
+                    mOptions.fineGrainedProducer)))
         {
             continue;
         }
@@ -412,6 +454,7 @@ void TrtllmGenBatchedGemmRunner::run(int32_t m, int32_t n, int32_t k, int32_t va
     // Dims
     setProblemDimensions(gemmData, transposeMmaOutput, m, n, k, batchedTokens, numTokens, numBatches,
         maxNumCtasInBatchDim, validM, validN, validK);
+    alignMoeValidDimensions(config, gemmData);
 
     // Inputs
     gemmData.mInputBuffers.mPtrA = transposeMmaOutput ? b : a;
@@ -446,9 +489,13 @@ void TrtllmGenBatchedGemmRunner::run(int32_t m, int32_t n, int32_t k, int32_t va
     auto envVarVal = std::getenv("TLLM_BATCHED_GEMM_PRINT_NAME");
     if (envVarVal && std::atoi(envVarVal) == 1)
     {
+        auto const& dims = gemmData.mProblemDimensions;
+        auto const effectiveValidM = transposeMmaOutput ? dims.mValidN : dims.mValidM;
+        auto const effectiveValidN = transposeMmaOutput ? dims.mValidM : dims.mValidN;
         auto msg = fmtstr(
             "[PID %d] NumBatches %d, MaxNumCtasInBatchDim %d, ShapeMNK %d %d %d, ValidShapeMNK %d %d %d, Kernel %s",
-            getpid(), numBatches, maxNumCtasInBatchDim, m, n, k, validM, validN, validK, config.mFunctionName);
+            getpid(), numBatches, maxNumCtasInBatchDim, m, n, k, effectiveValidM, effectiveValidN, dims.mValidK,
+            config.mFunctionName);
         if (printedBmmNames.find(msg) == printedBmmNames.end())
         {
             printedBmmNames.insert(msg);
@@ -459,7 +506,7 @@ void TrtllmGenBatchedGemmRunner::run(int32_t m, int32_t n, int32_t k, int32_t va
     bmm.runInitBeforeWorldSync(config, gemmData, static_cast<void*>(stream));
 
     auto const err = bmm.run(config, workspace, gemmData, static_cast<void*>(stream), multiProcessorCount,
-        tensorrt_llm::common::getEnvEnablePDL(), nullptr, globalTrtllmGenBatchedGemmModuleCache);
+        tensorrt_llm::common::getEnvEnablePDL(), nullptr, std::ref(globalTrtllmGenBatchedGemmModuleCache));
 
     CUresult cuErr = static_cast<CUresult>(err);
     char const* cuErrStr = nullptr;
@@ -524,6 +571,30 @@ std::string TrtllmGenBatchedGemmRunner::getKernelNameFromConfigIndex(int32_t con
     auto const bmm = BatchedGemmInterface();
     auto const configs = bmm.getBatchedGemmConfigs();
     return configs[configIndex].mFunctionName;
+}
+
+std::map<std::string, std::string> TrtllmGenBatchedGemmRunner::getKernelOptionsFromConfigIndex(
+    int32_t configIndex) const
+{
+    auto const bmm = BatchedGemmInterface();
+    auto const configs = bmm.getBatchedGemmConfigs();
+    auto const& options = configs[configIndex].mOptions;
+    return {
+        {"dtypeA", dtypeToString(options.mDtypeA)},
+        {"dtypeB", dtypeToString(options.mDtypeB)},
+        {"dtypeC", dtypeToString(options.mDtypeC)},
+        {"dtypeAcc", dtypeToString(options.mDtypeAcc)},
+        {"tileM", std::to_string(options.mTileM)},
+        {"tileN", std::to_string(options.mTileN)},
+        {"tileK", std::to_string(options.mTileK)},
+        {"mmaM", std::to_string(options.mMmaM)},
+        {"mmaN", std::to_string(options.mMmaN)},
+        {"mmaK", std::to_string(options.mMmaK)},
+        {"clusterDimX", std::to_string(options.mClusterDimX)},
+        {"clusterDimY", std::to_string(options.mClusterDimY)},
+        {"clusterDimZ", std::to_string(options.mClusterDimZ)},
+        {"numSlicesForSplitK", std::to_string(options.mNumSlicesForSplitK)},
+    };
 }
 
 std::vector<int64_t> TrtllmGenBatchedGemmRunner::getValidConfigIndices(int32_t m, int32_t n, int32_t k,
@@ -623,6 +694,7 @@ std::vector<int64_t> TrtllmGenBatchedGemmRunner::getValidConfigIndices(int32_t m
         auto const& config = configs[configIndex];
         setProblemDimensions(gemmData, config.mOptions.mTransposeMmaOutput, m, n, k, batchedTokens, numTokens,
             numBatches, maxNumCtasInBatchDim, validM, validN, validK);
+        alignMoeValidDimensions(config, gemmData);
         auto isValidConfig = bmm.isValidConfig(config, gemmData);
         if (isValidConfig)
         {
@@ -665,6 +737,7 @@ bool TrtllmGenBatchedGemmRunner::isValidConfigIndex(int32_t configIndex, int32_t
     auto const& config = configs[configIndex];
     setProblemDimensions(gemmData, config.mOptions.mTransposeMmaOutput, m, n, k, batchedTokens, numTokens, numBatches,
         maxNumCtasInBatchDim, validM, validN, validK);
+    alignMoeValidDimensions(config, gemmData);
 
     return bmm.isValidConfig(config, gemmData);
 }

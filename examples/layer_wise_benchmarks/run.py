@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import argparse
 import itertools
 import json
@@ -9,11 +12,22 @@ import nvtx
 import torch
 import yaml
 
-from tensorrt_llm._torch.autotuner import AutoTuner, autotune
+from tensorrt_llm._torch.autotuner import AutoTuner, NvMMHConfig, autotune
 from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
+from tensorrt_llm._torch.nccl_window_graph import (
+    nccl_window_graph_capture,
+    release_nccl_window_graph_owner,
+)
 from tensorrt_llm._utils import local_mpi_rank, mpi_rank, mpi_world_size
+from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
 from tensorrt_llm.tools.layer_wise_benchmarks import get_calibrator
+from tensorrt_llm.tools.layer_wise_benchmarks.engine_runner import (
+    EngineRunner,
+    merge_llm_args,
+    prefix_num_layers,
+    select_backend,
+)
 from tensorrt_llm.tools.layer_wise_benchmarks.mark_utils import mark_ranges
 from tensorrt_llm.tools.layer_wise_benchmarks.runner import BalanceMethod, Runner
 
@@ -36,11 +50,30 @@ parser.add_argument(
     help="Comma separated indices of layers, should be a contiguous range",
 )
 parser.add_argument("--run-type", type=str, choices=["CTX", "GEN"])
+parser.add_argument(
+    "--backend",
+    type=str,
+    choices=["auto", "layers", "engine"],
+    help='How layers are built and run. "layers": call model.model.layers[i] directly.'
+    ' "engine": build the first N layers (layer_indices must be 0..N-1) through the serving'
+    " executor and replay its generation step, for models without per-layer modules"
+    ' (modeling_v2 targets). Default "auto": "engine" with modeling_v2: require on a routed'
+    ' architecture, or for an architecture with no built-in model; "layers" otherwise.',
+)
+parser.add_argument(
+    "--llm-args",
+    help="Engine backend only: TorchLlmArgs fields merged over the ones derived from these"
+    " options (speculative_config, sparse_attention_config, kv_cache_config, ...). A YAML path"
+    " on the command line, or a mapping in the config file.",
+)
 parser.add_argument("--scaled-from", type=int)
 # KV cache related args
 parser.add_argument("--max-batch-size", type=int)
 parser.add_argument("--tokens-per-block", type=int)
 parser.add_argument("--max-seq-len", type=int)
+parser.add_argument(
+    "--use-kv-cache-manager-v2", action=argparse.BooleanOptionalAction, default="auto"
+)
 group = parser.add_mutually_exclusive_group()
 group.add_argument("--enable-attention-dp", action="store_true", dest="enable_attention_dp")
 group.add_argument("--no-enable-attention-dp", action="store_false", dest="enable_attention_dp")
@@ -67,6 +100,14 @@ parser.add_argument("--moe-backend", type=str)
 parser.add_argument("--moe-backend-for-prefill", type=str)
 parser.add_argument("--moe-max-num-tokens", type=int)
 parser.add_argument(
+    "--moe-load-balancer",
+    type=str,
+    help="MoeConfig.load_balancer: a YAML file path, or a mapping when set in the config"
+    " file, e.g. {mode: per_layer_dynamic, num_slots: 408}. Supports per_layer_dynamic"
+    " without CUDA graphs, and static standard EPLB (layer_updates_per_iter 0)."
+    " Default: no load balancer.",
+)
+parser.add_argument(
     "--spec-max-draft-len",
     type=int,
     help="Draft tokens per generation step. Required by models whose multi-token verify"
@@ -87,6 +128,19 @@ group = parser.add_mutually_exclusive_group()
 group.add_argument("--enable-autotuner", action="store_true", dest="enable_autotuner")
 group.add_argument("--no-enable-autotuner", action="store_false", dest="enable_autotuner")
 parser.set_defaults(enable_autotuner=None)
+group = parser.add_mutually_exclusive_group()
+group.add_argument(
+    "--enable-autotuner-nvmmh",
+    action="store_true",
+    dest="enable_autotuner_nvmmh",
+    help="Use nvMatmulHeuristics to prune CuTe DSL GEMM/BMM tactics (requires autotuner enabled)",
+)
+group.add_argument(
+    "--no-enable-autotuner-nvmmh",
+    action="store_false",
+    dest="enable_autotuner_nvmmh",
+)
+parser.set_defaults(enable_autotuner_nvmmh=None)
 group = parser.add_mutually_exclusive_group()
 group.add_argument("--use-cuda-graph", action="store_true", dest="use_cuda_graph")
 group.add_argument("--no-use-cuda-graph", action="store_false", dest="use_cuda_graph")
@@ -153,20 +207,29 @@ if args.mamba_ssm_cache_dtype is None:
     args.mamba_ssm_cache_dtype = "auto"
 if args.vision_config is None:
     args.vision_config = "none"
-if args.load_format is None:
-    args.load_format = "DUMMY"
 if args.max_num_tokens is None:
     args.max_num_tokens = args.max_batch_size * max(args.seq_len_q_list)
 if args.moe_backend_for_prefill is None:
-    args.moe_backend_for_prefill = "CUTLASS"
+    # Prefill only fills the KV cache for the GEN measurement, so it just needs a backend
+    # that can serve this checkpoint on this GPU, which AUTO resolves.
+    args.moe_backend_for_prefill = "AUTO"
 if args.use_low_precision_moe_combine is None:
     args.use_low_precision_moe_combine = False
 if args.enable_autotuner is None:
     args.enable_autotuner = True
+if args.enable_autotuner_nvmmh is None:
+    args.enable_autotuner_nvmmh = False
+if args.enable_autotuner_nvmmh and not args.enable_autotuner:
+    parser.error("enable_autotuner_nvmmh requires autotuner to be enabled")
 if args.use_cuda_graph is None:
     args.use_cuda_graph = False
 if (args.replay_start_iter is None) != (args.replay_stop_iter is None):
     parser.error("Both --replay-start-iter and --replay-stop-iter must be provided or none")
+if args.replay_file_path and os.environ.get("ENABLE_PERFECT_ROUTER") == "expert_ids":
+    parser.error(
+        "--replay-file-path replays the recorded expert IDs over the ones that"
+        " ENABLE_PERFECT_ROUTER=expert_ids substitutes; run the perfect-router arm without it"
+    )
 if args.replay_verify_metadata is None:
     args.replay_verify_metadata = True
 if args.spec_max_draft_len is not None:
@@ -179,6 +242,45 @@ if args.spec_max_draft_len is not None:
             f"--spec-max-draft-len {args.spec_max_draft_len} implies a single seq_len_q"
             f" {args.spec_max_draft_len + 1}, got {args.seq_len_q_list}"
         )
+if args.backend is None:
+    args.backend = "auto"
+if isinstance(args.llm_args, str):
+    with open(args.llm_args) as f:
+        args.llm_args = yaml.safe_load(f) or {}
+elif args.llm_args is None:
+    args.llm_args = {}
+args.backend = select_backend(args.backend, args.model, args.llm_args)
+if args.load_format is None:
+    # modeling_v2 targets finalize their decode weights while loading them, which DUMMY skips.
+    args.load_format = "AUTO" if args.backend == "engine" else "DUMMY"
+if args.backend == "engine":
+    if args.run_type != "GEN":
+        parser.error("the engine backend measures --run-type GEN only")
+    if args.balance_method is None:
+        args.balance_method = "NotModified"
+    if args.balance_ratio_list is None:
+        args.balance_ratio_list = [None]
+    if args.scaled_from is not None or args.balance_method != "NotModified":
+        parser.error(
+            "the engine backend runs the model as served: no --scaled-from, and"
+            " --balance-method NotModified"
+        )
+    prefix_num_layers(args.layer_indices)
+    if not args.use_cuda_graph and args.llm_args.get("cuda_graph_config") is not None:
+        parser.error(
+            "llm_args.cuda_graph_config is set but use_cuda_graph is false; set use_cuda_graph"
+            " (the captured batch sizes come from batch_size) or drop cuda_graph_config"
+        )
+    needed_tokens = max(args.batch_size_list) * max(args.seq_len_q_list)
+    max_num_tokens = args.llm_args.get("max_num_tokens", args.max_num_tokens)
+    if max_num_tokens > needed_tokens:
+        logger.warning(
+            f"Layer-wise benchmarks: max_num_tokens {max_num_tokens} > the {needed_tokens} tokens"
+            " measured; the executor autotunes every bucket up to it at startup (minutes for"
+            " serving-sized values). Leave max_num_tokens unset unless a larger graph is needed."
+        )
+elif args.llm_args:
+    parser.error("--llm-args applies to the engine backend only")
 print(args)
 
 # Speculative decoding shape only: the harness has no sampler, so no drafts are
@@ -197,24 +299,27 @@ local_rank = local_mpi_rank()
 torch.cuda.set_device(local_rank)
 
 # Create KV cache manager
-logger.info("Layer-wise benchmarks: Create KV cache manager")
 mapping = Runner.create_mapping(enable_attention_dp=args.enable_attention_dp)
-kv_cache_manager = Runner.create_kv_cache_manager(
-    args.model,
-    mapping,
-    tokens_per_block=args.tokens_per_block,
-    max_batch_size=args.max_batch_size,
-    max_seq_len=args.max_seq_len,
-    kv_cache_dtype=args.kv_cache_dtype,
-    mamba_ssm_cache_dtype=args.mamba_ssm_cache_dtype,
-    layer_indices=args.layer_indices,
-    kv_pool_headroom=args.kv_pool_headroom,
-    enable_swa_scratch_reuse=args.enable_swa_scratch_reuse,
-    spec_config=spec_config,
-    vision_config=args.vision_config,
-)
+kv_cache_manager = None
+if args.backend == "layers":
+    logger.info("Layer-wise benchmarks: Create KV cache manager")
+    kv_cache_manager = Runner.create_kv_cache_manager(
+        args.model,
+        mapping,
+        tokens_per_block=args.tokens_per_block,
+        max_batch_size=args.max_batch_size,
+        max_seq_len=args.max_seq_len,
+        kv_cache_dtype=args.kv_cache_dtype,
+        mamba_ssm_cache_dtype=args.mamba_ssm_cache_dtype,
+        layer_indices=args.layer_indices,
+        kv_pool_headroom=args.kv_pool_headroom,
+        enable_swa_scratch_reuse=args.enable_swa_scratch_reuse,
+        spec_config=spec_config,
+        vision_config=args.vision_config,
+        use_kv_cache_manager_v2=args.use_kv_cache_manager_v2,
+    )
+    logger.info("Layer-wise benchmarks: Create KV cache manager  ... Done")
 attn_workspace = torch.empty((0,), device="cuda", dtype=torch.int8)
-logger.info("Layer-wise benchmarks: Create KV cache manager  ... Done")
 
 # Create other global objects
 AutoTuner.get().clear_cache()
@@ -223,23 +328,55 @@ mark_ranges()
 
 # Create runner
 logger.info("Layer-wise benchmarks: Create runner")
-runner = Runner(
-    args.model,
-    mapping,
-    load_format=args.load_format,
-    moe_backend=args.moe_backend,
-    layer_indices=args.layer_indices,
-    scaled_from=args.scaled_from,
-    max_seq_len=args.max_seq_len,
-    max_num_tokens=args.max_num_tokens,
-    moe_max_num_tokens=args.moe_max_num_tokens,
-    kv_cache_dtype=args.kv_cache_dtype,
-    mamba_ssm_cache_dtype=args.mamba_ssm_cache_dtype,
-    use_low_precision_moe_combine=args.use_low_precision_moe_combine,
-    use_cuda_graph=args.use_cuda_graph,
-    spec_config=spec_config,
-    vision_config=args.vision_config,
-)
+if args.backend == "engine":
+    # The executor builds the KV cache, autotunes and captures the CUDA graphs of
+    # batch_size_list; the options above give the defaults, llm_args the rest.
+    engine_llm_args = {
+        "model": args.model,
+        "tensor_parallel_size": mapping.tp_size,
+        "moe_expert_parallel_size": mapping.moe_ep_size,
+        "enable_attention_dp": mapping.enable_attention_dp,
+        "load_format": args.load_format,
+        "max_batch_size": args.max_batch_size,
+        "max_seq_len": args.max_seq_len,
+        "max_num_tokens": args.max_num_tokens,
+        "enable_autotuner": args.enable_autotuner,
+        "kv_cache_config": {
+            "dtype": args.kv_cache_dtype,
+            "mamba_ssm_cache_dtype": args.mamba_ssm_cache_dtype,
+            "enable_block_reuse": False,
+            **({"tokens_per_block": args.tokens_per_block} if args.tokens_per_block else {}),
+        },
+        **({"moe_config": {"backend": args.moe_backend}} if args.moe_backend else {}),
+        "cuda_graph_config": {"batch_sizes": sorted(set(args.batch_size_list))}
+        if args.use_cuda_graph
+        else None,
+    }
+    runner = EngineRunner(
+        args.model,
+        llm_args=TorchLlmArgs(**merge_llm_args(engine_llm_args, args.llm_args)),
+        layer_indices=args.layer_indices,
+    )
+    kv_cache_manager = runner.kv_cache_manager
+else:
+    runner = Runner(
+        args.model,
+        mapping,
+        load_format=args.load_format,
+        moe_backend=args.moe_backend,
+        layer_indices=args.layer_indices,
+        scaled_from=args.scaled_from,
+        max_seq_len=args.max_seq_len,
+        max_num_tokens=args.max_num_tokens,
+        moe_max_num_tokens=args.moe_max_num_tokens,
+        kv_cache_dtype=args.kv_cache_dtype,
+        mamba_ssm_cache_dtype=args.mamba_ssm_cache_dtype,
+        use_low_precision_moe_combine=args.use_low_precision_moe_combine,
+        use_cuda_graph=args.use_cuda_graph,
+        spec_config=spec_config,
+        vision_config=args.vision_config,
+        moe_load_balancer=args.moe_load_balancer,
+    )
 logger.info("Layer-wise benchmarks: Create runner  ... Done")
 
 calibrator = get_calibrator()
@@ -255,34 +392,102 @@ if args.replay_file_path:
         replay_start_iter, replay_stop_iter = calibrator.get_replay_iteration_range()
     else:
         replay_start_iter, replay_stop_iter = args.replay_start_iter, args.replay_stop_iter
+        # An inverted window is empty, so the membership check below reports nothing
+        # missing and lets it through -- and the replay index at the bottom of this
+        # file then divides by (stop - start + 1), which is zero or negative.
+        if replay_start_iter > replay_stop_iter:
+            parser.error(
+                f"--replay-start-iter {replay_start_iter} is past --replay-stop-iter "
+                f"{replay_stop_iter}; the window is inclusive on both ends."
+            )
+        # Check the window before pre_step() indexes into it: a missing iteration
+        # otherwise surfaces as a KeyError thousands of lines into an interleaved
+        # multi-rank log. Membership, not bounds -- a calibration with a hole
+        # satisfies a first/last comparison and still dies at that KeyError.
+        missing_count, missing = calibrator.get_missing_replay_iterations(
+            replay_start_iter, replay_stop_iter
+        )
+        if missing_count:
+            shown = ", ".join(str(i) for i in missing)
+            if missing_count > len(missing):
+                shown += f", ... ({missing_count:d} in total)"
+            parser.error(
+                f"--replay-start-iter/--replay-stop-iter ask for iterations "
+                f"[{replay_start_iter}, {replay_stop_iter}], but "
+                f"{args.replay_file_path} does not hold {shown}. Pick a window it "
+                f"does hold, or drop both flags to take the recorded range, which "
+                f"has to be contiguous."
+            )
     logger.info(
         f"Layer-wise benchmarks: Replay iteration range [{replay_start_iter}, {replay_stop_iter}]"
     )
+    # The replay has to put the same number of tokens through MoE that the calibration
+    # recorded, or it profiles different routing and still reports a number. Scoped to
+    # the window being replayed: iterations outside it may hold another shape, and
+    # those are none of this run's business.
+    try:
+        recorded_tokens = calibrator.get_replay_token_count(replay_start_iter, replay_stop_iter)
+    except ValueError as e:
+        # Report it the way the rest of this block does rather than as a traceback:
+        # the message names the shapes and the iterations that carry them, which is
+        # what the caller has to act on.
+        parser.error(f"{args.replay_file_path}: {e}")
+    mismatched = [
+        (b, s)
+        for b in args.batch_size_list
+        for s in args.seq_len_q_list
+        if b * s != recorded_tokens
+    ]
+    if mismatched:
+        parser.error(
+            f"{args.replay_file_path} recorded {recorded_tokens} tokens per "
+            f"iteration, but --batch-size/--seq-len-q ask for "
+            f"{', '.join(f'{b}x{s}={b * s}' for b, s in mismatched)}. "
+            f"seq_len_q > 1 is MTP and also needs --spec-max-draft-len seq_len_q-1."
+        )
 else:
     calibrator.init("NONE", None, None)
     replay_start_iter, replay_stop_iter = 1, 1  # To avoid None in mathematics
 calibrator.maybe_wrap_model(runner.model)
 
 # Autotune
-run_pack = runner.create_run_pack(
-    args.run_type,
-    batch_size=max(args.batch_size_list),
-    request_id_begin=0,
-    seq_len_q=max(args.seq_len_q_list),
-    seq_len_kv_cache=args.seq_len_kv_cache_list[0],
-    kv_cache_manager=kv_cache_manager,
-    attn_workspace=attn_workspace,
-)
-if args.enable_autotuner:
+# The engine backend's executor already autotuned in its warmup.
+if args.enable_autotuner and args.backend == "layers":
     cache_path = os.getenv("TLLM_AUTOTUNER_CACHE_PATH") or None
+    AutoTuner.get().nvmmh_config = NvMMHConfig() if args.enable_autotuner_nvmmh else None
+    logger.info(f"Layer-wise benchmarks: Autotuner nvmmh_config={AutoTuner.get().nvmmh_config}")
     AutoTuner.get().setup_distributed_state(mapping)
-    with autotune(cache_path=cache_path):
-        run_pack()
+    # Profile only the buckets the benchmarked shapes map to, not every token-count bucket up
+    # to them as a serving warmup does: those are the buckets the runs below look up, and the
+    # rest of the sweep would only cover shapes this run never executes.
+    with autotune(cache_path=cache_path, skip_dynamic_tuning_buckets=True):
+        for batch_size, seq_len_q, seq_len_kv_cache in itertools.product(
+            args.batch_size_list, args.seq_len_q_list, args.seq_len_kv_cache_list
+        ):
+            run_pack = runner.create_run_pack(
+                args.run_type,
+                batch_size=batch_size,
+                request_id_begin=0,
+                seq_len_q=seq_len_q,
+                seq_len_kv_cache=seq_len_kv_cache,
+                kv_cache_manager=kv_cache_manager,
+                attn_workspace=attn_workspace,
+            )
+            run_pack()
 else:
+    run_pack = runner.create_run_pack(
+        args.run_type,
+        batch_size=max(args.batch_size_list),
+        request_id_begin=0,
+        seq_len_q=max(args.seq_len_q_list),
+        seq_len_kv_cache=args.seq_len_kv_cache_list[0],
+        kv_cache_manager=kv_cache_manager,
+        attn_workspace=attn_workspace,
+    )
     run_pack()
 
-# Prefill KV cache
-if args.run_type == "GEN":
+# Prefill KV cache. The engine backend fills its cache pools with seeded random bytes instead.
+if args.run_type == "GEN" and args.backend == "layers":
     logger.info("Layer-wise benchmarks: Create runner for prefill")
     ctx_seq_len_q = max(args.seq_len_kv_cache_list)
     ctx_batch_size = min(
@@ -357,10 +562,15 @@ for batch_size, seq_len_q, seq_len_kv_cache, balance_ratio in [
     with runner.replace_routing_method_ctx(
         balance_method=BalanceMethod[args.balance_method], balance_ratio=balance_ratio
     ):
-        capture_stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(capture_stream):
+        if args.use_cuda_graph:
+            capture_stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(capture_stream):
+                run_pack(check=True)
+            torch.cuda.current_stream().wait_stream(capture_stream)
+        else:
+            # Eager runs warm up on the stream they are timed on: per-layer
+            # dynamic EPLB binds its submission stream on first use.
             run_pack(check=True)
-        torch.cuda.current_stream().wait_stream(capture_stream)
 torch.cuda.synchronize()
 logger.info("Layer-wise benchmarks: Warmup  ... Done")
 
@@ -368,7 +578,14 @@ events = [
     torch.cuda.Event(enable_timing=True) for _ in range(args.warmup_times + args.run_times + 1)
 ]
 [e.record() for e in events]  # Explicitly warmup events because torch is lazy
+engine_events = [
+    (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+    for _ in range(args.warmup_times + args.run_times)
+]
+[e.record() for pair in engine_events for e in pair]
 
+# The engine backend's run pack replays the executor's own CUDA graph.
+capture_graph = args.use_cuda_graph and args.backend == "layers"
 torch.cuda.cudart().cudaProfilerStart()
 with nvtx.annotate(f"layer_wise_benchmarks args {json.dumps(args.__dict__)}"):
     pass  # Use `annotate` instead of `mark` to avoid addition lines on the Nsight Systems UI
@@ -397,10 +614,14 @@ for batch_size, seq_len_q, seq_len_kv_cache, balance_ratio in itertools.product(
         balance_method=BalanceMethod[args.balance_method], balance_ratio=balance_ratio
     ):
         run_pack()
-        if args.use_cuda_graph:
+        if capture_graph:
             with with_multi_stream(True):
                 g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g, stream=capture_stream, capture_error_mode="global"):
+                # Bind NCCL-window buffers requested during capture to this graph's pool.
+                graph_pool = torch.cuda.graph_pool_handle()
+                with nccl_window_graph_capture(
+                    g, graph_pool, stream=capture_stream, capture_error_mode="global"
+                ):
                     run_pack()
 
         balance_ratio_str = "" if balance_ratio is None else f" balance={balance_ratio:.2g}"
@@ -410,19 +631,38 @@ for batch_size, seq_len_q, seq_len_kv_cache, balance_ratio in itertools.product(
             events[i].record()
             replay_iter = replay_start_iter + i % (replay_stop_iter - replay_start_iter + 1)
             calibrator.pre_step(replay_iter)
-            with nvtx.annotate(nvtx_message):
-                if args.use_cuda_graph:
-                    g.replay()
-                else:
-                    run_pack()
+            if args.backend == "engine":
+                # Time and mark the replay alone: the engine prepares its inputs on the host first.
+                run_pack(events=engine_events[i], nvtx_message=nvtx_message)
+                if i > 0:
+                    # As the overlap scheduler does: the host runs at most one step ahead.
+                    engine_events[i - 1][1].synchronize()
+            else:
+                with nvtx.annotate(nvtx_message):
+                    if capture_graph:
+                        g.replay()
+                    else:
+                        run_pack()
             calibrator.post_step(replay_iter)
         events[-1].record()
         calibrator.stop()
     torch.cuda.synchronize()
+    if capture_graph:
+        # Hand the pool's NCCL-window buffers back only after the graph is gone.
+        g.reset()
+        release_nccl_window_graph_owner(graph_pool)
 
     # Print statistics
     #   Print before `cudaProfilerStop` to ensure messages are included in the profile
-    time_list = [start.elapsed_time(stop) for start, stop in zip(events, events[1:])]
+    if args.backend == "engine":
+        time_list = [start.elapsed_time(stop) for start, stop in engine_events]
+        host_list = [start.elapsed_time(stop) for start, stop in zip(events, events[1:])]
+        print(
+            f"[RANK {rank}]  engine step incl. host input preparation: median"
+            f" {np.median(host_list[args.warmup_times :]) * 1000:.1f} (us)"
+        )
+    else:
+        time_list = [start.elapsed_time(stop) for start, stop in zip(events, events[1:])]
     time_list = time_list[args.warmup_times :]
     print(
         f"[RANK {rank}]"
@@ -438,3 +678,8 @@ for batch_size, seq_len_q, seq_len_kv_cache, balance_ratio in itertools.product(
         f"  (us)"
     )
 torch.cuda.cudart().cudaProfilerStop()
+
+if args.backend == "engine":
+    runner.shutdown()
+else:
+    runner.shutdown_moe_load_balancer()
