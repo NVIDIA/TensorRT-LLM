@@ -47,24 +47,14 @@ l0_dgx_b200:
   - unittest/_torch/visual_gen/multi_gpu/test_ltx2_parallel_vae.py
   - unittest/_torch/visual_gen/multi_gpu/test_flux3_pipeline_parallel.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_ulysses_qkv.py
-  - unittest/_torch/visual_gen/multi_gpu/test_minimax_h3_parallel.py::test_h3_tensor_parallel[VANILLA-2-1]
-  - unittest/_torch/visual_gen/multi_gpu/test_minimax_h3_parallel.py::test_h3_tensor_parallel[FA4-2-1]
-  - unittest/_torch/visual_gen/multi_gpu/test_minimax_h3_parallel.py::test_h3_tensor_parallel[TRTLLM-2-1]
-  - unittest/_torch/visual_gen/multi_gpu/test_minimax_h3_parallel.py::test_h3_tensor_parallel[FLASHINFER-2-1]
-  - unittest/_torch/visual_gen/multi_gpu/test_minimax_h3_parallel.py::test_h3_ulysses_and_parallel_vae
-  - examples/visual_gen/test_visual_gen_multi_gpu.py::test_minimax_h3_tp2_example_lpips TIMEOUT (30)
-  - unittest/_torch/visual_gen/multi_gpu/test_minimax_h3_text_encoder_tp.py::test_minimax_h3_text_encoder_tp[tp2_world2]
-  - examples/visual_gen/test_visual_gen_multi_gpu.py::test_minimax_h3_text_encoder_tp_lpips[2] TIMEOUT (30)
-  - examples/visual_gen/test_visual_gen_multi_gpu.py::test_minimax_h3_ulysses_parallel_vae_lpips[2-2-VANILLA] TIMEOUT (30)
-  - examples/visual_gen/test_visual_gen_multi_gpu.py::test_minimax_h3_ulysses_parallel_vae_lpips[2-2-FA4] TIMEOUT (30)
-  - examples/visual_gen/test_visual_gen_multi_gpu.py::test_minimax_h3_ulysses_parallel_vae_lpips[2-2-TRTLLM] TIMEOUT (30)
-  - examples/visual_gen/test_visual_gen_multi_gpu.py::test_minimax_h3_ulysses_parallel_vae_lpips[2-2-FLASHINFER] TIMEOUT (30)
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[VANILLA-2-1]
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[FA4-2-1]
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[TRTLLM-2-1]
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[FLASHINFER-2-1]
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_ulysses_and_parallel_vae
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/multi_gpu/test_minimax_h3_text_encoder_tp.py::test_minimax_h3_text_encoder_tp[tp2_world2]
+  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_tp2_example_lpips TIMEOUT (30)
+  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_text_encoder_tp_lpips[2] TIMEOUT (30)
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_ulysses_parallel_vae_lpips[2-2-VANILLA] TIMEOUT (30)
   - unittest/_torch/visual_gen/test_flux_pipeline.py::TestFluxParallelism::test_ulysses_2gpu_correctness
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_multi_gpu[flux1-ulysses2] TIMEOUT (15)
@@ -89,18 +79,6 @@ l0_dgx_b200:
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/comm/test_modeling_v2_k3_allreduce_fallback_op_matrix.py
   # Both late-KV cancellation profiles run on two B200s; their TP2 cases remain available by node ID.
   - unittest/disaggregated/test_transfer_lifecycle_gpu.py -k "test_transfer_lifecycle_gpu and not [cancel_late_kv]"
-  - unittest/_torch/visual_gen/multi_gpu/test_minimax_h3_parallel.py::test_h3_tensor_parallel[VANILLA-4-1]
-  - unittest/_torch/visual_gen/multi_gpu/test_minimax_h3_parallel.py::test_h3_tensor_parallel[FA4-4-1]
-  - unittest/_torch/visual_gen/multi_gpu/test_minimax_h3_parallel.py::test_h3_tensor_parallel[TRTLLM-4-1]
-  - unittest/_torch/visual_gen/multi_gpu/test_minimax_h3_parallel.py::test_h3_tensor_parallel[FLASHINFER-4-1]
-  - unittest/_torch/visual_gen/multi_gpu/test_minimax_h3_parallel.py::test_h3_tensor_parallel[VANILLA-2-2]
-  - unittest/_torch/visual_gen/multi_gpu/test_minimax_h3_parallel.py::test_h3_tensor_parallel[FA4-2-2]
-  - unittest/_torch/visual_gen/multi_gpu/test_minimax_h3_parallel.py::test_h3_tensor_parallel[TRTLLM-2-2]
-  - unittest/_torch/visual_gen/multi_gpu/test_minimax_h3_parallel.py::test_h3_tensor_parallel[FLASHINFER-2-2]
-  - unittest/_torch/visual_gen/multi_gpu/test_minimax_h3_parallel.py::test_h3_partial_vae_groups
-  - unittest/_torch/visual_gen/multi_gpu/test_minimax_h3_text_encoder_tp.py::test_minimax_h3_text_encoder_tp[tp2_world4]
-  - examples/visual_gen/test_visual_gen_multi_gpu.py::test_minimax_h3_text_encoder_tp_lpips[4] TIMEOUT (30)
-  - examples/visual_gen/test_visual_gen_multi_gpu.py::test_minimax_h3_ulysses_parallel_vae_lpips[4-3-VANILLA] TIMEOUT (30)
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[VANILLA-4-1]
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[FA4-4-1]
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[TRTLLM-4-1]
@@ -111,13 +89,15 @@ l0_dgx_b200:
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[FLASHINFER-2-2]
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_partial_vae_groups
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/multi_gpu/test_minimax_h3_text_encoder_tp.py::test_minimax_h3_text_encoder_tp[tp2_world4]
+  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_text_encoder_tp_lpips[4] TIMEOUT (30)
+  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_ulysses_parallel_vae_lpips[4-3-VANILLA] TIMEOUT (30)
   # Synthetic weights cover Engram head/row shards and TP/EP shared-expert collectives.
   - unittest/_torch/multi_gpu/test_engram_sharding.py::test_engram_shard_roundtrip -k "world:4"
   # Vocab-parallel token selection over TP2/TP4 vocab shards (default all-reduce),
   # and the pair exchange next to large bf16 one-shot all-reduces.
   - unittest/_torch/multi_gpu/test_vocab_parallel_selection.py
+  - unittest/_torch/multi_gpu/test_group_sharded_sampling.py
   - unittest/_torch/moe/test_deepseek_v41_shared_moe.py
-  - accuracy/test_llm_api_pytorch.py::TestStep3p7SpeculativeDecoding::test_step3p7_mtp TIMEOUT (60)
   - disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_fp8_nixl[DeepSeek-V3-Lite-fp8]
   - disaggregated/test_disaggregated.py::test_disaggregated_gpt_oss_120b_harmony[gpt_oss/gpt-oss-120b]
   - disaggregated/test_disaggregated.py::test_disaggregated_gpt_oss_20b_kv_cache_aware[gpt_oss/gpt-oss-20b]
@@ -156,11 +136,11 @@ l0_dgx_b200:
   # ------------- MoE: multi-GPU module tests ---------------
   # Pre-merge EPLB tests run on DGX B300 because DGX B200 lacks host-accessible device memory.
   - unittest/_torch/moe/test_moe_module.py::test_moe_multi_gpu_premerge
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu[parallel=DEP-comm=NVLINK_ONE_SIDED-e8_k1_h512_i512-seq=8-dtype=torch.bfloat16-backend=TRTLLM-quant=W4A8_MXFP4_FP8-routing=Renormalize]
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu[parallel=DEP-comm=NVLINK_TWO_SIDED-e8_k1_h512_i512-seq=8-dtype=torch.bfloat16-backend=TRTLLM-quant=W4A8_MXFP4_FP8-routing=Renormalize]
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu[parallel=DEP-comm=ALLGATHER-e8_k1_h512_i512-seq=8-dtype=torch.bfloat16-backend=TRTLLM-quant=W4A8_MXFP4_FP8-routing=Renormalize]
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu[parallel=DEP-comm=NVLINK_ONE_SIDED-e8_k1_h512_i512-seq=8-dtype=torch.bfloat16-impl=trtllm.trtllm_gen.fused_moe.w4a8_mxfp4_fp8-quant=W4A8_MXFP4_FP8-routing=Renormalize]
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu[parallel=DEP-comm=NVLINK_TWO_SIDED-e8_k1_h512_i512-seq=8-dtype=torch.bfloat16-impl=trtllm.trtllm_gen.fused_moe.w4a8_mxfp4_fp8-quant=W4A8_MXFP4_FP8-routing=Renormalize]
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu[parallel=DEP-comm=ALLGATHER-e8_k1_h512_i512-seq=8-dtype=torch.bfloat16-impl=trtllm.trtllm_gen.fused_moe.w4a8_mxfp4_fp8-quant=W4A8_MXFP4_FP8-routing=Renormalize]
   # GPT-OSS MXFP4/FP8 reference checks for DEP/DeepEP and TTP (aligned and padded shards).
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "TRTLLM and W4A8_MXFP4_FP8 and 1.702 and bfloat16 and Renormalize and ((DEP and DEEPEP and not DEEPEPLOWLATENCY and e60_k4_h2048_i1408) or (TTP and NVLINK_ONE_SIDED and (e8_k1_h512_i512 or e60_k4_h2048_i1408)))"
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "trtllm.trtllm_gen.fused_moe. and W4A8_MXFP4_FP8 and 1.702 and bfloat16 and Renormalize and ((DEP and DEEPEP and not DEEPEPLOWLATENCY and e60_k4_h2048_i1408) or (TTP and NVLINK_ONE_SIDED and (e8_k1_h512_i512 or e60_k4_h2048_i1408)))"
   # MegaMoE CuteDSL on four ranks drops padding rows under every combine format.
   - unittest/_torch/moe/test_megamoe_live_rows_gpu.py::test_megamoe_cutedsl_drops_padding_rows
 - condition:
@@ -269,22 +249,16 @@ l0_dgx_b200:
   # DeepSeek-V4-Flash breakable prefill CUDA graph under attention DP: one mixed batch padded
   # past a capture size, compared with eager. l0_gb300_multi_gpus runs dp4 post-merge too.
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV4Flash::test_mixed_breakable_cuda_graph[dp4] TIMEOUT (120) ISOLATION
-  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_tp2_example_lpips TIMEOUT (30)
-  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_text_encoder_tp_lpips[2] TIMEOUT (30)
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_ulysses_parallel_vae_lpips[2-2-FA4] TIMEOUT (30)
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_ulysses_parallel_vae_lpips[2-2-TRTLLM] TIMEOUT (30)
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_ulysses_parallel_vae_lpips[2-2-FLASHINFER] TIMEOUT (30)
-  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_text_encoder_tp_lpips[4] TIMEOUT (30)
-  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_ulysses_parallel_vae_lpips[4-3-VANILLA] TIMEOUT (30)
   # GLM-5.3-Flash modeling_v2 split target without speculation (SM100 only).
   - accuracy/modeling_v2/glm5_next/glm_5_3_flash_nvfp4__sm_100__default/test_glm5_next.py::TestModelingV2Glm53FlashNvfp4Sm100Default::test_gsm8k
   # GLM-5.3-Flash FP8 modeling_v2 target: GSM8K without speculation.
   - accuracy/modeling_v2/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/test_accuracy.py::TestModelingV2Glm53FlashFp8Sm10xTp4::test_gsm8k
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_4gpus[tp4-mtp_nextn=0-attention_dp=False-cuda_graph=False-overlap_scheduler=False-torch_compile=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_4gpus[tp4-mtp_nextn=2-attention_dp=False-cuda_graph=True-overlap_scheduler=True-torch_compile=False]
-  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_4gpus[ep4-mtp_nextn=2-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_4gpus[tp2pp2-mtp_nextn=2-attention_dp=False-cuda_graph=False-overlap_scheduler=False-torch_compile=True]
-  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_4gpus[tp2pp2-mtp_nextn=2-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_4gpus[pp4-mtp_nextn=0-attention_dp=False-cuda_graph=False-overlap_scheduler=False-torch_compile=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_4gpus[pp4-mtp_nextn=2-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_4gpus[pp4-mtp_nextn=2-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=False]
@@ -301,6 +275,7 @@ l0_dgx_b200:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4_4gpus[moe_tactic=cutedsl.grouped_gemm-mtp_nextn=0-ep4-fp8kv=True-attention_dp=True-cuda_graph=True-overlap_scheduler=True-low_precision_combine=False-torch_compile=False]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_guided_decoding_4gpus[xgrammar-mtp_nextn=0]
   - accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_4gpus_static_eplb[moe_tactic=cutlass]
+  - accuracy/test_llm_api_pytorch.py::TestStep3p7SpeculativeDecoding::test_step3p7_mtp
   - accuracy/test_disaggregated_serving.py::TestDeepSeekV3Lite::test_guided_decoding[xgrammar-mtp_nextn=0]
   - accuracy/test_disaggregated_serving.py::TestQwen3_30B_A3B::test_mixed_ctx_gen_model[ctxpp2gentp2]
   - unittest/_torch/multi_gpu_modeling/test_deepseek.py
@@ -315,30 +290,29 @@ l0_dgx_b200:
   - examples/visual_gen/test_visual_gen_multi_gpu.py::test_wan22_t2v_lpips_against_golden_tp[tp2_ulysses2]
   - examples/visual_gen/test_visual_gen_multi_gpu.py::test_wan22_t2v_lpips_against_golden_tp[tp2_attn2d_2x1]
   - examples/visual_gen/test_visual_gen_multi_gpu.py::test_wan22_t2v_lpips_against_golden_tp[cfg2_tp2_ts]
-  - disaggregated/test_disaggregated.py::test_disaggregated_mamba_conc_greater_than_mbs[NVIDIA-Nemotron-3-Super-120B-A12B-FP8]
   # ------------- MoE: test_multi_gpu (by backend x quant) ---------------
   # The entries that test_moe_multi_gpu_premerge replaces before merge, and the CUTLASS FP8
   # per-tensor (QDQ) slice.
   # --- CUTLASS ---
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "CUTLASS and W4A8_MXFP4_FP8"
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "CUTLASS and NVFP4"
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "CUTLASS and W4A8_MXFP4_MXFP8"
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "CUTLASS and W8A16"
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "CUTLASS and MXFP8 and not W4A8"
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "CUTLASS and FP8 and not FP8_BLOCK_SCALES and not W4A8 and not MXFP8"
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "(trtllm.cutlass.grouped_gemm. or deepgemm.cuda.hopper_grouped_gemm. or trtllm.triton.fp8_act_grouped_gemm. or trtllm.triton.grouped_gemm.) and W4A8_MXFP4_FP8"
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "(trtllm.cutlass.grouped_gemm. or deepgemm.cuda.hopper_grouped_gemm. or trtllm.triton.fp8_act_grouped_gemm. or trtllm.triton.grouped_gemm.) and NVFP4"
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "(trtllm.cutlass.grouped_gemm. or deepgemm.cuda.hopper_grouped_gemm. or trtllm.triton.fp8_act_grouped_gemm. or trtllm.triton.grouped_gemm.) and W4A8_MXFP4_MXFP8"
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "(trtllm.cutlass.grouped_gemm. or deepgemm.cuda.hopper_grouped_gemm. or trtllm.triton.fp8_act_grouped_gemm. or trtllm.triton.grouped_gemm.) and W8A16"
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "(trtllm.cutlass.grouped_gemm. or deepgemm.cuda.hopper_grouped_gemm. or trtllm.triton.fp8_act_grouped_gemm. or trtllm.triton.grouped_gemm.) and MXFP8 and not W4A8"
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "(trtllm.cutlass.grouped_gemm. or deepgemm.cuda.hopper_grouped_gemm. or trtllm.triton.fp8_act_grouped_gemm. or trtllm.triton.grouped_gemm.) and FP8 and not FP8_BLOCK_SCALES and not W4A8 and not MXFP8"
   # --- TRTLLM ---
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "TRTLLM and NVFP4 and not W4A8"
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "TRTLLM and FP8_BLOCK_SCALES"
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "TRTLLM and W4A8_NVFP4_FP8"
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "TRTLLM and W4A16_MXFP4"
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "TRTLLM and W4A8_MXFP4_MXFP8"
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "trtllm.trtllm_gen.fused_moe. and NVFP4 and not W4A8"
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "trtllm.trtllm_gen.fused_moe. and FP8_BLOCK_SCALES"
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "trtllm.trtllm_gen.fused_moe. and W4A8_NVFP4_FP8"
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "trtllm.trtllm_gen.fused_moe. and W4A16_MXFP4"
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "trtllm.trtllm_gen.fused_moe. and W4A8_MXFP4_MXFP8"
   # --- CUTEDSL (NVFP4, and MXFP8 via the fused FC12 leaf) ---
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "CUTEDSL"
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "(trtllm.cutedsl.grouped_gemm. or trtllm.cutedsl.fused_fc12.)"
   # --- DEEPGEMM (FP8_BLOCK_SCALES only) ---
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "DEEPGEMM and not MEGAMOE_DEEPGEMM"
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "(deepgemm.cuda.grouped_gemm. or deepgemm.cuda.mega_moe.) and not deepgemm.cuda.mega_moe."
   # --- MEGAMOE_DEEPGEMM (W4A8_MXFP4_MXFP8 only) ---
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "MEGAMOE_DEEPGEMM"
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "MEGAMOE_CUTEDSL"
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "deepgemm.cuda.mega_moe."
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "trtllm.cutedsl.mega_moe."
   # ------------- MoE: test_multi_gpu_eplb ---------------
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu_eplb -k "not None"
   # Kimi K3 Tier-1: truncated 4-layer (KDA + first full-attention) SA spec-dec

@@ -394,6 +394,10 @@ accuracy/test_llm_api_pytorch.py::TestLagunaXS::test_nvfp4
 accuracy/test_llm_api_pytorch.py::TestLagunaXS_2_1::test_bf16_dflash
 accuracy/test_llm_api_pytorch.py::TestLagunaXS_2_1::test_fp8_dflash
 accuracy/test_llm_api_pytorch.py::TestLagunaXS_2_1::test_nvfp4_dflash
+# ModelingV2 MiniMax-M3: 4 GB300 GPUs (SM103), piecewise prefill CUDA graphs.
+# Eager SM103 cases are intentionally outside this piecewise regression coverage.
+accuracy/modeling_v2/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/test_accuracy.py::TestModelingV2MiniMaxM3Nvfp4Sm103Tp4::test_eagle3_gsm8k_and_acceptance_piecewise_cuda_graph
+accuracy/modeling_v2/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/test_accuracy.py::TestModelingV2MiniMaxM3Nvfp4Sm103Tp4::test_gsm8k_piecewise_cuda_graph
 # ModelingV2 MiniMax-M3: 2 or 4 Rubin GPUs (SM107).
 accuracy/modeling_v2/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/test_accuracy.py::TestModelingV2MiniMaxM3Nvfp4Sm107Tp2::test_eagle3_gsm8k_and_acceptance
 accuracy/modeling_v2/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/test_accuracy.py::TestModelingV2MiniMaxM3Nvfp4Sm107Tp2::test_gsm8k_piecewise_cuda_graph
@@ -716,8 +720,6 @@ unittest/_torch/modeling/test_modeling_apertus.py::TestApertus1p5_8B
 
 # Single-GPU H3: >= 140 GiB GPU memory, 320 GiB host RAM budget, MiniMax-H3 checkpoint.
 # Smaller GPUs are skipped by the test. Run both policies sequentially.
-visual_gen/test_minimax_h3_sleep.py::test_minimax_h3_sleep_preserves_video_and_audio[False] TIMEOUT (30)
-visual_gen/test_minimax_h3_sleep.py::test_minimax_h3_sleep_preserves_video_and_audio[True] TIMEOUT (30)
 visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_minimax_h3_sleep.py::test_minimax_h3_sleep_preserves_video_and_audio[False] TIMEOUT (30)
 visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_minimax_h3_sleep.py::test_minimax_h3_sleep_preserves_video_and_audio[True] TIMEOUT (30)
 
