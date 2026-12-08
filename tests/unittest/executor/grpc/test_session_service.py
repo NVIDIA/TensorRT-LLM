@@ -10,8 +10,9 @@ import importlib.util
 import math
 import struct
 import sys
+import time
 import types
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import timedelta
 from pathlib import Path
 from types import ModuleType
@@ -3039,14 +3040,15 @@ def test_output_builder_spec_stats_timing_and_signed_handoff_regressions() -> No
     )
     t_active = build_request_timing(
         FakeOutput(request_perf_metrics=rpm_active_arrival),
-        host_accept_ns=1_000_000,
-        first_token_ns=9_000_000,
-        last_token_ns=12_000_000,
+        host_accept_ns=199_990_000_000,
+        first_token_ns=200_009_000_000,
+        last_token_ns=200_012_000_000,
         first_iter=1,
         last_iter=2,
+        terminal_ns=200_020_000_000,
     )
-    assert t_active.host_accept_ns == 200_000_000_000
-    assert t_active.first_scheduled_us == 3_000
+    assert t_active.host_accept_ns == 199_990_000_000
+    assert t_active.first_scheduled_us == 13_000
     assert not t_active.HasField("first_token_us")
     assert not t_active.HasField("last_token_us")
 
@@ -6409,10 +6411,21 @@ def test_t18_and_t20_input_blob_pinning_and_cuda_ipc_offload(
         orig_map = RequestMapper.map
 
         def _spy_map(
-            self_mapper: RequestMapper, req: ProtoMessage, *, session_id: int = 0
+            self_mapper: RequestMapper,
+            req: ProtoMessage,
+            *,
+            session_id: int = 0,
+            cuda_ipc_deadline: float | None = None,
+            cuda_ipc_cancel_event: threading.Event | None = None,
         ) -> object:
             map_tids.append(threading.get_ident())
-            return orig_map(self_mapper, req, session_id=session_id)
+            return orig_map(
+                self_mapper,
+                req,
+                session_id=session_id,
+                cuda_ipc_deadline=cuda_ipc_deadline,
+                cuda_ipc_cancel_event=cuda_ipc_cancel_event,
+            )
 
         monkeypatch.setattr(RequestMapper, "map", _spy_map)
         ipc_req = make_basic_request(
@@ -8122,10 +8135,15 @@ def test_additional_context_outputs_suffix_token_range_and_cancel_during_offloop
             monkeypatch.setattr(ss_mod, "_request_has_cuda_ipc", lambda _r: True)
 
             def _fake_map(
-                self_mapper: object, req_m: ProtoMessage, *, session_id: int = 0
+                self_mapper: object,
+                req_m: ProtoMessage,
+                *,
+                session_id: int = 0,
+                cuda_ipc_deadline: float | None = None,
+                cuda_ipc_cancel_event: threading.Event | None = None,
             ) -> object:
                 nonlocal call_count
-                del self_mapper, session_id
+                del self_mapper, session_id, cuda_ipc_deadline, cuda_ipc_cancel_event
                 call_count += 1
                 h = int(req_m.handle)
                 if call_count == 2:
@@ -8982,5 +9000,944 @@ def test_re_01_whisper_processor_max_tokens_cap_reflected_in_prompt_info() -> No
             assert r4.extra.prompt_info.max_tokens == 444
             assert r4.extra.prompt_info.max_tokens_clamped is True
             gate_dead.set()
+
+    run_async(_run())
+
+
+def test_r3_08_offloop_cuda_ipc_cancel_race_releases_mrope_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[08] Single-owner handoff releases mRoPE handles exactly once when cancelled as result arrives."""
+    import threading
+
+    from tensorrt_llm.executor.grpc import session_servicer as ss_mod
+    from tensorrt_llm.executor.grpc.blob_store import BlobStore
+    from tensorrt_llm.executor.grpc.capabilities import build_capabilities, build_session_limits
+
+    async def _run() -> None:
+        released: list[int] = []
+        llm = FakeLLM(modalities=("image",))
+        caps = build_capabilities(llm, enable_cuda_ipc=True)
+        limits = build_session_limits(capabilities=caps)
+        store = BlobStore(enable_cuda_ipc=True)
+        servicer = ss_mod.SessionServiceServicer(
+            llm,
+            capabilities=caps,
+            blob_store=store,
+        )
+        try:
+            sess = ss_mod._SessionState(
+                servicer,
+                session_id=11,
+                frontend_label="cancel-race-test",
+                effective_minor=pb.PROTOCOL_MINOR,
+                capabilities=caps,
+                limits=limits,
+                preferred_deliveries=(
+                    pb.common_pb2.TENSOR_DELIVERY_INLINE,
+                    pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC,
+                ),
+                want_iteration_stats=False,
+            )
+
+            orig_release = ss_mod._release_mapped_mrope_handles
+
+            def _spy_release(mapped_obj: object) -> None:
+                released.append(int(getattr(mapped_obj, "handle", -1)))
+                orig_release(mapped_obj)
+
+            monkeypatch.setattr(ss_mod, "_release_mapped_mrope_handles", _spy_release)
+            monkeypatch.setattr(ss_mod, "validate_request", lambda *_a, **_kw: None)
+            monkeypatch.setattr(ss_mod, "_request_has_cuda_ipc", lambda _r: True)
+
+            def _fake_map(
+                self_mapper: object,
+                req_m: ProtoMessage,
+                *,
+                session_id: int = 0,
+                cuda_ipc_deadline: float | None = None,
+                cuda_ipc_cancel_event: threading.Event | None = None,
+            ) -> object:
+                del self_mapper, session_id, cuda_ipc_deadline, cuda_ipc_cancel_event
+                return types.SimpleNamespace(
+                    handle=int(req_m.handle),
+                    phase=pb.common_pb2.PHASE_AGGREGATED,
+                    disaggregated_params=None,
+                    lora_request=None,
+                    streaming=True,
+                )
+
+            monkeypatch.setattr(ss_mod.RequestMapper, "map", _fake_map)
+
+            # Fake _run_cuda_ipc_in_pool so the worker completes (storing state["result"]) and
+            # then the awaiting task is cancelled BEFORE resuming with the returned value.
+            entered_wait = asyncio.Event()
+
+            async def _racy_pool(
+                func: Callable[[], object],
+                *,
+                deadline: float | None = None,
+            ) -> object:
+                del deadline
+                # Run worker synchronously so state["result"] is populated while cancelled==False.
+                res = func()
+                entered_wait.set()
+                # Suspend until cancelled — asyncio drops `res`, relying on the except branch.
+                await asyncio.Future()
+                return res
+
+            monkeypatch.setattr(servicer, "_run_cuda_ipc_in_pool", _racy_pool)
+
+            batch = pb.session_pb2.SubmitBatch(
+                requests=[make_basic_request(handle=41, prompt_tokens=[1, 2])]
+            )
+            task = asyncio.create_task(servicer._handle_submit_batch(sess, batch))
+            await asyncio.wait_for(entered_wait.wait(), timeout=2.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            assert released == [41]
+        finally:
+            servicer.shutdown()
+            store.release_all()
+
+    run_async(_run())
+
+
+def test_r3_03_bounded_cuda_ipc_pool_deadline_drain_recheck_and_nonblocking_reader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[03]/[01] Dedicated CUDA IPC pool, batch deadline, timeout/drain/dead classification, and non-blocking reader."""
+    import threading
+
+    from tensorrt_llm.executor.grpc import session_servicer as ss_mod
+    from tensorrt_llm.executor.grpc.blob_store import BlobStore
+    from tensorrt_llm.executor.grpc.capabilities import build_capabilities, build_session_limits
+    from tensorrt_llm.executor.grpc.request_mapper import MappedRequest
+
+    async def _run() -> None:
+        llm = FakeLLM(modalities=("image",))
+        caps = build_capabilities(llm, enable_cuda_ipc=True)
+        limits = build_session_limits(capabilities=caps)
+        store = BlobStore(enable_cuda_ipc=True)
+
+        # 1) Shared batch deadline + CudaIpcTimeoutError -> OVERLOADED with phase retry scope;
+        #    also verify execution runs on the dedicated trtllm-cuda-ipc thread pool.
+        servicer = ss_mod.SessionServiceServicer(
+            llm,
+            capabilities=caps,
+            blob_store=store,
+            cuda_ipc_timeout_s=1.0,
+            cuda_ipc_max_workers=2,
+            cuda_ipc_max_pending=2,
+        )
+        try:
+            sess = ss_mod._SessionState(
+                servicer,
+                session_id=21,
+                frontend_label="ipc-deadline-test",
+                effective_minor=pb.PROTOCOL_MINOR,
+                capabilities=caps,
+                limits=limits,
+                preferred_deliveries=(
+                    pb.common_pb2.TENSOR_DELIVERY_INLINE,
+                    pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC,
+                ),
+                want_iteration_stats=False,
+            )
+            seen_deadlines: list[float | None] = []
+            seen_cancel_events: list[threading.Event | None] = []
+            seen_thread_names: list[str] = []
+
+            def _map_timeout_second(
+                self_mapper: object,
+                req_m: ProtoMessage,
+                *,
+                session_id: int = 0,
+                cuda_ipc_deadline: float | None = None,
+                cuda_ipc_cancel_event: threading.Event | None = None,
+            ) -> object:
+                del self_mapper, session_id
+                seen_deadlines.append(cuda_ipc_deadline)
+                seen_cancel_events.append(cuda_ipc_cancel_event)
+                seen_thread_names.append(threading.current_thread().name)
+                if int(req_m.handle) == 2:
+                    raise wire_codec.CudaIpcTimeoutError("timed out waiting for producer event")
+                return types.SimpleNamespace(
+                    handle=int(req_m.handle),
+                    phase=int(req_m.phase),
+                    disaggregated_params=None,
+                    lora_request=None,
+                    streaming=True,
+                )
+
+            monkeypatch.setattr(ss_mod, "validate_request", lambda *_a, **_kw: None)
+            monkeypatch.setattr(ss_mod, "_request_has_cuda_ipc", lambda _r: True)
+            monkeypatch.setattr(ss_mod.RequestMapper, "map", _map_timeout_second)
+
+            batch = pb.session_pb2.SubmitBatch(
+                requests=[
+                    make_basic_request(handle=1, prompt_tokens=[1, 2]),
+                    make_basic_request(
+                        handle=2,
+                        prompt_tokens=[1, 2],
+                        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+                    ),
+                ]
+            )
+            await servicer._handle_submit_batch(sess, batch)
+            assert len(seen_deadlines) == 2
+            assert seen_deadlines[0] is not None
+            assert seen_deadlines[0] == seen_deadlines[1]
+            assert seen_cancel_events == [sess.cuda_ipc_cancel_event, sess.cuda_ipc_cancel_event]
+            assert all(name.startswith("trtllm-cuda-ipc") for name in seen_thread_names)
+
+            ack_msg = sess.pop_next_server_message()
+            assert ack_msg is not None and ack_msg.WhichOneof("payload") == "submit_ack"
+            assert len(ack_msg.submit_ack.rejected) == 1
+            rej = ack_msg.submit_ack.rejected[0]
+            assert rej.handle == 2
+            assert rej.error.code == pb.common_pb2.ERROR_CODE_OVERLOADED
+            assert rej.error.retry_scope == pb.common_pb2.RETRY_SCOPE_FROM_PREFILL
+
+            # Cancel the accepted task so it cleans up cleanly.
+            for req_st in list(sess.inflight.values()):
+                if req_st.task is not None:
+                    req_st.task.cancel()
+                    await asyncio.gather(req_st.task, return_exceptions=True)
+
+            # 2) Post-map re-check rejects staged requests with DRAINING when begin_draining()
+            #    happens while an off-loop CUDA IPC import is in flight.
+            entered_map = threading.Event()
+            release_map = threading.Event()
+            released_handles: list[int] = []
+            orig_rel = ss_mod._release_mapped_mrope_handles
+
+            def _spy_rel(m: object) -> None:
+                released_handles.append(int(getattr(m, "handle", -1)))
+                orig_rel(m)
+
+            monkeypatch.setattr(ss_mod, "_release_mapped_mrope_handles", _spy_rel)
+
+            def _map_blocking_drain(
+                self_mapper: object,
+                req_m: ProtoMessage,
+                *,
+                session_id: int = 0,
+                cuda_ipc_deadline: float | None = None,
+                cuda_ipc_cancel_event: threading.Event | None = None,
+            ) -> object:
+                del self_mapper, session_id, cuda_ipc_deadline, cuda_ipc_cancel_event
+                entered_map.set()
+                release_map.wait(timeout=3.0)
+                return types.SimpleNamespace(
+                    handle=int(req_m.handle),
+                    phase=pb.common_pb2.PHASE_AGGREGATED,
+                    disaggregated_params=None,
+                    lora_request=None,
+                    streaming=True,
+                )
+
+            monkeypatch.setattr(ss_mod.RequestMapper, "map", _map_blocking_drain)
+            servicer._sessions[sess.session_id] = sess
+            drain_batch = pb.session_pb2.SubmitBatch(
+                requests=[make_basic_request(handle=3, prompt_tokens=[1, 2])]
+            )
+            drain_task = asyncio.create_task(servicer._handle_submit_batch(sess, drain_batch))
+            while not entered_map.is_set():
+                await asyncio.sleep(0.01)
+            servicer.begin_draining("draining mid-import")
+            assert sess.cuda_ipc_cancel_event.is_set()
+            release_map.set()
+            await drain_task
+
+            assert 3 in released_handles
+            assert 3 not in sess.inflight
+            # First outbox item is DRAINING notice, followed by SubmitAck rejecting handle 3.
+            out_msgs = []
+            while True:
+                m = sess.pop_next_server_message()
+                if m is None:
+                    break
+                out_msgs.append(m)
+            ack_msgs = [m for m in out_msgs if m.WhichOneof("payload") == "submit_ack"]
+            assert len(ack_msgs) == 1
+            assert len(ack_msgs[0].submit_ack.rejected) == 1
+            assert ack_msgs[0].submit_ack.rejected[0].handle == 3
+            assert (
+                ack_msgs[0].submit_ack.rejected[0].error.code == pb.common_pb2.ERROR_CODE_DRAINING
+            )
+            assert (
+                ack_msgs[0].submit_ack.rejected[0].error.retry_scope
+                == pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
+            )
+
+            # 3) Bounded pending slots: when _cuda_ipc_pending >= max_pending, reject OVERLOADED.
+            servicer._draining = False
+            sess.cuda_ipc_cancel_event.clear()
+            servicer._cuda_ipc_pending = servicer._cuda_ipc_max_pending
+            try:
+                full_batch = pb.session_pb2.SubmitBatch(
+                    requests=[make_basic_request(handle=4, prompt_tokens=[1, 2])]
+                )
+                await servicer._handle_submit_batch(sess, full_batch)
+            finally:
+                servicer._cuda_ipc_pending = 0
+            full_ack = sess.pop_next_server_message()
+            assert full_ack is not None and full_ack.WhichOneof("payload") == "submit_ack"
+            assert full_ack.submit_ack.rejected[0].handle == 4
+            assert full_ack.submit_ack.rejected[0].error.code == pb.common_pb2.ERROR_CODE_OVERLOADED
+        finally:
+            servicer.shutdown()
+            store.release_all()
+
+        # 4) Non-blocking reader: while a slow CUDA IPC SubmitBatch is mapping in the per-session
+        #    admission task, Progress and CancelBatch still run immediately on _reader without stalling.
+        llm2 = FakeLLM(modalities=("image",))
+        entered_slow = threading.Event()
+        release_slow = threading.Event()
+
+        def _slow_ipc_map(
+            self_mapper: object,
+            req_m: ProtoMessage,
+            *,
+            session_id: int = 0,
+            cuda_ipc_deadline: float | None = None,
+            cuda_ipc_cancel_event: threading.Event | None = None,
+        ) -> object:
+            del self_mapper, session_id, cuda_ipc_deadline
+            entered_slow.set()
+            if cuda_ipc_cancel_event is not None:
+                while not release_slow.is_set() and not cuda_ipc_cancel_event.is_set():
+                    release_slow.wait(timeout=0.01)
+            else:
+                release_slow.wait(timeout=3.0)
+            return MappedRequest(
+                handle=int(req_m.handle),
+                request_id="slow-ipc",
+                prompt_tokens=[1, 2],
+                encoder_input_tokens=None,
+                phase=pb.common_pb2.PHASE_AGGREGATED,
+                streaming=True,
+                queue_age_us=None,
+                sampling_params=None,
+                effective_max_tokens=4,
+                max_tokens_clamped=False,
+                stop_sequences=[],
+                bad_sequences=[],
+                end_id=2,
+                pad_id=0,
+                ignore_eos=False,
+            )
+
+        monkeypatch.setattr(ss_mod, "validate_request", lambda *_a, **_kw: None)
+        monkeypatch.setattr(ss_mod, "_request_has_cuda_ipc", lambda _r: True)
+        monkeypatch.setattr(ss_mod.RequestMapper, "map", _slow_ipc_map)
+
+        async with running_server_channel(llm2, "m-r3-03-nonblock", server_impl="python") as (
+            server2,
+            ch2,
+        ):
+            stub2 = grpc_stubs.SessionServiceStub(ch2)
+            call2, acc2 = await _open_session(stub2)
+            sid2 = int(acc2.accepted.session_id)
+            sess2 = server2.session_servicer._sessions[sid2]
+            sess2.emitted_frame_seq = 10
+
+            await _submit_requests(call2, [make_basic_request(handle=99, prompt_tokens=[1, 2])])
+            while not entered_slow.is_set():
+                await asyncio.sleep(0.01)
+
+            # While handle 99 is still blocked inside off-loop CUDA IPC mapping, send Progress
+            # AND CancelBatch(handle=99): both must be processed by _reader immediately.
+            await call2.write(
+                pb.session_pb2.ClientMessage(progress=pb.session_pb2.Progress(consumed_frame_seq=7))
+            )
+            await call2.write(
+                pb.session_pb2.ClientMessage(
+                    cancel_batch=pb.session_pb2.CancelBatch(
+                        cancels=[
+                            pb.session_pb2.CancelItem(
+                                handle=99,
+                                reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED,
+                            )
+                        ]
+                    )
+                )
+            )
+            for _ in range(100):
+                if sess2.consumed_frame_seq == 7 and 99 in sess2._pending_cancel_handles:
+                    break
+                await asyncio.sleep(0.01)
+            assert sess2.consumed_frame_seq == 7
+            assert 99 in sess2._pending_cancel_handles
+
+            # Unblock admission -> handle 99 is immediately cancelled and emits CANCELLED row.
+            release_slow.set()
+            rows2, rej2 = await _collect_rows_until_done(call2, expected_handles=1, timeout=3.0)
+            assert rej2 == []
+            assert any(
+                r.handle == 99 and r.finish == pb.common_pb2.FINISH_REASON_CANCELLED for r in rows2
+            )
+            await _close_session_and_expect_eof(call2, timeout=3.0)
+
+    run_async(_run())
+
+
+def test_r3_07_time_breakdown_20k_linear_and_unsplittable_no_orphan_has_more() -> None:
+    """[07] 20K-entry TimeBreakdown splits in O(N) (<2s); unsplittable token row emits zero has_more pieces."""
+    from tensorrt_llm.executor.grpc import session_servicer as ss
+
+    async def _run() -> None:
+        max_frame_bytes = 1_572_864  # 1.5 MiB
+        llm = FakeLLM(vocab_size=64)
+        server = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "m-r3-07-tb",
+            health_check_interval_s=0,
+            server_impl="python",
+            limits_overrides={"max_frame_bytes": max_frame_bytes},
+        )
+        try:
+            limits = pb.session_pb2.SessionLimits(
+                max_rows_per_frame=64, max_frame_bytes=max_frame_bytes
+            )
+            # (a) Non-streaming row whose tokens nearly fill a 1.5 MiB frame + 20,000-entry TimeBreakdown
+            # on an INLINE-only session completes in < 2 s and reassembles all 20K entries with exact offsets.
+            sess = ss._SessionState(
+                server.session_servicer,
+                session_id=701,
+                frontend_label="r3-07-linear",
+                effective_minor=1,
+                capabilities=server.capabilities,
+                limits=limits,
+                preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_INLINE,),
+                want_iteration_stats=False,
+            )
+            sess._non_streaming_handles.add(10)
+            # ~380K tokens * 4 B = ~1.52 MB (nearly fills 1.5 MiB frame, leaving room for empty tail TB).
+            near_full_tokens = [7] * 380_000
+            steps_20k = [
+                pb.output_pb2.StepTiming(
+                    iter=i + 1,
+                    forward_start_us=i * 100,
+                    forward_end_us=i * 100 + 20,
+                    sample_start_us=i * 100 + 20,
+                    sample_end_us=i * 100 + 30,
+                    token_us=i * 100 + 30,
+                )
+                for i in range(20_000)
+            ]
+            row_20k = wire_codec.FrameRow(
+                handle=10,
+                seq=0,
+                tokens=near_full_tokens,
+                finish=pb.common_pb2.FINISH_REASON_LENGTH,
+                row_flags=(
+                    wire_codec.ROW_FLAG_FIRST_ROW
+                    | wire_codec.ROW_FLAG_SEQ_FINAL
+                    | wire_codec.ROW_FLAG_REQUEST_DONE
+                    | wire_codec.ROW_FLAG_HAS_EXTRA
+                ),
+                extra=pb.output_pb2.RowExtra(
+                    final_info=pb.output_pb2.FinalInfo(
+                        usage=pb.output_pb2.Usage(
+                            prompt_tokens=4, completion_tokens=len(near_full_tokens)
+                        ),
+                        decoding=pb.output_pb2.DecodingStats(decoding_iter=20_000),
+                        time_breakdown=pb.output_pb2.TimeBreakdown(steps=steps_20k),
+                    )
+                ),
+            )
+            sess.enqueue_rows([row_20k], iter_no=1)
+
+            t_start = time.monotonic()
+            decoded_rows: list[wire_codec.FrameRow] = []
+            while True:
+                msg = sess.pop_next_server_message()
+                if msg is None:
+                    break
+                assert msg.WhichOneof("payload") == "frame"
+                assert msg.frame.ByteSize() <= max_frame_bytes
+                decoded_rows.extend(wire_codec.decode_frame(msg.frame))
+            elapsed_s = time.monotonic() - t_start
+
+            assert elapsed_s < 2.0, f"20K TimeBreakdown split took {elapsed_s:.2f}s (expected < 2s)"
+            assert len(decoded_rows) >= 2
+            expected_offset = 0
+            reassembled_iters: list[int] = []
+            for r_idx, row_out in enumerate(decoded_rows):
+                assert row_out.extra is not None
+                tb_out = row_out.extra.final_info.time_breakdown
+                assert int(tb_out.steps_offset) == expected_offset
+                is_last = r_idx == len(decoded_rows) - 1
+                assert tb_out.has_more is (not is_last)
+                for s in tb_out.steps:
+                    reassembled_iters.append(int(s.iter))
+                expected_offset += len(tb_out.steps)
+            assert expected_offset == 20_000
+            assert reassembled_iters == list(range(1, 20_001))
+            assert len(decoded_rows[-1].tokens) == len(near_full_tokens)
+            assert decoded_rows[-1].row_flags & wire_codec.ROW_FLAG_SEQ_FINAL
+
+            # (b) Non-streaming row whose tokens alone exceed max_frame_bytes emits ZERO
+            #     has_more=True TimeBreakdown continuation pieces before the per-sequence ERROR row.
+            small_limits = pb.session_pb2.SessionLimits(max_rows_per_frame=64, max_frame_bytes=2048)
+            sess_over = ss._SessionState(
+                server.session_servicer,
+                session_id=702,
+                frontend_label="r3-07-oversized-tokens",
+                effective_minor=1,
+                capabilities=server.capabilities,
+                limits=small_limits,
+                preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_INLINE,),
+                want_iteration_stats=False,
+            )
+            sess_over._non_streaming_handles.add(11)
+            # 600 tokens * 4 B = 2400 B > 2048 B even with empty TimeBreakdown.
+            too_many_tokens = [9] * 600
+            some_steps = [
+                pb.output_pb2.StepTiming(
+                    iter=i + 1,
+                    forward_start_us=i * 10,
+                    forward_end_us=i * 10 + 5,
+                    sample_start_us=i * 10 + 5,
+                    sample_end_us=i * 10 + 8,
+                    token_us=i * 10 + 8,
+                )
+                for i in range(40)
+            ]
+            row_over = wire_codec.FrameRow(
+                handle=11,
+                seq=0,
+                tokens=too_many_tokens,
+                finish=pb.common_pb2.FINISH_REASON_LENGTH,
+                row_flags=(
+                    wire_codec.ROW_FLAG_FIRST_ROW
+                    | wire_codec.ROW_FLAG_SEQ_FINAL
+                    | wire_codec.ROW_FLAG_REQUEST_DONE
+                    | wire_codec.ROW_FLAG_HAS_EXTRA
+                ),
+                extra=pb.output_pb2.RowExtra(
+                    final_info=pb.output_pb2.FinalInfo(
+                        usage=pb.output_pb2.Usage(prompt_tokens=2, completion_tokens=600),
+                        decoding=pb.output_pb2.DecodingStats(decoding_iter=40),
+                        time_breakdown=pb.output_pb2.TimeBreakdown(steps=some_steps),
+                    )
+                ),
+            )
+            sess_over.enqueue_rows([row_over], iter_no=1)
+            over_rows: list[wire_codec.FrameRow] = []
+            while True:
+                msg = sess_over.pop_next_server_message()
+                if msg is None:
+                    break
+                assert msg.WhichOneof("payload") == "frame"
+                over_rows.extend(wire_codec.decode_frame(msg.frame))
+
+            has_more_pieces = [
+                r
+                for r in over_rows
+                if r.extra is not None
+                and r.extra.HasField("final_info")
+                and r.extra.final_info.HasField("time_breakdown")
+                and r.extra.final_info.time_breakdown.has_more
+            ]
+            assert has_more_pieces == []
+            assert len(over_rows) == 1
+            assert over_rows[0].finish == pb.common_pb2.FINISH_REASON_ERROR
+            assert over_rows[0].row_flags & wire_codec.ROW_FLAG_SEQ_FINAL
+            assert over_rows[0].row_flags & wire_codec.ROW_FLAG_REQUEST_DONE
+        finally:
+            await server.stop(grace=0.1)
+
+    run_async(_run())
+
+
+def test_r3_06_request_timing_and_time_breakdown_host_accept_anchor() -> None:
+    """[06] RequestTiming and TimeBreakdown anchor at host_accept_ns (including media fetch) with remote fallback."""
+    from tensorrt_llm.executor.grpc import session_servicer as ss
+    from tensorrt_llm.executor.grpc._output_builder import (
+        build_request_timing,
+        build_time_breakdown,
+    )
+    from tensorrt_llm.executor.grpc.blob_store import BlobStore
+    from tensorrt_llm.executor.grpc.capabilities import build_capabilities, build_session_limits
+
+    # (a) MEDIA request with 50ms fetch delay before engine arrival:
+    #     host_accept_ns == accept clock (1000.000s), engine arrives at 1000.050s,
+    #     first_scheduled at 1000.055s (+55ms), first_token at 1000.070s (+70ms),
+    #     last_token at 1000.085s (+85ms). Both RequestTiming and TimeBreakdown anchor at t0=1000.000s.
+    t_accept_s = 1000.0
+    host_accept_ns = int(t_accept_s * 1_000_000_000)
+    t_arrival_s = t_accept_s + 0.050  # 50 ms host-side media fetch/decode
+    terminal_ns = int((t_accept_s + 0.090) * 1_000_000_000)
+
+    rpm_same_node = types.SimpleNamespace(
+        timing_metrics=types.SimpleNamespace(
+            arrival_time=timedelta(seconds=t_arrival_s),
+            first_scheduled_time=timedelta(seconds=t_arrival_s + 0.005),
+            first_token_time=timedelta(seconds=t_arrival_s + 0.020),
+            last_token_time=timedelta(seconds=t_arrival_s + 0.035),
+        )
+    )
+    out_same = FakeOutput(
+        index=0, token_ids=[10, 11], finish_reason="length", request_perf_metrics=rpm_same_node
+    )
+    res_same = FakeResult(
+        prompt_token_ids=[1, 2],
+        finished=True,
+        outputs=[out_same],
+        time_breakdown_metrics={
+            "ctx_chunk_metrics": [
+                {
+                    "forward_start_time": t_arrival_s + 0.005,
+                    "forward_end_time": t_arrival_s + 0.015,
+                    "sample_start_time": t_arrival_s + 0.015,
+                    "sample_end_time": t_arrival_s + 0.018,
+                    "token_time": t_arrival_s + 0.020,
+                }
+            ],
+            "step_metrics": [
+                {
+                    "iter": 2,
+                    "forward_start_time": t_arrival_s + 0.025,
+                    "forward_end_time": t_arrival_s + 0.030,
+                    "sample_start_time": t_arrival_s + 0.030,
+                    "sample_end_time": t_arrival_s + 0.033,
+                    "token_time": t_arrival_s + 0.035,
+                }
+            ],
+        },
+    )
+
+    timing_same = build_request_timing(
+        out_same,
+        host_accept_ns=host_accept_ns,
+        first_token_ns=int((t_accept_s + 0.072) * 1_000_000_000),
+        last_token_ns=int((t_accept_s + 0.087) * 1_000_000_000),
+        first_iter=1,
+        last_iter=2,
+        terminal_ns=terminal_ns,
+    )
+    assert timing_same.host_accept_ns == host_accept_ns
+    assert timing_same.first_scheduled_us == 55_000
+    assert timing_same.first_token_us == 70_000
+    assert timing_same.last_token_us == 85_000
+
+    tb_same = build_time_breakdown(
+        res_same,
+        out_same,
+        host_accept_ns=host_accept_ns,
+        terminal_ns=terminal_ns,
+    )
+    assert tb_same is not None
+    assert tb_same.ctx_chunks[0].forward_start_us == 55_000
+    assert tb_same.ctx_chunks[0].token_us == 70_000
+    assert tb_same.steps[0].forward_start_us == 75_000
+    assert tb_same.steps[0].token_us == 85_000
+
+    # (b) Remote rank-0 clock mismatch: engine timestamps are on a different monotonic epoch
+    #     far outside [host_accept_ns, terminal_ns]. Must fall back cleanly to host-measured times.
+    rpm_remote = types.SimpleNamespace(
+        timing_metrics=types.SimpleNamespace(
+            arrival_time=timedelta(seconds=99_000.0),
+            first_scheduled_time=timedelta(seconds=99_000.005),
+            first_token_time=timedelta(seconds=99_000.020),
+            last_token_time=timedelta(seconds=99_000.035),
+        )
+    )
+    out_remote = FakeOutput(
+        index=0, token_ids=[10, 11], finish_reason="length", request_perf_metrics=rpm_remote
+    )
+    timing_remote = build_request_timing(
+        out_remote,
+        host_accept_ns=host_accept_ns,
+        first_token_ns=host_accept_ns + 62_000_000,
+        last_token_ns=host_accept_ns + 88_000_000,
+        first_iter=1,
+        last_iter=2,
+        terminal_ns=host_accept_ns + 90_000_000,
+    )
+    assert timing_remote.host_accept_ns == host_accept_ns
+    assert not timing_remote.HasField("first_scheduled_us")
+    assert timing_remote.first_token_us == 62_000
+    assert timing_remote.last_token_us == 88_000
+
+    # (c) End-to-end SessionServiceServicer with injected clock_ns verifies MEDIA fetch delay is
+    #     captured between host_accept_ns and engine arrival in both RequestTiming and TimeBreakdown.
+    async def _run_e2e_clock() -> None:
+        clock_state = {"now_ns": int(2000.0 * 1_000_000_000)}
+
+        def _fake_clock_ns() -> int:
+            return clock_state["now_ns"]
+
+        llm = FakeLLM(modalities=("image",))
+        llm.args.return_perf_metrics = True
+
+        def _handler(inputs: dict[str, list[int]], **_kw: object) -> FakeRequestHandle:
+            # Simulate 50 ms of host-side media fetch/decode before engine arrival.
+            clock_state["now_ns"] += 50_000_000
+            arr_s = clock_state["now_ns"] / 1_000_000_000.0
+            clock_state["now_ns"] += 40_000_000
+            rpm = types.SimpleNamespace(
+                timing_metrics=types.SimpleNamespace(
+                    arrival_time=timedelta(seconds=arr_s),
+                    first_scheduled_time=timedelta(seconds=arr_s + 0.004),
+                    first_token_time=timedelta(seconds=arr_s + 0.015),
+                    last_token_time=timedelta(seconds=arr_s + 0.030),
+                )
+            )
+            return FakeRequestHandle(
+                [
+                    FakeResult(
+                        prompt_token_ids=list(inputs["prompt_token_ids"]),
+                        iter=2,
+                        decoding_iter=2,
+                        finished=True,
+                        outputs=[
+                            FakeOutput(
+                                index=0,
+                                token_ids=[10, 11],
+                                finish_reason="length",
+                                request_perf_metrics=rpm,
+                            )
+                        ],
+                        time_breakdown_metrics={
+                            "step_metrics": [
+                                {
+                                    "iter": 2,
+                                    "forward_start_time": arr_s + 0.020,
+                                    "forward_end_time": arr_s + 0.025,
+                                    "sample_start_time": arr_s + 0.025,
+                                    "sample_end_time": arr_s + 0.028,
+                                    "token_time": arr_s + 0.030,
+                                }
+                            ]
+                        },
+                    )
+                ]
+            )
+
+        llm.custom_handler = _handler
+        caps = build_capabilities(llm)
+        limits = build_session_limits(capabilities=caps)
+        store = BlobStore()
+        servicer = ss.SessionServiceServicer(
+            llm,
+            capabilities=caps,
+            blob_store=store,
+            clock_ns=_fake_clock_ns,
+        )
+        try:
+            sess = ss._SessionState(
+                servicer,
+                session_id=801,
+                frontend_label="clock-anchor-test",
+                effective_minor=pb.PROTOCOL_MINOR,
+                capabilities=caps,
+                limits=limits,
+                preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_INLINE,),
+                want_iteration_stats=False,
+            )
+            req = make_basic_request(
+                handle=1,
+                prompt_tokens=[1, 2],
+                max_tokens=2,
+                output=pb.request_pb2.OutputOptions(
+                    metrics=pb.request_pb2.MetricsRequest(perf=True, time_breakdown=True)
+                ),
+            )
+            await servicer._handle_submit_batch(sess, pb.session_pb2.SubmitBatch(requests=[req]))
+            task = sess.inflight[1].task
+            assert task is not None
+            await asyncio.wait_for(task, timeout=3.0)
+
+            rows: list[wire_codec.FrameRow] = []
+            while True:
+                msg = sess.pop_next_server_message()
+                if msg is None:
+                    break
+                if msg.WhichOneof("payload") == "frame":
+                    rows.extend(wire_codec.decode_frame(msg.frame))
+            final_r = [r for r in rows if r.row_flags & wire_codec.ROW_FLAG_SEQ_FINAL][0]
+            assert final_r.extra is not None
+            fi = final_r.extra.final_info
+            assert fi.timing.host_accept_ns == 2_000_000_000_000
+            assert fi.timing.first_scheduled_us == 54_000
+            assert fi.timing.first_token_us == 65_000
+            assert fi.timing.last_token_us == 80_000
+            assert fi.time_breakdown.steps[0].forward_start_us == 70_000
+            assert fi.time_breakdown.steps[0].token_us == 80_000
+        finally:
+            servicer.shutdown()
+            store.release_all()
+
+    run_async(_run_e2e_clock())
+
+
+def test_r3_oov_mm_placeholder_token_ids_wired_into_servicer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SessionServiceServicer derives/forwards oov_mm_placeholder_token_ids to validate_request."""
+    from tensorrt_llm.executor.grpc import session_servicer as ss
+    from tensorrt_llm.executor.grpc.blob_store import BlobStore
+    from tensorrt_llm.executor.grpc.capabilities import build_capabilities, build_session_limits
+
+    async def _run() -> None:
+        llm = FakeLLM(vocab_size=100, modalities=("image",))
+        llm.input_processor = types.SimpleNamespace(
+            get_mm_token_ids=lambda: [100, 101],
+            tllm_multimodal_token_id=102,
+        )
+        caps = build_capabilities(llm)
+        limits = build_session_limits(capabilities=caps)
+        store = BlobStore()
+        servicer = ss.SessionServiceServicer(
+            llm,
+            capabilities=caps,
+            blob_store=store,
+        )
+        try:
+            assert servicer._oov_mm_placeholder_token_ids == frozenset({100, 101, 102})
+            seen_oov_args: list[object] = []
+
+            def _spy_validate(
+                req: ProtoMessage,
+                capabilities: ProtoMessage,
+                limits_arg: ProtoMessage | None = None,
+                **kwargs: object,
+            ) -> ProtoMessage | None:
+                del req, capabilities, limits_arg
+                seen_oov_args.append(kwargs.get("oov_mm_placeholder_token_ids"))
+                return None
+
+            monkeypatch.setattr(ss, "validate_request", _spy_validate)
+            sess = ss._SessionState(
+                servicer,
+                session_id=901,
+                frontend_label="oov-wire-test",
+                effective_minor=pb.PROTOCOL_MINOR,
+                capabilities=caps,
+                limits=limits,
+                preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_INLINE,),
+                want_iteration_stats=False,
+            )
+            await servicer._handle_submit_batch(
+                sess,
+                pb.session_pb2.SubmitBatch(
+                    requests=[make_basic_request(handle=1, prompt_tokens=[1, 2])]
+                ),
+            )
+            assert seen_oov_args == [frozenset({100, 101, 102})]
+            for req_st in list(sess.inflight.values()):
+                if req_st.task is not None:
+                    await asyncio.wait_for(req_st.task, timeout=3.0)
+        finally:
+            servicer.shutdown()
+            store.release_all()
+
+    run_async(_run())
+
+
+def test_r3_admission_queue_overflow_preserves_monotonic_batch_seq_and_handle_claiming(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Overflowing per-session background admission keeps SubmitAck batch_seq strictly monotonic."""
+    from tensorrt_llm.executor.grpc import session_servicer as ss
+    from tensorrt_llm.executor.grpc.blob_store import BlobStore
+    from tensorrt_llm.executor.grpc.capabilities import build_capabilities, build_session_limits
+
+    async def _run() -> None:
+        llm = FakeLLM(vocab_size=100)
+        caps = build_capabilities(llm)
+        limits = build_session_limits(capabilities=caps)
+        store = BlobStore()
+        servicer = ss.SessionServiceServicer(llm, capabilities=caps, blob_store=store)
+        try:
+            monkeypatch.setattr(ss, "_MAX_PENDING_ADMISSION_BATCHES_PER_SESSION", 2)
+            started_first = asyncio.Event()
+            release_first = asyncio.Event()
+            orig_handle = servicer._handle_submit_batch
+
+            async def _slow_first(
+                sess_arg: ss._SessionState,
+                batch_arg: ProtoMessage,
+                *,
+                assigned_batch_seq: int | None = None,
+            ) -> None:
+                if assigned_batch_seq == 1:
+                    started_first.set()
+                    await release_first.wait()
+                await orig_handle(sess_arg, batch_arg, assigned_batch_seq=assigned_batch_seq)
+
+            monkeypatch.setattr(servicer, "_handle_submit_batch", _slow_first)
+
+            sess = ss._SessionState(
+                servicer,
+                session_id=951,
+                frontend_label="overflow-order-test",
+                effective_minor=pb.PROTOCOL_MINOR,
+                capabilities=caps,
+                limits=limits,
+                preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_INLINE,),
+                want_iteration_stats=False,
+            )
+
+            # Batch 1 starts executing and blocks; batches 2 and 3 fill the pending queue (cap=2);
+            # batch 4 overflows (handle=4 OVERLOADED, duplicate handle=4 ALREADY_EXISTS) and MUST
+            # wait behind batches 1..3 so SubmitAck.batch_seq is emitted as [1, 2, 3, 4].
+            b1 = pb.session_pb2.SubmitBatch(
+                requests=[make_basic_request(handle=1, prompt_tokens=[1])]
+            )
+            b2 = pb.session_pb2.SubmitBatch(
+                requests=[make_basic_request(handle=2, prompt_tokens=[1])]
+            )
+            b3 = pb.session_pb2.SubmitBatch(
+                requests=[make_basic_request(handle=3, prompt_tokens=[1])]
+            )
+            b4 = pb.session_pb2.SubmitBatch(
+                requests=[
+                    make_basic_request(handle=4, prompt_tokens=[1]),
+                    make_basic_request(handle=4, prompt_tokens=[1]),
+                ]
+            )
+            assert servicer._enqueue_submit_batch_for_session(sess, b1) is None
+            await asyncio.wait_for(started_first.wait(), timeout=2.0)
+            assert servicer._enqueue_submit_batch_for_session(sess, b2) is None
+            assert servicer._enqueue_submit_batch_for_session(sess, b3) is None
+            assert servicer._enqueue_submit_batch_for_session(sess, b4) is None
+
+            # Before batch 1 finishes, no ack (not even overflow batch 4) may leapfrog ahead.
+            assert sess.pop_next_server_message() is None
+
+            release_first.set()
+            assert sess._admission_task is not None
+            await asyncio.wait_for(sess._admission_task, timeout=3.0)
+            for req_st in list(sess.inflight.values()):
+                if req_st.task is not None:
+                    await asyncio.wait_for(req_st.task, timeout=3.0)
+
+            acks: list[ProtoMessage] = []
+            while True:
+                msg = sess.pop_next_server_message()
+                if msg is None:
+                    break
+                payload_kind = msg.WhichOneof("payload")
+                if payload_kind == "submit_ack":
+                    acks.append(msg.submit_ack)
+                elif payload_kind == "frame":
+                    acks.extend(msg.frame.acks)
+
+            assert [int(a.batch_seq) for a in acks] == [1, 2, 3, 4]
+            assert len(acks[3].rejected) == 2
+            assert acks[3].rejected[0].error.code == pb.common_pb2.ERROR_CODE_OVERLOADED
+            assert acks[3].rejected[1].error.code == pb.common_pb2.ERROR_CODE_ALREADY_EXISTS
+        finally:
+            servicer.shutdown()
+            store.release_all()
 
     run_async(_run())

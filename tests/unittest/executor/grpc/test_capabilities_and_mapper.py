@@ -12,6 +12,7 @@ import logging
 import sys
 import types
 from collections.abc import Sequence
+from collections.abc import Set as AbstractSet
 from datetime import timedelta
 from pathlib import Path
 from types import ModuleType
@@ -46,7 +47,9 @@ from tensorrt_llm.executor.grpc.capabilities import (  # noqa: E402
     CapabilitiesBuilder,
     build_capabilities,
     build_session_limits,
+    collect_oov_mm_placeholder_token_ids,
     filter_capabilities_for_minor,
+    resolve_effective_session_blob_quota,
     validate_request,
 )
 from tensorrt_llm.executor.grpc.control_servicer import LoraRegistry  # noqa: E402
@@ -102,6 +105,7 @@ def _assert_rejected(
     allowed_kv_offload_dir: str | None = None,
     allowed_lora_dir: str | None = None,
     max_seq_len_counts_whole_sequence: bool = False,
+    oov_mm_placeholder_token_ids: AbstractSet[int] | None = None,
     msg: str = "",
 ) -> ProtoMessage:
     """Assert that ``validate_request`` rejects ``req`` with the expected error metadata."""
@@ -117,6 +121,7 @@ def _assert_rejected(
         allowed_kv_offload_dir=allowed_kv_offload_dir,
         allowed_lora_dir=allowed_lora_dir,
         max_seq_len_counts_whole_sequence=max_seq_len_counts_whole_sequence,
+        oov_mm_placeholder_token_ids=oov_mm_placeholder_token_ids,
     )
     assert err is not None, msg or "expected request rejection"
     if isinstance(expected_code, tuple):
@@ -4704,14 +4709,60 @@ def test_cuda_ipc_input_quota_aligns_with_unlimited_session_quota(
 
 
 def test_lr2_04_unlimited_blob_quotas_preserved_in_capabilities() -> None:
-    """Explicit 0 session/host blob quotas are advertised as 0 (unlimited), not overwritten."""
-    store = BlobStore(session_quota_bytes=0, host_quota_bytes=0, enable_shm=False)
+    """Capabilities and SessionLimits advertise the same effective per-session blob quota."""
+    default_host = 2 * 1024 * 1024 * 1024
+
+    # 1) Both session and host quotas 0 -> both Capabilities and SessionLimits advertise 0.
+    store_unlim = BlobStore(session_quota_bytes=0, host_quota_bytes=0, enable_shm=False)
     try:
-        caps = build_capabilities(FakeLLM(), blob_store=store)
+        caps = build_capabilities(FakeLLM(), blob_store=store_unlim)
+        limits = build_session_limits(capabilities=caps)
         assert caps.tensor.session_blob_quota_bytes == 0
         assert caps.tensor.host_blob_quota_bytes == 0
+        assert limits.session_blob_quota_bytes == 0
     finally:
-        store.release_all()
+        store_unlim.release_all()
+
+    # 2) session=0 with default 2 GiB host quota -> both advertise 2 GiB.
+    store_sess_zero = BlobStore(session_quota_bytes=0, enable_shm=False)
+    try:
+        caps = build_capabilities(FakeLLM(), blob_store=store_sess_zero)
+        limits = build_session_limits(capabilities=caps)
+        assert caps.tensor.session_blob_quota_bytes == default_host
+        assert caps.tensor.host_blob_quota_bytes == default_host
+        assert limits.session_blob_quota_bytes == default_host
+    finally:
+        store_sess_zero.release_all()
+
+    # 3) host_quota < session_quota -> both advertise host_quota.
+    store_host_smaller = BlobStore(
+        session_quota_bytes=64 * 1024 * 1024,
+        host_quota_bytes=16 * 1024 * 1024,
+        enable_shm=False,
+    )
+    try:
+        caps = build_capabilities(FakeLLM(), blob_store=store_host_smaller)
+        limits = build_session_limits(capabilities=caps)
+        assert caps.tensor.session_blob_quota_bytes == 16 * 1024 * 1024
+        assert caps.tensor.host_blob_quota_bytes == 16 * 1024 * 1024
+        assert limits.session_blob_quota_bytes == 16 * 1024 * 1024
+    finally:
+        store_host_smaller.release_all()
+
+    # 4) build_session_limits ignores session_blob_quota_bytes in overrides.
+    limits_override = build_session_limits(
+        capabilities=caps,
+        overrides={"session_blob_quota_bytes": 999_999_999, "max_submit_batch": 64},
+    )
+    assert limits_override.session_blob_quota_bytes == 16 * 1024 * 1024
+    assert limits_override.max_submit_batch == 64
+
+    # Direct helper checks.
+    assert resolve_effective_session_blob_quota(0, 0) == 0
+    assert resolve_effective_session_blob_quota(0, 4096) == 4096
+    assert resolve_effective_session_blob_quota(4096, 0) == 4096
+    assert resolve_effective_session_blob_quota(8192, 4096) == 4096
+    assert resolve_effective_session_blob_quota(2048, 4096) == 2048
 
 
 def test_lr2_05_batched_logits_processor_advertises_default_batched() -> None:
@@ -4752,12 +4803,51 @@ def test_cr3_02_kv_hints_json_recursion_error_rejected_cleanly(
 
 
 def test_multimodal_oov_placeholder_tokens_allowed_at_declared_spans_only() -> None:
-    """OOV multimodal placeholder IDs (>= vocab_size) are allowed only inside declared MM spans."""
-    caps = build_capabilities(
-        FakeLLM(vocab_size=100, max_seq_len=64, disagg_backend="nixl", modalities=("image",))
+    """OOV multimodal placeholder IDs (>= vocab_size) are allowed only from model allowlist."""
+
+    class _TensorLike:
+        def __init__(self, values: list[object]) -> None:
+            self._values = values
+
+        def tolist(self) -> list[object]:
+            return list(self._values)
+
+    class _OovFakeInputProcessor:
+        def __init__(self) -> None:
+            self.tllm_multimodal_token_id = 1001
+            self._tllm_multimodal_token_id = 1002
+
+        def get_mm_token_ids(self) -> _TensorLike:
+            # Mix in-vocab, bool, out-of-int32, and valid OOV IDs.
+            return _TensorLike([50, 1000, True, 0x80000000])
+
+    llm = FakeLLM(vocab_size=100, max_seq_len=64, disagg_backend="nixl", modalities=("image",))
+    llm.input_processor = _OovFakeInputProcessor()
+    caps = build_capabilities(llm)
+    allowed_oov = collect_oov_mm_placeholder_token_ids(llm, int(caps.model.vocab_size))
+    assert allowed_oov == frozenset({1000, 1001, 1002})
+
+    # Empty allowlist rejects ALL OOV IDs, even with embeddings or declared spans.
+    emb_tensor = pb.common_pb2.TensorRef(
+        dtype=pb.common_pb2.DTYPE_F32,
+        shape=[1, 2],
+        inline_bytes=b"\x00" * 8,
+    )
+    req_emb_int32max = make_basic_request(
+        prompt_tokens=[1, 2147483647, 2],
+        mm=pb.request_pb2.MultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            embeddings=[pb.request_pb2.PrecomputedEmbedding(item_index=0, tensor=emb_tensor)],
+        ),
+    )
+    _assert_rejected(
+        req_emb_int32max,
+        caps,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        expected_field="prompt_tokens",
     )
 
-    # 1) PREPROCESSED prompt_tokens: OOV sentinel 1000 inside mm.items span [1, 3) is accepted.
+    # 1) PREPROCESSED prompt_tokens: allowlisted OOV IDs inside mm.items span [1, 3) accepted.
     req_ok = make_basic_request(
         prompt_tokens=[1, 1000, 1001, 2],
         mm=pb.request_pb2.MultimodalInput(
@@ -4771,9 +4861,56 @@ def test_multimodal_oov_placeholder_tokens_allowed_at_declared_spans_only() -> N
             ],
         ),
     )
-    assert validate_request(req_ok, caps) is None
+    # Without allowlist, rejected.
+    _assert_rejected(
+        req_ok,
+        caps,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        expected_field="prompt_tokens",
+    )
+    # With model allowlist, accepted.
+    assert validate_request(req_ok, caps, oov_mm_placeholder_token_ids=allowed_oov) is None
 
-    # OOV token outside declared mm.items span [1, 3) is still rejected.
+    # Non-allowlisted OOV ID (e.g. 2147483647 or 1999) inside span or with embeddings is rejected.
+    req_arbitrary_in_span = make_basic_request(
+        prompt_tokens=[1, 2147483647, 1001, 2],
+        mm=pb.request_pb2.MultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            items=[
+                pb.request_pb2.MultimodalItem(
+                    hash=b"\x01" * 32,
+                    position=1,
+                    length=2,
+                )
+            ],
+        ),
+    )
+    _assert_rejected(
+        req_arbitrary_in_span,
+        caps,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        expected_field="prompt_tokens",
+        oov_mm_placeholder_token_ids=allowed_oov,
+    )
+    _assert_rejected(
+        req_emb_int32max,
+        caps,
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        expected_field="prompt_tokens",
+        oov_mm_placeholder_token_ids=allowed_oov,
+    )
+
+    # Allowlisted OOV ID with embeddings and no declared mm.items spans is accepted anywhere.
+    req_emb_ok = make_basic_request(
+        prompt_tokens=[1, 1000, 2],
+        mm=pb.request_pb2.MultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            embeddings=[pb.request_pb2.PrecomputedEmbedding(item_index=0, tensor=emb_tensor)],
+        ),
+    )
+    assert validate_request(req_emb_ok, caps, oov_mm_placeholder_token_ids=allowed_oov) is None
+
+    # Allowlisted OOV token outside declared mm.items span [1, 3) is still rejected.
     req_bad_pos = make_basic_request(
         prompt_tokens=[1000, 1000, 1001, 2],
         mm=pb.request_pb2.MultimodalInput(
@@ -4792,41 +4929,163 @@ def test_multimodal_oov_placeholder_tokens_allowed_at_declared_spans_only() -> N
         caps,
         pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
         expected_field="prompt_tokens",
+        oov_mm_placeholder_token_ids=allowed_oov,
     )
 
-    # Plain text request without multimodal still rejects OOV token IDs.
+    # Plain text request without multimodal still rejects even allowlisted OOV token IDs.
     _assert_rejected(
         make_basic_request(prompt_tokens=[1, 1000, 2]),
         caps,
         pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
         expected_field="prompt_tokens",
+        oov_mm_placeholder_token_ids=allowed_oov,
     )
 
-    # 2) GEN_ONLY handoff.expanded_prompt_tokens: OOV sentinel inside handoff.multimodal span passes.
-    ho_mm_ok = pb.disagg_pb2.KvHandoff(
+    # 2) GEN_ONLY handoff: allowlisted OOV IDs accepted anywhere on generation leg (sparse layout),
+    #    non-allowlisted OOV IDs rejected with HANDOFF_INVALID, out-of-range spans rejected.
+    ho_mm_sparse_ok = pb.disagg_pb2.KvHandoff(
         disagg_request_id=980,
         ctx_endpoint="127.0.0.1:9000",
-        expanded_prompt_tokens=pb.common_pb2.TokenSeq(tokens=[1, 1000, 1001, 2]),
-        multimodal=pb.disagg_pb2.MultimodalHandoff(positions=[1], lengths=[2]),
+        expanded_prompt_tokens=pb.common_pb2.TokenSeq(tokens=[1, 1000, 2, 1002]),
+        multimodal=pb.disagg_pb2.MultimodalHandoff(positions=[1], lengths=[1]),
     )
     assert (
         validate_request(
-            _make_gen_only_request(ho_mm_ok, request_id=980, prompt_tokens=[1, 2]),
+            _make_gen_only_request(ho_mm_sparse_ok, request_id=980, prompt_tokens=[1, 2]),
             caps,
+            oov_mm_placeholder_token_ids=allowed_oov,
         )
         is None
     )
-
-    # OOV token outside handoff.multimodal span is rejected with HANDOFF_INVALID.
-    ho_mm_bad = pb.disagg_pb2.KvHandoff(
-        disagg_request_id=981,
-        ctx_endpoint="127.0.0.1:9000",
-        expanded_prompt_tokens=pb.common_pb2.TokenSeq(tokens=[1, 1000, 1001, 1002]),
-        multimodal=pb.disagg_pb2.MultimodalHandoff(positions=[1], lengths=[2]),
-    )
+    # Without allowlist, same handoff is rejected.
     _assert_rejected(
-        _make_gen_only_request(ho_mm_bad, request_id=981, prompt_tokens=[1, 2]),
+        _make_gen_only_request(ho_mm_sparse_ok, request_id=980, prompt_tokens=[1, 2]),
         caps,
         pb.common_pb2.ERROR_CODE_HANDOFF_INVALID,
         expected_field="disagg.handoff",
     )
+
+    # Non-allowlisted OOV token in handoff.expanded_prompt_tokens is rejected with HANDOFF_INVALID.
+    ho_mm_bad_tid = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=981,
+        ctx_endpoint="127.0.0.1:9000",
+        expanded_prompt_tokens=pb.common_pb2.TokenSeq(tokens=[1, 1000, 2147483647, 2]),
+        multimodal=pb.disagg_pb2.MultimodalHandoff(positions=[1], lengths=[2]),
+    )
+    _assert_rejected(
+        _make_gen_only_request(ho_mm_bad_tid, request_id=981, prompt_tokens=[1, 2]),
+        caps,
+        pb.common_pb2.ERROR_CODE_HANDOFF_INVALID,
+        expected_field="disagg.handoff",
+        oov_mm_placeholder_token_ids=allowed_oov,
+    )
+
+    # Out-of-range handoff.multimodal span against expanded_prompt_tokens is rejected.
+    ho_mm_oob_span = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=982,
+        ctx_endpoint="127.0.0.1:9000",
+        expanded_prompt_tokens=pb.common_pb2.TokenSeq(tokens=[1, 1000, 2]),
+        multimodal=pb.disagg_pb2.MultimodalHandoff(positions=[2], lengths=[4]),
+    )
+    _assert_rejected(
+        _make_gen_only_request(ho_mm_oob_span, request_id=982, prompt_tokens=[1, 2]),
+        caps,
+        pb.common_pb2.ERROR_CODE_HANDOFF_INVALID,
+        expected_field="disagg.handoff",
+        oov_mm_placeholder_token_ids=allowed_oov,
+    )
+
+
+def test_oov_mm_placeholder_rejects_prompt_logprobs_and_no_repeat_ngram() -> None:
+    """Models with OOV MM placeholders reject prompt_logprobs and effective no_repeat_ngram_size > 0."""
+    allowed_oov = frozenset({1000})
+    llm = FakeLLM(vocab_size=100, max_seq_len=64, disagg_backend="nixl", modalities=("image",))
+    caps = build_capabilities(llm)
+
+    # Probe resilience: get_mm_token_ids raising or returning None yields empty frozenset.
+    class _BrokenProc:
+        def get_mm_token_ids(self) -> object:
+            raise RuntimeError("boom")
+
+    llm._executor.input_processor = _BrokenProc()
+    assert collect_oov_mm_placeholder_token_ids(llm, 100) == frozenset()
+
+    ho_ok = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=985,
+        ctx_endpoint="127.0.0.1:9000",
+        expanded_prompt_tokens=pb.common_pb2.TokenSeq(tokens=[1, 1000, 2]),
+        multimodal=pb.disagg_pb2.MultimodalHandoff(positions=[1], lengths=[1]),
+    )
+    media_req = _make_media_request(url="https://example.com/img.png")
+    preproc_req = make_basic_request(
+        prompt_tokens=[1, 1000, 2],
+        mm=pb.request_pb2.MultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            items=[pb.request_pb2.MultimodalItem(hash=b"\x01" * 32, position=1, length=1)],
+        ),
+    )
+    gen_only_req = _make_gen_only_request(ho_ok, request_id=985, prompt_tokens=[1, 2])
+
+    # 1) prompt_logprobs (including 0) rejected on MEDIA, PREPROCESSED, and GENERATION_ONLY.
+    for base_req in (media_req, preproc_req, gen_only_req):
+        r = pb.request_pb2.Request()
+        r.CopyFrom(base_req)
+        r.output.prompt_logprobs = 0
+        _assert_rejected(
+            r,
+            caps,
+            pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+            expected_field="output.prompt_logprobs",
+            oov_mm_placeholder_token_ids=allowed_oov,
+        )
+        # Same request is allowed when model has no OOV placeholder IDs (in-vocab prompt only).
+        if base_req is media_req:
+            assert validate_request(r, caps, oov_mm_placeholder_token_ids=frozenset()) is None
+
+    # 2) Explicit no_repeat_ngram_size > 0 rejected; explicit 0 allowed.
+    for base_req in (media_req, preproc_req, gen_only_req):
+        r_bad = pb.request_pb2.Request()
+        r_bad.CopyFrom(base_req)
+        r_bad.sampling.no_repeat_ngram_size = 3
+        _assert_rejected(
+            r_bad,
+            caps,
+            pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+            expected_field="sampling.no_repeat_ngram_size",
+            oov_mm_placeholder_token_ids=allowed_oov,
+        )
+        r_zero = pb.request_pb2.Request()
+        r_zero.CopyFrom(base_req)
+        r_zero.sampling.no_repeat_ngram_size = 0
+        assert validate_request(r_zero, caps, oov_mm_placeholder_token_ids=allowed_oov) is None
+
+    # 3) Advertised generation_config default no_repeat_ngram_size > 0 rejects omitted field
+    #    on MEDIA/PREPROCESSED/GENERATION_ONLY, while explicit no_repeat_ngram_size=0 overrides.
+    llm_default_nr = FakeLLM(
+        vocab_size=100, max_seq_len=64, disagg_backend="nixl", modalities=("image",)
+    )
+    llm_default_nr.args.generation_config = "auto"
+    llm_default_nr._generation_config_explicit_values = {"no_repeat_ngram_size": 4}
+    caps_default_nr = build_capabilities(llm_default_nr)
+    assert caps_default_nr.sampling.no_repeat_ngram_size.default_value == 4
+    for base_req in (media_req, preproc_req, gen_only_req):
+        _assert_rejected(
+            base_req,
+            caps_default_nr,
+            pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+            expected_field="sampling.no_repeat_ngram_size",
+            oov_mm_placeholder_token_ids=allowed_oov,
+        )
+        r_override = pb.request_pb2.Request()
+        r_override.CopyFrom(base_req)
+        r_override.sampling.no_repeat_ngram_size = 0
+        assert (
+            validate_request(r_override, caps_default_nr, oov_mm_placeholder_token_ids=allowed_oov)
+            is None
+        )
+
+    # 4) Text-only AGGREGATED request is unaffected by OOV placeholder allowlist.
+    text_req = make_basic_request(prompt_tokens=[1, 2, 3])
+    text_req.output.prompt_logprobs = 0
+    text_req.sampling.no_repeat_ngram_size = 3
+    assert validate_request(text_req, caps, oov_mm_placeholder_token_ids=allowed_oov) is None

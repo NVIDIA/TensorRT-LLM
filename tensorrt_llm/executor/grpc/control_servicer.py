@@ -1375,7 +1375,12 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             ):
                 state = pb.control_pb2.HEALTH_STATE_SERVING
 
-        active_handoffs = await self.refresh_active_handoffs()
+        live_active_handoffs = await self.refresh_active_handoffs()
+        active_handoffs = (
+            live_active_handoffs
+            if (self._session.is_draining and bool(cap_disagg.transfer_backend))
+            else 0
+        )
         return pb.control_pb2.HealthResponse(
             state=state,
             checks=checks,

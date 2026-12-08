@@ -256,7 +256,7 @@ def test_blob_upload_fetch_range_and_release() -> None:
 def test_blob_release_by_handle_and_shm_cleanup() -> None:
     async def _run() -> None:
         llm = FakeLLM()
-        async with running_server_channel(llm, "fake-model") as (server, ch):
+        async with running_server_channel(llm, "fake-model", enable_shm=True) as (server, ch):
             # Put a handle-scoped blob + a handle-scoped SHM segment.
             loc = server.blob_store.put_blob(10, b"hello-world", handle=7)
             shm_loc = wire_codec.write_shm_bytes(b"shm-payload-bytes")
@@ -679,9 +679,10 @@ def test_encode_tensor_ref_and_output_builder_reject_unnegotiated_delivery_and_e
 
 
 def test_blob_store_explicitly_closes_cuda_ipc_event_keepalive_on_quota_error_and_drop() -> None:
-    """BlobStore explicitly closes _CudaIpcEventKeepalive on quota rejection and record release."""
+    """BlobStore closes _CudaIpcEventKeepalive on quota error/drop and charges 2 MiB-rounded IPC size."""
     from tensorrt_llm.executor.grpc.blob_store import BlobQuotaExceededError, BlobStore
 
+    two_mib = 2 * 1024 * 1024
     destroyed: list[object] = []
     ev1 = wire_codec._CudaIpcEventKeepalive(destroyed.append, "ev-quota", device_index=None)
     ref1 = pb.common_pb2.TensorRef(
@@ -692,10 +693,12 @@ def test_blob_store_explicitly_closes_cuda_ipc_event_keepalive_on_quota_error_an
         ),
     )
 
-    store = BlobStore(session_quota_bytes=32, host_quota_bytes=64, enable_cuda_ipc=True)
+    store_small = BlobStore(
+        session_quota_bytes=two_mib - 1, host_quota_bytes=two_mib, enable_cuda_ipc=True
+    )
     with mock.patch.object(wire_codec, "make_cuda_ipc_ref", return_value=(ref1, (object(), ev1))):
         with pytest.raises(BlobQuotaExceededError):
-            store.encode_tensor_ref(
+            store_small.encode_tensor_ref(
                 object(),
                 session_id=1,
                 handle=1,
@@ -705,6 +708,8 @@ def test_blob_store_explicitly_closes_cuda_ipc_event_keepalive_on_quota_error_an
     # Must be closed deterministically without waiting for GC.
     assert destroyed == ["ev-quota"]
 
+    # Quota >= 2 MiB admits a 16-byte IPC export and accounts for the full 2 MiB rounded allocation.
+    store = BlobStore(session_quota_bytes=two_mib, host_quota_bytes=two_mib, enable_cuda_ipc=True)
     ev2 = wire_codec._CudaIpcEventKeepalive(destroyed.append, "ev-drop", device_index=None)
     ref2 = pb.common_pb2.TensorRef(
         dtype=pb.common_pb2.DTYPE_U8,
@@ -722,8 +727,10 @@ def test_blob_store_explicitly_closes_cuda_ipc_event_keepalive_on_quota_error_an
             max_inline_bytes=0,
         )
     assert got.WhichOneof("location") == "cuda_ipc"
+    assert store.session_used_bytes(1) == two_mib
     assert destroyed == ["ev-quota"]
     assert store.release_handles(1, [2]) == 1
+    assert store.session_used_bytes(1) == 0
     assert destroyed == ["ev-quota", "ev-drop"]
 
 
@@ -731,7 +738,8 @@ def test_encode_tensor_ref_inline_then_cuda_ipc_and_streaming_delivery_negotiati
     """[INLINE, CUDA_IPC] uses CUDA_IPC for oversized tensors; streaming slices require BLOB_FETCH."""
     from tensorrt_llm.executor.grpc.blob_store import BlobStore, TensorDeliveryError
 
-    store = BlobStore(session_quota_bytes=1024, host_quota_bytes=1024, enable_cuda_ipc=True)
+    two_mib = 2 * 1024 * 1024
+    store = BlobStore(session_quota_bytes=two_mib, host_quota_bytes=two_mib, enable_cuda_ipc=True)
     destroyed: list[object] = []
     ev = wire_codec._CudaIpcEventKeepalive(destroyed.append, "ev-fallback", device_index=None)
     ref = pb.common_pb2.TensorRef(
@@ -757,6 +765,7 @@ def test_encode_tensor_ref_inline_then_cuda_ipc_and_streaming_delivery_negotiati
             max_inline_bytes=16,
         )
     assert got.WhichOneof("location") == "cuda_ipc"
+    assert store.session_used_bytes(1) == two_mib
     assert store.release_handles(1, [10]) == 1
     assert destroyed == ["ev-fallback"]
 
@@ -2800,6 +2809,13 @@ def test_blob_store_max_shm_bytes_fallback_when_session_quota_unlimited(
     )
     assert store_session_cap._max_shm_bytes() == 128 * 1024
 
+    store_host_tighter = BlobStore(
+        session_quota_bytes=512 * 1024,
+        host_quota_bytes=64 * 1024,
+        enable_shm=True,
+    )
+    assert store_host_tighter._max_shm_bytes() == 64 * 1024
+
     # Verify SHM reads and FetchBlob readers work when _max_shm_bytes() is None.
     try:
         loc = store_unbounded.put_shm_bytes(7, b"unbounded-shm-data", handle=1)
@@ -3011,3 +3027,127 @@ def test_blob_store_release_session_inputs_respects_is_input_and_active_readers(
         assert store.release_session_inputs(1) == 0
     finally:
         store.release_all()
+
+
+def test_cuda_ipc_pre_alloc_rounded_quota_and_effective_upload_limit() -> None:
+    """CUDA IPC reserves 2 MiB-aligned quota before allocation; UploadBlob uses effective quota."""
+    from tensorrt_llm.executor.grpc.blob_store import BlobQuotaExceededError, BlobStore
+
+    two_mib = 2 * 1024 * 1024
+
+    class _FakeCudaTensor:
+        is_cuda = True
+
+        def numel(self) -> int:
+            return 16
+
+        def element_size(self) -> int:
+            return 4
+
+    # 1) Pre-allocation quota check rejects a CUDA tensor before make_cuda_ipc_ref is called.
+    store_tight = BlobStore(
+        session_quota_bytes=two_mib - 1,
+        host_quota_bytes=4 * two_mib,
+        enable_cuda_ipc=True,
+        cuda_device_index=2,
+    )
+    make_called = 0
+
+    def _fail_if_called(_tensor: object) -> object:
+        nonlocal make_called
+        make_called += 1
+        raise AssertionError("make_cuda_ipc_ref must not run when 2 MiB-rounded quota fails")
+
+    with mock.patch.object(wire_codec, "make_cuda_ipc_ref", side_effect=_fail_if_called):
+        with pytest.raises(BlobQuotaExceededError):
+            store_tight.encode_tensor_ref(
+                _FakeCudaTensor(),
+                session_id=1,
+                handle=1,
+                preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC,),
+                max_inline_bytes=0,
+            )
+    assert make_called == 0
+    assert store_tight.session_used_bytes(1) == 0
+
+    # 2) When fallback delivery (BLOB_FETCH) is also negotiated and fits raw bytes, falls back cleanly.
+    with (
+        mock.patch.object(wire_codec, "make_cuda_ipc_ref", side_effect=_fail_if_called),
+        mock.patch.object(
+            wire_codec,
+            "tensor_to_raw_bytes",
+            return_value=(pb.common_pb2.DTYPE_U8, [64], b"x" * 64),
+        ),
+    ):
+        ref_fb = store_tight.encode_tensor_ref(
+            _FakeCudaTensor(),
+            session_id=1,
+            handle=2,
+            preferred_deliveries=(
+                pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC,
+                pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+            ),
+            max_inline_bytes=0,
+        )
+    assert ref_fb.WhichOneof("location") == "blob"
+    assert make_called == 0
+    assert store_tight.session_used_bytes(1) == 64
+    store_tight.release_all()
+
+    # 3) resolve_tensor_ref_bytes forwards cuda_device_index as target_device to open_cuda_ipc_ref.
+    seen_target_devices: list[int | None] = []
+
+    def _fake_open_ipc(
+        ref: ProtoMessage,
+        *,
+        max_bytes: int | None = None,
+        target_device: int | None = None,
+    ) -> object:
+        del ref, max_bytes
+        seen_target_devices.append(target_device)
+        return "opened-cuda-tensor"
+
+    ipc_ref = pb.common_pb2.TensorRef(
+        dtype=pb.common_pb2.DTYPE_U8,
+        shape=[4],
+        cuda_ipc=pb.common_pb2.CudaIpcLocation(
+            device=0, mem_handle=b"M" * 64, offset=0, size=4, event_handle=b""
+        ),
+    )
+    with (
+        mock.patch.object(wire_codec, "open_cuda_ipc_ref", side_effect=_fake_open_ipc),
+        mock.patch.object(
+            wire_codec,
+            "tensor_to_raw_bytes",
+            return_value=(pb.common_pb2.DTYPE_U8, [4], b"abcd"),
+        ),
+    ):
+        dt, shape, raw = store_tight.resolve_tensor_ref_bytes(ipc_ref, session_id=1)
+    assert (dt, shape, raw) == (pb.common_pb2.DTYPE_U8, [4], b"abcd")
+    assert seen_target_devices == [2]
+
+    # 4) UploadBlob enforces effective_session_quota_bytes = min(session, host) when host < session.
+    async def _run_upload() -> None:
+        llm = FakeLLM()
+        async with running_server_channel(
+            llm,
+            "m-quota-host-smaller",
+            session_blob_quota_bytes=1024,
+            host_blob_quota_bytes=128,
+            enable_shm=False,
+        ) as (server, ch):
+            assert server.capabilities.tensor.session_blob_quota_bytes == 128
+            assert server.blob_store.effective_session_quota_bytes() == 128
+            stub = grpc_stubs.BlobServiceStub(ch)
+            async with _open_active_session(ch) as sid:
+
+                async def _gen_oversized() -> AsyncIterator[ProtoMessage]:
+                    yield pb.control_pb2.UploadBlobRequest(
+                        header=pb.control_pb2.UploadBlobHeader(session_id=sid, total_size=256)
+                    )
+
+                with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                    await stub.UploadBlob(_gen_oversized())
+                assert exc_info.value.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+
+    run_async(_run_upload())

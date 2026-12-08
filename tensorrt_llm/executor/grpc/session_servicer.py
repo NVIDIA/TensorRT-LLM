@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import concurrent.futures
 import contextlib
 import dataclasses
 import importlib
@@ -34,7 +35,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Mapping, Sequence
-from typing import Protocol, SupportsIndex, SupportsInt
+from typing import Protocol, SupportsIndex, SupportsInt, TypedDict
 
 import grpc
 from google.protobuf.message import DecodeError
@@ -66,6 +67,7 @@ from .capabilities import (
     _validate_http_media_url,
     _validate_media_io_kwargs,
     build_session_limits,
+    collect_oov_mm_placeholder_token_ids,
     filter_capabilities_for_minor,
     get_unservable_generation_defaults,
     validate_request,
@@ -113,6 +115,36 @@ _RENDEZVOUS_RETRY_MAX_BACKOFF_S = 30.0
 # Bounded grace window for retaining output blobs/SHM after a clean client half-close.
 _MAX_CLEAN_HALF_CLOSE_BLOB_GRACE_S = 30.0
 _DEFAULT_CLEAN_HALF_CLOSE_BLOB_GRACE_S = 5.0
+
+# Dedicated bounded CUDA IPC import executor & per-session admission defaults.
+_DEFAULT_CUDA_IPC_MAX_WORKERS = 4
+_DEFAULT_CUDA_IPC_MAX_PENDING = 16
+_DEFAULT_CUDA_IPC_BATCH_TIMEOUT_S = 5.0
+_MAX_PENDING_ADMISSION_BATCHES_PER_SESSION = 4
+# Upper bound on total queued admission entries (real batches + compact pre-rejected SubmitAcks)
+# so a misbehaving client flooding SubmitBatches while CUDA IPC mapping is stalled cannot grow
+# ``sess._admission_queue`` without bound.
+_MAX_TOTAL_ADMISSION_QUEUE_ENTRIES_PER_SESSION = 64
+
+
+class _OffloopMapState(TypedDict):
+    """Single-owner handoff state between the off-loop CUDA IPC worker and awaiting task."""
+
+    cancelled: bool
+    result: MappedRequest | None
+
+
+def _detect_current_cuda_device() -> int | None:
+    """Safely capture the current CUDA device index at servicer startup, or None on CPU-only hosts."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return int(torch.cuda.current_device())
+    except Exception:
+        return None
+    return None
+
 
 _KV_TRANSFER_TIMEOUT_RE = re.compile(
     r"(?:^request\s+\d+\s+timed\s+out\b|request\s+timed\s+out\s*\(\s*kv\s+transfer\s*\)|kv\s*(?:cache\s*)?transfer\s+timed?\s*out)",
@@ -765,22 +797,26 @@ def _split_time_breakdown_pieces(
         piece = pb.output_pb2.TimeBreakdown(
             steps_offset=step_idx,
             ctx_chunks_offset=chunk_idx,
+            has_more=True,
         )
+        piece_bytes = piece.ByteSize()
         added = 0
         while step_idx < len(all_steps):
             st = all_steps[step_idx]
             st_size = st.ByteSize() + 4
-            if added > 0 and piece.ByteSize() + st_size > budget:
+            if added > 0 and piece_bytes + st_size > budget:
                 break
             piece.steps.append(st)
+            piece_bytes += st_size
             step_idx += 1
             added += 1
         while chunk_idx < len(all_chunks):
             ch = all_chunks[chunk_idx]
             ch_size = ch.ByteSize() + 4
-            if added > 0 and piece.ByteSize() + ch_size > budget:
+            if added > 0 and piece_bytes + ch_size > budget:
                 break
             piece.ctx_chunks.append(ch)
+            piece_bytes += ch_size
             chunk_idx += 1
             added += 1
 
@@ -1109,6 +1145,11 @@ def _split_time_breakdown_from_row(
     blob_store: BlobStore,
     session_id: int,
     preferred_deliveries: tuple[int, ...],
+    frame_seq: int = 1,
+    iter_first: int = 0,
+    iter_last: int = 0,
+    emit_time_ns: int = 0,
+    server_message: bool = False,
 ) -> tuple[list[wire_codec.FrameRow], wire_codec.FrameRow] | None:
     """Split an oversized ``FinalInfo.time_breakdown`` off ``row`` into continuation rows.
 
@@ -1142,20 +1183,58 @@ def _split_time_breakdown_from_row(
     tb_copy = pb.output_pb2.TimeBreakdown()
     tb_copy.CopyFrom(tb)
     orig_extra.final_info.ClearField("time_breakdown")
-    base_row_bytes = (
-        _FRAME_HEADER_OVERHEAD_BYTES
-        + 64
-        + 4 * len(row.tokens)
-        + (4 * len(row.lp_sampled) if row.lp_sampled is not None else 0)
-        + (4 * len(row.lp_rank) if row.lp_rank is not None else 0)
-        + (
-            4 * (len(row.lp_topk) + 1) + sum(8 * len(c) for c in row.lp_topk)
-            if row.lp_topk is not None
-            else 0
-        )
-        + orig_extra.ByteSize()
-    )
     if tb_copy.ByteSize() <= 16:
+        return None
+
+    base_steps_offset = int(tb_copy.steps_offset)
+    base_chunks_offset = int(tb_copy.ctx_chunks_offset)
+    all_steps = list(tb_copy.steps)
+    all_chunks = list(tb_copy.ctx_chunks)
+    has_cgf = tb_copy.HasField("ctx_gpu_forward_ms")
+    has_cgs = tb_copy.HasField("ctx_gpu_sample_ms")
+
+    # Pre-check the minimal tail shape ONCE before spilling or splitting: if the row with an empty
+    # final TimeBreakdown at the final offsets already exceeds max_bytes, splitting or spilling
+    # TimeBreakdown cannot make the tail fit. Return None immediately so the caller proceeds
+    # directly to streaming token split or per-sequence ERROR SEQ_FINAL without emitting orphaned
+    # has_more=True continuation pieces or leaking spilled SHM/Blob allocations.
+    minimal_tb = pb.output_pb2.TimeBreakdown(
+        steps_offset=base_steps_offset + len(all_steps),
+        ctx_chunks_offset=base_chunks_offset + len(all_chunks),
+        has_more=False,
+    )
+    if has_cgf:
+        minimal_tb.ctx_gpu_forward_ms = tb_copy.ctx_gpu_forward_ms
+    if has_cgs:
+        minimal_tb.ctx_gpu_sample_ms = tb_copy.ctx_gpu_sample_ms
+    minimal_extra = pb.output_pb2.RowExtra()
+    minimal_extra.CopyFrom(orig_extra)
+    minimal_extra.final_info.time_breakdown.CopyFrom(minimal_tb)
+    minimal_tail_row = dataclasses.replace(
+        row,
+        row_flags=row.row_flags & ~wire_codec.ROW_FLAG_FIRST_ROW,
+        extra=minimal_extra,
+    )
+    if server_message:
+        minimal_tail_bytes = len(
+            wire_codec.encode_frame_bytes(
+                [minimal_tail_row],
+                frame_seq=frame_seq,
+                iter_first=iter_first,
+                iter_last=iter_last,
+                emit_time_ns=emit_time_ns,
+                server_message=True,
+            )
+        )
+    else:
+        minimal_tail_bytes = wire_codec.encode_frame(
+            [minimal_tail_row],
+            frame_seq=frame_seq,
+            iter_first=iter_first,
+            iter_last=iter_last,
+            emit_time_ns=emit_time_ns,
+        ).ByteSize()
+    if minimal_tail_bytes > max_bytes:
         return None
 
     # First try out-of-band spill if negotiated and it genuinely shrinks the row.
@@ -1192,15 +1271,9 @@ def _split_time_breakdown_from_row(
     # Continuation splitting: keep each continuation piece comfortably below max_bytes and move
     # entries ahead of the final row so the final row carries at most what fits in its remaining budget.
     cont_budget = max(128, int(max_bytes * 0.75) - _FRAME_HEADER_OVERHEAD_BYTES - 96)
-    final_budget = max(0, max_bytes - base_row_bytes - 48)
-    base_steps_offset = int(tb_copy.steps_offset)
-    base_chunks_offset = int(tb_copy.ctx_chunks_offset)
-    all_steps = list(tb_copy.steps)
-    all_chunks = list(tb_copy.ctx_chunks)
-    has_cgf = tb_copy.HasField("ctx_gpu_forward_ms")
-    has_cgs = tb_copy.HasField("ctx_gpu_sample_ms")
+    final_budget = max(0, max_bytes - minimal_tail_bytes - 32)
 
-    # Decide how many entries remain on the final piece (0 if base row alone leaves no room).
+    # Decide how many entries remain on the final piece (0 if minimal tail leaves no room).
     tail_steps: list[ProtoMessage] = []
     tail_chunks: list[ProtoMessage] = []
     if final_budget > 0:
@@ -1246,19 +1319,24 @@ def _split_time_breakdown_from_row(
             ctx_chunks_offset=base_chunks_offset + c_idx,
             has_more=True,
         )
+        piece_bytes = piece.ByteSize()
         added = 0
         while s_idx < len(prefix_steps):
             st = prefix_steps[s_idx]
-            if added > 0 and piece.ByteSize() + st.ByteSize() + 4 > cont_budget:
+            st_size = st.ByteSize() + 4
+            if added > 0 and piece_bytes + st_size > cont_budget:
                 break
             piece.steps.append(st)
+            piece_bytes += st_size
             s_idx += 1
             added += 1
         while c_idx < len(prefix_chunks):
             ch = prefix_chunks[c_idx]
-            if added > 0 and piece.ByteSize() + ch.ByteSize() + 4 > cont_budget:
+            ch_size = ch.ByteSize() + 4
+            if added > 0 and piece_bytes + ch_size > cont_budget:
                 break
             piece.ctx_chunks.append(ch)
+            piece_bytes += ch_size
             c_idx += 1
             added += 1
         cont_rows.append(
@@ -2400,6 +2478,20 @@ class _SessionState:
         # Sticky flag set whenever an out-of-band output (blob / SHM / CUDA IPC) is committed
         # on this session; replaces unbounded per-session id sets (TR2-01).
         self.produced_out_of_band_outputs: bool = False
+        # Per-session cancel Event set on teardown / stop so off-loop CUDA IPC event polls abort.
+        self.cuda_ipc_cancel_event = threading.Event()
+        # Per-session ordered background admission queue/task for SubmitBatches when CUDA IPC
+        # off-loop mapping is active, keeping _reader unblocked for CancelBatch/Progress/intake credit.
+        # Each entry is ``(assigned_batch_seq, batch, pre_rejected_overloaded)`` where
+        # ``pre_rejected_overloaded`` is a compact pre-built SubmitAck emitted in strict FIFO order
+        # when the session exceeded ``_MAX_PENDING_ADMISSION_BATCHES_PER_SESSION``.
+        self._admission_queue: deque[tuple[int, ProtoMessage | None, ProtoMessage | None]] = deque()
+        self._admission_task: asyncio.Task[None] | None = None
+        self._admission_active: bool = False
+        # Pending CancelBatch requests targeting handles that are still being admitted asynchronously.
+        self._pending_cancel_handles: dict[int, int] = {}
+        self._pending_cancel_all_reason: int | None = None
+        self._pending_cancel_all_batch_seq: int = 0
 
     @property
     def _contiguous_used_max(self) -> int:
@@ -3021,6 +3113,9 @@ class _SessionState:
         *,
         actual_bytes: int,
         max_bytes: int,
+        frame_seq: int = 1,
+        emit_time_ns: int = 0,
+        server_message: bool = False,
     ) -> _FramePayloadParts | ProtoMessage:
         """Reduce an encoded frame exceeding ``max_bytes`` while preserving wire order.
 
@@ -3089,6 +3184,11 @@ class _SessionState:
                 blob_store=self.servicer._blob_store,
                 session_id=self.session_id,
                 preferred_deliveries=self.preferred_deliveries,
+                frame_seq=frame_seq,
+                iter_first=payload.iter_first,
+                iter_last=payload.iter_last,
+                emit_time_ns=emit_time_ns,
+                server_message=server_message,
             )
             if tb_split is not None:
                 cont_tb_rows, tail_r = tb_split
@@ -3296,7 +3396,12 @@ class _SessionState:
             if wire_bytes <= max_bytes:
                 break
             shrunk = self._shrink_oversized_frame_payload(
-                payload, actual_bytes=wire_bytes, max_bytes=max_bytes
+                payload,
+                actual_bytes=wire_bytes,
+                max_bytes=max_bytes,
+                frame_seq=next_seq,
+                emit_time_ns=emit_ns,
+                server_message=False,
             )
             if not isinstance(shrunk, _FramePayloadParts):
                 return shrunk
@@ -3363,7 +3468,12 @@ class _SessionState:
             if wire_bytes <= max_bytes:
                 break
             shrunk = self._shrink_oversized_frame_payload(
-                payload, actual_bytes=wire_bytes, max_bytes=max_bytes
+                payload,
+                actual_bytes=wire_bytes,
+                max_bytes=max_bytes,
+                frame_seq=next_seq,
+                emit_time_ns=emit_ns,
+                server_message=True,
             )
             if not isinstance(shrunk, _FramePayloadParts):
                 which = shrunk.WhichOneof("payload")
@@ -3417,6 +3527,12 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         runtime_adapter: EngineRuntimeAdapter | None = None,
         max_seq_len_counts_whole_sequence: bool = False,
         unservable_generation_defaults: Sequence[UnservableGenerationDefault] | None = None,
+        oov_mm_placeholder_token_ids: frozenset[int] | None = None,
+        cuda_device_index: int | None = None,
+        clock_ns: Callable[[], int] | None = None,
+        cuda_ipc_timeout_s: float = _DEFAULT_CUDA_IPC_BATCH_TIMEOUT_S,
+        cuda_ipc_max_workers: int = _DEFAULT_CUDA_IPC_MAX_WORKERS,
+        cuda_ipc_max_pending: int = _DEFAULT_CUDA_IPC_MAX_PENDING,
     ) -> None:
         self._llm = llm
         self._capabilities = capabilities
@@ -3425,6 +3541,23 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             if unservable_generation_defaults is not None
             else get_unservable_generation_defaults(capabilities)
         )
+        vocab_size = int(capabilities.model.vocab_size) if capabilities.HasField("model") else 0
+        self._oov_mm_placeholder_token_ids: frozenset[int] = (
+            frozenset(int(t) for t in oov_mm_placeholder_token_ids)
+            if oov_mm_placeholder_token_ids is not None
+            else collect_oov_mm_placeholder_token_ids(llm, vocab_size)
+        )
+        self._cuda_device_index: int | None = (
+            int(cuda_device_index)
+            if cuda_device_index is not None
+            else _detect_current_cuda_device()
+        )
+        self._clock_ns: Callable[[], int] = clock_ns if clock_ns is not None else time.monotonic_ns
+        self._cuda_ipc_timeout_s: float = max(0.0, float(cuda_ipc_timeout_s))
+        self._cuda_ipc_max_workers: int = max(1, int(cuda_ipc_max_workers))
+        self._cuda_ipc_max_pending: int = max(1, int(cuda_ipc_max_pending))
+        self._cuda_ipc_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._cuda_ipc_pending: int = 0
         self._blob_store = blob_store
         self._lora_registry = lora_registry
         self._limits_overrides = dict(limits_overrides or {})
@@ -3825,6 +3958,62 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             )
             sess.enqueue_notice(notice)
 
+    def _get_cuda_ipc_executor(self) -> concurrent.futures.ThreadPoolExecutor:
+        """Lazily create the dedicated bounded ThreadPoolExecutor for CUDA IPC imports."""
+        ex = self._cuda_ipc_executor
+        if ex is None:
+            ex = concurrent.futures.ThreadPoolExecutor(
+                max_workers=self._cuda_ipc_max_workers,
+                thread_name_prefix="trtllm-cuda-ipc",
+            )
+            self._cuda_ipc_executor = ex
+        return ex
+
+    def _shutdown_cuda_ipc_executor(self) -> None:
+        """Signal all active sessions to abort CUDA IPC polling and tear down the dedicated pool."""
+        for sess in list(self._sessions.values()):
+            sess.cuda_ipc_cancel_event.set()
+        ex, self._cuda_ipc_executor = self._cuda_ipc_executor, None
+        if ex is not None:
+            ex.shutdown(wait=False, cancel_futures=True)
+
+    def shutdown(self) -> None:
+        """Release servicer-owned background resources (dedicated CUDA IPC executor)."""
+        self._shutting_down = True
+        self._shutdown_cuda_ipc_executor()
+
+    def stop(self) -> None:
+        """Alias for ``shutdown()`` to cleanly tear down servicer-owned executors."""
+        self.shutdown()
+
+    async def _run_cuda_ipc_in_pool(
+        self,
+        func: Callable[[], MappedRequest],
+        *,
+        deadline: float | None = None,
+    ) -> MappedRequest:
+        """Run a CUDA IPC mapping callable on the dedicated bounded ThreadPoolExecutor.
+
+        If ``deadline`` is supplied, also bounds waiting in the executor queue (or a hung worker)
+        by raising ``wire_codec.CudaIpcTimeoutError`` once ``deadline`` elapses.
+        """
+        loop = asyncio.get_running_loop()
+        fut = loop.run_in_executor(self._get_cuda_ipc_executor(), func)
+        if deadline is None:
+            return await fut
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            fut.cancel()
+            raise wire_codec.CudaIpcTimeoutError(
+                f"CUDA IPC import deadline exceeded before scheduling ({self._cuda_ipc_timeout_s}s)"
+            )
+        try:
+            return await asyncio.wait_for(fut, timeout=remaining)
+        except asyncio.TimeoutError as exc:
+            raise wire_codec.CudaIpcTimeoutError(
+                f"CUDA IPC import timed out waiting on dedicated executor ({self._cuda_ipc_timeout_s}s)"
+            ) from exc
+
     def begin_draining(self, message: str = "server draining") -> None:
         """Transition into DRAINING: reject new submissions and emit barrier SessionNotice."""
         if self._draining:
@@ -3835,6 +4024,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             message=message,
         )
         for sess in list(self._sessions.values()):
+            sess.cuda_ipc_cancel_event.set()
             sess.enqueue_notice(notice)
 
     async def cancel_inflight_for_shutdown(self, *, flush_timeout_s: float = 2.0) -> None:
@@ -3843,7 +4033,8 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         Runs while active sessions still have ``sess.closed == False`` so each cancelled request
         enqueues its ``FINISH_REASON_CANCELLED`` / ``CANCEL_REASON_SHUTDOWN`` terminal row and
         writers get a bounded flush window to push those frames into the transport. Also cancels
-        any deferred half-close blob timers and background rendezvous refresh task.
+        any deferred half-close blob timers, signals per-session CUDA IPC cancel events, cancels
+        pending admission tasks, and shuts down the dedicated CUDA IPC executor.
         """
         self._shutting_down = True
         self._cancel_deferred_blob_cleanup()
@@ -3853,6 +4044,15 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
 
         deadline = time.monotonic() + max(0.0, float(flush_timeout_s))
         active_sessions = [s for s in list(self._sessions.values()) if not s.closed]
+        admission_tasks: list[asyncio.Task[None]] = []
+        for sess in active_sessions:
+            sess.cuda_ipc_cancel_event.set()
+            if sess._admission_task is not None and not sess._admission_task.done():
+                sess._admission_task.cancel()
+                admission_tasks.append(sess._admission_task)
+        if admission_tasks:
+            await asyncio.gather(*admission_tasks, return_exceptions=True)
+
         tasks_to_wait: list[asyncio.Task[object]] = []
         for sess in active_sessions:
             for req_state in list(sess.inflight.values()):
@@ -3882,6 +4082,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             if remaining <= 0.0:
                 break
             await asyncio.sleep(min(0.01, remaining))
+        self._shutdown_cuda_ipc_executor()
 
     def _apply_mark_engine_dead_on_loop(self, reason: str) -> None:
         """Execute ENGINE_DEAD session fanout on the owning asyncio event loop."""
@@ -3890,6 +4091,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         except RuntimeError:
             current_task = None
         for sess in list(self._sessions.values()):
+            sess.cuda_ipc_cancel_event.set()
             rows: list[wire_codec.FrameRow] = []
             for req_state in list(sess.inflight.values()):
                 if req_state.terminal_emitted:
@@ -4476,6 +4678,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             if spec_stats is not None:
                 fi.spec.CopyFrom(spec_stats)
 
+            terminal_ns = self._clock_ns()
             if mapped.want_perf:
                 fi.timing.CopyFrom(
                     build_request_timing(
@@ -4485,11 +4688,17 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                         last_token_ns=last_token_ns,
                         first_iter=first_iter or last_iter,
                         last_iter=last_iter,
+                        terminal_ns=terminal_ns,
                     )
                 )
             cont_tb_rows: list[wire_codec.FrameRow] = []
             if mapped.want_time_breakdown:
-                tb = build_time_breakdown(result, output, host_accept_ns=req_state.host_accept_ns)
+                tb = build_time_breakdown(
+                    result,
+                    output,
+                    host_accept_ns=req_state.host_accept_ns,
+                    terminal_ns=terminal_ns,
+                )
                 if tb is not None:
                     if not mapped.want_perf and not fi.HasField("timing"):
                         # Populate timing.host_accept_ns anchor so clients can align relative
@@ -4501,6 +4710,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                             last_token_ns=last_token_ns,
                             first_iter=first_iter or last_iter,
                             last_iter=last_iter,
+                            terminal_ns=terminal_ns,
                         )
                         fi.timing.host_accept_ns = anchor_timing.host_accept_ns
                     tb_prefix_pieces, tb_final_piece = _split_time_breakdown_pieces(
@@ -4877,7 +5087,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 batch_prompt_info_sent = False
                 batch_terminal = False
                 batch_context_done_emitted = False
-                now_ns = time.monotonic_ns()
+                now_ns = self._clock_ns()
                 # Clear per-update rollback trackers at start of row assembly.
                 _commit_pending_update_allocs()
 
@@ -5811,11 +6021,20 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
 
         return await self._release_handoff_keys(keys)
 
-    async def _handle_submit_batch(self, sess: _SessionState, batch: ProtoMessage) -> None:
+    async def _handle_submit_batch(
+        self,
+        sess: _SessionState,
+        batch: ProtoMessage,
+        *,
+        assigned_batch_seq: int | None = None,
+    ) -> None:
         if batch.consumed_frame_seq:
             sess.advance_progress(int(batch.consumed_frame_seq))
-        sess.batch_seq += 1
-        batch_seq = sess.batch_seq
+        if assigned_batch_seq is not None:
+            batch_seq = assigned_batch_seq
+        else:
+            sess.batch_seq += 1
+            batch_seq = sess.batch_seq
 
         rejected: list[ProtoMessage] = []
         accepted_pairs: list[tuple[int, ProtoMessage, MappedRequest, int | None, list[int]]] = []
@@ -5823,6 +6042,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         batch_disagg_ids: set[int] = set()
         batch_lora_ids: set[int] = set()
         had_offloop_map = False
+        batch_cuda_ipc_deadline: float | None = None
         max_concurrent_loras = self._effective_max_concurrent_loras(sess.capabilities)
 
         mapper = RequestMapper(
@@ -5833,11 +6053,13 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             negotiated_deliveries=sess.preferred_deliveries,
             allowed_kv_offload_dir=self._allowed_kv_offload_dir,
             max_seq_len_counts_whole_sequence=self._max_seq_len_counts_whole_sequence,
+            cuda_ipc_device=self._cuda_device_index,
+            cuda_ipc_timeout_s=self._cuda_ipc_timeout_s,
         )
 
         # Phase 1: Validate every request in the batch before launching any engine task (O1).
         # Wrap staging/mapping/revalidation so cancellation or any unexpected BaseException during
-        # off-loop asyncio.to_thread(mapper.map, ...) releases all already-opened CUDA IPC handles
+        # off-loop CUDA IPC mapping releases all exported mRoPE SharedTensorContainer handles
         # (both previously staged entries and any in-flight worker result).
         transferred_to_inflight = False
         try:
@@ -5990,6 +6212,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     allowed_lora_dir=self._allowed_lora_dir,
                     max_seq_len_counts_whole_sequence=self._max_seq_len_counts_whole_sequence,
                     unservable_generation_defaults=self._unservable_generation_defaults,
+                    oov_mm_placeholder_token_ids=self._oov_mm_placeholder_token_ids,
                 )
                 if err is not None:
                     rejected.append(
@@ -6026,42 +6249,117 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
 
                 # Map the request BEFORE mutating LoraRegistry so any mapper failure (SamplingParams,
                 # TensorRef/blob/SHM decode, etc.) never leaks a LoRA slot or broadcasts LoraSetChanged.
-                # T20: offload map() via asyncio.to_thread when any TensorRef uses cuda_ipc so
-                # open_cuda_ipc_ref never blocks the asyncio event loop.
+                # Offload map() onto the dedicated bounded CUDA IPC pool when any TensorRef uses
+                # cuda_ipc so open_cuda_ipc_ref never blocks the asyncio event loop or default pool.
                 try:
                     if _request_has_cuda_ipc(req_for_map):
+                        if self._cuda_ipc_pending >= self._cuda_ipc_max_pending:
+                            rejected.append(
+                                _make_rejected_request(
+                                    idx,
+                                    handle,
+                                    pb.common_pb2.ERROR_CODE_OVERLOADED,
+                                    (
+                                        f"CUDA IPC import queue full "
+                                        f"({self._cuda_ipc_max_pending} pending)"
+                                    ),
+                                    retry_scope=_submit_retry_scope_for_phase(phase),
+                                )
+                            )
+                            continue
+                        if batch_cuda_ipc_deadline is None:
+                            batch_cuda_ipc_deadline = time.monotonic() + self._cuda_ipc_timeout_s
+                        elif time.monotonic() >= batch_cuda_ipc_deadline:
+                            raise wire_codec.CudaIpcTimeoutError(
+                                f"SubmitBatch CUDA IPC deadline exceeded ({self._cuda_ipc_timeout_s}s)"
+                            )
                         had_offloop_map = True
                         map_lock = threading.Lock()
-                        map_cancelled = False
+                        state: _OffloopMapState = {"cancelled": False, "result": None}
+                        cancel_ev = sess.cuda_ipc_cancel_event
+                        deadline_val = batch_cuda_ipc_deadline
 
                         def _map_guarded(
                             _req_m: ProtoMessage = req_for_map,
                             _sid_m: int = sess.session_id,
                             _lock: threading.Lock = map_lock,
+                            _state: _OffloopMapState = state,
+                            _deadline: float = deadline_val,
+                            _cancel_ev: threading.Event = cancel_ev,
                         ) -> MappedRequest:
-                            result = mapper.map(_req_m, session_id=_sid_m)
+                            result = mapper.map(
+                                _req_m,
+                                session_id=_sid_m,
+                                cuda_ipc_deadline=_deadline,
+                                cuda_ipc_cancel_event=_cancel_ev,
+                            )
                             with _lock:
-                                if map_cancelled:
-                                    _release_mapped_mrope_handles(result)
+                                if not _state["cancelled"]:
+                                    _state["result"] = result
+                                    return result
+                            _release_mapped_mrope_handles(result)
                             return result
 
+                        self._cuda_ipc_pending += 1
                         try:
-                            mapped = await asyncio.to_thread(_map_guarded)
+                            mapped = await self._run_cuda_ipc_in_pool(
+                                _map_guarded,
+                                deadline=deadline_val,
+                            )
                         except BaseException:
                             with map_lock:
-                                map_cancelled = True
+                                state["cancelled"] = True
+                                late, state["result"] = state["result"], None
+                            if late is not None:
+                                _release_mapped_mrope_handles(late)
                             raise
+                        finally:
+                            self._cuda_ipc_pending = max(0, self._cuda_ipc_pending - 1)
+                        with map_lock:
+                            state["result"] = None  # caller owns `mapped` now
                     else:
                         mapped = mapper.map(req_for_map, session_id=sess.session_id)
                 except Exception as exc:
-                    rejected.append(
-                        _make_rejected_request(
-                            idx,
-                            handle,
-                            pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-                            str(exc),
+                    if self._engine_dead:
+                        rejected.append(
+                            _make_rejected_request(
+                                idx,
+                                handle,
+                                pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
+                                self._engine_dead_reason or "engine dead",
+                                retry_scope=_submit_retry_scope_for_phase(phase),
+                                engine_fatal=True,
+                            )
                         )
-                    )
+                    elif self._draining:
+                        rejected.append(
+                            _make_rejected_request(
+                                idx,
+                                handle,
+                                pb.common_pb2.ERROR_CODE_DRAINING,
+                                "server is draining",
+                                retry_scope=_submit_retry_scope_for_phase(phase),
+                            )
+                        )
+                    elif isinstance(exc, wire_codec.CudaIpcTimeoutError):
+                        rejected.append(
+                            _make_rejected_request(
+                                idx,
+                                handle,
+                                pb.common_pb2.ERROR_CODE_OVERLOADED,
+                                str(exc),
+                                retry_scope=_submit_retry_scope_for_phase(phase),
+                            )
+                        )
+                    else:
+                        rejected.append(
+                            _make_rejected_request(
+                                idx,
+                                handle,
+                                pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                                str(exc),
+                            )
+                        )
                     continue
 
                 # Re-check global LoRA concurrency cap after an off-loop await (another concurrent
@@ -6173,68 +6471,108 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 input_blob_ids = _extract_input_blob_ids(req_for_map)
                 accepted_pairs.append((idx, req_for_map, mapped, req_lora_id, input_blob_ids))
 
-            # Revalidate staged entries after any off-loop CUDA IPC mapping yield so another session
-            # cannot claim a staged disagg_request_id or exceed the global LoRA concurrency cap.
+            # Revalidate staged entries after any off-loop CUDA IPC mapping yield so engine death,
+            # draining, or another session claiming a staged disagg_request_id or global LoRA slot
+            # cannot be bypassed across the off-loop await.
             if had_offloop_map and accepted_pairs:
-                revalidated_pairs: list[
-                    tuple[int, ProtoMessage, MappedRequest, int | None, list[int]]
-                ] = []
-                reval_disagg_ids: set[int] = set()
-                reval_lora_ids: set[int] = set()
-                for req_idx, req_for_map, mapped, req_lora_id, input_blob_ids in accepted_pairs:
-                    reval_phase = int(mapped.phase)
-                    reval_did: int | None = None
-                    if (
-                        reval_phase == pb.common_pb2.PHASE_CONTEXT_ONLY
-                        and mapped.disaggregated_params is not None
-                        and getattr(mapped.disaggregated_params, "disagg_request_id", None)
-                        is not None
-                    ):
-                        reval_did = int(mapped.disaggregated_params.disagg_request_id)
-                        if reval_did in self._active_disagg_ids or reval_did in reval_disagg_ids:
-                            _release_mapped_mrope_handles(mapped)
+                if self._engine_dead or self._draining:
+                    for (
+                        req_idx,
+                        _req_for_map,
+                        mapped,
+                        _req_lora_id,
+                        _input_blob_ids,
+                    ) in accepted_pairs:
+                        reval_phase = int(mapped.phase)
+                        _release_mapped_mrope_handles(mapped)
+                        if self._engine_dead:
                             rejected.append(
                                 _make_rejected_request(
                                     req_idx,
                                     mapped.handle,
-                                    pb.common_pb2.ERROR_CODE_ALREADY_EXISTS,
-                                    f"disagg.request_id={reval_did} is already active on this ctx instance",
-                                    retry_scope=pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID,
-                                    field="disagg.request_id",
+                                    pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
+                                    self._engine_dead_reason or "engine dead",
+                                    retry_scope=_submit_retry_scope_for_phase(reval_phase),
+                                    engine_fatal=True,
                                 )
                             )
-                            continue
-                    if req_lora_id is not None and max_concurrent_loras > 0:
+                        else:
+                            rejected.append(
+                                _make_rejected_request(
+                                    req_idx,
+                                    mapped.handle,
+                                    pb.common_pb2.ERROR_CODE_DRAINING,
+                                    "server is draining",
+                                    retry_scope=_submit_retry_scope_for_phase(reval_phase),
+                                )
+                            )
+                    accepted_pairs = []
+                    rejected.sort(key=lambda r: int(r.index))
+                else:
+                    revalidated_pairs: list[
+                        tuple[int, ProtoMessage, MappedRequest, int | None, list[int]]
+                    ] = []
+                    reval_disagg_ids: set[int] = set()
+                    reval_lora_ids: set[int] = set()
+                    for req_idx, req_for_map, mapped, req_lora_id, input_blob_ids in accepted_pairs:
+                        reval_phase = int(mapped.phase)
+                        reval_did: int | None = None
                         if (
-                            req_lora_id not in self._active_lora_refcounts
-                            and req_lora_id not in reval_lora_ids
+                            reval_phase == pb.common_pb2.PHASE_CONTEXT_ONLY
+                            and mapped.disaggregated_params is not None
+                            and getattr(mapped.disaggregated_params, "disagg_request_id", None)
+                            is not None
                         ):
-                            active_distinct = len(set(self._active_lora_refcounts) | reval_lora_ids)
-                            if active_distinct >= max_concurrent_loras:
+                            reval_did = int(mapped.disaggregated_params.disagg_request_id)
+                            if (
+                                reval_did in self._active_disagg_ids
+                                or reval_did in reval_disagg_ids
+                            ):
                                 _release_mapped_mrope_handles(mapped)
                                 rejected.append(
                                     _make_rejected_request(
                                         req_idx,
                                         mapped.handle,
-                                        pb.common_pb2.ERROR_CODE_OVERLOADED,
-                                        (
-                                            f"concurrent active LoRA adapter limit "
-                                            f"({max_concurrent_loras}) reached"
-                                        ),
-                                        retry_scope=_submit_retry_scope_for_phase(reval_phase),
-                                        field="lora",
+                                        pb.common_pb2.ERROR_CODE_ALREADY_EXISTS,
+                                        f"disagg.request_id={reval_did} is already active on this ctx instance",
+                                        retry_scope=pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID,
+                                        field="disagg.request_id",
                                     )
                                 )
                                 continue
-                    if reval_did is not None:
-                        reval_disagg_ids.add(reval_did)
-                    if req_lora_id is not None:
-                        reval_lora_ids.add(req_lora_id)
-                    revalidated_pairs.append(
-                        (req_idx, req_for_map, mapped, req_lora_id, input_blob_ids)
-                    )
-                accepted_pairs = revalidated_pairs
-                rejected.sort(key=lambda r: int(r.index))
+                        if req_lora_id is not None and max_concurrent_loras > 0:
+                            if (
+                                req_lora_id not in self._active_lora_refcounts
+                                and req_lora_id not in reval_lora_ids
+                            ):
+                                active_distinct = len(
+                                    set(self._active_lora_refcounts) | reval_lora_ids
+                                )
+                                if active_distinct >= max_concurrent_loras:
+                                    _release_mapped_mrope_handles(mapped)
+                                    rejected.append(
+                                        _make_rejected_request(
+                                            req_idx,
+                                            mapped.handle,
+                                            pb.common_pb2.ERROR_CODE_OVERLOADED,
+                                            (
+                                                f"concurrent active LoRA adapter limit "
+                                                f"({max_concurrent_loras}) reached"
+                                            ),
+                                            retry_scope=_submit_retry_scope_for_phase(reval_phase),
+                                            field="lora",
+                                        )
+                                    )
+                                    continue
+                        if reval_did is not None:
+                            reval_disagg_ids.add(reval_did)
+                        if req_lora_id is not None:
+                            reval_lora_ids.add(req_lora_id)
+                        revalidated_pairs.append(
+                            (req_idx, req_for_map, mapped, req_lora_id, input_blob_ids)
+                        )
+                    accepted_pairs = revalidated_pairs
+                    rejected.sort(key=lambda r: int(r.index))
 
             # Phase 2 (O1 invariant): Enqueue SubmitAck BEFORE LoraSetChanged and before launching tasks.
             ack = pb.common_pb2.SubmitAck(batch_seq=batch_seq, rejected=rejected)
@@ -6258,11 +6596,19 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             req_state = _InflightRequest(
                 handle=mapped.handle,
                 mapped=mapped,
-                host_accept_ns=time.monotonic_ns(),
+                host_accept_ns=self._clock_ns(),
                 engine_request_id=0,
                 lora_adapter_id=req_lora_id,
                 pinned_input_blob_ids=pinned_ids,
             )
+            pending_reason = sess._pending_cancel_handles.pop(mapped.handle, None)
+            if pending_reason is None and (
+                sess._pending_cancel_all_reason is not None
+                and batch_seq <= sess._pending_cancel_all_batch_seq
+            ):
+                pending_reason = sess._pending_cancel_all_reason
+            if pending_reason is not None:
+                req_state.cancelled_reason = pending_reason
             if req_lora_id is not None:
                 self._acquire_lora_ref(req_lora_id)
             if mapped.phase == pb.common_pb2.PHASE_AGGREGATED:
@@ -6319,9 +6665,136 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         if accepted_pairs:
             self.notify_counters_changed()
 
+    def _enqueue_submit_batch_for_session(
+        self,
+        sess: _SessionState,
+        batch: ProtoMessage,
+    ) -> tuple[grpc.StatusCode, str] | None:
+        """Queue ``batch`` for per-session ordered background admission (keeps _reader unblocked).
+
+        Returns a ``(StatusCode, detail)`` tuple if the session's total admission queue (including
+        compact pre-rejected overflow acks) exceeded ``_MAX_TOTAL_ADMISSION_QUEUE_ENTRIES_PER_SESSION``
+        and the stream should be aborted to bound memory; otherwise returns ``None``.
+        """
+        if batch.consumed_frame_seq:
+            sess.advance_progress(int(batch.consumed_frame_seq))
+        if len(sess._admission_queue) >= _MAX_TOTAL_ADMISSION_QUEUE_ENTRIES_PER_SESSION:
+            return (
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                (
+                    f"session SubmitBatch admission queue exceeded hard limit "
+                    f"({_MAX_TOTAL_ADMISSION_QUEUE_ENTRIES_PER_SESSION})"
+                ),
+            )
+        pending_real_batches = sum(1 for _seq, b, _ack in sess._admission_queue if b is not None)
+        if pending_real_batches >= _MAX_PENDING_ADMISSION_BATCHES_PER_SESSION:
+            # Session already has too many queued off-loop admission batches; build a compact
+            # OVERLOADED SubmitAck immediately (dropping the heavy SubmitBatch payload so memory
+            # stays bounded) and enqueue it behind prior batches to preserve monotonic batch_seq
+            # ack ordering on the wire.
+            sess.batch_seq += 1
+            batch_seq = sess.batch_seq
+            rejected: list[ProtoMessage] = []
+            for idx, req in enumerate(batch.requests):
+                handle = int(req.handle) if req.HasField("handle") else 0
+                phase = int(req.phase)
+                if handle == 0:
+                    rejected.append(
+                        _make_rejected_request(
+                            idx,
+                            handle,
+                            pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                            "request.handle must be > 0",
+                            field="handle",
+                        )
+                    )
+                    continue
+                if not sess.claim_handle(handle):
+                    rejected.append(
+                        _make_rejected_request(
+                            idx,
+                            handle,
+                            pb.common_pb2.ERROR_CODE_ALREADY_EXISTS,
+                            f"request handle {handle} already used in this session",
+                            field="handle",
+                        )
+                    )
+                    continue
+                rejected.append(
+                    _make_rejected_request(
+                        idx,
+                        handle,
+                        pb.common_pb2.ERROR_CODE_OVERLOADED,
+                        (
+                            f"session pending SubmitBatch admission queue full "
+                            f"({_MAX_PENDING_ADMISSION_BATCHES_PER_SESSION})"
+                        ),
+                        retry_scope=_submit_retry_scope_for_phase(phase),
+                    )
+                )
+            ack = pb.common_pb2.SubmitAck(batch_seq=batch_seq, rejected=rejected)
+            sess._admission_queue.append((batch_seq, None, ack))
+            if sess._admission_task is None or sess._admission_task.done():
+                sess._admission_task = asyncio.create_task(self._run_session_admission_worker(sess))
+            return None
+
+        sess.batch_seq += 1
+        assigned_batch_seq = sess.batch_seq
+        sess._admission_queue.append((assigned_batch_seq, batch, None))
+        if sess._admission_task is None or sess._admission_task.done():
+            sess._admission_task = asyncio.create_task(self._run_session_admission_worker(sess))
+        return None
+
+    async def _run_session_admission_worker(self, sess: _SessionState) -> None:
+        """Process queued SubmitBatches for one session in strict FIFO order."""
+        try:
+            while not sess.closed:
+                if not sess._admission_queue:
+                    sess._admission_active = False
+                    sess._pending_cancel_handles.clear()
+                    sess._pending_cancel_all_reason = None
+                    sess._pending_cancel_all_batch_seq = 0
+                    sess.outbox_event.set()
+                    return
+                assigned_batch_seq, batch, pre_rejected_ack = sess._admission_queue.popleft()
+                sess._admission_active = True
+                try:
+                    if pre_rejected_ack is not None:
+                        sess.enqueue_ack(pre_rejected_ack)
+                    elif batch is not None:
+                        await self._handle_submit_batch(
+                            sess,
+                            batch,
+                            assigned_batch_seq=assigned_batch_seq,
+                        )
+                finally:
+                    if not sess._admission_queue:
+                        sess._admission_active = False
+                        sess._pending_cancel_handles.clear()
+                        sess._pending_cancel_all_reason = None
+                        sess._pending_cancel_all_batch_seq = 0
+                        sess.outbox_event.set()
+        except asyncio.CancelledError:
+            sess._admission_active = False
+            sess._admission_queue.clear()
+            sess._pending_cancel_handles.clear()
+            sess._pending_cancel_all_reason = None
+            sess._pending_cancel_all_batch_seq = 0
+            raise
+        except Exception as exc:
+            sess._admission_active = False
+            sess._admission_queue.clear()
+            logger.exception(
+                "Session %d background SubmitBatch admission worker failed: %s",
+                sess.session_id,
+                exc,
+            )
+            sess.outbox_event.set()
+
     def _handle_cancel_batch(self, sess: _SessionState, cancel_batch: ProtoMessage) -> None:
         if cancel_batch.consumed_frame_seq:
             sess.advance_progress(int(cancel_batch.consumed_frame_seq))
+        has_pending_admission = sess._admission_active or bool(sess._admission_queue)
         if cancel_batch.all:
             reason = (
                 int(cancel_batch.all_reason)
@@ -6330,17 +6803,23 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             )
             for req_state in list(sess.inflight.values()):
                 self._cancel_request_state(req_state, reason)
+            if has_pending_admission:
+                sess._pending_cancel_all_reason = reason
+                sess._pending_cancel_all_batch_seq = sess.batch_seq
             return
 
         for item in cancel_batch.cancels:
-            req_state = sess.inflight.get(int(item.handle))
-            if req_state is None:
-                continue  # Idempotent no-op for unknown or already completed handles.
+            target_h = int(item.handle)
             reason = (
                 int(item.reason)
                 if item.reason != pb.common_pb2.CANCEL_REASON_UNSPECIFIED
                 else pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED
             )
+            req_state = sess.inflight.get(target_h)
+            if req_state is None:
+                if has_pending_admission:
+                    sess._pending_cancel_handles[target_h] = reason
+                continue  # Idempotent no-op for unknown or already completed handles.
             self._cancel_request_state(req_state, reason)
 
     async def Stream(
@@ -6485,7 +6964,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 session_id=session_id,
                 capabilities=filtered_caps,
                 limits=limits,
-                host_clock_ns=time.monotonic_ns(),
+                host_clock_ns=self._clock_ns(),
             )
             accepted_msg = pb.session_pb2.ServerMessage(accepted=accepted)
             if use_envelope:
@@ -6560,7 +7039,18 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                                     )
                                     sess.outbox_event.set()
                                     return
-                                await self._handle_submit_batch(sess, sb)
+                                if (
+                                    sess._admission_active
+                                    or sess._admission_queue
+                                    or any(_request_has_cuda_ipc(r) for r in sb.requests)
+                                ):
+                                    enqueue_err = self._enqueue_submit_batch_for_session(sess, sb)
+                                    if enqueue_err is not None:
+                                        reader_error.append(enqueue_err)
+                                        sess.outbox_event.set()
+                                        return
+                                else:
+                                    await self._handle_submit_batch(sess, sb)
                             elif kind == "cancel_batch":
                                 self._handle_cancel_batch(sess, msg.cancel_batch)
                             elif kind == "progress":
@@ -6627,8 +7117,14 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                             watchdog_teardown_started = True
                             sess.watchdog_closed = True
                             sess.closed = True
+                            sess.cuda_ipc_cancel_event.set()
                             sess.outbox_event.set()
                             self._promote_next_iter_stats_subscriber(session_id)
+                            if sess._admission_task is not None and not sess._admission_task.done():
+                                sess._admission_task.cancel()
+                                await asyncio.shield(
+                                    asyncio.gather(sess._admission_task, return_exceptions=True)
+                                )
                             tasks_to_cancel: list[asyncio.Task[object]] = []
                             reqs_snapshot = list(sess.inflight.values())
                             for req_state in reqs_snapshot:
@@ -6765,7 +7261,13 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                             return
                         continue
 
-                if client_eof.is_set() and not sess.inflight and not sess.outbox:
+                if (
+                    client_eof.is_set()
+                    and not sess.inflight
+                    and not sess.outbox
+                    and not sess._admission_active
+                    and not sess._admission_queue
+                ):
                     clean_half_close_exit = (
                         not client_disconnected.is_set()
                         and not context.cancelled()
@@ -6785,7 +7287,12 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     or context.cancelled()
                 ):
                     continue
-                if client_eof.is_set() and not sess.inflight:
+                if (
+                    client_eof.is_set()
+                    and not sess.inflight
+                    and not sess._admission_active
+                    and not sess._admission_queue
+                ):
                     clean_half_close_exit = (
                         not client_disconnected.is_set()
                         and not context.cancelled()
@@ -6809,6 +7316,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     raise
         finally:
             sess.closed = True
+            sess.cuda_ipc_cancel_event.set()
             self._sessions.pop(session_id, None)
             self._promote_next_iter_stats_subscriber(session_id)
 
@@ -6820,6 +7328,10 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             if reader_task is not None:
                 reader_task.cancel()
                 await asyncio.gather(reader_task, return_exceptions=True)
+
+            if sess._admission_task is not None and not sess._admission_task.done():
+                sess._admission_task.cancel()
+                await asyncio.gather(sess._admission_task, return_exceptions=True)
 
             # Cancel all remaining in-flight requests and await their cleanup before releasing
             # any disagg ID claims so another session cannot reclaim an ID mid-teardown.

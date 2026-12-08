@@ -25,7 +25,8 @@ import os
 import sys
 import threading
 import weakref
-from collections.abc import Callable, Mapping, Sequence, Sized
+from collections.abc import Callable, Iterable, Mapping, Sequence, Sized
+from collections.abc import Set as AbstractSet
 from pathlib import Path
 from typing import SupportsIndex, SupportsInt
 from urllib.parse import urlparse
@@ -955,6 +956,117 @@ def _is_engine_tracing_active(args: object, *, tracing_enabled: bool | None = No
     return bool(getattr(args, "otlp_traces_endpoint", None))
 
 
+_DEFAULT_HOST_BLOB_QUOTA_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
+
+
+def resolve_effective_session_blob_quota(
+    session_quota: int | None,
+    host_quota: int | None,
+) -> int:
+    """Resolve the single effective per-session blob quota enforced by BlobStore.
+
+    Both ``Capabilities.tensor.session_blob_quota_bytes`` and
+    ``SessionAccepted.limits.session_blob_quota_bytes`` advertise this value:
+      - ``min(effective_session, effective_host)`` when both are positive;
+      - the single positive quota when only one is positive;
+      - ``0`` (unlimited / no blob quota) only when both are ``0``.
+    """
+    eff_session = (
+        max(0, int(session_quota))
+        if session_quota is not None
+        else int(DEFAULT_SESSION_LIMITS["session_blob_quota_bytes"])
+    )
+    eff_host = max(0, int(host_quota)) if host_quota is not None else _DEFAULT_HOST_BLOB_QUOTA_BYTES
+    if eff_session > 0 and eff_host > 0:
+        return min(eff_session, eff_host)
+    if eff_session > 0:
+        return eff_session
+    if eff_host > 0:
+        return eff_host
+    return 0
+
+
+def _collect_strict_oov_ints(
+    raw: object,
+    vocab_size: int,
+    out: set[int],
+) -> None:
+    """Add strict int token IDs in ``[vocab_size, _INT32_MAX]`` from ``raw`` into ``out``."""
+    if raw is None or isinstance(raw, bool):
+        return
+    if isinstance(raw, int):
+        if vocab_size <= raw <= _INT32_MAX:
+            out.add(raw)
+        return
+    tolist_fn = getattr(raw, "tolist", None)
+    if callable(tolist_fn):
+        try:
+            converted = tolist_fn()
+        except Exception:
+            return
+        if converted is not raw:
+            _collect_strict_oov_ints(converted, vocab_size, out)
+        return
+    if isinstance(raw, (str, bytes, bytearray, Mapping)):
+        return
+    if isinstance(raw, Iterable):
+        try:
+            for item in raw:
+                _collect_strict_oov_ints(item, vocab_size, out)
+        except Exception:
+            return
+
+
+def collect_oov_mm_placeholder_token_ids(
+    llm: object,
+    vocab_size: int,
+) -> frozenset[int]:
+    """Collect model-declared OOV multimodal placeholder token IDs (>= ``vocab_size``).
+
+    Inspects the LLM input processor (``llm.input_processor``, ``llm._input_processor``,
+    ``llm._executor.input_processor``, ``llm._executor._input_processor``) for:
+      - ``get_mm_token_ids()`` (safely guarded against tensors, None, iterables, or errors),
+      - ``tllm_multimodal_token_id`` and ``_tllm_multimodal_token_id`` attributes.
+    Only strict integers in ``[vocab_size, _INT32_MAX]`` are returned.
+    """
+    v_size = int(vocab_size)
+    if v_size <= 0 or llm is None:
+        return frozenset()
+
+    executor = getattr(llm, "_executor", None)
+    processors: list[object] = []
+    seen_proc_ids: set[int] = set()
+    for owner in (llm, executor):
+        if owner is None:
+            continue
+        for attr in ("input_processor", "_input_processor"):
+            proc = getattr(owner, attr, None)
+            if proc is not None and id(proc) not in seen_proc_ids:
+                seen_proc_ids.add(id(proc))
+                processors.append(proc)
+
+    found: set[int] = set()
+    for proc in processors:
+        getter = getattr(proc, "get_mm_token_ids", None)
+        if callable(getter):
+            try:
+                raw_ids = getter()
+            except Exception as exc:
+                logger.debug("input_processor.get_mm_token_ids() probe failed: %s", exc)
+                raw_ids = None
+            _collect_strict_oov_ints(raw_ids, v_size, found)
+        for attr_name in ("tllm_multimodal_token_id", "_tllm_multimodal_token_id"):
+            try:
+                raw_attr = getattr(proc, attr_name, None)
+            except Exception as exc:
+                logger.debug("input_processor.%s probe failed: %s", attr_name, exc)
+                raw_attr = None
+            if isinstance(raw_attr, int) and not isinstance(raw_attr, bool):
+                if v_size <= raw_attr <= _INT32_MAX:
+                    found.add(raw_attr)
+    return frozenset(found)
+
+
 def _is_valid_token_id(tid: int, vocab_size: int) -> bool:
     return tid >= 0 and (vocab_size <= 0 or tid < vocab_size)
 
@@ -983,48 +1095,39 @@ def _extract_preprocessed_mm_placeholder_spans(
     return spans
 
 
-def _extract_handoff_mm_placeholder_spans(
-    handoff: ProtoMessage,
-    prompt_len: int,
-) -> list[tuple[int, int]]:
-    """Return sorted ``(start, end)`` placeholder token spans from ``handoff.multimodal``."""
-    if not handoff.HasField("multimodal"):
-        return []
-    mm_ho = handoff.multimodal
-    if len(mm_ho.positions) != len(mm_ho.lengths):
-        return []
-    spans: list[tuple[int, int]] = []
-    for pos_raw, len_raw in zip(mm_ho.positions, mm_ho.lengths):
-        pos = int(pos_raw)
-        length = int(len_raw)
-        if length > 0 and 0 <= pos and pos + length <= prompt_len:
-            spans.append((pos, pos + length))
-    spans.sort()
-    return spans
-
-
 def _validate_token_sequence_with_mm_spans(
     tokens: Sequence[int],
     vocab_size: int,
     *,
     mm_spans: Sequence[tuple[int, int]] = (),
     allow_oov_mm_tokens: bool = False,
+    allowed_oov_ids: AbstractSet[int] = frozenset(),
 ) -> int | None:
-    """Validate token IDs in ``tokens``, permitting OOV multimodal sentinels at declared positions.
+    """Validate token IDs in ``tokens``, permitting only model-declared OOV placeholder IDs.
 
     Returns the first offending token ID, or ``None`` if all tokens are valid.
-    When ``mm_spans`` is non-empty, only indices inside those spans may carry out-of-vocabulary
-    multimodal placeholder IDs (``vocab_size <= tid <= _INT32_MAX``). When ``allow_oov_mm_tokens``
-    is True without explicit spans (e.g. PREPROCESSED embeddings or GENERATION_ONLY handoffs where
-    expanded prompt tokens carry model-assigned OOV placeholder IDs), any non-negative int32
-    placeholder token ID is accepted.
+    When ``allowed_oov_ids`` is empty, every token ID >= ``vocab_size`` is rejected.
+    When ``allowed_oov_ids`` is non-empty:
+      - if ``mm_spans`` is non-empty, only indices inside those spans may carry IDs from
+        ``allowed_oov_ids`` (never arbitrary IDs up to ``_INT32_MAX``);
+      - if ``mm_spans`` is empty and ``allow_oov_mm_tokens`` is True, IDs from
+        ``allowed_oov_ids`` are permitted at any position.
     """
+    if not allowed_oov_ids:
+        for raw_tid in tokens:
+            tid = int(raw_tid)
+            if tid < 0 or tid > _INT32_MAX or not _is_valid_token_id(tid, vocab_size):
+                return tid
+        return None
+
     if not mm_spans:
         for raw_tid in tokens:
             tid = int(raw_tid)
             if tid < 0 or tid > _INT32_MAX:
                 return tid
-            if not allow_oov_mm_tokens and not _is_valid_token_id(tid, vocab_size):
+            if _is_valid_token_id(tid, vocab_size):
+                continue
+            if not (allow_oov_mm_tokens and tid in allowed_oov_ids):
                 return tid
         return None
 
@@ -1037,7 +1140,9 @@ def _validate_token_sequence_with_mm_spans(
         while span_idx < num_spans and mm_spans[span_idx][1] <= pos:
             span_idx += 1
         in_mm_span = span_idx < num_spans and mm_spans[span_idx][0] <= pos < mm_spans[span_idx][1]
-        if not in_mm_span and not _is_valid_token_id(tid, vocab_size):
+        if _is_valid_token_id(tid, vocab_size):
+            continue
+        if not (in_mm_span and tid in allowed_oov_ids):
             return tid
     return None
 
@@ -2186,24 +2291,21 @@ class CapabilitiesBuilder:
         host_quota = (
             getattr(self._blob_store, "host_quota_bytes", None)
             if self._blob_store is not None
-            else 2 * 1024 * 1024 * 1024
+            else _DEFAULT_HOST_BLOB_QUOTA_BYTES
         )
         blob_ttl_ms = (
             getattr(self._blob_store, "blob_ttl_ms", 300_000)
             if self._blob_store is not None
             else 300_000
         )
+        effective_session_quota = resolve_effective_session_blob_quota(session_quota, host_quota)
         cap_tensor = pb.capabilities_pb2.TensorCapabilities(
             deliveries=deliveries,
             max_inline_bytes=DEFAULT_SESSION_LIMITS["max_inline_tensor_bytes"],
             blob_ttl_ms=int(blob_ttl_ms),
-            session_blob_quota_bytes=int(
-                session_quota
-                if session_quota is not None
-                else DEFAULT_SESSION_LIMITS["session_blob_quota_bytes"]
-            ),
+            session_blob_quota_bytes=effective_session_quota,
             host_blob_quota_bytes=int(
-                host_quota if host_quota is not None else (2 * 1024 * 1024 * 1024)
+                host_quota if host_quota is not None else _DEFAULT_HOST_BLOB_QUOTA_BYTES
             ),
         )
 
@@ -2436,10 +2538,11 @@ def build_session_limits(
     if capabilities is not None and capabilities.HasField("tensor"):
         if capabilities.tensor.max_inline_bytes > 0:
             vals["max_inline_tensor_bytes"] = int(capabilities.tensor.max_inline_bytes)
-        if capabilities.tensor.session_blob_quota_bytes > 0:
-            vals["session_blob_quota_bytes"] = int(capabilities.tensor.session_blob_quota_bytes)
+        vals["session_blob_quota_bytes"] = int(capabilities.tensor.session_blob_quota_bytes)
     if overrides:
         for k, v in overrides.items():
+            if k == "session_blob_quota_bytes":
+                continue
             if k in vals:
                 vals[k] = int(v)
     if client_max_inline_bytes > 0:
@@ -3319,6 +3422,7 @@ def validate_request(
     allowed_lora_dir: str | None = None,
     max_seq_len_counts_whole_sequence: bool = False,
     unservable_generation_defaults: Sequence[UnservableGenerationDefault] | None = None,
+    oov_mm_placeholder_token_ids: AbstractSet[int] | None = None,
 ) -> ProtoMessage | None:
     """Validate a ``request_pb2.Request`` against CAP-01..CAP-21 and ``SessionLimits``.
 
@@ -3368,21 +3472,33 @@ def validate_request(
             field="prompt_tokens",
         )
     vocab_size = int(capabilities.model.vocab_size) if capabilities.HasField("model") else 0
+    allowed_oov_ids: frozenset[int] = (
+        frozenset(
+            tid
+            for tid in oov_mm_placeholder_token_ids
+            if isinstance(tid, int)
+            and not isinstance(tid, bool)
+            and vocab_size <= tid <= _INT32_MAX
+        )
+        if (oov_mm_placeholder_token_ids and vocab_size > 0)
+        else frozenset()
+    )
     has_preprocessed_mm = (
         req.HasField("mm") and req.mm.mode == pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED
     )
     prompt_mm_spans: list[tuple[int, int]] = []
     if has_preprocessed_mm:
         prompt_mm_spans = _extract_preprocessed_mm_placeholder_spans(req, len(req.prompt_tokens))
-    # In MULTIMODAL_MODE_PREPROCESSED, TRT-LLM VLM processors place OOV placeholder token IDs
-    # (>= vocab_size) inside prompt_tokens at multimodal embedding positions (or throughout when
-    # embeddings/model_inputs are supplied without explicit mm.items offsets). For
-    # PHASE_GENERATION_ONLY with a multimodal handoff, the caller may also echo the expanded
-    # prompt tokens directly in req.prompt_tokens with OOV placeholders at handoff.multimodal spans.
+    # Only model-declared OOV multimodal placeholder token IDs (>= vocab_size) in
+    # ``allowed_oov_ids`` may appear:
+    #   - on PREPROCESSED prompts: inside declared ``mm.items`` spans, or anywhere when no spans
+    #     are declared and ``mm.embeddings`` / ``mm.model_inputs`` are supplied;
+    #   - on GENERATION_ONLY handoffs: anywhere in ``req.prompt_tokens`` /
+    #     ``handoff.expanded_prompt_tokens`` (generation legs do not embed prompts and handoff
+    #     spans do not describe sparse placeholder layouts).
+    # When ``allowed_oov_ids`` is empty, every token ID >= vocab_size is rejected.
     allow_oov_prompt_mm = (
-        has_preprocessed_mm
-        and not prompt_mm_spans
-        and bool(req.mm.embeddings or req.mm.model_inputs)
+        has_preprocessed_mm and not req.mm.items and bool(req.mm.embeddings or req.mm.model_inputs)
     )
     if (
         not has_preprocessed_mm
@@ -3395,11 +3511,7 @@ def validate_request(
             _ho_preview = pb.disagg_pb2.KvHandoff()
             _ho_preview.ParseFromString(req.disagg.handoff.handoff_bytes)
             if _ho_preview.HasField("multimodal"):
-                prompt_mm_spans = _extract_handoff_mm_placeholder_spans(
-                    _ho_preview, len(req.prompt_tokens)
-                )
-                if not prompt_mm_spans:
-                    allow_oov_prompt_mm = True
+                allow_oov_prompt_mm = True
         except ProtoDecodeError:
             pass
     bad_prompt_tid = _validate_token_sequence_with_mm_spans(
@@ -3407,6 +3519,7 @@ def validate_request(
         vocab_size,
         mm_spans=prompt_mm_spans,
         allow_oov_mm_tokens=allow_oov_prompt_mm,
+        allowed_oov_ids=allowed_oov_ids,
     )
     if bad_prompt_tid is not None:
         return _err(
@@ -4887,15 +5000,31 @@ def validate_request(
             has_expanded = handoff.HasField("expanded_prompt_tokens") and bool(
                 handoff.expanded_prompt_tokens.tokens
             )
+            ho_prompt_len = (
+                len(handoff.expanded_prompt_tokens.tokens)
+                if has_expanded
+                else len(req.prompt_tokens)
+            )
+            if handoff.HasField("multimodal"):
+                mm_ho = handoff.multimodal
+                for idx_s, (pos_raw, len_raw) in enumerate(zip(mm_ho.positions, mm_ho.lengths)):
+                    pos_i = int(pos_raw)
+                    len_i = int(len_raw)
+                    if pos_i < 0 or pos_i + len_i > ho_prompt_len:
+                        return _err(
+                            EC.ERROR_CODE_HANDOFF_INVALID,
+                            f"handoff.multimodal span[{idx_s}] [{pos_i}, {pos_i + len_i}) "
+                            f"exceeds prompt length {ho_prompt_len}",
+                            field="disagg.handoff",
+                        )
             if has_expanded:
                 exp_tokens = handoff.expanded_prompt_tokens.tokens
-                ho_mm_spans = _extract_handoff_mm_placeholder_spans(handoff, len(exp_tokens))
-                allow_oov_ho_mm = handoff.HasField("multimodal") and not ho_mm_spans
                 bad_ho_tid = _validate_token_sequence_with_mm_spans(
                     exp_tokens,
                     vocab_size,
-                    mm_spans=ho_mm_spans,
-                    allow_oov_mm_tokens=allow_oov_ho_mm,
+                    mm_spans=(),
+                    allow_oov_mm_tokens=handoff.HasField("multimodal"),
+                    allowed_oov_ids=allowed_oov_ids,
                 )
                 if bad_ho_tid is not None:
                     return _err(
@@ -4903,11 +5032,6 @@ def validate_request(
                         f"handoff.expanded_prompt_tokens id {bad_ho_tid} out of vocabulary range [0, {vocab_size})",
                         field="disagg.handoff",
                     )
-            ho_prompt_len = (
-                len(handoff.expanded_prompt_tokens.tokens)
-                if has_expanded
-                else len(req.prompt_tokens)
-            )
             eff_ho_prompt_len = ho_prompt_len // cp_size_for_max_seq_len
             # Decode-only workers receive KV cache from the context worker and do not run
             # prefill, so only max_seq_len (not non-chunked max_num_tokens) constrains the
@@ -4938,6 +5062,44 @@ def validate_request(
                             field="stop.max_tokens",
                         )
 
+    # 16. OOV multimodal placeholder safety gate: PyExecutor indexes logits / token-ban
+    # tables with every prompt token ID, so models that use OOV multimodal placeholder IDs
+    # (>= vocab_size) cannot safely run prompt_logprobs or no_repeat_ngram_size > 0 on
+    # MEDIA, PREPROCESSED, or GENERATION_ONLY requests (in MEDIA mode the input processor
+    # writes OOV placeholders after admission).
+    if allowed_oov_ids and (
+        mm_mode
+        in (
+            pb.request_pb2.MULTIMODAL_MODE_MEDIA,
+            pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+        )
+        or phase == EC.PHASE_GENERATION_ONLY
+    ):
+        if req.HasField("output") and req.output.HasField("prompt_logprobs"):
+            return _err(
+                EC.ERROR_CODE_UNSUPPORTED,
+                "output.prompt_logprobs is not supported on multimodal/generation-only requests "
+                "for models using out-of-vocabulary multimodal placeholder token IDs",
+                field="output.prompt_logprobs",
+            )
+        req_sampling_oov = req.sampling if req.HasField("sampling") else None
+        if req_sampling_oov is not None and req_sampling_oov.HasField("no_repeat_ngram_size"):
+            eff_no_repeat = int(req_sampling_oov.no_repeat_ngram_size)
+        elif capabilities.HasField(
+            "sampling"
+        ) and capabilities.sampling.no_repeat_ngram_size.HasField("default_value"):
+            eff_no_repeat = int(capabilities.sampling.no_repeat_ngram_size.default_value)
+        else:
+            eff_no_repeat = 0
+        if eff_no_repeat > 0:
+            return _err(
+                EC.ERROR_CODE_UNSUPPORTED,
+                f"sampling.no_repeat_ngram_size={eff_no_repeat} is not supported on "
+                "multimodal/generation-only requests for models using out-of-vocabulary "
+                "multimodal placeholder token IDs; pass sampling.no_repeat_ngram_size=0 to override",
+                field="sampling.no_repeat_ngram_size",
+            )
+
     return None
 
 
@@ -4947,8 +5109,10 @@ __all__ = [
     "UnservableGenerationDefault",
     "build_capabilities",
     "build_session_limits",
+    "collect_oov_mm_placeholder_token_ids",
     "compute_tokenizer_fingerprint_pb",
     "filter_capabilities_for_minor",
     "get_unservable_generation_defaults",
+    "resolve_effective_session_blob_quota",
     "validate_request",
 ]

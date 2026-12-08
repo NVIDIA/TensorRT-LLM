@@ -8,6 +8,8 @@ import asyncio
 import contextlib
 import importlib.util
 import json
+import logging
+import os
 import sys
 import threading
 import time
@@ -785,8 +787,12 @@ def test_admin_default_disabled_and_start_profile_output_dir_allowlist(
     run_async(_run())
 
 
-def test_enable_shm_defaults_by_loopback_and_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
-    """enable_shm defaults True on loopback, False on non-loopback, with env and explicit override."""
+def test_enable_shm_defaults_by_loopback_and_env_override(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """enable_shm defaults True only on private 0700 unix: binds; False on TCP/loopback/abstract."""
     from tensorrt_llm.executor.grpc.server import _is_loopback_host
 
     for host, expected in (
@@ -803,34 +809,71 @@ def test_enable_shm_defaults_by_loopback_and_env_override(monkeypatch: pytest.Mo
     ):
         assert _is_loopback_host(host) is expected
 
+    private_dir = tmp_path / "priv_shm"
+    private_dir.mkdir(mode=0o700)
+    os.chmod(private_dir, 0o700)
+    private_unix_host = f"unix://{private_dir / 'engine.sock'}"
+    abstract_host = f"unix-abstract:trtllm_shm_default_test_{os.getpid()}"
+
     async def _run() -> None:
         llm = FakeLLM()
         monkeypatch.delenv("TLLM_ENGINE_GRPC_ENABLE_SHM", raising=False)
 
-        cases: list[tuple[str, str, str | None, bool | None, bool]] = [
-            ("127.0.0.1", "m-shm-loop", None, None, True),
-            ("0.0.0.0", "m-shm-any", None, None, False),
-            # Env override enables SHM on non-loopback when enable_shm=None.
-            ("0.0.0.0", "m-shm-env", "true", None, True),
+        cases: list[tuple[str, str, str | None, bool | None, bool, bool]] = [
+            # Loopback TCP defaults enable_shm=False (reachable by any local account).
+            ("127.0.0.1", "m-shm-loop", None, None, False, False),
+            ("0.0.0.0", "m-shm-any", None, None, False, False),
+            # Private 0700 unix: bind defaults enable_shm=True without warning.
+            (private_unix_host, "m-shm-unix-priv", None, None, True, False),
+            # unix-abstract: has no filesystem permissions -> defaults False.
+            (abstract_host, "m-shm-abstract", None, None, False, False),
+            # Explicit enable_shm=True on loopback TCP enables SHM and logs startup warning.
+            ("127.0.0.1", "m-shm-loop-explicit", None, True, True, True),
+            # Env override enables SHM on non-private bind with startup warning.
+            ("0.0.0.0", "m-shm-env", "true", None, True, True),
             # Explicit enable_shm=False overrides env=true.
-            ("127.0.0.1", "m-shm-exp", "true", False, False),
+            ("127.0.0.1", "m-shm-exp", "true", False, False, False),
         ]
-        for host, model_name, env_val, explicit_shm, expected_shm in cases:
+        for host, model_name, env_val, explicit_shm, expected_shm, expect_warn in cases:
+            caplog.clear()
             if env_val is None:
                 monkeypatch.delenv("TLLM_ENGINE_GRPC_ENABLE_SHM", raising=False)
             else:
                 monkeypatch.setenv("TLLM_ENGINE_GRPC_ENABLE_SHM", env_val)
-            if explicit_shm is not None:
-                server = EngineGrpcServer(
-                    host, 0, llm, model_name, enable_shm=explicit_shm, health_check_interval_s=0
-                )
-            else:
-                server = EngineGrpcServer(host, 0, llm, model_name, health_check_interval_s=0)
+            with caplog.at_level(logging.WARNING, logger="tensorrt_llm.executor.grpc.server"):
+                if explicit_shm is not None:
+                    server = EngineGrpcServer(
+                        host,
+                        0,
+                        llm,
+                        model_name,
+                        enable_shm=explicit_shm,
+                        server_impl="python",
+                        health_check_interval_s=0,
+                    )
+                else:
+                    server = EngineGrpcServer(
+                        host,
+                        0,
+                        llm,
+                        model_name,
+                        server_impl="python",
+                        health_check_interval_s=0,
+                    )
             try:
                 assert server.blob_store.enable_shm is expected_shm
                 assert (
                     pb.common_pb2.TENSOR_DELIVERY_SHM in server.capabilities.tensor.deliveries
                 ) is expected_shm
+                shm_warns = [
+                    rec.message
+                    for rec in caplog.records
+                    if "SHM tensor delivery enabled on non-private bind" in rec.message
+                ]
+                if expect_warn:
+                    assert len(shm_warns) == 1, f"expected SHM warning for {model_name}"
+                else:
+                    assert shm_warns == [], f"unexpected SHM warning for {model_name}: {shm_warns}"
             finally:
                 await server.stop()
 
@@ -3704,16 +3747,20 @@ def test_control_live_active_handoffs_sleep_readiness_and_oversized_kv_event() -
             ctl = grpc_stubs.ControlServiceStub(ch)
             hlth = health_pb2_grpc.HealthStub(ch)
 
-            # 1) Health & GetLoad reflect live active_handoffs.
+            # 1) Health reports active_handoffs == 0 while SERVING (per control.proto:96-98)
+            #    and live count while draining; GetLoad always reports live active_handoffs.
             h1 = await ctl.Health(pb.control_pb2.HealthRequest(probe=False))
             assert h1.state == pb.control_pb2.HEALTH_STATE_SERVING
-            assert h1.active_handoffs == 4
+            assert h1.active_handoffs == 0
             l1 = await ctl.GetLoad(pb.control_pb2.GetLoadRequest())
             assert l1.disagg.active_handoffs == 4
 
             live_handoffs["count"] = 2
             h2 = await ctl.Health(pb.control_pb2.HealthRequest(probe=False))
-            assert h2.active_handoffs == 2
+            assert h2.state == pb.control_pb2.HEALTH_STATE_SERVING
+            assert h2.active_handoffs == 0
+            l2 = await ctl.GetLoad(pb.control_pb2.GetLoadRequest())
+            assert l2.disagg.active_handoffs == 2
 
             # 2) Admin.sleep marks readiness NOT_SERVING (liveness stays SERVING) and
             #    _probe_and_update_health() does not overwrite parked state back to SERVING.
@@ -3755,6 +3802,41 @@ def test_control_live_active_handoffs_sleep_readiness_and_oversized_kv_event() -
             batch = await ctl.GetKvEvents(pb.control_pb2.GetKvEventsRequest(max_count=10))
             assert batch.truncated is True
             assert [int(ev.event_id) for ev in batch.events] == [11]
+
+            # 4) Once draining, Health reports live active_handoffs (and native snapshot mirrors it).
+            recorded_native: list[tuple[int, int]] = []
+
+            class _FakeNativeTransport:
+                def set_health_state(
+                    self,
+                    state: int,
+                    *,
+                    message: str = "",
+                    transfer_backend: str = "",
+                    active_handoffs: int = 0,
+                    executor_ok: bool | None = None,
+                ) -> None:
+                    del message, transfer_backend, executor_ok
+                    recorded_native.append((int(state), int(active_handoffs)))
+
+                def sync_disagg_counters_to_load_snapshot(self) -> None:
+                    return None
+
+            setattr(srv, "_native_transport", _FakeNativeTransport())
+            try:
+                srv._sync_native_health_state(pb.control_pb2.HEALTH_STATE_SERVING)
+                assert recorded_native[-1] == (pb.control_pb2.HEALTH_STATE_SERVING, 0)
+
+                srv.session_servicer.begin_draining("draining for test")
+                live_handoffs["count"] = 3
+                h_drain = await ctl.Health(pb.control_pb2.HealthRequest(probe=False))
+                assert h_drain.state == pb.control_pb2.HEALTH_STATE_NOT_SERVING
+                assert h_drain.active_handoffs == 3
+
+                srv._sync_native_health_state(pb.control_pb2.HEALTH_STATE_NOT_SERVING)
+                assert recorded_native[-1] == (pb.control_pb2.HEALTH_STATE_NOT_SERVING, 3)
+            finally:
+                setattr(srv, "_native_transport", None)
 
     run_async(_run())
 
@@ -3892,5 +3974,71 @@ def test_admin_sleep_second_tag_failure_rolls_back_parked_tags_snapshot(
             assert srv.control_servicer.is_runtime_parked is False
             assert srv.control_servicer._runtime_parked_tags == set()
             assert srv.health_servicer.state == pb.control_pb2.HEALTH_STATE_SERVING
+
+    run_async(_run())
+
+
+def test_server_blob_quota_consistency_and_rejects_limits_override() -> None:
+    """EngineGrpcServer advertises identical effective blob quota in Capabilities & SessionLimits."""
+    default_host = 2 * 1024 * 1024 * 1024
+
+    async def _run() -> None:
+        llm = FakeLLM()
+
+        # 1) limits_overrides["session_blob_quota_bytes"] raises ValueError pointing to direct kwarg.
+        with pytest.raises(ValueError, match="session_blob_quota_bytes="):
+            EngineGrpcServer(
+                "127.0.0.1",
+                0,
+                llm,
+                "m-bad-override",
+                limits_overrides={"session_blob_quota_bytes": 12345},
+                server_impl="python",
+                health_check_interval_s=0,
+            )
+
+        # 2) session=0 with default host quota (2 GiB) -> both Capabilities and SessionLimits == 2 GiB.
+        cases: list[tuple[int, int, int]] = [
+            (0, default_host, default_host),
+            (0, 0, 0),
+            (64 * 1024 * 1024, 16 * 1024 * 1024, 16 * 1024 * 1024),
+        ]
+        for idx, (sess_q, host_q, expected_eff) in enumerate(cases):
+            async with running_server_channel(
+                llm,
+                f"m-quota-{idx}",
+                session_blob_quota_bytes=sess_q,
+                host_blob_quota_bytes=host_q,
+                server_impl="python",
+                health_check_interval_s=0,
+            ) as (srv, ch):
+                assert srv.capabilities.tensor.session_blob_quota_bytes == expected_eff
+                assert srv.capabilities.tensor.host_blob_quota_bytes == host_q
+
+                sess_stub = grpc_stubs.SessionServiceStub(ch)
+                call = sess_stub.Stream(timeout=10.0)
+                try:
+                    await call.write(
+                        pb.session_pb2.ClientMessage(
+                            open=pb.session_pb2.SessionOpen(
+                                version=pb.common_pb2.ProtocolVersion(
+                                    major=pb.PROTOCOL_MAJOR,
+                                    minor=pb.PROTOCOL_MINOR,
+                                ),
+                                frontend_label=f"quota-check-{idx}",
+                                want=pb.session_pb2.SessionPreferences(),
+                            )
+                        )
+                    )
+                    first_msg = await asyncio.wait_for(call.read(), timeout=5.0)
+                    assert first_msg.WhichOneof("payload") == "accepted"
+                    assert (
+                        first_msg.accepted.capabilities.tensor.session_blob_quota_bytes
+                        == expected_eff
+                    )
+                    assert first_msg.accepted.limits.session_blob_quota_bytes == expected_eff
+                finally:
+                    await call.done_writing()
+                    call.cancel()
 
     run_async(_run())

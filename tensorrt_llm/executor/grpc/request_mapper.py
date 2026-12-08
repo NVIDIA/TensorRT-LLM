@@ -14,6 +14,8 @@ import json
 import logging
 import re
 import secrets
+import threading
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Literal, Protocol, TypedDict
 
@@ -255,8 +257,73 @@ def _release_shared_handle_if_needed(handle: object) -> None:
         logger.debug("Failed to release temporary SharedTensorContainer handle", exc_info=True)
 
 
-def _open_cuda_ipc_ref(ref: ProtoMessage, *, max_bytes: int | None) -> object:
-    return wire_codec.open_cuda_ipc_ref(ref, max_bytes=max_bytes)
+def _open_cuda_ipc_ref(
+    ref: ProtoMessage,
+    *,
+    max_bytes: int | None,
+    target_device: int | None = None,
+    timeout_s: float | None = None,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> object:
+    if timeout_s is None:
+        return wire_codec.open_cuda_ipc_ref(
+            ref,
+            max_bytes=max_bytes,
+            target_device=target_device,
+            deadline=deadline,
+            cancel_event=cancel_event,
+        )
+    return wire_codec.open_cuda_ipc_ref(
+        ref,
+        max_bytes=max_bytes,
+        target_device=target_device,
+        timeout_s=timeout_s,
+        deadline=deadline,
+        cancel_event=cancel_event,
+    )
+
+
+def _call_open_cuda_ipc_ref(
+    ref: ProtoMessage,
+    *,
+    max_bytes: int | None,
+    target_device: int | None = None,
+    timeout_s: float | None = None,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> object:
+    """Invoke ``_open_cuda_ipc_ref`` with fast-fail cancel/deadline checks.
+
+    Passes extended CUDA IPC kwargs directly when ``_open_cuda_ipc_ref`` is the default
+    implementation or when any extended kwarg is non-None; preserves ``max_bytes``-only
+    calls for legacy test monkeypatches when all extended kwargs are None.
+    """
+    if cancel_event is not None and cancel_event.is_set():
+        raise wire_codec.CudaIpcCancelledError("CUDA IPC wait cancelled")
+    if deadline is not None and time.monotonic() >= deadline:
+        raise wire_codec.CudaIpcTimeoutError(
+            "Timed out waiting for peer CUDA IPC event to complete"
+        )
+    if (
+        _open_cuda_ipc_ref is _DEFAULT_OPEN_CUDA_IPC_REF
+        or target_device is not None
+        or timeout_s is not None
+        or deadline is not None
+        or cancel_event is not None
+    ):
+        return _open_cuda_ipc_ref(
+            ref,
+            max_bytes=max_bytes,
+            target_device=target_device,
+            timeout_s=timeout_s,
+            deadline=deadline,
+            cancel_event=cancel_event,
+        )
+    return _open_cuda_ipc_ref(ref, max_bytes=max_bytes)
+
+
+_DEFAULT_OPEN_CUDA_IPC_REF = _open_cuda_ipc_ref
 
 
 @dataclasses.dataclass
@@ -804,6 +871,10 @@ def _decode_tensor_payload(
     session_id: int,
     allow_shm: bool | None = None,
     allow_cuda_ipc: bool | None = None,
+    cuda_ipc_device: int | None = None,
+    cuda_ipc_timeout_s: float | None = None,
+    cuda_ipc_deadline: float | None = None,
+    cuda_ipc_cancel_event: threading.Event | None = None,
 ) -> object:
     """Resolve TensorRef into torch.Tensor / numpy.ndarray / raw dict."""
     loc = ref.WhichOneof("location")
@@ -824,10 +895,24 @@ def _decode_tensor_payload(
             else:
                 sess_q = int(getattr(blob_store, "session_quota_bytes", 0) or 0)
                 host_q = int(getattr(blob_store, "host_quota_bytes", 0) or 0)
-                max_ipc = sess_q if sess_q > 0 else (host_q if host_q > 0 else None)
+                if sess_q > 0 and host_q > 0:
+                    max_ipc = min(sess_q, host_q)
+                elif sess_q > 0:
+                    max_ipc = sess_q
+                elif host_q > 0:
+                    max_ipc = host_q
+                else:
+                    max_ipc = None
         else:
             max_ipc = DEFAULT_SESSION_BLOB_QUOTA_BYTES
-        return _open_cuda_ipc_ref(ref, max_bytes=max_ipc)
+        return _call_open_cuda_ipc_ref(
+            ref,
+            max_bytes=max_ipc,
+            target_device=cuda_ipc_device,
+            timeout_s=cuda_ipc_timeout_s,
+            deadline=cuda_ipc_deadline,
+            cancel_event=cuda_ipc_cancel_event,
+        )
 
     if loc == "shm":
         eff_shm = (
@@ -881,6 +966,10 @@ def _map_multimodal(
     session_id: int,
     allow_shm: bool | None = None,
     allow_cuda_ipc: bool | None = None,
+    cuda_ipc_device: int | None = None,
+    cuda_ipc_timeout_s: float | None = None,
+    cuda_ipc_deadline: float | None = None,
+    cuda_ipc_cancel_event: threading.Event | None = None,
 ) -> MappedMultimodalInput | None:
     if mm_pb.mode == pb.request_pb2.MULTIMODAL_MODE_NONE:
         return None
@@ -942,6 +1031,10 @@ def _map_multimodal(
                 session_id=session_id,
                 allow_shm=allow_shm,
                 allow_cuda_ipc=allow_cuda_ipc,
+                cuda_ipc_device=cuda_ipc_device,
+                cuda_ipc_timeout_s=cuda_ipc_timeout_s,
+                cuda_ipc_deadline=cuda_ipc_deadline,
+                cuda_ipc_cancel_event=cuda_ipc_cancel_event,
             )
 
         for mi in mm_pb.model_inputs:
@@ -1227,6 +1320,8 @@ class RequestMapper:
         negotiated_deliveries: Sequence[int] | None = None,
         allowed_kv_offload_dir: str | None = None,
         max_seq_len_counts_whole_sequence: bool = False,
+        cuda_ipc_device: int | None = None,
+        cuda_ipc_timeout_s: float | None = None,
     ) -> None:
         self._capabilities = capabilities
         self._blob_store = blob_store
@@ -1237,8 +1332,21 @@ class RequestMapper:
         )
         self._allowed_kv_offload_dir = _normalize_optional_dir(allowed_kv_offload_dir)
         self._max_seq_len_counts_whole_sequence = bool(max_seq_len_counts_whole_sequence)
+        self._cuda_ipc_device: int | None = (
+            int(cuda_ipc_device) if cuda_ipc_device is not None else None
+        )
+        self._cuda_ipc_timeout_s: float | None = (
+            float(cuda_ipc_timeout_s) if cuda_ipc_timeout_s is not None else None
+        )
 
-    def map(self, req: ProtoMessage, *, session_id: int = 0) -> MappedRequest:
+    def map(
+        self,
+        req: ProtoMessage,
+        *,
+        session_id: int = 0,
+        cuda_ipc_deadline: float | None = None,
+        cuda_ipc_cancel_event: threading.Event | None = None,
+    ) -> MappedRequest:
         caps = self._capabilities
         vocab_size = int(caps.model.vocab_size) if caps.HasField("model") else 0
         max_seq_len = int(caps.model.max_seq_len) if caps.HasField("model") else 4096
@@ -1305,6 +1413,8 @@ class RequestMapper:
                 requested_max_tokens=req_max_tokens,
                 max_seq_len=max_seq_len,
                 cp_size_for_max_seq_len=cp_size_for_max_seq_len,
+                cuda_ipc_deadline=cuda_ipc_deadline,
+                cuda_ipc_cancel_event=cuda_ipc_cancel_event,
             )
         except BaseException:
             if disagg_params is not None:
@@ -1334,6 +1444,8 @@ class RequestMapper:
         requested_max_tokens: int | None,
         max_seq_len: int,
         cp_size_for_max_seq_len: int,
+        cuda_ipc_deadline: float | None = None,
+        cuda_ipc_cancel_event: threading.Event | None = None,
     ) -> MappedRequest:
         stop = req.stop
         end_id = int(stop.end_id)
@@ -1593,6 +1705,10 @@ class RequestMapper:
                 session_id=session_id,
                 allow_shm=allow_shm,
                 allow_cuda_ipc=allow_cuda_ipc,
+                cuda_ipc_device=self._cuda_ipc_device,
+                cuda_ipc_timeout_s=self._cuda_ipc_timeout_s,
+                cuda_ipc_deadline=cuda_ipc_deadline,
+                cuda_ipc_cancel_event=cuda_ipc_cancel_event,
             )
             if req.HasField("mm")
             else None
@@ -1669,6 +1785,10 @@ def map_request(
     negotiated_deliveries: Sequence[int] | None = None,
     allowed_kv_offload_dir: str | None = None,
     max_seq_len_counts_whole_sequence: bool = False,
+    cuda_ipc_device: int | None = None,
+    cuda_ipc_timeout_s: float | None = None,
+    cuda_ipc_deadline: float | None = None,
+    cuda_ipc_cancel_event: threading.Event | None = None,
 ) -> MappedRequest:
     """Functional shortcut for :class:`RequestMapper`."""
     return RequestMapper(
@@ -1679,7 +1799,14 @@ def map_request(
         negotiated_deliveries=negotiated_deliveries,
         allowed_kv_offload_dir=allowed_kv_offload_dir,
         max_seq_len_counts_whole_sequence=max_seq_len_counts_whole_sequence,
-    ).map(req, session_id=session_id)
+        cuda_ipc_device=cuda_ipc_device,
+        cuda_ipc_timeout_s=cuda_ipc_timeout_s,
+    ).map(
+        req,
+        session_id=session_id,
+        cuda_ipc_deadline=cuda_ipc_deadline,
+        cuda_ipc_cancel_event=cuda_ipc_cancel_event,
+    )
 
 
 __all__ = [

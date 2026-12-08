@@ -30,7 +30,11 @@ from .blob_store import (
     BlobServiceServicer,
     BlobStore,
 )
-from .capabilities import CapabilitiesBuilder, _normalize_optional_dir
+from .capabilities import (
+    CapabilitiesBuilder,
+    _normalize_optional_dir,
+    collect_oov_mm_placeholder_token_ids,
+)
 from .control_servicer import ControlServiceServicer, LoraRegistry
 from .health import EngineHealthServicer
 from .native_server import NativeEngineTransport, is_native_available
@@ -154,6 +158,18 @@ _MESSAGE_LENGTH_KEYS: frozenset[str] = frozenset(
         "grpc.max_send_message_length",
     }
 )
+
+
+def _capture_engine_cuda_device() -> int | None:
+    """Capture the engine's current CUDA device index at server startup (None on CPU-only hosts)."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return int(torch.cuda.current_device())
+    except (ImportError, ModuleNotFoundError, RuntimeError, AttributeError, ValueError):
+        return None
+    return None
 
 
 def _is_unix_socket_host(host: str) -> bool:
@@ -454,12 +470,31 @@ class EngineGrpcServer:
         self._max_recv_message_bytes = max_recv_bytes
         self._max_send_message_bytes = max_send_bytes
 
+        if limits_overrides is not None and "session_blob_quota_bytes" in limits_overrides:
+            raise ValueError(
+                "limits_overrides['session_blob_quota_bytes'] is not supported; pass "
+                "session_blob_quota_bytes=... directly to EngineGrpcServer(...) so BlobStore "
+                "enforces the advertised quota."
+            )
+
+        is_unix_bind = _is_unix_socket_host(host)
+        allow_unauth_unix, unix_private_reason = _is_private_unix_socket_bind(host)
+
         if enable_shm is None:
             env_shm = _parse_bool_env("TLLM_ENGINE_GRPC_ENABLE_SHM")
-            effective_enable_shm = env_shm if env_shm is not None else _is_loopback_host(host)
+            effective_enable_shm = env_shm if env_shm is not None else bool(allow_unauth_unix)
         else:
             effective_enable_shm = bool(enable_shm)
         self._enable_shm = effective_enable_shm
+        if effective_enable_shm and not allow_unauth_unix:
+            logger.warning(
+                "EngineGrpcServer has SHM tensor delivery enabled on non-private bind %r (%s); "
+                "any local user who can reach this port can reference SHM segments owned by "
+                "this process's UID. Enable SHM on non-private binds only on single-tenant hosts "
+                "or bind a private 0700 unix: socket directory.",
+                host,
+                unix_private_reason,
+            )
 
         effective_admin_caps = (
             dict(admin_capabilities)
@@ -472,8 +507,6 @@ class EngineGrpcServer:
         effective_admin_key: str | None = (
             raw_admin_key if (raw_admin_key is not None and raw_admin_key != "") else None
         )
-        is_unix_bind = _is_unix_socket_host(host)
-        allow_unauth_unix, unix_private_reason = _is_private_unix_socket_bind(host)
         admin_enabled = any(bool(v) for v in effective_admin_caps.values())
         if admin_enabled and effective_admin_key is None and is_unix_bind and not allow_unauth_unix:
             raise ValueError(
@@ -508,6 +541,10 @@ class EngineGrpcServer:
             else str(getattr(llm, "llm_id", "") or f"trtllm-{uuid.uuid4().hex[:12]}")
         )
 
+        # Capture the engine's CUDA device index once at startup for CUDA IPC destination copies.
+        engine_cuda_device = _capture_engine_cuda_device()
+        self._cuda_device_index: int | None = engine_cuda_device
+
         # Shared BlobStore (keep FetchBlob chunks within outbound message limit)
         effective_blob_chunk_bytes = _clamp_blob_chunk_bytes(blob_chunk_bytes, max_send_bytes)
         self._blob_store = BlobStore(
@@ -517,6 +554,7 @@ class EngineGrpcServer:
             chunk_bytes=effective_blob_chunk_bytes,
             enable_shm=effective_enable_shm,
             enable_cuda_ipc=enable_cuda_ipc,
+            cuda_device_index=engine_cuda_device,
         )
 
         # Optional LoRA registry (enabled when lora_config is configured on llm.args)
@@ -556,6 +594,9 @@ class EngineGrpcServer:
         self._max_seq_len_counts_whole_sequence = bool(
             caps_builder.max_seq_len_counts_whole_sequence
         )
+        self._oov_mm_placeholder_token_ids: frozenset[int] = collect_oov_mm_placeholder_token_ids(
+            llm, int(self._capabilities.model.vocab_size)
+        )
 
         disagg_enabled = bool(
             self._capabilities.HasField("disagg")
@@ -591,6 +632,8 @@ class EngineGrpcServer:
             runtime_adapter=runtime_adapter,
             max_seq_len_counts_whole_sequence=self._max_seq_len_counts_whole_sequence,
             unservable_generation_defaults=self._unservable_generation_defaults,
+            oov_mm_placeholder_token_ids=self._oov_mm_placeholder_token_ids,
+            cuda_device_index=engine_cuda_device,
         )
         self._control = ControlServiceServicer(
             llm,
@@ -802,7 +845,11 @@ class EngineGrpcServer:
             msg = ""
         disagg_caps = getattr(self._capabilities, "disagg", None)
         tb = str(getattr(disagg_caps, "transfer_backend", "") or "")
-        ah = int(self._session.disagg_counters.active_handoffs)
+        ah = (
+            int(self._session.disagg_counters.active_handoffs)
+            if (self._session.is_draining and tb)
+            else 0
+        )
         self._native_transport.set_health_state(
             state,
             message=msg,

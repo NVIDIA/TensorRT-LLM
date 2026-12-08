@@ -23,6 +23,8 @@ from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
 from tensorrt_llm.contracts.engine.v1.wire_codec import _open_shm_readonly_fd, _read_shm_fd_slice
 
+from .capabilities import resolve_effective_session_blob_quota
+
 logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
@@ -34,6 +36,20 @@ DEFAULT_BLOB_TTL_MS = 300_000  # 5 minutes
 DEFAULT_CHUNK_BYTES = 1 * 1024 * 1024  # 1 MiB
 DEFAULT_UPLOAD_IDLE_TIMEOUT_S = 30.0
 _FETCH_OFFLOAD_THRESHOLD_BYTES = 64 * 1024  # 64 KiB
+
+
+def _cuda_tensor_nbytes(tensor: object) -> int | None:
+    """Return ``tensor`` byte count if it is a CUDA tensor, or ``None`` otherwise."""
+    if not getattr(tensor, "is_cuda", False):
+        return None
+    numel_fn = getattr(tensor, "numel", None)
+    elem_size_fn = getattr(tensor, "element_size", None)
+    if callable(numel_fn) and callable(elem_size_fn):
+        try:
+            return max(0, int(numel_fn()) * int(elem_size_fn()))
+        except (TypeError, ValueError, RuntimeError):
+            return None
+    return None
 
 
 async def _anext_with_timeout(
@@ -87,7 +103,18 @@ def _close_cuda_ipc_keepalive(keepalive: object) -> None:
         closer(keepalive)
 
 
-def _open_cuda_ipc_ref(ref: ProtoMessage, *, max_bytes: int | None) -> object:
+def _open_cuda_ipc_ref(
+    ref: ProtoMessage,
+    *,
+    max_bytes: int | None,
+    target_device: int | None = None,
+) -> object:
+    if target_device is not None:
+        return wire_codec.open_cuda_ipc_ref(
+            ref,
+            max_bytes=max_bytes,
+            target_device=target_device,
+        )
     return wire_codec.open_cuda_ipc_ref(ref, max_bytes=max_bytes)
 
 
@@ -363,6 +390,7 @@ class BlobStore:
         enable_shm: bool = True,
         enable_cuda_ipc: bool = False,
         max_records: int = DEFAULT_MAX_BLOB_RECORDS,
+        cuda_device_index: int | None = None,
     ) -> None:
         self.session_quota_bytes = int(session_quota_bytes)
         self.host_quota_bytes = int(host_quota_bytes)
@@ -371,6 +399,9 @@ class BlobStore:
         self.enable_shm = bool(enable_shm)
         self.enable_cuda_ipc = bool(enable_cuda_ipc)
         self.max_records = int(max_records)
+        self.cuda_device_index: int | None = (
+            int(cuda_device_index) if cuda_device_index is not None else None
+        )
 
         self._lock = threading.RLock()
         self._records: dict[int, BlobRecord] = {}
@@ -934,13 +965,21 @@ class BlobStore:
         *,
         handle: int | None = None,
         cuda_ipc_key: tuple[bytes, bytes, int, int] | None = None,
+        pre_reserved: int = 0,
     ) -> int:
         """Pin a CUDA tensor for CUDA IPC under session quota until explicitly released."""
         size = int(size_bytes)
+        pre_reserved = int(pre_reserved)
+        if pre_reserved < 0:
+            raise ValueError(f"pre_reserved must be >= 0, got {pre_reserved}")
         with self._lock:
             self._evict_expired_locked()
             self._check_record_cap_locked()
-            self._charge_locked(session_id, size)
+            delta = size - pre_reserved
+            if delta > 0:
+                self._charge_locked(session_id, delta)
+            elif delta < 0:
+                self._release_charge_locked(session_id, -delta)
             bid = self._alloc_id_locked()
             rec = BlobRecord(
                 blob_id=bid,
@@ -955,12 +994,16 @@ class BlobStore:
             self._index_locked(rec)
             return bid
 
+    def effective_session_quota_bytes(self) -> int:
+        """Return the effective per-session blob quota enforced by this store (0 = unlimited)."""
+        return resolve_effective_session_blob_quota(
+            self.session_quota_bytes,
+            self.host_quota_bytes,
+        )
+
     def _max_shm_bytes(self) -> int | None:
-        if self.session_quota_bytes > 0:
-            return self.session_quota_bytes
-        if self.host_quota_bytes > 0:
-            return self.host_quota_bytes
-        return None
+        eff = self.effective_session_quota_bytes()
+        return eff if eff > 0 else None
 
     def get_blob_meta(
         self, blob_id: int | str, *, session_id: int | None = None
@@ -1360,28 +1403,58 @@ class BlobStore:
         session_id: int,
         handle: int | None,
     ) -> ProtoMessage | None:
-        ipc = wire_codec.make_cuda_ipc_ref(tensor)
-        if ipc is None:
-            return None
-        ref, keepalive = ipc
-        ipc_key = (
-            bytes(ref.cuda_ipc.mem_handle),
-            bytes(ref.cuda_ipc.event_handle),
-            int(ref.cuda_ipc.offset),
-            int(ref.cuda_ipc.size),
-        )
+        # Reserve quota at the 2 MiB-aligned IPC allocation size BEFORE allocating the dedicated
+        # cudaMalloc export buffer so over-quota exports fail before touching GPU memory.
+        tensor_nbytes = _cuda_tensor_nbytes(tensor)
+        reserved = 0
+        if tensor_nbytes is not None:
+            charge_est = wire_codec.round_up_cuda_ipc_alloc_bytes(tensor_nbytes)
+            with self._lock:
+                self._evict_expired_locked()
+                self._check_record_cap_locked()
+                if charge_est > 0:
+                    self._charge_locked(session_id, charge_est)
+            reserved = charge_est
+
+        keepalive: object | None = None
         try:
+            ipc = wire_codec.make_cuda_ipc_ref(tensor)
+            if ipc is None:
+                if reserved > 0:
+                    self.release_reservation(session_id, reserved)
+                    reserved = 0
+                return None
+            ref, keepalive = ipc
+            ipc_key = (
+                bytes(ref.cuda_ipc.mem_handle),
+                bytes(ref.cuda_ipc.event_handle),
+                int(ref.cuda_ipc.offset),
+                int(ref.cuda_ipc.size),
+            )
+            charge_bytes = wire_codec.round_up_cuda_ipc_alloc_bytes(int(ref.cuda_ipc.size))
             self.register_cuda_ipc(
                 session_id,
                 keepalive,
-                int(ref.cuda_ipc.size),
+                charge_bytes,
                 handle=handle,
                 cuda_ipc_key=ipc_key,
+                pre_reserved=reserved,
             )
-        except BaseException:
-            _close_cuda_ipc_keepalive(keepalive)
+            reserved = 0
+            return ref
+        except BlobQuotaExceededError:
+            if keepalive is not None:
+                _close_cuda_ipc_keepalive(keepalive)
+            if reserved > 0:
+                self.release_reservation(session_id, reserved)
+                reserved = 0
             raise
-        return ref
+        except BaseException:
+            if keepalive is not None:
+                _close_cuda_ipc_keepalive(keepalive)
+            if reserved > 0:
+                self.release_reservation(session_id, reserved)
+            raise
 
     def encode_tensor_ref(
         self,
@@ -1394,11 +1467,34 @@ class BlobStore:
     ) -> ProtoMessage:
         """Serialize a tensor into ``common_pb2.TensorRef`` following delivery preference order."""
         # Prefer CUDA_IPC directly when tensor is on CUDA and negotiated first (avoids D2H copy).
+        # If the session negotiated other deliveries after CUDA_IPC, allow falling back on
+        # rounded-size CUDA IPC quota rejection; if no subsequent delivery can carry the tensor,
+        # re-raise BlobQuotaExceededError so the session reports OVERLOADED.
         cuda_ipc_tried = False
-        for delivery in preferred_deliveries:
+        cuda_ipc_quota_exc: BlobQuotaExceededError | None = None
+        for idx, delivery in enumerate(preferred_deliveries):
             if delivery == pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC:
                 cuda_ipc_tried = True
-                ref = self._try_make_cuda_ipc_ref(tensor, session_id=session_id, handle=handle)
+                has_fallback = any(
+                    d
+                    in (
+                        pb.common_pb2.TENSOR_DELIVERY_INLINE,
+                        pb.common_pb2.TENSOR_DELIVERY_SHM,
+                        pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+                    )
+                    for d in preferred_deliveries[idx + 1 :]
+                )
+                try:
+                    ref = self._try_make_cuda_ipc_ref(
+                        tensor,
+                        session_id=session_id,
+                        handle=handle,
+                    )
+                except BlobQuotaExceededError as exc:
+                    if not has_fallback:
+                        raise
+                    cuda_ipc_quota_exc = exc
+                    break
                 if ref is not None:
                     return ref
                 break
@@ -1412,10 +1508,29 @@ class BlobStore:
         dt, shape, raw = wire_codec.tensor_to_raw_bytes(tensor)
         nbytes = len(raw)
 
-        for delivery in preferred_deliveries:
+        for idx, delivery in enumerate(preferred_deliveries):
             if delivery == pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC and not cuda_ipc_tried:
                 cuda_ipc_tried = True
-                ref = self._try_make_cuda_ipc_ref(tensor, session_id=session_id, handle=handle)
+                has_fallback = any(
+                    (d == pb.common_pb2.TENSOR_DELIVERY_INLINE and nbytes <= max_inline_bytes)
+                    or d
+                    in (
+                        pb.common_pb2.TENSOR_DELIVERY_SHM,
+                        pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+                    )
+                    for d in preferred_deliveries[idx + 1 :]
+                )
+                try:
+                    ref = self._try_make_cuda_ipc_ref(
+                        tensor,
+                        session_id=session_id,
+                        handle=handle,
+                    )
+                except BlobQuotaExceededError as exc:
+                    if not has_fallback:
+                        raise
+                    cuda_ipc_quota_exc = exc
+                    continue
                 if ref is not None:
                     return ref
             if delivery == pb.common_pb2.TENSOR_DELIVERY_INLINE and nbytes <= max_inline_bytes:
@@ -1432,6 +1547,8 @@ class BlobStore:
                 loc = self.put_blob(session_id, raw, handle=handle, compute_digest=True)
                 return pb.common_pb2.TensorRef(dtype=dt, shape=shape, blob=loc)
 
+        if cuda_ipc_quota_exc is not None:
+            raise cuda_ipc_quota_exc
         raise TensorDeliveryError(
             f"Cannot deliver tensor ({nbytes} B) under negotiated deliveries "
             f"{list(preferred_deliveries)} with max_inline_bytes={max_inline_bytes}"
@@ -1469,7 +1586,11 @@ class BlobStore:
                 raise PermissionError(
                     "TensorRef.cuda_ipc is not enabled/negotiated for this session"
                 )
-            t = _open_cuda_ipc_ref(ref, max_bytes=self._max_shm_bytes())
+            t = _open_cuda_ipc_ref(
+                ref,
+                max_bytes=self._max_shm_bytes(),
+                target_device=self.cuda_device_index,
+            )
             return wire_codec.tensor_to_raw_bytes(t)
         raise ValueError("TensorRef has no location set")
 
@@ -1650,11 +1771,7 @@ class BlobServiceServicer(grpc_stubs.BlobServiceServicer):
         expected_digest = b""
         reserved = 0
         upload_epoch: tuple[int, int] | None = None
-        max_blob_bytes = (
-            self._store.session_quota_bytes
-            if self._store.session_quota_bytes > 0
-            else (self._store.host_quota_bytes if self._store.host_quota_bytes > 0 else 0)
-        )
+        max_blob_bytes = self._store.effective_session_quota_bytes()
 
         try:
             while True:

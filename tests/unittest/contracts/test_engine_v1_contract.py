@@ -579,7 +579,10 @@ def test_make_cuda_ipc_ref_raw_export_and_zero_byte_tensor(
 ) -> None:
     destroyed: list[object] = []
     freed: list[object] = []
+    op_order: list[str] = []
+    alloc_sizes: list[int] = []
     copies: list[tuple[int, int, int, int]] = []
+    memsets: list[tuple[int, int, int, int]] = []
 
     fake_torch = types.ModuleType("torch")
     setattr(
@@ -593,11 +596,20 @@ def test_make_cuda_ipc_ref_raw_export_and_zero_byte_tensor(
     )
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
 
+    align_2m = 2 * 1024 * 1024
+    assert wc.round_up_cuda_ipc_alloc_bytes(0) == 0
+    assert wc.round_up_cuda_ipc_alloc_bytes(-8) == 0
+    assert wc.round_up_cuda_ipc_alloc_bytes(1) == align_2m
+    assert wc.round_up_cuda_ipc_alloc_bytes(16) == align_2m
+    assert wc.round_up_cuda_ipc_alloc_bytes(align_2m) == align_2m
+    assert wc.round_up_cuda_ipc_alloc_bytes(align_2m + 1) == 2 * align_2m
+
     class _FakeExportBackend:
         def alloc_ipc_buffer(
             self, nbytes: int, *, device_index: int | None = None
         ) -> tuple[int, wc._CudaIpcAllocationKeepalive]:
-            assert nbytes == 16
+            op_order.append("alloc")
+            alloc_sizes.append(nbytes)
             return (
                 0x20000,
                 wc._CudaIpcAllocationKeepalive(freed.append, 0x20000, device_index=device_index),
@@ -606,15 +618,22 @@ def test_make_cuda_ipc_ref_raw_export_and_zero_byte_tensor(
         def memcpy_d2d_async(
             self, dst_ptr: int, src_ptr: int, nbytes: int, stream_ptr: int
         ) -> None:
+            op_order.append("memcpy")
             copies.append((dst_ptr, src_ptr, nbytes, stream_ptr))
 
+        def memset_async(self, dst_ptr: int, value: int, nbytes: int, stream_ptr: int) -> None:
+            op_order.append("memset")
+            memsets.append((dst_ptr, value, nbytes, stream_ptr))
+
         def get_mem_handle(self, base_ptr: int) -> bytes:
+            op_order.append("get_mem_handle")
             assert base_ptr == 0x20000
             return b"\x11" * 64
 
         def record_ipc_event(
             self, stream_ptr: int, *, device_index: int | None = None
         ) -> tuple[bytes, wc._CudaIpcEventKeepalive]:
+            op_order.append("record_event")
             assert stream_ptr == 0x5555
             return (
                 b"\x22" * 64,
@@ -623,8 +642,8 @@ def test_make_cuda_ipc_ref_raw_export_and_zero_byte_tensor(
 
     monkeypatch.setattr(wc, "_CUDA_IPC", _FakeExportBackend())
 
-    # Non-empty tensor copies into a dedicated cudaMalloc buffer (offset=0) so peers cannot
-    # map neighboring allocations in PyTorch's caching allocator.
+    # Non-empty tensor copies into a dedicated 2 MiB-aligned cudaMalloc buffer (offset=0,
+    # size=nbytes) and zeros the trailing padding before recording the IPC event.
     tensor = _FakeCudaTensor(shape=(4,), ptr=0x10008, device_index=0)
     res = wc.make_cuda_ipc_ref(tensor)
     assert res is not None
@@ -636,10 +655,31 @@ def test_make_cuda_ipc_ref_raw_export_and_zero_byte_tensor(
     assert ref.cuda_ipc.offset == 0
     assert ref.cuda_ipc.size == 16
     assert ref.cuda_ipc.event_handle == b"\x22" * 64
+    assert alloc_sizes == [align_2m]
     assert copies == [(0x20000, 0x10008, 16, 0x5555)]
+    assert memsets == [(0x20000 + 16, 0, align_2m - 16, 0x5555)]
+    assert op_order == ["alloc", "memcpy", "memset", "get_mem_handle", "record_event"]
     wc.close_cuda_ipc_keepalive(keepalive)
     assert freed == [0x20000]
     assert destroyed == ["ev-export"]
+
+    # Exact 2 MiB multiple skips redundant tail memset.
+    op_order.clear()
+    alloc_sizes.clear()
+    copies.clear()
+    memsets.clear()
+    freed.clear()
+    destroyed.clear()
+    exact_2m_tensor = _FakeCudaTensor(shape=(align_2m // 4,), ptr=0x30000, device_index=0)
+    exact_res = wc.make_cuda_ipc_ref(exact_2m_tensor)
+    assert exact_res is not None
+    exact_ref, exact_keepalive = exact_res
+    assert exact_ref.cuda_ipc.size == align_2m
+    assert exact_ref.cuda_ipc.offset == 0
+    assert alloc_sizes == [align_2m]
+    assert memsets == []
+    assert op_order == ["alloc", "memcpy", "get_mem_handle", "record_event"]
+    wc.close_cuda_ipc_keepalive(exact_keepalive)
 
     # Partial failure after alloc_ipc_buffer must free the dedicated buffer immediately.
     freed.clear()
@@ -681,9 +721,22 @@ def test_open_cuda_ipc_ref_copy_and_close_with_mocked_backend(
             return self._ptr
 
     fake_torch = types.ModuleType("torch")
+    entered_devices: list[int] = []
+
+    class _TrackingDeviceCtx:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+
+        def __enter__(self) -> None:
+            entered_devices.append(self.idx)
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
     fake_cuda = types.SimpleNamespace(
         device_count=lambda: 2,
-        device=_FakeCudaDeviceCtx,
+        current_device=lambda: 0,
+        device=_TrackingDeviceCtx,
         current_stream=lambda _dev: _FakeCudaStream(0xCAFE),
     )
     setattr(fake_torch, "float32", "float32")
@@ -730,10 +783,12 @@ def test_open_cuda_ipc_ref_copy_and_close_with_mocked_backend(
         ),
     )
 
+    # Uses consumer/engine device (current_device=0 by default), NEVER producer loc.device=1.
     out = wc.open_cuda_ipc_ref(ref, byte_offset=4, byte_length=8, shape_override=[2])
     assert isinstance(out, _FakeAllocTensor)
     assert out.shape == (2,)
-    assert out.device == "cuda:1"
+    assert out.device == "cuda:0"
+    assert entered_devices == [0]
     assert events == [
         ("open", 64),
         ("range", 0x10000),
@@ -741,6 +796,16 @@ def test_open_cuda_ipc_ref_copy_and_close_with_mocked_backend(
         ("copy", 0x20000, 0x10000 + 13 + 4, 8, 0xCAFE),
         ("close", 0x10000),
     ]
+
+    # Explicit target_device selects destination device independent of loc.device.
+    events.clear()
+    entered_devices.clear()
+    out_dev1 = wc.open_cuda_ipc_ref(
+        ref, byte_offset=4, byte_length=8, shape_override=[2], target_device=1
+    )
+    assert isinstance(out_dev1, _FakeAllocTensor)
+    assert out_dev1.device == "cuda:1"
+    assert entered_devices == [1]
 
     # Malformed mem_handle fails before opening IPC handle.
     events.clear()
@@ -770,12 +835,13 @@ def test_open_cuda_ipc_ref_copy_and_close_with_mocked_backend(
         wc.open_cuda_ipc_ref(ref, max_bytes=8)
     assert events == []
 
-    # Out-of-range CUDA device index fails BEFORE entering torch.cuda.device or opening IPC handle.
-    entered_devices: list[int] = []
+    # Negative producer device ordinals and out-of-range target_device fail BEFORE entering
+    # torch.cuda.device or opening IPC handle.
+    forbidden_entries: list[int] = []
 
     class _ForbiddenDeviceCtx:
         def __init__(self, idx: int) -> None:
-            entered_devices.append(idx)
+            forbidden_entries.append(idx)
 
         def __enter__(self) -> None:
             raise AssertionError("torch.cuda.device must not be entered for invalid device index")
@@ -785,24 +851,40 @@ def test_open_cuda_ipc_ref_copy_and_close_with_mocked_backend(
 
     fake_cuda.device = _ForbiddenDeviceCtx
     events.clear()
-    for bad_dev in (-1, 2, 99):
-        bad_dev_ref = pb.common_pb2.TensorRef(
-            dtype=pb.common_pb2.DTYPE_F32,
-            shape=[4],
-            device=bad_dev,
-            cuda_ipc=pb.common_pb2.CudaIpcLocation(
-                device=bad_dev,
-                mem_handle=b"M" * 64,
-                offset=0,
-                size=16,
-                event_handle=b"",
-            ),
-        )
-        with pytest.raises(ValueError, match="out of range"):
-            wc.open_cuda_ipc_ref(bad_dev_ref)
-    assert entered_devices == []
+    neg_loc_ref = pb.common_pb2.TensorRef(
+        dtype=pb.common_pb2.DTYPE_F32,
+        shape=[4],
+        device=0,
+        cuda_ipc=pb.common_pb2.CudaIpcLocation(
+            device=-1,
+            mem_handle=b"M" * 64,
+            offset=0,
+            size=16,
+            event_handle=b"",
+        ),
+    )
+    with pytest.raises(ValueError, match="out of range"):
+        wc.open_cuda_ipc_ref(neg_loc_ref)
+    neg_tensor_dev_ref = pb.common_pb2.TensorRef(
+        dtype=pb.common_pb2.DTYPE_F32,
+        shape=[4],
+        device=-2,
+        cuda_ipc=pb.common_pb2.CudaIpcLocation(
+            device=0,
+            mem_handle=b"M" * 64,
+            offset=0,
+            size=16,
+            event_handle=b"",
+        ),
+    )
+    with pytest.raises(ValueError, match="out of range"):
+        wc.open_cuda_ipc_ref(neg_tensor_dev_ref)
+    for bad_target in (-1, 2, 99):
+        with pytest.raises(ValueError, match="target_device.*out of range"):
+            wc.open_cuda_ipc_ref(ref, target_device=bad_target)
+    assert forbidden_entries == []
     assert events == []
-    fake_cuda.device = _FakeCudaDeviceCtx
+    fake_cuda.device = _TrackingDeviceCtx
 
     # Mapped allocation OOB (offset + size > mapped_size) must reject AND close handle.
     class _SmallMappedBackend(_FakeBackend):
@@ -936,6 +1018,7 @@ def test_cuda_ipc_ctypes_handle_struct_and_event_keepalive(
                 "cudaStreamWaitEvent",
                 "cudaPointerGetAttributes",
                 "cudaMemcpyAsync",
+                "cudaMemsetAsync",
                 "cudaStreamSynchronize",
             )
         }
@@ -945,6 +1028,12 @@ def test_cuda_ipc_ctypes_handle_struct_and_event_keepalive(
     assert dummy_rt.cudaIpcOpenEventHandle.argtypes[1] is wc._CudaIpcHandleStruct
     assert dummy_rt.cudaEventQuery.argtypes == [ctypes.c_void_p]
     assert dummy_rt.cudaPointerGetAttributes.argtypes[1] is ctypes.c_void_p
+    assert dummy_rt.cudaMemsetAsync.argtypes == [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+    ]
 
 
 def test_grpc_stubs_descriptor_parity_and_registration() -> None:
@@ -2879,6 +2968,7 @@ def test_open_cuda_ipc_ref_guards_missing_torch_dtype_and_preserves_primary_exce
         "cuda",
         types.SimpleNamespace(
             device_count=lambda: 1,
+            current_device=lambda: 0,
             device=_FakeCudaDeviceCtx,
             current_stream=lambda _dev: _FakeCudaStream(0xCAFE),
         ),
@@ -2983,6 +3073,7 @@ def test_cuda_ipc_backend_ensure_loaded_double_checked_locking(
                 "cudaStreamWaitEvent",
                 "cudaPointerGetAttributes",
                 "cudaMemcpyAsync",
+                "cudaMemsetAsync",
                 "cudaStreamSynchronize",
             )
         }
@@ -3119,10 +3210,13 @@ def test_add_session_servicer_respects_subclass_stream_override() -> None:
 def test_cuda_ipc_bounded_event_query_poll_and_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """RE-09: wait_ipc_event polls cudaEventQuery with a bounded deadline and destroys the event."""
+    """RE-09: wait_ipc_event polls cudaEventQuery with bounded deadline/cancel and destroys the event."""
+    import time
+
     destroyed: list[int] = []
     query_calls = 0
     ready_after = 3
+    entered_poll = threading.Event()
 
     class _FakePollingCudart:
         def cudaIpcOpenEventHandle(self, ev_ptr: object, _handle: object) -> int:
@@ -3132,6 +3226,7 @@ def test_cuda_ipc_bounded_event_query_poll_and_timeout(
         def cudaEventQuery(self, _ev: object) -> int:
             nonlocal query_calls
             query_calls += 1
+            entered_poll.set()
             return 0 if query_calls >= ready_after else wc._CUDA_ERROR_NOT_READY
 
         def cudaStreamWaitEvent(self, *_args: object) -> int:
@@ -3164,11 +3259,56 @@ def test_cuda_ipc_bounded_event_query_poll_and_timeout(
     assert query_calls >= 1
     assert destroyed == [0xABCD]
 
+    # 3) Already-set cancel_event aborts immediately without opening the IPC event handle.
+    query_calls = 0
+    destroyed.clear()
+    pre_cancelled = threading.Event()
+    pre_cancelled.set()
+    with pytest.raises(wc.CudaIpcCancelledError, match="cancelled"):
+        backend.wait_ipc_event(b"E" * 64, 0x1234, timeout_s=10.0, cancel_event=pre_cancelled)
+    assert issubclass(wc.CudaIpcCancelledError, wc.CudaIpcTimeoutError)
+    assert query_calls == 0
+    assert destroyed == []
+
+    # 4) cancel_event triggered mid-poll wakes immediately (without waiting for timeout_s) and
+    # destroys the opened IPC event.
+    query_calls = 0
+    ready_after = 1_000_000
+    destroyed.clear()
+    entered_poll.clear()
+    live_cancel = threading.Event()
+    wait_err: list[BaseException] = []
+
+    def _run_wait() -> None:
+        try:
+            backend.wait_ipc_event(
+                b"E" * 64,
+                0x1234,
+                timeout_s=30.0,
+                cancel_event=live_cancel,
+            )
+        except BaseException as exc:
+            wait_err.append(exc)
+
+    t0 = time.monotonic()
+    waiter = threading.Thread(target=_run_wait)
+    waiter.start()
+    assert entered_poll.wait(timeout=2.0)
+    live_cancel.set()
+    waiter.join(timeout=2.0)
+    elapsed = time.monotonic() - t0
+    assert not waiter.is_alive()
+    assert elapsed < 1.0
+    assert len(wait_err) == 1
+    assert isinstance(wait_err[0], wc.CudaIpcCancelledError)
+    assert isinstance(wait_err[0], wc.CudaIpcTimeoutError)
+    assert destroyed == [0xABCD]
+
 
 def test_open_cuda_ipc_ref_pointer_device_validation_and_zero_byte_bounds(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """RE-09: open_cuda_ipc_ref validates actual pointer device via cudaPointerGetAttributes and zero-byte bounds."""
+    """open_cuda_ipc_ref ignores untrusted producer ordinals and validates pointer device."""
 
     class _FakeAllocTensor:
         def __init__(self, shape: tuple[int, ...], dtype: str, device: str, ptr: int) -> None:
@@ -3180,10 +3320,23 @@ def test_open_cuda_ipc_ref_pointer_device_validation_and_zero_byte_bounds(
         def data_ptr(self) -> int:
             return self._ptr
 
+    entered_devices: list[int] = []
+
+    class _TrackingDeviceCtx:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+
+        def __enter__(self) -> None:
+            entered_devices.append(self.idx)
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
     fake_torch = types.ModuleType("torch")
     fake_cuda = types.SimpleNamespace(
-        device_count=lambda: 2,
-        device=_FakeCudaDeviceCtx,
+        device_count=lambda: 1,
+        current_device=lambda: 0,
+        device=_TrackingDeviceCtx,
         current_stream=lambda _dev: _FakeCudaStream(0xCAFE),
     )
     setattr(fake_torch, "float32", "float32")
@@ -3233,38 +3386,74 @@ def test_open_cuda_ipc_ref_pointer_device_validation_and_zero_byte_bounds(
     backend._cuda = _FakeLibCuda()
     monkeypatch.setattr(wc, "_CUDA_IPC", backend)
 
-    # 1) Opened allocation actually resides on device 0 while loc.device claims 1 -> rejected & closed.
-    mismatch_ref = pb.common_pb2.TensorRef(
+    # 1) Producer ordinal loc.device=7 exceeds engine device_count=1 (e.g. different
+    # CUDA_VISIBLE_DEVICES): open_cuda_ipc_ref must NOT reject or enter torch.cuda.device(7);
+    # it opens under the engine's destination device (0) and copies there cleanly.
+    cross_visible_ref = pb.common_pb2.TensorRef(
         dtype=pb.common_pb2.DTYPE_F32,
         shape=[4],
-        device=1,
+        device=7,
         cuda_ipc=pb.common_pb2.CudaIpcLocation(
-            device=1,
+            device=7,
             mem_handle=b"M" * 64,
             offset=0,
             size=16,
             event_handle=b"",
         ),
     )
-    with pytest.raises(ValueError, match="CUDA IPC device mismatch.*device 0.*expected device 1"):
-        wc.open_cuda_ipc_ref(mismatch_ref)
-    assert closed_ptrs == [0x50000]
-
-    # 2) Matching actual device (device 1) succeeds cleanly.
-    closed_ptrs.clear()
-    actual_ptr_device = 1
-    ok_tensor = wc.open_cuda_ipc_ref(mismatch_ref)
+    ok_tensor = wc.open_cuda_ipc_ref(cross_visible_ref)
     assert isinstance(ok_tensor, _FakeAllocTensor)
-    assert ok_tensor.device == "cuda:1"
+    assert ok_tensor.device == "cuda:0"
+    assert entered_devices == [0]
     assert closed_ptrs == [0x50000]
 
-    # 3) Zero-byte path still validates device bounds and TensorRef.device vs cuda_ipc.device.
-    zero_bad_dev = pb.common_pb2.TensorRef(
+    # 2) Explicit target_device routes opened tensor onto the chosen engine device, never loc.device.
+    fake_cuda.device_count = lambda: 2
+    entered_devices.clear()
+    closed_ptrs.clear()
+    actual_ptr_device = 0
+    routed_tensor = wc.open_cuda_ipc_ref(cross_visible_ref, target_device=1)
+    assert isinstance(routed_tensor, _FakeAllocTensor)
+    assert routed_tensor.device == "cuda:1"
+    assert entered_devices == [1]
+    assert closed_ptrs == [0x50000]
+
+    # 3) Out-of-range actual pointer device returned by cudaPointerGetAttributes -> rejected & closed.
+    closed_ptrs.clear()
+    actual_ptr_device = 5
+    with pytest.raises(ValueError, match="opened pointer device 5 out of range"):
+        wc.open_cuda_ipc_ref(cross_visible_ref, target_device=1)
+    assert closed_ptrs == [0x50000]
+    actual_ptr_device = 0
+
+    # 4) Zero-byte tensor with producer loc.device=7 is built on the engine/target device,
+    # never on untrusted loc.device, and negative ordinals are still rejected.
+    fake_cuda.device_count = lambda: 1
+    entered_devices.clear()
+    zero_cross_dev = pb.common_pb2.TensorRef(
         dtype=pb.common_pb2.DTYPE_F32,
         shape=[0, 4],
-        device=5,
+        device=7,
         cuda_ipc=pb.common_pb2.CudaIpcLocation(
-            device=5,
+            device=7,
+            mem_handle=b"\x00" * 64,
+            offset=0,
+            size=0,
+            event_handle=b"",
+        ),
+    )
+    empty_out = wc.open_cuda_ipc_ref(zero_cross_dev)
+    assert isinstance(empty_out, _FakeAllocTensor)
+    assert empty_out.shape == (0, 4)
+    assert empty_out.device == "cuda:0"
+    assert entered_devices == []
+
+    zero_neg_loc = pb.common_pb2.TensorRef(
+        dtype=pb.common_pb2.DTYPE_F32,
+        shape=[0, 4],
+        device=0,
+        cuda_ipc=pb.common_pb2.CudaIpcLocation(
+            device=-1,
             mem_handle=b"\x00" * 64,
             offset=0,
             size=0,
@@ -3272,36 +3461,175 @@ def test_open_cuda_ipc_ref_pointer_device_validation_and_zero_byte_bounds(
         ),
     )
     with pytest.raises(ValueError, match="out of range"):
-        wc.open_cuda_ipc_ref(zero_bad_dev)
+        wc.open_cuda_ipc_ref(zero_neg_loc)
 
-    zero_mismatch_ref_dev = pb.common_pb2.TensorRef(
+    zero_neg_ref_dev = pb.common_pb2.TensorRef(
         dtype=pb.common_pb2.DTYPE_F32,
         shape=[0, 4],
-        device=0,
+        device=-3,
         cuda_ipc=pb.common_pb2.CudaIpcLocation(
-            device=1,
+            device=0,
             mem_handle=b"\x00" * 64,
             offset=0,
             size=0,
             event_handle=b"",
         ),
     )
-    with pytest.raises(ValueError, match="TensorRef.device=0 != cuda_ipc.device=1"):
-        wc.open_cuda_ipc_ref(zero_mismatch_ref_dev)
+    with pytest.raises(ValueError, match="out of range"):
+        wc.open_cuda_ipc_ref(zero_neg_ref_dev)
 
-    zero_ok = pb.common_pb2.TensorRef(
-        dtype=pb.common_pb2.DTYPE_F32,
-        shape=[0, 4],
-        device=1,
-        cuda_ipc=pb.common_pb2.CudaIpcLocation(
-            device=1,
-            mem_handle=b"\x00" * 64,
-            offset=0,
-            size=0,
-            event_handle=b"",
+
+def test_cuda_ipc_memset_async_ctypes_and_bindings_and_request_mapper_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify memset_async (ctypes + cuda_bindings) and RequestMapper CUDA IPC deadline/cancel forwarding."""
+    import time
+
+    from tensorrt_llm.executor.grpc import request_mapper as rm_mod
+
+    # 1) _CudaIpcBackend.memset_async on ctypes and cuda_bindings (including nbytes <= 0 no-op).
+    ctypes_calls: list[tuple[int, int, int, int]] = []
+
+    class _FakeCtypesMemset:
+        def cudaMemsetAsync(self, dst: object, val: object, nbytes: object, stream: object) -> int:
+            ctypes_calls.append(
+                (
+                    int(getattr(dst, "value", dst)),
+                    int(getattr(val, "value", val)),
+                    int(getattr(nbytes, "value", nbytes)),
+                    int(getattr(stream, "value", stream)),
+                )
+            )
+            return 0
+
+    b_ct = wc._CudaIpcBackend()
+    b_ct._mode = "ctypes"
+    b_ct._cudart = _FakeCtypesMemset()
+    b_ct.memset_async(0x1000, 0, 0, 0x55)
+    b_ct.memset_async(0x1000, 0, -4, 0x55)
+    assert ctypes_calls == []
+    b_ct.memset_async(0x1010, 0, 4080, 0x55)
+    assert ctypes_calls == [(0x1010, 0, 4080, 0x55)]
+
+    bindings_calls: list[tuple[int, int, int, int]] = []
+
+    class _FakeErrEnum:
+        cudaSuccess = 0
+
+    class _FakeBindingsMemset:
+        cudaError_t = _FakeErrEnum
+
+        def cudaMemsetAsync(self, dst: int, val: int, nbytes: int, stream: int) -> tuple[int]:
+            bindings_calls.append((dst, val, nbytes, stream))
+            return (0,)
+
+    b_cb = wc._CudaIpcBackend()
+    b_cb._mode = "cuda_bindings"
+    b_cb._cudart = _FakeBindingsMemset()
+    b_cb.memset_async(0x2010, 0, 128, 0x77)
+    assert bindings_calls == [(0x2010, 0, 128, 0x77)]
+
+    # 2) RequestMapper forwards cuda_ipc_device, cuda_ipc_timeout_s, cuda_ipc_deadline, and
+    # cuda_ipc_cancel_event to wire_codec.open_cuda_ipc_ref and fast-fails expired deadlines.
+    caps = pb.capabilities_pb2.Capabilities(
+        model=pb.capabilities_pb2.ModelCapabilities(vocab_size=1024, max_seq_len=128),
+        tensor=pb.capabilities_pb2.TensorCapabilities(
+            deliveries=[
+                pb.common_pb2.TENSOR_DELIVERY_INLINE,
+                pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC,
+            ]
         ),
     )
-    empty_out = wc.open_cuda_ipc_ref(zero_ok)
-    assert isinstance(empty_out, _FakeAllocTensor)
-    assert empty_out.shape == (0, 4)
-    assert empty_out.device == "cuda:1"
+    req = pb.request_pb2.Request(
+        handle=1,
+        prompt_tokens=[1, 2],
+        stop=pb.request_pb2.StopParams(max_tokens=4, end_id=2),
+        mm=pb.request_pb2.MultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            model_inputs=[
+                pb.request_pb2.ModelInput(
+                    path="image.pixel_values",
+                    tensor=pb.common_pb2.TensorRef(
+                        dtype=pb.common_pb2.DTYPE_F32,
+                        shape=[2],
+                        cuda_ipc=pb.common_pb2.CudaIpcLocation(
+                            device=7,
+                            mem_handle=b"M" * 64,
+                            offset=0,
+                            size=8,
+                            event_handle=b"E" * 64,
+                        ),
+                    ),
+                )
+            ],
+        ),
+    )
+
+    seen_calls: list[dict[str, object]] = []
+
+    def _spy_open_cuda_ipc_ref(
+        ref: ProtoMessage,
+        *,
+        max_bytes: int | None = None,
+        target_device: int | None = None,
+        timeout_s: float | None = None,
+        deadline: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> object:
+        seen_calls.append(
+            {
+                "ref": ref,
+                "max_bytes": max_bytes,
+                "target_device": target_device,
+                "timeout_s": timeout_s,
+                "deadline": deadline,
+                "cancel_event": cancel_event,
+            }
+        )
+        return "mapped-cuda-tensor"
+
+    monkeypatch.setattr(wc, "open_cuda_ipc_ref", _spy_open_cuda_ipc_ref)
+
+    cancel_ev = threading.Event()
+    future_deadline = time.monotonic() + 10.0
+    mapper = rm_mod.RequestMapper(
+        caps,
+        negotiated_deliveries=[pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC],
+        cuda_ipc_device=3,
+        cuda_ipc_timeout_s=2.5,
+    )
+    mapped = mapper.map(
+        req,
+        session_id=9,
+        cuda_ipc_deadline=future_deadline,
+        cuda_ipc_cancel_event=cancel_ev,
+    )
+    assert mapped.multimodal_input is not None
+    assert mapped.multimodal_input.model_inputs["image.pixel_values"] == "mapped-cuda-tensor"
+    assert len(seen_calls) == 1
+    assert seen_calls[0]["target_device"] == 3
+    assert seen_calls[0]["timeout_s"] == 2.5
+    assert seen_calls[0]["deadline"] == future_deadline
+    assert seen_calls[0]["cancel_event"] is cancel_ev
+
+    # Expired deadline raises CudaIpcTimeoutError immediately without opening a handle.
+    seen_calls.clear()
+    with pytest.raises(wc.CudaIpcTimeoutError):
+        mapper.map(
+            req,
+            session_id=9,
+            cuda_ipc_deadline=time.monotonic() - 0.1,
+            cuda_ipc_cancel_event=cancel_ev,
+        )
+    assert seen_calls == []
+
+    # Already-set cancel_event raises CudaIpcCancelledError immediately without opening a handle.
+    cancel_ev.set()
+    with pytest.raises(wc.CudaIpcCancelledError):
+        mapper.map(
+            req,
+            session_id=9,
+            cuda_ipc_deadline=time.monotonic() + 10.0,
+            cuda_ipc_cancel_event=cancel_ev,
+        )
+    assert seen_calls == []
