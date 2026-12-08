@@ -421,6 +421,66 @@ public:
     std::vector<int> getAggregatedPageIndices(
         LayerGroupId lgId, BeamIndex beamIdx = kDefaultBeamIndex, bool validOnly = false) const;
 
+    // Slot indices, at the read-in-place cache level, of the blocks this request reads there, one entry per
+    // block; kBadPageIndex for every other block. Such a block has no hot page: its entry in the base page
+    // indices is kBadPageIndex. The entries do not change while the request is active, except through
+    // transferBlocks(), resize() and commit().
+    std::vector<int> getInPlacePageIndices(LayerGroupId lgId, BeamIndex beamIdx = kDefaultBeamIndex) const;
+
+    //! The general page transfer of an algorithm: move the named blocks of these requests to `dstLevel`.
+    //!
+    //! `caches`: requests of one manager, each ACTIVE (between two steps) or SUSPENDED, none in a Batch.
+    //! `blocks`: per request, strictly ascending block ordinals. `layerGroups`: empty = every layer group that can
+    //! be at `dstLevel` (StorageManager::transferableLayerGroups). One TransferResult per named block.
+    //!
+    //! A block is atomic: its selected pages (all beams) move together or not at all. Blocks are served in the
+    //! order given and what does not fit stays. A page moves only along a kAlgorithm / kBoth entry of the
+    //! transition matrix, only when no request writes it any more (committed and full), and a page the request
+    //! has locked only to a level where the request reads it; the request then has it locked there. A page that
+    //! several requests of the call have locked, each naming the block, moves once. Nothing is done silently:
+    //! every block that stays says why.
+    static std::vector<std::vector<TransferResult>> transferBlocks(std::vector<KvCache*> const& caches,
+        std::vector<std::vector<BlockOrdinal>> const& blocks, CacheLevel dstLevel,
+        std::vector<LayerGroupId> const& layerGroups = {}, bool evictDestination = true);
+
+    //! Write the pressure target (Page::pressureTarget) of the pages of the named blocks: the level such a page
+    //! goes to when memory pressure takes it out of the level it is in, instead of that level's successor.
+    //! nullopt clears it. `layerGroups`: empty = every layer group. A page takes the target only when the
+    //! transition matrix has a pressure entry from the page's own level to `level` and its layer group has slots
+    //! there; a page for which that does not hold is left as it is. Nothing moves. Returns the pages changed.
+    //! Throws std::out_of_range for a level or layer group that does not exist, std::invalid_argument when no row
+    //! of the matrix has a pressure entry into `level`.
+    int markBlockPressureLevel(std::vector<BlockOrdinal> const& blocks, std::optional<CacheLevel> level,
+        std::vector<LayerGroupId> const& layerGroups = {});
+
+    //! What the manager knows about the page of every block of this request, for one layer group and beam.
+    std::vector<PageInfo> pageInfo(LayerGroupId layerGroup, BeamIndex beamIndex = kDefaultBeamIndex) const;
+
+    //! resize() for a request whose blocks arrive from a peer (disaggregated serving, the generation side), some
+    //! of them in the format of the read-in-place level. `inPlaceBlocks[layerGroup]`: the block ordinals, strictly
+    //! ascending, whose page of that layer group arrives there (the vector may be shorter than the number of
+    //! layer groups). With nothing named this IS resize(capacity, historyLength).
+    //!
+    //! Every block and layer group that is not named gets what resize() gives it. A named page is RESERVED at the
+    //! read-in-place level instead: an uncommitted page (UncommittedPage::incoming) with a slot of that level,
+    //! locked by this request, with no bytes yet. It never has a slot at the hot level: its base page index is
+    //! kBadPageIndex and getInPlacePageIndices() reports its slot, which is where the peer writes. It stays where
+    //! it is through suspend() and resume(), commit() makes it an ordinary committed page at the same level, and
+    //! close() releases it. Each level is asked only for its own pages and makes room with its own eviction.
+    //!
+    //! A named block is a full block inside `historyLength` that the request has not committed, of a layer group
+    //! that is read in place. A named block that exists already (the block a prefix match ended in, which resume()
+    //! gave a private hot copy) is exchanged: the hot page is given up, its slot released, and the tokens the
+    //! match counted in that block stop being committed tokens of this request (numCommittedTokens() goes back to
+    //! the block boundary), so that nothing can commit the reserved page before its bytes arrived.
+    //!
+    //! Returns false when one of the two levels has no room; the request is then exactly as before the call.
+    //! Throws std::invalid_argument / std::out_of_range for a block or layer group that cannot be named, and
+    //! LogicError for a manager without a read-in-place level, a request that is not ACTIVE, is in a Batch, has
+    //! more than one beam or has SWA scratch reuse on; nothing changes then either.
+    bool resizeWithIncomingLevels(std::optional<int> capacity, std::optional<int> historyLength,
+        std::vector<std::vector<BlockOrdinal>> const& inPlaceBlocks);
+
     // Zero-copy page index buffer: copy current base indices into [buf, buf+len)
     // and arrange that future updateBasePageIndex calls write there too.
     // Pass buf=nullptr / len=0 to revert to the internal vector.
@@ -717,6 +777,11 @@ private:
     friend class KvCacheManager;
     friend class KvCacheIntrospection;
     friend class Batch;
+
+    //! transferBlocks() under the manager's exclusive lock.
+    static std::vector<std::vector<TransferResult>> _transferBlocks(std::vector<KvCache*> const& caches,
+        std::vector<std::vector<BlockOrdinal>> const& blocks, CacheLevel dstLevel,
+        std::vector<LayerGroupId> const& layerGroups, bool evictDestination);
     friend std::vector<SharedPageLock> batchedLockPages(
         KvCache& kvCache, std::vector<BatchedLockTarget> const& targets);
 
@@ -805,6 +870,7 @@ private:
     void _recordMigratedSlots(std::vector<SharedPtr<Page>> const& pages, std::vector<Slot> const& slots,
         CacheLevel srcLevel, CacheLevel dstLevel);
     void _recordDroppedPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel cacheLevel);
+    std::pair<MigrationRecorder, DropRecorder> _migrationRecorders();
     void _refreshGenerationAllocReady();
     void _recordResizePendingAllocations(BlockOrdinal blockBegin, BlockOrdinal blockEnd,
         TypedVec<LifeCycleId, HalfOpenRange<BlockOrdinal>> const& excludedRanges, bool countAsGeneration);

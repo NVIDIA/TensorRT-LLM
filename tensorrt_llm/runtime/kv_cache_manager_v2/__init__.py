@@ -82,6 +82,13 @@ SparseCacheConfig = _cpp.SparseCacheConfig
 BufferId = _cpp.BufferId
 CoalescedBuffer = _cpp.CoalescedBuffer
 CacheTier = _cpp.CacheTier
+# Level table: precision per cache level, the conversion between two levels, and where evicted pages fall.
+CachePrecision = _cpp.CachePrecision
+LevelConversion = _cpp.LevelConversion
+# Transition matrix (who may take each ordered pair of levels) and the general transfer of an algorithm.
+TransitionKind = _cpp.TransitionKind
+VirtualLevelLayout = _cpp.VirtualLevelLayout
+TransferResult = _cpp.TransferResult
 CorruptedError = _cpp.CorruptedError
 CuError = _cpp.CuError
 CuOOMError = _cpp.CuOOMError
@@ -145,6 +152,11 @@ class _KVCacheManagerConfigFieldSpec:
     host_mem_backing: object = None
     cold_typical_step: object = None
     reuse_match_alignment: int = 1
+    # Level table. Listed here so that dataclasses.replace() keeps them: a field missing from this class is
+    # silently dropped by every replace(config, ...), which would turn the level table off without an error.
+    level_precisions: object = None
+    transition_cells: object = None
+    level_skipped_layer_groups: object = None
 
 
 KVCacheManagerConfig.__dataclass_fields__ = _KVCacheManagerConfigFieldSpec.__dataclass_fields__
@@ -192,6 +204,7 @@ _KV_CACHE_ITERATION_STATS_DELTA_FIELDS = tuple(KVCacheIterationStatsDelta._field
 
 gen_multimodal_cache_key_tokens = _cpp.gen_multimodal_cache_key_tokens
 num_live_managers = _cpp.num_live_managers
+plan_virtual_levels = _cpp.plan_virtual_levels
 poison_reason = _cpp.poison_reason
 sequence_to_blockchain_keys = _cpp.sequence_to_blockchain_keys
 take_poison = _cpp.take_poison
@@ -247,6 +260,7 @@ __all__ = [
     "CoalescedBuffer",
     "CacheGroupId",
     "CacheLevel",
+    "CachePrecision",
     "CacheTier",
     "CacheTierConfig",
     "CudaStream",
@@ -269,6 +283,10 @@ __all__ = [
     "KVCacheEventManager",
     "KVCacheManager",
     "KVCacheManagerConfig",
+    "LevelConversion",
+    "TransitionKind",
+    "TransferResult",
+    "VirtualLevelLayout",
     "KVCacheRemovedData",
     "KVCacheStoredBlockData",
     "KVCacheStoredData",
@@ -335,6 +353,7 @@ __all__ = [
     "exact_div",
     "gen_multimodal_cache_key_tokens",
     "num_live_managers",
+    "plan_virtual_levels",
     "poison_reason",
     "sequence_to_blockchain_keys",
     "take_poison",
