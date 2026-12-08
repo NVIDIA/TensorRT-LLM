@@ -1054,7 +1054,7 @@ def test_dp_commit_in_replay_bind_compiles_every_count(monkeypatch) -> None:
         num_v_heads=48,
     )
     M._gdn_ikc_bind(core, SimpleNamespace(replay_layer_group_id=None), state)
-    assert core._gdn_ikc == (*M._GDN_IKC_DEFAULT, cfg)
+    assert core._gdn_ikc == (16, 48, cfg)
     compiled = len(cr._COMPILED)
     assert compiled == 2
     for n in (17, 24, 28, 48):
