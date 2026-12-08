@@ -39,7 +39,11 @@ import dataclasses
 import functools
 import math
 import weakref
-from typing import Any, List, Optional, Tuple
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    from contextvars import ContextVar, Token
 
 import torch
 
@@ -933,9 +937,9 @@ def _sm107_tactic_bucket(max_tokens_per_rank: int) -> Optional[int]:
 
 # Generation-phase rows of single shapes, keyed by the full runner key with max_tokens_per_rank
 # normalized to its bucket; they replace the bucket entry above for that key only. Each row is the
-# tactic measured fastest for its key and bucket on VR200: GLM 5.2 (top-8, hidden 6144,
-# intermediate 2048, top-k weights at FC1) at EP4 and EP16, and DeepSeek-V4.1-Flash and Kimi K3.1
-# at EP16.
+# tactic selected for its key and bucket on VR200: GLM 5.2 (top-8, hidden 6144, intermediate 2048,
+# top-k weights at FC1) at EP4 and EP16, DeepSeek-V4.1-Flash at EP16, and Kimi K3.1 at EP16 and
+# EP32.
 def _sm107_glm52_problem_key(world_size: int, num_experts_per_rank: int, bucket: int) -> Tuple:
     return (
         107,
@@ -1030,6 +1034,10 @@ _SM107_GENPHASE_SHAPE_TACTICS: dict[Tuple, Tuple] = {
     _sm107_kimi_k3_problem_key(16, 256): _SM107_N128_LEAD27,
     _sm107_kimi_k3_problem_key(16, 384): _SM107_N256_LEAD14,
     _sm107_kimi_k3_problem_key(16, 512): _SM107_N256_LEAD14,
+    **{
+        _sm107_kimi_k3_problem_key(32, bucket): _SM107_N256_LEAD14
+        for bucket in (192, 256, 384, 512)
+    },
 }
 
 
@@ -2745,6 +2753,58 @@ if IS_MEGAMOE_OP_AVAILABLE:
         _ACTIVE_MEGAMOE_RUNNER.runner_class = runner_class
         return previous
 
+    @dataclasses.dataclass(frozen=True)
+    class MegaMoEUnreducedBF16:
+        """Borrowed BF16 combine-plane view exposed when MegaMoE skips standalone top-k reduce."""
+
+        combine_plane: torch.Tensor
+        topk_idx: torch.Tensor
+        num_experts: int
+        topk_score: Optional[torch.Tensor]
+        shared_output: Optional[torch.Tensor]
+        is_live: Callable[[], bool]
+        shared_live_row_word: Optional[torch.Tensor] = None
+        shared_live_rows: Optional[int] = None
+
+    # Monotonic launch sequence and active-borrowed workspace map so borrowed combine-plane views
+    # fail loud if a newer MegaMoE launch overwrites either workspace, with zero dict traffic on
+    # regular launches when no borrowed plane is live.
+    _MEGAMOE_LAUNCH_SEQ: int = 0
+    _MEGAMOE_LAUNCH_EPOCH: dict[int, int] = {}
+    # Initialized lazily so CPU-only AST-sliced unit tests can exec host definitions without
+    # injecting ``contextvars`` / ``contextlib`` into their stub module globals.
+    _ACTIVE_MEGAMOE_UNREDUCED_SLOT: Optional[
+        ContextVar[Optional[List[Optional[MegaMoEUnreducedBF16]]]]
+    ] = None
+
+    def _get_unreduced_slot_var() -> ContextVar[Optional[List[Optional[MegaMoEUnreducedBF16]]]]:
+        global _ACTIVE_MEGAMOE_UNREDUCED_SLOT
+        if _ACTIVE_MEGAMOE_UNREDUCED_SLOT is None:
+            from contextvars import ContextVar
+
+            _ACTIVE_MEGAMOE_UNREDUCED_SLOT = ContextVar(
+                "_ACTIVE_MEGAMOE_UNREDUCED_SLOT", default=None
+            )
+        return _ACTIVE_MEGAMOE_UNREDUCED_SLOT
+
+    class capture_megamoe_unreduced_bf16:
+        """Context manager requesting that the enclosed single-chunk BF16 MegaMoE launch skip
+        standalone top-k reduce and populate the yielded one-element list with a
+        :class:`MegaMoEUnreducedBF16` view."""
+
+        def __init__(self) -> None:
+            self._token: Optional[Token[Optional[List[Optional[MegaMoEUnreducedBF16]]]]] = None
+
+        def __enter__(self) -> List[Optional[MegaMoEUnreducedBF16]]:
+            slot: List[Optional[MegaMoEUnreducedBF16]] = [None]
+            self._token = _get_unreduced_slot_var().set(slot)
+            return slot
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+            if self._token is not None:
+                _get_unreduced_slot_var().reset(self._token)
+                self._token = None
+
     def set_active_megamoe_profiling_scratch(regions) -> None:
         """Set (``None`` clears) the :class:`MegaMoeSymmRegions` used for
         AutoTuner profiling on the current call (set by the backend around
@@ -3869,31 +3929,134 @@ if IS_MEGAMOE_OP_AVAILABLE:
                     runtime_kwargs["hot_expert_weight_ready_generation"] = cutlass.Uint64(
                         int(self._helper_ready_generation)
                     )
-            # The cache key distinguishes helper topology and generation ABI.
-            cached = self.__class__.kernel_cache.get(cache_key)
+            unreduced_slot = (
+                _ACTIVE_MEGAMOE_UNREDUCED_SLOT.get()
+                if _ACTIVE_MEGAMOE_UNREDUCED_SLOT is not None
+                else None
+            )
+            skip_reduce = (
+                unreduced_slot is not None
+                and unreduced_slot[0] is None
+                and not tuning
+                and hasattr(kernel, "topk_reduce_input_region")
+                and getattr(getattr(kernel, "combine_format", None), "name", None) == "bf16"
+                and not getattr(kernel, "reduce_topk_in_kernel", False)
+                and not getattr(kernel, "internode", False)
+                and not getattr(kernel, "topk_reduce_persistent", False)
+                and not getattr(kernel, "combine_dedup", False)
+                and int(combine_output.shape[0]) > 0
+            )
+            if (
+                skip_reduce
+                and _capturing
+                and self.ready_generation_from_device
+                and self.tactic_autotune
+                and (cache_key, "skip_topk_reduce") not in self.__class__.kernel_cache
+            ):
+                # Tuning warms the finalized variant; if the deferred variant was not primed before
+                # parent-graph capture, fall back to the prepared finalized kernel instead of failing.
+                skip_reduce = False
+            launch_cache_key = (cache_key, "skip_topk_reduce") if skip_reduce else cache_key
+            # The cache key distinguishes helper topology, generation ABI, and skip_topk_reduce.
+            cached = self.__class__.kernel_cache.get(launch_cache_key)
             if cached is None:
                 if _capturing and self.ready_generation_from_device and self.tactic_autotune:
                     raise RuntimeError("Parent MegaMoE graph reached an uncompiled tuned kernel")
-                compiled = cute.compile(kernel, **runtime_kwargs)
-                self.__class__.kernel_cache[cache_key] = (compiled, kernel)
+                if skip_reduce:
+                    launch_kernel = copy.copy(kernel)
+                    launch_kernel.skip_topk_reduce = True
+                    # Consumer (mhc_post_collapse_norm / MoeCombinePlane.finalize) masks invalid
+                    # slots directly via topk_idx, so ClearInvalidRoutes is unnecessary.
+                    launch_kernel.skip_topk_reduce_clear_invalid = False
+                else:
+                    launch_kernel = kernel
+                compiled = cute.compile(launch_kernel, **runtime_kwargs)
+                self.__class__.kernel_cache[launch_cache_key] = (compiled, launch_kernel)
             else:
-                compiled = cached[0]
+                compiled, launch_kernel = cached
             # Eager launches must not overlap the dispatch router: in eager warmup that
             # overlap can trap the persistent kernel's 2-CTA TMEM teardown. Graphs and
             # per-layer dynamic EPLB (helper experts) keep PDL.
             if (
                 not _capturing
                 and self.helper_expert_count == 0
-                and getattr(kernel, "use_pdl", False)
+                and getattr(launch_kernel, "use_pdl", False)
             ):
-                compiled = self._eager_compiled(cache_key, kernel, runtime_kwargs)
+                compiled = self._eager_compiled(launch_cache_key, launch_kernel, runtime_kwargs)
             self._launch_compiled(
                 compiled,
                 runtime_kwargs,
-                kernel=kernel,
+                kernel=launch_kernel,
                 local_workspace=local_workspace,
                 fence_key=_fkey,
             )
+            if skip_reduce and unreduced_slot is not None:
+                global _MEGAMOE_LAUNCH_SEQ
+                _MEGAMOE_LAUNCH_SEQ += 1
+                epoch = _MEGAMOE_LAUNCH_SEQ
+                local_ws_ptr, shared_ws_ptr = _fkey[0], _fkey[1]
+                _MEGAMOE_LAUNCH_EPOCH[shared_ws_ptr] = epoch
+                _MEGAMOE_LAUNCH_EPOCH[local_ws_ptr] = epoch
+                region = launch_kernel.topk_reduce_input_region()
+                rows = int(combine_output.shape[0])
+                off = int(region["byte_offset"])
+                nbytes = int(region["nbytes"])
+                plane = torch.as_strided(
+                    shared_workspace.view(torch.uint8)[off : off + nbytes].view(torch.bfloat16),
+                    (rows, int(self.num_topk), int(self.hidden_size)),
+                    tuple(int(s) for s in region["stride"]),
+                )
+                shared_out = None
+                shared_live_word = None
+                shared_live_rows = None
+                if getattr(launch_kernel, "fuse_shared", False):
+                    ws = launch_kernel._device_workspace
+                    sh_reg = launch_kernel.shared_output_region
+                    sh_base = local_workspace.view(torch.uint8)
+                    if ws.region(sh_reg).buffer_space == "tmp":
+                        sh_base = sh_base[_megamoe_tmp_buffer_span(launch_kernel)[0] :]
+                    sh_off = int(ws.offset(sh_reg))
+                    sh_nbytes = int(ws.nbytes(sh_reg))
+                    sh_stride = tuple(int(s) for s in ws.stride(sh_reg))
+                    shared_out = torch.as_strided(
+                        sh_base[sh_off : sh_off + sh_nbytes].view(torch.bfloat16),
+                        (rows, int(self.hidden_size)),
+                        sh_stride,
+                    )
+                    if getattr(launch_kernel, "shared_live_rows", False) and (
+                        self._shared_live_row_word is not None or int(shared_num_tokens) < rows
+                    ):
+                        shared_live_word = _shared_live_row_word_tensor(
+                            self._shared_live_row_word, local_workspace.device
+                        )
+                        shared_live_rows = int(shared_num_tokens)
+                num_experts = int(
+                    getattr(launch_kernel, "adaptive_route_experts", None)
+                    or launch_kernel.expert_count
+                )
+                scores_view = (
+                    topk_weights[:rows, : int(self.num_topk)]
+                    if region["apply_routing_weights"]
+                    else None
+                )
+                unreduced_slot[0] = MegaMoEUnreducedBF16(
+                    combine_plane=plane,
+                    topk_idx=topk_idx[:rows, : int(self.num_topk)],
+                    num_experts=num_experts,
+                    topk_score=scores_view,
+                    shared_output=shared_out,
+                    is_live=(
+                        lambda _sp=shared_ws_ptr, _lp=local_ws_ptr, _ep=epoch: (
+                            _MEGAMOE_LAUNCH_EPOCH.get(_sp) == _ep
+                            and _MEGAMOE_LAUNCH_EPOCH.get(_lp) == _ep
+                        )
+                    ),
+                    shared_live_row_word=shared_live_word,
+                    shared_live_rows=shared_live_rows,
+                )
+            elif _MEGAMOE_LAUNCH_EPOCH:
+                _MEGAMOE_LAUNCH_EPOCH.pop(_fkey[0], None)
+                _MEGAMOE_LAUNCH_EPOCH.pop(_fkey[1], None)
             return combine_output
 
         def _launch_compiled(

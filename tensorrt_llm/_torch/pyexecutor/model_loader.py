@@ -47,6 +47,7 @@ from ..mmap_utils import (page_cache_bytes, release_file_page_cache,
                           wait_for_page_migration_to_settle)
 from ..model_config import ModelConfig
 from ..modeling_v2 import modeling_v2_resolve, modeling_v2_resolve_on_all_ranks
+from ..modeling_v2._router_index import without_feature_checks
 from ..models import AutoModelForCausalLM
 from ..models.checkpoints import memory_init, model_hooks
 from ..models.checkpoints.base_weight_mapper import BaseWeightMapper
@@ -62,8 +63,8 @@ from ..modules.low_m_gemm import LOW_M_GEMM_ACTIVE, prepare_low_m_gemm
 from ..moe.fused_moe.moe_load_balancer import (BaseMoeLoadBalancer,
                                                maybe_create_moe_load_balancer)
 from ..virtual_memory import RestoreMode
-from .config_utils import (is_hybrid_linear, is_minimax_m3, is_mla,
-                           resolve_auto_ssm_cache_dtype,
+from .config_utils import (SSMStatePoolGeometry, is_hybrid_linear,
+                           is_minimax_m3, is_mla, resolve_auto_ssm_cache_dtype,
                            supports_fp4_mla_attention, uses_fp4_mla_attention,
                            validate_kimi_kda_state_dtype)
 
@@ -213,6 +214,25 @@ def validate_and_set_mamba_ssm_cache_dtype(
         mamba_ssm_philox_rounds: int = 10) -> None:
     mamba_ssm_cache_dtype = effective_mamba_ssm_cache_dtype(
         config, mamba_ssm_cache_dtype)
+    target = getattr(config, "modeling_v2_target", None)
+    declare_geometry = getattr(target, "get_ssm_state_pool_geometry", None)
+    geometry = (declare_geometry(config.pretrained_config,
+                                 mamba_ssm_cache_dtype)
+                if declare_geometry is not None else None)
+    if geometry is not None:
+        if not isinstance(geometry, SSMStatePoolGeometry):
+            raise TypeError(
+                "get_ssm_state_pool_geometry must return SSMStatePoolGeometry or None"
+            )
+        if geometry.dtype != mamba_ssm_cache_dtype:
+            raise ValueError(
+                "Target SSM state geometry dtype differs from the requested cache dtype"
+            )
+    if mamba_ssm_cache_dtype == torch.int8 and geometry is None:
+        raise ValueError(
+            "mamba_ssm_cache_dtype='int8' requires the selected target to declare "
+            "its state-pool geometry via get_ssm_state_pool_geometry")
+    config.ssm_state_pool_geometry = geometry
     validate_kimi_kda_state_dtype(config.pretrained_config,
                                   mamba_ssm_cache_dtype,
                                   mamba_ssm_stochastic_rounding)
@@ -1383,8 +1403,12 @@ class ModelLoader:
                 architectures[0]) or model_cls
         if preference_cls is None:
             # An architecture served only by modeling_v2 targets: the target
-            # supplies the model defaults and engine preferences.
-            preference_cls = model_cls = modeling_v2_resolve(config, llm_args)
+            # supplies the model defaults and engine preferences. Defer _features
+            # validation until load_config after those defaults (and Mamba
+            # snapshot adjustments) have updated llm_args.
+            with without_feature_checks():
+                preference_cls = model_cls = modeling_v2_resolve(
+                    config, llm_args)
             if model_cls is not None:
                 _reject_unsupported_model_llm_args(llm_args, model_cls)
 

@@ -34,6 +34,9 @@ from tensorrt_llm.mapping import Mapping
 
 
 class FakeAttention:
+    # Tests attach the legacy prepend hook only when needed.
+    prepended_fmha_lib_classes: tuple[type[Fmha], ...]
+
     def __init__(self, local_layer_idx: int = 0) -> None:
         self.is_mla_enable = False
         self.kv_lora_rank = None

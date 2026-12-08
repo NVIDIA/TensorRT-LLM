@@ -65,6 +65,7 @@ from tensorrt_llm._torch.attention.backends.sparse.params import SparseBackendFo
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.distributed import AllReduce, AllReduceParams, MiniMaxAllReduceRMS
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._native import namespace_of
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__dep2ctx import (
     native_ops,
@@ -5450,6 +5451,7 @@ _MSA_BACKEND_CLS, _MSA_KV_CACHE_MANAGER_CLS = _msa_engine.backend_classes(
 )
 
 
+@PrefillCudaGraph.supported()
 class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx(MiniMaxM3ForCausalLM):
     """MiniMax-M3.1 context (prefill) worker, sm_107, attention DP 2 + EP2 experts, text only.
 
