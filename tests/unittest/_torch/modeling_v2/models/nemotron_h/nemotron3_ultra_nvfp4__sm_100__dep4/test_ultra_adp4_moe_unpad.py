@@ -17,7 +17,14 @@ import torch
 
 __extra_import_path__ = ["."]
 from _moe_lockstep import lockstep  # noqa: E402
-from test_ultra_adp4_compact_moe import LATENT, _distribution, _input, _layer, _payloads, _timings  # noqa: E402
+from test_ultra_adp4_compact_moe import (  # noqa: E402
+    LATENT,
+    _distribution,
+    _input,
+    _layer,
+    _payloads,
+    _timings,
+)
 
 DEADLINE_S = 900
 EXPERT_CASES = (
