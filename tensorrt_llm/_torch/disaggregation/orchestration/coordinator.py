@@ -87,7 +87,7 @@ def uses_async_gen_transfer() -> bool:
 
 
 def paces_on_transfer_progress(
-    transceiver, dist, has_kv_connector: bool, group: bool = False
+    transceiver, dist, has_kv_connector: bool, group: bool = False, attention_dp: bool = False
 ) -> bool:
     """Whether pace_idle can wait for transfer progress instead of sleeping 1 ms.
 
@@ -99,11 +99,15 @@ def paces_on_transfer_progress(
     multi-rank world starts with collectives, so a woken rank would wait in them
     for ranks still pacing. With ``group``, the multi-rank form instead: the
     group pace (``pyexecutor/pace_group.py``) ends every rank's pace together.
+    Its vote must reach every rank. With ``attention_dp`` it rides the loop
+    head's TP allgather, so the TP group must be the whole world: with CP, the
+    ranks outside the leader's TP group would never see its gate.
     """
     return (
         transceiver is not None
         and transceiver.rings_transfer_progress is True
         and (dist.world_size > 1 if group else dist.world_size == 1)
+        and not (group and attention_dp and dist.tp_size != dist.world_size)
         and uses_async_gen_transfer()
         and not has_kv_connector
         and TransferProgress.supported()
@@ -2291,10 +2295,12 @@ class DisaggTransferCoordinator:
         A park ends on every rank at once: the leader's wait ends on its own
         rings, on a ring that a follower relays, at its next deadline, or after
         ``PaceGroup`` bounds; then it sends go. A rank whose pending work
-        became one that only polling advances since the vote ends the park at
-        once. Otherwise each rank keeps the fixed pacing: a 1 ms sleep while a
-        transfer is pending here. Only the leader's gate decides, so only the
-        leader counts rings.
+        became one that only polling advances since the vote, or that holds
+        requests the next fetch takes (those behind a control request that
+        fired after the vote ring nothing), ends the park at once. Otherwise
+        each rank keeps the fixed pacing: a 1 ms sleep while a transfer is
+        pending here. Only the leader's gate decides, so only the leader counts
+        rings.
         """
         quiet = self._progress_quiet_paces
         paced = _PACE_IDLE_SECONDS
@@ -2302,9 +2308,11 @@ class DisaggTransferCoordinator:
             self._pace_verdict = False
             self._pace_epoch += 1
             polled_only, timeout = self._idle_wait_timeout()
+            if polled_only or self._registry.has_queued_requests():
+                timeout = 0.0
             parked_at = time.monotonic()
             with self._pause_hang_detector():
-                group.pace(self._pace_epoch, self._progress_seen, 0.0 if polled_only else timeout)
+                group.pace(self._pace_epoch, self._progress_seen, timeout)
             paced = time.monotonic() - parked_at
         elif self._waiting_on_transfer():
             time.sleep(_PACE_IDLE_SECONDS)

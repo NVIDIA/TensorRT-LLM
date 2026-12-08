@@ -56,11 +56,16 @@ class TransferProgress:
         """Turn the doorbell on for this process.
 
         Returns:
-            Whether the executor can pace on progress here: False without eventfd.
+            Whether the executor can pace on progress here: False without
+            eventfd, or when it cannot open one (out of descriptors), so the
+            caller keeps the fixed sleep.
         """
         with self._lock:
             if self._fd is None and self.supported():
-                fd = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
+                try:
+                    fd = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
+                except OSError:
+                    return False
                 poller = select.poll()
                 poller.register(fd, select.POLLIN)
                 self._poller = poller

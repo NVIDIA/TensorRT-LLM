@@ -281,7 +281,11 @@ def test_a_follower_leaves_within_its_bound_when_the_leader_is_killed_on_the_nod
     parent, child = context.Pipe()
     holder = context.Process(target=_hold_word, args=(child,), daemon=True)
     holder.start()
+    # The holder has its own end, so a holder that fails before it sends ends the receive.
+    child.close()
     try:
+        if not parent.poll(10):
+            raise TimeoutError("no word from the holder process")
         name, nonce = parent.recv()
         follower = PaceGroup(_doorbell(), leader=False, word=NodeWakeGroup.attach(name, nonce))
         start = time.monotonic()
@@ -295,11 +299,62 @@ def test_a_follower_leaves_within_its_bound_when_the_leader_is_killed_on_the_nod
         assert pace_group.FOLLOWER_BOUND_S - 0.05 <= took < pace_group.FOLLOWER_BOUND_S + 1.0
         follower.close()
     finally:
+        parent.close()
         holder.join(5)
+        if holder.is_alive():
+            holder.terminate()
+            holder.join(5)
         try:
             os.unlink(f"/dev/shm/{name}")
         except (OSError, UnboundLocalError):
             pass
+
+
+def test_a_peer_that_sends_no_token_does_not_hold_the_leaders_eventfd_hand_off(monkeypatch):
+    """A peer that connects to the leader's hand-off socket and sends nothing times out on its
+    token read. The leader goes on to the next follower, which still gets the eventfd."""
+    if not (hasattr(socket, "send_fds") and hasattr(os, "eventfd") and sys.platform == "linux"):
+        pytest.skip("needs Linux SCM_RIGHTS and eventfd")
+    monkeypatch.setattr(pace_group, "_HANDOFF_S", 0.3)
+    fd = os.eventfd(0, os.EFD_CLOEXEC)
+    held, got, clients = [], [], []
+
+    def follow(offer):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as conn:
+            conn.settimeout(5)
+            conn.connect(offer[0])
+            conn.send(offer[1])
+            got.extend(socket.recv_fds(conn, 16, 1)[1])
+
+    def bcast(offer, root):
+        # First in the leader's accept queue: a peer that connects and never sends its token.
+        stalled = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        stalled.connect(offer[0])
+        held.append(stalled)
+        clients.append(threading.Thread(target=follow, args=(offer,), daemon=True))
+        clients[0].start()
+        return offer
+
+    node = SimpleNamespace(bcast=bcast, Barrier=lambda: None)
+    problems = []
+    leader = threading.Thread(
+        target=pace_group._pass_eventfd, args=(node, 0, fd, 2, problems), daemon=True
+    )
+    try:
+        leader.start()
+        leader.join(3)
+        stuck = leader.is_alive()
+    finally:
+        for conn in held:
+            conn.close()
+        leader.join(5)
+        for client in clients:
+            client.join(5)
+        for copy in got:
+            os.close(copy)
+        os.close(fd)
+    assert not stuck, "the leader waited on the silent peer's token"
+    assert problems == [] and len(got) == 1
 
 
 def test_a_follower_leaves_at_once_when_the_leaders_tcp_end_closes():
@@ -1286,7 +1341,9 @@ def test_a_log_line_that_raises_changes_no_outcome(two_hosts, monkeypatch):
     assert groups == [None] * len(_HOSTS)
 
 
-def _coordinator(leader: bool, waiting: bool = True, polled_only: bool = False, quiet=None):
+def _coordinator(
+    leader: bool, waiting: bool = True, polled_only: bool = False, quiet=None, queued: bool = False
+):
     """The tree's transfer coordinator with a group installed and its pending-work checks stubbed."""
     from tensorrt_llm._torch.disaggregation.orchestration import coordinator
 
@@ -1294,6 +1351,7 @@ def _coordinator(leader: bool, waiting: bool = True, polled_only: bool = False, 
     c._pace_group = SimpleNamespace(leader=leader, pace=Mock())
     c._pace_leader = leader
     c._pause_hang_detector = contextlib.nullcontext
+    c._registry = SimpleNamespace(has_queued_requests=Mock(return_value=queued))
     c._waiting_on_transfer = Mock(return_value=waiting)
     c._polled_only = Mock(return_value=polled_only)
     c._idle_wait_timeout = Mock(return_value=(polled_only, None if polled_only else 0.5))
@@ -1394,6 +1452,18 @@ def test_work_that_turned_polled_only_after_the_vote_ends_the_groups_pace_at_onc
         assert c._pace_verdict is False
 
 
+def test_requests_the_next_fetch_takes_end_the_groups_pace_at_once():
+    """A control request can fire after the vote and leave the requests behind it buffered on the
+    leader. The next fetch takes them, and no put rings for them, so the pace ends at once, as a
+    single rank's does not start."""
+    for leader in (True, False):
+        for queued, timeout in ((True, 0.0), (False, 0.5)):
+            c = _coordinator(leader=leader, queued=queued)
+            c._pace_verdict = True
+            c.pace_idle()
+            assert c._pace_group.pace.call_args.args[2] == timeout
+
+
 def test_only_the_leader_keeps_its_gates_count():
     """Without a verdict each rank keeps the fixed sleep; only the leader's gate counts the pace."""
     for leader in (True, False):
@@ -1455,7 +1525,7 @@ def _request_queue_statements():
         )
     ]
     wanted = (
-        "clock_free",
+        "announced",
         "self._paces_on_transfer_progress",
         "self._pace_group_eligible",
         "self.executor_request_queue",
@@ -1492,6 +1562,7 @@ def test_a_rank_that_opts_out_of_idle_notification_keeps_the_stock_request_queue
         dist=SimpleNamespace(rank=0, world_size=4),
         kv_cache_transceiver=SimpleNamespace(rings_transfer_progress=True),
         kv_connector_manager=None,
+        enable_attention_dp=False,
         _gen_admission=SimpleNamespace(enabled=False),
         _waiting_queue_needs_clock=False,
         enable_iter_perf_stats=False,
@@ -1500,6 +1571,7 @@ def test_a_rank_that_opts_out_of_idle_notification_keeps_the_stock_request_queue
     namespace = dict(
         self=owner,
         max_batch_size=8,
+        resource_governor_queue=None,
         paces_on_transfer_progress=paces_on_transfer_progress,
         idle_notification_opted_out=idle_notification_opted_out,
         TRANSFER_PROGRESS=doorbell,
@@ -1512,3 +1584,67 @@ def test_a_rank_that_opts_out_of_idle_notification_keeps_the_stock_request_queue
     assert ringing is owner._pace_group_eligible
     owner.executor_request_queue.request_queue.put(object())
     assert not doorbell.started and doorbell.rings() == 0
+
+
+@pytest.mark.parametrize(
+    "world_size, tp_size, attention_dp, governor, paces, group",
+    [
+        (1, 1, False, False, True, False),
+        (1, 1, False, True, False, False),
+        (4, 4, True, False, False, True),
+        (4, 4, True, True, False, False),
+        (4, 2, True, False, False, False),
+        (4, 2, False, False, False, True),
+    ],
+    ids=[
+        "one_rank",
+        "one_rank_resource_governor",
+        "attention_dp_tp4",
+        "attention_dp_tp4_resource_governor",
+        "attention_dp_tp2_cp2",
+        "tp2_cp2",
+    ],
+)
+def test_the_paces_keep_the_sleep_where_a_change_rings_nothing_or_the_vote_misses_ranks(
+    monkeypatch, world_size, tp_size, attention_dp, governor, paces, group
+):
+    """The executor's exact statements. A put on the resource governor's own queue rings nothing,
+    so with it neither pace waits on progress. With attention DP the group's vote rides the loop
+    head's TP allgather, which reaches the whole world only without CP: with TP2 in a world of 4,
+    every rank keeps the fixed sleep. Without attention DP the vote rides the request count
+    broadcast, which reaches every rank."""
+    from tensorrt_llm._torch.disaggregation.orchestration.coordinator import (
+        paces_on_transfer_progress,
+    )
+    from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
+    from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import idle_notification_opted_out
+
+    for name in (
+        "TLLM_MPI_IDLE_NOTIFICATION",
+        "TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP",
+        "TRTLLM_DISAGG_BENCHMARK_GEN_ONLY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    owner = SimpleNamespace(
+        dist=SimpleNamespace(rank=0, world_size=world_size, tp_size=tp_size),
+        kv_cache_transceiver=SimpleNamespace(rings_transfer_progress=True),
+        kv_connector_manager=None,
+        enable_attention_dp=attention_dp,
+        _gen_admission=SimpleNamespace(enabled=False),
+        _waiting_queue_needs_clock=False,
+        enable_iter_perf_stats=False,
+        batch_wait_timeout_ms=0,
+    )
+    namespace = dict(
+        self=owner,
+        max_batch_size=8,
+        resource_governor_queue=object() if governor else None,
+        paces_on_transfer_progress=paces_on_transfer_progress,
+        idle_notification_opted_out=idle_notification_opted_out,
+        TRANSFER_PROGRESS=TransferProgress(),
+        ExecutorRequestQueue=ExecutorRequestQueue,
+    )
+    exec(compile(_request_queue_statements(), "PyExecutor", "exec"), namespace)
+    supported = TransferProgress.supported()
+    assert owner._paces_on_transfer_progress is (paces and supported)
+    assert owner._pace_group_eligible is (group and supported)

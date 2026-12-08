@@ -2736,6 +2736,7 @@ class TestIdleDisaggLoopPacing:
         executor.active_requests = [self._make_request(**request_kwargs)]
         executor.executor_request_queue = Mock(**{"request_queue_size_snapshot.return_value": 0})
         executor.control_requests = []
+        executor.request_accumulated = []
 
         executor.disagg.pace_idle()
 
@@ -2754,6 +2755,30 @@ class TestIdleDisaggLoopPacing:
         executor.active_requests = []
         executor.executor_request_queue = Mock(**{"request_queue_size_snapshot.return_value": 1})
         executor.control_requests = []
+        executor.request_accumulated = []
+
+        executor.disagg.pace_idle()
+
+        sleep.assert_not_called()
+
+    def test_does_not_pace_while_requests_wait_behind_a_fired_control(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Requests that came behind a control request wait in request_accumulated
+        once it fires. The next fetch takes them, and no put rings for them, so
+        they are queued work too."""
+        sleep = Mock()
+        monkeypatch.setattr(
+            "tensorrt_llm._torch.disaggregation.orchestration.coordinator.time.sleep", sleep
+        )
+        executor = object.__new__(PyExecutor)
+        executor.kv_cache_transceiver = Mock()
+        executor.async_transfer_manager = Mock()
+        executor.async_transfer_manager.has_any_inflight_requests.return_value = True
+        executor.active_requests = []
+        executor.executor_request_queue = Mock(**{"request_queue_size_snapshot.return_value": 0})
+        executor.control_requests = []
+        executor.request_accumulated = [Mock()]
 
         executor.disagg.pace_idle()
 
@@ -2777,6 +2802,8 @@ class TestIdleDisaggLoopPacing:
         executor.active_requests = []
         executor.executor_request_queue = Mock(**{"request_queue_size_snapshot.return_value": 1})
         executor.control_requests = [Mock(control_requires_drain=True)]
+        # Requests behind the control wait for it too: the fetch takes none of them yet.
+        executor.request_accumulated = [Mock()]
 
         executor.disagg.pace_idle()
 

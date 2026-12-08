@@ -1897,13 +1897,15 @@ class PyExecutor:
         # The idle pacing waits for transfer progress instead of sleeping 1 ms
         # where every change it waits for rings TRANSFER_PROGRESS or has a
         # deadline (paces_on_transfer_progress). Timed generation admission and
-        # the waiting queue's wait cap act on the clock alone, so they keep the
-        # sleep.
-        clock_free = (not self._gen_admission.enabled
-                      and not self._waiting_queue_needs_clock)
+        # the waiting queue's wait cap act on the clock alone, and the resource
+        # governor's requests come on a queue of their own that rings nothing
+        # (only the loop head drains it), so they keep the sleep.
+        announced = (not self._gen_admission.enabled
+                     and not self._waiting_queue_needs_clock
+                     and resource_governor_queue is None)
         self._paces_on_transfer_progress = (paces_on_transfer_progress(
             self.kv_cache_transceiver, self.dist, self.kv_connector_manager
-            is not None) and clock_free and TRANSFER_PROGRESS.start())
+            is not None) and announced and TRANSFER_PROGRESS.start())
         # On more ranks, the group pace does the same once MPI idle
         # notification is active (pace_group.group_pace starts the doorbell).
         # A rank that opts out of idle notification never paces as a group,
@@ -1912,7 +1914,9 @@ class PyExecutor:
             self.kv_cache_transceiver,
             self.dist,
             self.kv_connector_manager is not None,
-            group=True) and clock_free and not idle_notification_opted_out())
+            group=True,
+            attention_dp=self.enable_attention_dp) and announced
+                                     and not idle_notification_opted_out())
 
         # request fetcher initialization
         self._set_global_steady_clock_offset()

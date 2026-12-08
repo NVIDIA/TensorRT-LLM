@@ -70,6 +70,10 @@ class PyExecutorRequestRegistry(ActiveRequestRegistry):
         # attention DP it may take nothing, and otherwise only cancellations.
         if self._executor.control_requests:
             return False
+        # Requests that came behind a control request wait in request_accumulated
+        # once it fires; the next fetch takes them, and no put rings for them.
+        if self._executor.request_accumulated:
+            return True
         # Read on every idle pass, so without the queue's lock: a put that races
         # the read shows on the next pass.
         return self._executor.executor_request_queue.request_queue_size_snapshot() > 0
