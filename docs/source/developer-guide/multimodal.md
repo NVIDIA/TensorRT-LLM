@@ -132,11 +132,17 @@ their token runs in the expanded prompt. It returns `None` when the available
 markers and output lengths cannot identify every item. An item is placeable
 when its modality has its own token ID, or when the item metadata gives the
 prompt order and exact output embedding lengths. Items that share one token
-group are cut in item order by those lengths. A request whose items cannot be
-placed runs without an item identity. Its KV blocks are keyed by its prompt
-tokens alone, and it shares no encoder outputs. Once hashing has worked for
-the processor, such a request with more than one modality is rejected
-instead.
+group are cut in item order by those lengths. One item owns every placeholder
+of the prompt and needs no length. A request is rejected with a `ValueError`
+that names the processor and the items when its items cannot be placed: several
+items that share a token group without declared lengths, mixed modalities that
+share a token group without an item order, an order or lengths that disagree
+with the prompt, or one image next to a framing token that stands apart from
+its placeholders, such as one typed into the text. A processor that runs
+without item identity, such as Whisper or one whose first hashing attempt
+failed, skips this placement check. A request whose processor returns no
+multimodal data for its media is always rejected. The item order comes from
+the request's `mm_item_order` or from the `item_refs` of the item metadata.
 
 Processors implement
 `get_mm_item_metadata(prompt_token_ids, multimodal_data, mm_item_order=None)` and
