@@ -735,6 +735,53 @@ class TestKimiK25Structure(unittest.TestCase):
         os.path.isdir(_KIMI_K25_MODEL_DIR), f"Model dir not found: {_KIMI_K25_MODEL_DIR}"
     )
     @pytest.mark.cpu_only
+    def test_kimi_uses_a_prompt_with_one_marker_per_video_chunk_as_written(self):
+        from PIL import Image
+
+        from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+
+        tokenizer = AutoTokenizer.from_pretrained(_KIMI_K25_MODEL_DIR, trust_remote_code=True)
+        processor = create_input_processor(_KIMI_K25_MODEL_DIR, tokenizer=tokenizer)
+        wrapped = create_input_processor_with_hash(processor)
+        pad = processor._media_placeholder_token_id
+        placeholder = "<|kimi_k25_video_placeholder|>"
+        chunk = "<|media_begin|>video<|media_content|><|media_pad|><|media_end|>"
+        clip = [Image.new("RGB", (448, 448))] * 4  # Four frames make one chunk.
+
+        def run(prompt, frames):
+            ids, extra = wrapped({"prompt": prompt, "multi_modal_data": {"video": [frames]}}, None)
+            return ids, extra["multimodal_input"].multimodal_hashes
+
+        ids, digests = run(placeholder, clip)
+        self.assertEqual(run("<|media_pad|>", clip), ([pad] * ids.count(pad), digests))
+        written = f"00:00:00.000{chunk}00:00:02.000{chunk}00:00:04.000{chunk}"
+        self.assertEqual(run(written, clip * 3), run(placeholder, clip * 3))
+
+        # One marker cannot hold three chunks.
+        with self.assertRaisesRegex(ValueError, "1 media placeholders for 3 media chunks"):
+            run("<|media_pad|>", clip * 3)
+        # Next to a video placeholder, the shared marker holds the other clip.
+        framed = "<|media_begin|><|media_pad|><|media_end|>"
+        marked = [
+            wrapped({"prompt": prompt, "multi_modal_data": {"video": [clip, clip * 3]}}, None)[0]
+            for prompt in (placeholder * 2, placeholder + framed)
+        ]
+        self.assertEqual(*marked)
+        # A prompt marks every item or none of them.
+        rule = "1 media markers for 2 media items; mark every image and video"
+        with self.assertRaisesRegex(ValueError, rule):
+            wrapped(
+                {
+                    "prompt": placeholder + "<|media_pad|>",
+                    "multi_modal_data": {"video": [clip] * 2},
+                },
+                None,
+            )
+
+    @unittest.skipUnless(
+        os.path.isdir(_KIMI_K25_MODEL_DIR), f"Model dir not found: {_KIMI_K25_MODEL_DIR}"
+    )
+    @pytest.mark.cpu_only
     def test_input_processor_video(self):
         """Input processor handles video input and produces video multimodal data.
 
