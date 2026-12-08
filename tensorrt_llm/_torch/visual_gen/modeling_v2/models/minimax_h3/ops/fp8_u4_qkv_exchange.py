@@ -10,7 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 _LOG2E = math.log2(math.e)
 _QK_STATIC_DESCALE_128 = math.sqrt(1.0 / ((128.0**-0.5) * _LOG2E))
@@ -456,10 +456,11 @@ def pack_qkv(q, k, v, valid_rows: int, group) -> tuple[torch.Tensor, torch.Tenso
 class H3UlyssesFp8QkvPack(OpWrapper):
     """Pack BF16 Q/K/V into 4-rank Ulysses FP8 send buffer with valid-row global maxima."""
 
+    ARCHS = frozenset({Arch.SM_100})
+
     CELLS = (
         Cell(why="four head shards with padded trailing rows", spec=dict(rows=5, valid_rows=3)),
     )
-    note = "Device validation pending; no architecture certified yet."
 
     def __call__(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, valid_rows: int, group):
         return pack_qkv(q, k, v, valid_rows, group)

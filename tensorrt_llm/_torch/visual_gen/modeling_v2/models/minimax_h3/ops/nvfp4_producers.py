@@ -4,7 +4,7 @@
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ..kernels import fused_adaln, fused_out_a2a, fused_out_quant, fused_quant
 
@@ -45,6 +45,7 @@ def _validate_adaln(x, w, mod, idx, gs):
 
 
 class H3NormModFp4(OpWrapper):
+    ARCHS = frozenset({Arch.SM_100})
     CELLS = (Cell(why="partial scale-row tile", spec=dict(rows=129, hidden=5120)),)
 
     def __call__(self, x, w, mod, idx, gs, eps, scale_col, shift_col):
@@ -61,6 +62,7 @@ class H3NormModFp4(OpWrapper):
 
 
 class H3GateResNormModFp4(OpWrapper):
+    ARCHS = frozenset({Arch.SM_100})
     CELLS = H3NormModFp4.CELLS
 
     def __call__(self, x, a, w, mod, idx, gs, eps, gate_col, scale_col, shift_col, gate_mod=None):
@@ -85,6 +87,7 @@ class H3GateResNormModFp4(OpWrapper):
 
 
 class H3SwiGLUFp4(OpWrapper):
+    ARCHS = frozenset({Arch.SM_100})
     CELLS = (Cell(why="partial row tile and zero inputs", spec=dict(rows=129, hidden=20480)),)
 
     def __call__(self, h, gs):
@@ -104,6 +107,7 @@ class H3SwiGLUFp4(OpWrapper):
 
 
 class H3OutQuantFp4(OpWrapper):
+    ARCHS = frozenset({Arch.SM_100})
     CELLS = H3NormModFp4.CELLS
 
     def __call__(self, x, gs):
@@ -118,6 +122,8 @@ class H3OutQuantFp4(OpWrapper):
 
 class H3OutAllToAllFp4(OpWrapper):
     """Scatter sequence rows and gather head columns as codes and scale bytes."""
+
+    ARCHS = frozenset({Arch.SM_100})
 
     CELLS = (
         Cell(why="four head shards with partial scale-row tile", spec=dict(ulysses=4, rows=129)),

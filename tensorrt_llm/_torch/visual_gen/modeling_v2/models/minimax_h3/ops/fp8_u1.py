@@ -13,7 +13,7 @@ from ..kernels import fp8_u1_projection_residual as projection_residual
 from ..kernels.fp8_u1_adaln import launch as adaln_launch
 from ..kernels.fused_adaln import h3_gate_res_norm_mod, h3_norm_mod
 from .adaln import gate_res_norm_mod, norm_mod
-from .fp8_u1_conversion import BLOCKS, THREADS, modules_for_device
+from .fp8_u1_conversion import BLOCKS, THREADS, fp8_u1_cast, fp8_u1_quantize, modules_for_device
 
 
 @torch.library.custom_op("h3_v2_fp8_u1::qkv_gemm", mutates_args=(), device_types="cuda")
@@ -291,8 +291,8 @@ def attention_projection(
         and raw.is_contiguous()
         and raw.data_ptr() % 16 == 0
     ):
-        activation = quant.quantize_config(
-            raw, input_scale, quant_factor, 0, quant.pdl, BLOCKS, THREADS
+        activation = fp8_u1_quantize(
+            quant.quantize_config, raw, input_scale, quant_factor, 0, quant.pdl, BLOCKS, THREADS
         )
     else:
         activation = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(raw, input_scale)[0]
@@ -390,7 +390,9 @@ def output_cast(hidden: torch.Tensor) -> torch.Tensor:
         and hidden.data_ptr() % 16 == 0
     )
     return (
-        cast.cast(hidden, 1, BLOCKS, THREADS) if eligible else hidden.to(torch.float32, copy=True)
+        fp8_u1_cast(cast.cast, hidden, 1, BLOCKS, THREADS)
+        if eligible
+        else hidden.to(torch.float32, copy=True)
     )
 
 
@@ -410,6 +412,8 @@ def _reference_quantize(x, scale):
 
 
 class Fp8U1Qkv(OpWrapper):
+    ARCHS = frozenset()
+    note = "SM107 target; device qualification pending."
     CELLS = (Cell("odd row count", dict(rows=7)),)
 
     def __call__(self, activation, weight, input_scale, weight_scale):
@@ -420,6 +424,8 @@ class Fp8U1Qkv(OpWrapper):
 
 
 class Fp8U1GateUp(OpWrapper):
+    ARCHS = frozenset()
+    note = "SM107 target; device qualification pending."
     CELLS = Fp8U1Qkv.CELLS
 
     def __call__(self, activation, packed_weight, input_scale, weight_scale, output_scale):
@@ -435,6 +441,8 @@ class Fp8U1GateUp(OpWrapper):
 
 
 class Fp8U1Down(OpWrapper):
+    ARCHS = frozenset()
+    note = "SM107 target; device qualification pending."
     CELLS = Fp8U1Qkv.CELLS
 
     def __call__(self, activation, weight, input_scale, weight_scale, hidden, modulation, indices):
@@ -450,6 +458,9 @@ class Fp8U1Down(OpWrapper):
 class Fp8U1Norm(OpWrapper):
     """BF16 rows of width 1..6144, with a contiguous norm-weight vector."""
 
+    ARCHS = frozenset()
+    note = "SM107 target; device qualification pending."
+
     CELLS = Fp8U1Qkv.CELLS
 
     def __call__(self, hidden, weight, modulation, indices, reciprocal_scale, eps):
@@ -461,6 +472,8 @@ class Fp8U1Norm(OpWrapper):
 
 
 class Fp8U1AttentionProjection(OpWrapper):
+    ARCHS = frozenset()
+    note = "SM107 target; device qualification pending."
     CELLS = Fp8U1Qkv.CELLS
 
     def __call__(
@@ -519,6 +532,8 @@ class Fp8U1AttentionProjection(OpWrapper):
 
 
 class Fp8U1OutputCast(OpWrapper):
+    ARCHS = frozenset()
+    note = "SM107 target; device qualification pending."
     CELLS = (Cell("vector tail", dict(rows=3, width=17)),)
 
     def __call__(self, hidden):

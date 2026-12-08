@@ -9,7 +9,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 _ULYSSES_SIZE = 4
 _LOCAL_HEADS = 14
@@ -205,8 +205,9 @@ def exchange_bf16_output(
 class H3UlyssesFp8OutputExchange(OpWrapper):
     """Quantize BF16 attention output with static FP8 scale, exchange across 4 ranks, and unpack."""
 
+    ARCHS = frozenset({Arch.SM_100})
+
     CELLS = (Cell(why="four head shards with odd token rows", spec=dict(rows=5)),)
-    note = "Device validation pending; no architecture certified yet."
 
     def __call__(
         self, attn_out: torch.Tensor, input_scale: torch.Tensor, group, *, block_r: int = 8

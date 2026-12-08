@@ -4,7 +4,7 @@
 import torch
 import torch.distributed as dist
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._utils import mpi_disabled
 
 
@@ -21,6 +21,8 @@ class UlyssesPackedFP8AllToAll(OpWrapper):
     its attention backend. The input is not modified or aliased by the outputs.
     """
 
+    ARCHS = frozenset({Arch.SM_100})
+
     CELLS = (
         Cell(
             why="single-rank byte-preserving exchange", spec=dict(size=1, rows=5, heads=2, dim=32)
@@ -33,7 +35,6 @@ class UlyssesPackedFP8AllToAll(OpWrapper):
             spec=dict(size=4, rows=3, heads=2, dim=17),
         ),
     )
-    note = "Device validation pending; no architecture certified yet."
 
     def __call__(
         self, send: torch.Tensor, group: dist.ProcessGroup

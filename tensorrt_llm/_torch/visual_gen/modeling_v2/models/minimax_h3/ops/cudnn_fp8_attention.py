@@ -5,7 +5,7 @@
 import torch
 import torch.nn.functional as F
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention._cudnn_sdpa import CudnnSdpaRunner
 
 
@@ -103,7 +103,7 @@ class H3CudnnFp8Runner(CudnnSdpaRunner):
 
 
 class H3CudnnFp8Attention(OpWrapper):
-    # Certification waits for the device tests; no architecture is claimed on the VM.
+    ARCHS = frozenset({Arch.SM_100})
     CELLS = (
         Cell(why="dense producer codes", spec=dict(lengths=None)),
         Cell(why="mixed full and empty prefixes", spec=dict(lengths=(7, 0))),

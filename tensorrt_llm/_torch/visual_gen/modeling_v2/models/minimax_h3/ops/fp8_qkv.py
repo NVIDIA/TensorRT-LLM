@@ -4,7 +4,7 @@
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ..kernels import fused_fp8_qk
 
@@ -23,6 +23,7 @@ def _norm_rope(x, weight, cos, sin, eps):
 
 
 class H3Fp8QKV(OpWrapper):
+    ARCHS = frozenset({Arch.SM_100})
     CELLS = tuple(
         Cell(why=f"{mode} scale, {layout}", spec=dict(mode=mode, ulysses=ulysses))
         for mode in ("dynamic", "qkstatic", "static")
