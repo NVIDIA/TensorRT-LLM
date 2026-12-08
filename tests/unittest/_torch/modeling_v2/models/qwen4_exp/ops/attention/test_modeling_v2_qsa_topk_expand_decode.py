@@ -169,8 +169,8 @@ def test_wide_rows_past_one_wave_in_row_order(rows: int, distribution: str) -> N
 
 
 # The decode-path shapes, captured in the decode CUDA graph: tp1's one row at 2560 columns,
-# the default target's relu-sparse decode and verify cells (1 and 128 rows at core's width, 1024
-# at MTP's), and the wide tables' decode cells (`graph` in their spec).
+# the relu-sparse decode and verify cells (1 and 128 rows at core's width, 1024 at MTP's, 2048
+# at 3104 one warp a row), and the wide tables' decode cells (`graph` in their spec).
 _GRAPH_SPECS = [dict(rows=1, pos=(8700,), width=2560)] + [
     c.spec
     for c in op.CELLS
