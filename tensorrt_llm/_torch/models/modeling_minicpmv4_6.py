@@ -843,12 +843,9 @@ class MiniCPMV4_6InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
             video_metadata = [getattr(vd, "metadata", None) for vd in video_datas]
         items = images or video_datas or []
         processor = self.processor
-        if (
-            len(items) > 1
-            and hasattr(processor, "valid_processor_kwargs")
-            and "return_text_replacement_offsets"
-            in processor.valid_processor_kwargs._defaults.get("text_kwargs", {})
-        ):
+        # transformers 5.23 and later define no _defaults on these kwargs.
+        defaults = getattr(getattr(processor, "valid_processor_kwargs", None), "_defaults", {})
+        if len(items) > 1 and "return_text_replacement_offsets" in defaults.get("text_kwargs", {}):
             mm_processor_kwargs = {
                 **mm_processor_kwargs,
                 "text_kwargs": {
