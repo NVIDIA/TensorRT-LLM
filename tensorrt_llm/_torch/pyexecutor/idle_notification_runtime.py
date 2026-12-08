@@ -187,13 +187,15 @@ def can_park_idle_requests(executor: PyExecutor) -> bool:
     completed request can still own a send/save, a cancelled generation receive
     or a context source claim can still be retiring, a cancellation can still
     wait for the loop-head vote, and an attention-DP peer can own work absent on
-    rank zero. Each of these may hold on one rank only, so each counts as busy
-    here rather than at the boundary. Keep the ordinary executor loop
-    progressing until every rank has drained it.
+    rank zero, and a fatal error sets ``is_shutdown`` on its own rank only.
+    Each of these may hold on one rank only, so each counts as busy here rather
+    than at the boundary. Keep the ordinary executor loop progressing until
+    every rank has drained it.
     """
     transceiver = executor.kv_cache_transceiver
     pending = (
-        executor._has_pending_connector_transfers()
+        executor.is_shutdown
+        or executor._has_pending_connector_transfers()
         or executor.async_transfer_manager.has_any_inflight_requests()
         or (transceiver is not None and not transceiver.check_gen_transfer_complete())
         or executor.disagg.has_local_retiring_gen_receives
@@ -343,6 +345,9 @@ _NO_SOCKET = ""
 _REMOTE_SETUP_S = 10.0
 _REMOTE_DIAL_S = 2.0
 _REMOTE_HELLO_S = 2.0
+# ZeroMqQueue's setup hello: the leader puts it on each remote follower's queue,
+# and the follower must take it within _REMOTE_HELLO_S before the group commits.
+_ZMQ_HELLO = "trtllm-idle-notification-hello"
 # The measure's bound beyond its probe gaps (remote_wake.MEASURE_STEPS of them): the round trips,
 # 20-30 ms at NIQL's defaults, and the ranks' skew.
 _REMOTE_MEASURE_S = 2.0
@@ -1799,6 +1804,65 @@ class IdleNotificationRuntime:
                                     )
                                     break
                         inactive = self._comm.bcast(refused, root=0)
+            if inactive is None and transport == "zmq":
+                # ZeroMqQueue's path is proven before the group commits to it, as the
+                # TCP channel's hello proves its own (_link): each remote follower binds
+                # its queue, the leader dials each and puts a hello, and each follower
+                # must take it within _REMOTE_HELLO_S. A bind, dial or hello that fails
+                # anywhere keeps every rank on the existing wait.
+                from queue import Empty
+
+                zmq_failure = None
+                if rank != 0 and not node_follower:
+                    try:
+                        receiver = ZeroMqQueue(
+                            address=(f"tcp://{self._address}:*", None),
+                            is_server=True,
+                            name="idle-request-notification",
+                        )
+                    except zmq.ZMQError as error:
+                        zmq_failure = (
+                            f"remote follower {rank} cannot bind its ZeroMqQueue ({error})"
+                        )
+                    else:
+                        queues.append(receiver)
+                # Authentication material is exchanged only through the existing
+                # MPI bootstrap, never through settings, diagnostics or logs.
+                endpoints = self._comm.gather(
+                    receiver.address if receiver is not None else None, root=0
+                )
+                if rank == 0:
+                    for follower, endpoint in enumerate(endpoints[1:], start=1):
+                        if endpoint is not None and self._tier(follower) is WakeTier.NODE:
+                            raise RuntimeError("Inconsistent idle notification wake tiers")
+                        if endpoint is None:
+                            continue  # same-node, or its bind failed, which it reports
+                        queue = ZeroMqQueue(
+                            address=endpoint, is_server=False, name="idle-request-notification"
+                        )
+                        queues.append(queue)
+                        senders.append(queue)
+                        try:
+                            queue.put(_ZMQ_HELLO)
+                        except zmq.ZMQError as error:
+                            zmq_failure = zmq_failure or (
+                                f"the leader cannot dial remote follower {follower} ({error})"
+                            )
+                elif receiver is not None:
+                    try:
+                        hello = receiver.get(timeout=_REMOTE_HELLO_S)
+                    except Empty:
+                        hello = None
+                    except RuntimeError as error:  # the queue's HMAC check
+                        hello = error
+                    if hello != _ZMQ_HELLO:
+                        zmq_failure = (
+                            f"remote follower {rank} got no ZeroMqQueue hello within "
+                            f"{_REMOTE_HELLO_S:g} s"
+                            + ("" if hello is None else f" ({hello!r} came instead)")
+                        )
+                if followers is None or followers:
+                    inactive = next((why for why in self._comm.allgather(zmq_failure) if why), None)
             if inactive is not None:
                 from tensorrt_llm.logger import logger
 
@@ -1810,6 +1874,13 @@ class IdleNotificationRuntime:
                 )
                 self.remote_transport = None
                 executor._idle_notification_runtime = None
+                # A queue this setup opened closes now, without sending what is queued.
+                for queue in queues:
+                    if queue.socket is not None:
+                        queue.socket.setsockopt(zmq.LINGER, 0)
+                    queue.close()
+                queues.clear()
+                senders.clear()
                 yield
                 return
             self.remote_transport = (
@@ -1856,31 +1927,6 @@ class IdleNotificationRuntime:
                             f"one wake group call for {len(direct)} remote followers"
                             f"{' and the same-node word' if node_group is not None else ''})"
                         )
-            if transport == "zmq" and rank != 0 and not node_follower:
-                receiver = ZeroMqQueue(
-                    address=(f"tcp://{self._address}:*", None),
-                    is_server=True,
-                    name="idle-request-notification",
-                )
-                queues.append(receiver)
-            # Authentication material is exchanged only through the existing
-            # MPI bootstrap, never through settings, diagnostics or logs.
-            endpoints = None
-            if transport == "zmq":
-                endpoints = self._comm.gather(
-                    receiver.address if receiver is not None else None, root=0
-                )
-            if endpoints is not None and rank == 0:
-                for follower, endpoint in enumerate(endpoints[1:], start=1):
-                    if (endpoint is None) != (self._tier(follower) is WakeTier.NODE):
-                        raise RuntimeError("Inconsistent idle notification wake tiers")
-                    if endpoint is None:
-                        continue
-                    queue = ZeroMqQueue(
-                        address=endpoint, is_server=False, name="idle-request-notification"
-                    )
-                    queues.append(queue)
-                    senders.append(queue)
             # One limit for every follower's tier, so the leader's choice of
             # carrying the count is the same in every notice.
             notification = IdleRequestNotification(

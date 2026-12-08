@@ -12,6 +12,7 @@ without it.
 import ctypes
 import multiprocessing
 import os
+import platform
 import random
 import threading
 import time
@@ -79,16 +80,70 @@ def _delta(before: dict[str, int], after: dict[str, int]) -> dict[str, int]:
     return {key: after[key] - before[key] for key in before}
 
 
-def _wait_until_parked(thread: threading.Thread) -> None:
-    """Return once ``thread`` sleeps in a system call."""
-    stat_path = f"/proc/{os.getpid()}/task/{thread.native_id}/stat"
+# A waiter thread's own bound: far past a healthy wake, so only a missed one meets it.
+_WAIT_S = 10
+
+
+def _close_after(waiter: threading.Thread, follower: NodeWakeGroup) -> None:
+    """Close ``follower`` once ``waiter``, whose wait is bounded, has left it.
+
+    A native park touches the word and the waiter count when it returns, so the
+    mapping must outlive the wait; a waiter still alive keeps it mapped.
+    """
+    if waiter.ident is not None:
+        waiter.join(_WAIT_S + 5)
+    if not waiter.is_alive():
+        follower.close()
+
+
+def _parked_on(pid: int, tid: int, address: int) -> bool | None:
+    """Whether task ``tid`` of ``pid`` sleeps in a futex call on ``address``; None if unreadable."""
+    try:
+        with open(f"/proc/{pid}/task/{tid}/syscall") as syscall_file:
+            fields = syscall_file.read().split()
+    except OSError:
+        return None
+    return fields[:2] == [str(cpu_wake._SYS_FUTEX[platform.machine()]), hex(address)]
+
+
+def _wait_until_parked(thread: threading.Thread, address: int) -> None:
+    """Return once ``thread`` sleeps in its futex wait on ``address``, its group's word.
+
+    A sleeping state alone does not tell: a thread that waits for the GIL before
+    its wait reaches the futex sleeps too, and a publish then finds no waiter.
+    """
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        with open(stat_path) as stat_file:
-            if stat_file.read().rsplit(")", 1)[1].split()[0] == "S":
-                return
+        parked = _parked_on(os.getpid(), thread.native_id, address)
+        if parked is None:  # no syscall file here: the task's state is all there is
+            with open(f"/proc/{os.getpid()}/task/{thread.native_id}/stat") as stat_file:
+                parked = stat_file.read().rsplit(")", 1)[1].split()[0] == "S"
+        if parked:
+            return
         time.sleep(0.001)
-    pytest.fail("The waiter did not park")
+    pytest.fail("The waiter did not park on its word")
+
+
+def _wait_for_child_park(where: tuple[int, int, int], group: NodeWakeGroup) -> None:
+    """Return once the child's thread ``where`` (pid, tid, word address) sleeps in its futex wait.
+
+    Where this process may not read the child's system call, a native group's
+    waiter count shows that the child counted itself; a Python waiter does not
+    count itself, so the check falls back to a short delay.
+    """
+    pid, tid, address = where
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        parked = _parked_on(pid, tid, address)
+        if parked is None:
+            if group.impl != "native":
+                time.sleep(0.05)
+                return
+            parked = group._waiters.value > 0
+        if parked:
+            return
+        time.sleep(0.001)
+    pytest.fail("The child did not park on its word")
 
 
 @needs_node_wake
@@ -129,11 +184,12 @@ def test_publish_wakes_a_parked_waiter_once(make_group, futex_calls, impl) -> No
     group = make_group(impl)
     follower = NodeWakeGroup.attach(group.name, group.nonce, impl=impl)
     result = []
-    waiter = threading.Thread(target=lambda: result.append(follower.wait(0)))
+    # A missed wake ends the wait with TimeoutError, which the result check then fails.
+    waiter = threading.Thread(target=lambda: result.append(follower.wait(0, timeout=_WAIT_S)))
     try:
         before = futex_calls()
         waiter.start()
-        _wait_until_parked(waiter)
+        _wait_until_parked(waiter, follower._address)
         group.publish(9)
         waiter.join(5)
         assert not waiter.is_alive() and result == [9]
@@ -141,7 +197,7 @@ def test_publish_wakes_a_parked_waiter_once(make_group, futex_calls, impl) -> No
         assert calls["wake"] == 1 and calls["wait"] >= 1
         assert group._waiters.value == 0
     finally:
-        follower.close()
+        _close_after(waiter, follower)
 
 
 def _holds_the_gil(function) -> bool:
@@ -206,7 +262,8 @@ def test_wake_word_gives_the_creators_words_and_check_value_checks_a_publish(
 
 def _wait_in_child(name: str, nonce: int, impl: str, ready, results) -> None:
     follower = NodeWakeGroup.attach(name, nonce, impl=impl)
-    ready.set()
+    # Where the parent can watch this thread's wait: its process, thread and word.
+    ready.put((os.getpid(), threading.get_native_id(), follower._address))
     results.put(follower.wait(0, timeout=10))
     follower.close()
 
@@ -216,19 +273,23 @@ def _wait_in_child(name: str, nonce: int, impl: str, ready, results) -> None:
 def test_publish_wakes_a_waiter_in_another_process(make_group, impl) -> None:
     group = make_group(impl)
     context = multiprocessing.get_context("fork")
-    ready, results = context.Event(), context.Queue()
+    ready, results = context.Queue(), context.Queue()
     child = context.Process(
         target=_wait_in_child, args=(group.name, group.nonce, impl, ready, results)
     )
     child.start()
     try:
-        assert ready.wait(10)
+        where = ready.get(timeout=10)
         group.unlink()
-        time.sleep(0.05)
+        # The child is in its futex wait, not about to read: the publish must wake it.
+        _wait_for_child_park(where, group)
         group.publish(MAX_WAKE_VALUE)
         assert results.get(timeout=10) == MAX_WAKE_VALUE
     finally:
         child.join(10)
+        if child.is_alive():
+            child.terminate()
+            child.join(10)
     assert child.exitcode == 0
 
 
@@ -265,6 +326,26 @@ def test_a_stale_value_does_not_satisfy_the_next_wait(make_group, impl) -> None:
 
 @needs_node_wake
 @pytest.mark.parametrize("impl", IMPLS)
+@pytest.mark.parametrize("first", ["unlink", "close"])
+def test_a_name_already_removed_still_unlinks_and_closes(make_group, impl, first) -> None:
+    # Something else removed the name (a /dev/shm cleanup) before the creator's unlink, or
+    # before its close, which unlinks too: neither raises, and the close still publishes the
+    # closed bit to an attached follower.
+    group = make_group(impl)
+    follower = NodeWakeGroup.attach(group.name, group.nonce, impl=impl)
+    try:
+        os.unlink(os.path.join(cpu_wake._SHM_DIR, group.name))
+        if first == "unlink":
+            group.unlink()
+        group.close()
+        with pytest.raises(ConnectionAbortedError):
+            follower.wait(0, timeout=5)
+    finally:
+        follower.close()
+
+
+@needs_node_wake
+@pytest.mark.parametrize("impl", IMPLS)
 @pytest.mark.parametrize("published", [None, 4])
 def test_close_wakes_a_parked_waiter_and_later_waits(make_group, impl, published) -> None:
     # The waiter has read everything published, nothing or 4, when the group closes.
@@ -278,14 +359,15 @@ def test_close_wakes_a_parked_waiter_and_later_waits(make_group, impl, published
 
     def wait() -> None:
         try:
-            follower.wait(last)
+            # Bounded: a close that does not wake it fails the errors check below.
+            follower.wait(last, timeout=_WAIT_S)
         except ConnectionAbortedError as error:
             errors.append(error)
 
     waiter = threading.Thread(target=wait)
     try:
         waiter.start()
-        _wait_until_parked(waiter)
+        _wait_until_parked(waiter, follower._address)
         group.close()
         waiter.join(5)
         assert not waiter.is_alive() and len(errors) == 1
@@ -293,7 +375,7 @@ def test_close_wakes_a_parked_waiter_and_later_waits(make_group, impl, published
             follower.wait(last)
         group.close()
     finally:
-        follower.close()
+        _close_after(waiter, follower)
 
 
 @needs_node_wake
@@ -323,7 +405,7 @@ def test_close_keeps_the_last_value_for_a_waiter_that_has_not_read_it(
 
 def _read_after_close_in_child(name: str, nonce: int, impl: str, ready, closed, results) -> None:
     follower = NodeWakeGroup.attach(name, nonce, impl=impl)
-    ready.set()
+    ready.put((os.getpid(), threading.get_native_id(), follower._address))
     if closed is not None and not closed.wait(10):
         results.put("the creator did not close")
         return
@@ -346,23 +428,26 @@ def test_a_value_published_just_before_close_reaches_another_process(
     # after the close ("late"), or is parked when the value lands ("parked").
     group = make_group(impl)
     context = multiprocessing.get_context("fork")
-    ready, closed, results = context.Event(), context.Event(), context.Queue()
+    ready, closed, results = context.Queue(), context.Event(), context.Queue()
     child = context.Process(
         target=_read_after_close_in_child,
         args=(group.name, group.nonce, impl, ready, closed if reader == "late" else None, results),
     )
     child.start()
     try:
-        assert ready.wait(10)
+        where = ready.get(timeout=10)
         group.unlink()
         if reader == "parked":
-            time.sleep(0.05)
+            _wait_for_child_park(where, group)
         group.publish(7)
         group.close()
         closed.set()
         assert results.get(timeout=10) == [7, "closed"]
     finally:
         child.join(10)
+        if child.is_alive():
+            child.terminate()
+            child.join(10)
     assert child.exitcode == 0
 
 
