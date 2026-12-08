@@ -9,6 +9,7 @@ from types import MethodType, SimpleNamespace
 
 import pytest
 
+from tensorrt_llm._torch.pyexecutor.disagg_adapter import PyExecutorEffects
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 
@@ -466,6 +467,28 @@ def test_a_fatal_error_reaches_a_waiter_that_the_shutdown_wakes_first(monkeypatc
     assert published == [7]
     # _handle_errors' own wake, then the one that publishes the error response.
     assert errors_at_wake == [executor._fatal_error] * 2
+    assert not executor._event_loop_error_delivered.is_set()
+
+
+def test_a_coordinator_fatal_error_wakes_a_waiter_before_the_error_path_runs():
+    """The disaggregated coordinator's fatal error (PyExecutorEffects.fail_fatal) shuts the executor
+    down as every other shutdown does: it wakes the response waiters itself, after it records the fatal
+    error. The test holds the error path until the waiter has raised, so only that wake can reach it.
+    Fail-before: fail_fatal set is_shutdown without a wake, so the waiter slept until _handle_errors woke it."""
+    executor = _executor()
+    thread, raised = _sleeping_executor_waiter(executor, executor._await_single_response)
+    errors_at_wake = _errors_at_each_wake(executor)
+    raised_first = []
+
+    def handle_errors(*_args, **_kwargs):
+        thread.join(timeout=2)
+        raised_first.extend(raised)
+
+    executor._handle_errors = handle_errors
+    PyExecutorEffects(executor).fail_fatal("the device was lost")
+    thread.join(timeout=5)
+    assert raised_first == ["Event loop terminated with error: Fatal error: the device was lost"]
+    assert errors_at_wake == [executor._fatal_error]
     assert not executor._event_loop_error_delivered.is_set()
 
 
