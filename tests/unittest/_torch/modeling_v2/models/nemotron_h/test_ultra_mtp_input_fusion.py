@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Ultra dual RMSNorm/concat, FlashInfer parity and changed-input graph replay.
 
-Local SM100 certification. The complete prefill envelope is explicitly large;
-no new CI registration. Real MTP sampling/cache behavior has its own model gate.
+The full SM100 prefill envelope uses the large test marker. Sampling and cache behavior have separate model tests.
 """
 
 import math

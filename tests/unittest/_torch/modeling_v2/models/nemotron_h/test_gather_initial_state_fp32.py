@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Ultra initial-state copy/cast/mask, page offsets, and live graph metadata.
 
-Local SM100 certification, with no new CI registration. The large cell uses
+The large SM100 cell uses
 about 4.32 GiB backing storage to exercise real offsets past signed int32.
 """
 

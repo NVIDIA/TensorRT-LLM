@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Local experimental Cake SSD FP32-state gates, without model integration.
+"""Cake SSD prefill tests with FP32 state.
 
 True Ultra geometry, independent FP32 recurrence, partial packed sequences,
 FP32 state-retention negative control and warmed side-stream CUDA graph.
-The full prefill envelope is large; no new CI registration.
+The full prefill envelope uses the large test marker.
 """
 
 import math

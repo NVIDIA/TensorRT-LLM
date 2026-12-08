@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Ultra shared Relu2/static-FP8 byte equivalence and changed-input graph replay.
 
-Local SM100 certification; no new CI registration. The prefill-envelope probe
+The prefill-envelope probe
 is marked large, while the normal cells cover scalar scales, actual ADP MTP
 row counts, all BF16 input codes, and FP8/BF16 rounding boundaries.
 """
