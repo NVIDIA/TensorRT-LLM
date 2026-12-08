@@ -26,11 +26,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
-from tensorrt_llm._torch.peft.lora.loaders import HfLoraLoader
-from tensorrt_llm._torch.peft.lora.manager import LoraManager, supports_native_fp8_lora
+from tensorrt_llm._torch.peft.lora.config import LoraConfig
+from tensorrt_llm._torch.peft.lora.loaders import HfLoraLoader, get_all_hf_lora_weights
+from tensorrt_llm._torch.peft.lora.manager import (
+    LoraManager,
+    load_torch_hf_lora,
+    supports_native_fp8_lora,
+)
 from tensorrt_llm.mapping import Mapping
 
 
@@ -142,6 +148,138 @@ def _create_dummy_hf_moe_lora_adapter(
     save_file(weights, str(adapter_dir / "adapter_model.safetensors"))
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "dtype,is_moe,use_dora",
+    [
+        pytest.param(torch.float16, False, True, id="config-only"),
+        pytest.param(torch.float16, False, False, id="dense-fp16-use_dora-false"),
+        pytest.param(torch.float8_e4m3fn, False, None, id="dense-fp8-no-use_dora"),
+        pytest.param(torch.float16, True, None, id="moe-fp16-no-use_dora"),
+        pytest.param(torch.float8_e4m3fn, True, False, id="moe-fp8-use_dora-false"),
+    ],
+)
+def test_dora_is_rejected(
+    tmp_path: Path, dtype: torch.dtype, is_moe: bool, use_dora: bool | None
+) -> None:
+    """Reject a DoRA adapter before its CUDA operations or registration."""
+    if is_moe:
+        _create_dummy_hf_moe_lora_adapter(tmp_path, dtype=dtype)
+        model_config = MockModelConfig(
+            lora_target_modules=["moe_h_to_4h"],
+            trtllm_modules_to_hf_modules={"moe_h_to_4h": "mlp.experts.gate_proj"},
+        )
+        weights_path = tmp_path / "adapter_model.safetensors"
+        weights = load_file(str(weights_path))
+        prefix = "base_model.model.model.layers.0.mlp.experts.0.gate_proj"
+        weights[f"{prefix}.lora_magnitude_vector"] = torch.ones(128)
+        save_file(weights, str(weights_path))
+    else:
+        _create_dummy_hf_lora_adapter(tmp_path, dtype=dtype, use_dora=True, modules=["q_proj"])
+        prefix = "base_model.model.model.layers.0.self_attn.q_proj"
+        model_config = MockModelConfig()
+
+    config_path = tmp_path / "adapter_config.json"
+    config = json.loads(config_path.read_text())
+    if use_dora is None:
+        config.pop("use_dora", None)
+    else:
+        config["use_dora"] = use_dora
+    config_path.write_text(json.dumps(config))
+    if use_dora:
+        # The configuration alone must suffice, even without checkpoint weights.
+        (tmp_path / "adapter_model.safetensors").unlink()
+
+    manager = LoraManager(
+        mapping=Mapping(world_size=1, rank=0, tp_size=1),
+        model_config=model_config,
+        cpp_peft_cache_manager=MagicMock(),
+    )
+    with (
+        patch.object(torch.Tensor, "cuda") as transfer,
+        patch.object(torch.cuda, "get_device_capability") as capability,
+        pytest.raises(NotImplementedError, match="DoRA adapters are not supported") as error,
+    ):
+        manager.load_from_hf([str(tmp_path)], model_config, uids=["dora"])
+
+    trigger = (
+        f"{config_path} sets use_dora"
+        if use_dora
+        else f"{prefix}.lora_magnitude_vector is a DoRA magnitude vector"
+    )
+    assert trigger in str(error.value)
+    transfer.assert_not_called()
+    capability.assert_not_called()
+    assert manager.num_lora_adapters == 0
+    assert not manager.cpp_lora_weights
+    assert not manager.cpp_lora_config
+    assert not manager.lora_weights
+    assert not manager.lora_weights_pointers_list
+
+    if use_dora:
+        save_file({}, str(tmp_path / "adapter_model.safetensors"))
+    lora_config = LoraConfig(
+        lora_dir=[str(tmp_path)],
+        trtllm_modules_to_hf_modules=model_config.trtllm_modules_to_hf_modules,
+    )
+    with pytest.raises(NotImplementedError, match="DoRA adapters are not supported") as error:
+        load_torch_hf_lora(lora_config)
+    assert trigger in str(error.value)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "hf_modules,component",
+    [
+        pytest.param({"k_proj"}, None, id="unsupported-module"),
+        pytest.param({"q_proj"}, "decoder", id="other-component"),
+    ],
+)
+def test_dora_magnitude_filters(hf_modules: set[str], component: str | None) -> None:
+    """Magnitude vectors outside the selected modules or component remain ignored."""
+    key = "base_model.model.model.layers.0.self_attn.q_proj.lora_magnitude_vector"
+    assert not get_all_hf_lora_weights({key: torch.ones(64)}, hf_modules, component)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("use_dora", [True, False], ids=["config", "magnitude-only"])
+def test_dora_rejection_preserves_earlier_adapters(tmp_path: Path, use_dora: bool) -> None:
+    """Config rejection precedes all loading; weight rejection preserves earlier registrations."""
+    good_dir = tmp_path / "good"
+    dora_dir = tmp_path / "dora"
+    good_dir.mkdir()
+    dora_dir.mkdir()
+    _create_dummy_hf_lora_adapter(good_dir, num_layers=1)
+    _create_dummy_hf_lora_adapter(dora_dir, num_layers=1, use_dora=True)
+    config_path = dora_dir / "adapter_config.json"
+    config = json.loads(config_path.read_text())
+    config["use_dora"] = use_dora
+    config_path.write_text(json.dumps(config))
+
+    model_config = MockModelConfig()
+    manager = LoraManager(
+        mapping=Mapping(world_size=1, rank=0, tp_size=1),
+        model_config=model_config,
+        cpp_peft_cache_manager=MagicMock(),
+    )
+    with (
+        patch.object(torch.Tensor, "cuda", lambda tensor: tensor),
+        patch.object(torch.cuda, "get_device_capability", return_value=(8, 0)),
+        patch("tensorrt_llm._torch.peft.lora.manager.supports_native_fp8_lora", return_value=False),
+        pytest.raises(NotImplementedError, match="DoRA adapters are not supported"),
+    ):
+        manager.load_from_hf([str(good_dir), str(dora_dir)], model_config, uids=["good", "dora"])
+
+    expected_uids = set() if use_dora else {"good"}
+    assert manager.num_lora_adapters == len(expected_uids)
+    assert set(manager.cpp_lora_weights) == expected_uids
+    assert set(manager.cpp_lora_config) == expected_uids
+    assert set(manager.lora_weights_pointers_list) == expected_uids
+    assert not manager.lora_weights
+    if not use_dora:
+        assert manager.uid_to_low_ranks("good") == {0: {"attn_q": 8, "attn_k": 8, "attn_v": 8}}
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class TestLoraManagerRetainDeviceTensors(unittest.TestCase):
     """Tests for the _retain_device_tensors flag that prevents GPU memory leaks."""
@@ -234,7 +372,7 @@ class TestLoraManagerRetainDeviceTensors(unittest.TestCase):
     "Native FP8 LoRA requires SM90 or SM100",
 )
 class TestLoraManagerFp8(unittest.TestCase):
-    def test_hf_loader_reports_dense_fp8_dtype(self):
+    def test_hf_loader_reports_fp8_dtype(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             adapter_dir = Path(tmpdir) / "adapter"
             adapter_dir.mkdir()
@@ -247,9 +385,9 @@ class TestLoraManagerFp8(unittest.TestCase):
 
             loader = HfLoraLoader([str(adapter_dir)])
 
-        self.assertEqual(loader.get_dense_lora_dtype(), torch.float8_e4m3fn)
+        self.assertEqual(loader.get_lora_dtype(), torch.float8_e4m3fn)
 
-    def test_hf_loader_ignores_expert_only_fp8_dtype(self):
+    def test_hf_loader_reports_expert_only_fp8_adapter_dtype(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             adapter_dir = Path(tmpdir) / "adapter"
             adapter_dir.mkdir()
@@ -257,38 +395,9 @@ class TestLoraManagerFp8(unittest.TestCase):
 
             loader = HfLoraLoader([str(adapter_dir)])
 
-        self.assertIsNone(loader.get_dense_lora_dtype())
+        self.assertEqual(loader.get_lora_dtype(), torch.float8_e4m3fn)
 
-    def test_fp8_dora_is_rejected(self):
-        model_config = MockModelConfig()
-        manager = LoraManager(
-            mapping=Mapping(world_size=1, rank=0, tp_size=1),
-            model_config=model_config,
-            cpp_peft_cache_manager=MagicMock(),
-        )
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            adapter_dir = Path(tmpdir) / "adapter"
-            adapter_dir.mkdir()
-            _create_dummy_hf_lora_adapter(
-                adapter_dir,
-                rank=16,
-                num_layers=1,
-                dtype=torch.float8_e4m3fn,
-                use_dora=True,
-            )
-
-            with self.assertRaisesRegex(
-                NotImplementedError,
-                "DoRA is not supported with FP8 LoRA weights on SM90/SM100",
-            ):
-                manager.load_from_hf(
-                    model_dirs=[str(adapter_dir)],
-                    model_config=model_config,
-                    uids=["fp8-dora"],
-                )
-
-    def test_fp8_moe_weights_are_converted_to_model_dtype(self):
+    def test_fp8_moe_weights_remain_fp8(self):
         model_config = MockModelConfig(
             lora_target_modules=["moe_h_to_4h"],
             trtllm_modules_to_hf_modules={"moe_h_to_4h": "mlp.experts.gate_proj"},
@@ -311,9 +420,9 @@ class TestLoraManagerFp8(unittest.TestCase):
                 uids=["fp8-moe"],
             )
 
-        self.assertEqual(manager.cpp_lora_weights["fp8-moe"].dtype, torch.bfloat16)
+        self.assertEqual(manager.cpp_lora_weights["fp8-moe"].dtype, torch.float8_e4m3fn)
 
-    def test_mixed_fp8_dense_and_moe_modules_are_rejected_before_cache_mutation(self):
+    def test_mixed_fp8_dense_and_moe_modules_use_one_fp8_cache_dtype(self):
         model_config = MockModelConfig(
             lora_target_modules=["attn_q", "moe_h_to_4h"],
             trtllm_modules_to_hf_modules={
@@ -335,14 +444,96 @@ class TestLoraManagerFp8(unittest.TestCase):
             adapter_dir.mkdir()
             _create_dummy_hf_moe_lora_adapter(adapter_dir, include_dense=True)
 
+            manager.load_from_hf(
+                model_dirs=[str(adapter_dir)],
+                model_config=model_config,
+                uids=["mixed-fp8"],
+            )
+
+        self.assertEqual(manager.cpp_lora_weights["mixed-fp8"].dtype, torch.float8_e4m3fn)
+
+    def test_fp8_moe_misaligned_rank_is_rejected_before_cache_mutation(self):
+        model_config = MockModelConfig(
+            lora_target_modules=["moe_h_to_4h"],
+            trtllm_modules_to_hf_modules={"moe_h_to_4h": "mlp.experts.gate_proj"},
+            dtype="bfloat16",
+        )
+        manager = LoraManager(
+            mapping=Mapping(world_size=1, rank=0, tp_size=1),
+            model_config=model_config,
+            cpp_peft_cache_manager=MagicMock(),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adapter_dir = Path(tmpdir)
+            _create_dummy_hf_moe_lora_adapter(adapter_dir, rank=8)
+            with self.assertRaisesRegex(ValueError, "multiples of 16.*rank=8"):
+                manager.load_from_hf(
+                    model_dirs=[str(adapter_dir)], model_config=model_config, uids=["misaligned"]
+                )
+        self.assertNotIn("misaligned", manager.cpp_lora_weights)
+
+    def test_fp8_moe_and_bf16_dense_are_rejected_before_cache_mutation(self):
+        model_config = MockModelConfig(
+            lora_target_modules=["attn_q", "moe_h_to_4h"],
+            trtllm_modules_to_hf_modules={
+                "attn_q": "q_proj",
+                "attn_k": "k_proj",
+                "attn_v": "v_proj",
+                "moe_h_to_4h": "mlp.experts.gate_proj",
+            },
+            dtype="bfloat16",
+        )
+        manager = LoraManager(
+            mapping=Mapping(world_size=1, rank=0, tp_size=1),
+            model_config=model_config,
+            cpp_peft_cache_manager=MagicMock(),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adapter_dir = Path(tmpdir)
+            _create_dummy_hf_moe_lora_adapter(adapter_dir, include_dense=True)
+            weights_path = str(adapter_dir / "adapter_model.safetensors")
+            weights = load_file(weights_path)
+            weights = {
+                name: tensor.to(torch.bfloat16) if "self_attn" in name else tensor
+                for name, tensor in weights.items()
+            }
+            save_file(weights, weights_path)
+            with self.assertRaisesRegex(ValueError, "checkpoint weights must have one dtype"):
+                HfLoraLoader([str(adapter_dir)]).get_lora_dtype()
             with self.assertRaisesRegex(ValueError, "one PEFT cache dtype"):
                 manager.load_from_hf(
-                    model_dirs=[str(adapter_dir)],
-                    model_config=model_config,
-                    uids=["mixed-fp8"],
+                    model_dirs=[str(adapter_dir)], model_config=model_config, uids=["mixed"]
                 )
+        self.assertNotIn("mixed", manager.cpp_lora_weights)
 
-        self.assertNotIn("mixed-fp8", manager.cpp_lora_weights)
+    def test_heterogeneous_expert_dtypes_are_rejected(self):
+        model_config = MockModelConfig(
+            lora_target_modules=["moe_h_to_4h"],
+            trtllm_modules_to_hf_modules={"moe_h_to_4h": "mlp.experts.gate_proj"},
+            dtype="bfloat16",
+        )
+        manager = LoraManager(
+            mapping=Mapping(world_size=1, rank=0, tp_size=1),
+            model_config=model_config,
+            cpp_peft_cache_manager=MagicMock(),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adapter_dir = Path(tmpdir)
+            _create_dummy_hf_moe_lora_adapter(adapter_dir)
+            weights_path = str(adapter_dir / "adapter_model.safetensors")
+            weights = load_file(weights_path)
+            weights = {
+                name: tensor.to(torch.bfloat16) if ".experts.1." in name else tensor
+                for name, tensor in weights.items()
+            }
+            save_file(weights, weights_path)
+            with self.assertRaisesRegex(ValueError, "checkpoint weights must have one dtype"):
+                HfLoraLoader([str(adapter_dir)]).get_lora_dtype()
+            with self.assertRaisesRegex(ValueError, "MoE LoRA experts must have one output dtype"):
+                manager.load_from_hf(
+                    model_dirs=[str(adapter_dir)], model_config=model_config, uids=["heterogeneous"]
+                )
+        self.assertNotIn("heterogeneous", manager.cpp_lora_weights)
 
     def test_partial_qkv_fp8_adapter_uses_fp8_placeholders(self):
         model_config = MockModelConfig(dtype="bfloat16")
@@ -517,7 +708,8 @@ class TestLoraManagerFp8(unittest.TestCase):
                 dtype=torch.float8_e4m3fn,
                 input_dtype=torch.float8_e5m2,
             )
-            self.assertIsNone(HfLoraLoader([str(adapter_dir)]).get_dense_lora_dtype())
+            with self.assertRaisesRegex(ValueError, "checkpoint weights must have one dtype"):
+                HfLoraLoader([str(adapter_dir)]).get_lora_dtype()
 
             with self.assertRaisesRegex(
                 ValueError, "FP8 LoRA input and output weights must have the same dtype"

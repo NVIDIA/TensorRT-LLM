@@ -12,6 +12,7 @@ LoRA (Low-Rank Adaptation) is a parameter-efficient fine-tuning technique that e
    - [NeMo LoRA Format](#nemo-lora-format)
    - [Routed-Expert MoE LoRA](#routed-expert-moe-lora)
    - [Cache Management](#cache-management)
+   - [CUDA Graph Adapter Capacity](#cuda-graph-adapter-capacity)
    - [Options for Performance Tuning](#options-for-performance-tuning)
 4. [TRTLLM serve with LoRA](#trtllm-serve-with-lora)
    - [YAML Configuration](#yaml-configuration)
@@ -29,13 +30,15 @@ The PyTorch backend provides LoRA support, allowing you to:
 - Use LoRA with quantized models
 - Support both HuggingFace and NeMo LoRA formats
 
+**Limitation:** DoRA adapters are rejected at load time on the PyTorch backend, regardless of module type or adapter dtype.
+
 ## Basic Usage
 
 ### Single LoRA Adapter
 
 ```python
 from tensorrt_llm import LLM
-from tensorrt_llm._torch.peft.lora.config import LoraConfig
+from tensorrt_llm.llmapi import LoraConfig
 from tensorrt_llm.executor.request import LoRARequest
 from tensorrt_llm.sampling_params import SamplingParams
 
@@ -121,7 +124,7 @@ llm = LLM(
 
 #### Native FP8 adapter support
 
-The base model's quantization and the LoRA adapter's data type are independent. Dense LoRA modules can keep
+The base model's quantization and the LoRA adapter's data type are independent. Dense and routed-expert MoE LoRA modules can keep
 FP8 E4M3 adapter weights and execute them with native FP8 grouped GEMM kernels on the following architectures:
 
 | GPU architecture | Native FP8 adapter support |
@@ -132,8 +135,27 @@ FP8 E4M3 adapter weights and execute them with native FP8 grouped GEMM kernels o
 | Blackwell (SM120/SM121) | No |
 
 If native FP8 LoRA kernels are unavailable for the current device or were excluded from the TensorRT-LLM build,
-the adapter weights are converted to the model compute data type. Native FP8 adapter weights are not supported
-for routed-expert MoE LoRA modules; see [Routed-Expert MoE LoRA](#routed-expert-moe-lora).
+the adapter weights are converted to the model compute data type. Routed-expert modules require the CUTLASS
+backend; see [Routed-Expert MoE LoRA](#routed-expert-moe-lora).
+
+For routed-expert adapters, native FP8 is selected from the checkpoint's `float8_e4m3fn` dtype.
+All adapter matrices must have one dtype, and the rank, input dimension, and output dimension must be
+multiples of 16. Save the adapter matrices as BF16 or FP16 to use the compute-dtype
+path instead.
+
+Native FP8 reduces adapter tensor storage from two bytes per element (BF16/FP16) to one byte. This
+halves the weight payload in the PEFT cache, not total engine memory or necessarily allocated cache capacity.
+This storage reduction does not imply a latency or throughput improvement: each routed-expert FC1/FC2 LoRA stage casts its
+input to FP8, adding a full input read/write pass. These casts reuse existing LoRA result buffers;
+they do not add full-size workspace allocations. The final grouped-GEMM epilogue writes directly to
+BF16/FP16, so no result-conversion pass is needed.
+
+This execution path is lossy. Activations and the low-rank intermediate are rounded to E4M3 with
+unit scale and saturation at magnitude 448. The final LoRA delta is accumulated in FP32 and stored
+in the model's BF16/FP16 compute dtype; it is not rounded or saturated to FP8. There is no dynamic
+activation scaling. Check application accuracy before deploying an FP8 adapter, especially when
+activations or low-rank intermediates approach the saturation limit. Accuracy depends on the adapter
+and workload; there is no universal error bound.
 
 ### NeMo LoRA Format
 
@@ -162,21 +184,20 @@ LoRA can be applied to the routed-expert projections of a Mixture-of-Experts (Mo
 | Aspect | Supported |
 |---|---|
 | MoE backend | `CUTLASS` only (other backends raise an error at construction). |
-| Base-weight dtype | bf16 / fp16. Quantized base weights (FP8, NVFP4, INT4, INT8) are not yet supported. |
+| Base-weight dtype | bf16 / fp16 or per-tensor FP8 (QDQ). FP8 block-scale, NVFP4, MXFP8, INT4, and INT8 are not supported. |
 | Adapter modules | `moe_h_to_4h` (gate side of SwiGLU), `moe_gate` (up side), `moe_4h_to_h` (down). `moe_h_to_4h` and `moe_4h_to_h` must both be present; `moe_gate` is optional (gated activations only). |
 | Adapter layout | Per-expert (stacked `[num_experts, ...]`). |
 | Multi-LoRA in flight | Yes. Reuses the existing slot manager. |
 | Execution modes | Eager and CUDA-graph capture/replay (see below). Both feed the same grouped-GEMM LoRA core. |
 | min-latency mode | Not supported with MoE LoRA. |
 | Alltoall (WideEP) | Not supported with MoE LoRA. |
-| DoRA on MoE modules | Not supported (and rejected at load time). |
 | `register_to_config` + `torch.compile` | Not supported with MoE LoRA. |
 
 #### Enabling routed-expert MoE LoRA
 
 ```python
 from tensorrt_llm import LLM
-from tensorrt_llm._torch.peft.lora.config import LoraConfig
+from tensorrt_llm.llmapi import LoraConfig
 
 lora_config = LoraConfig(
     lora_target_modules=[
@@ -229,7 +250,7 @@ The per-request schema is not itself CUDA-graph capturable (its host-side adapte
 
 #### What is rejected, and where
 
-If you supply MoE LoRA on a non-Cutlass backend or with quantization, `create_moe` raises at construction with a message pointing at the offending setting. At runtime, the fused MoE op also rejects min-latency mode + LoRA, alltoall + LoRA, and per-request (eager-schema) inputs under CUDA-graph capture (use the slot-indexed schema for capture).
+If you supply MoE LoRA on a non-Cutlass backend or with unsupported base quantization, `create_moe` raises at construction with a message pointing at the offending setting. At runtime, the fused MoE op also rejects min-latency mode + LoRA, alltoall + LoRA, and per-request (eager-schema) inputs under CUDA-graph capture (use the slot-indexed schema for capture).
 
 ### Cache Management
 
@@ -248,6 +269,28 @@ llm = LLM(
     peft_cache_config=peft_cache_config
 )
 ```
+
+### CUDA Graph Adapter Capacity
+
+CUDA graphs are enabled by default; set `cuda_graph_config: null` in the serving YAML to disable them.
+A decode batch that runs as a CUDA graph can use at most `LoraConfig.max_loras` distinct adapters,
+or 8 when `max_loras` is unset. Requests with the same `lora_int_id` count as one adapter. This is the
+second `LoRARequest` argument, or `lora_request.lora_int_id` in a serve request, rather than `lora_name`.
+
+Size `max_loras` to cover the maximum number of distinct adapters in a CUDA-graph decode batch.
+Using the maximum number of distinct adapters across concurrent requests is sufficient. A CUDA-graph
+decode batch contains at most `cuda_graph_config.max_batch_size` requests (128 by default), which
+also bounds the number of adapter slots a batch can need.
+
+Setting a positive `max_loras` also sizes the device LoRA cache for that many adapters at
+`max_lora_rank`, and takes precedence over `peft_cache_config.device_cache_percent`. Increasing
+`max_loras` therefore uses more GPU memory. The percentage-based sizing in [Cache Management](#cache-management)
+applies when `max_loras` is unset.
+
+If a CUDA-graph decode batch uses more distinct adapters than available slots, the forward step
+fails with `Batch with more unique LoRA adapters (N) than max_num_adapters=M is not supported`.
+Every in-flight request on the executor fails, and repeated overflows can exhaust its error budget
+and shut it down. Decode batches that run eagerly are not subject to this graph adapter-slot limit.
 
 ### Options for Performance Tuning
 
@@ -282,12 +325,12 @@ Create a `config.yaml` file:
 lora_config:
   lora_target_modules: ['attn_q', 'attn_k', 'attn_v']
   max_lora_rank: 8
+  max_loras: 16  # 16 CUDA graph adapter slots; also sizes the GPU LoRA cache.
 ```
+
 ### Starting the Server
 ```bash
-python -m tensorrt_llm.commands.serve
-     /path/to/model \
-    --config config.yaml
+trtllm-serve /path/to/model --config config.yaml
 ```
 
 ### Client Usage

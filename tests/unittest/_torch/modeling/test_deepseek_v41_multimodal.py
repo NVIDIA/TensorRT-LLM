@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
+import os
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -24,7 +26,9 @@ from tensorrt_llm._torch.models.modeling_deepseekv41_multimodal import (
     DeepseekV41ForConditionalGeneration,
 )
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import PreparedLlmInputs
+from tensorrt_llm._torch.pyexecutor.engine.multimodal import setup_mm_encoder_attn_metadata
 from tensorrt_llm.inputs import create_input_processor_with_hash
+from tensorrt_llm.inputs.shared_prompt_store import SharedPromptStore
 
 pytestmark = pytest.mark.cpu_only
 _IMAGE_ID = 129264
@@ -195,6 +199,9 @@ def test_complete_vision_and_aligner_match_reference(
         actual = aligner(model(patches, 4, 5), 4, 5)
         expected = _reference_encoder(model, aligner, vision_config, patches, 4, 5)
     torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
+    torch.testing.assert_close(model(patches.flatten(2), 4, 5), model(patches, 4, 5))
+    patch = patches[:1].flatten(1)
+    torch.testing.assert_close(model(patch.unsqueeze(0), 1, 1), model(patch, 1, 1).unsqueeze(0))
     model.bfloat16()
     assert model.patch_embed.proj.weight.dtype == torch.bfloat16
     for name, parameter in model.named_parameters():
@@ -214,27 +221,41 @@ def test_wrapper_encodes_image_spans_and_tracks_active_positions(
     wrapper.image_end = nn.Parameter(torch.tensor([-3.0, -4.0]))
     wrapper.image_newline = nn.Parameter(torch.tensor([-5.0, -6.0]))
     pixels = torch.randn(20, 3, 2, 2)
-    params = [
-        SimpleNamespace(
-            multimodal_data={
-                "image": {
-                    "pixel_values": [pixels],
-                    "image_grid_hw": [(4, 5)],
-                    "llm_grid_hw": [(2, 2)],
-                    "num_tokens": [8],
+
+    params = []
+    expected = []
+    for image, height, width in [(pixels, 4, 5), (-pixels, 5, 4), (pixels * 2, 4, 5)]:
+        params.append(
+            SimpleNamespace(
+                multimodal_data={
+                    "image": {
+                        "pixel_values": [image],
+                        "image_grid_hw": [(height, width)],
+                        "llm_grid_hw": [(2, 2)],
+                        "num_tokens": [8],
+                    }
                 }
-            }
+            )
         )
-    ]
+        features = _reference_encoder(
+            wrapper.vision, wrapper.aligner, vision_config, image, height, width
+        )
+        expected.extend(
+            (
+                wrapper.image_start[None],
+                features[:2],
+                wrapper.image_newline[None],
+                features[2:],
+                wrapper.image_newline[None],
+                wrapper.image_end[None],
+            )
+        )
+
+    for param in params:
+        wrapper.validate_multimodal_request_data(param.multimodal_data)
     output = wrapper.encode_multimodal_inputs(params)
-    features = wrapper.aligner(wrapper.vision(pixels, 4, 5), 4, 5)
-    torch.testing.assert_close(output[[1, 2, 4, 5]], features)
-    torch.testing.assert_close(
-        output[[0, 3, 6, 7]],
-        torch.stack(
-            (wrapper.image_start, wrapper.image_newline, wrapper.image_newline, wrapper.image_end)
-        ),
-    )
+    torch.testing.assert_close(output, torch.cat(expected), rtol=2e-5, atol=2e-6)
+
     ids = torch.tensor([_IMAGE_ID] * 10)
     kwargs = wrapper.get_language_model_extra_forward_kwargs(
         raw_input_ids=ids,
@@ -261,6 +282,40 @@ def test_wrapper_encodes_image_spans_and_tracks_active_positions(
             **({"context_requests": requests} if requests is not None else {}),
         )
         assert wrapper.llm.forward.call_args.kwargs["context_requests"] is requests
+
+
+@pytest.mark.parametrize(
+    "item_limit,patch_budget,max_patches",
+    [(1, 32768, 8100), (4, 16200, 16200)],
+    ids=["item-limit", "patch-budget"],
+)
+def test_wrapper_bounds_image_batches(item_limit, patch_budget, max_patches) -> None:
+    wrapper = _wrapper()
+    wrapper.model_config = SimpleNamespace(
+        max_batch_size=item_limit, max_num_tokens=8192, extra_attrs={}
+    )
+    wrapper.vision = Mock(side_effect=lambda pixels, height, width: pixels[:, ::9, :2])
+    wrapper.aligner = Mock(side_effect=lambda features, height, width: features)
+    wrapper.image_start = wrapper.image_end = wrapper.image_newline = torch.zeros(2)
+    setup_mm_encoder_attn_metadata(wrapper, object(), patch_budget, None)
+
+    # At patch size 14 a 1260 x 1260 image has 90 x 90 patches.
+    pixels = [torch.full((1,), float(i)).expand(8100, 3, 14, 14) for i in range(4)]
+
+    def encode(images):
+        image = {
+            "pixel_values": images,
+            "image_grid_hw": [(90, 90)] * len(images),
+            "llm_grid_hw": [(30, 30)] * len(images),
+            "num_tokens": [932] * len(images),
+        }
+        return wrapper.encode_multimodal_inputs([SimpleNamespace(multimodal_data={"image": image})])
+
+    expected = torch.cat([encode([image]) for image in pixels])
+    wrapper.vision.reset_mock()
+    torch.testing.assert_close(encode(pixels), expected, rtol=0, atol=0)
+    batch_patches = [math.prod(call.args[0].shape[:2]) for call in wrapper.vision.call_args_list]
+    assert max(batch_patches) == max_patches
 
 
 def test_wrapper_request_lifecycle_preserves_image_history() -> None:
@@ -301,3 +356,107 @@ def test_wrapper_request_lifecycle_preserves_image_history() -> None:
     )
     wrapper.release_request_state(41)
     provider.release_request_state.assert_called_once_with(41)
+
+
+_V41_CHECKPOINT = (
+    Path(os.environ.get("LLM_MODELS_ROOT", "/code/llm-models")) / "DeepSeek-V4.1-Flash"
+)
+
+
+def _shared_cache_frontend(cache_dir: str, max_bytes: int, requests, results) -> None:
+    """A frontend process: encode each prompt it receives through the shared cache."""
+    from tensorrt_llm._torch.models.deepseek_v41_processor import DeepseekV41InputProcessor
+    from tensorrt_llm.llmapi.llm_args import PromptTokenCacheConfig
+    from tensorrt_llm.sampling_params import SamplingParams
+    from tensorrt_llm.tokenizer.deepseek_v41 import DeepseekV41Tokenizer
+
+    tokenizer = DeepseekV41Tokenizer.from_pretrained(str(_V41_CHECKPOINT))
+    processor = DeepseekV41InputProcessor(
+        str(_V41_CHECKPOINT),
+        PretrainedConfig.from_pretrained(str(_V41_CHECKPOINT)),
+        tokenizer,
+        prompt_token_cache_config=PromptTokenCacheConfig(path=cache_dir, max_bytes=max_bytes),
+    )
+    params = SamplingParams(add_special_tokens=False)
+    for prompt in iter(requests.get, None):
+        ids, _ = processor({"prompt": prompt}, params)
+        results.put(ids == tokenizer.encode(prompt, add_special_tokens=False))
+
+
+@pytest.mark.skipif(
+    not (_V41_CHECKPOINT / "tokenizer.json").is_file(),
+    reason=f"DeepSeek-V4.1 tokenizer not present at {_V41_CHECKPOINT}",
+)
+@pytest.mark.parametrize("cap_blocks", [None, 2], ids=["large", "evicting"])
+def test_prompt_token_cache_shared_by_processes(tmp_path, cap_blocks: int | None) -> None:
+    """prompt_token_cache_config: frontend processes sharing one directory give every
+    multi-turn prompt the ids of a full encode, reusing turns other processes stored."""
+    import multiprocessing
+    import random
+
+    # The store counts whole file-system blocks, so the evicting cap is two blocks.
+    max_bytes = 64 << 20 if cap_blocks is None else cap_blocks * os.statvfs(tmp_path).f_frsize
+
+    from tensorrt_llm.tokenizer.deepseek_v41 import encode_messages
+
+    rng = random.Random(0)
+    words = ["alpha", "beta", " gamma", "12345", "\n\n", "工具", "tool_call", "  x", "é"]
+    conversations = [[{"role": "system", "content": f"Agent {c}. " * 60}] for c in range(4)]
+    schedule = []
+    for _ in range(5):
+        for messages in conversations:
+            messages.append({"role": "user", "content": " ".join(rng.choices(words, k=40))})
+            schedule.append(encode_messages(messages, thinking_mode="thinking"))
+            messages.append({"role": "assistant", "content": " ".join(rng.choices(words, k=30))})
+
+    context = multiprocessing.get_context("spawn")
+    results = context.Queue()
+    frontends = []
+    for _ in range(3):
+        requests = context.Queue()
+        process = context.Process(
+            target=_shared_cache_frontend,
+            args=(str(tmp_path / "cache"), max_bytes, requests, results),
+        )
+        process.start()
+        frontends.append((process, requests))
+    try:
+        # 3 processes and 4 conversations: consecutive turns go to different processes.
+        for index, prompt in enumerate(schedule):
+            frontends[index % len(frontends)][1].put(prompt)
+            assert results.get(timeout=300), f"request {index} differs from a full encode"
+    finally:
+        for process, requests in frontends:
+            requests.put(None)
+            process.join(timeout=60)
+        # Each queue's feeder thread exits once the queue is closed and joined.
+        for queue in [results] + [requests for _, requests in frontends]:
+            queue.close()
+            queue.join_thread()
+    assert all(process.exitcode == 0 for process, _ in frontends)
+
+    entries = [entry.stat() for entry in (tmp_path / "cache").glob("*.entry")]
+    assert sum(entry.st_size for entry in entries) <= max_bytes
+    # A directory other users can write is refused: they could plant ids for a known prompt.
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o770)
+    with pytest.raises(PermissionError, match="not writable by group or others"):
+        SharedPromptStore(str(shared), max_bytes)
+    # Entries are owner-only; a directory swapped in at the path or an entry others can
+    # write is not read.
+    assert all(entry.st_mode & 0o077 == 0 for entry in entries)
+    store = SharedPromptStore(str(tmp_path / "own"), max_bytes)
+    store.put(b"key", b"value")
+    (tmp_path / "own").rename(tmp_path / "moved")
+    (tmp_path / "own").mkdir(mode=0o700)
+    assert store.get(b"key") == b"value"
+    next((tmp_path / "moved").glob("*.entry")).chmod(0o664)
+    assert store.get(b"key") is None
+    if cap_blocks is None:
+        # Each turn stored its prompt; every later turn reused the previous turn's entry,
+        # written by another process, and demoted it.
+        assert len(entries) == len(schedule)
+        assert sum(entry.st_mtime == 0 for entry in entries) == len(schedule) - len(conversations)
+    else:
+        assert 0 < len(entries) < len(schedule)

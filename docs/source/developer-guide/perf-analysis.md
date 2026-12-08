@@ -86,6 +86,16 @@ Set environment variable `TLLM_NVTX_DEBUG=1`.
 Set environment variable `TLLM_PROFILE_RECORD_GC=1`.
 
 
+### Select custom PyTorch profiler regions
+
+Set `TLLM_PROFILE_CUSTOM_REGIONS` before process startup. Unset, empty or
+whitespace-only values select `workflow,mpi,nccl,nanobind`; `kv` and `moe` are
+opt-in. Set `none` to disable all custom scopes, or list categories separated by
+commas. Invalid nonempty selections warn and use the defaults. Selection is
+cached for the process lifetime. See the
+[shared profiler contract](profiler-metadata.md) for the capture prerequisites
+and execution-trace metadata format.
+
 ### Enable GIL information in NVTX markers
 
 Append “python-gil” to Nsys “-t” option.
@@ -96,7 +106,19 @@ Append “python-gil” to Nsys “-t” option.
 ### Collect PyTorch profiler results
 
 1. Set environment variable `TLLM_PROFILE_START_STOP=A-B` to specify the range of the iterations to be collected.
-2. Set environment variable `TLLM_TORCH_PROFILE_TRACE=<path>`, and the results will be saved to `<path>`.
+2. Set `TLLM_TORCH_PROFILE_TRACE=<path>` as the output filename base. Each rank writes its own Chrome trace, and the actual exported path is logged.
+
+A single environment range keeps the filename `<base>-rank-<rank><extension>`.
+For multiple environment ranges, each output also includes its start and stop
+iterations to prevent later windows from overwriting earlier ones. For example,
+`TLLM_PROFILE_START_STOP=1-100,400-500` with
+`TLLM_TORCH_PROFILE_TRACE=chrome.json` writes
+`chrome-rank-0-iterations-1-100.json` and
+`chrome-rank-0-iterations-400-500.json` on rank 0. An early exit uses the current
+iteration as the end of the filename range. A runtime request uses its own
+filename and activities at its scheduled start, including when an environment
+range starts on the same iteration. Other environment windows use their
+configured trace path and default activities.
 
 For VisualGen, use `TLLM_PROFILE_VISUAL_GEN_START_STOP` instead. Numeric ranges select
 per-request denoise steps, while `predenoise`, `postdenoise`, and `all` select the
@@ -148,19 +170,21 @@ Say we want to profile iterations 100 to 150 on a `trtllm-bench`/`trtllm-serve` 
 # Prepare dataset for the benchmark
 trtllm-bench --model ${MODEL_PATH} \
     prepare-dataset \
-    --output dataset.txt \
+    --output /tmp/dataset.txt \
     token-norm-dist \
     --num-requests=${NUM_SAMPLES} \
     --input-mean=1000 --output-mean=1000 --input-stdev=0 --output-stdev=0
 
 # Benchmark and profile
+# To profile a server, replace the entire trtllm-bench invocation below
+# (including its arguments) with your trtllm-serve command and server arguments.
 TLLM_PROFILE_START_STOP=100-150 nsys profile \
   -o trace -f true \
   -t 'cuda,nvtx,python-gil' -c cudaProfilerApi \
   --cuda-graph-trace node \
   -e TLLM_PROFILE_RECORD_GC=1,TLLM_LLMAPI_ENABLE_NVTX=1,TLLM_TORCH_PROFILE_TRACE=trace.json \
   --trace-fork-before-exec=true \
-  trtllm-bench \ # or trtllm-serve command
+  trtllm-bench \
     --model deepseek-ai/DeepSeek-V3 \
     --model_path ${MODEL_PATH} \
     throughput \
@@ -171,7 +195,8 @@ TLLM_PROFILE_START_STOP=100-150 nsys profile \
 
 The Nsight Systems reports will be saved to `trace.nsys-rep`. Use NVIDIA Nsight Systems application to open it.
 
-The PyTorch profiler results will be saved to `trace.json`. Use `chrome://tracing/` to inspect the saved profile.
+The PyTorch profiler results will be saved per rank as `trace-rank-<rank>.json`
+(for example, `trace-rank-0.json`). Use `chrome://tracing/` to inspect the saved profile.
 
 ## MoE Expert Load Balance Analysis (Perfect Router)
 
@@ -236,6 +261,41 @@ ENABLE_PERFECT_ROUTER=1 trtllm-serve ...
 |----------|----------------|
 | Similar performance with/without perfect router | Router load balancing is not a bottleneck; focus optimization efforts elsewhere |
 | Significant improvement with perfect router | The learned router is causing load imbalance; consider router optimization or load balancing strategies |
+
+### Replacing Expert IDs Instead of Logits
+
+`ENABLE_PERFECT_ROUTER=expert_ids` keeps the learned router and its routing
+method, then replaces the routed expert IDs with a perfectly balanced
+assignment: every EP rank and every expert receives an equal share of the
+routes (within one) for any token count, and the receiver order is rotated by
+the sender rank. The routing scales are left as computed.
+
+Use it where logits cannot steer the routing, for example the DeepSeek-V4 hash
+layers, which pick experts from the token IDs, or where the token count changes
+every iteration, as in context-only benchmarks: the IDs come from one cached
+table per expert geometry, sized to `max_num_tokens`, so no logits are
+synthesized per token count.
+
+It applies where the MoE scheduler computes the routed expert IDs outside the
+MoE kernel: always with `MEGAMOE_CUTEDSL`, `CUTLASS`, `DEEPGEMM` and `CUTEDSL`,
+and with other backends under attention DP or with DeepSeek-V4 routing. A
+backend that routes inside its kernel, such as `TRTLLM` without attention DP,
+has no routed expert IDs to replace: the mode logs a warning and has no effect
+there, so use `ENABLE_PERFECT_ROUTER=1` instead.
+
+With the load balancer off, the gap to a plain run bounds what any MoE load
+balancer can gain:
+
+```bash
+# Learned routing, load balancer off
+trtllm-bench ...
+# Perfectly balanced routing, load balancer off (upper bound)
+ENABLE_PERFECT_ROUTER=expert_ids trtllm-bench ...
+```
+
+The layer-wise benchmarks (`examples/layer_wise_benchmarks`) accept the same
+environment variable with `--balance-method NotModified` and without
+`--replay-file-path`, whose recorded routing would replace the balanced IDs.
 
 ### Supported Models
 

@@ -12,15 +12,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Model-free GPU/NIXL lifecycle qualification in two owned CTX2/GEN2 MPI jobs.
+"""Model-free GPU/NIXL lifecycle qualification in independent CTX and GEN MPI jobs.
 
 The completion gate first observes genuine NIXL DONE, then withholds that evidence
 from the production sender. These are backend/ownership and software-containment
 tests, NOT outstanding-DMA, platform-fence, replacement, or initialized-executor tests.
 The cancellation/cleanup seam uses real PyExecutor methods on a model-free shell.
+The context-first profile uses BF16 K/V storage with every TP rank active.
 Generic V2 NVFP4 key/scale storage isolates lifecycle coverage from the unfinished
 dense FP4 MLA manager/serving integration and its extra high-precision-tail roles.
-No transport environment is changed, and no replacement starts after fail-stop.
+FP4 transport settings stay unchanged; context-first explicitly selects its required
+UCX backend. No replacement starts after fail-stop.
 """
 
 from __future__ import annotations
@@ -59,13 +61,82 @@ _CASES = (
     "cancel_before_publication",
     "cancel_late_aux",
     "cancel_late_kv",
+    "cancel_peer_first",
     "timeout_late_aux",
     "source_fatal",
     "destination_fatal",
 )
+_CONTEXT_FIRST_CASES = (
+    "baseline",
+    "cancel_late_kv",
+    "cancel_peer_first",
+    "source_fatal",
+    "destination_fatal",
+)
+_FATAL_ROLES = {"source_fatal": "ctx", "destination_fatal": "gen"}
+_EXPIRY_CASES = frozenset(("timeout_late_aux", *_FATAL_ROLES))
 _PHASE_TIMEOUT_S = 30.0
 _TIMEOUT_S = 4 * _PHASE_TIMEOUT_S
-_WORKER_TIMEOUT_S = 120.0
+_EXPIRY_TIMEOUT_S = 60.0
+_SURVIVOR_TIMEOUT_S = 3 * _TIMEOUT_S
+_WORKER_TIMEOUT_S = 600.0
+
+
+def _case_timeout_s(case: str) -> float:
+    """Select a short real clock only when expiry is part of the case's contract.
+
+    Args:
+        case: GPU lifecycle case shared by both endpoint worlds.
+
+    Returns:
+        Request/grace duration for the target (both endpoints in nonfatal cases).
+    """
+    if case in _EXPIRY_CASES:
+        return _EXPIRY_TIMEOUT_S
+    return _TIMEOUT_S
+
+
+def _endpoint_timeout_s(case: str, role: str) -> float:
+    """Keep the independent fatal survivor alive beyond the target's expiry.
+
+    Args:
+        case: GPU lifecycle case shared by both endpoint worlds.
+        role: CTX or GEN endpoint receiving the native transfer configuration.
+
+    Returns:
+        Real request/grace duration for this endpoint.
+    """
+    fatal_role = _FATAL_ROLES.get(case)
+    if fatal_role is not None and role != fatal_role:
+        return _SURVIVOR_TIMEOUT_S
+    return _case_timeout_s(case)
+
+
+def _assert_transition_budget(
+    case: str, clocks: list[dict[str, float]], *, context_first: bool = False
+) -> None:
+    """Require clock-relative margins before releasing a real transfer transition.
+
+    Args:
+        case: Cancellation, request-timeout, or fatal-expiry case.
+        clocks: Every active endpoint's measured request deadline and timeout.
+        context_first: Whether the measured profile uses context-first BF16 transfers.
+
+    Raises:
+        AssertionError: Too little time remains before the first request deadline,
+            or too little grace remains after the last request deadline.
+    """
+    reserve_s = _case_timeout_s(case) / 2
+    prep_slack_s = min(clock["request_deadline"] for clock in clocks) - time.monotonic()
+    profile = "context_first" if context_first else "generation_first"
+    print(f"transition: {profile=} {case=} {prep_slack_s=:.3f} {reserve_s=:.1f}", flush=True)
+    assert prep_slack_s > reserve_s, (case, profile, prep_slack_s, reserve_s, clocks)
+    if case == "timeout_late_aux":
+        settlement_window_s = min(
+            clock["request_deadline"] + clock["timeout"] for clock in clocks
+        ) - max(clock["request_deadline"] for clock in clocks)
+        print(f"timeout settlement: {profile=} {case=} {settlement_window_s=:.3f}", flush=True)
+        assert settlement_window_s > reserve_s, (settlement_window_s, reserve_s, clocks)
 
 
 def _wait(
@@ -111,28 +182,41 @@ def _record(directory: Path, name: str, **fields: object) -> None:
     temporary.replace(target)
 
 
-def _report_startup_failure(jobs: dict[str, subprocess.Popen], directory: Path) -> None:
+def _log_tail(path: Path) -> str:
+    """Read at most the final 8192 bytes of a worker log for failure diagnostics."""
+    try:
+        with path.open("rb") as log:
+            log.seek(0, os.SEEK_END)
+            log.seek(max(0, log.tell() - 8192))
+            return log.read(8192).decode(errors="replace")
+    except OSError as error:
+        return f"Log unavailable: {error}"
+
+
+def _report_startup_failure(
+    jobs: dict[str, subprocess.Popen], directory: Path, context_first: bool, endpoint_size: int
+) -> None:
     """Include bounded worker diagnostics in captured CI output before cleanup.
 
     Args:
         jobs: Owned MPI launchers whose startup did not complete.
         directory: Per-rank markers and CTX/GEN logs for this test.
+        context_first: Whether all TP ranks own active transfer sessions.
+        endpoint_size: Number of MPI ranks in each endpoint job.
     """
     for role, job in jobs.items():
         expected = [
-            *(f"{role}.{rank}.{phase}" for rank in range(2) for phase in ("spawned", "ready")),
-            f"{role}.allocated",
-            f"{role}.1.blocked",
+            f"{role}.{rank}.{phase}"
+            for rank in range(endpoint_size)
+            for phase in ("spawned", "ready")
         ]
+        for path in _evidence_directories(directory, context_first, endpoint_size):
+            expected.append(str((path / f"{role}.allocated").relative_to(directory)))
+        if not context_first and endpoint_size == 2:
+            expected.append(f"{role}.1.blocked")
         missing = [name for name in expected if not (directory / f"{name}.json").exists()]
         print(f"Startup failure: {role} launcher_exit={job.poll()}, missing={missing}")
-        try:
-            with (directory / f"{role}.log").open("rb") as log:
-                log.seek(0, os.SEEK_END)
-                log.seek(max(0, log.tell() - 8192))
-                tail = log.read(8192).decode(errors="replace")
-        except OSError as error:
-            tail = f"Log unavailable: {error}"
+        tail = _log_tail(directory / f"{role}.log")
         print(f"{role} log tail (at most 8192 bytes):\n{tail}")
 
 
@@ -319,17 +403,20 @@ def _pool_state(manager: KVCacheManagerV2) -> dict[str, int]:
     }
 
 
-def _new_request(role: str, request_id: int, unique_id: int, endpoint: str) -> LlmRequest:
-    """Construct a real model-free generation-first request.
+def _new_request(
+    role: str, request_id: int, unique_id: int, endpoint: str, context_first: bool = False
+) -> LlmRequest:
+    """Construct a real model-free request with an immutable selected CTX instance.
 
     Args:
         role: CTX or GEN endpoint role.
         request_id: Local manager request identity.
         unique_id: Global no-retry disaggregated identity.
         endpoint: Selected CTX instance discovery endpoint.
+        context_first: Select the ordinary BF16 context-first protocol.
 
     Returns:
-        Request with one immutable selected CTX attention-DP cohort.
+        Request with one immutable selected CTX cohort.
     """
     import tensorrt_llm.bindings as bindings
     from tensorrt_llm import DisaggregatedParams, SamplingParams
@@ -350,8 +437,12 @@ def _new_request(role: str, request_id: int, unique_id: int, endpoint: str) -> L
     )
     request.py_disaggregated_params = DisaggregatedParams(
         disagg_request_id=unique_id,
-        schedule_style=DisaggScheduleStyle.GENERATION_FIRST,
-        ctx_request_id=1 if role == "gen" else None,
+        schedule_style=(
+            DisaggScheduleStyle.CONTEXT_FIRST
+            if context_first
+            else DisaggScheduleStyle.GENERATION_FIRST
+        ),
+        ctx_request_id=(unique_id if context_first else 1) if role == "gen" else None,
         ctx_dp_rank=0 if role == "gen" else None,
         ctx_info_endpoint=endpoint if role == "gen" else None,
     )
@@ -366,7 +457,7 @@ def _regions(transceiver: KvCacheTransceiverV2, request: LlmRequest) -> list[tor
         request: Allocated request whose complete transfer extent is inspected.
 
     Returns:
-        One-dimensional uint8 GPU views of key and block-scale bytes, excluding padding.
+        One-dimensional uint8 GPU views of both storage roles, excluding padding.
     """
     import torch
 
@@ -393,8 +484,13 @@ def _regions(transceiver: KvCacheTransceiverV2, request: LlmRequest) -> list[tor
                         result.append(
                             convert_to_torch_tensor(TensorWrapper(key[0], torch.uint8, [key[1]]))
                         )
-    assert roles == {str(Role.KEY), str(Role.KEY_BLOCK_SCALE)}
-    assert len(result) == 2, "one allocated block must expose both key and block-scale storage"
+    expected_roles = (
+        {str(Role.KEY), str(Role.VALUE)}
+        if transceiver._context_first_ownership
+        else {str(Role.KEY), str(Role.KEY_BLOCK_SCALE)}
+    )
+    assert roles == expected_roles
+    assert len(result) == 2, "one allocated block must expose both expected storage roles"
     return result
 
 
@@ -417,11 +513,16 @@ def _worker(args: argparse.Namespace) -> None:
 
     from tensorrt_llm import Mapping
     from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus
+    from tensorrt_llm._torch.disaggregation.native.transfer import RxSession, TxSession
     from tensorrt_llm._torch.disaggregation.nixl._agent_cpp import BindingsNixlTransferAgent
+    from tensorrt_llm._torch.disaggregation.orchestration.transfer_manager import (
+        AsyncTransferManager,
+    )
     from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
     from tensorrt_llm._torch.distributed.communicator import MPIDist
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
     from tensorrt_llm._torch.pyexecutor.resource_manager import (
         CacheTypeCpp,
         ResourceManager,
@@ -432,34 +533,40 @@ def _worker(args: argparse.Namespace) -> None:
 
     world = MPI.COMM_WORLD
     assert MPI.Is_initialized() and MPI.Query_thread() == MPI.THREAD_MULTIPLE
-    assert world.size == 2
+    assert world.size == args.endpoint_size
     rank, role, directory, case = world.rank, args.role, Path(args.directory), args.case
+    root_directory = directory
+    context_first = args.context_first
     torch.cuda.set_device(args.gpu_offset + rank)
-    mapping = Mapping(world_size=2, rank=rank, tp_size=2, pp_size=1, enable_attention_dp=True)
+    mapping = Mapping(
+        world_size=world.size,
+        rank=rank,
+        tp_size=world.size,
+        pp_size=1,
+        enable_attention_dp=not context_first,
+    )
     manager = KVCacheManagerV2(
         KvCacheConfig(
             max_tokens=128,
-            dtype="nvfp4",
+            dtype="auto" if context_first else "nvfp4",
             enable_block_reuse=False,
             host_cache_size=0,
             max_util_for_resume=1.0,
         ),
-        CacheTypeCpp.SELFKONLY,
+        CacheTypeCpp.SELF if context_first else CacheTypeCpp.SELFKONLY,
         num_layers=1,
-        num_kv_heads=1,
-        head_dim=576,
+        num_kv_heads=4 if context_first else 1,
+        head_dim=128 if context_first else 576,
         tokens_per_block=128,
         max_seq_len=256,
         max_batch_size=2,
         mapping=mapping,
-        dtype=DataType.NVFP4,
+        dtype=DataType.BF16 if context_first else DataType.NVFP4,
         max_num_tokens=128,
         is_disagg=True,
     )
-    fatal_role = "ctx" if case == "source_fatal" else "gen"
-    fatal_case = case.endswith("fatal")
     # Asymmetric finite deadlines are fault isolation, not matching-config qualification.
-    timeout = _TIMEOUT_S if not fatal_case or role == fatal_role else 3 * _TIMEOUT_S
+    timeout = _endpoint_timeout_s(case, role)
     transceiver = KvCacheTransceiverV2(
         mapping,
         MPIDist(mapping),
@@ -473,7 +580,8 @@ def _worker(args: argparse.Namespace) -> None:
         ),
     )
     worker = transceiver._transfer_worker
-    assert transceiver._fp4_mla_bridge_enabled
+    assert transceiver._context_first_ownership == context_first
+    assert transceiver._fp4_mla_bridge_enabled == (not context_first)
     assert isinstance(worker._agent, BindingsNixlTransferAgent)
     assert not worker._agent.bounce_enabled
     assert {registration.type for registration in worker._registered_mem} == {"VRAM", "DRAM"}
@@ -507,16 +615,38 @@ def _worker(args: argparse.Namespace) -> None:
         deadline=args.startup_deadline,
     )
     endpoint = json.loads((directory / "endpoint.json").read_text())["endpoint"]
+    # No model or scheduler loop is initialized. Native sessions own the transfers.
+    executor = object.__new__(PyExecutor)
+    executor.sampler = Mock(spec=["release_request"])
+    executor.model_engine = None
+    executor.draft_model_engine = None
+    executor.kv_cache_transceiver = transceiver
+    executor.kv_cache_manager = manager
+    executor.resource_manager = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: manager})
+    executor.async_transfer_manager = AsyncTransferManager(
+        executor.resource_manager, should_store_blocks=False
+    )
+    executor.dist = transceiver._dist
+    executor.enable_attention_dp = not context_first
+    executor._is_kv_manager_v2 = True
+    executor.gather_all_responses = False
+    executor._disagg_pp_termination_handler = None
+    executor._response_channel = ResponseChannel()
     world.Barrier()
-    if rank == 1:
+    if rank == 1 and not context_first:
         _record(directory, f"{role}.1.blocked", state="MPI_Barrier")
+        if role == "gen" and case == "cancel_peer_first":
+            _publish_peer_cancel_error(executor, None)
         world.Barrier()
         transceiver.shutdown()
         manager.shutdown()
         _record(directory, f"{role}.1.clean")
         return
 
-    request = _new_request(role, 1 if role == "ctx" else 2, args.unique_id, endpoint)
+    if context_first:
+        # Each TP rank performs a real transfer. Keep its evidence separate.
+        directory = root_directory / str(rank)
+    request = _new_request(role, 1 if role == "ctx" else 2, args.unique_id, endpoint, context_first)
     if role == "ctx":
         assert manager.prepare_context(request)
         assert manager.resize_context(request, request.prompt_len)
@@ -526,8 +656,9 @@ def _worker(args: argparse.Namespace) -> None:
         assert manager.prepare_disagg_gen_init(request)
     regions = _regions(transceiver, request)
     addresses = tuple((region.data_ptr(), region.numel()) for region in regions)
+    source_byte = 123 + rank if context_first else 123
     for region in regions:
-        region.fill_(123 if role == "ctx" else 17)
+        region.fill_(source_byte if role == "ctx" else 17)
     torch.cuda.synchronize()
     # Native quota is rounded to GPU granularity, not one physical block. Pin its
     # spare slots before either request clock starts, so only the tested block can
@@ -541,20 +672,9 @@ def _worker(args: argparse.Namespace) -> None:
     full_pool = _pool_state(manager)
     assert full_pool["total"] == initial_pool["total"]
     assert full_pool["free"] == full_pool["available"] == full_pool["evictable"] == 0
-    # No model, scheduler loop, response transport, or async-send manager is initialized.
-    executor = object.__new__(PyExecutor)
-    executor.sampler = Mock(spec=["release_request"])
-    executor.model_engine = None
-    executor.draft_model_engine = None
-    executor.kv_cache_transceiver = transceiver
-    executor.kv_cache_manager = manager
-    executor.resource_manager = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: manager})
-    executor.dist = transceiver._dist
-    executor.enable_attention_dp = True
-    executor._is_kv_manager_v2 = True
     executor._prefetched_request_ids = {request.py_request_id}
-    executor.gather_all_responses = False
-    executor.result_wait_queues = {request.py_request_id: None}
+    if rank == 0:
+        executor._response_channel.register([request.py_request_id], None)
     assert executor.disagg is not None
     _record(
         directory,
@@ -584,8 +704,10 @@ def _worker(args: argparse.Namespace) -> None:
         """
         status = submit(transfer_request)
         submissions.append(status)
+        # Peer-first FP4 holds AUX after submission: cancelling an unsubmitted AUX
+        # would also send a failure report, obscuring which event GEN observed first.
         if case not in ("baseline", "cancel_before_publication") and len(submissions) == (
-            1 if case == "cancel_late_kv" else 2
+            1 if context_first or case == "cancel_late_kv" else 2
         ):
             gate = _MaskedCompletion(status, directory)
             masked.append(gate)
@@ -609,6 +731,9 @@ def _worker(args: argparse.Namespace) -> None:
             receive_session.process_aux_agent_result = Mock(
                 wraps=receive_session.process_aux_agent_result
             )
+            receive_session.process_kv_agent_result = Mock(
+                wraps=receive_session.process_kv_agent_result
+            )
             return receive_session
 
         worker.create_rx_session = observed_rx
@@ -629,9 +754,14 @@ def _worker(args: argparse.Namespace) -> None:
         manager.free_resources(request)
     else:
         if role == "gen":
+            if context_first:
+                _wait(
+                    lambda: (directory / "ctx.published.json").exists(),
+                    "context-first publication precedes destination fetch",
+                )
             transceiver.request_and_receive_async(request)
             session = transceiver._recv_sessions[args.unique_id]
-        else:
+        elif not context_first:
             transceiver.prepare_context_requests([request])
 
             def receiver_ready() -> bool:
@@ -646,8 +776,27 @@ def _worker(args: argparse.Namespace) -> None:
             _wait(receiver_ready, "generation-first peer request")
             transceiver.respond_and_send_async(request)
             session = transceiver._send_sessions[args.unique_id]
+        else:
+            transceiver.respond_and_send_async(request)
+            session = transceiver._send_sessions[args.unique_id]
+            assert request.context_phase_params.req_id == args.unique_id
+            _record(directory, "ctx.published")
+        assert isinstance(session, (RxSession, TxSession)), (case, role, type(session))
+        retirement = session._retirement
+        assert session._enforce_physical_ownership and retirement is not None
+        assert retirement.timeout_s == timeout, (case, role, retirement.timeout_s, timeout)
+        assert session._need_aux == (not context_first)
         _exercise_live_session(
-            args, transceiver, request, session, regions, masked, submissions, fatal_check, executor
+            args,
+            transceiver,
+            request,
+            session,
+            regions,
+            masked,
+            submissions,
+            fatal_check,
+            executor,
+            directory,
         )
 
     _record(directory, f"{role}.finished", submissions=len(submissions))
@@ -659,7 +808,37 @@ def _worker(args: argparse.Namespace) -> None:
     transceiver.shutdown()
     filler.close()
     manager.shutdown()
-    _record(directory, f"{role}.0.clean")
+    _record(root_directory, f"{role}.{rank}.clean")
+
+
+def _publish_peer_cancel_error(executor: PyExecutor, request: LlmRequest | None) -> None:
+    """Run normal GEN error cleanup after retirement, including idle ADP participation."""
+    from mpi4py import MPI
+
+    from tensorrt_llm.bindings import LlmRequestState
+
+    if request is not None:
+        assert request.state == LlmRequestState.DISAGG_TRANS_ERROR
+        assert not request.is_finished_due_to_cancellation
+    executor.active_requests = [request] if request is not None else []
+    executor.canceled_req_ids = []
+    executor._fatal_error = None
+    executor._pending_transfer_responses = []
+    executor._pending_response_terminations = []
+    executor._merged_transfer_flush = None
+    executor._stage_responses = False
+    executor.model_engine = Mock(spec=["wait_for_input_copy"])
+    if executor.enable_attention_dp:
+        # The other ADP rank has no request, but joins the error vote and response gather.
+        MPI.COMM_WORLD.Barrier()
+        assert executor.disagg.handle_errors_synced()
+        executor._flush_pending_transfer_responses()
+    else:
+        executor.disagg._check_transfer_errors("generation requests")
+    if executor.dist.rank == 0:
+        assert request is not None
+        (response,) = executor._response_channel.responses[request.py_request_id]
+        assert response.request_id == request.py_request_id and response.error_msg
 
 
 def _exercise_live_session(
@@ -672,6 +851,7 @@ def _exercise_live_session(
     submissions: list[object],
     fatal_check: list[Callable[[QuiescenceFatalEvent], None]],
     executor: PyExecutor,
+    directory: Path,
 ) -> None:
     """Assert real allocation retention, stable outcome, and exact late settlement.
 
@@ -685,12 +865,22 @@ def _exercise_live_session(
         submissions: Native status roots proving real backend submissions.
         fatal_check: Receives the pre-abort observer before any test wait.
         executor: Model-free shell prepared before starting either request clock.
+        directory: Rendezvous directory unique to this active TP rank.
     """
     import torch
 
     from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus
+    from tensorrt_llm._torch.disaggregation.orchestration.cancellation import ReceiveCancellation
+    from tensorrt_llm.bindings import LlmRequestState
 
-    role, case, directory = args.role, args.case, Path(args.directory)
+    role, case = args.role, args.case
+    case_timeout = _case_timeout_s(case)
+    fatal_role = _FATAL_ROLES.get(case)
+    context_first = args.context_first
+    peer_rank = transceiver._mapping.rank if context_first else 0
+    kv_masked = context_first or case == "cancel_late_kv"
+    peer_first = case == "cancel_peer_first"
+    expected_byte = 123 + peer_rank
     worker, manager = transceiver._transfer_worker, transceiver._kv_cache_manager
     rid, slot = args.unique_id, session.aux_slot
     addresses = tuple((region.data_ptr(), region.numel()) for region in regions)
@@ -721,8 +911,8 @@ def _exercise_live_session(
         assert worker._agent.deregister_memory.call_count == 0
         assert worker._registered_mem and not session.resources_drained()
         if role == "ctx" and masked:
-            task = session.kv_tasks[0] if case == "cancel_late_kv" else session.aux_task
-            operation = task._physical_operations[0]
+            task = session.kv_tasks[0] if kv_masked else session.aux_task
+            operation = task._physical_operations[peer_rank]
             assert operation.status is masked[0] and operation.request is not None
             assert masked[0].status is submissions[-1]
 
@@ -733,16 +923,17 @@ def _exercise_live_session(
             event: Watchdog decision already committed independently of polling.
         """
         retained()
-        assert case.endswith("fatal")
-        assert role == ("ctx" if case == "source_fatal" else "gen")
+        assert role == fatal_role, (case, role, fatal_role)
         assert session.status == SessionStatus.ERROR
         assert worker._retirement_watchdog.fatal is event
         assert event.direction == ("send" if role == "ctx" else "receive")
         assert event.reason != "transfer timeout", event
-        assert event.deadline == event.started_at + _TIMEOUT_S
-        assert _TIMEOUT_S <= event.expired_at - event.started_at <= _TIMEOUT_S + 2.0
+        assert event.deadline == event.started_at + case_timeout
+        assert case_timeout <= event.expired_at - event.started_at <= case_timeout + 2.0
         with pytest.raises(RuntimeError, match="admission is closed"):
-            worker.create_tx_session(_new_request("ctx", 5, rid + 2, ""))
+            worker.create_tx_session(_new_request("ctx", 5, rid + 2, "", context_first))
+        with pytest.raises(RuntimeError, match="admission is closed"):
+            worker.create_rx_session(_new_request("gen", 6, rid + 4, "", context_first))
         assert not session.close()
         _record(
             directory,
@@ -752,6 +943,9 @@ def _exercise_live_session(
         )
 
     fatal_check.append(check_fatal)
+    cancel_before_retirement = (role == "ctx" and context_first) or (
+        role == "gen" and not context_first and not peer_first
+    )
 
     if case != "baseline":
         _wait(
@@ -759,10 +953,10 @@ def _exercise_live_session(
             "real native submission and DONE",
         )
         if role == "ctx":
-            assert len(submissions) == (1 if case == "cancel_late_kv" else 2)
+            assert len(submissions) == (1 if kv_masked else 2)
             assert masked[0].observed_done.is_set()
         retained()
-        assert all(bool(torch.all(region == 123)) for region in regions)
+        assert all(bool(torch.all(region == expected_byte)) for region in regions)
         probe = _new_request(role, 3, rid + 1, "")
         assert manager.prepare_context_cache(probe) is not None
         assert not manager.kv_cache_map[3].resize(128, 127), "live pages reused under pressure"
@@ -783,11 +977,23 @@ def _exercise_live_session(
         )
         if case.startswith("cancel_"):
             assert retirement._request_deadline - time.monotonic() > _PHASE_TIMEOUT_S
-            # The other endpoint may already have sent cancellation after the gate.
-            # Local cancellation must preserve that first drain, not restart grace.
+            if role == "gen" and peer_first:
+                _wait(lambda: session.cancelled_by_peer, "GEN received CTX cancellation")
+            elif role == "ctx" and not peer_first:
+                _wait_for_gen_cancellation(args)
             previous_drain = retirement._drain_started
-            assert not executor._try_cancel_request(request)
+            assert executor._try_cancel_request(request) is cancel_before_retirement
             assert session.status == SessionStatus.CANCELLED, (session.status, retirement._reason)
+            if role == "gen":
+                assert session.cancelled_by_peer is peer_first
+                if not peer_first:
+                    _record(directory, "gen.cancelled")
+                if cancel_before_retirement:
+                    assert executor.disagg._retiring_gen_receives == {
+                        request.py_request_id: request
+                    }
+                    executor._terminate_request(request)
+                    retained()
             if previous_drain is not None:
                 assert retirement._drain_started == previous_drain
         elif case == "timeout_late_aux":
@@ -810,49 +1016,74 @@ def _exercise_live_session(
             )
         retained()
         drain_started = session._retirement._drain_started
-        for _ in range(3):
+        for poll_index in range(3):
             if case.startswith("cancel_"):
-                assert not executor._try_cancel_request(request)
+                # BF16 GEN commits its logical result at the receive vote,
+                # independently of the still-masked physical completion.
+                logical_cancel_ready = cancel_before_retirement or (
+                    role == "gen" and context_first and not peer_first and poll_index > 0
+                )
+                assert executor._try_cancel_request(request) is logical_cancel_ready
+                if role == "gen" and (not context_first or poll_index > 0):
+                    assert transceiver.cancel_gen_logically(request) is (
+                        ReceiveCancellation.FAILED if peer_first else ReceiveCancellation.CANCELLED
+                    )
+                    if peer_first:
+                        assert request.state == LlmRequestState.DISAGG_TRANS_ERROR
+                        assert not executor.disagg._retiring_gen_receives
+                        assert not getattr(request, "py_kv_transfer_verified", False)
+                if role == "gen" and logical_cancel_ready:
+                    assert executor.disagg._retiring_gen_receives == {
+                        request.py_request_id: request
+                    }
+                    executor._terminate_request(request)
                 assert session._retirement._drain_started == drain_started
             status = poll(0)
             assert not any(status)
             retained()
+        pool = _pool_state(manager)
+        assert pool["available"] == 0, "masked completion must keep the request's last slot pinned"
         _record(
             directory,
             f"{role}.retained",
             logical=session.status.name,
             addresses=addresses,
             native_submissions=len(submissions),
-            pool=_pool_state(manager),
+            pool=pool,
         )
         _wait(
             lambda: (directory / "report_ambiguous.json").exists(),
             "supervisor commits software ambiguity injection",
         )
         if role == "ctx":
-            task = session.kv_tasks[0] if case == "cancel_late_kv" else session.aux_task
+            task = session.kv_tasks[0] if kv_masked else session.aux_task
             _wait(
-                lambda: task._physical_operations[0].state.name == "IN_DOUBT",
+                lambda: task._physical_operations[peer_rank].state.name == "IN_DOUBT",
                 "retained native handle enters IN_DOUBT",
             )
         else:
             owner = (
-                session._kv_tasks[0]._physical_owner
-                if case == "cancel_late_kv"
-                else session._aux_physical_owner
+                session._kv_tasks[0]._physical_owner if kv_masked else session._aux_physical_owner
             )
-            _wait(lambda: 0 in owner._in_doubt_writers, "actual IN_DOUBT report reaches receiver")
+            _wait(
+                lambda: peer_rank in owner._in_doubt_writers,
+                "actual IN_DOUBT report reaches receiver",
+            )
         retained()
-        if case.endswith("fatal"):
+        if fatal_role is not None:
             assert retirement._drain_started is not None
             assert retirement._reason != "transfer timeout", retirement._reason
         _record(directory, f"{role}.in_doubt", logical=session.status.name)
 
-        if case.endswith("fatal"):
-            fatal_role = "ctx" if case == "source_fatal" else "gen"
+        if fatal_role is not None:
             if role != fatal_role:
                 _wait(
-                    lambda: (directory / f"{fatal_role}.fatal.json").exists(),
+                    lambda: any(
+                        (path / f"{fatal_role}.fatal.json").exists()
+                        for path in _evidence_directories(
+                            Path(args.directory), context_first, args.endpoint_size
+                        )
+                    ),
                     "opposite endpoint fatal",
                     _TIMEOUT_S + _PHASE_TIMEOUT_S,
                 )
@@ -868,6 +1099,9 @@ def _exercise_live_session(
         _wait(
             lambda: (directory / "allow_done.json").exists(), "release exact retained native status"
         )
+        assert retirement._drain_started is not None
+        assert time.monotonic() < retirement._drain_started + retirement.timeout_s
+        assert worker._retirement_watchdog.fatal is None
 
     terminal_before = session.status if case != "baseline" else SessionStatus.TRANSFERRED
     results = []
@@ -913,18 +1147,33 @@ def _exercise_live_session(
     if case == "baseline":
         assert any(result[0] == [rid] for result in results)
         if role == "ctx":
-            assert len(submissions) == 2 and all(status.is_completed() for status in submissions)
-        else:
+            assert len(submissions) == (1 if context_first else 2)
+            assert all(status.is_completed() for status in submissions)
+        elif not context_first:
             assert request.context_phase_params.first_gen_tokens
     else:
         assert not any(result[0] for result in results), "late DONE revived logical success"
-    if case != "cancel_late_kv":
-        assert all(bool(torch.all(region == 123)) for region in regions)
+    if context_first or case != "cancel_late_kv":
+        assert all(bool(torch.all(region == expected_byte)) for region in regions)
 
-    assert executor._try_cancel_request(request)
-    executor._do_terminate_request(request)
+    assert not transceiver.has_inflight_transfer(request)
+    if case == "baseline":
+        if role == "gen":
+            assert request.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+            assert request.py_kv_receive_cancel_outcome is None
+            assert request.py_kv_receive_cancel_disposition is None
+        executor._terminate_request(request)
+    elif role == "gen" and peer_first:
+        assert executor._try_cancel_request(request)
+        assert transceiver.cancel_gen_logically(request) is ReceiveCancellation.FAILED
+        assert not getattr(request, "py_kv_transfer_verified", False)
+        _publish_peer_cancel_error(executor, request)
+    else:
+        assert executor._try_cancel_request(request)
+        executor._terminate_request(request)
+    executor.disagg._retire_cancelled_gen_receives()
     assert request.py_request_id not in executor._prefetched_request_ids
-    assert request.py_request_id not in executor.result_wait_queues
+    assert request.py_request_id not in executor._response_channel.result_wait_queues
     retired_pool = _pool_state(manager)
     assert retired_pool["free"] == retired_pool["available"] == 1, retired_pool
     replacement = _new_request(role, 4, rid + 3, "")
@@ -940,17 +1189,22 @@ def _exercise_live_session(
     replacement_slots = [aux.alloc_slot().id for _ in range(len(aux._free_slots))]
     assert slot in replacement_slots
     aux._first_tokens_buffer[slot].fill_(77)
-    aux_result = session.process_aux_agent_result.call_args if role == "gen" else None
+    report = (
+        (session.process_kv_agent_result if context_first else session.process_aux_agent_result)
+        if role == "gen"
+        else None
+    )
+    duplicate_result = report.call_args if report is not None else None
     for _ in range(3):
         assert session.close()
         assert not any(poll(0))
         if role == "gen":
-            assert aux_result is not None
-            session.process_aux_agent_result(*aux_result.args, **aux_result.kwargs)
+            assert duplicate_result is not None
+            report(*duplicate_result.args, **duplicate_result.kwargs)
         elif masked:
             assert masked[0].is_completed()
-            task = session.kv_tasks[0] if case == "cancel_late_kv" else session.aux_task
-            assert not task.poll_in_doubt_physical_operation(0)
+            task = session.kv_tasks[0] if kv_masked else session.aux_task
+            assert not task.poll_in_doubt_physical_operation(peer_rank)
     assert worker._aux_buffer.free_slot.call_count == 1
     assert slot in aux._occupied_slots and bool(torch.all(aux._first_tokens_buffer[slot] == 77))
     assert sum(call.args[0] is request for call in manager.free_resources.call_args_list) == 1
@@ -961,32 +1215,86 @@ def _exercise_live_session(
     _record(directory, f"{role}.reused_after_done", stable_outcome=session.status.name, sentinel=77)
 
 
-@pytest.mark.timeout(600, method="signal")
-@pytest.mark.parametrize("case", _CASES)
-def test_transfer_lifecycle_gpu(case: str, tmp_path: Path) -> None:
-    """Qualify real GPU/NIXL software lifecycle with four GPUs and separate MPI jobs.
+def _evidence_directories(directory: Path, context_first: bool, endpoint_size: int) -> list[Path]:
+    """Locate separate evidence for every active rank without merging observations.
+
+    Args:
+        directory: Supervisor rendezvous directory.
+        context_first: All TP ranks are active in the non-ADP context-first profile.
+        endpoint_size: Number of MPI ranks in each endpoint job.
+
+    Returns:
+        One directory per active rank in each endpoint job.
+    """
+    return (
+        [directory / str(rank) for rank in range(endpoint_size)] if context_first else [directory]
+    )
+
+
+def _wait_for_gen_cancellation(args: argparse.Namespace) -> None:
+    """Wait for local cancellation on each active GEN rank before CTX cancels."""
+    rank_dirs = _evidence_directories(Path(args.directory), args.context_first, args.endpoint_size)
+    _wait(
+        lambda: all((path / "gen.cancelled.json").exists() for path in rank_dirs),
+        "every active GEN rank accepted local cancellation",
+    )
+
+
+def _run_transfer_lifecycle_gpu(
+    case: str, tmp_path: Path, context_first: bool, *, endpoint_size: int = 2
+) -> None:
+    """Run two independent MPI jobs with one GPU per rank.
 
     Args:
         case: Distinct baseline, cancellation, late-settlement or containment contract.
         tmp_path: Persistent-per-test logs and rendezvous artifacts.
+        context_first: BF16 profile rather than generation-first FP4 ADP.
+        endpoint_size: Ranks per endpoint; TP1 covers only late KV cancellation.
     """
     import torch
 
     assert sys.platform == "linux" and shutil.which("mpirun"), "requires Linux and mpirun"
-    assert torch.cuda.device_count() >= 4, (
-        "requires four visible GPUs; missing hardware is not a pass"
-    )
+    if endpoint_size == 1:
+        assert case == "cancel_late_kv", "TP1 only qualifies late KV cancellation"
+        assert torch.cuda.device_count() == 2, "TP1 requires exactly two visible GPUs"
+    else:
+        assert endpoint_size == 2 and torch.cuda.device_count() >= 4, (
+            "requires four visible GPUs; missing hardware is not a pass"
+        )
     prefixes = ("SLURM_", "PMIX_", "PMI_", "OMPI_", "I_MPI_", "HYDRA_", "MPI_")
     environment = {key: value for key, value in os.environ.items() if not key.startswith(prefixes)}
     environment.update(
         TLLM_DISABLE_MPI="0",
         MPI4PY_RC_THREAD_LEVEL="multiple",
-        TRTLLM_ENABLE_FP4_MLA_KV_OWNERSHIP_BRIDGE="1",
+        TRTLLM_ENABLE_FP4_MLA_KV_OWNERSHIP_BRIDGE="0" if context_first else "1",
         TRTLLM_DISAGG_NO_RETRY="1",
         TRTLLM_USE_PY_NIXL_KVCACHE="0",
         TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP="0",
         TRTLLM_DISAGG_LAYERWISE="0",
     )
+    if context_first:
+        environment["TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT"] = "1"
+        environment["TRTLLM_NIXL_KVCACHE_BACKEND"] = "UCX"
+    else:
+        environment.pop("TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT", None)
+    evidence_dirs = _evidence_directories(tmp_path, context_first, endpoint_size)
+    fatal_role = _FATAL_ROLES.get(case)
+    for directory in evidence_dirs:
+        directory.mkdir(exist_ok=True)
+
+    def all_recorded(phase: str) -> bool:
+        """Require evidence from every active rank on both endpoint jobs."""
+        return all(
+            (directory / f"{role}.{phase}.json").exists()
+            for directory in evidence_dirs
+            for role in ("ctx", "gen")
+        )
+
+    def release_gate(name: str) -> None:
+        """Release the same test gate for every active rank."""
+        for directory in evidence_dirs:
+            _record(directory, name)
+
     unique_id = uuid.uuid4().int & ((1 << 62) - 1)
     jobs = {}
     # All ranks are local, so their monotonic clocks share this startup budget.
@@ -994,7 +1302,7 @@ def test_transfer_lifecycle_gpu(case: str, tmp_path: Path) -> None:
     startup_complete = False
     with ExitStack() as stack:
         try:
-            for role, offset in (("ctx", 0), ("gen", 2)):
+            for role, offset in (("ctx", 0), ("gen", endpoint_size)):
                 log = stack.enter_context((tmp_path / f"{role}.log").open("w"))
                 jobs[role] = subprocess.Popen(
                     [
@@ -1002,10 +1310,13 @@ def test_transfer_lifecycle_gpu(case: str, tmp_path: Path) -> None:
                         "--allow-run-as-root",
                         "--oversubscribe",
                         "-n",
-                        "2",
+                        str(endpoint_size),
                         sys.executable,
                         str(Path(__file__).resolve()),
                         "--worker",
+                        "--endpoint-size",
+                        str(endpoint_size),
+                        *(["--context-first"] if context_first else []),
                         "--case",
                         case,
                         "--role",
@@ -1028,88 +1339,130 @@ def test_transfer_lifecycle_gpu(case: str, tmp_path: Path) -> None:
                 lambda: all(
                     (tmp_path / f"{role}.{rank}.ready.json").exists()
                     for role in jobs
-                    for rank in range(2)
+                    for rank in range(endpoint_size)
                 ),
-                "four native MPI ranks",
+                f"{2 * endpoint_size} native MPI ranks",
                 deadline=startup_deadline,
             )
             _wait(
-                lambda: all(
-                    (tmp_path / f"{role}.allocated.json").exists()
-                    and (tmp_path / f"{role}.1.blocked.json").exists()
-                    for role in jobs
+                lambda: (
+                    all_recorded("allocated")
+                    and (
+                        context_first
+                        or endpoint_size == 1
+                        or all((tmp_path / f"{role}.1.blocked.json").exists() for role in jobs)
+                    )
                 ),
-                "real V2 allocations and both idle peers entering MPI_Barrier",
+                "real V2 allocations on every active rank",
                 deadline=startup_deadline,
             )
-            _record(tmp_path, "start")
+            release_gate("start")
             startup_complete = True
             if case not in ("baseline", "cancel_before_publication"):
                 _wait(
-                    lambda: all((tmp_path / f"{role}.prepared.json").exists() for role in jobs),
+                    lambda: all_recorded("prepared"),
                     "native DONE and measured allocator pressure on both endpoints",
                 )
                 clocks = [
-                    json.loads((tmp_path / f"{role}.prepared.json").read_text()) for role in jobs
+                    json.loads((directory / f"{role}.prepared.json").read_text())
+                    for directory in evidence_dirs
+                    for role in jobs
                 ]
-                # Preserve enough grace for both independent timeouts plus bounded rendezvous.
-                assert (
-                    min(clock["request_deadline"] for clock in clocks) - time.monotonic()
-                    > 2 * _PHASE_TIMEOUT_S
-                ), clocks
-                if case == "timeout_late_aux":
-                    assert max(
-                        clock["request_deadline"] for clock in clocks
-                    ) + 2 * _PHASE_TIMEOUT_S < min(
-                        clock["request_deadline"] + clock["timeout"] for clock in clocks
-                    ), clocks
-                _record(tmp_path, "transition")
+                _assert_transition_budget(case, clocks, context_first=context_first)
+                release_gate("transition")
                 _wait(
-                    lambda: all((tmp_path / f"{role}.retained.json").exists() for role in jobs),
+                    lambda: all_recorded("retained"),
                     "both sides retain real resources",
                     _TIMEOUT_S + 2 * _PHASE_TIMEOUT_S,
                 )
-                _record(tmp_path, "report_ambiguous")
+                release_gate("report_ambiguous")
                 _wait(
-                    lambda: all((tmp_path / f"{role}.in_doubt.json").exists() for role in jobs),
+                    lambda: all_recorded("in_doubt"),
                     "both endpoints retain explicit IN_DOUBT ownership",
                 )
-                if not case.endswith("fatal"):
-                    _record(tmp_path, "allow_done")
-            if case.endswith("fatal"):
-                fatal_role = "ctx" if case == "source_fatal" else "gen"
+                if fatal_role is None:
+                    if case == "timeout_late_aux":
+                        # This case starts each grace period at that endpoint's request deadline.
+                        gate_slack_s = (
+                            min(clock["request_deadline"] + clock["timeout"] for clock in clocks)
+                            - time.monotonic()
+                        )
+                        print(f"allow_done: {case=} {gate_slack_s=:.3f}", flush=True)
+                    release_gate("allow_done")
+            if fatal_role is not None:
                 survivor = "gen" if fatal_role == "ctx" else "ctx"
                 _wait(
-                    lambda: (tmp_path / f"{fatal_role}.fatal.json").exists(),
+                    lambda: any(
+                        (directory / f"{fatal_role}.fatal.json").exists()
+                        for directory in evidence_dirs
+                    ),
                     "asserted fatal decision",
                     _TIMEOUT_S + _PHASE_TIMEOUT_S,
                 )
                 jobs[fatal_role].wait(timeout=15)
                 assert jobs[fatal_role].returncode != 0
                 _wait(
-                    lambda: (tmp_path / f"{survivor}.survived.json").exists(),
+                    lambda: all(
+                        (directory / f"{survivor}.survived.json").exists()
+                        for directory in evidence_dirs
+                    ),
                     "independent peer survives",
                 )
-                assert jobs[survivor].poll() is None
                 _wait_for_rank_exit(tmp_path, fatal_role)
+                survivor_rc = jobs[survivor].poll()
+                assert survivor_rc is None, (
+                    "independent peer exited before target exit observation completed: "
+                    f"{survivor} exit={survivor_rc}\n{_log_tail(tmp_path / f'{survivor}.log')}"
+                )
             else:
                 for role, job in jobs.items():
                     job.wait(timeout=60)
                     assert job.returncode == 0, (tmp_path / f"{role}.log").read_text()
                     assert all(
-                        (tmp_path / f"{role}.{rank}.clean.json").exists() for rank in range(2)
+                        (tmp_path / f"{role}.{rank}.clean.json").exists()
+                        for rank in range(endpoint_size)
                     )
         finally:
             try:
                 if not startup_complete:
-                    _report_startup_failure(jobs, tmp_path)
+                    _report_startup_failure(jobs, tmp_path, context_first, endpoint_size)
             finally:
                 _stop_owned_jobs(jobs, tmp_path)
+
+
+@pytest.mark.timeout(_WORKER_TIMEOUT_S + 4 * _TIMEOUT_S, method="signal")
+@pytest.mark.parametrize("case", _CASES)
+def test_transfer_lifecycle_gpu(case: str, tmp_path: Path) -> None:
+    """Qualify the original generation-first FP4 ADP software lifecycle.
+
+    Args:
+        case: Baseline, cancellation, late-settlement or containment contract.
+        tmp_path: Persistent-per-test logs and rendezvous artifacts.
+    """
+    _run_transfer_lifecycle_gpu(case, tmp_path, context_first=False)
+
+
+@pytest.mark.gpu4
+@pytest.mark.timeout(_WORKER_TIMEOUT_S + 4 * _TIMEOUT_S, method="signal")
+@pytest.mark.parametrize("case", _CONTEXT_FIRST_CASES)
+def test_context_first_bf16_lifecycle_gpu(case: str, tmp_path: Path) -> None:
+    """Qualify K/V retention and late/fatal settlement with both TP2 ranks active.
+
+    Native DONE is masked only after the real write completes. Fatal cases prove
+    software fail-stop of both ranks, not outstanding-DMA fencing or replacement.
+
+    Args:
+        case: Baseline, late KV completion, or source/destination fatal contract.
+        tmp_path: Per-rank native identities, pool evidence, and pre-cleanup exit checks.
+    """
+    _run_transfer_lifecycle_gpu(case, tmp_path, context_first=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", action="store_true", required=True)
+    parser.add_argument("--endpoint-size", type=int, choices=(1, 2), required=True)
+    parser.add_argument("--context-first", action="store_true")
     parser.add_argument("--case", choices=_CASES, required=True)
     parser.add_argument("--role", choices=("ctx", "gen"), required=True)
     parser.add_argument("--gpu-offset", type=int, required=True)

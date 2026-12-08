@@ -9,8 +9,10 @@ current forward. `MultimodalInput` carries the executor boundary representation.
 Processor registration and encoder execution live outside this module.
 """
 
+from collections.abc import Mapping as _Mapping
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from functools import partial
 from itertools import accumulate
 from operator import itemgetter
 from typing import (Any, Container, Dict, Hashable, List, NamedTuple, Optional,
@@ -23,11 +25,18 @@ from blake3 import blake3
 from tensorrt_llm._utils import maybe_pin_memory
 from tensorrt_llm.inputs.multimodal_data import (MEDIA_MODALITIES,
                                                  BaseModalityData, VideoData,
-                                                 serialize_item)
+                                                 _hash_serialized_item)
 from tensorrt_llm.logger import logger
 
 # Default hasher
 default_hasher = blake3
+# Attached embeddings are MiB-sized, so each one is hashed on its own pool of a
+# few threads. A fixed thread count builds the pool per hasher; BLAKE3's AUTO
+# mode would share one global pool, which hangs a child forked after it started.
+# The digest does not depend on the thread count.
+_ATTACHED_EMBEDDING_HASH_THREADS = 4
+attached_embedding_hasher = partial(
+    blake3, max_threads=_ATTACHED_EMBEDDING_HASH_THREADS)
 _INT32_MAX = 2**31 - 1
 MULTIMODAL_ENCODER_ITEM_METADATA_KEY = "multimodal_encoder_item_metadata"
 
@@ -37,17 +46,37 @@ _HASH_SCHEME_TAG = b"trtllm.mm.hash.v1"
 
 
 class MultimodalItemPartition(NamedTuple):
-    """How one processed input is partitioned into multimodal items.
+    """How one processed field maps to multimodal items.
 
-    ``item_axis`` identifies the item axis of a batched tensor, or is ``None``
-    for a value shared by every item. Lists and tuples have item axis zero.
-    ``item_lengths`` partitions a packed input along that axis, for example
-    patch counts for vision or frame counts for audio. Lengths are host-side
-    metadata, independent of the payload tensor's device.
+    Batched fields have one item per index along the item axis. Packed fields
+    concatenate items along that axis, with host-side lengths for each span.
+    Shared fields pass through unsliced and must match across payloads to batch.
     """
 
     item_axis: int | None = 0
     item_lengths: tuple[int, ...] | None = None
+
+    @classmethod
+    def batched(cls, axis: int = 0) -> "MultimodalItemPartition":
+        return cls(axis)
+
+    @classmethod
+    def packed(cls,
+               item_lengths: Sequence[int],
+               axis: int = 0) -> "MultimodalItemPartition":
+        return cls(axis, tuple(item_lengths))
+
+    @classmethod
+    def shared(cls) -> "MultimodalItemPartition":
+        return cls(None)
+
+    @property
+    def is_shared(self) -> bool:
+        return self.item_axis is None
+
+    @property
+    def is_packed(self) -> bool:
+        return self.item_lengths is not None
 
     def select(self, value: Any, item_indices: Sequence[int]) -> Any:
         """Select items in the requested order, preserving tensor dtype/device.
@@ -60,11 +89,11 @@ class MultimodalItemPartition(NamedTuple):
         retain identity.
         """
         axis, lengths = self
-        if axis is None or value is None:
+        if self.is_shared or value is None:
             return value
         if isinstance(value, torch.Tensor):
             offsets = None
-            if lengths is not None:
+            if self.is_packed:
                 offsets = list(accumulate(lengths, initial=0))
                 if offsets[-1] != value.shape[axis]:
                     raise ValueError(
@@ -108,7 +137,7 @@ class MultimodalItemPartition(NamedTuple):
             return value[tuple(index)]
 
         if isinstance(value, (list, tuple)) and axis == 0:
-            if lengths is None:
+            if not self.is_packed:
                 return type(value)(value[i] for i in item_indices)
             offsets = list(accumulate(lengths, initial=0))
             if offsets[-1] != len(value):
@@ -208,19 +237,22 @@ class MultimodalItemMetadata:
             minimum = 1 if name == "encoder_token_lengths" else 0
             if any(length < minimum for length in lengths):
                 raise ValueError(f"{name} values must be at least {minimum}")
+        if not isinstance(self.input_partitions, _Mapping):
+            raise TypeError("Input partitions must map modalities to fields")
         for modality, partitions in self.input_partitions.items():
             if modality not in indices_by_modality:
                 raise ValueError(
                     "Input partitions must refer to a present modality")
+            if not isinstance(partitions, _Mapping):
+                raise TypeError("Field partitions must be a mapping")
             for partition in partitions.values():
                 if not isinstance(partition, MultimodalItemPartition):
                     raise TypeError(
                         "Input partitions must be MultimodalItemPartition records"
                     )
-                if partition.item_lengths is not None:
-                    if (partition.item_axis is None
-                            or len(partition.item_lengths) != len(
-                                indices_by_modality[modality])
+                if partition.is_packed:
+                    if (partition.is_shared or len(partition.item_lengths)
+                            != len(indices_by_modality[modality])
                             or any(not isinstance(n, int) or n < 0
                                    for n in partition.item_lengths)):
                         raise ValueError(
@@ -250,9 +282,10 @@ class MultimodalItemMetadata:
                 {} if partitions is None else {
                     modality: {
                         name:
-                        partition if partition.item_lengths is None else
-                        MultimodalItemPartition(partition.item_axis, (
-                            partition.item_lengths[local_index], ))
+                        partition if not partition.is_packed else
+                        MultimodalItemPartition.packed(
+                            (partition.item_lengths[local_index], ),
+                            partition.item_axis)
                         for name, partition in partitions.items()
                     }
                 },
@@ -268,11 +301,10 @@ class MultimodalItemMetadata:
         for modality, indices in local_indices.items():
             if modality in self.input_partitions:
                 partitions[modality] = {
-                    name: (partition if partition.item_lengths is None else
-                           MultimodalItemPartition(
-                               partition.item_axis,
+                    name: (partition if not partition.is_packed else
+                           MultimodalItemPartition.packed(
                                tuple(partition.item_lengths[i]
-                                     for i in indices)))
+                                     for i in indices), partition.item_axis))
                     for name, partition in
                     self.input_partitions[modality].items()
                 }
@@ -301,6 +333,39 @@ def get_multimodal_item_metadata(
             f"{MULTIMODAL_ENCODER_ITEM_METADATA_KEY} must be a MultimodalItemMetadata"
         )
     return metadata
+
+
+def validate_multimodal_output_lengths(multimodal_data: dict) -> None:
+    """Require one exact output length per item before splitting encoder embeddings."""
+    metadata = get_multimodal_item_metadata(multimodal_data)
+    if metadata is None or not metadata.output_embedding_lengths:
+        raise ValueError("The input processor did not return an item record "
+                         "with per-item output lengths")
+    metadata.validate()
+
+
+def split_multimodal_embedding_items(
+        items: Any) -> Tuple[List[torch.Tensor], List[Dict[str, Any]]]:
+    """Split one modality's external embedding items into tensors and metadata.
+
+    An item is an embedding tensor, or a dict that holds the tensor under
+    ``"mm_embeddings"`` and per-item metadata by field name, for example
+    ``{"mm_embeddings": tensor, "image_grid_thw": [1, 34, 46]}``. A bare
+    tensor has no metadata. A single item may be passed without a list.
+    """
+    if isinstance(items, (torch.Tensor, dict)):
+        items = [items]
+    tensors, metadata = [], []
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            item = {"mm_embeddings": item}
+        elif "mm_embeddings" not in item:
+            raise ValueError(f"Embedding item {index} must hold its tensor "
+                             "under 'mm_embeddings'")
+        item = dict(item)
+        tensors.append(item.pop("mm_embeddings"))
+        metadata.append(item)
+    return tensors, metadata
 
 
 class MultimodalEncoderProgress(Enum):
@@ -638,9 +703,9 @@ class MultimodalInput:
     multimodal_uuids: Optional[List[Optional[str]]] = None
     """Optional user-provided UUIDs for multimodal data items.
 
-    When provided, these UUIDs will be returned in KV cache events instead of the
-    computed hash hex string. This enables deterministic cache identification across
-    sessions using user-defined stable identifiers.
+    When provided, these UUIDs are preserved in KV cache events. V1 reports the UUID
+    through the legacy ``hash`` field; V2 keeps the derived digest in ``hash`` and
+    reports the UUID through the optional ``uuid`` field.
 
     Each element can be:
     - A string UUID: Used as the cache identifier (returned in events)
@@ -758,6 +823,63 @@ class MultimodalInput:
                       multimodal_uuids=self.multimodal_uuids)
         kwargs.update(self.run_metadata())
         return executor_module.MultimodalInput(**kwargs)
+
+
+@dataclass
+class MultimodalInputLayout:
+    """Tensor-free encoder prompt snapshot carried across E/P transport.
+
+    Prefill consumes this snapshot into ``(prompt_token_ids, MultimodalParams)``.
+    It is not an execution view and owns no encoder cache references.
+    """
+
+    prompt_token_ids: List[int]
+    multimodal_lengths: List[int]
+    multimodal_positions: List[int]
+    multimodal_embedding_lengths: List[int]
+    multimodal_item_run_cu_offsets: Optional[List[int]] = None
+    multimodal_run_positions: Optional[List[int]] = None
+    multimodal_run_lengths: Optional[List[int]] = None
+    special_token_offsets: Optional[List[int]] = None
+    item_types: Optional[List[int]] = None
+
+    def __post_init__(self) -> None:
+        """Validate the prompt snapshot before it crosses the E/P boundary."""
+        _validate_int_list(self.prompt_token_ids, "prompt_token_ids")
+        _validate_int_list(self.multimodal_embedding_lengths,
+                           "multimodal_embedding_lengths")
+        _validate_multimodal_positions_and_lengths(
+            self.multimodal_positions,
+            self.multimodal_lengths,
+            len(self.multimodal_embedding_lengths),
+            "multimodal_embedding_lengths",
+        )
+
+        if any(length <= 0 for length in self.multimodal_embedding_lengths):
+            raise ValueError("multimodal_embedding_lengths must be positive")
+
+        _validate_multimodal_runs(
+            len(self.multimodal_lengths),
+            self.multimodal_lengths,
+            self.multimodal_item_run_cu_offsets,
+            self.multimodal_run_positions,
+            self.multimodal_run_lengths,
+            "multimodal_lengths",
+        )
+        self._validate_optional_metadata()
+
+    def _validate_optional_metadata(self) -> None:
+        """Validate optional framing offsets and model-specific item tags."""
+        if self.special_token_offsets is not None:
+            _validate_int_list(self.special_token_offsets,
+                               "special_token_offsets")
+            if any(offset < 0 for offset in self.special_token_offsets):
+                raise ValueError("special_token_offsets must be non-negative")
+        if self.item_types is not None:
+            _validate_int_list(self.item_types, "item_types")
+            if len(self.item_types) != len(self.multimodal_lengths):
+                raise ValueError("item_types length must match "
+                                 "multimodal_lengths")
 
 
 @dataclass
@@ -881,9 +1003,9 @@ class MultimodalParams:
     multimodal_runtime: Optional[MultimodalRuntimeData] = None
     input_ids_start_offset: int = 0
     # CUDA event recorded on a side stream by the MM encoder prefetch path.
-    # When set, the consume site in `get_multimodal_embeddings` issues a
-    # `wait_event` and records attached embeddings on the current stream before
-    # reading them.
+    # Input preparation waits on it and records the request's CUDA tensors on
+    # its stream when the chunk reads them; the consume site in
+    # `get_multimodal_embeddings` waits on it again before reading them.
     # Always `None` unless side-stream prefetch is enabled and a prefetch ran.
     encoder_event: Optional[torch.cuda.Event] = field(default=None,
                                                       repr=False,
@@ -918,8 +1040,8 @@ class MultimodalParams:
         Each entry is a tensor of shape ``[output_rows, feature_size]`` or its
         shared-tensor handle. Item output lengths describe those rows; prompt
         lengths also count model-specific MM framing tokens. Hashes enable
-        the C++ KV-cache representation. Without hashes, only the processed
-        data is retained, as for external embeddings without KV-cache reuse.
+        the C++ KV-cache representation; without them only the processed
+        data is retained.
         """
         item_metadata.validate()
         embedding_lengths = item_metadata.output_embedding_lengths
@@ -1271,9 +1393,26 @@ class MultimodalParams:
         return bool(self.multimodal_input or self.multimodal_data)
 
 
+def _validate_media_io_kwargs(media_io_kwargs: Optional[_Mapping]) -> None:
+    """Check every modality before loading media or merging overrides."""
+    if not isinstance(media_io_kwargs, _Mapping):
+        return
+    for modality, options in media_io_kwargs.items():
+        if isinstance(options, _Mapping):
+            for key in ("format", "device"):
+                if key in options:
+                    raise ValueError(
+                        f"media_io_kwargs.{modality}.{key} is unsupported. "
+                        "Remove this key to use the default media representation."
+                    )
+
+
 @dataclass
 class MultimodalServerConfig():
     media_io_kwargs: Optional[dict] = None
+
+    def __post_init__(self) -> None:
+        _validate_media_io_kwargs(self.media_io_kwargs)
 
 
 def _update_hash(hasher, item: object) -> None:
@@ -1282,7 +1421,7 @@ def _update_hash(hasher, item: object) -> None:
     if isinstance(item, BaseModalityData):
         item.update_hash(hasher)
         return
-    hasher.update(serialize_item(item))
+    _hash_serialized_item(hasher, item)
 
 
 class MMHashResult(NamedTuple):
@@ -1535,6 +1674,7 @@ def find_mm_token_lengths(
 _MM_METADATA_ONLY_KEYS = frozenset({
     "mrope_config",
     "multimodal_embed_mask_cumsum",
+    "multimodal_embedding_metadata",
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     "special_token_offsets",
     "layout_metadata",

@@ -745,6 +745,13 @@ def is_sm_100f(sm_version=None):
     return sm_version >= 100 and sm_version < 110
 
 
+def is_blackwell_datacenter(sm_version=None):
+    """SM 10.0 or SM 10.3 (B200 / B300 class); unlike ``is_sm_100f``, not SM 10.7."""
+    if sm_version is None:
+        sm_version = get_sm_version()
+    return sm_version in (100, 103)
+
+
 @lru_cache(maxsize=1)
 def is_sm_120f(sm_version=None):
     if sm_version is None:
@@ -756,13 +763,14 @@ def is_sm_120f(sm_version=None):
 def is_flashinfer_gdn_prefill_supported_arch(sm_version=None):
     """Whether FlashInfer ships the GDN (gated-delta-rule) chunk-prefill kernel.
 
-    FlashInfer builds the chunk-prefill kernel for Hopper (SM90) and Blackwell
-    (SM100/SM103/SM120/SM121). On other architectures the kernel aborts at launch,
-    so callers must fall back to the vendored Triton kernels.
+    FlashInfer builds the chunk-prefill kernel for Hopper (SM90), the SM100
+    family (SM100/SM103/SM107) and consumer Blackwell (SM120/SM121). On other
+    architectures the kernel aborts at launch, so callers must fall back to the
+    vendored Triton kernels.
     """
     if sm_version is None:
         sm_version = get_sm_version()
-    return sm_version in (90, 100, 103, 120, 121)
+    return sm_version in (90, 100, 103, 107, 120, 121)
 
 
 @lru_cache(maxsize=1)
@@ -1222,9 +1230,13 @@ class KVCacheEventSerializer:
 
     @staticmethod
     def _mm_key_to_json(data):
-        # MmKey is a tuple of (hash_bytes, start_offset, uuid)
-        # where uuid is optional (None if content-hashed)
-        if len(data) == 3:
+        # V2 uses a four-element internal form to mark UUID as additive:
+        # (digest_bytes, start_offset, uuid, preserve_digest_hash). V1 retains
+        # the legacy three-element form where UUID replaces the hash field.
+        preserve_digest_hash = len(data) == 4 and data[3]
+        if len(data) == 4:
+            hash_array, start_offset, uuid, _ = data
+        elif len(data) == 3:
             hash_array, start_offset, uuid = data
         else:
             # Backward compatibility: old format (hash_array, start_offset)
@@ -1234,14 +1246,14 @@ class KVCacheEventSerializer:
         # Convert array to hex string
         hash_hex = ''.join(f'{b:02x}' for b in hash_array)
 
-        # Use UUID from C++ if available, otherwise use hash_hex
-        hash_or_uuid = uuid if uuid is not None else hash_hex
-
-        return {
+        result = {
             "type": "mm_key",
-            "hash": hash_or_uuid,
+            "hash": hash_hex if preserve_digest_hash or uuid is None else uuid,
             "start_offset": start_offset
         }
+        if preserve_digest_hash and uuid is not None:
+            result["uuid"] = uuid
+        return result
 
     @staticmethod
     def _mm_keys_to_json(data):
@@ -1361,6 +1373,51 @@ def maybe_pin_memory(tensor: torch.Tensor) -> torch.Tensor:
     return tensor
 
 
+def wait_event(event: torch.cuda.Event) -> None:
+    """``event.synchronize()``, skipped for a completed event: ``synchronize``
+    releases the GIL even then, ``query`` keeps it."""
+    if not event.query():
+        event.synchronize()
+
+
+_current_cuda_streams: dict[tuple[int, int], torch.cuda.Stream] = {}
+
+
+def current_cuda_stream(
+        device_index: Optional[int] = None) -> torch.cuda.Stream:
+    """``torch.cuda.current_stream()`` without a per-call device lookup or Stream construction."""
+    if device_index is None:
+        device_index = torch._C._cuda_getDevice()
+    key = (device_index, torch._C._cuda_getCurrentRawStream(device_index))
+    stream = _current_cuda_streams.get(key)
+    if stream is None:
+        stream = _current_cuda_streams[key] = torch.cuda.current_stream(
+            device_index)
+    return stream
+
+
+class CudaStreamScope:
+    """``torch.cuda.stream(stream)`` for a stream of the current device, without
+    the per-call device lookups."""
+
+    __slots__ = ("_stream", "_previous")
+
+    def __init__(self, stream: Optional[torch.cuda.Stream]) -> None:
+        self._stream = stream
+        self._previous = None
+
+    def __enter__(self) -> None:
+        if self._stream is not None:
+            self._previous = torch.cuda.current_stream(
+                self._stream.device_index)
+            torch.cuda.set_stream(self._stream)
+
+    def __exit__(self, *exc_info) -> None:
+        if self._previous is not None:
+            torch.cuda.set_stream(self._previous)
+            self._previous = None
+
+
 def async_tensor_h2d(data, dtype: torch.dtype,
                      device: Union[str, torch.device]) -> torch.Tensor:
     """Build a CPU tensor from `data` and ship it to `device` with a
@@ -1409,6 +1466,72 @@ def run_once(f: Callable[P, None]) -> Callable[P, None]:
     wrapper.has_run = False  # type: ignore[attr-defined]
     return wrapper
 
+
+# 64Ki slots (512 KiB) make the reserving frame land in a fresh 1 MiB chunk,
+# leaving about 512 KiB for the frames it calls.
+_FRAME_STACK_RESERVE_SLOTS = 1 << 16
+_FRAME_STACK_RESERVE_DISABLE_ENV = "TLLM_DISABLE_FRAME_STACK_RESERVE"
+
+
+def run_with_frame_stack_reserve(fn: Callable[P, _T], /, *args: P.args,
+                                 **kwargs: P.kwargs) -> _T:
+    """Call ``fn`` from a frame that reserves a large CPython data-stack chunk.
+
+    CPython allocates frames in per-thread data-stack chunks. On versions that
+    release an emptied chunk immediately (CPython gh-142183), a frequently
+    called function whose frame lands on a chunk boundary maps and unmaps
+    memory on every call. On affected interpreters, this function's
+    ``co_stacksize`` is raised to ``_FRAME_STACK_RESERVE_SLOTS`` at import, so
+    its frame alone needs a new, large chunk, and a long-running loop called
+    through it starts near the beginning of that chunk. Ordinary call depths
+    below it then never reach a boundary. The reserved slots are never
+    written, so they cost little resident memory, although a frame object
+    built for this frame (for a traceback or a profiler) allocates them.
+
+    Wrap a thread's long-running entry point once; every call maps and later
+    unmaps one chunk of its own. On interpreters that cache an emptied chunk,
+    and when ``TLLM_DISABLE_FRAME_STACK_RESERVE`` is set to ``1`` at import
+    time, this is a plain call.
+
+    Args:
+        fn: The callable to run.
+        *args: Positional arguments forwarded to ``fn``.
+        **kwargs: Keyword arguments forwarded to ``fn``.
+
+    Returns:
+        Whatever ``fn`` returns. Exceptions from ``fn`` propagate unchanged.
+    """
+    return fn(*args, **kwargs)
+
+
+def _frame_stack_reserve_needed(implementation: str,
+                                version: Sequence[int]) -> bool:
+    """Whether the given interpreter frees an emptied data-stack chunk.
+
+    Args:
+        implementation: ``sys.implementation.name``.
+        version: ``sys.version_info`` or a ``(major, minor, micro)`` tuple.
+    """
+    if implementation != "cpython":
+        return False
+    # 3.11 introduced chunked data stacks; 3.13.13 and 3.14.4 keep one
+    # emptied chunk per thread for reuse.
+    version = tuple(version[:3])
+    return ((3, 11) <= version < (3, 13, 13) or (3, 14) <= version < (3, 14, 4))
+
+
+def _needs_frame_stack_reserve() -> bool:
+    if os.environ.get(_FRAME_STACK_RESERVE_DISABLE_ENV) == "1":
+        return False
+    return _frame_stack_reserve_needed(sys.implementation.name,
+                                       sys.version_info)
+
+
+if _needs_frame_stack_reserve():
+    # Enlarge the frame only; the bytecode and everything else are unchanged.
+    run_with_frame_stack_reserve.__code__ = (
+        run_with_frame_stack_reserve.__code__.replace(
+            co_stacksize=_FRAME_STACK_RESERVE_SLOTS))
 
 TORCH_PYBIND11_ABI = None
 
@@ -1604,3 +1727,18 @@ class EnergyMonitor:
     @property
     def total_energy(self):
         return self._total_energy
+
+
+def normalize_disagg_role(role: Optional[str]) -> Optional[str]:
+    """`"context"` or `"generation"` for a `TRTLLM_DISAGG_ROLE` value.
+
+    Matched as the usage telemetry matches it: case-insensitive, with the
+    compatible legacy values that start with `ctx` or `gen` (`ctx0`,
+    `gen0`). None for any other value.
+    """
+    normalized = (role or "").lower()
+    if normalized == "context" or normalized.startswith("ctx"):
+        return "context"
+    if normalized.startswith("gen"):
+        return "generation"
+    return None

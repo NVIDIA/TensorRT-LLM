@@ -16,6 +16,7 @@
 import gc
 import weakref
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
 
 import pytest
@@ -23,7 +24,11 @@ import torch
 from fmha_test_utils import FakeAttention, FakeFmha, FakePhasedFmha
 
 from tensorrt_llm._torch.attention.backends.fmha import manager as fmha_manager
-from tensorrt_llm._torch.attention.backends.fmha.combined import CombinedFmha
+from tensorrt_llm._torch.attention.backends.fmha import registry as fmha_registry
+from tensorrt_llm._torch.attention.backends.fmha.combined import (
+    CombinedFmha,
+    generation_rows_uniform,
+)
 from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaPhase
 from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
 from tensorrt_llm._torch.attention.backends.interface import (
@@ -35,9 +40,11 @@ from tensorrt_llm._torch.attention.backends.sparse.params import (
     BlockSparseForwardInputs,
     SparseRuntimeParams,
 )
-from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
+
+pytestmark = pytest.mark.cpu_only
 
 
 def _make_manager(*, sanity_check_enabled: bool = False) -> tuple[FakeAttention, FmhaManager]:
@@ -62,6 +69,7 @@ def _make_metadata(
         num_ctx_tokens=num_ctx_tokens,
         use_spec_decoding=use_spec_decoding,
         num_sparse_topk=num_sparse_topk,
+        fmha_plan_caches={},
     )
 
 
@@ -230,6 +238,189 @@ def test_select_non_mla_fmha_preserves_registry_order() -> None:
 
     assert selected is non_phased_fmha
     assert events == [("support", "non-phased", None)]
+
+
+def _whole_batch_fake(attn, events, supported_phases=None):
+    """A phased library that supports whole mixed batches and their phases (like the thop op)."""
+    if supported_phases is None:
+        supported_phases = {None, FmhaPhase.CONTEXT, FmhaPhase.GENERATION}
+    return FakePhasedFmha(attn, supported_phases, "fallback", events)
+
+
+class _PairingFakePhasedFmha(FakePhasedFmha):
+    """A generation library that opted in to pair with a whole-batch context library."""
+
+    pairs_with_whole_batch_context = True
+
+
+def _select_mixed(manager, attn, *, num_contexts=1, num_generations=2):
+    return manager.select(
+        attn,
+        torch.empty((1 + 4 * num_generations, 4)),
+        None,
+        None,
+        _make_metadata(
+            num_contexts=num_contexts,
+            num_generations=num_generations,
+            num_ctx_tokens=num_contexts,
+        ),
+        AttentionForwardArgs(attention_input_type=AttentionInputType.mixed),
+    )
+
+
+def test_select_non_mla_fmha_pairs_generation_library_with_whole_batch_context() -> None:
+    """A mixed batch: the opted-in generation library keeps its rows, the phased whole-batch
+    library takes only the context requests."""
+    events: list[tuple] = []
+    attn, manager = _make_manager()
+    generation_fmha = _PairingFakePhasedFmha(attn, {FmhaPhase.GENERATION}, "generation", events)
+    fallback_fmha = _whole_batch_fake(attn, events)
+    manager.fmha_libs = [generation_fmha, fallback_fmha]
+
+    selected = _select_mixed(manager, attn)
+
+    assert isinstance(selected, CombinedFmha)
+    assert selected._get_context_impl() is fallback_fmha
+    assert selected._get_generation_impl() is generation_fmha
+    assert events == [
+        ("support", "generation", None),
+        ("support", "generation", FmhaPhase.CONTEXT),
+        ("support", "generation", FmhaPhase.GENERATION),
+        ("support", "fallback", None),
+        ("support", "fallback", FmhaPhase.CONTEXT),
+    ]
+
+
+@pytest.mark.parametrize("pairs, phased", [(False, True), (True, False)])
+def test_select_non_mla_fmha_keeps_whole_batch_library_without_both_opt_ins(
+    pairs: bool, phased: bool
+) -> None:
+    """Without the generation library's opt-in, or with a whole-batch library that is not
+    phased (it cannot serve the context phase alone), the whole-batch library serves the
+    mixed batch as before."""
+    events: list[tuple] = []
+    attn, manager = _make_manager()
+    generation_cls = _PairingFakePhasedFmha if pairs else FakePhasedFmha
+    generation_fmha = generation_cls(attn, {FmhaPhase.GENERATION}, "generation", events)
+    fallback_fmha = (
+        _whole_batch_fake(attn, events) if phased else FakeFmha(attn, "fallback", events)
+    )
+    manager.fmha_libs = [generation_fmha, fallback_fmha]
+
+    assert _select_mixed(manager, attn) is fallback_fmha
+
+
+def test_select_non_mla_fmha_pairing_requires_context_phase_support() -> None:
+    events: list[tuple] = []
+    attn, manager = _make_manager()
+    generation_fmha = _PairingFakePhasedFmha(attn, {FmhaPhase.GENERATION}, "generation", events)
+    # Whole batch supported, context phase alone refused.
+    fallback_fmha = _whole_batch_fake(attn, events, supported_phases={None})
+    manager.fmha_libs = [generation_fmha, fallback_fmha]
+
+    assert _select_mixed(manager, attn) is fallback_fmha
+
+
+@pytest.mark.parametrize("with_xqa", [True, False], ids=["xqa", "fa4-only"])
+def test_select_non_mla_fmha_follows_the_fa4_mixed_kv_threshold(
+    with_xqa: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensorrt_llm._torch.attention.backends.fmha.flash_attn4_generation import (
+        MIXED_MIN_KV_ENV,
+        FlashAttn4GenerationFmha,
+    )
+
+    class Fa4(_PairingFakePhasedFmha):
+        serves_mixed_generation_rows = FlashAttn4GenerationFmha.serves_mixed_generation_rows
+
+    monkeypatch.delenv(MIXED_MIN_KV_ENV, raising=False)
+    events: list[tuple] = []
+    attn, manager = _make_manager()
+    fa4 = Fa4(attn, {FmhaPhase.GENERATION}, "fa4", events)
+    fmha_v2 = FakePhasedFmha(attn, {FmhaPhase.CONTEXT}, "fmha_v2", events)
+    xqa = FakePhasedFmha(attn, {FmhaPhase.GENERATION}, "xqa", events)
+    manager.fmha_libs = [fa4, fmha_v2, *([xqa] if with_xqa else [])]
+
+    selected = []
+    with patch.object(fmha_manager, "_is_fmha_cache_enabled", return_value=True):
+        for mean_kv in (2047, 2048, 2047):
+            metadata = _make_metadata(num_contexts=1, num_generations=2, num_ctx_tokens=1)
+            metadata.host_total_kv_lens = torch.tensor([1, 2 * mean_kv])
+            selected.append(
+                manager.select(
+                    attn,
+                    torch.empty((9, 4)),
+                    None,
+                    None,
+                    metadata,
+                    AttentionForwardArgs(attention_input_type=AttentionInputType.mixed),
+                )
+            )
+
+    assert all(isinstance(fmha, CombinedFmha) for fmha in selected)
+    combined = cast(list[CombinedFmha], selected)
+    assert all(fmha._get_context_impl() is fmha_v2 for fmha in combined)
+    short_kv = xqa if with_xqa else fa4
+    assert [fmha._get_generation_impl() for fmha in combined] == [short_kv, fa4, short_kv]
+    assert selected[2] is selected[0]
+
+
+def test_select_non_mla_fmha_pairing_leaves_pure_batches_alone() -> None:
+    events: list[tuple] = []
+    attn, manager = _make_manager()
+    generation_fmha = _PairingFakePhasedFmha(attn, {FmhaPhase.GENERATION}, "generation", events)
+    fallback_fmha = _whole_batch_fake(attn, events)
+    manager.fmha_libs = [generation_fmha, fallback_fmha]
+
+    assert _select_mixed(manager, attn, num_contexts=0, num_generations=2) is generation_fmha
+    assert _select_mixed(manager, attn, num_contexts=2, num_generations=0) is fallback_fmha
+
+
+def test_only_flash_attn4_opts_in_to_whole_batch_pairing() -> None:
+    """Pairing is opt-in: with FA4 disabled no enabled library changes its mixed-batch selection."""
+    from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
+
+    assert {
+        name
+        for name, cls in FMHA_LIBS.items()
+        if getattr(cls, "pairs_with_whole_batch_context", False)
+    } == {"flash_attn4_generation"}
+
+
+def test_fmha_cache_separates_non_uniform_generation_rows() -> None:
+    """Two rows of 3 + 3 and of 1 + 5 tokens (a row without drafts next to a 1 + K row) have the
+    same batch size and average Q length; with a library that serves only uniform rows, one selected
+    for the first is not reused from the cache for the second."""
+    events: list[tuple] = []
+    attn, manager = _make_manager()
+    uniform_only = FakeFmha(
+        attn,
+        "uniform-only",
+        events,
+        request_support_predicate=lambda q, metadata: generation_rows_uniform(q, metadata),
+    )
+    fallback = FakeFmha(attn, "fallback", events)
+    manager.fmha_libs = [uniform_only, fallback]
+    manager._keys_rows_uniform = True
+    q = torch.empty((6, 4))
+    forward_args = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
+    metadata_by_rows = {}
+    for uniform, gen_lens in ((True, [3, 3]), (False, [1, 5])):
+        metadata = _make_metadata(num_contexts=0, num_generations=2, use_spec_decoding=True)
+        metadata.seq_lens = torch.tensor(gen_lens, dtype=torch.int32)
+        metadata.max_total_draft_tokens = 4
+        metadata_by_rows[uniform] = metadata
+    with patch.object(fmha_manager, "_is_fmha_cache_enabled", return_value=True):
+        for _ in range(2):
+            selected = {
+                uniform: manager.select(
+                    attn, q, None, None, metadata_by_rows[uniform], forward_args
+                )
+                for uniform in (True, False)
+            }
+            assert selected == {True: uniform_only, False: fallback}
+
+    assert len(manager._cache) == 2
 
 
 @pytest.mark.parametrize(("lower_q_length", "upper_q_length"), [(3, 4), (7, 8)])
@@ -569,6 +760,31 @@ def test_block_sparse_requests_only_reach_libraries_that_declare_support() -> No
     assert [event[1] for event in events if event[0] == "support"] == ["block-sparse"]
 
 
+@pytest.mark.parametrize("thresholds", [(0.0, 8.0, 4.0, 0.0), (8.0, 0.0, 0.0, 4.0)])
+def test_skip_softmax_phase_selects_its_cached_library(thresholds) -> None:
+    attn, manager = _make_manager()
+    events = []
+    dense = FakeFmha(
+        attn,
+        "dense-sage",
+        events,
+        support_predicate=lambda fwd: fwd.sparse_runtime_params.threshold_scale_factor_prefill == 0,
+    )
+    fallback = FakeFmha(attn, "fallback", events)
+    manager.fmha_libs = [dense, fallback]
+    q = torch.empty((1, 4))
+    metadata = _make_metadata(num_contexts=1, num_generations=0, num_ctx_tokens=1)
+    for threshold in thresholds:
+        fwd = AttentionForwardArgs(
+            attention_input_type=AttentionInputType.context_only,
+            sparse_runtime_params=SparseRuntimeParams(threshold_scale_factor_prefill=threshold),
+        )
+        assert manager.select(attn, q, None, None, metadata, fwd) is (
+            fallback if threshold else dense
+        )
+    assert len(manager._cache) == 2
+
+
 @pytest.mark.parametrize("block_sparse_first", [False, True])
 def test_fmha_cache_separates_block_sparse_mode(block_sparse_first: bool) -> None:
     events: list[tuple] = []
@@ -614,6 +830,62 @@ def test_fmha_cache_separates_block_sparse_mode(block_sparse_first: bool) -> Non
         }
 
     assert selected == {False: dense_fmha, True: block_sparse_fmha}
+    assert len(manager._cache) == 2
+
+
+@pytest.mark.parametrize("smooth_v_first", [False, True])
+def test_fmha_cache_separates_sage_v_smoothing(smooth_v_first: bool) -> None:
+    """A cached dense selection is not reused for a call that smooths V, and vice versa."""
+    events: list[tuple] = []
+    attn, manager = _make_manager()
+    dense_fmha = FakeFmha(attn, "dense", events)
+    smooth_v_fmha = FakeFmha(attn, "smooth-v", events)
+    smooth_v_fmha.supports_sage_smooth_v = True
+    manager.fmha_libs = [dense_fmha, smooth_v_fmha]
+    metadata = _make_metadata(num_contexts=1, num_generations=0, num_ctx_tokens=1)
+    q = torch.empty((1, 4))
+    by_mode = {
+        smooth_v: AttentionForwardArgs(
+            attention_input_type=AttentionInputType.context_only, sage_attn_smooth_v=smooth_v
+        )
+        for smooth_v in (False, True)
+    }
+    order = (True, False) if smooth_v_first else (False, True)
+
+    with patch.object(fmha_manager, "_is_fmha_cache_enabled", return_value=True):
+        selected = {
+            mode: manager.select(attn, q, None, None, metadata, by_mode[mode]) for mode in order
+        }
+
+    assert selected == {False: dense_fmha, True: smooth_v_fmha}
+    assert len(manager._cache) == 2
+
+
+@pytest.mark.parametrize("deferred_first", [False, True])
+def test_deferred_prologue_requests_only_reach_libraries_that_declare_support(
+    deferred_first: bool,
+) -> None:
+    """A query that is the raw projection of a deferred prologue must never reach a library that would attend it."""
+    events: list[tuple] = []
+    attn, manager = _make_manager()
+    regular_fmha = FakeFmha(attn, "regular", events)
+    deferred_fmha = FakeFmha(attn, "deferred", events)
+    deferred_fmha.supports_deferred_prologue = True
+    manager.fmha_libs = [regular_fmha, deferred_fmha]
+    metadata = _make_metadata(num_contexts=0, num_generations=2)
+    q = torch.empty((2, 4))
+    by_mode = {
+        False: AttentionForwardArgs(kv_append=SimpleNamespace(fold=None)),
+        True: AttentionForwardArgs(kv_append=SimpleNamespace(fold=object())),
+    }
+    order = (True, False) if deferred_first else (False, True)
+
+    with patch.object(fmha_manager, "_is_fmha_cache_enabled", return_value=True):
+        selected = {
+            mode: manager.select(attn, q, None, None, metadata, by_mode[mode]) for mode in order
+        }
+
+    assert selected == {False: regular_fmha, True: deferred_fmha}
     assert len(manager._cache) == 2
 
 
@@ -864,6 +1136,50 @@ def test_fmha_cache_keeps_combined_selections_immutable() -> None:
     assert len(events) == num_events_after_misses
 
 
+@pytest.mark.parametrize("variable_window_first", [False, True])
+def test_fmha_cache_separates_variable_window_selections(variable_window_first: bool) -> None:
+    class _VariableWindowFmha(FakeFmha):
+        supports_variable_window = True
+
+    events: list[tuple] = []
+    attn, manager = _make_manager()
+    variable_window_fmha = _VariableWindowFmha(
+        attn,
+        "variable-window",
+        events,
+        support_predicate=lambda args: args.variable_window_token_starts is not None,
+    )
+    regular_fmha = FakeFmha(
+        attn,
+        "regular",
+        events,
+        support_predicate=lambda args: args.variable_window_token_starts is None,
+    )
+    manager.fmha_libs = [variable_window_fmha, regular_fmha]
+    metadata = _make_metadata(num_contexts=1, num_generations=0, num_ctx_tokens=1)
+    regular_args = AttentionForwardArgs(attention_input_type=AttentionInputType.context_only)
+    bounds = torch.zeros(1, dtype=torch.int32)
+    variable_window_args = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.context_only,
+        variable_window_token_starts=bounds,
+        variable_window_token_ends=bounds,
+    )
+    requests = (
+        (variable_window_args, variable_window_fmha),
+        (regular_args, regular_fmha),
+    )
+    if not variable_window_first:
+        requests = tuple(reversed(requests))
+
+    with patch.object(fmha_manager, "_is_fmha_cache_enabled", return_value=True):
+        for forward_args, expected_fmha in requests:
+            selected = manager.select(attn, torch.empty((1, 4)), None, None, metadata, forward_args)
+            assert selected is expected_fmha
+
+    assert len(manager._cache) == 2
+    assert {key.has_variable_window for key in manager._cache} == {False, True}
+
+
 def test_fmha_cache_is_bypassed_while_autotuning() -> None:
     cases = (
         (False, AttentionInputType.mixed, 1, 1, 1, 2),
@@ -932,7 +1248,10 @@ def test_fmha_cache_does_not_cache_failed_selection() -> None:
     ]
 
 
-def test_update_quant_config_replaces_manager_with_fresh_cache() -> None:
+def test_update_quant_config_replaces_manager_with_fresh_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(fmha_registry, "INITIALIZED_FMHA_LIBS", set())
     events: list[tuple] = []
     quant_states_during_construction: list[bool] = []
 
@@ -946,6 +1265,8 @@ def test_update_quant_config_replaces_manager_with_fresh_cache() -> None:
             super().__init__(attn, "new", events)
 
     attn = TrtllmAttention.__new__(TrtllmAttention)
+    attn._fmha_libs = None
+    attn._use_fmha_libs_env = False
     attn.is_mla_enable = False
     attn.skip_correction_threshold = 0.0
     metadata = _make_metadata(num_contexts=0, num_generations=1)
@@ -960,6 +1281,7 @@ def test_update_quant_config_replaces_manager_with_fresh_cache() -> None:
         old_manager = attn._fmha_manager
         old = old_manager.select(attn, q, None, None, metadata, forward_args)
 
+    assert fmha_registry.INITIALIZED_FMHA_LIBS == {_OldFmha}
     with patch.object(
         fmha_manager,
         "get_enabled_fmha_lib_classes",
@@ -972,5 +1294,180 @@ def test_update_quant_config_replaces_manager_with_fresh_cache() -> None:
     assert attn._fmha_manager is not old_manager
     assert attn._fmha_manager._cache == {}
     assert isinstance(attn._fmha_manager.fmha_libs[0], _NewFmha)
+    assert fmha_registry.INITIALIZED_FMHA_LIBS == {_OldFmha, _NewFmha}
     assert quant_states_during_construction == [True]
     assert events == [("support", "old", None)]
+
+
+def _listed_fmha(name: str, available: bool, checked: list) -> type:
+    """An FMHA library class that records its availability check."""
+
+    def is_available(cls, attn) -> bool:
+        checked.append((name, attn))
+        return available
+
+    return type(
+        name,
+        (FakeFmha,),
+        {"is_available": classmethod(is_available), "__init__": lambda self, attn: None},
+    )
+
+
+@pytest.mark.parametrize("declared", [False, True], ids=["undeclared", "empty"])
+def test_manager_without_prepended_libraries_builds_the_registry_list(declared: bool) -> None:
+    checked: list = []
+    registry = [_listed_fmha("First", True, checked), _listed_fmha("Second", True, checked)]
+    attn = FakeAttention()
+    if declared:
+        attn.prepended_fmha_lib_classes = ()
+
+    with patch.object(fmha_manager, "get_enabled_fmha_lib_classes", return_value=registry):
+        manager = FmhaManager(attn)
+
+    assert [type(lib) for lib in manager.fmha_libs] == registry
+    assert TrtllmAttention.prepended_fmha_lib_classes == ()
+
+
+@pytest.mark.parametrize(
+    ("fmha_libs", "env", "use_env", "expected"),
+    [
+        pytest.param(None, "", True, ["model", "first", "second"], id="prepend-before-defaults"),
+        pytest.param(
+            None, "+second", True, ["model", "second", "first"], id="prepend-before-env-addition"
+        ),
+        pytest.param(
+            ["model", "second"], "-model", True, ["model", "second"], id="env-removal-keeps-prepend"
+        ),
+        pytest.param(None, "first", True, ["model", "first"], id="exact-env-keeps-prepend"),
+        pytest.param(["second", "model"], "", True, ["model", "second"], id="explicit-dedup"),
+        pytest.param([], "", True, ["model"], id="empty-base"),
+        pytest.param(None, "first", False, ["model", "first", "second"], id="env-disabled"),
+    ],
+)
+def test_manager_resolves_prepended_library_priority(
+    monkeypatch: pytest.MonkeyPatch,
+    fmha_libs: list[str] | None,
+    env: str,
+    use_env: bool,
+    expected: list[str],
+) -> None:
+    checked: list = []
+    libraries = {name: _listed_fmha(name, True, checked) for name in ("model", "first", "second")}
+    monkeypatch.setattr(fmha_registry, "FMHA_LIBS", libraries)
+    monkeypatch.setattr(fmha_registry, "DEFAULT_FMHA_LIBS", ("first", "second"))
+    monkeypatch.setattr(fmha_registry, "INITIALIZED_FMHA_LIBS", set())
+    monkeypatch.setenv("TLLM_FMHA_LIBS", env)
+    attn = FakeAttention()
+    attn.prepended_fmha_lib_classes = (libraries["model"],)
+
+    manager = FmhaManager(attn, fmha_libs=fmha_libs, use_fmha_libs_env=use_env)
+
+    assert [type(lib) for lib in manager.fmha_libs] == [libraries[name] for name in expected]
+    assert checked == [(name, attn) for name in expected]
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        pytest.param("-first", ["anonymous", "second"], id="signed-keeps-anonymous-prepend"),
+        pytest.param("second", ["anonymous", "second"], id="exact-keeps-anonymous-prepend"),
+    ],
+)
+def test_manager_env_override_with_anonymous_prepend(
+    monkeypatch: pytest.MonkeyPatch, env: str, expected: list[str]
+) -> None:
+    checked: list = []
+    first = _listed_fmha("first", True, checked)
+    second = _listed_fmha("second", True, checked)
+    anonymous = _listed_fmha("anonymous", True, checked)
+    monkeypatch.setattr(fmha_registry, "FMHA_LIBS", {"first": first, "second": second})
+    monkeypatch.setattr(fmha_registry, "DEFAULT_FMHA_LIBS", ("first", "second"))
+    monkeypatch.setattr(fmha_registry, "INITIALIZED_FMHA_LIBS", set())
+    monkeypatch.setenv("TLLM_FMHA_LIBS", env)
+    attn = FakeAttention()
+    attn.prepended_fmha_lib_classes = (anonymous,)
+
+    manager = FmhaManager(attn)
+
+    assert [type(lib).__name__ for lib in manager.fmha_libs] == expected
+    assert checked == [(name, attn) for name in expected]
+
+
+def test_manager_skips_an_unavailable_prepended_library(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(fmha_registry, "INITIALIZED_FMHA_LIBS", set())
+    checked: list = []
+    first = _listed_fmha("First", True, checked)
+    attn = FakeAttention()
+    attn.prepended_fmha_lib_classes = (_listed_fmha("Prepended", False, checked),)
+
+    manager = FmhaManager(attn, fmha_libs=[first], use_fmha_libs_env=False)
+
+    assert [type(lib) for lib in manager.fmha_libs] == [first]
+    assert [name for name, _ in checked] == ["Prepended", "First"]
+    assert fmha_registry.INITIALIZED_FMHA_LIBS == {first}
+
+
+class _PlanningFakePhasedFmha(FakePhasedFmha):
+    """A library whose support follows its per-step plan (``metadata.planned``)."""
+
+    def __init__(self, attn: FakeAttention) -> None:
+        super().__init__(
+            attn,
+            {None, FmhaPhase.GENERATION},
+            "planning",
+            [],
+            support_predicate=lambda metadata, phase: metadata.planned,
+        )
+
+    @classmethod
+    def plan_step(cls, metadata) -> None:
+        pass
+
+    @classmethod
+    def selection_cache_key(cls, metadata) -> bool:
+        return metadata.planned
+
+
+def test_fmha_cache_keys_on_plans_of_model_selected_libraries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An anonymous planner participates in shared preparation and the layer cache."""
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "+")
+    monkeypatch.setattr(fmha_registry, "INITIALIZED_FMHA_LIBS", set())
+    steady_metadata = cast(
+        TrtllmAttentionMetadata,
+        SimpleNamespace(
+            kv_cache_manager=object(),
+            enable_flash_mla=False,
+            enable_helix=False,
+            enable_context_mla_with_cached_kv=False,
+            fp4_mla_state=None,
+            _has_mixed_precision_staging=lambda: False,
+            mixed_precision_high_block_table=None,
+            kv_cache_params=SimpleNamespace(use_full_generation_page_table=False),
+        ),
+    )
+    assert TrtllmAttentionMetadata._steady_decode_config_supported(steady_metadata)
+    attn = FakeAttention()
+    manager = FmhaManager(attn, fmha_libs=[_PlanningFakePhasedFmha], use_fmha_libs_env=False)
+    assert fmha_registry.step_planning_fmha_lib_classes() == (_PlanningFakePhasedFmha,)
+    assert not TrtllmAttentionMetadata._steady_decode_config_supported(steady_metadata)
+    planning_fmha = manager.fmha_libs[0]
+
+    def select(planned: bool):
+        metadata = _make_metadata(num_contexts=0, num_generations=2)
+        metadata.planned = planned
+        return manager.select(
+            attn,
+            torch.empty((8, 4)),
+            None,
+            None,
+            metadata,
+            AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only),
+        )
+
+    assert select(True) is planning_fmha
+    assert select(False) is None
+    assert select(True) is planning_fmha

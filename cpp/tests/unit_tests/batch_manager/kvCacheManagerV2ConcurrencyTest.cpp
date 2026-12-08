@@ -22,10 +22,11 @@
 // run wherever that is possible.
 
 #include "kvCacheManagerV2TestUtils.h"
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/batch.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/blockRadixTree.h"
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/introspection.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/kvCache.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/kvCacheManager.h"
-#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/utils/funcGuard.h"
 
 #include <cuda_runtime_api.h>
 #include <gtest/gtest.h>
@@ -45,6 +46,52 @@ namespace
 using namespace tensorrt_llm::batch_manager::kv_cache_manager_v2;
 using tensorrt_llm::batch_manager::kv_cache_manager_v2::test::makeConfig;
 using tensorrt_llm::batch_manager::kv_cache_manager_v2::test::makeTieredConfig;
+
+TEST(KvCacheManagerV2ConcurrencyTest, QueuedSleepChecksPoisonBeforeShutdownState)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    {
+        auto manager = std::make_shared<KvCacheManager>(makeConfig());
+        manager->shutdown();
+        std::promise<void> started;
+        std::future<void> release;
+        {
+            auto const lock = manager->lockExclusive();
+            release = std::async(std::launch::async,
+                [&]
+                {
+                    started.set_value();
+                    manager->releaseGpuMemory(/*discard=*/true);
+                });
+            started.get_future().wait();
+            EXPECT_EQ(release.wait_for(std::chrono::milliseconds{50}), std::future_status::timeout);
+            Poison::set("QueuedSleepChecksPoisonBeforeShutdownState", "simulated invariant violation");
+            EXPECT_THROW(manager->validateMemoryRelease(false), CorruptedError);
+            EXPECT_THROW(manager->materializeGpuMemory(false), CorruptedError);
+            EXPECT_THROW((void) manager->isMemoryReady(), CorruptedError);
+        }
+        EXPECT_THROW(release.get(), CorruptedError);
+    }
+    EXPECT_TRUE(takePoison().has_value());
+}
+
+TEST(KvCacheManagerV2ConcurrencyTest, PoisonedDisposalUnregistersSleepObservers)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    {
+        auto manager = std::make_shared<KvCacheManager>(makeConfig());
+        {
+            auto cache = manager->createKvCache();
+            Batch batch(*manager, nullptr, {}, /*maxBatchSize=*/1, /*maxBlocksPerSeq=*/1);
+            EXPECT_EQ(KvCacheIntrospection::livingCacheAndBatchCounts(*manager), std::make_pair(size_t{1}, size_t{1}));
+            Poison::set("PoisonedDisposalUnregistersSleepObservers", "simulated invariant violation");
+        }
+        EXPECT_EQ(KvCacheIntrospection::livingCacheAndBatchCounts(*manager), std::make_pair(size_t{0}, size_t{0}));
+        EXPECT_TRUE(Poison::poisoned());
+        EXPECT_NO_THROW(manager->shutdown());
+    }
+    EXPECT_TRUE(takePoison().has_value());
+}
 
 TEST(KvCacheManagerV2ConcurrencyTest, LevelStatsAreConservedAcrossConcurrentDrains)
 {
@@ -112,42 +159,6 @@ TEST(KvCacheManagerV2ConcurrencyTest, LevelStatsAreConservedAcrossConcurrentDrai
     EXPECT_TRUE(manager->getAndResetIterationCachedTokensByLevel().empty());
     EXPECT_TRUE(manager->getAndResetIterationReusedBlocksByLevel().empty());
     EXPECT_EQ(manager->getAndResetIterationDiskPrefetchBlocks(), 0);
-}
-
-TEST(KvCacheManagerV2ConcurrencyTest, PageStorageSnapshotWaitsForSharedApiReaders)
-{
-    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
-    cudaStream_t stream{};
-    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
-    auto destroyStream = FuncGuard([&]() { EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess); });
-    auto config = makeTieredConfig();
-    std::get<AttentionLayerConfig>(config.layers.front()).buffers.front().isSparse = true;
-    auto manager = std::make_shared<KvCacheManager>(std::move(config));
-    auto cache = manager->createKvCache();
-    auto closeCache = FuncGuard([&]() { cache->close(); });
-    ASSERT_TRUE(cache->resume(reinterpret_cast<CUstream>(stream)));
-    ASSERT_TRUE(cache->resize(4, 4));
-    ASSERT_TRUE(cache->enterDecode());
-
-    std::promise<void> started;
-    auto startedFuture = started.get_future();
-    std::future<PageStorageSnapshot> snapshotFuture;
-    {
-        auto const apiLock = manager->lockShared();
-        snapshotFuture = std::async(std::launch::async,
-            [&]
-            {
-                started.set_value();
-                return cache->getPageStorageSnapshot(LifeCycleId{0});
-            });
-        EXPECT_EQ(startedFuture.wait_for(std::chrono::seconds{5}), std::future_status::ready);
-        // Inspecting a locked host page changes non-atomic holder refcounts, so even a
-        // shared API reader must exclude the snapshot until it releases its lock.
-        EXPECT_EQ(snapshotFuture.wait_for(std::chrono::milliseconds{100}), std::future_status::timeout);
-    }
-    auto const snapshot = snapshotFuture.get();
-    EXPECT_EQ(snapshot.eligibleHistoryBlocks(), 1);
-    EXPECT_EQ(snapshot.cacheLevels(), (std::vector<std::optional<CacheLevel>>{kSparseHistoryLevel}));
 }
 
 // Creates `count` roots and proposes all of them for erasure, leaving that many pending entries and

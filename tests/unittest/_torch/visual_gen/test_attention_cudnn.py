@@ -25,7 +25,11 @@ from tensorrt_llm._torch.visual_gen.attention.backends.cudnn import (
     _quantize_mxfp8_qk,
     _quantize_mxfp8_v,
 )
-from tensorrt_llm._torch.visual_gen.attention.backends.interface import AttentionTensorLayout
+from tensorrt_llm._torch.visual_gen.attention.backends.interface import (
+    AttentionTensorLayout,
+    as_fused_qkv,
+    is_fused_qkv,
+)
 from tensorrt_llm.visual_gen.args import AttentionConfig, QuantAttentionConfig
 
 # Quantization dtype -> quant_attention_config accepted by AttentionConfig.
@@ -76,7 +80,7 @@ def _reference(q, k, v, is_causal):
         seq_q, seq_kv = q.shape[2], k.shape[2]
         causal_mask = torch.ones(seq_q, seq_kv, device=q.device, dtype=torch.bool)
         logits = logits.masked_fill(causal_mask.triu(seq_kv - seq_q + 1), float("-inf"))
-    return out.transpose(1, 2), torch.logsumexp(logits, dim=-1).transpose(1, 2)
+    return out.transpose(1, 2), torch.logsumexp(logits, dim=-1)
 
 
 @pytest.mark.parametrize("quant_dtype", list(QUANT_CONFIGS), ids=["unquantized", "fp8", "mxfp8"])
@@ -105,7 +109,7 @@ def test_cudnn_attention(quant_dtype, shape, is_causal):
     ref_out, ref_lse = _reference(q, k, v, is_causal)
     assert output.shape == (batch, seq_q, num_heads, head_dim)
     assert output.dtype == torch.bfloat16
-    assert lse.shape == (batch, seq_q, num_heads)
+    assert lse.shape == (batch, num_heads, seq_q)
 
     cosine = F.cosine_similarity(output.float().flatten(), ref_out.flatten(), dim=0).item()
     assert cosine > MIN_COSINE[quant_dtype], (
@@ -221,14 +225,14 @@ def test_cudnn_fp8_attention_with_fused_qkv(num_kv_heads):
         x.view(batch, seq_len, -1, head_dim) for x in qkv.split([q_dim, kv_dim, kv_dim], dim=-1)
     )
 
-    assert CuDNNAttention._is_fused_qkv(q, k, v)
-    fused_qkv = CuDNNAttention._as_fused_qkv(q, k, v)
+    assert is_fused_qkv(q, k, v)
+    fused_qkv = as_fused_qkv(q, k, v)
     assert fused_qkv.data_ptr() == qkv.data_ptr(), "fused view must alias, not copy"
     torch.testing.assert_close(fused_qkv, qkv, atol=0.0, rtol=0.0)
 
     # Cloning breaks the shared storage, so equal values take the per-tensor path.
     separate = tuple(x.contiguous() for x in (q, k, v))
-    assert not CuDNNAttention._is_fused_qkv(*separate)
+    assert not is_fused_qkv(*separate)
 
     attention = CuDNNAttention(
         num_heads=num_heads,

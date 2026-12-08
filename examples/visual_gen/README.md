@@ -16,6 +16,8 @@ for feature details.
 
 ```bash
 python quickstart_example.py
+python models/ltx23.py
+python models/ltx23_retake.py --input /path/to/retake_input.mp4
 python models/glm_image.py
 
 # With engine config (quant, parallelism, etc.)
@@ -26,10 +28,12 @@ python models/ltx2.py --visual_gen_args configs/ltx2-1gpu.yaml
 # FP8 blockwise config: configs/minimax-h3-fp8-blockwise-1gpu.yaml.
 # 2-GPU DiT tensor parallelism config: configs/minimax-h3-bf16-tp2.yaml.
 # 2-GPU Ulysses config: configs/minimax-h3-bf16-2gpu.yaml.
-# A pre-quantized ModelOpt NVFP4 or FP8 checkpoint needs no quant_config: pass it as --model with the BF16 config.
 python models/minimax_h3.py --model <approved-checkpoint> --visual_gen_args configs/minimax-h3-bf16-1gpu.yaml
+# FastH3 8-Step V2 VSA on Blackwell:
+python models/fasth3.py --visual_gen_args configs/fasth3-bf16-trtllm-vsa-1gpu.yaml
 python models/flux1.py --visual_gen_args configs/flux1-dev-fp4-1gpu.yaml
 python models/flux2.py --visual_gen_args configs/flux2-dev-fp4-1gpu.yaml
+python models/flux3.py --visual_gen_args configs/flux3-fp4-1gpu.yaml
 python models/cosmos3/cosmos3.py --visual_gen_args configs/cosmos3-nano-1gpu.yaml --prompt "A robot arm picks fruit in a grocery store"
 python models/qwen_image.py --visual_gen_args configs/qwen-image-fp8-1gpu.yaml
 python models/qwen_image_layered.py --visual_gen_args configs/qwen-image-layered-1gpu.yaml --image /path/to/image.png
@@ -38,8 +42,7 @@ python models/qwen_image_edit.py --visual_gen_args configs/qwen-image-edit-2511-
 python models/hunyuan_t2v.py --visual_gen_args configs/hunyuan-t2v-fp8-1gpu.yaml
 ```
 
-See the [MiniMax-H3 notes](../../docs/source/models/visual-generation.md#minimax-h3-notes)
-for supported tasks, the TRTLLM attention restriction, and checkpoint licensing.
+The published [MiniMax-H3 checkpoint license](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) restricts use by territory; obtain legal approval before downloading or running the weights.
 
 Install deps from the repo root: `pip install -r requirements-dev.txt`.
 
@@ -72,3 +75,9 @@ The Python API uses existing `MediaRef` slots with role `reference`,
 The BF16 Ref2VA example uses eager execution and TRTLLM normalization and SwiGLU kernels.
 Ref2VA references condition content rather than anchoring the first/last frame;
 the default output canvas is 768×1344 regardless of reference dimensions.
+
+### MiniMax-H3 and FastH3 limits
+
+- **Ulysses attention**: MiniMax-H3 with Ulysses supports `VANILLA`, `FA4`, unquantized `FLASHINFER`, `TRTLLM` without a quantized recipe or `skip_softmax`, and `CUTEDSL` with DeCo-Attention (`algorithm: deco_attention`); other recipes are rejected at load.
+- **TRTLLM sparse routes**: A per-tensor FP8 recipe runs routed calls unquantized; use a block-scaled Sage recipe (`algorithm: sage_attention`) to quantize Q/K/V. `TRTLLM` attention on MiniMax-H3 is restricted to SM100 and SM103.
+- **FastH3**: Supports text-to-video only on one GPU with VSA (`TRTLLM` by default, or `CUTEDSL` on Blackwell up to 4096 tiles) using the checkpoint's `fastvideo_inference.json` schedule.

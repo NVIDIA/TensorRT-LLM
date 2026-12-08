@@ -17,7 +17,7 @@ from utils.util import isSM120Family, skip_blackwell_geforce, skip_pre_blackwell
 
 # from utils.util import default_dtype
 import tensorrt_llm
-from tensorrt_llm._torch.attention.backends.fmha import FallbackFmha, FlashInferSparseMlaFmha
+from tensorrt_llm._torch.attention.backends.fmha import NATIVE_FMHA_LIBS, FlashInferSparseMlaFmha
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     PositionalEmbeddingParams,
@@ -46,6 +46,7 @@ from tensorrt_llm._torch.models.modeling_deepseekv4 import (
     DeepseekV4DecoderLayer,
     DeepseekV4ForCausalLM,
     DeepseekV4Gate,
+    DeepseekV4MoE,
     DeepseekV4MTP,
     DeepseekV4WeightLoader,
     _copy_deepseek_v4_fused_a_weight_scale,
@@ -55,12 +56,14 @@ from tensorrt_llm._torch.models.modeling_deepseekv4 import (
     _resolve_enable_fused_hc,
 )
 from tensorrt_llm._torch.modules.linear import TensorParallelMode
+from tensorrt_llm._torch.moe.fused_moe.moe_resolution import moe_impl_request
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.utils import AuxStreamType, model_extra_attrs
 from tensorrt_llm.functional import AllReduceStrategy, PositionEmbeddingType, RotaryScalingType
 from tensorrt_llm.llmapi.llm_args import (
     DeepSeekV4SparseAttentionConfig,
+    DSparkDecodingConfig,
     KvCacheConfig,
     MTPDecodingConfig,
 )
@@ -606,7 +609,7 @@ def test_deepseek_v4_attention_forward_injects_attn_sink(monkeypatch):
     monkeypatch.setattr(
         DeepseekV4TrtllmAttention,
         "_prepare_sparse_forward_args",
-        lambda self, metadata, forward_args: None,
+        lambda self, metadata, forward_args: forward_args,
     )
     attn = object.__new__(DeepseekV4TrtllmAttention)
     sink = torch.ones(4, dtype=torch.float32)
@@ -678,6 +681,124 @@ def test_deepseek_v4_nvfp4_mixed_precision_config():
     )
 
 
+@pytest.mark.parametrize(
+    ("quant_config_dict", "exclude_modules", "expected"),
+    [
+        (None, None, True),
+        (
+            {"model.layers.4.mlp.shared_experts.gate_up_proj": QuantConfig(quant_algo=None)},
+            None,
+            False,
+        ),
+        (
+            {"model.layers.4.mlp.shared_experts.down_proj": QuantConfig(quant_algo=None)},
+            None,
+            False,
+        ),
+        (None, ["*shared_experts.gate_up_proj"], False),
+        (None, ["*shared_experts.down_proj"], False),
+        (
+            {
+                "model.layers.4.mlp.shared_experts.gate_proj": QuantConfig(
+                    quant_algo=QuantAlgo.FP8_BLOCK_SCALES, group_size=128
+                ),
+                "model.layers.4.mlp.shared_experts.up_proj": QuantConfig(quant_algo=None),
+            },
+            None,
+            True,
+        ),
+        # The actual shared gate/up module is one fused Linear: its first
+        # gate_proj/gate_up_proj override wins and up-only overrides are ignored.
+        (
+            {
+                "model.layers.4.mlp.shared_experts.gate_up_proj": QuantConfig(quant_algo=None),
+                "model.layers.4.mlp.shared_experts.gate_proj": QuantConfig(
+                    quant_algo=QuantAlgo.FP8_BLOCK_SCALES, group_size=128
+                ),
+            },
+            None,
+            False,
+        ),
+        (
+            {
+                "model.layers.4.mlp.shared_experts.gate_proj": QuantConfig(
+                    quant_algo=QuantAlgo.FP8_BLOCK_SCALES, group_size=128
+                ),
+                "model.layers.4.mlp.shared_experts.gate_up_proj": QuantConfig(quant_algo=None),
+            },
+            None,
+            True,
+        ),
+        (None, ["*shared_experts.gate_proj"], False),
+        (None, ["*shared_experts.up_proj"], False),
+        (
+            {
+                "model.layers.4.mlp.shared_experts.gate_up_proj": QuantConfig(
+                    quant_algo=QuantAlgo.FP8_BLOCK_SCALES, group_size=64
+                ),
+                "model.layers.4.mlp.shared_experts.down_proj": QuantConfig(
+                    quant_algo=QuantAlgo.FP8_BLOCK_SCALES, group_size=64
+                ),
+            },
+            None,
+            False,
+        ),
+    ],
+)
+def test_deepseek_v4_shared_fc12_uses_final_projection_quantization(
+    quant_config_dict, exclude_modules, expected
+):
+    model_config = ModelConfig(
+        pretrained_config=DeepseekV4Config(),
+        quant_config=QuantConfig(
+            quant_algo=QuantAlgo.FP8_BLOCK_SCALES,
+            group_size=128,
+            exclude_modules=exclude_modules,
+        ),
+        quant_config_dict=quant_config_dict,
+    )
+
+    gate_up_quant, down_quant = DeepseekV4MoE._get_shared_expert_projection_quant_configs(
+        model_config, layer_idx=4
+    )
+
+    assert DeepseekV4MoE._shared_fc12_quantization_supported(gate_up_quant, down_quant) is expected
+
+
+@pytest.mark.parametrize(("supported", "expected"), [(False, False), (True, True)])
+def test_deepseek_v4_shared_fc12_uses_backend_capability(supported, expected):
+    backend = SimpleNamespace(
+        capabilities=SimpleNamespace(supports_per_layer_dynamic_eplb=supported)
+    )
+
+    assert DeepseekV4MoE._shared_fc12_backend_supported(backend) is expected
+
+
+def test_deepseek_v4_shared_fc12_rejects_backend_without_capabilities():
+    assert not DeepseekV4MoE._shared_fc12_backend_supported(SimpleNamespace())
+
+
+def test_deepseek_v4_shared_fc12_ignores_up_only_layerwise_override():
+    global_quant_config = QuantConfig(quant_algo=None)
+    fp8_quant_config = QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES, group_size=128)
+    model_config = ModelConfig(
+        pretrained_config=DeepseekV4Config(),
+        quant_config=global_quant_config,
+        quant_config_dict={
+            "model.layers.4.mlp.shared_experts.up_proj": fp8_quant_config,
+            "model.layers.4.mlp.shared_experts.down_proj": fp8_quant_config,
+        },
+    )
+
+    gate_up_quant, down_quant = DeepseekV4MoE._get_shared_expert_projection_quant_configs(
+        model_config, layer_idx=4
+    )
+
+    assert gate_up_quant is global_quant_config
+    assert down_quant is fp8_quant_config
+    assert not DeepseekV4MoE._shared_fc12_quantization_supported(gate_up_quant, down_quant)
+
+
 def test_deepseek_v4_routed_moe_quant_config_from_mxfp4_header(tmp_path, monkeypatch):
     monkeypatch.setattr("tensorrt_llm._torch.model_config.get_sm_version", lambda: 100)
     tensor_name = "layers.0.ffn.experts.0.w1.weight"
@@ -703,7 +824,7 @@ def test_deepseek_v4_routed_moe_quant_config_from_mxfp4_header(tmp_path, monkeyp
     config = DeepseekV4Config(num_hidden_layers=2)
 
     layer_quant_config = ModelConfig._set_deepseek_v4_routed_moe_quant_config(
-        config, str(tmp_path), "TRTLLM", None
+        config, str(tmp_path), moe_impl_request("TRTLLM"), None
     )
 
     quant_config = layer_quant_config["model.layers.0.mlp.experts"]
@@ -737,7 +858,11 @@ def test_deepseek_v4_routed_moe_quant_config_covers_mtp_layers(tmp_path, monkeyp
         num_nextn_predict_layers = 3
 
     layer_quant_config = ModelConfig._set_deepseek_v4_routed_moe_quant_config(
-        DeepseekV4Config(num_hidden_layers=2), str(tmp_path), "TRTLLM", None, MTPConfig()
+        DeepseekV4Config(num_hidden_layers=2),
+        str(tmp_path),
+        moe_impl_request("TRTLLM"),
+        None,
+        MTPConfig(),
     )
 
     quant_algo = layer_quant_config["model.layers.0.mlp.experts"].quant_algo
@@ -1020,6 +1145,7 @@ def test_deepseek_v4_moe_allreduce_is_mnnvl_eligible(monkeypatch: pytest.MonkeyP
         moe_backend="TRTLLM",
         quant_config=QuantConfig(),
         use_cute_dsl_blockscaling_mm=False,
+        extra_attrs={},
     )
     moe = v4.DeepseekV4MoE(
         num_experts=4,
@@ -1050,7 +1176,7 @@ def test_deepseek_v4_routed_moe_quant_config_ignores_fp8_header(tmp_path):
     existing = {"existing": object()}
 
     layer_quant_config = ModelConfig._set_deepseek_v4_routed_moe_quant_config(
-        DeepseekV4Config(), str(tmp_path), "TRTLLM", existing
+        DeepseekV4Config(), str(tmp_path), moe_impl_request("TRTLLM"), existing
     )
 
     assert layer_quant_config is existing
@@ -1144,6 +1270,40 @@ def test_deepseek_v4_model_config_defaults_to_fp4_indexer(tmp_path, monkeypatch)
     )
 
     assert model_config.sparse_attention_config.indexer_k_dtype == "fp4"
+
+
+@pytest.mark.parametrize("enable_offload", [False, True])
+def test_deepseek_v4_model_config_preserves_sparse_offload(tmp_path, monkeypatch, enable_offload):
+    config = DeepseekV4Config(
+        architectures=["DeepseekV4ForCausalLM"],
+        num_hidden_layers=8,
+        compress_ratios=[0, 0, 4, 128, 4, 128, 4, 128],
+    )
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.model_config.load_pretrained_config", lambda *args, **kwargs: config
+    )
+    offload_options = (
+        {"gpu_cache_factor": 3.0, "host_history_size": 2 * 1024**3} if enable_offload else {}
+    )
+    sparse_config = DeepSeekV4SparseAttentionConfig(
+        enable_kv_cache_offload=enable_offload,
+        kv_cache_offload_config=offload_options,
+    )
+
+    resolved = ModelConfig.from_pretrained(
+        str(tmp_path),
+        sparse_attention_config=sparse_config,
+        attn_backend="TRTLLM",
+        moe_backend="TRTLLM",
+    ).sparse_attention_config
+
+    assert resolved.enable_kv_cache_offload is enable_offload
+    assert resolved.kv_cache_offload_config == sparse_config.kv_cache_offload_config
+    # The checkpoint's eight-layer list overrides the shorter seven-layer default;
+    # its 0 ratios (uncompressed/SWA-only layers) are normalized to 1.
+    assert resolved.compress_ratios == [1, 1, 4, 128, 4, 128, 4, 128]
+    # Resolution creates a new config, leaving the input's seven-layer default unchanged.
+    assert sparse_config.compress_ratios == [1, 1, 4, 128, 4, 128, 4]
 
 
 def test_deepseek_v4_model_config_defaults_to_fp8_before_blackwell(tmp_path, monkeypatch):
@@ -1311,9 +1471,9 @@ def test_deepseek_v4_sanity(
     fmha_libs = model.model.layers[0].self_attn.mqa._fmha_manager.fmha_libs
     if kv_cache_dtype == "fp8_ds_mla":
         assert any(isinstance(fmha, FlashInferSparseMlaFmha) for fmha in fmha_libs)
-        assert not any(isinstance(fmha, FallbackFmha) for fmha in fmha_libs)
+        assert not any(isinstance(fmha, NATIVE_FMHA_LIBS) for fmha in fmha_libs)
     else:
-        assert any(isinstance(fmha, FallbackFmha) for fmha in fmha_libs)
+        assert any(isinstance(fmha, NATIVE_FMHA_LIBS) for fmha in fmha_libs)
 
     context_sequence_length = [3, 2, 5]
     num_contexts = len(context_sequence_length)
@@ -1858,3 +2018,23 @@ def test_fused_rope_context_positions(num_heads: int, cached_offset: int) -> Non
     )
     reference = _reference(q, cos_sin, positions.long(), num_heads)
     _assert_matches(quant_q, q_pe, reference, num_heads)
+
+
+def test_deepseek_v4_declares_ragged_verification_for_the_embedded_draft(tmp_path):
+    def model_config(name: str, weight_name: str) -> ModelConfig:
+        # The DSpark config reads the draft form from the checkpoint's weight index.
+        checkpoint = tmp_path / name
+        checkpoint.mkdir()
+        (checkpoint / "config.json").write_text(json.dumps({"model_type": "deepseek_v4"}))
+        (checkpoint / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {weight_name: "model.safetensors"}})
+        )
+        return ModelConfig(
+            spec_config=DSparkDecodingConfig(max_draft_len=5, speculative_model=str(checkpoint))
+        )
+
+    embedded = model_config("embedded", "mtp.0.norm.weight")
+    standalone = model_config("standalone", "layers.0.norm.weight")
+    assert DeepseekV4ForCausalLM.supports_ragged_verification(embedded)
+    assert not DeepseekV4ForCausalLM.supports_ragged_verification(standalone)
+    assert not DeepseekV4ForCausalLM.supports_ragged_verification(ModelConfig())

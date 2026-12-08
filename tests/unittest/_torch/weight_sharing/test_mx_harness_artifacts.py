@@ -12,18 +12,30 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for the cleanup path of the MX qualification harness (`mx_harness.py`).
+"""Unit tests for the MX qualification harness (`mx_harness.py`) and its worker arguments.
 
-The qualification test writes its timing report and archives its artifacts
-from a `finally` block, so those helpers must cope with whatever a failed run
-leaves behind: absent or truncated payloads, manifest files that are not JSON
-or not manifests at all, and roles that never started. These tests lay out
-exactly that and check that `timing.json` still lands in the archive without
-raising, which would otherwise replace the failure that ended the run.
+Cleanup path: the qualification test writes its timing report and archives
+its artifacts from a `finally` block, so those helpers must cope with whatever
+a failed run leaves behind: absent or truncated payloads, manifest files that
+are not JSON or not manifests at all, and roles that never started. These
+tests lay out exactly that and check that `timing.json` still lands in the
+archive without raising, which would otherwise replace the failure that ended
+the run.
+
+Transfer bound: `mx_transfer_upper_bound` counts parameters that view a
+shared storage at the same offset once, at the largest of their sizes, and
+`assert_transfer_within_manifests` rejects a receiver rank whose RDMA record
+moves more than its manifest holds.
+
+Probe arguments: the remaining tests check how a row's probe becomes
+`mx_e2e_worker.py` arguments, including missing probe images, and that the
+worker rejects inconsistent probe arguments and sizes every role of an
+image-probe row alike.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -38,16 +50,21 @@ from tensorrt_llm._torch.weight_sharing import (
 )
 
 __extra_import_path__ = ["~/tests/integration"]
+from defs.model_express import mx_e2e_worker  # noqa: E402
 from defs.model_express.mx_harness import (  # noqa: E402
+    IMAGE_PROBE_FILES,
     MX_ROLES,
     ROLES,
     MxE2ECase,
     MxRunLayout,
     archive_run_artifacts,
+    assert_transfer_within_manifests,
     assert_weight_manifests,
     collect_available_manifests,
     collect_available_payloads,
     collect_weight_manifests,
+    mx_transfer_upper_bound,
+    probe_worker_args,
     report_timings,
 )
 
@@ -155,6 +172,26 @@ def test_timing_report_and_archive_survive_a_failed_run(
     assert (destination / "receiver-transfer-logs" / "rank0.log").is_file()
 
 
+def test_archive_keeps_earlier_attempts_of_the_same_case(tmp_path: Path) -> None:
+    layout = _failed_run(tmp_path / "run")
+    root = tmp_path / "output" / "model_express"
+
+    first = archive_run_artifacts(tmp_path / "output", "llama-bf16-tp1", layout)
+    layout.log("receiver").write_text("second attempt\n", encoding="utf-8")
+    second = archive_run_artifacts(tmp_path / "output", "llama-bf16-tp1", layout)
+    third = archive_run_artifacts(tmp_path / "output", "llama-bf16-tp1", layout)
+
+    assert (first, second, third) == (
+        root / "llama-bf16-tp1",
+        root / "llama-bf16-tp1.attempt-2",
+        root / "llama-bf16-tp1.attempt-3",
+    )
+    assert (first / "receiver.log").read_text(encoding="utf-8") == (
+        "MX E2E worker exited with status 1\n"
+    )
+    assert (second / "receiver.log").read_text(encoding="utf-8") == "second attempt\n"
+
+
 def test_archive_is_skipped_without_an_output_dir(tmp_path: Path) -> None:
     layout = _failed_run(tmp_path / "run")
 
@@ -215,8 +252,337 @@ def test_mx_role_manifests_still_reject_a_preloaded_donor(tmp_path: Path) -> Non
         assert_weight_manifests(_case(), manifests, roles=MX_ROLES)
 
 
+class _ExtraBufferModule(_TwoTensorModule):
+    """`_TwoTensorModule` with one more buffer."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("extra", torch.ones(2))
+
+
+def _changed(name: str, delta: float = 1.0) -> nn.Module:
+    """A `_TwoTensorModule` whose first element of `name` is raised by `delta`."""
+    module = _TwoTensorModule()
+    with torch.no_grad():
+        getattr(module, name).view(-1)[0] += delta
+    return module
+
+
+def _write_role_manifests(manifest_dir: Path, final_modules: dict[str, nn.Module]) -> None:
+    """Write a TP=1 run whose roles' final manifests come from `final_modules`.
+
+    Roles not in `final_modules` use `_TwoTensorModule`, and both transfer
+    manifests do, so the transfer tier passes and the final tier decides.
+    """
+    _write_mx_manifests(manifest_dir)
+    contexts = {
+        "baseline": {"checkpoint_format": "HF", "weights_preloaded": False},
+        "donor": {"checkpoint_format": "MX", "weights_preloaded": False},
+        "receiver": {"checkpoint_format": "MX", "weights_preloaded": True},
+    }
+    for role, extra in contexts.items():
+        path = manifest_dir / manifest_file_name("final", role, 0)
+        path.unlink(missing_ok=True)
+        context = {"family": "final", "role": role, "rank": 0, "world_size": 1, **extra}
+        write_weight_manifest(
+            build_weight_manifest(final_modules.get(role, _TwoTensorModule()), context=context),
+            path,
+        )
+
+
+_PARAM_CAVEAT = (
+    " (receiver parameters are the donor's transferred bytes, so a bad donor load reads the same)"
+)
+
+
+@pytest.mark.parametrize(
+    ("final_modules", "expected_note"),
+    [
+        (
+            {"baseline": _changed("weight")},
+            "  weight: baseline differs from donor and receiver" + _PARAM_CAVEAT,
+        ),
+        ({"baseline": _changed("scale")}, "  scale: baseline differs from donor and receiver"),
+        ({"donor": _changed("scale")}, "  scale: donor differs from baseline and receiver"),
+        ({"receiver": _changed("scale")}, "  scale: receiver differs from baseline and donor"),
+        (
+            {"baseline": _changed("weight", 1.0), "donor": _changed("weight", 2.0)},
+            "  weight: no two roles agree",
+        ),
+        (
+            {"baseline": _ExtraBufferModule()},
+            "  extra: baseline differs from donor and receiver",
+        ),
+    ],
+    ids=[
+        "baseline-param",
+        "baseline-buffer",
+        "donor",
+        "receiver",
+        "no-two-agree",
+        "missing-tensor",
+    ],
+)
+def test_final_tier_failure_names_the_role_that_disagrees(
+    tmp_path: Path, final_modules: dict[str, nn.Module], expected_note: str
+) -> None:
+    _write_role_manifests(tmp_path, final_modules)
+    manifests = collect_weight_manifests(tmp_path, _case())
+
+    with pytest.raises(pytest.fail.Exception) as failure:
+        assert_weight_manifests(_case(), manifests)
+
+    message = str(failure.value)
+    reports, note = message.split("\n roles that disagree with the others on rank 0:\n")
+    assert note == expected_note
+    # Every differing pair is reported, not only the first one.
+    differing_pairs = {
+        line.split(": ", 1)[1]
+        for line in reports.splitlines()
+        if line.startswith("Weight manifests differ: ")
+    }
+    assert len(differing_pairs) == (3 if "no two roles agree" in expected_note else 2)
+
+
+def test_final_tier_failure_locates_a_changed_parameter_byte(tmp_path: Path) -> None:
+    baseline = _TwoTensorModule()
+    with torch.no_grad():
+        # Element 6 is 7.0 (0x40E00000) in the baseline and 6.0 (0x40C00000) elsewhere:
+        # its byte 2, byte 26 of the tensor, reads 0xE0 against 0xC0.
+        baseline.weight[1, 2] = 7.0
+    _write_role_manifests(tmp_path, {"baseline": baseline})
+    manifests = collect_weight_manifests(tmp_path, _case())
+
+    with pytest.raises(pytest.fail.Exception) as failure:
+        assert_weight_manifests(_case(), manifests)
+
+    assert (
+        "1 of 1 1 MiB chunks differ (bytes 0-32); consistent with a single change of -32 at byte 26"
+    ) in str(failure.value)
+
+
+class _ScalarBuffersModule(nn.Module):
+    """`count` one-element buffers, `b00`, `b01`, ..., that all hold `value`."""
+
+    def __init__(self, count: int, value: float) -> None:
+        super().__init__()
+        for index in range(count):
+            self.register_buffer(f"b{index:02d}", torch.full((1,), value))
+
+
+def test_final_tier_note_lists_at_most_twenty_tensors(tmp_path: Path) -> None:
+    _write_role_manifests(
+        tmp_path,
+        {
+            "baseline": _ScalarBuffersModule(22, 1.0),
+            "donor": _ScalarBuffersModule(22, 0.0),
+            "receiver": _ScalarBuffersModule(22, 0.0),
+        },
+    )
+    manifests = collect_weight_manifests(tmp_path, _case())
+
+    with pytest.raises(pytest.fail.Exception) as failure:
+        assert_weight_manifests(_case(), manifests)
+
+    note = str(failure.value).split("\n roles that disagree with the others on rank 0:\n")[1]
+    assert note.splitlines() == [
+        *(f"  b{index:02d}: baseline differs from donor and receiver" for index in range(20)),
+        "  ... and 2 more",
+    ]
+
+
+def test_exempt_tensors_neither_fail_the_final_tier_nor_appear_in_the_note(
+    tmp_path: Path,
+) -> None:
+    _write_role_manifests(tmp_path, {"baseline": _changed("weight")})
+    manifests = collect_weight_manifests(tmp_path, _case())
+    case = dataclasses.replace(_case(), final_manifest_exempt_patterns=("weight",))
+
+    assert_weight_manifests(case, manifests)
+
+
 def test_manifest_roles_must_include_both_mx_roles(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="include"):
         collect_weight_manifests(tmp_path, _case(), roles=("baseline", "donor"))
     with pytest.raises(ValueError, match="include"):
         assert_weight_manifests(_case(), {}, roles=("donor", "donor", "receiver"))
+
+
+class _SharedStorageModule(nn.Module):
+    """A tied head, a runtime alias module, two empty parameters, and a buffer."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.embed_tokens = nn.Embedding(4, 2)
+        self.norm = nn.LayerNorm(2)
+        self.next_layer_layernorm = self.norm
+        self.lm_head = nn.Linear(2, 4, bias=False)
+        self.lm_head.weight = self.embed_tokens.weight
+        self.empty = nn.Parameter(torch.empty(0))
+        self.other_empty = nn.Parameter(torch.empty(0))
+        self.register_buffer("scale", torch.ones(2))
+
+
+def test_mx_transfer_upper_bound_counts_each_shared_view_once() -> None:
+    # The MX catalog holds embed_tokens.weight (which the head shares),
+    # norm.weight, norm.bias, and one empty parameter: 32 + 8 + 8 + 0 bytes.
+    # The bound counts the second empty parameter as well.
+    assert mx_transfer_upper_bound(build_weight_manifest(_SharedStorageModule())) == (5, 48)
+
+
+class _SharedStartModule(nn.Module):
+    """Two parameters that start at the same element of one storage, the larger registered first."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.arange(8, dtype=torch.float32))
+        self.a_prefix = nn.Parameter(self.weight.data[:2])
+
+
+def test_mx_transfer_upper_bound_counts_a_shared_start_at_its_largest_view() -> None:
+    # ModelExpress registers `weight` (32 bytes), the first in module order, at
+    # the shared data pointer, while the manifest lists `a_prefix` (8 bytes)
+    # first because its entries are sorted by name.
+    assert mx_transfer_upper_bound(build_weight_manifest(_SharedStartModule())) == (1, 32)
+
+
+@pytest.mark.parametrize(
+    "logged, within",
+    [
+        pytest.param("4 tensors, 0.00 GB", True, id="empty-parameters-merged"),
+        pytest.param("5 tensors, 0.00 GB", True, id="bound"),
+        pytest.param("6 tensors, 0.00 GB", False, id="shared-storage-sent-twice"),
+        pytest.param("5 tensors, 0.02 GB", False, id="too-many-bytes"),
+    ],
+)
+def test_receiver_transfer_must_stay_within_its_manifest(
+    tmp_path: Path, logged: str, within: bool
+) -> None:
+    manifests = {("transfer", "receiver", 0): build_weight_manifest(_SharedStorageModule())}
+    receiver_log = tmp_path / "receiver.log"
+    receiver_log.write_text(f"[Worker 0] INFO: [TIMING] RDMA transfer complete: {logged}, 1.0s\n")
+
+    if within:
+        assert_transfer_within_manifests(_case(), receiver_log, manifests)
+    else:
+        with pytest.raises(pytest.fail.Exception, match="moved more than"):
+            assert_transfer_within_manifests(_case(), receiver_log, manifests)
+
+
+def _image_probe_case() -> MxE2ECase:
+    """Return a unit-test row that requests the image probe."""
+    return MxE2ECase(
+        model_env="TRTLLM_MX_UNIT_MODEL",
+        default_model_subdir="tiny",
+        repository_cache_prefix="models--trtllm-mx-unit--tp1",
+        tp_size=1,
+        probe="image",
+    )
+
+
+def test_image_probe_case_builds_worker_args(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An image-probe row passes the shared test images to every role; a text row passes nothing."""
+    test_data = tmp_path / "multimodals" / "test_data"
+    test_data.mkdir(parents=True)
+    for file_name in IMAGE_PROBE_FILES:
+        (test_data / file_name).write_bytes(b"")
+    monkeypatch.setenv("LLM_MODELS_ROOT", str(tmp_path))
+
+    assert probe_worker_args(_case()) == ()
+    assert probe_worker_args(_image_probe_case()) == (
+        "--probe",
+        "image",
+        "--image",
+        str(test_data / "seashore.png"),
+        "--image",
+        str(test_data / "inpaint.png"),
+    )
+
+
+@pytest.mark.parametrize("required", [False, True], ids=["optional", "required"])
+def test_image_probe_without_test_images_skips_or_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, required: bool
+) -> None:
+    """Missing probe images skip the row, or fail it when qualification is required."""
+    monkeypatch.setenv("LLM_MODELS_ROOT", str(tmp_path))
+    if required:
+        monkeypatch.setenv("TRTLLM_MX_E2E_REQUIRED", "1")
+    else:
+        monkeypatch.delenv("TRTLLM_MX_E2E_REQUIRED", raising=False)
+
+    expected = pytest.fail.Exception if required else pytest.skip.Exception
+    with pytest.raises(expected, match="probe image does not exist"):
+        probe_worker_args(_image_probe_case())
+
+
+def test_mx_e2e_case_rejects_unknown_probe() -> None:
+    """A row cannot request a probe that the worker does not implement."""
+    with pytest.raises(ValueError, match="Unknown MX E2E probe"):
+        MxE2ECase(
+            model_env="TRTLLM_MX_UNIT_MODEL",
+            default_model_subdir="tiny",
+            repository_cache_prefix="models--trtllm-mx-unit--tp1",
+            tp_size=1,
+            probe="video",
+        )
+
+
+_WORKER_ARGS = ["--role", "baseline", "--model", "m", "--tp-size", "1", "--output", "o.json"]
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        pytest.param(["--probe", "image"], id="image-probe-without-images"),
+        pytest.param(["--image", "a.png"], id="images-without-image-probe"),
+        pytest.param(
+            [
+                "--probe",
+                "image",
+                "--image",
+                "a.png",
+                "--eval-task",
+                "GSM8K",
+                "--eval-num-samples",
+                "1",
+                "--eval-dataset-path",
+                "d",
+                "--eval-max-input-len",
+                "1",
+                "--eval-max-output-len",
+                "1",
+            ],
+            id="image-probe-with-eval",
+        ),
+    ],
+)
+def test_worker_rejects_inconsistent_probe_args(extra_args: list[str]) -> None:
+    """The worker refuses probe arguments that would not produce the requested probe."""
+    with pytest.raises(SystemExit):
+        mx_e2e_worker._parse_args(_WORKER_ARGS + extra_args)
+
+
+def test_worker_image_probe_sizes_every_role_alike() -> None:
+    """Image-probe engine limits do not depend on the role, so `SourceIdentity` can match."""
+    image_args = ["--probe", "image", "--image", "a.png", "--image", "b.png"]
+    kwargs = {}
+    for role, role_args in (
+        ("baseline", []),
+        ("donor", ["--mx-url", "http://mx"]),
+        ("receiver", ["--mx-url", "http://mx"]),
+    ):
+        args = mx_e2e_worker._parse_args(
+            ["--role", role, "--model", "m", "--tp-size", "1", "--output", "o.json"]
+            + role_args
+            + image_args
+        )
+        assert args.image == [Path("a.png"), Path("b.png")]
+        kwargs[role] = mx_e2e_worker._llm_kwargs(args)
+
+    for role_kwargs in kwargs.values():
+        assert role_kwargs["skip_tokenizer_init"] is False
+        assert role_kwargs["max_batch_size"] == 2 * len(mx_e2e_worker._IMAGE_PROBE_QUESTIONS)
+        for key in ("max_batch_size", "max_num_tokens", "max_seq_len"):
+            assert role_kwargs[key] == kwargs["baseline"][key]
