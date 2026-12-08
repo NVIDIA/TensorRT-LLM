@@ -2666,24 +2666,6 @@ files = [
 ]
 
 [[package]]
-name = "lark"
-version = "1.3.1"
-description = "a modern parsing library"
-optional = false
-python-versions = ">=3.8"
-groups = ["main"]
-files = [
-    {file = "lark-1.3.1-py3-none-any.whl", hash = "sha256:c629b661023a014c37da873b4ff58a817398d12635d3bbb2c5a03be7fe5d1e12"},
-    {file = "lark-1.3.1.tar.gz", hash = "sha256:b426a7a6d6d53189d318f2b6236ab5d6429eaf09259f1ca33eb716eed10d2905"},
-]
-
-[package.extras]
-atomic-cache = ["atomicwrites"]
-interegular = ["interegular (>=0.3.1,<0.4.0)"]
-nearley = ["js2py"]
-regex = ["regex"]
-
-[[package]]
 name = "lazy-importer"
 version = "0.1.0"
 description = "A context manager for portable, opt-in lazy imports"
@@ -2769,17 +2751,6 @@ files = [
     {file = "llguidance-1.7.6-cp39-abi3-win32.whl", hash = "sha256:1158cfce353d331859054aad80a5543167da8b45e01c18f93272027a155df449"},
     {file = "llguidance-1.7.6-cp39-abi3-win_amd64.whl", hash = "sha256:ace7e81cd31950a87186356ab24bd7f75fbc10a05ca9d9f7f8748f931963f763"},
     {file = "llguidance-1.7.6.tar.gz", hash = "sha256:db7febbe412ed2015501904646750071d7e00e6df7f85c4b956ad4f206fd2df7"},
-]
-
-[[package]]
-name = "llist"
-version = "0.7.1"
-description = "Linked list data structures for Python"
-optional = false
-python-versions = "*"
-groups = ["main"]
-files = [
-    {file = "llist-0.7.1.tar.gz", hash = "sha256:6f73a120136897a0bce61c202188f4f3891d9f70aa906d21fc1ee1cf43659eca"},
 ]
 
 [[package]]
@@ -4731,24 +4702,6 @@ docs = ["nvidia_sphinx_theme", "sphinx"]
 test = ["pandas", "pytest", "setuptools"]
 
 [[package]]
-name = "omegaconf"
-version = "2.4.0"
-description = "A flexible configuration library"
-optional = false
-python-versions = ">=3.10"
-groups = ["main"]
-files = [
-    {file = "omegaconf-2.4.0-py3-none-any.whl", hash = "sha256:f141a664c777582405e3cc6e0545ecc79429e79f844995b1a6e71c35946a025c"},
-    {file = "omegaconf-2.4.0.tar.gz", hash = "sha256:7e219a70bea371da250285b9c01c7db027bc421722799c2cc4ff14bc4a2a753b"},
-]
-
-[package.dependencies]
-PyYAML = ">=5.1.0"
-
-[package.extras]
-dev = ["PyYAML (>=5.1.0)", "attrs", "build", "bump-my-version", "coveralls", "nox[pbs]", "pre-commit", "pydevd", "pyrefly (==1.2.0)", "pytest", "pytest-benchmark", "pytest-mock", "ruff (==0.15.22)", "sphinx", "sphinx-tabs", "towncrier", "twine"]
-
-[[package]]
 name = "openai"
 version = "3.66.0"
 description = "The official Python library for the openai API"
@@ -4828,45 +4781,6 @@ files = [
 
 [package.dependencies]
 numpy = {version = ">=2", markers = "python_version >= \"3.9\""}
-
-[[package]]
-name = "optimum"
-version = "2.3.1"
-description = "Optimum Library is an extension of the Hugging Face Transformers library, providing a framework to integrate third-party libraries from Hardware Partners and interface with their specific functionality."
-optional = false
-python-versions = ">=3.9.0"
-groups = ["main"]
-files = [
-    {file = "optimum-2.3.1-py3-none-any.whl", hash = "sha256:3139224c1979925f69472b097a140c956d83addde803e728aa665ad88b88e9b2"},
-    {file = "optimum-2.3.1.tar.gz", hash = "sha256:6bc1fed5574ac26e5bb89c6fcddf66826a46350fd2d82a318e888069383e8a8a"},
-]
-
-[package.dependencies]
-huggingface_hub = ">=0.8.0"
-numpy = "*"
-packaging = "*"
-torch = ">=1.11"
-transformers = ">=4.29"
-
-[package.extras]
-amd = ["optimum-amd"]
-benchmark = ["evaluate (>=0.2.0)", "optuna", "scikit-learn", "seqeval", "torchvision", "tqdm"]
-dev = ["Pillow", "accelerate", "black (>=23.1,<24.0)", "einops", "hf_xet", "parameterized", "pytest", "pytest-xdist", "requests", "rjieba", "ruff (==0.1.5)", "sacremoses", "scikit-learn", "sentencepiece", "timm", "torchaudio", "torchvision"]
-doc-build = ["accelerate"]
-furiosa = ["optimum-furiosa"]
-graphcore = ["optimum-graphcore"]
-habana = ["optimum-habana (>=1.17.0)"]
-intel = ["optimum-intel (>=1.23.0)"]
-ipex = ["optimum-intel[ipex] (>=1.23.0)"]
-neural-compressor = ["optimum-intel[neural-compressor] (>=1.23.0)"]
-nncf = ["optimum-intel[nncf] (>=1.23.0)"]
-onnx = ["optimum-onnx"]
-onnxruntime = ["optimum-onnx[onnxruntime]"]
-onnxruntime-gpu = ["optimum-onnx[onnxruntime-gpu]"]
-openvino = ["optimum-intel[openvino] (>=1.23.0)"]
-quality = ["black (>=23.1,<24.0)", "ruff (==0.1.5)"]
-quanto = ["optimum-quanto (>=0.2.4)"]
-tests = ["Pillow", "accelerate", "einops", "hf_xet", "parameterized", "pytest", "pytest-xdist", "requests", "rjieba", "sacremoses", "scikit-learn", "sentencepiece", "timm", "torchaudio", "torchvision"]
 
 [[package]]
 name = "ordered-set"
@@ -5832,7 +5746,6 @@ files = [
 [package.dependencies]
 pydantic = ">=2.7.0"
 python-dotenv = ">=1.2.2"
-pyyaml = {version = ">=6.0.1", optional = true, markers = "extra == \"yaml\""}
 typing-extensions = ">=4.0.0"
 typing-inspection = ">=0.4.0"
 
@@ -8049,4 +7962,4 @@ type = ["pytest-mypy (>=1.0.1) ; platform_python_implementation != \"PyPy\""]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12,<3.13"
-content-hash = "f9172b9ea39159cc9c713b68172874017e7f986b3f153ac93a28df719b9e0e61"
+content-hash = "bc3fadcf522ba20cb05b6921de75961614284f2b7498c2fb3b3b2d883c0cc0e2"

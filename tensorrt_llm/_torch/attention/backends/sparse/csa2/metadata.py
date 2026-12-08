@@ -10,7 +10,7 @@ import math
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from itertools import accumulate, chain
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar, cast
 
 import numpy as np
 import torch
@@ -38,6 +38,7 @@ from .params import (
 
 if TYPE_CHECKING:
     from .....pyexecutor.llm_request import LlmRequest
+    from .cache_manager import CSA2CacheManager
     from .decoder_replay import DecoderReplayPlan
 
 _SWA_TILE = 128
@@ -266,6 +267,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     these bounded compute pools are separate from persistent manager caches.
     """
 
+    _native_host_lengths: ClassVar[bool] = True
     indexer_max_chunk_size: int = 32768
     indexer_q_split_threshold: int = 8192
     # Compute-tile metadata only: the shared converted-KV plan of an eager
@@ -1687,6 +1689,21 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         leaves the ``[requests, pages]`` table; the caller checks that the
         pages are mapped.
         """
+        return CSA2TrtllmMetadata._flat_page_ranges(
+            *CSA2TrtllmMetadata._swa_write_intervals(
+                starts, lengths, floors, allocated, block, table_shape
+            )
+        )
+
+    @staticmethod
+    def _swa_write_intervals(
+        starts, lengths, floors, allocated, block: int, table_shape: tuple[int, int]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Per-request SWA page column intervals ``(begin, counts)`` written by the queries.
+
+        Keep interval/clipping/floor rules in lockstep with ``csa2HostPrep.cpp:pageCheck``
+        (invoked via ``CSA2CacheManager.batch_step_pages_mapped``).
+        """
         starts = np.asarray(starts, dtype=np.int64)
         lengths = np.asarray(lengths, dtype=np.int64)
         if np.any(lengths < 0):
@@ -1709,7 +1726,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 "CSA2 query/replay interval requires writable SWA pages; "
                 "reserve the complete replay range before prepare"
             )
-        return CSA2TrtllmMetadata._flat_page_ranges(begin, np.where(active, end - begin, 0))
+        return begin, np.where(active, end - begin, 0)
 
     def _check_swa_write_pages(
         self, starts, lengths, floors, allocated_until, page_count, rows=None
@@ -1719,8 +1736,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         ``rows`` (int array) names the batch request of each interval when they
         are not the whole batch in order.
         """
-        manager = self.kv_cache_manager
-        write_rows, write_columns = self._swa_write_pages(
+        manager = cast("CSA2CacheManager", self.kv_cache_manager)
+        begin, counts = self._swa_write_intervals(
             starts,
             lengths,
             floors,
@@ -1728,23 +1745,24 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             manager.tokens_per_block,
             (len(lengths), page_count),
         )
-        if rows is not None:
-            write_rows = rows[write_rows]
-        self._check_written_pages(
-            manager.batch_pages_allocated(
-                self._csa2_swa_specs, write_rows, write_columns, page_count
-            )
-        )
+        if not manager.batch_intervals_mapped(
+            self._csa2_swa_specs, begin, counts, page_count, rows
+        ):
+            self._check_written_pages(False)
 
     def _check_owner_pages(
         self, owners, owner_starts, owner_ends, allocated_until, page_count, rows=None
     ):
         """Raise unless the GLOBAL output groups and compressor state rows inside
         the allocated capacity are mapped for ``owners``, which all read the same
-        source rows. ``rows`` is as in ``_check_swa_write_pages``."""
+        source rows. ``rows`` is as in ``_check_swa_write_pages``.
+
+        Keep ratio/group/compressor-state interval rules in lockstep with
+        ``csa2HostPrep.cpp:pageCheck`` and ``CSA2CacheManager.batch_step_pages_mapped``.
+        """
         from .cache_manager import CSA2CacheRole
 
-        manager = self.kv_cache_manager
+        manager = cast("CSA2CacheManager", self.kv_cache_manager)
         block = manager.tokens_per_block
         starts = np.asarray(owner_starts, dtype=np.int64)
         ends = np.asarray(owner_ends, dtype=np.int64)
@@ -1758,15 +1776,13 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             # Only groups inside the allocated capacity must be mapped.
             group_ends = np.minimum(ends // ratio, -(-allocated_until // ratio))
             group_first = group_starts // page_size
-            group_rows, group_columns = self._flat_page_ranges(
-                group_first,
-                np.where(
-                    group_ends > group_starts, (group_ends - 1) // page_size + 1 - group_first, 0
-                ),
+            group_counts = np.where(
+                group_ends > group_starts, (group_ends - 1) // page_size + 1 - group_first, 0
             )
-            group_pages = (group_rows if rows is None else rows[group_rows], group_columns)
             specs = [(owner, CSA2CacheRole.GLOBAL) for owner in ratio_owners]
-            if not np.all(manager.batch_pages_allocated(specs, *group_pages, page_count)):
+            if not manager.batch_intervals_mapped(
+                specs, group_first, group_counts, page_count, rows
+            ):
                 raise ValueError("CSA2 source output has no allocated GLOBAL page")
             if ratio != 2:
                 continue
@@ -1774,17 +1790,15 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             state_last = np.minimum(
                 (np.minimum(ends, allocated_until) - 1) // block + 1, page_count
             )
-            state_rows, state_columns = self._flat_page_ranges(
-                state_first,
-                np.where(ends > starts, np.maximum(state_last - state_first, 0), 0),
-            )
-            state_pages = (state_rows if rows is None else rows[state_rows], state_columns)
+            state_counts = np.where(ends > starts, np.maximum(state_last - state_first, 0), 0)
             specs = [
                 (owner, role)
                 for owner in ratio_owners
                 for role in (CSA2CacheRole.COMPRESSOR_KV, CSA2CacheRole.COMPRESSOR_SCORE)
             ]
-            if not np.all(manager.batch_pages_allocated(specs, *state_pages, page_count)):
+            if not manager.batch_intervals_mapped(
+                specs, state_first, state_counts, page_count, rows
+            ):
                 raise ValueError("CSA2 source rows have no allocated compressor state pages")
 
     @staticmethod
@@ -2457,7 +2471,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         from .cache_manager import CSA2CacheRole
         from .compressor import CSA2CompressionBatch
 
-        manager = self.kv_cache_manager
+        manager = cast("CSA2CacheManager", self.kv_cache_manager)
         block = manager.tokens_per_block
         page_count = (manager.max_seq_len + block - 1) // block
         query_ranges = self.csa2_request_query_ranges
@@ -2532,10 +2546,13 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     ],
                     dtype=np.int64,
                 )
-                if not np.all(
-                    manager.batch_pages_allocated(
+                if (
+                    prefix_pages.size
+                    and prefix_pages.sum()
+                    and not manager.batch_intervals_mapped(
                         [global_spec],
-                        *self._flat_page_ranges(np.zeros_like(prefix_pages), prefix_pages),
+                        np.zeros_like(prefix_pages),
+                        prefix_pages,
                         page_count,
                     )
                 ):
@@ -2703,9 +2720,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         tables.
         """
         from . import kernel
-        from .cache_manager import CSA2CacheRole
+        from .cache_manager import CSA2CacheManager, CSA2CacheRole
 
         manager = self.kv_cache_manager
+        assert isinstance(manager, CSA2CacheManager)
         published_swa = manager._get_swa_publication(
             swa_publication, self.kv_cache_block_offsets, request_ids, self.num_contexts, page_count
         )
@@ -2718,15 +2736,29 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             starts, lengths, floors, allocated_until = (
                 values[rows] for values in (starts, lengths, floors, allocated_until)
             )
-            self._check_swa_write_pages(starts, lengths, floors, allocated_until, page_count, rows)
-            self._check_owner_pages(
+            if not manager.batch_step_pages_mapped(
+                self._csa2_swa_specs,
                 manager.layout.kv_source_layer_ids,
                 starts,
-                starts + lengths,
+                lengths,
+                floors,
                 allocated_until,
+                starts,
+                starts + lengths,
                 page_count,
                 rows,
-            )
+            ):
+                self._check_swa_write_pages(
+                    starts, lengths, floors, allocated_until, page_count, rows
+                )
+                self._check_owner_pages(
+                    manager.layout.kv_source_layer_ids,
+                    starts,
+                    starts + lengths,
+                    allocated_until,
+                    page_count,
+                    rows,
+                )
         tables = manager._batch_page_tables
         key = (
             tables.data_ptr(),
@@ -2737,15 +2769,17 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         )
         plan = self._csa2_steady_refresh
         if plan is None or plan[0] != key:
-            targets, sources, published_copies = [], [], []
+            new_targets: list[torch.Tensor] = []
+            new_sources: list[torch.Tensor] = []
+            published_copies: list[bool] = []
 
             def refresh(target, spec, published=None):
                 source = (
                     manager.batch_page_table(spec, page_count) if published is None else published
                 )
                 if target.data_ptr() != source.data_ptr() or target.stride() != source.stride():
-                    targets.append(target)
-                    sources.append(source)
+                    new_targets.append(target)
+                    new_sources.append(source)
                     published_copies.append(published is not None)
 
             for owner, table in self.csa2_global_page_tables.items():
@@ -2753,7 +2787,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             for owner, batch in self._csa2_compression.items():
                 refresh(batch.kv_page_table, (owner, CSA2CacheRole.COMPRESSOR_KV))
                 refresh(batch.score_page_table, (owner, CSA2CacheRole.COMPRESSOR_SCORE))
-            owner_count = len(targets)
+            owner_count = len(new_targets)
             for layer, table in self._csa2_swa_page_tables.items():
                 refresh(
                     table,
@@ -2761,20 +2795,20 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     None if published_swa is None else published_swa[manager.layer_offsets[layer]],
                 )
             descriptors = None
-            if targets and targets[0].is_cuda and kernel.dsl_available():
+            if new_targets and new_targets[0].is_cuda and kernel.dsl_available():
                 descriptors = [
-                    kernel.table_copy_descriptor(*pair) for pair in zip(targets, sources)
+                    kernel.table_copy_descriptor(*pair) for pair in zip(new_targets, new_sources)
                 ]
             # The last element: columns past which every target holds BAD_PAGE_INDEX, or None
             # while unknown or when a published SWA table (tracked elsewhere) is copied.
             plan = self._csa2_steady_refresh = [
                 key,
-                targets,
-                sources,
+                new_targets,
+                new_sources,
                 descriptors,
-                max((target.shape[0] for target in targets), default=0),
+                max((target.shape[0] for target in new_targets), default=0),
                 any(published_copies),
-                tuple(targets[owner_count:]),
+                tuple(new_targets[owner_count:]),
                 None,
             ]
         _, targets, sources, descriptors, max_rows, copies_published, swa_targets, copied = plan

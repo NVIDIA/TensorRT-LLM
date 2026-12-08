@@ -44,6 +44,7 @@
 #include "tensorrt_llm/nanobind/batch_manager/kvCacheManagerV2.h"
 #include "tensorrt_llm/nanobind/batch_manager/kvCacheManagerV2Utils.h"
 #include "tensorrt_llm/nanobind/common/tllmExceptions.h"
+#include "tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.h"
 #include "tensorrt_llm/nanobind/executor/bindings.h"
 #include "tensorrt_llm/nanobind/kvCacheCompression/bindings.h"
 #include "tensorrt_llm/nanobind/process_group/bindings.h"
@@ -535,6 +536,10 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
 
     auto mEngineWire = mInternal.def_submodule("engine_wire", "Native codec of the trtllm.engine.v1 wire");
     tensorrt_llm::nanobind::engine_wire::initBindings(mEngineWire);
+
+    auto mCsa2HostPrep
+        = mInternal.def_submodule("csa2_host_prep", "CSA2 and forward host preparation internal bindings");
+    tensorrt_llm::nanobind::csa2_host_prep::initBindings(mCsa2HostPrep);
 
     // NVLS allocators
     nb::class_<tr::IpcNvlsHandle>(m, "IpcNvlsHandle")
