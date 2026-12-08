@@ -1393,6 +1393,7 @@ class BlackwellPlpaAttentionForwardV3:
             grid = ((grid[0] // 2) * 2, 1, 1)
         if cutlass.const_expr(self.tail_config is not None):
             self.tile_sched_params.tail_config = self.tail_config
+            self.tile_sched_params.tail_cluster = 2
             grid = (self.tail_config[0], 1, 1)
 
         cta_group = tcgen05.CtaGroup.ONE
