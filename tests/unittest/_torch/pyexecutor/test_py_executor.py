@@ -6053,7 +6053,7 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
             verify_instance(
                 types.SimpleNamespace(
                     scheduled_requests=batch,
-                    sample_state=None,
+                    sample_state=SampleState(requests=[]),
                     iter_start_time=0,
                     iter_stats=None,
                     iter_id=None,
