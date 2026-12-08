@@ -8,7 +8,7 @@ from typing import NamedTuple
 from unittest.mock import Mock
 
 import pytest
-from coordinator_harness import CoordinatorHarness, TransferRequest
+from coordinator_harness import CoordinatorHarness
 
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import NoopDisaggCoordinator
 from tensorrt_llm._torch.disaggregation.orchestration.pp_termination import (
@@ -20,7 +20,12 @@ from tensorrt_llm._torch.pyexecutor.disagg_adapter import (
     PyExecutorRequestRegistry,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, executor_request_to_llm_request
+from tensorrt_llm._torch.pyexecutor.llm_request import (
+    LlmRequest,
+    LlmRequestType,
+    LlmResponse,
+    executor_request_to_llm_request,
+)
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
@@ -84,7 +89,7 @@ def _request() -> LlmRequest:
 
 @pytest.mark.parametrize("first_owner", ["connector", "transceiver"])
 def test_both_transfer_owners_finish_before_publication(first_owner: str) -> None:
-    """The second completion must not remove routing for the first staged response."""
+    """Independent owners publish one native final result before releasing routing."""
     executor, mocks = _executor()
     harness = CoordinatorHarness()
     executor.active_requests = harness.active
@@ -93,19 +98,43 @@ def test_both_transfer_owners_finish_before_publication(first_owner: str) -> Non
     executor._disagg_coordinator = harness.coordinator
     harness.coordinator._effects = PyExecutorEffects(executor)
     harness.coordinator._registry = PyExecutorRequestRegistry(executor)
-    response = SimpleNamespace(result=SimpleNamespace())
-    request = TransferRequest(1, is_dummy_request=False)
-    request.create_response = Mock(side_effect=[response, None])
+    executor.perf_manager = Mock(enabled=False)
+    executor.force_terminate_ctx_for_partial_reuse = False
+    mocks.kv_cache_manager.has_pending_preemption.return_value = False
+    executor.kv_connector_manager = Mock(
+        capacity_only=False,
+        has_pending_load=Mock(return_value=False),
+        defer_load_termination=Mock(return_value=False),
+    )
+    context_params = trtllm.ContextPhaseParams([4], 1, bytes([0, 1]), None, 0, "context-endpoint")
+    opaque_state = context_params.opaque_state
+    assert opaque_state is not None
+    request = LlmRequest(
+        request_id=1,
+        input_tokens=[1, 2],
+        max_new_tokens=1,
+        sampling_config=trtllm.SamplingConfig(1),
+        is_streaming=False,
+        llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+        context_phase_params=context_params,
+    )
+    request.state = LlmRequestState.GENERATION_IN_PROGRESS
+    request.add_new_tokens([4])
+    create_response = Mock(wraps=request.create_response)
+    request.create_response = create_response
     executor.active_requests.append(request)
-    executor._response_channel.result_wait_queues[1] = object()
-    harness.send(request)
+    channel = executor._response_channel
+    result_queue = Mock()
+    channel.register([1], result_queue)
+    release_route = Mock(wraps=channel.release)
+    channel.release = release_route
+    harness.coordinator.send_completed_context([request])
     harness.transfers.start_transfer(request)  # independent connector claim
-    delivered = []
 
-    def publish(responses: list[tuple[int, SimpleNamespace]]) -> None:
-        assert 1 in executor._response_channel.result_wait_queues
+    def publish(responses: list[tuple[int, LlmResponse]]) -> None:
+        assert 1 in channel.result_wait_queues
         mocks.resource_manager.free_resources.assert_not_called()
-        delivered.extend(responses)
+        channel.publish(responses)
 
     mocks.enqueue_responses.side_effect = publish
 
@@ -117,17 +146,28 @@ def test_both_transfer_owners_finish_before_publication(first_owner: str) -> Non
             executor._release_transfer(request)
 
     finish(first_owner)
-    assert harness.in_transfer(request)
+    assert 1 in harness.transfers.requests_in_transfer()
     mocks.resource_manager.free_resources.assert_not_called()
+    executor._handle_responses()
     finish("transceiver" if first_owner == "connector" else "connector")
-    assert not harness.in_transfer(request)
+    assert 1 not in harness.transfers.requests_in_transfer()
     assert 1 in executor._response_channel.result_wait_queues
     mocks.resource_manager.free_resources.assert_not_called()
 
     executor._flush_pending_transfer_responses()
     executor._terminate_request(request)  # repeated terminal callback
 
-    assert delivered == [(1, response)]
+    create_response.assert_called_once()
+    (response,) = channel.responses[1]
+    assert response.result.is_final
+    params = response.result.get_result().context_phase_params
+    assert params.first_gen_tokens == [4]
+    assert params.req_id == 1
+    assert params.opaque_state == opaque_state
+    assert params.ctx_dp_rank == 0
+    assert params.disagg_info_endpoint == "context-endpoint"
+    result_queue.put_response.remote.assert_called_once_with(response.client_id, response)
+    release_route.assert_called_once_with(1)
     assert 1 not in executor._response_channel.result_wait_queues
     mocks.sampler.release_request.assert_called_once_with(request)
     mocks.resource_manager.free_resources.assert_called_once_with(request)
