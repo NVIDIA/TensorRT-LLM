@@ -639,10 +639,8 @@ class TestMamba2Metadata:
         [
             pytest.param(8, False, id="below-partition-min"),
             pytest.param(16, True, id="partition-min"),
-            pytest.param(_FUSED_GDN_REPLAY_WORK_ITEMS_MAX_BATCH_SIZE, True, id="fused-max"),
-            pytest.param(
-                _FUSED_GDN_REPLAY_WORK_ITEMS_MAX_BATCH_SIZE + 1, False, id="above-fused-max"
-            ),
+            pytest.param(1024, True, id="fused-max"),
+            pytest.param(1025, False, id="above-fused-max"),
         ],
     )
     def test_prepare_gdn_replay_work_items_dispatch_boundary(
@@ -681,18 +679,11 @@ class TestMamba2Metadata:
         [
             pytest.param(1, None, True, id="single"),
             pytest.param(8, None, True, id="small"),
-            pytest.param(_FUSED_GDN_REPLAY_WORK_ITEMS_MAX_BATCH_SIZE, None, True, id="fused-max"),
-            pytest.param(
-                _FUSED_GDN_REPLAY_WORK_ITEMS_MAX_BATCH_SIZE + 1, None, False, id="above-fused-max"
-            ),
+            pytest.param(1024, None, True, id="fused-max"),
+            pytest.param(1025, None, False, id="above-fused-max"),
             pytest.param(8, "prev_num_accepted_tokens", True, id="strided-accepted-counts"),
             pytest.param(8, "cache_buf_idx", True, id="strided-buffer-index"),
-            pytest.param(
-                _FUSED_GDN_REPLAY_WORK_ITEMS_MAX_BATCH_SIZE + 1,
-                "cache_buf_idx",
-                False,
-                id="strided-above-fused-max",
-            ),
+            pytest.param(1025, "cache_buf_idx", False, id="strided-above-fused-max"),
         ],
     )
     def test_prepare_replay_work_items_without_all_layer_commit_dispatch(
@@ -737,16 +728,17 @@ class TestMamba2Metadata:
         torch.testing.assert_close(metadata.replay_work_items[:num_decodes], expected_items)
         torch.testing.assert_close(metadata.replay_n_writes, expected_n_writes)
 
+    @pytest.mark.parametrize("num_decodes", [40, _FUSED_GDN_REPLAY_WORK_ITEMS_MAX_BATCH_SIZE])
     @pytest.mark.parametrize("all_layer_commit", [False, True])
     def test_prepare_replay_work_items_private_replay_matches_coupled(
-        self, monkeypatch, all_layer_commit
+        self, monkeypatch, all_layer_commit, num_decodes
     ):
         """Private replay keeps the accepted counts and active buffers in strided per-slot
         metadata rows at replay slots of its own; the decode slice of those slots starts after
         the step's context requests. Every batch up to the fused maximum still builds in one
         launch, and the work items are the coupled layout's (bookkeeping at the state slots) with
         the replay slot column filled from the replay slots."""
-        num_contexts, num_decodes = 3, 40
+        num_contexts = 3
         batch_size = num_contexts + num_decodes
         num_slots = batch_size + 7
         state_indices = torch.randperm(num_slots, device="cuda")[:batch_size].to(torch.int32)
