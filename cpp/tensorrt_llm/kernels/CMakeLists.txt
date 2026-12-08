@@ -99,8 +99,33 @@ set_cuda_architectures(minimax_m3_attn_src 100 103)
 # family, not for the older ones. A build without an sm_10x architecture
 # compiles them for sm_107a: their torch ops link against the host launchers,
 # and only the sm_107 targets launch them.
-file(GLOB MINIMAX_M3_SM107_SRC minimaxM3Sm107/*.cu minimaxM3Sm107Tp2/*.cu
-     minimaxM3Sm107Tp4/*.cu minimaxM3Sm107Tp8/*.cu)
+set(MINIMAX_M3_SM107_SRC
+    minimaxM3Sm107/drafterRopeFp8Kv.cu
+    minimaxM3Sm107/foldTail.cu
+    minimaxM3Sm107/fullCtxReduce.cu
+    minimaxM3Sm107/mcAllreduceNorm.cu
+    minimaxM3Sm107/producerPw.cu
+    minimaxM3Sm107/sampledAccept.cu
+    minimaxM3Sm107/siluAndMul.cu
+    minimaxM3Sm107/specOffsets.cu
+    minimaxM3Sm107/stepPrologue.cu
+    minimaxM3Sm107/swigluOai.cu
+    minimaxM3Sm107Tp2/denseQkNormRopeFp8.cu
+    minimaxM3Sm107Tp2/draftStep.cu
+    minimaxM3Sm107Tp2/foldTail.cu
+    minimaxM3Sm107Tp2/fullCtxReduce.cu
+    minimaxM3Sm107Tp2/sampledAccept.cu
+    minimaxM3Sm107Tp2/selectLong2.cu
+    minimaxM3Sm107Tp2/sparseDecodeLc2.cu
+    minimaxM3Sm107Tp4/denseQkNormRopeFp8.cu
+    minimaxM3Sm107Tp4/draftStep.cu
+    minimaxM3Sm107Tp4/mcAllreduceNormTp4.cu
+    minimaxM3Sm107Tp4/sampledAccept.cu
+    minimaxM3Sm107Tp4/selectLong2.cu
+    minimaxM3Sm107Tp4/sparseDecodeLc4.cu
+    minimaxM3Sm107Tp8/draftStep.cu
+    minimaxM3Sm107Tp8/sampledAccept.cu
+    minimaxM3Sm107Tp8/sparseDecodeLc8m.cu)
 add_library(minimax_m3_sm107_src OBJECT ${MINIMAX_M3_SM107_SRC})
 set_property(TARGET minimax_m3_sm107_src PROPERTY POSITION_INDEPENDENT_CODE ON)
 set_property(TARGET minimax_m3_sm107_src PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS

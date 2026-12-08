@@ -317,7 +317,7 @@ add_th_common_family(
   tllm::kernel_attention_utilities
   tllm::kernel_tensor_operations
   tllm::kernel_cache_indexing
-  trtllm_gen_fmha
+  tllm::kernel_trtllm_gen_fmha
   trtllm_gen_fmha_interface)
 # The runner headers require the interface definitions to match backend layouts.
 add_library(tllm::torch_visual_gen ALIAS th_common_visual_gen)
