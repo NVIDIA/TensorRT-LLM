@@ -5768,6 +5768,14 @@
           "title": "Decay",
           "type": "number"
         },
+        "drift_alpha": {
+          "default": 0.0,
+          "description": "First-order extrapolation gain applied on rounds 2+ to each layer's round-to-round normalized routing distribution delta; 0 disables extrapolation.",
+          "minimum": 0.0,
+          "status": "prototype",
+          "title": "Drift Alpha",
+          "type": "number"
+        },
         "interval_steps": {
           "description": "A placement round every this many steps after start_step.",
           "minimum": 1,
@@ -5841,6 +5849,15 @@
           "status": "prototype",
           "title": "Start Step",
           "type": "integer"
+        },
+        "step_ema": {
+          "default": 0.0,
+          "description": "Per-planned-round exponential smoothing factor over counter increments on rank 0; 0 disables EMA and plans directly on the decayed counters.",
+          "exclusiveMaximum": 1.0,
+          "minimum": 0.0,
+          "status": "prototype",
+          "title": "Step Ema",
+          "type": "number"
         }
       },
       "required": [
