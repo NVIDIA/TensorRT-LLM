@@ -550,3 +550,18 @@ def test_unrelated_unscheduled_decodes_keep_pause_budget(settings, force_resume,
         assert not p.paused_ids
     assert {rid: r.pauses for rid, r in p._reqs.items()} == before
     assert p._victim(reqs, 1) is not None
+
+
+def test_the_next_forced_resume_is_the_earliest_paused_requests_due():
+    """A paused request resumes without a free slot once its pause runs out, so a pacing loop wakes
+    then (seconds_until_resume, on step's clock)."""
+    p = policy()
+    reqs = running(p, 4)
+    at_risk = queue([(1.0, 9.2)])
+    assert p.seconds_until_resume() is None  # nothing paused
+    assert p.step(reqs, 101.0, 4, 4, at_risk) == 3 and p.paused_ids
+    assert p.seconds_until_resume() == pytest.approx(p.max_pause_s)  # paused at 101, due at 108
+    assert p.step(reqs, 107.5, 4, 5, queue()) == 4 and p.paused_ids
+    assert p.seconds_until_resume() == pytest.approx(0.5)
+    assert p.step(reqs, 108.5, 4, 5, queue()) == 5 and not p.paused_ids  # forced
+    assert p.seconds_until_resume() is None

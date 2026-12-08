@@ -367,6 +367,36 @@ class GenAdmissionWaitingQueue(WaitingQueue):
             self._last_stats_log = now
             logger.info(self.stats_line(now))
 
+    def seconds_until_reorder(self) -> Optional[float]:
+        """Until the admission order can next change by the clock alone, or None.
+
+        Counted on the clock of the last ``set_now``. Only the ``auto`` policy's
+        order depends on the clock: a request enters the guard tier once its GEN
+        wait reaches G, and a keyed request in the slack tier turns late once
+        its original wait passes X - s2f. X and G change only at ``set_now``'s
+        periodic update, once enough admissions were queued, and then only
+        with admissions since the last update or to warm-start X; such an
+        update counts too while requests wait.
+        """
+        ada, now = self.adaptive, self._now
+        if ada is None or now is None or not self:
+            return None
+        due = []
+        c = ada.cfg
+        if ada.last_upd is not None and ada.n_q >= c.n and (ada.upd_n > 0 or ada.X is None):
+            due.append(ada.last_upd + c.upd_s)
+        if ada.X is not None:
+            late_after = ada.X - ada.s2f_s
+            for orig, seq, gen_arrival, keyed, _ in self._entries:
+                if seq in self._popped or now - gen_arrival >= ada.G:
+                    continue  # popped, or in the guard tier for good
+                due.append(gen_arrival + ada.G)
+                if keyed and now - orig <= late_after:
+                    due.append(orig + late_after)
+        if not due:
+            return None
+        return max(0.0, min(due) - now)
+
     def _make_entry(self, item, seq: int) -> tuple:
         gen_arrival = item.admit_arrival
         if gen_arrival is None:
