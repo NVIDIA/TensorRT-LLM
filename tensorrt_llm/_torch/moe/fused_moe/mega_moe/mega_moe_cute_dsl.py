@@ -1550,6 +1550,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 combine_format=self.combine_format,
                 shared_workspace_bytes=shared_workspace_bytes,
                 ugpu_weight_layout=self._ugpu_weight_layout,
+                num_experts_per_rank=self.compute_slot_count,
             )
             self._symm_providers[max_T] = provider
             if has_helpers or max_T == full_T:

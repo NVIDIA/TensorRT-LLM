@@ -110,6 +110,9 @@ l0_b300:
   # Two of the 16 cases, covering every value of each parameter, in one entry like the
   # function entry they replace; the full set runs post-merge.
   - unittest/_torch/moe/test_moe_impl.py::test_trtllm_bf16_unquantized_moe[deepseekv3-swiglu-8-separated_routing] unittest/_torch/moe/test_moe_impl.py::test_trtllm_bf16_unquantized_moe[renormalize-relu2-256-fused_routing]
+  # SM103 exercises the cvt.rn.bf16x2.e2m1x2 fast FP4 TopkReduce path while SM100 exercises
+  # the generic path, so B200 runs it before merge too.
+  - unittest/_torch/moe/test_moe_impl.py::test_megamoe_topk_reduce_fast_fp4_indexed_routes_beyond_31
   # Keep the FP4 formats and the unquantized/e128 W4A16 regression cases (NVBug 6165866).
   # See MOE_DEVELOPER_GUIDE.md ("Tests"). Keep the two TRTLLM -k filters complementary.
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "trtllm.trtllm_gen.fused_moe. and (NVFP4 or W4A8_MXFP4_FP8 or W4A8_MXFP4_MXFP8 or None or (W4A16_MXFP4 and e128_k4_h2880_i2880))"

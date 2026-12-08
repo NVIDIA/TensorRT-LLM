@@ -270,6 +270,7 @@ l0_b200:
   - unittest/_torch/moe/test_moe_impl.py::test_megamoe_cutedsl_quantizes_into_the_staging_of_a_hinted_run
   - unittest/_torch/moe/test_megamoe_stage_routes.py
   - unittest/_torch/moe/test_moe_impl.py::test_megamoe_kernel_properties_report_whether_the_reduce_masks_dropped_routes
+  - unittest/_torch/moe/test_moe_impl.py::test_megamoe_topk_reduce_fast_fp4_indexed_routes_beyond_31
   # Four of the 16 cases, covering every value of each parameter, in one entry like the
   # function entry they replace; the full set runs post-merge.
   - unittest/_torch/moe/test_moe_impl.py::test_trtllm_bf16_unquantized_moe[deepseekv3-relu2-8-fused_routing] unittest/_torch/moe/test_moe_impl.py::test_trtllm_bf16_unquantized_moe[deepseekv3-swiglu-256-separated_routing] unittest/_torch/moe/test_moe_impl.py::test_trtllm_bf16_unquantized_moe[renormalize-relu2-256-separated_routing] unittest/_torch/moe/test_moe_impl.py::test_trtllm_bf16_unquantized_moe[renormalize-swiglu-8-fused_routing]
