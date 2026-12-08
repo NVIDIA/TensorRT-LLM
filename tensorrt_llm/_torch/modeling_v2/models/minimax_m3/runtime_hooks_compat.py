@@ -69,6 +69,7 @@ PERF_ONLY: FrozenSet[str] = frozenset(
         "gpu_timestamps",
         "install_tactic_pins",
         "kv_gpu_prefetch",
+        "lean_step_staging",
         "msa_prefill_fork",
         "pack_cpp_scatter",
         "patch_unchanged_draft_block_offsets",
@@ -81,6 +82,7 @@ PERF_ONLY: FrozenSet[str] = frozenset(
         "skip_unchanged_draft_block_offsets",
         "spec_slot_ids_changed_only",
         "spec_tail_bookkeep",
+        "steady_spec_prepare",
     }
 )
 DRAFT_ONLY: FrozenSet[str] = frozenset({"disagg_draft_kv", "draft_kv_reserve_guard"})
@@ -91,11 +93,13 @@ REQUIRED: FrozenSet[str] = frozenset({"prefill_graphs_released"})
 MSA_MAIN_DEFAULT: FrozenSet[str] = frozenset({"block_ids_from_views", "forward_staging"})
 MSA_PERF_ONLY: FrozenSet[str] = frozenset(
     {
+        "incremental_block_table",
         "kv_update_tail",
         "long_family_min_total_tokens",
         "prefill_proxy_kv_splits",
         "prefill_proxy_kv_splits_by_rows",
         "prefill_proxy_qo_tile",
+        "skip_unchanged_draft_pool_offsets",
     }
 )
 _CLASSIFIED = MAIN_DEFAULT | PERF_ONLY | DRAFT_ONLY | CONDITIONAL | REQUIRED
