@@ -34,7 +34,7 @@ from typing import Any, Iterator, Optional
 
 from tensorrt_llm.logger import logger
 
-from ...store_host_donor import node_lock
+from ...store_host_donor import node_lock, require_shared_node_lock
 from .config import local_address
 from .ledger import DONOR_ROLE, record_segment
 from .master import (
@@ -107,6 +107,10 @@ def donate_segment(
             mooncake_pool_report`. Nothing is recorded without one.
         local_buffer_size: Mooncake's per-process transfer buffer, in bytes.
 
+    Raises:
+        RuntimeError: `TLLM_STORE_HOST_DONOR_LOCK_DIR` is unset. Every donor on
+            the host serializes its room check through a lock in that directory.
+
     Yields:
         The segment, mounted for as long as the context lasts. Leaving the
         context unmounts it, and the master then reports the blocks that lived
@@ -124,6 +128,9 @@ def donate_segment(
             "this environment dropped it."
         ) from exc
 
+    # The budget below is the host's available memory, which donors in other
+    # containers count too: they must all take one lock.
+    require_shared_node_lock("a standalone donor's budget (the host's available memory)")
     manifest = resolve_pool(pool, timeout)
     if manifest.protocol != "rdma":
         raise ValueError(

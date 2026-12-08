@@ -52,6 +52,7 @@ from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.ledger import (
     read_segments,
 )
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.master import provision_pool
+from tensorrt_llm._torch.pyexecutor.store_host_donor import NODE_LOCK_DIR_ENV
 from tensorrt_llm.commands import _telemetry
 from tensorrt_llm.commands import mooncake as mooncake_commands
 from tensorrt_llm.llmapi.llm_args import MooncakeStoreConfig
@@ -63,9 +64,16 @@ HANDLED_SIGNALS = [signal.SIGINT, signal.SIGTERM]
 
 
 @pytest.fixture(autouse=True)
-def clean_env(monkeypatch):
-    """No ambient pool config: these tests set what they mean to test."""
+def clean_env(monkeypatch, tmp_path):
+    """No ambient pool config: these tests set what they mean to test.
+
+    A donor takes its node lock in a directory the deployment shares; here,
+    one private to the test.
+    """
     monkeypatch.delenv(CONFIG_PATH_ENV, raising=False)
+    locks = tmp_path / "donor-locks"
+    locks.mkdir(mode=0o700)
+    monkeypatch.setenv(NODE_LOCK_DIR_ENV, str(locks))
 
 
 @pytest.fixture(autouse=True)
@@ -685,14 +693,29 @@ def test_the_donor_refuses_a_tcp_pool(
     assert mooncake_binding == []
 
 
+def test_a_donor_without_a_shared_lock_directory_is_refused(
+    monkeypatch, pool_manifest, mooncake_binding, ample_host_memory
+):
+    # Donors in two containers with private /dev/shm would each lock their
+    # own default file and count the same host memory: refused before setup.
+    monkeypatch.delenv(NODE_LOCK_DIR_ENV)
+    with pytest.raises(RuntimeError, match=NODE_LOCK_DIR_ENV):
+        with donor_module.donate_segment(f"file://{pool_manifest}", 1024**3):
+            pass
+    command = CommandUnderTest(
+        Resource(None),
+        ["mooncake_donor", "--pool_file", str(pool_manifest), "--segment_size", "1GiB"],
+    )
+    with pytest.raises(click.UsageError, match=NODE_LOCK_DIR_ENV):
+        command.run()
+    assert mooncake_binding == []
+
+
 def test_two_donors_on_a_node_never_count_the_same_room(
     tmp_path, monkeypatch, pool_manifest, mooncake_binding
 ):
-    from tensorrt_llm._torch.pyexecutor import store_host_donor as shd
-
-    locks = tmp_path / "locks"
-    locks.mkdir(mode=0o700)
-    monkeypatch.setattr(shd, "NODE_LOCK_PATH", str(locks / "node.lock"))
+    # Both donors open the lock in the directory the deployment shares
+    # between them (clean_env), as two containers on one host would.
     gib = 1024**3
     available, room_checks = [100 * gib], []
 

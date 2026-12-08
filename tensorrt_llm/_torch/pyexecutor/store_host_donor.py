@@ -68,6 +68,11 @@ one ``STORE_HOST_DONOR_LATE_AUTO`` line per rank.
 Every registration logs one ``STORE_HOST_DONOR_REGISTERED`` line and every
 release one ``STORE_HOST_DONOR_RETIRED`` line.
 ``TLLM_DISABLE_STORE_HOST_DONOR=1`` turns the feature off.
+
+Every donor on a node takes one lock around its room check and allocation.
+It lives in ``/dev/shm`` by default; donors whose containers do not share
+that mount name a shared directory with ``TLLM_STORE_HOST_DONOR_LOCK_DIR``,
+which a ``late_auto.job_memory_limit`` (a host-wide bound) requires.
 """
 
 import atexit
@@ -83,7 +88,18 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 from tensorrt_llm.logger import logger
 
@@ -146,10 +162,14 @@ def largest_granule_multiple(budget: int, granularity: int) -> int:
 #: here instead of invoking the OOM killer inside the bound node.
 NODE_HEADROOM_BYTES = 1 << 30
 # Node-local lock that serializes the room check and the allocation of every
-# owner on a node, so two sockets' owners never both count the same room. It
-# lives in a per-user 0700 directory, so no other account can open (and hold) it.
-NODE_LOCK_DIR = f"/dev/shm/trtllm-store-host-donor-{getattr(os, 'getuid', lambda: 0)()}"  # nosec B108
-NODE_LOCK_PATH = os.path.join(NODE_LOCK_DIR, "node.lock")
+# owner on a node, so two owners never both count the same room. Every account
+# shares it: the directory is sticky like /tmp, so no account can swap the file.
+NODE_LOCK_DIR = "/dev/shm/trtllm-store-host-donor"  # nosec B108
+NODE_LOCK_NAME = "node.lock"
+NODE_LOCK_PATH = os.path.join(NODE_LOCK_DIR, NODE_LOCK_NAME)
+#: A directory every donor on the host opens, for donors whose containers do
+#: not share /dev/shm. It must exist; nothing falls back from it.
+NODE_LOCK_DIR_ENV = "TLLM_STORE_HOST_DONOR_LOCK_DIR"
 _DEFAULT_LOCK = object()
 #: Seconds `close` waits for a registration still in flight, and the longest
 #: one holder may keep the node lock before a waiter gives up.
@@ -727,17 +747,110 @@ class _Registration:
     own_client: bool = True
 
 
-def _private_lock_file(path: str) -> int:
-    """Open ``path`` in a directory only this user can enter."""
+def node_lock_path(environ: Optional[Mapping[str, str]] = None) -> Tuple[str, bool]:
+    """The node lock's path, and whether the deployment named its directory."""
+    environ = os.environ if environ is None else environ
+    directory = environ.get(NODE_LOCK_DIR_ENV)
+    if directory:
+        return os.path.join(directory, NODE_LOCK_NAME), True
+    return NODE_LOCK_PATH, False
+
+
+def require_shared_node_lock(budget: str, environ: Optional[Mapping[str, str]] = None) -> None:
+    """Refuse a donor that checks host-wide memory against an unshared lock.
+
+    Containers on one host see the same host memory but can each have a
+    private /dev/shm, so the default lock only serializes the donors of one
+    container. A donor checking host-wide room needs the lock every donor on
+    the host takes, in a directory the deployment names.
+    """
+    if not node_lock_path(environ)[1]:
+        raise RuntimeError(
+            f"{LOG_TAG}: {budget} counts memory every container on this host shares, "
+            f"so donors in other containers must take the same node lock. Set "
+            f"{NODE_LOCK_DIR_ENV} to a directory that every donor on the host opens "
+            "(for example a host /dev/shm or /tmp mount shared by its containers)"
+        )
+
+
+def _shared_lock_file(path: str, create: bool) -> int:
+    """Open ``path`` for locking, in a directory no other account can swap it in.
+
+    ``create`` makes a missing directory as a sticky, world-writable one, so
+    every account on the node opens the same file.
+    """
     directory = os.path.dirname(path)
-    with contextlib.suppress(FileExistsError):
-        os.mkdir(directory, 0o700)
+    if create and not os.path.lexists(directory):
+        _create_shared_directory(directory)
     info = os.lstat(directory)
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-        raise OSError(f"{directory} is not a directory owned by uid {os.getuid()}")
-    if info.st_mode & 0o077:
-        raise OSError(f"{directory} is open to other users (mode {info.st_mode & 0o777:o})")
-    return os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    if not stat.S_ISDIR(info.st_mode):
+        raise OSError(f"{directory} is not a directory")
+    if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+        raise OSError(
+            f"{directory} is writable by other users without the sticky bit "
+            f"(mode {info.st_mode & 0o7777:o}), so the lock file could be replaced"
+        )
+    fd = _open_lock_file(path)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path} is not a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _create_shared_directory(directory: str) -> None:
+    """Create ``directory`` sticky and world-writable, like /tmp.
+
+    It appears under its name only with that mode, so another account never
+    finds it closed to it (and falls back to a private lock) mid-creation.
+    """
+    staged = f"{directory}.{os.getpid()}.{threading.get_ident()}"
+    os.mkdir(staged, 0o700)
+    try:
+        # Anyone may create the lock; nobody may remove another's.
+        os.chmod(staged, 0o1777)  # nosec B103 - sticky shared lock directory
+        os.rename(staged, directory)
+    except OSError:
+        # Another donor created it first: use theirs.
+        with contextlib.suppress(OSError):
+            os.rmdir(staged)
+        if not os.path.isdir(directory):
+            raise
+
+
+def _open_lock_file(path: str) -> int:
+    """Open the lock file, creating it so that every account can open it.
+
+    The file appears under its name only once it is open to everyone (a
+    umask-restricted file would send another account to a private fallback).
+    """
+    flags = os.O_NOFOLLOW | os.O_CLOEXEC
+    for _ in range(2):
+        try:
+            return os.open(path, os.O_RDWR | flags)
+        except PermissionError:
+            # Another account's file: flock needs no write access.
+            return os.open(path, os.O_RDONLY | flags)
+        except FileNotFoundError:
+            pass
+        staged = f"{path}.{os.getpid()}.{threading.get_ident()}"
+        fd = os.open(staged, os.O_RDWR | os.O_CREAT | os.O_EXCL | flags, 0o600)
+        try:
+            os.fchmod(fd, 0o666)  # nosec B103 - every account must open the lock
+            os.link(staged, path)
+        except FileExistsError:
+            os.close(fd)  # another donor created it first: open theirs
+            continue
+        except BaseException:
+            os.close(fd)
+            raise
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(staged)
+        return fd
+    raise OSError(f"{path} keeps disappearing while it is opened")
 
 
 def _acquire(fd: int, path: str, stop: threading.Event) -> None:
@@ -784,21 +897,26 @@ def node_lock(
 
     Every donor on a node, in a server or standalone, takes it around its room
     check and its allocation, so two of them never both count the same room.
-    ``""`` means `NODE_LOCK_PATH` and ``None`` no lock at all. The temporary
-    directory is the fallback when the lock path is unusable.
+    ``""`` means `node_lock_path` and ``None`` no lock at all. The temporary
+    directory is the fallback only when the default lock path is unusable: a
+    named directory (`NODE_LOCK_DIR_ENV` or an explicit path) has none, since
+    a private fallback would not serialize the other donors.
     """
+    named = True
     if lock_path == "":
-        lock_path = NODE_LOCK_PATH
+        lock_path, named = node_lock_path()
     fd, path = None, None
     if lock_path:
         errors = []
-        name = os.path.basename(os.path.dirname(lock_path))
-        for candidate in (
-            lock_path,
-            os.path.join(tempfile.gettempdir(), name, os.path.basename(lock_path)),
-        ):
+        candidates = [lock_path]
+        if not named:
+            name = os.path.basename(os.path.dirname(lock_path))
+            candidates.append(
+                os.path.join(tempfile.gettempdir(), name, os.path.basename(lock_path))
+            )
+        for candidate in candidates:
             try:
-                fd, path = _private_lock_file(candidate), candidate
+                fd, path = _shared_lock_file(candidate, create=not named), candidate
                 break
             except OSError as error:
                 errors.append(f"{candidate}: {error}")
@@ -905,6 +1023,10 @@ class StoreHostDonor:
         self._late_error: Optional[BaseException] = None
         self._late_done = False
         self._closed = False
+        # Set once an owner asks to retire this donor; a later start may then
+        # retry a release that failed (see `_reserve_active_slot`).
+        self.retire_requested = False
+        self._close_lock = threading.Lock()
         self._stop = threading.Event()
 
     # -- helpers ----------------------------------------------------------
@@ -1039,13 +1161,10 @@ class StoreHostDonor:
         assert auto is not None and record is not None, "late AUTO share fitted before sizing"
         node = reg.share.numa_node
         buffer = self.local_buffer_size if client else 0
-        ranks_per_socket = -(-self.local_size // max(1, len(self.numa_nodes)))
         fits = []
-        obtainable = node_obtainable_bytes(self._meminfo(node))
-        if obtainable is not None:
-            fits.append(
-                obtainable - buffer - NODE_HEADROOM_BYTES - ranks_per_socket * auto.margin_per_gpu
-            )
+        obtainable, socket_room = self._socket_room(node, buffer)
+        if socket_room is not None:
+            fits.append(socket_room)
         bound = _job_bound(self._job_memory(), auto.job_memory_limit)
         if bound.limited:
             if bound.room is None:
@@ -1074,6 +1193,21 @@ class StoreHostDonor:
         logger.warning(f"{LOG_TAG}_LATE_CLAMPED {json.dumps(clamped, sort_keys=True)}")
         reg.bytes = fit
         return fit > 0
+
+    def _socket_room(self, node: int, buffer: int) -> Tuple[Optional[int], Optional[int]]:
+        """(obtainable bytes, room left for an AUTO share) on NUMA node ``node``.
+
+        The room keeps ``buffer``, the headroom and the per-GPU margin of this
+        server's ranks on the socket free. Both are None when unreadable.
+        """
+        auto = self.late_auto
+        assert auto is not None
+        obtainable = node_obtainable_bytes(self._meminfo(node))
+        if obtainable is None:
+            return None, None
+        ranks_per_socket = -(-self.local_size // max(1, len(self.numa_nodes)))
+        margin = ranks_per_socket * auto.margin_per_gpu
+        return obtainable, obtainable - buffer - NODE_HEADROOM_BYTES - margin
 
     def _open_client(self, reg: _Registration, fit: bool = False) -> None:
         with self._node_serialized():
@@ -1236,8 +1370,8 @@ class StoreHostDonor:
         head, _ = self._late_auto_head()
         startup_per_gpu = -(-self.startup_per_node // self.local_size)
         worker = max(0, late_auto_per_gpu(auto, head) - startup_per_gpu) * self.local_size
-        unit = len(self.numa_nodes) * auto.granularity
-        return worker // unit * unit
+        count = len(self.numa_nodes)
+        return largest_granule_multiple(worker // count, auto.granularity) * count
 
     def _register_startup(self) -> None:
         # A late segment mounted on the same client needs that client even
@@ -1266,38 +1400,45 @@ class StoreHostDonor:
             ):
                 self._open_client(reg)
                 continue
-            # Only an AUTO late share needs this client: open it only when the
-            # job can back its transfer buffer and at least one late granule.
+            # Only an AUTO late share needs this client: open it only when its
+            # socket and the job can back its transfer buffer and one granule.
             with self._node_serialized():
-                if self._late_auto_bootstrap_fits():
+                if self._late_auto_bootstrap_fits(share.numa_node):
                     self._open_client_locked(reg)
 
-    def _late_auto_bootstrap_fits(self) -> bool:
-        """Whether the AUTO job bound has room for a client opened only for a late share.
+    def _late_auto_bootstrap_fits(self, node: int) -> bool:
+        """Whether a client opened only for an AUTO late share fits now.
 
         That client's transfer buffer is allocated at startup, before the late
-        share is sized, so it must fit with the per-GPU reserve the sizing
-        keeps plus one granule to lend. Call with the node lock held.
+        share is sized, so its NUMA node and the job bound must both hold it
+        with the reserves the late fit keeps, plus one granule to lend.
+        Otherwise the late share gets a fitted client of its own once room
+        appears. Call with the node lock held.
         """
         auto = self.late_auto
         assert auto is not None
-        head, _ = self._late_auto_head()
+        granule = slab_rounded(auto.granularity)
+        short = []
+        _, socket_room = self._socket_room(node, self.local_buffer_size)
+        if socket_room is not None and socket_room < granule:
+            short.append(f"NUMA node {node}")
         bound = _job_bound(self._job_memory(), auto.job_memory_limit)
-        if not bound.limited:
-            return True
-        peak = auto.head_process_peak_per_gpu if head else auto.process_peak_per_gpu
-        need = self.local_buffer_size + slab_rounded(auto.granularity)
-        fits = (
-            bound.room is not None
-            and bound.room - self.local_size * (peak + auto.margin_per_gpu) >= need
-        )
-        if not fits:
+        if bound.limited:
+            head, _ = self._late_auto_head()
+            peak = auto.head_process_peak_per_gpu if head else auto.process_peak_per_gpu
+            if (
+                bound.room is None
+                or bound.room - self.local_size * (peak + auto.margin_per_gpu)
+                < self.local_buffer_size + granule
+            ):
+                short.append("the job bound")
+        if short:
             logger.info(
                 f"{LOG_TAG}: not opening a startup client for the AUTO late share on rank "
-                f"{self.rank}: the job bound has no room for its "
-                f"{self.local_buffer_size / _GIB:.2f} GiB transfer buffer"
+                f"{self.rank}: {' and '.join(short)} cannot back its "
+                f"{self.local_buffer_size / _GIB:.2f} GiB transfer buffer and one granule"
             )
-        return fits
+        return not short
 
     def _late_base(self, node: int) -> Optional[_Registration]:
         """The client a late segment on ``node`` mounts on, or None for a new client."""
@@ -1382,8 +1523,9 @@ class StoreHostDonor:
             room = max(0, bound.room - self.local_size * (peak + auto.margin_per_gpu))
             worker = min(worker, room)
         count = len(self.numa_nodes)
-        unit = count * auto.granularity
-        total = worker // unit * unit
+        # Each socket's share is charged in whole slabs, which must fit its
+        # part of the budget too.
+        total = largest_granule_multiple(worker // count, auto.granularity) * count
         late = {
             s.numa_node: s.late_bytes
             for s in plan_shares(0, total, self.numa_nodes, self.local_rank, self.local_size)
@@ -1557,6 +1699,11 @@ class StoreHostDonor:
         Returns False when some memory could not be released; it then stays
         registered and allocated until the process exits.
         """
+        self.retire_requested = True
+        with self._close_lock:
+            return self._close_locked()
+
+    def _close_locked(self) -> bool:
         if self._closed:
             return True
         self._stop.set()
@@ -1650,6 +1797,30 @@ def close_active_donor(expected: Optional["StoreHostDonor"] = None) -> bool:
     return ok
 
 
+def _reserve_active_slot() -> None:
+    """Hold the process slot for a new donor.
+
+    A donor its owner retired but could not fully release still holds the
+    slot, possibly after that owner dropped its last reference to it (an
+    outer shutdown that finished anyway). Retry its release here before
+    refusing; a donor no owner has retired is never closed.
+    """
+    global _ACTIVE
+    with _ACTIVE_LOCK:
+        stale = _ACTIVE
+    if isinstance(stale, StoreHostDonor) and stale.retire_requested:
+        logger.warning(f"{LOG_TAG}: retrying the release of a retired donor before a new start")
+        close_active_donor(stale)
+    with _ACTIVE_LOCK:
+        if _ACTIVE is not None:
+            retired = isinstance(_ACTIVE, StoreHostDonor) and _ACTIVE.retire_requested
+            raise RuntimeError(
+                f"{LOG_TAG}: a donor is already active in this process"
+                + ("; it was retired but its memory still cannot be released" if retired else "")
+            )
+        _ACTIVE = _RESERVED
+
+
 def _late_auto_from_config(config: Any, environ: Mapping[str, str]) -> LateAuto:
     auto = LateAuto(
         host_budget_per_gpu=_parse(config.host_budget_per_gpu),
@@ -1705,10 +1876,15 @@ def start_store_host_donor(
     if environ.get(DISABLE_ENV, "0") == "1":
         logger.warning(f"{LOG_TAG}: {DISABLE_ENV}=1, store_host_donor ignored")
         return None
-    with _ACTIVE_LOCK:
-        if _ACTIVE is not None:
-            raise RuntimeError(f"{LOG_TAG}: a donor is already active in this process")
-        _ACTIVE = _RESERVED
+    auto = config.late_auto if config.late_size_per_node == "auto" else None
+    if "node_lock" not in donor_kwargs:
+        if auto is not None and auto.job_memory_limit is not None:
+            require_shared_node_lock("store_host_donor.late_auto.job_memory_limit", environ)
+        # The lock comes from the same environment the check above read.
+        lock_path, named = node_lock_path(environ)
+        if named:
+            donor_kwargs["node_lock"] = lock_path
+    _reserve_active_slot()
     try:
         donor = _build_donor(
             config, rank, local_rank, local_size, environ, numa_nodes, donor_kwargs

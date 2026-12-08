@@ -426,6 +426,11 @@ def mooncake_donor(
     For a node whose servers run no KV connector, such as a disaggregated
     generation node: its memory joins the pool while its engines stay
     connector-free. Start it once the master is up.
+
+    Its room check counts the host's memory, which every donor on the host
+    shares, so set TLLM_STORE_HOST_DONOR_LOCK_DIR to a directory all of them
+    open (a host mount shared by their containers): each takes a lock there
+    from its room check until its segment is registered.
     """
     _apply_cli_telemetry(telemetry)
 
@@ -439,6 +444,12 @@ def mooncake_donor(
     from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import donate_segment
     from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.config import parse_size
     from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.master import POOL_FILE_SCHEME
+    from tensorrt_llm._torch.pyexecutor.store_host_donor import require_shared_node_lock
+
+    try:
+        require_shared_node_lock("this donor's budget (the host's available memory)")
+    except RuntimeError as exc:
+        raise click.UsageError(str(exc)) from exc
 
     try:
         lending = parse_size(segment_size, strict_units=True)

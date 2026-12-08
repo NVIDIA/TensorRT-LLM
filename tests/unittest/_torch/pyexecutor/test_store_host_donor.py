@@ -21,6 +21,7 @@ client, the thread memory binding and the NUMA meminfo are injected.
 import contextlib
 import inspect
 import json
+import os
 import tempfile
 import threading
 import time
@@ -487,20 +488,57 @@ def test_no_node_lock_refuses_before_allocating(tmp_path, monkeypatch):
     assert FakeStore.instances == []
 
 
-def test_node_lock_owned_by_another_user_is_not_waited_on(tmp_path, monkeypatch):
-    (tmp_path / "locks").mkdir(mode=0o700)
-    lock = tmp_path / "locks" / "node.lock"
+def test_an_unsafe_node_lock_directory_is_refused(tmp_path, monkeypatch):
+    locks = tmp_path / "locks"
+    locks.mkdir()
+    # Writable by others without the sticky bit: the lock file could be swapped.
+    locks.chmod(0o777)
     monkeypatch.setattr(
         shd, "tempfile", _tempfile_with_gettempdir(lambda: str(tmp_path / "missing"))
     )
-    # The lock directory belongs to someone else: refuse instead of blocking.
-    monkeypatch.setattr(shd.os, "getuid", lambda: lock.parent.stat().st_uid + 1)
-    donor = make_donor([shd.DonorShare(0, 2 * GIB, 0)], node_lock=str(lock))
+    donor = make_donor([shd.DonorShare(0, 2 * GIB, 0)], node_lock=str(locks / "node.lock"))
     donor.start_startup()
     with pytest.raises(RuntimeError) as failure:
         donor.wait_startup()
-    assert "owned by uid" in str(failure.value.__cause__ or failure.value)
+    assert "sticky bit" in str(failure.value.__cause__ or failure.value)
     assert FakeStore.instances == []
+
+
+def test_every_account_shares_the_default_node_lock(tmp_path, monkeypatch):
+    monkeypatch.delenv(shd.NODE_LOCK_DIR_ENV, raising=False)
+    lock = tmp_path / "trtllm-store-host-donor" / "node.lock"
+    monkeypatch.setattr(shd, "NODE_LOCK_PATH", str(lock))
+    # Even under a restrictive umask, no other account is sent to a private fallback.
+    umask = os.umask(0o077)
+    try:
+        with shd.node_lock():
+            pass
+    finally:
+        os.umask(umask)
+    # Sticky like /tmp, and a lock file any account can open.
+    assert lock.parent.stat().st_mode & 0o7777 == 0o1777
+    assert lock.stat().st_mode & 0o777 == 0o666
+    assert [p.name for p in lock.parent.iterdir()] == ["node.lock"]
+
+
+def test_a_named_lock_directory_is_used_and_never_falls_back(tmp_path, monkeypatch):
+    fcntl = pytest.importorskip("fcntl")
+    shared = tmp_path / "host-shared"
+    shared.mkdir(mode=0o700)
+    monkeypatch.setenv(shd.NODE_LOCK_DIR_ENV, str(shared))
+    assert shd.node_lock_path() == (str(shared / "node.lock"), True)
+    with shd.node_lock():
+        with open(shared / "node.lock") as other:
+            # Another donor opening the named directory finds it held.
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    # A private fallback would not serialize the other containers' donors.
+    monkeypatch.setattr(shd, "tempfile", _tempfile_with_gettempdir(lambda: str(tmp_path)))
+    monkeypatch.setenv(shd.NODE_LOCK_DIR_ENV, str(tmp_path / "not-mounted"))
+    with pytest.raises(RuntimeError, match="node-local lock"):
+        with shd.node_lock():
+            pass
+    assert not (tmp_path / "not-mounted").exists()
 
 
 def test_node_lock_wait_is_bounded_per_holder(tmp_path, monkeypatch):
@@ -747,6 +785,103 @@ def test_failed_start_releases_the_slot(monkeypatch):
     donor = shd.start_store_host_donor(config(master="h:1"), **kwargs)
     assert donor is not None and shd.active_donor() is donor
     assert shd.close_active_donor()
+
+
+def test_a_retired_donor_is_released_before_the_next_start(monkeypatch):
+    kwargs = dict(
+        rank=0,
+        local_rank=0,
+        local_size=1,
+        numa_nodes=[0],
+        store_factory=FakeStore,
+        bind_thread=lambda node: None,
+        meminfo=plenty,
+    )
+    retired = shd.start_store_host_donor(config(master="h:1"), **kwargs)
+    retired.wait_startup()
+    attempts = []
+    release = retired._close_locked
+
+    def unmount_fails_once():
+        attempts.append(True)
+        return False if len(attempts) == 1 else release()
+
+    monkeypatch.setattr(retired, "_close_locked", unmount_fails_once)
+    # The owner's shutdown fails to release it, then drops its reference
+    # (as an outer LLM shutdown does); the donor still holds the slot.
+    assert not shd.close_active_donor(retired)
+    assert shd.active_donor() is retired
+    # The next start retries that release first, then starts normally.
+    donor = shd.start_store_host_donor(config(master="h:1"), **kwargs)
+    assert len(attempts) == 2 and retired._closed
+    assert shd.active_donor() is donor and donor is not retired
+    assert shd.close_active_donor()
+
+
+def test_a_donor_still_in_use_is_never_closed_by_a_new_start():
+    kwargs = dict(
+        rank=0,
+        local_rank=0,
+        local_size=1,
+        numa_nodes=[0],
+        store_factory=FakeStore,
+        bind_thread=lambda node: None,
+        meminfo=plenty,
+    )
+    live = shd.start_store_host_donor(config(master="h:1"), **kwargs)
+    live.wait_startup()
+    with pytest.raises(RuntimeError, match="already active"):
+        shd.start_store_host_donor(config(master="h:1"), **kwargs)
+    assert not live._closed and shd.active_donor() is live
+    assert shd.close_active_donor()
+
+
+def test_a_host_wide_job_limit_needs_a_shared_node_lock(tmp_path, monkeypatch):
+    monkeypatch.delenv(shd.NODE_LOCK_DIR_ENV, raising=False)
+    auto = SimpleNamespace(
+        host_budget_per_gpu="256GiB",
+        store_per_gpu="192GiB",
+        process_peak_per_gpu="24GiB",
+        head_process_peak_per_gpu="61GiB",
+        margin_per_gpu="2560MiB",
+        granularity="1GiB",
+        head_hosts=None,
+        job_memory_limit="1000GiB",
+    )
+    # The limit bounds memory other containers' donors count too, through
+    # their own /dev/shm locks: refused before anything is planned.
+    with pytest.raises(RuntimeError, match=shd.NODE_LOCK_DIR_ENV):
+        shd.start_store_host_donor(
+            config(master="h:1", late_size_per_node="auto", late_auto=auto),
+            rank=0,
+            local_rank=0,
+            local_size=1,
+            numa_nodes=[0],
+            store_factory=FakeStore,
+        )
+    assert shd._ACTIVE is None and FakeStore.instances == []
+
+    # Named in the environment the start was given, the shared directory is
+    # the one the donor locks, whatever this process's own environment says.
+    built = []
+
+    def build(config, rank, local_rank, local_size, environ, numa_nodes, donor_kwargs):
+        built.append(donor_kwargs)
+        raise RuntimeError("built")
+
+    monkeypatch.setattr(shd, "_build_donor", build)
+    shared = str(tmp_path / "host-shared")
+    with pytest.raises(RuntimeError, match="built"):
+        shd.start_store_host_donor(
+            config(master="h:1", late_size_per_node="auto", late_auto=auto),
+            rank=0,
+            local_rank=0,
+            local_size=1,
+            numa_nodes=[0],
+            environ={shd.NODE_LOCK_DIR_ENV: shared},
+        )
+    assert built == [{"node_lock": os.path.join(shared, "node.lock")}]
+    assert shd._ACTIVE is None
 
 
 # -- late size from a planned host budget (late_size_per_node: auto) ---------------
@@ -1015,6 +1150,47 @@ def test_auto_late_gets_a_fitted_client_once_room_appears(logs, late_mode):
     assert [(r["numa_node"], r["bytes"], r["client"]) for r in late] == [(0, 37 * GIB, "new")]
     (store,) = FakeStore.instances
     assert donor.close() and store.closed
+
+
+@pytest.mark.parametrize("late_mode", ["auto", "same_client"])
+def test_auto_late_opens_no_client_on_a_short_socket(logs, late_mode):
+    # Ample job room, but socket 0 has 1.5 GiB: not enough for the 1 GiB
+    # transfer buffer, the 1 GiB headroom and a granule.
+    free = {0: 1536 * MIB}
+
+    def meminfo(node):
+        return {"MemFree": free.get(node, 4096 * GIB), "FilePages": 0, "SReclaimable": 0}
+
+    donor = auto_donor(head=False, late_mode=late_mode, meminfo=meminfo)
+    donor.start_startup()
+    donor.wait_startup()
+    assert FakeStore.instances == []
+    # Room returns on the socket before the late phase.
+    free[0] = 4096 * GIB
+    donor.register_late()
+    late = [r for r in records(logs, "REGISTERED") if r["phase"] == "late"]
+    assert [(r["numa_node"], r["bytes"], r["client"]) for r in late] == [(0, 37 * GIB, "new")]
+    assert donor.close()
+
+
+def test_auto_late_plan_fits_the_per_gpu_budget_in_whole_slabs(logs):
+    # 45 MiB per GPU of policy room and 20 MiB granules: 40 MiB a socket would
+    # be charged 48 MiB, so each socket plans 20 MiB (32 MiB charged).
+    donor = auto_donor(
+        head=False,
+        host_budget_per_gpu=(192 + 24) * GIB + 45 * MIB,
+        margin_per_gpu=0,
+        granularity=20 * MIB,
+    )
+    donor.start_startup()
+    donor.register_late()
+    (rec,) = records(logs, "LATE_AUTO")
+    assert rec["worker_late"] == 40 * MIB and rec["owned"] == {"0": 20 * MIB}
+    (store,) = FakeStore.instances
+    mounts = [c for c in store.calls if c[0] == "mount"]
+    assert mounts == [("mount", 20 * MIB, "rdma", "cpu:0")]
+    assert shd.slab_rounded(20 * MIB) <= 45 * MIB
+    assert donor.close()
 
 
 def test_auto_late_new_client_fits_its_own_socket(logs):
