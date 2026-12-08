@@ -518,16 +518,17 @@ def fast_greedy_sample_kernel(
 
 
 def nonfinite_row_max(row_max: torch.Tensor) -> torch.Tensor:
-    """Flag the rows whose maximum is NaN or +inf.
+    """Flag the rows whose maximum is NaN, +inf or -inf.
 
-    The maximum propagates NaN, so one reduction covers both. -inf stays
-    legal: bans and filters mask tokens with it.
+    The maximum propagates NaN, so one reduction covers NaN and +inf. A -inf
+    maximum means every token is masked, leaving nothing to sample. -inf on
+    some tokens stays legal: bans and filters mask tokens with it.
     """
-    return ~(row_max < float("inf"))
+    return ~torch.isfinite(row_max)
 
 
 def nonfinite_logit_rows(logits_cuda: torch.Tensor) -> torch.Tensor:
-    """Flag the rows of ``logits_cuda`` holding NaN or +inf, without a host sync."""
+    """Flag the rows of ``logits_cuda`` that ``nonfinite_row_max`` flags, without a host sync."""
     return nonfinite_row_max(logits_cuda.amax(dim=-1))
 
 

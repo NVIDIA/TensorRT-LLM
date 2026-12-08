@@ -63,9 +63,13 @@ def _requests(params: SamplingParams, no_repeat_ngram_size: int | None = None) -
     return requests
 
 
-def _logits(bad_value: float) -> torch.Tensor:
+def _logits(bad_value: float | None) -> torch.Tensor:
+    """Random logits with ``bad_value`` in one token of the bad request; ``None`` masks its row."""
     logits = torch.randn(NUM_REQUESTS, VOCAB_SIZE, device="cuda")
-    logits[BAD_REQUEST, 5] = bad_value
+    if bad_value is None:
+        logits[BAD_REQUEST] = float("-inf")
+    else:
+        logits[BAD_REQUEST, 5] = bad_value
     return logits
 
 
@@ -105,7 +109,9 @@ def _assert_only_bad_request_stopped(
         assert 0 <= request.get_last_tokens(0) < VOCAB_SIZE
 
 
-@pytest.mark.parametrize("bad_value", [float("nan"), float("inf")], ids=["nan", "inf"])
+@pytest.mark.parametrize(
+    "bad_value", [float("nan"), float("inf"), None], ids=["nan", "inf", "all_masked"]
+)
 @pytest.mark.parametrize(
     ("params", "no_repeat_ngram_size", "in_graph"),
     [
@@ -117,7 +123,10 @@ def _assert_only_bad_request_stopped(
     ],
 )
 def test_only_the_request_with_nonfinite_logits_stops(
-    params: SamplingParams, no_repeat_ngram_size: int | None, in_graph: bool, bad_value: float
+    params: SamplingParams,
+    no_repeat_ngram_size: int | None,
+    in_graph: bool,
+    bad_value: float | None,
 ) -> None:
     requests = _requests(params, no_repeat_ngram_size)
     bad_prior_state = requests[BAD_REQUEST].state
@@ -136,6 +145,33 @@ def test_negative_infinity_is_a_legal_mask_value() -> None:
 
     assert state.nonfinite_requests == []
     assert all(request.get_num_tokens(0) == 4 for request in requests)
+
+
+def test_beam_padding_rows_are_not_checked() -> None:
+    # Static width 4, scoring 2 beams on its first iteration.
+    request = LlmRequest(
+        request_id=0,
+        seq_slot=0,
+        max_new_tokens=8,
+        input_tokens=[1, 2, 3],
+        end_id=-1,
+        sampling_config=SamplingConfig(
+            SamplingParams(
+                n=4, best_of=4, use_beam_search=True, beam_width_array=[2, 4]
+            )._get_sampling_config()
+        ),
+        is_streaming=False,
+    )
+    request.py_decoding_iter = request.decoding_iter = 1
+    num_beams = torch.tensor([1, 4], dtype=torch.int32)
+    num_steps = torch.tensor([1, 1], dtype=torch.int32)
+
+    # A context request's single row, then the beam request's live and padding rows.
+    live = TorchSampler._live_beam_rows([request, request], num_beams, num_steps)
+    assert live.tolist() == [True, True, True, False, False]
+
+    request.py_decoding_iter = request.decoding_iter = 2
+    assert TorchSampler._live_beam_rows([request, request], num_beams, num_steps) is None
 
 
 def test_flagged_rows_map_to_their_requests() -> None:

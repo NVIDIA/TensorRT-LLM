@@ -123,9 +123,9 @@ class SampleState(Generic[GenericSampleStateTensorsHost, GenericSampleStateTenso
 
 
 NONFINITE_LOGITS_ERROR = (
-    "The model produced non-finite (NaN or +inf) logits for this request, so it was stopped. "
-    "This usually means the request's inputs, such as client-supplied embeddings, overflowed "
-    "the model's dtype."
+    "The model produced non-finite (NaN or +inf) logits for this request, or every token was "
+    "masked, so it was stopped. This usually means the request's inputs, such as "
+    "client-supplied embeddings, overflowed the model's dtype."
 )
 
 
@@ -1698,6 +1698,37 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             state.nonfinite_requests.append(request)
         return held_states
 
+    @staticmethod
+    def _live_beam_rows(
+        requests: list[LlmRequest], req_num_beams: torch.Tensor, req_num_steps: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Host mask of the logits rows holding a beam this iteration scores.
+
+        Rows are laid out at each request's static beam width; under a variable
+        beam width only the first ``get_beam_width_by_iter`` beams of each step
+        are scored, and the rows above them are padding. ``None`` when every
+        row is live.
+        """
+        static_widths = req_num_beams.tolist()
+        live_widths = [
+            request.get_beam_width_by_iter(for_next_iteration=False) if num_beams > 1 else 1
+            for request, num_beams in zip(requests, static_widths)
+        ]
+        if live_widths == static_widths:
+            return None
+        return torch.tensor(
+            [
+                beam < live_width
+                for live_width, num_beams, num_steps in zip(
+                    live_widths, static_widths, req_num_steps.tolist()
+                )
+                for _ in range(num_steps)
+                for beam in range(num_beams)
+            ],
+            dtype=torch.bool,
+            pin_memory=prefer_pinned(),
+        )
+
     @nvtx_range("_update_requests_single_beam_single_step")
     def _update_requests_single_beam_single_step(self, state: SampleStateTorch) -> None:
         """Update the common greedy, single-token case without draft machinery."""
@@ -1920,10 +1951,6 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         )
         temperature, top_k, top_p, min_p = self._slot_params.gather(slots_cuda)
         top_p = self._top_p_decay.override_top_p(top_p, slots_cuda)
-        # Rows with NaN or +inf logits belong to requests update_requests stops
-        # (_process_requests flags them). Zero them so the kernel still draws an
-        # in-range token instead of misbehaving on them.
-        logits_cuda.masked_fill_(nonfinite_logit_rows(logits_cuda).unsqueeze(-1), 0.0)
         params = (logits_cuda, temperature, top_k, top_p, min_p)
         watermark = self._watermark
         step = watermark.step_inputs(slots_per_row) if watermark is not None else None
@@ -2863,9 +2890,21 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         )
 
         # Checked after the bias, penalties and bans, which rewrite the rows the
-        # groups below sample from.
+        # groups below sample from. Flagged rows belong to requests
+        # update_requests stops; zeroing them lets every group, beam search
+        # included, still draw in-range tokens.
+        nonfinite_cuda = nonfinite_logit_rows(logits_cuda)
+        if self._use_beam_search:
+            live_rows = self._live_beam_rows(
+                sampling_requests,
+                sampling_requests_metadata.req_num_beams,
+                sampling_requests_metadata.req_num_steps,
+            )
+            if live_rows is not None:
+                nonfinite_cuda &= live_rows.to(device=nonfinite_cuda.device, non_blocking=True)
+        logits_cuda.masked_fill_(nonfinite_cuda.unsqueeze(-1), 0.0)
         nonfinite_rows = NonfiniteLogitRows(
-            flags=self._copy_to_host(nonfinite_logit_rows(logits_cuda)),
+            flags=self._copy_to_host(nonfinite_cuda),
             rows_per_request=sampling_requests_metadata.req_num_generated_tokens,
         )
 
