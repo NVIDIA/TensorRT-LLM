@@ -2593,8 +2593,16 @@ def test_tokenized_image_and_video_preserve_prompt_order():
     media = dict(reversed(inputs["multi_modal_data"].items()))
     reordered = process({"prompt_token_ids": tokens, "multi_modal_data": media}, None)[1]
     assert reordered["multimodal_input"] == identity
-    with pytest.raises(ValueError, match="prompt item order"):
-        process({"prompt_token_ids": tokens, "mm_item_order": order[::-1], **inputs}, None)
+    # The markers give the order. An image-first item order, as a chat with a
+    # video turn before an image turn produces, is rejected, and a request
+    # without one is placed by its markers.
+    for request in ({"prompt_token_ids": tokens}, {"prompt": prompt}):
+        with pytest.raises(ValueError, match="prompt item order"):
+            process({**request, "mm_item_order": order[::-1], **inputs}, None)
+    _, plain = process({"prompt": prompt, **inputs}, None)
+    assert plain["multimodal_input"] == identity
+    metadata = plain["multimodal_data"][MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
+    assert metadata.item_refs == (("video", 0), ("image", 0))
     # EVS cannot prune a mixed request, so it is rejected before encoding.
     processor.video_pruning_rate = 0.5
     for request in ({"prompt": prompt, "mm_item_order": order}, {"prompt_token_ids": tokens}):
