@@ -30,6 +30,7 @@
 #include "tensorrt_llm/common/assert.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -536,9 +537,17 @@ public:
         uint64_t promotedPages{0}; //!< to a shallower device level (GPU low -> GPU high)
     };
 
+    [[nodiscard]] bool hasVirtualLevels() const noexcept
+    {
+        return mHasVirtualLevels;
+    }
+
     [[nodiscard]] DeviceLevelMoves deviceLevelMoves() const noexcept
     {
-        return mDeviceLevelMoves;
+        return DeviceLevelMoves{
+            .demotedPages = mDeviceDemotedPages.load(std::memory_order_relaxed),
+            .promotedPages = mDevicePromotedPages.load(std::memory_order_relaxed),
+        };
     }
 
     //! Whether `level` holds pages of this pool group / layer group. False for the groups named in
@@ -1068,9 +1077,11 @@ private:
     //! all (fixed at 0) for a skipped one. The fixed list is empty when the level skips nothing.
     [[nodiscard]] TypedVec<PoolGroupIndex, SlotCount> coldMinSlots(CacheLevel level) const;
     [[nodiscard]] FixedSlotCounts coldFixedSlots(CacheLevel level) const;
-    // Pages moved by each conversion, by the page's own layer group.
-    std::array<TypedVec<LayerGroupId, uint64_t>, kNumLevelConversions> mConversionPages;
-    DeviceLevelMoves mDeviceLevelMoves;
+    // Pages moved by each conversion, by the page's own layer group (atomic for lock-free snapshot reads).
+    std::array<std::unique_ptr<std::atomic<uint64_t>[]>, kNumLevelConversions> mConversionPages;
+    size_t mConversionPageCount{0};
+    std::atomic<uint64_t> mDeviceDemotedPages{0};
+    std::atomic<uint64_t> mDevicePromotedPages{0};
     // Failed remote levels takeNewlyFailedRemoteLevels() has returned.
     std::vector<CacheLevel> mRetiredRemoteLevels;
 

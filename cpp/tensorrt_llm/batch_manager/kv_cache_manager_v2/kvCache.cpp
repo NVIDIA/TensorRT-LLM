@@ -3495,16 +3495,41 @@ void KvCache::dropPartialBlockCachedTokenAttribution()
 
 void KvCache::_setupForReuse(BlockRadixTree::ReuseMatch const& match, bool claimRetention)
 {
-    auto const& matched = match.blocks;
-    int const numTokens = match.numTokens;
-    mNumLookupTokens = match.numLookupTokens;
-
+    BlockRadixTree::ReuseMatch effectiveMatch = match;
     auto& lifeCycles = mManager->lifeCycles();
     auto const& allLc = lifeCycles.getAll();
     LifeCycleId numLc = lifeCycles.size();
+    auto& storageMgr = mManager->storage();
 
-    BlockOrdinal const fullReusedEnd{numTokens / mTokensPerBlock};
-    bool const hasPartialMatch = numTokens % mTokensPerBlock != 0;
+    BlockOrdinal fullReusedEnd{effectiveMatch.numTokens / mTokensPerBlock};
+    bool hasPartialMatch = effectiveMatch.numTokens % mTokensPerBlock != 0;
+    if (hasPartialMatch && storageMgr.hasVirtualLevels())
+    {
+        auto const& tailBlk = *effectiveMatch.blocks.at(fullReusedEnd);
+        for (LifeCycleId lcId{0}; lcId < numLc; ++lcId)
+        {
+            if (lifeCycles.isSsm(lcId)
+                || (!requiresPrefixCoverage(allLc[lcId])
+                    && reusePolicy(allLc[lcId]) != ReusePolicy::SINK_REQUIRED_ONLY))
+            {
+                continue;
+            }
+            auto const* page = tailBlk.storage.at(lcId);
+            if (page != nullptr && page->cacheLevel != kHotLevel
+                && storageMgr.transition(page->cacheLevel, kHotLevel).kind != TransitionKind::kReturn)
+            {
+                effectiveMatch.blocks.resize(fullReusedEnd);
+                effectiveMatch.numTokens = fullReusedEnd.value() * mTokensPerBlock;
+                hasPartialMatch = false;
+                break;
+            }
+        }
+    }
+
+    auto const& matched = effectiveMatch.blocks;
+    int const numTokens = effectiveMatch.numTokens;
+    mNumLookupTokens = effectiveMatch.numLookupTokens;
+
     bool const recordManagerStats = _shouldRecordManagerStats();
     bool const recordRequestStats = _shouldRecordRequestStats();
     bool const shouldRecordStats = recordManagerStats || recordRequestStats;
@@ -3525,8 +3550,6 @@ void KvCache::_setupForReuse(BlockRadixTree::ReuseMatch const& match, bool claim
     }
 
     BeamIndex beamIdx = kDefaultBeamIndex;
-
-    auto& storageMgr = mManager->storage();
     CacheLevel const numCacheLevels = storageMgr.numCacheLevels();
 
     // Source-level attribution for the reused tokens, merged across attention life cycles at block
@@ -3683,7 +3706,7 @@ void KvCache::_setupForReuse(BlockRadixTree::ReuseMatch const& match, bool claim
     }
 
     // Append matched tokens (reconstructed from the matched blocks).
-    mCommittedTokens = _getMatchedTokens(match);
+    mCommittedTokens = _getMatchedTokens(effectiveMatch);
     mNumCommittedBlocks = numTokens / mTokensPerBlock;
     _publishHistoryLength(numTokens);
     mCapacity = numTokens;
@@ -4089,6 +4112,14 @@ std::vector<int> KvCache::getInPlacePageIndices(LayerGroupId lgId, BeamIndex bea
 {
     // Shared: reads each Page's level and slot id, which a concurrent migration reassigns.
     auto const apiLock = mManager->lockShared();
+    if (lgId < LayerGroupId{0} || lgId >= mManager->storage().numLifeCycles())
+    {
+        throw std::out_of_range("getInPlacePageIndices: layer group out of range");
+    }
+    if (beamIdx < BeamIndex{0})
+    {
+        throw std::out_of_range("getInPlacePageIndices: beam index must be non-negative");
+    }
     std::vector<int> result(mBlocks.stdSize(), kBadPageIndex.value());
     auto const inPlaceLevel = mManager->storage().readInPlaceLevel();
     if (!inPlaceLevel.has_value())
@@ -4162,11 +4193,17 @@ std::vector<std::vector<TransferResult>> KvCache::transferBlocks(std::vector<KvC
     {
         throw std::out_of_range("transferBlocks: no cache level " + std::to_string(dstLevel.value()));
     }
+    std::vector<LayerGroupId> uniqueLayerGroups;
+    uniqueLayerGroups.reserve(layerGroups.size());
     for (LayerGroupId const layerGroup : layerGroups)
     {
         if (layerGroup < LayerGroupId{0} || layerGroup >= storage.numLifeCycles())
         {
             throw std::out_of_range("transferBlocks: no layer group " + std::to_string(layerGroup.value()));
+        }
+        if (std::find(uniqueLayerGroups.begin(), uniqueLayerGroups.end(), layerGroup) == uniqueLayerGroups.end())
+        {
+            uniqueLayerGroups.push_back(layerGroup);
         }
     }
     for (KvCache const* cache : caches)
@@ -4176,7 +4213,7 @@ std::vector<std::vector<TransferResult>> KvCache::transferBlocks(std::vector<KvC
             throw LogicError("transferBlocks requires an ACTIVE or SUSPENDED KvCache");
         }
     }
-    return _transferBlocks(caches, blocks, dstLevel, layerGroups, evictDestination);
+    return _transferBlocks(caches, blocks, dstLevel, uniqueLayerGroups, evictDestination);
 }
 
 std::vector<std::vector<TransferResult>> KvCache::_transferBlocks(std::vector<KvCache*> const& caches,
@@ -4200,6 +4237,7 @@ std::vector<std::vector<TransferResult>> KvCache::_transferBlocks(std::vector<Kv
 
     std::vector<std::vector<TransferResult>> results(caches.size());
     std::vector<Entry> entries;
+    std::vector<SharedPtr<Page>> residentAtDst;
 
     // 1. What each named block is: nothing there, already there, not allowed, or a candidate.
     for (size_t request = 0; request < caches.size(); ++request)
@@ -4230,6 +4268,10 @@ std::vector<std::vector<TransferResult>> KvCache::_transferBlocks(std::vector<Kv
                     anyPage = true;
                     if (page->cacheLevel == dstLevel)
                     {
+                        if (page->scheduledForEviction())
+                        {
+                            residentAtDst.push_back(page);
+                        }
                         continue;
                     }
                     bool const locked = std::holds_alternative<SharedPageLock>(blockPage);
@@ -4338,9 +4380,38 @@ std::vector<std::vector<TransferResult>> KvCache::_transferBlocks(std::vector<Kv
             items.push_back(std::move(item));
             itemEntry.push_back(e);
         }
-        // 4. The move: in the order given, what fits. The statistics of the first request see the migrations.
-        auto [migrationRecorder, dropRecorder] = caches.front()->_migrationRecorders();
-        storage.transferPages(dstLevel, items, evictDestination, migrationRecorder, dropRecorder);
+        // 4. The move: in the order given, what fits. Protect caller-selected pages already resident at dstLevel.
+        std::vector<SharedPtr<Page>> excludedResident;
+        excludedResident.reserve(residentAtDst.size());
+        for (auto const& page : residentAtDst)
+        {
+            if (page->scheduledForEviction())
+            {
+                storage.excludeFromEviction(*page);
+                excludedResident.push_back(page);
+            }
+        }
+        auto const rescheduleResident = [&]()
+        {
+            for (auto const& page : excludedResident)
+            {
+                if (page->hasValidSlot() && !page->scheduledForEviction())
+                {
+                    storage.scheduleForEviction(*page);
+                }
+            }
+        };
+        try
+        {
+            auto [migrationRecorder, dropRecorder] = caches.front()->_migrationRecorders();
+            storage.transferPages(dstLevel, items, evictDestination, migrationRecorder, dropRecorder);
+        }
+        catch (...)
+        {
+            rescheduleResident();
+            throw;
+        }
+        rescheduleResident();
     }
     catch (...)
     {

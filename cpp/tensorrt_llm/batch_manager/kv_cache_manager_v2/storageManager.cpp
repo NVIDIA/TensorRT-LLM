@@ -627,10 +627,11 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             {
                 size_t const compressibleBudget = wholeAligned - nonReadBytes;
                 double const lowShare = static_cast<double>(readQuota) / static_cast<double>(whole.quota);
+                size_t const minReadQuota = readQuota > 0 ? std::min(compressibleBudget, gpuGranularity) : 0;
                 size_t targetReadQuota = roundDown(static_cast<size_t>(compressibleBudget * lowShare), gpuGranularity);
-                if (targetReadQuota == 0 && readQuota > 0 && compressibleBudget >= 2 * gpuGranularity)
+                if (targetReadQuota < minReadQuota && compressibleBudget >= minReadQuota + gpuGranularity)
                 {
-                    targetReadQuota = gpuGranularity;
+                    targetReadQuota = minReadQuota;
                 }
                 size_t const newReadQuota = std::min(compressibleBudget, targetReadQuota);
                 size_t const newHotQuota = wholeAligned - newReadQuota;
@@ -999,9 +1000,14 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     }
     if (mHasVirtualLevels)
     {
+        mConversionPageCount = toSizeT(numLifeCycles());
         for (auto& pages : mConversionPages)
         {
-            pages.resize(numLifeCycles(), 0);
+            pages = std::make_unique<std::atomic<uint64_t>[]>(mConversionPageCount);
+            for (size_t i = 0; i < mConversionPageCount; ++i)
+            {
+                pages[i].store(0, std::memory_order_relaxed);
+            }
         }
         mMoveCounters.assign(
             toSizeT(numCacheLevels()) * toSizeT(numCacheLevels()) * toSizeT(numLifeCycles()) * kNumMoveCauses, 0);
@@ -1247,13 +1253,27 @@ uint64_t StorageManager::conversionPages(LevelConversion op, LayerGroupId batchi
         (void) mLifeCycles.getAll().at(batchingLayerGroupId);
         return 0;
     }
-    return pages.at(batchingLayerGroupId);
+    size_t const idx = toSizeT(batchingLayerGroupId);
+    if (idx >= mConversionPageCount)
+    {
+        throw std::out_of_range("conversionPages: layer group out of range");
+    }
+    return pages[idx].load(std::memory_order_relaxed);
 }
 
 uint64_t StorageManager::conversionPages(LevelConversion op) const
 {
     auto const& pages = mConversionPages.at(static_cast<size_t>(op));
-    return std::accumulate(pages.begin(), pages.end(), uint64_t{0});
+    if (!pages)
+    {
+        return 0;
+    }
+    uint64_t total = 0;
+    for (size_t i = 0; i < mConversionPageCount; ++i)
+    {
+        total += pages[i].load(std::memory_order_relaxed);
+    }
+    return total;
 }
 
 SharedPtr<RemoteMemClient> StorageManager::remoteClientFor(CacheTierConfig const& tier)
@@ -2015,7 +2035,8 @@ void StorageManager::recordMigration(CacheLevel dstLevel, CacheLevel srcLevel, L
     // Virtual levels: a move between two GPU levels neither offloads nor onboards. Never counted without them.
     if (mHasVirtualLevels && srcLevel != dstLevel && isDeviceLevel(srcLevel) && isDeviceLevel(dstLevel))
     {
-        (srcLevel < dstLevel ? mDeviceLevelMoves.demotedPages : mDeviceLevelMoves.promotedPages) += numPages;
+        (srcLevel < dstLevel ? mDeviceDemotedPages : mDevicePromotedPages)
+            .fetch_add(static_cast<uint64_t>(numPages), std::memory_order_relaxed);
     }
     if (!mEnableStats || srcLevel == dstLevel)
     {
@@ -2079,7 +2100,8 @@ void StorageManager::copySlotData(LifeCycleId lifeCycle, CacheLevel dstLevel, Ca
     if (mHasVirtualLevels)
     {
         checkMigrationSupported(dstLevel, srcLevel);
-        ++mConversionPages[static_cast<size_t>(conversion(dstLevel, srcLevel))].at(lifeCycle);
+        mConversionPages[static_cast<size_t>(conversion(dstLevel, srcLevel))][toSizeT(lifeCycle)].fetch_add(
+            1, std::memory_order_relaxed);
     }
     LayerGroupId const batchingLayerGroupId = getMigrationBatchingLayerGroupId(dstLevel, srcLevel, lifeCycle);
     PageIndexPair const pageIndex{slotIdToPageIndexValue(dstSlotId), slotIdToPageIndexValue(srcSlotId)};
@@ -2476,7 +2498,11 @@ bool StorageManager::isEvictable(Page const& page, std::optional<CacheLevel> lev
         // ... and only when a request can take it back from where memory pressure would put it. A page a request
         // can still write is never put into a LOW level the matrix defines no way back to level 0 from (cold
         // page without re-quantization): it stays where it is, as a held page does at a level that ends its chain.
-        auto const target = pressureTarget(lvl, page.lifeCycle);
+        auto const mark = page.pressureTarget();
+        auto const target
+            = (mark.has_value() && mTransitions.pressureMay(lvl, *mark) && holdsLayerGroup(*mark, page.lifeCycle))
+            ? mark
+            : pressureTarget(lvl, page.lifeCycle);
         if (target.has_value() && !comesBackFrom(page, *target))
         {
             return false;
@@ -2560,8 +2586,8 @@ bool StorageManager::transferAllowed(Page const& page, CacheLevel dstLevel, bool
     // level the page's life cycle is locked at. A page of a life cycle that is not read at the read-in-place
     // level is locked at level 0, so it may be put there only when a cell of the method leads back from there to
     // level 0 (a request's kReturn entry, or an algorithm's entry); the base default has no such cell.
-    bool const stuckThere = mHasVirtualLevels && mReadInPlaceLevel == dstLevel
-        && !isReadInPlaceLifeCycle(page.lifeCycle) && !mTransitions.algorithmMay(dstLevel, kHotLevel)
+    bool const stuckThere = mHasVirtualLevels && dstLevel != kHotLevel && !canLockAt(dstLevel, page.lifeCycle)
+        && !mTransitions.algorithmMay(dstLevel, kHotLevel)
         && mTransitions.at(dstLevel, kHotLevel).kind != TransitionKind::kReturn;
     return page.isCommitted() && static_cast<CommittedPage const&>(page).numTokensInBlock == mTokensPerBlock
         && mTransitions.algorithmMay(page.cacheLevel, dstLevel) && holdsLayerGroup(dstLevel, page.lifeCycle)
@@ -3675,12 +3701,12 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
             {
                 if (mHasVirtualLevels)
                 {
-                    auto& opPages = mConversionPages[static_cast<size_t>(conversion(dstLevel, srcLevel))];
+                    auto const& opPages = mConversionPages[static_cast<size_t>(conversion(dstLevel, srcLevel))];
                     for (std::size_t i = 0; i < srcPages.size(); ++i)
                     {
                         if (!reusedCopy.at(i))
                         {
-                            ++opPages.at(srcPages.at(i)->lifeCycle);
+                            opPages[toSizeT(srcPages.at(i)->lifeCycle)].fetch_add(1, std::memory_order_relaxed);
                         }
                     }
                 }
