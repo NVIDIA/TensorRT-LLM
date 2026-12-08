@@ -1285,6 +1285,7 @@ class RunExitCodeTest(unittest.TestCase):
         (working_dir / ".test_durations_by_stage").write_text(
             json.dumps({"DGX_B200-PyTorch": {"a.py::test_a": 3.0}})
         )
+        (output_dir / "l0.txt").write_text("a.py::test_a\nb.py::test_b TIMEOUT (60)\n")
         rendered = ("regular.txt", "isolate.txt", 1, 0, False)
         for stage, family_recorded in (
             ("DGX_B200-PyTorch-2", True),
@@ -1413,13 +1414,18 @@ class RunExitCodeTest(unittest.TestCase):
 
 
 class StageDurationsTest(unittest.TestCase):
-    def _working_dir(self, shared, by_stage):
+    MAMBA = "unittest/_torch/modules/mamba"
+    MAMBA_NODE = f"test_unittests.py::test_unittests_v2[{MAMBA}]"
+
+    def _write(self, shared, by_stage, listed):
         working_dir = _tmp_dir(self)
         if shared is not None:
             (working_dir / ".test_durations").write_text(json.dumps(shared))
         if by_stage is not None:
             (working_dir / ".test_durations_by_stage").write_text(json.dumps(by_stage))
-        return working_dir
+        test_list = working_dir / "l0.txt"
+        test_list.write_text("\n".join(listed) + "\n")
+        return working_dir, str(test_list)
 
     def test_every_shard_of_a_stage_maps_to_one_family(self) -> None:
         for stage, family in (
@@ -1432,28 +1438,34 @@ class StageDurationsTest(unittest.TestCase):
                 self.assertEqual(durations.stage_family(stage), family)
 
     def test_family_durations_take_precedence_over_the_shared_file(self) -> None:
-        spec = "unittest/_torch/modules/mamba"
-        node = f"test_unittests.py::test_unittests_v2[{spec}]"
-        working_dir = self._working_dir(
-            {"a.py::test_a": 10.0, spec: 20.0, node: 20.0, "b.py::test_b": 5.0},
+        working_dir, test_list = self._write(
+            {"a.py::test_a": 10.0, self.MAMBA_NODE: 20.0, "b.py::test_b": 5.0, "c.py::test_c": 9.0},
             {
-                "DGX_B200-PyTorch": {"a.py::test_a": 3.0, spec: 7.0},
+                "DGX_B200-PyTorch": {"a.py::test_a": 3.0, self.MAMBA: 7.0},
                 "DGX_H100-PyTorch": {"b.py::test_b": 1.0},
             },
+            [
+                "a.py::test_a TIMEOUT (90)",
+                f"{self.MAMBA} ISOLATION",
+                "b.py::test_b",
+                "d.py::test_d",
+            ],
         )
-        output_dir = _tmp_dir(self)
-        path, recorded = durations.write_stage_durations(
-            str(working_dir), "DGX_B200-PyTorch-2", None, str(output_dir)
+        path, recorded, listed = durations.write_stage_durations(
+            str(working_dir), "DGX_B200-PyTorch-2", None, str(_tmp_dir(self)), test_list
         )
-        self.assertEqual(recorded, 2)
+        self.assertEqual((recorded, listed), (2, 4))
+        # The stage's tests only: the family's durations, else the shared ones; d has neither.
         self.assertEqual(
             json.loads(Path(path).read_text()),
-            {"a.py::test_a": 3.0, spec: 7.0, node: 7.0, "b.py::test_b": 5.0},
+            {"a.py::test_a": 3.0, self.MAMBA: 7.0, self.MAMBA_NODE: 7.0, "b.py::test_b": 5.0},
         )
 
     def test_an_explicit_durations_file_replaces_the_shared_one(self) -> None:
-        working_dir = self._working_dir(
-            {"b.py::test_b": 5.0}, {"GB200-4_GPUs-PyTorch": {"a.py::test_a": 3.0}}
+        working_dir, test_list = self._write(
+            {"c.py::test_c": 5.0},
+            {"GB200-4_GPUs-PyTorch": {"a.py::test_a": 3.0}},
+            ["a.py::test_a", "c.py::test_c"],
         )
         cluster = working_dir / ".test_durations_cluster"
         cluster.write_text(json.dumps({"c.py::test_c": 2.0}))
@@ -1463,8 +1475,12 @@ class StageDurationsTest(unittest.TestCase):
             (working_dir / ".test_durations_absent", {"a.py::test_a": 3.0}),
         ):
             with self.subTest(base=base.name):
-                path, _ = durations.write_stage_durations(
-                    str(working_dir), "GB200-4_GPUs-PyTorch-1", str(base), str(_tmp_dir(self))
+                path, _, _ = durations.write_stage_durations(
+                    str(working_dir),
+                    "GB200-4_GPUs-PyTorch-1",
+                    str(base),
+                    str(_tmp_dir(self)),
+                    test_list,
                 )
                 self.assertEqual(json.loads(Path(path).read_text()), expected)
 
@@ -1472,16 +1488,16 @@ class StageDurationsTest(unittest.TestCase):
         for by_stage in (
             None,
             {"DGX_H100-PyTorch": {"b.py::test_b": 1.0}},
-            {"DGX_B200-PyTorch": {}},
+            {"DGX_B200-PyTorch": {"z.py::test_not_listed": 1.0}},
         ):
             with self.subTest(by_stage=by_stage):
-                working_dir = self._working_dir({"b.py::test_b": 5.0}, by_stage)
-                self.assertEqual(
-                    durations.write_stage_durations(
-                        str(working_dir), "DGX_B200-PyTorch-1", None, str(_tmp_dir(self))
-                    ),
-                    (None, 0),
+                working_dir, test_list = self._write(
+                    {"b.py::test_b": 5.0}, by_stage, ["b.py::test_b"]
                 )
+                path, recorded, _ = durations.write_stage_durations(
+                    str(working_dir), "DGX_B200-PyTorch-1", None, str(_tmp_dir(self)), test_list
+                )
+                self.assertEqual((path, recorded), (None, 0))
 
 
 class CountXmlResultsTest(unittest.TestCase):

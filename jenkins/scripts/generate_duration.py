@@ -17,40 +17,23 @@ import argparse
 import glob
 import json
 import os
-import re
 import sys
 import time
 from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from ci_test_runner.durations import stage_family  # noqa: E402
+from ci_test_runner.durations import normalize_test_spec, stage_family  # noqa: E402
 
 OPENSEARCH_INDEX = "df-swdl-trtllm-infra-ci-prod-test_info-*"
 # Test specs per query of the per-stage-family durations; each query pages through its
 # (stage, test) buckets.
 _SPECS_PER_QUERY = 1000
 
-# Test-list YAML entries may carry trailing turtle directives that are NOT part
-# of the test identity and never appear in an OpenSearch s_turtle_name:
-#   - "TIMEOUT (90)"  (also the rare no-space form "TIMEOUT(60)")
-#   - "ISOLATION"
-# They can be chained, e.g. "... TIMEOUT (90) ISOLATION".  pytest-native flags
-# such as -k / -m DO change what runs and MUST be preserved.  No node-id
-# parameter list contains a space, so anchoring to the end is safe.
-_TURTLE_DIRECTIVE_RE = re.compile(r"(?:\s+(?:TIMEOUT\s*\(\d+\)|ISOLATION))+\s*$")
-
 # Default location of the turtle test-db lists, relative to the repo root.
 # This file lives at <repo>/jenkins/scripts/, so go up three levels.
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_TEST_LIST_DIR = os.path.join(_REPO_ROOT, "tests", "integration", "test_lists", "test-db")
-
-
-def normalize_test_spec(name):
-    """Strip trailing turtle directives (TIMEOUT/ISOLATION), keep -k/-m flags."""
-    if not name:
-        return name
-    return _TURTLE_DIRECTIVE_RE.sub("", name).strip()
 
 
 def to_pytest_split_key(name):

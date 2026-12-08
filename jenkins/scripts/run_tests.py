@@ -110,13 +110,13 @@ def run(args):
 
     durations_path = args.durations_path
     follower_factor = None
-    stage_durations, recorded = write_stage_durations(
-        working_dir, stage_name, args.durations_path, output_dir
+    stage_durations, recorded, listed = write_stage_durations(
+        working_dir, stage_name, args.durations_path, output_dir, args.test_db_list
     )
     if stage_durations:
         print(
-            f"Balancing shards by {recorded} test durations recorded for stage family "
-            f"{stage_family(stage_name)}"
+            f"Balancing shards by the durations stage family {stage_family(stage_name)} "
+            f"recorded for {recorded} of its {listed} tests"
         )
         durations_path = stage_durations
         # These durations come from the family's own runs, in which a test that follows a test of
