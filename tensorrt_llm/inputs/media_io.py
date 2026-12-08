@@ -271,6 +271,9 @@ def _validate_url(url: str) -> None:
     rejection (scheme, hostname, and multicast checks still apply); see
     ``_ALLOW_PRIVATE_URLS_ENV`` above for the security tradeoff.
 
+    Backslashes are always rejected because the validator and HTTP client can
+    interpret the URL authority differently.
+
     Async fetches repeat the address check in the resolver used by their TCP
     connector, so the address admitted here cannot be replaced with an unsafe
     one before connection.
