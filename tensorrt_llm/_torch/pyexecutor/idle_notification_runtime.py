@@ -199,17 +199,25 @@ def can_park_idle_requests(executor: PyExecutor, holds_requests: bool = False) -
     rather than at the boundary. Keep the ordinary executor loop progressing
     until every rank has drained it.
 
-    A context send that only the KV cache transceiver tracks is not busy here.
-    As without notification, the idle fetch then waits no longer than the
-    transfer poll interval (``PyExecutor._idle_kv_transfer_poll_timeout``,
-    which every rank of the group agrees on), the followers park through that
-    wait, and the next pass reaps the sends that completed.
+    A context send that only the KV cache transceiver tracks is not busy here,
+    unless a pace group is up (``disagg.has_pace_group``). As without
+    notification, the idle fetch then waits no longer than the transfer poll
+    interval (``PyExecutor._idle_kv_transfer_poll_timeout``, which every rank of
+    the group agrees on), the followers park through that wait, and the next
+    pass reaps the sends that completed. With a pace group the busy loop paces
+    on transfer progress instead (``pace_idle``), which reaps a send as it
+    completes.
     """
     transceiver = executor.kv_cache_transceiver
     pending = (
         holds_requests
         or executor.is_shutdown
         or executor._has_pending_connector_transfers()
+        or (
+            executor.async_transfer_manager is not None
+            and executor.async_transfer_manager.has_any_inflight_requests()
+            and executor.disagg.has_pace_group
+        )
         or (transceiver is not None and not transceiver.check_gen_transfer_complete())
         or executor.disagg.has_local_retiring_gen_receives
         or executor._has_pending_context_retirement()

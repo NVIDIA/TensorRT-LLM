@@ -1365,6 +1365,43 @@ def _coordinator(
     return c
 
 
+def test_a_tracked_send_keeps_the_vote_busy_while_a_pace_group_is_up() -> None:
+    """With a pace group up, a context send that only the transceiver tracks keeps idle
+    notification's vote busy: the busy loop paces on transfer progress (pace_idle), which reaps the
+    send as it completes, where the idle fetch would wait up to the transfer poll interval. The
+    coordinator reports the group only while set_pace_group has one installed, which the null
+    coordinator never does. Fail-before (on #21362 round 6, whose vote no longer counts such a
+    send as busy): the vote let the group park."""
+    from tensorrt_llm._torch.disaggregation.orchestration import coordinator
+    from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import can_park_idle_requests
+
+    assert _coordinator(leader=True).has_pace_group is True
+    assert object.__new__(coordinator.DisaggTransferCoordinator).has_pace_group is False
+    noop = object.__new__(coordinator.NoopDisaggCoordinator)
+    noop.set_pace_group(SimpleNamespace(leader=True))
+    assert noop.has_pace_group is False
+    gathered = Mock(side_effect=lambda pending: [pending, False])
+    executor = SimpleNamespace(
+        is_shutdown=False,
+        _has_pending_connector_transfers=lambda: False,
+        async_transfer_manager=SimpleNamespace(has_any_inflight_requests=lambda: True),
+        kv_cache_transceiver=SimpleNamespace(check_gen_transfer_complete=lambda: True),
+        disagg=SimpleNamespace(
+            has_pace_group=True,
+            has_local_retiring_gen_receives=False,
+            requires_gen_cancellation_consensus=False,
+        ),
+        _has_pending_context_retirement=lambda: False,
+        canceled_req_ids=[],
+        _pending_response_terminations=[],
+        control_requests=[],
+        request_accumulated=[],
+        dist=SimpleNamespace(allgather=gathered),
+    )
+    assert can_park_idle_requests(executor) is False
+    gathered.assert_called_once_with(True)
+
+
 def test_the_leaders_closed_gate_votes_no_park_and_checks_nothing_else():
     """At high ring rates the vote runs on every pass: a closed gate on the leader decides alone."""
     closed = _coordinator(leader=True, quiet=0)  # its last pace saw a ring
