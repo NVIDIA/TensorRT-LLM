@@ -211,8 +211,9 @@ def _master_flags(
     "--allocation_strategy",
     type=click.Choice(["random", "free_ratio_first", "cxl", "ssd_free_ratio_first", "local_first"]),
     default=None,
-    help="The master's segment allocation strategy. Unset keeps the "
-    "master's default; --master_arg reaches strategies newer masters add.",
+    help="The master's segment allocation strategy; a master without the "
+    "flag refuses to start. Unset keeps the master's default; --master_arg "
+    "reaches strategies newer masters add.",
 )
 @click.option(
     "--master_arg",

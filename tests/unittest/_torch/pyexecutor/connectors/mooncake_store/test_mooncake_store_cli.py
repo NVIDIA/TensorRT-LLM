@@ -355,6 +355,17 @@ def test_an_old_master_gets_no_tenant_watermark(monkeypatch, tmp_path):
     assert master_module.supported_master_args("m", args[:1]) == args[:1]
 
 
+def test_an_old_master_refuses_an_allocation_strategy_before_launch():
+    # v0.3.7.post2 lists no --allocation_strategy and would exit on it.
+    old = "    -eviction_high_watermark_ratio (...) type: double default: 0.95\n"
+    new = old + "    -allocation_strategy (...) type: string\n"
+    args = ["--allocation_strategy=random"]
+    with pytest.raises(ValueError, match="has no --allocation_strategy"):
+        master_module.supported_master_args("m", args, old)
+    assert master_module.supported_master_args("m", args, new) == args
+    assert master_module.supported_master_args("m", args, "") == args
+
+
 @pytest.mark.parametrize(
     "flag",
     ["--port=1", "--rpc_port=1", "-metrics_port=1", "eviction_ratio=0.1", "--flagfile=f", "--v"],

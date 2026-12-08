@@ -556,6 +556,9 @@ def effective_eviction_ratio(eviction_ratio: float, args: Sequence[str]) -> floa
 #: the v0.3.7.post2 that `docker/common/install_mooncake.sh` builds) exit on an
 #: unknown flag.
 OPTIONAL_MASTER_FLAGS = ("tenant_eviction_high_watermark_ratio",)
+#: Flags such masters also lack but that change what the pool does, so one the
+#: binary does not list stops the launch instead of being dropped.
+REQUIRED_MASTER_FLAGS = ("allocation_strategy",)
 
 
 def _master_help(binary: str) -> str:
@@ -574,15 +577,22 @@ def supported_master_args(
 ) -> List[str]:
     """``args`` without the `OPTIONAL_MASTER_FLAGS` that ``binary`` does not list.
 
+    A `REQUIRED_MASTER_FLAGS` entry the binary does not list raises ValueError.
     The binary is asked only when such a flag is present. A help text that
     cannot be read leaves the arguments as they are.
     """
     names = {arg.lstrip("-").split("=", 1)[0] for arg in args}
-    if not names.intersection(OPTIONAL_MASTER_FLAGS):
+    if not names.intersection(OPTIONAL_MASTER_FLAGS + REQUIRED_MASTER_FLAGS):
         return list(args)
     text = _master_help(binary) if help_text is None else help_text
     if not text:
         return list(args)
+    for name in names.intersection(REQUIRED_MASTER_FLAGS):
+        if f"-{name}" not in text:
+            raise ValueError(
+                f"{binary} has no --{name}, so it would exit before the pool "
+                f"starts. Use a newer Mooncake master, or drop --{name}."
+            )
     kept = []
     for arg in args:
         name = arg.lstrip("-").split("=", 1)[0]
