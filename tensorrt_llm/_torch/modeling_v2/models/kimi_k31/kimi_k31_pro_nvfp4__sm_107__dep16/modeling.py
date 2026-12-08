@@ -4207,7 +4207,7 @@ class _VisionW(NamedTuple):
     post_norm: torch.Tensor
     # [frames, 1, hidden] BF16: the temporal rows of a multi-frame grid (an image grid has one).
     time_weight: torch.Tensor
-    # [TABLE_SIDE, TABLE_SIDE, head_dim / 2] complex64: the 2-D rotary angle table.
+    # [TABLE_SIDE, head_dim / 4] complex64: rotary angles shared by both spatial axes.
     rope_table: torch.Tensor
     # The attention op's workspace, grown in place by the op and never shrunk.
     workspace: torch.Tensor
