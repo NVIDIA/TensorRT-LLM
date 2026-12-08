@@ -1514,10 +1514,15 @@ class BaseLLM:
         if disaggregated_params is not None and layout is not None:
             mm_input = multimodal_params.multimodal_input if multimodal_params else None
             hashes = disaggregated_params.multimodal_hashes
+            starts, sizes = (layout.multimodal_run_positions,
+                             layout.multimodal_run_lengths)
+            if starts is None and sizes is None:
+                # Without runs, each item span is one run.
+                starts, sizes = (layout.multimodal_positions,
+                                 layout.multimodal_lengths)
             _validate_multimodal_run_order(
                 layout.multimodal_positions,
-                layout.multimodal_item_run_cu_offsets,
-                layout.multimodal_run_positions, layout.multimodal_run_lengths,
+                layout.multimodal_item_run_cu_offsets, starts, sizes,
                 len(layout.prompt_token_ids))
             typed_layout = None
             if prepared is not None and mm_input is not None and layout.item_types is not None:
