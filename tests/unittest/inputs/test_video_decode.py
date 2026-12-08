@@ -137,6 +137,7 @@ _SEI, _IDR_SLICE, _P_SLICE = b"\x06\x05\x00\x80", b"\x65\x88\x80", b"\x41\x9a\x8
 def _sparse_mp4_index(
     frame_count: int,
     *,
+    hevc: bool = False,
     with_sync_table: bool = True,
     composition: tuple[int, list[tuple[int, int]]] | None = None,
     sync_units: tuple[bytes, ...] = (_SEI, _IDR_SLICE),
@@ -144,7 +145,7 @@ def _sparse_mp4_index(
     leading_handler: bytes = b"soun",
     edit_hides: tuple[int, int] = (0, 0),
 ) -> bytes:
-    """Build an H.264 MP4 with the boxes and sample bytes the seek planner reads.
+    """Build an MP4 with the boxes and sample bytes the seek planner reads.
 
     The video track has a sync sample every 8 frames, made of `sync_units`, and
     chunks of 100 samples. `composition` is a `ctts` version and its (sample
@@ -162,9 +163,10 @@ def _sparse_mp4_index(
         return box(tag, np.array(values, dtype=">u4").tobytes())
 
     delta = 512
+    non_sync = (b"\x02\x01\x80",) if hevc else (_P_SLICE,)
     samples = [
         b"".join(
-            len(unit).to_bytes(4, "big") + unit for unit in ((_P_SLICE,) if i % 8 else sync_units)
+            len(unit).to_bytes(4, "big") + unit for unit in (non_sync if i % 8 else sync_units)
         )
         for i in range(frame_count)
     ]
@@ -174,7 +176,11 @@ def _sparse_mp4_index(
     chunk_bytes = [b"\xff" * 7 + b"".join(chunk) for chunk in chunks]
     mdat = box(b"mdat", b"".join(chunk_bytes))
     chunk_offsets = len(ftyp) + 8 + 7 + np.cumsum([0] + list(map(len, chunk_bytes[:-1])))
-    sample_entry = box(b"avc1", bytes(78) + box(b"avcC", bytes([1, 100, 0, 31, 0xFF, 0xE0, 0])))
+    if hevc:
+        entry, config = b"hvc1", box(b"hvcC", b"\x01" + bytes(20) + b"\x0f\x00")
+    else:
+        entry, config = b"avc1", box(b"avcC", bytes([1, 100, 0, 31, 0xFF, 0xE0, 0]))
+    sample_entry = box(entry, bytes(78) + config)
     stbl = box(b"stsd", np.array([0, 1], dtype=">u4").tobytes() + sample_entry)
     stbl += box(b"stts", np.array([0, 1, frame_count, delta], dtype=">u4").tobytes())
     stbl += box(b"stsz", np.array([0, 0, frame_count, *map(len, samples)], dtype=">u4").tobytes())
@@ -215,6 +221,7 @@ def _sample_sparse_video(
     decoded_memory_reserver: _ReservationLog | None = None,
     captures: list[_SparseVideoCapture] | None = None,
     enable_fast_seek: bool = False,
+    capture_options: str = "",
     **index: Any,
 ) -> tuple[VideoData, list[_SparseVideoCapture]]:
     frame_count = 1024
@@ -225,6 +232,7 @@ def _sample_sparse_video(
         captures.append(capture)
         return capture
 
+    monkeypatch.setenv("OPENCV_FFMPEG_CAPTURE_OPTIONS", capture_options)
     # The fake capture supplies PTS independently of the installed OpenCV build.
     monkeypatch.setattr(cv2, "CAP_PROP_PTS", getattr(cv2, "CAP_PROP_PTS", -1), raising=False)
     monkeypatch.setattr(cv2, "VideoCapture", open_capture)
@@ -256,6 +264,48 @@ def test_sparse_seek_is_opt_in_and_matches_sequential_frames(
         actual.metadata["frames_indices"] == expected.metadata["frames_indices"] == [0, 511, 1023]
     )
     np.testing.assert_array_equal(actual.frames, expected.frames)
+
+
+def test_sparse_seek_with_capture_options_stays_sequential(monkeypatch: pytest.MonkeyPatch) -> None:
+    with patch.object(
+        media_io, "_iso_video_seek_anchors", wraps=media_io._iso_video_seek_anchors
+    ) as planner:
+        video, [capture] = _sample_sparse_video(
+            monkeypatch, enable_fast_seek=True, capture_options="avdiscard;bidir"
+        )
+    assert capture.seeks == []
+    planner.assert_not_called()
+    assert capture.grabbed == list(range(capture.frame_count))
+    assert video.metadata["frames_indices"] == [0, 511, 1023]
+
+
+@pytest.mark.parametrize(
+    ("header", "can_seek"),
+    [
+        pytest.param(b"\x26\x01", True, id="idr-w-radl"),
+        pytest.param(b"\x28\x01", True, id="idr-n-lp"),
+        pytest.param(b"\x20\x01", False, id="bla-w-lp"),
+        pytest.param(b"\x22\x01", False, id="bla-w-radl"),
+        pytest.param(b"\x24\x01", False, id="bla-n-lp"),
+        pytest.param(b"\x2a\x01", False, id="cra"),
+        pytest.param(b"\x26\x09", False, id="idr-layer-1"),
+        pytest.param(b"\x27\x01", False, id="idr-layer-32"),
+    ],
+)
+def test_sparse_hevc_seek_requires_layer_zero_idr(
+    monkeypatch: pytest.MonkeyPatch, header: bytes, can_seek: bool
+) -> None:
+    # A video parameter set precedes the first slice in each sync sample.
+    sync_units = (b"\x40\x01\x80", header + b"\x80")
+    _, [capture] = _sample_sparse_video(
+        monkeypatch, hevc=True, sync_units=sync_units, enable_fast_seek=True
+    )
+    if can_seek:
+        assert capture.seeks == [511, 1023]
+        assert capture.grabbed == [0, 1, 511, 1023]
+    else:
+        assert capture.seeks == []
+        assert capture.grabbed == list(range(capture.frame_count))
 
 
 @pytest.mark.parametrize(
