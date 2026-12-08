@@ -370,7 +370,7 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
                     else 3
                 )
                 slow = 25 in prompt_tokens
-                emit = [10, 11, 12] if not slow else [10, 11, 12, 13, 10, 11, 12, 13]
+                emit = [10, 11, 12, 2] if not slow else [10, 11, 12, 13, 10, 11, 12, 13]
                 if max_tokens > 0:
                     emit = emit[:max_tokens]
                 for idx, tid in enumerate(emit):
@@ -682,7 +682,7 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(
                     param_names = {p.get("name") for p in op.get("parameters", [])}
                     assert "_msg" not in param_names, (route_path, param_names)
 
-                await facade.start(wait_ready=True)
+                await facade.start(wait_ready=True, start_health_watcher=False)
                 transport = httpx.ASGITransport(app=server.app)
                 async with httpx.AsyncClient(
                     transport=transport, base_url="http://testserver", timeout=20.0
@@ -759,7 +759,7 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(
                         json={
                             "model": "external-custom-engine-v1",
                             "input": "hi",
-                            "max_output_tokens": 3,
+                            "max_output_tokens": 8,
                             "temperature": 0.0,
                             "logit_bias": "not-a-mapping",
                         },

@@ -102,7 +102,10 @@ def redact_addresses(text: str, target: str = "") -> str:
             rest = target[len("dns://") :]
             authority, slash, path_target = rest.partition("/")
             if authority:
-                exact_variants.append(authority)
+                if ":" in authority:
+                    exact_variants.append(authority)
+                elif len(authority) >= 4:
+                    bare_host_variants.append(authority)
             if slash and path_target:
                 exact_variants.append(path_target)
         elif target.startswith(("dns:", "ipv4:", "ipv6:")):

@@ -186,6 +186,13 @@ def test_package_lazy_exports_and_error_mappings() -> None:
         )
         == "failed <engine> at <engine>"
     )
+    assert (
+        redact_addresses(
+            "unsupported on dns://port/my-engine.local:50051 (authority port)",
+            "dns://port/my-engine.local:50051",
+        )
+        == "unsupported on <engine> (authority <engine>)"
+    )
 
     err = error_info_to_exception(
         pb.common_pb2.ErrorInfo(
@@ -892,6 +899,41 @@ def test_session_submit_ack_batch_seq_zero_does_not_crash_reader_loop() -> None:
             assert len(rows) == 1
             assert rows[0].all_token_ids == [10, 2]
             assert sess.connected is True
+
+            # R2-SESS-01: same-turn submit() + cancel() short-circuits locally without
+            # sending CancelBatch ahead of an unsent SubmitBatch on the wire.
+            same_turn_stream = sess.submit(
+                pb.request_pb2.Request(
+                    prompt_tokens=[3, 4],
+                    phase=pb.common_pb2.PHASE_AGGREGATED,
+                    stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=4),
+                )
+            )
+            sess.cancel(same_turn_stream.handle)
+            cancelled_rows = await asyncio.wait_for(_collect_stream(same_turn_stream), timeout=10.0)
+            assert len(cancelled_rows) == 1
+            assert cancelled_rows[0].finish == pb.common_pb2.FINISH_REASON_CANCELLED
+            assert cancelled_rows[0].is_request_done is True
+            assert same_turn_stream.cancelled_by_client is True
+            assert sess.connected is True
+
+            # R2-SESS-02: explicit near-UINT64_MAX handle must not prematurely exhaust
+            # subsequent allocate_handle() calls.
+            high_handle = (1 << 64) - 2
+            high_stream = sess.submit(
+                pb.request_pb2.Request(
+                    handle=high_handle,
+                    prompt_tokens=[5, 6],
+                    phase=pb.common_pb2.PHASE_AGGREGATED,
+                    stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=4),
+                )
+            )
+            await asyncio.wait_for(high_stream.wait_accepted(), timeout=10.0)
+            await asyncio.wait_for(_collect_stream(high_stream), timeout=10.0)
+            next_auto_1 = sess.allocate_handle()
+            next_auto_2 = sess.allocate_handle()
+            assert next_auto_1 != high_handle and next_auto_2 != high_handle
+            assert next_auto_2 == next_auto_1 + 1
         finally:
             if sess is not None:
                 await sess.close(cancel_inflight=True)

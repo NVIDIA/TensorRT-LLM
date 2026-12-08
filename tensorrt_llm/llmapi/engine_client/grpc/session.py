@@ -704,8 +704,6 @@ class SessionClient:
 
         if auto_allocated:
             request.handle = h
-        elif h < _UINT64_MAX and h >= self._next_handle:
-            self._next_handle = h + 1
 
         self._record_used_handle(h)
         stream = RequestStream(self, h, int(req_copy.phase), max_queued_rows=self._max_queued_rows)
@@ -807,25 +805,92 @@ class SessionClient:
         self._decoder.clear_handle(h)
         stream._mark_rejected(EngineRequestError(code=code, message=message))
 
+    def _cancel_unsent_submits(
+        self,
+        *,
+        cancel_all_reason: int | None = None,
+        handles_to_cancel: dict[int, int] | None = None,
+    ) -> set[int]:
+        """Short-circuit cancels for requests still queued locally in ``_pending_submits``.
+
+        Prevents ``_writer_loop`` from emitting ``CancelBatch`` on the wire ahead of an unsent
+        ``SubmitBatch`` (the engine ignores cancels for unknown handles per session.proto:154).
+        Returns the subset of handles that were cancelled locally and need not be sent on the wire.
+        """
+        if not self._pending_submits:
+            return set()
+        locally_cancelled: set[int] = set()
+        remaining: collections.deque[tuple[ProtoMessage, RequestStream]] = collections.deque()
+        while self._pending_submits:
+            req, stream = self._pending_submits.popleft()
+            h = int(req.handle)
+            if cancel_all_reason is not None or (
+                handles_to_cancel is not None and h in handles_to_cancel
+            ):
+                locally_cancelled.add(h)
+                stream.cancelled_by_client = True
+                self._inflight.pop(h, None)
+                self._decoder.clear_handle(h)
+                stream._push_row(
+                    DecodedRow(
+                        frame_seq=self._local_consumed_frame_seq,
+                        iter_first=0,
+                        iter_last=0,
+                        handle=h,
+                        seq=0,
+                        tokens=[],
+                        replace_from=0,
+                        all_token_ids=[],
+                        finish=pb.common_pb2.FINISH_REASON_CANCELLED,
+                        row_flags=(
+                            wire_codec.ROW_FLAG_FIRST_ROW
+                            | wire_codec.ROW_FLAG_SEQ_FINAL
+                            | wire_codec.ROW_FLAG_REQUEST_DONE
+                        ),
+                        stop_index=wire_codec.NO_STOP_INDEX,
+                        cum_logprob=None,
+                        decoding_iter=0,
+                        cached_tokens=0,
+                    )
+                )
+            else:
+                remaining.append((req, stream))
+        self._pending_submits = remaining
+        return locally_cancelled
+
     async def _flush_pending_cancels(self) -> bool:
         if self._call is None or (self._pending_cancel_all is None and not self._pending_cancels):
             return False
-        consumed = self._take_consumed_seq_for_piggyback()
         if self._pending_cancel_all is not None:
             all_reason = self._pending_cancel_all
             self._pending_cancel_all = None
             self._pending_cancels.clear()
+            self._cancel_unsent_submits(cancel_all_reason=all_reason)
+            consumed = self._take_consumed_seq_for_piggyback()
             cb = pb.session_pb2.CancelBatch(
                 all=True,
                 all_reason=all_reason,
                 consumed_frame_seq=consumed,
             )
-        else:
-            items = []
-            while self._pending_cancels:
-                h, r = self._pending_cancels.popleft()
-                items.append(pb.session_pb2.CancelItem(handle=h, reason=r))
-            cb = pb.session_pb2.CancelBatch(cancels=items, consumed_frame_seq=consumed)
+            await self._call.write(pb.session_pb2.ClientMessage(cancel_batch=cb))
+            return True
+
+        raw_cancels: list[tuple[int, int]] = []
+        handle_map: dict[int, int] = {}
+        while self._pending_cancels:
+            h, r = self._pending_cancels.popleft()
+            raw_cancels.append((h, r))
+            handle_map[h] = r
+        locally_cancelled = self._cancel_unsent_submits(handles_to_cancel=handle_map)
+        items = [
+            pb.session_pb2.CancelItem(handle=h, reason=r)
+            for h, r in raw_cancels
+            if h not in locally_cancelled
+        ]
+        if not items:
+            return False
+        consumed = self._take_consumed_seq_for_piggyback()
+        cb = pb.session_pb2.CancelBatch(cancels=items, consumed_frame_seq=consumed)
         await self._call.write(pb.session_pb2.ClientMessage(cancel_batch=cb))
         return True
 
@@ -859,10 +924,10 @@ class SessionClient:
                 while self._pending_submits and not self._closing:
                     if await self._flush_pending_cancels():
                         wrote_any = True
-                        if self._closing or not self._connected or self._call is None:
-                            break
-                        if not self._pending_submits:
-                            break
+                    if self._closing or not self._connected or self._call is None:
+                        break
+                    if not self._pending_submits:
+                        break
 
                     batch_reqs: list[ProtoMessage] = []
                     batch_handles: list[int] = []
