@@ -1062,8 +1062,7 @@ class BaseLLM:
             sampling_params.max_tokens = 1
             self._configure_bart_decoder_prefix(sampling_params)
         if is_gen_only:
-            # Preprocessing releases the prepared exports that decode drops,
-            # so check first. The prompt length check skips these requests.
+            # The prompt length check skips these requests.
             self._check_arguments(0, sampling_params, is_gen_only=True)
 
         prompt_embeds = None
@@ -1072,9 +1071,11 @@ class BaseLLM:
                                  inputs.get("prompt_embeds_mask") is not None):
             inputs, prompt_embeds = self._split_prompt_embeds(inputs)
 
+        unsubmitted_exports: List[MultimodalParams] = []
         (prompt_token_ids, prompt, multimodal_params,
          encoder_input_token_ids) = self._preprocess(inputs, sampling_params,
-                                                     disaggregated_params)
+                                                     disaggregated_params,
+                                                     unsubmitted_exports)
 
         if prompt_embeds is not None:
             if multimodal_params is not None:
@@ -1163,6 +1164,8 @@ class BaseLLM:
             kv_hints=kv_hints,
             prompt_embeds=prompt_embeds,
         )
+        for exports in unsubmitted_exports:
+            exports.release_handles()
 
         if sampling_params.return_perf_metrics:
             result.metrics_dict.update(
@@ -1249,12 +1252,17 @@ class BaseLLM:
         inputs: Optional[Union[PromptInputs, PreprocessedInputs]],
         sampling_params: SamplingParams,
         disaggregated_params: Optional[DisaggregatedParams] = None,
+        unsubmitted_exports: Optional[List[MultimodalParams]] = None,
     ) -> Tuple[List[int], Optional[str], Optional[MultimodalParams],
                Optional[List[int]]]:
         """Preprocess raw prompts into token IDs and multimodal params.
 
         This is the CPU-heavy portion of generate_async (tokenization,
         multimodal processing, hash computation).
+
+        Prepared exports that a decode request does not submit are appended to
+        `unsubmitted_exports` for the caller to release once the request is
+        accepted. Without the list they are released here.
 
         Returns:
             `(prompt_token_ids, prompt, multimodal_params, encoder_input_token_ids)`
@@ -1552,9 +1560,12 @@ class BaseLLM:
                     multimodal_params or MultimodalParams(),
                     multimodal_input=copy.deepcopy(supplied))
         if dropped_exports is not None:
-            # Reclaim them once the handoff is accepted. A rejected request
+            # Reclaim them once the request is accepted. A rejected request
             # leaves the caller's prepared inputs whole, as other checks do.
-            dropped_exports.release_handles()
+            if unsubmitted_exports is None:
+                dropped_exports.release_handles()
+            else:
+                unsubmitted_exports.append(dropped_exports)
 
         if export_handles:
             assert multimodal_params is not None

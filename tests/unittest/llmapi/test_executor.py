@@ -500,6 +500,12 @@ def test_decode_keeps_its_identity_without_context_hashes():
                                sampling,
                                disaggregated_params=params)
         llm._check_arguments.side_effect = None
+        llm._executor.generate_async.side_effect = ValueError("priority")
+        with pytest.raises(ValueError, match="priority"):
+            llm.generate_async(PreprocessedInputs(ids, media),
+                               sampling,
+                               disaggregated_params=params)
+        llm._executor.generate_async.side_effect = None
         release.assert_not_called()
         llm.generate_async(PreprocessedInputs(ids, media),
                            sampling,
