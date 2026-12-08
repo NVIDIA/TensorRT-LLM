@@ -1233,7 +1233,18 @@ class BaseLLM:
                             mrope_position_deltas_handle=mrope_position_deltas,
                         )
 
-            if (not self.args.mm_encoder_only
+            if (is_gen_only and disaggregated_params is not None and
+                    disaggregated_params.multimodal_embedding_handles is None
+                    and
+                (disaggregated_params.multimodal_hashes is not None
+                 or disaggregated_params.multimodal_input_layout is not None)):
+                # Preprocessing checked the context handoff and bound what decode
+                # needs into multimodal_params, so the worker gets neither field.
+                disaggregated_params = replace(disaggregated_params,
+                                               multimodal_hashes=None,
+                                               multimodal_input_layout=None)
+            elif (
+                    not self.args.mm_encoder_only
                     and disaggregated_params is not None
                     and disaggregated_params.multimodal_input_layout is not None
                     and multimodal_params is not None and
