@@ -142,13 +142,16 @@ def _sparse_mp4_index(
     sync_units: tuple[bytes, ...] = (_SEI, _IDR_SLICE),
     keyframe_box: bytes | None = None,
     leading_handler: bytes = b"soun",
+    edit_hides: tuple[int, int] = (0, 0),
 ) -> bytes:
     """Build an H.264 MP4 with the boxes and sample bytes the seek planner reads.
 
     The video track has a sync sample every 8 frames, made of `sync_units`, and
     chunks of 100 samples. `composition` is a `ctts` version and its (sample
     count, offset in frames) runs. `keyframe_box` adds an `stps` or `sbgp`.
-    A track with handler `leading_handler` comes before the video track.
+    A track with handler `leading_handler` comes before the video track. Like
+    FFmpeg's output, the video track has one edit from the first presented
+    frame; it hides `edit_hides` frames at the start and at the end.
     """
 
     def box(tag: bytes, payload: bytes) -> bytes:
@@ -177,11 +180,14 @@ def _sparse_mp4_index(
     stbl += box(b"stsz", np.array([0, 0, frame_count, *map(len, samples)], dtype=">u4").tobytes())
     stbl += table(b"stsc", [(1, 100, 1), (len(chunks), len(chunks[-1]), 1)])
     stbl += table(b"stco", [(offset,) for offset in chunk_offsets.tolist()])
+    first_frame = 0
     if composition is not None:
         version, runs = composition
         entries = (np.array(runs) * [1, delta]).astype(">i4")
         header = bytes([version, 0, 0, 0]) + len(runs).to_bytes(4, "big")
         stbl += box(b"ctts", header + entries.tobytes())
+        counts, offsets = zip(*runs)
+        first_frame = int((np.arange(frame_count) + np.repeat(offsets, counts)).min())
     if with_sync_table:
         stbl += table(b"stss", [(sample,) for sample in range(1, frame_count + 1, 8)])
     if keyframe_box == b"stps":
@@ -189,10 +195,17 @@ def _sparse_mp4_index(
     elif keyframe_box == b"sbgp":
         groups = np.array([1, frame_count, 1], dtype=">u4").tobytes()
         stbl += box(b"sbgp", bytes(4) + b"rap " + groups)
+    # 30 fps: 512 ticks per frame at 15,360 per second; the movie counts in ms.
+    hidden_before, hidden_after = edit_hides
+    shown = (frame_count - hidden_before - hidden_after) * delta * 1000 // 15360
+    edit = table(b"elst", [(shown, (first_frame + hidden_before) * delta, 1 << 16)])
     leading = box(b"trak", box(b"mdia", box(b"hdlr", bytes(8) + leading_handler)))
     handler = box(b"hdlr", bytes(8) + b"vide")
-    media = box(b"mdia", handler + box(b"minf", box(b"stbl", stbl)))
-    return ftyp + mdat + box(b"moov", leading + box(b"trak", media))
+    media_header = box(b"mdhd", bytes(12) + (15360).to_bytes(4, "big") + bytes(8))
+    media = box(b"mdia", media_header + handler + box(b"minf", box(b"stbl", stbl)))
+    movie_header = box(b"mvhd", bytes(12) + (1000).to_bytes(4, "big") + bytes(84))
+    track = box(b"trak", box(b"edts", edit) + media)
+    return ftyp + mdat + box(b"moov", movie_header + leading + track)
 
 
 def _sample_sparse_video(
@@ -268,6 +281,10 @@ def test_seek_anchors_use_presentation_order(
         {"keyframe_box": b"sbgp"},
         # FFmpeg can open a track that is not audio as the first video stream.
         {"leading_handler": b"vidx"},
+        # A packet-copy cut keeps the samples before its start behind an edit.
+        {"edit_hides": (65, 0)},
+        # An edit that ends before the last frame.
+        {"edit_hides": (0, 1)},
     ],
 )
 def test_sparse_video_without_safe_seek_stays_sequential(
