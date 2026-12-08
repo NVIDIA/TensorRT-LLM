@@ -373,6 +373,22 @@ class BaseMultimodalInputProcessor(ABC):
         """
         return None
 
+    def get_mm_framing_token_ids(
+        self
+    ) -> dict[str, tuple[Sequence[Sequence[int]], Sequence[Sequence[int]]]]:
+        """Return the token IDs that open and close one item of each modality.
+
+        The item search reads them only where two items of a request with
+        more than one modality touch and nothing else gives their boundary. It
+        cuts there when the tokens between the two items are exactly one
+        closing of the left item and one opening of the right one. The default
+        declares none.
+
+        Returns:
+            ``{modality: (openings, closings)}``, each a sequence of ID sequences.
+        """
+        return {}
+
     def find_mm_item_positions(
         self,
         prompt_token_ids: torch.Tensor | Sequence[int],
@@ -500,7 +516,7 @@ class BaseMultimodalInputProcessor(ABC):
                     return None
                 ends = list(accumulate(counts))
                 checked_closing = False
-                for count in ends[:-1]:
+                for neighbor, count in enumerate(ends[:-1], 1):
                     left, right = int(indices[count - 1]), int(indices[count])
                     cut = right
                     if right > left + 1:
@@ -550,8 +566,25 @@ class BaseMultimodalInputProcessor(ABC):
                                         return None
                                     checked_closing = True
                             cut = left + 1 + closing.size
-                        else:
+                        elif gaps.size:
                             return None
+                        else:
+                            # Only the processor knows which framing token ends
+                            # the left item and which starts the right one.
+                            framing = self.get_mm_framing_token_ids()
+                            first, second = refs[neighbor - 1:neighbor + 1]
+                            closings = framing.get(first[0], ((), ()))[1]
+                            openings = framing.get(second[0], ((), ()))[0]
+                            between = values[group_pos[left + 1:right]].tolist()
+                            widths = {
+                                len(closing)
+                                for closing in closings
+                                for opening in openings
+                                if between == [*closing, *opening]
+                            }
+                            if len(widths) != 1:
+                                return None
+                            cut = left + 1 + widths.pop()
                     cuts.append(cut)
             chunks = np.split(group_pos, cuts)
             for ref, chunk in zip(refs, chunks):
