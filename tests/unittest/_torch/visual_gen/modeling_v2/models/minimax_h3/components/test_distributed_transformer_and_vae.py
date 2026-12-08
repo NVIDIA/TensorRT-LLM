@@ -65,12 +65,18 @@ def _make_model_config(
     parallel = (
         ParallelConfig(ulysses_size=2, async_ulysses=True) if async_ulysses else ParallelConfig()
     )
-    # DECO is CUTEDSL under a DeCo-Attention recipe.
+    # DECO is CUTEDSL under a DeCo-Attention recipe. The recipe uses non-default channels and sampling.
     head_dim = 128 if backend in ("FA4", "TRTLLM", "FLASHINFER", "DECO") else 16
     attention = (
         AttentionConfig(
             backend="CUTEDSL",
-            quant_attention_config=DeCoQuantAttentionConfig(qk_dtype="nvfp4", v_dtype="fp8"),
+            quant_attention_config=DeCoQuantAttentionConfig(
+                qk_dtype="nvfp4",
+                v_dtype="fp8",
+                q_channels=16,
+                k_sample_rate=1 / 32,
+                min_sample_rows=512,
+            ),
         )
         if backend == "DECO"
         else AttentionConfig(backend=backend)
@@ -232,6 +238,7 @@ def _logic_h3_ulysses_and_parallel_vae(
 
             def recording(q, *args, **kwargs):
                 assert q.shape == (1, 8194, local_heads, 128) and kwargs["rows"] is None
+                assert args[4] == (16, deco_attention.default_rank())
                 grams = kwargs["grams"]
                 assert grams.shape == (2, 1, local_heads, 128, 128) and grams.dtype == torch.float32
                 calls.append((kwargs["valid_seq_lens"], torch.isfinite(grams).all()))

@@ -107,6 +107,7 @@ def _launch(
     min_sample_rows: int,
 ) -> torch.Tensor:
     kernels = _kernels()
+    kernels.capture_graph(q.device)
     # The kernels read contiguous tensors and slices of a fused projection in place.
     q, k, v = (
         x
