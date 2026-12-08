@@ -4,11 +4,11 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
 import tensorrt_llm
 import tensorrt_llm.bindings
-from tensorrt_llm._torch.distributed.communicator import ReduceOp
 from tensorrt_llm._torch.pyexecutor._util import _get_num_reserved_index_slots
 from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv_cache_v2_module
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
@@ -548,18 +548,27 @@ def test_index_mapper_reservation_tracks_confidence_scheduling(
 
 
 class _Ranks:
-    """``Distributed`` stand-in for this rank and peers that can hold ``peer_draft_len`` drafts."""
+    """``Distributed`` stand-in: this rank and TP or CP peers that hold ``peer_draft_len`` drafts."""
 
-    def __init__(self, world_size: int = 1, peer_draft_len: int = 0):
-        self.world_size = world_size
+    def __init__(
+        self, tp_size: int = 1, cp_size: int = 1, pp_size: int = 1, peer_draft_len: int = 0
+    ):
+        self.tp_size = tp_size
+        self.cp_size = cp_size
+        self.pp_size = pp_size
         self.peer_draft_len = peer_draft_len
         self.sent = []
 
+    def tp_cp_allgather_int64(self, values):
+        assert self.tp_size * self.cp_size > 1, "a stage of one rank has no peers to agree with"
+        self.sent.append(list(values))
+        peers = [[self.peer_draft_len]] * (self.tp_size * self.cp_size - 1)
+        return np.asarray([list(values)] + peers, dtype=np.int64)
+
     def allreduce(self, obj, op):
-        assert self.world_size > 1, "a single rank has no peers to agree with"
-        assert op == ReduceOp.MIN
-        self.sent.append(obj)
-        return min(obj, self.peer_draft_len)
+        raise AssertionError(
+            "a world collective can pair pipeline stages on different microbatches"
+        )
 
 
 def _draft_len_executor(
@@ -578,6 +587,7 @@ def _draft_len_executor(
     executor.kv_cache_manager = target
     executor.draft_kv_cache_manager = draft
     executor.runtime_draft_len = runtime_draft_len
+    executor.speculation_permanently_disabled = False
     executor.dist = dist if dist is not None else _Ranks()
     executor.model_engine = SimpleNamespace(
         spec_config=spec_config,
@@ -852,12 +862,12 @@ def test_every_rank_drafts_the_shortest_length_any_rank_holds(
         return draft_len
 
     monkeypatch.setattr(py_executor_module, "update_draft_len", update_draft_len)
-    ranks = _Ranks(world_size=2, peer_draft_len=peer_draft_len)
+    ranks = _Ranks(tp_size=2, peer_draft_len=peer_draft_len)
     executor = _draft_len_executor(runtime_draft_len=3, target=manager, dist=ranks)
     executor._grow_kv_for_longer_drafts(batch)
 
     # This rank offers the length it holds slots for, and both ranks draft one token.
-    assert ranks.sent == [offered]
+    assert ranks.sent == [[offered]]
     assert executor.runtime_draft_len == 1
     assert first.py_draft_tokens == second.py_draft_tokens == [0]
 
@@ -867,3 +877,123 @@ def test_every_rank_drafts_the_shortest_length_any_rank_holds(
     manager.update_resources(batch)
     assert cache.capacity == first.max_beam_num_tokens - 1
     assert other_cache.capacity == second.max_beam_num_tokens - 1
+
+
+def _truncate_drafts(model_engine, scheduled_batch, *, draft_len):
+    for generation_request in scheduled_batch.generation_requests:
+        del generation_request.py_draft_tokens[draft_len:]
+    return draft_len
+
+
+def test_pipeline_stages_fall_back_without_a_collective(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stages grow alike, and a collective across them could pair different microbatches."""
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
+
+    manager, cache = _generation_manager(draft_len=1)
+
+    def resize_up_to_102(new_capacity, history_length=None):
+        if new_capacity is not None:
+            if new_capacity > 102:
+                return False
+            cache.capacity = new_capacity
+        return True
+
+    cache.resize.side_effect = resize_up_to_102
+    request = _generation_request(40, committed=101)
+    manager.kv_cache_map[request.py_request_id] = cache
+    assert manager.try_allocate_generation(request)
+    request.py_draft_tokens = [0, 0, 0]
+    monkeypatch.setattr(py_executor_module, "update_draft_len", _truncate_drafts)
+    executor = _draft_len_executor(runtime_draft_len=3, target=manager, dist=_Ranks(pp_size=2))
+    executor._grow_kv_for_longer_drafts(SimpleNamespace(generation_requests=[request]))
+
+    assert executor.runtime_draft_len == 1
+    assert request.py_draft_tokens == [0]
+
+
+def test_a_rank_without_speculation_does_not_narrow_its_peers() -> None:
+    config = DraftTargetDecodingConfig(max_draft_len=3, speculative_model="dummy")
+    ranks = _Ranks(tp_size=2, peer_draft_len=2)
+    executor = _draft_len_executor(
+        runtime_draft_len=0, target=MagicMock(), spec_config=config, dist=ranks
+    )
+    executor.speculation_permanently_disabled = True
+    executor._extend_kv_to_drafts = MagicMock(side_effect=AssertionError("no drafts to scan"))
+    executor._grow_kv_for_longer_drafts(SimpleNamespace(generation_requests=[]))
+
+    # It still joins the gather its peers wait in, and offers the longest length.
+    assert ranks.sent == [[3]]
+    assert executor.runtime_draft_len == 0
+
+
+def test_a_full_draft_pool_drafts_what_the_draft_manager_holds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
+
+    manager, cache = _generation_manager(draft_len=1)
+    draft_manager, draft_cache = _generation_manager(draft_len=1)
+    draft_manager.is_draft = True
+
+    def resize_up_to_102(new_capacity, history_length=None):
+        if new_capacity is not None:
+            if new_capacity > 102:
+                return False
+            draft_cache.capacity = new_capacity
+        return True
+
+    draft_cache.resize.side_effect = resize_up_to_102
+    request = _generation_request(41, committed=101)
+    manager.kv_cache_map[request.py_request_id] = cache
+    draft_manager.kv_cache_map[request.py_request_id] = draft_cache
+    batch = SimpleNamespace(generation_requests=[request])
+    assert manager.try_allocate_generation(request)
+    assert draft_manager.try_allocate_generation(request)
+    request.py_draft_tokens = [0, 0, 0]
+    monkeypatch.setattr(py_executor_module, "update_draft_len", _truncate_drafts)
+    executor = _draft_len_executor(runtime_draft_len=3, target=manager, draft=draft_manager)
+    executor._grow_kv_for_longer_drafts(batch)
+
+    # The target grew to three drafts, but the draft pool holds one.
+    assert executor.runtime_draft_len == 1
+    assert request.py_draft_tokens == [0]
+    assert (cache.capacity, draft_cache.capacity) == (104, 102)
+    _finish_step(request, draft_len=1, accepted=1)
+    manager.update_resources(batch)
+    draft_manager.update_resources(batch)
+    assert cache.capacity == draft_cache.capacity == request.max_beam_num_tokens - 1
+
+
+def test_the_fresh_page_fill_sees_pages_released_at_update() -> None:
+    manager, cache = _generation_manager(draft_len=2)
+    request = _generation_request(42, committed=101)
+    manager.kv_cache_map[request.py_request_id] = cache
+    assert manager.try_allocate_generation(request)
+    manager._fresh_page_fill = "zero"
+    manager._fill_fresh_kv_pages = MagicMock()
+
+    # One of two drafts is rejected, so the update shrinks the cache.
+    _finish_step(request, draft_len=2, accepted=1)
+    manager.update_resources(SimpleNamespace(generation_requests=[request]))
+    manager._fill_fresh_kv_pages.assert_called_once_with(42)
+
+
+@pytest.mark.parametrize("supported", [True, False], ids=["dynamic", "static_only"])
+def test_growth_runs_only_for_modes_with_a_dynamic_draft_length(
+    monkeypatch: pytest.MonkeyPatch, supported: bool
+) -> None:
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
+
+    spec_config = SimpleNamespace(
+        draft_len_schedule={1: 3},
+        enable_confidence_scheduling=False,
+        spec_dec_mode=SimpleNamespace(support_dynamic_draft_len=lambda: supported),
+    )
+    executor = _draft_len_executor(runtime_draft_len=0, target=MagicMock())
+    executor.model_engine = SimpleNamespace(spec_config=spec_config, max_draft_len=3)
+    monkeypatch.setattr(py_executor_module, "update_draft_len", lambda *args, **kwargs: 3)
+    executor._grow_kv_for_longer_drafts = MagicMock()
+    executor._handle_dynamic_draft_len(SimpleNamespace(generation_requests=[]))
+
+    assert executor.runtime_draft_len == 3
+    assert executor._grow_kv_for_longer_drafts.called is supported
