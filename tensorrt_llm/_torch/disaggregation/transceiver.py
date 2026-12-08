@@ -1623,7 +1623,10 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             ):
                 try:
                     # Legacy cancellation can replace status while retaining the error.
-                    if session.status == SessionStatus.ERROR or session.exception is not None:
+                    if (
+                        getattr(session, "status", None) == SessionStatus.ERROR
+                        or session.exception is not None
+                    ):
                         observed_outcome = "failed"
                 except (
                     AttributeError,
@@ -1648,8 +1651,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         if rid not in self._profile_send_observers:
             return
         try:
-            # Legacy cancellation replaces ERROR even when only a task failed.
-            if session.status == SessionStatus.ERROR:
+            # Native cancellation can replace ERROR; other backends may only expose an exception.
+            status = getattr(session, "status", None)
+            if status == SessionStatus.ERROR or (status is None and session.exception is not None):
                 self._profile_send_failures.add(rid)
         except (AttributeError, LookupError, TypeError, ValueError, RuntimeError, OSError) as error:
             _profiler.warn_profiler_failure(

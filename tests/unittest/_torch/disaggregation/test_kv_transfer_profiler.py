@@ -564,6 +564,34 @@ def test_v2_legacy_send_cancellation_preserves_retirement_outcome(
     sender.send_cancel_to_receivers.assert_called_once_with(17)
 
 
+@pytest.mark.parametrize("error_at", ["never", "before_cancel", "retirement"])
+def test_v2_send_cancellation_without_session_status(
+    monkeypatch: pytest.MonkeyPatch, error_at: str
+) -> None:
+    """Use the backend's recorded exception when it has no native status property."""
+    owner = _v2_owner()
+    req = _request()
+    session = Mock(spec_set=["cancel", "close", "exception", "has_transferring_tasks"])
+    error = RuntimeError("send failed")
+    session.exception = error if error_at == "before_cancel" else None
+    session.cancel.side_effect = lambda: setattr(
+        session, "exception", error if error_at == "retirement" else None
+    )
+    session.has_transferring_tasks.return_value = False
+    owner._send_sessions = {17: session}
+    owner._send_reqs = {17: req}
+    owner._recv_sessions = {}
+    owner._wait_reqs = {}
+    warning = Mock()
+    monkeypatch.setattr(_profiler, "warn_profiler_failure", warning)
+    owner.start_send_terminal_outcome_observation(req)
+
+    assert owner.cancel_request(req)
+    expected = "cancelled" if error_at == "never" else "failed"
+    assert owner.get_send_terminal_outcome(req) == expected
+    warning.assert_not_called()
+
+
 @pytest.mark.parametrize("failed", [False, True], ids=["cancelled", "task-failed"])
 @pytest.mark.parametrize("retirement_path", ["cancel", "poll"])
 def test_v2_legacy_task_failure_survives_deferred_cancellation(
