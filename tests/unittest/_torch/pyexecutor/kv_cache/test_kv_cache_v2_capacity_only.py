@@ -546,18 +546,14 @@ def test_index_mapper_reservation_tracks_confidence_scheduling(
 
 def _draft_len_executor(
     *,
-    recent: list[int],
     runtime_draft_len: int,
     target: object,
     draft: object = None,
 ):
     """A PyExecutor holding only what draft length growth reads."""
-    from collections import deque
-
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
     executor = PyExecutor.__new__(PyExecutor)
-    executor._recent_runtime_draft_lens = deque(recent, maxlen=2)
     executor._is_kv_manager_v2 = True
     executor.kv_cache_manager = target
     executor.draft_kv_cache_manager = draft
@@ -582,9 +578,7 @@ def test_a_draft_length_raised_after_scheduling_gets_its_slots() -> None:
     assert cache.capacity == draft_cache.capacity == 102
     # The step then runs with three drafts.
     request.py_draft_tokens = [0, 0, 0]
-    executor = _draft_len_executor(
-        recent=[1, 1], runtime_draft_len=3, target=manager, draft=draft_manager
-    )
+    executor = _draft_len_executor(runtime_draft_len=3, target=manager, draft=draft_manager)
     executor._grow_kv_for_longer_drafts(batch)
     assert executor.runtime_draft_len == 3
     assert cache.capacity == draft_cache.capacity == 104
@@ -630,14 +624,13 @@ def test_a_full_pool_keeps_the_draft_length_the_step_was_sized_for(
         return draft_len
 
     monkeypatch.setattr(py_executor_module, "update_draft_len", update_draft_len)
-    executor = _draft_len_executor(recent=[1, 1], runtime_draft_len=3, target=manager)
+    executor = _draft_len_executor(runtime_draft_len=3, target=manager)
     executor._grow_kv_for_longer_drafts(batch)
 
     # The pool has no room for the second request's two extra slots, so the
     # step drafts the single token it was sized for instead of failing.
     assert executor.runtime_draft_len == 1
     assert request.py_draft_tokens == starved.py_draft_tokens == [0]
-    assert list(executor._recent_runtime_draft_lens) == [1, 1]
     assert full_cache.capacity == 102
     assert manager._inflight_draft_lens == {10: [3], 11: [1]}
 
@@ -662,17 +655,77 @@ def test_extend_capacity_for_tokens_raises_when_the_pool_is_full() -> None:
     assert manager._inflight_draft_lens == {12: [1]}
 
 
-def test_kv_grows_only_when_the_draft_length_rises_after_scheduling() -> None:
-    requests = [SimpleNamespace(py_request_id=i) for i in range(3)]
-    batch = SimpleNamespace(generation_requests=requests)
-    target, draft = MagicMock(), MagicMock()
-    executor = _draft_len_executor(recent=[], runtime_draft_len=0, target=target, draft=draft)
-    # The scheduler sized each step from the shorter of the two steps before it.
-    for draft_len, grows in ((3, False), (1, False), (3, True), (3, True), (3, False), (2, False)):
-        target.reset_mock()
-        draft.reset_mock()
-        executor.runtime_draft_len = draft_len
-        executor._grow_kv_for_longer_drafts(batch)
-        expected = len(requests) if grows else 0
-        assert target.try_extend_capacity_for_tokens.call_count == expected
-        assert draft.try_extend_capacity_for_tokens.call_count == expected
+def _uneven_generation_batch(
+    full_pool: bool = False,
+) -> tuple[KVCacheManagerV2, SimpleNamespace, SimpleNamespace, MagicMock, MagicMock]:
+    """A request at the step's width and one suspended while the width grew from one to three."""
+    manager, steady_cache = _generation_manager(draft_len=3)
+    _, resumed_cache = _generation_manager(draft_len=3)
+    manager._effective_draft_len = lambda request: len(request.py_draft_tokens)
+    if full_pool:
+
+        def resize_up_to_102(new_capacity, history_length=None):
+            if new_capacity is not None:
+                if new_capacity > 102:
+                    return False
+                resumed_cache.capacity = new_capacity
+            return True
+
+        resumed_cache.resize.side_effect = resize_up_to_102
+    steady = _generation_request(20, committed=101)
+    resumed = _generation_request(21, committed=101)
+    steady.py_draft_tokens = [0, 0, 0]
+    # Its drafts are from the last step it ran, at width one.
+    resumed.py_draft_tokens = [0]
+    manager.kv_cache_map[steady.py_request_id] = steady_cache
+    manager.kv_cache_map[resumed.py_request_id] = resumed_cache
+    assert manager.try_allocate_generation(steady)
+    assert manager.try_allocate_generation(resumed)
+    assert (steady_cache.capacity, resumed_cache.capacity) == (104, 102)
+    # The step pads its drafts to the width the other requests already run at.
+    resumed.py_draft_tokens = [0, 0, 0]
+    return manager, steady, resumed, steady_cache, resumed_cache
+
+
+def test_a_request_with_fewer_drafts_than_the_step_gets_its_slots() -> None:
+    manager, steady, resumed, steady_cache, resumed_cache = _uneven_generation_batch()
+    batch = SimpleNamespace(generation_requests=[steady, resumed])
+    executor = _draft_len_executor(runtime_draft_len=3, target=manager)
+    executor._grow_kv_for_longer_drafts(batch)
+
+    # The step's length did not change, but the resumed request was sized for one draft.
+    assert executor.runtime_draft_len == 3
+    assert (steady_cache.capacity, resumed_cache.capacity) == (104, 104)
+    for request in (steady, resumed):
+        _finish_step(request, draft_len=3, accepted=3)
+    manager.update_resources(batch)
+    assert steady_cache.capacity == steady.max_beam_num_tokens - 1
+    assert resumed_cache.capacity == resumed.max_beam_num_tokens - 1
+
+
+def test_a_full_pool_drafts_a_length_every_request_was_sized_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
+
+    manager, steady, resumed, steady_cache, resumed_cache = _uneven_generation_batch(full_pool=True)
+    batch = SimpleNamespace(generation_requests=[steady, resumed])
+
+    def update_draft_len(model_engine, scheduled_batch, *, draft_len):
+        for generation_request in scheduled_batch.generation_requests:
+            del generation_request.py_draft_tokens[draft_len:]
+        return draft_len
+
+    monkeypatch.setattr(py_executor_module, "update_draft_len", update_draft_len)
+    executor = _draft_len_executor(runtime_draft_len=3, target=manager)
+    executor._grow_kv_for_longer_drafts(batch)
+
+    # Three is the width of the steady request, not of the resumed one.
+    assert executor.runtime_draft_len == 1
+    assert steady.py_draft_tokens == resumed.py_draft_tokens == [0]
+    assert (steady_cache.capacity, resumed_cache.capacity) == (104, 102)
+    for request in (steady, resumed):
+        _finish_step(request, draft_len=1, accepted=1)
+    manager.update_resources(batch)
+    assert steady_cache.capacity == steady.max_beam_num_tokens - 1
+    assert resumed_cache.capacity == resumed.max_beam_num_tokens - 1
