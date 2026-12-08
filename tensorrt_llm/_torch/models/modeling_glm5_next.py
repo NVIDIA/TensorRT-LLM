@@ -702,6 +702,7 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
 
         device = torch.device("cuda", torch.cuda.current_device())
         loaded_owners: set[Any] = set()
+        loaded_kda_owners: set[int] = set()
         for owner, (module, prefix) in targets.items():
             if owner in remote:
                 continue
@@ -718,10 +719,14 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
                 allow_partial_loading=allow_partial_loading,
             )
             loaded_owners.add(owner)
+            if isinstance(owner, int) and any(
+                dest.startswith(f"{prefix}self_attn.") for _, dest in entries
+            ):
+                loaded_kda_owners.add(owner)
         # The shared KDA mixer's post-load kernel constants (built from the
         # just-loaded local shards; the same step the Kimi K3 loader runs).
         for idx, layer in enumerate(self.model.layers):
-            if allow_partial_loading and idx not in loaded_owners:
+            if allow_partial_loading and idx not in loaded_kda_owners:
                 continue
             attn = getattr(layer, "self_attn", None)
             if isinstance(attn, Glm5NextLinearAttention) and not getattr(
@@ -877,7 +882,8 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
         ) -> None:
             linear = named_modules[mod_path]
             if (
-                linear.quant_config is not None
+                not allow_partial_loading
+                and linear.quant_config is not None
                 and linear.quant_config.quant_algo == QuantAlgo.NVFP4
             ):
                 required = {"weight", "weight_scale", "weight_scale_2", "input_scale"}
@@ -888,7 +894,10 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
                             f"glm5_next owner {owner!r}: NVFP4 projection {mod_path!r} "
                             f"part {part} is missing checkpoint tensors {sorted(missing)}"
                         )
-            linear.load_weights(groups)
+            if allow_partial_loading:
+                linear.load_weights(groups, allow_partial_loading=True)
+            else:
+                linear.load_weights(groups)
             mark_linear(mod_path, labels)
 
         for mod_path, group in linear_groups.items():
@@ -920,8 +929,19 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
                         f"{fused_path!r}: each source has its own per-tensor scales "
                         "(weight_scale_2, input_scale); exclude the sources from quantization"
                     )
+                if not all("weight" in g for g in groups):
+                    raise ValueError(
+                        f"glm5_next owner {owner!r}: fused projection {fused_path!r} "
+                        "requires 'weight' for every source part"
+                    )
+                scale_count = sum("weight_scale_inv" in g for g in groups)
+                if scale_count not in (0, len(groups)):
+                    raise ValueError(
+                        f"glm5_next owner {owner!r}: fused projection {fused_path!r} "
+                        f"received 'weight_scale_inv' for {scale_count} of {len(groups)} parts"
+                    )
                 merged = {"weight": torch.cat([g["weight"] for g in groups], dim=0)}
-                if all("weight_scale_inv" in g for g in groups):
+                if scale_count == len(groups):
                     merged["weight_scale_inv"] = torch.cat(
                         [g["weight_scale_inv"] for g in groups], dim=0
                     )
@@ -941,9 +961,12 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
                     f"glm5_next owner {owner!r}: fused MoE collected {len(moe_weights)} expert "
                     f"tensors, expected {expected} (local experts {len(local_expert_ids)})"
                 )
-            experts.load_weights([moe_weights])
-            if hasattr(experts, "post_load_weights"):
-                experts.post_load_weights()
+            if allow_partial_loading:
+                experts.load_weights([moe_weights], allow_partial_loading=True)
+            else:
+                experts.load_weights([moe_weights])
+                if hasattr(experts, "post_load_weights"):
+                    experts.post_load_weights()
             filled.update(n for n in params if n.startswith("mlp.experts."))
 
         if not allow_partial_loading:

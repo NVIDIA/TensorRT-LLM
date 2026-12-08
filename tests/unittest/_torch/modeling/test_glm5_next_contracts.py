@@ -1905,6 +1905,7 @@ def test_load_weights_allows_unquantized_bf16(monkeypatch) -> None:
     )
 
     model = Glm5NextForCausalLM.__new__(Glm5NextForCausalLM)
+    torch.nn.Module.__init__(model)
     model.quantized = False
     model.schedule = SimpleNamespace(num_layers=1)
     model.mtp_layers = []
@@ -1947,7 +1948,7 @@ def test_load_weights_allows_unquantized_bf16(monkeypatch) -> None:
 
 @pytest.mark.cpu_only
 def test_glm5_next_partial_loading_skips_missing_owners_and_experts(monkeypatch) -> None:
-    """allow_partial_loading=True updates only owners present in weights and skips absent experts."""
+    """allow_partial_loading=True scopes updates to present owners, forwards flags, and guards KDA finalize."""
     from tensorrt_llm._torch.models.checkpoints import model_hooks
     from tensorrt_llm._torch.models.checkpoints.hf.glm5_next_weight_mapper import (
         Glm5NextHfWeightMapper,
@@ -1958,6 +1959,10 @@ def test_glm5_next_partial_loading_skips_missing_owners_and_experts(monkeypatch)
         def __init__(self) -> None:
             torch.nn.Module.__init__(self)
             self.finalized = 0
+            self.dt_bias = torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
+
+        def shard_checkpoint_tensor(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
+            return tensor
 
         def finalize_weights(self) -> None:
             self.finalized += 1
@@ -1970,15 +1975,17 @@ def test_glm5_next_partial_loading_skips_missing_owners_and_experts(monkeypatch)
             self.self_attn = _FakeKDA()
             self.mlp = SimpleNamespace(
                 experts=SimpleNamespace(
-                    initial_local_expert_ids=[0],
-                    num_experts=1,
+                    initial_local_expert_ids=[0, 1],
+                    num_experts=2,
                     quant_config=None,
                     load_weights=Mock(),
+                    post_load_weights=Mock(),
                 )
             )
 
     layer0, layer1 = _FakeLayer(), _FakeLayer()
     model = Glm5NextForCausalLM.__new__(Glm5NextForCausalLM)
+    torch.nn.Module.__init__(model)
     model.quantized = True
     model.schedule = SimpleNamespace(num_layers=2)
     model.mtp_layers = []
@@ -1990,6 +1997,11 @@ def test_glm5_next_partial_loading_skips_missing_owners_and_experts(monkeypatch)
     model.lm_head = torch.nn.Module()
 
     mapper = Glm5NextHfWeightMapper()
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    cpu_device = torch.device("cpu")
+    monkeypatch.setattr(torch, "device", lambda *args, **kwargs: cpu_device)
+
+    # 1. Updating only a non-attention parameter must skip experts and must not re-finalize KDA.
     monkeypatch.setattr(
         mapper,
         "audit",
@@ -1998,36 +2010,79 @@ def test_glm5_next_partial_loading_skips_missing_owners_and_experts(monkeypatch)
             unresolved=set(),
         ),
     )
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    cpu_device = torch.device("cpu")
-    monkeypatch.setattr(torch, "device", lambda *args, **kwargs: cpu_device)
-
     weights = {"model.language_model.layers.0.norm": torch.full((4,), 3.0, dtype=torch.bfloat16)}
-    model_hooks.call_load_weights(
-        model.load_weights, weights, mapper, allow_partial_loading=True
-    )
+    model_hooks.call_load_weights(model.load_weights, weights, mapper, allow_partial_loading=True)
 
     assert torch.equal(layer0.norm.data, torch.full((4,), 3.0, dtype=torch.bfloat16))
     assert torch.equal(layer0.untouched.data, torch.ones(4, dtype=torch.bfloat16))
     assert torch.equal(layer1.norm.data, torch.zeros(4, dtype=torch.bfloat16))
     layer0.mlp.experts.load_weights.assert_not_called()
+    assert layer0.self_attn.finalized == 0
+    assert layer1.self_attn.finalized == 0
+
+    # 2. Updating a KDA self_attn weight finalizes only that layer's KDA mixer.
+    monkeypatch.setattr(
+        mapper,
+        "audit",
+        lambda keys: SimpleNamespace(
+            destinations={
+                "model.layers.0.self_attn.dt_bias": "model.language_model.layers.0.self_attn.dt_bias"
+            },
+            unresolved=set(),
+        ),
+    )
+    attn_weights = {
+        "model.language_model.layers.0.self_attn.dt_bias": torch.full(
+            (4,), 2.0, dtype=torch.bfloat16
+        )
+    }
+    model_hooks.call_load_weights(
+        model.load_weights, attn_weights, mapper, allow_partial_loading=True
+    )
+    assert torch.equal(layer0.self_attn.dt_bias.data, torch.full((4,), 2.0, dtype=torch.bfloat16))
     assert layer0.self_attn.finalized == 1
     assert layer1.self_attn.finalized == 0
+
+    # 3. A partial expert subset forwards allow_partial_loading=True and defers post_load_weights().
+    expert_key = "model.language_model.layers.0.mlp.experts.0.gate_proj.weight"
+    expert_dest = "model.layers.0.mlp.experts.0.gate_proj.weight"
+    monkeypatch.setattr(
+        mapper,
+        "audit",
+        lambda keys: SimpleNamespace(destinations={expert_dest: expert_key}, unresolved=set()),
+    )
+    expert_tensor = torch.ones((2, 2), dtype=torch.bfloat16)
+    model_hooks.call_load_weights(
+        model.load_weights, {expert_key: expert_tensor}, mapper, allow_partial_loading=True
+    )
+    layer0.mlp.experts.load_weights.assert_called_once_with(
+        [{"0.w1.weight": expert_tensor}], allow_partial_loading=True
+    )
+    layer0.mlp.experts.post_load_weights.assert_not_called()
+    assert layer0.self_attn.finalized == 1
 
 
 @pytest.mark.cpu_only
 def test_glm5_next_vlm_partial_loading_allows_text_only_updates() -> None:
-    """Glm5NextVLM.load_weights(allow_partial_loading=True) skips mm_encoder when no visual keys are present."""
+    """Glm5NextVLM.load_weights(allow_partial_loading=True) skips absent visual keys and forwards partial flag."""
     from tensorrt_llm._torch.models.checkpoints import model_hooks
 
     vlm = Glm5NextVLM.__new__(Glm5NextVLM)
+    torch.nn.Module.__init__(vlm)
     vlm.mm_encoder = SimpleNamespace(load_weights=Mock())
     vlm.llm = SimpleNamespace(load_weights=Mock())
 
-    weights = {"model.language_model.layers.0.norm": torch.zeros(4)}
-    model_hooks.call_load_weights(
-        vlm.load_weights, weights, None, allow_partial_loading=True
-    )
+    text_weights = {"model.language_model.layers.0.norm": torch.zeros(4)}
+    model_hooks.call_load_weights(vlm.load_weights, text_weights, None, allow_partial_loading=True)
 
     vlm.mm_encoder.load_weights.assert_not_called()
-    vlm.llm.load_weights.assert_called_once_with(weights, allow_partial_loading=True)
+    vlm.llm.load_weights.assert_called_once_with(text_weights, allow_partial_loading=True)
+
+    # Partial visual update forwards allow_partial_loading=True to mm_encoder as well.
+    vlm.llm.load_weights.reset_mock()
+    visual_weights = {"model.visual.blocks.0.norm1.weight": torch.zeros(4)}
+    model_hooks.call_load_weights(
+        vlm.load_weights, visual_weights, None, allow_partial_loading=True
+    )
+    vlm.mm_encoder.load_weights.assert_called_once_with(visual_weights, allow_partial_loading=True)
+    vlm.llm.load_weights.assert_called_once_with(visual_weights, allow_partial_loading=True)

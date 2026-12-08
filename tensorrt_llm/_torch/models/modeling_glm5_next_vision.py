@@ -1226,7 +1226,7 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
         if self.mm_encoder is not None:
             visual_keys = any(key.startswith(_VISION_WEIGHT_PREFIX) for key in weights)
             if visual_keys:
-                self.mm_encoder.load_weights(weights)
+                self.mm_encoder.load_weights(weights, allow_partial_loading=allow_partial_loading)
             elif not allow_partial_loading:
                 raise ValueError(
                     "glm5_next multimodal load: the checkpoint holds no "
