@@ -25,10 +25,11 @@ else bf16. Every rank is handed the whole checkpoint, and every split is derived
   rows and 384 scale columns, and FC2 has 6144 rows and `moe_inter // 16` in `{384, 192, 96}`
   scale columns -- every one an exact multiple of the 32-row block shuffle and the 128x4
   scale swizzle without padding.
-* **lm_head** -- matches `DecoderModelForCausalLM.__init__`: whole (`None`) when
-  `enable_attention_dp and not enable_lm_head_tp_in_adp`; vocab-parallel row slice
-  `[tp_rank * vocab // tp_size, + vocab // tp_size)` otherwise (including `dep4` with
-  `enable_lm_head_tp_in_adp=True`).
+* **lm_head** -- matches `LMHead.__init__` (`tensorrt_llm/_torch/modules/embedding.py`),
+  which forces `tensor_parallel_mode = None` whenever `enable_attention_dp` is True (even when
+  `enable_lm_head_tp_in_adp=True`, where spec heads slice `self.weight` dynamically in
+  `forward`): whole (`None`) under attention DP, and vocab-parallel row slice
+  `[tp_rank * vocab // tp_size, + vocab // tp_size)` under attention TP.
 * **replicated** -- `wkv_a_with_mqa` and `kv_a_norm`, the whole DSA indexer, the router,
   the embedding, every norm, `lerope.alpha`, and the routed experts' per-tensor scalars
   (checked across all experts of each MoE layer).
@@ -455,8 +456,9 @@ class MistralLarge4DefaultWeights(MistralLarge4Weights):
     DRAFT_WEIGHTS: tuple[W, ...] = ()
 
     def lm_head_shard(self, d: SimpleNamespace):
-        """Matches `DecoderModelForCausalLM.__init__`: whole when attention DP runs without
-        `enable_lm_head_tp_in_adp`, vocab-parallel row slice over `tp_size` otherwise."""
+        """Matches `LMHead.__init__`: whole under attention DP (including when
+        `enable_lm_head_tp_in_adp=True`, as `LMHead` keeps full-vocab weights and slices
+        dynamically in `forward`), vocab-parallel row slice over `tp_size` otherwise."""
         if not d.lm_head_tp or d.tp_size <= 1:
             return None
         rows = d.vocab // d.tp_size
@@ -479,7 +481,9 @@ class MistralLarge4DefaultWeights(MistralLarge4Weights):
         attn_dp = bool(mapping.enable_attention_dp)
         attn_tp_size = 1 if attn_dp else mapping.tp_size
         attn_tp_rank = 0 if attn_dp else mapping.tp_rank
-        lm_head_tp = (not attn_dp) or bool(mapping.enable_lm_head_tp_in_adp)
+        # LMHead.__init__ forces tensor_parallel_mode=None under attention DP regardless of
+        # enable_lm_head_tp_in_adp, so lm_head.weight is always full [vocab, hidden] in ADP.
+        lm_head_tp = not attn_dp
         local_experts = cfg.n_routed_experts // mapping.moe_ep_size
         base = checkpoint_dims(core)
         # Text-only, speculation-off target: never declare vision or draft weights even when
