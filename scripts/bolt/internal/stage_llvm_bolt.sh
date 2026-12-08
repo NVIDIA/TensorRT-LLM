@@ -31,8 +31,9 @@
 #                        without llvm-bolt, staging fails and leaves it alone.
 #   GITHUB_MIRROR        mirror base in place of https://github.com, matching
 #                        docker/common/install_ccache.sh and install_cmake.sh so
-#                        this works inside an image build; GitHub itself is the
-#                        fallback when the mirror cannot serve the release
+#                        this works inside an image build. GitHub itself is tried
+#                        when the mirror cannot serve the release, and the mirror
+#                        once more after it, for builds that reach only the mirror
 #   LLVM_BOLT_VERSION    overrides the pin in llvm_bolt_version.sh
 
 _bolt_stage_here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -59,12 +60,17 @@ _bolt_stage_llvm() {
     base="${base%/}"
     local tb="LLVM-${LLVM_BOLT_VERSION}-Linux-${arch}.tar.xz"
     local release="llvm/llvm-project/releases/download/llvmorg-${LLVM_BOLT_VERSION}/${tb}"
-    # "<curl retries> <url>" per source, in order. A mirror gets a short retry
-    # budget so that GitHub, the last resort, is reached within minutes; a
-    # source that stalls below 1 KiB/s for two minutes counts as failed.
+    # "<curl retries> <url>" per source, in order. A mirror first gets 3 retries,
+    # so a dead mirror hands over to GitHub within minutes, and then the other 7
+    # of its 10 after GitHub, so a build that reaches only the mirror rides out
+    # an outage as long as before. An attempt that stays below 1 KiB/s for two
+    # minutes fails and uses one retry.
     local sources=()
-    [ "$base" != "https://github.com" ] && sources+=("3 ${base}/${release}")
-    sources+=("10 https://github.com/${release}")
+    if [ "$base" != "https://github.com" ]; then
+        sources+=("3 ${base}/${release}" "10 https://github.com/${release}" "7 ${base}/${release}")
+    else
+        sources+=("10 https://github.com/${release}")
+    fi
 
     # Extract into a staging dir and rename, so a concurrent or interrupted run
     # can never leave a half-populated toolchain that the -x check above would

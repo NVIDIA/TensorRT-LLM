@@ -16,7 +16,8 @@
 
 The stub serves a URL by its host: `mirror.good` and https://github.com serve a
 complete toolchain, `mirror.bad` fails, `mirror.corrupt` serves bytes that are
-not an archive, and `mirror.nobolt` serves an archive without bin/llvm-bolt.
+not an archive, `mirror.nobolt` serves an archive without bin/llvm-bolt, and
+`mirror.flaky` fails its first request and serves a complete toolchain after that.
 """
 
 from __future__ import annotations
@@ -56,6 +57,9 @@ case "$url" in
     http://mirror.corrupt/*) cp "$STUB_DATA/corrupt.bin" "$out" ;;
     http://mirror.nobolt/*) cp "$STUB_DATA/nobolt.tar.xz" "$out" ;;
     http://mirror.good/*) cp "$STUB_DATA/good.tar.xz" "$out" ;;
+    http://mirror.flaky/*)
+        [ "$(grep -c ' http://mirror.flaky/' "$STUB_LOG")" -le 1 ] && exit 22
+        cp "$STUB_DATA/good.tar.xz" "$out" ;;
     https://github.com/*)
         [ -n "${FAIL_GITHUB:-}" ] && exit 22
         cp "$STUB_DATA/good.tar.xz" "$out" ;;
@@ -149,8 +153,26 @@ def test_every_source_failing_returns_1_and_leaves_nothing(stage) -> None:
     run, work = stage
     rc, calls = run(GITHUB_MIRROR="http://mirror.bad", FAIL_GITHUB="1")
     assert rc == 1
-    assert len(calls) == 2
+    assert _sources(calls) == [
+        ("3", "http://mirror.bad"),
+        ("10", "https://github.com"),
+        ("7", "http://mirror.bad"),
+    ]
     assert not (work / ".bolt-llvm").exists()
+    assert not list(work.glob(".bolt-llvm.stage.*"))
+
+
+def test_mirror_gets_its_remaining_retries_after_github(stage) -> None:
+    """A build that reaches only the mirror stages from the mirror's second turn."""
+    run, work = stage
+    rc, calls = run(GITHUB_MIRROR="http://mirror.flaky", FAIL_GITHUB="1")
+    assert rc == 0
+    assert _sources(calls) == [
+        ("3", "http://mirror.flaky"),
+        ("10", "https://github.com"),
+        ("7", "http://mirror.flaky"),
+    ]
+    assert os.access(work / ".bolt-llvm" / "bin" / "llvm-bolt", os.X_OK)
     assert not list(work.glob(".bolt-llvm.stage.*"))
 
 
