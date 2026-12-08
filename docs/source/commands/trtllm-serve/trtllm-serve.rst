@@ -351,8 +351,14 @@ the video's grid and timing.
    carries, resent conversation history included. Both take float16, bfloat16 or float32
    tensors; cast float64 embeddings before sending them. Tensors holding NaN,
    Inf or values outside +-1024 are rejected. The bound catches malformed
-   input; it does not make embeddings from untrusted clients safe, since rows
-   crafted within it can still overflow a model served in float16.
+   input; it does not make embeddings from untrusted clients safe. On a model
+   served in float16, rows crafted within the bound can still overflow, and
+   the NaN logits of a sampled request can then fail the sampler's device-side
+   assert, which ends every in-flight request until the server is restarted.
+   Until that is fixed, keep ``image_embeds`` and ``video_embeds`` parts from
+   untrusted clients away from a model served in float16, for example with a
+   gateway that drops them, or with ``TRTLLM_MM_EMBEDS_MAX_BYTES=1`` on every
+   server of the deployment, which refuses every embeddings part with a 400.
 
 **Audio**
 
