@@ -1080,6 +1080,18 @@ def get_static_draft_len(spec_config: Optional["DecodingBaseConfig"]) -> int:
     return spec_config.tokens_per_gen_step - 1
 
 
+def get_draft_len_for_buffer_width(spec_config: Optional["DecodingBaseConfig"],
+                                   buffer_width: int) -> int:
+    """Return the longest draft length whose buffer fits in ``buffer_width`` slots.
+
+    ``resolve_draft_len`` gives PARD K proposals and K-1 placeholders, and
+    every other mode as many slots as its draft length.
+    """
+    if spec_config is not None and spec_config.spec_dec_mode.is_pard():
+        return (buffer_width + 1) // 2
+    return buffer_width
+
+
 def resolve_draft_len(spec_config: Optional["DecodingBaseConfig"],
                       scheduled_batch: "ScheduledRequests",
                       *,
