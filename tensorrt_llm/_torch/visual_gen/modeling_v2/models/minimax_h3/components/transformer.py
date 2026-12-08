@@ -620,27 +620,6 @@ class MiniMaxH3TransformerBlock(nn.Module):
             return residual, ff_output, gate_mlp
         return residual + gate_mlp.index_select(0, adaln_indices) * ff_output
 
-    def _can_fuse_adaln_nvfp4_attn(self, hidden_states: torch.Tensor) -> bool:
-        if isinstance(self.attn, MiniMaxH3VSAAttention) or self.attn.use_async_ulysses:
-            return False
-        proj = getattr(self.attn, "qkv_proj", None)
-        return (
-            proj is not None
-            and proj.has_nvfp4
-            and proj.input_scale is not None
-            and not proj.force_dynamic_quantization
-            and adaln_nvfp4_cute_supports(hidden_states)
-        )
-
-    def _can_fuse_adaln_nvfp4_ffn(self, hidden_states: torch.Tensor) -> bool:
-        proj = self.ff.gate_up_proj
-        return (
-            proj.has_nvfp4
-            and proj.input_scale is not None
-            and not proj.force_dynamic_quantization
-            and adaln_nvfp4_cute_supports(hidden_states)
-        )
-
     def _forward_fused_adaln(
         self,
         hidden_states: torch.Tensor,
@@ -660,8 +639,12 @@ class MiniMaxH3TransformerBlock(nn.Module):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         hidden_size = hidden_states.shape[-1]
         mod = precomputed_mod if precomputed_mod is not None else self.adaln_proj.table(temb)
-        if self._can_fuse_adaln_nvfp4_attn(hidden_states):
-            qkv_scale = self.attn.qkv_proj.input_scale
+        qkv_scale = (
+            self.attn.prequant_nvfp4_input_scale()
+            if adaln_nvfp4_cute_supports(hidden_states)
+            else None
+        )
+        if qkv_scale is not None:
             if prev_ff_output is not None:
                 if prev_gate_mlp is None:
                     raise ValueError("prev_gate_mlp is required when prev_ff_output is provided.")
@@ -727,7 +710,12 @@ class MiniMaxH3TransformerBlock(nn.Module):
             vsa_metadata=vsa_metadata,
             token_tags=token_tags,
         )
-        if self._can_fuse_adaln_nvfp4_ffn(hidden_states):
+        ff_scale = (
+            self.ff.prequant_nvfp4_input_scale()
+            if adaln_nvfp4_cute_supports(hidden_states)
+            else None
+        )
+        if ff_scale is not None:
             hidden_states, norm_q, norm_sf = h3_gate_res_norm_mod_nvfp4(
                 hidden_states,
                 attn_output,
@@ -738,7 +726,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
                 2,
                 4,
                 3,
-                self.ff.gate_up_proj.input_scale,
+                ff_scale,
             )
             ff_output = self.ff((norm_q, norm_sf)).reshape_as(hidden_states)
         else:

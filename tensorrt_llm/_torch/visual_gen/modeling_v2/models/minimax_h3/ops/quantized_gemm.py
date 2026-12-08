@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+
 import torch
 import torch.nn.functional as F
 
-import tensorrt_llm.quantization.utils.fp4_utils as fp4_utils
-from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE, get_env_enable_pdl
+from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import Nvfp4Gemm, nvfp4_gemm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import Fp4Quantize
@@ -25,6 +26,7 @@ from ..kernels.comb_nvfp4_ffn_cutedsl import (
 )
 from ..kernels.comb_nvfp4_qkv_cutedsl import EPS as _NVFP4_QKV_EPS
 from ..kernels.comb_nvfp4_qkv_cutedsl import HEAD_DIM as _NVFP4_QKV_HEAD_DIM
+from ..kernels.comb_nvfp4_qkv_cutedsl import NUM_HEADS as _NVFP4_QKV_NUM_HEADS
 from ..kernels.comb_nvfp4_qkv_cutedsl import PROJECTION as _NVFP4_QKV_PROJECTION
 from ..kernels.comb_nvfp4_qkv_cutedsl import ROT as _NVFP4_QKV_ROT
 from ..kernels.comb_nvfp4_qkv_cutedsl import (
@@ -38,12 +40,30 @@ from ..kernels.nvfp4_gemm_kf import (
     nvfp4_gemm_kf_available,
     nvfp4_gemm_kf_prepacked,
     nvfp4_gemm_kf_shape_ok,
+    nvfp4_gemm_kf_weight_shape_ok,
+    pack_sfb_kf,
 )
 from .rope import apply_minimax_h3_qk_norm_rope_bf16, apply_minimax_h3_rotary_emb
 
 if IS_FLASHINFER_AVAILABLE:
     from flashinfer import SfLayout
     from flashinfer.fp4_quantization import nvfp4_quantize as _flashinfer_nvfp4_quantize
+
+
+def _fp4_quant_shapes(
+    input_shape: tuple[int, ...], sf_vec_size: int, is_sf_swizzled_layout: bool
+) -> tuple[tuple[int, ...], int]:
+    """Return packed FP4 uint8 shape and flat block-scale element count."""
+    output_shape = (*input_shape[:-1], input_shape[-1] // 2)
+    m = 1
+    for dim in input_shape[:-1]:
+        m *= dim
+    k_blocks = (input_shape[-1] + sf_vec_size - 1) // sf_vec_size
+    if is_sf_swizzled_layout:
+        m_pad = ((m + 127) // 128) * 128
+        k_pad = ((k_blocks + 3) // 4) * 4
+        return output_shape, m_pad * k_pad
+    return output_shape, m * k_blocks
 
 
 @torch.library.custom_op(
@@ -68,10 +88,10 @@ def _flashinfer_fp4_quantize_op(
             sfLayout=sf_layout,
             do_shuffle=False,
             sf_vec_size=sf_vec_size,
-            enable_pdl=get_env_enable_pdl(),
+            enable_pdl=os.environ.get("TRTLLM_ENABLE_PDL") == "1",
         )
-        _, expected_sf_shape = fp4_utils.get_fp4_shape(
-            input.shape, sf_vec_size, is_sf_swizzled_layout
+        _, expected_sf_shape = _fp4_quant_shapes(
+            tuple(input.shape), sf_vec_size, is_sf_swizzled_layout
         )
         act_sf = act_sf.reshape(expected_sf_shape)
         return act_fp4, act_sf
@@ -94,8 +114,8 @@ def _(
     is_sf_swizzled_layout: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     del global_scale
-    output_shape, scale_shape = fp4_utils.get_fp4_shape(
-        input.shape, sf_vec_size, is_sf_swizzled_layout
+    output_shape, scale_shape = _fp4_quant_shapes(
+        tuple(input.shape), sf_vec_size, is_sf_swizzled_layout
     )
     return (
         input.new_empty(output_shape, dtype=torch.uint8),
@@ -149,13 +169,63 @@ tunable_fp4_quantize = TunableFp4Quantize()
 class H3Nvfp4GateUpSwiGLUNvfp4(OpWrapper):
     """Fused SM100 NVFP4 gate_up GEMM + SwiGLU + static NVFP4 quant (CuTe-DSL r02 + live-PTX stock epilogue)."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100})
     CELLS = (
         Cell(
             why="MiniMax-H3 NVFP4 gate_up + SwiGLU + static NVFP4 quant (K=5376, N=28672 -> I=14336)",
             spec=dict(rows=257, k=5376, inter=14336),
         ),
     )
+
+    def can_use_module(
+        self,
+        *,
+        gate_up_proj: object,
+        down_proj: object,
+        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+    ) -> bool:
+        if not (
+            gate_up_proj.has_nvfp4
+            and down_proj.has_nvfp4
+            and not gate_up_proj.force_dynamic_quantization
+            and not down_proj.force_dynamic_quantization
+            and gate_up_proj.input_scale is not None
+            and gate_up_proj.alpha is not None
+            and down_proj.input_scale is not None
+            and gate_up_proj.tp_size == 1
+            and down_proj.tp_size == 1
+            and gate_up_proj.bias is None
+            and down_proj.bias is None
+        ):
+            return False
+        if isinstance(x, tuple):
+            if len(x) != 2:
+                return False
+            qx, sfx = x
+            if qx.ndim < 2:
+                return False
+            return self.can_use(
+                qx.reshape(-1, qx.shape[-1]),
+                sfx,
+                gate_up_proj.weight,
+                gate_up_proj.weight_scale,
+                gate_up_proj.alpha,
+                down_proj.input_scale,
+            )
+        return (
+            x.is_cuda
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and x.ndim >= 2
+            and x.shape[-1] == gate_up_proj.in_features
+            and not (torch.is_grad_enabled() and x.requires_grad)
+            and self.can_use_projection(
+                gate_up_proj.weight,
+                gate_up_proj.weight_scale,
+                gate_up_proj.alpha,
+                down_proj.input_scale,
+                x.device,
+            )
+        )
 
     def can_use_projection(
         self,
@@ -270,13 +340,110 @@ h3_nvfp4_gate_up_swiglu_nvfp4 = H3Nvfp4GateUpSwiGLUNvfp4()
 class H3Nvfp4QkvQkNormRope(OpWrapper):
     """Fused SM100 NVFP4 QKV GEMM + per-head Q/K RMSNorm + partial split-half RoPE."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100})
     CELLS = (
         Cell(
             why="MiniMax-H3 NVFP4 qkv_proj + Q/K RMSNorm + partial RoPE (K=5376, N=21504, H=56, D=128, ROT=96)",
             spec=dict(rows=257, k=5376, heads=56, head_dim=128, rot=96),
         ),
     )
+
+    def can_use_module(
+        self,
+        *,
+        enabled: bool,
+        qkv_proj: object | None,
+        norm_q: object,
+        norm_k: object,
+        local_num_heads: int,
+        local_num_kv_heads: int,
+        head_dim: int,
+        hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        rotary_emb: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> bool:
+        if not enabled or qkv_proj is None or rotary_emb is None:
+            return False
+        if (
+            not qkv_proj.has_nvfp4
+            or qkv_proj.force_dynamic_quantization
+            or qkv_proj.tp_size != 1
+            or qkv_proj.has_bias
+            or getattr(qkv_proj, "bias", None) is not None
+            or qkv_proj.all_reduce is not None
+            or qkv_proj.use_fused_gemm_allreduce
+            or getattr(qkv_proj, "input_scale", None) is None
+            or getattr(qkv_proj, "weight", None) is None
+            or getattr(qkv_proj, "weight_scale", None) is None
+            or getattr(qkv_proj, "alpha", None) is None
+        ):
+            return False
+        if (
+            local_num_heads != _NVFP4_QKV_NUM_HEADS
+            or local_num_kv_heads != _NVFP4_QKV_NUM_HEADS
+            or head_dim != _NVFP4_QKV_HEAD_DIM
+        ):
+            return False
+        for norm in (norm_q, norm_k):
+            if (
+                norm.allreduce is not None
+                or norm.use_gemma
+                or norm.weight is None
+                or norm.weight.dtype != torch.bfloat16
+                or norm.weight.shape != (_NVFP4_QKV_HEAD_DIM,)
+                or abs(float(norm.variance_epsilon) - _NVFP4_QKV_EPS) > 1e-12
+            ):
+                return False
+        cos, sin = rotary_emb
+        if isinstance(hidden_states, tuple):
+            q_3d, sfx = hidden_states
+            if q_3d.ndim != 3 or q_3d.shape[0] != 1:
+                return False
+            return self.can_use(
+                q_3d.reshape(q_3d.shape[1], q_3d.shape[2]),
+                sfx,
+                qkv_proj.weight,
+                qkv_proj.weight_scale,
+                qkv_proj.alpha,
+                norm_q.weight,
+                norm_k.weight,
+                cos,
+                sin,
+            )
+        if (
+            not hidden_states.is_cuda
+            or hidden_states.dtype != torch.bfloat16
+            or hidden_states.ndim != 3
+            or hidden_states.shape[0] != 1
+            or hidden_states.shape[2] != qkv_proj.in_features
+            or cos.device != hidden_states.device
+            or sin.device != hidden_states.device
+            or cos.dtype not in (torch.float32, torch.bfloat16)
+            or sin.dtype not in (torch.float32, torch.bfloat16)
+            or cos.shape != (hidden_states.shape[1], _NVFP4_QKV_ROT)
+            or sin.shape != (hidden_states.shape[1], _NVFP4_QKV_ROT)
+        ):
+            return False
+        if torch.is_grad_enabled() and any(
+            t.requires_grad
+            for t in (
+                hidden_states,
+                qkv_proj.weight,
+                qkv_proj.alpha,
+                norm_q.weight,
+                norm_k.weight,
+                cos,
+                sin,
+            )
+        ):
+            return False
+        return self.can_use_projection(
+            qkv_proj.weight,
+            qkv_proj.weight_scale,
+            qkv_proj.alpha,
+            norm_q.weight,
+            norm_k.weight,
+            hidden_states.device,
+        )
 
     def can_use_projection(
         self,
@@ -574,13 +741,35 @@ fp8_block_gemm = Fp8BlockGemm()
 class H3Nvfp4Gemm(OpWrapper):
     """MiniMax-H3 SM100 CuTe-DSL NVFP4 GEMM (KF r03 prepacked) with stock fallback."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100})
     CELLS = (
         Cell(why="H3 gate_up shape", spec=dict(m=37757, n=28672, k=5376)),
         Cell(why="H3 qkv shape", spec=dict(m=37757, n=21504, k=5376)),
         Cell(why="H3 down shape", spec=dict(m=37757, n=5376, k=14336)),
         Cell(why="H3 to_out shape", spec=dict(m=37757, n=5376, k=7168)),
     )
+
+    @staticmethod
+    def prepare_staged_sfb(linear_mod: object) -> torch.Tensor | None:
+        """Pre-pack static NVFP4 weight scale during weight load when the KF kernel applies."""
+        weight_n = int(linear_mod.weight.shape[0])
+        weight_k = int(linear_mod.weight.shape[1]) * 2
+        if (
+            linear_mod.dtype == torch.bfloat16
+            and linear_mod.bias is None
+            and linear_mod.tp_size == 1
+            and not linear_mod.use_fused_gemm_allreduce
+            and linear_mod.weight_scale.device.type in ("cuda", "cpu")
+            and (weight_n, weight_k) != (21504, 5376)
+            and nvfp4_gemm_kf_available()
+            and nvfp4_gemm_kf_weight_shape_ok(
+                weight_n,
+                weight_k,
+                int(linear_mod.weight_scale.numel()),
+            )
+        ):
+            return pack_sfb_kf(linear_mod.weight_scale.data, weight_n, weight_k)
+        return None
 
     def __call__(
         self,

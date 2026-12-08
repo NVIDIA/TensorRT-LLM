@@ -90,46 +90,19 @@ class GatedMLP(nn.Module):
             x=x,
         )
 
-    def _can_fuse_nvfp4_gate_up_swiglu(self, x) -> bool:
-        gu = self.gate_up_proj
-        dn = self.down_proj
-        if not (
-            gu.has_nvfp4
-            and dn.has_nvfp4
-            and not gu.force_dynamic_quantization
-            and not dn.force_dynamic_quantization
-            and gu.input_scale is not None
-            and gu.alpha is not None
-            and dn.input_scale is not None
-            and gu.tp_size == 1
-            and dn.tp_size == 1
-            and gu.bias is None
-            and dn.bias is None
-        ):
-            return False
-        if isinstance(x, tuple):
-            if len(x) != 2:
-                return False
-            qx, sfx = x
-            if qx.ndim < 2:
-                return False
-            qx2 = qx.reshape(-1, qx.shape[-1])
-            return h3_nvfp4_gate_up_swiglu_nvfp4.can_use(
-                qx2, sfx, gu.weight, gu.weight_scale, gu.alpha, dn.input_scale
-            )
-        return (
-            x.is_cuda
-            and x.dtype in (torch.bfloat16, torch.float16)
-            and x.ndim >= 2
-            and x.shape[-1] == gu.in_features
-            and not (torch.is_grad_enabled() and x.requires_grad)
-            and h3_nvfp4_gate_up_swiglu_nvfp4.can_use_projection(
-                gu.weight, gu.weight_scale, gu.alpha, dn.input_scale, x.device
-            )
-        )
+    def prequant_nvfp4_input_scale(self) -> torch.Tensor | None:
+        """Return static NVFP4 input_scale when this MLP accepts pre-quantized NVFP4 input."""
+        proj = self.gate_up_proj
+        if proj.has_nvfp4 and proj.input_scale is not None and not proj.force_dynamic_quantization:
+            return proj.input_scale
+        return None
 
     def forward(self, x):
-        if self._can_fuse_nvfp4_gate_up_swiglu(x):
+        if h3_nvfp4_gate_up_swiglu_nvfp4.can_use_module(
+            gate_up_proj=self.gate_up_proj,
+            down_proj=self.down_proj,
+            x=x,
+        ):
             if isinstance(x, tuple):
                 qx, sfx = x
                 orig_batch = qx.shape[:-1]

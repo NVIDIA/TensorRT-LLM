@@ -38,7 +38,7 @@ from typing import NamedTuple
 
 import torch
 
-from tensorrt_llm._utils import is_blackwell_datacenter
+from tensorrt_llm._utils import get_sm_version
 
 try:
     import cuda.bindings.driver as cuda
@@ -60,7 +60,7 @@ except ImportError:
 
 try:
     _IS_SM100_DATACENTER: bool = bool(
-        _CUTE_AVAILABLE and torch.cuda.is_available() and is_blackwell_datacenter()
+        _CUTE_AVAILABLE and torch.cuda.is_available() and get_sm_version() == 100
     )
 except Exception:
     _IS_SM100_DATACENTER = False

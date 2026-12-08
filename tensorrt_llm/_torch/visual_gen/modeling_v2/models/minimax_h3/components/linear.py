@@ -34,11 +34,6 @@ from tensorrt_llm.mapping import Mapping, MpiTopology
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from ..kernels.nvfp4_gemm_kf import (
-    nvfp4_gemm_kf_available,
-    nvfp4_gemm_kf_weight_shape_ok,
-    pack_sfb_kf,
-)
 from ..ops.nvfp4_gemm_allreduce import nvfp4_gemm_allreduce
 from ..ops.quantized_gemm import (
     fp8_block_gemm,
@@ -341,27 +336,7 @@ class Linear(nn.Module):
             pad_n, pad_k = (-self.weight.size(0)) % 32, (-self.weight.size(1)) % 16
             if pad_n or pad_k:
                 self.weight.data = F.pad(self.weight, (0, pad_k, 0, pad_n))
-            weight_n = int(self.weight.shape[0])
-            weight_k = int(self.weight.shape[1]) * 2
-            if (
-                self.dtype == torch.bfloat16
-                and self.bias is None
-                and self.tp_size == 1
-                and not self.use_fused_gemm_allreduce
-                and self.weight_scale.device.type in ("cuda", "cpu")
-                and (weight_n, weight_k) != (21504, 5376)
-                and nvfp4_gemm_kf_available()
-                and nvfp4_gemm_kf_weight_shape_ok(
-                    weight_n,
-                    weight_k,
-                    int(self.weight_scale.numel()),
-                )
-            ):
-                self._kf_staged_sfb = pack_sfb_kf(
-                    self.weight_scale.data,
-                    weight_n,
-                    weight_k,
-                )
+            self._kf_staged_sfb = h3_nvfp4_gemm.prepare_staged_sfb(self)
         self._weights_transformed = True
 
     def _output_allocation(self):
