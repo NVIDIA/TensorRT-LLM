@@ -564,6 +564,8 @@ class ModelConfig(Generic[TConfig]):
     # implementation. Set by the model loader, read by `_resolve_class`.
     modeling_v2_target: Optional[type] = None
     ssm_state_pool_geometry: Optional[SSMStatePoolGeometry] = None
+    # Cache levels: the one decision when the model loader took it (levels.plan.loader_kv_dtype).
+    cache_levels: Optional[object] = None
 
     def get_encoder_attention_backend(self, encoder: str, default: str) -> str:
         """Return the attention backend selected for a logical encoder.
@@ -647,7 +649,7 @@ class ModelConfig(Generic[TConfig]):
                            'quant_config', '_kv_cache_layer_specs',
                            '_mm_encoder_parallel_layout',
                            'ssm_state_pool_geometry',
-                           '_preserve_kv_cache_quant_algo'):
+                           '_preserve_kv_cache_quant_algo', 'cache_levels'):
                 raise AttributeError(
                     f"Cannot modify ModelConfig.'{key}' - instance is frozen")
         super().__setattr__(key, value)

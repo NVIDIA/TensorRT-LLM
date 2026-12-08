@@ -1,0 +1,391 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""Cache levels: low-precision page formats of dense attention layers (K / V or key-only) that main's staging reads."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional, Sequence
+
+import numpy as np
+import torch
+
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import ColdPageCodecProvider
+from tensorrt_llm._utils import TensorWrapper, binding_to_torch_dtype, convert_to_torch_tensor
+from tensorrt_llm.logger import logger
+
+#: Name of the low format (``kv_cache_config.cache_levels.low_format``).
+NVFP4_ROWS = "nvfp4_rows"
+KEY_ROLE = "key"
+VALUE_ROLE = "value"
+#: The conversion kernel reads a pool through a view whose base it takes as 16-byte aligned.
+ROW_ALIGNMENT = 16
+#: A kernel launch takes one grid row per page.
+_MAX_PAGES_PER_LAUNCH = 4096
+
+
+def nvfp4_row_bytes(head_dim: int) -> int:
+    """Bytes of one NVFP4 row record of ``head_dim`` values (main's ``_NVFP4Codec.row_bytes``)."""
+    if head_dim % 16:
+        raise ValueError(f"NVFP4 rows need a head dimension divisible by 16, got {head_dim}")
+    return (head_dim // 16 * 9 + 7) // 8 * 8
+
+
+@dataclass(frozen=True)
+class RowLayerLayout:
+    """Where the rows of one attention layer are inside a low-precision page."""
+
+    layer_id: int  # manager (local) layer id
+    offset: int  # byte offset of the layer's first row inside a page (K rows, then V rows)
+    kv_factor: int  # 2 = K and V, 1 = key only
+    rows: int  # rows of one of K / V in a block: tokens_per_block * heads
+    head_dim: int
+    element_bytes: int  # bytes of one level-0 value
+    row_bytes: int  # bytes of one row in the page
+
+
+@dataclass(frozen=True)
+class RowPageLayout:
+    """The low-precision page of one life cycle (layer group)."""
+
+    life_cycle_id: int
+    low_format: str  # NVFP4_ROWS
+    tokens_per_block: int
+    cold_page_bytes: int
+    layers: tuple[RowLayerLayout, ...]
+    #: ``(layer id, role, offset, bytes)`` of every buffer the page holds unchanged (none of them is a staged row).
+    other_buffers: tuple[tuple[int, str, int, int], ...] = ()
+
+    def layer(self, layer_id: int) -> RowLayerLayout:
+        for layer in self.layers:
+            if layer.layer_id == int(layer_id):
+                return layer
+        raise KeyError(f"layer {layer_id} is not in life cycle {self.life_cycle_id}")
+
+
+# ---- nvfp4_rows: main's row record, written by main's conversion kernel -----------------------------------------
+
+
+@dataclass(frozen=True)
+class _HotBuffer:
+    """One K or V buffer of a layer at level 0."""
+
+    base: int  # address of the buffer in slot 0
+    slot_bytes: int  # the level-0 pool's slot stride
+
+
+@dataclass(frozen=True)
+class _CopyRun:
+    """A run of level-0 buffers that is copied unchanged."""
+
+    base: int
+    slot_bytes: int
+    nbytes: int
+    cold_offset: int
+
+
+@dataclass
+class _RowCodecState:
+    """State of one native codec (one KV cache manager)."""
+
+    layer_ids: tuple[int, ...]
+    tokens_per_block: int
+    dtype: torch.dtype
+    #: Manager layer id -> (heads, head_dim).
+    geometry: dict[int, tuple[int, int]]
+    layouts: tuple[RowPageLayout, ...] = ()
+    #: Per layout: (layer layout, its K / V buffers at level 0) of every converted layer, and the copied runs.
+    plans: tuple[
+        tuple[tuple[tuple[RowLayerLayout, tuple[_HotBuffer, ...]], ...], tuple[_CopyRun, ...]], ...
+    ] = ()
+
+
+class CacheLevelsRowCodecProvider(ColdPageCodecProvider):
+    """Cold-page provider (``native.create_python_cold_page_codec``) of the ``nvfp4_rows`` low format."""
+
+    low_format = NVFP4_ROWS
+
+    def create_cold_page_codec(
+        self,
+        cache_config: object,
+        *,
+        runtime_dtype: object = None,
+        pp_layers: Sequence[int] = (),
+        num_kv_heads_per_layer: Sequence[int] = (),
+        head_dim_per_layer: Sequence[int] = (),
+        is_draft: bool = False,
+    ) -> Optional[object]:
+        """A native codec that owns the window-less attention life cycles of full K / V (or key-only) layers."""
+        from tensorrt_llm.bindings import DataType
+        from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig
+
+        if runtime_dtype not in (DataType.FP8, DataType.BF16, DataType.HALF):
+            logger.info(
+                f"Cache levels row codec: not used (KV dtype {runtime_dtype}); low-precision pages keep the "
+                "lossless default."
+            )
+            return None
+        dtype = binding_to_torch_dtype(runtime_dtype)
+        element_bytes = torch.empty(0, dtype=dtype).element_size()
+        tokens_per_block = int(cache_config.tokens_per_block)
+        geometry: dict[int, tuple[int, int]] = {}
+        # Layers that share a sliding window and sink share a life cycle; a life cycle is owned whole or not at
+        # all (nativeColdPageCodec.cpp), so one layer the codec does not understand keeps its whole group out.
+        groups: dict[tuple, list[tuple[int, bool]]] = {}
+        for layer in cache_config.layers:
+            if not isinstance(layer, AttentionLayerConfig):
+                continue
+            layer_id = int(layer.layer_id)
+            heads = (
+                int(num_kv_heads_per_layer[layer_id] or 0)
+                if layer_id < len(num_kv_heads_per_layer)
+                else 0
+            )
+            head_dim = (
+                int(head_dim_per_layer[layer_id] or 0) if layer_id < len(head_dim_per_layer) else 0
+            )
+            sizes = {str(buffer.role): int(buffer.size) for buffer in layer.buffers}
+            rows_bytes = tokens_per_block * heads * head_dim * element_bytes
+            understood = (
+                layer.sliding_window_size is None
+                and heads > 0
+                and head_dim > 0
+                and head_dim % 16 == 0
+                and sizes.get(KEY_ROLE) == rows_bytes
+                and sizes.get(VALUE_ROLE, rows_bytes) == rows_bytes
+                and len(sizes) == len(layer.buffers)
+                and not any(
+                    buffer.tokens_per_block_override is not None for buffer in layer.buffers
+                )
+                and not any(buffer.is_sparse for buffer in layer.buffers)
+            )
+            if understood:
+                geometry[layer_id] = (heads, head_dim)
+            group = (layer.sliding_window_size, layer.num_sink_tokens)
+            groups.setdefault(group, []).append((layer_id, understood))
+        layer_ids = sorted(
+            layer_id
+            for members in groups.values()
+            if all(understood for _, understood in members)
+            for layer_id, _ in members
+        )
+        if not layer_ids:
+            logger.info(
+                "Cache levels row codec: no window-less attention life cycle of full K / V layers; low-precision "
+                "pages keep the lossless default."
+            )
+            return None
+        return self._create(
+            _RowCodecState(
+                layer_ids=tuple(layer_ids),
+                tokens_per_block=tokens_per_block,
+                dtype=dtype,
+                geometry={layer_id: geometry[layer_id] for layer_id in layer_ids},
+            )
+        )
+
+    def _lay_out(self, codec_state: _RowCodecState, lifecycles: Sequence[object]) -> tuple:
+        built = [self.build_layout(lifecycle, codec_state) for lifecycle in lifecycles]
+        codec_state.plans = tuple(plan for _, plan in built)
+        return tuple(layout for layout, _ in built)
+
+    @staticmethod
+    def _describe(layout: RowPageLayout) -> str:
+        hot_bytes = sum(
+            layer.kv_factor * layer.rows * layer.head_dim * layer.element_bytes
+            for layer in layout.layers
+        ) + sum(nbytes for *_, nbytes in layout.other_buffers)
+        return (
+            f"Cache levels row codec: life cycle {layout.life_cycle_id}: {len(layout.layers)} layers as NVFP4 "
+            f"rows, {len(layout.other_buffers)} buffers copied unchanged, page {layout.cold_page_bytes} B "
+            f"for {hot_bytes} B at level 0"
+        )
+
+    @staticmethod
+    def build_layout(lifecycle: object, codec_state: _RowCodecState) -> tuple[RowPageLayout, tuple]:
+        """The page of one life cycle and how to convert it (see the module docstring for the page)."""
+        tokens_per_block = codec_state.tokens_per_block
+        element_bytes = torch.empty(0, dtype=codec_state.dtype).element_size()
+        offset = 0
+        layers, converted, others = [], [], []
+        by_layer = {
+            int(layer_id): {str(role): hot for role, hot in roles.items()}
+            for layer_id, roles in lifecycle.layers.items()
+        }
+        for layer_id in sorted(by_layer):
+            roles = by_layer[layer_id]
+            heads, head_dim = codec_state.geometry[layer_id]
+            rows = tokens_per_block * heads
+            row_bytes = nvfp4_row_bytes(head_dim)
+            data_roles = [KEY_ROLE] + ([VALUE_ROLE] if VALUE_ROLE in roles else [])
+            for role in data_roles:
+                if int(roles[role].raw_bytes) != rows * head_dim * element_bytes:
+                    raise ValueError(
+                        f"Cache levels row codec: layer {layer_id} {role} buffer holds {int(roles[role].raw_bytes)} "
+                        f"bytes, expected {rows} rows x {head_dim} values x {element_bytes} B"
+                    )
+            layer = RowLayerLayout(
+                layer_id=layer_id,
+                offset=offset,
+                kv_factor=len(data_roles),
+                rows=rows,
+                head_dim=head_dim,
+                element_bytes=element_bytes,
+                row_bytes=row_bytes,
+            )
+            layers.append(layer)
+            converted.append(
+                (
+                    layer,
+                    tuple(
+                        _HotBuffer(
+                            base=int(roles[role].raw_base),
+                            slot_bytes=int(roles[role].raw_slot_bytes),
+                        )
+                        for role in data_roles
+                    ),
+                )
+            )
+            offset += len(data_roles) * rows * row_bytes
+            offset = -(-offset // ROW_ALIGNMENT) * ROW_ALIGNMENT
+            for role in sorted(set(roles) - set(data_roles)):
+                hot = roles[role]
+                others.append(
+                    (layer_id, role, int(hot.raw_base), int(hot.raw_slot_bytes), int(hot.raw_bytes))
+                )
+        other_buffers, runs = [], []
+        for layer_id, role, base, slot_bytes, nbytes in others:
+            other_buffers.append((layer_id, role, offset, nbytes))
+            if (
+                runs
+                and runs[-1].slot_bytes == slot_bytes
+                and runs[-1].base + runs[-1].nbytes == base
+            ):
+                last = runs[-1]
+                runs[-1] = _CopyRun(last.base, slot_bytes, last.nbytes + nbytes, last.cold_offset)
+            else:
+                runs.append(_CopyRun(base, slot_bytes, nbytes, offset))
+            offset += nbytes
+        layout = RowPageLayout(
+            life_cycle_id=int(getattr(lifecycle, "life_cycle_id", -1)),
+            low_format=NVFP4_ROWS,
+            tokens_per_block=tokens_per_block,
+            cold_page_bytes=-(-offset // ROW_ALIGNMENT) * ROW_ALIGNMENT,
+            layers=tuple(layers),
+            other_buffers=tuple(other_buffers),
+        )
+        return layout, (tuple(converted), tuple(runs))
+
+    # ---- internals ----------------------------------------------------------------------------------------------
+
+    def _convert(
+        self,
+        codec_state: _RowCodecState,
+        lifecycle_index: int,
+        cold_base: int,
+        cold_pages: np.ndarray,
+        hot_slots: np.ndarray,
+        encode: bool,
+    ) -> None:
+        from tensorrt_llm._torch.attention.kernels.blackwell.mixed_precision_kv import (
+            convert_mixed_precision_kv,
+        )
+        from tensorrt_llm.bindings import DataType
+
+        layout = codec_state.layouts[lifecycle_index]
+        converted, runs = codec_state.plans[lifecycle_index]
+        num_pages = len(cold_pages)
+        num_cold, num_hot = int(cold_pages.max()) + 1, int(hot_slots.max()) + 1
+        page_bytes = layout.cold_page_bytes
+        # The cold base is a pool for a GPU or host level and a staging buffer for a disk level: not cached.
+        cold_bytes = convert_to_torch_tensor(
+            TensorWrapper(cold_base, torch.uint8, [num_cold * page_bytes])
+        )
+        cold = cold_bytes.view(num_cold, page_bytes)
+        device = cold.device
+        all_cold, all_hot = self._upload_indices(cold_pages, hot_slots, device)
+        for layer, buffers in converted:
+            kv_n = len(buffers)
+            hot_bytes = layer.rows * layer.head_dim * layer.element_bytes
+            cold_buf_bytes = layer.rows * layer.row_bytes
+            chunk = max(1, min(self.chunk_bytes // (hot_bytes * kv_n), _MAX_PAGES_PER_LAUNCH))
+            hot_runs = [
+                self._view(buf.base, buf.slot_bytes, num_hot)[:, :hot_bytes] for buf in buffers
+            ]
+            low = torch.as_strided(
+                cold_bytes,
+                (num_cold, kv_n, layer.rows, 1, layer.row_bytes),
+                (page_bytes, cold_buf_bytes, layer.row_bytes, layer.row_bytes, 1),
+                layer.offset,
+            )
+            for start in range(0, num_pages, chunk):
+                cold_index = all_cold[start : start + chunk]
+                hot_index = all_hot[start : start + chunk]
+                count = int(cold_index.shape[0])
+                tables = torch.full((2, count, 1), -1, dtype=torch.int32, device=device)
+                tables[0, :, 0] = cold_index
+                lengths = torch.zeros((2, count), dtype=torch.int32, device=device)
+                rows = torch.empty(
+                    (count, kv_n, layer.rows, 1, layer.head_dim),
+                    dtype=codec_state.dtype,
+                    device=device,
+                )
+                if encode:
+                    rows_u8 = rows.view(torch.uint8).view(count, kv_n, hot_bytes)
+                    for idx, hot_run in enumerate(hot_runs):
+                        rows_u8[:, idx].copy_(hot_run[hot_index])
+                    if layer.row_bytes * 16 != layer.head_dim * 9:
+                        low[cold_index] = 0
+                    lengths[1].fill_(layer.rows)
+                else:
+                    lengths.fill_(layer.rows)
+                convert_mixed_precision_kv(
+                    encode,
+                    layer.rows,
+                    rows,
+                    low,
+                    rows,
+                    tables,
+                    lengths,
+                    "NHD",
+                    low_dtype=DataType.NVFP4,
+                )
+                if not encode:
+                    rows_u8 = rows.view(torch.uint8).view(count, kv_n, hot_bytes)
+                    for idx, hot_run in enumerate(hot_runs):
+                        hot_run[hot_index] = rows_u8[:, idx]
+        self._copy_regions_parallel(runs, id(layout), cold, page_bytes, all_cold, all_hot, encode)
+
+
+# ---- what a reader needs ----------------------------------------------------------------------------------------
+
+
+def row_page_layouts(
+    native_manager: object,
+    codec_provider: object,
+) -> dict[int, RowPageLayout]:
+    """Life cycle id -> the low-precision page of this manager, for the provider it was built with."""
+    if getattr(codec_provider, "low_format", None) != NVFP4_ROWS:
+        raise ValueError(
+            f"Cache levels staging: the codec provider {type(codec_provider).__name__} does not write "
+            f"{NVFP4_ROWS!r} pages"
+        )
+    # The provider keeps one state per codec it created (the estimation build, a rebuilt manager); this
+    # manager's is the newest whose layers are in the life cycles it names.
+    for state in reversed(codec_provider.states):
+        layouts = {}
+        for layout in state.layouts:
+            try:
+                groups = {
+                    int(native_manager.get_layer_group_id(layer.layer_id))
+                    for layer in layout.layers
+                }
+            except (RuntimeError, ValueError, IndexError, KeyError):  # a layout of another manager
+                groups = set()
+            if len(groups) == 1:
+                layouts[groups.pop()] = layout
+        if layouts and len(layouts) == len(state.layouts):
+            return layouts
+    raise ValueError(
+        "Cache levels staging: the row codec provider holds no page layout for this manager"
+    )

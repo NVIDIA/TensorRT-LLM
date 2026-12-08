@@ -102,6 +102,7 @@ def test_defaults_and_dumps_keep_each_format_to_its_own_options() -> None:
         "skip_rope_quantization": False,
         "nvfp4_residual_dim": 64,
         "scale_checkpoint_path": None,
+        "cold_page_v2": False,
         "mixed_precision_first_n": 0,
         "mixed_precision_last_n": 0,
     }

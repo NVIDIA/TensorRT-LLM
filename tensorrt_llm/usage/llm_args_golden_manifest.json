@@ -640,6 +640,11 @@
       "path": "kv_cache_compression_config.budget"
     },
     {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "kv_cache_compression_config.cold_page_v2"
+    },
+    {
       "allowed_values": [
         "union",
         "per_head",
@@ -731,6 +736,21 @@
       "capture_policy": "int",
       "kind": "value",
       "path": "kv_cache_config.block_reuse_config.swa_endpoint_rewind_tokens"
+    },
+    {
+      "capture_policy": "float|none",
+      "kind": "value",
+      "path": "kv_cache_config.cache_levels.disk_low_precision_fraction"
+    },
+    {
+      "capture_policy": "float|none",
+      "kind": "value",
+      "path": "kv_cache_config.cache_levels.gpu_low_precision_fraction"
+    },
+    {
+      "capture_policy": "float|none",
+      "kind": "value",
+      "path": "kv_cache_config.cache_levels.host_low_precision_fraction"
     },
     {
       "capture_policy": "int|none",

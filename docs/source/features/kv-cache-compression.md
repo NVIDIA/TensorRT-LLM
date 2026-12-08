@@ -13,6 +13,7 @@ SPDX-License-Identifier: Apache-2.0
   - [Cold-Page Quantization](#cold-page-quantization)
     - [TurboQuant Cold Pages](#turboquant-cold-pages)
   - [TriAttention](#triattention)
+  - [Level Methods](#level-methods)
 - [Support](#support)
 - [Further Reading](#further-reading)
 
@@ -469,6 +470,49 @@ llm = LLM(
 
 For calibration, configuration parameters, and current requirements, see the
 [detailed TriAttention example](source:examples/kv_cache_compression/triattention.md).
+
+### Cache Levels (prototype)
+
+The mixed-precision KV dtype and cold-page quantization store each block once, in one cache level of
+KVCacheManagerV2. A cache level is one hardware tier at one precision: `gpu.hi` (where new tokens are
+written), `gpu.lo` (low-precision Pages that Attention reads in place), `host.hi`, `host.lo`, `disk.hi`
+and `disk.lo`. Both features are configured as before:
+
+- The mixed-precision KV dtype (`kv_cache_config.dtype: mixed_nvfp4_<dtype>` with
+  `mixed_precision_first_n` and `mixed_precision_last_n`): the first and the last N tokens of a sequence
+  stay in `gpu.hi`, and the blocks between them move to `gpu.lo`. A token is stored once instead of once
+  per precision.
+- Cold-page quantization (`algorithm: quantization_for_cold_page`): Pages are quantized when they leave
+  the GPU. With `cold_page_v2: true`, a Page under GPU memory pressure is quantized once into `gpu.lo`,
+  where Attention reads it; it moves between `gpu.lo`, the host and the disk by plain copies and is never
+  decoded back. `cold_page_v2` cannot be combined with `quant: turboquant`, and TurboQuant cold pages run
+  as before.
+
+`kv_cache_config.cache_levels` sets the share of each hardware's KV budget that its low-precision level
+takes (`gpu_low_precision_fraction`, `host_low_precision_fraction`, `disk_low_precision_fraction`), or, as
+a list of one to three numbers, the same fractions in the order GPU, host, disk. A share that is left out
+takes the feature's default:
+
+- The mixed-precision KV dtype: `gpu.hi` keeps the first and last N tokens of the running requests and one
+  iteration's new tokens, and `gpu.lo` takes the rest of the GPU budget (at least 0.1). With chunked
+  prefill a request's earlier chunks move to `gpu.lo`, so only its first and last N tokens and its current
+  chunk must fit `gpu.hi`; without chunked prefill a request must fit `gpu.hi` by itself. The host and the
+  disk are split like the GPU.
+- `cold_page_v2`: `gpu.lo` takes 0.1 of the GPU budget.
+
+A deployment that cannot use the levels runs the feature as before, and the start-up log says why.
+
+```yaml
+kv_cache_config:
+  dtype: mixed_nvfp4_fp8
+  mixed_precision_first_n: 256
+  mixed_precision_last_n: 256
+  cache_levels:
+    gpu_low_precision_fraction: 0.5
+```
+
+The short form `cache_levels: [0.5]` gives the same GPU share; `[0.5, 1.0]` also keeps only low-precision
+Pages in the host cache.
 
 ## Support
 

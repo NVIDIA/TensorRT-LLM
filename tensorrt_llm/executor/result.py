@@ -695,6 +695,7 @@ class GenerationResultBase:
                 existing_disagg_params = self.disaggregated_params
                 remote_tail_start = getattr(response_result,
                                             "remote_tail_start", None)
+                level_list = getattr(response_result, "kv_level_list", None)
                 # Use `replace` to preserve things like `mrope_position_ids_handle` and
                 # `mrope_position_deltas_handle`. However, explicitly set
                 # `multimodal_embedding_handles=None` since they should no longer be needed.
@@ -704,7 +705,11 @@ class GenerationResultBase:
                     first_gen_tokens=[] if remote_tail_start is not None else
                     context_phase_params.first_gen_tokens,
                     ctx_request_id=context_phase_params.req_id,
-                    opaque_state=context_phase_params.opaque_state,
+                    # With cache levels the context server's answer carries the level of every
+                    # prompt block here (bytes set by LlmRequest.create_response); the native
+                    # field is the C++ transceiver's and empty with the Python one.
+                    opaque_state=level_list if isinstance(level_list, bytes)
+                    else context_phase_params.opaque_state,
                     draft_tokens=[] if remote_tail_start is not None else
                     context_phase_params.draft_tokens,
                     ctx_dp_rank=context_phase_params.ctx_dp_rank,

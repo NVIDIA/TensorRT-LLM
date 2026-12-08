@@ -548,6 +548,9 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
     _supports_mixed_precision_kv = True
     _own_pool_is_mixed_precision_low = True
 
+    # Cache levels: FP8 level 0 uses 352-byte ``fp8rope`` records read in gpu.lo.
+    cache_levels_sparse_record_format = "fp8rope"
+
     def __init__(
         self,
         kv_cache_config: KvCacheConfig,

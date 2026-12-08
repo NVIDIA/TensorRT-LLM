@@ -6044,8 +6044,10 @@ class KvCacheCompressionConfig(StrictBaseModel):
 
 
 _TURBOQUANT_BITS = (2, 3, 4)
+# cold_page_v2 reads the low-precision GPU level in the model's NVFP4
+# format: an option of quant="nvfp4" only.
 _NVFP4_COLD_PAGE_OPTIONS = frozenset(
-    {"nvfp4_residual_dim", "scale_checkpoint_path"})
+    {"nvfp4_residual_dim", "scale_checkpoint_path", "cold_page_v2"})
 _TURBOQUANT_COLD_PAGE_OPTIONS = frozenset(
     {"turboquant_bits", "turboquant_seed"})
 
@@ -6119,6 +6121,37 @@ class ColdPageQuantizationCompressionConfig(KvCacheCompressionConfig):
         "same expected distortion; the default is one under which the "
         "all-equal vector, a common structured input, also gets a typical "
         "distortion.")
+    cold_page_v2: bool = Field(
+        default=False,
+        status="prototype",
+        description=
+        "True (cold page v2): under GPU memory pressure, quantize full committed pages into a "
+        "low-precision GPU cache level that attention reads in place, instead of "
+        "quantizing them on the way to the host. A quantized page is never decoded "
+        "back: it moves between the low-precision GPU, host and disk levels by plain "
+        "copies, so each page is quantized once. The low-precision format is the "
+        "model's own attention-readable format. Requires KV cache manager V2 and a "
+        "host cache; kv_cache_config.cache_levels.gpu_low_precision_fraction sets the share "
+        "of the GPU KV cache budget given to the low-precision GPU level (default 0.1)."
+    )
+
+    @model_validator(mode="after")
+    def validate_cold_page_v2(self) -> 'ColdPageQuantizationCompressionConfig':
+        if self.cold_page_v2 and self.mixed_precision_high_window is not None:
+            raise ValueError(
+                "cold_page_v2 cannot be combined with "
+                "mixed_precision_first_n / mixed_precision_last_n.")
+        if self.cold_page_v2 and self.quant != "nvfp4":
+            raise ValueError(
+                f"cold_page_v2 cannot be combined with quant={self.quant!r}: "
+                "attention reads its low-precision GPU cache level in place, "
+                "in the model's own low-precision format, and a quantized "
+                "page leaves the GPU by plain copies; storing it below the "
+                f"GPU as a {self.quant!r} page would quantize it a second "
+                "time. Use cold_page_v2 with quant='nvfp4', or "
+                f"quant={self.quant!r} without cold_page_v2 (the plain cold "
+                "page).")
+        return self
 
     @property
     def mixed_precision_high_window(self) -> Optional[tuple[int, int]]:
@@ -6719,6 +6752,91 @@ class RemoteCacheConfig(StrictBaseModel):
         return self
 
 
+#: The fields of KvCacheLevelsConfig in the order of its short form (a list).
+_CACHE_LEVELS_SHORT_FORM = ("gpu_low_precision_fraction",
+                            "host_low_precision_fraction",
+                            "disk_low_precision_fraction")
+
+
+class KvCacheLevelsConfig(StrictBaseModel):
+    """Shares of the cache levels of KV cache manager v2.
+
+    A cache level is one hardware tier at one precision: `gpu.hi` (where new tokens are
+    written), `gpu.lo` (low-precision pages that attention reads in place), `host.hi`,
+    `host.lo`, `disk.hi`, `disk.lo`. A page lives in one level. The levels are built for
+    the mixed-precision KV dtype (`dtype='mixed_nvfp4_<dtype>'`) and for cold-page
+    compression (`kv_cache_compression_config.algorithm='quantization_for_cold_page'`); a
+    share that is left out takes that feature's default. The short form is a list of one
+    to three fractions in the order GPU, host, disk: `cache_levels: [0.8, 0.2, 0.5]`.
+    """
+
+    gpu_low_precision_fraction: Optional[float] = Field(
+        default=None,
+        ge=0,
+        lt=1,
+        status="prototype",
+        description=
+        "Share of the GPU KV budget given to the low-precision GPU level. None takes the "
+        "configured feature's default: for the mixed-precision KV dtype the high-precision "
+        "GPU level keeps the first / last N tokens of the running requests and one "
+        "iteration's new tokens, and the low-precision level the rest (at least 0.1); for "
+        "cold_page_v2 0.1. Without chunked prefill a request must fit the high-precision "
+        "GPU level by itself, so a larger share shortens the longest request; the start-up "
+        "log prints both.")
+    host_low_precision_fraction: Optional[float] = Field(
+        default=None,
+        ge=0,
+        le=1,
+        status="prototype",
+        description=
+        "Share of the host cache given to its low-precision level; 1 builds no "
+        "high-precision host level, 0 no low-precision one. None takes the configured "
+        "feature's default: the GPU share for the mixed-precision KV dtype, 1 for "
+        "cold-page compression.")
+    disk_low_precision_fraction: Optional[float] = Field(
+        default=None,
+        ge=0,
+        le=1,
+        status="prototype",
+        description=
+        "Share of the disk cache given to its low-precision level; None follows the host "
+        "share.")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _from_short_form(cls, data: Any) -> Any:
+        """``[gpu, host, disk]``: the fractions in that order; a missing one takes the default."""
+        if not isinstance(data, (list, tuple)):
+            return data
+        if not 1 <= len(data) <= len(_CACHE_LEVELS_SHORT_FORM):
+            raise ValueError(
+                "kv_cache_config.cache_levels as a list takes 1 to 3 fractions (GPU, host, "
+                f"disk in that order), got {len(data)}.")
+        return dict(zip(_CACHE_LEVELS_SHORT_FORM, data))
+
+    @classmethod
+    def __get_pydantic_json_schema__(cls, core_schema, handler):
+        """The editor schema takes the short form too."""
+        json_schema = super().__get_pydantic_json_schema__(core_schema, handler)
+        definition = handler.resolve_ref_schema(json_schema)
+        named = {
+            key: definition.pop(key)
+            for key in ("type", "properties", "required",
+                        "additionalProperties") if key in definition
+        }
+        share = dict(type="number", minimum=0, maximum=1)
+        gpu_share = dict(type="number", minimum=0, exclusiveMaximum=1)
+        short_form = dict(type="array",
+                          minItems=1,
+                          maxItems=len(_CACHE_LEVELS_SHORT_FORM),
+                          prefixItems=[
+                              dict(anyOf=[item, dict(type="null")])
+                              for item in (gpu_share, share, share)
+                          ])
+        definition["anyOf"] = [named, short_form]
+        return json_schema
+
+
 # Mixed-precision KV dtype: "mixed_<low dtype>_<high dtype>". The
 # first/last tokens and the attention inputs use the second dtype;
 # the full history is stored in the first. Requires KV cache manager V2.
@@ -7114,6 +7232,17 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         description="KV cache manager v2 configuration for block reuse policies."
     )
 
+    # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
+    cache_levels: Optional[KvCacheLevelsConfig] = Field(
+        default=None,
+        status="prototype",
+        description=
+        "KV cache manager v2: the shares of the cache levels (a cache level is one "
+        "hardware at one precision) of the mixed-precision KV dtype or of cold-page "
+        "compression, by name or as a list of 1 to 3 fractions in the order GPU, host, "
+        "disk. None (default): that feature's default shares; without either feature the "
+        "cache tiers are built as before.")
+
     def _to_pybind(self):
         config = _KvCacheConfig(
             enable_block_reuse=self.enable_block_reuse,
@@ -7376,6 +7505,28 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
                 "kv_cache_config.remote_cache_config.level and "
                 "enable_kv_pool_rebalance cannot both be set: a rebalance "
                 "would claim donor chunks while every request waits")
+        return self
+
+    @model_validator(mode='after')
+    def validate_cache_levels(self) -> 'KvCacheConfig':
+        cache_levels = self.cache_levels
+        if cache_levels is None:
+            return self
+        if self.use_kv_cache_manager_v2 is False:
+            raise ValueError(
+                "kv_cache_config.cache_levels requires use_kv_cache_manager_v2")
+        if self.remote_cache_config is not None and self.remote_cache_config.level is not None:
+            raise ValueError(
+                "kv_cache_config.cache_levels builds low-precision levels and cannot be "
+                "combined with remote_cache_config.level.")
+        if cache_levels.host_low_precision_fraction is not None and self.host_cache_size == 0:
+            raise ValueError(
+                "kv_cache_config.cache_levels.host_low_precision_fraction is set but "
+                "host_cache_size is 0 (no host cache level).")
+        if cache_levels.disk_low_precision_fraction is not None and not self.disk_cache_size:
+            raise ValueError(
+                "kv_cache_config.cache_levels.disk_low_precision_fraction is set but "
+                "disk_cache_size is not (no disk cache level).")
         return self
 
     @model_validator(mode='after')
@@ -9674,6 +9825,38 @@ class TorchLlmArgs(BaseLlmArgs):
                 "disable_mm_encoder and mm_encoder_only are mutually "
                 "exclusive: one skips the multimodal encoder, the other runs "
                 "only the multimodal encoder.")
+        return self
+
+    @model_validator(mode="after")
+    def validate_cache_levels(self) -> 'TorchLlmArgs':
+        """Reject a kv_cache_config.cache_levels that no configured feature builds levels for."""
+        cache_levels = self.kv_cache_config.cache_levels
+        compression = self.kv_cache_compression_config
+        cold_page = getattr(compression, "algorithm",
+                            None) == "quantization_for_cold_page"
+        if getattr(compression, "cold_page_v2",
+                   False) and self.max_beam_width != 1:
+            raise ValueError(
+                "kv_cache_compression_config.cold_page_v2 requires single-beam execution."
+            )
+        if getattr(compression, "cold_page_v2",
+                   False) and self.sleep_config is not None:
+            # Mixed-precision KV, the other way to build a low-precision GPU
+            # level, is refused with sleep_config by validate_mixed_precision_kv.
+            raise ValueError(
+                "kv_cache_compression_config.cold_page_v2 with sleep_config is not "
+                "supported: sleep moves the held pages of every GPU cache level to "
+                "the host or disk by layer group, not by precision, so a page of "
+                "the low-precision GPU level could land where it cannot be stored "
+                "or taken back.")
+        if cache_levels is None:
+            return self
+        if self.kv_cache_config.mixed_precision_kv is None and not cold_page:
+            raise ValueError(
+                "kv_cache_config.cache_levels gives the shares of the cache levels of the "
+                "mixed-precision KV dtype (kv_cache_config.dtype='mixed_nvfp4_<dtype>') or "
+                "of cold-page compression (kv_cache_compression_config.algorithm="
+                "'quantization_for_cold_page'); neither is configured.")
         return self
 
     @model_validator(mode="after")

@@ -26,6 +26,7 @@ from tensorrt_llm._torch.modules.multi_stream_utils import (
     maybe_execute_in_parallel,
 )
 from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse import cache_levels_of
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor, maybe_compile
 from tensorrt_llm._utils import (
     get_sm_version,
@@ -1391,6 +1392,26 @@ class Indexer(nn.Module):
             indexer_params.quant_block_size,
             data_bytes_per_token=indexer_params.data_bytes_per_token,
         )
+        cache_levels = cache_levels_of(metadata)
+        if cache_levels is not None:
+            # Cache levels prototype: a token whose block is in the read-in-place level is gathered
+            # from that level's view (Indexer.sparse_attn_indexer); its level-0 mapping becomes -1.
+            fp8_flat_indices, scale_flat_indices = cache_levels.split_context_key_mappings(
+                metadata,
+                kv_positions,
+                req_indices,
+                fp8_flat_indices,
+                scale_flat_indices,
+                lambda page_table: _compute_slot_mappings(
+                    kv_positions,
+                    page_table,
+                    req_indices,
+                    indexer_params.head_dim,
+                    indexer_params.tokens_per_block,
+                    indexer_params.quant_block_size,
+                    data_bytes_per_token=indexer_params.data_bytes_per_token,
+                ),
+            )
 
         host_slot_mapping_fp8_fullkv.copy_(fp8_flat_indices)
         host_slot_mapping_scale_fullkv.copy_(scale_flat_indices)
@@ -2042,6 +2063,8 @@ class Indexer(nn.Module):
         num_tokens = metadata.num_tokens
 
         num_gen_tokens = num_tokens - num_ctx_tokens
+        # Cache levels prototype: the two-level read state; None unless a second GPU level is read.
+        cache_levels = cache_levels_of(metadata)
         gvr_prior_indices = None
         if self.top_k.needs_gvr_prior:
             assert metadata.gvr_prior_indices is not None
@@ -2102,6 +2125,17 @@ class Indexer(nn.Module):
                         num_k_tokens,
                         gather_head_dim,
                     )
+                    if cache_levels is not None:
+                        # One pass per level: the keys of read-in-place blocks are filled in.
+                        chunk_k_fp8, chunk_k_scale = cache_levels.merge_context_keys(
+                            self,
+                            metadata,
+                            chunk_k_fp8,
+                            chunk_k_scale,
+                            chunk.k_token_start,
+                            num_k_tokens,
+                            gather_head_dim,
+                        )
 
                     chunk_num_token = chunk.token_end - chunk.token_start
                     if batch_q_split is None:
@@ -2372,6 +2406,9 @@ class Indexer(nn.Module):
                     # ext tiers are single-CTA/sort-path only; row reordering
                     # routes the Top-K through order_row, which excludes them
                     and metadata.kv_lens_row_reorder is None
+                    # cache-levels: with one pass per cache level the kernel would emit from the
+                    # logits of one level only
+                    and cache_levels is None
                 ):
                     gvr_emit_kwargs = self.top_k.prepare_gvr_emission(
                         num_generations,
@@ -2404,18 +2441,23 @@ class Indexer(nn.Module):
                     elif dsl_kernel_split:
                         dsl_schedule_meta = metadata.scheduler_metadata_buffer_expanded
 
-                    logits_decode = torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
-                        dsl_q,
-                        decode_q_scale,
-                        k_cache,
-                        weights_decode,
-                        dsl_context_lens,
-                        dsl_block_table,
-                        dsl_schedule_meta,
-                        indexer_max_seq_len,
-                        **gvr_emit_kwargs,
-                        **dsl_split_kwargs,
-                    )
+                    decode_block_table = dsl_block_table
+
+                    def run_logits(
+                        key_view: torch.Tensor, page_table: torch.Tensor
+                    ) -> torch.Tensor:
+                        return torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
+                            dsl_q,
+                            decode_q_scale,
+                            key_view,
+                            weights_decode,
+                            dsl_context_lens,
+                            page_table,
+                            dsl_schedule_meta,
+                            indexer_max_seq_len,
+                            **gvr_emit_kwargs,
+                            **dsl_split_kwargs,
+                        )
                 else:
                     # FP8 DSL kernel natively supports next_n ∈ {1, 2, 3, 4}.
                     # Atom-split benefits small-batch / low-ntask configs by
@@ -2436,17 +2478,22 @@ class Indexer(nn.Module):
                         fp8_schedule_meta = metadata.scheduler_metadata_buffer_expanded
                     elif dsl_kernel_split:
                         fp8_schedule_meta = metadata.scheduler_metadata_buffer_expanded
-                    logits_decode = torch.ops.trtllm.cute_dsl_fp8_paged_mqa_logits(
-                        dsl_q,
-                        k_cache,
-                        weights_decode,
-                        fp8_ctx_lens,
-                        fp8_block_table,
-                        fp8_schedule_meta,
-                        indexer_max_seq_len,
-                        **gvr_emit_kwargs,
-                        **dsl_split_kwargs,
-                    )
+                    decode_block_table = fp8_block_table
+
+                    def run_logits(
+                        key_view: torch.Tensor, page_table: torch.Tensor
+                    ) -> torch.Tensor:
+                        return torch.ops.trtllm.cute_dsl_fp8_paged_mqa_logits(
+                            dsl_q,
+                            key_view,
+                            weights_decode,
+                            fp8_ctx_lens,
+                            page_table,
+                            fp8_schedule_meta,
+                            indexer_max_seq_len,
+                            **gvr_emit_kwargs,
+                            **dsl_split_kwargs,
+                        )
             else:
                 decode_q_scale = (
                     q_scale[token_offset : token_offset + num_gen_tokens, ...]
@@ -2460,15 +2507,26 @@ class Indexer(nn.Module):
                     decode_q_scale = decode_q_scale.view(
                         q_decode.shape[0], q_decode.shape[1], self.n_heads
                     )
-                logits_decode = self._call_paged_mqa_logits(
-                    q_decode,
-                    k_cache,
-                    weights_decode,
-                    context_lens,
-                    block_table,
-                    scheduler_metadata_buffer,
-                    indexer_max_seq_len,
-                    decode_q_scale,
+                decode_block_table = block_table
+
+                def run_logits(key_view: torch.Tensor, page_table: torch.Tensor) -> torch.Tensor:
+                    return self._call_paged_mqa_logits(
+                        q_decode,
+                        key_view,
+                        weights_decode,
+                        context_lens,
+                        page_table,
+                        scheduler_metadata_buffer,
+                        indexer_max_seq_len,
+                        decode_q_scale,
+                    )
+
+            if cache_levels is None:
+                logits_decode = run_logits(k_cache, decode_block_table)
+            else:
+                # Cache levels: one pass per GPU cache level, merged by the level of each block.
+                logits_decode = cache_levels.decode_logits(
+                    self, metadata, run_logits, k_cache, decode_block_table
                 )
 
             # Native/GVR use logical lengths; radix uses score-column lengths.

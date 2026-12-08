@@ -1,0 +1,347 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Cache levels in main's configurations: the shares of ``kv_cache_config.cache_levels`` and ``cold_page_v2`` of
+cold-page compression, what they accept and what they refuse before a model is loaded."""
+
+import pytest
+from pydantic import ValidationError
+
+from tensorrt_llm.llmapi import KvCacheLevelsConfig
+from tensorrt_llm.llmapi.llm_args import (
+    ColdPageQuantizationCompressionConfig,
+    KvCacheConfig,
+    SleepConfig,
+    TorchLlmArgs,
+)
+
+pytestmark = pytest.mark.cpu_only
+
+MIXED = dict(dtype="mixed_nvfp4_fp8", mixed_precision_first_n=64, mixed_precision_last_n=64)
+
+
+def _kv(**fields) -> KvCacheConfig:
+    fields.setdefault("use_kv_cache_manager_v2", True)
+    return KvCacheConfig(**fields)
+
+
+def _args(kv_cache_config, compression=None, **fields) -> TorchLlmArgs:
+    return TorchLlmArgs(
+        model="/tmp/dummy_model",
+        kv_cache_config=kv_cache_config,
+        kv_cache_compression_config=compression,
+        **fields,
+    )
+
+
+def test_the_shares_default_to_the_features_own_and_are_checked_for_range():
+    shares = KvCacheLevelsConfig()
+    assert (
+        shares.gpu_low_precision_fraction,
+        shares.host_low_precision_fraction,
+        shares.disk_low_precision_fraction,
+    ) == (None,) * 3
+    assert KvCacheConfig().cache_levels is None
+    KvCacheLevelsConfig(
+        gpu_low_precision_fraction=0.0,
+        host_low_precision_fraction=1.0,
+        disk_low_precision_fraction=0.0,
+    )
+    # gpu.hi can never be empty (a request must fit it); the host and the disk may hold one precision only.
+    for bad in (
+        dict(gpu_low_precision_fraction=1.0),
+        dict(gpu_low_precision_fraction=-0.1),
+        dict(host_low_precision_fraction=1.5),
+    ):
+        with pytest.raises(ValidationError):
+            KvCacheLevelsConfig(**bad)
+    with pytest.raises(ValidationError):
+        KvCacheLevelsConfig(
+            gpu_low_precision_fraction=0.5, low_format="raw"
+        )  # no field beyond the three shares
+
+
+def test_the_short_form_lists_the_shares_of_the_gpu_the_host_and_the_disk():
+    """``cache_levels: [gpu, host, disk]``: one to three shares in that order, the missing ones the defaults; each
+    is checked like the named field."""
+    host, disk = (
+        dict(host_cache_size=1 << 30),
+        dict(disk_cache_size=1 << 30, disk_cache_path="/tmp"),
+    )
+    assert _kv(cache_levels=[0.8]).cache_levels == KvCacheLevelsConfig(
+        gpu_low_precision_fraction=0.8
+    )
+    assert _kv(cache_levels=[0.8, 0.2], **host).cache_levels == KvCacheLevelsConfig(
+        gpu_low_precision_fraction=0.8, host_low_precision_fraction=0.2
+    )
+    shares = _kv(cache_levels=(0.8, 0.2, 0.5), **host, **disk).cache_levels
+    assert shares.disk_low_precision_fraction == 0.5
+    for bad in ([], [0.5, 0.5, 0.5, 0.5], [1.0], [0.5, 1.5]):
+        with pytest.raises(ValidationError):
+            _kv(cache_levels=bad, **host)
+    # The named form's checks of the configuration hold for the short form too.
+    with pytest.raises(ValidationError, match="host_cache_size is 0"):
+        _kv(cache_levels=[0.5, 0.5], host_cache_size=0)
+
+
+def test_the_kv_cache_config_refuses_shares_it_has_no_level_for():
+    with pytest.raises(ValidationError, match="requires use_kv_cache_manager_v2"):
+        KvCacheConfig(
+            cache_levels=KvCacheLevelsConfig(gpu_low_precision_fraction=0.3),
+            use_kv_cache_manager_v2=False,
+        )
+    with pytest.raises(ValidationError, match="host_cache_size is 0"):
+        _kv(cache_levels=KvCacheLevelsConfig(host_low_precision_fraction=0.5), host_cache_size=0)
+    with pytest.raises(ValidationError, match="disk_cache_size is"):
+        _kv(
+            cache_levels=KvCacheLevelsConfig(disk_low_precision_fraction=0.5),
+            host_cache_size=1 << 30,
+        )
+    accepted = _kv(
+        cache_levels=KvCacheLevelsConfig(
+            gpu_low_precision_fraction=0.3, host_low_precision_fraction=1.0
+        ),
+        host_cache_size=1 << 30,
+    )
+    assert accepted.cache_levels.gpu_low_precision_fraction == 0.3
+
+
+def test_cold_page_v2_is_an_option_of_the_nvfp4_cold_page_only():
+    default = ColdPageQuantizationCompressionConfig()
+    assert default.cold_page_v2 is False and default.model_dump()["cold_page_v2"] is False
+    assert ColdPageQuantizationCompressionConfig(cold_page_v2=True).quant == "nvfp4"
+    # TurboQuant pages leave the GPU through main's cold-page codec; cold_page_v2 would quantize them twice.
+    with pytest.raises(
+        ValidationError, match="cold_page_v2 cannot be combined with quant='turboquant'"
+    ):
+        ColdPageQuantizationCompressionConfig(quant="turboquant", cold_page_v2=True)
+    assert ColdPageQuantizationCompressionConfig(quant="turboquant").cold_page_v2 is False
+    # The cold-page first N / last N window keeps high-precision pages below the GPU, cold_page_v2 none.
+    with pytest.raises(ValidationError, match="mixed_precision_first_n / mixed_precision_last_n"):
+        ColdPageQuantizationCompressionConfig(cold_page_v2=True, mixed_precision_first_n=64)
+    with pytest.raises(ValidationError):  # an NVFP4 option is not a TurboQuant option
+        ColdPageQuantizationCompressionConfig(quant="turboquant", nvfp4_residual_dim=0)
+
+
+def test_the_arguments_accept_the_features_with_their_shares():
+    host = 1 << 30
+    _args(_kv(**MIXED, cache_levels=KvCacheLevelsConfig(gpu_low_precision_fraction=0.25)))
+    _args(
+        _kv(
+            cache_levels=KvCacheLevelsConfig(host_low_precision_fraction=0.5), host_cache_size=host
+        ),
+        ColdPageQuantizationCompressionConfig(
+            mixed_precision_first_n=64, mixed_precision_last_n=64
+        ),
+    )
+    _args(
+        _kv(cache_levels=KvCacheLevelsConfig(gpu_low_precision_fraction=0.3), host_cache_size=host),
+        ColdPageQuantizationCompressionConfig(cold_page_v2=True),
+    )
+    # Nothing configured is main's configuration.
+    assert _args(_kv()).kv_cache_config.cache_levels is None
+
+
+def test_the_arguments_refuse_what_no_feature_builds_levels_for():
+    with pytest.raises(ValidationError, match="neither is configured"):
+        _args(_kv(cache_levels=KvCacheLevelsConfig(gpu_low_precision_fraction=0.3)))
+    with pytest.raises(ValidationError, match="neither is configured"):
+        _args(
+            _kv(
+                cache_levels=KvCacheLevelsConfig(host_low_precision_fraction=1.0),
+                host_cache_size=1 << 30,
+            )
+        )
+
+
+def test_cold_page_v2_refuses_sleep_and_beam_search():
+    v2 = ColdPageQuantizationCompressionConfig(cold_page_v2=True)
+    host = _kv(host_cache_size=1 << 30)
+    with pytest.raises(ValidationError, match="cold_page_v2 with sleep_config is not supported"):
+        _args(host, v2, sleep_config=SleepConfig())
+    with pytest.raises(ValidationError, match="requires single-beam execution"):
+        _args(host, v2, max_beam_width=2)
+    # Main's cold page keeps both.
+    _args(host, ColdPageQuantizationCompressionConfig(), sleep_config=SleepConfig())
+
+
+def test_the_mixed_dtype_keeps_mains_refusals():
+    with pytest.raises(ValidationError, match="use_kv_cache_manager_v2=True"):
+        _args(KvCacheConfig(**MIXED, use_kv_cache_manager_v2=False))
+    with pytest.raises(
+        ValidationError, match="cannot be combined with kv_cache_compression_config"
+    ):
+        _args(_kv(**MIXED, host_cache_size=1 << 30), ColdPageQuantizationCompressionConfig())
+    with pytest.raises(ValidationError, match="sleep_config is not supported"):
+        _args(_kv(**MIXED), sleep_config=SleepConfig())
+
+
+def test_cold_page_v2_fails_fast_when_cache_levels_cannot_run():
+    """Explicit cold_page_v2=True must raise ValueError instead of silently falling back to plain cold page."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels import plan
+
+    def _run_choice(compression_cfg, *, is_v2=True, host_cache_size=1 << 30):
+        kv = _kv(host_cache_size=host_cache_size)
+        llm_args = _args(kv, compression_cfg)
+        factory = object.__new__(KvCacheCreator)
+        factory._llm_args = llm_args
+        factory._kv_cache_config = llm_args.kv_cache_config
+        factory._is_kv_cache_manager_v2 = is_v2
+        factory._kv_cache_manager_cls = KVCacheManagerV2
+        factory._cache_levels_decided = False
+        factory._cache_levels_deciding = False
+        factory._cache_levels_choice = None
+        factory._model_engine = SimpleNamespace(
+            model=SimpleNamespace(
+                model_config=SimpleNamespace(
+                    quant_config=None,
+                    modeling_v2_target=None,
+                    sparse_attention_config=None,
+                )
+            ),
+            attn_runtime_features=SimpleNamespace(chunked_prefill=True),
+        )
+        factory._cache_levels_facts = lambda: plan.CacheLevelsFacts(
+            kv_cache_config=llm_args.kv_cache_config,
+            kv_dtype=None,
+            attn_backend="TRTLLM",
+            sm_version=100,
+            compression_config=compression_cfg,
+        )
+        return factory._choose_cache_levels()
+
+    with pytest.raises(ValueError, match="cold_page_v2=True requires cache levels"):
+        _run_choice(ColdPageQuantizationCompressionConfig(cold_page_v2=True), is_v2=False)
+    with pytest.raises(ValueError, match="cold_page_v2=True requires cache levels"):
+        _run_choice(
+            ColdPageQuantizationCompressionConfig(cold_page_v2=True),
+            is_v2=True,
+            host_cache_size=0,
+        )
+    # Plain cold page (cold_page_v2=False) keeps main's legacy fallback when V1 is selected.
+    plain = _run_choice(ColdPageQuantizationCompressionConfig(), is_v2=False)
+    assert not plain.runs and plain.keeps_mains_code
+
+
+def test_default_mixed_dsv4_sets_hot_window_blocks_and_explicit_share_wins():
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels import plan
+
+    kv = SimpleNamespace(cache_levels=None, max_util_for_resume=0.95)
+    manager = SimpleNamespace(
+        _cache_levels_gpu_quota=1 << 30,
+        _cache_levels_kv_cache_config=kv,
+        tokens_per_block=128,
+        max_draft_len=0,
+        num_extra_kv_tokens=0,
+        max_num_tokens=8192,
+        max_seq_len=8192,
+        _get_generation_request_capacity=lambda: 16,
+        _gpu_quota_for_max_tokens=lambda padded, util: 944774225 - 4 * (2 << 20),
+        is_estimating_kv_cache=False,
+    )
+    choice = plan.LevelChoice(
+        plan.MIXED_DTYPE, True, "dsv4_records", "mixed", window=(256, 256), chunked_prefill=True
+    )
+    shares, blocks = plan._shares(manager, choice, None)
+    assert blocks == 229 and shares[plan.Hardware.GPU][1] == "default of first_last_n"
+
+    # Explicit user share takes precedence and does not install a default window cap.
+    kv.cache_levels = SimpleNamespace(
+        gpu_low_precision_fraction=0.25,
+        host_low_precision_fraction=None,
+        disk_low_precision_fraction=None,
+    )
+    shares_pin, blocks_pin = plan._shares(manager, choice, None)
+    assert blocks_pin is None and shares_pin[plan.Hardware.GPU] == (0.25, "given")
+
+    # Non-dsv4 formats do not attach a hot_window_blocks cap.
+    kv.cache_levels = None
+    _, blocks_dsa = plan._shares(manager, replace(choice, low_format="fp8rope"), None)
+    _, blocks_dense = plan._shares(manager, replace(choice, low_format="nvfp4_rows"), None)
+    assert blocks_dsa is None and blocks_dense is None
+
+
+def test_reuse_fit_cut_trims_incoming_low_blocks_only_when_contended_and_hot_fits():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.reuse import reuse_fit_cut
+
+    def _make_manager(lo_total, lo_free, lo_evict, hi_free, hi_evict, page_levels):
+        stats = {
+            0: [SimpleNamespace(total=512, free=hi_free, evictable=hi_evict)],
+            1: [SimpleNamespace(total=lo_total, free=lo_free, evictable=lo_evict)],
+        }
+        native = SimpleNamespace(
+            get_life_cycle_pool_group_indices=lambda lv: [0],
+            get_storage_statistics=lambda lv: stats[int(lv)],
+            is_read_in_place_layer_group=lambda g: True,
+            return_level=lambda lv, g: 1 if int(lv) in (1, 2) else 0,
+        )
+        mgr = SimpleNamespace(
+            impl=native,
+            tokens_per_block=32,
+            _cache_levels_capacity=SimpleNamespace(level1=1),
+        )
+        kv_cache = SimpleNamespace(
+            num_committed_tokens=len(page_levels) * 32,
+            get_page_info=lambda g: {"level": np.array(page_levels, dtype=np.int32)},
+        )
+        return mgr, kv_cache
+
+    # 1. Contended gpu.lo (39/43 locked, 4 available) + ample gpu.hi (354 free) -> trims to 4 blocks (128 tokens).
+    mgr, kc = _make_manager(43, 0, 4, 300, 54, [2] * 39)
+    assert reuse_fit_cut(mgr, kc, prompt_tokens=180 * 32) == 4 * 32
+
+    # 2. Uncontended gpu.lo (0 locked) -> no trim.
+    mgr, kc = _make_manager(43, 0, 43, 300, 54, [2] * 39)
+    assert reuse_fit_cut(mgr, kc, prompt_tokens=180 * 32) is None
+
+    # 3. Contended gpu.lo but gpu.hi lacks room to recompute suffix -> no trim.
+    mgr, kc = _make_manager(43, 0, 4, 50, 50, [2] * 39)
+    assert reuse_fit_cut(mgr, kc, prompt_tokens=180 * 32) is None
+
+    # 4. Two blocks already resident in gpu.lo + 37 incoming from host.lo, 4 avail -> keeps 2 resident + 2 incoming.
+    mgr, kc = _make_manager(43, 0, 4, 300, 54, [1, 1] + [2] * 37)
+    assert reuse_fit_cut(mgr, kc, prompt_tokens=180 * 32) == 4 * 32
+
+    # 5. Two layer groups sharing one gpu.lo pool (3+3=6 incoming vs 4 available) -> trims to 2 blocks (64 tokens).
+    shared_stats = {
+        0: [SimpleNamespace(total=512, free=300, evictable=54)],
+        1: [SimpleNamespace(total=10, free=4, evictable=0)],
+    }
+    shared_native = SimpleNamespace(
+        get_life_cycle_pool_group_indices=lambda lv: [0, 0],
+        get_storage_statistics=lambda lv: shared_stats[int(lv)],
+        is_read_in_place_layer_group=lambda g: True,
+        return_level=lambda lv, g: 1 if int(lv) in (1, 2) else 0,
+    )
+    shared_mgr = SimpleNamespace(
+        impl=shared_native,
+        tokens_per_block=32,
+        _cache_levels_capacity=SimpleNamespace(level1=1),
+    )
+    shared_kc = SimpleNamespace(
+        num_committed_tokens=3 * 32,
+        get_page_info=lambda g: {"level": np.array([2, 2, 2], dtype=np.int32)},
+    )
+    assert reuse_fit_cut(shared_mgr, shared_kc, prompt_tokens=10 * 32) == 2 * 32

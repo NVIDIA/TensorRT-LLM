@@ -32,6 +32,7 @@
 #include "kv_cache_manager_v2/utils/reentrantSharedMutex.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cuda.h>
@@ -134,6 +135,28 @@ class Batch;
 // KvCacheManager — top-level KV cache manager.
 // Mirrors Python's KVCacheManager.
 // ---------------------------------------------------------------------------
+//! The layer groups and the level chains of a configuration's virtual levels (cache levels with a precision), as a
+//! manager built from the configuration has them, worked out without building one: nothing is allocated, and the
+//! manager runs the same rules. What the plan of the levels needs before its one build.
+struct VirtualLevelLayout
+{
+    //! Per layer group (LifeCycleId): read in place at the read-in-place level (false when the list has none).
+    std::vector<bool> readInPlace;
+    //! Per layer group: attention without a sliding window (not recurrent state).
+    std::vector<bool> fullHistory;
+    //! Per layer group: the bytes of one of its pages at level 0 (every pool of its pool group).
+    std::vector<size_t> hotPageBytes;
+    //! Per layer group: its pool group at a HIGH level below level 0 (the layout of the lossless default codec).
+    std::vector<int> highPoolGroups;
+    //! Per level: the level its evicted pages fall into, or nullopt when they are dropped.
+    std::vector<std::optional<int>> evictionSuccessors;
+    //! Per ordered pair of levels [src][dst]: the kind of the transition matrix.
+    std::vector<std::vector<TransitionKind>> kinds;
+};
+
+//! The VirtualLevelLayout of `config` (validated first).
+[[nodiscard]] VirtualLevelLayout planVirtualLevels(KVCacheManagerConfig const& config);
+
 class KvCacheManager : public std::enable_shared_from_this<KvCacheManager>
 {
 public:
@@ -221,6 +244,11 @@ public:
 
     // Move reuse-matched pages without claiming or extending their request retention policy.
     bool prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens, CacheLevel target, bool knownNoDigest);
+
+    //! KvCache::markBlockPressureLevel for the pages of the reuse tree along the match of a prompt; returns the
+    //! pages changed.
+    int markReusePressureLevel(ReuseScope reuseScope, TokenSpan inputTokens, std::optional<CacheLevel> level,
+        std::vector<LayerGroupId> const& layerGroups = {}, bool knownNoDigest = false);
 
     // knownNoDigest: from external text_only knowledge, never a scan (see Hasher::update).
     // Defaults false (safe: the scanning path is taken).
@@ -762,7 +790,8 @@ private:
     void _adjustLevel(CacheLevel level, size_t quota);
     bool _needAdjustment(CacheLevel level) const;
     TypedVec<PoolGroupIndex, float> const& _getTargetRatioList(CacheLevel level) const;
-    TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> _gatherLastLevelPersistentPages() const;
+    //! The held pages that stay at `level`, which ends its eviction chain, when it is resized.
+    TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> _gatherPersistentPages(CacheLevel level) const;
 
     PeakBlockStatsByCacheLevel _currentBlockStatsByCacheLevel() const;
     void _resetIterationPeakNumBlocks(std::optional<CacheLevel> cacheLevel = std::nullopt);
@@ -773,7 +802,8 @@ private:
 
     // Current per-pool-group utilization ratios for the hot and cold representations.
     TypedVec<PoolGroupIndex, float> _currentHotRatio() const;
-    TypedVec<PoolGroupIndex, float> _currentColdRatios() const;
+    //! Average ratio list of the levels below the first that have this precision (they share one pool grouping).
+    TypedVec<PoolGroupIndex, float> _currentColdRatios(CachePrecision precision) const;
 
     KVCacheManagerConfig mConfig;
     LifeCycleRegistry mLifeCycles;
@@ -813,7 +843,9 @@ private:
     MovingAverage mAvgPromptLength;
 
     TypedVec<PoolGroupIndex, float> mTargetRatioListHot;
-    TypedVec<PoolGroupIndex, float> mTargetRatioListCold;
+    // One list per precision: HIGH and LOW levels below the first have different pool groupings. Without a level
+    // table every such level has one precision label and only that entry is read.
+    std::array<TypedVec<PoolGroupIndex, float>, kNumCachePrecisions> mTargetRatioListCold;
 
     int mNumCreatedKvCaches{0};
     int mNumSampledKvCaches{0};

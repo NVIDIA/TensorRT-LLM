@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 import unittest
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from importlib.util import find_spec
@@ -47,6 +47,7 @@ if not TYPE_CHECKING and find_spec("kv_cache_manager_v2") is not None:
         BufferConfig,
         BufferId,
         CacheLevel,
+        CachePrecision,
         CacheTier,
         CorruptedError,
         CudaStream,
@@ -78,6 +79,8 @@ if not TYPE_CHECKING and find_spec("kv_cache_manager_v2") is not None:
         SwaScratchReuseConfig,
         TokenId,
         TokenIdExt,
+        TransferResult,
+        TransitionKind,
         _introspection,
         _KVCache,
         gen_multimodal_cache_key_tokens,
@@ -112,6 +115,7 @@ else:
         BufferConfig,
         BufferId,
         CacheLevel,
+        CachePrecision,
         CacheTier,
         CorruptedError,
         CudaStream,
@@ -143,6 +147,8 @@ else:
         SwaScratchReuseConfig,
         TokenId,
         TokenIdExt,
+        TransferResult,
+        TransitionKind,
         _introspection,
         _KVCache,
         gen_multimodal_cache_key_tokens,
@@ -7452,6 +7458,88 @@ class TestNoBatching(TestKVCacheManagerV2):
                     request.kv_cache.close()
             if hasattr(self, "manager"):
                 self.manager.clear_reusable_blocks()
+
+    @parameterized.expand([(False,), (True,)])
+    def test_all_high_levels_preserve_host_offload(self, explicit_high: bool) -> None:
+        page_bytes = 1 << 20
+        config = KVCacheManagerConfig(
+            tokens_per_block=4,
+            layers=[
+                AttentionLayerConfig(
+                    layer_id=0, buffers=[BufferConfig(role=Role.KEY, size=page_bytes)]
+                )
+            ],
+            cache_tiers=[
+                GpuCacheTierConfig(quota=8 * page_bytes),
+                HostCacheTierConfig(quota=8 * page_bytes),
+            ],
+            max_util_for_resume=1.0,
+        )
+        if explicit_high:
+            config.level_precisions = [CachePrecision.HIGH, CachePrecision.HIGH]
+        self.manager = KVCacheManager(config)
+        self.assertEqual(self.manager.has_virtual_levels, explicit_high)
+        prompt = list(range(12))
+        with TemporaryCudaStream([]) as stream:
+            handle = cast(CudaStream, stream.handle)
+            with closing(self.manager.create_kv_cache(None, [])) as first:
+                self.assertTrue(first.resume(handle) and first.resize(len(prompt)))
+                first.commit(prompt)
+            with closing(self.manager.create_kv_cache(None, [])) as filler:
+                self.assertTrue(filler.resume(handle) and filler.resize(32))
+            with closing(self.manager.create_kv_cache(None, prompt)) as reader:
+                self.assertEqual(reader.get_page_info(0)["level"].tolist()[:3], [1, 1, 1])
+                self.assertTrue(reader.resume(handle))
+                self.assertEqual(reader.get_page_info(0)["level"].tolist()[:3], [0, 0, 0])
+        self.assertEqual(self.manager.conversion_pages()["DECODE_HIGH"], 3 if explicit_high else 0)
+        self.assertEqual(self.manager.conversion_pages(0), self.manager.conversion_pages())
+        self.assertEqual(bool(self.manager.get_level_counters()["moved"]), explicit_high)
+        with self.assertRaises(IndexError):
+            self.manager.conversion_pages(1)
+
+    def test_commit_recomputed_suffix_with_full_read_in_place_pool(self) -> None:
+        page_bytes = 1 << 20
+        config = KVCacheManagerConfig(
+            tokens_per_block=4,
+            layers=[
+                AttentionLayerConfig(
+                    layer_id=0, buffers=[BufferConfig(role=Role.KEY, size=page_bytes)]
+                )
+            ],
+            cache_tiers=[
+                GpuCacheTierConfig(quota=8 * page_bytes),
+                GpuCacheTierConfig(quota=4 * page_bytes),
+                HostCacheTierConfig(quota=16 * page_bytes),
+            ],
+            level_precisions=[CachePrecision.HIGH, CachePrecision.LOW, CachePrecision.LOW],
+            transition_cells=[(0, 1, TransitionKind.BOTH), (0, 2, TransitionKind.ALGORITHM)],
+            max_util_for_resume=1.0,
+        )
+        codec = _introspection.create_test_padding_cold_page_codec({0: 2 * page_bytes})
+        self.manager = KVCacheManager(config, cold_page_codec=codec)
+        prompt = list(range(12))
+        with (
+            TemporaryCudaStream([]) as stream,
+            closing(self.manager.create_kv_cache(ReuseScope(), [])) as first,
+        ):
+            handle = cast(CudaStream, stream.handle)
+            self.assertTrue(first.resume(handle) and first.resize(len(prompt)))
+            first.commit(prompt)
+            first.suspend()
+            self.assertEqual(
+                self.manager.transfer_blocks([first], [[0, 1, 2]], 2), [[TransferResult.MOVED] * 3]
+            )
+            # The prefix pins both low slots. Publish the recomputed suffix from its existing hot slot.
+            with closing(self.manager.create_kv_cache(ReuseScope(), prompt[:8])) as reader:
+                self.assertTrue(reader.resume(handle) and reader.resize(len(prompt)))
+                self.assertEqual(reader.get_page_info(0)["level"].tolist(), [1, 1, 0])
+                hot_slot = reader.get_base_page_indices(0)[2]
+                reader.commit(prompt[8:])
+                with closing(self.manager.create_kv_cache(ReuseScope(), prompt)) as probe:
+                    self.assertEqual(probe.get_page_info(0)["slot"][2], hot_slot)
+                    self.assertEqual(probe.get_page_info(0)["level"].tolist()[:3], [1, 1, 0])
+                self.assertEqual(first.get_page_info(0)["level"][2], 2)
+                self.assertEqual(self.manager.conversion_pages()["DECODE_LOW"], 0)
 
     def test_cold_codec_merges_lifecycles_from_different_hot_pool_groups(self) -> None:
         """Padding merges full attention with one of two differently-sized SWA LCs."""

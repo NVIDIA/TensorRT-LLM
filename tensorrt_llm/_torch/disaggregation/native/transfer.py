@@ -273,8 +273,13 @@ class RecvReqInfo:
     # Single-use token the receiver minted for this writer; echoed in every
     # KV result. Carried as a separate REQUEST_DATA frame, not in to_bytes().
     kv_result_report_token: bytes = field(default=b"", repr=False, compare=False)
+    # The receiver's gpu.lo slots (Chunk.low_block_ids_per_layer_groups); None, and then not on the wire,
+    # on a receiver without a low-precision GPU level.
+    low_block_ids_per_layer_groups: Optional[list[np.ndarray]] = None
 
     def to_bytes(self) -> bytes:
+        low = self.low_block_ids_per_layer_groups
+        low = {} if low is None else {"low_block_ids_per_layer_groups": [a.tobytes() for a in low]}
         return msgpack.packb(
             {
                 "sender_req_id": self.sender_req_id,
@@ -289,6 +294,7 @@ class RecvReqInfo:
                 "slice_id": self.slice_id,
                 "context_first": self.context_first,
                 **({"wants_no_submission_result": True} if self.wants_no_submission_result else {}),
+                **low,
             }
         )
 
@@ -298,6 +304,9 @@ class RecvReqInfo:
         d["block_ids_per_layer_groups"] = [
             np.frombuffer(b, dtype=np.int64).copy() for b in d["block_ids_per_layer_groups"]
         ]
+        if "low_block_ids_per_layer_groups" in d:
+            low = d["low_block_ids_per_layer_groups"]
+            d["low_block_ids_per_layer_groups"] = [np.frombuffer(b, np.int64).copy() for b in low]
         from_older_release = _OLDER_RELEASE_REQUEST_KEY in d
         d.pop(_OLDER_RELEASE_REQUEST_KEY, None)
         # The report token comes only from its own checked REQUEST_DATA frame.
@@ -2668,6 +2677,50 @@ class Sender(SenderBase):
             ranges.append((start, max(start, end)))
         return ranges
 
+    def _low_level_fragments(
+        self, task: KVSendTask, req_info: RecvReqInfo, peer_ri: RankInfo
+    ) -> list[tuple[np.ndarray, np.ndarray, int, tuple[str, str]]]:
+        """The gpu.lo pages of this piece and the receiver's gpu.lo slots for them, per layer group: ``(source
+        addresses, destination addresses, page bytes, memory types)``, whole pages, paired by the positional rule
+        of level 0. A block in one level here for which the receiver prepared a page in the other level fails the
+        request; it is never skipped."""
+        src = (task._chunk.block_ids_per_layer_groups, task._chunk.low_block_ids_per_layer_groups)
+        dst = (req_info.block_ids_per_layer_groups, req_info.low_block_ids_per_layer_groups)
+        if src[1] is None or dst[1] is None:
+            return []
+        tpb = self._registrar.self_extractor.page_table.tokens_per_block
+        start = req_info.dst_start_token // tpb if req_info.dst_start_token is not None else 0
+        peer_pools = {low.layer_group_id: low.pool for low in peer_ri.low_pools}
+        fragments = []
+        for low in self._registrar.self_rank_info.low_pools:
+            group, pool, peer_pool = low.layer_group_id, low.pool, peer_pools[low.layer_group_id]
+            src_hi, src_lo, dst_hi, dst_lo = (
+                np.asarray(tables[group], dtype=np.int64) for tables in (*src, *dst)
+            )
+            if not src_hi.size == src_lo.size == dst_hi.size == dst_lo.size:
+                raise ValueError(f"the block tables of layer group {group} differ in length")
+            crossed = ((src_lo >= 0) & (dst_hi >= 0)) | ((src_hi >= 0) & (dst_lo >= 0))
+            crossed[:start] = False
+            if crossed.any():
+                block = int(np.flatnonzero(crossed)[0])
+                here, there = ("gpu.lo", "gpu.hi") if src_lo[block] >= 0 else ("gpu.hi", "gpu.lo")
+                raise ValueError(
+                    f"request {task._unique_rid}: block {block} of layer group {group} is in {here} on "
+                    f"the context server and the generation server prepared a page in {there} for it "
+                    f"({int(crossed.sum())} such blocks); a page is written only into the same level."
+                )
+            paired = Sender._paired_ordinals(src_lo, dst_lo, start)
+            if paired.size:
+                fragments.append(
+                    (
+                        pool.base_address + src_lo[paired] * pool.slot_stride_bytes,
+                        peer_pool.base_address + dst_lo[paired] * peer_pool.slot_stride_bytes,
+                        int(pool.slot_bytes),
+                        (pool.memory_type, peer_pool.memory_type),
+                    )
+                )
+        return fragments
+
     @nvtx_range("_build_kv_write_meta")
     def _build_kv_write_meta(self, task: KVSendTask, req_info: RecvReqInfo) -> WriteMeta:
         peer_ri = self._registrar.get_peer_rank_info(req_info.instance_name, req_info.instance_rank)
@@ -2794,6 +2847,15 @@ class Sender(SenderBase):
                 size_specs[memory_types].append(
                     (rp.src.memory.ptrs.size, rp.src.memory.bytes_per_region)
                 )
+
+        if getattr(task._chunk, "low_block_ids_per_layer_groups", None) is not None:
+            # The pages of the low-precision GPU level go into the receiver's gpu.lo, whole.
+            for src_ptrs, dst_ptrs, page_bytes, memory_types in self._low_level_fragments(
+                task, req_info, peer_ri
+            ):
+                src_frag_parts[memory_types].append(src_ptrs)
+                dst_frag_parts[memory_types].append(dst_ptrs)
+                size_specs[memory_types].append((src_ptrs.size, page_bytes))
 
         transfer_groups = []
         if src_frag_parts:
@@ -4643,6 +4705,9 @@ class Receiver(ReceiverBase):
             instance_name=self_ri.instance_name,
             instance_rank=self_ri.instance_rank,
             block_ids_per_layer_groups=task._chunk.block_ids_per_layer_groups,
+            low_block_ids_per_layer_groups=getattr(
+                task._chunk, "low_block_ids_per_layer_groups", None
+            ),
             unique_rid=task._unique_rid,
             dst_start_token=None,
             aux_slot=task._aux_slot,
@@ -4960,6 +5025,7 @@ class Receiver(ReceiverBase):
                 sender_info = RankInfo.from_bytes(message[0])
                 validate_protocol_version(sender_info)
                 self._registrar.validate_bounded_replay_compatible(sender_info)
+                self._registrar.validate_levels_compatible(sender_info)
                 MambaPolicy.validate_peer_compatible(
                     self._registrar.self_rank_info,
                     sender_info,
@@ -6909,6 +6975,17 @@ class TransferWorker:
             memory_descs = get_unique_pool_memory_descs(
                 self._rank_info.page_table, self._rank_info.device_id, memory_type
             )
+            if memory_type == "VRAM" and self._rank_info.low_pools is not None:
+                # The pools of the low-precision GPU level: the peer writes whole pages into them.
+                memory_descs += {
+                    low.pool.base_address: (
+                        low.pool.base_address,
+                        low.pool.num_slots * low.pool.slot_stride_bytes,
+                        self._rank_info.device_id,
+                        f"kv_cache_low_level_pool{low.layer_group_id}",
+                    )
+                    for low in self._rank_info.low_pools
+                }.values()
             if memory_descs:
                 reg_memory_desc = RegMemoryDescs(memory_type, memory_descs)
                 self._agent.register_memory(reg_memory_desc)

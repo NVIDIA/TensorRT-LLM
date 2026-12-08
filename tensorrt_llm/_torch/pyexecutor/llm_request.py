@@ -1353,6 +1353,9 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.py_csa2_remote_tail_mode = None
         self.py_csa2_remote_tail_start = None
         self.py_csa2_remote_tail_split = None
+        # Disaggregated serving with cache levels: the level of every prompt block when the hand-over
+        # started (the transceiver sets it on a context-only request; create_response hands it on).
+        self.py_kv_level_list: Optional[bytes] = None
         self._cached_tokens = 0
         self._cached_tokens_set = False
 
@@ -1453,6 +1456,9 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         )
         if getattr(self, "py_csa2_remote_tail_mode", None) == "source":
             llm_result.remote_tail_start = self.py_csa2_remote_tail_start
+        if getattr(self, "py_kv_level_list", None) is not None:
+            # The answer of a context server with cache levels: the generation server allocates by it.
+            llm_result.kv_level_list = self.py_kv_level_list
         llm_result.cached_tokens = self.cached_tokens
         if is_final and not self.is_generation_only_request:
             # A generation-only request runs no context pass here.

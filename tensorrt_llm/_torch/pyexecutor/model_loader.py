@@ -241,6 +241,17 @@ def validate_and_set_mamba_ssm_cache_dtype(
     config.quant_config.mamba_ssm_philox_rounds = mamba_ssm_philox_rounds
 
 
+def _loader_kv_dtype(llm_args: TorchLlmArgs, model_config: ModelConfig) -> str:
+    """kv_cache_config.dtype as the loader applies it to the model."""
+    dtype = llm_args.kv_cache_config.dtype
+    if not (isinstance(dtype, str) and dtype.startswith("mixed_")):
+        return dtype
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import \
+        loader_kv_dtype
+
+    return loader_kv_dtype(llm_args, model_config)
+
+
 def validate_and_set_kv_cache_quant(model_config: ModelConfig,
                                     pyt_kv_cache_dtype: str) -> None:
     logger.info(
@@ -2052,7 +2063,7 @@ class ModelLoader:
         validate_encoder_decoder_kv_cache_config(config,
                                                  self.llm_args.kv_cache_config)
         validate_and_set_kv_cache_quant(config,
-                                        self.llm_args.kv_cache_config.dtype)
+                                        _loader_kv_dtype(self.llm_args, config))
         validate_fp4_mla_config(config, self.llm_args)
         validate_and_set_mamba_ssm_cache_dtype(
             config, self.llm_args.kv_cache_config.mamba_ssm_cache_dtype,

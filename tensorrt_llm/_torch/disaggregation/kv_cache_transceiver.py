@@ -339,6 +339,10 @@ class KvCacheTransceiver(ABC):
         """Whether pipelined prefill-transfer is enabled."""
         return False
 
+    def level_method_refusal(self, req: LlmRequest) -> Optional[str]:
+        """Why this rank refuses ``req`` with its cache levels; None when it does not."""
+        return None
+
     def has_inflight_transfer(self, req: LlmRequest) -> bool:
         """Whether this transceiver still owns transfer resources for req.
 

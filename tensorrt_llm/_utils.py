@@ -1152,11 +1152,28 @@ class KVCacheEventSerializer:
         return json_str
 
     @staticmethod
+    def _level_names_to_json(json_data, data, names):
+        """Add the hardware and the precision of the cache level(s) of an event."""
+        for name in names:
+            value = getattr(data, name, None)
+            if value is None:
+                continue
+            if isinstance(value, (list, tuple)):
+                json_data[name] = list(value)
+            elif isinstance(value, str):
+                json_data[name] = value
+            else:
+                json_data[name] = KVCacheEventSerializer._event_diff_to_json(
+                    value)
+        return json_data
+
+    @staticmethod
     def _created_to_json(data):
-        return {
-            "type": "created",
-            "num_blocks_per_cache_level": data.num_blocks_per_cache_level
-        }
+        return KVCacheEventSerializer._level_names_to_json(
+            {
+                "type": "created",
+                "num_blocks_per_cache_level": data.num_blocks_per_cache_level
+            }, data, ("cache_tiers", "cache_precisions"))
 
     @staticmethod
     def _stored_to_json(data):
@@ -1173,6 +1190,12 @@ class KVCacheEventSerializer:
 
     @staticmethod
     def _stored_block_to_json(data):
+        return KVCacheEventSerializer._level_names_to_json(
+            KVCacheEventSerializer._stored_block_fields_to_json(data), data,
+            ("cache_tier", "cache_precision"))
+
+    @staticmethod
+    def _stored_block_fields_to_json(data):
         return {
             "type":
             "stored_block",
@@ -1199,16 +1222,17 @@ class KVCacheEventSerializer:
 
     @staticmethod
     def _updated_to_json(data):
-        return {
-            "type":
-            "updated",
-            "block_hash":
-            data.block_hash,
-            "cache_level":
-            KVCacheEventSerializer._event_diff_to_json(data.cache_level),
-            "priority":
-            KVCacheEventSerializer._event_diff_to_json(data.priority)
-        }
+        return KVCacheEventSerializer._level_names_to_json(
+            {
+                "type":
+                "updated",
+                "block_hash":
+                data.block_hash,
+                "cache_level":
+                KVCacheEventSerializer._event_diff_to_json(data.cache_level),
+                "priority":
+                KVCacheEventSerializer._event_diff_to_json(data.priority)
+            }, data, ("cache_tier", "cache_precision"))
 
     @staticmethod
     def _event_diff_to_json(data):

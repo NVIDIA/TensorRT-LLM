@@ -10,6 +10,14 @@ from typing import TYPE_CHECKING, Dict, Optional, Set, Tuple
 import torch
 
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import (
+    CacheLevelsRead,
+    get_cache_levels_reader,
+)
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse import (
+    Dsv4CacheLevelsBatch,
+    cache_levels_of,
+)
 from tensorrt_llm._torch.utils import maybe_compile
 from tensorrt_llm._utils import prefer_pinned
 
@@ -376,6 +384,19 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
 
         # Draft-sized sparse buffers for one-model MTP separate draft KV cache.
         self._init_draft_sparse_buffers()
+
+        self._init_dsv4_cache_levels()
+
+    def _init_cache_levels(self, capture_graph: bool) -> None:
+        """The DSA base sets up its own two-level read here; DeepSeek-V4's is `_init_dsv4_cache_levels`."""
+        return
+
+    def _init_dsv4_cache_levels(self) -> None:
+        """Cache levels: the two-level read state (`levels/read/sparse.py`), when the cache manager keeps part
+        of the compressed history in a read-in-place GPU level; `self.cache_levels` stays None everywhere else."""
+        reader = get_cache_levels_reader(self.kv_cache_manager)
+        if isinstance(reader, CacheLevelsRead):
+            self.cache_levels = Dsv4CacheLevelsBatch(self, reader)
 
     def _init_sparse_offload_state(self) -> None:
         """Validate fixed offload configuration and allocate persistent metadata."""
@@ -797,6 +818,10 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
 
         # For block offsets
         self.prepare_for_block_tables()
+        cache_levels = cache_levels_of(self)
+        if cache_levels is not None:
+            # Cache levels: the page table of the blocks that are in the read-in-place level.
+            cache_levels.prepare(self, kv_lens)
 
         # For indexer k cache (only needed when sparse layers exist)
         if has_sparse_layers:

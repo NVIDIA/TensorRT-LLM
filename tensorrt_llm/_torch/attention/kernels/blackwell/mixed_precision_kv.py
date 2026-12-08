@@ -171,11 +171,14 @@ class _PagedMixedPrecisionKV:
             low_page = cutlass.Int64(tables[0, request, page])
             high_page = cutlass.Int64(tables[1, request, page])
             if cutlass.const_expr(self.write):
-                self.codec.encode(
-                    view_row,
-                    low[low_page, kv, offset, head, None],
-                    group,
-                )
+                # Cache levels: a block that sits at cache level 0 has no low page; its new tokens go to
+                # the high pool only. A mixed-precision layer always has a low page.
+                if low_page >= 0:
+                    self.codec.encode(
+                        view_row,
+                        low[low_page, kv, offset, head, None],
+                        group,
+                    )
                 if high_page >= 0:
                     high_row = high[high_page, kv, offset, head, None]
                     _copy_native(
@@ -187,7 +190,8 @@ class _PagedMixedPrecisionKV:
                     _copy_native(
                         cute.local_tile(high_row, (self.codec.group_size,), (group,)), view_tile
                     )
-                else:
+                # Cache levels: a block that is in no level (no high page and no low page) is not read.
+                elif low_page >= 0:
                     self.codec.decode(
                         low[low_page, kv, offset, head, None],
                         group,

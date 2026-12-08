@@ -16,6 +16,14 @@ import tensorrt_llm
 import tensorrt_llm.bindings
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import (
+    CacheLevelsRead,
+    get_cache_levels_reader,
+)
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse import (
+    CacheLevelsBatch,
+    cache_levels_of,
+)
 from tensorrt_llm._torch.utils import maybe_compile
 from tensorrt_llm._utils import get_sm_version, prefer_pinned
 from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
@@ -83,6 +91,9 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
 
     # Sparse attention redirects the selected rows of the mixed-precision high pool itself.
     mixed_precision_block_offsets_redirect: ClassVar[bool] = False
+    # Cache levels prototype: the two-level read state of an instance whose cache manager reads a
+    # second GPU cache level in place (set in __post_init__); None everywhere else.
+    cache_levels: ClassVar[Optional[CacheLevelsBatch]] = None
     # The ragged rows are sized with the expanded indexer buffers, built from
     # the device-window KV bound and refreshed between the indexer updates.
     uses_base_ragged_row_hooks: ClassVar[bool] = False
@@ -327,6 +338,17 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self.create_buffers_for_indexer(capture_graph=capture_graph)
         self._create_nvfp4_mla_generation_buffers(capture_graph=capture_graph)
         self._init_dsa_sparse_offload_state()
+        self._init_cache_levels(capture_graph=capture_graph)
+
+    def _init_cache_levels(self, capture_graph: bool) -> None:
+        """Cache levels: set up the two-level read state when the cache manager has a second GPU level."""
+        reader = get_cache_levels_reader(self.kv_cache_manager)
+        if not isinstance(reader, CacheLevelsRead):
+            # No low GPU level; or the reader of another piece (a staging reader has no DSA read state).
+            return
+        self.cache_levels = CacheLevelsBatch(self, reader)
+        # Generation gathers the selected rows of both levels into these FP8 rows, as an NVFP4 cache does.
+        self._allocate_nvfp4_mla_generation_buffers(capture_graph=capture_graph)
 
     def _offloads_dsa_latent(self) -> bool:
         """Whether attention reads a DSA cache manager's MLA latent through the offload arena."""
@@ -1532,6 +1554,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             self.in_mtp_draft_loop
             or self.sparse_metadata_params.enable_kv_cache_offload
             or self.has_mixed_precision_high_rows
+            or cache_levels_of(self) is not None
             or struct is None
             or self._group_remap_struct_kv_id != id(self.kv_cache_manager)
             or shared_topk_indices is None
@@ -1908,6 +1931,10 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         host_block_table.masked_fill_(
             pad_cols.unsqueeze(0) >= num_blocks_per_seq[: self.num_seqs].unsqueeze(1), -1
         )
+        cache_levels = cache_levels_of(self)
+        if cache_levels is not None:
+            # A block in the read-in-place level leaves this table (-1) and enters the level's own.
+            cache_levels.prepare(self, kv_lens, host_block_table)
         # Copy to GPU
         self.block_table[: self.num_seqs, :max_blocks_used].copy_(
             host_block_table, non_blocking=True

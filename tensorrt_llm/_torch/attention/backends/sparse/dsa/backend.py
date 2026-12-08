@@ -20,6 +20,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
 )
 from tensorrt_llm._torch.attention.backends.trtllm import MlaLatentWriteTarget, TrtllmAttention
 from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse import cache_levels_of
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from ...fmha.prims_ts_dsa_sparse_mla import prims_ts_reads_nvfp4_mla_records
@@ -209,6 +210,13 @@ class DSATrtllmAttention(TrtllmAttention):
                     "an offloading worker through disaggregated KV transfer"
                 )
             return self._sparse_offload_arena_indices(topk_indices, metadata, forward_args), None
+
+        cache_levels = cache_levels_of(metadata)
+        if cache_levels is not None and cache_levels.needs_gather(is_generation):
+            return (
+                cache_levels.gather_rows(self, metadata, topk_indices, forward_args, is_generation),
+                None,
+            )
 
         local_layer_idx = self.get_local_layer_idx(metadata)
         kv_cache_dtype = getattr(metadata.kv_cache_manager, "dtype", None)

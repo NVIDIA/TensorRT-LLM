@@ -21,6 +21,7 @@ import msgpack
 from tensorrt_llm._torch.disaggregation.native.auxiliary import AuxBufferMeta
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import AttentionInfo
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import build_page_table_from_manager
+from tensorrt_llm._torch.disaggregation.resource.levels import LowPool, describe_low_pools
 from tensorrt_llm._torch.disaggregation.resource.page import KVCachePageTable
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._utils import get_size_in_bytes
@@ -87,6 +88,9 @@ class RankInfo:
     # compares global KV heads; their views reshard like the target's at any
     # attention TP.
     draft_layers_reshard_across_tp: bool = False
+    # The pools of the low-precision GPU level (gpu.lo) of a rank that has one; None, and then not on the
+    # wire, on every other rank.
+    low_pools: Optional[List[LowPool]] = None
 
     @property
     def tp_size_per_dp_group(self) -> int:
@@ -105,6 +109,9 @@ class RankInfo:
         if not self.draft_layers_reshard_across_tp:
             # Only a hosting manager's peers need the field.
             data.pop("draft_layers_reshard_across_tp")
+        if self.low_pools is None:
+            # Preserve the wire shape for ranks without a low-precision GPU level.
+            data.pop("low_pools")
         data["attention"] = self.attention.to_dict() if self.attention is not None else None
         data["aux_meta"] = self.aux_meta.to_dict() if self.aux_meta is not None else None
         data["page_table"] = self.page_table.to_dict() if self.page_table is not None else None
@@ -176,6 +183,7 @@ class RankInfo:
             ),
             aux_meta=aux_buffer_meta,
             page_table=build_page_table_from_manager(kvm),
+            low_pools=describe_low_pools(kvm),
             bounded_replay_on_generation=getattr(kvm, "bounded_replay_on_generation", False),
             num_draft_layers=len(draft_layer_ids),
             draft_kv_dtype=draft_kv_dtype,
@@ -196,6 +204,8 @@ class RankInfo:
             unpacked["page_table"] = KVCachePageTable.from_dict(unpacked["page_table"])
         if unpacked.get("aux_meta") is not None:
             unpacked["aux_meta"] = AuxBufferMeta.from_dict(unpacked["aux_meta"])
+        if unpacked.get("low_pools") is not None:
+            unpacked["low_pools"] = [LowPool.from_dict(low) for low in unpacked["low_pools"]]
         # A peer built with a newer RankInfo on the same protocol version can
         # send fields this build does not define; reject it as incompatible.
         unknown = sorted(set(unpacked) - {f.name for f in fields(cls)})

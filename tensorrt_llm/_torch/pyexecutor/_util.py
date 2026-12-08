@@ -1300,6 +1300,11 @@ class KvCacheCreator:
     _remote_donor: Optional["RemoteMemDonor"] = None
     # The donation handed to the final target manager (close_remote_donor).
     _handed_remote_donor: Optional["RemoteMemDonor"] = None
+    # Cache levels: the one decision of this executor (levels.plan.LevelChoice; _choose_cache_levels), and whether it
+    # was taken.
+    _cache_levels_choice: Optional[object] = None
+    _cache_levels_decided: bool = False
+    _cache_levels_deciding: bool = False
 
     def __init__(
         self,
@@ -1393,6 +1398,137 @@ class KvCacheCreator:
         # covers, computed in configure_kv_cache_capacity and carried to the KV manager so the scheduler
         # reads it directly instead of re-deriving it from pool layout. None until reserved (or w == 0).
         self._fp8_ctx_mla_kv_len_cap = None
+
+    def _choose_cache_levels(self) -> Optional[object]:
+        """Cache levels: the one decision of this executor (levels.plan.choose_levels), taken once before anything is
+        estimated or built; for the sparse families under the mixed dtype the model loader took it (it chose the KV
+        type the model was built with) and left it on the model configuration."""
+        if self._cache_levels_decided:
+            return self._cache_levels_choice
+        self._cache_levels_decided = True
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels import plan
+
+        if plan.configured_feature(self._llm_args) is None:
+            return None
+        model_config = self._model_engine.model.model_config
+        choice = getattr(model_config, "cache_levels", None)
+        if choice is None:
+            choice = plan.choose_levels(self._llm_args, model_config,
+                                        self._kv_cache_manager_cls,
+                                        self._cache_levels_facts())
+        if choice.runs and not self._is_kv_cache_manager_v2:
+            if getattr(model_config, "cache_levels", None) is not None:
+                raise RuntimeError(
+                    f"{choice.configuration}: the model was loaded for the cache levels, but the V1 KV cache "
+                    "manager was selected; set kv_cache_config.use_kv_cache_manager_v2=True."
+                )
+            choice = dataclasses.replace(
+                choice,
+                keeps_mains_code=True,
+                reasons=("the V1 KV cache manager has no cache levels", ))
+        if not choice.runs:
+            if getattr(self._kv_cache_config, "cache_levels", None) is not None:
+                raise ValueError(
+                    "kv_cache_config.cache_levels gives the shares of the cache levels, but "
+                    f"{choice.describe()}. Remove cache_levels.")
+            if choice.feature == plan.COLD_PAGE and choice.gpu_lo:
+                raise ValueError(
+                    "kv_cache_compression_config.cold_page_v2=True requires cache levels with a low-precision GPU "
+                    f"level, but {choice.describe()}.")
+        if choice.runs and choice.manager_cls is not None:
+            self._kv_cache_manager_cls = choice.manager_cls
+        if choice.runs and choice.feature == plan.MIXED_DTYPE:
+            # How the prompts arrive, which the loader's decision does not know: with chunks only a request's window
+            # and current chunk must fit gpu.hi (the manager sizes gpu.hi and the longest request from it).
+            choice = dataclasses.replace(
+                choice,
+                chunked_prefill=bool(
+                    self._model_engine.attn_runtime_features.chunked_prefill))
+        plan.log_choice(choice)
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import \
+            announce_cache_levels_read
+
+        announce_cache_levels_read(self._model_engine.model, choice.runs
+                                   and choice.gpu_lo)
+        self._cache_levels_choice = choice
+        return choice
+
+    def _cache_levels_runs(self, feature: str) -> bool:
+        if (not getattr(self, "_cache_levels_decided", True)
+                and not getattr(self, "_cache_levels_deciding", False)
+                and hasattr(self, "_kv_cache_manager_cls")):
+            # Asked before the start-up took the decision: take it now (once).
+            self._choose_cache_levels()
+        choice = getattr(self, "_cache_levels_choice", None)
+        if getattr(self, "_cache_levels_deciding", False):
+            # While the facts of the decision are read: as if the levels ran (main's questions about its own two
+            # pools then get the answer of the levels).
+            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import \
+                configured_feature
+            return configured_feature(self._llm_args) == feature
+        return choice is not None and choice.runs and choice.feature == feature
+
+    def _cache_levels_facts(self) -> object:
+        """What the decision knows of this deployment, after the model was loaded."""
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
+            COLD_PAGE_ALGORITHM, CacheLevelsFacts)
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.staging import \
+            attention_modules_outside_staging
+
+        model_engine = self._model_engine
+        model_config = model_engine.model.model_config
+        quant_mode = getattr(model_config.quant_config, "quant_mode", None)
+        if quant_mode is not None and quant_mode.has_fp8_kv_cache():
+            kv_dtype = tensorrt_llm.bindings.DataType.FP8
+        elif quant_mode is not None and quant_mode.has_fp4_kv_cache():
+            kv_dtype = tensorrt_llm.bindings.DataType.NVFP4
+        else:
+            kv_dtype = str_dtype_to_binding(
+                torch_dtype_to_str(model_engine.model.config.torch_dtype))
+        compression = self._llm_args.kv_cache_compression_config
+        self._cache_levels_deciding = True
+        try:
+            separate_draft_kv = self._should_create_separate_draft_kv_cache()
+        finally:
+            self._cache_levels_deciding = False
+        return CacheLevelsFacts(
+            kv_cache_config=self._kv_cache_config,
+            kv_dtype=kv_dtype,
+            attn_backend=getattr(self._llm_args, "attn_backend", None),
+            attn_backend_cls=getattr(
+                getattr(model_engine, "attn_backend", None), "__name__", None),
+            sm_version=get_sm_version(),
+            separate_draft_kv=separate_draft_kv,
+            cp_helix=bool(model_engine.mapping.has_cp_helix()),
+            modeling_v2_target=getattr(model_config, "modeling_v2_target",
+                                       None) is not None,
+            num_kv_shared_layers=int(
+                getattr(getattr(model_config, "pretrained_config", None),
+                        "num_kv_shared_layers", 0) or 0),
+            attention_outside_staging=attention_modules_outside_staging(
+                model_engine.model),
+            spec_config=model_engine.spec_config,
+            sparse_attention_config=self._sparse_attention_config,
+            compression_config=compression
+            if getattr(compression, "algorithm", None) == COLD_PAGE_ALGORITHM
+            else None,
+            max_beam_width=int(
+                getattr(self._llm_args, "max_beam_width", 1) or 1),
+        )
+
+    def _mains_mixed_precision_kv(
+            self,
+            kv_cache_config: Optional[KvCacheConfig] = None
+    ) -> Optional[object]:
+        """kv_cache_config.mixed_precision_kv when MAIN'S two-pool mixed precision builds it; None when the dtype runs on
+        the cache levels."""
+        if kv_cache_config is None:
+            kv_cache_config = getattr(self, "_kv_cache_config", None)
+        mixed = getattr(kv_cache_config, "mixed_precision_kv", None)
+        if mixed is not None and KvCacheCreator._cache_levels_runs(
+                self, "mixed_dtype"):
+            return None
+        return mixed
 
     def _reject_unused_v2_only_fields(self, mapping: Mapping,
                                       llm_args: TorchLlmArgs) -> None:
@@ -2232,6 +2368,8 @@ class KvCacheCreator:
                 "models, disable it.")
 
         if estimating_kv_cache:
+            # Cache levels: the one decision, before anything of the KV cache is estimated.
+            self._choose_cache_levels()
             # User-provided pool sizing can underprovision the temporary
             # estimation cache and cause warmup to hang or fail. Override it
             # before budgeting, then restore it in configure_kv_cache_capacity().
@@ -2761,6 +2899,12 @@ class KvCacheCreator:
                            is not None else self._kv_cache_config)
         kv_cache_manager_cls = self._get_model_kv_cache_manager_cls(
             kv_cache_config)
+        # Cache levels: the class a Modeling V2 target names for the levels.
+        choice = self._cache_levels_choice
+        if (choice is not None and choice.runs
+                and choice.manager_cls is not None
+                and issubclass(choice.manager_cls, kv_cache_manager_cls)):
+            kv_cache_manager_cls = choice.manager_cls
 
         # When using separate draft KV cache in one-model speculative decoding,
         # use layer_mask to include only target layers. The draft layers should
@@ -2820,6 +2964,7 @@ class KvCacheCreator:
             kv_events_config=None if estimating_kv_cache else
             self._llm_args.kv_cache_config.kv_events_config,
             cold_page_codec_provider=cold_page_codec_provider,
+            cache_levels=self._cache_levels_choice,
             joint_kv_cache_reuse=self._joint_kv_cache_reuse,
             layer_specs=draft_specs or unified_layer_specs,
             shared_draft_block_width=shared_draft_block_width,
@@ -3104,8 +3249,7 @@ class KvCacheCreator:
                 self._model_engine.model.model_config):
             return "the target uses different KV cache geometry across layers"
         if not defer_worker_local:
-            if getattr(self._kv_cache_config, "mixed_precision_kv",
-                       None) is not None:
+            if KvCacheCreator._mains_mixed_precision_kv(self) is not None:
                 return "retained-token mixed-precision KV cache is enabled"
             if self._llm_args.kv_cache_compression_config is not None:
                 return "KV cache compression is enabled"
@@ -3189,8 +3333,7 @@ class KvCacheCreator:
             return f"pipeline_parallel_size is {self._mapping.pp_size}, not 1"
         if self._mapping.cp_size != 1:
             return f"context_parallel_size is {self._mapping.cp_size}, not 1"
-        if getattr(self._kv_cache_config, "mixed_precision_kv",
-                   None) is not None:
+        if KvCacheCreator._mains_mixed_precision_kv(self) is not None:
             return "retained-token mixed-precision KV cache is enabled"
         if self._llm_args.kv_cache_compression_config is not None:
             return "KV cache compression is enabled"
@@ -3736,7 +3879,9 @@ class KvCacheCreator:
                 max_attention_window):
             max_attention_window = None
         update = {"max_attention_window": max_attention_window}
-        if (kv_cache_config.mixed_precision_kv is not None and
+        # (Asked through the class: main's own test calls this function with a stand-in for the creator.)
+        if (KvCacheCreator._mains_mixed_precision_kv(
+                self, kv_cache_config) is not None and
                 not self._speculative_config.spec_dec_mode.is_mtp_one_model()):
             # MTP layers use mixed-precision KV like the target; a drafter with
             # its own architecture uses the "auto" KV dtype instead.
@@ -3845,6 +3990,7 @@ class KvCacheCreator:
                                             "enable_locality_domains", False),
             disable_overlap_scheduler=self._disable_overlap_scheduler,
             cold_page_codec_provider=cold_page_codec_provider,
+            cache_levels=self._cache_levels_choice,
             joint_kv_cache_reuse=self._joint_kv_cache_reuse,
             remote_donor=remote_donor,
         )
@@ -4549,6 +4695,25 @@ class KvCacheCreator:
         other managers are built per build, as the estimation one is shut down.
         """
         config = self._llm_args.kv_cache_compression_config
+        choice = self._cache_levels_choice
+        if choice is not None and choice.runs:
+            # Cache levels: the codec provider of the low-precision pages (the family's format; for main's cold-page
+            # page main's own object, from the user's options without the window, which the levels keep).
+            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.methods.cold_page import (
+                ColdPage, codec_options)
+
+            if not self._cold_page_codec_provider_built:
+                self._cold_page_codec_provider = self._kv_cache_manager_cls.create_cache_levels_codec_provider(
+                    choice.low_format, self._model_engine, kv_cache_config,
+                    codec_options(config) if config is not None else None)
+                self._cold_page_codec_provider_built = True
+            if choice.feature == "mixed_dtype":
+                return None  # the manager moves the window itself
+            return ColdPage(config,
+                            self._cold_page_codec_provider,
+                            pretrained_config=self._model_engine.model.
+                            model_config.pretrained_config,
+                            typical_request_tokens=kv_cache_config.avg_seq_len)
         if config is None or config.algorithm != "quantization_for_cold_page":
             return create_kv_cache_compression_manager(
                 config,
@@ -4566,6 +4731,8 @@ class KvCacheCreator:
                        resources: Dict,
                        estimating_kv_cache: bool = False) -> None:
         """Construct KV caches for model and draft model (if applicable)."""
+        # Cache levels: the one decision, when try_prepare_estimation did not estimate.
+        self._choose_cache_levels()
         if self._skip_est:
             self.configure_kv_cache_capacity()
         original_max_seq_len = self._max_seq_len
@@ -4631,6 +4798,9 @@ class KvCacheCreator:
         cold_page_codec_provider = (
             compression_manager if compression_manager is not None
             and compression_manager.provides_cold_page_codec else None)
+        if self._cache_levels_runs("mixed_dtype"):
+            # Cache levels: no compression manager; the codec provider of gpu.lo goes to the managers.
+            cold_page_codec_provider = self._cold_page_codec_provider
 
         # The early donation goes to the final target, which owns it; a separate draft only waits for it.
         early_donor = None if estimating_kv_cache else self._remote_donor
@@ -4882,6 +5052,7 @@ def _create_kv_cache_manager(
         is_disagg: bool = False,
         disable_overlap_scheduler: bool = False,
         cold_page_codec_provider: Optional[object] = None,
+        cache_levels: Optional[object] = None,
         kv_events_config: Optional[KVEventsConfig] = None,
         joint_kv_cache_reuse: bool = False,
         max_cuda_graph_batch_size: Optional[int] = None,
@@ -5056,6 +5227,8 @@ def _create_kv_cache_manager(
         manager_extra_kwargs["max_copy_beam_width"] = max_copy_beam_width
         manager_extra_kwargs[
             "cold_page_codec_provider"] = cold_page_codec_provider
+        if cache_levels is not None:
+            manager_extra_kwargs["cache_levels"] = cache_levels
         if getattr(spec_config, "enable_confidence_scheduling", False):
             manager_extra_kwargs["num_reserved_index_slots"] = (
                 _get_num_reserved_index_slots(spec_config, estimating_kv_cache))

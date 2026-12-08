@@ -236,6 +236,23 @@ _COLD_PAGE_FORMAT_CASES = [
         (generator.SERVE_SCHEMA, {"kv_cache_config": {"mixed_precision_last_n": -1}}, False),
         (generator.SERVE_SCHEMA, {"kv_cache_config": {"mixed_precision_config": {}}}, False),
         (generator.SERVE_SCHEMA, {"kv_cache_config": {"enable_mix_precision": "nvfp4"}}, False),
+        # The shares of the cache levels, by name or as a list in the order GPU, host, disk.
+        (
+            generator.SERVE_SCHEMA,
+            {"kv_cache_config": {"cache_levels": {"gpu_low_precision_fraction": 0.5}}},
+            True,
+        ),
+        (generator.SERVE_SCHEMA, {"kv_cache_config": {"cache_levels": [0.8, 0.2, 1]}}, True),
+        (generator.SERVE_SCHEMA, {"kv_cache_config": {"cache_levels": [0.8]}}, True),
+        (generator.SERVE_SCHEMA, {"kv_cache_config": {"cache_levels": [1.0]}}, False),
+        (generator.SERVE_SCHEMA, {"kv_cache_config": {"cache_levels": [0.5, 1.5]}}, False),
+        (generator.SERVE_SCHEMA, {"kv_cache_config": {"cache_levels": []}}, False),
+        (generator.SERVE_SCHEMA, {"kv_cache_config": {"cache_levels": [0.1] * 4}}, False),
+        (
+            generator.SERVE_SCHEMA,
+            {"kv_cache_config": {"cache_levels": {"gpu_lo_fraction": 0.5}}},
+            False,
+        ),
         (generator.SERVE_SCHEMA, {"checkpoint_loader": {}}, False),
         (generator.SERVE_SCHEMA, {"tokenizer": 42}, False),
         (generator.SERVE_SCHEMA, {"checkpoint_io_policy": "rank_striped_read_ahead"}, True),

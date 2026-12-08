@@ -77,6 +77,10 @@ class Chunk:
 
     excluded_pool_views: Set[Tuple[int, int]] = field(default_factory=set)
 
+    low_block_ids_per_layer_groups: Optional[List[np.ndarray]] = None
+    """The same positional tables for the low-precision GPU level (gpu.lo), on a rank that has one
+    (``RankInfo.low_pools``). Where they have a slot, ``block_ids_per_layer_groups`` has -1."""
+
     def __post_init__(self):
         if len(self.kind_per_layer_group) != len(self.block_ids_per_layer_groups):
             raise ValueError(

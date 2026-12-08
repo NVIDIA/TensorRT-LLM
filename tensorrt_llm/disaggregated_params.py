@@ -30,6 +30,11 @@ class DisaggScheduleStyle(IntEnum):
     GENERATION_FIRST = 1
 
 
+#: Prefix of an ``opaque_state`` that names the blocks of a hand-over in a low-precision GPU level; the
+#: Python transceiver reads it, the native ``ContextPhaseParams`` never gets it.
+KV_LEVEL_LIST_MAGIC = b"TRTLLM-KV-LEVELS\x01"
+
+
 @dataclass(slots=True, kw_only=True)
 class DisaggregatedParams:
     """Disaggregated serving parameters.
@@ -98,10 +103,13 @@ class DisaggregatedParams:
         )
         # `first_gen_tokens` is now required by bindings and cannot be None.
         first_gen_tokens = self.first_gen_tokens if self.first_gen_tokens is not None else []
+        opaque_state = self.opaque_state
+        if isinstance(opaque_state, bytes) and opaque_state.startswith(KV_LEVEL_LIST_MAGIC):
+            opaque_state = None
         return tllme.ContextPhaseParams(
             first_gen_tokens,
             request_id,
-            self.opaque_state,
+            opaque_state,
             self.draft_tokens,
             self.ctx_dp_rank,
             self.ctx_info_endpoint,

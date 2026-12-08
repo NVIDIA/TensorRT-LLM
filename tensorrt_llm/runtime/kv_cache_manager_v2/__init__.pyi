@@ -86,6 +86,56 @@ class CacheTier(enum.IntEnum):
     DISK = 2
     REMOTE = 3
 
+# Level table (cpp/tensorrt_llm/batch_manager/kv_cache_manager_v2/virtualLevels.h).
+class CachePrecision(enum.Enum):
+    """Precision class of a cache level.
+
+    HIGH holds what level 0 holds (losslessly packed below level 0); LOW holds what the cold-page codec given to the
+    manager produces.
+    """
+
+    HIGH = 0
+    LOW = 1
+
+class LevelConversion(enum.Enum):
+    """What moving a page between two cache levels does to its bytes."""
+
+    RAW_COPY = 0  # level 0 to level 0, or two lower levels of one precision
+    ENCODE_HIGH = 1  # level 0 -> HIGH level below it: lossless pack
+    ENCODE_LOW = 2  # level 0 -> LOW level: the cold-page codec encodes
+    DECODE_HIGH = 3  # HIGH level below level 0 -> level 0: unpack
+    DECODE_LOW = 4  # LOW level -> level 0: the cold-page codec decodes
+    UNSUPPORTED = 5  # between a HIGH and a LOW level below level 0: refused
+
+class TransitionKind(enum.Enum):
+    """Who may take an ordered pair of cache levels (one entry of the transition matrix)."""
+
+    FORBIDDEN = 0  # nobody: no conversion exists for the pair, or the configuration took it away
+    PRESSURE = (
+        1  # memory pressure only: the pages evicted from the source fall into the destination
+    )
+    ALGORITHM = 2  # an algorithm only, through transfer_blocks (and prefetch)
+    BOTH = 3  # memory pressure and an algorithm
+    RETURN = 4  # a request that needs the page back (resume, reuse), and prefetch
+    # memory pressure, only for a page that names the destination as its pressure target; every other page evicted
+    # from the source takes the row's PRESSURE / BOTH entry. Never generated: a cell of transition_cells
+    PAGE_PRESSURE = 5
+
+class TransferResult(enum.Enum):
+    """What a general transfer did with one block.
+
+    The first that applies, in the order NO_PAGE, NOT_ALLOWED, ALREADY_THERE, BUSY, NO_SPACE, MOVED.
+    """
+
+    MOVED = 0  # every selected page that was elsewhere is at the destination now
+    ALREADY_THERE = 1  # every selected page was at the destination
+    BUSY = 2  # a selected page is locked by a request outside the call, or by one that did not name the block
+    NO_SPACE = 3  # the destination had no room left for the pages of this block
+    NOT_ALLOWED = (
+        4  # no ALGORITHM / BOTH entry; a page still written; no slots there; or not readable there
+    )
+    NO_PAGE = 5  # the request has no such block, or no page of a selected layer group in it
+
 class RemoteTransport(enum.Enum):
     NIXL = 0
     FABRIC = 1
@@ -279,6 +329,7 @@ class CacheTierConfig(Protocol):
 class GpuCacheTierConfig:
     quota: int
     enable_locality_domains: bool = False
+    hot_window_slots: int | None = None
     @property
     def tier(self) -> CacheTier: ...
     def validate(self) -> None: ...
@@ -634,6 +685,24 @@ class KVCacheManagerConfig:
     # Rounds each match candidate down to a multiple of this; must divide
     # tokens_per_block. 1 keeps token-granular reuse.
     reuse_match_alignment: int = 1
+    # Level table: the precision of each entry of cache_tiers, same length and order. Empty (default) = off:
+    # every level below the first uses the one cold-page codec of the manager, as before. When set: entry 0 is
+    # HIGH; a hardware group (GPU, host, disk; in this order) holds at most one HIGH level followed by one LOW
+    # level; HIGH levels below the first store pages losslessly; LOW levels store what the cold-page codec
+    # produces (a LOW level needs a codec, and a codec needs a LOW level: ValueError otherwise). The LOW level of
+    # the GPU group is read in place (``_KVCache.get_in_place_page_indices``).
+    level_precisions: list[CachePrecision] = ...
+    # The cells of the transition matrix a method defines, (src_level, dst_level, kind), applied in order on top
+    # of the base default (needs level_precisions). Empty = the base default alone, which is valid only for a
+    # list without a LOW level. PRESSURE / BOTH makes dst the level the pages of src fall into (the cell that was
+    # the successor is no longer defined); taking it away from that level leaves src without one. PAGE_PRESSURE
+    # adds a pressure destination that only a page that names it takes (mark_block_pressure_level).
+    transition_cells: list[tuple[int, int, TransitionKind]] = ...
+    # Per cache tier, the layer groups that hold no pages at that level: their pool group there gets no slots
+    # (the level's bytes go to its other groups) and their pages evicted from a level above pass on to the next
+    # level of the chain. Empty (default), or one list per tier with an empty first list; layer groups that share
+    # a pool group at that level are listed together. The sizing of every other level is unchanged.
+    level_skipped_layer_groups: list[list[int]] = ...
     @property
     def enable_swa_scratch_reuse(self) -> bool: ...
 
@@ -794,6 +863,27 @@ def sequence_to_blockchain_keys(
     tokens: Sequence[TokenIdExt],
 ) -> Iterator[tuple[list[TokenIdExt], bytes]]: ...
 
+class VirtualLevelLayout:
+    """The layer groups and the level chains of a configuration's virtual levels.
+
+    As a manager built from the configuration has them (plan_virtual_levels).
+    """
+
+    @property
+    def read_in_place(self) -> list[bool]: ...
+    @property
+    def full_history(self) -> list[bool]: ...
+    @property
+    def hot_page_bytes(self) -> list[int]: ...
+    @property
+    def high_pool_groups(self) -> list[int]: ...
+    @property
+    def eviction_successors(self) -> list[int | None]: ...
+    @property
+    def kinds(self) -> list[list[TransitionKind]]: ...
+
+def plan_virtual_levels(config: KVCacheManagerConfig) -> VirtualLevelLayout: ...
+
 # From _core/_kv_cache.py
 class _Status(enum.Enum):
     ACTIVE = enum.auto()
@@ -898,6 +988,67 @@ class _KVCache:
         beam_id: BeamIndex = DEFAULT_BEAM_INDEX,
         valid_only: bool = False,
     ) -> Iterator[int]: ...
+    def get_in_place_page_indices(
+        self, layer_group_id: LayerGroupId, beam_id: BeamIndex = DEFAULT_BEAM_INDEX
+    ) -> list[int]:
+        """Slot indices, at the read-in-place cache level, of the blocks this request reads there.
+
+        -1 for every other block. Those blocks have no hot page: their base page index is -1.
+        """
+        ...
+
+    def mark_block_pressure_level(
+        self,
+        blocks: list[int],
+        level: CacheLevel | None,
+        layer_group_ids: list[LayerGroupId] | None = None,
+    ) -> int:
+        """Write the pressure target of the pages of these blocks.
+
+        The pressure target is the level such a page goes to when memory pressure takes it out of the level it is
+        in, instead of that level's successor. ``level=None`` clears it. A page takes the target only when the
+        transition matrix has a pressure entry (PRESSURE, BOTH or PAGE_PRESSURE) from the page's own level to
+        ``level`` and its layer group has slots there; other pages are left as they are. The mark stays through
+        suspend / resume, the commit of the block and every move that keeps the precision; a move that changes the
+        precision clears it. Nothing moves. Returns the number of pages changed. IndexError: no such level or layer
+        group; ValueError: no row of the matrix has a pressure entry into ``level``.
+        """
+        ...
+
+    def resize_with_incoming_levels(
+        self,
+        capacity: int | None,
+        history_length: int | None,
+        in_place_blocks: Sequence[Sequence[int]],
+    ) -> bool:
+        """``resize(capacity, history_length)`` for a request whose blocks arrive from a peer.
+
+        Used on the generation side of disaggregated serving. ``in_place_blocks[layer_group_id]``: the block
+        ordinals, strictly ascending, whose page of that layer group arrives in the format of the read-in-place
+        level (the list may be shorter than the number of layer groups; with nothing named this is ``resize``). A
+        named page is reserved at the read-in-place level: uncommitted, locked by this request, no bytes yet, never
+        a slot at level 0 (its base page index is -1, ``get_in_place_page_indices`` has its slot, ``get_page_info``
+        shows ``level`` = the read-in-place level and ``committed`` False). It stays through suspend / resume,
+        ``commit`` makes it an ordinary committed page at the same level, ``close`` releases it. Each level is asked
+        for its own pages only and makes room with its own eviction. A named block is a full block inside
+        ``history_length`` that the request has not committed, of a layer group read in place; the block a prefix
+        match ended in may be named: its private level-0 copy is given up and ``num_committed_tokens`` goes back to
+        the block boundary. Returns False when a level has no room: nothing changed. ``ValueError`` /
+        ``IndexError``: a block or layer group that cannot be named; ``LogicError``: no read-in-place level, a
+        request that is not active, is in a Batch, has more than one beam or has SWA scratch reuse on.
+        """
+        ...
+
+    def get_page_info(self, layer_group_id: LayerGroupId, beam_index: int = 0) -> dict[str, Any]:
+        """What the manager knows about the page of every block of this request for one layer group.
+
+        Numpy arrays, one entry per block, under the keys ``level`` (int8, -1 = no page), ``status`` (uint8: 0
+        LOCKED, 1 HELD, 2 DROPPABLE), ``committed``, ``full``, ``locked_by_caller``, ``queued`` (bool), ``priority``
+        (uint8), ``num_lockers`` (uint16), ``slot`` (int32), ``bytes`` (uint32), ``pressure_target`` (int8: the
+        page's own pressure target, -1 = none).
+        """
+        ...
+
     def resize(
         self,
         capacity: int | None = None,
@@ -1955,6 +2106,127 @@ class KVCacheManager:
         """
 
     def get_page_stride(self, layer_id: LayerId, data_role: DataRole) -> int: ...
+    @property
+    def read_in_place_level(self) -> int | None:
+        """The GPU cache level whose committed attention pages requests read where they are, or None."""
+        ...
+
+    def get_in_place_pool_base_address(self, layer_group_id: LayerGroupId) -> MemAddress:
+        """Address of slot 0 of the read-in-place level's pool for a layer group (raises without such a level)."""
+        ...
+
+    def get_in_place_page_bytes(self, layer_group_id: LayerGroupId) -> int:
+        """Bytes of one page (the codec's cold-page blob of one block) at the read-in-place level."""
+        ...
+
+    def holds_layer_group(self, level: CacheLevel, layer_group_id: LayerGroupId) -> bool:
+        """False when the layer group is in ``level_skipped_layer_groups`` of that level."""
+        ...
+
+    @property
+    def has_virtual_levels(self) -> bool:
+        """Whether the config gave level_precisions.
+
+        When False, cache_precision() of a level below the first is only a label (LOW whenever a cold-page codec was
+        given).
+        """
+        ...
+
+    def cache_precision(self, level: CacheLevel) -> CachePrecision:
+        """Precision class of a cache level (level 0 is HIGH)."""
+        ...
+
+    def migration_op(self, dst_level: CacheLevel, src_level: CacheLevel) -> LevelConversion:
+        """What moving a page from src_level to dst_level does to its bytes."""
+        ...
+
+    def can_convert(self, dst_level: CacheLevel, src_level: CacheLevel) -> bool:
+        """False only between a HIGH and a LOW level below level 0."""
+        ...
+
+    def eviction_successor(self, level: CacheLevel) -> CacheLevel | None:
+        """The level the pages evicted from this level fall into, or None when they are dropped."""
+        ...
+
+    def pressure_target(self, level: CacheLevel, layer_group_id: LayerGroupId) -> int | None:
+        """Default destination for a page of this group under pressure."""
+        ...
+
+    def conversion_pages(self, layer_group_id: LayerGroupId | None = None) -> dict[str, int]:
+        """Pages each conversion moved since construction, for one batching layer group or summed.
+
+        Keyed by LevelConversion member name ("RAW_COPY", "ENCODE_HIGH", "ENCODE_LOW", "DECODE_HIGH", "DECODE_LOW").
+        """
+        ...
+
+    def device_level_moves(self) -> tuple[int, int]:
+        """(demoted, promoted): pages moved GPU high -> GPU low and GPU low -> GPU high since construction.
+
+        Neither offloads nor onboards. Always (0, 0) without a level table.
+        """
+        ...
+
+    def transition(
+        self, src_level: CacheLevel, dst_level: CacheLevel
+    ) -> tuple[TransitionKind, LevelConversion]:
+        """Who may take the ordered pair ``src_level -> dst_level`` and what the move does to the page.
+
+        For ``src == dst``: (FORBIDDEN, RAW_COPY).
+        """
+        ...
+
+    def transition_matrix(self) -> list[list[tuple[TransitionKind, LevelConversion]]]:
+        """The whole transition matrix, ``rows[src][dst]``.
+
+        Every manager has one; without ``level_precisions`` every chain is the next level and every return ends
+        at level 0.
+        """
+        ...
+
+    def return_level(self, level: CacheLevel, layer_group_id: LayerGroupId) -> int:
+        """Level a committed full page of this layer group at ``level`` is locked at when a request takes it back."""
+        ...
+
+    def get_life_cycle(self, layer_group_id: LayerGroupId) -> Any:
+        """What a layer group is: attention (window, sinks, reuse policy) or recurrent state / a region."""
+        ...
+
+    def transfer_blocks(
+        self,
+        kv_caches: list[_KVCache],
+        blocks: list[list[int]],
+        dst_level: CacheLevel,
+        layer_group_ids: list[LayerGroupId] | None = None,
+        evict_destination: bool = True,
+    ) -> list[list[TransferResult]]:
+        """The general page transfer of an algorithm.
+
+        Move the named blocks (per request, ascending) of active (between two steps) or suspended requests to
+        ``dst_level``, along ALGORITHM / BOTH entries of the transition matrix only. A block is atomic; blocks are
+        served in order and what does not fit stays. One TransferResult per named block.
+        """
+        ...
+
+    def mark_reuse_pressure_level(
+        self,
+        reuse_scope: ReuseScope,
+        input_tokens: Any,
+        level: CacheLevel | None,
+        layer_group_ids: list[LayerGroupId] | None = None,
+    ) -> int:
+        """``_KVCache.mark_block_pressure_level`` for the pages of the reuse tree along the match of a prompt."""
+        ...
+
+    def get_level_counters(self) -> dict[str, Any]:
+        """What changed level since construction and why.
+
+        Returns ``{"moved": [(src_level, dst_level, layer_group, cause, pages)], "dropped": [(level, layer_group,
+        pages)]}``; cause is "PRESSURE", "ALGORITHM", "RETURN", "PREFETCH" or "FALL_THROUGH" (memory pressure past a
+        level of the chain that did not take the page). A page whose return level has no room is not put anywhere
+        else (the lock fails).
+        """
+        ...
+
     def sparse_index_table_specs(self) -> list[IndexTableSpec]:
         """The index table specs every sparse life cycle needs, one per (layer, pool) run.
 
@@ -2113,6 +2385,9 @@ class KVCacheManager:
     @property
     def pool_group_descs(self) -> Sequence[PoolGroupDesc]: ...
     def clamp_max_seq_len_for_mem(self, batch_size: int, token_num_upper_bound: int) -> int: ...
+    def is_read_in_place_layer_group(self, layer_group_id: LayerGroupId) -> bool:
+        """Whether committed full pages of this layer group are read at the read-in-place level."""
+        ...
     def adjust(self) -> None: ...
     @property
     def need_adjustment(self) -> bool: ...

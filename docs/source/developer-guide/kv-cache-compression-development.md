@@ -397,6 +397,19 @@ a device table of hot base addresses, Slot strides and cold offsets; buffers
 stored unchanged share one copy launch. Kernels are compiled in `configure()`
 and launched without the JIT dispatcher, directly on the KVCM stream.
 
+### 3C. Move Pages between cache levels
+
+A method that moves Pages between the cache levels of KVCacheManagerV2 states the transitions it uses
+with the `level_transition_cells` property of `KVCacheCompressionManager`: a mapping
+`{(source level, destination level): kind}`, where a level is `gpu.hi`, `gpu.lo`, `host.hi`, `host.lo`,
+`disk.hi` or `disk.lo`, and the kind is `algorithm` (the method moves Pages along the pair) or `both`
+(memory pressure uses the pair as well). KVCacheManagerV2 reads these cells when it builds its levels,
+next to the cells of the configured features, and refuses a pair that has no conversion.
+To set how each hardware's KV budget is split between its two levels, a method overrides
+`level_shares(manager)` and returns `{"gpu" | "host" | "disk": share of that budget for the low-precision level}`;
+the split is fixed when the levels are built, a share set in `kv_cache_config.cache_levels` overrides it, and a
+hardware the method leaves out takes the built-in default.
+
 ### 4. Add method-specific kernels
 
 Keep the manager responsible for policy and the kernel responsible for a

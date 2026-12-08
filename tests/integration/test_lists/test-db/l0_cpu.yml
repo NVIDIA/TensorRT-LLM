@@ -295,6 +295,8 @@ l0_cpu:
   # Every test in it is cpu_only, so l0_b200's unittest/_torch/kv_cache_compression entry
   # (-m "not cpu_only") runs none of them.
   - unittest/_torch/kv_cache_compression/test_quantization_for_cold_page.py
+  # The configuration of the cache levels of KV cache manager V2 (cpu_only).
+  - unittest/_torch/pyexecutor/kv_cache/test_cache_levels_config.py
   - unittest/_torch/speculative/hw_agnostic
   - unittest/_torch/speculative/test_device_window_sampling_layout.py
   # l0_h100 selects with -m "not cpu_only", so this entry is what runs it.

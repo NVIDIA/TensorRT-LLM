@@ -75,6 +75,12 @@ l0_b300:
   - unittest/_torch/pyexecutor/kv_cache/sharing/test_layout_identity.py
   - unittest/_torch/pyexecutor/kv_cache/sharing/test_staging_lender.py -k "deepseek_v4"
   - unittest/_torch/pyexecutor/kv_cache/test_mamba_cache_manager.py
+  # Cache levels of KV cache manager V2 built from main's configurations: tiny managers, SM100 family.
+  - unittest/_torch/pyexecutor/kv_cache/test_cache_levels_build.py
+  - unittest/_torch/pyexecutor/kv_cache/test_cache_levels_hooks.py
+  - unittest/_torch/pyexecutor/kv_cache/test_cache_levels_page_tables.py
+  - unittest/_torch/pyexecutor/kv_cache/test_cache_levels_sparse_gather.py
+  - unittest/_torch/pyexecutor/kv_cache/test_cache_levels_dense_staging.py
   - unittest/_torch/pyexecutor/test_steady_glue.py
   - unittest/_torch/pyexecutor/connectors/mooncake_store/test_mooncake_store_real_pool.py
   - unittest/_torch/disaggregation

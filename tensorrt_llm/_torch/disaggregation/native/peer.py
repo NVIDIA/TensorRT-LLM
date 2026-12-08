@@ -26,6 +26,7 @@ from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import Atte
 from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import MambaPolicy
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo, validate_protocol_version
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
+from tensorrt_llm._torch.disaggregation.resource.levels import validate_levels_aligned
 from tensorrt_llm._torch.disaggregation.resource.page import CacheKind, MapperKind, PoolView
 from tensorrt_llm._torch.disaggregation.resource.utils import (
     get_layer_byte_ranges,
@@ -181,6 +182,10 @@ class PeerRegistrar:
                 f"(local={self._ri.bounded_replay_on_generation}, "
                 f"peer={peer_ri.bounded_replay_on_generation})."
             )
+
+    def validate_levels_compatible(self, peer_ri: RankInfo) -> None:
+        """Raise ValueError when the peer's gpu.lo pages cannot be used here as they are."""
+        validate_levels_aligned(self._ri, peer_ri)
 
     def validate_draft_layers_compatible(self, peer_ri: RankInfo) -> None:
         """Raise ValueError when the peers' shared draft KV layouts disagree.

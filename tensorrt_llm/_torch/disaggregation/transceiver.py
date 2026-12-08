@@ -73,6 +73,12 @@ from tensorrt_llm._torch.disaggregation.resource.cache_reuse import (
     CacheReuseAdapter,
     create_cache_reuse_adapter,
 )
+from tensorrt_llm._torch.disaggregation.resource.levels import (
+    LowPool,
+    describe_low_pools,
+    low_bytes,
+    low_runs,
+)
 from tensorrt_llm._torch.disaggregation.resource.utils import get_pool_view_slot_bytes
 from tensorrt_llm._torch.distributed.communicator import Distributed
 from tensorrt_llm._torch.pyexecutor import hang_detector
@@ -80,6 +86,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     BlockReusePolicy,
     KVCacheManagerV2,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.transfer import encode_level_list, rank_key
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp
@@ -423,6 +430,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     _gen_deferred_receives: int = 0
     _pending_rank_info_admissions: Optional[dict[int, tuple[LlmRequest, Optional[str]]]] = None
     _rank_info_start_failures: Optional[dict[int, LlmRequest]] = None
+    # The pools of this rank's low-precision GPU level (gpu.lo); None without one, and then nothing below
+    # does anything for it. __init__ sets the instance value.
+    _low_pools: Optional[List[LowPool]] = None
 
     @property
     def consumes_transfer_buffer(self) -> bool:
@@ -579,6 +589,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         self._cancelled_receive_fences: dict[int, dict[int, _CancelledReceiveFence]] = {}
         self._wait_reqs = {}
         self._page_table = self._transfer_worker.page_table
+        self._low_pools = describe_low_pools(kv_cache_manager)
         try:
             self._enable_pipelined_transfer = self._resolve_pipelined_transfer(
                 cache_transceiver_config
@@ -980,13 +991,37 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 group = self._positional_window(ordinals, prompt_blocks, cached_per_lg[idx] // tpb)
             groups.append(group)
 
+        low_groups = None
+        if self._low_pools is not None:
+            # The same tables for the low-precision GPU level: a block that is there has -1 above.
+            kv_cache = self._kv_cache_manager.kv_cache_map[req.py_request_id]
+            in_low = {low.layer_group_id for low in self._low_pools}
+            low_groups = [
+                self._positional_window(
+                    np.asarray(kv_cache.get_in_place_page_indices(idx), dtype=np.int64),
+                    prompt_blocks,
+                    cached_per_lg[idx] // tpb,
+                )
+                if idx in in_low
+                else empty
+                for idx in range(len(layer_groups))
+            ]
+
         return Chunk(
             block_ids_per_layer_groups=groups,
             kind_per_layer_group=kinds,
             token_range=TokenRange(start=0, end=transfer_len),
             is_last=True,
             excluded_pool_views=excluded_pool_views,
+            low_block_ids_per_layer_groups=low_groups,
         )
+
+    def _level_list(self, chunk: Chunk) -> bytes:
+        """The blocks of the request in gpu.lo at the snapshot, for the answer: one list per rank that holds the
+        request (every TP rank, with pages of its own, without attention DP)."""
+        own = (rank_key(self._mapping), low_runs(self._low_pools, chunk))
+        per_rank = self._dist.tp_allgather(own) if self._ctx_need_tp_sync else [own]
+        return encode_level_list(dict(per_rank))
 
     @staticmethod
     def _positional_window(
@@ -1909,6 +1944,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                     return
             else:
                 extent = self._create_cache_extent(req)
+                if self._low_pools is not None:
+                    # The snapshot: the level method leaves the request's blocks where they are until the hand-over has
+                    # ended; the answer names those in gpu.lo, by which the generation server allocates.
+                    self._kv_cache_manager.hold_block_levels(req.py_request_id)
+                    req.py_kv_level_list = self._level_list(extent.local)
             chunk = extent.local
             # The handle that comes back is the contract's answer about this piece. What retires
             # the request is the sweep over the session tables, as it was before.
@@ -1961,6 +2001,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         try:
             extent = self._create_cache_extent(req)
             paged_bytes, state_bytes = _chunk_bytes_by_kind(self._page_table, extent.local)
+            if self._low_pools is not None:
+                paged_bytes += low_bytes(self._low_pools, extent.local)
             fetches = self._open_peer_source(req)
             if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
                 with disagg_diagnostics.suppress_diagnostic_errors():
@@ -2187,6 +2229,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         rid = get_unique_rid(req)
         extent = self._create_cache_extent(req)
         paged_bytes, state_bytes = _chunk_bytes_by_kind(self._page_table, extent.local)
+        if self._low_pools is not None:
+            paged_bytes += low_bytes(self._low_pools, extent.local)
         req.py_kv_cache_xfer_bytes = self._request_kv_bytes(req, paged_bytes, state_bytes)
         fetches = self._open_peer_source(req)
         # Claimed to be transferring only once there is something to transfer: a builder that
@@ -2356,6 +2400,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 with disagg_diagnostics.suppress_diagnostic_errors():
                     diagnostic_session = self._send_sessions[rid]
             self._retire_send_session(rid, outcome="completed")
+            if self._low_pools is not None:
+                self._kv_cache_manager.hold_block_levels(req.py_request_id, held=False)
             if mark_complete:
                 req.state = LlmRequestState.DISAGG_CONTEXT_COMPLETE
             if diagnostic_session is not None:
@@ -3334,11 +3380,28 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 f"block reuse policy '{self._kv_cache_manager.block_reuse_policy}' "
                 f"(only '{BlockReusePolicy.ALL_REUSABLE}' is supported)"
             )
+        if self._low_pools is not None:
+            # The generation server allocates by the levels the context server has after the prefill.
+            blockers.append("a low-precision GPU level (gpu.lo)")
         if blockers:
             raise ValueError(
                 "enable_pipelined_transfer is not supported with " + "; ".join(blockers)
             )
         return True
+
+    def level_method_refusal(self, req: LlmRequest) -> Optional[str]:
+        """With a low-precision GPU level the generation server allocates by the context server's answer: a
+        generation-first request is refused when it arrives."""
+        params = req.py_disaggregated_params
+        if self._low_pools is None or params is None:
+            return None
+        if params.schedule_style != DisaggScheduleStyle.GENERATION_FIRST:
+            return None
+        return (
+            "With a low-precision GPU level (gpu.lo) disaggregated serving needs schedule_style "
+            "'context_first' (the default): the generation server allocates by the levels the context "
+            "server's answer names."
+        )
 
     def commit_blocks_for_reuse(self, req) -> None:
         # Without block reuse nothing is committed, so nothing needs verifying.
