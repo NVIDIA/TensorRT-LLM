@@ -21,6 +21,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import textwrap
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -747,11 +748,22 @@ def test_l0_slurm_job_gets_the_read_helper_and_its_netrc() -> None:
         in body
     )
     assert "def scriptFetchHelperLocalPath = readHelperPath(pipeline)" in body
-    assert re.search(
-        r"Utils\.copyFileToRemoteHost\(\s*pipeline,\s*remote,\s*scriptFetchHelperLocalPath,"
-        r"\s*scriptFetchHelperPathNode,\s*true\s*\)",
-        body,
+    assert (
+        "def fetchHelperFile = [local: scriptFetchHelperLocalPath, remote: scriptFetchHelperPathNode,"
+        ' mode: "755"]' in body
     )
+    # It goes up with the fat sqsh builder's files when the cluster has a builder, which reads
+    # the package with it too, and with the job's files otherwise.
+    fat_builder_files = re.search(r"def fatBuilderFiles = \[\s*(\w+),", body)
+    assert fat_builder_files and fat_builder_files.group(1) == "fetchHelperFile"
+    other_uploads = [
+        index for index, line in enumerate(body_lines) if "jobFiles += [fetchHelperFile]" in line
+    ]
+    assert len(other_uploads) == 1
+    assert _enclosing_blocks(body_lines, other_uploads[0])[:2] == [
+        "} else {",
+        'stage("Initialize Test") {',
+    ]
 
     # Every job gets the helper's netrc, since the helper on the node reads the package from
     # artifactory.nvidia.com.
@@ -765,10 +777,9 @@ def test_l0_slurm_job_gets_the_read_helper_and_its_netrc() -> None:
     assert 'stage("Initialize Test") {' in openers
     within_stage = openers[: openers.index('stage("Initialize Test") {')]
     assert [opener for opener in within_stage if opener.startswith("if")] == []
-    assert re.search(
-        r"Utils\.copyFileToRemoteHost\(\s*pipeline,\s*remote,\s*artifactoryNetrcPathLocal,"
-        r"\s*artifactoryNetrcPathNode\s*\)",
-        body,
+    assert (
+        'jobFiles += [[local: artifactoryNetrcPathLocal, remote: artifactoryNetrcPathNode, mode: "600"]]'
+        in body
     )
 
     # Before the netrc reaches the job workspace, the attempt's job is registered for the off-pod
@@ -815,6 +826,289 @@ def test_l0_slurm_job_gets_the_read_helper_and_its_netrc() -> None:
     # would send the token to every host, including the CDN. The pipeline writes no netrc of its
     # own for the helper.
     assert _netrc_writers(lines) == []
+
+
+def _sbatch_initialize_test_lines() -> list[str]:
+    """Return the code lines of the Initialize Test stage of the sbatch flow."""
+    body_lines = _groovy_function_body(
+        _l0_test_code_lines(), "runLLMTestlistWithSbatch"
+    ).splitlines()
+    start = next(i for i, line in enumerate(body_lines) if 'stage("Initialize Test") {' in line)
+    end = next(
+        i
+        for i in range(start + 1, len(body_lines))
+        if 'stage("[${stageName}] Prepare Container") {' in body_lines[i]
+    )
+    return body_lines[start:end]
+
+
+def _upload_entries(code: str) -> dict[str, list[str]]:
+    """Return the uploadToSlurmWorkspace entries in ``code``, by the expression of their remote path."""
+    entries: dict[str, list[str]] = {}
+    for entry in re.findall(r"\[local: [^\[\]]*\]", code):
+        remote = re.search(r"remote: ([^,\]]+)", entry)
+        assert remote, entry
+        entries.setdefault(remote.group(1).strip(), []).append(entry)
+    return entries
+
+
+def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
+    stage_lines = _sbatch_initialize_test_lines()
+    stage = "\n".join(stage_lines)
+
+    # Every file reaches the frontend through one of two uploads, each a single ssh round trip.
+    assert "copyFileToRemoteHost(" not in stage
+    assert "sshUserCmd(" not in stage
+    uploads = [i for i, line in enumerate(stage_lines) if "uploadToSlurmWorkspace(" in line]
+    assert len(uploads) == 2
+    assert (
+        "uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, fatBuilderFiles)"
+        in (stage_lines[uploads[0]])
+    )
+    assert (
+        "uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, jobFiles)"
+        in (stage_lines[uploads[1]])
+    )
+
+    def first(text: str) -> int:
+        return next(i for i, line in enumerate(stage_lines) if text in line)
+
+    # The job is registered before anything reaches its workspace. The fat sqsh builder's files
+    # go up as soon as the package names the fat sqsh, and the builder is submitted right after
+    # them, so that it builds while the rest of the stage runs. Everything else goes up last.
+    assert (
+        first("registerSlurmResource(")
+        < first("computeFatSqshPath(")
+        < uploads[0]
+        < first("submitFatBuilderEarly(")
+        < first("renderTestDB(")
+        < uploads[1]
+    )
+    assert not [line for line in stage_lines[uploads[1] :] if "jobFiles +=" in line]
+    assert _enclosing_blocks(stage_lines, uploads[0])[:2] == [
+        "try {",
+        "if (cluster.fatBuilderArgs != null) {",
+    ]
+
+    entries = _upload_entries(stage)
+    # A test list that a still-active job may be reading is replaced by a rename.
+    atomic = {
+        remote for remote, found in entries.items() if any("atomic: true" in e for e in found)
+    }
+    assert atomic == {"testListPathNode", '"${testListPathNode}.cbts"'}
+    # The scripts that the frontend and the nodes run stay executable.
+    for remote in (
+        "scriptRunPathNode",
+        "scriptInstallPathNode",
+        "scriptBashUtilsPathNode",
+        "scriptProfilerEnvPathNode",
+        "scriptFetchHelperPathNode",
+        "scriptFatBuildPathNode",
+        "scriptFatBuildBodyPathNode",
+        "scriptPrepareBodyPathNode",
+        "scriptFatBuildSbatchPathNode",
+        "scriptPreparePathNode",
+        "scriptLaunchPathNode",
+        "scriptSubmitPathNode",
+    ):
+        assert entries[remote] and all('mode: "755"' in e for e in entries[remote]), remote
+
+
+def test_l0_slurm_secrets_reach_the_job_workspace_only_with_mode_600() -> None:
+    stage_lines = _sbatch_initialize_test_lines()
+    stage = "\n".join(stage_lines)
+    entries = _upload_entries(stage)
+
+    secrets = {
+        "artifactoryNetrcPathNode",
+        "fatArtifactoryNetrcPathNode",
+        "s3SecretKeyPathNode",
+        '"${enrootConfigDirNode}/.credentials"',
+    }
+    assert {
+        remote for remote, found in entries.items() if any('mode: "600"' in e for e in found)
+    } == (secrets)
+    for remote in secrets:
+        # Never printed, and never with a wider mode.
+        assert all('mode: "600"' in e and "label:" not in e for e in entries[remote]), remote
+
+    # The early submit keeps the builder's netrc only for a builder of this stage, which reads and
+    # then deletes it. A rerun of the closure after a frontend failover sends no second copy to
+    # that builder; the last upload sends one again only when Prepare Container may still have to
+    # submit this stage's builder.
+    fat_netrc_writes = [
+        i
+        for i, line in enumerate(stage_lines)
+        if re.search(r"trtllm_utils\.writeArtifactoryNetrc\(fatNetrc\w*PathLocal\)", line)
+    ]
+    assert len(fat_netrc_writes) == 2
+    assert _enclosing_blocks(stage_lines, fat_netrc_writes[0])[0] == (
+        'if (!(fatEarlySubmit.result in ["submitted", "own"])) {'
+    )
+    assert _enclosing_blocks(stage_lines, fat_netrc_writes[1])[0] == (
+        'if (cluster.fatBuilderArgs != null && fatEarlySubmit.result in ["waiting", "failed"]) {'
+    )
+
+    # The local copies exist only for the upload.
+    last_upload = max(i for i, line in enumerate(stage_lines) if "uploadToSlurmWorkspace(" in line)
+    cleanup = next(
+        i for i in range(last_upload, len(stage_lines)) if "} finally {" in stage_lines[i]
+    )
+    removal = "\n".join(stage_lines[cleanup : cleanup + 5])
+    for local in (
+        "artifactoryNetrcPathLocal",
+        "fatNetrcResendPathLocal",
+        "s3SecretKeyPathLocal",
+        "credsLocal",
+    ):
+        assert f"'${{{local}}}'" in removal, local
+    first_upload = min(i for i, line in enumerate(stage_lines) if "uploadToSlurmWorkspace(" in line)
+    cleanup = next(
+        i for i in range(first_upload, len(stage_lines)) if "} finally {" in stage_lines[i]
+    )
+    assert "rm -f '${fatNetrcPathLocal}'" in stage_lines[cleanup + 1]
+
+    # Files are staged under umask 077 with their final modes, and unpacked with those modes.
+    helper = _groovy_function_body(_l0_test_code_lines(), "slurmUploadScripts")
+    assert '"umask 077"' in helper
+    assert "install -D -m ${mode}" in helper
+    assert "tar -xpmf - -C" in helper
+    assert 'if (mode == "600" || label.contains("\'")) {' in helper
+
+
+def test_l0_early_fat_builder_submit_falls_back_to_prepare_container() -> None:
+    lines = _l0_test_code_lines()
+    early = _groovy_function_body(lines, "submitFatBuilderEarly")
+    prepare = (REPO_ROOT / "jenkins" / "scripts" / "prepare_container.sh").read_text(
+        encoding="utf-8"
+    )
+
+    # The package's prepare_container.sh runs on the frontend. One that predates the submit-only
+    # mode, as in an older package that a rerun reuses, would wait on the builder instead.
+    assert 'SUBMIT_ONLY="${FAT_BUILD_SUBMIT_ONLY:-0}"' in prepare
+    assert 'pipeline.readFile(prepareBodyLocalPath).contains("FAT_BUILD_SUBMIT_ONLY")' in early
+    assert "env FAT_BUILD_SUBMIT_ONLY=1 ${preparePathNode}" in early
+    # A dead frontend reaches the failover; any other failure leaves the builder to Prepare
+    # Container.
+    assert re.search(r"catch \(InterruptedException e\) \{\s*throw e\s*\}", early)
+    assert re.search(
+        r"if \(CloudManager\.isSlurmFrontendConnectionFailure\(pipeline, e\)\) \{\s*throw e\s*\}",
+        early,
+    )
+
+    # The flow acts only on results that the script prints.
+    printed = set(re.findall(r"finishSubmitOnly (\w+)", prepare))
+    assert printed == {"skipped", "cached", "own", "waiting", "submitted", "failed"}
+    sbatch = _groovy_function_body(lines, "runLLMTestlistWithSbatch")
+    tested = set()
+    for group in re.findall(r"fatEarlySubmit\.result in \[([^\]]*)\]", sbatch):
+        tested |= set(re.findall(r'"(\w+)"', group))
+    assert tested == {"submitted", "own", "waiting", "failed"}
+    assert 'echo "FAT_EARLY_SUBMIT_RESULT=$1 cpu_builder_job_id=${2:-none}"' in prepare
+    assert "/FAT_EARLY_SUBMIT_RESULT=(\\w+)/" in _groovy_function_body(
+        lines, "fatEarlySubmitResult"
+    )
+
+
+# Stands in for squeue, scontrol and scancel, as the cleanup's cancel script calls them.
+_QUEUE_STUB = r"""
+import json
+import os
+import sys
+
+command, args = sys.argv[1], sys.argv[2:]
+jobs = json.loads(os.environ["QUEUE_STUB_JOBS"])
+if command == "squeue":
+    state = args[args.index("-t") + 1]
+    assert args[args.index("-o") + 1] == "%i %j"
+    for job in jobs:
+        if job["state"] == state:
+            print(job["id"], job["name"])
+elif command == "scontrol":
+    job = next(job for job in jobs if job["id"] == args[2])
+    print(f"JobId={job['id']} JobName={job['name']}")
+    print(f"   JobState={job['state']}")
+    print(f"   Command={job['command']}")
+elif command == "scancel":
+    with open(os.environ["QUEUE_STUB_LOG"], "a", encoding="utf-8") as log:
+        log.write(args[-1] + "\n")
+"""
+
+
+def _cancel_queued_fat_builder_script(job_workspace: str, job_uid: str) -> str:
+    r"""Build the script with which cleanUpSlurmResources cancels the stage's queued builder.
+
+    The Groovy string is put together as Groovy does: ``${name}`` takes the value of the local
+    variable, an escaped character stands for itself, and stripIndent removes the indentation.
+    """
+    source = L0_TEST.read_text(encoding="utf-8")
+    match = re.search(
+        r'def cancelQueuedFatBuilder = """\\\n(?P<text>.*?)"""\.stripIndent\(\)', source, re.DOTALL
+    )
+    assert match
+    values = {"jobWorkspace": job_workspace, "jobUID": job_uid}
+    text = re.sub(r"(?<!\\)\$\{(\w+)\}", lambda name: values[name[1]], match["text"])
+    return textwrap.dedent(re.sub(r"\\(.)", r"\1", text))
+
+
+def test_l0_slurm_cleanup_cancels_only_the_stages_queued_builder(tmp_path: Path) -> None:
+    job_uid = "cluster-multi_node_test-0a1b2c"
+    job_workspace = f"/home/svc_tensorrt/bloom/scripts/{job_uid}"
+    own_wrapper = f"{job_workspace}/{job_uid}-fat_build_sbatch.sh"
+    other_wrapper = "/home/svc_tensorrt/bloom/scripts/other-3d4e5f/other-3d4e5f-fat_build_sbatch.sh"
+    jobs = [
+        {"id": "101", "name": "fat_build_fat-a", "state": "PENDING", "command": own_wrapper},
+        {"id": "102", "name": "fat_build_fat-a", "state": "PENDING", "command": other_wrapper},
+        {"id": "103", "name": "fat_build_fat-b", "state": "RUNNING", "command": own_wrapper},
+        {"id": "104", "name": "slurm_launch", "state": "PENDING", "command": own_wrapper},
+        {"id": "105", "name": "fat_build_fat-c", "state": "PENDING", "command": own_wrapper + ".x"},
+    ]
+    bin_dir = tmp_path / "stub_bin"
+    bin_dir.mkdir()
+    stub = tmp_path / "queue_stub.py"
+    stub.write_text(_QUEUE_STUB, encoding="utf-8")
+    for command in ("squeue", "scontrol", "scancel"):
+        _write_executable(
+            bin_dir / command,
+            f"#!/bin/bash\nexec {shlex.quote(sys.executable)} -I -S {shlex.quote(str(stub))} "
+            f'{command} "$@"\n',
+        )
+    cancelled = tmp_path / "scancel.log"
+    env = {name: value for name, value in os.environ.items() if name != "BASH_ENV"}
+    env.update(
+        {
+            "PATH": os.pathsep.join((str(bin_dir), env.get("PATH", os.defpath))),
+            "QUEUE_STUB_JOBS": json.dumps(jobs),
+            "QUEUE_STUB_LOG": str(cancelled),
+        }
+    )
+
+    result = subprocess.run(
+        ["bash", "-c", _cancel_queued_fat_builder_script(job_workspace, job_uid)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, result.stderr
+    # Only the builder that this stage submitted and that has not started; a running builder may
+    # be the one that other stages wait for.
+    assert cancelled.read_text(encoding="utf-8").split() == ["101"]
+    assert f"Cancelling fat sqsh builder 101, which {job_uid} submitted" in result.stdout
+
+    # The wrapper is the one the stage submits, and the cancel comes before the netrc goes.
+    lines = _l0_test_code_lines()
+    sbatch = _groovy_function_body(lines, "runLLMTestlistWithSbatch")
+    cleanup = _groovy_function_body(lines, "cleanUpSlurmResources")
+    workspace = 'def jobWorkspace = "/home/svc_tensorrt/bloom/scripts/${jobUID}"'
+    assert workspace in sbatch and workspace in cleanup
+    assert (
+        'def scriptFatBuildSbatchPathNode = "${jobWorkspace}/${jobUID}-fat_build_sbatch.sh"'
+        in sbatch
+    )
+    cancel = cleanup.index("echo ${cancelQueuedFatBuilder.bytes.encodeBase64().toString()}")
+    assert cancel < cleanup.index("${jobWorkspace}/fat-artifactory-netrc")
 
 
 def test_l0_reads_build_artifacts_and_pulls_images_with_separate_credential_settings() -> None:
