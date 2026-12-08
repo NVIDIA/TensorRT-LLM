@@ -312,6 +312,18 @@ def test_context_result_preserves_multimodal_spans() -> None:
         assert restored is not None and restored.multimodal_input is not None
         assert restored.multimodal_input.multimodal_hashes == [[0] * 8, [1] * 8]
         assert restored.multimodal_input.multimodal_run_positions == [1, 3, 5]
+    # A context identity without runs is bound too; the KV key reads each
+    # item as one span.
+    span_only = replace(handoff.multimodal_input_layout,
+                        multimodal_item_run_cu_offsets=None,
+                        multimodal_run_positions=None,
+                        multimodal_run_lengths=None)
+    span_handoff = replace(handoff, multimodal_input_layout=span_only)
+    _, _, restored, _ = llm._preprocess(ids, sampling_params, span_handoff)
+    assert restored is not None and restored.multimodal_input is not None
+    assert restored.multimodal_input.multimodal_hashes == [[0] * 8, [1] * 8]
+    assert restored.multimodal_input.multimodal_positions == [1, 5]
+    assert restored.multimodal_input.multimodal_run_positions is None
     llm.args.kv_cache_config.enable_block_reuse = False
     with pytest.raises(ValueError, match="processed prompt"):
         llm._preprocess([9], sampling_params, handoff)
