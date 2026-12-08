@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Four-rank Ultra compact MoE exchange, numerical controls and CUDA Graph replay.
 
-This local-only microtest uses complete Ultra expert matrices and real native
+This four-rank test uses complete Ultra expert matrices and real native
 collectives. It guards preprocessing before dispatch, linear scale transport,
-rank ordering, dummy rows and graph replay. It deliberately registers no CI list.
+rank ordering, dummy rows and graph replay.
 The dense BF16 projection operands are small binary fractions, so their FP32
 accumulation is exact regardless of GEMM row count. Model-level accuracy with
 arbitrary checkpoint projections is a separate GSM8K measurement.
@@ -21,8 +21,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-__extra_import_path__ = ["../../comm"]
-from _lockstep import Rank, parse_args, run_checks, spawn  # noqa: E402
+__extra_import_path__ = ["."]
+from _moe_lockstep import lockstep  # noqa: E402
 
 DEADLINE_S = 600
 HIDDEN, LATENT, INTERMEDIATE, EXPERTS, LOCAL_EXPERTS, TOP_K = 8192, 2048, 5120, 512, 128, 22
@@ -359,7 +359,7 @@ def _check_calibration_guard(rank, records):
 
 
 def _rank_main(args):
-    rank = Rank(args)
+    rank = lockstep.Rank(args)
     try:
         from tensorrt_llm.mapping import Mapping
 
@@ -375,7 +375,7 @@ def _rank_main(args):
         )
         modeling, layer, dims = _layer(rank.rank)
         records = {}
-        status = run_checks(
+        status = lockstep.run_checks(
             rank,
             [
                 lambda: _check_calibration_guard(rank, records),
@@ -403,12 +403,12 @@ def _rank_main(args):
 
 @pytest.mark.large
 def test_ultra_compact_moe_four_ranks():
-    spawn(__file__, parse_args(["--world-size", "4"]), DEADLINE_S)
+    lockstep.spawn(__file__, lockstep.parse_args(["--world-size", "4"]), DEADLINE_S)
 
 
 if __name__ == "__main__":
-    options = parse_args(sys.argv[1:])
+    options = lockstep.parse_args(sys.argv[1:])
     if options.rank_worker:
         _rank_main(options)
     else:
-        spawn(__file__, options, DEADLINE_S)
+        lockstep.spawn(__file__, options, DEADLINE_S)

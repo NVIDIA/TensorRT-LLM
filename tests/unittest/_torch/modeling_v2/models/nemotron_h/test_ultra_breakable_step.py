@@ -7,6 +7,10 @@ import sys
 import unittest
 from pathlib import Path
 
+import pytest
+
+pytestmark = pytest.mark.cpu_only
+
 _PATH = (
     Path(__file__).resolve().parents[6]
     / "tensorrt_llm/_torch/modeling_v2/models/nemotron_h/breakable_step.py"

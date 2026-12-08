@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Ultra EP4 CuTe DSL Relu2 correctness, layout controls and graph cache reset.
 
-Local SM100 certification: new geometry, non-gated activation and EP windows
-are not covered by the existing SwiGLU tests. No new CI list is registered;
-the fixture holds complete Ultra local expert matrices and JITs both GEMMs.
+The SM100 fixture covers non-gated activation and EP windows with complete
+Ultra local expert matrices and JIT-compiles both GEMMs.
 """
 
 import math

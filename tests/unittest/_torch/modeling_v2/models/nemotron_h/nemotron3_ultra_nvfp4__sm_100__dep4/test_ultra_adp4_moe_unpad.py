@@ -4,8 +4,7 @@
 
 The existing compact-MoE test supplies the same complete512-expert geometry,
 binary-fraction local projections, checkpoint-format weights and unchanged
-BF16 distribution band. This test introduces no alternative model client and
-registers no CI entry before its local four-rank numerical gate has passed.
+BF16 distribution band. The same four-rank launcher exercises the valid-row layout.
 """
 
 import json
@@ -16,8 +15,8 @@ from pathlib import Path
 import pytest
 import torch
 
-__extra_import_path__ = ["../../comm"]
-from _lockstep import Rank, parse_args, run_checks, spawn  # noqa: E402
+__extra_import_path__ = ["."]
+from _moe_lockstep import lockstep  # noqa: E402
 from test_ultra_adp4_compact_moe import LATENT, _distribution, _input, _layer, _payloads, _timings  # noqa: E402
 
 DEADLINE_S = 900
@@ -206,7 +205,7 @@ def _check_real_experts(rank, records):
 
 
 def _rank_main(args):
-    rank = Rank(args)
+    rank = lockstep.Rank(args)
     try:
         from tensorrt_llm.mapping import Mapping
 
@@ -221,7 +220,7 @@ def _rank_main(args):
             enable_attention_dp=True,
         )
         records = {}
-        status = run_checks(
+        status = lockstep.run_checks(
             rank,
             [
                 lambda: _check_host_predicates(rank, records),
@@ -248,12 +247,12 @@ def _rank_main(args):
 
 @pytest.mark.large
 def test_ultra_moe_unpad_four_ranks():
-    spawn(__file__, parse_args(["--world-size", "4"]), DEADLINE_S)
+    lockstep.spawn(__file__, lockstep.parse_args(["--world-size", "4"]), DEADLINE_S)
 
 
 if __name__ == "__main__":
-    options = parse_args(sys.argv[1:])
+    options = lockstep.parse_args(sys.argv[1:])
     if options.rank_worker:
         _rank_main(options)
     else:
-        spawn(__file__, options, DEADLINE_S)
+        lockstep.spawn(__file__, options, DEADLINE_S)
