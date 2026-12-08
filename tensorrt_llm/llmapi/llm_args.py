@@ -2281,6 +2281,23 @@ class MoeWarmupPlacementConfig(StrictBaseModel):
         "the layers, by fewer than this many percentage points (not a fraction, unlike min_gain) "
         "moves nothing; 0 turns the check off.",
         status="prototype")
+    step_ema: float = Field(
+        default=0.0,
+        ge=0.0,
+        lt=1.0,
+        allow_inf_nan=False,
+        description=
+        "Per-planned-round exponential smoothing factor over counter increments on rank 0; "
+        "0 disables EMA and plans directly on the decayed counters.",
+        status="prototype")
+    drift_alpha: float = Field(
+        default=0.0,
+        ge=0.0,
+        allow_inf_nan=False,
+        description=
+        "First-order extrapolation gain applied on rounds 2+ to each layer's round-to-round "
+        "normalized routing distribution delta; 0 disables extrapolation.",
+        status="prototype")
 
 
 class _MoeLoadBalancerConfigBase(StrictBaseModel):
