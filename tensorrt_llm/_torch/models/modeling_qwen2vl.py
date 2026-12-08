@@ -312,7 +312,8 @@ def _check_attached_embedding(embedding: torch.Tensor,
     """Check the rank-2 shape of an attached embedding.
 
     `attach_multimodal_embeddings` has already checked its type, layout,
-    device, dtype and values, and that it is not a self-overlapping view.
+    device, dtype and values, and that its logical size in bytes fits in its
+    backing storage.
     """
     if embedding.dim() != 2:
         raise ValueError(
