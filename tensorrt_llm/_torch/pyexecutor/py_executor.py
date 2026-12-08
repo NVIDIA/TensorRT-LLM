@@ -13827,15 +13827,17 @@ class PyExecutor:
         if sample_state.nonfinite_requests:
             # Caused by one request's inputs, not by server health: fail only
             # those requests and leave the error budget alone. The sequences
-            # of an n>1 request share one client result, so they fail together.
+            # of an n>1 request share one client result, so the ones sampled in
+            # this batch fail together; a sibling outside it may still own a
+            # connector load, which must not be failed from here.
             group_ids = {
                 r.parent_request_id if r.is_child else r.py_request_id
                 for r in sample_state.nonfinite_requests
             }
             failed = [
-                r for r in self.active_requests
+                r for r in sample_state.requests
                 if (r.parent_request_id if r.is_child else r.py_request_id
-                    ) in group_ids
+                    ) in group_ids and r in self.active_requests
             ]
             logger.warning(
                 f"Failing request(s) {sorted(group_ids)}: non-finite logits")

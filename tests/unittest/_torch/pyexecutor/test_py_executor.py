@@ -1135,16 +1135,19 @@ def test_nonfinite_logits_fail_only_the_flagged_request() -> None:
     executor._error_budget.consume.assert_not_called()
 
 
-def test_nonfinite_logits_fail_the_whole_sequence_group() -> None:
+def test_nonfinite_logits_fail_the_sequence_group_sampled_with_it() -> None:
     parent, other = _sequence(0), _sequence(2)
     child = _sequence(1, parent_request_id=0)
-    requests = [parent, child, other]
-    state = SampleState(requests=requests)
+    # Not in the sampled batch, e.g. still loading its prefix through a connector.
+    loading_child = _sequence(3, parent_request_id=0)
+    state = SampleState(requests=[parent, child, other])
 
     def update_requests(sample_state: SampleState, resource_manager: object) -> None:
         sample_state.nonfinite_requests.append(child)
 
-    executor = _nonfinite_logits_executor(requests, Mock(side_effect=update_requests))
+    executor = _nonfinite_logits_executor(
+        [parent, child, other, loading_child], Mock(side_effect=update_requests)
+    )
     executor._handle_errors = Mock()
 
     executor._update_requests(state)
