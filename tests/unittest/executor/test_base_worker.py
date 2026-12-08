@@ -47,7 +47,7 @@ from tensorrt_llm.executor.utils import (ErrorResponse, RequestError,
 from tensorrt_llm.executor.worker import GenerationExecutorWorker
 from tensorrt_llm.llmapi.engine_client.result import GenerationResult
 from tensorrt_llm.llmapi.engine_client.rpc_proxy_mixin import RpcExecutorMixin
-from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig, TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.sampling_params import LogprobParams, SamplingParams
 
@@ -1281,6 +1281,77 @@ def test_generation_mrope_budget_stops_at_rotary_table():
     with pytest.raises(RequestError, match="integer position delta"):
         worker._enqueue_request(make_request())
     assert worker.engine.enqueue_request.call_count == 8
+
+
+@pytest.mark.cpu_only
+def test_generation_mrope_budget_after_speculation_is_disabled():
+    """Draft tokens are charged only while a step can still forward them."""
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.max_seq_len = 32
+    config = SimpleNamespace(max_position_embeddings=16)
+    model = SimpleNamespace(model_config=SimpleNamespace(
+        pretrained_config=config))
+    spec_config = SimpleNamespace(
+        max_draft_len=1,
+        is_linear_tree=True,
+        spec_dec_mode=SimpleNamespace(use_one_engine=lambda: False))
+    worker.engine = SimpleNamespace(is_generation_model=True,
+                                    kv_cache_transceiver=object(),
+                                    disable_overlap_scheduler=True,
+                                    speculation_permanently_disabled=False,
+                                    model_engine=SimpleNamespace(
+                                        model=model,
+                                        original_max_total_draft_tokens=1,
+                                        spec_config=spec_config),
+                                    enqueue_request=Mock(return_value=42))
+
+    def enqueued_max_tokens(context_drafts=None) -> int:
+        # First decode position 4 + 11 = 15, the last of the 16-entry table:
+        # the second token forwards it, and a draft token would forward 16.
+        request = GenerationRequest(
+            prompt_token_ids=[1, 91, 91, 2],
+            sampling_params=SamplingParams(max_tokens=2),
+            disaggregated_params=DisaggregatedParams(
+                request_type="generation_only",
+                disagg_request_id=1,
+                draft_tokens=context_drafts),
+            multimodal_params=MultimodalParams(
+                multimodal_data={
+                    "mrope_config": {
+                        "mrope_position_deltas":
+                        torch.tensor([[11]], dtype=torch.int32)
+                    }
+                })).set_id(1)
+        assert worker._enqueue_request(request) == 42
+        return worker.engine.enqueue_request.call_args.args[0].max_tokens
+
+    # While speculation can resume, the draft token of a step is charged.
+    assert enqueued_max_tokens() == 1
+    # After the cutoff no step forwards a draft, context's included.
+    worker.engine.speculation_permanently_disabled = True
+    assert enqueued_max_tokens() == 2
+    assert enqueued_max_tokens(context_drafts=[7]) == 2
+    # A tree decoder keeps its width after the cutoff, and attention DP ranks
+    # reach the cutoff independently of the rank that takes the request.
+    spec_config.is_linear_tree = False
+    assert enqueued_max_tokens() == 1
+    spec_config.is_linear_tree = True
+    worker.engine.enable_attention_dp = True
+    assert enqueued_max_tokens() == 1
+    # A dynamic MTP tree as deep as its draft budget reports a linear tree
+    # and still runs the dynamic-tree worker, so it keeps the count as well.
+    worker.engine.enable_attention_dp = False
+    dynamic_tree = MTPDecodingConfig(max_draft_len=1,
+                                     max_total_draft_tokens=1,
+                                     use_dynamic_tree=True,
+                                     dynamic_tree_max_topK=2)
+    assert dynamic_tree.is_linear_tree
+    worker.engine.model_engine.spec_config = dynamic_tree
+    assert enqueued_max_tokens() == 1
 
 
 @pytest.mark.cpu_only

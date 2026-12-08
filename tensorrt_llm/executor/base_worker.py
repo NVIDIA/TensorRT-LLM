@@ -755,6 +755,20 @@ class BaseWorker(GenerationExecutor):
                                      (2 if overlap else 1) +
                                      get_num_extra_kv_tokens(
                                          getattr(engine, "spec_config", None)))
+                        context_drafts = len(handoff.draft_tokens or [])
+                        # Once the acceptance-rate cutoff turns speculation off
+                        # it stays off: each later step of a linear decoder
+                        # clears its drafts, context's included, and runs with
+                        # width 0. A tree or dynamic tree may not, and
+                        # attention DP ranks reach the cutoff independently.
+                        if (getattr(self.engine,
+                                    "speculation_permanently_disabled", False)
+                                and engine.spec_config.is_linear_tree
+                                and not getattr(engine.spec_config,
+                                                "use_dynamic_tree", False)
+                                and not getattr(self.engine,
+                                                "enable_attention_dp", False)):
+                            lookahead = context_drafts = 0
                         # The executor finishes a request on the first token
                         # from context, except under beam search or with a KV
                         # connector that moves KV: those need a decode step.
@@ -770,7 +784,7 @@ class BaseWorker(GenerationExecutor):
                         # and the first decode step can receive a wider draft
                         # from context.
                         fitting = limit + 1 - first - lookahead
-                        if first + len(handoff.draft_tokens or []) >= limit:
+                        if first + context_drafts >= limit:
                             fitting = min(fitting, 1)
                         # The delta puts first right after the prompt's highest
                         # position, which must be in this worker's table.
