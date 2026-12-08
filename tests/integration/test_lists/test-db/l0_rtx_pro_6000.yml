@@ -81,8 +81,8 @@ l0_rtx_pro_6000:
       stage: post_merge
       backend: pytorch
   tests:
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu[e8_k1_h512_i512-seq=8-dtype=torch.float16-backend=CUTLASS-quant=NVFP4-routing=Renormalize]
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu[e8_k1_h512_i512-seq=8-dtype=torch.bfloat16-backend=CUTLASS-quant=NVFP4-routing=Renormalize]
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu[e8_k1_h512_i512-seq=8-dtype=torch.float16-impl=trtllm.cutlass.grouped_gemm.nvfp4-quant=NVFP4-routing=Renormalize]
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu[e8_k1_h512_i512-seq=8-dtype=torch.bfloat16-impl=trtllm.cutlass.grouped_gemm.nvfp4-quant=NVFP4-routing=Renormalize]
   # Runtime is dominated by loading ~61GB of weights; passing runs have reached
   # 59.5 min against the 60 min default. https://nvbugs/6523751
   - test_e2e.py::test_ptp_quickstart_advanced[GPT-OSS-120B-gpt_oss/gpt-oss-120b] TIMEOUT (75)
