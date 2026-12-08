@@ -1533,7 +1533,7 @@ class TestAudioTokenCountPrediction:
 
         # Path 2: actual resampling then token count.
         [resampled] = proc._resample_audios([(audio_data, orig_sr)], target_sr)
-        actual = extractor.audio_token_count(len(resampled)) + 2  # +2 for wrapping tokens
+        actual = extractor.audio_token_count(len(resampled))
 
         assert predicted == actual, (
             f"orig_sr={orig_sr}, target_sr={target_sr}, audio_length={audio_length}: "
@@ -2077,7 +2077,7 @@ class TestGetNumTokensPerAudio:
         audio_input = (
             (audio, proc._audio_extractor.sampling_rate) if wrap_with_sample_rate else audio
         )
-        expected = proc._audio_extractor.audio_token_count(16000) + 2
+        expected = proc._audio_extractor.audio_token_count(16000)
         assert proc._get_num_tokens_per_audio(audio=audio_input) == expected
 
     def test_no_audio_config_raises(self):
@@ -2235,9 +2235,8 @@ class TestFastPathVideoWithExtractedAudio:
 
         # Each frame contributes 256 features and two framing tokens.
         per_frame = 256 + 2
-        audio_total = proc._get_num_tokens_per_audio(
-            audio=(audio.samples, audio.sample_rate)
-        )  # = M + 2
+        # M audio tokens and the two wrapping tokens.
+        audio_total = proc._get_num_tokens_per_audio(audio=(audio.samples, audio.sample_rate)) + 2
         total_mm = num_frames * per_frame + audio_total
 
         expanded, evs_ids = proc._expand_video_placeholders_in_token_ids(
