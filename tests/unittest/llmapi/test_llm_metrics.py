@@ -177,33 +177,54 @@ def test_llm_get_stats_with_interval(use_overlap):
 
 
 @skip_ray
-def test_llm_perf_metrics():
-    with LLM(
-        model=llama_model_path,
-        kv_cache_config=global_kvcache_config.model_copy(update={"use_kv_cache_manager_v2": True}),
-        return_perf_metrics=False,
-    ) as llm:
-        sampling_params = SamplingParams(max_tokens=10, return_perf_metrics=True)
-        outputs = llm.generate(prompts, sampling_params)
-        assert outputs[0].outputs[0].request_perf_metrics is not None
+class TestRequestPerfMetrics:
+    def test_llm_perf_metrics(self):
+        with LLM(
+            model=llama_model_path,
+            kv_cache_config=global_kvcache_config.model_copy(
+                update={"use_kv_cache_manager_v2": True}
+            ),
+            return_perf_metrics=False,
+        ) as llm:
+            sampling_params = SamplingParams(max_tokens=10, return_perf_metrics=True)
+            outputs = llm.generate(prompts, sampling_params)
+            assert outputs[0].outputs[0].request_perf_metrics is not None
 
-        perf_metrics = outputs[0].outputs[0].request_perf_metrics
+            perf_metrics = outputs[0].outputs[0].request_perf_metrics
 
-        timing_metrics = perf_metrics.timing_metrics
-        assert timing_metrics.arrival_time < timing_metrics.first_scheduled_time
-        assert timing_metrics.first_scheduled_time < timing_metrics.first_token_time
-        assert timing_metrics.first_token_time < timing_metrics.last_token_time
+            timing_metrics = perf_metrics.timing_metrics
+            assert timing_metrics.arrival_time < timing_metrics.first_scheduled_time
+            assert timing_metrics.first_scheduled_time < timing_metrics.first_token_time
+            assert timing_metrics.first_token_time < timing_metrics.last_token_time
 
-        kv_cache_metrics = perf_metrics.kv_cache_metrics
-        assert kv_cache_metrics.num_total_allocated_blocks == 1
-        assert kv_cache_metrics.num_new_allocated_blocks == 1
-        assert kv_cache_metrics.num_reused_blocks == 0
-        assert kv_cache_metrics.num_missed_blocks == 1
-        assert kv_cache_metrics.kv_cache_hit_rate == 0
+            kv_cache_metrics = perf_metrics.kv_cache_metrics
+            assert kv_cache_metrics.num_total_allocated_blocks == 1
+            assert kv_cache_metrics.num_new_allocated_blocks == 1
+            assert kv_cache_metrics.num_reused_blocks == 0
+            assert kv_cache_metrics.num_missed_blocks == 1
+            assert kv_cache_metrics.kv_cache_hit_rate == 0
 
-        assert perf_metrics.first_iter is not None
-        assert perf_metrics.iter - perf_metrics.first_iter == sampling_params.max_tokens - 1
-        assert perf_metrics.last_iter == perf_metrics.iter
+            assert perf_metrics.first_iter is not None
+            assert perf_metrics.iter - perf_metrics.first_iter == sampling_params.max_tokens - 1
+            assert perf_metrics.last_iter == perf_metrics.iter
+
+    def test_llm_prometheus(self):
+        # TPOT requires at least two generated tokens.
+        sampling_params = SamplingParams(max_tokens=3, temperature=0, ignore_eos=True)
+        with LLM(
+            model=llama_model_path, return_perf_metrics=True, kv_cache_config=global_kvcache_config
+        ) as llm:
+            request_output = llm.generate("Hello, my name is", sampling_params)
+
+        assert len(request_output.outputs[0].token_ids) == 3
+        assert request_output.metrics_dict is not None
+        expected_metrics = {
+            MetricNames.REQUEST_QUEUE_TIME,
+            MetricNames.TPOT,
+            MetricNames.TTFT,
+            MetricNames.E2E,
+        }
+        assert expected_metrics <= request_output.metrics_dict.keys()
 
 
 @skip_ray
@@ -230,23 +251,3 @@ def test_llm_prefix_cache_reuse(attn_backend):
     assert cold_metrics.kv_cache_metrics.num_reused_blocks == 0
     assert warm_metrics.kv_cache_metrics.num_reused_blocks > 0
     assert cold_output.token_ids == warm_output.token_ids
-
-
-@skip_ray
-def test_llm_prometheus():
-    # TPOT requires at least two generated tokens.
-    sampling_params = SamplingParams(max_tokens=3, temperature=0, ignore_eos=True)
-    with LLM(
-        model=llama_model_path, return_perf_metrics=True, kv_cache_config=global_kvcache_config
-    ) as llm:
-        request_output = llm.generate("Hello, my name is", sampling_params)
-
-    assert len(request_output.outputs[0].token_ids) == 3
-    assert request_output.metrics_dict is not None
-    expected_metrics = {
-        MetricNames.REQUEST_QUEUE_TIME,
-        MetricNames.TPOT,
-        MetricNames.TTFT,
-        MetricNames.E2E,
-    }
-    assert expected_metrics <= request_output.metrics_dict.keys()

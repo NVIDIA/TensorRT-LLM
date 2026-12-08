@@ -335,12 +335,22 @@ def llm_get_stats_async_test_harness(
         async def task1(repetition_index: int, first_output: asyncio.Event):
             results = []
             await first_output.wait()
-            stats_stream = llm.get_stats_async(10)
-            async for stats in stats_stream:
-                results.append(stats)
-                if pytorch_backend and stats["numCompletedRequests"]:
-                    # Drain trailing records and let the iterator mark itself done before reuse.
-                    stats_stream.set_timeout(0.5)
+            while True:
+                batch = []
+                stats_stream = llm.get_stats_async(10)
+                async for stats in stats_stream:
+                    batch.append(stats)
+                    if pytorch_backend and stats["numCompletedRequests"]:
+                        # Drain trailing records and let the iterator mark itself done before reuse.
+                        stats_stream.set_timeout(0.5)
+                results.extend(batch)
+                # The proxy fetches a snapshot. Completion may arrive in the next batch.
+                if (
+                    not pytorch_backend
+                    or not batch
+                    or any(r["numCompletedRequests"] for r in batch)
+                ):
+                    break
 
             assert results
             if pytorch_backend:

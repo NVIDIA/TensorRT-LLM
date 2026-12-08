@@ -18,9 +18,8 @@ l0_a100:
     - unittest/llmapi/test_llm_metrics.py::test_llm_get_stats
     - unittest/llmapi/test_llm_metrics.py::test_llm_get_stats_async
     - unittest/llmapi/test_llm_metrics.py::test_llm_get_stats_with_interval
-    - unittest/llmapi/test_llm_metrics.py::test_llm_perf_metrics
+    - unittest/llmapi/test_llm_metrics.py::TestRequestPerfMetrics
     - unittest/llmapi/test_llm_metrics.py::test_llm_prefix_cache_reuse
-    - unittest/llmapi/test_llm_metrics.py::test_llm_prometheus
     - unittest/llmapi/test_llm_pytorch_errors.py
     - unittest/llmapi/test_llm_pytorch_lora.py
     - unittest/llmapi/test_llm_pytorch_disagg.py

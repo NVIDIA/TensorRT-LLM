@@ -320,68 +320,68 @@ async def test_llm_disagg_gen_cancelled(transceiver_runtime):
         llm_gen.shutdown()
 
 
+def _check_priority_order(max_wait_s: float | None = None):
+    def wait_for_queue(llm, count):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            stats = llm.get_stats(timeout=0.1)
+            if any(r["inflightBatchingStats"]["numQueuedContextRequests"] == count for r in stats):
+                return
+        pytest.fail(f"Worker did not report {count} queued context requests")
+
+    with LLM(
+        model=llama_model_path,
+        max_batch_size=1,
+        kv_cache_config=KvCacheConfig(enable_block_reuse=False),
+        enable_iter_perf_stats=True,
+        scheduler_config=SchedulerConfig(
+            waiting_queue_policy=WaitingQueuePolicy.PRIORITY, waiting_queue_max_wait_s=max_wait_s
+        ),
+    ) as llm:
+        prompt = "A B C D E F G H I J"
+        # The first token confirms that the blocker owns the only batch slot.
+        blocker = llm.generate_async(
+            prompt, SamplingParams(max_tokens=1500, temperature=0, ignore_eos=True), streaming=True
+        )
+        next(blocker)
+        short = SamplingParams(
+            max_tokens=5, temperature=0, ignore_eos=True, return_perf_metrics=True
+        )
+        if max_wait_s is None:
+            low = llm.generate_async(prompt, short)
+        else:
+            low = llm.generate_async(prompt, short, priority=0.1)
+            wait_for_queue(llm, 1)
+            time.sleep(max_wait_s)
+        high = llm.generate_async(prompt, short, priority=0.9)
+        wait_for_queue(llm, 2)
+        blocker.abort()
+
+        assert blocker.result().outputs[0].finish_reason == "cancelled"
+        first, second = (high, low) if max_wait_s is None else (low, high)
+        first_output = first.result().outputs[0]
+        second_output = second.result().outputs[0]
+        assert first_output.finish_reason == second_output.finish_reason == "length"
+        first_times = first_output.request_perf_metrics.timing_metrics
+        second_times = second_output.request_perf_metrics.timing_metrics
+        assert (
+            first_times.arrival_time
+            < first_times.first_scheduled_time
+            < second_times.first_scheduled_time
+        )
+        assert (
+            first_times.first_scheduled_time
+            < first_times.last_token_time
+            < second_times.last_token_time
+        )
+
+
 @pytest.mark.threadleak(enabled=False)
 @skip_ray
 @pytest.mark.timeout(180)
 def test_priority_request_completes_before_low_priority():
-    """High-priority request must be scheduled before a lower-priority one.
-
-    Setup (max_batch_size=1, WaitingQueuePolicy.PRIORITY):
-      - Request 1: no explicit priority (default 0.5), max_tokens=500  – long, ignore_eos
-      - Request 2: no explicit priority (default 0.5), max_tokens=5   – short
-      - Request 3: priority=0.9,                       max_tokens=5   – short + high priority
-
-    All three requests are submitted before the executor has a chance to
-    schedule any of them.  With a PRIORITY waiting queue the executor will
-    pick Request 3 ahead of Request 2.  Therefore Request 3 must complete
-    before Request 2 regardless of how long Request 1 takes.
-    """
-    llm = LLM(
-        model=llama_model_path,
-        max_batch_size=1,
-        kv_cache_config=KvCacheConfig(enable_block_reuse=False),
-        scheduler_config=SchedulerConfig(waiting_queue_policy=WaitingQueuePolicy.PRIORITY),
-    )
-
-    prompt = "A B C D E F G H I J"
-    completion_order = []
-
-    async def run(llm: LLM):
-        # Submit all three requests before the event loop can schedule any of
-        # them – they all land in the waiting queue simultaneously.
-        # Request 1 uses ignore_eos so it keeps the batch slot busy for the
-        # full max_tokens count rather than stopping at an early EOS token.
-        out1 = llm.generate_async(
-            prompt, SamplingParams(max_tokens=500, temperature=0, ignore_eos=True)
-        )
-        out2 = llm.generate_async(prompt, SamplingParams(max_tokens=5, temperature=0))
-        out3 = llm.generate_async(prompt, SamplingParams(max_tokens=5, temperature=0), priority=0.9)
-
-        async def await_and_record(output, req_id: int):
-            await output.aresult()
-            completion_order.append(req_id)
-
-        await asyncio.wait_for(
-            asyncio.gather(
-                await_and_record(out1, 1),
-                await_and_record(out2, 2),
-                await_and_record(out3, 3),
-            ),
-            timeout=55,
-        )
-
-    asyncio.run(run(llm))
-    del llm
-
-    assert 2 in completion_order and 3 in completion_order, (
-        f"Not all requests completed. Completion order: {completion_order}"
-    )
-    idx_req2 = completion_order.index(2)
-    idx_req3 = completion_order.index(3)
-    assert idx_req3 < idx_req2, (
-        f"Request 3 (priority=0.9) should complete before Request 2 (no priority). "
-        f"Completion order: {completion_order}"
-    )
+    """With one slot, the queued high-priority request runs before the default-priority one."""
+    _check_priority_order()
 
 
 @pytest.mark.threadleak(enabled=False)
@@ -517,57 +517,5 @@ async def test_llm_disagg_streaming_gen_cancelled(transceiver_runtime):
 @skip_ray
 @pytest.mark.timeout(120)
 def test_priority_wait_cap_admits_an_aged_request_first():
-    """With waiting_queue_max_wait_s, a request that waited the cap goes ahead of a higher-priority one.
-
-    max_batch_size=1: Request 1 holds the only slot. Request 2 (priority 0.1) waits past the cap before
-    Request 3 (priority 0.9) arrives, so Request 2 is admitted first when the slot frees; without the cap
-    Request 3 would be (test_priority_request_completes_before_low_priority).
-    """
-    max_wait_s = 0.25
-    llm = LLM(
-        model=llama_model_path,
-        max_batch_size=1,
-        kv_cache_config=KvCacheConfig(enable_block_reuse=False),
-        scheduler_config=SchedulerConfig(
-            waiting_queue_policy=WaitingQueuePolicy.PRIORITY, waiting_queue_max_wait_s=max_wait_s
-        ),
-    )
-
-    prompt = "A B C D E F G H I J"
-    completion_order = []
-    slot_busy_at_request3 = []
-
-    async def run():
-        out1 = llm.generate_async(
-            prompt, SamplingParams(max_tokens=1500, temperature=0, ignore_eos=True)
-        )
-        out2 = llm.generate_async(prompt, SamplingParams(max_tokens=5, temperature=0), priority=0.1)
-        await asyncio.sleep(2 * max_wait_s)
-        out3 = llm.generate_async(prompt, SamplingParams(max_tokens=5, temperature=0), priority=0.9)
-        slot_busy_at_request3.append(not out1.finished)
-
-        async def await_and_record(output, req_id: int):
-            await output.aresult()
-            completion_order.append(req_id)
-
-        await asyncio.wait_for(
-            asyncio.gather(
-                await_and_record(out1, 1),
-                await_and_record(out2, 2),
-                await_and_record(out3, 3),
-            ),
-            timeout=90,
-        )
-
-    try:
-        asyncio.run(run())
-    finally:
-        llm.shutdown()
-
-    assert slot_busy_at_request3 == [True], (
-        "Request 1 finished before Request 3 arrived; the test needs it to hold the slot"
-    )
-    assert completion_order.index(2) < completion_order.index(3), (
-        f"Request 2 (waited past the cap) should complete before Request 3 (priority=0.9). "
-        f"Completion order: {completion_order}"
-    )
+    """An aged low-priority request gets the freed slot before a newer high-priority request."""
+    _check_priority_order(max_wait_s=0.25)
