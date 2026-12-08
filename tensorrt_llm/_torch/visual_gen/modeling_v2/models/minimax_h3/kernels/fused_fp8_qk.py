@@ -321,7 +321,6 @@ class _SymmAmax:
     n + 2 safe against a peer still reading call n."""
 
     def __init__(self, group, device: torch.device):
-
         self.group_name = group.group_name
         self.rank = torch.distributed.get_rank(group=group)
         self.world = torch.distributed.get_world_size(group=group)

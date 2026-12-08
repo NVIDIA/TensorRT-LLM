@@ -86,12 +86,7 @@ def static_fp8_output_scale(linear) -> torch.Tensor | None:
     if weight is None or weight.ndim != 2 or weight.shape[1] != _FULL_WIDTH:
         return None
     scale = getattr(linear, "input_scale", None)
-    if (
-        scale is None
-        or scale.dtype != torch.float32
-        or scale.numel() != 1
-        or not scale.is_cuda
-    ):
+    if scale is None or scale.dtype != torch.float32 or scale.numel() != 1 or not scale.is_cuda:
         return None
     return scale
 

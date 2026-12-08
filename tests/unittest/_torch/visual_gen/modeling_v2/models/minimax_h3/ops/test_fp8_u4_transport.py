@@ -281,9 +281,7 @@ def test_quantize_static_fp8_and_unpack_u4_output_match_reference() -> None:
     expected = (x.float() * scale.reciprocal()).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
     assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
 
-    recv_bf16 = torch.arange(4 * 5 * 1792, device="cuda", dtype=torch.bfloat16).reshape(
-        4, 5, 1792
-    )
+    recv_bf16 = torch.arange(4 * 5 * 1792, device="cuda", dtype=torch.bfloat16).reshape(4, 5, 1792)
     unpacked_bf16 = unpack_u4_output(recv_bf16)
     expected_bf16 = recv_bf16.permute(1, 0, 2).contiguous().view(1, 5, 7168)
     assert torch.equal(unpacked_bf16, expected_bf16)
@@ -318,15 +316,15 @@ def _check_u4_transport_worker(rank: int, init_method: str) -> None:
         per_rank_qkv = []
         for source in range(4):
             gen = torch.Generator(device="cuda").manual_seed(100 + source)
-            q = torch.randn((1, rows, 56, 128), device=rank, dtype=torch.bfloat16, generator=gen) * (
-                source + 1
-            )
-            k = torch.randn((1, rows, 56, 128), device=rank, dtype=torch.bfloat16, generator=gen) * (
-                source + 1
-            )
-            v = torch.randn((1, rows, 56, 128), device=rank, dtype=torch.bfloat16, generator=gen) * (
-                source + 1
-            )
+            q = torch.randn(
+                (1, rows, 56, 128), device=rank, dtype=torch.bfloat16, generator=gen
+            ) * (source + 1)
+            k = torch.randn(
+                (1, rows, 56, 128), device=rank, dtype=torch.bfloat16, generator=gen
+            ) * (source + 1)
+            v = torch.randn(
+                (1, rows, 56, 128), device=rank, dtype=torch.bfloat16, generator=gen
+            ) * (source + 1)
             # Padded rows carry large values that must not set the global amax.
             q[:, valid_rows:] = 1000.0
             k[:, valid_rows:] = 1000.0
@@ -351,9 +349,7 @@ def _check_u4_transport_worker(rank: int, init_method: str) -> None:
 
         # Uneven valid_rows across ranks (including valid_rows=0 on rank 3):
         uneven_valid = [3, 2, 1, 0]
-        send_u, descales_u = ulysses_fp8_qkv_pack(
-            q, k, v, uneven_valid[rank], dist.group.WORLD
-        )
+        send_u, descales_u = ulysses_fp8_qkv_pack(q, k, v, uneven_valid[rank], dist.group.WORLD)
         ref_send_u, ref_descales_u = ulysses_fp8_qkv_pack.reference(
             per_rank_qkv, uneven_valid, rank
         )
@@ -378,12 +374,9 @@ def _check_u4_transport_worker(rank: int, init_method: str) -> None:
         per_rank_normed = []
         for source in range(4):
             sgen = torch.Generator(device="cuda").manual_seed(300 + source)
-            raw = (
-                torch.randn(
-                    (1, rows, 3 * 56 * 128), device=rank, dtype=torch.bfloat16, generator=sgen
-                )
-                * (source + 1)
-            )
+            raw = torch.randn(
+                (1, rows, 3 * 56 * 128), device=rank, dtype=torch.bfloat16, generator=sgen
+            ) * (source + 1)
             raw[:, valid_rows:] = 500.0
             per_rank_raw.append(raw)
             qn, kn = apply_minimax_h3_qk_norm_rope_bf16.reference(
@@ -410,7 +403,9 @@ def _check_u4_transport_worker(rank: int, init_method: str) -> None:
         static_send, static_descales = pack_qkstatic_u4(
             per_rank_raw[rank], wq, wk, cos, sin, 1e-6, valid_rows, dist.group.WORLD
         )
-        assert static_send.shape == (4, rows, 3, 14, 128) and static_send.dtype == torch.float8_e4m3fn
+        assert (
+            static_send.shape == (4, rows, 3, 14, 128) and static_send.dtype == torch.float8_e4m3fn
+        )
         expected_static = torch.tensor(
             [_QK_STATIC_DESCALE_128, _QK_STATIC_DESCALE_128], device=rank
         )

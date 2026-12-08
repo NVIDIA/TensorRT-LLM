@@ -69,9 +69,9 @@ class Fp8UlyssesMlpMixin(MiniMaxH3TransformerBlock):
         adaln_indices: torch.Tensor,
     ) -> torch.Tensor:
         hidden_size = hidden_states.shape[-1]
-        ff_output = self.ff(
-            norm_hidden_states.reshape(-1, hidden_size)
-        ).reshape_as(norm_hidden_states)
+        ff_output = self.ff(norm_hidden_states.reshape(-1, hidden_size)).reshape_as(
+            norm_hidden_states
+        )
         gate_mlp = mod[:, 5 * hidden_size : 6 * hidden_size]
         return hidden_states + gate_mlp.index_select(0, adaln_indices) * ff_output
 
@@ -89,9 +89,7 @@ class Fp8UlyssesMlpMixin(MiniMaxH3TransformerBlock):
             or torch.is_grad_enabled()
             or not _supported_shard(hidden_states, norm_hidden_states, mod, adaln_indices)
         ):
-            return self._stock_mlp_residual(
-                hidden_states, norm_hidden_states, mod, adaln_indices
-            )
+            return self._stock_mlp_residual(hidden_states, norm_hidden_states, mod, adaln_indices)
 
         from ..ops import fp8_u1 as ops
 

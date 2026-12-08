@@ -471,9 +471,7 @@ class H3UlyssesFp8QkvPack(OpWrapper):
         rank: int,
     ):
         lengths = (
-            [valid_rows] * len(per_rank_qkv)
-            if isinstance(valid_rows, int)
-            else list(valid_rows)
+            [valid_rows] * len(per_rank_qkv) if isinstance(valid_rows, int) else list(valid_rows)
         )
         device = per_rank_qkv[rank][0].device
         maxima = []
@@ -485,9 +483,7 @@ class H3UlyssesFp8QkvPack(OpWrapper):
                 for qkv, n in zip(per_rank_qkv, lengths)
             ]
             maxima.append(torch.stack(vals).amax())
-        descales = (
-            (torch.stack(maxima) / 448.0).clamp_min(1.0 / (448.0 * 512.0)).bfloat16().float()
-        )
+        descales = (torch.stack(maxima) / 448.0).clamp_min(1.0 / (448.0 * 512.0)).bfloat16().float()
         q, k, v = per_rank_qkv[rank]
         rows = q.shape[1]
         codes = [

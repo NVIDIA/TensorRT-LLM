@@ -203,9 +203,7 @@ class TestFp8U4VaeOptContracts(unittest.TestCase):
             if isinstance(n, ast.ClassDef) and n.name == "TiledAutoencoderKLMiniMaxH3"
         )
         run_node = next(
-            n
-            for n in cls_node.body
-            if isinstance(n, ast.FunctionDef) and n.name == "_run_decoder"
+            n for n in cls_node.body if isinstance(n, ast.FunctionDef) and n.name == "_run_decoder"
         )
         state = {
             "grad": False,

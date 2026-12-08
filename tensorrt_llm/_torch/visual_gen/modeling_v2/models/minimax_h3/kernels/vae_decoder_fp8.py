@@ -639,7 +639,6 @@ if _TILED:
             return out.reshape(*x.shape[:-1], self.down.out_features)
 
     def _tiled_processor_type():
-
         class TiledAttnProcessor(MiniMaxH3VideoAttnProcessor):
             """The stock processor, except that the attention output reaches ``to_out`` as the strided
             ``[B, T, H, D]`` view (no flatten copy in front of the opaque quantize op)."""
@@ -704,7 +703,6 @@ if _TILED:
             return cos, sin, perm, sign, rot_mask
 
     def _fused_processor_type():
-
         class FusedAttnProcessor(MiniMaxH3VideoAttnProcessor):
             """One quantize for q / k / v, the q / k norm + RoPE as one 64-lane expression (the rotary
             product and sum in the stock order, the pass-through lanes selected by ``where``), the

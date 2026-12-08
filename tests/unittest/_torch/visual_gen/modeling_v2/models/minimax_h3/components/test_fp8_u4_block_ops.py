@@ -304,7 +304,9 @@ class _FFN(torch.nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         projected = self.gate_up_proj(x)
-        scale = None if projected.dtype == self.down_proj.weight.dtype else self.down_proj.input_scale
+        scale = (
+            None if projected.dtype == self.down_proj.weight.dtype else self.down_proj.input_scale
+        )
         return self.down_proj(swiglu(projected, scale))
 
 
