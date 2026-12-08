@@ -309,26 +309,18 @@ class MXFP8DraftHead:
 
             tp_size = getattr(mapping, "tp_size", 1) if mapping is not None else 1
             vocab = lm_head.num_embeddings
-            # Require every TP rank to hold at least one valid row so _gemm_supported is
-            # rank-uniform and never diverges across collectives in eagle3.py.
+            # Every term below is config-derived, so _gemm_supported is rank-uniform by
+            # construction without any cross-rank collective (works under both MPI and torchrun).
             all_ranks_valid = vocab > (tp_size - 1) * local_vocab
-            local_ok = (
+            if (
                 supports_blackwell_fused_argmax(weight.device)
                 and self.k % 128 == 0
                 and all_ranks_valid
                 and valid > 0
                 and self.vocab_offset >= 0
                 and vocab < (1 << 31)
-                and self.values.data_ptr() % 32 == 0
-            )
-            if local_ok and tp_size > 1 and torch.distributed.is_initialized():
-                flag = torch.tensor([1], dtype=torch.int32, device=weight.device)
-                torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN)
-                local_ok = bool(flag.item())
-            elif not local_ok and tp_size > 1 and torch.distributed.is_initialized():
-                flag = torch.tensor([0], dtype=torch.int32, device=weight.device)
-                torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN)
-            if local_ok:
+            ):
+                assert self.values.data_ptr() % 32 == 0, "MXFP8DraftHead.values must be 32B-aligned"
                 pad_rows = (-valid) % 128
                 scales_for_gemm = (
                     torch.nn.functional.pad(self.scales, (0, 0, 0, pad_rows))

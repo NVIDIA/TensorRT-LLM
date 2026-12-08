@@ -288,3 +288,23 @@ def test_single_step_fused_add_base_argmax_and_graph(monkeypatch, use_fp8):
         bonus.copy_((torch.arange(batch, device=device) + 7) % vocab)
         graph.replay()
         assert torch.equal(graph_out, ref())
+
+        if use_fp8:
+            # Unready capture fallback must check readiness before calling mxfp8_quantize so no
+            # unused quantize kernel is recorded into the CUDA graph.
+            state._fp8_head_logits(head, normalized)
+            orig_quant = torch.ops.trtllm.mxfp8_quantize
+            quant_calls = 0
+
+            def _count_quant(*args, **kwargs):
+                nonlocal quant_calls
+                if torch.cuda.is_current_stream_capturing():
+                    quant_calls += 1
+                return orig_quant(*args, **kwargs)
+
+            monkeypatch.setattr(argmax_epilogue, "is_mxfp8_argmax_ready", lambda *a, **kw: False)
+            monkeypatch.setattr(torch.ops.trtllm, "mxfp8_quantize", _count_quant)
+            fb_graph, fb_out = _capture(run)
+            assert quant_calls == 1
+            fb_graph.replay()
+            assert torch.equal(fb_out, ref())

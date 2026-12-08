@@ -967,3 +967,59 @@ def test_graph_keys_separate_greedy_temperature_and_stock_sampling():
     assert len({greedy, temperature, stock}) == 3
     # The bit only qualifies sampled batches.
     assert key(True, True) == greedy
+
+
+def test_validate_cuda_graph_sampling_variants_allows_replicated_dspark(tmp_path):
+    """Explicit sampling_variants=['temperature_only'] is accepted for embedded DSpark with a
+    replicated head (TP=1 or ADP without enable_lm_head_tp_in_adp), and rejected with PP>1 or
+    a non-embedded draft."""
+    import json
+
+    from tensorrt_llm.llmapi.llm_args import CudaGraphConfig, DSparkDecodingConfig, TorchLlmArgs
+
+    embedded_dir = tmp_path / "embedded_dspark"
+    embedded_dir.mkdir()
+    (embedded_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"mtp.0.weight": "model.safetensors"}})
+    )
+    standalone_dir = tmp_path / "standalone_dspark"
+    standalone_dir.mkdir()
+    (standalone_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"model.layers.0.weight": "model.safetensors"}})
+    )
+
+    def _validate(
+        *,
+        tp: int = 1,
+        pp: int = 1,
+        adp: bool = False,
+        lm_head_tp: bool = False,
+        embedded: bool = True,
+    ):
+        spec = DSparkDecodingConfig(
+            max_draft_len=4,
+            speculative_model=str(embedded_dir if embedded else standalone_dir),
+        )
+        assert spec.draft_is_embedded_in_target is embedded
+        args = SimpleNamespace(
+            cuda_graph_config=CudaGraphConfig(sampling_variants=["greedy", "temperature_only"]),
+            speculative_config=spec,
+            tensor_parallel_size=tp,
+            pipeline_parallel_size=pp,
+            enable_attention_dp=adp,
+            enable_lm_head_tp_in_adp=lm_head_tp,
+            watermark_config=None,
+        )
+        return TorchLlmArgs.validate_cuda_graph_sampling_variants(args)
+
+    # Replicated embedded DSpark (TP=1, and ADP without enable_lm_head_tp_in_adp) must pass.
+    _validate(tp=1, pp=1, adp=False)
+    _validate(tp=4, pp=1, adp=True, lm_head_tp=False)
+    # Sharded embedded DSpark keeps passing.
+    _validate(tp=4, pp=1, adp=False)
+    _validate(tp=4, pp=1, adp=True, lm_head_tp=True)
+    # PP > 1 and non-embedded drafts remain rejected.
+    with pytest.raises(ValueError, match="temperature_only"):
+        _validate(tp=1, pp=2, adp=False)
+    with pytest.raises(ValueError, match="temperature_only"):
+        _validate(tp=1, pp=1, adp=False, embedded=False)

@@ -895,6 +895,9 @@ def argmax_fold_gumbel_row(
         - Emits log2-unit block scores packed into 64-bit ordered keys. Never max-combine these
           keys with natural-log per-entry ``_gumbel_scores`` keys or across shards with different
           block widths.
+        - At extreme finite logits where ``|max_z * LOG2_E / T| >= 3.39e38`` (near-max BF16),
+          ties within a block are sampled via the block Philox draw, while equal-``max_z``
+          extreme blocks share an ordered key so the lowest-column block wins across blocks.
     """
     # Exact-in-distribution pruning bounds via Gumbel max-stability (Yellott 1977; Maddison et al. 2014):
     #   max_{v in B_b} (z_v / (T ln 2) + G_v) =^d log2(sum_{v in B_b} 2^(z_v / (T ln 2))) + G_b.

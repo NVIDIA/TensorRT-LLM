@@ -461,6 +461,7 @@ class GroupShardedVerify:
             ):
                 self._local_keys = torch.zeros((total,), dtype=torch.int64, device=weight.device)
         self._fused_argmax_active = False
+        self._failed_fused_buckets: set[tuple] = set()
         self._count = 0
         self._sampled = False
 
@@ -569,37 +570,43 @@ class GroupShardedVerify:
         use_fused = False
         if not sampled and self._local_keys is not None:
             from ..kernels.blackwell.argmax_epilogue import (
+                _bf16_cache_key,
                 bf16_head_argmax_keys,
                 is_bf16_argmax_ready,
             )
 
-            use_fused = is_bf16_argmax_ready(total_rows, self.local_vocab, self.weight.device)
-            if not use_fused and not torch.cuda.is_current_stream_capturing():
-                # Resolve any eager JIT cache miss before _gather_kernel commits this rank to
-                # the shared round; if compilation fails, fall back cleanly to torch.mm so
-                # peers never hang in _select_kernel waiting for unpublished stats.
-                try:
-                    x_zero = torch.zeros(
-                        (total_rows, self.hidden), dtype=torch.bfloat16, device=self.weight.device
-                    )
-                    tmp_keys = torch.zeros(
-                        (total_rows,), dtype=torch.int64, device=self.weight.device
-                    )
-                    bf16_head_argmax_keys(
-                        x_zero,
-                        self.weight,
-                        tmp_keys,
-                        valid_n=self.local_vocab,
-                        vocab_offset=self.vocab_offset,
-                    )
-                    use_fused = is_bf16_argmax_ready(
-                        total_rows, self.local_vocab, self.weight.device
-                    )
-                except Exception as e:
-                    logger.warning(
-                        f"GroupShardedVerify fused BF16 argmax compile failed for rows={total_rows}; "
-                        f"falling back to materialized logits: {type(e).__name__}: {e}"
-                    )
+            bucket_key = _bf16_cache_key("argmax", total_rows, self.local_vocab, self.weight.device)
+            if bucket_key not in self._failed_fused_buckets:
+                use_fused = is_bf16_argmax_ready(total_rows, self.local_vocab, self.weight.device)
+                if not use_fused and not torch.cuda.is_current_stream_capturing():
+                    # Resolve any eager JIT cache miss before _gather_kernel commits this rank to
+                    # the shared round; remember a failed bucket and fall back cleanly to torch.mm
+                    # so peers never hang in _select_kernel waiting for unpublished stats.
+                    try:
+                        x_zero = torch.zeros(
+                            (total_rows, self.hidden),
+                            dtype=torch.bfloat16,
+                            device=self.weight.device,
+                        )
+                        tmp_keys = torch.zeros(
+                            (total_rows,), dtype=torch.int64, device=self.weight.device
+                        )
+                        bf16_head_argmax_keys(
+                            x_zero,
+                            self.weight,
+                            tmp_keys,
+                            valid_n=self.local_vocab,
+                            vocab_offset=self.vocab_offset,
+                        )
+                        use_fused = is_bf16_argmax_ready(
+                            total_rows, self.local_vocab, self.weight.device
+                        )
+                    except Exception as e:
+                        self._failed_fused_buckets.add(bucket_key)
+                        logger.warning(
+                            f"GroupShardedVerify fused BF16 argmax compile failed for rows={total_rows}; "
+                            f"falling back to materialized logits: {type(e).__name__}: {e}"
+                        )
         dummy = self.calls
         _gather_kernel[(triton.cdiv(count * row_words, _PUSH_WORDS),)](
             rows.view(torch.int32),

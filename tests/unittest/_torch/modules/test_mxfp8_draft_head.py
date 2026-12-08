@@ -346,8 +346,9 @@ def test_persistent_gemm_path_handles_large_batches_and_graph_replay():
     assert torch.all(only0 == 11)
     assert torch.all(merged == shard_vocab + (shard_vocab - 1))
 
-    # Rank-uniform GEMM eligibility under TP: empty final shard and peer veto must disable
-    # supports(MAX_ROWS + 1), while an all-eligible TP group keeps it enabled.
+    # Rank-uniform GEMM eligibility under TP is config-derived by construction (no collective
+    # needed): an empty final shard disables supports(MAX_ROWS + 1), while an all-eligible TP
+    # sharding keeps it enabled.
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.modules.linear import TensorParallelMode
@@ -363,44 +364,19 @@ def test_persistent_gemm_path_handles_large_batches_and_graph_replay():
             self.tp_rank = 0
             self.tp_mode = TensorParallelMode.COLUMN
 
-    def _veto_all_reduce(tensor, op=None):
-        assert op == torch.distributed.ReduceOp.MIN
-        tensor.zero_()
-
-    def _pass_all_reduce(tensor, op=None):
-        assert op == torch.distributed.ReduceOp.MIN
-        return None
-
     # Empty final shard: global vocab == local_vocab leaves rank 1 with 0 valid rows.
     empty_tail_head = _ShardedLMHeadStub(
         torch.randn((128, hidden), dtype=torch.bfloat16, device="cuda"), global_vocab=128
     )
-    with (
-        patch("torch.distributed.is_initialized", return_value=True),
-        patch("torch.distributed.all_reduce", side_effect=_pass_all_reduce),
-    ):
-        dh_empty_tail = mod.build_mxfp8_draft_head(empty_tail_head, mapping=tp2)
+    dh_empty_tail = mod.build_mxfp8_draft_head(empty_tail_head, mapping=tp2)
     assert dh_empty_tail is not None
     assert not dh_empty_tail.supports(mod.MAX_ROWS + 1)
 
-    # Locally eligible shard (rank 0 of 2, global vocab=256, local_vocab=128) with peer veto vs ok.
+    # All TP ranks hold valid rows (global vocab=256, local_vocab=128, tp_size=2).
     sharded_head = _ShardedLMHeadStub(
         torch.randn((128, hidden), dtype=torch.bfloat16, device="cuda"), global_vocab=256
     )
-
-    with (
-        patch("torch.distributed.is_initialized", return_value=True),
-        patch("torch.distributed.all_reduce", side_effect=_veto_all_reduce),
-    ):
-        dh_vetoed = mod.build_mxfp8_draft_head(sharded_head, mapping=tp2)
-    assert dh_vetoed is not None
-    assert not dh_vetoed.supports(mod.MAX_ROWS + 1)
-
-    with (
-        patch("torch.distributed.is_initialized", return_value=True),
-        patch("torch.distributed.all_reduce", side_effect=_pass_all_reduce),
-    ):
-        dh_eligible = mod.build_mxfp8_draft_head(sharded_head, mapping=tp2)
+    dh_eligible = mod.build_mxfp8_draft_head(sharded_head, mapping=tp2)
     assert dh_eligible is not None
     assert dh_eligible.supports(mod.MAX_ROWS + 1)
 

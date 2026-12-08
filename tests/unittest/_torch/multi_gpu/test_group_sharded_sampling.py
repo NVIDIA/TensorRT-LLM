@@ -215,11 +215,20 @@ def _run(world: int, group_size: int) -> bool:
 
         # Exercise GroupShardedVerify.prewarm_fused_argmax before the first grouped forward,
         # recording readiness for every exercised row count before the eager loop can warm them.
+        # Derive fused eligibility from hardware + CuTe-DSL independently of _local_keys so a
+        # regression that leaves _local_keys=None fails loudly once collective work finishes.
+        from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+        from tensorrt_llm._torch.kernels.blackwell.argmax_epilogue import (
+            is_bf16_argmax_ready,
+            supports_blackwell_fused_argmax,
+        )
+
         results = []
         group_obj = grouped.spec_worker.group_verify
+        expect_fused = IS_CUTLASS_DSL_AVAILABLE and supports_blackwell_fused_argmax(weight.device)
+        if expect_fused:
+            results.append(group_obj is not None and group_obj._local_keys is not None)
         if group_obj is not None and group_obj._local_keys is not None:
-            from tensorrt_llm._torch.kernels.blackwell.argmax_epilogue import is_bf16_argmax_ready
-
             group_obj.prewarm_fused_argmax(25 * (DRAFT_LEN + 1))
             for prewarm_gens in (1, 4, 25):
                 results.append(
@@ -252,6 +261,8 @@ def _run(world: int, group_size: int) -> bool:
             graphs[num_gens] = (graph, hidden, draft, out)
         # Cover warmed zero-width fused capture vs unready full-width capture fallback on Blackwell.
         group_obj = grouped.spec_worker.group_verify
+        if expect_fused:
+            results.append(group_obj is not None and group_obj._local_keys is not None)
         if group_obj is not None and group_obj._local_keys is not None:
             from unittest.mock import patch
 
@@ -282,30 +293,42 @@ def _run(world: int, group_size: int) -> bool:
             results.append(torch.equal(warm_toks, cold_toks))
 
             # Eager cache-miss compile failure on one rank (rank 0 only) must fall back to
-            # materialized logits before entering the round so peers never hang in _select_kernel.
+            # materialized logits before entering the round so peers never hang in _select_kernel,
+            # and must remember the failed bucket instead of retrying on every eager call.
             fail_h, _ = inputs(1, 3700)
             fail_norm = norm(fail_h)
+            ref_toks = head(fail_norm).argmax(dim=-1)
             if rank == 0:
+                compile_attempts = 0
+
+                def _fail_once_compile(*a, **kw):
+                    nonlocal compile_attempts
+                    compile_attempts += 1
+                    raise RuntimeError("injected eager compile failure")
+
                 with (
                     patch.object(argmax_epilogue, "is_bf16_argmax_ready", lambda *a, **kw: False),
                     patch.object(
-                        argmax_epilogue,
-                        "bf16_head_argmax_keys",
-                        side_effect=RuntimeError("injected eager compile failure"),
+                        argmax_epilogue, "bf16_head_argmax_keys", side_effect=_fail_once_compile
                     ),
                 ):
+                    for _ in range(2):
+                        asym_logits = group_obj.logits(fail_norm)
+                        asym_toks = group_obj.sample(asym_logits)
+                        results.append(
+                            asym_logits.shape
+                            == (group_size * fail_h.shape[0], group_obj.local_vocab)
+                        )
+                        results.append(torch.equal(asym_toks, ref_toks))
+                results.append(compile_attempts == 1)
+                group_obj._failed_fused_buckets.clear()
+            else:
+                for _ in range(2):
                     asym_logits = group_obj.logits(fail_norm)
                     asym_toks = group_obj.sample(asym_logits)
-                results.append(
-                    asym_logits.shape == (group_size * fail_h.shape[0], group_obj.local_vocab)
-                )
-            else:
-                asym_logits = group_obj.logits(fail_norm)
-                asym_toks = group_obj.sample(asym_logits)
-                results.append(asym_logits.shape == (group_size * fail_h.shape[0], 0))
-            ref_toks = head(fail_norm).argmax(dim=-1)
+                    results.append(asym_logits.shape == (group_size * fail_h.shape[0], 0))
+                    results.append(torch.equal(asym_toks, ref_toks))
             torch.cuda.synchronize()
-            results.append(torch.equal(asym_toks, ref_toks))
         for step in range(STEPS):
             graph, hidden, draft, got = graphs[(1, 25)[step % 2]]
             new_hidden, new_draft = inputs(draft.shape[0], 4000 + step)
