@@ -546,16 +546,11 @@ class HttpClusterStorageServer(ClusterStorage):
         return await jsonify(self._set, public=public)(storage_item)
 
     def add_routes(self, server: FastAPI, *, public: bool = False):
-        if public:
 
-            async def _set_public(request: Request) -> JSONResponse:
-                return await self._set_from_request(request, public=True)
+        async def _set_handler(request: Request) -> JSONResponse:
+            return await self._set_from_request(request, public=public)
 
-            server.add_api_route("/set", _set_public, methods=["POST"])
-        else:
-            server.add_api_route("/set",
-                                 self._set_from_request,
-                                 methods=["POST"])
+        server.add_api_route("/set", _set_handler, methods=["POST"])
         server.add_api_route("/get",
                              jsonify(self.get, public=public),
                              methods=["GET"])
