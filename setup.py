@@ -1239,6 +1239,7 @@ setup(
         "Development Status :: 4 - Beta",
         "Intended Audience :: Developers",
         "Programming Language :: Python :: 3.12",
+        "Programming Language :: Python :: 3.14",
     ],
     distclass=BinaryDistribution,
     cmdclass={"build_py": BuildPy},
