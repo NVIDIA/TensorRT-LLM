@@ -54,8 +54,8 @@ class MoonViTRope2d(OpWrapper):
             spec=dict(grids=((1, 64, 64),), heads=HEADS, head_dim=HEAD_DIM),
         ),
         Cell(
-            why="three images of one call, the smallest 2x2 grid among them",
-            spec=dict(grids=((1, 2, 2), (1, 32, 48), (1, 20, 34)), heads=HEADS, head_dim=HEAD_DIM),
+            why="a two-frame 2x4 grid followed by two images in the same call",
+            spec=dict(grids=((2, 2, 4), (1, 32, 48), (1, 20, 34)), heads=HEADS, head_dim=HEAD_DIM),
         ),
         Cell(
             why="the table's far corner: a 512x512 grid",
