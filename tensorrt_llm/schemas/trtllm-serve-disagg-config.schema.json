@@ -824,6 +824,32 @@
     "ColdPageQuantizationCompressionConfig": {
       "additionalProperties": false,
       "description": "Quantize Host and Disk KV pages without changing the active GPU cache.",
+      "else": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "turboquant_bits"
+              ]
+            },
+            {
+              "required": [
+                "turboquant_seed"
+              ]
+            }
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "quant": {
+            "const": "turboquant"
+          }
+        },
+        "required": [
+          "quant"
+        ]
+      },
       "properties": {
         "algorithm": {
           "const": "quantization_for_cold_page",
@@ -859,9 +885,12 @@
           "type": "integer"
         },
         "quant": {
-          "const": "nvfp4",
           "default": "nvfp4",
-          "description": "Quantization format stored in the compressed cache tier.",
+          "description": "Quantization format stored in the compressed cache tier: nvfp4, or turboquant (prototype) for 2 to 4 bits per value.",
+          "enum": [
+            "nvfp4",
+            "turboquant"
+          ],
           "title": "Quant",
           "type": "string"
         },
@@ -884,10 +913,49 @@
         },
         "skip_rope_quantization": {
           "default": false,
-          "description": "True: preserve the position-encoded (RoPE) part of each K vector in its original active-cache precision and quantize the rest to NVFP4. False (default): quantize both parts, using residual RoPE quantization for DeepSeek-V4 when nvfp4_residual_dim is 64. An option to explore; measure its accuracy effect on your model.",
+          "description": "True: preserve the position-encoded (RoPE) part of each K vector in its original active-cache precision and quantize the rest. False (default): quantize both parts, using residual RoPE quantization for DeepSeek-V4 with nvfp4 when nvfp4_residual_dim is 64. An option to explore; measure its accuracy effect on your model.",
           "status": "prototype",
           "title": "Skip Rope Quantization",
           "type": "boolean"
+        },
+        "turboquant_bits": {
+          "default": 4.0,
+          "description": "TurboQuant bits per quantized value (codebook indices), excluding per-vector scales: one of 2, 3, or 4. TurboQuant minimizes the reconstruction error (the paper's TurboQuant-mse).",
+          "enum": [
+            2,
+            3,
+            4
+          ],
+          "status": "prototype",
+          "title": "Turboquant Bits",
+          "type": "number"
+        },
+        "turboquant_seed": {
+          "default": 5,
+          "description": "TurboQuant seed of the random rotation matrices; equal seeds give equal matrices in every process. Every seed has the same expected distortion; the default is one under which the all-equal vector, a common structured input, also gets a typical distortion.",
+          "minimum": 0,
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Turboquant Seed",
+          "type": "integer"
+        }
+      },
+      "then": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "nvfp4_residual_dim"
+              ]
+            },
+            {
+              "required": [
+                "scale_checkpoint_path"
+              ]
+            }
+          ]
         }
       },
       "title": "ColdPageQuantizationCompressionConfig",
@@ -2332,6 +2400,80 @@
         {
           "if": {
             "properties": {
+              "multimodal_config": {
+                "properties": {
+                  "encoder_data_parallel_size": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "encoder_data_parallel_size"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "multimodal_config"
+            ]
+          },
+          "then": {
+            "properties": {
+              "context_parallel_size": {
+                "const": 1
+              },
+              "pipeline_parallel_size": {
+                "const": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "allOf": [
+              {
+                "properties": {
+                  "enable_attention_dp": {
+                    "const": false
+                  }
+                },
+                "required": [
+                  "enable_attention_dp"
+                ]
+              },
+              {
+                "properties": {
+                  "multimodal_config": {
+                    "properties": {
+                      "encoder_data_parallel_size": {
+                        "minimum": 2,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "encoder_data_parallel_size"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "multimodal_config"
+                ]
+              }
+            ]
+          },
+          "then": {
+            "properties": {
+              "mm_encoder_only": {
+                "not": {
+                  "const": true
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
               "kv_cache_config": {
                 "properties": {
                   "defer_generation_only_release": {
@@ -2360,6 +2502,9 @@
               }
             }
           }
+        },
+        {
+          "$ref": "#/$defs/DynamicEplbPrefill"
         }
       ],
       "properties": {
@@ -4751,6 +4896,105 @@
       "title": "DynamicBatchConfig",
       "type": "object"
     },
+    "DynamicEplbPrefill": {
+      "if": {
+        "properties": {
+          "moe_config": {
+            "properties": {
+              "load_balancer": {
+                "$ref": "#/$defs/MoePerLayerDynamicLoadBalancerConfig",
+                "required": [
+                  "mode"
+                ]
+              }
+            },
+            "required": [
+              "load_balancer"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "moe_config"
+        ],
+        "type": "object"
+      },
+      "then": {
+        "if": {
+          "not": {
+            "properties": {
+              "moe_config": {
+                "properties": {
+                  "load_balancer": {
+                    "properties": {
+                      "planner": {
+                        "enum": [
+                          "halo_r"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "planner"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "load_balancer"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "moe_config"
+            ],
+            "type": "object"
+          },
+          "properties": {
+            "prefill_cuda_graph_backend": {
+              "const": "breakable"
+            }
+          },
+          "required": [
+            "prefill_cuda_graph_backend"
+          ],
+          "type": "object"
+        },
+        "properties": {
+          "prefill_cuda_graph_backend": {
+            "enum": [
+              "disabled",
+              "breakable"
+            ]
+          },
+          "torch_compile_config": {
+            "not": {
+              "properties": {
+                "enable_piecewise_cuda_graph": {
+                  "const": true
+                }
+              },
+              "required": [
+                "enable_piecewise_cuda_graph"
+              ],
+              "type": "object"
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "enable_attention_dp": {
+              "const": true
+            },
+            "prefill_capture_num_tokens": {
+              "const": [
+                8192
+              ]
+            }
+          }
+        }
+      }
+    },
     "Eagle3DecodingConfig": {
       "additionalProperties": false,
       "not": {
@@ -6070,12 +6314,13 @@
         },
         "mamba_ssm_cache_dtype": {
           "default": "auto",
-          "description": "The data type to use for the Mamba SSM cache. If set to 'auto', the data type will be inferred from the model config.",
+          "description": "The data type to use for the Mamba SSM cache. If set to 'auto', the data type will be inferred from the model config. 'int8' is accepted only when the modeling_v2 target that claims the model declares its state-pool layout; it is refused otherwise.",
           "enum": [
             "auto",
             "float16",
             "bfloat16",
-            "float32"
+            "float32",
+            "int8"
           ],
           "title": "Mamba Ssm Cache Dtype",
           "type": "string"
@@ -7055,7 +7300,7 @@
             }
           ],
           "default": "oom",
-          "description": "'oom' reports out-of-memory errors that the executor's own error handling sees and records nothing else; 'full' also records startup, reports when it completes, compares later reports with that point and reports out-of-memory errors seen anywhere in the process; 'off' produces no reports on its own. YAML's unquoted off and on (booleans) and 0 and 1 are read as 'off' and 'full'. Overridden by TLLM_MEM_MONITOR.",
+          "description": "'oom' reports out-of-memory errors that the executor's own error handling sees (including matching PyTorch allocator failures escaping startup), with component rows for a matching PyTorch snapshot; 'full' also records startup tags and live-block Python stacks, reports when startup completes, compares later reports with that point and reports out-of-memory errors seen anywhere in the process; 'off' produces no reports on its own. YAML's unquoted off and on (booleans) and 0 and 1 are read as 'off' and 'full'. Overridden by TLLM_MEM_MONITOR.",
           "title": "Mode"
         },
         "oom_report_interval_s": {
@@ -7101,7 +7346,7 @@
         },
         "record_stacks": {
           "default": false,
-          "description": "In 'full' mode, record the Python stack of every live PyTorch allocation so that unattributed PyTorch memory is broken down by the code that allocated it. Slows every PyTorch allocation; meant for reproducing a problem. Overridden by TLLM_MEM_MONITOR_STACKS.",
+          "description": "In 'full' mode, continue recording the Python stack of every live PyTorch allocation while serving (live startup allocations already carry Python stacks in full mode) so that unattributed PyTorch memory is broken down by the code that allocated it. Slows every PyTorch allocation while serving; meant for reproducing a problem. Overridden by TLLM_MEM_MONITOR_STACKS.",
           "title": "Record Stacks",
           "type": "boolean"
         },
@@ -7562,20 +7807,37 @@
     },
     "MoePerLayerDynamicLoadBalancerConfig": {
       "additionalProperties": false,
-      "description": "Configure per-layer dynamic EPLB with Halo-Q scheduling.",
+      "description": "Configure per-layer dynamic EPLB with HALO-Q or HALO-R scheduling.",
+      "else": {
+        "properties": {
+          "auxiliary_sms": {
+            "maximum": 8
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "planner": {
+            "const": "halo_r"
+          }
+        },
+        "required": [
+          "planner"
+        ]
+      },
       "properties": {
         "auxiliary_sms": {
           "default": 4,
-          "description": "Number of SMs that the routed-input quantization and shared-expert FC12 kernels leave free for the kernel that runs the HALO-Q scheduler and then the in-switch copy of its plan on the copy stream, one CTA per SM. Must be smaller than the device SM count.",
-          "maximum": 8,
+          "description": "Number of SMs that the routed-input quantization and shared-expert FC12 kernels leave free for the kernel that runs the replica planner and then the copy of its plan on the copy stream, one CTA per SM: the HALO-Q scheduler and the in-switch TMA copy (1 to 8 SMs, 4 by default), or the HALO-R scheduler and its relay copy (2 to 16 SMs, 16 by default). Must be smaller than the device SM count.",
+          "maximum": 16,
           "minimum": 1,
           "status": "prototype",
           "title": "Auxiliary Sms",
           "type": "integer"
         },
         "helper_slot_mode": {
-          "default": "per_layer_resident",
-          "description": "Storage of the helper slots. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass.",
+          "default": "shared_banks",
+          "description": "Storage of the helper slots. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank. An unset value is `shared_banks`, or `per_layer_resident` with `planner: halo_r`.",
           "enum": [
             "per_layer_resident",
             "shared_banks"
@@ -7598,11 +7860,33 @@
           "status": "prototype",
           "title": "Num Slots",
           "type": "integer"
+        },
+        "planner": {
+          "default": "halo_q",
+          "description": "Replica planner and its helper-weight copy. `halo_q` plans hierarchical broadcast groups and copies helper weights with the TMA copy kernel. `halo_r` moves the routed tokens of each overloaded rank's hottest experts to the lowest-indexed ranks with room for them below the balanced load and copies those experts with a unicast relay over NVLink, in which each receiver pulls its share of the expert from the owner and writes it to every receiver. `halo_r` runs its scheduler and relay copy on `auxiliary_sms` CTAs (2 to 16, 16 by default), supports up to 4 helper slots per rank, an even EP size from 2 to 32 and at least 4 experts per rank.",
+          "enum": [
+            "halo_q",
+            "halo_r"
+          ],
+          "status": "prototype",
+          "title": "Planner",
+          "type": "string"
         }
       },
       "required": [
         "num_slots"
       ],
+      "then": {
+        "properties": {
+          "auxiliary_sms": {
+            "default": 16,
+            "minimum": 2
+          },
+          "helper_slot_mode": {
+            "default": "per_layer_resident"
+          }
+        }
+      },
       "title": "MoePerLayerDynamicLoadBalancerConfig",
       "type": "object"
     },
@@ -7647,6 +7931,14 @@
           "maximum": 1.0,
           "status": "prototype",
           "title": "Decay",
+          "type": "number"
+        },
+        "drift_alpha": {
+          "default": 0.0,
+          "description": "First-order extrapolation gain applied on rounds 2+ to each layer's round-to-round normalized routing distribution delta; 0 disables extrapolation.",
+          "minimum": 0.0,
+          "status": "prototype",
+          "title": "Drift Alpha",
           "type": "number"
         },
         "interval_steps": {
@@ -7722,6 +8014,15 @@
           "status": "prototype",
           "title": "Start Step",
           "type": "integer"
+        },
+        "step_ema": {
+          "default": 0.0,
+          "description": "Per-planned-round exponential smoothing factor over counter increments on rank 0; 0 disables EMA and plans directly on the decayed counters.",
+          "exclusiveMaximum": 1.0,
+          "minimum": 0.0,
+          "status": "prototype",
+          "title": "Step Ema",
+          "type": "number"
         }
       },
       "required": [
@@ -7903,6 +8204,21 @@
           "description": "CUDA graph capture for multimodal encoders, keyed by modality name. This config is not applied automatically - each model must read `model_config.multimodal_config.encoder_cuda_graph` and implement capture + replay via `MultimodalEncoderCudaGraphRunner` (see `tensorrt_llm/_torch/models/multimodal_encoder_graph.py`).",
           "status": "prototype",
           "title": "Encoder Cuda Graph"
+        },
+        "encoder_data_parallel_size": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Number of multimodal encoder replicas within the LLM tensor-parallel group. None preserves the model's existing encoder parallelism. An explicit value divides the group into this many replicas, each using tensor parallelism over tensor_parallel_size / encoder_data_parallel_size ranks, independently of LLM attention DP. Requires pipeline- and context-parallel sizes of 1.",
+          "status": "prototype",
+          "title": "Encoder Data Parallel Size"
         },
         "encoder_scheduling_policy": {
           "$ref": "#/$defs/MultimodalEncoderSchedulingPolicy",
@@ -10682,6 +10998,14 @@
           "title": "Allow Target Only Watermarking",
           "type": "boolean"
         },
+        "alpha": {
+          "default": 0.1,
+          "description": "Only used by 'gumbel_dual_key'. Probability that a token of ordinary or exact-match speculative decoding is drawn under the second key instead of the first, chosen from a random stream of the request: requests with the same prompt diverge, and a request seed reproduces the choice. 0 uses the first key only. Speculative decoding with rejection sampling ignores it.",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Alpha",
+          "type": "number"
+        },
         "context_width": {
           "default": 4,
           "description": "Number of preceding tokens that seed each sampling decision. Larger values make the mark less robust to edits.",
@@ -10740,7 +11064,7 @@
       "type": "object"
     }
   },
-  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc5/_static/schemas/trtllm-serve-disagg-config.schema.json",
+  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc6/_static/schemas/trtllm-serve-disagg-config.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "allOf": [
@@ -10899,6 +11223,80 @@
     {
       "if": {
         "properties": {
+          "multimodal_config": {
+            "properties": {
+              "encoder_data_parallel_size": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "encoder_data_parallel_size"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "multimodal_config"
+        ]
+      },
+      "then": {
+        "properties": {
+          "context_parallel_size": {
+            "const": 1
+          },
+          "pipeline_parallel_size": {
+            "const": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "allOf": [
+          {
+            "properties": {
+              "enable_attention_dp": {
+                "const": false
+              }
+            },
+            "required": [
+              "enable_attention_dp"
+            ]
+          },
+          {
+            "properties": {
+              "multimodal_config": {
+                "properties": {
+                  "encoder_data_parallel_size": {
+                    "minimum": 2,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "encoder_data_parallel_size"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "multimodal_config"
+            ]
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "mm_encoder_only": {
+            "not": {
+              "const": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
           "kv_cache_config": {
             "properties": {
               "defer_generation_only_release": {
@@ -10927,6 +11325,9 @@
           }
         }
       }
+    },
+    {
+      "$ref": "#/$defs/DynamicEplbPrefill"
     },
     {
       "if": {
@@ -12908,6 +13309,6 @@
     }
   },
   "required": [],
-  "title": "TensorRT-LLM 1.4.0rc5 trtllm-serve disaggregated --config",
+  "title": "TensorRT-LLM 1.4.0rc6 trtllm-serve disaggregated --config",
   "type": "object"
 }

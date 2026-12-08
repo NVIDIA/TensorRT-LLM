@@ -50,6 +50,32 @@ def schemas(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
     return result
 
 
+def _turboquant_cold_pages(**options: object) -> dict:
+    return {
+        "kv_cache_compression_config": {
+            "algorithm": "quantization_for_cold_page",
+            "quant": "turboquant",
+            **options,
+        }
+    }
+
+
+def _nvfp4_cold_pages(**options: object) -> dict:
+    return {"kv_cache_compression_config": {"algorithm": "quantization_for_cold_page", **options}}
+
+
+# (config, valid) pairs that the runtime model accepts or rejects for its cross-field rule: the
+# options of the format not selected.
+_COLD_PAGE_FORMAT_CASES = [
+    (_turboquant_cold_pages(turboquant_bits=3, turboquant_seed=7), True),
+    (_turboquant_cold_pages(nvfp4_residual_dim=0), False),
+    (_turboquant_cold_pages(scale_checkpoint_path="/ckpt"), False),
+    (_nvfp4_cold_pages(quant="nvfp4", nvfp4_residual_dim=0, scale_checkpoint_path="/ckpt"), True),
+    (_nvfp4_cold_pages(quant="nvfp4", turboquant_bits=4), False),
+    (_nvfp4_cold_pages(turboquant_seed=1), False),  # quant defaults to nvfp4
+]
+
+
 @pytest.mark.parametrize(
     ("filename", "config", "valid"),
     [
@@ -171,6 +197,16 @@ def schemas(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
             },
             False,
         ),
+        (
+            generator.SERVE_SCHEMA,
+            {"tensor_parallel_size": 2, "multimodal_config": {"encoder_data_parallel_size": 2}},
+            True,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"multimodal_config": {"encoder_data_parallel_size": 0}},
+            False,
+        ),
         (generator.SERVE_SCHEMA, {"num_serve_frontends": 0}, False),
         (generator.SERVE_SCHEMA, {"cuda_graph_config": {}}, True),
         (generator.SERVE_SCHEMA, {"cuda_graph_config": {"batch_sizes": [1, 2, 4]}}, True),
@@ -256,6 +292,25 @@ def schemas(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
             {"sparse_attention_config": {"algorithm": "csa2", "gvr_deterministic_topk": True}},
             False,
         ),
+        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=2), True),
+        # model_dump() writes the float field as 4.0.
+        (generator.DISAGG_SCHEMA, _turboquant_cold_pages(turboquant_bits=4.0), True),
+        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=2.5), False),
+        (
+            generator.DISAGG_SCHEMA,
+            _turboquant_cold_pages(turboquant_bits=3, turboquant_seed=7),
+            True,
+        ),
+        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=5), False),
+        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits="4"), False),
+        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_mode="prod"), False),
+        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_seed=-1), False),
+        # Cross-field rules of ColdPageQuantizationCompressionConfig, in both serving schemas.
+        *(
+            (filename, config, valid)
+            for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA)
+            for config, valid in _COLD_PAGE_FORMAT_CASES
+        ),
         (generator.DISAGG_SCHEMA, {"backend": "pytorch"}, True),
         (generator.DISAGG_SCHEMA, {"backend": "_autodeploy"}, False),
         (generator.DISAGG_SCHEMA, {"context_servers": {"urls": ["ctx:8001"]}}, True),
@@ -274,6 +329,16 @@ def schemas(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
         ),
         (
             generator.DISAGG_SCHEMA,
+            {
+                "context_servers": {
+                    "tensor_parallel_size": 2,
+                    "multimodal_config": {"encoder_data_parallel_size": 2},
+                }
+            },
+            True,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
             {"context_servers": {"moe_config": {"backend_typo": "CUTLASS"}}},
             False,
         ),
@@ -287,6 +352,12 @@ def schemas(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
             {"watermark_config": {"key": 0, "algorithm": "gumbel_dual_key", "context_width": 64}},
             True,
         ),
+        (
+            generator.SERVE_SCHEMA,
+            {"watermark_config": {"key": 0, "algorithm": "gumbel_dual_key", "alpha": 0.5}},
+            True,
+        ),
+        (generator.SERVE_SCHEMA, {"watermark_config": {"key": 0, "alpha": 1.5}}, False),
         (generator.SERVE_SCHEMA, {"watermark_config": {"key": -1}}, False),
         (generator.SERVE_SCHEMA, {"watermark_config": {"key": 2**64}}, False),
         (generator.SERVE_SCHEMA, {"watermark_config": {"key": 1, "context_width": 0}}, False),
@@ -320,6 +391,181 @@ def schemas(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
         (generator.VISUAL_GEN_SCHEMA, {"parallel_config": {"text_encoder_tp_size": 2}}, True),
         (generator.VISUAL_GEN_SCHEMA, {"parallel_config": {"text_encoder_tp_size": 0}}, False),
         (generator.VISUAL_GEN_SCHEMA, {"attention_config": {"backend": "not-a-backend"}}, False),
+        # quant_attention_config: `algorithm` selects the config of that algorithm; a mapping
+        # without it is a QuantAttentionConfig and takes none of the algorithm fields.
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "backend": "CUTEDSL",
+                    "quant_attention_config": {"qk_dtype": "nvfp4", "v_dtype": "fp8"},
+                }
+            },
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "backend": "CUTEDSL",
+                    "quant_attention_config": {
+                        "algorithm": "default",
+                        "qk_dtype": "mxfp8",
+                        "v_scale_granularity": "per_channel",
+                    },
+                }
+            },
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"attention_config": {"quant_attention_config": {"v_block_size": 0}}},
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "backend": "CUTEDSL",
+                    "quant_attention_config": {
+                        "algorithm": "deco_attention",
+                        "v_dtype": "nvfp4",
+                    },
+                }
+            },
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"attention_config": {"quant_attention_config": {"algorithm": "deco_attention"}}},
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "backend": "TRTLLM",
+                    "quant_attention_config": {
+                        "algorithm": "vc_attention",
+                        "qk_dtype": "fp8",
+                        "repair_budget": 0.005,
+                    },
+                }
+            },
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"attention_config": {"quant_attention_config": {"algorithm": "vc_attention"}}},
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"algorithm": "vc_attention", "v_block_size": 1}
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"algorithm": "deco_attention", "qk_dtype": "fp8"}
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"algorithm": "vc_attention", "v_dtype": "nvfp4"}
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"algorithm": "vc_attention", "repair_budget": 1.0}
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"attention_config": {"quant_attention_config": {"repair_budget": 0.005}}},
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "backend": "TRTLLM",
+                    "quant_attention_config": {
+                        "algorithm": "sage_attention",
+                        "qk_dtype": "int8",
+                        "q_block_size": 1,
+                        "k_block_size": 16,
+                        "smooth_k": True,
+                    },
+                }
+            },
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"attention_config": {"quant_attention_config": {"algorithm": "sage_attention"}}},
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"algorithm": "sage_attention", "qk_dtype": "bf16"}
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"algorithm": "sage_attention", "q_block_size": 0}
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {
+                        "qk_dtype": "int8",
+                        "q_block_size": 1,
+                        "k_block_size": 16,
+                    }
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"qk_dtype": "bf16", "smooth_v": True}
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"attention_config": {"quant_attention_config": {"algorithm": "mxfp8_attention"}}},
+            False,
+        ),
         (
             generator.VISUAL_GEN_SCHEMA,
             {
@@ -494,6 +740,179 @@ def test_config_validation(
     assert (not errors) == valid, [error.message for error in errors]
 
 
+@pytest.mark.parametrize(
+    "steps,valid",
+    [
+        ([], True),
+        ([0, 19], True),
+        ([-1], False),
+        ([True], False),
+        ([1.5], False),
+        (["1"], False),
+        ("0,1", False),
+        (None, False),
+    ],
+)
+@pytest.mark.parametrize("attention", [False, True])
+def test_visual_gen_ignore_steps_schema(schemas, steps, valid, attention):
+    config = (
+        {
+            "attention_config": {
+                "backend": "CUTEDSL",
+                "quant_attention_config": {"ignore_steps": steps},
+            }
+        }
+        if attention
+        else {"quant_config": {"quant_algo": "NVFP4", "dynamic": True, "ignore_steps": steps}}
+    )
+    errors = list(Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(
+    "linear_ignore,attention_ignore,linear_steps,attention_steps,ignore_field",
+    [
+        (["blocks.0.*"], [], [0], [], "ignore"),
+        (["blocks.0.*"], [], [], [0], "exclude_modules"),
+        ([], ["blocks.0.attn1"], [0], [], "ignore"),
+        ([], ["blocks.0.attn1"], [], [0], "ignore"),
+        (["blocks.0.*"], ["blocks.1.attn1"], [], [], "ignore"),
+        ([], [], [0], [1], "ignore"),
+        ("blocks.0", [], [], [], "ignore"),
+        ("blocks.0", [], [0], [], "ignore"),
+        ("blocks.0", [], [], [], "exclude_modules"),
+        ("blocks.0", [], [0], [], "exclude_modules"),
+    ],
+)
+def test_visual_gen_block_and_step_modes_are_globally_exclusive(
+    schemas, linear_ignore, attention_ignore, linear_steps, attention_steps, ignore_field
+):
+    config = {
+        "quant_config": {
+            "quant_algo": "NVFP4",
+            ignore_field: linear_ignore,
+            "ignore_steps": linear_steps,
+        },
+        "attention_config": {
+            "backend": "FLASHINFER",
+            "quant_attention_config": {
+                "qk_dtype": "nvfp4",
+                "v_dtype": "fp8",
+                "ignore": attention_ignore,
+                "ignore_steps": attention_steps,
+            },
+        },
+    }
+    valid = not ((linear_ignore or attention_ignore) and (linear_steps or attention_steps))
+    errors = list(Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+def test_visual_gen_attention_steps_allow_static_linear_weights_and_lora(schemas):
+    config = {
+        "quant_config": {"quant_algo": "FP8", "dynamic": False},
+        "runtime_lora_config": {"path": "adapter.safetensors"},
+        "attention_config": {
+            "backend": "FLASHINFER",
+            "quant_attention_config": {
+                "qk_dtype": "nvfp4",
+                "v_dtype": "fp8",
+                "ignore_steps": [0, 1],
+            },
+        },
+    }
+    assert Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).is_valid(config)
+
+
+@pytest.mark.parametrize("steps,valid", [([], True), ([0], False)])
+@pytest.mark.parametrize("attention", [False, True])
+def test_visual_gen_quant_ignore_cache_combinations(schemas, steps, valid, attention):
+    config = {
+        "cache_config": {"cache_backend": "teacache"},
+        "quant_config": {"quant_algo": "NVFP4", "ignore_steps": steps},
+    }
+    if attention:
+        config.pop("quant_config")
+        config["attention_config"] = {
+            "backend": "CUTEDSL",
+            "quant_attention_config": {"ignore_steps": steps},
+        }
+    errors = list(Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(
+    "quant,lora,valid",
+    [
+        ({"quant_algo": "NVFP4", "ignore_steps": []}, True, True),
+        ({"quant_algo": "NVFP4", "ignore_steps": [0]}, True, False),
+        ({"quant_algo": "NVFP4", "ignore_steps": [0]}, False, True),
+        ({"quant_algo": "NVFP4", "dynamic": False, "ignore_steps": [0]}, False, False),
+        ({"quant_algo": "NVFP4", "dynamic": True, "ignore_steps": [0]}, False, True),
+        ({"quant_algo": "W4A16_AWQ", "dynamic": True, "ignore_steps": [0]}, False, True),
+        (
+            {
+                "quant_algo": "FP8",
+                "dynamic": False,
+                "config_groups": {"group_0": {"weights": {"dynamic": True}}},
+                "ignore_steps": [0],
+            },
+            False,
+            True,
+        ),
+        ({"ignore_steps": [0]}, False, False),
+        ({"quant_algo": None, "ignore_steps": [0]}, False, False),
+        ({"quant_algo": "", "ignore_steps": [0]}, False, False),
+        ({"quant_algo": 1, "ignore_steps": [0]}, False, False),
+    ],
+)
+def test_visual_gen_linear_steps_require_quant_and_reject_lora(schemas, quant, lora, valid):
+    config = {"quant_config": quant}
+    if lora:
+        config["runtime_lora_config"] = {"path": "adapter.safetensors"}
+    errors = list(Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(
+    ("group_config", "steps", "valid"),
+    [
+        pytest.param({}, [], True, id="no-step-exclusion"),
+        pytest.param({}, [0], False, id="missing-weights"),
+        pytest.param({"weights": {}}, [0], False, id="missing-dynamic"),
+        pytest.param({"weights": {"dynamic": False}}, [0], False, id="static-weights"),
+        pytest.param({"weights": {"dynamic": True}}, [0], True, id="dynamic-weights"),
+    ],
+)
+def test_visual_gen_grouped_linear_steps_require_dynamic_weights(
+    schemas: dict[str, dict], group_config: dict, steps: list[int], valid: bool
+) -> None:
+    config = {
+        "quant_config": {
+            "quant_algo": "FP8",
+            "dynamic": True,
+            "config_groups": {"group_0": group_config},
+            "ignore_steps": steps,
+        }
+    }
+    errors = list(Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(("config", "valid"), _COLD_PAGE_FORMAT_CASES)
+def test_cold_page_format_rules_match_runtime(config: dict, valid: bool) -> None:
+    from pydantic import ValidationError
+
+    from tensorrt_llm.llmapi.llm_args import ColdPageQuantizationCompressionConfig
+
+    try:
+        ColdPageQuantizationCompressionConfig(**config["kv_cache_compression_config"])
+    except ValidationError:
+        assert not valid
+    else:
+        assert valid
+
+
 def _tagged_unions(node: object):
     if isinstance(node, dict):
         if "discriminator" in node:
@@ -610,6 +1029,7 @@ def test_memory_monitor_config_matches_runtime(schemas: dict[str, dict], filenam
         ({"mode": "full", "ranks": [0, 3], "periodic_report_interval_s": 30}, True),
         ({"mode": "full", "record_stacks": True, "report_dir": "/tmp/reports"}, True),
         ({"oom_report_interval_s": 0}, True),
+        ({"oom_snapshot": False}, False),
         ({"oom_report_interval_s": 7 * 24 * 3600}, True),
         ({"mode": "on"}, False),
         ({"mode": 2}, False),
@@ -784,6 +1204,68 @@ _WARMUP_PLACEMENT = {"start_step": 0, "interval_steps": 4000}
         ({"mode": "per_layer_dynamic", "num_slots": 320, "layer_updates_per_iter": 1}, False),
         ({"mode": "per_layer_dynamic", "num_slots": 320, "auxiliary_sms": 9}, False),
         ({"mode": "per_layer_dynamic", "num_slots": 320, "helper_slot_mode": "private"}, False),
+        (
+            {
+                "mode": "per_layer_dynamic",
+                "num_slots": 320,
+                "helper_slot_mode": "shared_banks",
+                "planner": "halo_r",
+            },
+            True,
+        ),
+        (
+            {
+                "mode": "per_layer_dynamic",
+                "num_slots": 320,
+                "auxiliary_sms": 1,
+                "helper_slot_mode": "shared_banks",
+                "planner": "halo_r",
+            },
+            False,
+        ),
+        (
+            {
+                "mode": "per_layer_dynamic",
+                "num_slots": 320,
+                "auxiliary_sms": 16,
+                "helper_slot_mode": "shared_banks",
+                "planner": "halo_r",
+            },
+            True,
+        ),
+        (
+            {
+                "mode": "per_layer_dynamic",
+                "num_slots": 320,
+                "auxiliary_sms": 17,
+                "helper_slot_mode": "shared_banks",
+                "planner": "halo_r",
+            },
+            False,
+        ),
+        (
+            {
+                "mode": "per_layer_dynamic",
+                "num_slots": 320,
+                "planner": "halo_q",
+                "auxiliary_sms": 9,
+            },
+            False,
+        ),
+        # HALO-R keeps per-layer helper slots resident too, which is the default.
+        ({"mode": "per_layer_dynamic", "num_slots": 320, "planner": "halo_r"}, True),
+        (
+            {
+                "mode": "per_layer_dynamic",
+                "num_slots": 320,
+                "helper_slot_mode": "per_layer_resident",
+                "planner": "halo_r",
+            },
+            True,
+        ),
+        ({"mode": "per_layer_dynamic", "num_slots": 320, "planner": "halo_m"}, False),
+        # The planner is a per-layer dynamic field; standard EPLB rejects it.
+        ({"num_slots": 320, "planner": "halo_r"}, False),
         ({"mode": "dynamic", "num_slots": 320}, False),
         ({"num_slots": 288, "warmup_placement": _WARMUP_PLACEMENT}, True),
         (
@@ -799,6 +1281,8 @@ _WARMUP_PLACEMENT = {"start_step": 0, "interval_steps": 4000}
                     "decay": 0.5,
                     "min_round_gain": 0.5,
                     "count_every_steps": 4,
+                    "step_ema": 0.5,
+                    "drift_alpha": 0.4,
                 },
             },
             True,
@@ -806,6 +1290,9 @@ _WARMUP_PLACEMENT = {"start_step": 0, "interval_steps": 4000}
         ({"num_slots": 288, "warmup_placement": {"interval_steps": 4000}}, False),
         ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "interval_steps": 0}}, False),
         ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "decay": 0}}, False),
+        ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "step_ema": 1.0}}, False),
+        ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "step_ema": -0.1}}, False),
+        ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "drift_alpha": -0.1}}, False),
         (
             {
                 "num_slots": 288,
@@ -833,6 +1320,23 @@ def test_load_balancer_schema_matches_runtime(
     else:
         with pytest.raises(ValueError):
             MoeConfig(load_balancer=load_balancer)
+
+
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+@pytest.mark.parametrize("planner", ["halo_q", "halo_r"])
+def test_load_balancer_schema_defaults_match_runtime(
+    schemas: dict[str, dict], filename: str, planner: str
+) -> None:
+    """An editor completes the defaults that the runtime resolves for each planner."""
+    from tensorrt_llm.llmapi.llm_args import MoePerLayerDynamicLoadBalancerConfig
+
+    definition = schemas[filename]["$defs"][MoePerLayerDynamicLoadBalancerConfig.__name__]
+    runtime = MoePerLayerDynamicLoadBalancerConfig(num_slots=320, planner=planner)
+    for field in ("auxiliary_sms", "helper_slot_mode"):
+        default = definition["properties"][field]["default"]
+        if planner == "halo_r":
+            default = definition["then"]["properties"][field]["default"]
+        assert default == getattr(runtime, field), field
 
 
 @pytest.mark.parametrize(
@@ -1235,6 +1739,147 @@ def test_deferred_release_launch_rule_matches_runtime(
                 assert validator.is_valid({section: config}) == valid, section
 
 
+_COMPARES_TWO_SIZES = "runtime-only: the rule compares two sizes"
+
+
+@pytest.mark.parametrize(
+    ("config", "runtime_only"),
+    [
+        ({"tensor_parallel_size": 2, "multimodal_config": {"encoder_data_parallel_size": 2}}, None),
+        (
+            {"pipeline_parallel_size": 2, "multimodal_config": {"encoder_data_parallel_size": 1}},
+            None,
+        ),
+        (
+            {"context_parallel_size": 2, "multimodal_config": {"encoder_data_parallel_size": 1}},
+            None,
+        ),
+        (
+            {
+                "pipeline_parallel_size": 2,
+                "multimodal_config": {"encoder_data_parallel_size": None},
+            },
+            None,
+        ),
+        ({"orchestrator_type": "ray", "multimodal_config": {}}, None),
+        (
+            {"orchestrator_type": "ray", "multimodal_config": {"encoder_data_parallel_size": None}},
+            None,
+        ),
+        (
+            {
+                "orchestrator_type": "ray",
+                "tensor_parallel_size": 2,
+                "multimodal_config": {"encoder_data_parallel_size": 1},
+            },
+            None,
+        ),
+        (
+            {
+                "orchestrator_type": "ray",
+                "tensor_parallel_size": 2,
+                "multimodal_config": {"encoder_data_parallel_size": 2},
+            },
+            None,
+        ),
+        (
+            {
+                "orchestrator_type": "ray",
+                "tensor_parallel_size": 4,
+                "multimodal_config": {"encoder_data_parallel_size": 2},
+            },
+            _COMPARES_TWO_SIZES,
+        ),
+        (
+            {
+                "tensor_parallel_size": 2,
+                "enable_attention_dp": True,
+                "mm_encoder_only": True,
+                "multimodal_config": {"encoder_data_parallel_size": 2},
+            },
+            None,
+        ),
+        (
+            {
+                "tensor_parallel_size": 2,
+                "enable_attention_dp": False,
+                "mm_encoder_only": True,
+                "multimodal_config": {"encoder_data_parallel_size": 2},
+            },
+            None,
+        ),
+        ({"mm_encoder_only": True, "multimodal_config": {"encoder_data_parallel_size": 1}}, None),
+        (
+            {
+                "tensor_parallel_size": 2,
+                "enable_attention_dp": False,
+                "multimodal_config": {
+                    "encoder_data_parallel_size": 2,
+                    "encoder_cuda_graph": {"image": {"max_batch_size": 1}},
+                },
+            },
+            None,
+        ),
+        (
+            {
+                "tensor_parallel_size": 2,
+                "enable_attention_dp": False,
+                "disable_mm_encoder": True,
+                "multimodal_config": {
+                    "encoder_data_parallel_size": 2,
+                    "encoder_side_stream_max_ahead": 1,
+                },
+            },
+            None,
+        ),
+        (
+            {"tensor_parallel_size": 3, "multimodal_config": {"encoder_data_parallel_size": 2}},
+            _COMPARES_TWO_SIZES,
+        ),
+        (
+            {
+                "tensor_parallel_size": 2,
+                "enable_attention_dp": True,
+                "multimodal_config": {
+                    "encoder_data_parallel_size": 1,
+                    "encoder_side_stream_max_ahead": 1,
+                },
+            },
+            None,
+        ),
+    ],
+)
+def test_encoder_parallel_launch_rules_match_runtime(
+    schemas: dict[str, dict], config: dict, runtime_only: str | None
+) -> None:
+    """Both schemas reject an encoder parallel config as TorchLlmArgs does, where they can tell."""
+    from tensorrt_llm.llmapi.llm_args import MultimodalConfig, TorchLlmArgs
+
+    args = SimpleNamespace(
+        multimodal_config=MultimodalConfig(**config["multimodal_config"]),
+        tensor_parallel_size=config.get("tensor_parallel_size", 1),
+        pipeline_parallel_size=config.get("pipeline_parallel_size", 1),
+        context_parallel_size=config.get("context_parallel_size", 1),
+        orchestrator_type=config.get("orchestrator_type"),
+        enable_attention_dp=config.get("enable_attention_dp", False),
+        mm_encoder_only=config.get("mm_encoder_only", False),
+    )
+    try:
+        TorchLlmArgs._validate_encoder_data_parallel(args)
+    except ValueError:
+        valid = False
+    else:
+        valid = True
+    schema_valid = _schema_verdict(valid, runtime_only)
+
+    for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
+        validator = Draft202012Validator(schemas[filename])
+        assert validator.is_valid(config) == schema_valid, filename
+        if filename == generator.DISAGG_SCHEMA:
+            for section in ("context_servers", "generation_servers"):
+                assert validator.is_valid({section: config}) == schema_valid, section
+
+
 _PROMPT_TAIL = {
     "gen_prompt_tail_tokens": 8192,
     "kv_cache_config": {"enable_block_reuse": False},
@@ -1328,6 +1973,75 @@ def test_encoder_attention_backend_schema(
 ) -> None:
     config = {"multimodal_config": {"encoder_attention_backend": {"vision": backend}}}
     errors = list(Draft202012Validator(schemas[generator.SERVE_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(
+    ("options", "helper_slot_mode", "valid"),
+    [
+        ({"enable_attention_dp": True}, "per_layer_resident", True),
+        ({}, "per_layer_resident", True),  # --enable_attention_dp may come from the CLI.
+        ({"prefill_cuda_graph_backend": "disabled"}, "shared_banks", True),
+        ({"prefill_cuda_graph_backend": "piecewise"}, "per_layer_resident", False),
+        (
+            {
+                "prefill_cuda_graph_backend": None,
+                "torch_compile_config": {"enable_piecewise_cuda_graph": True},
+            },
+            "per_layer_resident",
+            False,
+        ),
+        # --set prefill_capture_num_tokens=[8192] may supply the bucket.
+        ({"prefill_capture_num_tokens": None}, "per_layer_resident", True),
+        ({"prefill_capture_num_tokens": [4096, 8192]}, "per_layer_resident", False),
+        ({"enable_attention_dp": False}, "per_layer_resident", False),
+        ({"enable_attention_dp": True}, "shared_banks", True),
+    ],
+)
+def test_per_layer_dynamic_eplb_prefill_schema(
+    schemas: dict[str, dict], options: dict, helper_slot_mode: str, valid: bool
+) -> None:
+    load_balancer = {
+        "mode": "per_layer_dynamic",
+        "num_slots": 320,
+        "helper_slot_mode": helper_slot_mode,
+    }
+    config = {
+        "moe_config": {"load_balancer": load_balancer},
+        "prefill_cuda_graph_backend": "breakable",
+        "prefill_capture_num_tokens": [8192],
+        **options,
+    }
+    config = {name: value for name, value in config.items() if value is not None}
+    errors = list(Draft202012Validator(schemas[generator.SERVE_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(("planner", "valid"), [("halo_r", True), ("halo_q", False), (None, False)])
+def test_per_layer_dynamic_eplb_breakable_bucket_applies_to_parent_graph_planners(
+    schemas: dict[str, dict], planner: str | None, valid: bool
+) -> None:
+    """Only a planner that joins the parent MoE graph needs the 8192 bucket and attention DP."""
+    load_balancer = {"mode": "per_layer_dynamic", "num_slots": 320}
+    if planner is not None:
+        load_balancer["planner"] = planner
+    config = {
+        "moe_config": {"load_balancer": load_balancer},
+        "prefill_cuda_graph_backend": "breakable",
+        "prefill_capture_num_tokens": [4096],
+        "enable_attention_dp": False,
+    }
+    errors = list(Draft202012Validator(schemas[generator.SERVE_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+@pytest.mark.parametrize("value,valid", [(None, True), (1, True), (0, False), (1.5, False)])
+def test_dflash_spec_dec_variant_schema(schemas, filename, value, valid) -> None:
+    config = {"speculative_config": {"decoding_type": "DFlash", "spec_dec_variant": value}}
+    if filename == generator.DISAGG_SCHEMA:
+        config = {"context_servers": config}
+    errors = list(Draft202012Validator(schemas[filename]).iter_errors(config))
     assert (not errors) == valid, [error.message for error in errors]
 
 
@@ -2090,6 +2804,7 @@ def test_nested_validation_alias(schemas: dict[str, dict]) -> None:
         (generator.SERVE_SCHEMA, "examples/configs/curated", "*.yaml"),
         (generator.SERVE_SCHEMA, "examples/configs/database", "**/*.yaml"),
         (generator.DISAGG_SCHEMA, "examples/disaggregated", "**/disagg_config.yaml"),
+        (generator.VISUAL_GEN_SCHEMA, "examples/visual_gen/configs", "*.yaml"),
     ],
 )
 def test_existing_configs(
