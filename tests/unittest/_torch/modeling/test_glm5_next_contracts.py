@@ -325,6 +325,7 @@ def test_text_processing_prefix_token_cache():
     [
         ({}, True, False),
         ({"videos_kwargs": None}, True, False),
+        ({"temporal_patch_size": 1}, True, False),
         ({"do_rescale": True, "do_sample_frames": True}, True, True),
         (
             {
@@ -335,7 +336,7 @@ def test_text_processing_prefix_token_cache():
             True,
         ),
     ],
-    ids=["defaults", "null-video-options", "flat-overrides", "modality-overrides"],
+    ids=["defaults", "null-video-options", "patch-size", "flat-overrides", "modality-overrides"],
 )
 def test_mixed_processor_kwargs(overrides: dict, image_rescale: bool, video_rescale: bool) -> None:
     from PIL import Image
@@ -369,6 +370,8 @@ def test_mixed_processor_kwargs(overrides: dict, image_rescale: bool, video_resc
     assert kwargs["videos_kwargs"]["do_sample_frames"] is False
     metadata = kwargs["videos_kwargs"]["video_metadata"][0]
     assert all(metadata[key] == value for key, value in source.items())
+    # An option that is not a sampling option reaches the HF processor as given.
+    assert kwargs.get("temporal_patch_size") == overrides.get("temporal_patch_size")
     assert overrides == original
     assert kwargs["images_kwargs"] is not overrides.get("images_kwargs")
     assert kwargs["videos_kwargs"] is not overrides.get("videos_kwargs")
@@ -488,10 +491,13 @@ def glm_processor():
 def test_video_selection_uses_source_clock() -> None:
     from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
     from tensorrt_llm.inputs.multimodal_data import VideoData
-    from tensorrt_llm.inputs.video import prepare_video_inputs
+    from tensorrt_llm.inputs.video import VideoSamplingSpec, prepare_video_inputs
+
+    def select(component, options: dict, total: int, fps: float, budget: int) -> list[int]:
+        spec = VideoSamplingSpec.from_kwargs(options)
+        return Glm5NextInputProcessor.select_video_frames(component, spec, total, fps, budget)
 
     # HF samples at 2 FPS and repeats the final source frame to complete an odd pair.
-    select = Glm5NextInputProcessor.select_video_frames
     component = SimpleNamespace(do_sample_frames=True, fps=2.0, max_duration=0, max_frames=2048)
     assert select(component, {}, 45, 10.0, 10) == [
         0,
@@ -520,7 +526,8 @@ def test_video_selection_uses_source_clock() -> None:
     assert select(component, {"fps": 40, "max_frames": 48}, 57, 30.0, 57) == list(range(40))
     # Without an explicit duration, HF infers a whole-second span from the last timestamp.
     clip = VideoData([torch.zeros(3, 1, 1)] * 44, {"fps": 10.0})
-    _, options = prepare_video_inputs([clip], {"do_sample_frames": True}, component, select)
+    select_frames = Glm5NextInputProcessor.select_video_frames
+    _, options = prepare_video_inputs([clip], {"do_sample_frames": True}, component, select_frames)
     assert options["video_metadata"][0]["frames_indices"] == [0, 4, 8, 13, 17, 22, 26, 31, 35, 40]
 
 

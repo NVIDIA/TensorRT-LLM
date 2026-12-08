@@ -62,7 +62,8 @@ from .multimodal_data import (MEDIA_MODALITIES, _to_host,
 from .prefix_token_cache import (OffsetTokenizer, PrefixTokenCache,
                                  create_prefix_token_cache)
 from .tokenization import tokenize_prompt
-from .video import video_metadata_records, video_sampling_options
+from .video import (VideoSamplingSpec, video_metadata_records,
+                    video_processor_options)
 
 if TYPE_CHECKING:
     from ..llmapi.llm_args import PromptTokenCacheConfig
@@ -216,7 +217,7 @@ class BaseMultimodalInputProcessor(ABC):
     # FPS and frame budget, return ordered source indices (repeats allowed).
     # None selects the media loader's uniform schedule.
     select_video_frames: ClassVar[Optional[Callable[
-        [Any, dict, int, float, int], list[int]]]] = None
+        [Any, VideoSamplingSpec, int, float, int], list[int]]]] = None
 
     @property
     def supported_modalities(self) -> frozenset[str]:
@@ -1308,17 +1309,11 @@ class InputProcessorRegistry:
         component = getattr(input_processor.processor, "video_processor", None)
         if component is None:
             return None
-        kwargs = dict(mm_processor_kwargs or {})
-        if kwargs.get("videos_kwargs", {}) is None:
-            # Read a null videos_kwargs as omitted, as processors that accept
-            # it do. Each processor still checks its own kwargs.
-            del kwargs["videos_kwargs"]
-        options = video_sampling_options(kwargs)
-        if options.get("do_sample_frames") is False:
+        spec = VideoSamplingSpec.from_kwargs(mm_processor_kwargs)
+        if spec.do_sample_frames is False:
             return None
         # Encoded media use the clock and frame count probed from the container.
-        options.pop("video_metadata", None)
-        return partial(hook, component, options)
+        return partial(hook, component, replace(spec, video_metadata=None))
 
     def processor_classes(
         self,
@@ -1694,18 +1689,23 @@ def _validate_media_representations(modality: str, items: list | tuple) -> None:
 def _apply_video_processing_hashes(
         source_hashes: list[str], options: dict[str, Any],
         hash_lib: Callable[[], Any]) -> Optional[str]:
-    """Fold shared options and each video's own clock override into its item hash."""
-    options = dict(options)
-    scope = options
-    nested = options.get("videos_kwargs")
-    if isinstance(nested, Mapping) and "video_metadata" in nested:
-        scope = dict(nested)
-        options["videos_kwargs"] = scope
+    """Fold shared options and each video's own clock override into its item hash.
+
+    Sampling options key by name, wherever the request put them. Without
+    options, the item hashes stay as they are.
+    """
+    try:
+        spec = VideoSamplingSpec.from_kwargs(options)
+    except ValueError:
+        # A processor outside the shared video contract reads its own options.
+        metadata = None
+    else:
+        metadata = spec.video_metadata
+        options = {**video_processor_options(options), **spec.cache_key()}
+        if not options and metadata is None:
+            return _hash_mm_processor_kwargs(options, hash_lib)
     record_keys: list[str | None] = [""] * len(source_hashes)
-    if "video_metadata" in scope:
-        metadata = scope.pop("video_metadata")
-        if not scope and scope is not options:
-            options.pop("videos_kwargs")
+    if metadata is not None:
         try:
             records = video_metadata_records(metadata, len(source_hashes))
             record_keys = [
@@ -1789,7 +1789,7 @@ def create_input_processor_with_hash(
         options = inputs.get("mm_processor_kwargs") or {}
         video_hashes = mm_hashes.get("video")
         options_hash = None
-        if video_hashes and options:
+        if video_hashes:
             options_hash = _apply_video_processing_hashes(
                 video_hashes, options, hash_lib)
         elif encoder_cache_enabled:

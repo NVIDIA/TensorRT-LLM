@@ -63,12 +63,7 @@ from ...inputs.multimodal import (
     MultimodalParams,
 )
 from ...inputs.registry import BaseMultimodalDummyInputsBuilder, BaseMultimodalInputProcessor
-from ...inputs.video import (
-    prepare_video_inputs,
-    uniform_video_frame_indices,
-    video_sampling_enabled,
-    video_sampling_options,
-)
+from ...inputs.video import VideoSamplingSpec, prepare_video_inputs, uniform_video_frame_indices
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..attention.attention import Attention
@@ -881,24 +876,24 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
     @staticmethod
     def select_video_frames(
         video_processor: Any,
-        options: dict,
+        spec: VideoSamplingSpec,
         total_num_frames: int,
         source_fps: float | None,
         frame_budget: int,
     ) -> list[int]:
-        if not video_sampling_enabled(video_processor, options):
+        if not spec.enabled(video_processor):
             return uniform_video_frame_indices(total_num_frames, frame_budget)
         if source_fps is None:
             raise ValueError("GLM video sampling requires source fps or duration in video_metadata")
-        source = options.get("video_metadata")
+        source = spec.video_metadata
         if source is None:
             duration = total_num_frames / source_fps
         else:
             duration = source.get("duration") or round((total_num_frames - 1) / source_fps) + 1
-        target_fps = options.get("fps") or video_processor.fps
+        target_fps = spec.fps or video_processor.fps
         max_duration = video_processor.max_duration
         sample_duration = min(duration, max_duration) if max_duration > 0 else duration
-        max_frames = options.get("max_frames") or video_processor.max_frames
+        max_frames = spec.max_frames or video_processor.max_frames
         count = int(min(frame_budget, max_frames, sample_duration * target_fps))
         if count < 1:
             return [0]
@@ -1049,9 +1044,7 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             # milliseconds on long prompts.
             return self._tokenizer(text_prompt).input_ids, None
 
-        if mm_processor_kwargs.get("videos_kwargs") is None:
-            mm_processor_kwargs["videos_kwargs"] = {}
-        video_options = video_sampling_options(mm_processor_kwargs) if video_datas else {}
+        video_options = VideoSamplingSpec.from_kwargs(mm_processor_kwargs if video_datas else {})
         images_kwargs = dict(mm_processor_kwargs.get("images_kwargs") or {})
         videos_kwargs = dict(mm_processor_kwargs.get("videos_kwargs") or {})
         # Caller-supplied float tensors are already scaled to [0, 1].
@@ -1062,9 +1055,9 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         mm_processor_kwargs["videos_kwargs"] = videos_kwargs
         if video_datas:
             if (
-                "do_sample_frames" not in video_options
-                and video_options.get("fps") is None
-                and video_options.get("num_frames") is None
+                video_options.do_sample_frames is None
+                and video_options.fps is None
+                and video_options.num_frames is None
             ):
                 videos_kwargs["do_sample_frames"] = False
             videos, mm_processor_kwargs = prepare_video_inputs(

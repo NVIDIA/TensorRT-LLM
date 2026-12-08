@@ -56,6 +56,7 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalParams,
     MultimodalRuntimeData,
 )
+from tensorrt_llm.inputs.video import VideoSamplingSpec
 from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
 from tensorrt_llm.llmapi.llm_args import MultimodalConfig, MultimodalEncoderCudaGraphConfig
 from tensorrt_llm.mapping import Mapping
@@ -1572,7 +1573,8 @@ def test_qwen_select_frames_on_source_timeline(model: str) -> None:
     for total, budget, count in [(210, 17, 14), (240, 10, 10)]:
         source = VideoMetadata(total_num_frames=total, fps=30)
         expected = component.sample_frames(metadata=source, num_frames=count).tolist()
-        indices = processor.select_video_frames(component, {"fps": 2}, total, 30, budget)
+        spec = VideoSamplingSpec.from_kwargs({"fps": 2})
+        indices = processor.select_video_frames(component, spec, total, 30, budget)
         assert indices == expected
 
 
@@ -1582,9 +1584,10 @@ def test_qwen2_video_selection_follows_checkpoint_sampling() -> None:
     component = processor.processor.video_processor
     assert not component.do_sample_frames
     uniform = np.linspace(0, 59, 10, dtype=int).tolist()
-    assert processor.select_video_frames(component, {}, 60, 30, 10) == uniform
+    spec = VideoSamplingSpec()
+    assert processor.select_video_frames(component, spec, 60, 30, 10) == uniform
     component.do_sample_frames = True
-    assert processor.select_video_frames(component, {}, 60, 30, 10) == [0, 15, 30, 45]
+    assert processor.select_video_frames(component, spec, 60, 30, 10) == [0, 15, 30, 45]
 
 
 @pytest.mark.cpu_only
@@ -1592,14 +1595,10 @@ def test_qwen3_video_selection_respects_disabled_sampling() -> None:
     processor = _make_qwen_media_processor("qwen3")
     component = processor.processor.video_processor
     uniform = np.linspace(0, 59, 10, dtype=int).tolist()
-    assert (
-        processor.select_video_frames(
-            component, {"do_sample_frames": False, "num_frames": 4}, 60, 30, 10
-        )
-        == uniform
-    )
+    spec = VideoSamplingSpec(do_sample_frames=False, num_frames=4)
+    assert processor.select_video_frames(component, spec, 60, 30, 10) == uniform
     component.do_sample_frames = False
-    assert processor.select_video_frames(component, {}, 60, 30, 10) == uniform
+    assert processor.select_video_frames(component, VideoSamplingSpec(), 60, 30, 10) == uniform
 
 
 @pytest.mark.cpu_only
@@ -1637,7 +1636,8 @@ def test_qwen3_video_selection_uses_request_frame_limits() -> None:
         ({"fps": 1, "min_frames": 6}, 3, 3),
     ]:
         expected = component.sample_frames(metadata=source, num_frames=count).tolist()
-        assert processor.select_video_frames(component, options, 60, 30, budget) == expected
+        spec = VideoSamplingSpec.from_kwargs(options)
+        assert processor.select_video_frames(component, spec, 60, 30, budget) == expected
 
 
 @pytest.mark.cpu_only

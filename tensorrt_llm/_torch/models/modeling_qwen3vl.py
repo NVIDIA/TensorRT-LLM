@@ -31,7 +31,7 @@ from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     vision_normalization_from_processor,
 )
 from tensorrt_llm.functional import PositionEmbeddingType
-from tensorrt_llm.inputs.video import uniform_video_frame_indices, video_sampling_enabled
+from tensorrt_llm.inputs.video import VideoSamplingSpec, uniform_video_frame_indices
 
 from ..._utils import async_tensor_h2d
 from ...inputs import (
@@ -217,25 +217,25 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
     @staticmethod
     def select_video_frames(
         video_processor: Qwen3VLVideoProcessor,
-        options: dict,
+        spec: VideoSamplingSpec,
         total_num_frames: int,
         source_fps: float | None,
         frame_budget: int,
     ) -> list[int]:
         """Use the checkpoint's sampler within the media I/O budget."""
-        if not video_sampling_enabled(video_processor, options):
+        if not spec.enabled(video_processor):
             return uniform_video_frame_indices(total_num_frames, frame_budget)
         component = copy.copy(video_processor)
-        min_frames = options.get("min_frames")
-        max_frames = options.get("max_frames")
+        min_frames = spec.min_frames
+        max_frames = spec.max_frames
         component.max_frames = min(
             component.max_frames if max_frames is None else max_frames, frame_budget
         )
         component.min_frames = min(
             component.min_frames if min_frames is None else min_frames, component.max_frames
         )
-        count = options.get("num_frames")
-        target_fps = options.get("fps")
+        count = spec.num_frames
+        target_fps = spec.fps
         if count is None and target_fps is None:
             count = component.num_frames
         if count is not None:

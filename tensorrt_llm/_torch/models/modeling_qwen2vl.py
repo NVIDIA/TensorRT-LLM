@@ -39,9 +39,8 @@ from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
     MultimodalItemPartition, MultimodalParams, split_multimodal_embedding_items)
-from tensorrt_llm.inputs.video import (prepare_video_inputs,
-                                       uniform_video_frame_indices,
-                                       video_sampling_enabled)
+from tensorrt_llm.inputs.video import (VideoSamplingSpec, prepare_video_inputs,
+                                       uniform_video_frame_indices)
 
 from ..._utils import async_tensor_h2d, nvtx_range
 from ...inputs import (BaseMultimodalDummyInputsBuilder,
@@ -357,15 +356,15 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
 
     @staticmethod
     def select_video_frames(video_processor: Qwen2VLVideoProcessor,
-                            options: dict, total_num_frames: int,
+                            spec: VideoSamplingSpec, total_num_frames: int,
                             source_fps: float | None,
                             frame_budget: int) -> list[int]:
         """Choose source frames on the temporal patch grid."""
-        if not video_sampling_enabled(video_processor, options):
+        if not spec.enabled(video_processor):
             return uniform_video_frame_indices(total_num_frames, frame_budget)
         patch = video_processor.temporal_patch_size
-        count = options.get("num_frames")
-        target_fps = options.get("fps")
+        count = spec.num_frames
+        target_fps = spec.fps
         if count is None and target_fps is None:
             count = video_processor.num_frames
         if count is not None:
@@ -380,8 +379,8 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             if target_fps is None:
                 target_fps = video_processor.fps or 2
             count = total_num_frames / source_fps * target_fps
-            min_frames = options.get("min_frames")
-            max_frames = options.get("max_frames")
+            min_frames = spec.min_frames
+            max_frames = spec.max_frames
             if min_frames is None:
                 min_frames = video_processor.min_frames
             if max_frames is None:

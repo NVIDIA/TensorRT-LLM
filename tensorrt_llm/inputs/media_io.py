@@ -47,7 +47,11 @@ from packaging.version import Version
 from PIL import Image
 
 from tensorrt_llm.inputs.multimodal_data import AudioData, MediaModality, VideoData
-from tensorrt_llm.inputs.video import uniform_video_frame_indices, validate_video_frame_indices
+from tensorrt_llm.inputs.video import (
+    uniform_video_frame_indices,
+    validate_video_frame_indices,
+    video_frame_budget,
+)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.metrics.perf_utils import (
     _record_input_processing,
@@ -844,10 +848,7 @@ def _select_video_frame_indices(
     fps: float,
     select_video_frames: Optional[VideoFrameSelector],
 ) -> list[int]:
-    frame_budget = min(num_frames, frame_count) if num_frames > 0 else frame_count
-    if fps > 0:
-        frame_budget = min(frame_budget, math.floor(frame_count / source_fps * fps))
-    frame_budget = max(1, frame_budget)
+    frame_budget = video_frame_budget(frame_count, source_fps, num_frames, fps)
     if select_video_frames is None:
         return uniform_video_frame_indices(frame_count, frame_budget)
 
