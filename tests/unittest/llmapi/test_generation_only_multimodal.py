@@ -124,7 +124,7 @@ def table_params(positions, delta):
     )
 
 
-def worker_max_tokens(llm, prompt, table):
+def worker_max_tokens(llm, prompt, table, mapping=None, kv_cache_manager=None):
     """Enqueue the last submitted request on a worker with ``table`` rotary entries."""
     from unittest.mock import Mock
 
@@ -136,6 +136,8 @@ def worker_max_tokens(llm, prompt, table):
     worker.doing_shutdown = True
     worker._lora_manager = None
     worker.max_seq_len = llm.args.max_seq_len
+    if mapping is not None:
+        worker.mapping = mapping
     # The engine sizes its table from the text config, which model_kwargs can
     # resize. The outer value stays the checkpoint's and must not be read.
     config = SimpleNamespace(
@@ -146,6 +148,7 @@ def worker_max_tokens(llm, prompt, table):
     worker.engine = SimpleNamespace(
         is_generation_model=True,
         kv_cache_transceiver=object(),
+        kv_cache_manager=kv_cache_manager,
         model_engine=SimpleNamespace(model=model, original_max_total_draft_tokens=0),
         enqueue_request=Mock(return_value=1),
     )
@@ -552,6 +555,36 @@ def test_native_handoff_is_bounded_by_the_workers_rotary_table(llm):
     for max_tokens in (None, 1):
         with pytest.raises(RequestError, match="mRoPE decode positions exceed"):
             handoff(32, max_tokens)
+
+
+def test_native_handoff_is_bounded_by_the_workers_sequence_length(llm):
+    # A Helix worker holds up to max_seq_len tokens on each rank with the V1
+    # KV cache manager and in total with KVCacheManagerV2. The engine picks
+    # the manager, so the worker bounds the prompt, not the frontend.
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
+    from tensorrt_llm.executor.utils import RequestError, context_length_exceeded_message
+    from tensorrt_llm.mapping import Mapping
+
+    llm.args.max_seq_len = 128
+    llm.args.kv_cache_config.enable_block_reuse = False
+    prompt = [1] + [91] * 158 + [2]
+    helix = Mapping(world_size=2, cp_size=2, cp_config={"cp_type": "HELIX"})
+
+    def handoff(kv_cache_manager):
+        disagg = replace(params(len(prompt)), disagg_request_id=1)
+        submit(llm, {"prompt_token_ids": prompt}, disagg, max_tokens=1)
+        return worker_max_tokens(
+            llm, prompt, table=256, mapping=helix, kv_cache_manager=Mock(spec=kv_cache_manager)
+        )
+
+    # Two ranks budget 80 prompt tokens each of their 128.
+    assert handoff(KVCacheManager) == 1
+    with pytest.raises(RequestError) as error:
+        handoff(KVCacheManagerV2)
+    assert str(error.value) == context_length_exceeded_message(128, 160)
 
 
 @pytest.mark.parametrize("entry", ["generate_async", "preprocess"])

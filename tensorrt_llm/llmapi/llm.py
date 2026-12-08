@@ -1349,14 +1349,14 @@ class BaseLLM:
                             **multimodal), prompt_embeds
 
     def _check_mrope_handles(self, prompt_len: int,
-                             disaggregated_params: DisaggregatedParams,
-                             max_tokens: Optional[int]) -> None:
+                             disaggregated_params: DisaggregatedParams) -> None:
         """Check the mRoPE handles of a generation-only request.
 
         The context worker sends both or neither. Byte handles are checked on
         any prompt, and an mRoPE input processor checks the positions and the
         delta, so a bad value fails the request before the GPU. The worker
-        bounds them by its own rotary table.
+        bounds them by its own rotary table, and the prompt by its own
+        max_seq_len, which a context-parallel worker can count per rank.
         """
         names = ("mrope_position_ids_handle", "mrope_position_deltas_handle")
         handles = [getattr(disaggregated_params, name) for name in names]
@@ -1374,9 +1374,7 @@ class BaseLLM:
         check_positions = getattr(self.input_processor, "check_mrope_positions",
                                   None)
         if callable(check_positions):
-            max_length = _decode_max_length(
-                prompt_len, max_tokens, getattr(self.args, "max_seq_len", None))
-            check_positions(ids, int(delta.item()), prompt_len, max_length)
+            check_positions(ids, int(delta.item()), prompt_len)
         elif getattr(self.input_processor, "uses_mrope", False):
             raise ValueError(_MISSING_MROPE_POSITION_CHECK)
 
@@ -1596,8 +1594,7 @@ class BaseLLM:
             prompt_token_ids = inputs['prompt_token_ids']
             if is_gen_only:
                 self._check_mrope_handles(len(prompt_token_ids),
-                                          disaggregated_params,
-                                          sampling_params.max_tokens)
+                                          disaggregated_params)
             multimodal_data = {}
             # NOTE: when running in `generation_only` for disagg, this is the code path we expect to hit.
             if disaggregated_params is not None and disaggregated_params.mrope_position_ids_handle is not None:
