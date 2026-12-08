@@ -311,37 +311,32 @@ def test_shell_and_core_layout_derivation_and_weight_load(layout: str, rank: int
     assert views[3].k_b.shape == (core.heads, 128, 128)
     assert views[0].v_b_t.shape == (core.heads, 128, 128)
 
-    # For dep4_lm_head_tp, LMHead holds the full vocab matrix while weights.py's lm_head_shard
-    # currently expects a sharded lm_head; verify whether load_weights succeeds on every layout.
-    if layout != "dep4_lm_head_tp":
-        ck = _tiny_checkpoint(seed=7)
-        shell.load_weights(dict(ck))
-        if is_dp:
-            assert torch.equal(shell.lm_head.weight.data, ck["output.weight"])
-        else:
-            lo = rank * expected_lm_rows
-            assert torch.equal(
-                shell.lm_head.weight.data, ck["output.weight"][lo : lo + expected_lm_rows]
-            )
+    # Verify load_weights succeeds on every layout, including dep4_lm_head_tp.
+    ck = _tiny_checkpoint(seed=7)
+    shell.load_weights(dict(ck))
+    if is_dp:
+        assert torch.equal(shell.lm_head.weight.data, ck["output.weight"])
+    else:
+        lo = rank * expected_lm_rows
+        assert torch.equal(
+            shell.lm_head.weight.data, ck["output.weight"][lo : lo + expected_lm_rows]
+        )
 
 
 def test_dep4_lm_head_tp_lm_head_weight_shape_vs_weights_shard():
-    """Record the exact contract between real `LMHead` under `dep4` + `enable_lm_head_tp_in_adp`
+    """Verify the contract between real `LMHead` under `dep4` + `enable_lm_head_tp_in_adp`
     and `weights.py`: `LMHead` keeps full `[vocab, hidden]` weight (`tensor_parallel_mode=None`)
-    under attention DP."""
+    under attention DP, so `lm_head_shard` returns None and `load_weights` loads the whole matrix."""
     mc = _make_model_config("dep4_lm_head_tp", rank=0)
     shell = ModelingV2MistralLarge4Nvfp4Sm10xDefault(mc)
     assert shell.lm_head.enable_lm_head_tp_in_adp is True
     assert shell.lm_head.tp_mode is None
     assert tuple(shell.lm_head.weight.shape) == (_TINY_CFG["vocab_size"], _TINY_CFG["hidden_size"])
     d = W.MODEL_WEIGHTS.dims(shell.model)
-    shard = W.MODEL_WEIGHTS.lm_head_shard(d)
-    # When weights.py is updated to match LMHead's actual full-vocab shape under ADP,
-    # shard will be None and load_weights will succeed directly.
-    if shard is None:
-        ck = _tiny_checkpoint(seed=9)
-        shell.load_weights(dict(ck))
-        assert torch.equal(shell.lm_head.weight.data, ck["output.weight"])
+    assert W.MODEL_WEIGHTS.lm_head_shard(d) is None
+    ck = _tiny_checkpoint(seed=9)
+    shell.load_weights(dict(ck))
+    assert torch.equal(shell.lm_head.weight.data, ck["output.weight"])
 
 
 # ------------------------------------------------------------------ admission & guards
