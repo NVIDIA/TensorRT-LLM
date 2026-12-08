@@ -24,8 +24,9 @@ enqueued. Static EPLB has no such plan: its slots are fixed at load, and the
 plan it yields is None.
 
 `eplb_mode` says whether the engine runs EPLB for a deployment and in which
-mode. A target lists the modes it implements in `EPLB_MODES`, and the resolver
-declines EPLB deployments in any other mode (see the Modeling V2 README).
+mode. A target declares the modes it implements with `@MoeLoadBalancer.supported`
+(`_features.py`), and the resolver declines EPLB deployments in any other mode (see
+the Modeling V2 README).
 """
 
 from __future__ import annotations

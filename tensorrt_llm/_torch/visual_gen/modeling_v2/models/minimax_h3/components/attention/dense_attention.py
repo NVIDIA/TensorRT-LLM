@@ -461,7 +461,7 @@ class H3DeCoAttention(_H3DenseBase):
         from .....catalog.attention.deco_attention import deco_unavailable_reason
 
         super().__init__(num_heads=num_heads, head_dim=head_dim)
-        reason = deco_unavailable_reason(recipe.qk_dtype, recipe.v_dtype)
+        reason = deco_unavailable_reason(recipe)
         if reason is not None:
             raise ValueError(reason)
         self.recipe = recipe
@@ -485,7 +485,7 @@ class H3DeCoAttention(_H3DenseBase):
             q,
             k,
             v,
-            v_dtype=self.recipe.v_dtype,
+            recipe=self.recipe,
             key_padding_mask=key_padding_mask,
             token_tags=token_tags,
         )
