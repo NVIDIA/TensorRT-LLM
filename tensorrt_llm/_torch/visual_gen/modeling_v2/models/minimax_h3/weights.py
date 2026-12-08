@@ -47,13 +47,19 @@ def map_runtime_lora_names(names: dict[str, str]) -> dict[str, str]:
     return mapped
 
 
+_FEED_FORWARD_ROW_SPLIT_SUFFIXES = frozenset({"weight", "bias", "weight_scale"})
+
+
 def remap_feed_forward_weights(weights: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     remapped = {}
     for key, value in weights.items():
         if ".ff.net.0.proj." in key:
             prefix, suffix = key.split("net.0.proj.", maxsplit=1)
-            # The checkpoint packs up before gate.
-            up, gate = value.chunk(2, dim=0)
+            if suffix in _FEED_FORWARD_ROW_SPLIT_SUFFIXES and value.ndim > 0 and value.shape[0] > 1:
+                # The checkpoint packs up before gate.
+                up, gate = value.chunk(2, dim=0)
+            else:
+                up = gate = value
             remapped[f"{prefix}gate.{suffix}"] = gate
             remapped[f"{prefix}up.{suffix}"] = up
         else:

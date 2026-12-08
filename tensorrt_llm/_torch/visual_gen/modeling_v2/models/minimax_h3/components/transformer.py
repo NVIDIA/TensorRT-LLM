@@ -33,10 +33,14 @@ from tensorrt_llm.visual_gen.args import AttentionConfig
 
 from ....catalog.attention import KeyPadding
 from ..kernels.fused_adaln import h3_adaln_supported
+from ..ops.adaln import adaln_nvfp4_cute_supports
 from ..ops.adaln import gate_res_norm_mod as h3_gate_res_norm_mod
 from ..ops.adaln import gate_res_norm_mod_ext as h3_gate_res_norm_mod_ext
+from ..ops.adaln import gate_res_norm_mod_ext_nvfp4 as h3_gate_res_norm_mod_ext_nvfp4
 from ..ops.adaln import gate_res_norm_mod_final as h3_gate_res_norm_mod_final
+from ..ops.adaln import gate_res_norm_mod_nvfp4 as h3_gate_res_norm_mod_nvfp4
 from ..ops.adaln import norm_mod as h3_norm_mod
+from ..ops.adaln import norm_mod_nvfp4 as h3_norm_mod_nvfp4
 from ..ops.vsa import H3VSAMetadata
 from ..weights import load_transformer_weights, map_runtime_lora_names
 from .attention import (
@@ -616,6 +620,27 @@ class MiniMaxH3TransformerBlock(nn.Module):
             return residual, ff_output, gate_mlp
         return residual + gate_mlp.index_select(0, adaln_indices) * ff_output
 
+    def _can_fuse_adaln_nvfp4_attn(self, hidden_states: torch.Tensor) -> bool:
+        if isinstance(self.attn, MiniMaxH3VSAAttention) or self.attn.use_async_ulysses:
+            return False
+        proj = getattr(self.attn, "qkv_proj", None)
+        return (
+            proj is not None
+            and proj.has_nvfp4
+            and proj.input_scale is not None
+            and not proj.force_dynamic_quantization
+            and adaln_nvfp4_cute_supports(hidden_states)
+        )
+
+    def _can_fuse_adaln_nvfp4_ffn(self, hidden_states: torch.Tensor) -> bool:
+        proj = self.ff.gate_up_proj
+        return (
+            proj.has_nvfp4
+            and proj.input_scale is not None
+            and not proj.force_dynamic_quantization
+            and adaln_nvfp4_cute_supports(hidden_states)
+        )
+
     def _forward_fused_adaln(
         self,
         hidden_states: torch.Tensor,
@@ -635,32 +660,66 @@ class MiniMaxH3TransformerBlock(nn.Module):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         hidden_size = hidden_states.shape[-1]
         mod = precomputed_mod if precomputed_mod is not None else self.adaln_proj.table(temb)
-        if prev_ff_output is not None:
-            if prev_gate_mlp is None:
-                raise ValueError("prev_gate_mlp is required when prev_ff_output is provided.")
-            hidden_states, norm_hidden_states = h3_gate_res_norm_mod_ext(
-                hidden_states,
-                prev_ff_output,
-                prev_gate_mlp,
-                self.norm1.weight,
-                mod,
-                adaln_indices,
-                self.norm1.variance_epsilon,
-                1,
-                0,
+        if self._can_fuse_adaln_nvfp4_attn(hidden_states):
+            qkv_scale = self.attn.qkv_proj.input_scale
+            if prev_ff_output is not None:
+                if prev_gate_mlp is None:
+                    raise ValueError("prev_gate_mlp is required when prev_ff_output is provided.")
+                hidden_states, norm_q, norm_sf = h3_gate_res_norm_mod_ext_nvfp4(
+                    hidden_states,
+                    prev_ff_output,
+                    prev_gate_mlp,
+                    self.norm1.weight,
+                    mod,
+                    adaln_indices,
+                    self.norm1.variance_epsilon,
+                    1,
+                    0,
+                    qkv_scale,
+                )
+            else:
+                norm_q, norm_sf = h3_norm_mod_nvfp4(
+                    hidden_states,
+                    self.norm1.weight,
+                    mod,
+                    adaln_indices,
+                    self.norm1.variance_epsilon,
+                    1,
+                    0,
+                    qkv_scale,
+                )
+            attn_input: torch.Tensor | tuple[torch.Tensor, torch.Tensor] = (
+                norm_q.view(*hidden_states.shape[:-1], -1),
+                norm_sf,
             )
         else:
-            norm_hidden_states = h3_norm_mod(
-                hidden_states,
-                self.norm1.weight,
-                mod,
-                adaln_indices,
-                self.norm1.variance_epsilon,
-                1,
-                0,
-            )
+            if prev_ff_output is not None:
+                if prev_gate_mlp is None:
+                    raise ValueError("prev_gate_mlp is required when prev_ff_output is provided.")
+                hidden_states, norm_hidden_states = h3_gate_res_norm_mod_ext(
+                    hidden_states,
+                    prev_ff_output,
+                    prev_gate_mlp,
+                    self.norm1.weight,
+                    mod,
+                    adaln_indices,
+                    self.norm1.variance_epsilon,
+                    1,
+                    0,
+                )
+            else:
+                norm_hidden_states = h3_norm_mod(
+                    hidden_states,
+                    self.norm1.weight,
+                    mod,
+                    adaln_indices,
+                    self.norm1.variance_epsilon,
+                    1,
+                    0,
+                )
+            attn_input = norm_hidden_states
         attn_output = self.attn(
-            norm_hidden_states,
+            attn_input,
             rotary_emb,
             key_padding_mask,
             timestep,
@@ -668,20 +727,35 @@ class MiniMaxH3TransformerBlock(nn.Module):
             vsa_metadata=vsa_metadata,
             token_tags=token_tags,
         )
-        hidden_states, norm_hidden_states = h3_gate_res_norm_mod(
-            hidden_states,
-            attn_output,
-            self.norm2.weight,
-            mod,
-            adaln_indices,
-            self.norm2.variance_epsilon,
-            2,
-            4,
-            3,
-        )
-        ff_output = self.ff(
-            norm_hidden_states.reshape(-1, norm_hidden_states.shape[-1])
-        ).reshape_as(norm_hidden_states)
+        if self._can_fuse_adaln_nvfp4_ffn(hidden_states):
+            hidden_states, norm_q, norm_sf = h3_gate_res_norm_mod_nvfp4(
+                hidden_states,
+                attn_output,
+                self.norm2.weight,
+                mod,
+                adaln_indices,
+                self.norm2.variance_epsilon,
+                2,
+                4,
+                3,
+                self.ff.gate_up_proj.input_scale,
+            )
+            ff_output = self.ff((norm_q, norm_sf)).reshape_as(hidden_states)
+        else:
+            hidden_states, norm_hidden_states = h3_gate_res_norm_mod(
+                hidden_states,
+                attn_output,
+                self.norm2.weight,
+                mod,
+                adaln_indices,
+                self.norm2.variance_epsilon,
+                2,
+                4,
+                3,
+            )
+            ff_output = self.ff(
+                norm_hidden_states.reshape(-1, norm_hidden_states.shape[-1])
+            ).reshape_as(norm_hidden_states)
         gate_mlp = mod[:, 5 * hidden_size : 6 * hidden_size]
         if defer_mlp_residual:
             return hidden_states, ff_output, gate_mlp
@@ -717,19 +791,27 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         self._requires_trailing_padding = padding is KeyPadding.PREFIX
         self._uses_deco = uses_deco_attention(model_config.attention)
         quant_algo = model_config.quant_config.quant_algo
-        if quant_algo is not None and not (
+        dynamic_weights = model_config.dynamic_weight_quant
+        dynamic_supported = (
             quant_algo in (QuantAlgo.FP8, QuantAlgo.FP8_BLOCK_SCALES, QuantAlgo.NVFP4)
-            and model_config.dynamic_weight_quant
-        ):
+            and dynamic_weights
+        )
+        static_supported = quant_algo in (QuantAlgo.NVFP4, QuantAlgo.FP8) and not dynamic_weights
+        if quant_algo is not None and not (dynamic_supported or static_supported):
             raise NotImplementedError(
-                "MiniMax-H3 supports BF16, or dynamically quantized FP8 / FP8_BLOCK_SCALES / NVFP4 weights only."
+                "MiniMax-H3 supports BF16, dynamically quantized FP8 / FP8_BLOCK_SCALES / "
+                "NVFP4 weights, or a pre-quantized static NVFP4 / FP8 checkpoint only."
             )
         # The NVFP4 quantizer consumes BF16 media activations.
         self._projection_act_dtype = (
             model_config.torch_dtype if quant_algo == QuantAlgo.NVFP4 else torch.float32
         )
         # The dynamic loader does not initialize NVFP4's static activation scale.
-        if quant_algo == QuantAlgo.NVFP4 and not model_config.force_dynamic_quantization:
+        if (
+            quant_algo == QuantAlgo.NVFP4
+            and dynamic_weights
+            and not model_config.force_dynamic_quantization
+        ):
             raise NotImplementedError(
                 f"MiniMax-H3 {quant_algo.name} requires force_dynamic_quantization=True; "
                 "the dynamic loader does not calibrate Linear.input_scale, so the "
@@ -876,6 +958,22 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         )
 
         self.apply_quant_config_exclude_modules()
+        self._projection_act_dtype = (
+            model_config.torch_dtype if self.proj_in.has_nvfp4 else torch.float32
+        )
+
+    @staticmethod
+    def _checkpoint_linear_names(name: str) -> tuple[str, ...]:
+        if name.endswith(".attn.qkv_proj"):
+            prefix = name[: -len("qkv_proj")]
+            return (f"{prefix}to_q", f"{prefix}to_k", f"{prefix}to_v")
+        if name.endswith(".ff.gate_up_proj"):
+            prefix = name[: -len("gate_up_proj")]
+            return (f"{prefix}net.0.proj",)
+        if name.endswith(".ff.down_proj"):
+            prefix = name[: -len("down_proj")]
+            return (f"{prefix}net.2",)
+        return (name,)
 
     def apply_quant_config_exclude_modules(self) -> None:
         quant_config = self.model_config.quant_config
@@ -883,10 +981,29 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             return
 
         for name, module in self.named_modules():
-            if isinstance(module, Linear) and quant_config.is_module_excluded_from_quantization(
-                name
-            ):
+            if not isinstance(module, Linear):
+                continue
+            members = self._checkpoint_linear_names(name)
+            excluded = [quant_config.is_module_excluded_from_quantization(m) for m in members]
+            if quant_config.is_module_excluded_from_quantization(name) or all(excluded):
                 module.disable_quantization()
+            elif any(excluded):
+                raise ValueError(
+                    f"quant_config.exclude_modules covers only part of fused Linear '{name}': "
+                    + ", ".join(
+                        f"{m}={'excluded' if e else 'quantized'}" for m, e in zip(members, excluded)
+                    )
+                )
+
+        for module in self.modules():
+            if isinstance(module, MiniMaxH3Attention):
+                module.refresh_quantization_fusions()
+
+        # Refresh BF16 gate_up+SwiGLU fusion on long-sequence transformer blocks after
+        # per-module quantization exclusions; leave token_refiner (short text seq_len)
+        # on the unfused small-M path.
+        for block in self.transformer_blocks:
+            block.ff.refresh_quantization_fusions()
 
     @property
     def device(self) -> torch.device:

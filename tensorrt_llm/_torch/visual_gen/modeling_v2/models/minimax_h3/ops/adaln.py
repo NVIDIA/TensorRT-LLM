@@ -4,9 +4,12 @@
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import Fp4Quantize
 
-from ..kernels import adaln_cute, fused_adaln
+from ..kernels import adaln_cute, adaln_nvfp4_cute, fused_adaln
+from .quantized_gemm import tunable_fp4_quantize
 
+_ADALN_NVFP4_CUTE_AVAILABLE = bool(adaln_nvfp4_cute.adaln_nvfp4_cute_available())
 
 def _pad_mod_rows(mod: torch.Tensor) -> torch.Tensor:
     """Extend ``mod`` to ``M_ROWS`` rows without zero-filling (avoids FillFunctor<BFloat16>)."""
@@ -191,7 +194,150 @@ class H3GateResNormModFinal(OpWrapper):
         assert bool(((mod_idx >= 0) & (mod_idx < mod.shape[0])).all())
 
 
+def adaln_nvfp4_cute_supports(x: torch.Tensor) -> bool:
+    return (
+        _ADALN_NVFP4_CUTE_AVAILABLE
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.ndim in (2, 3)
+        and (x.ndim == 2 or x.shape[0] == 1)
+        and x.shape[-1] == adaln_nvfp4_cute.D
+        and x.shape[-2] > 0
+    )
+
+
+def _can_use_adaln_nvfp4_cute_common(x, w, mod, idx, input_scale, *columns, extras=()) -> bool:
+    return (
+        adaln_nvfp4_cute_supports(x)
+        and w.dtype == torch.bfloat16
+        and mod.dtype == torch.bfloat16
+        and w.device == x.device
+        and mod.device == x.device
+        and idx.device == x.device
+        and all(t.dtype == torch.bfloat16 and t.device == x.device for t in extras)
+        and w.ndim == 1
+        and w.shape[0] == adaln_nvfp4_cute.D
+        and (
+            (mod.ndim == 2 and mod.shape[-1] == adaln_nvfp4_cute.MOD_D and mod.shape[0] >= 1)
+            or (
+                mod.ndim == 3
+                and mod.shape[1:] == (adaln_nvfp4_cute.MOD_COLS, adaln_nvfp4_cute.D)
+                and mod.shape[0] >= 1
+            )
+        )
+        and idx.ndim == 1
+        and idx.dtype in (torch.int32, torch.int64)
+        and idx.shape[0] == x.shape[-2]
+        and input_scale is not None
+        and input_scale.device == x.device
+        and input_scale.numel() == 1
+        and all(0 <= col < adaln_nvfp4_cute.MOD_COLS for col in columns)
+        and not (torch.is_grad_enabled() and any(t.requires_grad for t in (x, w, mod, *extras)))
+    )
+
+
+class H3NormModNvfp4(OpWrapper):
+    ARCHS = frozenset({Arch.SM_100})
+    CELLS = _CELLS
+
+    def __call__(self, x, w, mod, idx, eps, scale_col, shift_col, input_scale):
+        if _can_use_adaln_nvfp4_cute_common(x, w, mod, idx, input_scale, scale_col, shift_col):
+            if idx.dtype != torch.int32:
+                idx = idx.to(torch.int32)
+            return adaln_nvfp4_cute.adaln_norm_mod_nvfp4_cute(
+                x, w, mod, idx, input_scale, scale_col, shift_col, float(eps)
+            )
+        m_out = norm_mod(x, w, mod, idx, eps, scale_col, shift_col)
+        return tunable_fp4_quantize(m_out.reshape(-1, m_out.shape[-1]), input_scale, 16)
+
+    def reference(self, x, w, mod, idx, eps, scale_col, shift_col, input_scale):
+        m_out = _norm_mod_ref(x, w, mod, idx, eps, scale_col, shift_col).bfloat16()
+        return Fp4Quantize().reference(m_out.reshape(-1, x.shape[-1]), input_scale, 16, False, True)
+
+    def is_valid(self, x, w, mod, idx, eps, scale_col, shift_col, input_scale):
+        _validate(x, w, mod, idx, scale_col, shift_col)
+        assert input_scale is not None and input_scale.numel() == 1
+        assert x.shape[-1] % 16 == 0
+
+
+class H3GateResNormModNvfp4(OpWrapper):
+    ARCHS = frozenset({Arch.SM_100})
+    CELLS = _CELLS
+
+    def __call__(self, x, a, w, mod, idx, eps, gate_col, scale_col, shift_col, input_scale):
+        if a.shape == x.shape and _can_use_adaln_nvfp4_cute_common(
+            x, w, mod, idx, input_scale, gate_col, scale_col, shift_col, extras=(a,)
+        ):
+            if idx.dtype != torch.int32:
+                idx = idx.to(torch.int32)
+            return adaln_nvfp4_cute.adaln_gate_res_norm_mod_nvfp4_cute(
+                x, a, w, mod, idx, input_scale, gate_col, scale_col, shift_col, float(eps)
+            )
+        residual, m_out = gate_res_norm_mod(x, a, w, mod, idx, eps, gate_col, scale_col, shift_col)
+        q, sf = tunable_fp4_quantize(m_out.reshape(-1, m_out.shape[-1]), input_scale, 16)
+        return residual, q, sf
+
+    def reference(self, x, a, w, mod, idx, eps, gate_col, scale_col, shift_col, input_scale):
+        gate = _column(mod, idx, gate_col, x.shape[-1])
+        residual = (x.float() + gate * a.float()).bfloat16()
+        m_out = _norm_mod_ref(residual, w, mod, idx, eps, scale_col, shift_col).bfloat16()
+        q, sf = Fp4Quantize().reference(
+            m_out.reshape(-1, x.shape[-1]), input_scale, 16, False, True
+        )
+        return residual, q, sf
+
+    def is_valid(self, x, a, w, mod, idx, eps, gate_col, scale_col, shift_col, input_scale):
+        _validate(x, w, mod, idx, gate_col, scale_col, shift_col)
+        assert a.shape == x.shape
+        assert input_scale is not None and input_scale.numel() == 1
+        assert x.shape[-1] % 16 == 0
+
+
+class H3GateResNormModExtNvfp4(OpWrapper):
+    ARCHS = frozenset({Arch.SM_100})
+    CELLS = _CELLS
+
+    def __call__(self, x, a, gate, w, mod, idx, eps, scale_col, shift_col, input_scale):
+        if (
+            a.shape == x.shape
+            and gate.ndim == 2
+            and gate.shape[1] == adaln_nvfp4_cute.D
+            and gate.shape[0] >= 1
+            and _can_use_adaln_nvfp4_cute_common(
+                x, w, mod, idx, input_scale, scale_col, shift_col, extras=(a, gate)
+            )
+        ):
+            if idx.dtype != torch.int32:
+                idx = idx.to(torch.int32)
+            return adaln_nvfp4_cute.adaln_gate_res_norm_mod_ext_nvfp4_cute(
+                x, a, gate, w, mod, idx, input_scale, scale_col, shift_col, float(eps)
+            )
+        residual, m_out = gate_res_norm_mod_ext(x, a, gate, w, mod, idx, eps, scale_col, shift_col)
+        q, sf = tunable_fp4_quantize(m_out.reshape(-1, m_out.shape[-1]), input_scale, 16)
+        return residual, q, sf
+
+    def reference(self, x, a, gate, w, mod, idx, eps, scale_col, shift_col, input_scale):
+        gate_sel = gate.index_select(0, idx).float()
+        residual = (x.float() + gate_sel * a.float()).bfloat16()
+        m_out = _norm_mod_ref(residual, w, mod, idx, eps, scale_col, shift_col).bfloat16()
+        q, sf = Fp4Quantize().reference(
+            m_out.reshape(-1, x.shape[-1]), input_scale, 16, False, True
+        )
+        return residual, q, sf
+
+    def is_valid(self, x, a, gate, w, mod, idx, eps, scale_col, shift_col, input_scale):
+        _validate(x, w, mod, idx, scale_col, shift_col)
+        assert a.shape == x.shape
+        assert gate.ndim == 2 and gate.shape[1] == x.shape[-1]
+        assert bool(((idx >= 0) & (idx < gate.shape[0])).all())
+        assert input_scale is not None and input_scale.numel() == 1
+        assert x.shape[-1] % 16 == 0
+
+
 norm_mod = H3NormMod()
 gate_res_norm_mod = H3GateResNormMod()
 gate_res_norm_mod_ext = H3GateResNormModExt()
 gate_res_norm_mod_final = H3GateResNormModFinal()
+norm_mod_nvfp4 = H3NormModNvfp4()
+gate_res_norm_mod_nvfp4 = H3GateResNormModNvfp4()
+gate_res_norm_mod_ext_nvfp4 = H3GateResNormModExtNvfp4()
