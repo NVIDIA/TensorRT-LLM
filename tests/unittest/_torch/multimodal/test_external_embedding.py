@@ -473,13 +473,16 @@ def test_llama4_attached_embeddings_are_keyed_per_image() -> None:
         # A ValueError rather than an assert, so `python -O` keeps the check.
         pytest.param(torch.ones(3, 4), "4 embedding slots", id="count"),
     ])
-def test_llama4_rejects_malformed_attached_embedding(embedding: torch.Tensor,
+@patch("tensorrt_llm.inputs.registry.attached_embedding_hasher")
+def test_llama4_rejects_malformed_attached_embedding(hasher: Mock,
+                                                     embedding: torch.Tensor,
                                                      error: str) -> None:
     # Llama 4 checks only the last dimension of what it is given.
     processor = _make_llama4_processor(4, [1, *_LLAMA4_IMAGE_TOKENS, 2])
     with pytest.raises(ValueError, match=error):
         _attach(processor, {"prompt": "<|image|>Describe."},
                 [_llama4_item(embedding)])
+    hasher.assert_not_called()
 
 
 @pytest.mark.parametrize("with_grid", [False, True], ids=["tensor", "grid"])
