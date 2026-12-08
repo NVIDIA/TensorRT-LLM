@@ -496,6 +496,22 @@ class BaseMultimodalInputProcessor(ABC):
         if isinstance(embeddings, torch.Tensor):
             # Copy packed rows to the host once rather than once per item.
             embeddings = torch.split(_to_host(embeddings), item_lengths)
+        # Each model checks the input shapes it takes, such as LLaVA-NeXT's
+        # frames; fusion needs each item as [length, width] at one width.
+        widths = set()
+        for (modality, index), embedding, length in zip(item_refs,
+                                                        embeddings,
+                                                        item_lengths,
+                                                        strict=True):
+            if embedding.dim() != 2 or embedding.shape[0] != length:
+                raise ValueError(
+                    f"multi_modal_embeddings[{modality!r}] item {index} must "
+                    f"have shape [{length}, width], got "
+                    f"{tuple(embedding.shape)}")
+            widths.add(embedding.shape[1])
+        if len(widths) > 1:
+            raise ValueError("multi_modal_embeddings items must have one "
+                             f"width, got {sorted(widths)}")
 
         item_extras = {
             modality: split_multimodal_embedding_items(items)[1]
@@ -526,6 +542,12 @@ class BaseMultimodalInputProcessor(ABC):
             mm_special_token_ids=self.get_mm_special_token_ids(),
         )
         _cache_mm_embed_cumsum(multimodal_data, embed_mask)
+        # Raise rather than assert, so that `python -O` keeps the check.
+        num_slots = int(embed_mask.sum())
+        if num_slots != sum(item_lengths):
+            raise ValueError(f"Prompt has {num_slots} embedding slots, but "
+                             f"multi_modal_embeddings items {item_refs} hold "
+                             f"{item_lengths} embedding vectors")
         start_positions, _ = _find_mm_token_start_pos_from_masks(
             embed_mask, None, item_lengths)
         item_run_cu_offsets, run_positions, run_lengths = (
@@ -557,7 +579,10 @@ class BaseMultimodalInputProcessor(ABC):
         each item's embedding rows in prompt order. The wrapper has already
         validated each modality's items: each tensor is dense, on CPU or CUDA,
         FP16, BF16 or FP32 with bounded finite values, detached, and holds
-        only its own storage.
+        only its own storage. After this hook, the wrapper rejects the request
+        unless each item's `multimodal_embedding` is 2-D with its output
+        length as the first dimension, all items have one width, and the
+        prompt has one embedding slot per embedding vector.
         Default raises NotImplementedError.
         """
         raise NotImplementedError(
