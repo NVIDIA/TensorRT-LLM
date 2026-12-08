@@ -1083,6 +1083,7 @@ class TestRequestLocalMediaPaths:
         monkeypatch.setenv(self._ENV, str(allowed))
         path = allowed / "clip.mp4"
         writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 30, (8, 8))
+        assert writer.isOpened(), "OpenCV cannot open the mp4v video writer"
         for _ in range(2):
             writer.write(np.zeros((8, 8, 3), dtype=np.uint8))
         writer.release()
