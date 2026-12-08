@@ -42,7 +42,6 @@ from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import (
 )
 from tensorrt_llm._torch.pyexecutor._util import _create_kv_cache_manager, get_kv_cache_manager_cls
 from tensorrt_llm._torch.pyexecutor.config_utils import (
-    SSMStatePoolGeometry,
     extract_mamba_kv_cache_params,
     is_hybrid_linear,
     mamba_effective_tp_size,
@@ -1053,25 +1052,58 @@ def test_nemotron_stochastic_rounding_reads_ssm_dtype_from_state_layout(monkeypa
     assert captured["state_layout"] is layout
 
 
-def test_ssm_state_pool_geometry_flows_through_spec_geometry_and_estimation():
+def _encoded_ssm_target(shape: tuple[int, int] = (260, 128), encoding: str = "q8_test") -> type:
+    @staticmethod
+    def get_recurrent_state_spec(pretrained_config, *, quant_config=None):
+        spec = resolve_recurrent_state_spec(pretrained_config, quant_config=quant_config)
+        if spec is None:
+            return None
+        ssm_planes = spec.planes_for_role(MambaRole.SSM_STATE)
+        if not ssm_planes or any(plane.dtype != torch.int8 for plane in ssm_planes):
+            return spec
+        return spec.with_plane_storage(
+            MambaRole.SSM_STATE,
+            per_shard_shape=shape,
+            dtype=torch.int8,
+            encoding=encoding,
+        )
+
+    return type(
+        "EncodedSsmTarget",
+        (),
+        {"get_recurrent_state_spec": get_recurrent_state_spec},
+    )
+
+
+def test_target_encoded_plane_flows_through_spec_geometry_and_estimation():
     config = _text_config("gdn")
     quant_config = QuantConfig(mamba_ssm_cache_dtype="int8")
-    pool_geometry = SSMStatePoolGeometry(layout="q8_test", dtype=torch.int8, shape=(260, 128))
+    target = _encoded_ssm_target(shape=(260, 128), encoding="q8_test")
     model_config = ModelConfig(
         pretrained_config=config,
         quant_config=quant_config,
-        ssm_state_pool_geometry=pool_geometry,
+        modeling_v2_target=target,
     )
     spec = model_config.get_recurrent_state_spec()
     assert spec is not None
-    assert spec.ssm_state_pool_geometry == pool_geometry
+    _, ssm_plane = _base_planes(spec.layers[0])
+    assert ssm_plane.dtype == torch.int8
+    assert ssm_plane.shape == (config.linear_num_value_heads, 260, 128)
+    assert ssm_plane.logical_shape == (
+        config.linear_num_value_heads,
+        config.linear_value_head_dim,
+        config.linear_key_head_dim,
+    )
+    assert ssm_plane.encoding == "q8_test"
     mapping = Mapping()
 
     base_geom = resolve_mamba_base_geometry(spec, mapping)
     params = extract_mamba_kv_cache_params(model_config)
-    assert params.ssm_state_pool_geometry == pool_geometry
-    assert base_geom.ssm_state_pool_geometry == pool_geometry
+    assert params.ssm_state_encoding == "q8_test"
+    assert params.ssm_state_storage_shape == (260, 128)
+    assert base_geom.ssm_state_encoding == "q8_test"
     assert base_geom.ssm_state_shape == (config.linear_num_value_heads, 260, 128)
+    assert base_geom.ssm_state_shape == ssm_plane.local_shape(mamba_effective_tp_size(mapping))
     assert base_geom.base_state_bytes_per_layer == params.get_states_bytes_per_layer(mapping)
 
     mamba_mask, attn_mask = resolve_mamba_layer_masks(spec)
@@ -1082,38 +1114,67 @@ def test_ssm_state_pool_geometry_flows_through_spec_geometry_and_estimation():
         full_attention_layer_mask=attn_mask,
         max_batch_size=4,
     )
-    assert layout.ssm_state_pool_geometry == pool_geometry
+    assert layout.ssm_state_encoding == "q8_test"
     assert layout.ssm_state_shape == (config.linear_num_value_heads, 260, 128)
     assert layout.base_state_bytes_per_layer == params.get_states_bytes_per_layer(mapping)
 
-    # Round-trip through mamba_params preserves ssm_state_pool_geometry.
+    # Round-trip through mamba_params preserves encoding, physical shape, and logical shape.
     round_tripped_spec = recurrent_state_spec_from_mamba_params(params, conv_sections="q_k_v")
-    assert round_tripped_spec.ssm_state_pool_geometry == pool_geometry
-    assert (
-        mamba_params_from_recurrent_state_spec(round_tripped_spec).ssm_state_pool_geometry
-        == pool_geometry
-    )
+    assert round_tripped_spec == spec
+    assert mamba_params_from_recurrent_state_spec(round_tripped_spec) == params
 
-    # Mutating model_config.ssm_state_pool_geometry invalidates the cached spec.
-    updated_geometry = SSMStatePoolGeometry(layout="q8_alt", dtype=torch.int8, shape=(264, 128))
-    model_config.ssm_state_pool_geometry = updated_geometry
+    # Switching modeling_v2_target invalidates the cached spec.
+    alt_target = _encoded_ssm_target(shape=(264, 128), encoding="q8_alt")
+    model_config.modeling_v2_target = alt_target
     updated_spec = model_config.get_recurrent_state_spec()
     assert updated_spec is not None and updated_spec is not spec
-    assert updated_spec.ssm_state_pool_geometry == updated_geometry
-    model_config.ssm_state_pool_geometry = pool_geometry
+    _, updated_ssm = _base_planes(updated_spec.layers[0])
+    assert updated_ssm.shape == (config.linear_num_value_heads, 264, 128)
+    assert updated_ssm.encoding == "q8_alt"
+    model_config.modeling_v2_target = target
 
-    # Stub config carrying ssm_state_pool_geometry flows through get_model_config_recurrent_state_spec.
+    # Stub config carrying modeling_v2_target flows through get_model_config_recurrent_state_spec.
     stub = SimpleNamespace(
         pretrained_config=config,
         quant_config=quant_config,
-        ssm_state_pool_geometry=pool_geometry,
+        modeling_v2_target=target,
     )
     stub_spec = get_model_config_recurrent_state_spec(stub)
-    assert stub_spec is not None and stub_spec.ssm_state_pool_geometry == pool_geometry
+    assert stub_spec == spec
 
-    wrong_geometry = SSMStatePoolGeometry(layout="q8_test", dtype=torch.float32, shape=(260, 128))
-    with pytest.raises(ValueError, match="geometry dtype"):
-        resolve_mamba_base_geometry(replace(spec, ssm_state_pool_geometry=wrong_geometry), mapping)
+    # A modeling_v2_target that leaves get_recurrent_state_spec returning None falls back to the
+    # registered architecture class.
+    passthrough_target = type(
+        "PassthroughTarget",
+        (),
+        {"get_recurrent_state_spec": staticmethod(lambda cfg, *, quant_config=None: None)},
+    )
+    passthrough_config = ModelConfig(
+        pretrained_config=config,
+        quant_config=QuantConfig(),
+        modeling_v2_target=passthrough_target,
+    )
+    assert passthrough_config.get_recurrent_state_spec() == resolve_recurrent_state_spec(
+        config, quant_config=QuantConfig()
+    )
+
+    # Plane validation rejects logical_shape without encoding and empty encoding.
+    with pytest.raises(ValueError, match="without an encoding"):
+        StatePlaneSpec(
+            role=MambaRole.SSM_STATE,
+            shape=(4, 260, 128),
+            dtype=torch.int8,
+            shard=PlaneShard(axis=0),
+            logical_shape=(4, 128, 128),
+        )
+    with pytest.raises(ValueError, match="non-empty string"):
+        StatePlaneSpec(
+            role=MambaRole.SSM_STATE,
+            shape=(4, 260, 128),
+            dtype=torch.int8,
+            shard=PlaneShard(axis=0),
+            encoding="",
+        )
 
     kv_cfg = KvCacheConfig(max_tokens=1024, enable_block_reuse=False)
     slope_with_geom, intercept_with_geom = Qwen35HybridCacheManager.get_cache_size_per_token(
@@ -1142,15 +1203,270 @@ def test_ssm_state_pool_geometry_flows_through_spec_geometry_and_estimation():
     assert intercept_with_geom > intercept_no_geom
 
 
+@pytest.mark.parametrize(
+    ("family", "expected_auto_dtype"),
+    [
+        ("nemotron", torch.bfloat16),
+        ("gdn", torch.bfloat16),
+        ("qwen4", torch.bfloat16),
+        ("kimi", torch.float32),
+        ("glm", torch.float32),
+    ],
+)
+def test_validate_and_set_mamba_ssm_cache_dtype_auto_across_families(family, expected_auto_dtype):
+    from tensorrt_llm._torch.pyexecutor.model_loader import validate_and_set_mamba_ssm_cache_dtype
+
+    config = _text_config(family)
+    model_config = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
+    validate_and_set_mamba_ssm_cache_dtype(model_config, "auto")
+    assert model_config.quant_config.mamba_ssm_cache_dtype == expected_auto_dtype
+
+    spec = model_config.get_recurrent_state_spec()
+    assert spec is not None
+    assert all(
+        plane.dtype == expected_auto_dtype for plane in spec.planes_for_role(MambaRole.SSM_STATE)
+    )
+
+
+def test_glm5_next_rejects_non_float32_ssm_cache_dtype():
+    from tensorrt_llm._torch.pyexecutor.model_loader import validate_and_set_mamba_ssm_cache_dtype
+
+    config = _text_config("glm")
+    model_config = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
+    with pytest.raises(ValueError, match="GLM5-next KDA recurrent-state cache supports float32"):
+        validate_and_set_mamba_ssm_cache_dtype(model_config, "bfloat16")
+    assert model_config.quant_config.mamba_ssm_cache_dtype is None
+
+
+def test_state_layout_disagg_rejects_indivisible_conv_sections():
+    config = _text_config("nemotron")
+    # Global sections (40, 6, 6): total 52 is divisible by TP=4, while B/C sections are not.
+    config.mamba_num_heads = 4
+    config.mamba_head_dim = 10
+    config.n_groups = 1
+    config.ssm_state_size = 6
+    spec = resolve_recurrent_state_spec(config, quant_config=QuantConfig())
+    mapping = Mapping(world_size=4, tp_size=4)
+    mamba_mask, attn_mask = resolve_mamba_layer_masks(spec)
+    layout = resolve_mamba_state_layout(
+        spec,
+        mapping,
+        mamba_layer_mask=mamba_mask,
+        full_attention_layer_mask=attn_mask,
+        max_batch_size=4,
+        is_disagg=False,
+    )
+    assert sum(layout.conv_section_dims) != layout.conv_state_shape[0]
+    with pytest.raises(ValueError, match="divisible by tp_size"):
+        MambaHybridCacheManagerV2(
+            state_layout=layout,
+            kv_cache_config=_kv_cache_config(),
+            kv_cache_type=CacheTypeCpp.SELF,
+            num_kv_heads=4,
+            head_dim=16,
+            tokens_per_block=64,
+            max_seq_len=2048,
+            max_batch_size=4,
+            mapping=mapping,
+            dtype=DataType.BF16,
+            layer_mask=attn_mask,
+            is_disagg=True,
+        )
+
+
 @skip_no_cuda
-def test_v2_state_layout_preserves_int8_ssm_state_pool_geometry_and_guards():
+@pytest.mark.parametrize("pp_rank", [0, 1])
+def test_kimi_appended_draft_layers_with_pp_no_partition(pp_rank):
+    config = _text_config("kimi")
+    mapping = Mapping(world_size=2, pp_size=2, rank=pp_rank)
+    model_config = ModelConfig(
+        pretrained_config=config, mapping=mapping, quant_config=QuantConfig()
+    )
+    draft_spec = KVCacheLayerSpec(
+        global_layer_id=config.num_hidden_layers,
+        owner=KVCacheLayerOwner.DRAFT,
+        dtype=DataType.BF16,
+        num_kv_heads=1,
+        head_dim=config.kv_lora_rank + config.qk_rope_head_dim,
+        buffer_roles=(Role.KEY,),
+    )
+    manager = _create_kv_cache_manager(
+        model_engine=None,
+        kv_cache_manager_cls=KimiK3HybridCacheManager,
+        mapping=mapping,
+        kv_cache_config=_kv_cache_config(),
+        tokens_per_block=64,
+        max_seq_len=2048,
+        max_batch_size=4,
+        spec_config=None,
+        sparse_attention_config=model_config.sparse_attention_config,
+        max_num_tokens=2048,
+        max_beam_width=1,
+        kv_connector_manager=None,
+        model_config=model_config,
+        dtype=torch.bfloat16,
+        is_draft=False,
+        layer_specs=[draft_spec],
+    )
+    try:
+        assert len(manager._state_layout.layer_mask) == config.num_hidden_layers + 1
+        assert manager._state_layout.mamba_pp_layers == tuple(manager.mamba_pp_layers)
+    finally:
+        manager.shutdown()
+
+
+def test_model_config_copy_with_and_in_place_field_mutations_invalidate_spec_cache(monkeypatch):
+    import tensorrt_llm._torch.models.modeling_utils as modeling_utils_mod
+
+    original_resolve = modeling_utils_mod.resolve_recurrent_state_spec
+    calls = 0
+
+    def counting_resolve(pretrained_config, *, quant_config=None):
+        nonlocal calls
+        calls += 1
+        return original_resolve(pretrained_config, quant_config=quant_config)
+
+    monkeypatch.setattr(modeling_utils_mod, "resolve_recurrent_state_spec", counting_resolve)
+
+    config = _text_config("nemotron")
+    model_config = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
+    model_config._frozen = True
+
+    spec_initial = model_config.get_recurrent_state_spec()
+    assert calls == 1
+
+    # copy_with resets the cache so the copy resolves independently (even on a frozen ModelConfig).
+    copied = model_config.copy_with(quant_config=QuantConfig(mamba_ssm_cache_dtype="float32"))
+    assert copied._recurrent_state_spec_cache is None
+    spec_copied = copied.get_recurrent_state_spec()
+    assert calls == 2
+    assert spec_copied is not spec_initial
+
+    # In-place pattern mutation with the same num_hidden_layers invalidates the cache.
+    config.hybrid_override_pattern = "MM**"
+    spec_reordered = model_config.get_recurrent_state_spec()
+    assert calls == 3
+    assert spec_reordered.recurrent_layer_mask == (True, True, False, False)
+
+    # In-place dtype mutation (non-torch_dtype attr) invalidates the cache.
+    config.dtype = torch.float16
+    config.torch_dtype = None
+    spec_fp16 = model_config.get_recurrent_state_spec()
+    assert calls == 4
+    conv_fp16, _ = _base_planes(spec_fp16.layers[0])
+    assert conv_fp16.dtype == torch.float16
+
+
+def test_resolve_base_geometry_from_source_honors_default_ssm_dtype():
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
+        _resolve_base_geometry_from_source,
+    )
+
+    params = MambaKVCacheParams(
+        state_size=16,
+        conv_kernel=4,
+        num_heads=4,
+        n_groups=4,
+        head_dim=16,
+        mamba_layer_mask=[True, False],
+        target_full_attention_layer_mask=[False, True],
+        num_mamba_layers=1,
+        num_draft_layers=0,
+        dtype=torch.bfloat16,
+        mamba_ssm_cache_dtype=None,
+    )
+    geom = _resolve_base_geometry_from_source(
+        params,
+        Mapping(),
+        conv_state_layout="q_k_v",
+        default_ssm_dtype=torch.float32,
+    )
+    assert geom.ssm_state_dtype == torch.float32
+    assert geom.conv_state_dtype == torch.bfloat16
+
+
+def test_replay_estimators_skip_encoded_ssm_storage():
+    from tensorrt_llm._torch.modules.fla.cache_manager import _estimated_gdn_replay_state
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAReplayState
+    from tensorrt_llm._torch.modules.mamba.cache_manager import NemotronHybridCacheManager
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+
+    config = _text_config("gdn")
+    target = _encoded_ssm_target(shape=(260, 128), encoding="q8_test")
+    model_config = ModelConfig(
+        pretrained_config=config,
+        quant_config=QuantConfig(mamba_ssm_cache_dtype="int8"),
+        modeling_v2_target=target,
+    )
+    spec_config = MTPDecodingConfig(num_nextn_predict_layers=1)
+    mapping = Mapping()
+
+    geom = resolve_mamba_base_geometry(model_config.get_recurrent_state_spec(), mapping)
+    assert geom.ssm_state_shape == (config.linear_num_value_heads, 260, 128)
+    assert geom.effective_ssm_logical_shape == (
+        config.linear_num_value_heads,
+        config.linear_value_head_dim,
+        config.linear_key_head_dim,
+    )
+    assert _estimated_gdn_replay_state(model_config, mapping, spec_config=spec_config) is None
+    assert (
+        KDAReplayState._estimate_selected_replay(
+            model_config, mapping, spec_config=spec_config, kda_replay_num_spec=1
+        )
+        is None
+    )
+    nemotron_model_config = ModelConfig(
+        pretrained_config=_text_config("nemotron"),
+        quant_config=QuantConfig(mamba_ssm_cache_dtype="int8"),
+        modeling_v2_target=target,
+    )
+    assert (
+        NemotronHybridCacheManager._estimate_replay_bytes_per_slot(
+            nemotron_model_config, mapping, spec_config=spec_config
+        )
+        == 0
+    )
+
+
+def test_mamba_kv_cache_params_validates_encoding_and_storage_shape():
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+
+    base = dict(
+        state_size=16,
+        conv_kernel=4,
+        num_heads=4,
+        n_groups=2,
+        head_dim=8,
+        mamba_layer_mask=[True],
+        target_full_attention_layer_mask=[False],
+        num_mamba_layers=1,
+        num_draft_layers=0,
+        dtype=torch.bfloat16,
+        mamba_ssm_cache_dtype=torch.int8,
+    )
+    with pytest.raises(ValueError, match="ssm_state_encoding"):
+        MambaKVCacheParams(**base, ssm_state_encoding="")
+    with pytest.raises(ValueError, match="requires ssm_state_encoding"):
+        MambaKVCacheParams(**base, ssm_state_storage_shape=(260, 128))
+    with pytest.raises(ValueError, match="two positive dimensions"):
+        MambaKVCacheParams(**base, ssm_state_encoding="q8", ssm_state_storage_shape=(0, 128))
+    with pytest.raises(ValueError, match="two positive dimensions"):
+        MambaKVCacheParams(**base, ssm_state_encoding="q8", ssm_state_storage_shape=(260,))
+    valid = MambaKVCacheParams(**base, ssm_state_encoding="q8", ssm_state_storage_shape=(260, 128))
+    assert valid.ssm_state_encoding == "q8"
+    assert valid.ssm_state_storage_shape == (260, 128)
+
+
+@skip_no_cuda
+def test_v2_state_layout_preserves_int8_ssm_state_encoding_and_guards():
     config = _text_config("gdn")
     quant_config = QuantConfig(mamba_ssm_cache_dtype="int8")
-    pool_geometry = SSMStatePoolGeometry(layout="q8_test", dtype=torch.int8, shape=(260, 128))
+    target = _encoded_ssm_target(shape=(260, 128), encoding="q8_test")
     model_config = ModelConfig(
         pretrained_config=config,
         quant_config=quant_config,
-        ssm_state_pool_geometry=pool_geometry,
+        modeling_v2_target=target,
     )
     spec = model_config.get_recurrent_state_spec()
     mapping = Mapping()
@@ -1179,24 +1495,130 @@ def test_v2_state_layout_preserves_int8_ssm_state_pool_geometry_and_guards():
     mgr_from_layout = Qwen35HybridCacheManager(state_layout=layout, **common_kwargs)
     mgr_from_params = Qwen35HybridCacheManager(mamba_params=params, **common_kwargs)
     try:
-        assert mgr_from_layout.ssm_state_pool_geometry == pool_geometry
-        assert mgr_from_params.ssm_state_pool_geometry == pool_geometry
+        assert mgr_from_layout.ssm_state_encoding == "q8_test"
+        assert mgr_from_params.ssm_state_encoding == "q8_test"
         assert mgr_from_layout.ssm_state_shape == [config.linear_num_value_heads, 260, 128]
         assert mgr_from_layout.ssm_state_shape == mgr_from_params.ssm_state_shape
         assert mgr_from_layout.ssm_bytes == mgr_from_params.ssm_bytes
+        _, ssm_plane = _base_planes(spec.layers[0])
+        num_shards = mamba_effective_tp_size(mapping)
+        assert (
+            tuple(mgr_from_layout.all_ssm_states[0].shape[1:]),
+            mgr_from_layout.all_ssm_states[0].dtype,
+        ) == (ssm_plane.local_shape(num_shards), ssm_plane.dtype)
     finally:
         mgr_from_layout.shutdown()
         mgr_from_params.shutdown()
 
-    layout_without_geom = resolve_mamba_state_layout(
-        replace(spec, ssm_state_pool_geometry=None),
+    unencoded_spec = resolve_recurrent_state_spec(config, quant_config=quant_config)
+    layout_without_encoding = resolve_mamba_state_layout(
+        unencoded_spec,
         mapping,
         mamba_layer_mask=mamba_mask,
         full_attention_layer_mask=attn_mask,
         max_batch_size=2,
     )
-    with pytest.raises(ValueError, match="target-declared state-pool geometry"):
-        Qwen35HybridCacheManager(state_layout=layout_without_geom, **common_kwargs)
+    with pytest.raises(ValueError, match="target-declared state encoding"):
+        Qwen35HybridCacheManager(state_layout=layout_without_encoding, **common_kwargs)
 
     with pytest.raises(NotImplementedError, match="mamba_ssm_cache_dtype=int8"):
         Qwen35HybridCacheManager(state_layout=layout, is_disagg=True, **common_kwargs)
+
+
+def test_with_plane_storage_validation_and_unsharded_plane():
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole
+
+    unsharded = StatePlaneSpec(DataRole("CUSTOM_STATE"), (16, 8), torch.bfloat16)
+    axis1_plane = StatePlaneSpec(
+        DataRole("AXIS1_STATE"), (4, 8, 8), torch.bfloat16, PlaneShard(axis=1)
+    )
+    spec = RecurrentStateSpec(
+        layers=(
+            LayerStateSpec(LayerKind.RECURRENT, (_CONV_PLANE, _SSM_PLANE, unsharded, axis1_plane)),
+            LayerStateSpec(LayerKind.ATTENTION),
+        )
+    )
+
+    assert spec.layers[0].plane(MambaRole.SSM_STATE) == _SSM_PLANE
+    assert spec.layers[1].plane(MambaRole.SSM_STATE) is None
+    assert spec.planes_for_role(MambaRole.SSM_STATE) == (_SSM_PLANE,)
+
+    updated = spec.with_plane_storage(
+        DataRole("CUSTOM_STATE"),
+        per_shard_shape=(32, 8),
+        dtype=torch.int8,
+        encoding="custom_packed",
+    )
+    packed = updated.planes_for_role(DataRole("CUSTOM_STATE"))
+    assert len(packed) == 1
+    assert packed[0].shape == (32, 8)
+    assert packed[0].logical_shape == (16, 8)
+    assert packed[0].encoding == "custom_packed"
+
+    with pytest.raises(ValueError, match="No recurrent layer declares"):
+        spec.with_plane_storage(
+            DataRole("MISSING_ROLE"),
+            per_shard_shape=(8, 8),
+            dtype=torch.int8,
+            encoding="q8",
+        )
+    with pytest.raises(ValueError, match="sectioned plane"):
+        spec.with_plane_storage(
+            MambaRole.CONV_STATE,
+            per_shard_shape=(3,),
+            dtype=torch.int8,
+            encoding="q8",
+        )
+    with pytest.raises(ValueError, match="shard axis None or 0"):
+        spec.with_plane_storage(
+            DataRole("AXIS1_STATE"),
+            per_shard_shape=(8, 8),
+            dtype=torch.int8,
+            encoding="q8",
+        )
+
+
+def test_v2_estimation_reads_recurrent_state_spec_without_extract_mamba_params(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor import config_utils
+
+    def _forbid_extract(*args, **kwargs):
+        raise AssertionError(
+            "V2 estimation should not round-trip through extract_mamba_kv_cache_params"
+        )
+
+    monkeypatch.setattr(config_utils, "extract_mamba_kv_cache_params", _forbid_extract)
+
+    config = _text_config("qwen4")
+    model_config = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
+    mapping = Mapping()
+    kv_cfg = KvCacheConfig(max_tokens=1024, enable_block_reuse=False)
+
+    slope, intercept = Qwen4ExpHybridCacheManager.get_cache_size_per_token(
+        model_config,
+        mapping,
+        max_batch_size=2,
+        kv_cache_config=kv_cfg,
+        tokens_per_block=64,
+        max_seq_len=512,
+        spec_config=None,
+    )
+    assert slope > 0
+    assert intercept > 0
+
+    gdn_config = _text_config("gdn")
+    gdn_model_config = ModelConfig(
+        pretrained_config=gdn_config,
+        quant_config=QuantConfig(mamba_ssm_cache_dtype="int8"),
+        modeling_v2_target=_encoded_ssm_target(shape=(260, 128), encoding="q8_test"),
+    )
+    gdn_slope, gdn_intercept = Qwen35HybridCacheManager.get_cache_size_per_token(
+        gdn_model_config,
+        mapping,
+        max_batch_size=2,
+        kv_cache_config=kv_cfg,
+        tokens_per_block=64,
+        max_seq_len=512,
+        spec_config=None,
+    )
+    assert gdn_slope > 0
+    assert gdn_intercept > 0

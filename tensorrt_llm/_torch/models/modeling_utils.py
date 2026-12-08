@@ -7,7 +7,7 @@ import inspect
 import math
 import os
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from enum import Enum
 from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, Generic,
                     Iterator, List, Literal, Optional, Tuple, Type, TypeVar,
@@ -1429,21 +1429,56 @@ def resolve_recurrent_state_spec(
     return get_spec(pretrained_config, quant_config=quant_config)
 
 
+def _resolve_model_config_recurrent_state_spec(
+    pretrained_config: Any,
+    quant_config: Optional[QuantConfig],
+    target: Optional[type],
+) -> Optional['RecurrentStateSpec']:
+    """Resolve ``RecurrentStateSpec`` for a config, preferring a target's own declaration.
+
+    If ``target`` (e.g. ``model_config.modeling_v2_target``) declares a non-``None``
+    ``get_recurrent_state_spec``, that declaration wins; otherwise fall back to the
+    architecture class registered for ``pretrained_config``.
+    """
+    if isinstance(target, type):
+        target_get_spec = getattr(target, 'get_recurrent_state_spec', None)
+        if target_get_spec is not None:
+            spec = target_get_spec(pretrained_config, quant_config=quant_config)
+            if spec is not None:
+                from ..recurrent_state_spec import RecurrentStateSpec
+                if not isinstance(spec, RecurrentStateSpec):
+                    raise TypeError(
+                        "get_recurrent_state_spec must return RecurrentStateSpec or None"
+                    )
+                return spec
+    return resolve_recurrent_state_spec(pretrained_config,
+                                        quant_config=quant_config)
+
+
 def get_model_config_recurrent_state_spec(
-    model_config: Any, ) -> Optional['RecurrentStateSpec']:
+    model_config: Any,
+    *,
+    quant_config: Optional[QuantConfig] = None,
+) -> Optional['RecurrentStateSpec']:
     """Return the cached declaration from a ``ModelConfig``, or resolve from a stub."""
     if isinstance(model_config, ModelConfig):
-        return model_config.get_recurrent_state_spec()
+        if quant_config is None or quant_config is model_config.quant_config:
+            return model_config.get_recurrent_state_spec()
+        return _resolve_model_config_recurrent_state_spec(
+            model_config.pretrained_config,
+            quant_config,
+            getattr(model_config, 'modeling_v2_target', None),
+        )
     pretrained_config = getattr(model_config, 'pretrained_config', None)
     if pretrained_config is None:
         return None
-    quant_config = getattr(model_config, 'quant_config', None)
-    spec = resolve_recurrent_state_spec(pretrained_config,
-                                        quant_config=quant_config)
-    pool_geometry = getattr(model_config, 'ssm_state_pool_geometry', None)
-    if spec is not None and pool_geometry is not None:
-        spec = replace(spec, ssm_state_pool_geometry=pool_geometry)
-    return spec
+    resolved_quant = (quant_config if quant_config is not None else getattr(
+        model_config, 'quant_config', None))
+    return _resolve_model_config_recurrent_state_spec(
+        pretrained_config,
+        resolved_quant,
+        getattr(model_config, 'modeling_v2_target', None),
+    )
 
 
 def declares_recurrent_state(config: Any) -> bool:

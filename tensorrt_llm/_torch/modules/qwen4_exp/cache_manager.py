@@ -158,11 +158,24 @@ def _qwen4_exp_ple_state_bytes_per_rank(
     pretrained_config = getattr(model_config, "pretrained_config", None)
     if pretrained_config is None or not is_qwen4_exp(pretrained_config):
         return 0
-    ple_params = extract_qwen4_exp_ple_cache_params(pretrained_config)
-    mamba_layer_mask, full_attention_layer_mask = params.get_layer_masks(
-        is_draft=False,
-        use_separate_draft_kv_cache=use_separate_draft_kv_cache,
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
+        resolve_mamba_layer_masks,
     )
+    from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
+
+    ple_params = extract_qwen4_exp_ple_cache_params(pretrained_config)
+    if isinstance(params, RecurrentStateSpec):
+        mamba_layer_mask, full_attention_layer_mask = resolve_mamba_layer_masks(
+            params,
+            spec_config=spec_config,
+            is_draft=False,
+            use_separate_draft_kv_cache=use_separate_draft_kv_cache,
+        )
+    else:
+        mamba_layer_mask, full_attention_layer_mask = params.get_layer_masks(
+            is_draft=False,
+            use_separate_draft_kv_cache=use_separate_draft_kv_cache,
+        )
     combined_layer_mask = [
         is_mamba or is_attention
         for is_mamba, is_attention in zip(mamba_layer_mask, full_attention_layer_mask)

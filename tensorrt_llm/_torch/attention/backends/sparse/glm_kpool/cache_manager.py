@@ -756,6 +756,9 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
 
 def get_glm5_next_cache_params(config, *, spec_config=None, quant_config=None):
     """Resolve GLM KDA geometry and its required FP32 recurrent state."""
+    from dataclasses import is_dataclass, replace
+    from types import SimpleNamespace
+
     from tensorrt_llm._torch.pyexecutor.config_utils import (
         build_mamba_kv_cache_params,
         get_glm5_next_layer_masks,
@@ -763,7 +766,19 @@ def get_glm5_next_cache_params(config, *, spec_config=None, quant_config=None):
 
     linear = unwrap_glm5_next_text_config(config).linear_attn_config
     attention, recurrent = get_glm5_next_layer_masks(config)
-    params = build_mamba_kv_cache_params(
+    requested_dtype = (
+        getattr(quant_config, "mamba_ssm_cache_dtype", None) if quant_config is not None else None
+    )
+    if requested_dtype is not None and requested_dtype not in (torch.float32, "float32", "auto"):
+        logger.info_once(
+            f"glm5_next KDA: overriding mamba_ssm_cache_dtype {requested_dtype} -> torch.float32",
+            key=f"glm5_next_kda_ssm_cache_dtype_{requested_dtype}",
+        )
+        if is_dataclass(quant_config) and not isinstance(quant_config, type):
+            quant_config = replace(quant_config, mamba_ssm_cache_dtype=torch.float32)
+        else:
+            quant_config = SimpleNamespace(mamba_ssm_cache_dtype=torch.float32)
+    return build_mamba_kv_cache_params(
         config,
         state_size=linear["head_dim"],
         conv_kernel=linear["short_conv_kernel_size"],
@@ -775,11 +790,3 @@ def get_glm5_next_cache_params(config, *, spec_config=None, quant_config=None):
         spec_config=spec_config,
         quant_config=quant_config,
     )
-    if params.mamba_ssm_cache_dtype != torch.float32:
-        logger.info_once(
-            f"glm5_next KDA: overriding mamba_ssm_cache_dtype "
-            f"{params.mamba_ssm_cache_dtype} -> torch.float32",
-            key=f"glm5_next_kda_ssm_cache_dtype_{params.mamba_ssm_cache_dtype}",
-        )
-        params.mamba_ssm_cache_dtype = torch.float32
-    return params

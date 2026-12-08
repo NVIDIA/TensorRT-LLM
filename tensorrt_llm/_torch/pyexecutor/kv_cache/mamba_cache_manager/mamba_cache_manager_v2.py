@@ -19,6 +19,7 @@ import sys
 from dataclasses import replace
 from typing import (
     TYPE_CHECKING,
+    Any,
     Dict,
     Iterable,
     List,
@@ -26,7 +27,6 @@ from typing import (
     Optional,
     Sequence,
     Tuple,
-    Union,
     cast,
 )
 
@@ -94,6 +94,7 @@ from .common import (
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+    from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
     from tensorrt_llm.sampling_params import SamplingParams
@@ -210,24 +211,24 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     def __init__(
         self,
         *,
-        mamba_params: Optional[MambaKVCacheParams] = None,
-        state_layout: Optional[MambaStateLayout] = None,
+        mamba_params: MambaKVCacheParams | None = None,
+        state_layout: MambaStateLayout | None = None,
         kv_cache_config: KvCacheConfig,
         kv_cache_type: CacheTypeCpp,
-        num_kv_heads: Union[int, List[Optional[int]]],
-        head_dim: Union[int, List[int]],
+        num_kv_heads: int | list[int | None],
+        head_dim: int | list[int],
         tokens_per_block: int,
         max_seq_len: int,
         max_batch_size: int,
         mapping: Mapping,
         dtype: DataType = DataType.HALF,
-        spec_config: Optional["DecodingBaseConfig"] = None,
-        mamba_layer_mask: Optional[List[bool]] = None,
-        layer_mask: Optional[List[bool]] = None,
+        spec_config: DecodingBaseConfig | None = None,
+        mamba_layer_mask: list[bool] | None = None,
+        layer_mask: list[bool] | None = None,
         is_estimating_kv_cache: bool = False,
         is_draft: bool = False,
-        conv_state_layout: Optional[Literal["x_b_c", "q_k_v"]] = None,
-        **kwargs,
+        conv_state_layout: Literal["x_b_c", "q_k_v"] | None = None,
+        **kwargs: Any,
     ) -> None:
         """See the class docstring."""
         if (state_layout is None) == (mamba_params is None):
@@ -345,6 +346,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         self.local_num_mamba_layers = len(self.mamba_pp_layers)
         self._bind_appended_layers()
 
+        if self.local_num_mamba_layers == 0:
+            logger.info("No local mamba layers for this rank, skipping mamba state views")
         if state_layout is not None:
             if tuple(self.mamba_pp_layers) != state_layout.mamba_pp_layers:
                 raise ValueError(
@@ -357,6 +360,14 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                         "state_layout must carry conv_state_shape and ssm_state_shape when "
                         "this rank holds recurrent layers"
                     )
+                if kwargs.get("is_disagg", False) and (
+                    not state_layout.conv_section_dims
+                    or sum(state_layout.conv_section_dims) != state_layout.conv_state_shape[0]
+                ):
+                    raise ValueError(
+                        "Disaggregated Mamba transfer requires each convolution "
+                        "state section to be divisible by tp_size"
+                    )
                 if len(state_layout.conv_section_dims) == 3:
                     expected_equal = (
                         state_layout.conv_section_dims[1] == state_layout.conv_section_dims[2]
@@ -368,8 +379,6 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                             f"state_layout.conv_section_dims {state_layout.conv_section_dims} "
                             f"does not match conv_state_layout={resolved_conv_layout!r}"
                         )
-            else:
-                logger.info("No local mamba layers for this rank, skipping mamba state views")
             if (
                 state_layout.conv_state_layout is not None
                 and state_layout.conv_state_layout != resolved_conv_layout
@@ -392,8 +401,6 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             from tensorrt_llm._torch.recurrent_state_spec import _mamba_base_planes
 
             conv_plane, ssm_plane = _mamba_base_planes(mamba_params, resolved_conv_layout)
-            if self.local_num_mamba_layers == 0:
-                logger.info("No local mamba layers for this rank, skipping mamba state views")
             self._state_layout = _resolve_layout_from_base_planes(
                 conv_plane,
                 ssm_plane,
@@ -405,20 +412,16 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 num_reserved_index_slots=num_reserved_index_slots,
                 conv_state_layout=resolved_conv_layout,
                 is_disagg=kwargs.get("is_disagg", False),
-                ssm_state_pool_geometry=mamba_params.ssm_state_pool_geometry,
+                pp_layers=self.pp_layers,
+                mamba_pp_layers=self.mamba_pp_layers,
             )
 
         self.conv_state_dtype = self._state_layout.conv_state_dtype
         self.ssm_state_dtype = self._state_layout.ssm_state_dtype
-        self.ssm_state_pool_geometry = self._state_layout.ssm_state_pool_geometry
+        self.ssm_state_encoding = self._state_layout.ssm_state_encoding
         if self.local_num_mamba_layers > 0:
-            if (
-                self.ssm_state_pool_geometry is not None
-                and self.ssm_state_pool_geometry.dtype != self.ssm_state_dtype
-            ):
-                raise ValueError("SSM state geometry dtype differs from the cache dtype")
-            if self.ssm_state_dtype == torch.int8 and self.ssm_state_pool_geometry is None:
-                raise ValueError("An int8 SSM pool requires target-declared state-pool geometry")
+            if self.ssm_state_dtype == torch.int8 and self.ssm_state_encoding is None:
+                raise ValueError("An int8 SSM pool requires a target-declared state encoding")
             if self.ssm_state_dtype == torch.int8 and (
                 spec_config is not None
                 or kwargs.get("is_disagg", False)
@@ -460,7 +463,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             if block_reuse_policy == BlockReusePolicy.ALL_REUSABLE:
                 # SSM reuse is valid only at explicit snapshot boundaries.
                 kv_cache_config.block_reuse_config = block_reuse_config.model_copy(
-                    update={"policy": BlockReusePolicy.PER_REQUEST.value}
+                    update={"policy": str(BlockReusePolicy.PER_REQUEST)}
                 )
         self._attention_cache_layout_policy = None
         kv_cache_config = self._configure_attention_cache_layout(
@@ -581,17 +584,17 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     @override
     def get_cache_size_per_token(
         cls,
-        model_config,
+        model_config: ModelConfig,
         mapping: Mapping,
         *,
         max_batch_size: int,
         kv_cache_config: KvCacheConfig,
-        num_layers: Optional[int] = None,
+        num_layers: int | None = None,
         tokens_per_block: int = 32,
-        max_seq_len: Optional[int] = None,
+        max_seq_len: int | None = None,
         draft_scratch_tokens: int = 0,
-        **kwargs,
-    ):
+        **kwargs: Any,
+    ) -> tuple[int, int]:
         """Return the (bytes per token, fixed bytes) estimate of a manager not yet built.
 
         ``draft_scratch_tokens`` is the capacity each request holds beyond its
@@ -627,7 +630,6 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             attention_slope_override=attention_slope_override,
             attention_page_bytes_override=attention_page_bytes_override,
             draft_scratch_tokens=draft_scratch_tokens,
-            use_spec_geometry=True,
             **kwargs,
         )
         fixed_region_bytes = cls._estimate_fixed_region_bytes(

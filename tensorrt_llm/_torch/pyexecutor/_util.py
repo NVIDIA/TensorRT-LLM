@@ -5117,6 +5117,9 @@ def _create_kv_cache_manager(
                     is_draft=is_draft,
                     use_separate_draft_kv_cache=use_separate_draft_kv_cache,
                 ))
+            num_appended_attention_layers = (
+                len(layer_specs) if layer_specs
+                and kv_cache_manager_cls.accepts_appended_draft_layers() else 0)
             state_layout = resolve_mamba_state_layout(
                 recurrent_state_spec,
                 mapping,
@@ -5127,6 +5130,7 @@ def _create_kv_cache_manager(
                 num_reserved_index_slots=manager_extra_kwargs.get(
                     "num_reserved_index_slots", 0),
                 is_disagg=is_disagg,
+                num_appended_attention_layers=num_appended_attention_layers,
             )
             kv_cache_manager = construct_manager(
                 state_layout=state_layout,
@@ -5153,15 +5157,12 @@ def _create_kv_cache_manager(
             )
         else:
             mamba_params = (extract_mamba_kv_cache_params(
-                _model_config, spec_config=spec_config) if isinstance(
-                    _model_config,
-                    ModelConfig) else extract_mamba_kv_cache_params(
-                        config,
-                        spec_config=spec_config,
-                        quant_config=quant_config,
-                        ssm_state_pool_geometry=getattr(
-                            _model_config, "ssm_state_pool_geometry", None),
-                    ))
+                _model_config, spec_config=spec_config) if _model_config
+                            is not None else extract_mamba_kv_cache_params(
+                                config,
+                                spec_config=spec_config,
+                                quant_config=quant_config,
+                            ))
             mamba_layer_mask, full_attention_layer_mask = (
                 _get_mamba_cache_layer_masks(
                     mamba_params,

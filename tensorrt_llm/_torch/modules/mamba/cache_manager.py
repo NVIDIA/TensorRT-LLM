@@ -10,7 +10,7 @@ import os
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 
@@ -25,11 +25,9 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     MambaStateLayout,
     _get_local_mamba_cache_layout,
     _is_disagg_context_server,
-    _mamba_effective_tp_size,
     _promote_intermediate_states,
-    _resolve_base_geometry_from_params,
+    _resolve_base_geometry_from_source,
     _stack_state_views,
-    resolve_mamba_base_geometry,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2 import (
     MambaHybridCacheManagerV2,
@@ -824,12 +822,14 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
         )
 
     @classmethod
-    def _estimate_replay_bytes_per_slot(cls, model_config, mapping: Mapping, **kwargs) -> int:
+    def _estimate_replay_bytes_per_slot(
+        cls, model_config: ModelConfig, mapping: Mapping, **kwargs: Any
+    ) -> int:
         """Bytes of one replay slot across the local Mamba2 layers; 0 without replay."""
         spec_config = kwargs.get("spec_config")
         if spec_config is None:
             return 0
-        params, local_layers, _ = _get_local_mamba_cache_layout(
+        source, local_layers, _ = _get_local_mamba_cache_layout(
             model_config,
             mapping,
             spec_config=spec_config,
@@ -838,34 +838,10 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
         )
         if not local_layers:
             return 0
-        from tensorrt_llm._torch.models.modeling_utils import get_model_config_recurrent_state_spec
-        from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
-
-        geometry = None
-        if isinstance(params, MambaKVCacheParams):
-            spec = get_model_config_recurrent_state_spec(model_config)
-            geometry = (
-                resolve_mamba_base_geometry(spec, mapping)
-                if spec is not None
-                else _resolve_base_geometry_from_params(params, mapping, conv_state_layout="x_b_c")
-            )
-        if geometry is not None:
-            ssm_cache_dtype = geometry.ssm_state_dtype
-            conv_state_dtype = geometry.conv_state_dtype
-            conv_state_shape = geometry.conv_state_shape
-            ssm_state_shape = geometry.ssm_state_shape
-            conv_section_dims = geometry.conv_section_dims
-            n_groups_per_rank = geometry.n_groups_per_rank
-            global_n_groups = geometry.global_n_groups
-        else:
-            tp_size = _mamba_effective_tp_size(mapping)
-            ssm_cache_dtype = params.mamba_ssm_cache_dtype or params.dtype
-            conv_state_dtype = params.dtype
-            conv_state_shape = ()
-            ssm_state_shape = (params.num_heads // tp_size, params.head_dim, params.state_size)
-            conv_section_dims = ()
-            n_groups_per_rank = params.n_groups // tp_size
-            global_n_groups = params.n_groups
+        geometry = _resolve_base_geometry_from_source(source, mapping, conv_state_layout="x_b_c")
+        if geometry.ssm_state_encoding is not None:
+            return 0
+        ssm_cache_dtype = geometry.ssm_state_dtype
         quant_config = getattr(model_config, "quant_config", None)
         stochastic_rounding = kwargs.get(
             "mamba_ssm_stochastic_rounding",
@@ -875,28 +851,16 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
         use_replay, _ = _mamba2_replay_gate(spec_config, ssm_cache_dtype, stochastic_rounding)
         if not use_replay:
             return 0
-        layer_ids = list(range(local_layers))
-        context = MambaStateLayout(
-            layer_mask=(True,) * local_layers,
-            pp_layers=tuple(layer_ids),
-            mamba_pp_layers=tuple(layer_ids),
-            mapping=mapping,
-            conv_state_shape=conv_state_shape,
-            ssm_state_shape=ssm_state_shape,
-            conv_state_dtype=conv_state_dtype,
-            ssm_state_dtype=ssm_cache_dtype,
-            n_groups_per_rank=n_groups_per_rank,
-            max_batch_size=0,
-            state_index_capacity=0,
-            slot_capacity=None,
+        context = geometry.to_estimation_layout(
+            local_layers,
+            mapping,
             spec_config=spec_config,
-            conv_section_dims=conv_section_dims,
-            global_n_groups=global_n_groups,
+            conv_state_layout="x_b_c",
         )
         state = ReplayHistory(spec_config.tokens_per_gen_step)
         return sum(
             dtype.itemsize * math.prod(shape)
-            for layer_id in layer_ids
+            for layer_id in context.mamba_pp_layers
             for dtype, shape in state.replay_layout(context, layer_id).values()
         )
 

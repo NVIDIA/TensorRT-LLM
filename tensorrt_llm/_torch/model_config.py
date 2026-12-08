@@ -21,7 +21,7 @@ import json
 import os
 import struct
 import tempfile
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import (TYPE_CHECKING, Any, Callable, Dict, Generic, Iterator, List,
                     Optional, Sequence, Set, Tuple, TypeVar, get_args)
@@ -33,8 +33,7 @@ from transformers.utils import HF_MODULES_CACHE
 
 from tensorrt_llm._errors import ModelLoadError
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
-from tensorrt_llm._torch.pyexecutor.config_utils import (SSMStatePoolGeometry,
-                                                         is_nemotron_hybrid,
+from tensorrt_llm._torch.pyexecutor.config_utils import (is_nemotron_hybrid,
                                                          load_pretrained_config)
 from tensorrt_llm._utils import (get_sm_version, is_sm_100f, is_sm_120f,
                                  torch_dtype_to_binding)
@@ -567,7 +566,6 @@ class ModelConfig(Generic[TConfig]):
     # The modeling_v2 target class to build, or None for the built-in
     # implementation. Set by the model loader, read by `_resolve_class`.
     modeling_v2_target: Optional[type] = None
-    ssm_state_pool_geometry: Optional[SSMStatePoolGeometry] = None
 
     def get_encoder_attention_backend(self, encoder: str, default: str) -> str:
         """Return the attention backend selected for a logical encoder.
@@ -639,8 +637,6 @@ class ModelConfig(Generic[TConfig]):
         and 'pretrained_config' attributes for mutimodal models.
         'quant_config' is allowed to be modified to set different quantization for VLM.
         '_kv_cache_layer_specs' is set by models that publish per-layer KV geometry.
-        'ssm_state_pool_geometry' is set with the recurrent-state cache dtype, which
-        is resolved against the selected target after the config is built.
         '_preserve_kv_cache_quant_algo' scopes an explicit draft KV precision override.
         All the other attributes are frozen.
         This can be bypassed by manually setting '_frozen' to False. The design is
@@ -650,7 +646,6 @@ class ModelConfig(Generic[TConfig]):
             if key not in ('_frozen', 'extra_attrs', 'pretrained_config',
                            'quant_config', '_kv_cache_layer_specs',
                            '_mm_encoder_parallel_layout',
-                           'ssm_state_pool_geometry',
                            '_preserve_kv_cache_quant_algo'):
                 raise AttributeError(
                     f"Cannot modify ModelConfig.'{key}' - instance is frozen")
@@ -686,6 +681,7 @@ class ModelConfig(Generic[TConfig]):
                 f"or neither (got {sorted(changes)})")
         config = copy.copy(self)
         config._mm_encoder_parallel_layout = None
+        object.__setattr__(config, "_recurrent_state_spec_cache", None)
         for name, value in changes.items():
             if not hasattr(self, name):
                 raise AttributeError(f"ModelConfig has no attribute {name!r}")
@@ -2732,26 +2728,25 @@ class ModelConfig(Generic[TConfig]):
     def get_recurrent_state_spec(self) -> Optional["RecurrentStateSpec"]:
         """Return the cached recurrent-state declaration for this config.
 
-        Resolved lazily with ``self.quant_config`` and ``self.ssm_state_pool_geometry``
+        Resolved lazily with ``self.quant_config`` and ``self.modeling_v2_target``,
         and invalidated whenever ``pretrained_config``, ``quant_config``, or
-        ``ssm_state_pool_geometry`` changes or mutates in place on declaration-relevant
+        ``modeling_v2_target`` changes or mutates in place on declaration-relevant
         fields.
         """
         pretrained = self.pretrained_config
         quant = self.quant_config
-        pool_geometry = getattr(self, "ssm_state_pool_geometry", None)
+        target = getattr(self, "modeling_v2_target", None)
         fingerprint = _recurrent_spec_cache_fingerprint(pretrained, quant,
-                                                        pool_geometry)
+                                                        target)
         cached = getattr(self, "_recurrent_state_spec_cache", None)
         if (cached is not None and cached[0] is pretrained
                 and cached[1] is quant and cached[2] == fingerprint):
             return cached[3]
         # Imported lazily: the model registry imports this module.
         from tensorrt_llm._torch.models.modeling_utils import \
-            resolve_recurrent_state_spec
-        spec = resolve_recurrent_state_spec(pretrained, quant_config=quant)
-        if spec is not None and pool_geometry is not None:
-            spec = replace(spec, ssm_state_pool_geometry=pool_geometry)
+            _resolve_model_config_recurrent_state_spec
+        spec = _resolve_model_config_recurrent_state_spec(
+            pretrained, quant, target)
         object.__setattr__(self, "_recurrent_state_spec_cache",
                            (pretrained, quant, fingerprint, spec))
         return spec
@@ -2765,34 +2760,49 @@ class ModelConfig(Generic[TConfig]):
         return self.get_recurrent_state_spec()
 
 
+def _freeze_fingerprint_value(value: Any) -> Any:
+    """Convert mutable containers into hashable tuples for cache fingerprints."""
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_fingerprint_value(item) for item in value)
+    if isinstance(value, dict):
+        return tuple(
+            sorted((k, _freeze_fingerprint_value(v)) for k, v in value.items()))
+    return value
+
+
 def _recurrent_spec_cache_fingerprint(
     pretrained_config: Any,
     quant_config: Optional[QuantConfig],
-    ssm_state_pool_geometry: Optional[SSMStatePoolGeometry] = None,
+    modeling_v2_target: Optional[type] = None,
 ) -> tuple:
     """Value fingerprint for in-place mutations on the same config objects."""
     if pretrained_config is None:
-        return (None, None, None, None, None, None, None,
-                ssm_state_pool_geometry)
+        return (None, None, None, modeling_v2_target)
     text_cfg = getattr(pretrained_config, "text_config", None)
     llm_cfg = getattr(pretrained_config, "llm_config", None)
     inner = text_cfg if text_cfg is not None else llm_cfg
 
-    def _arch_tuple(cfg: Any) -> Optional[tuple]:
-        archs = getattr(cfg, "architectures", None) if cfg is not None else None
-        return tuple(archs) if isinstance(archs, (list, tuple)) else archs
+    def _config_fields(cfg: Any) -> Optional[tuple]:
+        if cfg is None:
+            return None
+        return (
+            _freeze_fingerprint_value(getattr(cfg, "architectures", None)),
+            getattr(cfg, "torch_dtype", None),
+            getattr(cfg, "dtype", None),
+            getattr(cfg, "mamba_ssm_cache_dtype", None),
+            getattr(cfg, "num_hidden_layers", None),
+            _freeze_fingerprint_value(
+                getattr(cfg, "hybrid_override_pattern", None)),
+            _freeze_fingerprint_value(getattr(cfg, "layer_types", None)),
+            _freeze_fingerprint_value(getattr(cfg, "linear_attn_config", None)),
+        )
 
     return (
         getattr(quant_config, "mamba_ssm_cache_dtype", None)
         if quant_config is not None else None,
-        _arch_tuple(pretrained_config),
-        _arch_tuple(inner),
-        getattr(pretrained_config, "torch_dtype", None),
-        getattr(inner, "torch_dtype", None) if inner is not None else None,
-        getattr(pretrained_config, "num_hidden_layers", None),
-        getattr(inner, "num_hidden_layers", None)
-        if inner is not None else None,
-        ssm_state_pool_geometry,
+        _config_fields(pretrained_config),
+        _config_fields(inner),
+        modeling_v2_target,
     )
 
 

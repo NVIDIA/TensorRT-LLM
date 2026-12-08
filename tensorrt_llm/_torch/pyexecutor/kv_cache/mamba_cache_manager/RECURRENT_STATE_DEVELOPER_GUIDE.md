@@ -40,7 +40,7 @@ it for these questions:
 
 | Question | Reader |
 |---|---|
-| Cached declaration on a `ModelConfig` | `ModelConfig.get_recurrent_state_spec` / `get_model_config_recurrent_state_spec` (`models/modeling_utils.py`); carries `ssm_state_pool_geometry` when declared by a target, and invalidates automatically when `pretrained_config`, `quant_config`, `mamba_ssm_cache_dtype`, `ssm_state_pool_geometry`, `architectures`, `torch_dtype`, or `num_hidden_layers` changes |
+| Cached declaration on a `ModelConfig` | `ModelConfig.get_recurrent_state_spec` / `get_model_config_recurrent_state_spec` (`models/modeling_utils.py`); prefers `modeling_v2_target.get_recurrent_state_spec` when it returns a declaration, otherwise falls back to the architecture class registered for `pretrained_config`, and invalidates automatically when `pretrained_config`, `quant_config`, `mamba_ssm_cache_dtype`, `modeling_v2_target`, `architectures`, `torch_dtype`, or `num_hidden_layers` changes |
 | Single-rank V2 base geometry and pre-allocation layout | `resolve_mamba_base_geometry`, `resolve_mamba_layer_masks`, and `resolve_mamba_state_layout` (`mamba_cache_manager/common.py`) |
 | Legacy cache parameters (V1 managers, replay estimation, compatibility) | `extract_mamba_kv_cache_params` (`pyexecutor/config_utils.py`), which reuses `ModelConfig.get_recurrent_state_spec()` when given a `ModelConfig`; see "Single-rank geometry and cache parameters of a declaration" below |
 | Number of attention layers and of recurrent layers | `ModelConfig.get_num_attention_layers` and `ModelConfig.get_num_mamba_layers` |
@@ -66,10 +66,10 @@ decision that depends on a built cache or on the loaded model is asked of that o
 
 | Type | Meaning |
 |---|---|
-| `RecurrentStateSpec` | One `LayerStateSpec` per target-model layer (the position is the layer index), plus optional target-declared `ssm_state_pool_geometry` |
-| `LayerStateSpec` | The layer's `LayerKind` and, for a recurrent layer, its planes |
+| `RecurrentStateSpec` | One `LayerStateSpec` per target-model layer (the position is the layer index); `planes_for_role(role)` collects matching recurrent planes in layer order, and `with_plane_storage(role, *, per_shard_shape, dtype, encoding)` returns a copy with packed physical storage on matching recurrent planes |
+| `LayerStateSpec` | The layer's `LayerKind`, its planes (for a recurrent layer), and `plane(role)` lookup |
 | `LayerKind` | `ATTENTION` keeps a KV cache, `RECURRENT` carries state planes, `NONE` keeps neither (an MLP or MoE layer of Nemotron-H) |
-| `StatePlaneSpec` | One plane: buffer role, shape of one slot before any split across ranks, dtype, `PlaneShard` |
+| `StatePlaneSpec` | One plane: buffer role, physical storage `shape` of one slot before any split across ranks, `dtype`, `PlaneShard`, and optional `encoding` and `logical_shape` (`effective_logical_shape` falls back to `shape` when unpacked) |
 | `PlaneShard` | The axis that the ranks sharing a request split evenly, and the sections along it that are each split on their own; no axis when every rank holds the plane whole |
 
 The declared planes, with `inner = head_dim * num_heads` and `grouped = n_groups * state_size`:
@@ -93,9 +93,15 @@ Rules:
 - **Target-model layers only.** Shared code appends the draft layers of one-model speculative
   decoding, which are attention layers.
 - **A model, not a rank.** Shapes are whole. `StatePlaneSpec.local_shape(num_shards)` and
-  `local_sections(num_shards)` give one rank's part, where `num_shards` is
+  `local_sections(num_shards)` give one rank's physical storage part, where `num_shards` is
   `mamba_effective_tp_size(mapping)`. A sharded axis that the ranks cannot split evenly is an
   error.
+- **Packed target storage.** A model class (including a `modeling_v2` target) whose kernels pack a
+  plane into a different physical shape (for example quantized int16 codes with inline fp32 row
+  scales in an `int8` buffer) implements `get_recurrent_state_spec(pretrained_config, *,
+  quant_config=None)` and transforms the base declaration with `spec.with_plane_storage(...)`.
+  `StatePlaneSpec.shape` and `local_shape` stay the real buffer geometry while
+  `effective_logical_shape` retains the unpacked dimensions for group/section checks.
 - **Dtypes follow the quantization config.** The SSM dtype comes from
   `quant_config.mamba_ssm_cache_dtype`, which `validate_and_set_mamba_ssm_cache_dtype` sets from
   the KV cache configuration while the model config is loaded. A reader that runs before that
@@ -126,13 +132,13 @@ well.
 
 `resolve_model_class(pretrained_config)` returns the class registered for
 `pretrained_config.architectures[0]`, or `None`. `resolve_recurrent_state_spec(pretrained_config,
-...)` asks that class for its declaration. A reader asks through this entry (or through
-`ModelConfig.get_recurrent_state_spec()` when it holds a `ModelConfig`, which caches the result on
-the config and invalidates it on config or `mamba_ssm_cache_dtype` changes), before and after the
-model is built. It does not ask the class of the built model: a `modeling_v2` target can be a
-class of its own without the hook, which then inherits the `None` of `DecoderModelForCausalLM`,
-while the architecture name still leads to the class that declares. An architecture that exists
-only as a `modeling_v2` target with no registered class in `MODEL_CLASS_MAPPING` stays outside
+...)` asks that class for its declaration. When a reader holds a `ModelConfig` (or config stub)
+and asks through `ModelConfig.get_recurrent_state_spec()` /
+`get_model_config_recurrent_state_spec()`, a `modeling_v2_target` that overrides
+`get_recurrent_state_spec` to return a non-`None` declaration wins; if the target leaves the hook
+unimplemented (inheriting `DecoderModelForCausalLM`'s `None`), resolution falls back to the
+registered architecture class. An architecture that exists only as a `modeling_v2` target with no
+registered class in `MODEL_CLASS_MAPPING` and no `get_recurrent_state_spec` override stays outside
 `RecurrentStateSpec`: its pre-construction readers see `None` / `False`, and the target provides
 its cache manager class through `RuntimeHooks.kv_cache_manager_cls`.
 
@@ -162,12 +168,15 @@ What a reader does then:
 `common.py` resolves single-rank base geometry from the declared `MambaRole.CONV_STATE` and
 `MambaRole.SSM_STATE` planes once via `StatePlaneSpec.local_shape` and `local_sections`:
 
-- `resolve_mamba_base_geometry(spec, mapping, is_disagg=...)` returns `MambaBaseGeometry` (local
-  conv/SSM shapes, conv section dims, dtypes, `global_n_groups`, `n_groups_per_rank`, and
-  `conv_bytes` / `ssm_bytes` / `base_state_bytes_per_layer`). V2 cost estimation and family replay
-  estimators read base geometry through this path.
+- `resolve_mamba_base_geometry(spec, mapping, conv_state_layout=..., is_disagg=...)` returns
+  `MambaBaseGeometry` (local conv/SSM shapes, conv section dims, dtypes, `global_n_groups`,
+  `n_groups_per_rank`, `conv_state_layout`, `ssm_state_encoding`, and `conv_bytes` / `ssm_bytes` /
+  `base_state_bytes_per_layer`). V2 cost estimation and family replay estimators read base geometry
+  directly from `RecurrentStateSpec` through this path without converting through
+  `MambaKVCacheParams`.
 - `resolve_mamba_layer_masks(spec, spec_config=..., ...)` builds the `(mamba_layer_mask,
-  full_attention_layer_mask)` pair for one manager directly from `spec`.
+  full_attention_layer_mask)` pair for one manager directly from `spec` (sharing
+  `build_mamba_layer_masks` with `MambaKVCacheParams.get_layer_masks`).
 - `resolve_mamba_state_layout(spec, mapping, ...)` builds the pre-allocation `MambaStateLayout`
   for `MambaHybridCacheManagerV2`.
 - Additional model-specific base planes (such as Qwen4Exp's `PLE_CONV_STATE` and

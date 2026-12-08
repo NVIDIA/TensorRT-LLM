@@ -3,7 +3,7 @@
 
 import dataclasses
 from collections.abc import Mapping as AbcMapping
-from typing import TYPE_CHECKING, List, Optional, Protocol, Sequence, Union
+from typing import TYPE_CHECKING, Any, List, Optional, Protocol, Sequence, Union
 
 import torch
 import transformers
@@ -18,6 +18,8 @@ from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
+    from tensorrt_llm.models.modeling_utils import QuantConfig
 
 
 class _NamedLayerType(Protocol):
@@ -327,26 +329,6 @@ def resolve_hf_torch_dtype(config):
     return None
 
 
-@dataclasses.dataclass(frozen=True)
-class SSMStatePoolGeometry:
-    """Target-declared storage for one recurrent-state head, before TP sharding.
-
-    ``shape`` excludes the slot, layer, and head axes. ``dtype`` describes the
-    backing tensor; ``layout`` identifies the encoding consumed by the target.
-    """
-
-    layout: str
-    dtype: torch.dtype
-    shape: tuple[int, int]
-
-    def __post_init__(self) -> None:
-        if not self.layout or len(self.shape) != 2 or any(d <= 0
-                                                          for d in self.shape):
-            raise ValueError(
-                "SSM state geometry requires a layout and two positive dimensions"
-            )
-
-
 def resolve_ssm_cache_dtype(config):
     """Return the dtype to use for hybrid SSM-style state cache allocations.
 
@@ -382,6 +364,8 @@ def resolve_auto_ssm_cache_dtype(config, fallback):
         from ..modules.kimi_kda.cache_manager import \
             resolve_kimi_ssm_cache_dtype
         return resolve_kimi_ssm_cache_dtype(config)
+    if is_glm5_next(config):
+        return torch.float32
     return (resolve_ssm_cache_dtype(config) or resolve_hf_torch_dtype(config)
             or fallback)
 
@@ -395,6 +379,10 @@ def validate_kimi_kda_state_dtype(config,
             validate_kimi_state_cache_dtype
         validate_kimi_state_cache_dtype(mamba_ssm_cache_dtype,
                                         mamba_ssm_stochastic_rounding)
+    elif is_glm5_next(config) and mamba_ssm_cache_dtype != torch.float32:
+        raise ValueError(
+            "GLM5-next KDA recurrent-state cache supports float32 only; "
+            f"got mamba_ssm_cache_dtype={mamba_ssm_cache_dtype}.")
 
 
 def resolve_vocab_size(config) -> Optional[int]:
@@ -612,7 +600,21 @@ class MambaKVCacheParams:
     dtype: torch.dtype  # config.torch_dtype
     mamba_ssm_cache_dtype: Optional[
         torch.dtype]  # quant_config.mamba_ssm_cache_dtype
-    ssm_state_pool_geometry: Optional[SSMStatePoolGeometry] = None
+    ssm_state_encoding: Optional[str] = None
+    ssm_state_storage_shape: Optional[tuple[int, int]] = None
+
+    def __post_init__(self) -> None:
+        if self.ssm_state_encoding is not None and not self.ssm_state_encoding:
+            raise ValueError(
+                "ssm_state_encoding must be a non-empty string or None")
+        if self.ssm_state_storage_shape is not None:
+            if (len(self.ssm_state_storage_shape) != 2
+                    or any(d <= 0 for d in self.ssm_state_storage_shape)):
+                raise ValueError(
+                    "ssm_state_storage_shape must be two positive dimensions")
+            if self.ssm_state_encoding is None:
+                raise ValueError(
+                    "ssm_state_storage_shape requires ssm_state_encoding")
 
     def get_layer_masks(
         self,
@@ -627,25 +629,18 @@ class MambaKVCacheParams:
         draft-only manager receives target-sized false prefixes. A combined
         manager receives the concatenated target and draft layouts.
         """
-        target_mamba_mask = list(self.mamba_layer_mask)
-        target_attention_mask = list(self.target_full_attention_layer_mask)
-        num_target_layers = len(target_mamba_mask)
-        num_draft_layers = self.num_draft_layers
-        draft_attention_mask = [True] * num_draft_layers
+        from tensorrt_llm._torch.recurrent_state_spec import \
+            build_mamba_layer_masks
 
-        if is_draft and num_draft_layers > 0:
-            return (
-                [False] * (num_target_layers + num_draft_layers),
-                [False] * num_target_layers + draft_attention_mask,
-            )
-        if use_separate_draft_kv_cache:
-            return target_mamba_mask, target_attention_mask
-        return (
-            target_mamba_mask + [False] * num_draft_layers,
-            target_attention_mask + draft_attention_mask,
+        return build_mamba_layer_masks(
+            self.mamba_layer_mask,
+            self.target_full_attention_layer_mask,
+            self.num_draft_layers,
+            is_draft=is_draft,
+            use_separate_draft_kv_cache=use_separate_draft_kv_cache,
         )
 
-    def get_states_bytes_per_layer(self, mapping) -> int:
+    def get_states_bytes_per_layer(self, mapping: Any) -> int:
         """Return the total bytes of Mamba state per layer, used for budgeting."""
         tp_size = mamba_effective_tp_size(mapping)
         d_inner = self.head_dim * self.num_heads
@@ -656,44 +651,29 @@ class MambaKVCacheParams:
         ssm_dtype = (self.mamba_ssm_cache_dtype
                      if self.mamba_ssm_cache_dtype is not None else self.dtype)
         conv_bytes = conv_dim * (self.conv_kernel - 1) * conv_dtype.itemsize
-        geometry = self.ssm_state_pool_geometry
-        rows, columns = (geometry.shape if geometry is not None else
+        rows, columns = (self.ssm_state_storage_shape
+                         if self.ssm_state_storage_shape is not None else
                          (self.head_dim, self.state_size))
-        if geometry is not None and geometry.dtype != ssm_dtype:
-            raise ValueError(
-                "SSM state geometry dtype differs from the cache dtype")
         ssm_bytes = nheads * rows * columns * ssm_dtype.itemsize
         state_bytes_per_layer = conv_bytes + ssm_bytes
         return state_bytes_per_layer
 
 
 def extract_mamba_kv_cache_params(
-        config,
-        spec_config=None,
-        quant_config=None,
-        ssm_state_pool_geometry=None) -> MambaKVCacheParams:
-    """Return the cache geometry that the model class of ``config`` declares.
-
-    ``ssm_state_pool_geometry`` is the storage a modeling_v2 target declares
-    for the SSM plane (see ``SSMStatePoolGeometry``); ``None`` keeps the
-    declared plane shape.
-    """
+        config: Any,
+        spec_config: Optional["DecodingBaseConfig"] = None,
+        quant_config: Optional["QuantConfig"] = None) -> MambaKVCacheParams:
+    """Return the cache geometry that the model class declares."""
     # Imported lazily: both modules import this one.
-    from ..model_config import ModelConfig
-    from ..models.modeling_utils import (resolve_model_class,
+    from ..models.modeling_utils import (get_model_config_recurrent_state_spec,
+                                         resolve_model_class,
                                          resolve_recurrent_state_spec)
     from ..recurrent_state_spec import mamba_params_from_recurrent_state_spec
 
-    if isinstance(config, ModelConfig):
+    if hasattr(config, "pretrained_config"):
         pretrained_config = config.pretrained_config
-        spec = (config.get_recurrent_state_spec()
-                if quant_config is None or quant_config is config.quant_config
-                else resolve_recurrent_state_spec(pretrained_config,
-                                                  quant_config=quant_config))
-        if ssm_state_pool_geometry is None and spec is not None:
-            ssm_state_pool_geometry = (spec.ssm_state_pool_geometry if
-                                       spec.ssm_state_pool_geometry is not None
-                                       else config.ssm_state_pool_geometry)
+        spec = get_model_config_recurrent_state_spec(config,
+                                                     quant_config=quant_config)
     else:
         pretrained_config = config
         spec = resolve_recurrent_state_spec(pretrained_config,
@@ -711,11 +691,8 @@ def extract_mamba_kv_cache_params(
     if spec_config is not None:
         from ..speculative.utils import get_num_spec_layers
         num_draft_layers = get_num_spec_layers(spec_config) or 0
-    params = mamba_params_from_recurrent_state_spec(
+    return mamba_params_from_recurrent_state_spec(
         spec, num_draft_layers=num_draft_layers)
-    if ssm_state_pool_geometry is not None:
-        params.ssm_state_pool_geometry = ssm_state_pool_geometry
-    return params
 
 
 def build_mamba_kv_cache_params(config,

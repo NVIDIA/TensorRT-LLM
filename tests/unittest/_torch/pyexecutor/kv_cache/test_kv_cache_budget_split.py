@@ -1949,14 +1949,29 @@ class TestInt8RecurrentStatePool:
     """Target-declared recurrent storage reaches validation and memory budgeting."""
 
     @staticmethod
-    def _geometry():
-        """A target-declared geometry of Qwen3.8-27B's size (260 rows of 128 bytes per head).
+    def _encoded_target(dtype=None, shape=(260, 128), encoding="test"):
+        """A target declaring Qwen3.8-27B's packed storage (260x128 bytes per head).
         Built here: shared code and its tests do not import a target."""
         import torch
 
-        from tensorrt_llm._torch.pyexecutor.config_utils import SSMStatePoolGeometry
+        from tensorrt_llm._torch.models.modeling_utils import resolve_recurrent_state_spec
+        from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import MambaRole
 
-        return SSMStatePoolGeometry(layout="test", dtype=torch.int8, shape=(260, 128))
+        target_dtype = torch.int8 if dtype is None else dtype
+
+        @staticmethod
+        def get_recurrent_state_spec(pretrained_config, *, quant_config=None):
+            spec = resolve_recurrent_state_spec(pretrained_config, quant_config=quant_config)
+            if spec is None:
+                return None
+            return spec.with_plane_storage(
+                MambaRole.SSM_STATE,
+                per_shard_shape=shape,
+                dtype=target_dtype,
+                encoding=encoding,
+            )
+
+        return type("Target", (), {"get_recurrent_state_spec": get_recurrent_state_spec})
 
     @staticmethod
     def _tp1() -> SimpleNamespace:
@@ -1970,7 +1985,7 @@ class TestInt8RecurrentStatePool:
 
         from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
 
-        def params(ssm_dtype, geometry=None):
+        def params(ssm_dtype, storage_shape=None, encoding=None):
             return MambaKVCacheParams(
                 state_size=128,
                 conv_kernel=4,
@@ -1983,11 +1998,12 @@ class TestInt8RecurrentStatePool:
                 num_draft_layers=0,
                 dtype=torch.bfloat16,
                 mamba_ssm_cache_dtype=ssm_dtype,
-                ssm_state_pool_geometry=geometry,
+                ssm_state_encoding=encoding,
+                ssm_state_storage_shape=storage_shape,
             )
 
         conv_bytes = (48 * 128 + 2 * 16 * 128) * (4 - 1) * 2
-        int8 = params(torch.int8, self._geometry()).get_states_bytes_per_layer(self._tp1())
+        int8 = params(torch.int8, (260, 128), "test").get_states_bytes_per_layer(self._tp1())
         assert int8 == conv_bytes + 48 * 260 * 128
         # Twice the bytes of an int8 state plus 4 bytes per row: the bf16 pool's size plus
         # the scales.
@@ -2001,15 +2017,24 @@ class TestInt8RecurrentStatePool:
             assert params(dtype).get_states_bytes_per_layer(self._tp1()) == (
                 conv_bytes + 48 * 128 * 128 * dtype.itemsize
             )
-        with pytest.raises(ValueError, match="geometry dtype"):
-            params(torch.float32, self._geometry()).get_states_bytes_per_layer(self._tp1())
 
     @staticmethod
     def _model_config(target):
         import torch
 
         return SimpleNamespace(
-            pretrained_config=SimpleNamespace(model_type="qwen3_5_text"),
+            pretrained_config=SimpleNamespace(
+                architectures=["Qwen3_5ForCausalLM"],
+                model_type="qwen3_5_text",
+                num_hidden_layers=2,
+                layer_types=["linear_attention", "full_attention"],
+                linear_num_key_heads=16,
+                linear_num_value_heads=48,
+                linear_key_head_dim=128,
+                linear_value_head_dim=128,
+                linear_conv_kernel_dim=4,
+                torch_dtype=torch.bfloat16,
+            ),
             torch_dtype=torch.bfloat16,
             modeling_v2_target=target,
             quant_config=SimpleNamespace(),
@@ -2021,8 +2046,9 @@ class TestInt8RecurrentStatePool:
         )
 
         config = self._model_config(target=None)
-        with pytest.raises(ValueError, match="selected target to declare"):
+        with pytest.raises(ValueError, match="declare an encoded recurrent-state plane"):
             validate_and_set_mamba_ssm_cache_dtype(config, "int8")
+        assert getattr(config.quant_config, "mamba_ssm_cache_dtype", None) is None
         # Other dtypes are unaffected.
         validate_and_set_mamba_ssm_cache_dtype(config, "bfloat16")
 
@@ -2033,7 +2059,11 @@ class TestInt8RecurrentStatePool:
             type(
                 "DecliningTarget",
                 (),
-                {"get_ssm_state_pool_geometry": classmethod(lambda cls, cfg, dtype: None)},
+                {
+                    "get_recurrent_state_spec": staticmethod(
+                        lambda pretrained_config, *, quant_config=None: None
+                    )
+                },
             ),
         ],
     )
@@ -2042,26 +2072,28 @@ class TestInt8RecurrentStatePool:
             validate_and_set_mamba_ssm_cache_dtype,
         )
 
-        with pytest.raises(ValueError, match="selected target to declare"):
+        with pytest.raises(ValueError, match="declare an encoded recurrent-state plane"):
             validate_and_set_mamba_ssm_cache_dtype(self._model_config(target), "int8")
 
-    def test_int8_is_accepted_when_the_selected_target_declares_geometry(self) -> None:
+    def test_int8_is_accepted_when_the_selected_target_declares_encoding(self) -> None:
         import torch
 
+        from tensorrt_llm._torch.models.modeling_utils import get_model_config_recurrent_state_spec
+        from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import MambaRole
         from tensorrt_llm._torch.pyexecutor.model_loader import (
             validate_and_set_mamba_ssm_cache_dtype,
         )
 
-        geometry = self._geometry()
-        target = type(
-            "Target",
-            (),
-            {"get_ssm_state_pool_geometry": classmethod(lambda cls, cfg, dtype: geometry)},
-        )
-        config = self._model_config(target=target)
+        config = self._model_config(target=self._encoded_target())
         validate_and_set_mamba_ssm_cache_dtype(config, "int8")
         assert config.quant_config.mamba_ssm_cache_dtype == torch.int8
-        assert config.ssm_state_pool_geometry == geometry
+        spec = get_model_config_recurrent_state_spec(config)
+        assert spec is not None
+        ssm_plane = spec.planes_for_role(MambaRole.SSM_STATE)[0]
+        assert ssm_plane.dtype == torch.int8
+        assert ssm_plane.shape == (48, 260, 128)
+        assert ssm_plane.logical_shape == (48, 128, 128)
+        assert ssm_plane.encoding == "test"
 
     def test_loader_accepts_a_frozen_model_config(self) -> None:
         """`ModelConfig.from_pretrained` returns a frozen config, and the layer-wise
@@ -2078,26 +2110,19 @@ class TestInt8RecurrentStatePool:
         )
         config._frozen = True
         validate_and_set_mamba_ssm_cache_dtype(config, "auto")
-        assert config.ssm_state_pool_geometry is None
+        assert config.quant_config.mamba_ssm_cache_dtype == torch.bfloat16
         validate_and_set_mamba_ssm_cache_dtype(config, "float32")
         assert config.quant_config.mamba_ssm_cache_dtype == torch.float32
 
-    def test_loader_rejects_a_geometry_with_the_wrong_storage_dtype(self) -> None:
-        from dataclasses import replace
-
+    def test_loader_rejects_a_declaration_with_the_wrong_storage_dtype(self) -> None:
         import torch
 
         from tensorrt_llm._torch.pyexecutor.model_loader import (
             validate_and_set_mamba_ssm_cache_dtype,
         )
 
-        geometry = replace(self._geometry(), dtype=torch.float32)
-        target = type(
-            "Target",
-            (),
-            {"get_ssm_state_pool_geometry": classmethod(lambda cls, cfg, dtype: geometry)},
-        )
-        with pytest.raises(ValueError, match="geometry dtype"):
+        target = self._encoded_target(dtype=torch.float32)
+        with pytest.raises(ValueError, match="plane dtype"):
             validate_and_set_mamba_ssm_cache_dtype(self._model_config(target), "int8")
 
     def test_the_legacy_python_manager_refuses_int8(self) -> None:

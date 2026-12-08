@@ -1083,6 +1083,12 @@ class Runner:
             ]
             if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
                 recurrent_state_spec = model_config.get_recurrent_state_spec()
+                if recurrent_state_spec is None:
+                    raise ValueError(
+                        f"Model config {type(config).__name__} "
+                        f"(architectures={getattr(config, 'architectures', None)!r}) "
+                        "does not declare a recurrent state spec"
+                    )
                 state_layout = resolve_mamba_state_layout(
                     recurrent_state_spec,
                     mapping,
@@ -1167,6 +1173,12 @@ class Runner:
             num_layers = sum(layer_mask)
             if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
                 recurrent_state_spec = model_config.get_recurrent_state_spec()
+                if recurrent_state_spec is None:
+                    raise ValueError(
+                        f"Model config {type(config).__name__} "
+                        f"(architectures={getattr(config, 'architectures', None)!r}) "
+                        "does not declare a recurrent state spec"
+                    )
                 state_layout = resolve_mamba_state_layout(
                     recurrent_state_spec,
                     mapping,
@@ -1229,6 +1241,12 @@ class Runner:
             num_layers = sum(layer_mask)
             if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
                 recurrent_state_spec = model_config.get_recurrent_state_spec()
+                if recurrent_state_spec is None:
+                    raise ValueError(
+                        f"Model config {type(config).__name__} "
+                        f"(architectures={getattr(config, 'architectures', None)!r}) "
+                        "does not declare a recurrent state spec"
+                    )
                 state_layout = resolve_mamba_state_layout(
                     recurrent_state_spec,
                     mapping,

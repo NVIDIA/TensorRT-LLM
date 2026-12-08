@@ -117,7 +117,7 @@ def _validate_fp4_mla_chunk_unit(
             f"{chunk_unit_size}.")
 
 
-def _fp4_mla_block_reuse_blocker(pretrained_config, *,
+def _fp4_mla_block_reuse_blocker(model_config, *,
                                  enable_chunked_prefill: bool) -> Optional[str]:
     """Why FP4 MLA cannot reuse KV cache blocks, or ``None`` if it can.
 
@@ -130,8 +130,7 @@ def _fp4_mla_block_reuse_blocker(pretrained_config, *,
     reuse tied to chunked prefill, the only combination validated with
     their recurrent-state snapshots.
     """
-    if declares_recurrent_state(
-            pretrained_config) and not enable_chunked_prefill:
+    if declares_recurrent_state(model_config) and not enable_chunked_prefill:
         return ("hybrid linear-attention models reuse FP4 MLA cache blocks "
                 "only with chunked prefill; set enable_chunked_prefill=True")
     return None

@@ -48,11 +48,14 @@ certifies the whole.
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 from torch import nn
 from transformers import PretrainedConfig
+
+if TYPE_CHECKING:
+    from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata, RopeParams
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
@@ -73,11 +76,16 @@ from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__t
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1.ops.ssm.reset_recurrent_state_rows import (  # noqa: E501
     reset_recurrent_state_rows,
 )
-from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.models.modeling_utils import (
+    DecoderModel,
+    DecoderModelForCausalLM,
+    resolve_recurrent_state_spec,
+)
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
-from tensorrt_llm._torch.pyexecutor.config_utils import SSMStatePoolGeometry
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import MambaRole
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
 
 from . import weights as _weights
 from .cache_manager import Qwen3827BSm120Tp1CacheManager
@@ -102,7 +110,7 @@ from .ops.ssm.flashinfer_chunk_gated_delta_rule_q8 import flashinfer_chunk_gated
 from .ops.ssm.gdn_decode_t1 import gdn_decode_t1
 from .ops.ssm.gdn_decode_t1_gated_norm import gdn_decode_t1_gated_norm
 from .ops.ssm.gdn_prefill_onepass import gdn_prefill_onepass
-from .state_pool import state_pool_geometry
+from .state_pool import Q8_STATE_ENCODING, q8_state_shape
 
 _SM = (12, 0)
 
@@ -382,13 +390,13 @@ class Qwen3827BTp1ModelingV2(DecoderModel):
         conv = {i: cm.get_conv_states(i) for i in self.gdn_layers}
         ssm = {i: cm.get_ssm_states(i) for i in self.gdn_layers}
         ssm0 = ssm[self.gdn_layers[0]]
-        expected_geometry = state_pool_geometry(self.head_v_dim, self.head_k_dim)
-        assert getattr(cm, "ssm_state_pool_geometry", None) == expected_geometry, (
+        expected_shape = q8_state_shape(self.head_v_dim, self.head_k_dim)
+        assert getattr(cm, "ssm_state_encoding", None) == Q8_STATE_ENCODING, (
             "the cache manager's recurrent-state encoding differs from the target declaration"
         )
-        assert ssm0.dtype == expected_geometry.dtype and tuple(ssm0.shape[1:]) == (
+        assert ssm0.dtype == torch.int8 and tuple(ssm0.shape[1:]) == (
             self.num_v_heads,
-            *expected_geometry.shape,
+            *expected_shape,
         ), (
             f"the recurrent pool is {ssm0.dtype} {tuple(ssm0.shape)}; this target reads the "
             "int16-row layout in an int8-typed pool (mamba_ssm_cache_dtype='int8')"
@@ -1089,15 +1097,26 @@ _RUNTIME_HOOKS = RuntimeHooks(kv_cache_manager_cls=Qwen3827BSm120Tp1CacheManager
 class ModelingV2Qwen3827BNvfp4Sm120Tp1(
     DecoderModelForCausalLM[Qwen3827BTp1ModelingV2, PretrainedConfig]
 ):
-    @classmethod
-    def get_ssm_state_pool_geometry(
-        cls, pretrained_config: PretrainedConfig, dtype: torch.dtype
-    ) -> SSMStatePoolGeometry | None:
+    @staticmethod
+    def get_recurrent_state_spec(
+        pretrained_config: PretrainedConfig,
+        *,
+        quant_config: QuantConfig | None = None,
+    ) -> RecurrentStateSpec | None:
         """Declare the physical recurrent-state encoding supported by this target."""
-        if dtype != torch.int8:
+        spec = resolve_recurrent_state_spec(pretrained_config, quant_config=quant_config)
+        if spec is None:
             return None
+        ssm_planes = spec.planes_for_role(MambaRole.SSM_STATE)
+        if not ssm_planes or any(plane.dtype != torch.int8 for plane in ssm_planes):
+            return spec
         cfg = getattr(pretrained_config, "text_config", None) or pretrained_config
-        return state_pool_geometry(cfg.linear_value_head_dim, cfg.linear_key_head_dim)
+        return spec.with_plane_storage(
+            MambaRole.SSM_STATE,
+            per_shard_shape=q8_state_shape(cfg.linear_value_head_dim, cfg.linear_key_head_dim),
+            dtype=torch.int8,
+            encoding=Q8_STATE_ENCODING,
+        )
 
     @classmethod
     def get_preferred_kv_cache_manager_version(cls, pretrained_config=None) -> str:
