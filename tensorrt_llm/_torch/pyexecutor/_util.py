@@ -474,7 +474,8 @@ def get_kv_cache_manager_cls(
                     "TRTLLM_USE_PY_MAMBA / TLLM_MAMBA_MANAGER_PREFERENCE.")
             if is_disagg:
                 # Only the Python NIXL transceiver moves the V2 state.
-                _require_python_nixl(model_name, cache_transceiver_config)
+                _require_python_nixl(f"{model_name} with KV cache manager V2",
+                                     cache_transceiver_config)
             if not use_v2:
                 raise ValueError(
                     f"{model_name} requires KV cache manager V2. Leave "
