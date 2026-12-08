@@ -22,9 +22,11 @@ Covers two fixes:
      - _merge_consecutive_deltas, cached_tokens in usage info, stream_options support.
 """
 
+import asyncio
 import json
 import os
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from utils.llm_data import llm_datasets_root
@@ -1352,6 +1354,102 @@ class TestIncompleteToolCallGuard:
             request_id=request_id, available_tools=None, tool_choice=None
         )
         return adapter, request_id, state
+
+    def test_cancelled_server_stream_cleans_active_call(self):
+        adapter, request_id, state = self._make_adapter_state()
+        state.process_token_batch(
+            adapter.encoding.encode(
+                ' to=functions.search<|channel|>analysis<|message|>{"q":',
+                allowed_special="all",
+            )
+        )
+        started = asyncio.Event()
+
+        class BlockingPromise:
+
+            def __init__(self):
+                self.request_id = request_id
+                self.prompt_token_ids = [1]
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                started.set()
+                await asyncio.Future()
+
+        promise = BlockingPromise()
+        server = object.__new__(OpenAIServer)
+        server.harmony_adapter = adapter
+        server.allow_request_chat_template = False
+        server.generator = Mock()
+        server.generator.args = SimpleNamespace(num_postprocess_workers=0)
+        server.generator.generate_async.return_value = promise
+        server._logit_bias_vocab_size = Mock(return_value=None)
+        server._validate_internal_disagg_request = Mock()
+        server.await_disconnected = AsyncMock()
+
+        request = Mock()
+        request.stream = True
+        request.stop_token_ids = None
+        request.tools = []
+        request.tool_choice = "auto"
+        request.to_sampling_params.return_value = SimpleNamespace(
+            thinking_token_budget=None, detokenize=True
+        )
+        request.disaggregated_params = None
+        request.conversation_params = None
+        request.priority = None
+        request.agent_hierarchy = None
+        request.lora_request = None
+
+        raw_request = Mock()
+        raw_request.headers = {}
+        raw_request.state = SimpleNamespace()
+
+        async def cancel_stream():
+            response = await server.chat_harmony(request, raw_request)
+            next_item = asyncio.create_task(anext(response.body_iterator))
+            await started.wait()
+            next_item.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await next_item
+
+        with (
+            patch(
+                "tensorrt_llm.serve.openai_server.ensure_request_chat_template_allowed"
+            ),
+            patch(
+                "tensorrt_llm.serve.openai_server.tokenize_harmony_chat_request",
+                return_value=[],
+            ),
+            patch(
+                "tensorrt_llm.serve.openai_server.to_llm_disaggregated_params",
+                return_value=None,
+            ),
+            patch(
+                "tensorrt_llm.serve.openai_server.tracing.extract_trace_headers",
+                return_value=None,
+            ),
+            patch(
+                "tensorrt_llm.serve.openai_server.ChatCompletionPostprocArgs.from_request",
+                return_value=SimpleNamespace(num_prompt_tokens=0),
+            ),
+            patch("tensorrt_llm.serve.openai_server.resolve_request_conversation_id"),
+            patch(
+                "tensorrt_llm.serve.openai_server.to_llm_conversation_params",
+                return_value=None,
+            ),
+            patch(
+                "tensorrt_llm.serve.openai_server.SchedulingParams",
+                return_value=None,
+            ),
+            patch("tensorrt_llm.serve.harmony_adapter.logger.warning") as mock_warn,
+        ):
+            asyncio.run(cancel_stream())
+
+        mock_warn.assert_called_once()
+        assert request_id not in adapter._stream_states
 
     @pytest.mark.parametrize(
         ("channel", "recipient", "name"),

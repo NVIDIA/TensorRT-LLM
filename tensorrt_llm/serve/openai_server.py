@@ -2040,6 +2040,9 @@ class OpenAIServer(_VideoRoutesMixin):
                 yield "data: [DONE]\n\n"
                 await self._extract_metrics(res, raw_request)
             except asyncio.CancelledError:
+                if self.harmony_adapter is not None:
+                    self.harmony_adapter.cleanup_stream_state(
+                        promise.request_id)
                 raise
             except Exception:
                 logger.error(traceback.format_exc())
