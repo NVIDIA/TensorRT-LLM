@@ -961,6 +961,30 @@
       "title": "ColdPageQuantizationCompressionConfig",
       "type": "object"
     },
+    "ContextChunkCapConfig": {
+      "additionalProperties": false,
+      "description": "Per-request cap on the prompt tokens a context request computes in one step.\n\nUsed by the KV cache manager V2 scheduler with chunked prefill. A request\nthat would take most of a large step budget makes the step wait for its\nrecurrent-layer chain; the cap leaves the rest of the budget to others.",
+      "properties": {
+        "max_tokens_per_request": {
+          "description": "Prompt tokens one context request computes at most per step while the cap applies. A capped chunk that ends before a forced snapshot point or the prompt end is rounded down to the chunk unit.",
+          "exclusiveMinimum": 0,
+          "title": "Max Tokens Per Request",
+          "type": "integer"
+        },
+        "min_waiting_requests": {
+          "default": 24,
+          "description": "The cap applies only in steps where at least this many context requests wait to be scheduled, so a request that runs alone still gets the whole step budget. 0 applies it in every step.",
+          "minimum": 0,
+          "title": "Min Waiting Requests",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_tokens_per_request"
+      ],
+      "title": "ContextChunkCapConfig",
+      "type": "object"
+    },
     "ContextChunkingPolicy": {
       "description": "Context chunking policy.",
       "enum": [
@@ -8156,6 +8180,19 @@
           "$ref": "#/$defs/CapacitySchedulerPolicy",
           "default": "GUARANTEED_NO_EVICT",
           "description": "The capacity scheduler policy to use"
+        },
+        "context_chunk_cap": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContextChunkCapConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Cap the prompt tokens each context request computes per step while enough context requests wait. KV cache manager V2 scheduler with chunked prefill only; ignored otherwise. Disabled when unset.",
+          "status": "prototype"
         },
         "context_chunking_policy": {
           "anyOf": [

@@ -20,6 +20,7 @@ from typing import Callable, Optional
 
 from tensorrt_llm.llmapi.llm_args import (
     CapacitySchedulerPolicy,
+    ContextChunkCapConfig,
     ContextChunkingPolicy,
     ContextSchedulingPolicy,
 )
@@ -223,6 +224,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         context_demote_uncached_tokens: Optional[int] = None,
         context_demote_max_iters: Optional[int] = None,
         exact_context_demotion: bool = False,
+        context_chunk_cap: Optional[ContextChunkCapConfig] = None,
+        context_demotion_probe: bool = False,
     ) -> None:
         """``recover_lost_kv_per_rank`` False is for ranks that schedule in lock step (TP without attention DP, CP,
         PP): a failed remote cache level then raises RemoteMemError out of ``schedule_request`` instead of re-matching,
@@ -314,6 +317,24 @@ class KVCacheV2Scheduler(RequestScheduler):
             self.chunking_policy = ctx_chunk_config[0]
             self.chunk_unit_size = ctx_chunk_config[1]
 
+        # Per-request chunk cap (scheduler_config.context_chunk_cap): set per pass, on while at
+        # least the configured number of context requests wait (see _schedule_loop).
+        self._ctx_req_chunk_cap = (
+            context_chunk_cap.max_tokens_per_request
+            if context_chunk_cap is not None and self.chunking_enabled
+            else 0
+        )
+        self._ctx_req_chunk_cap_min_waiting = (
+            context_chunk_cap.min_waiting_requests if context_chunk_cap is not None else 0
+        )
+        self._ctx_req_chunk_cap_active = False
+        if self._ctx_req_chunk_cap:
+            logger.info(
+                f"KVCacheV2Scheduler: context chunks capped at {self._ctx_req_chunk_cap} tokens "
+                f"per request while {self._ctx_req_chunk_cap_min_waiting} or more context "
+                f"requests wait"
+            )
+
         # State value caches for fast comparison.
         # Default range [CONTEXT_INIT, GENERATION_TO_COMPLETE) matches C++
         # MicroBatchScheduler. For encoder-decoder models, caller should pass
@@ -383,12 +404,20 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._ctx_demote_exact = self._ctx_demote_uncached_tokens > 0 and exact_context_demotion
         # First-chunk requests ordered as short on the estimate alone this iteration.
         self._ctx_unverified_short: set[int] = set()
+        # context_demotion_probe (an unrouted disaggregated context server: Ulysses CP or DKV,
+        # no attention DP): only the attention-DP router publishes the estimate, so without it a
+        # context server would never demote. A context request without an estimate gets one,
+        # once, from probe_context_reuse: its prompt minus the prefix this pool can reuse now
+        # (under DKV the depth the group agreed on, so every rank orders the step alike).
+        self._ctx_demote_probe = self._ctx_demote_uncached_tokens > 0 and bool(
+            context_demotion_probe
+        )
         if self._ctx_demote_uncached_tokens:
             logger.info(
                 f"KVCacheV2Scheduler: demoting context requests with more than "
                 f"{self._ctx_demote_uncached_tokens} uncached tokens left "
                 f"(max iterations demoted: {self._ctx_demote_max_iters or 'unbounded'}, "
-                f"exact: {self._ctx_demote_exact})"
+                f"exact: {self._ctx_demote_exact}, probe: {self._ctx_demote_probe})"
             )
         elif demote_uncached:
             logger.warning(
@@ -960,6 +989,11 @@ class KVCacheV2Scheduler(RequestScheduler):
         # requests_list: phase 1 walks that list by index, pending_ctx is this
         # loop's own.
         arrival_ctx = pending_ctx
+        # Per-request chunk cap (scheduler_config.context_chunk_cap): on while enough context
+        # requests wait to fill the rest of the budget, so a lone request keeps the whole step.
+        self._ctx_req_chunk_cap_active = (
+            self._ctx_req_chunk_cap > 0 and len(pending_ctx) >= self._ctx_req_chunk_cap_min_waiting
+        )
         demoted_ids: set[int] = set()
         if self._ctx_demote_uncached_tokens:
             pending_ctx, demoted_ids = self._defer_long_context(pending_ctx)
@@ -1278,15 +1312,32 @@ class KVCacheV2Scheduler(RequestScheduler):
 
     # ---- Long-prefill demotion ----
 
+    def _probe_uncached_prefill(self, req: LlmRequest) -> int:
+        """Publish the uncached-prefill estimate of a request that arrived without one
+        (context_demotion_probe): its prompt minus the prefix this pool can reuse now, under DKV
+        the group's agreed depth. A request that already holds a cache, or runs with reuse off,
+        is judged by its own remainder. Once per request."""
+        req.py_uncached_prefill_probed = True
+        reused = self.kv_cache_manager.probe_context_reuse(req)
+        if reused is None:
+            estimate = req.context_remaining_length
+        else:
+            estimate = max(req.prompt_len - reused, 0)
+        req.py_uncached_prefill_tokens = estimate
+        return estimate
+
     def _is_long_context(self, req: LlmRequest) -> bool:
         """Whether the router's uncached-prefill estimate exceeds the threshold
         and, once mid-prefill, more than the threshold is actually left. A
-        request without an estimate is never long. No radix probe here unless
-        exact demotion is on (then at most one per request): it would walk the
-        whole prompt for every request on every iteration."""
+        request without an estimate is never long, unless context_demotion_probe
+        gives one to a request that arrived without it. No other radix probe here
+        unless TLLM_V2_CTX_DEMOTE_EXACT is on (then at most one per request): it
+        would walk the whole prompt for every request on every iteration."""
         if req.state_value == self._encoder_init_state_value:
             return False
         estimate = req.py_uncached_prefill_tokens
+        if estimate is None and self._ctx_demote_probe and not req.py_uncached_prefill_probed:
+            estimate = self._probe_uncached_prefill(req)
         if estimate is None:
             return False
         threshold = self._ctx_demote_uncached_tokens
@@ -1802,6 +1853,12 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         return ScheduleAction.SCHEDULED, req_tokens, False
 
+    def _context_chunk_limit(self) -> int | None:
+        """Per-request prompt-token cap for this pass, or None when inactive."""
+        if not self._ctx_req_chunk_cap_active:
+            return None
+        return max(self._ctx_req_chunk_cap, self.chunk_unit_size)
+
     def _has_context_chunk_budget(self, budget: BudgetTracker) -> bool:
         remaining = budget.remaining_tokens
         return remaining is None or (
@@ -1966,6 +2023,15 @@ class KVCacheV2Scheduler(RequestScheduler):
             chunk_size, remaining_budget if remaining_budget is not None else chunk_size
         )
 
+        # Run exactly the pre-grown chunk, or wait for a pass with enough budget;
+        # a longer chunk would grow the capacity again before the history catches up.
+        pregrown = self._pregrown_context_tokens(req)
+        # The per-request cap shortens a chunk like the budget does; an exact
+        # pre-grown replay is left to the budget alone.
+        limit = self._context_chunk_limit()
+        if limit is not None and pregrown == 0:
+            chunk_size = min(chunk_size, limit)
+
         # Round down to chunk_unit_size boundary only when not hitting the end
         # or a checkpoint.
         if chunk_size < budget_context_remaining and not (
@@ -1973,9 +2039,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         ):
             chunk_size = (chunk_size // self.chunk_unit_size) * self.chunk_unit_size
 
-        # Run exactly the pre-grown chunk, or wait for a pass with enough budget;
-        # a longer chunk would grow the capacity again before the history catches up.
-        pregrown = self._pregrown_context_tokens(req)
         if pregrown > 0:
             if chunk_size < pregrown:
                 return ScheduleAction.SKIP, 0, False

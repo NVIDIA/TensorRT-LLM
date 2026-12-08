@@ -40,6 +40,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.prefix_wait_planner import (
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import BudgetTracker, ScheduleAction
 from tensorrt_llm.llmapi.llm_args import (
     CapacitySchedulerPolicy,
+    ContextChunkCapConfig,
     ContextChunkingPolicy,
     ContextSchedulingPolicy,
 )
@@ -6607,3 +6608,211 @@ class TestDisaggAdmitBeforeAlloc:
         base, gated = self._both(64, reqs)
         assert ids(base.out.generation_requests) == ids(gated.out.generation_requests) == [2, 4]
         assert gated.admitted == [0] and gated.allocated == [0, 1]
+
+
+class TestContextChunkCap:
+    """scheduler_config.context_chunk_cap: cap prompt tokens per request while enough wait."""
+
+    def _make(self, max_tokens_per_request, min_waiting_requests=2, **kwargs):
+        mgr = make_kv_cache_manager(tokens_per_block=64)
+        cap = ContextChunkCapConfig(
+            max_tokens_per_request=max_tokens_per_request,
+            min_waiting_requests=min_waiting_requests,
+        )
+        kwargs.setdefault("max_num_tokens", 1024)
+        kwargs.setdefault("ctx_chunk_config", (None, 64))
+        return make_scheduler(mgr, context_chunk_cap=cap, **kwargs)
+
+    def test_cap_limits_chunk_when_enough_requests_wait(self):
+        sched = self._make(max_tokens_per_request=256, min_waiting_requests=2)
+        reqs = [make_ctx_request(i, context_remaining_length=1000) for i in range(2)]
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.context_requests) == [0, 1]
+        assert [r.context_chunk_size for r in reqs] == [256, 256]
+
+    def test_cap_inactive_below_min_waiting_requests(self):
+        sched = self._make(max_tokens_per_request=256, min_waiting_requests=2)
+        req = make_ctx_request(0, context_remaining_length=1000)
+        out = sched.schedule_request([req], set())
+        assert ids(out.context_requests) == [0]
+        assert req.context_chunk_size == 1000
+
+    def test_cap_min_waiting_zero_applies_to_single_request(self):
+        sched = self._make(max_tokens_per_request=256, min_waiting_requests=0)
+        req = make_ctx_request(0, context_remaining_length=1000)
+        out = sched.schedule_request([req], set())
+        assert ids(out.context_requests) == [0]
+        assert req.context_chunk_size == 256
+
+    def test_cap_rounds_down_to_unit_floors_at_unit_and_keeps_short_last_chunk(self):
+        sched = self._make(max_tokens_per_request=200, min_waiting_requests=0)
+        long_req = make_ctx_request(0, context_remaining_length=1000)
+        short_req = make_ctx_request(1, context_remaining_length=100)
+        out = sched.schedule_request([long_req, short_req], set())
+        assert ids(out.context_requests) == [0, 1]
+        assert long_req.context_chunk_size == 192  # 200 // 64 * 64
+        assert short_req.context_chunk_size == 100  # last chunk, no rounding
+
+        tiny_cap_sched = self._make(max_tokens_per_request=32, min_waiting_requests=0)
+        req = make_ctx_request(2, context_remaining_length=1000)
+        out = tiny_cap_sched.schedule_request([req], set())
+        assert ids(out.context_requests) == [2]
+        assert req.context_chunk_size == 64  # floored at chunk_unit_size
+
+    def test_cap_preserves_forced_snapshot_boundary(self):
+        sched = self._make(
+            max_tokens_per_request=200,
+            min_waiting_requests=0,
+            ctx_chunk_config=(ContextChunkingPolicy.FORCE_CHUNK, 64),
+        )
+        req = make_ctx_request(0, context_remaining_length=1000)
+        req.expect_snapshot_points = [200]
+        out = sched.schedule_request([req], set())
+        assert ids(out.context_requests) == [0]
+        assert req.context_chunk_size == 200
+
+    def test_cap_does_not_shorten_pregrown_context_replay(self):
+        mgr = make_kv_cache_manager(tokens_per_block=64)
+        mgr.enable_swa_scratch_reuse = True
+        mgr.num_extra_kv_tokens = 0
+        mgr.kv_cache_map[0].capacity = 512
+        cap = ContextChunkCapConfig(max_tokens_per_request=256, min_waiting_requests=0)
+        sched = make_scheduler(
+            mgr, max_num_tokens=1024, ctx_chunk_config=(None, 64), context_chunk_cap=cap
+        )
+        req = make_ctx_request(0, context_remaining_length=1000, is_first_context_chunk=False)
+        req.context_current_position = 0
+        out = sched.schedule_request([req], set())
+        assert ids(out.context_requests) == [0]
+        assert req.context_chunk_size == 512
+
+    def test_cap_ignored_when_chunking_disabled(self):
+        sched = self._make(
+            max_tokens_per_request=256, min_waiting_requests=0, ctx_chunk_config=None
+        )
+        assert sched._ctx_req_chunk_cap == 0
+        req = make_ctx_request(0, context_remaining_length=1000)
+        out = sched.schedule_request([req], set())
+        assert ids(out.context_requests) == [0]
+        assert req.context_chunk_size == 1000
+
+
+class TestLongContextDemotionProbe:
+    """context_demotion_probe: unrouted context servers probe uncached prefill once."""
+
+    def _make(self, probe=True, exact=False, reused=None, **demote):
+        mgr = make_kv_cache_manager(tokens_per_block=64, enable_block_reuse=True)
+        reused = reused or {}
+        mgr.probe_context_reuse.side_effect = lambda req: reused.get(req.py_request_id)
+        demote.setdefault("context_demote_uncached_tokens", 1024)
+        demote.setdefault("context_demote_max_iters", 0)
+        with patch.dict("os.environ", {"TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS": "0"}):
+            sched = make_scheduler(
+                mgr,
+                max_num_tokens=1024,
+                ctx_chunk_config=(None, 64),
+                exact_context_demotion=exact,
+                context_demotion_probe=probe,
+                **demote,
+            )
+        return sched, mgr
+
+    def _req(self, request_id, remaining, estimate=None, prompt_len=None):
+        req = make_ctx_request(
+            request_id, context_remaining_length=remaining, prompt_len=prompt_len
+        )
+        req.py_uncached_prefill_tokens = estimate
+        req.py_uncached_prefill_probed = False
+        return req
+
+    def test_probes_unestimated_requests_and_demotes_cold_behind_cached(self):
+        sched, mgr = self._make(probe=True, reused={0: 0, 1: 9_800})
+        cold = self._req(0, 10_000, estimate=None, prompt_len=10_000)
+        warm = self._req(1, 10_000, estimate=None, prompt_len=10_000)
+        out = sched.schedule_request([cold, warm], set())
+        assert ids(out.context_requests) == [1]
+        assert cold.py_uncached_prefill_tokens == 10_000
+        assert cold.py_uncached_prefill_probed is True
+        assert warm.py_uncached_prefill_tokens == 200
+        assert warm.py_uncached_prefill_probed is True
+        assert mgr.probe_context_reuse.call_count == 2
+
+    def test_probe_falls_back_to_remaining_when_reuse_returns_none(self):
+        sched, _ = self._make(probe=True, reused={})
+        cold = self._req(0, 10_000, estimate=None, prompt_len=10_000)
+        short = self._req(1, 256, estimate=None, prompt_len=256)
+        out = sched.schedule_request([cold, short], set())
+        assert ids(out.context_requests) == [1, 0]
+        assert cold.py_uncached_prefill_tokens == 10_000
+        assert short.py_uncached_prefill_tokens == 256
+
+    def test_probe_runs_at_most_once_per_request_even_with_exact_demotion(self):
+        sched, mgr = self._make(probe=True, exact=True, reused={0: 0, 1: 0})
+        cold = self._req(0, 10_000, estimate=None, prompt_len=10_000)
+        short = self._req(1, 256, estimate=None, prompt_len=256)
+        sched.schedule_request([cold, short], set())
+        assert mgr.probe_context_reuse.call_count == 2
+        sched.schedule_request([cold, short], set())
+        assert mgr.probe_context_reuse.call_count == 2
+
+    def test_probe_off_keeps_unestimated_request_undemoted(self):
+        sched, mgr = self._make(probe=False, reused={0: 0, 1: 9_800})
+        cold = self._req(0, 10_000, estimate=None, prompt_len=10_000)
+        warm = self._req(1, 10_000, estimate=None, prompt_len=10_000)
+        out = sched.schedule_request([cold, warm], set())
+        assert ids(out.context_requests) == [0]
+        assert mgr.probe_context_reuse.call_count == 0
+
+    def test_probe_with_exact_and_prefix_wait_reprobes_once_prefix_lands(self):
+        reused = {0: 0}
+        sched, mgr = self._make(probe=True, exact=True, reused=reused)
+        waiting = self._req(0, 10_000, estimate=None, prompt_len=10_000)
+        short = self._req(1, 256, estimate=256, prompt_len=256)
+        sched._prefix_wait_planner = SimpleNamespace(plan=lambda reqs: {0: 99}, add_owner=lambda req: None)
+        sched.schedule_request([waiting, short], set())
+        assert waiting.py_uncached_prefill_tokens == 10_000
+        assert waiting.py_uncached_prefill_probed is False
+        assert mgr.probe_context_reuse.call_count == 1
+        # Prefix finishes on the next pass: waiting is re-probed and promoted.
+        reused[0] = 9_800
+        sched._prefix_wait_planner = SimpleNamespace(plan=lambda reqs: {}, add_owner=lambda req: None)
+        out = sched.schedule_request([waiting, short], set())
+        assert ids(out.context_requests) == [0]
+        assert waiting.py_uncached_prefill_tokens == 200
+        assert mgr.probe_context_reuse.call_count == 2
+
+    def test_probe_with_aging_bound_releases_for_good(self):
+        sched, mgr = self._make(
+            probe=True, exact=True, reused={0: 0, 1: 0}, context_demote_max_iters=2
+        )
+        cold = self._req(0, 10_000, estimate=None, prompt_len=10_000)
+        hog = self._req(1, 960, estimate=None, prompt_len=960)
+        for _ in range(2):
+            out = sched.schedule_request([cold, hog], set())
+            assert ids(out.context_requests) == [1, 0]
+            assert cold.context_chunk_size == 64
+        for _ in range(2):
+            out = sched.schedule_request([cold, hog], set())
+            assert ids(out.context_requests) == [0]
+            assert cold.context_chunk_size == 1024
+        assert mgr.probe_context_reuse.call_count == 2
+
+    def test_disagg_role_helper_prefers_env_overrides_over_environ(self):
+        from tensorrt_llm._torch.pyexecutor._util import _disagg_role
+
+        with patch.dict("os.environ", {"TRTLLM_DISAGG_ROLE": "generation"}, clear=False):
+            assert (
+                _disagg_role(SimpleNamespace(env_overrides={"TRTLLM_DISAGG_ROLE": "CONTEXT"}))
+                == "context"
+            )
+            assert (
+                _disagg_role(SimpleNamespace(env_overrides={"TRTLLM_DISAGG_ROLE": "ctx0"}))
+                == "context"
+            )
+            assert _disagg_role(SimpleNamespace(env_overrides={})) == "generation"
+        with patch.dict("os.environ", {"TRTLLM_DISAGG_ROLE": "context"}, clear=False):
+            assert _disagg_role(None) == "context"
+            assert (
+                _disagg_role(SimpleNamespace(env_overrides={"TRTLLM_DISAGG_ROLE": "gen0"}))
+                == "generation"
+            )

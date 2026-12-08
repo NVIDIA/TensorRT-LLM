@@ -1736,6 +1736,16 @@
       "path": "scheduler_config.capacity_scheduler_policy"
     },
     {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "scheduler_config.context_chunk_cap.max_tokens_per_request"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "scheduler_config.context_chunk_cap.min_waiting_requests"
+    },
+    {
       "allowed_values": [
         "FIRST_COME_FIRST_SERVED",
         "EQUAL_PROGRESS",

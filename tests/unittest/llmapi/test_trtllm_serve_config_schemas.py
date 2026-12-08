@@ -1649,6 +1649,52 @@ _GIB = 1 << 30
             {"waiting_queue_policy": "fcfs", "waiting_queue_max_wait_s": 60},
             False,
         ),
+        ("scheduler_config", {"context_chunk_cap": None}, True),
+        (
+            "scheduler_config",
+            {"context_chunk_cap": {"max_tokens_per_request": 16384}},
+            True,
+        ),
+        (
+            "scheduler_config",
+            {
+                "context_chunk_cap": {
+                    "max_tokens_per_request": 16384,
+                    "min_waiting_requests": 0,
+                }
+            },
+            True,
+        ),
+        (
+            "scheduler_config",
+            {"context_chunk_cap": {"max_tokens_per_request": 0}},
+            False,
+        ),
+        (
+            "scheduler_config",
+            {
+                "context_chunk_cap": {
+                    "max_tokens_per_request": 16384,
+                    "min_waiting_requests": -1,
+                }
+            },
+            False,
+        ),
+        (
+            "scheduler_config",
+            {"context_chunk_cap": {"min_waiting_requests": 12}},
+            False,
+        ),
+        (
+            "scheduler_config",
+            {
+                "context_chunk_cap": {
+                    "max_tokens_per_request": 16384,
+                    "unknown_field": 1,
+                }
+            },
+            False,
+        ),
     ],
 )
 def test_cross_field_rules_match_runtime(

@@ -29,8 +29,9 @@ import tensorrt_llm
 import tensorrt_llm.bindings.executor as trtllm
 from tensorrt_llm._errors import ResourceError, UnsupportedError
 from tensorrt_llm._utils import (confidential_compute_enabled, get_sm_version,
-                                 is_sm_100f, prefer_pinned,
-                                 str_dtype_to_binding, torch_dtype_to_str)
+                                 is_sm_100f, normalize_disagg_role,
+                                 prefer_pinned, str_dtype_to_binding,
+                                 torch_dtype_to_str)
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 
 # isort: off
@@ -5537,6 +5538,14 @@ def validate_seq_slot_pool_covers_admission(max_num_sequences: int,
         "shortfall means one of them was re-derived from max_batch_size.")
 
 
+def _disagg_role(llm_args: Optional[TorchLlmArgs]) -> str:
+    overrides = getattr(llm_args, "env_overrides", None)
+    role = (overrides or {}).get("TRTLLM_DISAGG_ROLE")
+    if role is None:
+        role = os.environ.get("TRTLLM_DISAGG_ROLE")
+    return "context" if normalize_disagg_role(role) == "context" else "generation"
+
+
 def create_py_executor_resources(
     *,
     dist,
@@ -5821,6 +5830,12 @@ def create_py_executor_resources(
             "scheduler_config.max_gen_init_admissions_per_pass is ignored: it "
             "needs the KV cache manager V2 scheduler")
 
+    if (not isinstance(kv_cache_manager, KVCacheManagerV2)
+            and scheduler_config is not None
+            and scheduler_config.context_chunk_cap is not None):
+        logger.warning(
+            "scheduler_config.context_chunk_cap applies only to the KV cache "
+            "manager V2 scheduler; it is ignored.")
     if isinstance(kv_cache_manager, KVCacheManagerV2):
         # V2: interleaved scheduler handles both capacity and budget
         draft_kv_cache_manager = resources.get(
@@ -5860,6 +5875,16 @@ def create_py_executor_resources(
                 if scheduler_config is not None else None),
             exact_context_demotion=runtime_hooks_of(
                 model_engine.model).exact_context_demotion,
+            context_chunk_cap=(scheduler_config.context_chunk_cap
+                               if scheduler_config is not None else None),
+            # Only the attention-DP router publishes the uncached-prefill
+            # estimate: an unrouted disaggregated context server (Ulysses CP,
+            # DKV) probes its own.
+            context_demotion_probe=(
+                is_disagg and _disagg_role(llm_args) == "context"
+                and not mapping.enable_attention_dp
+                and (mapping.has_cp_ulysses()
+                     or getattr(kv_cache_manager, "dkv", None) is not None)),
         )
     elif (scheduler_config is not None
           and scheduler_config.use_python_scheduler):
