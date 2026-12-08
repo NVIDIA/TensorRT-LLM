@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -161,6 +162,19 @@ class DecoderMetadata:
                 "RuntimeHooks.qsa requires the QSA sparse attention backend, got "
                 f"{type(self.attn_metadata).__name__}"
             )
+        # Skipping eager _refresh_qsa_token_mapping() under steady_replay_gap requires either a
+        # forward decode_prologue or the overlap scheduler's on_update_kv_lens() to rewrite the
+        # four token-mapping outputs before any reader.
+        if (
+            qsa.steady_replay_gap
+            and self.runtime_hooks.decode_prologue is None
+            and getattr(self._config, "disable_overlap_scheduler", False)
+        ):
+            logger.warning(
+                "Disabling QsaRuntimePolicy.steady_replay_gap because both decode_prologue is "
+                "None and disable_overlap_scheduler is True."
+            )
+            qsa = replace(qsa, steady_replay_gap=False)
         self.attn_metadata.qsa_policy = qsa
 
     def _arm_msa_policy(self, kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None) -> None:

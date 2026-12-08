@@ -61,7 +61,7 @@ def test_anchor_writers_mark_only_over_e4m3_anchors_with_the_switch(
 ):
     calls = []
     monkeypatch.setattr(M, "index_anchors_to_fp8", lambda *a: calls.append("convert"))
-    monkeypatch.setattr(M, "qsa_cold_index_mark", lambda *a: calls.append("mark"))
+    monkeypatch.setattr(M, "qsa_cold_index_mark", lambda *a, **kw: calls.append("mark"))
     core = SimpleNamespace(compress_ratio=4, index_key_fp8=fp8, cold_index_marks=fp8 and switch)
     M._index_anchors_fp8(core, None, None, None, None, 32)
     assert calls == (["convert", "mark"] if marks else (["convert"] if fp8 else []))
@@ -121,3 +121,12 @@ def test_the_codec_state_names_every_attention_layer(monkeypatch):
     assert codec == "codec"
     (state,) = created
     assert state.layer_ids == (3, 7) and state.num_planes == 13
+
+
+def test_cold_provider_run_noop_on_zero_pages(monkeypatch):
+    """`_run` returns immediately for `num_pages == 0` without calling `_pairs`."""
+    provider = P.QsaColdIndexProvider()
+    monkeypatch.setattr(
+        P, "_pairs", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("called"))
+    )
+    provider._run(None, 0, 0, 0, 0, 0, encode=True)

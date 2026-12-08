@@ -100,6 +100,7 @@ def _cold_index_mark_kernel(
     TPB: tl.constexpr,
     CR: tl.constexpr,
     NEXT_CLEAR: tl.constexpr,
+    CLEAR_POS0: tl.constexpr,
     BLOCK_R: tl.constexpr,
     M0: tl.constexpr,
     M1: tl.constexpr,
@@ -116,11 +117,14 @@ def _cold_index_mark_kernel(
     ).to(tl.int64)
     valid = valid & (page >= 0)
     is_anchor = valid & ((L + 1) % CR == 0)
-    # L == 0 is skipped: a graph-padded row carries L = 0 (an exact no-op of the compress) and must not
-    # clear a real request's page-0 marker. Group 0 of a request's first page is cleared by its
-    # second row (L == 1) instead, which no padded row carries: a request of 2 or 3 tokens leaves
-    # group 0 unanchored, and a stale marker there would hide its raw keys from the encoder.
-    is_first = valid & (((L % CR == 0) & (L > 0)) | (L == 1))
+    # When CLEAR_POS0 is False (CUDA-graph decode paths), L == 0 is skipped so graph-padded rows
+    # carrying L = 0 stay an exact no-op and never clear a real request's page-0 marker; group 0
+    # is cleared by L == 1 instead. Context prefill (no graph padding) passes CLEAR_POS0 = True
+    # so even a 1-token prompt (L == 0 only) clears any stale group-0 marker on a recycled page.
+    if CLEAR_POS0:
+        is_first = valid & ((L % CR == 0) | (L == 1))
+    else:
+        is_first = valid & (((L % CR == 0) & (L > 0)) | (L == 1))
     # the anchor row of the row's group (`ahead` rows on): in this call?
     ahead = (CR - 1) - L % CR
     r3 = r + ahead
@@ -163,6 +167,7 @@ def qsa_cold_index_mark(
     tokens_per_block: int,
     compress_ratio: int,
     next_clear: bool = True,
+    clear_pos0: bool = False,
 ) -> None:
     """The marker stores of one anchor writer's call, on its stream behind the compress and the
     e4m3 rounding: the call's rows as the writer got them (graph-padded rows carry `L = 0`, which
@@ -185,6 +190,7 @@ def qsa_cold_index_mark(
         TPB=tokens_per_block,
         CR=compress_ratio,
         NEXT_CLEAR=bool(next_clear),
+        CLEAR_POS0=bool(clear_pos0),
         BLOCK_R=block_r,
         M0=MARKER[0],
         M1=MARKER[1],

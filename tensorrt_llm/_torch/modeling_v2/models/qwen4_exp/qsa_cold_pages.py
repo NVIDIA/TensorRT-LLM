@@ -235,6 +235,8 @@ class QsaColdIndexPages(KVCacheCompressionManager):
     ) -> None:
         """One migration batch on the manager's stream: the host PageIndexPair array (dst, src
         int32) is copied to the device on that stream, then one launch."""
+        if num_pages <= 0:
+            return
         start = time.perf_counter()
         table = codec_state.tables[lifecycle_index]
         device = torch.device("cuda", codec_state.device)
@@ -282,11 +284,11 @@ def _side_planes(nbytes: int) -> Optional[int]:
 
 
 def _pairs(page_indices: int, num_pages: int, device: torch.device) -> torch.Tensor:
-    """The manager's host PageIndexPair array (dst, src int32), copied to the device on the current
-    stream. A pageable source: the copy has consumed it when the call returns."""
+    """The manager's host PageIndexPair array (dst, src int32), copied synchronously to the device
+    so the caller may safely free or reuse `page_indices` whether it is pageable or pinned."""
     array = (ctypes.c_int32 * (2 * num_pages)).from_address(page_indices)
     host = torch.frombuffer(array, dtype=torch.int32)
-    return host.to(device, non_blocking=True)
+    return host.to(device, non_blocking=False)
 
 
 def _warm(table: ColdIndexTables, device: torch.device, num_planes: int) -> None:
