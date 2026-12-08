@@ -460,10 +460,11 @@ def _check_ull_fp8_o_projections(model_config: ModelConfig) -> None:
                 )
 
     quant_dict = getattr(model_config, "quant_config_dict", None)
-    if isinstance(quant_dict, dict) and quant_dict:
-        default_algo = getattr(default_qc, "quant_algo", None)
-        is_mixed = default_algo == QuantAlgo.MIXED_PRECISION
-        has_attn_entries = any(".self_attn." in k for k in quant_dict)
+    default_algo = getattr(default_qc, "quant_algo", None)
+    is_mixed = default_algo == QuantAlgo.MIXED_PRECISION
+    if (isinstance(quant_dict, dict) and quant_dict) or is_mixed:
+        resolved_dict = quant_dict if isinstance(quant_dict, dict) else {}
+        has_attn_entries = any(".self_attn." in k for k in resolved_dict)
         missing_layers = []
         for layer_idx in required_layers:
             candidates = (
@@ -471,17 +472,19 @@ def _check_ull_fp8_o_projections(model_config: ModelConfig) -> None:
                 f"model.layers.{layer_idx}.self_attn.o_proj",
                 f"layers.{layer_idx}.self_attn.o_proj",
             )
-            matches = [quant_dict[k] for k in candidates if k in quant_dict]
+            matches = [resolved_dict[k] for k in candidates if k in resolved_dict]
             if matches:
-                for matched in matches:
-                    algo = getattr(matched, "quant_algo", None)
-                    group_size = getattr(matched, "group_size", None)
-                    if not _is_fp8_block_scales(algo) or group_size not in (None, 128):
-                        raise NoTarget(
-                            "the sm107 Kimi K3 ULL target requires 128x128 FP8 block-scaled "
-                            f"layer-0 and MLA o_proj, got layer {layer_idx} o_proj "
-                            f"quant_algo={algo!r} group_size={group_size!r}"
-                        )
+                selected = matches[0]
+                sel_algo = getattr(selected, "quant_algo", None)
+                sel_group = getattr(selected, "group_size", None)
+                if any(
+                    not _is_fp8_block_scales(getattr(m, "quant_algo", None)) for m in matches
+                ) or sel_group not in (None, 128):
+                    raise NoTarget(
+                        "the sm107 Kimi K3 ULL target requires 128x128 FP8 block-scaled "
+                        f"layer-0 and MLA o_proj, got layer {layer_idx} o_proj "
+                        f"quant_algo={sel_algo!r} group_size={sel_group!r}"
+                    )
             else:
                 missing_layers.append(layer_idx)
         if missing_layers and (
@@ -506,15 +509,18 @@ def _check_ull_fp8_o_projections(model_config: ModelConfig) -> None:
             )
             entries = [qlayers[k] for k in candidates if k in qlayers]
             if entries:
-                for entry in entries:
-                    algo = entry.get("quant_algo") if isinstance(entry, dict) else None
-                    group_size = entry.get("group_size") if isinstance(entry, dict) else None
-                    if not _is_fp8_block_scales(algo) or group_size not in (None, 128):
-                        raise NoTarget(
-                            "the sm107 Kimi K3 ULL target requires 128x128 FP8 block-scaled "
-                            f"layer-0 and MLA o_proj, got layer {layer_idx} o_proj "
-                            f"quant_algo={algo!r} group_size={group_size!r}"
-                        )
+                selected = entries[0]
+                sel_algo = selected.get("quant_algo") if isinstance(selected, dict) else None
+                sel_group = selected.get("group_size") if isinstance(selected, dict) else None
+                if any(
+                    not _is_fp8_block_scales(e.get("quant_algo") if isinstance(e, dict) else None)
+                    for e in entries
+                ) or sel_group not in (None, 128):
+                    raise NoTarget(
+                        "the sm107 Kimi K3 ULL target requires 128x128 FP8 block-scaled "
+                        f"layer-0 and MLA o_proj, got layer {layer_idx} o_proj "
+                        f"quant_algo={sel_algo!r} group_size={sel_group!r}"
+                    )
             else:
                 missing_layers.append(layer_idx)
         if missing_layers and has_attn_entries:
@@ -576,28 +582,26 @@ def _check_ull_drafter_checkpoint(spec: Any) -> None:
         )
     dspark_cfg = cfg_data.get("dspark_config") or {}
     dflash_cfg = cfg_data.get("dflash_config") or {}
-    markov_rank = spec_rank
-    if markov_rank is None:
-        for candidate in (
-            dspark_cfg.get("markov_rank") if isinstance(dspark_cfg, dict) else None,
-            dflash_cfg.get("markov_rank") if isinstance(dflash_cfg, dict) else None,
-            cfg_data.get("dspark_markov_rank"),
-            cfg_data.get("markov_rank"),
-        ):
-            if candidate is not None:
-                markov_rank = candidate
-                break
-    markov_head_type = spec_head
-    if markov_head_type is None:
-        for candidate in (
-            dspark_cfg.get("markov_head_type") if isinstance(dspark_cfg, dict) else None,
-            dflash_cfg.get("markov_head_type") if isinstance(dflash_cfg, dict) else None,
-            cfg_data.get("dspark_markov_head_type"),
-            cfg_data.get("markov_head_type"),
-        ):
-            if candidate is not None:
-                markov_head_type = candidate
-                break
+    markov_rank = None
+    for candidate in (
+        dspark_cfg.get("markov_rank") if isinstance(dspark_cfg, dict) else None,
+        dflash_cfg.get("markov_rank") if isinstance(dflash_cfg, dict) else None,
+        cfg_data.get("dspark_markov_rank"),
+        cfg_data.get("markov_rank"),
+    ):
+        if candidate is not None:
+            markov_rank = candidate
+            break
+    markov_head_type = None
+    for candidate in (
+        dspark_cfg.get("markov_head_type") if isinstance(dspark_cfg, dict) else None,
+        dflash_cfg.get("markov_head_type") if isinstance(dflash_cfg, dict) else None,
+        cfg_data.get("dspark_markov_head_type"),
+        cfg_data.get("markov_head_type"),
+    ):
+        if candidate is not None:
+            markov_head_type = candidate
+            break
     _check_ull_markov_head(markov_rank, markov_head_type)
 
 

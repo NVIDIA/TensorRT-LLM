@@ -5,8 +5,8 @@
 This is the host side of the FP4 MLA generation decode for the reference deployment:
 the CuTe DSL backend on SM107 with K3's packed decode kernel module
 (``kernels/fp4_mla_mufu16``, served ``set_fp4_mla_cutedsl_kernel_module``), the packed per-request
-query layout, ``max_splits_per_seq`` task slots per request (default 128 on SM107,
-``packed_plan_geometry``), and the page plan. The task plan and the split reduction are
+query layout, 8 split slots per request (``_SPLITS = 8``, makespan/LPT plan ``_LPT_PLAN = True``),
+and the page plan. The task plan and the split reduction are
 ``kernels/fp4_mla_packed_reduce`` (the served file); the KV cache layout, the length / page-table
 kernels and the workspaces are the FP4 MLA backend's (``metadata.fp4_mla_state``), whose helpers
 this module calls where #21996 kept them byte-identical.

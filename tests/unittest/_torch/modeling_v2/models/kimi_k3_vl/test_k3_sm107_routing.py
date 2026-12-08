@@ -614,7 +614,10 @@ def test_ull_declines_runtime_and_checkpoint_mismatches(tmp_path):
                 _model_config(_helix16_moetp16()),
                 _ull_args(
                     speculative_config=SimpleNamespace(
-                        max_draft_len=7, speculative_model=str(d_dir)
+                        max_draft_len=7,
+                        markov_rank=64,
+                        markov_head_type="vanilla",
+                        speculative_model=str(d_dir),
                     )
                 ),
             )
@@ -757,6 +760,16 @@ def test_ull_declines_runtime_and_checkpoint_mismatches(tmp_path):
     }
     with pytest.raises(NoTarget, match="layer 3 o_proj"):
         _route_name(mc_raw_missing_mla, _ull_args())
+
+    # Empty resolved MIXED_PRECISION quant_config_dict must not fall back to raw FP8_PB_WO.
+    mc_empty_mixed = _model_config(_helix16_moetp16())
+    mc_empty_mixed.pretrained_config.quantization_config = {"quantized_layers": raw_fp8_layers}
+    mc_empty_mixed.quant_config = SimpleNamespace(
+        quant_algo=QuantAlgo.MIXED_PRECISION, kv_cache_quant_algo=None
+    )
+    mc_empty_mixed.quant_config_dict = {}
+    with pytest.raises(NoTarget, match="layer 0 o_proj"):
+        _route_name(mc_empty_mixed, _ull_args())
 
 
 def test_ull_declines_disabled_shared_draft_kv(monkeypatch):
