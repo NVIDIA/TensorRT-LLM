@@ -4733,8 +4733,14 @@ class KvCacheCreator:
                 or self._remote_donor is not None):
             return
         from .kv_cache.remote_donor import start_donation
-        self._remote_donor = start_donation(remote_config,
-                                            torch.cuda.current_device())
+        kv_config = self._kv_cache_config
+        strict_host_tier = (kv_config.host_cache_bind_to_gpu_numa_node
+                            and kv_config.host_cache_size != 0)
+        self._remote_donor = start_donation(
+            remote_config,
+            torch.cuda.current_device(),
+            prefer_gpu_numa_node=not strict_host_tier,
+        )
         # Placed before the estimation probe and its warmup take host memory, which would leave the donation short.
         self._remote_donor.wait_started()
 
