@@ -1050,8 +1050,10 @@ def _host_tier_numa_node(quota: int, mapping: Mapping) -> int:
         if available < quota * ranks_on_node:
             problem = (
                 f"kv_cache_config.host_cache_bind_to_gpu_numa_node: NUMA node {node} of "
-                f"{placement[0]} has {available} bytes available, but {ranks_on_node} rank(s) "
-                f"bind {quota}-byte host cache tiers to it ({quota * ranks_on_node} bytes). "
+                f"{placement[0]} has {available} bytes available (after any memory already taken "
+                f"on the node, such as a remote cache donation via remote_cache_config.donor.size), "
+                f"but {ranks_on_node} rank(s) bind {quota}-byte host cache tiers to it "
+                f"({quota * ranks_on_node} bytes). "
                 "Lower kv_cache_config.host_cache_size or turn the field off."
             )
     failed = int(problem is not None)
@@ -2397,6 +2399,7 @@ class KVCacheManagerV2(BaseResourceManager):
     gen_preemption_headroom: int = 0
     # Host memory this rank donates to remote cache levels (remote_cache_config.donor); closed by shutdown().
     _remote_donor: Optional["RemoteMemDonor"] = None
+    _donation_prefers_gpu_node: bool = True
     # The remote config of a donation this manager owns, started or not; a failure leaves its marker.
     _planned_donation: Optional[RemoteCacheConfig] = None
     # True while a __init__ wrapped by _withdraws_remote_donation_on_error runs.
@@ -3384,6 +3387,7 @@ class KVCacheManagerV2(BaseResourceManager):
             if kv_cache_config.host_cache_bind_to_gpu_numa_node:
                 host_tier_numa_node = _host_tier_numa_node(int(host_quota), mapping)
             cache_tiers.append(HostCacheTierConfig(quota=int(host_quota)))
+        self._donation_prefers_gpu_node = host_tier_numa_node is None
         disk_cache_size = kv_cache_config.disk_cache_size
         if disk_cache_size is not None and disk_cache_size > 0:
             disk_cache_path = kv_cache_config.disk_cache_path
@@ -10178,7 +10182,11 @@ class KVCacheManagerV2(BaseResourceManager):
         )
         if remote_config.donor is not None and self._remote_donor is None:
             # This rank's memory joins the pool before its own cache exists: clients wait for donors.
-            self._remote_donor = start_donation(remote_config, torch.cuda.current_device())
+            self._remote_donor = start_donation(
+                remote_config,
+                torch.cuda.current_device(),
+                prefer_gpu_numa_node=self._donation_prefers_gpu_node,
+            )
         level = remote_config.level
         if level is not None:
             if level.expected is not None:

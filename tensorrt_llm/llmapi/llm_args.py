@@ -273,43 +273,44 @@ class DecodeCudaGraphConfig(BaseCudaGraphConfig):
     mode: Literal["decode"] = Field(
         default="decode", description="CUDA graph configuration mode.")
 
-    sampling_variants: Optional[List[Literal[
-        "greedy", "advanced", "temperature_only"]]] = Field(
-            default=None,
-            min_length=1,
-            description=
-            "Sampling variants captured as CUDA graphs with one-engine speculative "
-            "decoding. 'greedy' serves decode batches whose requests all decode "
-            "greedily; 'advanced' serves batches with a sampled request, one whose "
-            "temperature, top-k, top-p or min-p does not resolve to greedy decoding "
-            "(a seed or a penalty alone does not); 'temperature_only' serves sampled "
-            "batches whose sampled requests are unseeded and set only a temperature of at least 1e-4, where the "
-            "target tokens are sampled from vocabulary-sharded logits: MTP-Eagle "
-            "one-model decode with spec-decode fast paths, or with "
-            "TLLM_SPEC_VOCAB_PARALLEL_TEMPERATURE=1 and an eligible vocabulary-sharded "
-            "LM head. Both MTP-Eagle paths require tensor parallelism without attention DP, "
-            "relaxed acceptance, guided decoding or watermark_config. Embedded "
-            "DSpark drafts in the target checkpoint (the DeepSeek-V4 "
-            "family) support this with tensor parallelism, or with attention DP and "
-            "enable_lm_head_tp_in_adp. Both need no rejection sampling or "
-            "penalties; elsewhere the first capture rejects it. By default every "
-            "variant the engine supports is captured. "
-            "Without 'temperature_only', temperature-only batches use "
-            "'advanced'. Without 'greedy', greedy batches use the sampled graphs "
-            "('temperature_only' if listed, else 'advanced') and still decode "
-            "greedily, but add sampling-parameter and RNG-state uploads, take the "
-            "sampled path in eager steps too, can break exact ties differently on "
-            "'advanced', and lose the argmax fast paths: with rejection sampling, "
-            "argmax drafting and its LM-head-TP path, and the vocabulary-sharded "
-            "target argmax where the model has one (models with the spec-decode fast "
-            "paths and embedded DSpark drafts keep it by listing "
-            "'temperature_only', unless they use rejection sampling; DFlash with "
-            "tensor parallelism keeps its shard selection "
-            "without rejection sampling and with advanced_sampling_mode "
-            "'no_topk_no_topp'). Without 'advanced', a sampled batch that "
-            "'temperature_only' does not serve runs eagerly; under attention DP the "
-            "whole step then runs eagerly on every rank.",
-            status="prototype")
+    sampling_variants: Optional[List[Literal["greedy", "advanced", "temperature_only"]]] = Field(
+        default=None,
+        min_length=1,
+        description=
+        "Sampling variants captured as CUDA graphs with one-engine speculative "
+        "decoding. 'greedy' serves decode batches whose requests all decode "
+        "greedily; 'advanced' serves batches with a sampled request, one whose "
+        "temperature, top-k, top-p or min-p does not resolve to greedy decoding "
+        "(a seed or a penalty alone does not); 'temperature_only' serves sampled "
+        "batches whose sampled requests are unseeded and set only a temperature of at least 1e-4, where the "
+        "target tokens are sampled from vocabulary-sharded logits or a fused Blackwell BF16 Gumbel-Max "
+        "target head: MTP-Eagle "
+        "one-model decode with spec-decode fast paths, or with "
+        "TLLM_SPEC_VOCAB_PARALLEL_TEMPERATURE=1 and an eligible vocabulary-sharded "
+        "LM head. Both MTP-Eagle paths require tensor parallelism without attention DP, "
+        "relaxed acceptance, guided decoding or watermark_config. Embedded "
+        "DSpark drafts in the target checkpoint (the DeepSeek-V4 "
+        "family) support this without pipeline parallelism: from vocabulary shards "
+        "(with tensor parallelism, or with attention DP and enable_lm_head_tp_in_adp), "
+        "or from a replicated BF16 LM head on Blackwell (SM100/SM103). Both need no rejection sampling or "
+        "penalties; elsewhere the first capture rejects it. By default every "
+        "variant the engine supports is captured. "
+        "Without 'temperature_only', temperature-only batches use "
+        "'advanced'. Without 'greedy', greedy batches use the sampled graphs "
+        "('temperature_only' if listed, else 'advanced') and still decode "
+        "greedily, but add sampling-parameter and RNG-state uploads, take the "
+        "sampled path in eager steps too, can break exact ties differently on "
+        "'advanced', and lose the argmax fast paths: with rejection sampling, "
+        "argmax drafting and its LM-head-TP path, and the vocabulary-sharded "
+        "target argmax where the model has one (models with the spec-decode fast "
+        "paths and embedded DSpark drafts keep it by listing "
+        "'temperature_only', unless they use rejection sampling; DFlash with "
+        "tensor parallelism keeps its shard selection "
+        "without rejection sampling and with advanced_sampling_mode "
+        "'no_topk_no_topp'). Without 'advanced', a sampled batch that "
+        "'temperature_only' does not serve runs eagerly; under attention DP the "
+        "whole step then runs eagerly on every rank.",
+        status="prototype")
 
     @field_validator("sampling_variants")
     @classmethod
@@ -2280,6 +2281,23 @@ class MoeWarmupPlacementConfig(StrictBaseModel):
         "A round whose plan lowers the slowest rank's load over the mean rank load, averaged over "
         "the layers, by fewer than this many percentage points (not a fraction, unlike min_gain) "
         "moves nothing; 0 turns the check off.",
+        status="prototype")
+    step_ema: float = Field(
+        default=0.0,
+        ge=0.0,
+        lt=1.0,
+        allow_inf_nan=False,
+        description=
+        "Per-planned-round exponential smoothing factor over counter increments on rank 0; "
+        "0 disables EMA and plans directly on the decayed counters.",
+        status="prototype")
+    drift_alpha: float = Field(
+        default=0.0,
+        ge=0.0,
+        allow_inf_nan=False,
+        description=
+        "First-order extrapolation gain applied on rounds 2+ to each layer's round-to-round "
+        "normalized routing distribution delta; 0 disables extrapolation.",
         status="prototype")
 
 
@@ -10466,17 +10484,17 @@ class TorchLlmArgs(BaseLlmArgs):
         from tensorrt_llm._torch.speculative.interface import \
             supports_sharded_target_sampling
 
-        # Only an embedded DSpark draft samples target tokens from vocabulary shards.
-        dspark_shards = (
-            spec_config.spec_dec_mode.is_dspark()
-            and spec_config.draft_is_embedded_in_target
-            and (self.enable_lm_head_tp_in_adp if self.enable_attention_dp else
-                 self.tensor_parallel_size > 1))
+        # An embedded DSpark draft samples temperature-only target tokens without PP:
+        # from vocabulary shards (TP > 1 or ADP with enable_lm_head_tp_in_adp) or from a
+        # replicated BF16 head via the fused Blackwell Gumbel-Max epilogue.
+        dspark_temperature = (spec_config.spec_dec_mode.is_dspark()
+                              and spec_config.draft_is_embedded_in_target
+                              and self.pipeline_parallel_size == 1)
         # Batches never select temperature_only with rejection sampling,
         # penalties or a watermark.
         if (spec_config.use_rejection_sampling or spec_config.enable_penalty
                 or self.watermark_config is not None
-                or not (dspark_shards or supports_sharded_target_sampling(
+                or not (dspark_temperature or supports_sharded_target_sampling(
                     spec_config,
                     types.SimpleNamespace(
                         tp_size=self.tensor_parallel_size,
@@ -10484,9 +10502,9 @@ class TorchLlmArgs(BaseLlmArgs):
             raise ValueError(
                 "cuda_graph_config.sampling_variants lists 'temperature_only', which "
                 "needs MTP-Eagle one-model decoding with tensor parallelism and without "
-                "attention DP or relaxed acceptance, or an embedded DSpark draft with "
-                "tensor parallelism or with attention DP and enable_lm_head_tp_in_adp, "
-                "and no rejection sampling, penalties or watermark_config")
+                "attention DP or relaxed acceptance, or an embedded DSpark draft without "
+                "pipeline parallelism, and no rejection sampling, penalties or watermark_config"
+            )
         return self
 
     @model_validator(mode="after")

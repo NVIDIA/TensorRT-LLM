@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import traceback
+import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from enum import IntEnum
@@ -163,9 +164,10 @@ from .request_utils import (RequestBroadcaster,
                             derive_attention_dp_per_rank_request_cap,
                             drain_queued_items, get_from_waiting_queue,
                             get_num_child_requests, merge_requests)
-from .resource_manager import (KVCacheManager, NoFreeSlotsError,
-                               ResourceManager, ResourceManagerType,
-                               is_context_only_kv_cache, request_context)
+from .resource_manager import (BaseResourceManager, KVCacheManager,
+                               NoFreeSlotsError, ResourceManager,
+                               ResourceManagerType, is_context_only_kv_cache,
+                               request_context)
 from .response_utils import prepare_response, publish_execution_metadata
 from .runtime_hooks import ExecutorEvents, RuntimeHooks, runtime_hooks_of
 from .sampler import (AsyncWorkerMixin, Sampler, SamplerEvent, SampleState,
@@ -911,6 +913,11 @@ def _without_batch_idx_first(requests: List[LlmRequest]) -> List[LlmRequest]:
     ]
 
 
+_TORCH_MEM_FRACTION_LOCK = threading.Lock()
+_ACTIVE_TORCH_MEM_FRACTIONS: dict[int, weakref.WeakKeyDictionary["PyExecutor",
+                                                                 float]] = {}
+
+
 class PyExecutor:
     # Requests generate tokens, rather than finish after one forward.
     is_generation_model = True
@@ -986,6 +993,8 @@ class PyExecutor:
     _fetch_may_block = False
     # Holds context final windows across passes when that empties decoder passes (set by __init__).
     ctx_decoder_batcher: Optional[CtxDecoderBatcher] = None
+    # Process-wide PyTorch CUDA memory fraction applied for this executor on creation.
+    _torch_mem_fraction: Optional[float] = None
 
     def __init__(
         self,
@@ -1420,15 +1429,14 @@ class PyExecutor:
         self._finish_inforward_snapshots = (
             self._is_kv_manager_v2
             and self.kv_cache_manager.inforward_snapshot_rows > 0)
-        # A request's unique tokens are read only by block reuse, V1 managers
-        # and a transceiver that keys transfers on them; otherwise none are built.
-        self.track_unique_tokens = any(
-            not isinstance(manager, KVCacheManagerV2)
-            or manager.enable_block_reuse
-            for manager in (self.kv_cache_manager, self.draft_kv_cache_manager)
-            if manager is not None) or (
-                self.kv_cache_transceiver is not None
-                and self.kv_cache_transceiver.reads_unique_tokens)
+        cross_kv_cache_manager = self.resource_manager.resource_managers.get(
+            ResourceManagerType.CROSS_KV_CACHE_MANAGER)
+        self.track_unique_tokens = self._should_track_unique_tokens(
+            self.kv_cache_manager,
+            self.draft_kv_cache_manager,
+            cross_kv_cache_manager,
+            self.kv_cache_transceiver,
+        )
         self.enable_joint_kv_cache_reuse = (
             self._is_kv_manager_v2
             and self.kv_cache_manager.enable_joint_kv_cache_reuse)
@@ -3175,6 +3183,63 @@ class PyExecutor:
             self.executed_batch_response_queue = None
         self._resources_released = True
 
+    def register_torch_mem_fraction(self, fraction: Optional[float]) -> None:
+        """Record this executor as an active memory-cap owner on its CUDA device."""
+        self._torch_mem_fraction = fraction
+        with _TORCH_MEM_FRACTION_LOCK:
+            owners = _ACTIVE_TORCH_MEM_FRACTIONS.get(self.device_id)
+            if fraction is None:
+                if owners is not None:
+                    owners.pop(self, None)
+                    if not owners:
+                        _ACTIVE_TORCH_MEM_FRACTIONS.pop(self.device_id, None)
+                return
+            if owners is None:
+                owners = weakref.WeakKeyDictionary()
+                _ACTIVE_TORCH_MEM_FRACTIONS[self.device_id] = owners
+            owners[self] = fraction
+
+    def _release_torch_mem_fraction(self) -> None:
+        """Release this executor's memory-cap ownership on its CUDA device."""
+        own_fraction = self._torch_mem_fraction
+        self._torch_mem_fraction = None
+        if own_fraction is None:
+            return
+        with _TORCH_MEM_FRACTION_LOCK:
+            owners = _ACTIVE_TORCH_MEM_FRACTIONS.get(self.device_id)
+            if owners is not None:
+                owners.pop(self, None)
+                if not owners:
+                    _ACTIVE_TORCH_MEM_FRACTIONS.pop(self.device_id, None)
+            remaining_caps = list(owners.values()) if owners else []
+            if not (torch.cuda.is_available() and torch.cuda.is_initialized()):
+                return
+            try:
+                current = torch.cuda.get_per_process_memory_fraction(
+                    self.device_id)
+                if remaining_caps:
+                    if math.isclose(current,
+                                    own_fraction,
+                                    rel_tol=0.0,
+                                    abs_tol=1e-6):
+                        target = min(remaining_caps)
+                        if not math.isclose(
+                                current, target, rel_tol=0.0, abs_tol=1e-6):
+                            torch.cuda.set_per_process_memory_fraction(
+                                target, device=self.device_id)
+                elif math.isclose(current,
+                                  own_fraction,
+                                  rel_tol=0.0,
+                                  abs_tol=1e-6):
+                    torch.cuda.set_per_process_memory_fraction(
+                        1.0, device=self.device_id)
+            except RuntimeError as exc:
+                logger.warning(
+                    "Failed to restore PyTorch CUDA memory fraction on device %s: %s",
+                    self.device_id,
+                    exc,
+                )
+
     def shutdown(self) -> None:
         """Finally close the executor; closed executors cannot be rebound."""
         if self._closed:
@@ -3197,6 +3262,8 @@ class PyExecutor:
                     release_model_owned_graphs=True)
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
+        if self._torch_mem_fraction is not None:
+            self._release_torch_mem_fraction()
         self._closed = True
         # The snapshot above keeps the model owners reachable for the outer
         # worker's collective terminal cleanup.
@@ -15032,6 +15099,28 @@ class PyExecutor:
                     or now >= deadline):
                 return
             self._intake_window.wait(deadline - now)
+
+    @staticmethod
+    def _should_track_unique_tokens(
+        kv_cache_manager: Optional[BaseResourceManager],
+        draft_kv_cache_manager: Optional[BaseResourceManager],
+        cross_kv_cache_manager: Optional[BaseResourceManager],
+        kv_cache_transceiver: Optional[KvCacheTransceiver],
+    ) -> bool:
+        """Whether admitted requests must build C++ UniqueToken vectors.
+
+        KVCacheManagerV2 keys block reuse on raw prompt token views rather than
+        LlmRequest unique tokens (and cross-attention encoder unique tokens are
+        populated independently of ``mTrackUniqueTokens``). Tracking remains
+        enabled whenever any V1 KV cache manager or a transceiver that reads
+        unique tokens is active.
+        """
+        if any(not isinstance(manager, KVCacheManagerV2)
+               for manager in (kv_cache_manager, draft_kv_cache_manager,
+                               cross_kv_cache_manager) if manager is not None):
+            return True
+        return (kv_cache_transceiver is not None
+                and kv_cache_transceiver.reads_unique_tokens)
 
     @nvtx_range("_handle_first_token_response")
     def _handle_first_token_response(self,

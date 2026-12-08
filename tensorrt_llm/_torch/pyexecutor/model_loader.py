@@ -47,6 +47,7 @@ from ..mmap_utils import (page_cache_bytes, release_file_page_cache,
                           wait_for_page_migration_to_settle)
 from ..model_config import ModelConfig
 from ..modeling_v2 import modeling_v2_resolve, modeling_v2_resolve_on_all_ranks
+from ..modeling_v2._router_index import without_feature_checks
 from ..models import AutoModelForCausalLM
 from ..models.checkpoints import memory_init, model_hooks
 from ..models.checkpoints.base_weight_mapper import BaseWeightMapper
@@ -1406,8 +1407,12 @@ class ModelLoader:
                 architectures[0]) or model_cls
         if preference_cls is None:
             # An architecture served only by modeling_v2 targets: the target
-            # supplies the model defaults and engine preferences.
-            preference_cls = model_cls = modeling_v2_resolve(config, llm_args)
+            # supplies the model defaults and engine preferences. Defer _features
+            # validation until load_config after those defaults (and Mamba
+            # snapshot adjustments) have updated llm_args.
+            with without_feature_checks():
+                preference_cls = model_cls = modeling_v2_resolve(
+                    config, llm_args)
             if model_cls is not None:
                 _reject_unsupported_model_llm_args(llm_args, model_cls)
 

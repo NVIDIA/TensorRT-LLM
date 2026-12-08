@@ -365,10 +365,10 @@ class TestCaptureReplayStaticTensors:
             return input_ids.clone() + position_ids.clone()
 
         decoder = DecoderRunner.__new__(DecoderRunner)
-        decoder._inputs = SimpleNamespace(moe_graph_padding=None)
         decoder._model_caller = model_call
         decoder._eager_workspace_reclaimer = None
         decoder._moe_workspace_reclaimer = None
+        decoder._inputs = SimpleNamespace(moe_graph_padding=None)
 
         def forward_fn(inputs: dict) -> torch.Tensor:
             if kind == "decoder":

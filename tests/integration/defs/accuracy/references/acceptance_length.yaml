@@ -357,6 +357,20 @@ ModelingV2Glm53FlashNvfp4Sm10xTp4::mtp3:
   ref_al: 3.3897
   min_al: 3.2202
 
+# Read by the DSpark rows of the deepseek_v41 modeling_v2 gates (TestModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2
+# and TestModelingV2DeepseekV41FlashNvfp4Sm103Dep::test_gsm8k), in the same run as their GSM8K. Keyed by target and
+# variant for the same reason as the ModelingV2DeepseekR10528Nvfp4Sm10xDefault::mtp3 entry above.
+ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2::dspark5:
+  # Full gsm8k on GB300 under the test's tep8 DSpark-5 config, every iteration counted: stock (modeling_v2="off")
+  # 3.3672, modeling_v2 3.4216. ref_al is the STOCK reading, so the gate is not self-referential; min_al is 95% of it.
+  ref_al: 3.3672
+  min_al: 3.1988
+ModelingV2DeepseekV41FlashNvfp4Sm103Dep::dep8-dspark3:
+  # Full gsm8k on GB300 under the test's dep8 MegaMoE + static EPLB DSpark-3 config, every iteration counted: stock
+  # (modeling_v2="off") 2.8847, modeling_v2 2.9110. ref_al is the STOCK reading; min_al is 95% of it.
+  ref_al: 2.8847
+  min_al: 2.7405
+
 # Beam NVFP4 TP4, DFlash2 and FP8 KV on four GB300s at reasoning_effort=128.
 # The pinned GSM8K first 100 scored 98/100. Across those 100 completed requests,
 # 21,896 accepted draft tokens / 5,474 verification steps + 1 target token = 5.0.
