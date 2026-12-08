@@ -466,6 +466,13 @@ class DsaFp8DecodePrologueKernel:
                     _st_v4_b32(latent + (t * self.latent_chunks + Int64(j)) * 16, v)
 
 
+DsaFp8DecodePrologueKernel.kernel.set_name_prefix(
+    DsaFp8DecodePrologueKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 # ---------------------------------------------------------------------------
 # Host side
 # ---------------------------------------------------------------------------

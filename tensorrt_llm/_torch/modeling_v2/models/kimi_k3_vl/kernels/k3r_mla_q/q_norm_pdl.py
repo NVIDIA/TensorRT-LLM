@@ -215,6 +215,13 @@ class _LaunchReleaseRMSNormKernel(RMSNormKernel):
             cute.copy(copy_atom_store, tXrO, tXgO, pred=tXpX)
 
 
+_LaunchReleaseRMSNormKernel.kernel.set_name_prefix(
+    _LaunchReleaseRMSNormKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @functools.cache
 def _compiled(dtype_str: str, H: int, sm_version: int, contiguous: bool):
     """Compile like FlashInfer's ``_get_compiled_rmsnorm_kernel`` (weight_bias 0, PDL on)."""

@@ -66,6 +66,8 @@ from cutlass.cute import runtime as _crt
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils.smem_allocator import SmemAllocator
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from ....cute_dsl_file_cache import KernelCache
 from . import gvr_topk_decode_self_sampling_bf16 as _bf16
 from . import gvr_topk_decode_self_sampling_fp16 as _fp16
@@ -8267,6 +8269,9 @@ class GvrMainKernel:
         )
 
 
+set_attention_kernel_name(GvrMainKernel.kern)
+
+
 # ---------------------------------------------------------------------------
 # compile cache + torch-facing entry
 # ---------------------------------------------------------------------------
@@ -16067,6 +16072,13 @@ class GvrTopkRegKernel:
             )
 
 
+set_attention_kernel_name(GvrTopkRegKernel.kern)
+set_attention_kernel_name(GvrTopkRegKernel.kern_cr)
+set_attention_kernel_name(GvrTopkRegKernel.kern_crc)
+set_attention_kernel_name(GvrTopkRegKernel.kern_crl)
+set_attention_kernel_name(GvrTopkRegKernel.kern_cr2)
+
+
 # ---------------------------------------------------------------------------
 # host wrapper: compile cache + route()-driven entry
 # ---------------------------------------------------------------------------
@@ -19420,6 +19432,10 @@ class GvrClusKernel:
             min_blocks_per_mp=self.minb,
             use_pdl=self.pdl,
         )
+
+
+set_attention_kernel_name(GvrClusKernel.kern)
+set_attention_kernel_name(GvrClusKernel.kern_fin)
 
 
 # ---------------------------------------------------------------------------
@@ -23844,6 +23860,9 @@ class GvrRegClusKernel:
         )
 
 
+set_attention_kernel_name(GvrRegClusKernel.kern)
+
+
 # ---------------------------------------------------------------------------
 # host wrapper: compile cache + route()-driven entry
 # ---------------------------------------------------------------------------
@@ -24530,6 +24549,10 @@ class ComplementKernel:
                 smem=128,
                 min_blocks_per_mp=4,
             )
+
+
+set_attention_kernel_name(ComplementKernel.kernel)
+set_attention_kernel_name(ComplementKernel.kernel_bf)
 
 
 _COMPLEMENT_COMPILE_CACHE: dict[tuple[Any, ...], Any] = KernelCache(

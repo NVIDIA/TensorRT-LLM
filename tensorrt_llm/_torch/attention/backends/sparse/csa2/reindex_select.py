@@ -5,6 +5,8 @@ one 16- or 8-CTA cluster per query row, bit for bit the two launches' selection.
 
 import torch
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 _COMPILED: dict = {}
 THREADS = 512
 WIDTH = 16384
@@ -961,6 +963,8 @@ def _kernel_class():
             src = tcgen05.get_s2t_smem_desc_tensor(tiled, thr.partition_S(s_compact))
             dst = thr.partition_D(t_compact)
             cute.copy(tiled, src, dst)
+
+    set_attention_kernel_name(ReindexSelectKernel.fused_kernel)
 
     return ReindexSelectKernel
 

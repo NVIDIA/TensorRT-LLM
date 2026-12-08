@@ -29,6 +29,8 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.utils import SmemAllocator
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from ...common.expmath import RN, bf16x2, e4m3x4, pow2_ceil_448, u2f
 from ...common.mem import gptr, store_vector
 from ...constants import V_MEAN_HEADROOM
@@ -273,6 +275,9 @@ def basis_kernel(
     )
 
 
+set_attention_kernel_name(basis_kernel, family="DecoAttention", variant="sm120_fp8pv")
+
+
 @cute.kernel
 def v_kernel(
     v_p: Int64,
@@ -367,3 +372,6 @@ def v_kernel(
             flag_tile(flags_p, bh, tile, T, bad)
         # the threads of the CTA start the next item together
         cute.arch.sync_threads()
+
+
+set_attention_kernel_name(v_kernel, family="DecoAttention", variant="sm120_fp8pv")

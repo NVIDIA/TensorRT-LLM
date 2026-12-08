@@ -533,6 +533,13 @@ class IndexDecodeScoreKernel:
                         cute.arch.mbarrier_wait(tma_full_mbar + 1 % num_stages, 0)
 
 
+IndexDecodeScoreKernel.kernel.set_name_prefix(
+    f"{IndexDecodeScoreKernel.kernel.__qualname__.replace('.', '_')}_m3_sm103_tp4",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 class IndexScoreRunner:
     """Compiled ``IndexDecodeScoreKernel`` variants, keyed by (index dtype, index heads, decode query length, head dim,
     split_k, early issue). Batch, query-token count, page count and block-table width stay symbolic, so one compile

@@ -283,3 +283,10 @@ class _SelectLongDslKernel:
             stream=stream,
             use_pdl=self.use_pdl,
         )
+
+
+_SelectLongDslKernel.kernel.set_name_prefix(
+    _SelectLongDslKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

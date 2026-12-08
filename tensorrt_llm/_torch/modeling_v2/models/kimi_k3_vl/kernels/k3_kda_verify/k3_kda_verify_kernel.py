@@ -813,6 +813,13 @@ def k3_kda_verify_kernel(
             )
 
 
+k3_kda_verify_kernel.set_name_prefix(
+    k3_kda_verify_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @cute.jit
 def k3_kda_verify(
     w_fb: cute.Tensor,  # bf16 [H * K, K]: the f_b weight (out, in)

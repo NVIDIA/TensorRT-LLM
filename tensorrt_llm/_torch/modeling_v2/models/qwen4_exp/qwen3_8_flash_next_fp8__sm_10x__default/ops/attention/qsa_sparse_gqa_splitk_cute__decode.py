@@ -972,6 +972,13 @@ class _SplitKernel:
                         )
 
 
+_SplitKernel.kernel.set_name_prefix(
+    f"{_SplitKernel.kernel.__qualname__.replace('.', '_')}_splitk",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 # ---------------------------------------------------------------------------------------
 # merge kernel (splits > 1)
 # ---------------------------------------------------------------------------------------
@@ -1104,6 +1111,13 @@ class _MergeKernel:
                 att = merged.to(cutlass.BFloat16).to(cutlass.Float32)
                 merged = att * (1.0 / (1.0 + cute.math.exp(-gval)))
             mOut[row, head, c0 + tidx] = merged.to(cutlass.BFloat16)
+
+
+_MergeKernel.kernel.set_name_prefix(
+    f"{_MergeKernel.kernel.__qualname__.replace('.', '_')}_splitk",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 # ---------------------------------------------------------------------------------------

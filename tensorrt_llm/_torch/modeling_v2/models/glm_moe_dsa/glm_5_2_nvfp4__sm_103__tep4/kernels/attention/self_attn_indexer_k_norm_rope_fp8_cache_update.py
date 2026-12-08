@@ -220,6 +220,13 @@ def self_attn_indexer_k_norm_rope_fp8_cache_update(
     # an explicit griddepcontrol signal on this latency-sensitive path.
 
 
+self_attn_indexer_k_norm_rope_fp8_cache_update.set_name_prefix(
+    self_attn_indexer_k_norm_rope_fp8_cache_update.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @cute.jit
 def indexer_k_cache_update_rows(
     block_row: cutlass.Int32,

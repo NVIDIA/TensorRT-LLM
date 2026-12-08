@@ -75,6 +75,8 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils.distributed import atomicAdd
 from cutlass.utils.smem_allocator import SmemAllocator
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 RUNGS = 8
 MAXPASS = 8
 SS = 32  # P2a sample stride (float4s)
@@ -1816,6 +1818,9 @@ class GvrTpKernel:
             stream=stream,
             min_blocks_per_mp=2,
         )
+
+
+set_attention_kernel_name(GvrTpKernel.gvr_tp_kernel)
 
 
 # ---------------------------------------------------------------------------

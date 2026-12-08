@@ -3204,6 +3204,17 @@ def clear_compilation_cache() -> None:
     _compile_k2.cache_clear()
 
 
+ChunkKdaFwdK1.kernel.set_name_prefix(
+    ChunkKdaFwdK1.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+ChunkKdaFwdK2.kernel.set_name_prefix(
+    ChunkKdaFwdK2.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
 __all__ = [
     "chunk_kda_fwd_k1",
     "chunk_kda_fwd_k2",

@@ -15,6 +15,8 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.memory import SmemAllocator
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 
 @dataclass(frozen=True)
 class KernelLaunch:
@@ -529,6 +531,9 @@ class PagedMQALogitsMetadataKernel:
 
                 schedule_meta[sm_idx_local, 0] = q_idx_out
                 schedule_meta[sm_idx_local, 1] = kv_split_idx
+
+
+set_attention_kernel_name(PagedMQALogitsMetadataKernel.kernel)
 
 
 def frontend_cache_token() -> bool:

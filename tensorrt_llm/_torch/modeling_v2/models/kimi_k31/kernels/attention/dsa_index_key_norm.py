@@ -226,6 +226,13 @@ class IndexKeyNormKernel:
             _st_v4_b32(out_ptr + t * (HEAD_DIM * 2) + Int64(lane * 16), normed)
 
 
+IndexKeyNormKernel.kernel.set_name_prefix(
+    IndexKeyNormKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 _COMPILED: dict = {}
 
 

@@ -64,6 +64,8 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.typing import Int64
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from .kda_mtp_decode import (
     NUM_THREADS,
     T_PAD,
@@ -1253,3 +1255,6 @@ def kda_decode_mtp_2cta_kernel(
     # the state stores must have read their smem boxes before the CTA exits
     if (tidx == 0) | (tidx == 256):
         cute.arch.cp_async_bulk_wait_group(0, read=True)
+
+
+set_attention_kernel_name(kda_decode_mtp_2cta_kernel)

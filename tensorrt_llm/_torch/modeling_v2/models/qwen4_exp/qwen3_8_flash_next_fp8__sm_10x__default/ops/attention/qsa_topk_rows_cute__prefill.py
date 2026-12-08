@@ -521,6 +521,13 @@ class _TopkRowsKernel:
                     mSel[row, col] = val
 
 
+_TopkRowsKernel.kernel.set_name_prefix(
+    _TopkRowsKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 _COMPILED: dict = {}
 _INDEX_TYPES = {torch.int32: cutlass.Int32, torch.int64: cutlass.Int64}
 

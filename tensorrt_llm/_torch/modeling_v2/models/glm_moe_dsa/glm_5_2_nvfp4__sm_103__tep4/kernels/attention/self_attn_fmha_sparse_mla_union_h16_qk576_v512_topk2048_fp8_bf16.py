@@ -1204,6 +1204,13 @@ def _fmha_union_kernel(
         prims.barrier_cluster_wait()
 
 
+_fmha_union_kernel.set_name_prefix(
+    _fmha_union_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @cute.jit
 def _publish_stats(
     partial_stats,

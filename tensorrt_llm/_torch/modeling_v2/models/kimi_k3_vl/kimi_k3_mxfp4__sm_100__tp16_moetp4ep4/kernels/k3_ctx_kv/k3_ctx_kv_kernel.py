@@ -801,6 +801,13 @@ def k3_ctx_kv_kernel(
                 counter.store(cutlass.Int32(0), idx=0)
 
 
+k3_ctx_kv_kernel.set_name_prefix(
+    k3_ctx_kv_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 def _weight_tensor_map(w, n_rows, k_in):
     """W as five TMA dimensions (64-element column chunk, row, 64-element chunk index, 1, 1) so one call per k-tile
     lands both 128-byte-swizzled halves; strides in 16-byte units."""

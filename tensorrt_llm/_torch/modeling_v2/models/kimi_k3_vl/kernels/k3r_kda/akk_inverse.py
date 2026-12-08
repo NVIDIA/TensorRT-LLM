@@ -972,6 +972,13 @@ def akk_inv_kernel(
                 mOut[b_idx, t_row, h_idx, pair] = final
 
 
+akk_inv_kernel.set_name_prefix(
+    akk_inv_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 # ===========================================================================
 # Host JIT function
 # ===========================================================================

@@ -1220,6 +1220,21 @@ Working rules:
   abstraction.
 - Treat cache-manager mismatch as a real blocker.
 
+### 4.4 CuTe DSL device names in Nsight Systems
+
+Set the profiler prefix on each `@cute.kernel` device entry before its first
+compilation. Use `Class_method` for methods, including reduction and preparation
+entries. A free function uses its function name, with a family prefix when useful
+(for example, `PrimsTS_decode_gen_kernel`). Add a short variant suffix when
+different implementations would otherwise have the same name.
+
+TensorRT-LLM kernels can call `set_attention_kernel_name` from
+`tensorrt_llm._torch._cute_dsl_kernel_name` after defining the kernel. Standalone
+and vendored kernels can set the prefix directly with `remove_cutlass_symbol=True`
+and `keep_mangled_name=False`. CuTe appends a numeric ordinal during compilation.
+For example, search for `MlaDecodeTs_split_kv_kernel` to find the main MLA
+launch across traces, and `MlaDecodeTs_reduction_kernel` for its reduction.
+
 ## 5. Key File Map
 
 | File | Role |

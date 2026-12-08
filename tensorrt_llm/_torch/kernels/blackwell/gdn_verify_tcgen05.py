@@ -45,6 +45,8 @@ from cutlass.cutlass_dsl import T as MT
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.experimental import primitives as prims
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from ...flashinfer_utils import get_env_enable_pdl
 
 D = 128
@@ -1347,6 +1349,9 @@ def _gdn_verify_tcgen05_kernel(
         cute.arch.griddepcontrol_launch_dependents()
     if warp == Int32(0):
         prims.tcgen05_dealloc(cutlass.inttoptr(tmem_raw, 6, Float32), TCOLS, group="cta_1")
+
+
+set_attention_kernel_name(_gdn_verify_tcgen05_kernel)
 
 
 @cute.jit

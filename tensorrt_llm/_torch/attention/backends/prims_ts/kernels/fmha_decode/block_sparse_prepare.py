@@ -1229,6 +1229,13 @@ class _PrepareBsrRoutes(_PrepareRoutesBase):
         _acquire_pdl_producer(self.use_pdl)
 
 
+_PrepareBsrRoutes.kernel.set_name_prefix(
+    _PrepareBsrRoutes.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 class _PrepareBitmaskRoutes(_PrepareRoutesBase):
     """Lower packed exact-block bits to continuous exact-first routes."""
 
@@ -1408,6 +1415,13 @@ class _PrepareBitmaskRoutes(_PrepareRoutesBase):
         if lane_idx == cutlass.Int32(0) and row_is_valid:
             route_workspace[linear_row_idx] = total_route_count
         _acquire_pdl_producer(self.use_pdl)
+
+
+_PrepareBitmaskRoutes.kernel.set_name_prefix(
+    _PrepareBitmaskRoutes.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 __all__ = ["_PrepareBitmaskRoutes", "_PrepareBsrRoutes"]

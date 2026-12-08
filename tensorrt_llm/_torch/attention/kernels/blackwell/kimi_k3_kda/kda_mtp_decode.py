@@ -104,6 +104,8 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.typing import Int64
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 # 16 warps: the full 128-row recurrent state is processed in one pass (eight
 # rows per warp) and the per-token precompute runs one (token, role) per warp.
 NUM_THREADS = 512
@@ -1962,3 +1964,6 @@ def kda_decode_mtp_kernel(
             _, grid_n3, _ = cute.arch.grid_dim()
             tb3 = ((vh * HV + i_hv) * grid_n3 + i_n) * 64
             stage_timing[tb3 + 17] = t_exit - t_stage0
+
+
+set_attention_kernel_name(kda_decode_mtp_kernel)

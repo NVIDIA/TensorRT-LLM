@@ -211,3 +211,10 @@ class TopKCapacityRefreshKernel:
             row_ends[row] = row_end
             row_requests[row] = owner
             row = row + _REFRESH_THREADS
+
+
+TopKCapacityRefreshKernel.publish_kernel.set_name_prefix(
+    TopKCapacityRefreshKernel.publish_kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

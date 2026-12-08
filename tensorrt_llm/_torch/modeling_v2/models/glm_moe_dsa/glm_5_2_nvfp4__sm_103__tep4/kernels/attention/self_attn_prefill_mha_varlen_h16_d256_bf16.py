@@ -106,7 +106,7 @@ their own row strides (multiples of 256 elements; head stride 256, unit inner st
 H * 256, e.g. the two halves of the one-launch K | V expansion's ``[T_k, 2 * H * 256]`` output. Only the
 K / V TMA descriptors' strides change; the tile code is the same.
 Launch: TVM-FFI (``--enable-tvm-ffi``, environment stream); one compiled function serves every
-T / B / max_seqlen. Kernel symbol prefix ``glm52_self_attn_prefill_mha``.
+T / B / max_seqlen. Kernel symbol prefix ``GlmPrefillMhaVarlenD256_kernel``.
 """
 
 from __future__ import annotations
@@ -145,7 +145,6 @@ HEAD_DIM = 256
 # FP8 P = 2^(p_prescale_log2 + growth) under the conditional rescale: 2^(8 + 0.75) ~ 430 <= 448.
 FP8_RESCALE_THRESHOLD_MAX = 0.75
 SOFTMAX_SCALE = 1.0 / 16.0  # 1/sqrt(nope 192 + rope 64), the served MLA bmm1 scale
-KERNEL_NAME_PREFIX = "glm52_self_attn_prefill_mha"
 
 
 class GlmPrefillMhaVarlenD256(_d256.FusedMultiHeadAttentionPrefillD256):
@@ -2334,7 +2333,7 @@ class PrefillMha:
         else:
             fmha = GlmPrefillMhaVarlenD256(**variant)
         fmha.kernel.set_name_prefix(
-            KERNEL_NAME_PREFIX
+            fmha.kernel.__qualname__.replace(".", "_")
             + (
                 ("_fp8q8" if q8_store_o else "_fp8q8only")
                 if self.q8
@@ -2351,6 +2350,7 @@ class PrefillMha:
             + ("_epio" if variant.get("epi_offload") else "")
             + ("_kvs" if variant.get("kv_strided") else ""),
             remove_cutlass_symbol=True,
+            keep_mangled_name=False,
         )
         # K / V rows at their own strides (the halves of one K | V row), not packed
         self.kv_strided = bool(variant.get("kv_strided"))

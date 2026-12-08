@@ -7,6 +7,7 @@ import functools
 
 import torch
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
 #: First-level keys a CTA holds: a row's 32-position blocks, or its 128-position blocks above that.
@@ -966,6 +967,8 @@ def _kernel_type():
                 st_global_s32(row_out + Int64(i) * 4, Int32(-1))
             if const_expr(self.use_pdl):
                 griddepcontrol_launch_dependents()
+
+    set_attention_kernel_name(BlockSelect.kernel)
 
     return BlockSelect
 

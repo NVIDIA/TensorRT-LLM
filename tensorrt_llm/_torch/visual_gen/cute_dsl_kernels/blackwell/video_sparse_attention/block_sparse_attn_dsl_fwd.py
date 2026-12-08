@@ -33,6 +33,8 @@ import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from . import ptx, scheduler
 
 
@@ -2388,3 +2390,6 @@ class VideoSparseAttentionForwardGroup2QInterleaveKV:
             tile_scheduler.advance_to_next_work()
             work_tile = tile_scheduler.get_current_work()
         cute.arch.cp_async_bulk_wait_group(0, read=True)
+
+
+set_attention_kernel_name(VideoSparseAttentionForwardGroup2QInterleaveKV.kernel)

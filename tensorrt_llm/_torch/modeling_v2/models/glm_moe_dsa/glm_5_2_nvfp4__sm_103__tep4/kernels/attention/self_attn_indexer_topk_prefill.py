@@ -86,6 +86,13 @@ def indexer_topk_prefill_short_window(
                 (output_indices.iterator + row_base + col).store(value)
 
 
+indexer_topk_prefill_short_window.set_name_prefix(
+    indexer_topk_prefill_short_window.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 def _make_prefill_varlen_topk_class():
     from tensorrt_llm._torch.kernels.blackwell.utils import (
         TRTLLM_ENABLE_PDL,
@@ -288,6 +295,12 @@ def _make_prefill_varlen_topk_class():
                 use_pdl=TRTLLM_ENABLE_PDL,
             )
 
+    IndexerTopKPrefillVarlen.filtered_topk_prefill_kernel.set_name_prefix(
+        f"{IndexerTopKPrefillVarlen.__name__}_{IndexerTopKPrefillVarlen.filtered_topk_prefill_kernel.__name__}",
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
     return IndexerTopKPrefillVarlen
 
 
@@ -314,6 +327,13 @@ def _localize_prefill_indices(
             if value >= 0:
                 value = value - row_start
                 (output_indices.iterator + row_base + col).store(value)
+
+
+_localize_prefill_indices.set_name_prefix(
+    _localize_prefill_indices.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 @cute.jit

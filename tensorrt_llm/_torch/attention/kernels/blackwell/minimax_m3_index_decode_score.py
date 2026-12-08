@@ -33,6 +33,7 @@ from cutlass import Float8E4M3FN, Float16, Float32, Int64, Uint32, cute
 from cutlass.cute.nvgpu import cpasync, warp
 from cutlass.utils.smem_allocator import SmemAllocator
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
 from tensorrt_llm._torch.kernels.blackwell.cute_ptx_utils import (
     EVICT_FIRST,
     fp8x4_to_fp16x4,
@@ -431,3 +432,6 @@ class IndexDecodeScoreKernel:
                     tma_stage = (tma_stage + 1) % self.num_stages
                     if tma_stage == 0:
                         tma_parity ^= 1
+
+
+set_attention_kernel_name(IndexDecodeScoreKernel.kernel)

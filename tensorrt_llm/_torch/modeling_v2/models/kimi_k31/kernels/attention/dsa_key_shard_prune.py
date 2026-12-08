@@ -757,6 +757,13 @@ class KeyShardLadderKernel:
                 _send_v4(self.mcast, W, ws_mc, peers, off, c0, d0, c1, d1)
 
 
+KeyShardLadderKernel.kernel.set_name_prefix(
+    KeyShardLadderKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 class KeyShardPushKernel:
     """Waits for every rank's ladder, takes the bound T and sends this rank's keys >= T and its header."""
 
@@ -940,6 +947,13 @@ class KeyShardPushKernel:
                     bound_hi = min_hi
                 off = hdr_off + (rb * W + Int64(rank)) * 16
                 _send_v4(self.mcast, W, ws_mc, peers, off, total + 1, complete, bound_hi, Int32(1))
+
+
+KeyShardPushKernel.kernel.set_name_prefix(
+    KeyShardPushKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 class KeyShardMergeKernel:
@@ -1245,6 +1259,13 @@ class KeyShardMergeKernel:
                 if i < nw:
                     k = _mkkey(_ldv32(srow + Int64(i) * 4), _token(i, w, W))
                 _emit_warp(Int32(k >= thr), k, _token(i, w, W), lane, ctr, orow)
+
+
+KeyShardMergeKernel.kernel.set_name_prefix(
+    KeyShardMergeKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 def _ladder_step(world: int) -> int:

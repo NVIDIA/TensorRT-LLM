@@ -53,6 +53,8 @@ from cutlass.cute.nvgpu import cpasync
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils.smem_allocator import SmemAllocator
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from . import gvr_topk_decode_self_sampling as C
 from .gvr_topk_decode_self_sampling import (
     _NEG_INF,
@@ -1934,6 +1936,9 @@ class GvrTallWsKernel(GvrMainKernel):
         self.kern_ws(logits, out, kv_lens, npad, nrows, aim_base, sfac, sd_en).launch(
             grid=(grid, 1, 1), block=(self.nt, 1, 1), stream=stream, min_blocks_per_mp=1
         )
+
+
+set_attention_kernel_name(GvrTallWsKernel.kern_ws)
 
 
 _TALLWS_CACHE = {}

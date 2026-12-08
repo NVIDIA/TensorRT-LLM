@@ -1083,6 +1083,13 @@ def k3_mla_attn_kernel(
                     )
 
 
+k3_mla_attn_kernel.set_name_prefix(
+    k3_mla_attn_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 def _q_map(q, num_tokens, total_heads):
     """fused_q [M, heads, 576] as (64-column chunk, token, head, chunk index): one call at (token i T, head 6 g, chunk
     3 j) lands the group's [3][6 heads x 8 tokens][64] (row 8 h + t holds token i T + t; tokens >= M zero)."""

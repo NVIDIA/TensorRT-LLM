@@ -25,6 +25,8 @@ from cutlass.cute.typing import Int32 as CuteInt32
 from cutlass.cute.typing import Pointer as CutePointer
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 # Single-sourced constants: the score file owns N and the stats layout; Triton owns the epsilon.
 from .triattention_cute_score_fused import PADDED_HEAD_COLUMNS, STATS_M2, STATS_MEAN
 from .triattention_cute_score_fused import STATS_FIELDS as _STATS_FIELDS
@@ -541,3 +543,6 @@ class _TriAttentionNormalizeUnionKernel:
                 )
             cute.arch.cluster_arrive_relaxed()
             cute.arch.cluster_wait()
+
+
+set_attention_kernel_name(_TriAttentionNormalizeUnionKernel.kernel)

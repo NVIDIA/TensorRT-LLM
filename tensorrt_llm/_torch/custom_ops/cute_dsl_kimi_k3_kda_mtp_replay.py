@@ -27,6 +27,8 @@ from cutlass.cute.runtime import make_ptr
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils import SmemAllocator
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 KD = 128
 LOG2E = 1.4426950408889634
 QSCALE = 1.0 / math.sqrt(128.0)
@@ -624,6 +626,9 @@ def _kda_kernel(
 
     for t in cutlass.range_constexpr(T):
         gHU[L + t, tid] = uu[t].to(bf16)
+
+
+set_attention_kernel_name(_kda_kernel)
 
 
 @cute.jit

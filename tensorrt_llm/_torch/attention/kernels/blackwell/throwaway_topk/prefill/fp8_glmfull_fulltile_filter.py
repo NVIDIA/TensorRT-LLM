@@ -1637,6 +1637,13 @@ class FP8PrefillMQALogitsKernel:
             tmem.free(tmem_ptr)
 
 
+FP8PrefillMQALogitsKernel.kernel.set_name_prefix(
+    FP8PrefillMQALogitsKernel.kernel.__qualname__.replace(".", "_") + "_glmfull_fulltile_filter",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 
 
 from .selection import finish_recovery, select_or_prepare_retry as select_candidates
