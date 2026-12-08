@@ -86,31 +86,58 @@ _CLIENT_FAULT_CODES: frozenset[int] = frozenset(
 def redact_addresses(text: str, target: str = "") -> str:
     """Replace engine endpoint, bare UDS/host forms, and gRPC peer addresses with '<engine>'."""
     if target:
-        variants: list[str] = [target]
+        exact_variants: list[str] = [target]
+        bare_host_variants: list[str] = []
+
         if target.startswith("unix:///"):
-            variants.append(target[len("unix://") :])
+            exact_variants.append(target[len("unix://") :])
         elif target.startswith("unix://"):
-            variants.append(target[len("unix://") :])
+            exact_variants.append(target[len("unix://") :])
         elif target.startswith("unix:"):
-            variants.append(target[len("unix:") :])
+            exact_variants.append(target[len("unix:") :])
         elif target.startswith("unix-abstract:"):
-            variants.append(target[len("unix-abstract:") :])
-        elif target.startswith(("dns:///", "ipv4:", "ipv6:")):
-            variants.append(target.split(":", 1)[1].lstrip("/"))
-        for v in list(variants):
-            host_part, sep, _port_part = v.rpartition(":")
-            if sep and host_part and not host_part.startswith("/"):
+            exact_variants.append(target[len("unix-abstract:") :])
+        elif target.startswith("dns://"):
+            # RFC/gRPC dns target: dns://[authority]/host[:port]
+            rest = target[len("dns://") :]
+            authority, slash, path_target = rest.partition("/")
+            if authority:
+                exact_variants.append(authority)
+            if slash and path_target:
+                exact_variants.append(path_target)
+        elif target.startswith(("dns:", "ipv4:", "ipv6:")):
+            exact_variants.append(target.split(":", 1)[1].lstrip("/"))
+
+        for v in list(exact_variants):
+            # Only inspect host:port forms, not filesystem paths or scheme prefixes.
+            if v.startswith("/") or "://" in v:
+                continue
+            host_part, sep, port_part = v.rpartition(":")
+            if sep and host_part and port_part.isdigit():
                 stripped_host = host_part.strip("[]")
                 if len(stripped_host) >= 4:
-                    variants.append(host_part)
-                    if stripped_host != host_part:
-                        variants.append(stripped_host)
-        seen: set[str] = set()
-        for variant in sorted(variants, key=len, reverse=True):
-            if not variant or variant in seen:
-                continue
-            seen.add(variant)
-            text = re.sub(re.escape(variant), "<engine>", text, flags=re.IGNORECASE)
+                    if host_part != stripped_host:
+                        exact_variants.append(host_part)
+                    bare_host_variants.append(stripped_host)
+
+        # Pair each variant with whether it needs token-boundary anchoring.
+        # Exact target / scheme / path / host:port / [ipv6] forms take precedence by length,
+        # while bare hostnames are anchored so short names like "port" never corrupt words
+        # such as "unsupported".
+        candidates: dict[str, bool] = {}
+        for variant in exact_variants:
+            if variant:
+                candidates[variant] = False
+        for host in bare_host_variants:
+            if host and host not in candidates:
+                candidates[host] = True
+
+        for variant, anchor_host in sorted(
+            candidates.items(), key=lambda kv: len(kv[0]), reverse=True
+        ):
+            escaped = re.escape(variant)
+            pattern = f"(?<![A-Za-z0-9_-]){escaped}(?![A-Za-z0-9_-])" if anchor_host else escaped
+            text = re.sub(pattern, "<engine>", text, flags=re.IGNORECASE)
     return _GRPC_ADDRESS_RE.sub("<engine>", text)
 
 

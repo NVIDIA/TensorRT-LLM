@@ -1748,6 +1748,7 @@ def serve(
             "--visual_gen_args": visual_gen_args,
             "--enable_visual_gen": enable_visual_gen,
             "--media_io_kwargs": media_io_kwargs is not None,
+            "--video_pruning_rate": video_pruning_rate is not None,
             "--post_processor_hook": post_processor_hook,
         }
         used = [name for name, value in conflicting.items() if value]
@@ -1755,6 +1756,10 @@ def serve(
             raise click.UsageError(
                 f"TLLM_ENGINE_ENDPOINT cannot be combined with {', '.join(used)}"
             )
+
+        def _is_valid_port(port_str: str) -> bool:
+            return (port_str.isascii() and port_str.isdigit()
+                    and 0 < int(port_str) < 65536)
 
         def _is_valid_host_port(host_port: str) -> bool:
             engine_host, sep, engine_port = host_port.rpartition(":")
@@ -1769,8 +1774,29 @@ def serve(
             else:
                 valid_host = (re.fullmatch(r"[A-Za-z0-9._-]+", engine_host)
                               is not None)
-            return (valid_host and engine_port.isascii()
-                    and engine_port.isdigit() and 0 < int(engine_port) < 65536)
+            return valid_host and _is_valid_port(engine_port)
+
+        def _is_valid_ipv4_port(host_port: str) -> bool:
+            engine_host, sep, engine_port = host_port.rpartition(":")
+            if not sep or not engine_host or not _is_valid_port(engine_port):
+                return False
+            try:
+                ipaddress.IPv4Address(engine_host)
+            except ValueError:
+                return False
+            return True
+
+        def _is_valid_ipv6_port(host_port: str) -> bool:
+            engine_host, sep, engine_port = host_port.rpartition(":")
+            if (not sep or not engine_host.startswith("[")
+                    or not engine_host.endswith("]")
+                    or not _is_valid_port(engine_port)):
+                return False
+            try:
+                ipaddress.IPv6Address(engine_host[1:-1])
+            except ValueError:
+                return False
+            return True
 
         if any(ch.isspace() for ch in engine_endpoint):
             valid_endpoint = False
@@ -1788,11 +1814,11 @@ def serve(
         elif engine_endpoint.startswith("ipv4:"):
             parts = engine_endpoint[len("ipv4:"):].split(",")
             valid_endpoint = bool(parts) and all(
-                _is_valid_host_port(p) for p in parts)
+                _is_valid_ipv4_port(p) for p in parts)
         elif engine_endpoint.startswith("ipv6:"):
             parts = engine_endpoint[len("ipv6:"):].split(",")
             valid_endpoint = bool(parts) and all(
-                _is_valid_host_port(p) for p in parts)
+                _is_valid_ipv6_port(p) for p in parts)
         else:
             valid_endpoint = _is_valid_host_port(engine_endpoint)
         if not valid_endpoint:
@@ -2051,23 +2077,85 @@ def serve(
             or "num_serve_frontends" in llm_args_extra_dict
             or "num_serve_frontends" in set_top_level_fields)
         if engine_endpoint is not None:
+
+            def _coerce_external_engine_int(name: str, value: object, *,
+                                            default: int) -> int:
+                if value is None:
+                    return default
+                if isinstance(value, bool):
+                    raise click.UsageError(
+                        f"TLLM_ENGINE_ENDPOINT requires integer {name}, got {value!r}"
+                    )
+                if isinstance(value, int):
+                    return value
+                if isinstance(value, str):
+                    stripped = value.strip()
+                    if re.fullmatch(r"[+-]?[0-9]+", stripped):
+                        return int(stripped)
+                raise click.UsageError(
+                    f"TLLM_ENGINE_ENDPOINT requires integer {name}, got {value!r}"
+                )
+
             if llm_args.get("post_processor_hook"):
                 raise click.UsageError(
                     "TLLM_ENGINE_ENDPOINT cannot be combined with post_processor_hook"
                 )
-            if (explicit_frontends_requested
-                    and llm_args.get("num_serve_frontends", 1) != 1):
+            if llm_args.get("generation_config") == "auto":
                 raise click.UsageError(
-                    "TLLM_ENGINE_ENDPOINT currently supports only num_serve_frontends=1"
+                    "TLLM_ENGINE_ENDPOINT does not support generation_config='auto'; "
+                    "use 'trtllm' instead")
+            if llm_args.get("multimodal_config") is not None:
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT does not support multimodal_config")
+            if llm_args.get("cache_transceiver_config") is not None:
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT does not support cache_transceiver_config"
                 )
-            llm_args = {**llm_args, "num_serve_frontends": 1}
-            if llm_args.get("num_postprocess_workers", 0) > 0:
+            if (internal_disagg_auth_key is not None
+                    or llm_args.get("internal_request_auth_key") is not None):
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT does not support internal_request_auth_key"
+                )
+            if llm_args.get("sleep_config") is not None:
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT does not support sleep_config")
+            if explicit_frontends_requested:
+                coerced_frontends = _coerce_external_engine_int(
+                    "num_serve_frontends",
+                    llm_args.get("num_serve_frontends"),
+                    default=1)
+                if coerced_frontends != 1:
+                    raise click.UsageError(
+                        "TLLM_ENGINE_ENDPOINT currently supports only num_serve_frontends=1"
+                    )
+            updated_llm_args = {**llm_args, "num_serve_frontends": 1}
+            postprocess_workers = _coerce_external_engine_int(
+                "num_postprocess_workers",
+                llm_args.get("num_postprocess_workers"),
+                default=0)
+            if postprocess_workers > 0:
                 raise click.UsageError(
                     "TLLM_ENGINE_ENDPOINT runs inline detokenization and does not "
                     "support num_postprocess_workers > 0")
-            if llm_args.get("max_beam_width", 1) > 1:
+            if postprocess_workers < 0:
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT requires non-negative "
+                    f"num_postprocess_workers, got {postprocess_workers}")
+            if "num_postprocess_workers" in updated_llm_args:
+                updated_llm_args[
+                    "num_postprocess_workers"] = postprocess_workers
+            beam_width = _coerce_external_engine_int(
+                "max_beam_width", llm_args.get("max_beam_width"), default=1)
+            if beam_width > 1:
                 raise click.UsageError(
                     "TLLM_ENGINE_ENDPOINT does not support max_beam_width > 1")
+            if beam_width < 1:
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT requires max_beam_width=1, "
+                    f"got {beam_width}")
+            if "max_beam_width" in updated_llm_args:
+                updated_llm_args["max_beam_width"] = beam_width
+            llm_args = updated_llm_args
             if llm_args.get("disagg_cluster") is not None:
                 raise click.UsageError(
                     "TLLM_ENGINE_ENDPOINT serves aggregated requests only; "

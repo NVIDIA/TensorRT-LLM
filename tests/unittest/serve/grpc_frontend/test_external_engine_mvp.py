@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import subprocess
 import sys
@@ -14,10 +15,27 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import httpx
 import pytest
 from click.testing import CliRunner
+
+import tensorrt_llm
+from tensorrt_llm.commands import serve as serve_mod
+from tensorrt_llm.contracts.engine.v1 import bindings as pb
+from tensorrt_llm.contracts.engine.v1 import wire_codec
+from tensorrt_llm.inputs.media_io import BaseMediaIO
+from tensorrt_llm.llmapi.engine_client.grpc import errors as errors_mod
+from tensorrt_llm.llmapi.engine_client.grpc.frame_decoder import DecodedRow
+from tensorrt_llm.llmapi.engine_client.grpc.request_mapper import MappedRequest
+from tensorrt_llm.llmapi.engine_client.grpc.session import RequestStream
+from tensorrt_llm.llmapi.llm_args import MemoryMonitorConfig
+from tensorrt_llm.serve import openai_server as openai_server_mod
+from tensorrt_llm.serve import perf_metrics as perf_mod
+from tensorrt_llm.serve.grpc_frontend import facade as facade_mod
+from tensorrt_llm.serve.grpc_frontend import launch as launch_mod
+from tensorrt_llm.serve.runtime_control_auth import build_runtime_control_auth_headers
 
 pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
 
@@ -28,7 +46,13 @@ def test_serve_env_endpoint_validation_and_dispatch(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Validate TLLM_ENGINE_ENDPOINT / timeout env vars with zero Click CLI option changes."""
-    serve_mod = pytest.importorskip("tensorrt_llm.commands.serve")
+    for env_var in (
+        "TLLM_ENGINE_ENDPOINT",
+        "TLLM_ENGINE_READY_TIMEOUT",
+        "TLLM_ENGINE_CONTROL_TIMEOUT",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
+
     runner = CliRunner()
 
     # No new Click options added to `trtllm-serve`.
@@ -70,8 +94,16 @@ def test_serve_env_endpoint_validation_and_dispatch(
         assert r_t.exit_code != 0, bad_timeout
         assert "TLLM_ENGINE_CONTROL_TIMEOUT must be a finite number greater than 0" in r_t.output
 
-    # Malformed unix endpoints (bare unix:/// or whitespace) fail cleanly.
-    for bad_ep in ("unix:///", "unix:/tmp/a b.sock", "unix:"):
+    # Malformed unix, ipv4, and ipv6 endpoints fail cleanly.
+    for bad_ep in (
+        "unix:///",
+        "unix:/tmp/a b.sock",
+        "unix:",
+        "ipv4:localhost:50051",
+        "ipv4:999.0.0.1:50051",
+        "ipv6:127.0.0.1:50051",
+        "ipv6:::1:50051",
+    ):
         r_ep = runner.invoke(
             serve_mod.serve,
             [str(tmp_path)],
@@ -80,7 +112,7 @@ def test_serve_env_endpoint_validation_and_dispatch(
         assert r_ep.exit_code != 0, bad_ep
         assert "TLLM_ENGINE_ENDPOINT must be host:port" in r_ep.output
 
-    # Conflicting options rejected (including --post_processor_hook).
+    # Conflicting options rejected (including --post_processor_hook and --generation-config auto).
     res_grpc = runner.invoke(
         serve_mod.serve,
         [str(tmp_path), "--grpc"],
@@ -111,10 +143,53 @@ def test_serve_env_endpoint_validation_and_dispatch(
     def _fake_launch(**kwargs: object) -> None:
         captured.update(kwargs)
 
-    launch_mod = pytest.importorskip("tensorrt_llm.serve.grpc_frontend.launch")
     monkeypatch.setattr(launch_mod, "launch_engine_frontend", _fake_launch)
     monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", lambda _m: False)
 
+    res_gen_auto = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--generation-config", "auto"],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_gen_auto.exit_code != 0
+    assert "generation_config='auto'" in res_gen_auto.output
+
+    # YAML quoted integer scalars ("1"/"0") are accepted, while malformed values are rejected cleanly.
+    good_yaml = tmp_path / "quoted_ok.yaml"
+    good_yaml.write_text(
+        'num_serve_frontends: "1"\nnum_postprocess_workers: "0"\nmax_beam_width: "1"\n',
+        encoding="utf-8",
+    )
+    captured.clear()
+    res_quoted_ok = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(good_yaml)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_quoted_ok.exit_code == 0, res_quoted_ok.output
+    assert captured["endpoint"] == "127.0.0.1:50051"
+
+    bad_yaml = tmp_path / "malformed_int.yaml"
+    bad_yaml.write_text('num_postprocess_workers: "abc"\n', encoding="utf-8")
+    res_bad_int = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(bad_yaml)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_bad_int.exit_code != 0
+    assert "TLLM_ENGINE_ENDPOINT requires integer num_postprocess_workers" in res_bad_int.output
+
+    bad_bool_yaml = tmp_path / "bool_int.yaml"
+    bad_bool_yaml.write_text("max_beam_width: true\n", encoding="utf-8")
+    res_bad_bool = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(bad_bool_yaml)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_bad_bool.exit_code != 0
+    assert "TLLM_ENGINE_ENDPOINT requires integer max_beam_width" in res_bad_bool.output
+
+    captured.clear()
     res_ok = runner.invoke(
         serve_mod.serve,
         [str(tmp_path), "--host", "127.0.0.1", "--port", "8123"],
@@ -169,8 +244,13 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
 
     STATE = {"submitted_handles": [], "cancelled_handles": [], "logit_bias_counts": []}
 
+    def _atomic_write_text(path: Path, text: str) -> None:
+        tmp_path = path.with_name(f"{path.name}.tmp")
+        tmp_path.write_text(text, encoding="utf-8")
+        os.replace(tmp_path, path)
+
     def _flush_state() -> None:
-        state_file.write_text(json.dumps(STATE), encoding="utf-8")
+        _atomic_write_text(state_file, json.dumps(STATE))
 
     def _build_capabilities():
         return pb.capabilities_pb2.Capabilities(
@@ -313,11 +393,14 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
                                 )
                             )
                         )
-                    fr = (
-                        pb.common_pb2.FINISH_REASON_END_ID
-                        if is_last
-                        else pb.common_pb2.FINISH_REASON_NOT_FINISHED
-                    )
+                    if is_last:
+                        fr = (
+                            pb.common_pb2.FINISH_REASON_END_ID
+                            if tid == 2
+                            else pb.common_pb2.FINISH_REASON_LENGTH
+                        )
+                    else:
+                        fr = pb.common_pb2.FINISH_REASON_NOT_FINISHED
                     frame = wire_codec.encode_frame(
                         [
                             wire_codec.FrameRow(
@@ -371,7 +454,7 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
         port = server.add_insecure_port("127.0.0.1:0")
         await server.start()
         _flush_state()
-        port_file.write_text(str(port), encoding="utf-8")
+        _atomic_write_text(port_file, str(port))
 
         stop_event = asyncio.Event()
         loop = asyncio.get_running_loop()
@@ -458,8 +541,6 @@ class _SimpleChatTokenizer:
 
 @contextmanager
 def _spawn_external_custom_engine(tmp_path: Path) -> Iterator[tuple[str, Path]]:
-    import tensorrt_llm
-
     script_path = tmp_path / "external_custom_engine.py"
     port_file = tmp_path / "engine.port"
     state_file = tmp_path / "engine.state.json"
@@ -494,22 +575,44 @@ def _spawn_external_custom_engine(tmp_path: Path) -> Iterator[tuple[str, Path]]:
             time.sleep(0.05)
         raise TimeoutError("Timed out waiting for external custom engine subprocess to bind")
     finally:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5.0)
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+        finally:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        stream.close()
 
 
-def test_external_custom_engine_subprocess_openai_asgi_e2e(tmp_path: Path) -> None:
+def _teardown_openai_server(server: object) -> None:
+    """Release OpenAIServer thread pools and restore BaseMediaIO executor cleanly."""
+    media_pool = getattr(server, "_media_load_executor", None)
+    if media_pool is not None:
+        with contextlib.suppress(Exception):
+            BaseMediaIO.clear_executor(media_pool)
+    for attr in ("_metrics_stats_executor", "_media_load_executor", "_input_proc_executor"):
+        pool = getattr(server, attr, None)
+        if pool is not None:
+            with contextlib.suppress(Exception):
+                pool.shutdown(wait=True, cancel_futures=True)
+
+
+def test_external_custom_engine_subprocess_openai_asgi_e2e(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """Attach ServeEngineLLM + OpenAIServer to a standalone external trtllm.engine.v1 subprocess."""
-    facade_mod = pytest.importorskip("tensorrt_llm.serve.grpc_frontend.facade")
-    openai_server_mod = pytest.importorskip("tensorrt_llm.serve.openai_server")
     ServeEngineLLM = facade_mod.ServeEngineLLM
     adapt_server = facade_mod.adapt_server
     OpenAIServer = openai_server_mod.OpenAIServer
+
+    runtime_control_key = "test-runtime-control-secret-key"
+    monkeypatch.setenv("TRTLLM_RUNTIME_CONTROL_API_KEY", runtime_control_key)
 
     with _spawn_external_custom_engine(tmp_path) as (endpoint, state_file):
 
@@ -532,12 +635,13 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(tmp_path: Path) -> No
                 postprocess_tokenizer_dir=None,
                 enable_iter_perf_stats=False,
                 enable_iter_req_stats=False,
-                garbage_collection_gen0_threshold=None,
+                garbage_collection_gen0_threshold=20000,
                 gather_generation_logits=False,
                 backend="pytorch",
                 guided_decoding_backend=None,
                 num_serve_frontends=1,
-                serve_frontend_affinity_port_stride=0,
+                serve_frontend_affinity_port_stride=None,
+                memory_monitor_config=MemoryMonitorConfig(mode="full"),
                 sleep_config=None,
                 env_overrides={},
             )
@@ -564,11 +668,22 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(tmp_path: Path) -> No
                 metadata_server_cfg=None,
                 chat_template=tok.chat_template,
             )
-            adapt_server(server, facade)
-
-            await facade.start(wait_ready=True)
-            transport = httpx.ASGITransport(app=server.app)
             try:
+                adapt_server(server, facade)
+
+                # Verify adapt_server 501 routes do not leak a synthetic `?_msg` query param in OpenAPI.
+                openapi_paths = server.app.openapi().get("paths", {})
+                for route_path, method_key in (
+                    ("/start_profile", "post"),
+                    ("/stop_profile", "post"),
+                    ("/memory_report", "get"),
+                ):
+                    op = openapi_paths.get(route_path, {}).get(method_key, {})
+                    param_names = {p.get("name") for p in op.get("parameters", [])}
+                    assert "_msg" not in param_names, (route_path, param_names)
+
+                await facade.start(wait_ready=True)
+                transport = httpx.ASGITransport(app=server.app)
                 async with httpx.AsyncClient(
                     transport=transport, base_url="http://testserver", timeout=20.0
                 ) as client:
@@ -636,7 +751,9 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(tmp_path: Path) -> No
                                 streamed.append(delta["content"])
                     assert saw_done and "".join(streamed) == "Hello world"
 
-                    # 5. /v1/responses works cleanly
+                    # 5. /v1/responses works cleanly and ignores undeclared extra logit_bias;
+                    #    unsupported thinking_token_budget and top_logprobs > 0 fail 400 before
+                    #    polluting conversation_store.
                     r_resp = await client.post(
                         "/v1/responses",
                         json={
@@ -644,10 +761,50 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(tmp_path: Path) -> No
                             "input": "hi",
                             "max_output_tokens": 3,
                             "temperature": 0.0,
+                            "logit_bias": "not-a-mapping",
                         },
                     )
                     assert r_resp.status_code == 200, r_resp.text
-                    assert r_resp.json().get("status") == "completed"
+                    resp_body = r_resp.json()
+                    assert resp_body.get("status") == "completed"
+                    prev_resp_id = str(resp_body["id"])
+                    state_after_resp = json.loads(state_file.read_text(encoding="utf-8"))
+                    assert state_after_resp["logit_bias_counts"][-1] == 0
+
+                    history_before = list(
+                        await server.conversation_store.get_conversation_history(prev_resp_id)
+                    )
+                    resp_count_before = len(server.conversation_store.responses)
+                    r_think = await client.post(
+                        "/v1/responses",
+                        json={
+                            "model": "external-custom-engine-v1",
+                            "input": "follow-up-think",
+                            "previous_response_id": prev_resp_id,
+                            "thinking_token_budget": 16,
+                            "max_output_tokens": 3,
+                        },
+                    )
+                    assert r_think.status_code == 400, r_think.text
+                    assert "thinking_token_budget" in r_think.text
+
+                    r_toplp = await client.post(
+                        "/v1/responses",
+                        json={
+                            "model": "external-custom-engine-v1",
+                            "input": "follow-up-logprobs",
+                            "previous_response_id": prev_resp_id,
+                            "top_logprobs": 2,
+                            "max_output_tokens": 3,
+                        },
+                    )
+                    assert r_toplp.status_code == 400, r_toplp.text
+                    assert "top_logprobs" in r_toplp.text
+                    assert (
+                        list(await server.conversation_store.get_conversation_history(prev_resp_id))
+                        == history_before
+                    )
+                    assert len(server.conversation_store.responses) == resp_count_before
 
                     # 6. Unsupported capability fails fast with HTTP 400
                     r_unsup = await client.post(
@@ -701,7 +858,7 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(tmp_path: Path) -> No
                         await asyncio.sleep(0.05)
                     assert cancelled, "Expected CancelBatch handle on external engine"
 
-                    # 7b. Unsupported control endpoints return HTTP 501 instead of 500 AttributeError
+                    # 7b. Unsupported control endpoints return HTTP 501; /memory_report keeps auth dep
                     for method, path in (
                         ("GET", "/v1/data_transceiver_state"),
                         ("POST", "/start_profile"),
@@ -714,6 +871,13 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(tmp_path: Path) -> No
                             r_501.status_code,
                             r_501.text,
                         )
+                    r_mem_unauth = await client.get("/memory_report")
+                    assert r_mem_unauth.status_code == 401, r_mem_unauth.text
+                    auth_headers = build_runtime_control_auth_headers(
+                        runtime_control_key, "GET", "/memory_report", b""
+                    )
+                    r_mem_auth = await client.get("/memory_report", headers=auth_headers)
+                    assert r_mem_auth.status_code == 501, r_mem_auth.text
 
                     # 8. /server_info reflects live session disconnected state
                     await facade.session.close(cancel_inflight=True)
@@ -721,17 +885,16 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(tmp_path: Path) -> No
                     assert r_disc.status_code == 200
                     assert r_disc.json()["engine"]["connected"] is False
             finally:
-                await facade.aclose()
+                try:
+                    await facade.aclose()
+                finally:
+                    _teardown_openai_server(server)
 
         asyncio.run(_run_e2e())
 
 
 def test_self_review_regressions_perf_metrics_redaction_and_logprobs() -> None:
     """Regression coverage for _PerfTimingMetrics schema, address redaction, and topk logprob order."""
-    facade_mod = pytest.importorskip("tensorrt_llm.serve.grpc_frontend.facade")
-    errors_mod = pytest.importorskip("tensorrt_llm.llmapi.engine_client.grpc.errors")
-    perf_mod = pytest.importorskip("tensorrt_llm.serve.perf_metrics")
-
     # 1. _PerfTimingMetrics satisfies perf_metrics.build_request_metrics_record without AttributeError.
     tm = facade_mod._PerfTimingMetrics()
     assert tm.kv_cache_transfer_start is None
@@ -752,7 +915,7 @@ def test_self_review_regressions_perf_metrics_redaction_and_logprobs() -> None:
     assert record is not None
     assert record["phases"]["server"]["timing_metrics"]["kv_cache_size"] == 0
 
-    # 2. redact_addresses strips bare UDS paths, IPv4:port, and [IPv6]:port.
+    # 2. redact_addresses strips bare UDS paths, IPv4:port, and [IPv6]:port without corrupting words.
     assert "<engine>" in errors_mod.redact_addresses(
         "failed to open /run/trtllm/engine.sock", "unix:///run/trtllm/engine.sock"
     )
@@ -762,6 +925,10 @@ def test_self_review_regressions_perf_metrics_redaction_and_logprobs() -> None:
     redacted_ip = errors_mod.redact_addresses("peer 10.20.30.40:50051 and [::1]:8000 failed")
     assert "10.20.30.40:50051" not in redacted_ip
     assert "[::1]:8000" not in redacted_ip
+    assert (
+        errors_mod.redact_addresses("unsupported option on port:50051", "port:50051")
+        == "unsupported option on <engine>"
+    )
 
     # 3. _format_token_logprob preserves topk rank ordering with sampled token fallback.
     formatted = facade_mod._format_token_logprob(
@@ -775,3 +942,112 @@ def test_self_review_regressions_perf_metrics_redaction_and_logprobs() -> None:
     assert formatted[10].rank == 1
     assert formatted[20].rank == 2
     assert formatted[99].rank == 4
+
+
+def test_seq_detokenizer_fallback_stop_holdback_freeze_and_stop_collision() -> None:
+    """Fallback _SeqDetokenizer holds back partial stop prefixes, freezes after match, and keeps colliding stops."""
+    tok = _SimpleChatTokenizer()
+
+    detok = facade_mod._SeqDetokenizer(
+        tok,
+        detokenize=True,
+        skip_special_tokens=True,
+        spaces_between_special_tokens=True,
+        stop_strings=[" world!"],
+        include_stop_str_in_output=False,
+        min_tokens=0,
+    )
+    assert detok.step([10]) == "Hello"
+    # " " and " world" are proper prefixes of " world!" -> must be held back during streaming.
+    assert detok.step([11]) == "Hello"
+    assert detok.step([12]) == "Hello"
+    # "!" completes " world!" -> stop matched, text stays "Hello", subsequent tokens freeze.
+    assert detok.step([13]) == "Hello"
+    assert detok.stop_match_str == " world!"
+    assert detok.stop_match_token_index == 3
+    assert detok.step([10, 11, 12]) == "Hello"
+    assert detok.finish() == "Hello"
+
+    # When a stop string encodes to the same token ID as a stop_token_id, ServeEngineRequestOutput
+    # still populates _stop_strs from sampling_params.stop and triggers frontend stop matching.
+    class _FakeStream:
+        def __init__(self) -> None:
+            self.cancelled_reasons: list[int] = []
+
+        def cancel(self, reason: int = 0) -> None:
+            self.cancelled_reasons.append(int(reason))
+
+    fake_stream = _FakeStream()
+    fake_facade = SimpleNamespace(tokenizer=tok)
+    req = pb.request_pb2.Request(
+        handle=1,
+        prompt_tokens=[21],
+        phase=pb.common_pb2.PHASE_AGGREGATED,
+        stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=8),
+    )
+    # Simulate RequestMapper deduplicating stop_token_ids=[12] before stop=["world"].
+    mapped = MappedRequest(request=req, stop_sequence_entries=[(12, (12,))])
+    sp = SimpleNamespace(
+        n=1,
+        best_of=1,
+        detokenize=True,
+        stop=["world"],
+        stop_token_ids=[12],
+        include_stop_str_in_output=False,
+        skip_special_tokens=True,
+        spaces_between_special_tokens=True,
+    )
+    req_out = facade_mod.ServeEngineRequestOutput(
+        facade=cast(facade_mod.ServeEngineLLM, fake_facade),
+        request_id="req-stop-collision",
+        prompt_token_ids=[21],
+        sampling_params=sp,
+        mapped=mapped,
+        stream=cast(RequestStream, fake_stream),
+        streaming=True,
+    )
+    assert req_out._stop_strs == ["world"]
+
+    req_out._apply_decoded_row(
+        DecodedRow(
+            frame_seq=1,
+            iter_first=1,
+            iter_last=1,
+            handle=1,
+            seq=0,
+            tokens=[10, 12],
+            replace_from=wire_codec.NO_REPLACE_FROM,
+            all_token_ids=[10, 12],
+            finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
+            row_flags=wire_codec.ROW_FLAG_FIRST_ROW,
+            stop_index=wire_codec.NO_STOP_INDEX,
+            cum_logprob=None,
+            decoding_iter=1,
+            cached_tokens=0,
+        )
+    )
+    assert req_out.outputs[0].text == "Hello"
+    assert fake_stream.cancelled_reasons == [pb.common_pb2.CANCEL_REASON_STOP_STRING]
+
+    # Subsequent row after frontend stop match must remain frozen.
+    req_out._apply_decoded_row(
+        DecodedRow(
+            frame_seq=2,
+            iter_first=2,
+            iter_last=2,
+            handle=1,
+            seq=0,
+            tokens=[13],
+            replace_from=wire_codec.NO_REPLACE_FROM,
+            all_token_ids=[10, 12, 13],
+            finish=pb.common_pb2.FINISH_REASON_CANCELLED,
+            row_flags=wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE,
+            stop_index=wire_codec.NO_STOP_INDEX,
+            cum_logprob=None,
+            decoding_iter=2,
+            cached_tokens=0,
+        )
+    )
+    assert req_out.outputs[0].text == "Hello"
+    assert req_out.outputs[0].finish_reason == "stop"
+    assert req_out.outputs[0].stop_reason == "world"

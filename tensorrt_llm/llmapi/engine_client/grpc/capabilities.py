@@ -27,6 +27,7 @@ __all__ = [
     "compare_tokenizer_fingerprint",
     "compute_local_tokenizer_fingerprint",
     "describe_param_domain",
+    "param_domain_accepts",
 ]
 
 # Standard tokenizer files included in CAP-02 TokenizerFingerprint.
@@ -164,8 +165,16 @@ def compare_tokenizer_fingerprint(
     engine_bos = int(engine_proto.bos_token_id) if engine_proto.HasField("bos_token_id") else None
     if engine_bos is not None and local.bos_token_id != engine_bos:
         mismatches.append(FingerprintMismatch("bos_token_id", local.bos_token_id, engine_bos))
-    if engine_proto.files_sha256 and local.files_sha256:
-        if bytes(local.files_sha256) != bytes(engine_proto.files_sha256):
+    if engine_proto.files_sha256:
+        if not local.files_sha256:
+            mismatches.append(
+                FingerprintMismatch(
+                    "files_sha256",
+                    "",
+                    bytes(engine_proto.files_sha256).hex(),
+                )
+            )
+        elif bytes(local.files_sha256) != bytes(engine_proto.files_sha256):
             mismatches.append(
                 FingerprintMismatch(
                     "files_sha256",
@@ -177,7 +186,7 @@ def compare_tokenizer_fingerprint(
 
 
 def _float_equal(a: float, b: float) -> bool:
-    return math.isclose(float(a), float(b), rel_tol=1e-6, abs_tol=1e-7)
+    return math.isclose(float(a), float(b), rel_tol=1e-6, abs_tol=1e-9)
 
 
 def describe_param_domain(domain: ProtoMessage | None) -> str:
@@ -278,6 +287,21 @@ def check_param_domain(
     raise ValueError(f"{field_name} has unknown engine ParamDomainKind={kind}")
 
 
+def param_domain_accepts(
+    field_name: str,
+    value: int | float,
+    domain: ProtoMessage | None,
+    *,
+    is_float: bool = False,
+) -> bool:
+    """Return True if ``value`` is accepted by ``domain`` without raising."""
+    try:
+        check_param_domain(field_name, value, domain, is_float=is_float)
+        return True
+    except ValueError:
+        return False
+
+
 _GUIDED_ONEOF_TO_CAP_KIND: dict[str, int] = {
     "json_schema": pb.capabilities_pb2.GUIDED_DECODING_KIND_JSON_SCHEMA,
     "json_object": pb.capabilities_pb2.GUIDED_DECODING_KIND_JSON_OBJECT,
@@ -327,7 +351,12 @@ class CapabilityCache:
         if not self._caps.HasField("tokenizer"):
             return []
         eng_fp = self._caps.tokenizer
-        if not eng_fp.vocab_size and not eng_fp.eos_token_ids and not eng_fp.files_sha256:
+        if (
+            not eng_fp.vocab_size
+            and not eng_fp.eos_token_ids
+            and not eng_fp.files_sha256
+            and not eng_fp.HasField("bos_token_id")
+        ):
             return []
         try:
             local_fp = compute_local_tokenizer_fingerprint(
@@ -371,8 +400,22 @@ class CapabilityCache:
             raise ValueError("disaggregated requests are not supported on this engine client")
         if req.HasField("lora"):
             raise ValueError("lora is not supported by this engine")
-        if req.HasField("mm") and req.mm.mode != pb.request_pb2.MULTIMODAL_MODE_NONE:
-            raise ValueError("multimodal input is not supported by this engine")
+        if req.HasField("mm"):
+            mm = req.mm
+            if mm.mode != pb.request_pb2.MULTIMODAL_MODE_NONE:
+                raise ValueError("multimodal input is not supported by this engine")
+            if (
+                mm.media
+                or mm.items
+                or mm.model_inputs
+                or mm.embeddings
+                or mm.HasField("io_options")
+                or mm.HasField("processor_options")
+                or mm.HasField("item_metadata")
+            ):
+                raise ValueError(
+                    "multimodal payload fields must not be set when mm.mode=MULTIMODAL_MODE_NONE"
+                )
         if req.encoder_input_tokens:
             if not (caps.HasField("model") and caps.model.is_encoder_decoder):
                 raise ValueError("encoder_input_tokens is only supported on encoder-decoder models")
@@ -436,6 +479,19 @@ class CapabilityCache:
         if stop.bad_sequences:
             if sc is None or not sc.bad_sequences:
                 raise ValueError("stop.bad_sequences is not supported by this engine")
+            max_bad = int(sc.max_bad_sequences or sc.max_sequences)
+            if max_bad > 0 and len(stop.bad_sequences) > max_bad:
+                raise ValueError(
+                    f"stop.bad_sequences has {len(stop.bad_sequences)} entries, max is {max_bad}"
+                )
+            max_bad_len = int(sc.max_bad_sequence_len or sc.max_sequence_len)
+            for i, seq in enumerate(stop.bad_sequences):
+                if not seq.tokens:
+                    raise ValueError(f"stop.bad_sequences[{i}] must be non-empty")
+                if max_bad_len > 0 and len(seq.tokens) > max_bad_len:
+                    raise ValueError(
+                        f"stop.bad_sequences[{i}] length {len(seq.tokens)} > max {max_bad_len}"
+                    )
 
         self._validate_sampling(req)
         self._validate_output_options(req)
@@ -475,6 +531,13 @@ class CapabilityCache:
         use_beam_search = bool(sp.use_beam_search) if sp.HasField("use_beam_search") else False
         if use_beam_search or beam_w > 1 or bool(sp.beam_width_array):
             raise ValueError("beam search is not supported by this engine client")
+        if sp.HasField("num_return_beams"):
+            raise ValueError("sampling.num_return_beams is not supported without beam search")
+        for beam_field in ("length_penalty", "early_stopping", "beam_search_diversity_rate"):
+            if sp.HasField(beam_field):
+                raise ValueError(
+                    f"sampling.{beam_field} is a beam-search parameter and is not supported by this engine client"
+                )
 
         max_num_seq = max(1, int(sc.max_num_sequences)) if sc is not None else 1
         if num_seq > max_num_seq:
@@ -580,6 +643,10 @@ class CapabilityCache:
                 raise ValueError("output.metrics.time_breakdown is not supported by this engine")
             if m.decoding_stats and not (mc and mc.decoding_stats):
                 raise ValueError("output.metrics.decoding_stats is not supported by this engine")
+        if out.return_expanded_prompt:
+            mm_modes = list(caps.mm.modes) if caps.HasField("mm") else []
+            if pb.request_pb2.MULTIMODAL_MODE_MEDIA not in mm_modes:
+                raise ValueError("output.return_expanded_prompt is not supported by this engine")
 
     def _validate_scheduling(self, req: ProtoMessage) -> None:
         caps = self._caps
@@ -628,3 +695,12 @@ class CapabilityCache:
         if kv.HasField("hints"):
             if kc is None or not (kc.HasField("hints") and bool(kc.hints.versions)):
                 raise ValueError("kv.hints is not supported by this engine")
+            allowed_versions = list(kc.hints.versions)
+            if kv.hints.protocol_version not in allowed_versions:
+                raise ValueError(
+                    f"kv.hints.protocol_version {kv.hints.protocol_version!r} is not in "
+                    f"supported versions {allowed_versions}"
+                )
+            max_hb = int(kc.hints.max_bytes)
+            if max_hb > 0 and kv.hints.ByteSize() > max_hb:
+                raise ValueError(f"kv.hints size {kv.hints.ByteSize()} exceeds max_bytes={max_hb}")

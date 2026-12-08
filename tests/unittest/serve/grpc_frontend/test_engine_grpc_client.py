@@ -4,10 +4,10 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 import struct
-import sys
 from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
@@ -41,13 +41,17 @@ from tensorrt_llm.llmapi.engine_client.grpc.errors import (
     is_client_fault_error_code,
     redact_addresses,
 )
-from tensorrt_llm.llmapi.engine_client.grpc.frame_decoder import FrameDecoder, finish_reason_to_str
+from tensorrt_llm.llmapi.engine_client.grpc.frame_decoder import (
+    DecodedRow,
+    FrameDecoder,
+    finish_reason_to_str,
+)
 from tensorrt_llm.llmapi.engine_client.grpc.request_mapper import (
     RequestMapper,
     apply_prompt_truncation,
     tokenize_stop_sequences,
 )
-from tensorrt_llm.llmapi.engine_client.grpc.session import SessionClient
+from tensorrt_llm.llmapi.engine_client.grpc.session import RequestStream, SessionClient
 
 pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
 
@@ -142,10 +146,22 @@ def test_package_lazy_exports_and_error_mappings() -> None:
 
     assert "SessionClient" in dir(pkg)
     assert pkg.SessionClient is SessionClient
-    assert (
-        "tensorrt_llm.serve" not in sys.modules
-        or pkg.__name__ == "tensorrt_llm.llmapi.engine_client.grpc"
-    )
+
+    # Layering contract: the pure protocol client package never imports serve/commands.
+    pkg_dir = Path(pkg.__file__ or "").resolve().parent
+    assert pkg_dir.is_dir()
+    for py_path in sorted(pkg_dir.glob("*.py")):
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith(
+                        ("tensorrt_llm.serve", "tensorrt_llm.commands")
+                    ), f"{py_path.name} must not import {alias.name}"
+            elif isinstance(node, ast.ImportFrom) and node.module is not None:
+                assert not node.module.startswith(
+                    ("tensorrt_llm.serve", "tensorrt_llm.commands")
+                ), f"{py_path.name} must not import from {node.module}"
 
     assert error_code_to_http_status(pb.common_pb2.ERROR_CODE_UNSUPPORTED) == HTTPStatus.BAD_REQUEST
     assert (
@@ -157,6 +173,18 @@ def test_package_lazy_exports_and_error_mappings() -> None:
     assert (
         redact_addresses("failed connecting ipv4:10.0.0.1:9000 at 10.0.0.1:9000", "10.0.0.1:9000")
         == "failed connecting <engine> at <engine>"
+    )
+    # Bare short hostnames must be boundary-anchored so common words are never corrupted.
+    assert (
+        redact_addresses("unsupported feature on port:50051 (host port)", "port:50051")
+        == "unsupported feature on <engine> (host <engine>)"
+    )
+    assert (
+        redact_addresses(
+            "failed dns://10.0.0.2/my-engine.local:50051 at my-engine.local",
+            "dns://10.0.0.2/my-engine.local:50051",
+        )
+        == "failed <engine> at <engine>"
     )
 
     err = error_info_to_exception(
@@ -305,6 +333,149 @@ def test_request_mapper_and_capability_validation() -> None:
             sampling_params=SimpleNamespace(thinking_token_budget=16),
         )
 
+    # logprobs_mode mapping: supported raw mode succeeds, unsupported/unknown modes fail fast.
+    sp_lp_raw = SimpleNamespace(
+        logprobs=1,
+        logprobs_mode="raw",
+        max_tokens=4,
+        _request_provided_fields=frozenset({"logprobs", "logprobs_mode"}),
+    )
+    mapped_lp_raw = mapper.prepare_request(
+        handle=14, prompt_token_ids=[1, 2], sampling_params=sp_lp_raw, validate=True
+    )
+    assert mapped_lp_raw.request.sampling.logprobs_mode == pb.request_pb2.LOGPROBS_MODE_RAW
+
+    sp_lp_proc = SimpleNamespace(
+        logprobs=1,
+        logprobs_mode="processed",
+        max_tokens=4,
+        _request_provided_fields=frozenset({"logprobs", "logprobs_mode"}),
+    )
+    with pytest.raises(ValueError, match="sampling.logprobs_mode"):
+        mapper.prepare_request(
+            handle=15, prompt_token_ids=[1, 2], sampling_params=sp_lp_proc, validate=True
+        )
+
+    sp_lp_unknown = SimpleNamespace(
+        logprobs=1,
+        logprobs_mode="bogus_mode",
+        max_tokens=4,
+        _request_provided_fields=frozenset({"logprobs", "logprobs_mode"}),
+    )
+    with pytest.raises(ValueError, match="unrecognized"):
+        mapper.prepare_request(
+            handle=16, prompt_token_ids=[1, 2], sampling_params=sp_lp_unknown, validate=True
+        )
+
+
+def test_request_mapper_omitted_defaults_extra_eos_and_mistral_tokenizer() -> None:
+    tok = _DummyTokenizer()
+
+    # Omitted OpenAI defaults (temperature=1.0, top_p=1.0) stay unset when engine domain
+    # is UNSUPPORTED or VALUES{0.0}, while an explicitly supplied temperature=1.0 still fails.
+    caps_unsup = _make_caps()
+    caps_unsup.sampling.temperature.CopyFrom(
+        pb.capabilities_pb2.FloatParamDomain(kind=pb.capabilities_pb2.PARAM_DOMAIN_KIND_UNSUPPORTED)
+    )
+    caps_unsup.sampling.top_p.CopyFrom(
+        pb.capabilities_pb2.FloatParamDomain(kind=pb.capabilities_pb2.PARAM_DOMAIN_KIND_UNSUPPORTED)
+    )
+    mapper_unsup = RequestMapper(CapabilityCache(caps_unsup), tokenizer=tok)
+    sp_omitted = SimpleNamespace(
+        temperature=1.0,
+        top_p=1.0,
+        max_tokens=4,
+        _request_provided_fields=frozenset(),
+    )
+    req_unsup = mapper_unsup.prepare_request(
+        handle=1, prompt_token_ids=[1, 2], sampling_params=sp_omitted, validate=True
+    ).request
+    assert not req_unsup.sampling.HasField("temperature")
+    assert not req_unsup.sampling.HasField("top_p")
+
+    caps_zero_only = _make_caps()
+    caps_zero_only.sampling.temperature.CopyFrom(
+        pb.capabilities_pb2.FloatParamDomain(
+            kind=pb.capabilities_pb2.PARAM_DOMAIN_KIND_VALUES, values=[0.0]
+        )
+    )
+    caps_zero_only.sampling.top_p.CopyFrom(
+        pb.capabilities_pb2.FloatParamDomain(
+            kind=pb.capabilities_pb2.PARAM_DOMAIN_KIND_VALUES, values=[0.0]
+        )
+    )
+    mapper_zero = RequestMapper(CapabilityCache(caps_zero_only), tokenizer=tok)
+    req_zero = mapper_zero.prepare_request(
+        handle=2, prompt_token_ids=[1, 2], sampling_params=sp_omitted, validate=True
+    ).request
+    assert not req_zero.sampling.HasField("temperature")
+    assert not req_zero.sampling.HasField("top_p")
+
+    sp_explicit = SimpleNamespace(
+        temperature=1.0,
+        max_tokens=4,
+        _request_provided_fields=frozenset({"temperature"}),
+    )
+    with pytest.raises(ValueError, match="sampling.temperature"):
+        mapper_zero.prepare_request(
+            handle=3, prompt_token_ids=[1, 2], sampling_params=sp_explicit, validate=True
+        )
+
+    # _fill_stop injects extra_eos_token_ids even when sampling_params is None, and raises
+    # ValueError (no silent truncation) when user stops + extra EOS exceed max_sequences.
+    caps_stop = _make_caps()
+    caps_stop.stop.max_sequences = 2
+    mapper_stop = RequestMapper(
+        CapabilityCache(caps_stop), tokenizer=tok, extra_eos_token_ids=[2, 5, 6]
+    )
+    mapped_none_sp = mapper_stop.prepare_request(
+        handle=4, prompt_token_ids=[1, 2], sampling_params=None, validate=True
+    )
+    assert [list(s.tokens) for s in mapped_none_sp.request.stop.sequences] == [[5], [6]]
+    assert mapped_none_sp.stop_sequence_entries == [(5, (5,)), (6, (6,))]
+
+    sp_overflow = SimpleNamespace(stop_token_ids=[7], max_tokens=4)
+    with pytest.raises(ValueError, match="exceeding engine max_sequences=2"):
+        mapper_stop.prepare_request(
+            handle=5, prompt_token_ids=[1, 2], sampling_params=sp_overflow, validate=True
+        )
+
+    # _encode_text_no_special prefers outer Mistral-style wrapper.encode(..., add_special_tokens=False)
+    # and falls back to inner encode(text, bos=False, eos=False) when outer lacks encode().
+    class _InnerTekken:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, bool, bool]] = []
+
+        def encode(self, text: str, *, bos: bool = True, eos: bool = True) -> list[int]:
+            self.calls.append((text, bos, eos))
+            out = [30, 31]
+            if bos:
+                out = [1] + out
+            if eos:
+                out = out + [2]
+            return out
+
+    class _OuterMistralWrapper:
+        def __init__(self, inner: _InnerTekken) -> None:
+            self.tokenizer = inner
+            self.outer_calls: list[tuple[str, bool]] = []
+
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            self.outer_calls.append((text, add_special_tokens))
+            return [40, 41] if not add_special_tokens else [1, 40, 41, 2]
+
+    inner_tekken = _InnerTekken()
+    outer_wrapper = _OuterMistralWrapper(inner_tekken)
+    entries_outer = tokenize_stop_sequences(outer_wrapper, stop_strings=["END"])
+    assert entries_outer == [("END", (40, 41))]
+    assert outer_wrapper.outer_calls == [("END", False)]
+    assert inner_tekken.calls == []
+
+    inner_only_wrapper = SimpleNamespace(tokenizer=inner_tekken)
+    entries_inner = tokenize_stop_sequences(inner_only_wrapper, stop_strings=["END"])
+    assert entries_inner == [("END", (30, 31))]
+    assert inner_tekken.calls == [("END", False, False)]
+
 
 def test_frame_decoder_tokens_logprobs_and_prompt_logprobs() -> None:
     assert finish_reason_to_str(pb.common_pb2.FINISH_REASON_END_ID) == "stop"
@@ -395,41 +566,79 @@ def test_session_and_control_client_roundtrip_batching_cancel_and_stats() -> Non
         received_batches: list[list[int]] = []
         cancelled: list[int] = []
         seen_progress: list[int] = []
+        seen_standalone_progress: list[int] = []
+        seen_health_services: list[str] = []
+        cancel_seen = asyncio.Event()
+        standalone_progress_seen = asyncio.Event()
+        readiness_serving = True
 
         class _HealthSvc(health_pb2_grpc.HealthServicer):
-            async def Check(self, request, context):
-                del request, context
+            async def Check(
+                self,
+                request: health_pb2.HealthCheckRequest,
+                context: grpc.aio.ServicerContext[object, object],
+            ) -> health_pb2.HealthCheckResponse:
+                del context
+                seen_health_services.append(request.service)
+                if request.service == HEALTH_SERVICE_READINESS and not readiness_serving:
+                    return health_pb2.HealthCheckResponse(
+                        status=health_pb2.HealthCheckResponse.NOT_SERVING
+                    )
                 return health_pb2.HealthCheckResponse(status=health_pb2.HealthCheckResponse.SERVING)
 
         class _ControlSvc(grpc_stubs.ControlServiceServicer):
-            async def GetInfo(self, request, context):
+            async def GetInfo(
+                self,
+                request: object,
+                context: grpc.aio.ServicerContext[object, object],
+            ) -> pb.control_pb2.GetInfoResponse:
                 del request, context
                 return pb.control_pb2.GetInfoResponse(capabilities=caps)
 
-            async def Health(self, request, context):
+            async def Health(
+                self,
+                request: object,
+                context: grpc.aio.ServicerContext[object, object],
+            ) -> pb.control_pb2.HealthResponse:
                 del request, context
                 return pb.control_pb2.HealthResponse(state=pb.control_pb2.HEALTH_STATE_SERVING)
 
-            async def GetLoad(self, request, context):
+            async def GetLoad(
+                self,
+                request: object,
+                context: grpc.aio.ServicerContext[object, object],
+            ) -> pb.control_pb2.LoadInfo:
                 del request, context
                 return pb.control_pb2.LoadInfo(
                     running_requests=2, queued_requests=1, kv_blocks_used=10, kv_blocks_total=100
                 )
 
-            async def GetKvCapacity(self, request, context):
+            async def GetKvCapacity(
+                self,
+                request: object,
+                context: grpc.aio.ServicerContext[object, object],
+            ) -> pb.control_pb2.KvCapacityResponse:
                 del request, context
                 return pb.control_pb2.KvCapacityResponse(
                     max_blocks=100, tokens_per_block=32, max_tokens=3200, host_blocks=0
                 )
 
-            async def GetIterationStats(self, request, context):
+            async def GetIterationStats(
+                self,
+                request: object,
+                context: grpc.aio.ServicerContext[object, object],
+            ) -> pb.control_pb2.GetIterationStatsResponse:
                 del request, context
                 return pb.control_pb2.GetIterationStatsResponse(
                     stats=[pb.stats_pb2.IterationStats(iter=7, num_active_requests=1)]
                 )
 
         class _SessionSvc(grpc_stubs.SessionServiceServicer):
-            async def Stream(self, request_iterator, context):
+            async def Stream(
+                self,
+                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                context: grpc.aio.ServicerContext[object, object],
+            ) -> None:
                 first = await request_iterator.__anext__()
                 assert first.WhichOneof("payload") == "open"
                 await context.write(
@@ -444,7 +653,7 @@ def test_session_and_control_client_roundtrip_batching_cancel_and_stats() -> Non
                                 max_submit_batch=16,
                                 max_submit_bytes=1 << 20,
                                 max_request_bytes=1 << 20,
-                                progress_interval_frames=1,
+                                progress_interval_frames=100,
                                 progress_interval_ms=50,
                                 session_stall_timeout_ms=1000,
                             ),
@@ -494,8 +703,16 @@ def test_session_and_control_client_roundtrip_batching_cancel_and_stats() -> Non
                             seen_progress.append(int(msg.cancel_batch.consumed_frame_seq))
                         for item in msg.cancel_batch.cancels:
                             cancelled.append(int(item.handle))
+                        cancel_seen.set()
                     elif which == "progress":
-                        seen_progress.append(int(msg.progress.consumed_frame_seq))
+                        seq_num = int(msg.progress.consumed_frame_seq)
+                        seen_progress.append(seq_num)
+                        seen_standalone_progress.append(seq_num)
+                        if seq_num >= 2:
+                            standalone_progress_seen.set()
+
+        async def _collect_stream(stream: RequestStream) -> list[DecodedRow]:
+            return [row async for row in stream]
 
         server = grpc.aio.server()
         grpc_stubs.add_SessionServiceServicer_to_server(_SessionSvc(), server)
@@ -505,6 +722,7 @@ def test_session_and_control_client_roundtrip_batching_cancel_and_stats() -> Non
         await server.start()
 
         channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+        sess: SessionClient | None = None
         try:
             ctrl = ControlClient(channel, timeout=5.0)
             assert await ctrl.is_grpc_ready()
@@ -515,6 +733,17 @@ def test_session_and_control_client_roundtrip_batching_cancel_and_stats() -> Non
             assert (
                 await ctrl.grpc_health_check(HEALTH_SERVICE_LIVENESS)
             ) == health_pb2.HealthCheckResponse.SERVING
+
+            readiness_serving = False
+            assert (
+                await ctrl.grpc_health_check(HEALTH_SERVICE_READINESS)
+            ) == health_pb2.HealthCheckResponse.NOT_SERVING
+            assert not await ctrl.is_grpc_ready()
+            assert await ctrl.is_grpc_live()
+            assert HEALTH_SERVICE_READINESS in seen_health_services
+            assert HEALTH_SERVICE_LIVENESS in seen_health_services
+            readiness_serving = True
+
             load = await ctrl.get_load()
             assert load_info_proto_to_iteration_stat(load)["numActiveRequests"] == 2
             stats_resp = await ctrl.get_iteration_stats()
@@ -540,21 +769,22 @@ def test_session_and_control_client_roundtrip_batching_cancel_and_stats() -> Non
             s1 = sess.submit(r1)
             s2 = sess.submit(r2)
 
-            rows1 = [row async for row in s1]
+            rows1 = await asyncio.wait_for(_collect_stream(s1), timeout=10.0)
             assert len(rows1) == 1
             assert rows1[0].all_token_ids == [10, 11]
             with pytest.raises(EngineRequestError) as exc_info:
-                await s2.wait_accepted()
+                await asyncio.wait_for(s2.wait_accepted(), timeout=10.0)
             assert exc_info.value.code == pb.common_pb2.ERROR_CODE_OVERLOADED
             assert len(received_batches) == 1
             assert len(received_batches[0]) == 2
 
             sess.cancel(999)
-            await asyncio.sleep(0.15)
+            await asyncio.wait_for(cancel_seen.wait(), timeout=10.0)
             assert 999 in cancelled
             assert seen_progress and seen_progress[-1] >= 1
 
-            # Submit one more request with no subsequent cancel -> standalone Progress timer fires.
+            # Submit one more request with no subsequent cancel -> periodic Progress timer fires
+            # (progress_interval_frames=100 ensures the timer, not the frame threshold, triggers it).
             s3 = sess.submit(
                 pb.request_pb2.Request(
                     prompt_tokens=[1, 2],
@@ -562,13 +792,109 @@ def test_session_and_control_client_roundtrip_batching_cancel_and_stats() -> Non
                     stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=4),
                 )
             )
-            rows3 = [row async for row in s3]
+            rows3 = await asyncio.wait_for(_collect_stream(s3), timeout=10.0)
             assert len(rows3) == 1
-            await asyncio.sleep(0.15)
-            assert seen_progress[-1] >= 2
-
-            await sess.close(cancel_inflight=True)
+            await asyncio.wait_for(standalone_progress_seen.wait(), timeout=10.0)
+            assert seen_standalone_progress and seen_standalone_progress[-1] >= 2
         finally:
+            if sess is not None:
+                await sess.close(cancel_inflight=True)
+            await channel.close()
+            await server.stop(grace=0.5)
+
+    asyncio.run(_run())
+
+
+def test_session_submit_ack_batch_seq_zero_does_not_crash_reader_loop() -> None:
+    """Proto3 SubmitAck(batch_seq=0) must be accepted cleanly without crashing _reader_loop."""
+
+    async def _run() -> None:
+        caps = _make_caps()
+
+        class _ZeroBatchSeqSessionSvc(grpc_stubs.SessionServiceServicer):
+            async def Stream(
+                self,
+                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                context: grpc.aio.ServicerContext[object, object],
+            ) -> None:
+                first = await request_iterator.__anext__()
+                assert first.WhichOneof("payload") == "open"
+                await context.write(
+                    pb.session_pb2.ServerMessage(
+                        accepted=pb.session_pb2.SessionAccepted(
+                            version=pb.common_pb2.ProtocolVersion(
+                                major=pb.PROTOCOL_MAJOR, minor=pb.PROTOCOL_MINOR
+                            ),
+                            session_id=77,
+                            capabilities=caps,
+                            limits=pb.session_pb2.SessionLimits(
+                                max_submit_batch=16,
+                                max_submit_bytes=1 << 20,
+                                max_request_bytes=1 << 20,
+                                progress_interval_frames=100,
+                                progress_interval_ms=250,
+                                session_stall_timeout_ms=2000,
+                            ),
+                        )
+                    )
+                )
+                fseq = 0
+                async for msg in request_iterator:
+                    if msg.WhichOneof("payload") == "submit_batch":
+                        req = msg.submit_batch.requests[0]
+                        # Explicit proto3 default batch_seq=0 ack followed by completion frame.
+                        await context.write(
+                            pb.session_pb2.ServerMessage(
+                                submit_ack=pb.common_pb2.SubmitAck(batch_seq=0)
+                            )
+                        )
+                        fseq += 1
+                        frame = wire_codec.encode_frame(
+                            [
+                                wire_codec.FrameRow(
+                                    handle=int(req.handle),
+                                    seq=0,
+                                    tokens=[10, 2],
+                                    finish=pb.common_pb2.FINISH_REASON_END_ID,
+                                    row_flags=(
+                                        wire_codec.ROW_FLAG_FIRST_ROW
+                                        | wire_codec.ROW_FLAG_SEQ_FINAL
+                                        | wire_codec.ROW_FLAG_REQUEST_DONE
+                                    ),
+                                )
+                            ],
+                            frame_seq=fseq,
+                        )
+                        await context.write(pb.session_pb2.ServerMessage(frame=frame))
+
+        async def _collect_stream(stream: RequestStream) -> list[DecodedRow]:
+            return [row async for row in stream]
+
+        server = grpc.aio.server()
+        grpc_stubs.add_SessionServiceServicer_to_server(_ZeroBatchSeqSessionSvc(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        await server.start()
+
+        channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+        sess: SessionClient | None = None
+        try:
+            sess = SessionClient(channel, endpoint=f"127.0.0.1:{port}")
+            await sess.open(timeout=5.0)
+            stream = sess.submit(
+                pb.request_pb2.Request(
+                    prompt_tokens=[1, 2],
+                    phase=pb.common_pb2.PHASE_AGGREGATED,
+                    stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=4),
+                )
+            )
+            await asyncio.wait_for(stream.wait_accepted(), timeout=10.0)
+            rows = await asyncio.wait_for(_collect_stream(stream), timeout=10.0)
+            assert len(rows) == 1
+            assert rows[0].all_token_ids == [10, 2]
+            assert sess.connected is True
+        finally:
+            if sess is not None:
+                await sess.close(cancel_inflight=True)
             await channel.close()
             await server.stop(grace=0.5)
 

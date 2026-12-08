@@ -709,6 +709,28 @@ def test_whitespace_held_back_kept_when_the_full_decode_disagrees(
     assert delta.stop == StopMatch("b", 2, num_stop_tokens=1)
 
 
+def test_held_back_prefix_before_multi_token_stop_when_full_decode_disagrees(
+    split_tokenizer: TransformersTokenizer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whitespace or partial UTF-8 held back before a multi-token stop is kept without leaking stop text."""
+    # Case 1: trailing newline held back by the incremental decoder before multi-token ``</ans>``.
+    detok_ws = IncrementalDetokenizer(split_tokenizer, stop=["</ans>"])
+    released_ws = detok_ws.step([HE, NEWLINE, CLOSE, ANS]).text
+    monkeypatch.setattr(split_tokenizer, "decode", lambda *args, **kwargs: "zz")
+    delta_ws = detok_ws.step([GT])
+    assert released_ws + delta_ws.text == "He\n"
+    assert detok_ws.text == "He\n"
+    assert delta_ws.stop == StopMatch("</ans>", 4, num_stop_tokens=3)
+
+    # Case 2: incomplete multi-byte UTF-8 byte held back before multi-token ``</ans>``.
+    detok_utf8 = IncrementalDetokenizer(split_tokenizer, stop=["</ans>"])
+    released_utf8 = detok_utf8.step([HE, C2, CLOSE, ANS]).text
+    delta_utf8 = detok_utf8.step([GT])
+    assert released_utf8 + delta_utf8.text == "He\N{REPLACEMENT CHARACTER}"
+    assert detok_utf8.text == "He\N{REPLACEMENT CHARACTER}"
+    assert delta_utf8.stop == StopMatch("</ans>", 4, num_stop_tokens=3)
+
+
 def test_finish_without_detokenizing_holding_part_of_a_stop(
     split_tokenizer: TransformersTokenizer,
 ) -> None:

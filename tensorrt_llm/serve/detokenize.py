@@ -210,10 +210,13 @@ class IncrementalDetokenizer:
         # held text it has been fed.
         self._probe: _StopMatcher | None = None
         self._probe_seen = ""
-        # With a token-level matcher only: the ids, and the text length (released
-        # and held) after each token; index -1 - k is the length before the last k tokens.
+        # With a token-level matcher only: the ids, the text length (released
+        # and held) after each token, and any text still held inside the
+        # incremental decoder after that token; index -1 - k is the state
+        # before the last k tokens.
         self._ids: list[int] = []
         self._token_ends: list[int] = [0]
+        self._token_held: list[str] = [""]
         self._decode_states: dict[str, object] | None = None
         self._num_tokens = 0
         self._last_token_counts = True
@@ -374,16 +377,19 @@ class IncrementalDetokenizer:
         taken_in = self._released_len + len(self._unreleased)
         if not full.startswith(released):
             # The incremental decode disagrees with the full one: cut the incremental text.
-            # Text the decoder holds back is taken as the latest decoded token's.
+            # Append any text the decoder still held after the last non-stop token so a
+            # multi-token stop that flushed it neither drops prefix text nor leaks stop text.
             full = released + self._unreleased
             if self._include_stop_str_in_output:
                 full += self._decode([self._ids[-1]], flush=True)
             else:
                 end = self._token_ends[-num_stop_tokens]
-                held = self._decode([], flush=True)
-                if num_stop_tokens == 1:
-                    end += len(held)
-                full = (full + held)[: max(end, len(released))]
+                held = self._token_held[-num_stop_tokens]
+                if end >= len(released):
+                    full = full[:end] + held
+                    taken_in = min(taken_in, end)
+                else:
+                    full = released
         for candidate in self._stop_strs:
             position = full.find(candidate, max(0, taken_in - len(candidate) + 1))
             if position >= 0:
@@ -404,10 +410,13 @@ class IncrementalDetokenizer:
         before = self._released_len + len(self._unreleased)
         self._unreleased += new_text
         if index >= 0 and self._token_matcher is not None:
+            held = "" if flushing or self._include_stop_str_in_output else self._peek_held_text()
             if flushing and self._token_ends:
                 self._token_ends[-1] = before + len(new_text)
+                self._token_held[-1] = ""
             else:
                 self._token_ends.append(before + len(new_text))
+                self._token_held.append(held)
         if self._frozen:
             return
         if new_text and self._matcher is not None:
@@ -472,6 +481,37 @@ class IncrementalDetokenizer:
                 skip_special_tokens=self._skip_special_tokens,
                 spaces_between_special_tokens=self._spaces_between_special_tokens,
             )
+        return text
+
+    def _peek_held_text(self) -> str:
+        """Flushed text currently held inside the incremental decoder, without mutating its state."""
+        if not self._decode_states:
+            return ""
+        if self._use_decode_stream:
+            pending_ids = self._decode_states.get("pending_ids")
+            if not isinstance(pending_ids, list) or not pending_ids:
+                return ""
+            probe_states = dict(self._decode_states)
+            probe_states["pending_ids"] = list(pending_ids)
+            text, _ = self._tokenizer.hf_decode_incrementally(
+                [],
+                states=probe_states,
+                flush=True,
+                skip_special_tokens=self._skip_special_tokens,
+            )
+            return text
+        pending_tokens = self._decode_states.get("pending_tokens")
+        if not isinstance(pending_tokens, list) or not pending_tokens:
+            return ""
+        probe_states = dict(self._decode_states)
+        probe_states["pending_tokens"] = list(pending_tokens)
+        text, _ = self._tokenizer.trtllm_decode_incrementally(
+            [],
+            states=probe_states,
+            flush=True,
+            skip_special_tokens=self._skip_special_tokens,
+            spaces_between_special_tokens=self._spaces_between_special_tokens,
+        )
         return text
 
     def _whitespace_completing_a_stop(self) -> str:

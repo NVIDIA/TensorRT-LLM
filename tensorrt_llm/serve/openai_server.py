@@ -1301,6 +1301,9 @@ class OpenAIServer(_VideoRoutesMixin):
     @staticmethod
     def _priority_kwargs(request: object) -> Dict[str, object]:
         """The request's priority for ``generate_async``, only when the request set one."""
+        model_fields = getattr(type(request), "model_fields", None)
+        if model_fields is not None and "priority" not in model_fields:
+            return {}
         priority = getattr(request, "priority", None)
         if priority is None:
             return {}
@@ -1313,16 +1316,23 @@ class OpenAIServer(_VideoRoutesMixin):
         """``generate_async`` arguments of a generator that takes request data."""
         if not self._takes_request_data():
             return {}
+        model_fields = getattr(type(request), "model_fields", None)
+        logit_bias = (getattr(request, "logit_bias", None) if model_fields
+                      is None or "logit_bias" in model_fields else None)
+        chat_template_kwargs = (getattr(request, "chat_template_kwargs", None)
+                                if model_fields is None
+                                or "chat_template_kwargs" in model_fields else
+                                None)
         return {
             "logit_bias":
-            getattr(request, "logit_bias", None),
+            logit_bias,
             "reasoning_parser":
-            (self.generator.args.reasoning_parser
+            (getattr(self.generator.args, "reasoning_parser", None)
              if reasoning_parser is None else reasoning_parser),
             "tokenizer":
             self.tokenizer if tokenizer is None else tokenizer,
             "chat_template_kwargs":
-            getattr(request, "chat_template_kwargs", None),
+            chat_template_kwargs,
         }
 
     def _logit_bias_vocab_size(self) -> int:
@@ -4082,6 +4092,38 @@ class OpenAIServer(_VideoRoutesMixin):
                             f"response_id {prev_response_id} not found")
                         return self._create_response_id_not_found_error(
                             prev_response_id)
+
+            if self._takes_request_data():
+                if request.thinking_token_budget is not None:
+                    return self.create_error_response(
+                        message=(
+                            "thinking_token_budget is not supported on this "
+                            "engine gRPC client"),
+                        err_type="BadRequestError",
+                        status_code=HTTPStatus.BAD_REQUEST,
+                    )
+                if request.top_logprobs is not None and request.top_logprobs > 0:
+                    return self.create_error_response(
+                        message=("top_logprobs > 0 is not supported by "
+                                 "/v1/responses on this engine gRPC client"),
+                        err_type="BadRequestError",
+                        status_code=HTTPStatus.BAD_REQUEST,
+                    )
+                if request.kv_hints is not None:
+                    return self.create_error_response(
+                        message=(
+                            "kv_hints is not supported on this engine gRPC "
+                            "client"),
+                        err_type="BadRequestError",
+                        status_code=HTTPStatus.BAD_REQUEST,
+                    )
+                if request.disaggregated_params is not None:
+                    return self.create_error_response(
+                        message=("disaggregated_params is not supported on the "
+                                 "aggregated engine gRPC client"),
+                        err_type="BadRequestError",
+                        status_code=HTTPStatus.BAD_REQUEST,
+                    )
 
             input_tokens, sampling_params = await responses_api_request_preprocess(
                 request=request,

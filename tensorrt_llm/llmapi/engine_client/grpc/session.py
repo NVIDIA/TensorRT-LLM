@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
 import collections
 import dataclasses
 import logging
@@ -40,12 +41,14 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 _END_SENTINEL = object()
+_GRPC_AIO_EOF = getattr(grpc.aio, "EOF", None)
+_UINT64_MAX = (1 << 64) - 1
 _DEFAULT_MAX_SUBMIT_BATCH = 256
 _DEFAULT_MAX_SUBMIT_BYTES = 16 << 20  # 16 MiB fallback if server reports 0
 _DEFAULT_PROGRESS_FRAMES = 8
 _DEFAULT_PROGRESS_MS = 250
 _DEFAULT_CHANNEL_MAX_SEND_BYTES = 64 << 20
-_CLIENT_MESSAGE_ENVELOPE_OVERHEAD = 64
+_DEFAULT_MAX_QUEUED_ROWS = 16384
 
 
 def _retry_scope_for_phase(phase: int) -> int:
@@ -90,10 +93,18 @@ class SessionState:
 class RequestStream:
     """Async iterator yielding DecodedRow objects for a single submitted handle."""
 
-    def __init__(self, session: SessionClient, handle: int, phase: int) -> None:
+    def __init__(
+        self,
+        session: SessionClient,
+        handle: int,
+        phase: int,
+        *,
+        max_queued_rows: int = _DEFAULT_MAX_QUEUED_ROWS,
+    ) -> None:
         self._session = session
         self.handle = int(handle)
         self.phase = int(phase)
+        self._max_queued_rows = max(1, int(max_queued_rows))
         self._queue: asyncio.Queue[DecodedRow | BaseException | object] = asyncio.Queue()
         self._accepted_future: asyncio.Future[None] | None = None
         self.accepted = False
@@ -101,6 +112,10 @@ class RequestStream:
         self._exhausted = False
         self.cancelled_by_client = False
         self._terminal_error: BaseException | None = None
+
+    @property
+    def max_queued_rows(self) -> int:
+        return self._max_queued_rows
 
     async def wait_accepted(self) -> None:
         """Wait until SubmitAck confirms acceptance (or raises EngineRequestError if rejected)."""
@@ -112,7 +127,7 @@ class RequestStream:
             return
         if self._accepted_future is None or self._accepted_future.cancelled():
             self._accepted_future = asyncio.get_running_loop().create_future()
-        await self._accepted_future
+        await asyncio.shield(self._accepted_future)
 
     def _mark_accepted(self) -> None:
         if not self.accepted:
@@ -138,13 +153,19 @@ class RequestStream:
         if row.is_request_done:
             self._queue.put_nowait(_END_SENTINEL)
 
-    def _fail(self, exc: BaseException) -> None:
+    def _fail(self, exc: BaseException, *, clear_buffer: bool = False) -> None:
         if self.done:
             return
         self.done = True
         self._terminal_error = exc
         if self._accepted_future is not None and not self._accepted_future.done():
             self._accepted_future.set_exception(exc)
+        if clear_buffer:
+            while not self._queue.empty():
+                try:
+                    self._queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
         self._queue.put_nowait(exc)
 
     def cancel(self, reason: int = pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED) -> None:
@@ -189,6 +210,7 @@ class SessionClient:
         want_iteration_stats: bool = False,
         accumulate_tokens: bool = True,
         channel_max_send_bytes: int = _DEFAULT_CHANNEL_MAX_SEND_BYTES,
+        max_queued_rows: int = _DEFAULT_MAX_QUEUED_ROWS,
         on_notice: Callable[[ProtoMessage], None] | None = None,
         on_iteration_stats: Callable[[ProtoMessage], None] | None = None,
         on_disconnect: Callable[[BaseException | None], None] | None = None,
@@ -198,8 +220,10 @@ class SessionClient:
         self._stub = grpc_stubs.SessionServiceStub(channel, raw_stream_responses=True)
         self._frontend_label = frontend_label or f"{socket.gethostname()}:{os.getpid()}"
         self._capabilities = capabilities if capabilities is not None else CapabilityCache()
-        self._decoder = FrameDecoder(accumulate_tokens=accumulate_tokens)
+        self._accumulate_tokens = bool(accumulate_tokens)
+        self._decoder = FrameDecoder(accumulate_tokens=self._accumulate_tokens)
         self._channel_max_send_bytes = max(4096, int(channel_max_send_bytes))
+        self._max_queued_rows = max(1, int(max_queued_rows))
         self._tensor_delivery = list(tensor_delivery) or [pb.common_pb2.TENSOR_DELIVERY_INLINE]
         self._max_inline_tensor_bytes = int(max_inline_tensor_bytes)
         self._want_iteration_stats = bool(want_iteration_stats)
@@ -214,9 +238,7 @@ class SessionClient:
         self._progress_task: asyncio.Task[None] | None = None
 
         self._next_handle = 1
-        self._has_zero_handle = False
-        self._contiguous_used_max = 0
-        self._used_handles_above: set[int] = set()
+        self._used_handle_intervals: list[tuple[int, int]] = []
         self._inflight: dict[int, RequestStream] = {}
         self._pending_batches: collections.deque[tuple[int, list[int]]] = collections.deque()
         self._next_batch_seq = 1
@@ -228,6 +250,7 @@ class SessionClient:
         self._pending_cancel_all: int | None = None
         self._flush_event: asyncio.Event | None = None
         self._flush_scheduled = False
+        self._progress_wake_event: asyncio.Event | None = None
 
         self._local_consumed_frame_seq = 0
         self._last_reported_frame_seq = 0
@@ -291,39 +314,58 @@ class SessionClient:
 
     def _is_handle_used(self, handle: int) -> bool:
         h = int(handle)
-        if h == 0:
-            return self._has_zero_handle
-        if 1 <= h <= self._contiguous_used_max:
-            return True
-        return h in self._used_handles_above
+        intervals = self._used_handle_intervals
+        idx = bisect.bisect_right(intervals, (h, _UINT64_MAX))
+        if idx == 0:
+            return False
+        start, end = intervals[idx - 1]
+        return start <= h <= end
 
     def _record_used_handle(self, handle: int) -> None:
         h = int(handle)
-        if h == 0:
-            self._has_zero_handle = True
+        if h < 0 or h > _UINT64_MAX:
             return
-        if h <= self._contiguous_used_max:
+        intervals = self._used_handle_intervals
+        idx = bisect.bisect_right(intervals, (h, _UINT64_MAX))
+        if idx > 0 and intervals[idx - 1][0] <= h <= intervals[idx - 1][1]:
             return
-        if h == self._contiguous_used_max + 1:
-            self._contiguous_used_max = h
-            while (self._contiguous_used_max + 1) in self._used_handles_above:
-                self._contiguous_used_max += 1
-                self._used_handles_above.remove(self._contiguous_used_max)
-            return
-        self._used_handles_above.add(h)
+        merge_left = idx > 0 and intervals[idx - 1][1] + 1 == h
+        merge_right = idx < len(intervals) and intervals[idx][0] - 1 == h
+        if merge_left and merge_right:
+            intervals[idx - 1] = (intervals[idx - 1][0], intervals[idx][1])
+            del intervals[idx]
+        elif merge_left:
+            intervals[idx - 1] = (intervals[idx - 1][0], h)
+        elif merge_right:
+            intervals[idx] = (h, intervals[idx][1])
+        else:
+            intervals.insert(idx, (h, h))
 
     def allocate_handle(self) -> int:
         """Allocate a strictly monotonic, non-reusing uint64 handle for this session."""
-        while self._is_handle_used(self._next_handle) or self._next_handle in self._inflight:
-            self._next_handle += 1
+        intervals = self._used_handle_intervals
+        while self._next_handle <= _UINT64_MAX:
+            idx = bisect.bisect_right(intervals, (self._next_handle, _UINT64_MAX))
+            if idx > 0 and intervals[idx - 1][0] <= self._next_handle <= intervals[idx - 1][1]:
+                self._next_handle = intervals[idx - 1][1] + 1
+                continue
+            if self._next_handle in self._inflight:
+                self._next_handle += 1
+                continue
+            break
+        if self._next_handle > _UINT64_MAX:
+            raise EngineRequestError(
+                pb.common_pb2.ERROR_CODE_INTERNAL,
+                "Session uint64 handle space exhausted; reconnect session to reset handle range",
+            )
         h = self._next_handle
         self._next_handle += 1
         return h
 
     def release_allocated_handle(self, handle: int) -> None:
-        """Retire an allocated handle that was never submitted so the watermark can compact."""
+        """Retire an allocated handle that was never submitted so the interval set can compact."""
         h = int(handle)
-        if h <= 0 or h in self._inflight or self._is_handle_used(h):
+        if h <= 0 or h > _UINT64_MAX or h in self._inflight or self._is_handle_used(h):
             return
         self._record_used_handle(h)
 
@@ -354,15 +396,14 @@ class SessionClient:
         self._last_error = None
         self._flush_event = asyncio.Event()
         self._flush_scheduled = False
+        self._progress_wake_event = asyncio.Event()
         self._pending_submits.clear()
         self._pending_batches.clear()
         self._pending_cancels.clear()
         self._pending_cancel_all = None
         self._next_batch_seq = 1
         self._next_handle = 1
-        self._has_zero_handle = False
-        self._contiguous_used_max = 0
-        self._used_handles_above.clear()
+        self._used_handle_intervals.clear()
         self._local_consumed_frame_seq = 0
         self._last_reported_frame_seq = 0
         self._unreported_frame_bytes = 0
@@ -393,16 +434,21 @@ class SessionClient:
                 first = await asyncio.wait_for(call.read(), timeout=timeout)
             except asyncio.TimeoutError as exc:
                 raise EngineStartupError(
-                    f"SessionOpen handshake timed out after {timeout:.1f}s for {self._endpoint}",
+                    redact_addresses(
+                        f"SessionOpen handshake timed out after {timeout:.1f}s for {self._endpoint}",
+                        self._endpoint,
+                    ),
                     fatal=False,
                 ) from exc
             except grpc.aio.AioRpcError as exc:
+                rpc_code = exc.code()
+                detail = redact_addresses(str(exc.details() or rpc_code.name), self._endpoint)
                 raise EngineStartupError(
-                    f"SessionOpen failed ({exc.code().name}): {exc.details()}",
-                    fatal=False,
+                    f"SessionOpen failed ({rpc_code.name}): {detail}",
+                    fatal=(rpc_code == grpc.StatusCode.FAILED_PRECONDITION),
                 ) from exc
 
-            if first is grpc.aio.EOF or first is None:
+            if first is _GRPC_AIO_EOF or first is None:
                 raise EngineStartupError(
                     "SessionService.Stream closed before SessionAccepted",
                     fatal=False,
@@ -469,7 +515,7 @@ class SessionClient:
             if channel is not None:
                 self._channel = channel
                 self._stub = grpc_stubs.SessionServiceStub(channel, raw_stream_responses=True)
-                self._decoder = FrameDecoder()
+                self._decoder = FrameDecoder(accumulate_tokens=self._accumulate_tokens)
 
             last_exc: Exception | None = None
             for attempt in range(max(1, max_attempts)):
@@ -513,17 +559,23 @@ class SessionClient:
         try:
             if self._writer_task is not None and not self._writer_task.done():
                 await asyncio.wait({self._writer_task}, timeout=1.0)
+            writer_done = self._writer_task is None or self._writer_task.done()
             self._connected = False
             if self._state is not None:
                 self._state.closed = True
             if self._flush_event is not None:
                 self._flush_event.set()
+            if self._progress_wake_event is not None:
+                self._progress_wake_event.set()
 
             if self._call is not None:
-                try:
-                    await asyncio.wait_for(self._call.done_writing(), timeout=1.0)
-                except Exception:
-                    pass
+                if writer_done:
+                    try:
+                        await asyncio.wait_for(self._call.done_writing(), timeout=1.0)
+                    except Exception:
+                        pass
+                elif self._writer_task is not None and not self._writer_task.done():
+                    self._writer_task.cancel()
                 try:
                     self._call.cancel()
                 except Exception:
@@ -556,6 +608,8 @@ class SessionClient:
                 self._state.closed = True
             if self._flush_event is not None:
                 self._flush_event.set()
+            if self._progress_wake_event is not None:
+                self._progress_wake_event.set()
             for t in (self._progress_task, self._writer_task, self._reader_task):
                 if t is not None:
                     if not t.done():
@@ -599,50 +653,64 @@ class SessionClient:
                 retry_scope=_retry_scope_for_phase(phase),
             )
 
+        req_copy = pb.request_pb2.Request()
+        req_copy.CopyFrom(request)
+
         auto_allocated = False
-        if not request.HasField("handle"):
-            request.handle = self.allocate_handle()
-            h = int(request.handle)
+        if not req_copy.HasField("handle"):
+            h = self.allocate_handle()
+            req_copy.handle = h
             auto_allocated = True
         else:
-            h = int(request.handle)
+            h = int(req_copy.handle)
+            if h < 0 or h > _UINT64_MAX:
+                raise ValueError(
+                    f"Request handle {h} is outside valid uint64 range [0, {_UINT64_MAX}]"
+                )
             if h in self._inflight or self._is_handle_used(h):
                 raise EngineRequestError(
                     pb.common_pb2.ERROR_CODE_DUPLICATE_HANDLE,
                     f"Handle {h} has already been used in this session",
                 )
-            if h >= self._next_handle:
-                self._next_handle = h + 1
 
         try:
             if validate:
                 max_req_bytes = (
                     int(self._state.limits.max_request_bytes) if self._state.limits else 0
                 )
-                self._capabilities.validate_request(request, max_request_bytes=max_req_bytes)
+                self._capabilities.validate_request(req_copy, max_request_bytes=max_req_bytes)
             max_submit_bytes = self._max_submit_bytes()
-            if max_submit_bytes > 0:
-                single_sb_size = pb.session_pb2.ClientMessage(
-                    submit_batch=pb.session_pb2.SubmitBatch(
-                        requests=[request],
-                        consumed_frame_seq=max(self._local_consumed_frame_seq, (1 << 63) - 1),
-                    )
-                ).ByteSize()
-                if single_sb_size > max_submit_bytes:
-                    raise ValueError(
-                        f"Single request SubmitBatch size {single_sb_size} exceeds session limit "
-                        f"max_submit_bytes={max_submit_bytes}"
-                    )
+            max_msg_bytes = self._channel_max_send_bytes
+            probe_sb = pb.session_pb2.SubmitBatch(
+                requests=[req_copy],
+                consumed_frame_seq=max(self._local_consumed_frame_seq, (1 << 63) - 1),
+            )
+            single_sb_size = probe_sb.ByteSize()
+            if max_submit_bytes > 0 and single_sb_size > max_submit_bytes:
+                raise ValueError(
+                    f"Single request SubmitBatch size {single_sb_size} exceeds session limit "
+                    f"max_submit_bytes={max_submit_bytes}"
+                )
+            single_msg_size = pb.session_pb2.ClientMessage(submit_batch=probe_sb).ByteSize()
+            if single_msg_size > max_msg_bytes:
+                raise ValueError(
+                    f"Single request ClientMessage size {single_msg_size} exceeds channel limit "
+                    f"channel_max_send_bytes={max_msg_bytes}"
+                )
         except BaseException:
             if auto_allocated:
-                request.ClearField("handle")
                 self.release_allocated_handle(h)
             raise
 
+        if auto_allocated:
+            request.handle = h
+        elif h < _UINT64_MAX and h >= self._next_handle:
+            self._next_handle = h + 1
+
         self._record_used_handle(h)
-        stream = RequestStream(self, h, int(request.phase))
+        stream = RequestStream(self, h, int(req_copy.phase), max_queued_rows=self._max_queued_rows)
         self._inflight[h] = stream
-        self._pending_submits.append((request, stream))
+        self._pending_submits.append((req_copy, stream))
         self._schedule_flush()
         return stream
 
@@ -688,10 +756,9 @@ class SessionClient:
         return _DEFAULT_MAX_SUBMIT_BATCH
 
     def _max_submit_bytes(self) -> int:
-        cap = max(4096, self._channel_max_send_bytes - _CLIENT_MESSAGE_ENVELOPE_OVERHEAD)
         if self._state and self._state.limits and self._state.limits.max_submit_bytes > 0:
-            return min(int(self._state.limits.max_submit_bytes), cap)
-        return min(_DEFAULT_MAX_SUBMIT_BYTES, cap)
+            return int(self._state.limits.max_submit_bytes)
+        return _DEFAULT_MAX_SUBMIT_BYTES
 
     def _progress_interval_ms(self) -> int:
         limits = self._state.limits if self._state else None
@@ -740,6 +807,28 @@ class SessionClient:
         self._decoder.clear_handle(h)
         stream._mark_rejected(EngineRequestError(code=code, message=message))
 
+    async def _flush_pending_cancels(self) -> bool:
+        if self._call is None or (self._pending_cancel_all is None and not self._pending_cancels):
+            return False
+        consumed = self._take_consumed_seq_for_piggyback()
+        if self._pending_cancel_all is not None:
+            all_reason = self._pending_cancel_all
+            self._pending_cancel_all = None
+            self._pending_cancels.clear()
+            cb = pb.session_pb2.CancelBatch(
+                all=True,
+                all_reason=all_reason,
+                consumed_frame_seq=consumed,
+            )
+        else:
+            items = []
+            while self._pending_cancels:
+                h, r = self._pending_cancels.popleft()
+                items.append(pb.session_pb2.CancelItem(handle=h, reason=r))
+            cb = pb.session_pb2.CancelBatch(cancels=items, consumed_frame_seq=consumed)
+        await self._call.write(pb.session_pb2.ClientMessage(cancel_batch=cb))
+        return True
+
     async def _writer_loop(self) -> None:
         assert self._flush_event is not None
         try:
@@ -764,9 +853,17 @@ class SessionClient:
 
                 wrote_any = False
                 max_batch = self._max_submit_batch()
-                max_bytes = self._max_submit_bytes()
+                max_submit_bytes = self._max_submit_bytes()
+                max_msg_bytes = self._channel_max_send_bytes
 
                 while self._pending_submits and not self._closing:
+                    if await self._flush_pending_cancels():
+                        wrote_any = True
+                        if self._closing or not self._connected or self._call is None:
+                            break
+                        if not self._pending_submits:
+                            break
+
                     batch_reqs: list[ProtoMessage] = []
                     batch_handles: list[int] = []
                     cur_bytes = 16
@@ -774,21 +871,37 @@ class SessionClient:
                         req, stream = self._pending_submits[0]
                         rbytes = req.ByteSize() + 8
                         if not batch_reqs:
-                            single_size = pb.session_pb2.SubmitBatch(
+                            single_sb = pb.session_pb2.SubmitBatch(
                                 requests=[req],
                                 consumed_frame_seq=self._local_consumed_frame_seq,
-                            ).ByteSize()
-                            if single_size > max_bytes:
+                            )
+                            single_sb_size = single_sb.ByteSize()
+                            if max_submit_bytes > 0 and single_sb_size > max_submit_bytes:
                                 self._pending_submits.popleft()
                                 self._fail_single_inflight(
                                     int(req.handle),
                                     stream,
                                     pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-                                    f"Single request SubmitBatch size {single_size} exceeds "
-                                    f"max_submit_bytes={max_bytes}",
+                                    f"Single request SubmitBatch size {single_sb_size} exceeds "
+                                    f"max_submit_bytes={max_submit_bytes}",
                                 )
                                 continue
-                        elif cur_bytes + rbytes > max_bytes:
+                            single_msg_size = pb.session_pb2.ClientMessage(
+                                submit_batch=single_sb
+                            ).ByteSize()
+                            if single_msg_size > max_msg_bytes:
+                                self._pending_submits.popleft()
+                                self._fail_single_inflight(
+                                    int(req.handle),
+                                    stream,
+                                    pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                                    f"Single request ClientMessage size {single_msg_size} exceeds "
+                                    f"channel_max_send_bytes={max_msg_bytes}",
+                                )
+                                continue
+                        elif (max_submit_bytes > 0 and cur_bytes + rbytes > max_submit_bytes) or (
+                            cur_bytes + rbytes > max_msg_bytes
+                        ):
                             break
                         self._pending_submits.popleft()
                         batch_reqs.append(req)
@@ -803,8 +916,12 @@ class SessionClient:
                         requests=batch_reqs,
                         consumed_frame_seq=peek_consumed,
                     )
+                    sb_size = sb.ByteSize()
                     msg_size = pb.session_pb2.ClientMessage(submit_batch=sb).ByteSize()
-                    while len(batch_reqs) > 1 and msg_size + 16 > max_bytes:
+                    while len(batch_reqs) > 1 and (
+                        (max_submit_bytes > 0 and sb_size > max_submit_bytes)
+                        or msg_size > max_msg_bytes
+                    ):
                         extra_req = batch_reqs.pop()
                         extra_h = batch_handles.pop()
                         extra_stream = self._inflight.get(extra_h)
@@ -814,21 +931,51 @@ class SessionClient:
                             requests=batch_reqs,
                             consumed_frame_seq=peek_consumed,
                         )
+                        sb_size = sb.ByteSize()
                         msg_size = pb.session_pb2.ClientMessage(submit_batch=sb).ByteSize()
                     consumed = self._take_consumed_seq_for_piggyback()
                     if consumed != peek_consumed:
                         sb.consumed_frame_seq = consumed
+                    sb_size = sb.ByteSize()
                     final_msg = pb.session_pb2.ClientMessage(submit_batch=sb)
-                    if final_msg.ByteSize() > max_bytes:
+                    msg_size = final_msg.ByteSize()
+                    while len(batch_reqs) > 1 and (
+                        (max_submit_bytes > 0 and sb_size > max_submit_bytes)
+                        or msg_size > max_msg_bytes
+                    ):
+                        extra_req = batch_reqs.pop()
+                        extra_h = batch_handles.pop()
+                        extra_stream = self._inflight.get(extra_h)
+                        if extra_stream is not None:
+                            self._pending_submits.appendleft((extra_req, extra_stream))
+                        sb = pb.session_pb2.SubmitBatch(
+                            requests=batch_reqs,
+                            consumed_frame_seq=consumed,
+                        )
+                        sb_size = sb.ByteSize()
+                        final_msg = pb.session_pb2.ClientMessage(submit_batch=sb)
+                        msg_size = final_msg.ByteSize()
+                    if (max_submit_bytes > 0 and sb_size > max_submit_bytes) or (
+                        msg_size > max_msg_bytes
+                    ):
                         only_req = batch_reqs[0]
                         only_stream = self._inflight.get(int(only_req.handle))
                         if only_stream is not None:
+                            if max_submit_bytes > 0 and sb_size > max_submit_bytes:
+                                err_msg = (
+                                    f"Single request SubmitBatch size {sb_size} exceeds "
+                                    f"max_submit_bytes={max_submit_bytes}"
+                                )
+                            else:
+                                err_msg = (
+                                    f"Single request ClientMessage size {msg_size} exceeds "
+                                    f"channel_max_send_bytes={max_msg_bytes}"
+                                )
                             self._fail_single_inflight(
                                 int(only_req.handle),
                                 only_stream,
                                 pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-                                f"Single request SubmitBatch size {final_msg.ByteSize()} exceeds "
-                                f"max_submit_bytes={max_bytes}",
+                                err_msg,
                             )
                         continue
 
@@ -838,24 +985,7 @@ class SessionClient:
                     await self._call.write(final_msg)
                     wrote_any = True
 
-                if self._pending_cancel_all is not None or self._pending_cancels:
-                    consumed = self._take_consumed_seq_for_piggyback()
-                    if self._pending_cancel_all is not None:
-                        all_reason = self._pending_cancel_all
-                        self._pending_cancel_all = None
-                        self._pending_cancels.clear()
-                        cb = pb.session_pb2.CancelBatch(
-                            all=True,
-                            all_reason=all_reason,
-                            consumed_frame_seq=consumed,
-                        )
-                    else:
-                        items = []
-                        while self._pending_cancels:
-                            h, r = self._pending_cancels.popleft()
-                            items.append(pb.session_pb2.CancelItem(handle=h, reason=r))
-                        cb = pb.session_pb2.CancelBatch(cancels=items, consumed_frame_seq=consumed)
-                    await self._call.write(pb.session_pb2.ClientMessage(cancel_batch=cb))
+                if not self._closing and await self._flush_pending_cancels():
                     wrote_any = True
 
                 if self._closing:
@@ -878,8 +1008,33 @@ class SessionClient:
     async def _progress_timer_loop(self) -> None:
         try:
             while self._connected and not self._closing:
-                interval_s = max(0.005, self._progress_interval_ms() / 1000.0)
-                await asyncio.sleep(min(interval_s, max(0.005, interval_s / 2.0)))
+                interval_s = max(0.001, self._progress_interval_ms() / 1000.0)
+                if self._local_consumed_frame_seq > self._last_reported_frame_seq:
+                    anchor = (
+                        self._first_unreported_frame_time
+                        if self._first_unreported_frame_time is not None
+                        else self._last_progress_report_time
+                    )
+                    remaining_s = (anchor + interval_s) - time.monotonic()
+                    if remaining_s <= 0.0:
+                        if self._needs_standalone_progress() and self._flush_event is not None:
+                            self._flush_event.set()
+                        await asyncio.sleep(min(0.001, interval_s))
+                        continue
+                    sleep_s = max(0.001, min(remaining_s, interval_s / 2.0))
+                    await asyncio.sleep(sleep_s)
+                else:
+                    wake = self._progress_wake_event
+                    if wake is not None:
+                        wake.clear()
+                        if self._local_consumed_frame_seq > self._last_reported_frame_seq:
+                            continue
+                        try:
+                            await asyncio.wait_for(wake.wait(), timeout=interval_s)
+                        except asyncio.TimeoutError:
+                            pass
+                    else:
+                        await asyncio.sleep(max(0.001, interval_s / 2.0))
                 if self._needs_standalone_progress() and self._flush_event is not None:
                     self._flush_event.set()
         except asyncio.CancelledError:
@@ -890,7 +1045,7 @@ class SessionClient:
         try:
             while self._connected and not self._closing:
                 msg = await self._call.read()
-                if msg is grpc.aio.EOF or msg is None:
+                if msg is _GRPC_AIO_EOF or msg is None:
                     if not self._closing:
                         self._handle_stream_broken(None)
                     return
@@ -930,9 +1085,7 @@ class SessionClient:
         batch_handles: list[int] | None = None
         if self._pending_batches:
             expected_seq, handles = self._pending_batches[0]
-            if ack.batch_seq == expected_seq or (
-                ack.batch_seq == 0 and not ack.HasField("batch_seq")
-            ):
+            if ack.batch_seq == expected_seq or ack.batch_seq == 0:
                 self._pending_batches.popleft()
                 batch_handles = handles
             elif ack.batch_seq > expected_seq:
@@ -948,9 +1101,6 @@ class SessionClient:
                         self._pending_batches.popleft()
                         batch_handles = bhandles
                         break
-            elif ack.batch_seq == 0:
-                self._pending_batches.popleft()
-                batch_handles = handles
 
         if batch_handles is not None:
             for handle in batch_handles:
@@ -1062,10 +1212,11 @@ class SessionClient:
             if stream is None:
                 self._decoder.clear_handle(row.handle)
                 continue
+            raw_request_done = bool(int(raw_row.row_flags) & wire_codec.ROW_FLAG_REQUEST_DONE)
             if row.finish == pb.common_pb2.FINISH_REASON_ERROR:
                 self._inflight.pop(row.handle, None)
                 self._decoder.clear_handle(row.handle)
-                if not row.is_request_done:
+                if not raw_request_done:
                     self.cancel(row.handle, reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
                 exc = (
                     error_info_to_exception(
@@ -1083,6 +1234,25 @@ class SessionClient:
                 )
                 stream._fail(exc)
                 continue
+            if stream._queue.qsize() >= stream.max_queued_rows:
+                self._inflight.pop(row.handle, None)
+                self._decoder.clear_handle(row.handle)
+                if not raw_request_done:
+                    self.cancel(row.handle, reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
+                logger.warning(
+                    "Cancelling handle=%d after exceeding per-request queue limit (%d rows)",
+                    row.handle,
+                    stream.max_queued_rows,
+                )
+                stream._fail(
+                    EngineRequestError(
+                        pb.common_pb2.ERROR_CODE_SLOW_CONSUMER,
+                        f"Request output buffer exceeded limit of {stream.max_queued_rows} queued rows",
+                        retry_scope=_retry_scope_for_phase(stream.phase),
+                    ),
+                    clear_buffer=True,
+                )
+                continue
             if row.is_request_done:
                 self._inflight.pop(row.handle, None)
             stream._push_row(row)
@@ -1094,6 +1264,8 @@ class SessionClient:
             self._local_consumed_frame_seq = frame_seq
             if self._first_unreported_frame_time is None:
                 self._first_unreported_frame_time = time.monotonic()
+                if self._progress_wake_event is not None:
+                    self._progress_wake_event.set()
             frame_bytes = (
                 max(0, int(wire_bytes))
                 if wire_bytes is not None
@@ -1136,6 +1308,8 @@ class SessionClient:
 
     def _handle_stream_broken(self, exc: BaseException | None) -> None:
         was_connected = self._connected
+        if not was_connected:
+            return
         self._connected = False
         self._last_error = exc
         if self._state is not None:
@@ -1153,8 +1327,11 @@ class SessionClient:
         if isinstance(exc, grpc.aio.AioRpcError):
             rpc_code = exc.code()
             rpc_detail = exc.details() or rpc_code.name
+            rpc_detail_lower = rpc_detail.lower()
             if rpc_code == grpc.StatusCode.UNAVAILABLE and (
-                "slow" in rpc_detail.lower() or "consumer" in rpc_detail.lower()
+                "slow" in rpc_detail_lower
+                or "consumer" in rpc_detail_lower
+                or "stall" in rpc_detail_lower
             ):
                 err_code = pb.common_pb2.ERROR_CODE_SLOW_CONSUMER
                 detail = "Session closed by engine as slow consumer"
@@ -1167,7 +1344,9 @@ class SessionClient:
         self._fail_all_inflight(err_code, detail, engine_fatal=False)
         if self._flush_event is not None:
             self._flush_event.set()
-        if was_connected and self._on_disconnect is not None:
+        if self._progress_wake_event is not None:
+            self._progress_wake_event.set()
+        if self._on_disconnect is not None:
             try:
                 self._on_disconnect(exc)
             except Exception as cb_exc:

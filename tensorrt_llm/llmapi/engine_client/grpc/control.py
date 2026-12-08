@@ -75,12 +75,18 @@ def _kv_cache_stats_to_dict(kv: ProtoMessage) -> dict[str, int | float]:
     }
 
 
+def _unix_seconds_to_iso(seconds: float) -> str:
+    """Convert Unix epoch seconds to UTC ISO-8601 string, falling back to now on overflow/error."""
+    try:
+        return datetime.datetime.fromtimestamp(seconds, tz=datetime.timezone.utc).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
 def iteration_stats_proto_to_native(stat: ProtoMessage) -> dict[str, object]:
     """Convert stats_pb2.IterationStats into native TRT-LLM /metrics JSON dict format."""
     if stat.wall_time_unix_ms:
-        ts = datetime.datetime.fromtimestamp(
-            stat.wall_time_unix_ms / 1000.0, tz=datetime.timezone.utc
-        ).isoformat()
+        ts = _unix_seconds_to_iso(stat.wall_time_unix_ms / 1000.0)
     else:
         ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
@@ -195,9 +201,7 @@ def iteration_stats_proto_to_native(stat: ProtoMessage) -> dict[str, object]:
 def load_info_proto_to_iteration_stat(load: ProtoMessage) -> dict[str, object]:
     """Fallback /metrics entry derived from LoadInfo when iteration_stats are unavailable."""
     if load.HasField("sampled_at_unix_nanos") and load.sampled_at_unix_nanos:
-        ts = datetime.datetime.fromtimestamp(
-            load.sampled_at_unix_nanos / 1e9, tz=datetime.timezone.utc
-        ).isoformat()
+        ts = _unix_seconds_to_iso(load.sampled_at_unix_nanos / 1e9)
     else:
         ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
     out: dict[str, object] = {

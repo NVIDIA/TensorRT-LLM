@@ -14,7 +14,7 @@ from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 
-from .capabilities import CapabilityCache
+from .capabilities import CapabilityCache, param_domain_accepts
 
 __all__ = [
     "MappedRequest",
@@ -22,6 +22,11 @@ __all__ = [
     "apply_prompt_truncation",
     "tokenize_stop_sequences",
 ]
+
+_UINT32_MAX = 0xFFFFFFFF
+_UINT64_MAX = 0xFFFFFFFFFFFFFFFF
+_INT32_MIN = -0x80000000
+_INT32_MAX = 0x7FFFFFFF
 
 _LOGPROBS_MODE_TO_PROTO: dict[str, int] = {
     "raw": pb.request_pb2.LOGPROBS_MODE_RAW,
@@ -52,8 +57,11 @@ def apply_prompt_truncation(
         if sampling_params is not None
         else None
     )
-    if trunc is not None and trunc > 0 and len(ids) > trunc:
-        return ids[-int(trunc) :]
+    if trunc is not None:
+        if isinstance(trunc, bool) or not isinstance(trunc, int):
+            raise ValueError(f"truncate_prompt_tokens must be an int, got {trunc!r}")
+        if trunc > 0 and len(ids) > trunc:
+            return ids[-int(trunc) :]
     return ids
 
 
@@ -61,17 +69,32 @@ def _encode_text_no_special(tokenizer: object, text: str) -> list[int]:
     """Encode a stop/bad string without special tokens using HF/TRT-LLM tokenizer."""
     if tokenizer is None:
         raise ValueError(f"Tokenizer is required to encode string {text!r}")
-    hf_tok = getattr(tokenizer, "tokenizer", None) or tokenizer
-    encode_fn = getattr(hf_tok, "encode", None)
-    if callable(encode_fn):
+
+    inner_tok = getattr(tokenizer, "tokenizer", None)
+    candidates: list[object] = [tokenizer]
+    if inner_tok is not None and inner_tok is not tokenizer:
+        candidates.append(inner_tok)
+
+    saw_encode = False
+    for cand in candidates:
+        encode_fn = getattr(cand, "encode", None)
+        if not callable(encode_fn):
+            continue
+        saw_encode = True
         try:
             ids = encode_fn(text, add_special_tokens=False)
         except TypeError:
-            ids = encode_fn(text)
+            try:
+                ids = encode_fn(text, bos=False, eos=False)
+            except TypeError:
+                ids = encode_fn(text)
         if not isinstance(ids, Iterable):
             raise TypeError(f"Tokenizer encode() returned non-iterable {type(ids).__name__}")
         return [int(t) for t in ids]
-    raise TypeError(f"Tokenizer {type(tokenizer).__name__} does not implement encode()")
+
+    if not saw_encode:
+        raise TypeError(f"Tokenizer {type(tokenizer).__name__} does not implement encode()")
+    raise TypeError(f"Tokenizer {type(tokenizer).__name__} failed to encode {text!r}")
 
 
 def tokenize_stop_sequences(
@@ -196,7 +219,11 @@ def _materialize_logit_bias(
         else:
             raise ValueError(f"Unsupported embedding_bias type: {type(embedding_bias).__name__}")
 
-    if logit_bias:
+    if logit_bias is not None:
+        if not isinstance(logit_bias, Mapping):
+            raise ValueError(
+                f"logit_bias must be a mapping of token_id to bias, got {type(logit_bias).__name__}"
+            )
         for raw_key, raw_val in logit_bias.items():
             tid, fval = _parse_logit_bias_pair(raw_key, raw_val, source="logit_bias")
             if not (-100.0 <= fval <= 100.0):
@@ -236,12 +263,16 @@ class RequestMapper:
         if end_id is None:
             end_id = self._default_end_id
         if end_id is None and tok is not None:
-            hf_tok = getattr(tok, "tokenizer", None) or tok
-            tok_eos = getattr(hf_tok, "eos_token_id", None)
-            if isinstance(tok_eos, (list, tuple)) and tok_eos:
-                end_id = int(tok_eos[0])
-            elif isinstance(tok_eos, int) and not isinstance(tok_eos, bool):
-                end_id = int(tok_eos)
+            for cand in (tok, getattr(tok, "tokenizer", None)):
+                if cand is None:
+                    continue
+                tok_eos = getattr(cand, "eos_token_id", None)
+                if isinstance(tok_eos, (list, tuple)) and tok_eos:
+                    end_id = int(tok_eos[0])
+                    break
+                if isinstance(tok_eos, int) and not isinstance(tok_eos, bool):
+                    end_id = int(tok_eos)
+                    break
         if end_id is None and self._caps.capabilities.HasField("model"):
             if self._caps.capabilities.model.eos_token_ids:
                 end_id = int(self._caps.capabilities.model.eos_token_ids[0])
@@ -254,10 +285,13 @@ class RequestMapper:
         if pad_id is None:
             pad_id = self._default_pad_id
         if pad_id is None and tok is not None:
-            hf_tok = getattr(tok, "tokenizer", None) or tok
-            tok_pad = getattr(hf_tok, "pad_token_id", None)
-            if isinstance(tok_pad, int) and not isinstance(tok_pad, bool):
-                pad_id = int(tok_pad)
+            for cand in (tok, getattr(tok, "tokenizer", None)):
+                if cand is None:
+                    continue
+                tok_pad = getattr(cand, "pad_token_id", None)
+                if isinstance(tok_pad, int) and not isinstance(tok_pad, bool):
+                    pad_id = int(tok_pad)
+                    break
         if pad_id is None and self._caps.capabilities.HasField("model"):
             if self._caps.capabilities.model.HasField("pad_token_id"):
                 pad_id = int(self._caps.capabilities.model.pad_token_id)
@@ -359,10 +393,22 @@ class RequestMapper:
                 isinstance(queue_age_us, bool)
                 or not isinstance(queue_age_us, int)
                 or queue_age_us < 0
+                or queue_age_us > _UINT64_MAX
             ):
-                raise ValueError(f"queue_age_us must be a non-negative int, got {queue_age_us!r}")
+                raise ValueError(
+                    f"queue_age_us must be an int in [0, {_UINT64_MAX}], got {queue_age_us!r}"
+                )
             req.queue_age_us = int(queue_age_us)
         if arrival_time_ns is not None:
+            if (
+                isinstance(arrival_time_ns, bool)
+                or not isinstance(arrival_time_ns, int)
+                or arrival_time_ns < 0
+                or arrival_time_ns > _UINT64_MAX
+            ):
+                raise ValueError(
+                    f"arrival_time_ns must be an int in [0, {_UINT64_MAX}], got {arrival_time_ns!r}"
+                )
             req.arrival_time_ns = int(arrival_time_ns)
 
         self._fill_sampling(req, sp, logit_bias=logit_bias)
@@ -410,7 +456,7 @@ class RequestMapper:
         if sp is None:
             proto.num_sequences = 1
             proto.beam_width = 1
-            if logit_bias:
+            if logit_bias is not None:
                 proto.logit_bias.extend(_materialize_logit_bias(logit_bias, None))
             return
 
@@ -418,6 +464,14 @@ class RequestMapper:
         bwa_raw = getattr(sp, "beam_width_array", None)
         if use_beam or bwa_raw:
             raise ValueError("beam search is not supported on this engine gRPC client")
+
+        provided = getattr(sp, "_request_provided_fields", None)
+        for beam_attr in ("length_penalty", "early_stopping", "beam_search_diversity_rate"):
+            beam_val = getattr(sp, beam_attr, None)
+            if beam_val is not None and (provided is None or beam_attr in provided):
+                raise ValueError(
+                    f"sampling.{beam_attr} is a beam-search parameter and is not supported on this engine gRPC client"
+                )
 
         n_raw = getattr(sp, "n", 1)
         if n_raw is None:
@@ -438,7 +492,6 @@ class RequestMapper:
         proto.num_sequences = best_of
         proto.beam_width = 1
 
-        provided = getattr(sp, "_request_provided_fields", None)
         sc = (
             self._caps.capabilities.sampling
             if self._caps.capabilities.HasField("sampling")
@@ -453,10 +506,16 @@ class RequestMapper:
                 if name in provided:
                     return True
                 # OpenAI/Responses defaults materialize temperature=1.0/top_p=1.0 on SamplingParams
-                # even when omitted in the request body; forward them when the engine declares
-                # support (required e.g. for n > 1 / non-greedy default OpenAI semantics).
+                # even when omitted in the request body; forward them only when the engine declares
+                # a supported domain that actually accepts the default value (otherwise leave unset
+                # so constrained engines use their own default).
                 if name in ("temperature", "top_p") and sc is not None and sc.HasField(name):
-                    return True
+                    if isinstance(val, bool) or not isinstance(val, (int, float)):
+                        return False
+                    dom = getattr(sc, name)
+                    if int(dom.kind) == pb.capabilities_pb2.PARAM_DOMAIN_KIND_UNSUPPORTED:
+                        return False
+                    return param_domain_accepts(f"sampling.{name}", float(val), dom, is_float=True)
                 return False
             return True
 
@@ -487,8 +546,29 @@ class RequestMapper:
                 val = getattr(sp, attr)
                 if isinstance(val, bool) or not isinstance(val, int):
                     raise ValueError(f"sampling.{attr} must be an int, got {val!r}")
-                if attr == "prompt_ignore_length" and val == 0 and provided is None:
-                    continue
+                if attr == "prompt_ignore_length":
+                    if val <= 0:
+                        continue
+                    if val > _UINT32_MAX:
+                        raise ValueError(
+                            f"sampling.prompt_ignore_length must be <= {_UINT32_MAX}, got {val!r}"
+                        )
+                elif attr == "seed":
+                    if val < 0 or val > _UINT64_MAX:
+                        raise ValueError(
+                            f"sampling.seed must be in [0, {_UINT64_MAX}], got {val!r}"
+                        )
+                elif attr in ("top_k", "no_repeat_ngram_size"):
+                    if val < 0 or val > _UINT32_MAX:
+                        raise ValueError(
+                            f"sampling.{attr} must be in [0, {_UINT32_MAX}], got {val!r}"
+                        )
+                elif attr == "top_p_reset_ids":
+                    if val < _INT32_MIN or val > _INT32_MAX:
+                        raise ValueError(
+                            f"sampling.top_p_reset_ids must be in [{_INT32_MIN}, {_INT32_MAX}], "
+                            f"got {val!r}"
+                        )
                 setattr(proto, attr, int(val))
 
         emb_bias = getattr(sp, "embedding_bias", None)
@@ -502,11 +582,14 @@ class RequestMapper:
         )
         lp_mode = getattr(sp, "logprobs_mode", None)
         if lp_requested and lp_mode is not None:
-            mode_str = str(getattr(lp_mode, "value", lp_mode)).lower()
-            proto_mode = _LOGPROBS_MODE_TO_PROTO.get(
-                mode_str, pb.request_pb2.LOGPROBS_MODE_UNSPECIFIED
-            )
-            if proto_mode != pb.request_pb2.LOGPROBS_MODE_UNSPECIFIED:
+            mode_str = str(getattr(lp_mode, "value", lp_mode)).strip().lower()
+            if mode_str:
+                if mode_str not in _LOGPROBS_MODE_TO_PROTO:
+                    raise ValueError(
+                        f"sampling.logprobs_mode={lp_mode!r} is unrecognized "
+                        f"(expected one of {sorted(_LOGPROBS_MODE_TO_PROTO)})"
+                    )
+                proto_mode = _LOGPROBS_MODE_TO_PROTO[mode_str]
                 cap_modes = (
                     list(self._caps.capabilities.logprobs.modes)
                     if self._caps.capabilities.HasField("logprobs")
@@ -530,77 +613,93 @@ class RequestMapper:
         stop_proto = req.stop
         stop_proto.end_id = end_id
         stop_proto.pad_id = pad_id
-        if sp is None:
-            return []
 
-        max_tokens = getattr(sp, "max_tokens", None)
-        if max_tokens is not None:
-            if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1:
-                raise ValueError(f"max_tokens must be >= 1, got {max_tokens!r}")
-            stop_proto.max_tokens = int(max_tokens)
+        if sp is not None:
+            max_tokens = getattr(sp, "max_tokens", None)
+            if max_tokens is not None:
+                if (
+                    isinstance(max_tokens, bool)
+                    or not isinstance(max_tokens, int)
+                    or max_tokens < 1
+                    or max_tokens > _UINT32_MAX
+                ):
+                    raise ValueError(
+                        f"max_tokens must be in [1, {_UINT32_MAX}], got {max_tokens!r}"
+                    )
+                stop_proto.max_tokens = int(max_tokens)
 
-        min_tokens = getattr(sp, "min_tokens", None)
-        if min_tokens is not None:
-            if isinstance(min_tokens, bool) or not isinstance(min_tokens, int) or min_tokens < 0:
-                raise ValueError(f"min_tokens must be >= 0, got {min_tokens!r}")
-            if max_tokens is not None and min_tokens > int(max_tokens):
-                raise ValueError(
-                    f"min_tokens ({min_tokens}) cannot exceed max_tokens ({int(max_tokens)})"
-                )
-            if min_tokens > 0:
-                stop_proto.min_tokens = int(min_tokens)
+            min_tokens = getattr(sp, "min_tokens", None)
+            if min_tokens is not None:
+                if (
+                    isinstance(min_tokens, bool)
+                    or not isinstance(min_tokens, int)
+                    or min_tokens < 0
+                    or min_tokens > _UINT32_MAX
+                ):
+                    raise ValueError(
+                        f"min_tokens must be in [0, {_UINT32_MAX}], got {min_tokens!r}"
+                    )
+                if max_tokens is not None and min_tokens > int(max_tokens):
+                    raise ValueError(
+                        f"min_tokens ({min_tokens}) cannot exceed max_tokens ({int(max_tokens)})"
+                    )
+                if min_tokens > 0:
+                    stop_proto.min_tokens = int(min_tokens)
 
-        ignore_eos = bool(getattr(sp, "ignore_eos", False))
+        ignore_eos = bool(getattr(sp, "ignore_eos", False)) if sp is not None else False
         stop_proto.ignore_eos = ignore_eos
 
         stop_entries: list[tuple[int | str, tuple[int, ...]]] = []
         if not ignore_eos:
-            user_entries = tokenize_stop_sequences(
-                tokenizer,
-                stop_token_ids=getattr(sp, "stop_token_ids", None),
-                stop_strings=getattr(sp, "stop", None),
+            user_entries = (
+                tokenize_stop_sequences(
+                    tokenizer,
+                    stop_token_ids=getattr(sp, "stop_token_ids", None),
+                    stop_strings=getattr(sp, "stop", None),
+                )
+                if sp is not None
+                else []
             )
             extra_eos = [x for x in self._extra_eos_token_ids if x != end_id]
-            if not self._caps.capabilities.HasField("stop"):
-                extra_eos = []
-            else:
-                max_seq = int(self._caps.capabilities.stop.max_sequences)
-                if max_seq <= 0:
-                    extra_eos = []
+            seen_seqs = {seq for _label, seq in user_entries}
+            dedup_extra: list[int] = []
+            for tid in extra_eos:
+                seq = (int(tid),)
+                if seq not in seen_seqs:
+                    seen_seqs.add(seq)
+                    dedup_extra.append(int(tid))
+
+            if dedup_extra:
+                if not self._caps.capabilities.HasField("stop"):
+                    dedup_extra = []
                 else:
-                    seen_seqs = {seq for _label, seq in user_entries}
-                    remaining = max(0, max_seq - len(user_entries))
-                    dedup_extra: list[int] = []
-                    for tid in extra_eos:
-                        if remaining <= 0:
-                            break
-                        seq = (int(tid),)
-                        if seq not in seen_seqs:
-                            seen_seqs.add(seq)
-                            dedup_extra.append(int(tid))
-                            remaining -= 1
-                    extra_eos = dedup_extra
+                    max_seq = int(self._caps.capabilities.stop.max_sequences)
+                    if max_seq <= 0:
+                        dedup_extra = []
+                    elif len(user_entries) + len(dedup_extra) > max_seq:
+                        raise ValueError(
+                            f"stop.sequences has {len(user_entries)} user entries plus "
+                            f"{len(dedup_extra)} extra model EOS tokens, exceeding engine "
+                            f"max_sequences={max_seq}"
+                        )
+
             stop_entries = list(user_entries)
-            if extra_eos:
-                seen_seqs = {seq for _label, seq in stop_entries}
-                for tid in extra_eos:
-                    seq = (int(tid),)
-                    if seq not in seen_seqs:
-                        seen_seqs.add(seq)
-                        stop_entries.append((int(tid), seq))
+            for tid in dedup_extra:
+                stop_entries.append((int(tid), (int(tid),)))
             for _label, seq in stop_entries:
                 stop_proto.sequences.append(pb.common_pb2.TokenSeq(tokens=list(seq)))
 
-        bad_token_ids = getattr(sp, "bad_token_ids", None)
-        bad_strs = getattr(sp, "bad", None)
-        if bad_token_ids or bad_strs:
-            bad_entries = tokenize_stop_sequences(
-                tokenizer,
-                stop_token_ids=bad_token_ids,
-                stop_strings=bad_strs,
-            )
-            for _label, seq in bad_entries:
-                stop_proto.bad_sequences.append(pb.common_pb2.TokenSeq(tokens=list(seq)))
+        if sp is not None:
+            bad_token_ids = getattr(sp, "bad_token_ids", None)
+            bad_strs = getattr(sp, "bad", None)
+            if bad_token_ids or bad_strs:
+                bad_entries = tokenize_stop_sequences(
+                    tokenizer,
+                    stop_token_ids=bad_token_ids,
+                    stop_strings=bad_strs,
+                )
+                for _label, seq in bad_entries:
+                    stop_proto.bad_sequences.append(pb.common_pb2.TokenSeq(tokens=list(seq)))
 
         return stop_entries
 
@@ -622,10 +721,7 @@ class RequestMapper:
             emit_perf = False
         else:
             emit_perf = explicit_perf or (self._return_perf_metrics_default and perf_supported)
-        want_tb = bool(return_time_breakdown) or (
-            (emit_perf or forced_perf)
-            and bool(caps_metrics is not None and caps_metrics.time_breakdown)
-        )
+        want_tb = bool(return_time_breakdown)
         if sp is None and not (emit_perf or want_tb or return_decoding_stats):
             return
 
@@ -762,8 +858,15 @@ class RequestMapper:
         if scheduling_params is not None:
             dp_rank = getattr(scheduling_params, "attention_dp_rank", None)
             if dp_rank is not None:
-                if int(dp_rank) < 0:
-                    raise ValueError(f"attention_dp_rank must be >= 0, got {dp_rank}")
+                if (
+                    isinstance(dp_rank, bool)
+                    or not isinstance(dp_rank, int)
+                    or dp_rank < 0
+                    or dp_rank > _UINT32_MAX
+                ):
+                    raise ValueError(
+                        f"attention_dp_rank must be an int in [0, {_UINT32_MAX}], got {dp_rank!r}"
+                    )
                 sched.attention_dp_rank = int(dp_rank)
                 any_set = True
             dp_relax = getattr(scheduling_params, "attention_dp_relax", None)

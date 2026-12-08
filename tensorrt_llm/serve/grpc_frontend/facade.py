@@ -24,6 +24,10 @@ import grpc
 from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
+from tensorrt_llm.executor.utils import (
+    context_length_exceeded_message,
+    is_context_length_exceeded_message,
+)
 from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
 from tensorrt_llm.llmapi.engine_client.grpc.control import (
     ControlClient,
@@ -58,7 +62,7 @@ if TYPE_CHECKING:
     from fastapi import FastAPI
     from fastapi.responses import JSONResponse, Response
 
-    from tensorrt_llm.serve.detokenize import IncrementalDetokenizer
+    from tensorrt_llm.serve.detokenize import IncrementalDetokenizer, StopMatch
 
 
 class _CompletionOutputLike(Protocol):
@@ -238,6 +242,30 @@ def _decode_tokens_fallback(
     return ""
 
 
+def _normalize_stop_strings(raw_stop: object) -> list[str]:
+    if raw_stop is None:
+        return []
+    if isinstance(raw_stop, str):
+        return [raw_stop] if raw_stop else []
+    if isinstance(raw_stop, Sequence) and not isinstance(raw_stop, (bytes, bytearray, memoryview)):
+        return list(dict.fromkeys(s for s in raw_stop if isinstance(s, str) and s))
+    return []
+
+
+def _longest_stop_prefix_suffix(text: str, stop_strings: Sequence[str]) -> int:
+    """Return length of longest suffix of ``text`` that is a proper prefix of any stop string."""
+    if not text or not stop_strings:
+        return 0
+    best = 0
+    for stop_str in stop_strings:
+        max_len = min(len(text), len(stop_str) - 1)
+        for length in range(max_len, best, -1):
+            if text.endswith(stop_str[:length]):
+                best = length
+                break
+    return best
+
+
 class _SeqDetokenizer:
     """Per-sequence incremental detokenizer using tensorrt_llm.serve.detokenize when available."""
 
@@ -256,13 +284,16 @@ class _SeqDetokenizer:
         self._detokenize = bool(detokenize)
         self._skip_special = bool(skip_special_tokens)
         self._spaces_between = bool(spaces_between_special_tokens)
-        self._stop_strings = list(stop_strings)
+        self._stop_strings = [s for s in stop_strings if isinstance(s, str) and s]
         self._include_stop = bool(include_stop_str_in_output)
         self._min_tokens = max(0, int(min_tokens))
         self._inc_detok: IncrementalDetokenizer | None = None
         self._all_tokens: list[int] = []
+        self._raw_text: str = ""
         self._text: str = ""
         self._stop_match_str: str | None = None
+        self._stop_match_token_index: int | None = None
+        self._stop_match_num_tokens: int = 0
         self._init_inc_detok()
 
     def _init_inc_detok(self) -> None:
@@ -286,35 +317,61 @@ class _SeqDetokenizer:
         except Exception:
             self._inc_detok = None
 
+    def _record_inc_stop(self, stop: StopMatch | None) -> None:
+        if stop is not None and self._stop_match_str is None:
+            self._stop_match_str = stop.stop_str
+            self._stop_match_token_index = int(stop.token_index)
+            self._stop_match_num_tokens = int(stop.num_stop_tokens)
+
+    def _find_fallback_stop(self, text: str) -> tuple[int, str] | None:
+        earliest_pos: int | None = None
+        earliest_stop: str | None = None
+        for stop_str in self._stop_strings:
+            pos = text.find(stop_str)
+            if pos >= 0 and (earliest_pos is None or pos < earliest_pos):
+                earliest_pos = pos
+                earliest_stop = stop_str
+        if earliest_stop is not None and earliest_pos is not None:
+            return earliest_pos, earliest_stop
+        return None
+
     def step(self, new_tokens: Sequence[int]) -> str:
         if not self._detokenize or not new_tokens:
             return self._text
-        self._all_tokens.extend(new_tokens)
+        if self._stop_match_str is not None:
+            return self._text
         if self._inc_detok is not None:
+            self._all_tokens.extend(new_tokens)
             delta = self._inc_detok.step(list(new_tokens))
             self._text += delta.text
-            if delta.stop is not None and self._stop_match_str is None:
-                self._stop_match_str = delta.stop.stop_str
+            self._record_inc_stop(delta.stop)
             return self._text
-        self._text = _decode_tokens_fallback(
-            self._tokenizer,
-            self._all_tokens,
-            skip_special_tokens=self._skip_special,
-            spaces_between_special_tokens=self._spaces_between,
-        )
-        if self._stop_strings and self._stop_match_str is None:
-            if len(self._all_tokens) >= self._min_tokens:
-                earliest_pos: int | None = None
-                earliest_stop: str | None = None
-                for stop_str in self._stop_strings:
-                    pos = self._text.find(stop_str)
-                    if pos >= 0 and (earliest_pos is None or pos < earliest_pos):
-                        earliest_pos = pos
-                        earliest_stop = stop_str
-                if earliest_stop is not None and earliest_pos is not None:
+
+        for tok in new_tokens:
+            self._all_tokens.append(int(tok))
+            full_text = _decode_tokens_fallback(
+                self._tokenizer,
+                self._all_tokens,
+                skip_special_tokens=self._skip_special,
+                spaces_between_special_tokens=self._spaces_between,
+            )
+            self._raw_text = full_text
+            if self._stop_strings and len(self._all_tokens) >= self._min_tokens:
+                match = self._find_fallback_stop(full_text)
+                if match is not None:
+                    earliest_pos, earliest_stop = match
                     self._stop_match_str = earliest_stop
+                    self._stop_match_token_index = len(self._all_tokens) - 1
+                    self._stop_match_num_tokens = 0
                     end = earliest_pos + (len(earliest_stop) if self._include_stop else 0)
-                    self._text = self._text[:end]
+                    self._text = full_text[: max(end, len(self._text))]
+                    return self._text
+            if self._stop_strings and not self._include_stop:
+                hold = _longest_stop_prefix_suffix(full_text, self._stop_strings)
+                safe_end = len(full_text) - hold
+                self._text = full_text[: max(safe_end, len(self._text))]
+            else:
+                self._text = full_text
         return self._text
 
     def finish(self) -> str:
@@ -323,26 +380,35 @@ class _SeqDetokenizer:
         if self._inc_detok is not None:
             delta = self._inc_detok.finish()
             self._text += delta.text
-            if delta.stop is not None and self._stop_match_str is None:
-                self._stop_match_str = delta.stop.stop_str
+            self._record_inc_stop(delta.stop)
             return self._text
-        if self._stop_match_str is None:
-            earliest_pos: int | None = None
-            earliest_stop: str | None = None
-            for stop_str in self._stop_strings:
-                pos = self._text.find(stop_str)
-                if pos >= 0 and (earliest_pos is None or pos < earliest_pos):
-                    earliest_pos = pos
-                    earliest_stop = stop_str
-            if earliest_stop is not None and earliest_pos is not None:
+        if self._stop_match_str is not None:
+            return self._text
+        full_text = self._raw_text
+        if self._stop_strings and len(self._all_tokens) >= self._min_tokens:
+            match = self._find_fallback_stop(full_text)
+            if match is not None:
+                earliest_pos, earliest_stop = match
                 self._stop_match_str = earliest_stop
+                self._stop_match_token_index = len(self._all_tokens) - 1
+                self._stop_match_num_tokens = 0
                 end = earliest_pos + (len(earliest_stop) if self._include_stop else 0)
-                self._text = self._text[:end]
+                self._text = full_text[: max(end, len(self._text))]
+                return self._text
+        self._text = full_text
         return self._text
 
     @property
     def stop_match_str(self) -> str | None:
         return self._stop_match_str
+
+    @property
+    def stop_match_token_index(self) -> int | None:
+        return self._stop_match_token_index
+
+    @property
+    def stop_match_num_tokens(self) -> int:
+        return self._stop_match_num_tokens
 
     def decode_full(self, tokens: Sequence[int]) -> str:
         if not self._detokenize:
@@ -363,6 +429,7 @@ def _trim_stop_sequence(
     stop_entries: Sequence[tuple[int | str, tuple[int, ...]]],
     include_stop: bool,
     detok_trimmed_stop: bool = False,
+    detok_trimmed_tokens: bool = False,
 ) -> bool:
     """Apply frontend stop trimming based on ``Frame.stop_index`` and ``stop_sequence_entries``."""
     text_redecoded = False
@@ -375,12 +442,16 @@ def _trim_stop_sequence(
         if not include_stop:
             seq_len = len(seq_tokens)
             tokens_trimmed = False
-            if seq_len > 0 and len(output.token_ids) >= seq_len:
-                if tuple(output.token_ids[-seq_len:]) == seq_tokens:
-                    del output.token_ids[-seq_len:]
-                    tokens_trimmed = True
-                    if output.logprobs and len(output.logprobs) >= seq_len:
-                        del output.logprobs[-seq_len:]
+            if (
+                not detok_trimmed_tokens
+                and seq_len > 0
+                and len(output.token_ids) >= seq_len
+                and tuple(output.token_ids[-seq_len:]) == seq_tokens
+            ):
+                del output.token_ids[-seq_len:]
+                tokens_trimmed = True
+                if output.logprobs and len(output.logprobs) >= seq_len:
+                    del output.logprobs[-seq_len:]
             if isinstance(label, str) and label:
                 if not detok_trimmed_stop:
                     pos = output.text.find(label)
@@ -442,7 +513,11 @@ def _format_token_logprob(
 
 
 def _format_prompt_logprobs(plp: DecodedPromptLogprobs, *, simple: bool) -> list[object]:
-    out: list[object] = []
+    if len(plp.sampled) != len(plp.ids):
+        raise ValueError(
+            f"PromptLogprobs length mismatch: len(sampled)={len(plp.sampled)} != len(ids)={len(plp.ids)}"
+        )
+    out: list[object] = [None] * max(0, int(plp.start))
     for i, tid in enumerate(plp.ids):
         sampled_lp = float(plp.sampled[i])
         if simple:
@@ -525,13 +600,20 @@ class ServeEngineRequestOutput:
             getattr(sampling_params, "prompt_logprobs_simple_format", False)
         )
         self._stop_entries = mapped.stop_sequence_entries
-        self._stop_strs = [lbl for lbl, _ in self._stop_entries if isinstance(lbl, str)]
+        ignore_eos = bool(getattr(sampling_params, "ignore_eos", False))
+        self._stop_strs = (
+            [] if ignore_eos else _normalize_stop_strings(getattr(sampling_params, "stop", None))
+        )
 
         self._all_outputs: dict[int, _CompletionOutputLike] = {}
         self._detoks: dict[int, _SeqDetokenizer] = {}
         self._finalized_seqs: set[int] = set()
+        self._frontend_stopped_seqs: set[int] = set()
+        self._frontend_stop_trimmed_seqs: set[int] = set()
         self._seq_final_info: dict[int, ProtoMessage] = {}
+        self._seq_time_breakdowns: dict[int, dict[str, object] | None] = {}
         self._stop_cancel_sent = False
+        self._terminal_error: BaseException | None = None
         self._min_tokens = int(getattr(sampling_params, "min_tokens", 0) or 0)
         for seq_idx in range(self._best_of):
             self._ensure_output(seq_idx)
@@ -594,8 +676,12 @@ class ServeEngineRequestOutput:
         return self
 
     async def aresult(self) -> ServeEngineRequestOutput:
+        if self._terminal_error is not None:
+            raise self._terminal_error
         async for _ in self:
             pass
+        if self._terminal_error is not None:
+            raise self._terminal_error
         return self
 
     def __await__(self) -> Generator[object, None, ServeEngineRequestOutput]:
@@ -607,16 +693,39 @@ class ServeEngineRequestOutput:
             out._last_token_ids_len = len(out.token_ids)
             out._last_logprobs_len = len(out.logprobs)
 
+    def _trim_to_frontend_stop(
+        self, seq_idx: int, out: _CompletionOutputLike, detok: _SeqDetokenizer
+    ) -> None:
+        token_idx = detok.stop_match_token_index
+        if token_idx is None:
+            return
+        keep_count = token_idx + 1
+        trimmed_stop_tokens = False
+        if not self._include_stop and detok.stop_match_num_tokens > 0:
+            keep_count = max(0, keep_count - detok.stop_match_num_tokens)
+            trimmed_stop_tokens = True
+        if keep_count < len(out.token_ids):
+            del out.token_ids[keep_count:]
+            if trimmed_stop_tokens:
+                self._frontend_stop_trimmed_seqs.add(seq_idx)
+        if keep_count < len(out.logprobs):
+            del out.logprobs[keep_count:]
+        out._last_token_ids_len = min(out._last_token_ids_len, len(out.token_ids))
+        out._last_logprobs_len = min(out._last_logprobs_len, len(out.logprobs))
+        out._last_text_len = min(out._last_text_len, len(out.text))
+
     async def __anext__(self) -> ServeEngineRequestOutput:
+        if self._terminal_error is not None:
+            raise self._terminal_error
         if self.finished:
             raise StopAsyncIteration
         try:
             while True:
                 row = await self._stream.__anext__()
-                self._apply_decoded_row(row)
+                should_yield = self._apply_decoded_row(row)
                 if self.finished:
                     return self
-                if self._streaming:
+                if self._streaming and should_yield:
                     return self
         except StopAsyncIteration:
             if not self.finished:
@@ -631,9 +740,8 @@ class ServeEngineRequestOutput:
             self._stream.cancel(reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
             raise
         except EngineRequestError as exc:
-            if (
-                exc.code == pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG
-                and "maximum context length" not in str(exc)
+            if exc.code == pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG and not (
+                is_context_length_exceeded_message(str(exc))
             ):
                 caps = self._facade.capabilities.capabilities
                 max_ctx = (
@@ -641,9 +749,9 @@ class ServeEngineRequestOutput:
                     if caps.HasField("model") and caps.model.max_seq_len > 0
                     else len(self.prompt_token_ids)
                 )
-                msg = (
-                    f"This model's maximum context length is {max_ctx} tokens. "
-                    f"However, your messages resulted in {len(self.prompt_token_ids)} tokens."
+                msg = context_length_exceeded_message(
+                    max_context_length=max_ctx,
+                    num_prompt_tokens=len(self.prompt_token_ids),
                 )
                 exc = EngineRequestError(
                     exc.code,
@@ -653,17 +761,19 @@ class ServeEngineRequestOutput:
                     engine_fatal=exc.engine_fatal,
                     http_status=exc.http_status,
                 )
+            self._terminal_error = exc
             self.error = str(exc)
             self.finished = True
             self._stream.cancel(reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
             raise exc
         except BaseException as exc:
+            self._terminal_error = exc
             self.error = str(exc) or type(exc).__name__
             self.finished = True
             self._stream.cancel(reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
             raise
 
-    def _apply_decoded_row(self, row: DecodedRow) -> None:
+    def _apply_decoded_row(self, row: DecodedRow) -> bool:
         if row.seq < 0 or row.seq >= self._best_of:
             raise EngineRequestError(
                 pb.common_pb2.ERROR_CODE_INTERNAL,
@@ -671,6 +781,7 @@ class ServeEngineRequestOutput:
             )
         self._snapshot_diffs()
         out, detok = self._ensure_seq(row.seq)
+        should_yield = False
 
         if row.cached_tokens:
             self.cached_tokens = max(self.cached_tokens, row.cached_tokens)
@@ -688,10 +799,13 @@ class ServeEngineRequestOutput:
             row.avg_decoded_tokens_per_iter
         ):
             self.avg_decoded_tokens_per_iter = float(row.avg_decoded_tokens_per_iter)
-        if row.cum_logprob is not None and math.isfinite(row.cum_logprob):
+
+        seq_frozen = row.seq in self._frontend_stopped_seqs
+        if not seq_frozen and row.cum_logprob is not None and math.isfinite(row.cum_logprob):
             out.cumulative_logprob = float(row.cum_logprob)
 
-        if row.tokens and row.seq not in self._finalized_seqs:
+        if row.tokens and row.seq not in self._finalized_seqs and not seq_frozen:
+            should_yield = True
             if self._first_token_wall_time is None:
                 self._first_token_wall_time = _steady_clock_now_seconds()
             out.token_ids.extend(row.tokens)
@@ -703,21 +817,28 @@ class ServeEngineRequestOutput:
                         _format_token_logprob(tid, lp_v, rk_v, topk_v, simple=self._logprobs_simple)
                     )
             out.text = detok.step(row.tokens)
-            if (
-                detok.stop_match_str is not None
-                and not row.is_seq_final
-                and row.finish == pb.common_pb2.FINISH_REASON_NOT_FINISHED
-                and not self._stop_cancel_sent
-                and self._best_of == 1
-            ):
-                self._stop_cancel_sent = True
-                self._stream.cancel(reason=pb.common_pb2.CANCEL_REASON_STOP_STRING)
+            if detok.stop_match_str is not None:
+                self._frontend_stopped_seqs.add(row.seq)
+                self._trim_to_frontend_stop(row.seq, out, detok)
+                if (
+                    not row.is_seq_final
+                    and row.finish == pb.common_pb2.FINISH_REASON_NOT_FINISHED
+                    and not self._stop_cancel_sent
+                    and len(self._frontend_stopped_seqs | self._finalized_seqs) >= self._best_of
+                ):
+                    self._stop_cancel_sent = True
+                    self._stream.cancel(reason=pb.common_pb2.CANCEL_REASON_STOP_STRING)
 
         if (
             row.is_seq_final or row.finish != pb.common_pb2.FINISH_REASON_NOT_FINISHED
         ) and row.seq not in self._finalized_seqs:
+            should_yield = True
             self._finalized_seqs.add(row.seq)
-            out.text = detok.finish()
+            if row.seq not in self._frontend_stopped_seqs:
+                out.text = detok.finish()
+                if detok.stop_match_str is not None:
+                    self._frontend_stopped_seqs.add(row.seq)
+                    self._trim_to_frontend_stop(row.seq, out, detok)
             finish_str = finish_reason_to_str(row.finish)
             if finish_str is not None:
                 out.finish_reason = finish_str
@@ -741,6 +862,7 @@ class ServeEngineRequestOutput:
                     stop_entries=self._stop_entries,
                     include_stop=self._include_stop,
                     detok_trimmed_stop=(detok.stop_match_str is not None),
+                    detok_trimmed_tokens=(row.seq in self._frontend_stop_trimmed_seqs),
                 )
             elif detok_stop_wins:
                 out.finish_reason = "stop"
@@ -793,13 +915,28 @@ class ServeEngineRequestOutput:
 
             if row.final_info is not None:
                 self._seq_final_info[row.seq] = row.final_info
-                self._apply_final_info(out, row.final_info, row.time_breakdown)
+                self._apply_final_info(row.seq, out, row.final_info, row.time_breakdown)
+
+            if (
+                not self._stop_cancel_sent
+                and not row.is_request_done
+                and self._frontend_stopped_seqs
+                and len(self._frontend_stopped_seqs | self._finalized_seqs) >= self._best_of
+            ):
+                self._stop_cancel_sent = True
+                self._stream.cancel(reason=pb.common_pb2.CANCEL_REASON_STOP_STRING)
+        elif row.final_info is not None and row.seq in self._finalized_seqs:
+            self._seq_final_info[row.seq] = row.final_info
+            self._apply_final_info(row.seq, out, row.final_info, row.time_breakdown)
 
         if row.is_request_done:
+            should_yield = True
             self._finalize_request()
+        return should_yield
 
     def _apply_final_info(
         self,
+        seq: int,
         out: _CompletionOutputLike,
         fi: ProtoMessage,
         time_breakdown: DecodedTimeBreakdown | None,
@@ -902,7 +1039,7 @@ class ServeEngineRequestOutput:
                 tb_dict["ctx_gpu_forward_time"] = float(time_breakdown.ctx_gpu_forward_ms)
             if time_breakdown.ctx_gpu_sample_ms is not None:
                 tb_dict["ctx_gpu_sample_time"] = float(time_breakdown.ctx_gpu_sample_ms)
-            self.time_breakdown_metrics = tb_dict
+            self._seq_time_breakdowns[seq] = tb_dict or None
 
     def _build_candidate_metric(
         self, out: _CompletionOutputLike, fi: ProtoMessage | None
@@ -998,6 +1135,10 @@ class ServeEngineRequestOutput:
                 self.candidate_metrics.append(cand)
                 self.metrics_dict.update(cand)
         self._selected_outputs = selected
+        if selected_pairs:
+            self.time_breakdown_metrics = self._seq_time_breakdowns.get(selected_pairs[0][0])
+        else:
+            self.time_breakdown_metrics = None
 
 
 class ServeEngineLLM:
@@ -1049,6 +1190,9 @@ class ServeEngineLLM:
         self._server_info_cache: ProtoMessage | None = None
         self._healthy = False
         self._closing = False
+        self._verified_ready = False
+        self._reconnecting = False
+        self._cap_notice_gen = 0
         self._health_task: asyncio.Task[None] | None = None
         self._last_iter_seen: int | None = None
         self._last_load_stat_key: tuple[int, int, int, int] | None = None
@@ -1060,14 +1204,51 @@ class ServeEngineLLM:
     ) -> ServeEngineLLM:
         """Construct ServeEngineLLM from trtllm-serve llm_args without loading model weights."""
         from tensorrt_llm.inputs.registry import create_input_processor
-        from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+        from tensorrt_llm.llmapi.llm_args import MultimodalConfig, TorchLlmArgs
         from tensorrt_llm.llmapi.llm_utils import ModelLoader
         from tensorrt_llm.tokenizer import tokenizer_factory
 
         llm_args = dict(llm_args)
         llm_args.pop("build_config", None)
-        # Inline detokenization runs inside the frontend process for aggregated mode.
-        llm_args["num_postprocess_workers"] = 0
+
+        if llm_args.get("post_processor_hook"):
+            raise ValueError("TLLM_ENGINE_ENDPOINT cannot be combined with post_processor_hook")
+        raw_postproc = llm_args.get("num_postprocess_workers")
+        if raw_postproc is not None:
+            if isinstance(raw_postproc, bool):
+                raise ValueError(
+                    "TLLM_ENGINE_ENDPOINT requires num_postprocess_workers to be 0, "
+                    f"got {raw_postproc!r}"
+                )
+            if isinstance(raw_postproc, int):
+                postproc_workers = raw_postproc
+            elif isinstance(raw_postproc, str):
+                try:
+                    postproc_workers = int(raw_postproc.strip())
+                except ValueError as exc:
+                    raise ValueError(
+                        "TLLM_ENGINE_ENDPOINT requires num_postprocess_workers to be an integer, "
+                        f"got {raw_postproc!r}"
+                    ) from exc
+            else:
+                raise ValueError(
+                    "TLLM_ENGINE_ENDPOINT requires num_postprocess_workers to be an integer, "
+                    f"got {raw_postproc!r}"
+                )
+            if postproc_workers < 0:
+                raise ValueError(
+                    "TLLM_ENGINE_ENDPOINT requires num_postprocess_workers >= 0, "
+                    f"got {postproc_workers}"
+                )
+            if postproc_workers > 0:
+                raise ValueError(
+                    "TLLM_ENGINE_ENDPOINT runs inline detokenization and does not support "
+                    "num_postprocess_workers > 0"
+                )
+        if llm_args.get("disagg_cluster") is not None:
+            raise ValueError(
+                "TLLM_ENGINE_ENDPOINT serves aggregated requests only; do not set disagg_cluster"
+            )
         raw_model = llm_args.get("model", "")
         model_str = str(raw_model) if raw_model is not None else ""
         if not model_str:
@@ -1107,10 +1288,16 @@ class ServeEngineLLM:
                 )
                 if cached_dir.is_dir():
                     resolved_model_dir = str(cached_dir)
-            except Exception:
+            except Exception as exc:
+                if model_revision:
+                    raise ValueError(
+                        f"Failed to download model metadata for {model_str!r} "
+                        f"at revision {model_revision!r}: {exc}"
+                    ) from exc
                 resolved_model_dir = model_str
 
         resolved_tok_dir: str | None = tok_arg_str
+        tok_download_failed = False
         if tok_arg_str is not None and tok_arg_path is not None and not tok_arg_path.is_dir():
             try:
                 from tensorrt_llm.llmapi.utils import download_hf_partial
@@ -1123,17 +1310,63 @@ class ServeEngineLLM:
                 if cached_tok_dir.is_dir():
                     resolved_tok_dir = str(cached_tok_dir)
             except Exception:
+                tok_download_failed = True
                 resolved_tok_dir = tok_arg_str
 
         if resolved_model_dir != model_str:
             llm_args["model"] = resolved_model_dir
+        if resolved_tok_dir is not None and resolved_tok_dir != tok_arg_str:
+            llm_args["tokenizer"] = resolved_tok_dir
+
+        # If a pinned tokenizer revision was requested and partial download did not resolve
+        # to a local snapshot directory, prevent TorchLlmArgs from loading an unpinned branch
+        # before ModelLoader.load_hf_tokenizer(revision=tok_revision) runs below.
+        deferred_tok_source: str | None = None
+        if (
+            tok_revision
+            and tok_arg_str is not None
+            and (tok_download_failed or resolved_tok_dir == tok_arg_str)
+            and tok_arg_path is not None
+            and not tok_arg_path.is_dir()
+        ):
+            deferred_tok_source = tok_arg_str
+            llm_args["tokenizer"] = None
+
+        # Inline detokenization runs inside the frontend process for aggregated mode.
+        llm_args["num_postprocess_workers"] = 0
         args = TorchLlmArgs(**llm_args)
+
+        if args.post_processor_hook:
+            raise ValueError("TLLM_ENGINE_ENDPOINT cannot be combined with post_processor_hook")
+        if args.max_beam_width is not None and args.max_beam_width > 1:
+            raise ValueError("TLLM_ENGINE_ENDPOINT does not support max_beam_width > 1")
+        if args.enable_lora or args.lora_config is not None:
+            raise ValueError("TLLM_ENGINE_ENDPOINT does not support LoRA (lora_config)")
+        if args.generation_config == "auto":
+            raise ValueError(
+                "TLLM_ENGINE_ENDPOINT does not support generation_config='auto'; "
+                "use generation_config='trtllm'"
+            )
+        if args.multimodal_config != MultimodalConfig():
+            raise ValueError("TLLM_ENGINE_ENDPOINT does not support multimodal_config")
+        if args.cache_transceiver_config is not None:
+            raise ValueError(
+                "TLLM_ENGINE_ENDPOINT serves aggregated requests only; "
+                "do not set cache_transceiver_config"
+            )
+        if args.sleep_config is not None:
+            raise ValueError("TLLM_ENGINE_ENDPOINT does not support sleep_config")
         if args.skip_tokenizer_init:
             raise ValueError(
                 "TLLM_ENGINE_ENDPOINT requires tokenizer; do not set skip_tokenizer_init"
             )
+
         tokenizer = args.tokenizer
-        tokenizer_source = resolved_tok_dir if resolved_tok_dir is not None else resolved_model_dir
+        tokenizer_source = (
+            deferred_tok_source
+            if deferred_tok_source is not None
+            else (resolved_tok_dir if resolved_tok_dir is not None else resolved_model_dir)
+        )
         if tokenizer is None:
             load_kwargs: dict[str, object] = {
                 "trust_remote_code": args.trust_remote_code,
@@ -1143,8 +1376,12 @@ class ServeEngineLLM:
                 load_kwargs["revision"] = tok_revision
             try:
                 tokenizer = ModelLoader.load_hf_tokenizer(tokenizer_source, **load_kwargs)
-            except TypeError:
-                load_kwargs.pop("revision", None)
+            except TypeError as exc:
+                if tok_revision:
+                    raise ValueError(
+                        f"Cannot honor tokenizer revision {tok_revision!r} when loading "
+                        f"tokenizer from {tokenizer_source!r}: {exc}"
+                    ) from exc
                 tokenizer = ModelLoader.load_hf_tokenizer(tokenizer_source, **load_kwargs)
         if tokenizer is None:
             raise ValueError(f"Could not load tokenizer from {tokenizer_source}")
@@ -1242,11 +1479,17 @@ class ServeEngineLLM:
             ("grpc.http2.bdp_probe", 1),
             ("grpc.http2.lookahead_bytes", 4 * 1024 * 1024),
         ]
-        all_opts = default_opts + self._grpc_options
+        merged_opts: dict[str, object] = dict(default_opts)
+        merged_opts.update(self._grpc_options)
+        all_opts = list(merged_opts.items())
         channel_max_send = 64 << 20
-        for opt_k, opt_v in all_opts:
-            if opt_k == "grpc.max_send_message_length" and isinstance(opt_v, int) and opt_v > 0:
-                channel_max_send = opt_v
+        raw_max_send = merged_opts.get("grpc.max_send_message_length")
+        if (
+            isinstance(raw_max_send, int)
+            and not isinstance(raw_max_send, bool)
+            and raw_max_send > 0
+        ):
+            channel_max_send = raw_max_send
 
         self._channel = grpc.aio.insecure_channel(self.endpoint, options=all_opts)
         self._control = ControlClient(self._channel, timeout=self._control_timeout)
@@ -1299,9 +1542,13 @@ class ServeEngineLLM:
                     pass
                 self._channel = None
             self._control = None
+            self._verified_ready = False
+            self._reconnecting = False
             raise
 
         self._build_request_mapper()
+        self._verified_ready = True
+        self._reconnecting = False
         self._healthy = True
         if start_health_watcher:
             self._health_task = asyncio.create_task(self._watch_health(), name="se-health-watcher")
@@ -1324,10 +1571,12 @@ class ServeEngineLLM:
 
     async def _on_session_reconnected(self) -> None:
         if self._control is not None:
+            cap_gen_before = self._cap_notice_gen
             try:
                 info_resp = await self._control.get_info(timeout=self._control_timeout)
                 self._server_info_cache = info_resp
-                self._capabilities.update(info_resp.capabilities)
+                if self._cap_notice_gen == cap_gen_before:
+                    self._capabilities.update(info_resp.capabilities)
             except grpc.aio.AioRpcError:
                 pass
         if self._check_fingerprint and self.tokenizer is not None:
@@ -1346,13 +1595,25 @@ class ServeEngineLLM:
         deadline = time.monotonic() + self._ready_timeout
         last_err = "engine not ready"
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise EngineStartupError(
+                    f"Timed out waiting {self._ready_timeout:.1f}s for engine at "
+                    f"{self.endpoint}: {last_err}"
+                )
             try:
-                resp = await self._control.health(timeout=min(self._control_timeout, 2.0))
+                rpc_timeout = min(self._control_timeout, 2.0, remaining)
+                resp = await self._control.health(timeout=rpc_timeout)
                 if resp.state in (
                     pb.control_pb2.HEALTH_STATE_SERVING,
                     pb.control_pb2.HEALTH_STATE_DEGRADED,
                 ):
-                    return
+                    if time.monotonic() <= deadline:
+                        return
+                    raise EngineStartupError(
+                        f"Timed out waiting {self._ready_timeout:.1f}s for engine at "
+                        f"{self.endpoint}: readiness arrived after deadline"
+                    )
                 if resp.state == pb.control_pb2.HEALTH_STATE_DEAD:
                     raise EngineStartupError(
                         f"Engine at {self.endpoint} reported HEALTH_STATE_DEAD during startup"
@@ -1360,12 +1621,13 @@ class ServeEngineLLM:
                 last_err = f"HealthState={resp.state}"
             except grpc.aio.AioRpcError as exc:
                 last_err = f"{exc.code().name}: {exc.details()}"
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
                 raise EngineStartupError(
                     f"Timed out waiting {self._ready_timeout:.1f}s for engine at "
                     f"{self.endpoint}: {last_err}"
                 )
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(min(0.1, remaining))
 
     def _on_session_notice(self, notice: ProtoMessage) -> None:
         if notice.kind == pb.session_pb2.SESSION_NOTICE_KIND_ENGINE_DEAD:
@@ -1375,12 +1637,14 @@ class ServeEngineLLM:
         elif notice.kind == pb.session_pb2.SESSION_NOTICE_KIND_DRAINING:
             self._healthy = False
         elif notice.kind == pb.session_pb2.SESSION_NOTICE_KIND_CAPABILITIES_CHANGED:
+            self._cap_notice_gen += 1
             self._build_request_mapper()
 
     def _on_session_disconnect(self, exc: BaseException | None) -> None:
         del exc
         if not self._closing:
             self._healthy = False
+            self._verified_ready = False
 
     def _mark_engine_lost(self, reason: str, *, log_detail: str | None = None) -> None:
         if self._engine_lost_notified:
@@ -1391,6 +1655,7 @@ class ServeEngineLLM:
             f"ServeEngineLLM lost engine {self.endpoint}: {detail}; stopping this frontend"
         )
         self._healthy = False
+        self._verified_ready = False
         safe_reason = redact_addresses(reason, self.endpoint)
         self._executor._set_fatal_error(RuntimeError(safe_reason))
         if self._on_engine_lost is not None:
@@ -1426,10 +1691,18 @@ class ServeEngineLLM:
                 reason = f"health check failed ({type(exc).__name__})"
                 log_detail = f"{reason}: {exc}"
 
-            if ok and self._session is not None and not self._session.connected:
+            if (
+                ok
+                and self._session is not None
+                and (not self._session.connected or not self._verified_ready)
+            ):
+                self._reconnecting = True
+                self._verified_ready = False
                 try:
-                    await self._session.reconnect(timeout=self._control_timeout, max_attempts=1)
+                    if not self._session.connected:
+                        await self._session.reconnect(timeout=self._control_timeout, max_attempts=1)
                     await self._on_session_reconnected()
+                    self._verified_ready = True
                 except EngineStartupError as exc:
                     if exc.fatal:
                         try:
@@ -1448,6 +1721,8 @@ class ServeEngineLLM:
                     ok = False
                     reason = f"session reconnect failed ({type(exc).__name__})"
                     log_detail = f"session reconnect failed: {exc}"
+                finally:
+                    self._reconnecting = False
 
             is_draining = (
                 self._session is not None and self._session.connected and self._session.draining
@@ -1456,7 +1731,7 @@ class ServeEngineLLM:
                 self._healthy = False
                 if rpc_ok:
                     lost_since = None
-                continue
+                    continue
 
             self._healthy = ok
             if ok:
@@ -1479,6 +1754,8 @@ class ServeEngineLLM:
             and self._session.connected
             and not self._session.draining
             and self._healthy
+            and self._verified_ready
+            and not self._reconnecting
             and not self._closing
             and self._executor._fatal_error is None
         )
@@ -1491,6 +1768,8 @@ class ServeEngineLLM:
 
     def shutdown(self) -> None:
         self._closing = True
+        self._healthy = False
+        self._verified_ready = False
         self._executor.doing_shutdown = True
 
     async def aclose(self) -> None:
@@ -1503,12 +1782,22 @@ class ServeEngineLLM:
                 await task
             except (asyncio.CancelledError, Exception):
                 pass
-        if self._session is not None:
-            await self._session.close(cancel_inflight=True)
+        session = self._session
+        channel = self._channel
+        try:
+            if session is not None:
+                await session.close(cancel_inflight=True)
+        finally:
             self._session = None
-        if self._channel is not None:
-            await self._channel.close()
-            self._channel = None
+            self._control = None
+            self._healthy = False
+            self._verified_ready = False
+            self._reconnecting = False
+            try:
+                if channel is not None:
+                    await channel.close()
+            finally:
+                self._channel = None
 
     def engine_server_info(self) -> dict[str, object]:
         caps = self._capabilities.capabilities
@@ -1646,12 +1935,29 @@ class ServeEngineLLM:
                 else "ServeEngineLLM is shutting down"
             )
             raise EngineUnavailableError(f"Engine unavailable: {reason}")
+        if self._reconnecting or not self._verified_ready:
+            raise EngineUnavailableError(
+                "Engine unavailable: session reconnection verification in progress"
+            )
 
         prompt_ids, enc_ids = self._extract_prompt_tokens(inputs, sampling_params)
         truncated_prompt_ids = apply_prompt_truncation(prompt_ids, sampling_params)
         req_id = request_id or f"req-{uuid.uuid4().hex}"
         handle = self._session.allocate_handle()
         max_req_bytes = int(self._session.limits.max_request_bytes) if self._session.limits else 0
+
+        caps = self._capabilities.capabilities
+        caps_metrics = caps.metrics if caps.HasField("metrics") else None
+        tb_supported = bool(caps_metrics is not None and caps_metrics.time_breakdown)
+        return_perf_requested = bool(
+            (getattr(self.args, "return_perf_metrics", False) if self.args is not None else False)
+            or (
+                getattr(sampling_params, "return_perf_metrics", False) if sampling_params else False
+            )
+        )
+        eff_return_time_breakdown = bool(return_time_breakdown) or (
+            return_perf_requested and tb_supported
+        )
 
         try:
             mapped = self._mapper.prepare_request(
@@ -1676,7 +1982,7 @@ class ServeEngineLLM:
                 logits_processor_names=logits_processor_names,
                 tokenizer=tokenizer,
                 prompt_adapter_request=prompt_adapter_request,
-                return_time_breakdown=return_time_breakdown,
+                return_time_breakdown=eff_return_time_breakdown,
                 return_decoding_stats=return_decoding_stats,
                 validate=True,
                 max_request_bytes=max_req_bytes,
@@ -1696,17 +2002,22 @@ class ServeEngineLLM:
             streaming=streaming,
         )
 
+    def _collect_new_iteration_stats(
+        self, stats: Sequence[ProtoMessage]
+    ) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        for st in stats:
+            iter_val = int(st.iter)
+            if self._last_iter_seen is not None and iter_val <= self._last_iter_seen:
+                continue
+            self._last_iter_seen = iter_val
+            out.append(iteration_stats_proto_to_native(st))
+        return out
+
     async def _fetch_stats(self) -> list[dict[str, object]]:
         out: list[dict[str, object]] = []
         if self._session is not None:
-            for st in self._session.drain_iteration_stats():
-                iter_val = int(st.iter)
-                self._last_iter_seen = (
-                    iter_val
-                    if self._last_iter_seen is None
-                    else max(self._last_iter_seen, iter_val)
-                )
-                out.append(iteration_stats_proto_to_native(st))
+            out.extend(self._collect_new_iteration_stats(self._session.drain_iteration_stats()))
         if out:
             return out
         if self._control is None:
@@ -1717,14 +2028,7 @@ class ServeEngineLLM:
                 resp = await self._control.get_iteration_stats(
                     since_iter=self._last_iter_seen, timeout=self._control_timeout
                 )
-                for st in resp.stats:
-                    iter_val = int(st.iter)
-                    self._last_iter_seen = (
-                        iter_val
-                        if self._last_iter_seen is None
-                        else max(self._last_iter_seen, iter_val)
-                    )
-                    out.append(iteration_stats_proto_to_native(st))
+                out.extend(self._collect_new_iteration_stats(resp.stats))
                 return out
             except grpc.aio.AioRpcError:
                 return []
@@ -1762,16 +2066,7 @@ class ServeEngineLLM:
         if self._is_on_facade_loop():
             if self._session is None:
                 return []
-            out: list[dict[str, object]] = []
-            for st in self._session.drain_iteration_stats():
-                iter_val = int(st.iter)
-                self._last_iter_seen = (
-                    iter_val
-                    if self._last_iter_seen is None
-                    else max(self._last_iter_seen, iter_val)
-                )
-                out.append(iteration_stats_proto_to_native(st))
-            return out
+            return self._collect_new_iteration_stats(self._session.drain_iteration_stats())
         try:
             fut = asyncio.run_coroutine_threadsafe(self._fetch_stats(), self._loop)
         except RuntimeError:
@@ -1837,20 +2132,23 @@ def adapt_server(server: _AdaptableServer, facade: ServeEngineLLM) -> None:
 
         server.get_server_info = server_info
         routes = app.router.routes
-        include_in_schema = False
-        for route in list(routes):
-            if (
-                isinstance(route, APIRoute)
-                and route.path == "/server_info"
-                and "GET" in route.methods
-            ):
-                include_in_schema = include_in_schema or route.include_in_schema
-                routes.remove(route)
+        server_info_routes = [
+            route
+            for route in list(routes)
+            if isinstance(route, APIRoute)
+            and route.path == "/server_info"
+            and "GET" in route.methods
+        ]
+        include_in_schema = any(r.include_in_schema for r in server_info_routes)
+        server_info_deps = list(server_info_routes[0].dependencies) if server_info_routes else []
+        for route in server_info_routes:
+            routes.remove(route)
         app.add_api_route(
             "/server_info",
             server_info,
             methods=["GET"],
             include_in_schema=include_in_schema,
+            dependencies=server_info_deps,
             response_model=None,
         )
 
@@ -1872,6 +2170,13 @@ def adapt_server(server: _AdaptableServer, facade: ServeEngineLLM) -> None:
                 "/memory_report",
             ): "/memory_report is not supported on external trtllm.engine.v1 frontends",
         }
+
+        def _make_unsupported_endpoint(message: str) -> Callable[[], Awaitable[Response]]:
+            async def _unsupported_endpoint() -> Response:
+                return server._create_not_supported_error(message)
+
+            return _unsupported_endpoint
+
         for (method, path), msg in unsupported_routes.items():
             matched_routes = [
                 route
@@ -1881,17 +2186,16 @@ def adapt_server(server: _AdaptableServer, facade: ServeEngineLLM) -> None:
             if not matched_routes:
                 continue
             route_in_schema = any(r.include_in_schema for r in matched_routes)
+            route_dependencies = list(matched_routes[0].dependencies)
             for route in matched_routes:
                 routes.remove(route)
 
-            async def _unsupported_endpoint(_msg: str = msg) -> Response:
-                return server._create_not_supported_error(_msg)
-
             app.add_api_route(
                 path,
-                _unsupported_endpoint,
+                _make_unsupported_endpoint(msg),
                 methods=[method],
                 include_in_schema=route_in_schema,
+                dependencies=route_dependencies,
                 response_model=None,
             )
 

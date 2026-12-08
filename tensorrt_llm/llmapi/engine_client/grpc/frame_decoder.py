@@ -39,6 +39,8 @@ _FINISH_TO_STR: dict[int, str | None] = {
 }
 
 _VALID_FINISHES: frozenset[int] = frozenset(_FINISH_TO_STR)
+_MAX_CONTINUATION_ENTRIES = 1_000_000
+_MAX_CONTINUATION_FRAGMENTS = 10_000
 
 
 def finish_reason_to_str(finish: int) -> str | None:
@@ -152,7 +154,9 @@ class SequenceAssemblyState:
     finish: int = pb.common_pb2.FINISH_REASON_NOT_FINISHED
     stop_index: int = wire_codec.NO_STOP_INDEX
     prompt_logprobs_buf: DecodedPromptLogprobs | None = None
+    prompt_logprobs_fragments: int = 0
     time_breakdown_buf: DecodedTimeBreakdown | None = None
+    time_breakdown_fragments: int = 0
 
 
 @dataclasses.dataclass
@@ -367,25 +371,40 @@ class FrameDecoder:
 
         if extra is not None:
             if extra.HasField("prompt_info"):
-                prompt_info = extra.prompt_info
-                if prompt_info.HasField("ctx_chunks"):
-                    ctx_chunks = prompt_info.ctx_chunks
+                pinfo: ProtoMessage = extra.prompt_info
+                prompt_info = pinfo
+                if pinfo.HasField("ctx_chunks"):
+                    ctx_chunks = pinfo.ctx_chunks
                     st.ctx_chunks = ctx_chunks
-                if prompt_info.HasField("prompt_logprobs"):
-                    prompt_logprobs_done = self._apply_prompt_logprobs(
-                        st, prompt_info.prompt_logprobs
-                    )
+                if pinfo.HasField("prompt_logprobs"):
+                    prompt_logprobs_done = self._apply_prompt_logprobs(st, pinfo.prompt_logprobs)
             if extra.HasField("final_info"):
-                final_info = extra.final_info
-                if final_info.HasField("ctx_chunks"):
-                    ctx_chunks = final_info.ctx_chunks
+                finfo: ProtoMessage = extra.final_info
+                final_info = finfo
+                if finfo.HasField("ctx_chunks"):
+                    ctx_chunks = finfo.ctx_chunks
                     st.ctx_chunks = ctx_chunks
-                if final_info.HasField("time_breakdown"):
-                    time_breakdown_done = self._apply_time_breakdown(st, final_info.time_breakdown)
+                if finfo.HasField("time_breakdown"):
+                    time_breakdown_done = self._apply_time_breakdown(st, finfo.time_breakdown)
             if extra.HasField("step_metrics"):
                 step_metrics = extra.step_metrics
             if extra.HasField("error"):
                 error_info = extra.error
+
+        is_terminal_row = bool(
+            row_flags & (wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE)
+        )
+        if is_terminal_row and finish != pb.common_pb2.FINISH_REASON_ERROR:
+            if st.prompt_logprobs_buf is not None:
+                raise EngineProtocolError(
+                    f"Incomplete PromptLogprobs continuation on terminal row "
+                    f"(handle={row.handle}, seq={row.seq})"
+                )
+            if st.time_breakdown_buf is not None:
+                raise EngineProtocolError(
+                    f"Incomplete TimeBreakdown continuation on terminal row "
+                    f"(handle={row.handle}, seq={row.seq})"
+                )
 
         return DecodedRow(
             frame_seq=frame_seq,
@@ -429,13 +448,30 @@ class FrameDecoder:
         frag = decode_prompt_logprobs_proto(plp)
         buf = st.prompt_logprobs_buf
         if buf is None:
+            if len(frag.ids) > _MAX_CONTINUATION_ENTRIES:
+                raise EngineProtocolError(
+                    f"PromptLogprobs entries {len(frag.ids)} exceed limit "
+                    f"{_MAX_CONTINUATION_ENTRIES}"
+                )
             st.prompt_logprobs_buf = frag
+            st.prompt_logprobs_fragments = 1
             buf = frag
         else:
+            st.prompt_logprobs_fragments += 1
+            if st.prompt_logprobs_fragments > _MAX_CONTINUATION_FRAGMENTS:
+                raise EngineProtocolError(
+                    f"PromptLogprobs continuation fragment count {st.prompt_logprobs_fragments} "
+                    f"exceeds limit {_MAX_CONTINUATION_FRAGMENTS}"
+                )
             expected_start = buf.start + len(buf.ids)
             if frag.start != expected_start:
                 raise EngineProtocolError(
                     f"PromptLogprobs continuation start mismatch: got {frag.start}, expected {expected_start}"
+                )
+            if len(buf.ids) + len(frag.ids) > _MAX_CONTINUATION_ENTRIES:
+                raise EngineProtocolError(
+                    f"PromptLogprobs accumulated entries {len(buf.ids) + len(frag.ids)} "
+                    f"exceed limit {_MAX_CONTINUATION_ENTRIES}"
                 )
             buf.ids.extend(frag.ids)
             buf.sampled.extend(frag.sampled)
@@ -444,6 +480,7 @@ class FrameDecoder:
             buf.complete = frag.complete
         if buf.complete:
             st.prompt_logprobs_buf = None
+            st.prompt_logprobs_fragments = 0
             return buf
         return None
 
@@ -459,25 +496,38 @@ class FrameDecoder:
         if buf is None:
             buf = DecodedTimeBreakdown()
             st.time_breakdown_buf = buf
+            st.time_breakdown_fragments = 0
+        st.time_breakdown_fragments += 1
+        if st.time_breakdown_fragments > _MAX_CONTINUATION_FRAGMENTS:
+            raise EngineProtocolError(
+                f"TimeBreakdown continuation fragment count {st.time_breakdown_fragments} "
+                f"exceeds limit {_MAX_CONTINUATION_FRAGMENTS}"
+            )
         offset = int(tb.steps_offset)
-        if offset != len(buf.steps) and tb.steps:
-            if offset < len(buf.steps):
-                buf.steps[offset:] = list(tb.steps)
-            else:
+        if tb.steps:
+            if offset != len(buf.steps):
                 raise EngineProtocolError(
                     f"TimeBreakdown continuation steps_offset={offset} != current {len(buf.steps)}"
                 )
-        else:
+            if len(buf.steps) + len(tb.steps) > _MAX_CONTINUATION_ENTRIES:
+                raise EngineProtocolError(
+                    f"TimeBreakdown accumulated steps {len(buf.steps) + len(tb.steps)} "
+                    f"exceed limit {_MAX_CONTINUATION_ENTRIES}"
+                )
             buf.steps.extend(tb.steps)
         ctx_offset = int(tb.ctx_chunks_offset)
-        if ctx_offset != len(buf.ctx_chunks) and tb.ctx_chunks:
-            if ctx_offset < len(buf.ctx_chunks):
-                buf.ctx_chunks[ctx_offset:] = list(tb.ctx_chunks)
-            else:
+        if tb.ctx_chunks:
+            if ctx_offset != len(buf.ctx_chunks):
                 raise EngineProtocolError(
-                    f"TimeBreakdown continuation ctx_chunks_offset={ctx_offset} != current {len(buf.ctx_chunks)}"
+                    f"TimeBreakdown continuation ctx_chunks_offset={ctx_offset} != current "
+                    f"{len(buf.ctx_chunks)}"
                 )
-        else:
+            if len(buf.ctx_chunks) + len(tb.ctx_chunks) > _MAX_CONTINUATION_ENTRIES:
+                raise EngineProtocolError(
+                    f"TimeBreakdown accumulated ctx_chunks "
+                    f"{len(buf.ctx_chunks) + len(tb.ctx_chunks)} exceed limit "
+                    f"{_MAX_CONTINUATION_ENTRIES}"
+                )
             buf.ctx_chunks.extend(tb.ctx_chunks)
         if tb.HasField("ctx_gpu_forward_ms"):
             buf.ctx_gpu_forward_ms = float(tb.ctx_gpu_forward_ms)
@@ -486,5 +536,6 @@ class FrameDecoder:
         if not tb.has_more:
             buf.complete = True
             st.time_breakdown_buf = None
+            st.time_breakdown_fragments = 0
             return buf
         return None
