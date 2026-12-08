@@ -204,7 +204,8 @@
 /scripts/check_pinned_memory_usage.py @NVIDIA/trt-llm-perf-devs
 /tensorrt_llm/bench @NVIDIA/trt-llm-perf-devs
 /tensorrt_llm/commands/bench.py @NVIDIA/trt-llm-perf-devs
-/tensorrt_llm/tools/layer_wise_benchmarks @NVIDIA/trt-llm-perf-devs
+/examples/layer_wise_benchmarks @NVIDIA/trt-llm-doc-owners @dc3671
+/tensorrt_llm/tools/layer_wise_benchmarks @NVIDIA/trt-llm-perf-devs @dc3671
 /tensorrt_llm/tools/profiler @NVIDIA/trt-llm-perf-devs
 /tests/microbenchmarks @NVIDIA/trt-llm-perf-devs
 # Last-match-wins: this rule must stay BELOW /tests/microbenchmarks above, or the
