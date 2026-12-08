@@ -228,6 +228,7 @@ class Linear(nn.Module):
             return
         self.quant_config = QuantConfig(kv_cache_quant_algo=self.quant_config.kv_cache_quant_algo)
         self.use_fused_gemm_allreduce = False
+        self.has_static_input_scale = False
         if self._weights_created:
             self._parameters.clear()
             self._weights_created = False
