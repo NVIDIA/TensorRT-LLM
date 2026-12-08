@@ -1520,9 +1520,15 @@ def launch_visual_gen_server(
     "inputs: a crafted file can make each jump decode most of the file "
     "again. A seek does not see a parameter-set change in a sample that is "
     "not a keyframe, so such a stream can return other pixels than an "
-    "in-order decode. Requests cannot set it. A video decoded through fast "
-    "seek is cached under its own key, so servers with the option on and "
-    "off do not share cache entries for it.",
+    "in-order decode. Requests cannot set it. A server keys the KV cache "
+    "and encoder outputs it computes from frames decoded through fast seek "
+    "apart from those of an in-order decode. A generation-first "
+    "disaggregated deployment stores context KV under the generation "
+    "server's key, so its context and generation servers must decode "
+    "videos alike: the same enable_fast_seek and "
+    "OPENCV_FFMPEG_CAPTURE_OPTIONS and one OpenCV build. To change the "
+    "setting, restart the context servers first and the generation "
+    "servers last.",
     status="prototype")
 @stability_option("--video_pruning_rate",
                   type=float,

@@ -499,6 +499,35 @@ requests that bypass the handoff retain the configured retry policy. With
 remote-tail replay disabled, ordinary disaggregated requests retain their
 configured retry policy, including the transient TCP retry budget.
 
+### Video fast seek
+
+`trtllm-serve` decodes a video in order unless the server sets
+`--media_io_kwargs '{"video": {"enable_fast_seek": true}}'`. For some streams a
+seek returns other pixels than an in-order decode, so a server keys the KV
+cache and the encoder outputs it computes from frames decoded through fast seek
+apart from those of an in-order decode.
+
+With `schedule_style: generation_first`, the generation server decodes the
+video itself and stores the KV it receives from the context server under its
+own key. The context and generation servers of such a deployment must decode
+videos alike:
+
+- the same `enable_fast_seek`,
+- the same `OPENCV_FFMPEG_CAPTURE_OPTIONS` (a server where it is not empty
+  never seeks),
+- one OpenCV build (a seek needs the FFmpeg backend and `CAP_PROP_PTS`).
+
+Otherwise a repeated request for a video can reuse KV that a context server
+computed from other frames. To change the setting, restart the context servers
+first and the generation servers last: a generation server that ran while the
+two roles differed can keep that KV until it restarts. Until then, a request
+for a video can be answered from either decode.
+
+Servers started with `--grpc` and the servers that
+`trtllm-serve disaggregated_mpi_worker` launches do not apply
+`--media_io_kwargs` and always decode in order. Keep `enable_fast_seek` off on
+every server of a deployment that includes them.
+
 ### Generation slot preemption (prototype)
 
 GEN slot preemption pauses a resident decode request when all batch slots are
