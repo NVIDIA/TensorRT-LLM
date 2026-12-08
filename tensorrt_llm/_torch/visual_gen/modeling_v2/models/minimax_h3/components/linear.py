@@ -226,15 +226,8 @@ class Linear(nn.Module):
     def disable_quantization(self):
         if self.quant_config is None:
             return
-        self.set_quant_config(
-            QuantConfig(kv_cache_quant_algo=self.quant_config.kv_cache_quant_algo)
-        )
-
-    def set_quant_config(self, quant_config: QuantConfig) -> None:
-        """Replace the precision this projection was constructed with and rebuild its buffers."""
-        self.quant_config = quant_config
+        self.quant_config = QuantConfig(kv_cache_quant_algo=self.quant_config.kv_cache_quant_algo)
         self.use_fused_gemm_allreduce = False
-        self.has_static_input_scale = False
         if self._weights_created:
             self._parameters.clear()
             self._weights_created = False
