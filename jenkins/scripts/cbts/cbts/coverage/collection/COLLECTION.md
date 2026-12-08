@@ -165,7 +165,7 @@ These rows describe execution, not every test that depends on a shared fixture. 
 | C++ / nanobind implementations                 | PY_START only sees Python frames; the C++ side of KV cache manager, scheduler and decoder is invisible                                                     |
 | Other test bodies and helpers                  | Under `tests/`, the default include patterns select only `test_common/` and `conftest.py`                                                                  |
 | Ray stages                                     | excluded from coverage collection                                                                                                                          |
-| Multi-node stages                              | excluded; the channel design is single-producer, so a multi-node stage would need its address published somewhere shared                                  |
+| Multi-node performance stages                  | excluded from coverage collection |
 | A channel failure inside an inner-pytest batch | `test_unittests_v2` has no `cbts_plugin` (§3's `inner_pytest` row), so nothing records a taint if a subscriber it spawns falls behind                      |
 
 ---
@@ -207,7 +207,7 @@ whether or not the record is sound.
 - official post-merge pipeline only (`ENABLE_CBTS_COVERAGE && JOB_NAME ==~ /.*PostMerge.*/`)
 - not a perf stage, a Ray stage (`-Ray-` in the name), or a TensorRT / CPP stage
 - single-GPU and single-node multi-GPU stages, including pre-merge-labeled stages run there
-- multi-node stages excluded
+- functional multi-node stages use the configured Slurm GPU and node counts
 - not listed in `CBTS_EXCLUDE_STAGES`
 
 The per-process files ride back inside `results-<stage>.tar.gz`. Post-merge architecture
@@ -217,3 +217,58 @@ Multi-GPU coverage remains in each stage's result archive, including partial dat
 failures. The later `Test Coverage` stage merges all collected single-GPU and multi-GPU files and
 uploads `${UPLOAD_PATH}/cbts-coverage/cbts_pystart_report.tar.gz` for the full report. The selector
 continues to use the single-GPU architecture checkpoints.
+
+
+## Functional multi-node pilot
+
+The twelve measured functional multi-node shards include five
+GB200 2-node shards, three GB300 2-node and three GB300 4-node shards, plus the
+B300 EFA FUNCTIONAL-ONLY shard. Other PerfSanity stages stay excluded. The
+single-node channel, schema and CBTS selection policy are unchanged; the selector
+still preserves multi-node stages/cases at baseline. See README.md for EFA's
+role-local synchronization and global rank identity.
+
+The multi-node launcher creates one pytest coordinator and 8 or 16 persistent MGMN
+service ranks. The coordinator alone receives `CBTS_PROCESS_ROLE=outer_pytest`:
+the assignment is part of the MPI launcher's pytest task command. Aggregated
+runs read `SLURM_NTASKS` and `SLURM_JOB_NUM_NODES`. The EFA stage uses the
+launcher's full-job `totalGpus` and `totalNodes` values across all role-local
+steps. The context marker lives in the coverage data directory.
+
+`multi_node.py` exchanges requests over the existing shared Slurm workspace:
+
+1. Before setup, the coordinator atomically publishes the test context and a
+   unique request token. Each service rank switches context, re-arms PY_START and
+   acknowledges. No MPI calls are made from the collector or its polling thread.
+2. After teardown, each rank acknowledges only after its snapshot is atomically
+   published and contains source touches for that test. The snapshot also carries
+   that flush token in `process_diagnostic`. The coordinator records the requested
+   token in its own SQLite. A received older periodic snapshot lacks the matching
+   proof and is incomplete even if all rank IDs appear somewhere in the data.
+3. Requests have a bounded wait (`CBTS_RANK_TIMEOUT_SECONDS`, default 120 seconds
+   per request). Missing or failed acknowledgments record an `incomplete` taint
+   against the case; they never change its functional pytest result.
+4. The existing compact reducer preserves process identities and diagnostic
+   records through direct, hierarchical and repeated merges. The schema is
+   unchanged. Snapshots are copied inside the save lock so an older periodic save
+   cannot overwrite an already-acknowledged final flush.
+5. Existing Slurm result collection retrieves all `.cbtscov.<stage>*.sqlite` files
+   from the shared workspace before packaging the final stage archive. Proofs
+   are inside SQLite, so the existing archive and final-merge paths carry them.
+
+The final report prints `CBTS multi-node ranks` and writes
+`cbts_report/multi_node_ranks.json`, linked from the HTML index. A complete case
+requires coordinator source touches, a passed and untainted outcome, every configured rank
+with matching final-flush tokens, and the configured number of worker hosts. Extra helper processes,
+PID collisions between nodes and repeated intermediate inputs cannot fill in a
+missing rank proof. The diagnostics do not feed CBTS selection.
+
+### First post-merge verification
+
+On the first official post-merge run, check all twelve stage result archives and
+the final coverage report. For every executed, successful case, require
+`complete: true`, all expected ranks and worker hosts, and no missing flush proof. Verify that the
+pre-merge-labeled and post-merge-labeled cases both appear, allowing for waives,
+result reuse and failures. Compare stage runtime with the uninstrumented run.
+The earlier single-node architecture checkpoint is still uploaded before the
+multi-node job; these new rows belong to the final coverage report.

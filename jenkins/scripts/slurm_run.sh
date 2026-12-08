@@ -180,6 +180,12 @@ if [ "$_sync_ntasks" -gt 1 ]; then
     _emit_run_phase_line "{\"v\":1,\"layer\":\"L3\",\"kind\":\"phase\",\"phase_id\":\"rank_sync\",\"start_ms\":${_sync_start_ms},\"end_ms\":$(_run_phase_now_ms),\"meta\":{\"ntasks\":${_sync_ntasks}}}"
 fi
 
+# The MPI launcher strips SLURM_* before it starts pytest. Keep the allocation
+# size available to the CBTS coordinator without exposing MPI runtime state.
+if [[ -s "$coverageConfigFile" && ${SLURM_JOB_NUM_NODES:-1} -gt 1 && -z "${DISAGG_SERVING_TYPE:-}" ]]; then
+    export CBTS_SLURM_TOPOLOGY="${SLURM_NTASKS:-0}:${SLURM_JOB_NUM_NODES}"
+fi
+
 # Turn off "exit on error" so the following lines always run
 set +e
 

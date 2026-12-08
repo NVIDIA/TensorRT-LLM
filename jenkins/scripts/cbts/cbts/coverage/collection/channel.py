@@ -235,8 +235,10 @@ def _escape_frame_key(text: str) -> str:
 class ContextServer:
     """Producer: owns the current context, broadcasts changes, collects acknowledgements."""
 
-    def __init__(self, address: str) -> None:
+    def __init__(self, address: str, *, strict_stop: bool = False) -> None:
         self.address = address
+        # Strict clients acknowledge a final save with LEAVE, including after STOP.
+        self._strict_stop = strict_stop
         self._lock = threading.Lock()
         # Signalled whenever an acknowledgement lands or a subscriber leaves.
         self._progress = threading.Condition(self._lock)
@@ -265,10 +267,10 @@ class ContextServer:
         self._thread: Optional[threading.Thread] = None
 
     @classmethod
-    def start(cls, address: Optional[str] = None) -> "ContextServer":
+    def start(cls, address: Optional[str] = None, *, strict_stop: bool = False) -> "ContextServer":
         """Bind and serve, raising ChannelError if the socket cannot be created."""
         address = address or announced_address() or default_address()
-        server = cls(address)
+        server = cls(address, strict_stop=strict_stop)
         try:
             os.makedirs(os.path.dirname(address), mode=0o700, exist_ok=True)
             try:
@@ -362,7 +364,11 @@ class ContextServer:
                 # We can tell definitely which is the case by testing whether the
                 # process is still alive - probing if the assigned file ticket
                 # is still being held.
-                if not self._stopped and conn in self._acked and conn not in self._left:
+                if (
+                    (not self._stopped or self._strict_stop)
+                    and conn in self._acked
+                    and conn not in self._left
+                ):
                     if self._confirmed_dead(conn):
                         # It cannot possibly still be running, so it cannot misattribute or
                         # miss work for a test it was never even told about: only the one it
@@ -745,9 +751,14 @@ class ContextSubscriber:
             pass
         self.close()
 
-    def close(self) -> None:
-        """Leave the channel normally, waking our own reader and signalling EOF to the producer."""
-        _send(self._conn, _LEAVE)
+    def close(self, *, acknowledge: bool = True) -> None:
+        """Close the connection; failed strict saves must not acknowledge a normal leave.
+
+        The ticket stays locked until process exit, so an aborted connection does
+        not claim that a still-running consumer can no longer miss future tests.
+        """
+        if acknowledge:
+            _send(self._conn, _LEAVE)
         try:
             self._conn.shutdown(socket.SHUT_RDWR)
         except OSError:
