@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import traceback
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from enum import IntEnum
@@ -1357,6 +1358,10 @@ class PyExecutor:
             threshold = getattr(spec_config, 'acceptance_rate_threshold', None)
             if window and threshold is not None:
                 self.speculation_gate = SpeculationGate(window, threshold)
+
+        # Draft lengths of the last two steps; their shorter one is the width
+        # the V2 scheduler sized this step's KV growth from.
+        self._recent_runtime_draft_lens: deque[int] = deque(maxlen=2)
 
         self._dspark_cost_profiler = None
         if getattr(self.model_engine, "_dspark_confidence_enabled", False):
@@ -4573,6 +4578,26 @@ class PyExecutor:
             (ifb.num_deferred_gen_receives, ifb.gen_receive_ready_wait_ms
              ) = disagg.take_gen_receive_counters()
 
+    def _grow_kv_for_longer_drafts(self,
+                                   scheduled_batch: ScheduledRequests) -> None:
+        """Give drafts padded past the scheduled width their KV slots.
+
+        The V2 scheduler sizes a generation step's KV growth from the drafts a
+        request holds when it is scheduled. A step whose draft length grew
+        afterwards pads the drafts, and without the extra slots a request that
+        accepts the padded positions outgrows its capacity.
+        """
+        recent = self._recent_runtime_draft_lens
+        grew = bool(recent) and self.runtime_draft_len > min(recent)
+        recent.append(self.runtime_draft_len)
+        if not grew or not self._is_kv_manager_v2:
+            return
+        for manager in (self.kv_cache_manager, self.draft_kv_cache_manager):
+            if manager is None:
+                continue
+            for request in scheduled_batch.generation_requests:
+                manager.extend_capacity_for_tokens(request)
+
     def _update_batch_acceptance_rate(
             self,
             scheduled_batch: ScheduledRequests,
@@ -6277,6 +6302,8 @@ class PyExecutor:
                 scheduled_batch,
                 speculation_permanently_disabled=self.
                 speculation_permanently_disabled)
+            if spec_config is not None and spec_config.draft_len_schedule is not None:
+                self._grow_kv_for_longer_drafts(scheduled_batch)
             return
 
         self.model_engine.cuda_graph_runner.set_policy_iteration(
