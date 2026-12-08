@@ -526,6 +526,15 @@ def route(
             llm_args, compute_capability, m31_topology, kv_cache_quant_algo, spec_config
         )
         if not m31_refused and m31_topology == "tp2":
+            # Its sparse layers run under a breakable prefill CUDA graph only with the five-way projection.
+            if (
+                llm_args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE
+                and not getattr(sparse, "fuse_qkv_index_projection", False)
+            ):
+                raise NoTarget(
+                    "MiniMax-M3.1-Flash sm107 tp2 supports prefill_cuda_graph_backend='breakable' only "
+                    "with fuse_qkv_index_projection"
+                )
             from .minimax_m3_1_flash_nvfp4__sm_107__tp2.modeling import (
                 ModelingV2MiniMaxM31FlashNvfp4Sm107Tp2,
             )

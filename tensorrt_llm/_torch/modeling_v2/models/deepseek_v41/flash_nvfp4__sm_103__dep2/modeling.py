@@ -64,6 +64,7 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.distributed import AllReduceStrategy
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather as cat_allgather
 from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import (
@@ -150,6 +151,7 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import eager_on_graph
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.utils import AuxStreamType
 from tensorrt_llm._utils import maybe_pin_memory
+from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.logger import logger
 
 from ..common import Fp8Rows, KvPools, text_model_config
@@ -1278,6 +1280,12 @@ class _Step:
     capturing: bool  # inside CUDA-graph capture
 
 
+def _breakable_prefill_cuda_graph(feature: PrefillCudaGraph) -> bool:
+    """Breakable two-pass prefill graphs (``_forward_bcg``)."""
+    return feature.backend == PrefillCudaGraphBackend.BREAKABLE
+
+
+@PrefillCudaGraph.supported(when=_breakable_prefill_cuda_graph)
 class PrefillTarget:
     """The general case: context rows (chunks), a mixed batch, or any step too wide for the paged indexer."""
 
@@ -1315,6 +1323,12 @@ class PrefillTarget:
         )
 
 
+def _decode_left_uncompiled(feature: PrefillCudaGraph) -> bool:
+    """A prefill graph that leaves generation steps uncompiled."""
+    return not feature.compiles_decode
+
+
+@PrefillCudaGraph.supported(when=_decode_left_uncompiled)
 class DecodeTarget:
     """Short uniform generation steps: lengths stay on the device (CUDA-graph safe), paged indexer kernel."""
 
@@ -1336,6 +1350,9 @@ class DecodeTarget:
 class ModelingV2DeepseekV41FlashNvfp4Sm103Dep2(
     DecoderModelForCausalLM[ModelingV2Core, PretrainedConfig]
 ):
+    #: The step targets ``_select_target`` hands the steps to.
+    step_targets = (PrefillTarget, DecodeTarget)
+
     @property
     def runtime_hooks(self) -> RuntimeHooks:
         """The built-in model's step-loop hooks without speculation (`step_hooks`)."""

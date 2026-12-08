@@ -42,7 +42,7 @@ from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2 import _router_index
 from tensorrt_llm._torch.modeling_v2._features import (
-    AdvancedFunctionalFeature,
+    AdvancedFeature,
     BasicFeature,
     MoeLoadBalancer,
     PrefillCudaGraph,
@@ -550,18 +550,17 @@ class _TargetWithoutPrefillCudaGraph:
     """A target that declares no feature."""
 
 
-def test_a_perf_feature_the_target_does_not_declare_warns(monkeypatch):
+def test_prefill_cuda_graph_refuses_undeclared_target(monkeypatch):
     target = _TargetWithoutPrefillCudaGraph
     config = _claimed_by(monkeypatch, target)
     warnings = _warnings(monkeypatch)
     assert modeling_v2_resolve(config, _llm_args("require")) is target
     assert warnings == []
-    breakable = dict(prefill_cuda_graph_backend="breakable")
-    assert modeling_v2_resolve(config, _llm_args("auto", **breakable)) is target
-    assert warnings == [
-        "modeling_v2: _TargetWithoutPrefillCudaGraph does not support "
-        "prefill_cuda_graph_backend='breakable'; building it anyway"
-    ]
+    _declined(
+        config,
+        dict(prefill_cuda_graph_backend="breakable"),
+        match="_TargetWithoutPrefillCudaGraph does not support prefill_cuda_graph_backend='breakable'",
+    )
 
 
 @PrefillCudaGraph.supported()
@@ -580,10 +579,10 @@ class _TargetWithStepTargets:
     step_targets = (_PrefillTarget, _DecodeTarget)
 
 
-def test_every_step_target_must_declare_the_perf_feature(monkeypatch):
+def test_every_step_target_must_declare_prefill_cuda_graph(monkeypatch):
     """A breakable prefill graph leaves the decode steps uncompiled, so the decode step target
-    serves it; a piecewise one torch.compiles them too unless ``compile_only_piecewise_graphs``
-    keeps them eager."""
+    serves it; a piecewise one compiles them too unless ``compile_only_piecewise_graphs`` or
+    ``use_fx_for_pcg_fallback=False`` keeps them eager."""
     target = _TargetWithStepTargets
     config = _claimed_by(monkeypatch, target)
     warnings = _warnings(monkeypatch)
@@ -596,11 +595,22 @@ def test_every_step_target_must_declare_the_perf_feature(monkeypatch):
     assert modeling_v2_resolve(config, _llm_args("require", **piecewise)) is target
     assert warnings == []
     del piecewise["torch_compile_config"]
-    assert modeling_v2_resolve(config, _llm_args("require", **piecewise)) is target
-    assert len(warnings) == 1
-    assert warnings[0].startswith(
-        "modeling_v2: _TargetWithStepTargets's _DecodeTarget does not support"
+    _declined(
+        config,
+        piecewise,
+        match="_TargetWithStepTargets's _DecodeTarget does not support prefill_cuda_graph_backend='piecewise'",
     )
+    warnings.clear()
+
+    class _TargetEagerDecode(_TargetWithStepTargets):
+        use_fx_for_pcg_fallback = False
+
+    eager_decode_cfg = _claimed_by(monkeypatch, _TargetEagerDecode)
+    assert (
+        modeling_v2_resolve(eager_decode_cfg, _llm_args("require", **piecewise))
+        is _TargetEagerDecode
+    )
+    assert warnings == []
 
 
 def test_a_basic_feature_the_target_declares_unsupported_is_an_error(monkeypatch):
@@ -641,18 +651,28 @@ def test_a_basic_feature_the_target_declares_unsupported_is_an_error(monkeypatch
     assert modeling_v2_resolve(config, llm_args) is None
 
 
-def test_a_functional_feature_the_target_does_not_declare_is_refused(monkeypatch):
-    monkeypatch.setattr(AdvancedFunctionalFeature, "_features", [])
+def test_advanced_feature_warning_if_not_support_and_refusal(monkeypatch):
+    monkeypatch.setattr(AdvancedFeature, "_features", [])
 
-    class _Feature(AdvancedFunctionalFeature):
+    class _StrictFeature(AdvancedFeature):
         @classmethod
         def from_args(cls, model_config, llm_args):
             return cls() if llm_args.enable_chunked_prefill else None
 
         def __str__(self):
-            return "the feature"
+            return "strict feature"
 
-    @_Feature.supported()
+    class _WarnFeature(AdvancedFeature):
+        warning_if_not_support = True
+
+        @classmethod
+        def from_args(cls, model_config, llm_args):
+            return cls() if llm_args.disable_overlap_scheduler else None
+
+        def __str__(self):
+            return "warn feature"
+
+    @_StrictFeature.supported()
     class _Supporting:
         pass
 
@@ -660,12 +680,106 @@ def test_a_functional_feature_the_target_does_not_declare_is_refused(monkeypatch
         step_targets = (_Supporting, _DecodeTarget)
 
     config = _claimed_by(monkeypatch, _Target)
+    warnings = _warnings(monkeypatch)
     assert modeling_v2_resolve(config, _llm_args("require")) is _Target
     _declined(
         config,
         dict(enable_chunked_prefill=True),
-        match="_Target's _DecodeTarget does not support the feature$",
+        match="_Target's _DecodeTarget does not support strict feature$",
     )
+    warnings.clear()
+    assert (
+        modeling_v2_resolve(config, _llm_args("require", disable_overlap_scheduler=True)) is _Target
+    )
+    assert warnings == [
+        "modeling_v2: _Target's _Supporting does not support warn feature; building it anyway"
+    ]
+
+    # Target decorator overrides feature default in both directions.
+    warnings.clear()
+
+    @_StrictFeature.supported(when=lambda _: False, warning_if_not_support=True)
+    @_WarnFeature.supported(when=lambda _: False, warning_if_not_support=False)
+    class _OverrideStepTarget:
+        pass
+
+    class _OverrideTarget:
+        step_targets = (_OverrideStepTarget,)
+
+    override_cfg = _claimed_by(monkeypatch, _OverrideTarget)
+    assert (
+        modeling_v2_resolve(override_cfg, _llm_args("require", enable_chunked_prefill=True))
+        is _OverrideTarget
+    )
+    assert warnings == [
+        "modeling_v2: _OverrideTarget's _OverrideStepTarget does not support strict feature; "
+        "building it anyway"
+    ]
+    _declined(
+        override_cfg,
+        dict(disable_overlap_scheduler=True),
+        match="_OverrideTarget's _OverrideStepTarget does not support warn feature$",
+    )
+
+
+def test_outer_class_with_step_targets_rejects_feature_decorators():
+    with pytest.raises(TypeError, match="defines step_targets"):
+
+        @PrefillCudaGraph.supported()
+        class _BadOuter:
+            step_targets = (_PrefillTarget,)
+
+    @PrefillCudaGraph.supported()
+    class _DynamicBadOuter:
+        pass
+
+    _DynamicBadOuter.step_targets = (_PrefillTarget,)
+    with pytest.raises(TypeError, match="defines step_targets"):
+        PrefillCudaGraph.gap(
+            _DynamicBadOuter, _model_config(_gpt_oss_config()), _llm_args("require")
+        )
+
+
+def test_step_target_subclass_inherits_feature_declarations(monkeypatch):
+    monkeypatch.setattr(BasicFeature, "_features", [])
+    monkeypatch.setattr(AdvancedFeature, "_features", [])
+
+    class _Adv(AdvancedFeature):
+        @classmethod
+        def from_args(cls, model_config, llm_args):
+            return cls() if llm_args.enable_chunked_prefill else None
+
+        def __str__(self):
+            return "adv"
+
+    class _Basic(BasicFeature):
+        @classmethod
+        def from_args(cls, model_config, llm_args):
+            return cls() if llm_args.disable_overlap_scheduler else None
+
+        def __str__(self):
+            return "basic"
+
+    @_Adv.supported()
+    @_Basic.unsupported()
+    class _BaseStepTarget:
+        pass
+
+    class _ChildStepTarget(_BaseStepTarget):
+        pass
+
+    class _ChildDeployment:
+        step_targets = (_ChildStepTarget,)
+
+    cfg = _claimed_by(monkeypatch, _ChildDeployment)
+    assert (
+        modeling_v2_resolve(cfg, _llm_args("require", enable_chunked_prefill=True))
+        is _ChildDeployment
+    )
+    with pytest.raises(
+        ValueError, match="_ChildDeployment's _ChildStepTarget does not support basic"
+    ):
+        modeling_v2_resolve(cfg, _llm_args("require", disable_overlap_scheduler=True))
 
 
 @pytest.mark.parametrize(
@@ -1649,9 +1763,9 @@ def test_minimax_m3_honors_a_draft_moe_tactic_only(monkeypatch, tp):
 
 
 def test_minimax_m3_sm107_tp2_breakable_requires_fused_projection(monkeypatch):
-    """The sm107 tp2 target declares breakable prefill CUDA graphs, which its sparse layers need
-    ``fuse_qkv_index_projection`` for; without it ``breakable`` is refused in ``route`` while
-    ``disabled`` still matches."""
+    """The sm107 tp2 target declares breakable and piecewise prefill CUDA graphs, and its sparse
+    layers need ``fuse_qkv_index_projection`` for ``breakable``; without it ``breakable`` is
+    refused in ``route`` while ``disabled`` and ``piecewise`` still match."""
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import routing
 
     monkeypatch.setattr(routing, "_quant_algo", lambda cfg: QuantAlgo.MIXED_PRECISION)
@@ -1672,7 +1786,44 @@ def test_minimax_m3_sm107_tp2_breakable_requires_fused_projection(monkeypatch):
         modeling_v2_resolve(fused, _m3_llm_args("require", "nvfp4", **breakable)).__name__
         == "ModelingV2MiniMaxM3Nvfp4Sm107Tp2"
     )
+    assert (
+        modeling_v2_resolve(
+            fused, _m3_llm_args("require", "nvfp4", prefill_cuda_graph_backend="piecewise")
+        ).__name__
+        == "ModelingV2MiniMaxM3Nvfp4Sm107Tp2"
+    )
     assert warnings == []
+
+
+def test_minimax_m3_prefill_cuda_graph_declarations(monkeypatch):
+    """sm103 tp8 refuses both prefill CUDA graph backends; sm107 tp4/tp8 admit piecewise and refuse breakable."""
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import routing
+
+    monkeypatch.setattr(routing, "_quant_algo", lambda cfg: QuantAlgo.MIXED_PRECISION)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 3))
+    sm103_tp8 = _m3_resolve_config(_m3_sparse(), None, tp=8)
+    for backend in ("breakable", "piecewise"):
+        args = _m3_llm_args("auto", "nvfp4", prefill_cuda_graph_backend=backend)
+        assert modeling_v2_resolve(sm103_tp8, args) is None
+        with pytest.raises(ValueError, match=f"prefill_cuda_graph_backend='{backend}'"):
+            modeling_v2_resolve(
+                sm103_tp8, _m3_llm_args("require", "nvfp4", prefill_cuda_graph_backend=backend)
+            )
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
+    sm107_tp4 = _m3_resolve_config(_m3_sparse(), None, tp=4)
+    assert (
+        modeling_v2_resolve(
+            sm107_tp4, _m3_llm_args("auto", "nvfp4", prefill_cuda_graph_backend="breakable")
+        )
+        is None
+    )
+    assert (
+        modeling_v2_resolve(
+            sm107_tp4, _m3_llm_args("require", "nvfp4", prefill_cuda_graph_backend="piecewise")
+        ).__name__
+        == "ModelingV2MiniMaxM3Nvfp4Sm107Tp4"
+    )
 
 
 # --- qwen4_exp: one-model MTP-Eagle over a linear chain, one rank ---------------
@@ -2078,7 +2229,8 @@ def test_r1_eplb_beyond_static_keeps_the_builtin_model(eplb_mode):
     config = _balanced(_model_config(_r1_config(), **_DEP4), eplb_mode)
     assert modeling_v2_resolve(config, _llm_args("auto")) is None
     with pytest.raises(
-        ValueError, match=f"R10528Nvfp4Sm10xDefault does not support {eplb_mode} EPLB"
+        ValueError,
+        match=f"R10528Nvfp4Sm10xDefault's PrefillTarget does not support {eplb_mode} EPLB",
     ):
         modeling_v2_resolve(config, _llm_args("require"))
 

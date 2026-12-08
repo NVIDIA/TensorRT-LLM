@@ -890,6 +890,13 @@ def _routed_block(core: DeepseekV3DefaultModelingV2) -> RoutedBlock:
     return _routed_attention_dp if core.dp_size > 1 else _routed_on_every_token
 
 
+def _static_eplb(feature: MoeLoadBalancer) -> bool:
+    """Static EPLB: the core registers its MoE layers with the engine's load balancer, loads its
+    experts by slot and routes expert ids to slots (`catalog/moe/eplb.py`)."""
+    return feature.mode == "static"
+
+
+@MoeLoadBalancer.supported(when=_static_eplb)
 class PrefillTarget:
     """The general case: context rows, and possibly generation rows beside them."""
 
@@ -1455,6 +1462,7 @@ class PrefillTarget:
         return _mtp_tail(self, M, attn_out, residual, pad_rows)
 
 
+@MoeLoadBalancer.supported(when=_static_eplb)
 class DecodeTarget:
     """The specialization: routed to only when there are no context rows.
 
@@ -1933,17 +1941,13 @@ class DraftModel:
         return self.core.w["embed"]
 
 
-def _static_eplb(feature: MoeLoadBalancer) -> bool:
-    """Static EPLB: the core registers its MoE layers with the engine's load balancer, loads its
-    experts by slot and routes expert ids to slots (`catalog/moe/eplb.py`)."""
-    return feature.mode == "static"
-
-
 @disable_v2_by_default
-@MoeLoadBalancer.supported(when=_static_eplb)
 class ModelingV2DeepseekR10528Nvfp4Sm10xDefault(
     DecoderModelForCausalLM[DeepseekV3DefaultModelingV2, PretrainedConfig]
 ):
+    #: The step targets ``_select_target`` hands the steps to.
+    step_targets = (PrefillTarget, DecodeTarget)
+
     def __init__(self, model_config: ModelConfig):
         cfg = model_config.pretrained_config
         super().__init__(

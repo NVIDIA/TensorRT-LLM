@@ -4,33 +4,29 @@
 
 A deployment's model core dispatches each step to one of its step targets
 (``_select_target``): steps containing context tokens go to ``PrefillTarget``,
-and generation-only steps go to ``DecodeTarget``. A deployment class whose step
-targets declare feature support lists them in ``step_targets``; otherwise, the
-deployment class acts as its own single step target.
+and generation-only steps go to ``DecodeTarget``. A deployment class whose steps
+are split across separate step targets lists them in ``step_targets``; otherwise,
+the deployment class acts as its own single step target.
 
-Each feature is represented by a class whose :meth:`Feature.from_args` method
-extracts the relevant engine settings into an instance (or returns ``None``
-when the feature is disabled). A step target declares support—or lack of it—via
-the feature's class decorator, optionally taking a ``when(feature)`` predicate
-to restrict the declaration to specific settings. A step target serves a feature
-whenever it executes correctly with that feature enabled, including when the
-feature does not affect its steps (for example, ``DecodeTarget`` serves a
-breakable prefill CUDA graph, which only captures steps with context rows).
+All feature annotations belong on the innermost target classes (each class in
+``step_targets``, or the deployment class itself when ``step_targets`` is not
+set). Decorating a deployment class that defines ``step_targets`` raises
+``TypeError``.
 
-Features fall into three kinds, determining how ``modeling_v2_resolve`` acts
-when any step target does not serve an enabled feature:
+Features fall into two kinds, determining how ``modeling_v2_resolve`` acts when
+any innermost step target does not serve an enabled feature:
 
-- :class:`BasicFeature`: assumed supported by every step target unless it
-  opts out with ``@Feature.unsupported(when=...)``. An unserved basic feature
-  raises ``ValueError`` in every mode.
-- :class:`AdvancedFunctionalFeature`: deny-by-default; a step target serves
-  it only when decorated with ``@Feature.supported(when=...)``. Otherwise, the
-  target is declined with ``NoTarget`` (``auto`` falls back to a built-in
-  implementation if one exists, or fails when none does; ``require`` raises
-  ``ValueError``).
-- :class:`AdvancedPerfFeature`: also requires ``@Feature.supported(when=...)``
-  to claim support, but an undeclared target is still built with a one-time
-  warning instead of being declined.
+- :class:`BasicFeature`: assumed supported by every step target unless it opts
+  out with ``@Feature.unsupported(when=...)``. An unserved basic feature raises
+  ``ValueError`` in every mode.
+- :class:`AdvancedFeature`: deny-by-default; a step target serves it only when
+  decorated with ``@Feature.supported(when=..., warning_if_not_support=...)``.
+  When a step target does not serve it and ``warning_if_not_support`` resolves
+  to ``False`` (the default), the target is declined with ``NoTarget`` (``auto``
+  falls back to a built-in implementation if one exists, or fails when none
+  does; ``require`` raises ``ValueError``). When ``warning_if_not_support`` is
+  ``True`` (either on the feature class or on the decorator), the target is
+  built anyway with a one-time warning.
 
 Choosing between step targets based on an active feature is the model core's
 responsibility inside ``_select_target`` via ``Feature.from_args``.
@@ -39,23 +35,39 @@ responsibility inside ``_select_target`` via ``Feature.from_args``.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, ClassVar, Dict, List, Optional, Tuple, Type
+from typing import TYPE_CHECKING, Callable, ClassVar, Dict, List, Optional, Set, Tuple, Type
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend, TorchLlmArgs
 
+# Every class decorated by ``@Feature.unsupported`` or ``@Feature.supported``.
+_DECORATED_TARGETS: Set[type] = set()
+
+
+def _reject_outer_declaration(target: type) -> None:
+    if getattr(target, "step_targets", None):
+        raise TypeError(
+            f"{target.__name__} defines step_targets; place feature decorators on its "
+            "innermost step targets instead of the deployment class itself"
+        )
+
 
 def step_targets(deployment: type) -> Tuple[type, ...]:
-    """The step targets that run the steps of ``deployment``."""
-    return getattr(deployment, "step_targets", None) or (deployment,)
+    """The innermost step targets that run the steps of ``deployment``."""
+    targets = getattr(deployment, "step_targets", None)
+    if targets:
+        if deployment in _DECORATED_TARGETS:
+            _reject_outer_declaration(deployment)
+        return tuple(targets)
+    return (deployment,)
 
 
 class Feature:
-    """An engine feature; subclass one of its three kinds, not this class."""
+    """An engine feature; subclass :class:`BasicFeature` or :class:`AdvancedFeature`."""
 
-    # step target class -> its ``when``, or None for every setting; one dict per feature class.
-    _declared: ClassVar[Dict[type, Optional[Callable[["Feature"], bool]]]]
+    # step target class -> declaration entry; one dict per feature class.
+    _declared: ClassVar[Dict[type, object]]
     # The features of each kind, filled as each is defined.
     _features: ClassVar[List[Type["Feature"]]]
 
@@ -75,39 +87,42 @@ class Feature:
         raise NotImplementedError
 
     @classmethod
-    def _declare(cls, when: Optional[Callable[["Feature"], bool]]):
-        def declare(target: type) -> type:
-            cls._declared[target] = when
-            return target
-
-        return declare
+    def from_deployment(
+        cls, deployment: type, model_config: "ModelConfig", llm_args: "TorchLlmArgs"
+    ) -> Optional["Feature"]:
+        """The feature as evaluated for ``deployment``, defaulting to :meth:`from_args`."""
+        return cls.from_args(model_config, llm_args)
 
     @classmethod
-    def _declares(cls, target: type, feature: "Feature") -> bool:
-        if target not in cls._declared:
-            return False
-        when = cls._declared[target]
-        return when is None or when(feature)
+    def _find_declaration(cls, target: type):
+        for base in target.__mro__:
+            if base in cls._declared:
+                return True, cls._declared[base]
+        return False, None
 
     @classmethod
     def _serves(cls, target: type, feature: "Feature") -> bool:
         raise NotImplementedError
 
     @classmethod
+    def _gap_message(cls, deployment: type, target: type, feature: "Feature") -> str:
+        name = deployment.__name__
+        if target is not deployment:
+            name = f"{name}'s {target.__name__}"
+        return f"{name} does not support {feature}"
+
+    @classmethod
     def gap(
         cls, deployment: type, model_config: "ModelConfig", llm_args: "TorchLlmArgs"
     ) -> Optional[str]:
         """Which step target of ``deployment`` does not serve this feature as set, or None."""
-        feature = cls.from_args(model_config, llm_args)
+        targets = step_targets(deployment)
+        feature = cls.from_deployment(deployment, model_config, llm_args)
         if feature is None:
             return None
-        for target in step_targets(deployment):
-            if cls._serves(target, feature):
-                continue
-            name = deployment.__name__
-            if target is not deployment:
-                name = f"{name}'s {target.__name__}"
-            return f"{name} does not support {feature}"
+        for target in targets:
+            if not cls._serves(target, feature):
+                return cls._gap_message(deployment, target, feature)
         return None
 
     @classmethod
@@ -115,6 +130,7 @@ class Feature:
         cls, deployment: type, model_config: "ModelConfig", llm_args: "TorchLlmArgs"
     ) -> List[str]:
         """:meth:`gap` of every feature of this kind that ``deployment`` does not serve."""
+        step_targets(deployment)
         return [
             why
             for feature in cls._features
@@ -125,40 +141,100 @@ class Feature:
 class BasicFeature(Feature):
     """A feature every step target serves unless it declares that it does not."""
 
+    _declared: ClassVar[Dict[type, Optional[Callable[["Feature"], bool]]]]
+
     @classmethod
     def unsupported(cls, when: Optional[Callable[["Feature"], bool]] = None):
         """Declare that the decorated step target does not serve this feature, where ``when`` holds if given."""
-        return cls._declare(when)
+
+        def declare(target: type) -> type:
+            _reject_outer_declaration(target)
+            _DECORATED_TARGETS.add(target)
+            cls._declared[target] = when
+            return target
+
+        return declare
 
     @classmethod
     def _serves(cls, target: type, feature: Feature) -> bool:
-        return not cls._declares(target, feature)
+        found, when = cls._find_declaration(target)
+        if not found:
+            return True
+        return not (when is None or when(feature))
 
 
-class AdvancedFunctionalFeature(Feature):
-    """A feature that changes what the engine computes; only the step targets that declare it serve it."""
+class AdvancedFeature(Feature):
+    """A feature a step target serves only once it declares ``@Feature.supported(...)``."""
+
+    #: Whether an unserved gap emits a warning instead of refusing with ``NoTarget``.
+    warning_if_not_support: ClassVar[bool] = False
+    _declared: ClassVar[Dict[type, Tuple[Optional[Callable[["Feature"], bool]], Optional[bool]]]]
 
     @classmethod
-    def supported(cls, when: Optional[Callable[["Feature"], bool]] = None):
-        """Declare that the decorated step target serves this feature, where ``when`` holds if given."""
-        return cls._declare(when)
+    def supported(
+        cls,
+        when: Optional[Callable[["Feature"], bool]] = None,
+        *,
+        warning_if_not_support: Optional[bool] = None,
+    ):
+        """Declare that the decorated step target serves this feature, where ``when`` holds if given.
+
+        When ``warning_if_not_support`` is given, it overrides the feature class's
+        ``warning_if_not_support`` for this step target if ``when`` does not hold.
+        """
+
+        def declare(target: type) -> type:
+            _reject_outer_declaration(target)
+            _DECORATED_TARGETS.add(target)
+            cls._declared[target] = (when, warning_if_not_support)
+            return target
+
+        return declare
+
+    @classmethod
+    def _assess(cls, target: type, feature: Feature) -> Optional[bool]:
+        """Return ``None`` if served, else ``warn_only`` (``True`` to warn, ``False`` to refuse)."""
+        found, entry = cls._find_declaration(target)
+        if not found:
+            return cls.warning_if_not_support
+        when, target_warn = entry
+        if when is None or when(feature):
+            return None
+        return cls.warning_if_not_support if target_warn is None else target_warn
 
     @classmethod
     def _serves(cls, target: type, feature: Feature) -> bool:
-        return cls._declares(target, feature)
-
-
-class AdvancedPerfFeature(Feature):
-    """A feature that only changes how fast the engine runs; only the step targets that declare it serve it."""
+        return cls._assess(target, feature) is None
 
     @classmethod
-    def supported(cls, when: Optional[Callable[["Feature"], bool]] = None):
-        """Declare that the decorated step target serves this feature, where ``when`` holds if given."""
-        return cls._declare(when)
-
-    @classmethod
-    def _serves(cls, target: type, feature: Feature) -> bool:
-        return cls._declares(target, feature)
+    def partition_gaps(
+        cls, deployment: type, model_config: "ModelConfig", llm_args: "TorchLlmArgs"
+    ) -> Tuple[List[str], List[str]]:
+        """Return ``(refusals, warnings)`` for enabled advanced features that ``deployment`` does not serve."""
+        targets = step_targets(deployment)
+        refusals: List[str] = []
+        warnings: List[str] = []
+        for feature_cls in cls._features:
+            feature = feature_cls.from_deployment(deployment, model_config, llm_args)
+            if feature is None:
+                continue
+            refusal: Optional[str] = None
+            warning: Optional[str] = None
+            for target in targets:
+                warn_only = feature_cls._assess(target, feature)
+                if warn_only is None:
+                    continue
+                why = feature_cls._gap_message(deployment, target, feature)
+                if warn_only:
+                    if warning is None:
+                        warning = why
+                elif refusal is None:
+                    refusal = why
+            if refusal is not None:
+                refusals.append(refusal)
+            elif warning is not None:
+                warnings.append(warning)
+        return refusals, warnings
 
 
 @dataclass(frozen=True)
@@ -210,7 +286,7 @@ class KvCacheBlockReuse(BasicFeature):
 
 
 @dataclass(frozen=True)
-class MoeLoadBalancer(AdvancedFunctionalFeature):
+class MoeLoadBalancer(AdvancedFeature):
     """Expert load balancing (EPLB) in the mode the engine runs it (``moe_eplb_mode``).
 
     The loader creates the load balancer around whichever class it builds
@@ -235,13 +311,13 @@ class MoeLoadBalancer(AdvancedFunctionalFeature):
 
 
 @dataclass(frozen=True)
-class PrefillCudaGraph(AdvancedPerfFeature):
+class PrefillCudaGraph(AdvancedFeature):
     """A prefill CUDA graph (``prefill_cuda_graph_backend`` other than ``disabled``).
 
     The engine captures and replays it for steps with context rows only, but ``piecewise``
     builds it from a torch.compile of the model, which also runs the steps without context
-    rows unless ``torch_compile_config.compile_only_piecewise_graphs`` limits it to the
-    graphed ones.
+    rows unless ``torch_compile_config.compile_only_piecewise_graphs`` or
+    ``use_fx_for_pcg_fallback=False`` limits it to the graphed prefill steps.
     """
 
     backend: "PrefillCudaGraphBackend"
@@ -259,6 +335,15 @@ class PrefillCudaGraph(AdvancedPerfFeature):
             compile_config is not None and compile_config.compile_only_piecewise_graphs
         )
         return cls(backend, model_config.mapping.enable_attention_dp, compiles_decode)
+
+    @classmethod
+    def from_deployment(
+        cls, deployment: type, model_config, llm_args
+    ) -> Optional["PrefillCudaGraph"]:
+        feature = cls.from_args(model_config, llm_args)
+        if feature is None or getattr(deployment, "use_fx_for_pcg_fallback", True):
+            return feature
+        return cls(feature.backend, feature.attention_dp, False)
 
     def __str__(self) -> str:
         words = f"prefill_cuda_graph_backend='{self.backend.value}'"

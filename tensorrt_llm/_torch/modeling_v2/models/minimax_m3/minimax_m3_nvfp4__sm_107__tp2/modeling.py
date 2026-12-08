@@ -251,7 +251,6 @@ from tensorrt_llm._torch.speculative.interface import (
 from tensorrt_llm._torch.utils import ActType_TrtllmGen, get_model_extra_attrs, is_torch_compiling
 from tensorrt_llm._utils import mpi_rank, prefer_pinned
 from tensorrt_llm.functional import PositionEmbeddingType
-from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -2934,12 +2933,7 @@ def _run_routed_chunks(
     return torch.cat(outs)
 
 
-def _breakable_prefill_cuda_graph(feature: PrefillCudaGraph) -> bool:
-    """The breakable prefill graph (`PrefillTarget`); the target does not run under torch.compile."""
-    return feature.backend == PrefillCudaGraphBackend.BREAKABLE
-
-
-@PrefillCudaGraph.supported(when=_breakable_prefill_cuda_graph)
+@PrefillCudaGraph.supported()
 class PrefillTarget:
     """A step with context rows: prefill chunks, and the mixed steps that carry generation rows beside them. Every
     layer runs in its generic form; the attention core is the MSA backend's for every row.
@@ -3262,8 +3256,7 @@ class PrefillTarget:
 
 
 def _decode_left_uncompiled(feature: PrefillCudaGraph) -> bool:
-    """A prefill graph that leaves the steps without context rows uncompiled; the target does not run under
-    torch.compile."""
+    """A prefill graph that leaves the steps without context rows uncompiled (``use_fx_for_pcg_fallback=False``)."""
     return not feature.compiles_decode
 
 

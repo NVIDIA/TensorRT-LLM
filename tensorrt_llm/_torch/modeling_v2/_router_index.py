@@ -47,11 +47,26 @@ from __future__ import annotations
 
 import enum
 import os
-from typing import TYPE_CHECKING, Callable, Dict, Optional, Set, Tuple
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from tensorrt_llm.logger import logger
 
-from ._features import AdvancedFunctionalFeature, AdvancedPerfFeature, BasicFeature
+from ._features import AdvancedFeature, BasicFeature
+
+_CHECK_FEATURES: ContextVar[bool] = ContextVar("_modeling_v2_check_features", default=True)
+
+
+@contextmanager
+def without_feature_checks() -> Iterator[None]:
+    """Defer ``_features`` checks when pre-resolving a V2-only target solely for its defaults."""
+    token = _CHECK_FEATURES.set(False)
+    try:
+        yield
+    finally:
+        _CHECK_FEATURES.reset(token)
+
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -364,16 +379,16 @@ def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Opti
 
     Returns the target class, or None when ``llm_args.modeling_v2`` is ``off``.
     In ``auto``, a missing route or a route refusal falls back to the built-in
-    implementation. This includes an advanced functional feature, such as an EPLB
-    mode, that a step target of the returned class does not declare
-    (``_features``). For an architecture without a built-in fallback, ``auto``
-    raises ``NoTarget``. In ``require``, these refusals raise ``ValueError``. A
-    ``@disable_v2_by_default`` target also falls back when ``modeling_v2`` was
-    left at its default, before any check of the target.
+    implementation. This includes an :class:`AdvancedFeature` (such as an EPLB
+    mode or prefill CUDA graph setting) that an innermost step target of the
+    returned class does not serve with ``warning_if_not_support=False``. For an
+    architecture without a built-in fallback, ``auto`` raises ``NoTarget``. In
+    ``require``, these refusals raise ``ValueError``. A ``@disable_v2_by_default``
+    target also falls back when ``modeling_v2`` was left at its default, before
+    any check of the target.
     It raises ``ValueError`` in every mode when the deployment turns on a basic
-    feature that a step target of the returned class declares it does not serve,
-    and it warns when the target it builds does not declare an advanced perf
-    feature the deployment turns on.
+    feature that an innermost step target declares it does not serve, and warns
+    when an unserved advanced feature has ``warning_if_not_support=True``.
     """
     mode = ModelingV2Mode.of(llm_args)
     if mode is ModelingV2Mode.OFF:
@@ -383,6 +398,8 @@ def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Opti
     if not getattr(pretrained_config, "architectures", None):
         return None
     arch = pretrained_config.architectures[0]
+    check_features = _CHECK_FEATURES.get()
+    warnings: List[str] = []
 
     try:
         route = registered_routes().get(arch)
@@ -398,14 +415,15 @@ def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Opti
             return None
         if target is not None:
             _refuse_unhonored_moe_tactics(config, target, arch)
-            unserved = BasicFeature.gaps(target, config, llm_args)
-            if unserved:
-                raise ValueError(
-                    f"modeling_v2: {arch!r} routes to {target.__name__}, but {'; '.join(unserved)}"
-                )
-            unserved = AdvancedFunctionalFeature.gaps(target, config, llm_args)
-            if unserved:
-                raise NoTarget("; ".join(unserved))
+            if check_features:
+                unserved = BasicFeature.gaps(target, config, llm_args)
+                if unserved:
+                    raise ValueError(
+                        f"modeling_v2: {arch!r} routes to {target.__name__}, but {'; '.join(unserved)}"
+                    )
+                refusals, warnings = AdvancedFeature.partition_gaps(target, config, llm_args)
+                if refusals:
+                    raise NoTarget("; ".join(refusals))
     except NoTarget as why:
         if mode is ModelingV2Mode.REQUIRE:
             raise ValueError(f"modeling_v2='require', but no target fits {arch!r}: {why}") from None
@@ -427,7 +445,7 @@ def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Opti
         return None
     if target is not None:
         _RESOLVED_MODES[target] = mode
-        for why in AdvancedPerfFeature.gaps(target, config, llm_args):
+        for why in warnings:
             logger.warning(f"modeling_v2: {why}; building it anyway")
     return target
 
