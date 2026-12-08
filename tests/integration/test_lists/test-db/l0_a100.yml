@@ -104,9 +104,11 @@ l0_a100:
     - unittest/_torch/speculative/test_dspark_recompute_tail_claim.py
     - unittest/_torch/speculative/test_capture_buffer_cuda.py
     - unittest/_torch/speculative/test_capture_sampling_params.py
+    - unittest/_torch/speculative/test_chain_speculative_sampling_op.py
     - unittest/_torch/speculative/test_draft_row_pick.py
     - unittest/_torch/speculative/test_dspark_slot_reset_no_sync.py
     - unittest/_torch/speculative/test_dynamic_tree_rejection_op.py
+    - unittest/_torch/speculative/test_dynamic_tree_sampling_dispatch.py
     - unittest/_torch/speculative/test_fused_accept.py
     - unittest/_torch/speculative/test_greedy_argmax.py
     - unittest/_torch/speculative/test_rejection_buffers_guard.py
@@ -192,8 +194,6 @@ l0_a100:
     - test_e2e.py::test_openai_completions_example[pytorch]
     - test_e2e.py::test_openai_chat_example[pytorch] TIMEOUT (90)
     - test_e2e.py::test_trtllm_bench_invalid_token_pytorch
-    - test_e2e.py::test_openai_completions_with_logit_bias
-    - test_e2e.py::test_openai_chat_with_logit_bias
     - test_e2e.py::test_ptp_quickstart_bert[TRTLLM-BertForSequenceClassification-bert/bert-base-uncased-yelp-polarity]
     # visual_gen
     - unittest/_torch/visual_gen/test_profiler.py
