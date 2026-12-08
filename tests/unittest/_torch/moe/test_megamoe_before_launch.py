@@ -57,7 +57,7 @@ def _eplb_worker(backend_name: str) -> dict:
 def _eplb_worker_impl(backend_name: str) -> dict:
     from unittest.mock import patch
 
-    from _torch.moe.moe_test_utils import MoeBackendType, MoeModelConfig
+    from _torch.moe.moe_test_utils import MoeModelConfig, MoeTestFamily, get_test_impl_id
     from _torch.moe.quantize_utils import get_test_quant_params
     from _torch.moe.test_moe_module import (
         _create_mapping_for_parallel_mode,
@@ -82,7 +82,7 @@ def _eplb_worker_impl(backend_name: str) -> dict:
     quant_name, rows = _EPLB_BACKENDS[backend_name]
     model = MoeModelConfig(8, 2, 512, 512)
     num_slots, dtype = 16, torch.bfloat16
-    backend = MoeBackendType[backend_name]
+    backend = MoeTestFamily[backend_name]
     rank = mpi_rank()
     mapping = _create_mapping_for_parallel_mode(_WORLD, "DEP")
     mapping.rank = rank
@@ -118,7 +118,7 @@ def _eplb_worker_impl(backend_name: str) -> dict:
             dtype=dtype,
             mapping=mapping,
             quant_config=quant_config,
-            moe_backend=backend.value,
+            impl_id=get_test_impl_id(backend, QuantAlgo[quant_name]),
             enable_eplb=True,
             num_slots=num_slots,
             layer_updates_per_iter=1,
@@ -222,7 +222,7 @@ def _eplb_worker_impl(backend_name: str) -> dict:
 @pytest.mark.parametrize("backend_name", sorted(_EPLB_BACKENDS))
 def test_online_eplb_statistic_wait_order(moe_multi_gpu_executor, backend_name):
     """DeepGEMM gets the wait before run_moe; CuteDSL issues it inside run_moe after its staging."""
-    from _torch.moe.moe_test_utils import MoeBackendType, MoeModelConfig
+    from _torch.moe.moe_test_utils import MoeModelConfig, MoeTestFamily
     from _torch.moe.test_moe_module import (
         MEGAMOE_IGNORE_COMM_METHOD,
         should_skip_MegaMoECuteDsl,
@@ -239,7 +239,7 @@ def test_online_eplb_statistic_wait_order(moe_multi_gpu_executor, backend_name):
     reason = skip(
         "DEP",
         MEGAMOE_IGNORE_COMM_METHOD,
-        MoeBackendType[backend_name],
+        MoeTestFamily[backend_name],
         QuantAlgo[_EPLB_BACKENDS[backend_name][0]],
         torch.bfloat16,
         MoeModelConfig(8, 2, 512, 512),
