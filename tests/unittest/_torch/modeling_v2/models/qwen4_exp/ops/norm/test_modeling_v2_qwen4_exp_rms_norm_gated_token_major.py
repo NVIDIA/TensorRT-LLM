@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the rms_norm_gated_token_major entry: every cell against the
-entry's reference, the direct launch bitwise equal to the registered op, and the
+entry's reference, the direct launch bitwise equal to the registered op, the
+16-row prefill fast path bitwise equal to the 8-row launch, and the
 weight-length guard."""
 
 import zlib
@@ -102,7 +103,11 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
             spec=dict(tokens=683, **_FP8_TP2),
         ),
         Cell(
-            why="fp8 tp2/tep2 prefill at max_num_tokens 8192: 196608 rows on the 8-row kernel",
+            why="fp8 tp2/tep2, 1367 tokens: 32808 rows at 8 a program (sm_107: 16, the last half full)",
+            spec=dict(tokens=1367, **_FP8_TP2),
+        ),
+        Cell(
+            why="fp8 tp2/tep2 prefill at max_num_tokens 8192: 196608 rows at 8 a program (sm_107: 16)",
             spec=dict(tokens=8192, **_FP8_TP2),
         ),
     ),
@@ -202,6 +207,38 @@ def test_direct_launch_reuses_the_compiled_variant_across_batches(spec) -> None:
     for tokens in (1, 2, 3, 4, 17, 128, 1000, max_tokens):
         check(tokens)
     assert triton_num_compiled(kernel) == compiled
+
+
+#: Prefill launches the fast path takes: each served head count and `z` stride (at 12 and 24
+#: heads with a masked last program), the silu gate over a packed `z`, and rows of 128 bytes,
+#: which it leaves at 8 rows a program: 16 would move a few of their output bits, so that case
+#: has enough rows for some to show.
+_FAST_PATH_SPECS = (
+    dict(op_module._DEP4, tokens=683),
+    dict(op_module._TP4, tokens=2731),
+    dict(_FP8_TP2, tokens=1367),
+    dict(_PACKED, heads=16, tokens=2048, gate_activation="silu"),
+    dict(_PACKED, heads=16, width=64, tokens=8191, gate_activation="silu"),
+)
+
+
+@pytest.mark.parametrize(
+    "spec",
+    _FAST_PATH_SPECS,
+    ids=[
+        f"{s['tokens']}x{s['heads']}x{s['width']}-{s.get('z_row_stride', s['z'])}"
+        for s in _FAST_PATH_SPECS
+    ],
+)
+def test_prefill_fast_path_moves_no_output_bit(spec, monkeypatch) -> None:
+    """The `gated_norm_16_row_prefill` fast path returns the 8-row prefill launch's bytes, on
+    any GPU."""
+    x, z, weight, eps, _, act, direct = _build(spec, seed=_seed(f"fast path {spec}"))
+    assert x.shape[0] >= op_module._PREFILL_MIN_ROWS and op_module._multirow(x, z, act)
+    monkeypatch.setattr(op_module, "_fast_prefill_gpu", lambda: False)
+    expected = op(x, z, weight, eps, None, act, direct)
+    monkeypatch.setattr(op_module, "_fast_prefill_gpu", lambda: True)
+    assert torch.equal(op(x, z, weight, eps, None, act, direct), expected)
 
 
 def test_guard_refuses_a_weight_of_the_wrong_length() -> None:
