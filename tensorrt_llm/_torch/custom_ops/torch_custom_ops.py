@@ -3566,6 +3566,71 @@ class Fp8BlockScaleGemmAllreduceRunner:
         return self.runner.run_gemm(mat1, mat2, mat1_scale, mat2_scale, tactic)
 
 
+class Fp8RowwiseGemmAllreduceRunner:
+    """ProcessGroup-bound FP8 rowwise GEMM + all-reduce runner (SM90)."""
+
+    runner_dict = dict()
+
+    def __init__(self, output_dtype: torch.dtype, group_name: str,
+                 device: torch.device):
+        device = torch.device(device)
+        # Key on the group object: c10d reuses names after a group is destroyed.
+        process_group = torch.distributed.distributed_c10d._resolve_process_group(
+            group_name)
+        instance_key = (output_dtype, device.index, process_group)
+        if instance_key not in self.runner_dict:
+            with torch.cuda.device(device):
+                self.runner_dict[instance_key] = (
+                    torch.classes.trtllm.Fp8RowwiseGemmAllreduceRunner(
+                        output_dtype, process_group.boxed()))
+        self.runner = self.runner_dict[instance_key]
+
+    def __call__(self,
+                 act: torch.Tensor,
+                 weight: torch.Tensor,
+                 act_scale: torch.Tensor,
+                 weight_scale: torch.Tensor,
+                 bias: Optional[torch.Tensor] = None,
+                 tactic: int = -1) -> torch.Tensor:
+        return self.runner.run_gemm(act, weight, act_scale, weight_scale, bias,
+                                    tactic)
+
+
+@torch.library.custom_op("trtllm::fp8_rowwise_gemm_allreduce", mutates_args=())
+def fp8_rowwise_gemm_allreduce(
+    act: torch.Tensor,
+    weight: torch.Tensor,
+    act_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    output_dtype: torch.dtype,
+    group_name: str,
+    bias: Optional[torch.Tensor] = None,
+    tactic: int = -1,
+) -> torch.Tensor:
+    """All-reduce of a row-parallel FP8 rowwise GEMM over ``group_name``.
+
+    Computes ``sum_ranks(act_scale[m] * weight_scale[n] * act @ weight.T) +
+    bias[n]`` in one kernel. Every rank must pass the same ``tactic``; a
+    negative one picks the runner's shape-based default.
+    """
+    runner = Fp8RowwiseGemmAllreduceRunner(output_dtype, group_name, act.device)
+    return runner(act, weight, act_scale, weight_scale, bias, tactic)
+
+
+@fp8_rowwise_gemm_allreduce.register_fake
+def _(
+    act: torch.Tensor,
+    weight: torch.Tensor,
+    act_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    output_dtype: torch.dtype,
+    group_name: str,
+    bias: Optional[torch.Tensor] = None,
+    tactic: int = -1,
+) -> torch.Tensor:
+    return act.new_empty((act.size(0), weight.size(0)), dtype=output_dtype)
+
+
 class Fp4GemmAllreduceRunner(TunableRunner):
     runner_dict = dict()
     tuning_config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(

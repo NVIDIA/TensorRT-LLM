@@ -237,6 +237,7 @@ l0_dgx_h100:
   tests:
     - unittest/_torch/ray_orchestrator/multi_gpu -m "gpu2"
     - unittest/_torch/visual_gen/multi_gpu/test_gemm_allreduce_torchdist.py -m "gpu2"
+    - unittest/_torch/visual_gen/multi_gpu/test_fp8_rowwise_gemm_allreduce_torchdist.py -m "gpu2"
     - unittest/_torch/ray_orchestrator/multi_gpu/test_inflight_weight_update.py
     - unittest/_torch/ray_orchestrator/multi_gpu/test_ops.py -m "part0"
     - unittest/_torch/ray_orchestrator/multi_gpu/test_ops.py -m "part1"
@@ -266,6 +267,7 @@ l0_dgx_h100:
   tests:
     - unittest/_torch/ray_orchestrator/multi_gpu -m "gpu4"
     - unittest/_torch/visual_gen/multi_gpu/test_gemm_allreduce_torchdist.py -m "gpu4"
+    - unittest/_torch/visual_gen/multi_gpu/test_fp8_rowwise_gemm_allreduce_torchdist.py -m "gpu4"
     - unittest/_torch/ray_orchestrator/multi_gpu/test_multi_instance.py::test_multi_instance[tp2_2instances]
     - unittest/_torch/ray_orchestrator/multi_gpu/test_multi_instance.py::test_multi_instance[tp1_4instances]
     - unittest/llmapi/test_async_llm.py -m "gpu4"

@@ -45,6 +45,7 @@ enum class GemmAllreduceRunnerKind : int64_t
 {
     kDefault,
     kFp8BlockScale,
+    kFp8Rowwise,
 };
 
 struct AllocationKey
@@ -560,6 +561,113 @@ private:
     std::shared_ptr<GemmAllReduceImplInterface> mRunner;
     std::vector<GemmAllReduceImplInterface::LaunchConfig> mConfigs;
 };
+
+// FP8 GEMM with per-token activation scales and per-channel weight scales, fused with the all-reduce of its output:
+// out = AllReduce(act_scale[m] * weight_scale[n] * (act @ weight^T)) + bias[n].
+class Fp8RowwiseGemmAllreduceRunner : public torch::CustomClassHolder
+{
+public:
+    Fp8RowwiseGemmAllreduceRunner(at::ScalarType outputDtype, c10::intrusive_ptr<c10d::ProcessGroup> processGroup)
+        : mOutputDtype(outputDtype)
+        , mRendezvous(tensorrt_llm::runtime::makeTorchDistIpcNvlsRendezvous(std::move(processGroup)))
+        , mRank(mRendezvous->rank())
+    {
+        for (int rank = 0; rank < mRendezvous->size(); ++rank)
+        {
+            mGroup.insert(rank);
+        }
+
+        auto const smVersion = tensorrt_llm::common::getSMVersion();
+        TORCH_CHECK(smVersion == 90, "FP8 rowwise GEMM+allreduce supports only SM90; got SM", smVersion);
+        if (outputDtype == at::ScalarType::BFloat16)
+        {
+            using Traits = GemmTypes<cutlass::float_e4m3_t, cutlass::float_e4m3_t, cutlass::bfloat16_t,
+                cutlass::bfloat16_t, void, void, cutlass::layout::RowMajor, cutlass::layout::ColumnMajor,
+                cutlass::layout::RowMajor, cutlass::layout::RowMajor>;
+            mRunner = std::make_shared<GemmAllReduceImplRunner<Traits>>(mRendezvous);
+        }
+        else if (outputDtype == at::ScalarType::Half)
+        {
+            using Traits = GemmTypes<cutlass::float_e4m3_t, cutlass::float_e4m3_t, cutlass::half_t, cutlass::half_t,
+                void, void, cutlass::layout::RowMajor, cutlass::layout::ColumnMajor, cutlass::layout::RowMajor,
+                cutlass::layout::RowMajor>;
+            mRunner = std::make_shared<GemmAllReduceImplRunner<Traits>>(mRendezvous);
+        }
+        else
+        {
+            TLLM_THROW("FP8 rowwise GEMM+allreduce supports BF16 or FP16 output; got %s", torch::toString(outputDtype));
+        }
+        mConfigs = mRunner->getSupportedLaunchConfigs();
+    }
+
+    at::Tensor runGemm(at::Tensor const& act, at::Tensor const& weight, at::Tensor const& actScale,
+        at::Tensor const& weightScale, std::optional<at::Tensor> const& bias, int64_t configIdx) const
+    {
+        TORCH_CHECK(
+            act.scalar_type() == at::ScalarType::Float8_e4m3fn && weight.scalar_type() == at::ScalarType::Float8_e4m3fn,
+            "FP8 rowwise GEMM+allreduce operands must be float8_e4m3fn");
+        TORCH_CHECK(act.dim() == 2 && weight.dim() == 2, "FP8 rowwise GEMM+allreduce operands must be matrices");
+        TORCH_CHECK(act.is_cuda() && act.device() == weight.device(),
+            "FP8 rowwise GEMM+allreduce operands must be on the same CUDA device");
+        TORCH_CHECK(
+            act.is_contiguous() && weight.is_contiguous(), "FP8 rowwise GEMM+allreduce operands must be contiguous");
+        int64_t const M = act.size(0);
+        int64_t const N = weight.size(0);
+        int64_t const K = act.size(1);
+        TORCH_CHECK(weight.size(1) == K, "FP8 rowwise GEMM+allreduce K dimensions must match");
+        // TMA needs 16-byte aligned rows of the operands; the all-reduce moves 8-element vectors of each output row.
+        TORCH_CHECK(K % 16 == 0, "FP8 rowwise GEMM+allreduce needs K % 16 == 0; got K=", K);
+        TORCH_CHECK(N % 8 == 0, "FP8 rowwise GEMM+allreduce needs N % 8 == 0; got N=", N);
+        auto checkVector = [&](at::Tensor const& t, at::ScalarType dtype, int64_t numel, char const* name)
+        {
+            TORCH_CHECK(t.scalar_type() == dtype, name, " must be ", dtype, "; got ", t.scalar_type());
+            TORCH_CHECK(t.device() == act.device(), name, " must be on the operands' device");
+            TORCH_CHECK(t.is_contiguous() && t.numel() == numel, name, " must be contiguous with ", numel,
+                " elements; got shape ", t.sizes());
+        };
+        checkVector(actScale, at::ScalarType::Float, M, "act_scale");
+        checkVector(weightScale, at::ScalarType::Float, N, "weight_scale");
+        if (bias.has_value())
+        {
+            checkVector(*bias, mOutputDtype, N, "bias");
+        }
+        // All ranks of a row-parallel GEMM see the same M, so they all skip together.
+        if (M == 0)
+        {
+            return at::empty({0, N}, act.options().dtype(mOutputDtype));
+        }
+
+        GemmAllReduceImplInterface::ProblemArgs problemArgs;
+        problemArgs.argProblemShape(M, N, K, 1)
+            .argA(act.data_ptr())
+            .argB(weight.data_ptr())
+            .argAScale(actScale.data_ptr())
+            .argBScale(weightScale.data_ptr())
+            .argBias(bias.has_value() ? bias->data_ptr() : nullptr)
+            .argC(nullptr)
+            .argAlpha(1.0F)
+            .argBeta(0.0F)
+            .argRanks(mRank, mGroup)
+            .argLaunchConfig(selectLaunchConfig(*mRunner, mConfigs, configIdx, M, N, K));
+
+        auto stream = at::cuda::getCurrentCUDAStream(act.get_device());
+        return runGemmImpl(mRunner.get(), problemArgs, at::ScalarType::Float8_e4m3fn, mOutputDtype, stream, mRendezvous,
+            GemmAllreduceRunnerKind::kFp8Rowwise);
+    }
+
+    int64_t getNumConfigs() const
+    {
+        return static_cast<int64_t>(mConfigs.size());
+    }
+
+private:
+    at::ScalarType mOutputDtype;
+    tensorrt_llm::runtime::IpcNvlsRendezvousPtr mRendezvous;
+    int mRank;
+    std::set<int> mGroup;
+    std::shared_ptr<GemmAllReduceImplInterface> mRunner;
+    std::vector<GemmAllReduceImplInterface::LaunchConfig> mConfigs;
+};
 #endif // USING_OSS_CUTLASS_ALLREDUCE_GEMM
 
 } // namespace torch_ext
@@ -583,5 +691,10 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
         .def(torch::init<at::ScalarType, at::ScalarType, c10::intrusive_ptr<c10d::ProcessGroup>>())
         .def("run_gemm", &torch_ext::GemmAllreduceRunner::runGemm)
         .def("get_num_configs", &torch_ext::GemmAllreduceRunner::getNumConfigs);
+
+    m.class_<torch_ext::Fp8RowwiseGemmAllreduceRunner>("Fp8RowwiseGemmAllreduceRunner")
+        .def(torch::init<at::ScalarType, c10::intrusive_ptr<c10d::ProcessGroup>>())
+        .def("run_gemm", &torch_ext::Fp8RowwiseGemmAllreduceRunner::runGemm)
+        .def("get_num_configs", &torch_ext::Fp8RowwiseGemmAllreduceRunner::getNumConfigs);
 #endif
 }

@@ -397,4 +397,117 @@ struct FusionCallbacks<epilogue::Sm90TmaWarpSpecialized<StagesC, StagesD, Fragme
     using Impl::Impl;
 };
 
+// D = AllReduce(beta * C + (alpha * row_scale[n] * (col_scale[m] * acc) + bias[m]))
+// Scale and bias vectors are optional: a null col/row scale reads as 1 and a null bias as 0, so with all three null
+// this matches Sm90LinCombAuxAllReduce. The order of the scale products matches the FP8 rowwise GEMM epilogue.
+template <bool IsOneShot_, class SystemBarrier_, class GmemLayoutTagAux_, class ElementAux_, class ElementCompute_,
+    class ElementBias_ = ElementAux_, class ElementSource_ = ElementAux_, class ElementScalar_ = ElementCompute_,
+    FloatRoundStyle RoundStyle_ = FloatRoundStyle::round_to_nearest>
+struct Sm90ScaledLinCombPerRowBiasAuxAllReduce
+    : LinearCombination<ElementAux_, ElementCompute_, ElementSource_, ElementScalar_, RoundStyle_>
+{
+    using ElementAux = ElementAux_;
+    using ElementBias = ElementBias_;
+    using GmemLayoutTagAux = GmemLayoutTagAux_;
+    static constexpr int AlignmentAux = 128 / cute::sizeof_bits_v<ElementAux_>;
+    static constexpr bool IsAuxOutSupported = true;
+    static constexpr bool IsPerRowBiasSupported = true;
+};
+
+template <int StagesD, bool IsOneShot, class SystemBarrier, class GmemLayoutTagOutput, class ElementOutput,
+    class ElementCompute, class ElementBias, class ElementSource, class ElementScalar, FloatRoundStyle RoundStyle,
+    class CtaTileShapeMNK, class EpilogueTile, class SmemLayoutAtom, class CopyOpR2S>
+using Sm90ScaledLinearCombPerRowBiasAuxAllReduce
+    = Sm90EVT<Sm90AuxAllReduce<StagesD, EpilogueTile, ElementOutput, cutlass::gemm::TagToStrideC_t<GmemLayoutTagOutput>,
+                  SmemLayoutAtom, RoundStyle, CopyOpR2S, CtaTileShapeMNK, SystemBarrier, IsOneShot>,   // Aux AR
+        Sm90EVT<Sm90Compute<homogeneous_multiply_add, ElementOutput, ElementCompute, RoundStyle>,      // beta * C + Z
+            Sm90ScalarBroadcast<ElementScalar, Stride<_0, _0, int64_t>>,                               // beta
+            Sm90SrcFetch<ElementSource>,                                                               // C
+            Sm90EVT<Sm90Compute<homogeneous_multiply_add, ElementCompute, ElementCompute, RoundStyle>, // Z = alpha * Y
+                                                                                                       // + bias
+                Sm90ScalarBroadcast<ElementScalar, Stride<_0, _0, int64_t>>,                           // alpha
+                Sm90EVT<Sm90Compute<multiplies, ElementCompute, ElementCompute, RoundStyle>,           // Y = row * X
+                    Sm90RowBroadcast<0, CtaTileShapeMNK, ElementScalar, ElementCompute, Stride<_0, _1, int64_t>, 1>,
+                    Sm90EVT<Sm90Compute<multiplies, ElementCompute, ElementCompute, RoundStyle>,       // X = col * acc
+                        Sm90ColBroadcast<0, CtaTileShapeMNK, ElementScalar, ElementCompute, Stride<_1, _0, int64_t>, 1>,
+                        Sm90AccFetch>>,
+                Sm90ColBroadcast<0, CtaTileShapeMNK, ElementBias, ElementCompute, Stride<_1, _0, int64_t>, 1>>>>;
+
+template <
+    // Dispatch policy arguments
+    int StagesC, int StagesD, int FragmentSize, bool ReuseSmemC, bool DelayTmaStore,
+    // Fusion Op arguments
+    bool IsOneShot, class SystemBarrier, class GmemLayoutTagD, class ElementD, class ElementCompute, class ElementBias,
+    class ElementC, class ElementScalar, FloatRoundStyle RoundStyle,
+    // Epilogue arguments
+    class CtaTileShapeMNK, class EpilogueTile, class SmemLayoutAtom, class CopyOpR2S>
+struct FusionCallbacks<epilogue::Sm90TmaWarpSpecialized<StagesC, StagesD, FragmentSize, ReuseSmemC, DelayTmaStore>,
+    Sm90ScaledLinCombPerRowBiasAuxAllReduce<IsOneShot, SystemBarrier, GmemLayoutTagD, ElementD, ElementCompute,
+        ElementBias, ElementC, ElementScalar, RoundStyle>,
+    CtaTileShapeMNK, EpilogueTile, SmemLayoutAtom, CopyOpR2S>
+    : Sm90ScaledLinearCombPerRowBiasAuxAllReduce<StagesD, IsOneShot, SystemBarrier, GmemLayoutTagD, ElementD,
+          ElementCompute, ElementBias, ElementC, ElementScalar, RoundStyle, CtaTileShapeMNK, EpilogueTile,
+          SmemLayoutAtom, CopyOpR2S>
+{
+
+    using Impl = Sm90ScaledLinearCombPerRowBiasAuxAllReduce<StagesD, IsOneShot, SystemBarrier, GmemLayoutTagD, ElementD,
+        ElementCompute, ElementBias, ElementC, ElementScalar, RoundStyle, CtaTileShapeMNK, EpilogueTile, SmemLayoutAtom,
+        CopyOpR2S>;
+    using Operation = Sm90ScaledLinCombPerRowBiasAuxAllReduce<IsOneShot, SystemBarrier, GmemLayoutTagD, ElementD,
+        ElementCompute, ElementBias, ElementC, ElementScalar, RoundStyle>;
+
+    struct Arguments
+    {
+        using StrideD = cutlass::gemm::TagToStrideC_t<GmemLayoutTagD>;
+        ElementScalar alpha = ElementScalar(1);
+        ElementScalar beta = ElementScalar(0);
+        ElementScalar const* alpha_ptr = nullptr;
+        ElementScalar const* beta_ptr = nullptr;
+        ElementScalar const* col_scale_ptr = nullptr; // one value per row of D
+        ElementScalar const* row_scale_ptr = nullptr; // one value per column of D
+        ElementBias const* bias_ptr = nullptr;        // one value per row of D
+        ElementD* multicast_ptr_aux = nullptr;
+        ElementD* ptr_aux = nullptr;
+        StrideD dAux = {};
+        typename SystemBarrier::Params barrier_params{};
+        int rank = 0;
+        int num_ranks = 1;
+        using StrideAlpha = Stride<_0, _0, int64_t>;
+        using StrideBeta = Stride<_0, _0, int64_t>;
+        StrideAlpha dAlpha = {_0{}, _0{}, 0};
+        StrideBeta dBeta = {_0{}, _0{}, 0};
+
+        operator typename Impl::Arguments() const
+        {
+            return {{
+                        // ternary op : beta * C + Z
+                        {{beta}, {beta_ptr}, {dBeta}}, // leaf args : beta
+                        {},                            // leaf args : C
+                        {
+                            // ternary op : Z = alpha * Y + bias
+                            {{alpha}, {alpha_ptr}, {dAlpha}}, // leaf args : alpha
+                            {
+                                // binary op : Y = row_scale * X
+                                {row_scale_ptr, ElementScalar(1), {}}, // leaf args : row_scale
+                                {
+                                    // binary op : X = col_scale * acc
+                                    {col_scale_ptr, ElementScalar(1), {}}, // leaf args : col_scale
+                                    {},                                    // leaf args : acc
+                                    {}                                     // binary args : multiplies
+                                },                                         // end binary op
+                                {}                                         // binary args : multiplies
+                            },                                             // end binary op
+                            {bias_ptr, ElementBias(0), {}},                // leaf args : bias
+                            {}                                             // ternary args : multiply_add
+                        },                                                 // end ternary op
+                        {}                                                 // ternary args : multiply_add
+                    },                                                     // end ternary op
+                {multicast_ptr_aux, ptr_aux, dAux, barrier_params, rank, num_ranks}};
+        }
+    };
+
+    // Ctor inheritance
+    using Impl::Impl;
+};
+
 } // namespace cutlass::epilogue::fusion

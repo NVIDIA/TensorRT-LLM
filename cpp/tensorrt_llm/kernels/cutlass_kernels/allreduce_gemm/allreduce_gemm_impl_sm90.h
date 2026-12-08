@@ -114,8 +114,18 @@ public:
     ////////////////
     // Epilogue
     ////////////////
-    using FusionOp = cutlass::epilogue::fusion::Sm90LinCombAuxAllReduce<OneShot, TileBarrierType, LayoutD, ElementD,
-        ElementCompute, ElementC>;
+    // FP8 operands also take optional scale vectors (A_scale per row of A, B_scale per row of B) and a bias per row of
+    // the kernel's D, which is an output column of the caller's problem: SM90 configs run transposed.
+    static constexpr bool kScaledEpilogue
+        = cute::is_same_v<ElementA, cutlass::float_e4m3_t> && cute::is_same_v<ElementB, cutlass::float_e4m3_t>;
+    static_assert(!kScaledEpilogue || cute::is_same_v<LayoutD, cutlass::layout::ColumnMajor>,
+        "The FP8 epilogue applies the bias along rows of D, which must be the caller's output columns.");
+
+    using FusionOp = cute::conditional_t<kScaledEpilogue,
+        cutlass::epilogue::fusion::Sm90ScaledLinCombPerRowBiasAuxAllReduce<OneShot, TileBarrierType, LayoutD, ElementD,
+            ElementCompute, ElementD, ElementC>,
+        cutlass::epilogue::fusion::Sm90LinCombAuxAllReduce<OneShot, TileBarrierType, LayoutD, ElementD, ElementCompute,
+            ElementC>>;
 
     using CollectiveEpilogue = typename cutlass::epilogue::collective::CollectiveBuilder<cutlass::arch::Sm90,
         cutlass::arch::OpClassTensorOp, TileShape_MNK, ClusterShape_MNK,
@@ -252,6 +262,12 @@ public:
 
     int run(ProblemArgs const& problem, cudaStream_t stream) override
     {
+        if constexpr (!kScaledEpilogue)
+        {
+            TLLM_CHECK_WITH_INFO(problem.A_scale == nullptr && problem.B_scale == nullptr && problem.bias == nullptr,
+                "Scale vectors and bias need FP8 operands.");
+        }
+
         Gemm gemm;
         auto arguments = getArgs(problem);
 
@@ -302,15 +318,30 @@ private:
             ipc_ptr_D = workspace->_stage_buf.getIpcUnicastPointers();
         }
 
+        typename CollectiveEpilogue::FusionCallbacks::Arguments fusion_args{};
+        fusion_args.alpha = problem.alpha;
+        fusion_args.beta = problem.beta;
+        fusion_args.alpha_ptr = problem.alpha_ptr;
+        fusion_args.multicast_ptr_aux = mc_ptr_D;
+        fusion_args.ptr_aux = ptr_D;
+        fusion_args.dAux = stride_D;
+        fusion_args.barrier_params = skip_AR ? typename TileBarrierType::Params{} : workspace->getTileBarrierParams();
+        fusion_args.rank = problem.rank;
+        fusion_args.num_ranks = static_cast<int>(problem.ranks.size());
+        if constexpr (kScaledEpilogue)
+        {
+            fusion_args.col_scale_ptr = reinterpret_cast<float const*>(problem.A_scale);
+            fusion_args.row_scale_ptr = reinterpret_cast<float const*>(problem.B_scale);
+            // The reduction sums every rank's tile, so only one rank adds the bias.
+            fusion_args.bias_ptr = problem.rank == 0 ? reinterpret_cast<ElementD const*>(problem.bias) : nullptr;
+        }
+
         return typename Gemm::Arguments{cutlass::gemm::GemmUniversalMode::kGemm, {M, N, K},
             {// Mainloop arguments
                 reinterpret_cast<ElementA const*>(problem.A), stride_A, reinterpret_cast<ElementB const*>(problem.B),
                 stride_B},
             {// Epilogue arguments
-                {problem.alpha, problem.beta, problem.alpha_ptr, nullptr, mc_ptr_D, ptr_D, stride_D,
-                    skip_AR ? typename TileBarrierType::Params{} : workspace->getTileBarrierParams(), problem.rank,
-                    static_cast<int>(problem.ranks.size())},
-                reinterpret_cast<ElementC const*>(problem.C), stride_C, (ElementD*) nullptr, stride_D},
+                fusion_args, reinterpret_cast<ElementC const*>(problem.C), stride_C, (ElementD*) nullptr, stride_D},
             {// AllReduce arguments
                 mc_ptr_D, mc_ptr_out, ipc_ptr_D, ipc_ptr_out, stride_D,
                 skip_AR ? typename TileBarrierType::Params{} : workspace->getTileBarrierParams(),
