@@ -9,6 +9,7 @@ is tokenized as a continuation, so tokenizers that normalize the start of a
 string (SentencePiece adds a leading space token) do not change it.
 """
 
+import os
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -124,15 +125,24 @@ def splice_chat_prompt_embeds(
             f"All prompt_embeds parts of a request must share one dtype, got "
             f"{sorted(str(d) for d in dtypes)}."
         )
+    # One pass over the text: each part's marker must occur exactly once.
+    pending = {part.marker: part_rows for part, part_rows in zip(parts, rows)}
+    known = set(pending)
+    lengths = sorted({len(m) for m in known})
+    prefix = os.path.commonprefix(list(known))
     placed = []
-    for part, part_rows in zip(parts, rows):
-        offset = text.find(part.marker)
-        if offset < 0:
-            raise ValueError("The chat template dropped a message holding a prompt_embeds part.")
-        if text.find(part.marker, offset + 1) >= 0:
+    offset = text.find(prefix)
+    while offset >= 0:
+        marker = next((m for n in lengths if (m := text[offset : offset + n]) in known), None)
+        if marker is None:
+            offset = text.find(prefix, offset + 1)
+            continue
+        if marker not in pending:
             raise ValueError("The chat template repeated a message holding a prompt_embeds part.")
-        placed.append((offset, part.marker, part_rows))
-    placed.sort(key=lambda item: item[0])
+        placed.append((offset, marker, pending.pop(marker)))
+        offset = text.find(prefix, offset + len(marker))
+    if pending:
+        raise ValueError("The chat template dropped a message holding a prompt_embeds part.")
 
     token_ids: List[int] = []
     mask: List[bool] = []
