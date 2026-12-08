@@ -17,15 +17,17 @@ import enum
 import gc
 import json
 import os
+import pickle  # nosec B403
 import time
 import traceback
 import uuid
 import weakref
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from queue import Empty, Queue
-from threading import Lock
-from typing import (TYPE_CHECKING, Dict, List, Literal, Optional, Set, Tuple,
-                    Union)
+from threading import Lock, RLock
+from typing import (TYPE_CHECKING, Any, Dict, List, Literal, Optional, Set,
+                    Tuple, Union)
 
 import torch
 
@@ -52,18 +54,19 @@ from ..llmapi.utils import _SyncQueue, configure_cpu_affinity, logger_debug
 from ..sampling_params import SamplingParams
 from .executor import GenerationExecutor
 from .ipc import IpcQueue
-from .postproc_worker import (PostprocParams, PostprocWorker,
-                              PostprocWorkerConfig)
-from .request import GenerationRequest, LoRARequest
-from .result import (GenerationResult, LogProbsResult, ResponseWrapper,
-                     compute_prompt_logprobs, get_metrics_dict,
-                     prompt_logprobs_from_reduced, reduce_prompt_logprobs)
-from .utils import (ErrorResponse, RequestError, bucket_responses_by_frontend,
+from .logprobs import (LogProbsResult, compute_prompt_logprobs,
+                       prompt_logprobs_from_reduced, reduce_prompt_logprobs)
+from .postproc_worker import PostprocWorker
+from .request import GenerationRequest, LoRARequest, PostprocParams
+from .result import GenerationResult
+from .utils import (ErrorResponse, PackedResponses, PostprocWorkerConfig,
+                    RequestError, ResponseWrapper, bucket_responses_by_frontend,
                     context_length_exceeded_message, frontend_lane_index,
-                    is_llm_response)
+                    get_metrics_dict, is_llm_response)
 
 if TYPE_CHECKING:
     from .._torch.disaggregation.kv_cache_transceiver import KvCacheTransceiver
+    from .._torch.pyexecutor.checkpoint import NativeCheckpoint
     from ..disaggregated_params import DisaggregatedParams
 
 __all__ = [
@@ -139,6 +142,8 @@ class BaseWorker(GenerationExecutor):
 
         self.engine = None
         self.result_queue: Optional[IpcQueue] = None
+        # Set by worker_main: its proxy holds every caller's GenerationResult (see submit).
+        self.proxy_holds_results = False
         self.postproc_queues: Optional[List[IpcQueue]] = None
         # Multi-frontend serving: one result lane per frontend process,
         # selected by the frontend id in client_id's top bits.
@@ -146,9 +151,11 @@ class BaseWorker(GenerationExecutor):
         self.rank = mpi_rank()
         self.global_rank = global_mpi_rank()
         # mapping: client_id -> GenerationResult
-        self._results: Dict[int, GenerationResult] = {}
+        # (None for a prefill-only request that needs no result, see submit)
+        self._results: Dict[int, Optional[GenerationResult]] = {}
         # mapping: client_id from Proxy -> request_id returned from runtime backend
         self._client_id_to_request_id: Dict[int, int] = {}
+        self._results_lock = RLock()
         # Requests already answered with an error by _maybe_wrap_response and
         # aborted; their remaining engine responses are dropped.
         self._refused_client_ids: Set[int] = set()
@@ -406,6 +413,20 @@ class BaseWorker(GenerationExecutor):
                     self._lora_adapter_identities.setdefault(
                         adapter_id, identity)
 
+    def _max_seq_len_counts_whole_sequence(self) -> bool:
+        """Whether max_seq_len bounds the whole sequence, not a rank's share.
+
+        Helix on KVCacheManagerV2 sizes the cache in global tokens; the other
+        context-parallel layouts hold up to max_seq_len tokens on each rank.
+        """
+        mapping = getattr(self, "mapping", None)
+        if mapping is None or not mapping.has_cp_helix():
+            return False
+        from .._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
+            KVCacheManagerV2
+        return isinstance(getattr(self.engine, "kv_cache_manager", None),
+                          KVCacheManagerV2)
+
     def _enqueue_request(self,
                          request: GenerationRequest,
                          result_wait_queue=None) -> int:
@@ -499,27 +520,31 @@ class BaseWorker(GenerationExecutor):
                 else:
                     # use max_tokens if can't deduce default_max_tokens
                     return max_tokens
-            splited_prompt_len = int(prompt_len / cp_size)
+            if self._max_seq_len_counts_whole_sequence():
+                budgeted_prompt_len = prompt_len
+                max_context_length = max_seq_len
+            else:
+                # max_seq_len bounds the share of the prompt one CP rank holds.
+                budgeted_prompt_len = int(prompt_len / cp_size)
+                max_context_length = max_seq_len * cp_size
             if not self.engine.is_generation_model:
                 # The prompt runs in one forward and nothing is generated, so
                 # it may fill max_seq_len; max_tokens=1 has the request
                 # complete with that forward in every executor loop.
-                if prompt_len > max_seq_len * cp_size:
+                if prompt_len > max_context_length:
                     raise ValueError(
                         context_length_exceeded_message(
-                            max_context_length=max_seq_len * cp_size,
+                            max_context_length=max_context_length,
                             num_prompt_tokens=prompt_len))
                 return 1
-            default_max_tokens = max_seq_len - splited_prompt_len
+            default_max_tokens = max_seq_len - budgeted_prompt_len
             if default_max_tokens <= 0:
                 # Reject (never truncate): the prompt leaves no room for even
-                # one generated token. The message reports request-level
-                # totals, not per-CP-rank arithmetic: splited_prompt_len >=
-                # max_seq_len implies len(prompt_token_ids) >= max_seq_len *
-                # cp_size.
+                # one generated token. The message reports the request-level
+                # context limit, not the per-CP-rank arithmetic.
                 raise ValueError(
                     context_length_exceeded_message(
-                        max_context_length=max_seq_len * cp_size,
+                        max_context_length=max_context_length,
                         num_prompt_tokens=prompt_len))
 
             # default_max_tokens is the biggest available value
@@ -612,6 +637,8 @@ class BaseWorker(GenerationExecutor):
                     scheduling_params=request.scheduling_params,
                     conversation_params=request.conversation_params,
                     kv_hints=request.kv_hints,
+                    checkpoint_validation_token=request.
+                    _checkpoint_validation_token,
                     arrival_time=request.arrival_time,
                     watermarking=request.sampling_params.watermarking,
                     prompt_trimmed_prefix=trimmed_prefix,
@@ -623,12 +650,81 @@ class BaseWorker(GenerationExecutor):
                     executor_request, result_wait_queue=result_wait_queue)
             else:
                 req_id = self.engine.enqueue_request(executor_request)
+            # The input envelope now owns the restored media tensors.
+            request.multimodal_params = None
             return req_id
         except Exception as e:
             raise RequestError(str(e)) from e
 
-    def submit(self, request: GenerationRequest) -> GenerationResult:
-        """ Low-level API to the executor. Return a "future" GenerationResult which can be waited. """
+    def _native_checkpoint(self) -> "NativeCheckpoint | None":
+        """Find the native lifecycle without changing the generic engine protocol."""
+        from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+        return self.engine.checkpoint if isinstance(self.engine,
+                                                    PyExecutor) else None
+
+    def _is_checkpoint_leader(self) -> bool:
+        """Keep rank-zero response and cancellation handling alive while admission is closed."""
+        return self.rank == 0 and self._native_checkpoint() is not None
+
+    def _require_native_checkpoint(self) -> "NativeCheckpoint":
+        """Return enabled native controls, or reject unsupported worker RPCs."""
+        checkpoint = self._native_checkpoint()
+        if checkpoint is None:
+            raise RuntimeError("Checkpoint lifecycle support is not enabled.")
+        return checkpoint
+
+    def checkpoint_profile(self) -> dict:
+        """Read the fixed participant profile resolved at native startup.
+
+        Returns:
+            Serialized native profile, without a readiness assertion.
+
+        Raises:
+            RuntimeError: If checkpoint lifecycle support is disabled.
+        """
+        checkpoint = self._require_native_checkpoint()
+        self.start()
+        return checkpoint.profile.model_dump()
+
+    def checkpoint_step(self,
+                        step: str,
+                        context: dict,
+                        remaining_seconds: float,
+                        validation_token: str | None = None,
+                        source_session_id: str | None = None) -> list[dict]:
+        """Run one rank-zero coordinated lifecycle step.
+
+        Args:
+            step: Internal lifecycle action.
+            context: Versioned operation identity.
+            remaining_seconds: Remaining operation budget.
+            validation_token: Private, single-use validation capability.
+            source_session_id: Source identity when binding a restore session.
+
+        Returns:
+            Evidence from every participant in the fixed cohort.
+
+        Raises:
+            RuntimeError: If lifecycle support is disabled or a participant fails.
+            TimeoutError: If the native group exceeds its deadline.
+        """
+        return self._require_native_checkpoint().group_step(
+            step, context, remaining_seconds, validation_token,
+            source_session_id)
+
+    def checkpoint_fail_closed(self) -> None:
+        """Revoke local admission after a controller operation fails.
+
+        This does not claim distributed cleanup or authorize resource reuse.
+        """
+        self._require_native_checkpoint().fail_closed()
+
+    def submit(self, request: GenerationRequest) -> Optional[GenerationResult]:
+        """ Low-level API to the executor. Return a "future" GenerationResult which can be waited.
+
+        Returns None for a prefill-only request (max_tokens == 1 and not
+        generation-only) whose result only the reader of the result queue uses.
+        """
         self.start()
 
         if self.rank != 0:
@@ -644,12 +740,32 @@ class BaseWorker(GenerationExecutor):
 
         logprob_params = self._get_logprob_params(request)
 
-        result = GenerationResult(
-            request,
-            background_error_handler=self._handle_background_error,
-            executor=self,
-            disaggregated_params=request.disaggregated_params,
-            logprob_params=logprob_params)
+        # A prefill-only request ends after its context pass, so with many of
+        # them every batch finishes as many requests as it holds. Behind
+        # worker_main the proxy holds the caller's GenerationResult, and this worker
+        # reads its own only to post-process responses, to compute prompt
+        # logprobs or to report perf metrics, so it skips building one for such
+        # a request otherwise: a request stored without a result reports no
+        # perf metrics. Every other request gets its result, and so does a
+        # generation-only request, which runs no context pass here. An RPC or
+        # Ray worker keeps every result: it fails its pending requests by them.
+        disaggregated_params = request.disaggregated_params
+        generation_only = (disaggregated_params is not None
+                           and disaggregated_params.request_type
+                           == "generation_only")
+        result = None
+        if (request.sampling_params.max_tokens != 1 or generation_only
+                or not self.proxy_holds_results
+                or self.postproc_queues is not None
+                or self.enable_postprocess_parallel
+                or logprob_params is not None
+                or request.sampling_params.return_perf_metrics):
+            result = GenerationResult(
+                request,
+                background_error_handler=self._handle_background_error,
+                executor=self,
+                disaggregated_params=request.disaggregated_params,
+                logprob_params=logprob_params)
 
         self._results[client_id] = result
 
@@ -692,12 +808,22 @@ class BaseWorker(GenerationExecutor):
         if validator is not None:
             validator(tags)
 
+    def _validate_sleep_config(self, tags: list[ExecutorMemoryType]) -> None:
+        validator = getattr(self.engine, "validate_sleep_config", None)
+        if validator is not None:
+            validator(tags)
+
     def _invalidate_v1_prefix_cache_for_sleep(
             self, tags: list[ExecutorMemoryType]) -> None:
         invalidator = getattr(self.engine,
                               "invalidate_v1_prefix_cache_for_sleep", None)
         if invalidator is not None:
             invalidator(tags)
+
+    def _validate_memory_release(self, tags: list[ExecutorMemoryType]) -> None:
+        validator = getattr(self.engine, "validate_memory_release", None)
+        if validator is not None:
+            validator(tags)
 
     def _multi_rank_sleep_wakeup(
         self,
@@ -718,9 +844,10 @@ class BaseWorker(GenerationExecutor):
         3. When native MNNVL MoE resources are selected, send COMMIT to every
            prepared peer before rank-0 enters the subgroup checkpoint
            collectives. Otherwise execute the local VMM operation first.
-        4. Execute the selected VMM and MNNVL operations and collect bounded
-           COMMIT ACKs. If PREPARE or the initial rank-0 synchronization fails,
-           send ABORT before any rank changes VMM state. Once COMMIT or local
+        4. Execute the selected VMM and MNNVL operations and collect COMMIT ACKs.
+           Native V2 KV reconstruction has no fixed deadline. If PREPARE or the initial
+           rank-0 synchronization fails, send ABORT before any rank changes VMM
+           state. Once COMMIT or local
            mutation starts, any error fail-stops the distributed worker because
            rank state can no longer be reconciled safely.
         5. Exit ``control_action()`` only after a successful operation or a
@@ -734,9 +861,9 @@ class BaseWorker(GenerationExecutor):
         """
         from tensorrt_llm._torch.pyexecutor.py_executor import (
             _SLEEP_WAKEUP_ACK_TIMEOUT_S, _recv_sleep_wakeup_ack_until,
-            _SleepWakeupAction, _SleepWakeupTag)
-        from tensorrt_llm._torch.virtual_memory import (materialize_with_tag,
-                                                        release_with_tag)
+            _SleepWakeupAction, _SleepWakeupTag, _wait_for_wakeup_commits)
+        from tensorrt_llm._torch.virtual_memory import (
+            MemoryReleaseAbortedError, materialize_with_tag, release_with_tag)
 
         if self.rank != 0:
             raise RuntimeError(
@@ -759,6 +886,7 @@ class BaseWorker(GenerationExecutor):
         has_mnnvl_resources = getattr(self.engine,
                                       "_has_mnnvl_checkpoint_resources",
                                       lambda _tags: False)(tags)
+        rebuilding_peers: set[int] = set()
         prepare_msg = {
             "action": _SleepWakeupAction.PREPARE,
             "target_action": target_action,
@@ -772,11 +900,9 @@ class BaseWorker(GenerationExecutor):
             "op_id": op_id,
         }
 
-        # Serialise concurrent sleep/wakeup calls.  control_action() uses an
-        # Event-based barrier, not a mutex, so two concurrent callers can both
-        # pass the barrier and then interleave sends/recvs on _sleep_wakeup_comm,
-        # consuming the wrong ACKs or resuming the event loop prematurely.
-        # _sleep_wakeup_lock turns the whole sequence into a critical section.
+        # Serialize the whole group protocol, including PREPARE and ACK handling.
+        # control_action() separately owns the local scheduler boundary; a
+        # checkpoint can retain that boundary across multiple RPC calls.
         with self.engine._sleep_wakeup_lock, self.engine.control_action(
                 control_id=op_id):
             prepared_ranks = []
@@ -786,6 +912,7 @@ class BaseWorker(GenerationExecutor):
             commit_ranks = []
             commit_sent_early = False
             local_commit_started = False
+            materialize_started = False
             abort_incomplete = False
 
             def send_abort(reason: str,
@@ -823,6 +950,22 @@ class BaseWorker(GenerationExecutor):
                            phase: _SleepWakeupAction) -> list[dict]:
                 nonlocal abort_incomplete
                 received_acks = []
+                if target_action == _SleepWakeupAction.WAKEUP and phase in (
+                        _SleepWakeupAction.COMMIT,
+                        _SleepWakeupAction.MATERIALIZE):
+                    if not errors:
+                        try:
+                            already_materialized = (
+                                phase == _SleepWakeupAction.COMMIT
+                                and commit_msg.get("materialized", False))
+                            return _wait_for_wakeup_commits(
+                                sleep_wakeup_comm, ranks, op_id, phase,
+                                time.monotonic() + _SLEEP_WAKEUP_ACK_TIMEOUT_S,
+                                set()
+                                if already_materialized else rebuilding_peers)
+                        except Exception as exc:
+                            errors.append(f"wake {phase.name} failed: {exc}")
+                    return received_acks
                 ack_deadline = time.monotonic() + _SLEEP_WAKEUP_ACK_TIMEOUT_S
                 for src in ranks:
                     try:
@@ -871,7 +1014,7 @@ class BaseWorker(GenerationExecutor):
                         logger.error(
                             f"_multi_rank_sleep_wakeup: {commit_error}\n"
                             f"{traceback.format_exc()}")
-                if failed_ranks:
+                if failed_ranks and not materialize_started:
                     abort_ranks = send_abort("\n".join(errors),
                                              ranks=failed_ranks)
                     drain_acks(abort_ranks, _SleepWakeupAction.ABORT)
@@ -904,9 +1047,38 @@ class BaseWorker(GenerationExecutor):
                 if not errors:
                     prepare_acks = drain_acks(prepared_ranks,
                                               _SleepWakeupAction.PREPARE)
+                    if not errors:
+                        rebuilding_peers = {
+                            rank
+                            for rank, ack in zip(
+                                prepared_ranks, prepare_acks, strict=True)
+                            if ack.get("rebuilding_v2_kv", False)
+                        }
                     has_mnnvl_resources = has_mnnvl_resources or any(
                         ack.get("has_mnnvl_resources", False)
                         for ack in prepare_acks)
+
+                if not errors and action == _SleepWakeupAction.SLEEP:
+                    self._validate_sleep_config(tags)
+                    self._validate_memory_release(tags)
+
+                if not errors and has_mnnvl_resources and action == _SleepWakeupAction.WAKEUP:
+                    # Slow host/KV reconstruction must not consume a faster
+                    # peer's bounded MNNVL handle-exchange budget.
+                    materialize_msg = {
+                        **commit_msg, "action": _SleepWakeupAction.MATERIALIZE
+                    }
+                    torch.cuda.synchronize()
+                    materialize_started = True
+                    local_commit_started = True
+                    for dest in prepared_ranks:
+                        sleep_wakeup_comm.send(materialize_msg,
+                                               dest=dest,
+                                               tag=_SleepWakeupTag.ACTION)
+                    materialize_with_tag(*tags, resource=self.engine)
+                    torch.cuda.synchronize()
+                    drain_acks(prepared_ranks, _SleepWakeupAction.MATERIALIZE)
+                    commit_msg["materialized"] = True
 
                 if not errors:
                     # MNNVL resource hooks contain subgroup handle exchange,
@@ -927,19 +1099,24 @@ class BaseWorker(GenerationExecutor):
                         if run_mnnvl is not None:
                             run_mnnvl(target_action, tags)
                         self._invalidate_v1_prefix_cache_for_sleep(tags)
-                        release_with_tag(*tags)
+                        release_with_tag(*tags, resource=self.engine)
                         torch.cuda.synchronize()
                         gc.collect()
                         torch.cuda.empty_cache()
                     else:
-                        materialize_with_tag(*tags)
-                        torch.cuda.synchronize()
+                        if not commit_msg.get("materialized", False):
+                            materialize_with_tag(*tags, resource=self.engine)
+                            torch.cuda.synchronize()
                         run_mnnvl = (getattr(
                             self.engine, "_run_mnnvl_checkpoint_resources",
                             None) if has_mnnvl_resources else None)
                         if run_mnnvl is not None:
                             run_mnnvl(target_action, tags)
             except Exception as exc:
+                if isinstance(
+                        exc, MemoryReleaseAbortedError
+                ) and not has_mnnvl_resources and not exc.reuse_state_changed:
+                    local_commit_started = False
                 local_error = (f"rank 0 '{action}' failed: {exc}\n"
                                f"{traceback.format_exc()}")
                 logger.error(f"_multi_rank_sleep_wakeup: {local_error}")
@@ -951,7 +1128,7 @@ class BaseWorker(GenerationExecutor):
                     drain_acks(commit_ranks, _SleepWakeupAction.COMMIT)
 
                 if (errors and prepared_ranks and not abort_sent
-                        and not commit_sent_early):
+                        and not commit_sent_early and not materialize_started):
                     abort_ranks = send_abort("\n".join(errors))
                     drain_acks(abort_ranks, _SleepWakeupAction.ABORT)
                 elif not errors and not commit_sent_early:
@@ -994,40 +1171,44 @@ class BaseWorker(GenerationExecutor):
         self._check_sleep_wakeup_preconditions("get_memory_status")
         return self.engine.get_memory_status()
 
-    def get_memory_report(self) -> list[str]:
-        """Explain where GPU memory is going, as readable reports.
+    def get_memory_report(self) -> list[dict]:
+        """Explain where GPU memory is going, as JSON-compatible records.
 
         Built by the GPU memory monitor (``tensorrt_llm._torch.memory.monitor``)
         in every monitor mode, including ``off``. This worker's own report comes
         first. Under the MPI executor only rank 0 is asked; it adds the other
-        ranks' reports in the monitor's full mode, and otherwise one line per
+        ranks' reports in the monitor's full mode, and otherwise one record per
         rank saying they were not gathered. A report that could not be built
-        is replaced by a line saying so.
+        has status ``unavailable`` and a reason.
         """
         from tensorrt_llm._torch.memory.monitor import current_rank
         from tensorrt_llm._torch.memory.monitor.providers import NOT_MONITORED
-        from tensorrt_llm._torch.memory.monitor.triggers import report_now
+        from tensorrt_llm._torch.memory.monitor.triggers import (
+            report_now, unavailable_report)
 
+        dist = getattr(self.engine, "dist", None)
+        rank = dist.rank if dist is not None else current_rank()
         token = getattr(self.engine, "_memory_monitor_token", None)
         if token is not None and not token.monitored:
             # Another executor in this process holds the monitor; a report
             # would describe that executor's memory.
-            dist = getattr(self.engine, "dist", None)
-            world_size = dist.world_size if dist is not None else 1
-            return [
-                f"rank {rank}: {NOT_MONITORED}" for rank in range(world_size)
-            ]
+            if dist is not None and rank == 0 and not getattr(
+                    self.engine, "_disable_mpi", False):
+                return [
+                    unavailable_report(r, NOT_MONITORED)
+                    for r in range(dist.world_size)
+                ]
+            return [unavailable_report(rank, NOT_MONITORED)]
         # Answered on an RPC thread, whose current device is not necessarily
         # the one this worker serves on; report_now selects it.
         own = report_now(tag="on_demand",
+                         rank=rank,
                          force=True,
                          device_index=getattr(self.engine, "device_id", None),
                          save=False)
         if own is None:
-            dist = getattr(self.engine, "dist", None)
-            rank = dist.rank if dist is not None else current_rank()
-            own = (f"rank {rank}: the report could not be built; "
-                   "see this rank's log")
+            own = unavailable_report(
+                rank, "the report could not be built; see this rank's log")
         reports = [own]
         gather = getattr(self.engine, "gather_memory_reports", None)
         if gather is not None:
@@ -1079,7 +1260,7 @@ class BaseWorker(GenerationExecutor):
         return [tag for tag in tags if tag in parked_tags]
 
     def sleep(self, sleep_tags: list[str]) -> None:
-        """Release GPU virtual memory for the specified memory type tags.
+        """Release GPU memory for the specified memory type tags.
 
         Supports both single-rank (``world_size == 1``) and multi-rank
         (TP/PP > 1) MPI executor deployments.  For multi-rank, a lightweight
@@ -1091,11 +1272,11 @@ class BaseWorker(GenerationExecutor):
         pause rank-0's event loop, matching the ``@control_action_decorator``
         behaviour used in the Ray executor.
 
-        Only allocations backed by virtual memory (VMM) and registered under
-        the active :class:`~tensorrt_llm.llmapi.llm_args.SleepConfig` are
-        released.  Components using alternative memory management (e.g.
-        ``LoadFormat.GMS``-managed weights) are not VMM-tagged and will be
-        silently skipped by ``release_with_tag``.
+        Releases runtime virtual-memory allocations and native KV cache V2
+        pools registered under the active
+        :class:`~tensorrt_llm.llmapi.llm_args.SleepConfig`. Components without
+        tagged sleep support (e.g. ``LoadFormat.GMS``-managed weights) are
+        skipped by ``release_with_tag``.
 
         Args:
             sleep_tags: List of
@@ -1104,7 +1285,7 @@ class BaseWorker(GenerationExecutor):
 
         Returns:
             None. The call is synchronous; when it returns all requested
-            VMM-tagged allocations have been released on every rank and request
+            tagged allocations have been released on every rank and request
             admission remains closed until ``wakeup()`` succeeds.
 
         Raises:
@@ -1113,13 +1294,15 @@ class BaseWorker(GenerationExecutor):
         """
         self._check_sleep_wakeup_preconditions("sleep")
 
-        from tensorrt_llm._torch.virtual_memory import release_with_tag
+        from tensorrt_llm._torch.virtual_memory import (
+            MemoryReleaseAbortedError, release_with_tag)
 
         tags = [ExecutorMemoryType(tag) for tag in sleep_tags]
         tags = self._prepare_sleep_tags(tags)
         if not tags:
             return
         self._validate_sleep_tags(tags)
+        self._validate_sleep_config(tags)
         logger.info(f"Sleep: {tags}")
         self.engine.begin_sleep_transition(tags)
         local_mutation_started = False
@@ -1130,14 +1313,17 @@ class BaseWorker(GenerationExecutor):
                 with self.engine._sleep_wakeup_lock, self.engine.control_action(
                 ):
                     torch.cuda.synchronize()
+                    self._validate_sleep_config(tags)
+                    self._validate_memory_release(tags)
                     local_mutation_started = True
                     self._invalidate_v1_prefix_cache_for_sleep(tags)
-                    release_with_tag(*tags)
+                    release_with_tag(*tags, resource=self.engine)
                     torch.cuda.synchronize()
                     gc.collect()
                     torch.cuda.empty_cache()
-        except Exception:
-            if local_mutation_started:
+        except Exception as error:
+            if local_mutation_started and not isinstance(
+                    error, MemoryReleaseAbortedError):
                 self.engine.fail_sleep_wakeup_transition()
             self.engine.abort_sleep_transition()
             raise
@@ -1148,11 +1334,11 @@ class BaseWorker(GenerationExecutor):
             raise
 
     def wakeup(self, wakeup_tags: list[str]) -> None:
-        """Materialize GPU virtual memory for the specified memory type tags.
+        """Materialize GPU memory for the specified memory type tags.
 
         Supports both single-rank (``world_size == 1``) and multi-rank
         (TP/PP > 1) MPI executor deployments.  See :meth:`sleep` for details
-        on VMM scope restrictions, backend prerequisites, and multi-rank
+        on supported allocations, backend prerequisites, and multi-rank
         coordination.
 
         Args:
@@ -1162,7 +1348,7 @@ class BaseWorker(GenerationExecutor):
 
         Returns:
             None. The call is synchronous; when it returns all requested
-            VMM-tagged allocations have been materialized on every rank.
+            tagged allocations have been materialized on every rank.
             Request admission reopens once every tag from the corresponding
             sleep transition has been restored.
 
@@ -1189,7 +1375,7 @@ class BaseWorker(GenerationExecutor):
                 ):
                     torch.cuda.synchronize()
                     local_mutation_started = True
-                    materialize_with_tag(*tags)
+                    materialize_with_tag(*tags, resource=self.engine)
                     torch.cuda.synchronize()
         except Exception:
             if local_mutation_started:
@@ -1407,9 +1593,16 @@ class BaseWorker(GenerationExecutor):
         from .._utils import KVCacheEventSerializer
         return json.dumps(KVCacheEventSerializer.serialize(events))
 
-    def _pop_result(self, client_id: int):
-        self._results.pop(client_id, None)
-        self._client_id_to_request_id.pop(client_id, None)
+    def _pop_result(self, client_id: int) -> Optional[GenerationResult]:
+        """Retire the result and return it, or None if another path already retired it."""
+        with self._results_lock:
+            result = self._results.pop(client_id, None)
+            self._client_id_to_request_id.pop(client_id, None)
+        if getattr(self, "_serve_engine_wire_state_key", None) is not None:
+            from .zmq_wire.worker_bridge import clear_client_wire_state
+
+            clear_client_wire_state(self, client_id)
+        return result
 
     def __enter__(self):
         return self
@@ -1433,6 +1626,11 @@ class AwaitResponseHelper:
         unknown = 0
         single_process_worker = 1
         ipc_batched = 2
+
+    # TLLM_ENGINE_PROTO_MODE mode of the result queues. worker_main sets it when
+    # it gives rank 0 the ZeroMQ IPC result queues; workers with other result
+    # queues (RPC, Ray) keep "off".
+    serve_engine_wire_mode = "off"
 
     def __init__(self, worker: "BaseWorker"):
         # TODO: make worker weakref
@@ -1551,10 +1749,10 @@ class AwaitResponseHelper:
         is no point polling a dead engine.
 
         Scope: single-process worker (the path that backs ``LLM.generate``
-        and the bench async client). The IPC / proxy path tracks pending
+        and the bench async client). The classic IPC proxy tracks pending
         results on a different side of the boundary and would need a
         separate poison-pill on ``self.worker.result_queue``; that is left
-        as a follow-up consistent with the PyExecutor-side fix.
+        as a follow-up. RPC and Ray use the response stream in ``RpcWorkerMixin``.
 
         Because of that scope, this method also owns the rank-crash kill's
         delivery gate. The gate may only be set when a client verifiably
@@ -1671,6 +1869,20 @@ class AwaitResponseHelper:
 
     def handle_for_ipc_batched(self, responses: List[tllm.Response]) -> None:
         ''' Perform the IPC in batch explicitly. '''
+        prepared_fallback: list[object] = []
+        record_pickle_published: Optional[Callable[[object, Sequence[object]],
+                                                   None]] = None
+        if self.serve_engine_wire_mode != "off":
+            from .zmq_wire.worker_bridge import (
+                record_pickle_published_responses, worker_publish_responses)
+            record_pickle_published = record_pickle_published_responses
+            if worker_publish_responses(
+                    self.worker,
+                    responses,
+                    mode=self.serve_engine_wire_mode,
+                    enable_postproc=self.enable_postprocprocess_parallel,
+                    fallback_responses_out=prepared_fallback):
+                return
         postproc_batches = [
             []
             for _ in range(self.worker.postproc_config.num_postprocess_workers)
@@ -1680,28 +1892,66 @@ class AwaitResponseHelper:
         # here — consumers of result_queue under RPC/Ray expect lists, and a
         # bare ErrorResponse (a NamedTuple) would be splatted by extend().
         rsp_batch = []
+        # Packed finals go after the rest of the drain. The engine hands its
+        # responses over grouped by key and every packed batch has the same
+        # key, so a batch can come before an earlier response of one of its
+        # requests, which the proxy drops once it has seen the final.
+        packed = []
 
-        for response in responses:
+        if prepared_fallback:
+            for prepared_rsp in prepared_fallback:
+                _send_rsp(self.worker,
+                          prepared_rsp,
+                          postproc_batches=postproc_batches,
+                          rsp_batch=rsp_batch)
+        else:
+            for response in responses:
 
-            if isinstance(response, ErrorResponse):
-                pass  # send ErrorResponse directly
-            elif _drop_refused_response(self.worker, response):
+                if isinstance(response, PackedResponses):
+                    packed.append(response)
+                    continue
+
+                if isinstance(response, ErrorResponse):
+                    pass  # send ErrorResponse directly
+                elif _drop_refused_response(self.worker, response):
+                    continue
+                elif self.worker._has_background_error():
+                    release_undelivered_response(response)
+                    response = self.worker._create_error_response(response)
+                elif response.has_error():
+                    # Convert to ErrorResponse, because tllm.Response cannot be
+                    # serialized when it has error.
+                    response = ErrorResponse(response.client_id,
+                                             response.error_msg,
+                                             response.request_id)
+                else:
+                    response = _maybe_wrap_response(self.worker, response)
+
+                _send_rsp(self.worker,
+                          response,
+                          postproc_batches=postproc_batches,
+                          rsp_batch=rsp_batch)
+
+        for response in packed:
+            # A packed batch has no client_id to shard by: the other ranks pack
+            # only where the leader sends straight to the proxy (worker_main).
+            assert (self.worker.frontend_result_queues is None
+                    and postproc_batches is None)
+            if self.worker._has_background_error():
+                # As for an unpacked response, the queued error answers the
+                # requests; the batch's finals are dropped with it.
+                error = str(self.worker._error_queue.get_nowait())
+                for client_id in response.client_ids:
+                    request_id = self.worker._client_id_to_request_id.get(
+                        client_id)
+                    _send_rsp(self.worker,
+                              ErrorResponse(client_id, error, request_id),
+                              rsp_batch=rsp_batch)
                 continue
-            elif self.worker._has_background_error():
-                release_undelivered_response(response)
-                response = self.worker._create_error_response(response)
-            elif response.has_error():
-                # Convert to ErrorResponse, because tllm.Response cannot be
-                # serialized when it has error.
-                response = ErrorResponse(response.client_id, response.error_msg,
-                                         response.request_id)
-            else:
-                response = _maybe_wrap_response(self.worker, response)
-
-            _send_rsp(self.worker,
-                      response,
-                      postproc_batches=postproc_batches,
-                      rsp_batch=rsp_batch)
+            # Already in the proxy's form: see pack_final_responses.
+            rsp_batch.append(response)
+            for client_id in response.client_ids:
+                self.worker._pop_result(client_id)
 
         if postproc_batches:
             for wid, batch in enumerate(postproc_batches):
@@ -1714,8 +1964,41 @@ class AwaitResponseHelper:
                         bucket_responses_by_frontend(rsp_batch, len(lanes))):
                     if sub_batch:
                         lanes[frontend_id].put(sub_batch)
+                        if record_pickle_published is not None:
+                            record_pickle_published(self.worker, sub_batch)
             else:
                 self.worker.result_queue.put(rsp_batch)
+                if record_pickle_published is not None:
+                    record_pickle_published(self.worker, rsp_batch)
+
+
+def pack_final_responses(
+        responses: Iterable[tuple[int, Any]]) -> list[tuple[int, Any]]:
+    """Pickle a rank's prefill-only final responses in the form the leader sends to the proxy.
+
+    The leader then forwards them without loading them. Only the final response
+    of a request that ended after its context pass is packed. Every other
+    response stays as it is, and so do those the leader has to finish itself:
+    one that carries an error, one of a request that asked for perf metrics,
+    and one that holds what prompt logprobs are computed from, which is the
+    context logits or the rows the executor reduced them to.
+    """
+    kept, packed, client_ids = [], [], []
+    for item in responses:
+        response = item[1]
+        result = getattr(response, "result", None)
+        if (result is None or not result.is_final
+                or not result.ends_after_context or result.return_perf_metrics
+                or result.context_logits is not None
+                or result.context_prompt_logprob_rows is not None):
+            kept.append(item)
+            continue
+        packed.append(response)
+        client_ids.append(response.client_id)
+    if packed:
+        # The key only has to differ from every request id.
+        kept.append((-1, PackedResponses(client_ids, pickle.dumps(packed))))
+    return kept
 
 
 def _get_params_for_first_rsp(
@@ -1789,6 +2072,8 @@ def _compute_pytorch_prompt_logprobs(
             logprob_params.prompt_logprobs_simple_format))
         if generation_result._streaming:
             generation_result._cached_prompt_logprobs = logprobs_result.prompt
+            setattr(generation_result, "_cached_prompt_logprobs_first_token",
+                    int(first_generation_token[0]))
         return logprobs_result
 
     logprobs_result = compute_prompt_logprobs(
@@ -1799,6 +2084,8 @@ def _compute_pytorch_prompt_logprobs(
     )
     if generation_result._streaming:
         generation_result._cached_prompt_logprobs = logprobs_result.prompt
+        setattr(generation_result, "_cached_prompt_logprobs_first_token",
+                int(first_generation_token[0]))
 
     return logprobs_result
 
@@ -1918,6 +2205,11 @@ def _drop_refused_response(worker, response: LlmResponse) -> bool:
     return True
 
 
+# What a lookup in ``BaseWorker._results`` yields for a request that is not
+# stored there; a request stored without a result yields None.
+_UNTRACKED = object()
+
+
 def _maybe_wrap_response(
     worker, response: LlmResponse
 ) -> Union[LlmResponse, ResponseWrapper, ErrorResponse]:
@@ -1933,11 +2225,13 @@ def _maybe_wrap_response(
         return ErrorResponse(response.client_id, str(error),
                              response.request_id)
     # Reading perf metrics deserializes the whole result, and the executor fills
-    # them only for requests that asked; an untracked request is always read.
-    generation_result = worker._results.get(response.client_id)
+    # them only for requests that asked. A request stored without a result did
+    # not ask (see BaseWorker.submit); an untracked request is always read.
+    generation_result = worker._results.get(response.client_id, _UNTRACKED)
     req_perf_metrics = None
-    if (generation_result is None
-            or generation_result.sampling_params.return_perf_metrics):
+    if (generation_result is _UNTRACKED
+            or (generation_result is not None
+                and generation_result.sampling_params.return_perf_metrics)):
         req_perf_metrics = get_metrics_dict(response)
     if logprobs_result or req_perf_metrics:
         response = ResponseWrapper(response, logprobs_result, req_perf_metrics)

@@ -5,8 +5,10 @@ backend's choice between it and the staged FP8 path."""
 
 import pytest
 import torch
+import triton
+import triton.language as tl
 
-from tensorrt_llm._torch.attention.backends.sparse.csa2.direct_decode import direct_sparse_decode
+from tensorrt_llm._torch.attention.backends.sparse.csa2 import direct_decode
 from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import pack_rows, unpack_rows
 
 pytestmark = pytest.mark.skipif(
@@ -110,7 +112,9 @@ def _case(rows, heads, swa_width, main_width, *, mapped, dtype=torch.int64, seed
 
 def _run(case, **kwargs):
     q, swa, si, main, mi, sink, mapping = case
-    return direct_sparse_decode(q, swa, si, main, mi, sink, SCALE, main_mapping=mapping, **kwargs)
+    return direct_decode.direct_sparse_decode(
+        q, swa, si, main, mi, sink, SCALE, main_mapping=mapping, **kwargs
+    )
 
 
 def _reference(case):
@@ -125,22 +129,41 @@ def _assert_close_to_fp32(actual, expected):
     )
 
 
-# 8 query heads per rank (TP8) run as a zero-padded 16-head MMA tile.
-@pytest.mark.parametrize("main_width,heads,rows", [(512, 8, 16), (512, 64, 6), (0, 64, 2)])
+@pytest.mark.parametrize(
+    "main_width,heads,rows", [(512, 8, 16), (0, 8, 2), (512, 16, 6), (512, 64, 6), (0, 64, 2)]
+)
 @torch.inference_mode()
-def test_matches_fp32_reference(rows, heads, main_width):
+def test_matches_fp32_reference(
+    rows: int, heads: int, main_width: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import cutlass.cute as cute
+
     case = _case(rows, heads, 128, main_width, mapped=main_width > 0)
     si, mi = case[2], case[4]
     # A row without valid keys attends only the sink: zeros.
     si[-1] = -1
     if mi is not None:
         mi[-1] = -1
-    out = _run(case)
+    compiled_variants = []
+    compile_kernel = cute.compile
+
+    def record_compile(kernel, *args):
+        compiled_variants.append(kernel.keys_as_m)
+        return compile_kernel(kernel, *args)
+
+    monkeypatch.setattr(direct_decode, "_COMPILED", {})
+    with monkeypatch.context() as patch:
+        patch.setattr(cute, "compile", record_compile)
+        out = _run(case)
+    # Eight heads over SWA 128 and 0 or 512 main keys take keys-as-M on SM100, SM103 and SM107.
+    assert compiled_variants == [heads == 8]
     _assert_close_to_fp32(out, _reference(case))
     assert torch.count_nonzero(out[-1]) == 0
-    # Work moved before the dependent wait reads the same inputs.
+    # Work moved before the dependent wait reads the same inputs, also for a Reuse layer's launch
+    # (main rows promised before its wait, the query not).
     ready = _run(case, inputs_ready=True, main_ready=main_width > 0)
     assert torch.equal(_bits(ready), _bits(out))
+    assert torch.equal(_bits(_run(case, main_ready=main_width > 0)), _bits(out))
     # The query RoPE on load equals mla_rope_inplace before the launch, bit for bit.
     g = torch.Generator(device="cuda").manual_seed(7)
     positions = torch.randint(0, 4096, (rows,), device="cuda", generator=g, dtype=torch.int32)
@@ -150,6 +173,66 @@ def test_matches_fp32_reference(rows, heads, main_width):
     torch.ops.trtllm.mla_rope_inplace(roped, positions, cos_sin, heads, 448, 64, False, False)
     expected = _run((roped, *case[1:]))
     assert torch.equal(_bits(_run(case, query_rope=(positions, cos_sin))), _bits(expected))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="SM100/SM103 small-M O-A",
+)
+# 8 heads: keys-as-M; 16: the head-as-M launch, whose output merge rotates back.
+@pytest.mark.parametrize("rows,heads", [(6, 8), (6, 16)])
+@torch.inference_mode()
+def test_output_rotated_back_gives_the_o_a_latent_bitwise(rows, heads):
+    """The output rotated back in the launch gives the small-M O-A without inverse RoPE the latent
+    of the O-A that rotates on load, bit for bit, eagerly and in graph replays."""
+    from tensorrt_llm._torch.modules.low_m_gemm import fp8_grouped_lowm, lowm_tiles
+
+    case = _case(rows, heads, 128, 512, mapped=True, seed=rows + heads)
+    q = case[0]
+    g = torch.Generator(device="cuda").manual_seed(rows * heads)
+    positions = torch.randint(0, 4096, (rows,), device="cuda", generator=g, dtype=torch.int32)
+    angle = torch.rand(4096, 32, device="cuda", generator=g) * 6.2831853
+    cos_sin = torch.cat((angle.cos(), angle.sin()), 1).view(4096, 2, 32)
+    groups, rank, depth = heads // 8, 1024, 8 * 512
+    # Latent row r of a group passes one channel of head (r % 512) // 64: RoPE ones below 512.
+    r = torch.arange(rank, device="cuda")
+    head = (r % 512) // 64
+    column = torch.where(r < 512, head * 512 + 448 + r % 64, head * 512 + (r % 64) * 7)
+    weight = torch.zeros(groups * rank, depth, device="cuda")
+    weight[torch.arange(groups * rank, device="cuda"), column.repeat(groups)] = 1.0
+    weight = weight.to(torch.float8_e4m3fn)
+    scale = torch.ones(groups * rank // 128, depth // 128, device="cuda")
+    tiles = lowm_tiles(groups * rank, rows, rank)
+
+    def project(rotated_back):
+        out = _run(case, query_rope=(positions, cos_sin), output_rope=rotated_back)
+        latent = fp8_grouped_lowm(
+            out.view(rows, -1),
+            weight,
+            scale,
+            rank,
+            inverse_rope=None if rotated_back else (positions, cos_sin, 512),
+            n_tiles=tiles,
+        )
+        return out, latent
+
+    def check(rotated, plain):
+        assert torch.equal(_bits(rotated[0][..., :448]), _bits(plain[0][..., :448]))
+        assert torch.equal(_bits(rotated[1]), _bits(plain[1]))
+
+    check(project(True), project(False))
+    graphs, captured = [], []
+    for rotated_back in (True, False):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured.append(project(rotated_back))
+        graphs.append(graph)
+    for trial in range(2):
+        q.copy_((torch.randn_like(q, dtype=torch.float32) * (trial + 1)).to(torch.bfloat16))
+        positions.random_(0, 4096, generator=g)
+        for graph in graphs:
+            graph.replay()
+        check(*captured)
 
 
 @pytest.mark.parametrize("rows", [12])
@@ -170,6 +253,89 @@ def test_graph_replay_follows_new_inputs(rows: int, heads: int) -> None:
     graph.replay()
     torch.cuda.synchronize()
     _assert_close_to_fp32(output, _reference(case))
+
+
+@triton.jit
+def _publish_swa_indices(
+    source, indices, arrivals, overlap, CTAS: tl.constexpr, WIDTH: tl.constexpr
+):
+    tl.extra.cuda.gdc_launch_dependents()
+    start = tl.inline_asm_elementwise(
+        "mov.u64 $0, %globaltimer;", "=l", [], dtype=tl.int64, is_pure=False, pack=1
+    )
+    now = start
+    slots = arrivals + tl.arange(0, CTAS)
+    arrived = tl.sum(tl.atomic_add(slots, 0, sem="acquire", scope="gpu"), axis=0)
+    while (arrived < CTAS) & (now - start < 5_000_000):
+        arrived = tl.sum(tl.atomic_add(slots, 0, sem="acquire", scope="gpu"), axis=0)
+        now = tl.inline_asm_elementwise(
+            "mov.u64 $0, %globaltimer;", "=l", [], dtype=tl.int64, is_pure=False, pack=1
+        )
+    offsets = tl.arange(0, WIDTH)
+    tl.store(indices + offsets, tl.load(source + offsets))
+    tl.store(overlap, arrived == CTAS)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    reason="requires the eight-head keys-as-M kernel (SM100/SM103/SM107)",
+)
+@torch.inference_mode()
+def test_waits_for_swa_indices(monkeypatch: pytest.MonkeyPatch) -> None:
+    import cutlass.cute as cute
+    from cutlass import Int32, Int64
+
+    from tensorrt_llm._torch.kernels.blackwell import utils
+    from tensorrt_llm._torch.kernels.blackwell.ptx_helpers import _red_release_add
+
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    case = _case(1, 8, 128, 512, mapped=True)
+    swa_indices = case[2]
+    published = swa_indices.clone()
+    ctas = direct_decode.plan_split(swa_indices.shape[1], case[4].shape[1])
+    arrivals = torch.zeros(ctas, device="cuda", dtype=torch.int32)
+    overlap = torch.empty((), device="cuda", dtype=torch.int32)
+    checkpoint_address = arrivals.data_ptr()
+    wait = utils.griddepcontrol_wait
+
+    @cute.jit
+    def checkpoint_then_wait():
+        # Publish the checkpoint only after every thread in this CTA reaches the wait.
+        cute.arch.sync_threads()
+        if cute.arch.thread_idx()[0] == 0:
+            cta = cute.arch.block_idx()[0]
+            _red_release_add(Int64(checkpoint_address) + Int64(cta) * 4, Int32(1))
+        wait()
+
+    def publish() -> None:
+        _publish_swa_indices[(1,)](
+            published, swa_indices, arrivals, overlap, ctas, swa_indices.shape[1], num_warps=1
+        )
+
+    monkeypatch.setattr(utils, "griddepcontrol_wait", checkpoint_then_wait)
+    monkeypatch.setattr(direct_decode, "_kernel_type", direct_decode._kernel_type.__wrapped__)
+    monkeypatch.setattr(direct_decode, "_COMPILED", {})
+
+    swa_indices.fill_(-1)
+    stale = _run(case)
+    publish()
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        publish()
+        output = _run(case)
+
+    for _ in range(3):
+        arrivals.zero_()
+        swa_indices.fill_(-1)
+        graph.replay()
+        if overlap.item():
+            assert not torch.equal(output, stale)
+            _assert_close_to_fp32(output, _reference(case))
+            return
+    pytest.skip("CUDA did not schedule all decode CTAs before SWA publication")
 
 
 # ---------------------------------------------------------------------------- backend
@@ -305,3 +471,50 @@ def test_exported_slots_replace_the_mapping_bitwise(rows, heads):
     assert torch.equal(_bits(_run(case, slots_out=slots)), out)
     assert torch.equal(slots, _reference_slots(mi, mapping))
     assert torch.equal(_bits(_run((q, swa, si, main, slots, sink, None))), out)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="SM100/SM103 keys-as-M attention",
+)
+@torch.inference_mode()
+def test_exported_main_rows_replace_the_decode_bitwise():
+    """An index source storing its decoded main rows is unchanged, and a Reuse launch loading them
+    (the pool overwritten meanwhile) equals the one decoding them from the exported slots, eagerly
+    and in graph replays."""
+    rows = 6
+    case = _case(rows, 8, 128, 512, mapped=True, seed=46)
+    q, swa, si, main, mi, sink, mapping = case
+    image = direct_decode.main_rows_bytes(8, 128, 512, q.device)
+    slots = torch.empty(rows, 512, dtype=torch.int64, device="cuda")
+    main_rows = torch.full((rows, image), 0xFF, dtype=torch.uint8, device="cuda")
+    outputs = [torch.empty_like(q) for _ in range(4)]
+    reuse = (q, swa, si, main, slots, sink, None)
+
+    def forward():
+        _run(case, output=outputs[0])
+        _run(case, output=outputs[1], slots_out=slots, rows_out=main_rows)
+        # main_ready: the launch before a Reuse decode starts only once the source completed.
+        slots.add_(0)
+        _run(reuse, output=outputs[2], main_ready=True)
+        # A launch that decoded the pool instead of loading the rows would now differ.
+        main.bitwise_not_()
+        _run(reuse, output=outputs[3], main_ready=True, rows_in=main_rows)
+        main.bitwise_not_()
+
+    def check():
+        torch.cuda.synchronize()
+        assert torch.equal(_bits(outputs[1]), _bits(outputs[0]))
+        assert torch.equal(_bits(outputs[3]), _bits(outputs[2]))
+        _assert_close_to_fp32(outputs[3], _reference(case))
+
+    forward()
+    check()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        forward()
+    for trial in range(2):
+        q.copy_((torch.randn_like(q, dtype=torch.float32) * (trial + 1) * 0.5).to(torch.bfloat16))
+        mi.copy_(mi.flip(1))
+        graph.replay()
+        check()

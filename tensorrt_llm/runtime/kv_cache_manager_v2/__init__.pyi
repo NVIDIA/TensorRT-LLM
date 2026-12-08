@@ -66,6 +66,7 @@ class LogicError(Exception):
     """A caller broke a precondition the API states, such as seating a cache twice."""
 
 class OutOfPagesError(Exception): ...
+class ResourceBusyError(Exception): ...
 
 class RemoteMemError(Exception):
     """A remote cache level failed a transfer or claim; its contents can no longer be trusted."""
@@ -187,6 +188,14 @@ class StorageStatistics:
     def available(self) -> int: ...
     @property
     def unavailable(self) -> int: ...
+    @property
+    def restored_blocks(self) -> int: ...
+    @property
+    def evicted_blocks(self) -> int: ...
+    @property
+    def capacity_dropped_blocks(self) -> int: ...
+    @property
+    def priority_dropped_blocks(self) -> int: ...
 
 # From _stats.py
 @dataclass(slots=True)
@@ -389,6 +398,14 @@ class BufferConfig:
     """
     reuse_policy: ReusePolicy | None = None
 
+    sparse_write_back_granularity: int = 0
+    """Contiguous token group copied by partial sparse writeback, or zero for whole units.
+
+    A positive value declares that each chunk stores groups of this many tokens
+    consecutively. Dirty token ranges round outward to group boundaries. Use one
+    for token-major chunks and the swizzle group size for grouped scale buffers.
+    """
+
 @dataclass(slots=True)
 class SparseCacheConfig:
     """One layer's sparse fetch path.
@@ -449,6 +466,16 @@ class SparseCacheConfig:
     layer that names nothing never shares, and an explicit id that names such a layer is
     rejected. Layers that do share must agree on ``num_selected_blocks``,
     ``max_cached_units`` and ``unit_tokens``.
+    """
+
+    include_partial_units: bool = False
+    """Cache a growing block before its last token is written.
+
+    On reservation, the block's host prefix is restored into its cell; each flush writes
+    back only the tokens appended since the previous one, in the buffer's
+    ``sparse_write_back_granularity`` groups. False for compressed units that are produced
+    only when complete. Partial units
+    require an independent selection per layer (``selection_id=None``).
     """
 
 class ReusePolicy(enum.IntEnum):
@@ -604,6 +631,9 @@ class KVCacheManagerConfig:
     # Typical step that sizes the cold (host / disk) tiers' pool groups. None keeps the hot tier's
     # per-layer-group slot-count proportions at cold page sizes.
     cold_typical_step: BatchDesc | None = None
+    # Rounds each match candidate down to a multiple of this; must divide
+    # tokens_per_block. 1 keeps token-granular reuse.
+    reuse_match_alignment: int = 1
     @property
     def enable_swa_scratch_reuse(self) -> bool: ...
 
@@ -769,6 +799,7 @@ class _Status(enum.Enum):
     ACTIVE = enum.auto()
     SUSPENDED = enum.auto()
     CLOSED = enum.auto()
+    UNMATERIALIZED = enum.auto()
 
 KvCacheStatus: TypeAlias = _Status
 
@@ -838,8 +869,8 @@ class _KVCache:
         """Row this cache occupies in its :class:`Batch`, or ``None`` when it belongs to none.
 
         Also the answer to who owns its page index buffers: a member's are the batch's
-        rows, so :meth:`set_base_page_index_buf` refuses and ``suspend()`` leaves them
-        bound rather than copying them back out.
+        rows. Both :meth:`set_base_page_index_buf` and :meth:`suspend` reject a
+        seated cache; remove it from the Batch before those operations.
         """
     def commit_pending_stats(self) -> KVCacheStatsDelta: ...
     def discard_pending_stats(self) -> None: ...
@@ -860,6 +891,7 @@ class _KVCache:
     def get_base_page_indices(
         self, layer_group_id: LayerGroupId, beam_id: BeamIndex = DEFAULT_BEAM_INDEX
     ) -> IndexSeq: ...
+    def get_ssm_block_base_index(self, layer_group_id: int, beam_id: int = 0) -> int: ...
     def get_aggregated_page_indices(
         self,
         layer_group_id: LayerGroupId,
@@ -1349,12 +1381,9 @@ class Batch:
 
     @property
     def sparse_arena_bytes(self) -> int:
-        """Device bytes every life cycle's sparse arena holds, ``0`` without sparse offload.
+        """Device backing required outside the cache tiers' quota, rounded per sparse arena.
 
-        The arenas sit outside the cache tiers' quota, so a caller budgeting device memory
-        accounts for them separately and otherwise has to predict the layout to do so. This
-        reports what was actually allocated, which makes that prediction checkable rather
-        than something only a profiler disagrees with.
+        Zero without sparse offload. Unchanged during sleep; not a current residency measurement.
         """
 
     @property
@@ -1458,10 +1487,10 @@ class Batch:
         """Give each request's in-flight unit a cell, and report where to write it.
 
         The unit between the two watermarks is the one the model is about to produce. It
-        has no host copy yet -- a unit reaches its page only when :meth:`_KVCache.resize`
-        carries the watermark past it -- so nothing is fetched here. The call assigns a
-        cell and leaves its bytes to the model; reading one before the model writes it
-        yields whatever the cell last held.
+        has no complete host copy yet. By default the call assigns a cell and leaves
+        its bytes to the model. With ``SparseCacheConfig.include_partial_units=True``,
+        a newly reserved partial block restores its host prefix before returning the
+        write index. A block already resident keeps its live writes.
 
         Separate from :meth:`fetch_sparse_pages` because the orders differ. A fetch needs
         the selection, which the indexer produces from the previous layer's output; a write
@@ -1472,8 +1501,7 @@ class Batch:
         residency before taking a victim, so a later call -- including the one inside
         :meth:`fetch_sparse_pages` -- finds the entry and reuses it rather than assigning a
         second. The entry is pinned for as long as its unit is in flight, so no fetch can
-        evict it, and a fetch never copies over it: a unit at or above the watermark has no
-        written-back host page, so there is nothing it could be refilled from.
+        evict it. Subsequent fetches see it as a hit and never copy over the model's writes.
 
         The Batch's published rows own the arena leases; each seated cache uses its row's
         lease until it leaves the Batch.
@@ -1491,9 +1519,10 @@ class Batch:
                 is ever in flight.
 
                 ``BAD_PAGE_INDEX`` is an ordinary outcome, not an error. A unit is in flight
-                only once it is whole: with ``SparseCacheConfig.unit_tokens`` of 4, that is one
+                only once it is whole by default: with ``SparseCacheConfig.unit_tokens`` of 4, that is one
                 step in four, which is also the only step on which a ratio-4 compressor has
-                produced anything to write. With one token per unit it is every step.
+                produced anything to write. With one token per unit or with
+                ``include_partial_units=True`` it is every step.
             stream: the CUDA stream to enqueue on.
 
         Indices are in the same expanded index space :meth:`fetch_sparse_pages` produces
@@ -1814,7 +1843,56 @@ class KVCacheManager:
     ) -> None: ...
     def __del__(self) -> None: ...
     def shutdown(self) -> None: ...
-    def clear_reusable_blocks(self) -> None: ...
+    def clear_reusable_blocks(self) -> None:
+        """Clear prefixes after draining users; private noncommitting padding may remain.
+
+        Raises RuntimeError if any other cache is open. Does not free pool backing.
+        """
+        ...
+    def release_gpu_memory(self, discard: bool = False) -> None:
+        """Release native backing after owner-thread and GPU work is quiescent.
+
+        Args:
+            discard: Drop KV contents and HOST backing as well as GPU backing.
+                Only stats-excluded, uncommitted internal caches may survive.
+                Otherwise preserve held pages through configured cold tiers;
+                reusable pages are best effort.
+
+        Repeating the same released mode is a no-op. Changing that mode raises
+        RuntimeError. Capacity or allocation failure may require recovery; check
+        is_memory_ready before reusing resources. A recovered release need not
+        preserve the prior reuse epoch. No remote registration fencing is provided.
+        """
+        ...
+    def validate_memory_release(
+        self, discard: bool = False, retiring: Sequence[_KVCache] = ()
+    ) -> None:
+        """Check ownership and held-page capacity without suspending caches.
+
+        Only pages exclusively owned by the specified retiring internal caches are discounted.
+        This does not reserve capacity or guarantee later allocations succeed.
+        Requires quiescent owners. Raises OutOfPagesError for insufficient cold
+        capacity and RuntimeError for invalid ownership or a pending transition.
+        """
+        ...
+    def is_memory_ready(self) -> bool:
+        """Whether native backing and bindings are active, not serving readiness."""
+        ...
+    def get_reuse_state_version(self) -> int:
+        """Reuse epoch; advances on reset and before preserve-mode sleep eviction."""
+        ...
+    def materialize_gpu_memory(self, zero: bool = False) -> None:
+        """Rebuild backing and graph-visible bindings while admission stays closed.
+
+        Args:
+            zero: Initialize fresh GPU backing before restoring preserved pages.
+
+        Active memory is a no-op. A retry must keep the same zero mode. Slot
+        indices may change even though reserved virtual addresses remain stable.
+        Allocation failures propagate; this call establishes no distributed
+        serving or external-registration validity.
+        """
+        ...
     def get_mem_pool_base_address(
         self, layer_id: LayerId, data_role: DataRole, index_mode: PageIndexMode | None = None
     ) -> MemAddress: ...

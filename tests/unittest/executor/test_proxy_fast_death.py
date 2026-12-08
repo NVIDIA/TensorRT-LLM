@@ -31,11 +31,11 @@ from tensorrt_llm._startup_errors import (
     wrap_worker_startup_error,
 )
 from tensorrt_llm.executor import EngineDeadError
-from tensorrt_llm.executor import proxy as proxy_module
 from tensorrt_llm.executor import worker as worker_module
-from tensorrt_llm.executor.proxy import GenerationExecutorProxy
 from tensorrt_llm.executor.result import GenerationResult
 from tensorrt_llm.executor.worker_process_monitor import WorkerProcessIdentity
+from tensorrt_llm.llmapi.engine_client import proxy as proxy_module
+from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 
 
 def test_engine_dead_error_is_importable_and_carries_root_cause():
@@ -490,7 +490,9 @@ def test_submit_rechecks_engine_death_after_registration(monkeypatch):
         proxy._engine_dead = True
         return fake_result
 
-    monkeypatch.setattr("tensorrt_llm.executor.proxy.GenerationResult", fake_generation_result)
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.engine_client.proxy.GenerationResult", fake_generation_result
+    )
 
     with pytest.raises(EngineDeadError):
         proxy.submit(_FakeRequest())
@@ -635,19 +637,22 @@ def test_shutdown_does_not_block_on_dead_engine():
 
 
 def test_shutdown_keeps_blocking_semantics_when_engine_alive():
-    """Orderly shutdown is unchanged: futures reaped, session joined."""
+    """Orderly shutdown reaps futures, joins the dispatcher with a bounded timeout, and joins the session."""
     proxy = _teardown_proxy(engine_dead=False)
     done = _Future()
     done.set_result(None)
     proxy.mpi_futures = [done]
 
     dispatcher = _Mock()
-    dispatcher.is_alive.return_value = True
+    dispatcher.is_alive.side_effect = [True, False]
     proxy.dispatch_result_thread = dispatcher
 
     proxy.shutdown()
 
-    dispatcher.join.assert_called_once_with(timeout=None)
+    dispatcher.join.assert_called_once_with(
+        timeout=GenerationExecutorProxy._DISPATCH_SHUTDOWN_TIMEOUT_S
+    )
+    proxy.result_queue.close.assert_called_once_with()
     proxy.mpi_session.shutdown.assert_called_once_with()
     proxy.mpi_session.abandon.assert_not_called()
     assert proxy.workers_started is False

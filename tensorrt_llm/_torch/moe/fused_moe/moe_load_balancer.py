@@ -367,9 +367,14 @@ class SingleLayerMoeLoadBalancer:
                 key: torch.cuda.Event()
                 for key in [EventType.Main, EventType.MoeBalancer]
             }
+            # Recorded on the auxiliary stream after the statistic allreduce of
+            # update_statistic_with_local_ids; see
+            # wait_for_statistic_allreduce.
+            self.statistic_allreduce_event = torch.cuda.Event()
         else:
             self.aux_stream = None
             self.event_dict = None
+            self.statistic_allreduce_event = None
 
         self.statistic_flag_tensor = None
         self.local_statistic_tensor = None
@@ -708,8 +713,29 @@ class SingleLayerMoeLoadBalancer:
             if do_multi_stream():
                 with torch.cuda.stream(self.aux_stream):
                     _update_statistic()
+                    self.statistic_allreduce_event.record()
             else:
                 _update_statistic()
+
+    def wait_for_statistic_allreduce(self) -> None:
+        """Order the current stream after this layer's statistic allreduce.
+
+        Under multi-stream, update_statistic_with_local_ids runs the EP-wide
+        allreduce on the auxiliary stream, overlapped with what the current
+        stream does next. A MoE kernel that waits for the other ranks inside
+        the kernel (fused communication) must not run alongside it: which of
+        the two becomes resident first can differ from rank to rank, in eager
+        forwards and in CUDA graph replays alike, and a rank whose MoE kernel
+        holds the SMs its allreduce needs blocks every rank. The scheduler
+        issues the wait right before run_moe, so routing overlaps the
+        allreduce, and quantization too where the scheduler quantizes (not
+        under DeepGEMM's fused prepare, which quantizes inside run_moe). A
+        backend that takes MoERunContext.before_launch (CuteDSL) issues it
+        after its staging, so its quantization and staging overlap it as well.
+        Without multi-stream the allreduce already ran on the current stream.
+        """
+        if self.updates_enabled and do_multi_stream():
+            self.statistic_allreduce_event.wait()
 
     def update_statistic_with_global_ids(self,
                                          gathered_raw_expert_ids: torch.Tensor,
@@ -1118,6 +1144,8 @@ moe_model_arch_list = [
     'GlmMoeDsaForCausalLM',
     'GptOssForCausalLM',
     'KimiK25ForConditionalGeneration',
+    'KimiK3ForConditionalGeneration',
+    'KimiLinearForCausalLM',
     'MixtralForCausalLM',
     'Llama4ForConditionalGeneration',
     'NemotronHForCausalLM',
@@ -1136,6 +1164,45 @@ moe_model_arch_list = [
     'Qwen3VLMoeForConditionalGeneration',
     'Qwen3_5MoeForConditionalGeneration',
 ]
+
+#: The EPLB modes ``moe_load_balancer_mode`` reports.
+MOE_LOAD_BALANCER_MODES = frozenset({"static", "online", "per_layer_dynamic"})
+
+
+def moe_load_balancer_mode(model_config,
+                           mapping: Optional[Mapping]) -> Optional[str]:
+    """Return the EPLB mode the engine runs this model with, or None.
+
+    ``maybe_create_moe_load_balancer`` creates a balancer exactly when this
+    returns a mode, so code that decides before the model is built, such as
+    the modeling_v2 resolver, agrees with the loader on whether EPLB runs.
+
+    Args:
+        model_config: The model's ``ModelConfig``. Its ``moe_load_balancer``
+            and the first of ``pretrained_config.architectures`` are read.
+        mapping: The mapping the model is built with.
+
+    Returns:
+        ``"static"`` for standard EPLB that keeps its initial placement
+        (``layer_updates_per_iter == 0``), ``"online"`` for standard EPLB
+        that updates layers, ``"per_layer_dynamic"`` for per-layer dynamic
+        EPLB, and None when no balancer is created: no ``moe_load_balancer``
+        config, an architecture outside ``moe_model_arch_list``, a single EP
+        rank, or smart routing (``moe_cluster_size > 1``).
+    """
+    config = model_config.moe_load_balancer
+    if config is None or mapping is None:
+        return None
+    architectures = getattr(model_config.pretrained_config, "architectures",
+                            None) or [None]
+    if architectures[0] not in moe_model_arch_list:
+        return None
+    if mapping.moe_ep_size <= 1 or mapping.moe_cluster_size > 1:
+        return None
+    mode = getattr(config, "mode", "standard")
+    if mode == "standard":
+        return "online" if config.layer_updates_per_iter > 0 else "static"
+    return mode
 
 
 def maybe_create_moe_load_balancer(
@@ -1181,8 +1248,7 @@ def maybe_create_moe_load_balancer(
                 "warmup placement requires pure expert parallelism: "
                 f"world size {mapping.world_size} != moe_ep_size {ep_size}")
 
-    if (in_supported_model_arch and using_ep and not using_smart_router
-            and config is not None):
+    if moe_load_balancer_mode(model_config, mapping) is not None:
         config.setup(ep_rank=ep_rank, ep_size=ep_size)
         if mode == "per_layer_dynamic":
             from .per_layer_dynamic_eplb import PerLayerDynamicMoeLoadBalancer
@@ -1195,9 +1261,11 @@ def maybe_create_moe_load_balancer(
             )
             logger.info(
                 "Created per-layer dynamic MoE LoadBalancer, num_slots=%s, "
-                "auxiliary_sms=%s...",
+                "auxiliary_sms=%s, planner=%s, helper_slot_mode=%s...",
                 config.num_slots,
                 getattr(config, "auxiliary_sms", 4),
+                getattr(config, "planner", "halo_q"),
+                getattr(config, "helper_slot_mode", "per_layer_resident"),
             )
         elif mode == "standard":
             if config.layer_updates_per_iter > 0:
@@ -1228,7 +1296,8 @@ def _create_warmup_placement(
         model_config: "ModelConfig", ep_rank: int,
         ep_size: int) -> Optional["WarmupPlacementController"]:
     """The controller of ``moe_load_balancer.warmup_placement``, or None when unset."""
-    from .moe_warmup_placement import (WarmupPlacementController,
+    from .moe_warmup_placement import (OnlineDriftConfig,
+                                       WarmupPlacementController,
                                        register_controller)
     settings = model_config.moe_load_balancer.warmup_placement
     if settings is None:
@@ -1238,10 +1307,13 @@ def _create_warmup_placement(
     if text_config is None:
         text_config = model_config.pretrained_config
     num_layers = getattr(text_config, "num_hidden_layers", None)
+    drift_config = OnlineDriftConfig(step_ema=settings.step_ema,
+                                     drift_alpha=settings.drift_alpha)
     controller = WarmupPlacementController(settings,
                                            ep_rank=ep_rank,
                                            ep_size=ep_size,
-                                           num_target_layers=num_layers)
+                                           num_target_layers=num_layers,
+                                           drift_config=drift_config)
     register_controller(controller)
     return controller
 

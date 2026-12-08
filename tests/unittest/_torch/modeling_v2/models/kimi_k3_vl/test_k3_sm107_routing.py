@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """``route`` picks the SM107 Kimi K3 target of each recipe's role, and declines every other layout.
 
-The layouts come from the perf-sanity deployments of the SM107 targets
-(``tests/scripts/perf-sanity/disaggregated/vr200_kimi-k3-nvfp4-dspark_gsm8k_*.yaml``): each
+The layouts come from the QA multi-node disaggregated deployments of the SM107 targets
+(``tests/scripts/perf/disaggregated/vr200_kimi-k3-nvfp4-dspark_8k1k_*.yaml``): each
 worker's parallel fields build a real ``Mapping`` as ``ParallelConfig.to_mapping`` does, and the
 fields ``route`` reads off ``llm_args`` (MoE backend, DWDP, KV cache dtype) come from the same
 worker config. No model is loaded.
@@ -24,21 +24,32 @@ from tensorrt_llm.mapping import Mapping
 pytestmark = pytest.mark.cpu_only
 
 _REPO = Path(__file__).resolve().parents[6]
-_RECIPES = _REPO / "tests/scripts/perf-sanity/disaggregated"
+_RECIPES = _REPO / "tests/scripts/perf/disaggregated"
 _SM107 = (10, 7)
 _FAMILY = "tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl"
 
+_DEP16_RECIPE = (
+    "vr200_kimi-k3-nvfp4-dspark_8k1k_con256_ctx16_dwdp16_gen1_dep16_eplb0_dspark5_ccb-NIXL"
+)
+_HELIX8_TP2EP4_RECIPE = (
+    "vr200_kimi-k3-nvfp4-dspark_8k1k_con20_ctx16_dwdp16_"
+    "gen1_helix8_moetp2ep4_eplb0_dspark5_ccb-NIXL"
+)
+_HELIX8_EP8_RECIPE = (
+    "vr200_kimi-k3-nvfp4-dspark_8k1k_con8_ctx16_dwdp16_gen1_helix8_moeep8_eplb0_dspark7_ccb-NIXL"
+)
+
 # Recipe file stem -> (context target, generation target).
 _RECIPE_TARGETS = {
-    "vr200_kimi-k3-nvfp4-dspark_gsm8k_ctx16_dwdp16_gen1_dep16_bs16_dspark5": (
+    _DEP16_RECIPE: (
         "kimi_k3_nvfp4__sm_107__tp1",
         "kimi_k3_nvfp4__sm_107__dep16",
     ),
-    "vr200_kimi-k3-nvfp4-dspark_gsm8k_ctx16_dwdp16_gen1_helix8_bs20_dspark5": (
+    _HELIX8_TP2EP4_RECIPE: (
         "kimi_k3_nvfp4__sm_107__tp1",
         "kimi_k3_nvfp4__sm_107__helix8_moetp2ep4",
     ),
-    "vr200_kimi-k3-nvfp4-dspark_gsm8k_ctx16_dwdp16_gen1_helix8_bs8_dspark7": (
+    _HELIX8_EP8_RECIPE: (
         "kimi_k3_nvfp4__sm_107__tp1",
         "kimi_k3_nvfp4__sm_107__helix8_moeep8",
     ),
@@ -129,9 +140,7 @@ def test_each_recipe_role_routes_to_its_target(stem, role):
 
 def test_context_servers_of_a_dwdp12_recipe_route_to_tp1():
     """A recipe with 12 context servers (DWDP12): the layout of each is still one rank."""
-    worker = _worker(
-        "vr200_kimi-k3-nvfp4-dspark_gsm8k_ctx16_dwdp16_gen1_helix8_bs20_dspark5", "ctx"
-    )
+    worker = _worker(_HELIX8_TP2EP4_RECIPE, "ctx")
     worker = {**worker, "dwdp_config": {**worker["dwdp_config"], "dwdp_size": 12}}
     assert (
         _route_name(_model_config(_mapping(worker)), _llm_args(worker))
@@ -224,7 +233,7 @@ def test_other_layouts_get_no_target(case, model_config, llm_args, says):
 
 
 def test_fp8_kv_no_spec_and_non_nvfp4_experts_get_no_target():
-    worker = _worker("vr200_kimi-k3-nvfp4-dspark_gsm8k_ctx16_dwdp16_gen1_dep16_bs16_dspark5", "gen")
+    worker = _worker(_DEP16_RECIPE, "gen")
     mapping = _mapping(worker)
     with pytest.raises(NoTarget, match="NVFP4 KV cache"):
         _route_name(
@@ -272,7 +281,7 @@ def test_fp8_kv_no_spec_and_non_nvfp4_experts_get_no_target():
 )
 def test_constructor_unsupported_configs_get_no_target(model_fields, llm_fields, message):
     """The constructor's rejections happen at route time, so modeling_v2=auto can fall back to V1."""
-    worker = _worker("vr200_kimi-k3-nvfp4-dspark_gsm8k_ctx16_dwdp16_gen1_dep16_bs16_dspark5", "gen")
+    worker = _worker(_DEP16_RECIPE, "gen")
     model_config = _model_config(_mapping(worker))
     for name, value in model_fields.items():
         setattr(model_config, name, value)
@@ -282,7 +291,7 @@ def test_constructor_unsupported_configs_get_no_target(model_fields, llm_fields,
 
 
 def test_route_returns_the_target_class_only_on_sm107():
-    worker = _worker("vr200_kimi-k3-nvfp4-dspark_gsm8k_ctx16_dwdp16_gen1_helix8_bs8_dspark7", "gen")
+    worker = _worker(_HELIX8_EP8_RECIPE, "gen")
     model_config, llm_args = _model_config(_mapping(worker)), _llm_args(worker)
     cls = routing.route(model_config, llm_args, _SM107)
     assert cls.__name__ == _TARGET_CLASSES["kimi_k3_nvfp4__sm_107__helix8_moeep8"]
@@ -294,7 +303,7 @@ def test_route_returns_the_target_class_only_on_sm107():
 def test_pdl_off_gets_no_target(monkeypatch):
     """The targets' kernels launch with PDL as a constant, so PDL turned off declines them, read
     from ``env_overrides`` first (what every rank applies), then the environment."""
-    worker = _worker("vr200_kimi-k3-nvfp4-dspark_gsm8k_ctx16_dwdp16_gen1_dep16_bs16_dspark5", "gen")
+    worker = _worker(_DEP16_RECIPE, "gen")
     model_config = _model_config(_mapping(worker))
     monkeypatch.delenv("TRTLLM_ENABLE_PDL", raising=False)
     assert _route_name(model_config, _llm_args(worker)) == "kimi_k3_nvfp4__sm_107__dep16"

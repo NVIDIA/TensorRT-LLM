@@ -14,7 +14,8 @@
 # limitations under the License.
 """Whole-model gate for the MiniMax-M3 modeling_v2 target minimax_m3_nvfp4__sm_103__tp4.
 
-GSM8K without speculation and with one-model Eagle3 plus its acceptance probe; the harness is in ``../_common.py``.
+GSM8K without speculation and with one-model Eagle3 plus its acceptance probe, in eager and piecewise prefill modes;
+the harness is in ``../_common.py``.
 """
 
 import pytest
@@ -36,3 +37,13 @@ class TestModelingV2MiniMaxM3Nvfp4Sm103Tp4(_MiniMaxM3Target):
     @pytest.mark.skip_less_device(4)
     def test_eagle3_gsm8k_and_acceptance(self):
         self._gsm8k(eagle3=True)
+
+    @skip_not_sm103
+    @pytest.mark.skip_less_device(4)
+    def test_gsm8k_piecewise_cuda_graph(self) -> None:
+        self._gsm8k(eagle3=False, piecewise=True)
+
+    @skip_not_sm103
+    @pytest.mark.skip_less_device(4)
+    def test_eagle3_gsm8k_and_acceptance_piecewise_cuda_graph(self) -> None:
+        self._gsm8k(eagle3=True, piecewise=True)

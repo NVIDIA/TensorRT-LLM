@@ -38,11 +38,19 @@ Python and C++ codebase with a PyTorch execution path.
   `tensorrt_llm/usage/architecture_allowlist.py` with its exact identifier. It must be publicly
   documented by the upstream model provider or in `docs/source/models/supported-models.md`; never add
   private, customer-specific, or arbitrary user-supplied names
+- For class-based CuTe DSL kernels, use the kernel class name as the profiler-visible name.
+  When adding or updating one, pass `KernelClass.__name__` to `KernelClass.kernel.set_name_prefix`
+  with `remove_cutlass_symbol=True` and `keep_mangled_name=False`. Reviewers should check that the
+  prefix comes directly from the class name.
 - PR title format: `[JIRA/NVBUG/None][type] description` (e.g., `[TRTLLM-5516][perf] optimize cuda graph padding`)
 - Put a change's rationale and history (why it was made, what it replaces, ticket/PR references) in the PR
   description, not in code comments. Code comments should explain the code as it stands for a future reader,
   not narrate how it got there.
 - Set `LLM_MODELS_ROOT` env var when running tests that need model weights
+- **Minimize the runtime and hardware of every new test**: smallest model, inputs, and parameter
+  matrix; fewest and cheapest GPUs (none if possible); pre-merge CI only if it must block merges.
+  Report its measured runtime and GPUs in the PR. Details in
+  [test guidance](tests/AGENTS.md#minimize-runtime-and-hardware-use).
 
 ## Common Commands
 
@@ -122,6 +130,7 @@ Encoder and LLM forward Params are execution views.
 | `tensorrt_llm/_torch/pyexecutor/kv_cache/PAGE_TABLE_SPEC_GUIDE.md` | The page table spec each KV cache manager states for disaggregated transfer and KV cache sharing — **read before changing a KV cache manager's roles, layer naming or page table spec** |
 | `tensorrt_llm/_torch/pyexecutor/kv_cache/REGIONS_DEVELOPER_GUIDE.md` | KV cache regions: persistent state declared with a life cycle of its own and laid out as native regions — **read before adding model- or backend-specific state to the KV cache managers** |
 | `tensorrt_llm/_torch/pyexecutor/kv_cache/mamba_cache_manager/RECURRENT_STATE_DEVELOPER_GUIDE.md` | Recurrent state (Mamba2, GDN, KDA): the state a model declares, how shared runtime code finds the declaration, and what a family provides to its cache manager — **read before adding a recurrent family or a check on a recurrent model or cache manager** |
+| `tensorrt_llm/_torch/modeling_v2/CODE_RULES.md` | What Modeling V2 code has to satisfy when it merges: rules, suggestions and allowed exceptions per layer — **read when a Modeling V2 pull request is cleaned up for merging or reviewed, not while the code is being explored**; the `modeling-v2-code-rules` skill says when they apply and what has to be true at the end |
 | `CODING_GUIDELINES.md` | C++ and Python coding standards (referenced throughout, must read before contributing) |
 
 ## Design Patterns
@@ -151,6 +160,7 @@ Key files:
 - `tensorrt_llm/_torch/visual_gen/ENGINEERING_CRITERIA.md`: **Engineering criteria for any change under `tensorrt_llm/visual_gen/` or `tensorrt_llm/_torch/visual_gen/`** — API discipline, feature/test/lossy-vs-lossless requirements, examples & docs rules. Read before modifying anything in those trees.
 - `tensorrt_llm/visual_gen/`: VisualGen public Python API. **User-facing surface — before modifying anything here, pause and confirm with the user that a public API change is actually intended; do not infer it from the surrounding task.**
 - `tensorrt_llm/_torch/visual_gen/`: VisualGen internal implementation. All non-user-facing code belongs here.
+- For a new VisualGen family or feature, choose the implementation using the [VisualGen Modeling V2 guide](tensorrt_llm/_torch/visual_gen/modeling_v2/README.md).
 
 ## Anti-Patterns / Gotchas
 
@@ -205,12 +215,20 @@ See [CI overview](docs/source/developer-guide/ci-overview.md) for full details.
 
 Pass product or test Python file paths to `scripts/run_pyrefly.sh` for a file-list static
 check; pre-commit supplies these paths with `pass_filenames: true`. If none are
-eligible, the script skips the check. `--full-project` requests a scan of all
+eligible, the script skips ordinary type checking. Checker and configuration
+inputs still run registered mock checks. With no inputs the wrapper skips both
+checks.
+`--full-project` requests a scan of all
 configured Python files under `tensorrt_llm/` and `tests/`. For supplied files,
 diagnostics are filtered to added and modified lines when Git provides them and
 retained at file level otherwise.
 File-list checks print every remaining diagnostic; full-project checks save the
 report and print its absolute path.
+The pre-commit hook, direct runs, and Jenkins also check all registered mock
+interfaces, including unchanged tests. Mock diagnostics bypass diff-line and
+path/module filters. Their evidence is
+stored under `mock_interfaces` in `pyrefly_final_report.json`, with diagnostics
+also included in `result.errors`. See `tests/test_common/interface_checks.md`.
 Jenkins runs a full-project check with path/module and symbol exclusions.
 Whole-project checks always return success; file-list checks can opt into
 `--strict`. Jenkins and pre-commit checks are advisory. The `[tool.pyrefly]`

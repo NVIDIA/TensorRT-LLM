@@ -52,6 +52,7 @@ COORDINATOR_FINISH_MAX_ATTEMPTS = 3
 COORDINATOR_FINISH_RETRY_DELAY_S = 0.1
 COORDINATOR_FINISH_TIMEOUT_S = 5.0
 COORDINATOR_FINISH_WORKERS = 16
+COORDINATOR_FINISH_BATCH_SIZE = 64
 COORDINATOR_FINISH_QUEUE_SIZE = 4096
 COORDINATOR_FINISH_DRAIN_TIMEOUT_S = 5.0
 # Backoff cap of a pooled /finish, which is retried until delivered (see _finish_async).
@@ -516,6 +517,28 @@ class Router(ABC):
         logger.debug(
             f"Removed server {server}, current server list: {self._servers}")
 
+    async def mirror_servers(self, servers: List[str]) -> None:
+        """Replace the server list with ``servers`` without preparing them.
+
+        For a router whose servers are prepared elsewhere (the disaggregated
+        coordinator publishes the list): servers that leave lose their
+        prepared state and server info; servers that join are not prepared.
+        Unlike ``add_server``/``remove_server`` it fetches nothing and does
+        not stage servers.
+        """
+        async with self._lock:
+            old_servers = self._servers.copy()
+            if old_servers == servers:
+                return
+            self._servers = list(servers)
+            self._on_servers_updated(old_servers, self._servers)
+            self._prepared_ready_servers.intersection_update(servers)
+            self._server_info = {
+                server: info
+                for server, info in self._server_info.items()
+                if server in servers
+            }
+
     @abstractmethod
     async def get_next_server(self,
                               request: OpenAIRequest,
@@ -542,9 +565,20 @@ class Router(ABC):
 
     async def renew_request(self,
                             request: OpenAIRequest,
-                            req_id: Optional[int] = None) -> None:
-        """Extend a request reservation when retrying a backend request."""
-        del request, req_id
+                            req_id: Optional[int] = None,
+                            timeout_s: Optional[float] = None) -> None:
+        """Extend a request reservation while the backend request is active."""
+        del request, req_id, timeout_s
+
+    @property
+    def reservation_renewal_interval_s(self) -> Optional[float]:
+        """Interval in seconds for renewing active stream reservations, or None."""
+        return None
+
+    @property
+    def routing_key_is_cpu_bound(self) -> bool:
+        """Whether ``routing_key()`` does CPU-bound work and should run in a thread."""
+        return True
 
     @property
     def session(self) -> aiohttp.ClientSession:
@@ -846,6 +880,10 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
             await self._unregister_request(request)
 
     # ---- coordinator delegation -------------------------------------------------
+
+    @property
+    def routing_key_is_cpu_bound(self) -> bool:
+        return self._use_tokens
 
     def routing_key(self, request: OpenAIRequest) -> dict[str, int]:
         """Return the request's load weight for coordinator-side placement."""
@@ -2417,6 +2455,10 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
     # and answers ROUTING_CONTENT_REQUIRED; the worker then repeats it with
     # content_routing_key(), so only those requests are hashed.
 
+    @property
+    def routing_key_is_cpu_bound(self) -> bool:
+        return self._follow_every_match
+
     def routing_key(self, request: OpenAIRequest):
         """The conversation_id (or None); no tokenization on the worker.
 
@@ -2520,6 +2562,10 @@ class _CoordinatorFinishError(RuntimeError):
         self.status = status
 
 
+class ReservationNotFoundError(ValueError):
+    """Raised when renewing a coordinator reservation that is no longer active."""
+
+
 class CoordinatorDelegatingRouter(Router):
     """Worker-side Router that delegates placement to the disagg coordinator.
 
@@ -2569,20 +2615,25 @@ class CoordinatorDelegatingRouter(Router):
             maxsize=0 if self.pooled else COORDINATOR_FINISH_QUEUE_SIZE)
         self._finish_workers: set[asyncio.Task] = set()
         self._dropped_finishes = 0
-        self._pooled_finish_window_s = None
-        if self.pooled:
-            from tensorrt_llm.serve.disagg_coordinator import (
-                pooled_reservation_timeout, reservation_timeout)
-
-            # The coordinator's own expiry of the seat (it gets the same request timeout).
-            self._pooled_finish_window_s = pooled_reservation_timeout(
-                reservation_timeout(request_timeout_s=request_timeout_s))
+        from tensorrt_llm.serve.disagg_coordinator import (
+            pooled_reservation_timeout, reservation_timeout)
+        base_reservation_timeout = reservation_timeout(
+            request_timeout_s=request_timeout_s)
+        self._reservation_timeout_s: Optional[float] = (
+            pooled_reservation_timeout(base_reservation_timeout)
+            if self.pooled else base_reservation_timeout)
+        # The coordinator's own expiry of the seat (it gets the same request timeout).
+        self._pooled_finish_window_s = (self._reservation_timeout_s
+                                        if self.pooled else None)
         # Coordinator HTTP-client API latency (includes network round-trip to the
         # coordinator + its in-process handler). Compare against the owner-side
         # [coord_api] to isolate the fleet /select|/finish HTTP overhead.
         from tensorrt_llm.serve.responses_utils import PeriodicLatencyLogger
         self._select_lat = PeriodicLatencyLogger(f"client.select[{role}]")
         self._finish_lat = PeriodicLatencyLogger(f"client.finish[{role}]")
+        self._finish_batch_lat = PeriodicLatencyLogger(
+            f"client.finish_batch[{role}]")
+        self._batch_finish_supported = True
 
     def __getattr__(self, name):
         # servers / prepare_servers / num_prepared_servers / start_server_monitoring
@@ -2602,18 +2653,18 @@ class CoordinatorDelegatingRouter(Router):
 
     async def sync_servers(self, servers: list[str]) -> None:
         """Mirror the coordinator server list without preparing worker state."""
-        async with self._local._lock:
-            old_servers = self._local._servers.copy()
-            if old_servers == servers:
-                return
-            self._local._servers = list(servers)
-            self._local._on_servers_updated(old_servers, self._local._servers)
-            self._local._prepared_ready_servers.intersection_update(servers)
-            self._local._server_info = {
-                server: info
-                for server, info in self._local._server_info.items()
-                if server in servers
-            }
+        await self._local.mirror_servers(servers)
+
+    async def mirror_servers(self, servers: List[str]) -> None:
+        """Mirror ``servers`` onto the wrapped local router.
+
+        The inherited ``Router.mirror_servers`` would run on this wrapper,
+        which holds no server-pool state of its own (``__init__`` skips
+        ``Router.__init__``): its reads would reach the wrapped router via
+        ``__getattr__`` but its assignments would create attributes on the
+        wrapper, silently splitting the state. Delegate explicitly instead.
+        """
+        await self._local.mirror_servers(servers)
 
     def set_unpredicted_priority(self, priority: float) -> None:
         # The local router computes the routing key's priority.
@@ -2672,10 +2723,12 @@ class CoordinatorDelegatingRouter(Router):
                               request: OpenAIRequest,
                               exclude_server: Optional[str] = None,
                               req_id: Optional[int] = None) -> tuple[str, dict]:
-        # routing_key() tokenizes + block-hashes the prompt (CPU-bound for
-        # kv_cache_aware); run it in a thread so it doesn't block the fleet worker
-        # event loop driving the concurrent streams.
-        key = await asyncio.to_thread(self._local.routing_key, request)
+        # Offload routing_key() to a worker thread only for routers that perform
+        # CPU-bound work (such as tokenization or block hashing).
+        if self._local.routing_key_is_cpu_bound:
+            key = await asyncio.to_thread(self._local.routing_key, request)
+        else:
+            key = self._local.routing_key(request)
         prediction_inputs = self._output_length_inputs(request)
         if prediction_inputs is not None and isinstance(key, dict):
             key[OUTPUT_LENGTH_KEY] = prediction_inputs
@@ -2740,6 +2793,10 @@ class CoordinatorDelegatingRouter(Router):
         if body["server"] is None:
             raise ValueError(f"coordinator /select placed no {self._role} "
                              f"server: {info}")
+        lease_s = body.get("reservation_timeout_s")
+        if (isinstance(lease_s, (int, float)) and not isinstance(lease_s, bool)
+                and lease_s > 0):
+            self._reservation_timeout_s = float(lease_s)
         # Only ConversationRouter asks for content, and it never asks for a prediction.
         prediction = info.get(OUTPUT_LENGTH_KEY)
         if isinstance(prediction, dict):
@@ -2807,17 +2864,41 @@ class CoordinatorDelegatingRouter(Router):
                     f"coordinator expiration will release dropped requests "
                     f"(dropped={self._dropped_finishes})")
 
+    @property
+    def reservation_renewal_interval_s(self) -> Optional[float]:
+        """Renew active stream reservations well before coordinator expiry."""
+        if (self._reservation_timeout_s is None
+                or self._reservation_timeout_s <= 0):
+            return None
+        return self._reservation_timeout_s / 3.0
+
     async def renew_request(self,
                             request: OpenAIRequest,
-                            req_id: Optional[int] = None) -> None:
+                            req_id: Optional[int] = None,
+                            timeout_s: Optional[float] = None) -> None:
         req_id = self._request_id(request, req_id)
         payload = {"role": self._role, "req_id": req_id}
-        async with self.session.post(f"{self._coordinator_url}/renew",
-                                     data=msgpack.packb(payload,
-                                                        use_bin_type=True),
-                                     headers=_MSGPACK_HEADERS,
-                                     timeout=self._request_timeout_s) as resp:
+        renew_timeout = (
+            min(self._request_timeout_s, COORDINATOR_FINISH_TIMEOUT_S)
+            if self._request_timeout_s > 0 else COORDINATOR_FINISH_TIMEOUT_S)
+        if (self._reservation_timeout_s is not None
+                and self._reservation_timeout_s > 0):
+            # Cap each /renew attempt at one renewal interval (lease / 3) so a
+            # timed-out attempt still leaves room to back off and retry before expiry.
+            renew_timeout = min(renew_timeout,
+                                self._reservation_timeout_s / 3.0)
+        if timeout_s is not None and timeout_s > 0:
+            renew_timeout = min(renew_timeout, timeout_s)
+        async with self.session.post(
+                f"{self._coordinator_url}/renew",
+                data=msgpack.packb(payload, use_bin_type=True),
+                headers=_MSGPACK_HEADERS,
+                timeout=aiohttp.ClientTimeout(total=renew_timeout)) as resp:
             body = msgpack.unpackb(await resp.read(), raw=False)
+            if resp.status == 404:
+                raise ReservationNotFoundError(
+                    f"coordinator /renew returned {resp.status}: "
+                    f"{body.get('error', body)}")
             if resp.status != 200:
                 raise ValueError(f"coordinator /renew returned {resp.status}: "
                                  f"{body.get('error', body)}")
@@ -2831,11 +2912,96 @@ class CoordinatorDelegatingRouter(Router):
 
     async def _finish_worker(self) -> None:
         while True:
-            req_id, success = await self._finish_queue.get()
+            first = await self._finish_queue.get()
+            if not self.pooled and self._batch_finish_supported:
+                batch = [first]
+                while len(batch) < COORDINATOR_FINISH_BATCH_SIZE:
+                    try:
+                        batch.append(self._finish_queue.get_nowait())
+                    except asyncio.QueueEmpty:
+                        break
+                try:
+                    if len(batch) == 1:
+                        await self._finish_async(*batch[0])
+                    else:
+                        await self._finish_batch_async(batch)
+                finally:
+                    for _ in batch:
+                        self._finish_queue.task_done()
+            else:
+                req_id, success = first
+                try:
+                    await self._finish_async(req_id, success)
+                finally:
+                    self._finish_queue.task_done()
+
+    @staticmethod
+    async def _read_finish_error(resp: aiohttp.ClientResponse) -> Any:
+        raw_body = await resp.read()
+        try:
+            body = msgpack.unpackb(raw_body, raw=False)
+        except Exception:  # noqa: BLE001
+            body = raw_body.decode(errors="replace")
+        return body.get("error", body) if isinstance(body, dict) else body
+
+    async def _finish_batch_async(self, batch: list[tuple[int, bool]]) -> None:
+        """POST a batched ``/finish`` payload with retries and single-item fallback."""
+        _t0 = time.monotonic()
+        try:
+            payload = msgpack.packb(
+                {
+                    "role": self._role,
+                    "items": [[rid, ok] for rid, ok in batch],
+                },
+                use_bin_type=True,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                f"CoordinatorDelegatingRouter failed to encode finish batch "
+                f"({len(batch)} items): {e}")
+            return
+        timeout_s = min(self._request_timeout_s, COORDINATOR_FINISH_TIMEOUT_S)
+        for attempt in range(1, COORDINATOR_FINISH_MAX_ATTEMPTS + 1):
             try:
-                await self._finish_async(req_id, success)
-            finally:
-                self._finish_queue.task_done()
+                fallback_single = False
+                async with self.session.post(f"{self._coordinator_url}/finish",
+                                             data=payload,
+                                             headers=_MSGPACK_HEADERS,
+                                             timeout=timeout_s) as resp:
+                    if resp.status == 400:
+                        error = await self._read_finish_error(resp)
+                        if self._batch_finish_supported:
+                            logger.warning(
+                                f"Disabling coordinator /finish batching after "
+                                f"HTTP 400 ({error}); falling back to per-item "
+                                f"/finish")
+                        self._batch_finish_supported = False
+                        fallback_single = True
+                    elif resp.status != 200:
+                        error = await self._read_finish_error(resp)
+                        raise _CoordinatorFinishError(
+                            resp.status,
+                            f"coordinator /finish batch returned {resp.status}: {error}"
+                        )
+                if fallback_single:
+                    for rid, ok in batch:
+                        await self._finish_async(rid, ok)
+                    return
+                self._finish_batch_lat.record(time.monotonic() - _t0)
+                return
+            except Exception as e:  # noqa: BLE001
+                if attempt == COORDINATOR_FINISH_MAX_ATTEMPTS:
+                    logger.warning(
+                        f"CoordinatorDelegatingRouter finish batch "
+                        f"({len(batch)} items) failed after {attempt} "
+                        f"attempts: {e}")
+                    return
+                delay = COORDINATOR_FINISH_RETRY_DELAY_S * (2**min(
+                    attempt - 1, 16))
+                logger.warning(
+                    f"CoordinatorDelegatingRouter finish batch attempt "
+                    f"{attempt} failed: {e}; retrying")
+                await asyncio.sleep(delay)
 
     async def _finish_async(self, req_id: int, success: bool):
         """POST /finish with retries.
@@ -2865,13 +3031,7 @@ class CoordinatorDelegatingRouter(Router):
                         timeout=min(self._request_timeout_s,
                                     COORDINATOR_FINISH_TIMEOUT_S)) as resp:
                     if resp.status != 200:
-                        raw_body = await resp.read()
-                        try:
-                            body = msgpack.unpackb(raw_body, raw=False)
-                        except Exception:  # noqa: BLE001
-                            body = raw_body.decode(errors="replace")
-                        error = body.get("error", body) if isinstance(
-                            body, dict) else body
+                        error = await self._read_finish_error(resp)
                         raise _CoordinatorFinishError(
                             resp.status,
                             f"coordinator /finish returned {resp.status}: {error}"
@@ -2956,7 +3116,7 @@ def create_router(
     if router_class is None:
         raise ValueError(f"Unsupported router type: {router_type}. "
                          f"Supported types are: {list(router_map.keys())}")
-    extra_args = router_config.args if router_config else {}
+    extra_args = router_config.args.copy() if router_config else {}
     if extra_args.get("max_requests_per_server") is not None:
         if router_class is not LoadBalancingRouter:
             raise ValueError("max_requests_per_server needs the load_balancing "

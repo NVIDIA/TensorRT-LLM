@@ -40,7 +40,10 @@ from ..modules.bf16_draft_head import BF16DraftHead, build_bf16_draft_head
 from ..modules.logits_processor import LogitsProcessor
 from ..pyexecutor import device_copy, step_inputs
 from ..pyexecutor.device_copy import CopySite
-from ..pyexecutor.resource_manager import ResourceManagerType
+from ..pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
+from ..pyexecutor.resource_manager import (ResourceManagerType,
+                                           SpeculativeAcceptance,
+                                           SpeculativeAcceptancePhase)
 
 if TYPE_CHECKING:
     from ..pyexecutor.guided_decoder import CapturableGuidedDecoder
@@ -60,6 +63,7 @@ from ..pyexecutor.sampler.ops.vanilla import (GREEDY_TEMPERATURE_THRESHOLD,
                                               greedy_search_sampling_batch)
 from ..pyexecutor.sampler.sampler_common import request_random_seed
 from ..pyexecutor.sampler.watermark import WatermarkSpecState
+from . import logit_edits
 from .block_verification import block_verify, counter_uniforms
 from .fused_accept import (MAX_DRAFT_LEN, fused_strict_accept,
                            sample_and_strict_accept)
@@ -67,7 +71,8 @@ from .greedy_argmax import greedy_argmax
 from .spec_tail_kernels import strict_accept
 from .vocab_parallel import (VocabParallelHead, VocabShardedLogits,
                              is_vocab_sharded_lm_head, key_exchange_takes,
-                             sharded_greedy_argmax, tp_pair_exchange)
+                             sharded_greedy_argmax, tp_pair_exchange,
+                             vocab_parallel_temperature_enabled)
 
 
 def _watermark_active(spec_metadata) -> bool:
@@ -98,7 +103,8 @@ def supports_sharded_target_sampling(spec_config, mapping) -> bool:
 def _temperature_only(spec_metadata, temperature_capable: bool) -> bool:
     """Graph key bit of the temperature-only variant: the variant is captured,
     the batch samples, every sampled row can be drawn on the sharded logits
-    (temperature only, no seed of its own), and the batch takes neither
+    (temperature only, no seed of its own, a temperature at or above the
+    greedy threshold), and the batch takes neither
     rejection sampling nor penalties. Seeded rows keep main's per-row Philox
     streams on the stock sampler."""
     return bool(spec_metadata.temperature_only_graphs and temperature_capable
@@ -107,12 +113,11 @@ def _temperature_only(spec_metadata, temperature_capable: bool) -> bool:
                 and not spec_metadata.enable_penalty)
 
 
-def _set_temperature_only(spec_metadata, temperature_capable: bool,
-                          all_temperature_only: bool) -> None:
+def _set_temperature_only(spec_metadata, all_temperature_only: bool) -> None:
     """Set both temperature-only graph key bits from a sampling scan's values;
     ``is_all_greedy_sample`` already holds the group-synchronized value."""
     spec_metadata.temperature_only = _temperature_only(spec_metadata,
-                                                       temperature_capable)
+                                                       all_temperature_only)
     all_temperature_only = (all_temperature_only
                             and spec_metadata.shard_temperature_only_graphs)
     spec_metadata.local_all_temperature_only = all_temperature_only
@@ -213,12 +218,8 @@ def should_use_separate_draft_kv_cache(spec_config) -> bool:
     if (spec_config.spec_dec_mode.is_dflash()
             and spec_config.attention_backend in ("VANILLA", "FA4")):
         return False
-    # The embedded DSpark draft owns a dedicated rolling-window cache in
-    # DSv4DSparkWorker and never reads the paged draft KV cache that attention
-    # metadata manages. A standalone DSpark drafter runs on DSparkWorker
-    # (DFlash lineage), which does read it, so it keeps the default -- hence a
-    # form check, not a mode check
-    # (see DSparkDecodingConfig.draft_is_embedded_in_target).
+    # Embedded DSpark uses worker-owned windows on V4 and target-owned pages
+    # on V4.1. Standalone DSpark uses the DFlash-style draft cache.
     if (spec_config.spec_dec_mode.is_dspark()
             and spec_config.draft_is_embedded_in_target):
         return False
@@ -623,6 +624,9 @@ _UNSEEDED_RNG_WINDOW_KEY = "unseeded"
 # so each slot leaves them room before the next one starts.
 _RNG_SLOT_SPAN = 32
 
+# SamplingConfig and the CUDA kernels both represent temperatures in float32.
+_SHARD_TEMPERATURE_MIN = float(np.float32(GREEDY_TEMPERATURE_THRESHOLD))
+
 
 @dataclass(frozen=True, slots=True)
 class OneModelSamplingParams:
@@ -644,7 +648,8 @@ class OneModelSamplingParams:
     def is_shard_sampleable(self) -> bool:
         """Temperature-only and unseeded: a row the vocabulary-sharded samplers may draw. A seeded
         row stays on the stock sampler, so its tokens do not depend on the rest of the batch."""
-        return self.is_temperature_only and self.seed is None
+        return (self.is_temperature_only and self.seed is None
+                and self.temperature >= _SHARD_TEMPERATURE_MIN)
 
     @classmethod
     def of_request(cls, request: "LlmRequest") -> "OneModelSamplingParams":
@@ -889,6 +894,10 @@ class SpecMetadata:
     # See penalty_ops.PenaltyState for what each buffer holds and why the prompt is
     # split from generated tokens.
     penalty_state: Optional["penalty_ops.PenaltyState"] = None
+    # Per-slot embedding-bias and bad-words tables; None until prepare_logit_edit_buffers
+    # runs. Gated by enable_penalty like the occurrence penalties: both rewrite the target
+    # logits ahead of acceptance, which the deploy must opt into.
+    logit_edit_state: Optional["logit_edits.LogitEditState"] = None
     # Whether any request in the current batch has a penalty. Diagnostic only: it
     # must NOT gate the apply pass, because decode steps replay a CUDA graph
     # captured during warmup, when the flag is necessarily False. Whether a row is
@@ -1303,6 +1312,21 @@ class SpecMetadata:
                                               dtype=torch.long,
                                               device='cuda')
 
+    def prepare_logit_edit_buffers(self):
+        """Allocate the embedding-bias and bad-words tables. Idempotent; no-op when disabled.
+
+        Sized and indexed like the penalty buffers (see ``prepare_penalty_buffers``), which
+        also publishes the scratch row and the row -> slot table these tables share.
+        """
+        if (not self.enable_penalty or self.vocab_size <= 0
+                or self.logit_edit_state is not None):
+            return
+        slot_capacity = self.num_seq_slots or self.max_num_requests
+        if slot_capacity <= 0:
+            return
+        self.logit_edit_state = logit_edits.LogitEditState.create(
+            slot_capacity=slot_capacity, vocab_size=self.vocab_size)
+
     def prepare_watermark_buffers(self):
         """Allocate the watermark state. Idempotent; no-op when watermarking is off.
 
@@ -1570,6 +1594,7 @@ class SpecMetadata:
         # here before the shallow copy rather than lazily in each view.
         self.prepare_rejection_sampling_buffers()
         self.prepare_penalty_buffers()
+        self.prepare_logit_edit_buffers()
         self.prepare_watermark_buffers()
         cuda_graph_metadata = copy.copy(self)
         cuda_graph_metadata.is_cuda_graph = True
@@ -1619,19 +1644,13 @@ class SpecMetadata:
             cached = self._sampling_scan_cache
             if cached is not None and cached[0] == scan_key:
                 (_, per_request_normalized, per_request_slot_ids,
-                 self.is_all_greedy_sample, temperature_capable,
-                 all_temperature_only) = cached
-                _set_temperature_only(self, temperature_capable,
-                                      all_temperature_only)
+                 self.is_all_greedy_sample, all_temperature_only) = cached
+                _set_temperature_only(self, all_temperature_only)
                 return per_request_normalized, per_request_slot_ids
 
         per_request_normalized: list[tuple[float, int, float, float, int]] = []
         has_non_greedy_requests = False
         all_temperature_only = True
-        # Whether every sampled row can be drawn on the sharded logits (see
-        # _temperature_only).
-        temperature_capable = True
-        temperature_graphs = self.temperature_only_graphs
         per_request_slot_ids: list[int] = []
         ragged_verify = self.is_ragged_verify
         default_generation_tokens = 1 + self.runtime_draft_len
@@ -1652,9 +1671,6 @@ class SpecMetadata:
 
             has_non_greedy_requests |= not params.is_greedy
             all_temperature_only &= params.is_greedy or params.is_shard_sampleable
-            if (temperature_graphs and not params.is_greedy
-                    and not params.is_shard_sampleable):
-                temperature_capable = False
 
             per_request_normalized.append(
                 (params.temperature, params.top_k, params.top_p, params.min_p,
@@ -1681,12 +1697,11 @@ class SpecMetadata:
         # value rather than resurrect the local value.
         if self.group_all_greedy_sample is not None:
             self.is_all_greedy_sample = self.group_all_greedy_sample
-        _set_temperature_only(self, temperature_capable, all_temperature_only)
+        _set_temperature_only(self, all_temperature_only)
         if scan_key is not None:
             self._sampling_scan_cache = (scan_key, per_request_normalized,
                                          per_request_slot_ids,
                                          self.is_all_greedy_sample,
-                                         temperature_capable,
                                          all_temperature_only)
         return per_request_normalized, per_request_slot_ids
 
@@ -1752,6 +1767,8 @@ class SpecMetadata:
         self.prepare_rejection_sampling_buffers()
         # Likewise for the occurrence-penalty workspace. No-op unless enable_penalty.
         self.prepare_penalty_buffers()
+        # And the embedding-bias and bad-words tables, under the same flag.
+        self.prepare_logit_edit_buffers()
         # And the watermark's per-slot context state. No-op unless watermark_config is set.
         self.prepare_watermark_buffers()
 
@@ -1811,17 +1828,20 @@ class SpecMetadata:
         # same table to map logits rows back to their slot, so they enable it too.
         if (self.use_rejection_sampling or self.enable_penalty
                 or self.watermark_ready) and self.batch_slot_ids is not None:
-            self.batch_slot_ids[:len(per_request_slot_ids)].copy_(
+            step_inputs.copy_metadata_(
+                self.batch_slot_ids[:len(per_request_slot_ids)],
                 torch.tensor(per_request_slot_ids,
                              dtype=torch.long,
                              pin_memory=prefer_pinned()),
-                non_blocking=True,
             )
 
         # Penalties are independent of the greedy/advanced split -- they rewrite the
         # logits before sampling, so an all-greedy batch is penalized too (its argmax
         # is taken over the penalized logits). Filled before the early return below.
         self._populate_penalty_params(requests)
+        # Likewise the embedding bias and the bad words of requests new to their slot.
+        if self.logit_edit_state is not None:
+            self.logit_edit_state.observe(requests)
         # Likewise the watermark: a greedy request is simply not flagged.
         self._populate_watermark_params(requests)
 
@@ -2046,9 +2066,9 @@ class SpecWorkerBase(nn.Module, ABC):
     #: in only if its other uses of the logits are dtype-safe too.
     reads_lm_head_dtype_logits: bool = False
 
-    # Whether the worker's acceptance reads the target logits of a greedy
-    # batch only through ``_sample_tokens_for_batch``, so that
-    # ``target_logits`` may hand it this rank's vocab shard instead (see
+    # Whether the worker's acceptance reads the target logits of a greedy or
+    # temperature-only batch only through ``_sample_tokens_for_batch``, so
+    # that ``target_logits`` may hand it this rank's vocab shard instead (see
     # ``enable_vocab_parallel_argmax``). The tree workers (their verification
     # reads every tree node's logits) and DFlash / DSpark (their own
     # VocabParallelHead selection) leave it False.
@@ -2146,6 +2166,37 @@ class SpecWorkerBase(nn.Module, ABC):
         temperature-only steps are a CUDA graph variant (``SpecMetadata.is_all_temperature_only``)."""
         return False
 
+    @property
+    def samples_fused_target_temperature(self) -> bool:
+        """Whether replicated temperature-only decode steps take a fused Gumbel-Max target head
+        and should capture the ``temperature_only`` CUDA graph variant."""
+        return False
+
+    def takes_fused_target_head(self, lm_head: nn.Module, attn_metadata,
+                                spec_metadata) -> bool:
+        """Whether this replicated verify step computes target tokens inside a fused LM-head
+        epilogue without materializing full logits."""
+        return False
+
+    def fused_target_head(self, lm_head: nn.Module, spec_metadata):
+        """The callable passed to ``logits_processor.forward`` when
+        :meth:`takes_fused_target_head` holds."""
+        return lm_head
+
+    def prewarm_fused_heads(
+        self,
+        lm_head: nn.Module,
+        max_rows: int,
+        max_requests: Optional[int] = None,
+    ) -> int:
+        """JIT-compile reachable fused target/draft head kernels up to ``max_rows`` tokens
+        (and ``max_requests`` requests for per-request draft heads).
+
+        Called at startup through :meth:`SpecDecOneEngineForCausalLM.prewarm_decode_kernels`
+        so eager serving steps never compile inline while peer ranks wait in collectives.
+        """
+        return 0
+
     def register_auxiliary_state_handler(
             self, handler: AuxiliarySpeculativeStateHandler) -> None:
         """Register one model-owned state handler without re-parenting the module."""
@@ -2163,6 +2214,37 @@ class SpecWorkerBase(nn.Module, ABC):
         for handler in self._auxiliary_state_handlers:
             handler.commit_speculative_states(num_accepted_tokens,
                                               state_indices, num_contexts)
+
+    def prepare_managed_draft_cache(self, draft_model, spec_metadata,
+                                    attn_metadata, resource_manager) -> None:
+        """Runtime hook before each forward (eager, CUDA graph capture or replay) for a worker whose
+        drafter keeps its context KV in the target's KV cache manager; a no-op by default."""
+
+    def snapshot_managed_draft_history(self) -> None:
+        """Runtime hook after each non-warmup forward for such a worker; a no-op by default."""
+
+    def _commit_accepted_base_state(self,
+                                    acceptance: SpeculativeAcceptance) -> None:
+        """Have the cache keep the state written for the accepted tokens."""
+        manager = acceptance.attn_metadata.kv_cache_manager
+        if manager is not None and acceptance.num_gens > 0:
+            manager.on_speculative_acceptance(
+                acceptance, SpeculativeAcceptancePhase.BASE_STATE)
+
+    def _commit_accepted_auxiliary_state(
+            self, acceptance: SpeculativeAcceptance) -> None:
+        """Commit the state that registered handlers and the cache keep beside it."""
+        if self._auxiliary_state_handlers:
+            batch_size = acceptance.num_contexts + acceptance.num_gens
+            mamba_metadata = acceptance.attn_metadata.mamba_metadata
+            self.commit_auxiliary_speculative_states(
+                acceptance.num_accepted_tokens,
+                mamba_metadata.state_indices[:batch_size],
+                acceptance.num_contexts)
+        manager = acceptance.attn_metadata.kv_cache_manager
+        if manager is not None:
+            manager.on_speculative_acceptance(
+                acceptance, SpeculativeAcceptancePhase.AUXILIARY_STATE)
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
@@ -2254,13 +2336,19 @@ class SpecWorkerBase(nn.Module, ABC):
     def enable_vocab_parallel_argmax(self, lm_head, key_exchange) -> bool:
         """Select the greedy target tokens of this worker from the vocab
         shard of ``lm_head`` (and greedy draft tokens of a vocab-sharded draft
-        head through ``key_exchange``) instead of the gathered logits.
+        head through ``key_exchange``) instead of the gathered logits. With a
+        key exchange and ``TLLM_SPEC_VOCAB_PARALLEL_TEMPERATURE=1`` (opt-in),
+        the target tokens of temperature-only batches are drawn on the shard
+        too (Gumbel-max in the exchange, see
+        :meth:`_sample_sharded_temperature`), unless the acceptance reads more
+        than the selected target tokens.
 
         Collective over the TP group: every rank calls it at construction,
         with the same arguments. ``key_exchange`` is the TP group's
-        ``ll_exchange.TPKeyExchange`` or None; the NCCL pair exchange takes
-        the rows it cannot. Returns whether the worker takes the path; it
-        does not for a worker whose acceptance reads the logits otherwise
+        ``ll_exchange.TPKeyExchange`` or None (its setup agrees on failure
+        across the group); the NCCL pair exchange takes the greedy rows it
+        cannot. Returns whether the worker takes the path; it does not for a
+        worker whose acceptance reads the logits otherwise
         (``verifies_on_target_shard``) or a head that is not vocab-sharded.
         """
         if not (self.verifies_on_target_shard
@@ -2275,13 +2363,26 @@ class SpecWorkerBase(nn.Module, ABC):
         self._target_pair_exchange = tp_pair_exchange(lm_head.mapping,
                                                       AllReduceStrategy.NCCL)
         self._vocab_parallel_argmax = True
+        if (self.key_exchange is not None
+                and vocab_parallel_temperature_enabled()
+                and self._verifies_target_by_argmax()):
+            self._samples_sharded_temperature = True
         logger.info(
             f"{type(self).__name__}: vocab-parallel greedy argmax enabled "
             f"(tp={lm_head.mapping.tp_size}, shard={lm_head.out_features}, "
             f"key exchange="
-            f"{'none' if self.key_exchange is None else self.key_exchange.transport})"
-        )
+            f"{'none' if self.key_exchange is None else self.key_exchange.transport}, "
+            f"temperature-only sampling on the shard="
+            f"{self._samples_sharded_temperature})")
         return True
+
+    @property
+    def samples_sharded_temperature(self) -> bool:
+        """Whether temperature-only batches may draw their target tokens on
+        the vocab shard, so the engine captures the temperature-only CUDA
+        graph variant (``SpecMetadata.temperature_only_graphs``). Identical
+        on every TP rank."""
+        return self._samples_sharded_temperature
 
     def _shard_selection_allowed(self, spec_metadata) -> bool:
         """Whether this batch's sampling lets the target tokens come from the
@@ -2495,13 +2596,26 @@ class SpecWorkerBase(nn.Module, ABC):
 
         self._execute_guided_decoder_if_present(logits)
 
+        # The requests' logits edits, as _accept_draft_tokens applies them: one row per
+        # request and no drafts ahead of it. The step's ``logits`` output stays the
+        # model's own scores.
+        edits_logits = getattr(spec_metadata, "enable_penalty", False) is True
+        sampled_logits = logits
+        if edits_logits and isinstance(logits, torch.Tensor):
+            sampled_logits = self._edit_target_logits(
+                logits.unsqueeze(0) if logits.dim() == 1 else logits,
+                torch.empty((batch_size - num_contexts, 0),
+                            dtype=torch.int,
+                            device=logits.device), num_contexts, batch_size,
+                spec_metadata)
+
         if _watermark_active(spec_metadata):
             target_tokens, watermark_plans = self._sample_tokens_and_watermark_plans(
-                logits, spec_metadata, num_contexts, batch_size)
+                sampled_logits, spec_metadata, num_contexts, batch_size)
         else:
             watermark_plans = None
             target_tokens = self._sample_tokens_for_batch(
-                logits, spec_metadata, num_contexts, batch_size)
+                sampled_logits, spec_metadata, num_contexts, batch_size)
 
         accepted_tokens = torch.zeros((batch_size, 1),
                                       dtype=torch.int,
@@ -2511,6 +2625,9 @@ class SpecWorkerBase(nn.Module, ABC):
         num_accepted_tokens = torch.ones(batch_size,
                                          dtype=torch.int,
                                          device=logits.device)
+        if edits_logits:
+            self._commit_accepted_tokens((accepted_tokens, num_accepted_tokens),
+                                         batch_size, spec_metadata)
         if watermark_plans is not None:
             self._commit_watermark(spec_metadata,
                                    watermark_plans,
@@ -2519,6 +2636,18 @@ class SpecWorkerBase(nn.Module, ABC):
                                    num_contexts,
                                    batch_size,
                                    has_drafts=False)
+
+        # Replay states verify every generation step, so its token is
+        # committed after sampling even without drafts.
+        kv_cache_manager = getattr(attn_metadata, "kv_cache_manager", None)
+        if (isinstance(kv_cache_manager, MambaHybridCacheManager)
+                and kv_cache_manager.commits_every_generation_step
+                and batch_size > num_contexts):
+            kv_cache_manager.update_mamba_states(
+                attn_metadata=attn_metadata,
+                num_accepted_tokens=num_accepted_tokens,
+                state_indices=attn_metadata.mamba_metadata.state_indices,
+            )
 
         next_draft_tokens = torch.zeros((batch_size, 0),
                                         dtype=torch.int,
@@ -2897,30 +3026,33 @@ class SpecWorkerBase(nn.Module, ABC):
             spec_metadata.verify_lens.to(num_accepted_tokens.dtype))
         return accepted_tokens, num_accepted_tokens
 
-    def _apply_occurrence_penalties(
-            self, logits: torch.Tensor, draft_tokens: torch.Tensor,
-            num_contexts: int, batch_size: int,
-            spec_metadata: SpecMetadata) -> torch.Tensor:
-        """Return the target logits acceptance should read, penalized.
+    def _edit_target_logits(self, logits: torch.Tensor,
+                            draft_tokens: torch.Tensor, num_contexts: int,
+                            batch_size: int,
+                            spec_metadata: SpecMetadata) -> torch.Tensor:
+        """Return the target logits acceptance should read, with the requests' logits
+        edits applied.
 
-        No-op unless the deploy enabled the penalties and some request in the batch
-        actually uses one. ``logits`` must already be in the normalized
+        The edits are each request's embedding bias, the occurrence penalties and its
+        bad words, in the order ``TorchSampler`` applies them. No-op unless the deploy
+        enabled them (``enable_penalty``). ``logits`` must already be in the normalized
         layout after ``_reshape_logits_for_accept``: one row per context plus
         either ``draft_len + 1`` rows per generation request (uniform) or each
         request's packed ``verify_lens`` rows (ragged). This is also what makes
         PARD's wider raw layout fit the same mapping.
 
-        Returns the logits acceptance should read: a penalized copy when the
-        penalties apply, otherwise the caller's tensor unchanged.
+        Returns the logits acceptance should read: an edited copy when the
+        edits apply, otherwise the caller's tensor unchanged.
         """
         if not getattr(spec_metadata, "enable_penalty", False):
             return logits
         # NB: deliberately NOT gated on batch_uses_penalty. Decode steps replay a
         # captured CUDA graph, so a host-side skip decided at capture time would be
         # baked in permanently -- and capture happens during warmup, when no real
-        # request is resident and the flag is False. The penalty pass must always be
-        # captured; whether it changes anything is decided on device by
-        # ``penalty_active``, which the replayed kernel re-reads every step.
+        # request is resident and the flag is False. The pass must always be
+        # captured; whether it changes anything is decided on device by the per-slot
+        # state (``penalty_active``, the bias and ban tables), which the replayed
+        # kernels re-read every step.
         draft_len = draft_tokens.shape[1] if draft_tokens.dim() > 1 else 0
         mapping = penalty_ops.build_row_mapping(spec_metadata,
                                                 num_contexts,
@@ -2934,16 +3066,32 @@ class SpecWorkerBase(nn.Module, ABC):
         row_slots, intra_tokens, intra_valid = mapping
         if row_slots.numel() != logits.shape[0]:
             # The caller's row layout is not the one this mapping describes (tree
-            # modes); penalizing against it would charge the wrong request.
+            # modes); editing against it would charge the wrong request.
             return logits
-        # Copy first: apply_penalties rewrites in place, and the caller keeps this
-        # tensor as the step's reported logits. Penalizing it directly would feed
-        # the penalized scores back to logprobs and to the next step's consumers.
+        edit_state = getattr(spec_metadata, "logit_edit_state", None)
+        if edit_state is not None and logits.size(-1) != edit_state.vocab_size:
+            # The token tables are sized by the model config's vocabulary.
+            # Admission accepts embedding_bias and bad_words on this deploy, so
+            # decoding without them here would drop them silently.
+            raise ValueError(
+                f"The target logits have {logits.size(-1)} columns, but "
+                "'enable_penalty: true' sized the embedding_bias and bad_words "
+                f"tables for a vocabulary of {edit_state.vocab_size} tokens "
+                "(the model config's vocab_size). Disable enable_penalty in "
+                "the speculative decoding config for this model.")
+        # Copy first: the edits rewrite in place, and the caller keeps this
+        # tensor as the step's reported logits. Editing it directly would feed
+        # the edited scores back to logprobs and to the next step's consumers.
         # fp32 whatever the logits' dtype.
-        penalized = logits.to(torch.float32, copy=True)
-        penalty_ops.apply_penalties(penalized, spec_metadata, row_slots,
+        edited = logits.to(torch.float32, copy=True)
+        if edit_state is not None:
+            logit_edits.apply_embedding_bias(edited, edit_state, row_slots)
+        penalty_ops.apply_penalties(edited, spec_metadata, row_slots,
                                     intra_tokens, intra_valid)
-        return penalized
+        if edit_state is not None:
+            logit_edits.apply_bad_words(edited, edit_state, row_slots,
+                                        intra_tokens, intra_valid)
+        return edited
 
     def _accept_draft_tokens(self, logits, draft_tokens, num_contexts,
                              batch_size, spec_metadata):
@@ -2955,19 +3103,20 @@ class SpecWorkerBase(nn.Module, ABC):
         runs on the gen subset. Draft probs for the gen subset are gathered
         from the slot-indexed buffer by `py_seq_slot`.
 
-        Occurrence penalties are applied to the target logits first, so both the
-        strict and the rejection branch verify against the penalized distribution.
+        The requests' logits edits (embedding bias, occurrence penalties, bad words)
+        are applied to the target logits first, so both the strict and the rejection
+        branch verify against the edited distribution.
         They are applied to a copy: the caller keeps a reference to this tensor and
         returns it as the step's ``logits`` output (Eagle3's ``raw_logits``), which
         feeds logprobs and other consumers that must see the model's own scores.
-        The draft distribution is deliberately left unpenalized: rejection sampling
+        The draft distribution is deliberately left unedited: rejection sampling
         stays unbiased either way (it only requires draft_probs to match how the
         draft tokens were actually drawn), so this costs acceptance rate rather
-        than correctness.
+        than correctness. A draft token the edits ban has target probability zero
+        and is never accepted.
         """
-        logits = self._apply_occurrence_penalties(logits, draft_tokens,
-                                                  num_contexts, batch_size,
-                                                  spec_metadata)
+        logits = self._edit_target_logits(logits, draft_tokens, num_contexts,
+                                          batch_size, spec_metadata)
         num_gens = batch_size - num_contexts
         if num_gens > 0 and self._can_use_rejection_sampling(spec_metadata):
             draft_len = draft_tokens.shape[1]
@@ -2989,17 +3138,17 @@ class SpecWorkerBase(nn.Module, ABC):
                 accepted = self._sample_and_accept_draft_tokens_rejection(
                     logits, draft_tokens, draft_probs, num_contexts, batch_size,
                     spec_metadata)
-                return self._commit_occurrence_counts(accepted, batch_size,
-                                                      spec_metadata)
+                return self._commit_accepted_tokens(accepted, batch_size,
+                                                    spec_metadata)
         accepted = self._sample_and_accept_draft_tokens_base(
             logits, draft_tokens, num_contexts, batch_size, spec_metadata)
-        return self._commit_occurrence_counts(accepted, batch_size,
-                                              spec_metadata)
+        return self._commit_accepted_tokens(accepted, batch_size, spec_metadata)
 
-    def _commit_occurrence_counts(
+    def _commit_accepted_tokens(
             self, accepted: tuple[torch.Tensor, torch.Tensor], batch_size: int,
             spec_metadata: SpecMetadata) -> tuple[torch.Tensor, torch.Tensor]:
-        """Record the tokens this step accepted, so later steps penalize them.
+        """Record the tokens this step accepted, so later steps penalize them and match
+        bad words against them.
 
         Rejected speculative tokens never entered the sequence and are excluded by
         ``num_accepted_tokens``. Passes ``accepted`` straight through so callers can
@@ -3011,9 +3160,13 @@ class SpecWorkerBase(nn.Module, ABC):
         slot_ids = spec_metadata.batch_slot_ids
         if slot_ids is None:
             return accepted
-        penalty_ops.update_penalty_counts(spec_metadata,
-                                          slot_ids[:batch_size].to(torch.int64),
+        slot_rows = slot_ids[:batch_size].to(torch.int64)
+        penalty_ops.update_penalty_counts(spec_metadata, slot_rows,
                                           accepted_tokens, num_accepted_tokens)
+        edit_state = getattr(spec_metadata, "logit_edit_state", None)
+        if edit_state is not None:
+            logit_edits.advance_tails(edit_state, slot_rows, accepted_tokens,
+                                      num_accepted_tokens)
         return accepted
 
     def _draft_logits_are_sharded(self, logits, spec_metadata):
@@ -4471,7 +4624,9 @@ class SpecWorkerBase(nn.Module, ABC):
             watermark_plans = self._plan_watermark(spec_metadata, num_contexts,
                                                    batch_size, draft_tokens)
             planned = [plan for plan in watermark_plans if plan is not None]
-            seeds = torch.cat([plan.seeds.reshape(-1) for plan in planned])
+            seeds = torch.cat([(plan.seeds if plan.draw_seeds is None else
+                                plan.draw_seeds).reshape(-1)
+                               for plan in planned])
             active = torch.cat([plan.active.reshape(-1) for plan in planned])
             assert seeds.shape[0] == num_tokens, (
                 "watermark windows do not match the sampled rows")
