@@ -24,11 +24,13 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from functools import cached_property
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional
 
 from cbts.blocks import normalize_test_id
 from cbts.coverage.collection.compact_db import canonicalize_path
+from cbts.coverage.collection.compiled_ops import COMPILED_OPS_FILE, compiled_ops_test
 
 # A DB test value is `<stage>/<nodeid>`; unit tests wrap the inner entry.
 _UNITTEST_WRAP_RE = re.compile(r"::test_unittests_v2\[(?P<inner>.+)\]$")
@@ -219,6 +221,83 @@ class TouchDB:
             (file,),
         ).fetchone()
         return row is not None
+
+    def tests_touching_functions(self, file: str, exclude: Iterable[str] = ()) -> set[str]:
+        """Stage-prefixed tests that entered any qualname in `file` outside `exclude`."""
+        excluded = tuple(sorted(set(exclude)))
+        placeholders = ",".join("?" for _ in excluded)
+        clause = f" AND symbol.qualname NOT IN ({placeholders})" if excluded else ""
+        return {
+            row[0]
+            for row in self._conn.execute(
+                f"SELECT DISTINCT {_QUALIFIED_TEST_SQL} "
+                "FROM file "
+                "JOIN symbol ON symbol.file_id=file.id "
+                "JOIN touch ON touch.symbol_id=symbol.id "
+                "JOIN case_stage ON case_stage.id=touch.case_stage_id "
+                "JOIN stage ON stage.id=case_stage.stage_id "
+                f"WHERE file.path=?{clause} AND case_stage.test!=''",
+                (file, *excluded),
+            )
+        }
+
+    def tests_touching_compiled_ops(self, qualnames: Iterable[str]) -> set[str]:
+        """Stage-prefixed tests whose companion case recorded any of `qualnames`."""
+        out: set[str] = set()
+        for qual in sorted(set(qualnames)):
+            if qual.endswith("::"):
+                rows = self._conn.execute(
+                    f"SELECT DISTINCT {_QUALIFIED_TEST_SQL} "
+                    "FROM file "
+                    "JOIN symbol ON symbol.file_id=file.id "
+                    "JOIN touch ON touch.symbol_id=symbol.id "
+                    "JOIN case_stage ON case_stage.id=touch.case_stage_id "
+                    "JOIN stage ON stage.id=case_stage.stage_id "
+                    "WHERE file.path=? AND substr(symbol.qualname, 1, ?)=? AND case_stage.test!=''",
+                    (COMPILED_OPS_FILE, len(qual), qual),
+                )
+            else:
+                rows = self._conn.execute(
+                    f"SELECT DISTINCT {_QUALIFIED_TEST_SQL} "
+                    "FROM file "
+                    "JOIN symbol ON symbol.file_id=file.id "
+                    "JOIN touch ON touch.symbol_id=symbol.id "
+                    "JOIN case_stage ON case_stage.id=touch.case_stage_id "
+                    "JOIN stage ON stage.id=case_stage.stage_id "
+                    "WHERE file.path=? AND symbol.qualname=? AND case_stage.test!=''",
+                    (COMPILED_OPS_FILE, qual),
+                )
+            for (case,) in rows:
+                out.add(compiled_ops_test(case))
+        return out
+
+    @cached_property
+    def records_closures(self) -> bool:
+        """True iff the DB contains any `<locals>` closure qualname."""
+        row = self._conn.execute(
+            "SELECT 1 FROM symbol WHERE qualname LIKE '%<locals>%' LIMIT 1"
+        ).fetchone()
+        return row is not None
+
+    @cached_property
+    def records_compiled_ops(self) -> bool:
+        """True iff the DB contains any row under `<compiled graph ops>`."""
+        return self.file_has_touch_rows(COMPILED_OPS_FILE)
+
+    def unpassed_tests(self) -> set[str]:
+        """Known tests that have no passed attempt or have a failed attempt on their stage."""
+        rows = self._conn.execute(
+            "SELECT test FROM test_case_meta WHERE test != '' AND test NOT IN ("
+            f"SELECT {_QUALIFIED_TEST_SQL} "
+            "FROM test_result "
+            "JOIN case_stage ON case_stage.id=test_result.case_stage_id "
+            "JOIN stage ON stage.id=case_stage.stage_id "
+            "GROUP BY case_stage.id "
+            "HAVING MAX(CASE WHEN outcome='passed' THEN 1 ELSE 0 END)=1 "
+            "AND MAX(CASE WHEN outcome NOT IN ('', 'passed', 'skipped') "
+            "THEN 1 ELSE 0 END)=0)"
+        )
+        return {row[0] for row in rows} & self.known_tests()
 
     # -- universe / per-stage --
 

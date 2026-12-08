@@ -13,7 +13,7 @@ run, based on what the PR changed. New rules are added in Python only.
 | Tier | Where | Basis |
 |---|---|---|
 | **1. Rules** | `cbts/rules/` | Path patterns and diffs. Each rule claims the files it understands and narrows to the blocks they affect. |
-| **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Runs only on what Tier 1 left unclaimed (the *residual*), and only when every residual file is Python with test-attributed records in the touch DB, subject to AST checks for shared pytest state. Maps changed lines to qualnames and removes entries no changed function reaches. Declines to the full run otherwise. See `cbts/coverage/selection/SELECTION.md`. |
+| **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Runs only on what Tier 1 left unclaimed (the *residual*), and only when every residual file is Python with test-attributed records in the touch DB, subject to AST checks for shared pytest state, or, with `--native-mode enabled` or `--native-mode enhanced`, a `cpp/` file whose changes map to Python-visible bindings. Maps changed lines to qualnames (C++: to torch ops / torch classes / nanobind names and their Python call sites) and removes entries no changed code reaches. Declines to the full run otherwise. See `cbts/coverage/selection/SELECTION.md` (§10 for C++). |
 
 The touch DB is produced by the post-merge collection under
 `cbts/coverage/collection/`; see `cbts/coverage/collection/COLLECTION.md`
@@ -125,19 +125,45 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 │   │   ├── selection/
 │   │   │   ├── SELECTION.md  how a decision is made: qualname concepts, decline gates, narrowing
 │   │   │   ├── selector.py   CoverageSelector.decide(): changed lines → qualnames → impacted / skippable per stage family
+│   │   │   ├── native_selection.py  native modes, BorrowedCaptureDB, and NativeSelectionMixin: changed cpp/ files → bindings → call sites → cases
 │   │   │   ├── python_change_analysis.py  shared AST scopes, bindings, and local dependencies
+│   │   │   ├── python_receivers.py  Python AST reader (modules, calls, bindings, strings) and receiver types of `x.member` sites
+│   │   │   ├── native_change_analysis.py  C++ path classes, structure parser, and diff decomposition
+│   │   │   ├── native_scopes.py  C++ bracket matching and local declaration type index
+│   │   │   ├── native_macros.py  #define / #include directives and macro call expansion
+│   │   │   ├── native_paste.py  names a macro builds with `##`, and the macros that can produce a given name
+│   │   │   ├── native_reference_index.py  reverse walk from changed C++ seeds to binding entries
+│   │   │   ├── native_dead_code.py  whether an unreferenced C++ seed has any hidden external use
+│   │   │   ├── native_boxes.py  1+N fallback boxes (entry fallbacks and test fallbacks)
+│   │   │   ├── native_modeling_v2.py  the modeling V2 subtree: its owners and their scopes
+│   │   │   ├── native_checkout.py  repository facade: tracked files, include graph, generators, JIT systems, and prebuilt artifacts
+│   │   │   ├── native_build.py  post-merge build records reader
+│   │   │   ├── native_build_writer.py  post-merge build record writer
+│   │   │   ├── native_cmake.py  static CMake evaluator
+│   │   │   ├── native_cmake_change.py  CMake diff no-op and directory box analysis
+│   │   │   ├── native_generators.py  Python code-generator string words and written includes
+│   │   │   ├── native_jit.py  C++ runtime-compiled kernel systems (XQA, trtllm-gen FMHA, DeepGEMM, fmha_v2)
+│   │   │   ├── native_python_jit.py  Python runtime C++/CUDA compilation sites
+│   │   │   ├── native_prebuilt.py  git runner with deadlines and Git LFS prebuilt imports manifest loader
+│   │   │   ├── native_prebuilt_writer.py  prebuilt imports manifest and third-party root namespace writer
+│   │   │   ├── native_bridge.py  Python call sites and test references of C++ binding entries
+│   │   │   ├── native_listing.py  whether an op-listing call only reads registrations or executes ops
 │   │   │   └── touch_db.py   read-only accessor over cbts_touchmap.sqlite + the untrusted-capture signals
 │   │   └── collection/    post-merge collection that produces the touch DB (see its README / COLLECTION.md)
 │   └── command/           unified CLI, `python -m cbts.command ...`
 │       ├── main.py        `main` — CLI entry + Selector + SelectionResult + scope combine
 │       ├── dryrun.py       `dryrun` — replay CBTS over historical commits → per-PR summary.txt + filtered YAMLs + INDEX.md (debug only)
 │       ├── report_decision.py  `report-decision` — post the decision (hit-stage count, case-level skip rate, fallback) to OpenSearch for CI-health monitoring
+│       ├── native_common.py  shared helpers for native CLI commands, inputs beside the DB, and per-file report formatting
 │       └── coverage/
 │           ├── pilot.py        `coverage pilot` — resolve the PR author for the coverage pilot policy
 │           ├── selection/
-│           │   ├── artifact.py `coverage selection artifact` — resolve and merge the x86/SBSA post-merge touch DBs
+│           │   ├── artifact.py `coverage selection artifact` — resolve and validate the post-merge touch DB and native inputs
 │           │   ├── audit.py    `coverage selection audit` — report a touch DB's format, scale, untrusted rate and HEAD coverage gap
-│           │   └── explain.py  `coverage selection explain` — explain one commit's decision case by case (delegates to CoverageSelector)
+│           │   ├── explain.py  `coverage selection explain` — explain one commit's decision case by case (delegates to CoverageSelector)
+│           │   ├── native_prebuilt_imports.py  `coverage selection native-prebuilt-imports` — write the prebuilt imports manifest
+│           │   ├── native_build_record.py  `coverage selection native-build-record` — write a post-merge build record
+│           │   └── native_explain.py  `coverage selection native-explain` — explain one commit's C++ changes; --audit
 │           └── collection/
 │               ├── pystart_report.py    `coverage collection pystart-report` — union leaf coverage DBs into the touch DB / report
 │               └── compact_touch_db.py  `coverage collection compact-touch-db` — one-shot compact-schema sizing spike (dev only)
@@ -265,6 +291,14 @@ scope. Null decisions use the full command-selected baseline.
    narrowed, writes `${LLM_ROOT}/cbts_test_db/` with the affected YAMLs and
    only their affected blocks (kept entries preserve `TIMEOUT (n)`,
    `ISOLATION`, `-k`, `-m` verbatim).
+
+`CBTS_NATIVE_MODE` in `L0_MergeRequest.groovy` is passed to every `cbts.command main` call as
+`--native-mode`: `"off"` (the default) lets a `cpp/` residual file decline Tier 2, and the
+post-merge pipeline then makes neither the build records nor the prebuilt imports manifest;
+`"enabled"` lets Tier 2 bound changed `cpp/` files soundly; `"enhanced"` adds unsound extensions
+(`cbts/coverage/selection/SELECTION.md` §10.1). `main` rejects any other value, and CBTS falls
+back to the command-selected stages. With either `"enabled"` or `"enhanced"`, each
+`main cbts_input.json` run is bounded by `timeout 600`.
 
 INPUT_JSON:
 
@@ -413,6 +447,10 @@ CBTS defers to the existing filter chain when:
   but cannot decide; e.g. testdef blast-radius cap, testlist structural
   YAML edit)
 - Combined scope is `None` (incompatible mix)
+- Tier 2 declines on a `cpp/` residual file with `--native-mode off` (the default)
+- Tier 2 declines on a `cpp/` residual file the native analysis cannot bound
+  (unsupported path, unattributable change, unreachable or too-broad reverse walk,
+  unbounded Python call site; see `cbts/coverage/selection/SELECTION.md` §10)
 - Tier 2 declines: a residual edit reaches shared pytest state, a file is not Python, lacks test-attributed records in the
   touch DB, has an unbounded import-executed change (class body, signature,
   decorator, or unsupported module statement), has no usable patch, has

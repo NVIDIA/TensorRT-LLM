@@ -36,11 +36,15 @@ from cbts.blocks import (
     find_context_files,
     write_context_file,
 )
-from cbts.coverage.selection.selector import (  # noqa: F401
-    DEFAULT_NO_DATA_POLICY,
-    NO_DATA_POLICIES,
-    CoverageSelector,
+from cbts.coverage.selection.native_change_analysis import classify_native_path, is_native_path
+from cbts.coverage.selection.native_reference_index import declines_unread
+from cbts.coverage.selection.native_selection import (
+    DEFAULT_NATIVE_MODE,
+    NATIVE_OFF,
+    NativeFileImpact,
+    default_no_data_policy,
 )
+from cbts.coverage.selection.selector import CoverageSelector
 from cbts.coverage.selection.touch_db import TouchDB, db_key, stage_family
 from cbts.rules.base import PRInputs, RuleResult
 
@@ -172,14 +176,27 @@ def coverage_preflight(
     pr: PRInputs,
     pairs: list[tuple[object, RuleResult]],
     handled: set[str],
+    *,
+    native_mode: str = DEFAULT_NATIVE_MODE,
 ) -> tuple[list[str], str]:
     """Return the Tier-2 residual and any reason it cannot be audited."""
     residual = sorted(set(pr.changed_files) - handled)
     if any(result.scope is None for _, result in pairs):
         return residual, "coverage tier skipped: a rule forced fallback (scope=null)"
     if not residual:
-        return residual, "coverage tier skipped: no residual (all files handled by rules)"
+        return (
+            residual,
+            "coverage tier skipped: no residual (all files handled by rules)",
+        )
     for path in residual:
+        if native_mode != NATIVE_OFF and is_native_path(path):
+            pclass = classify_native_path(path)
+            if declines_unread(pclass.kind, path):
+                return (
+                    residual,
+                    f"coverage tier declined: native_unsupported_file: {path} ({pclass.reason})",
+                )
+            continue
         if not path.endswith(".py"):
             return residual, f"coverage tier declined: non-Python residual file: {path}"
     return residual, ""
@@ -193,15 +210,37 @@ def apply_coverage_tier(
     yaml_index: YAMLIndex,
     repo_root: Path,
     db: TouchDB,
-    no_data_policy: str = DEFAULT_NO_DATA_POLICY,
+    no_data_policy: str | None = None,
+    *,
+    native_mode: str = DEFAULT_NATIVE_MODE,
+    collection_commit: str | None = None,
+    native_index=None,
+    python_bridge=None,
+    native_out: dict[str, NativeFileImpact] | None = None,
 ) -> tuple[CoverageTierResult | None, str]:
     """Return (narrowing, note); narrowing is None when the tier keeps the Tier-1 result."""
-    residual, note = coverage_preflight(pr, pairs, handled)
+    residual, note = coverage_preflight(pr, pairs, handled, native_mode=native_mode)
     if note:
         return None, note
 
-    selector = CoverageSelector(db, repo_root, no_data_policy=no_data_policy)
-    cov = selector.decide(residual, pr.raw_diffs or pr.diffs, selection_diffs=pr.diffs)
+    effective_policy = no_data_policy or default_no_data_policy(native_mode)
+    selector = CoverageSelector(
+        db,
+        repo_root,
+        no_data_policy=effective_policy,
+        native_mode=native_mode,
+        collection_commit=collection_commit,
+        native_index=native_index,
+        python_bridge=python_bridge,
+    )
+    cov = selector.decide(
+        residual,
+        pr.raw_diffs or pr.diffs,
+        selection_diffs=pr.diffs,
+        changed_files=set(pr.changed_files) - pr.docstring_only_files - pr.formatting_only_files,
+    )
+    if native_out is not None:
+        native_out.update(cov.native_files)
     if not cov.ok:
         return None, f"coverage tier declined: {cov.reason}"
 
@@ -217,12 +256,18 @@ def apply_coverage_tier(
         shown = ", ".join(cov.no_data_funcs[:3])
         more = f" (+{len(cov.no_data_funcs) - 3})" if len(cov.no_data_funcs) > 3 else ""
         caller_bounded = set(cov.caller_bounded_funcs)
-        fallback_count = len(set(cov.no_data_funcs) - caller_bounded)
+        skipped_no_row = {
+            f
+            for f in cov.no_data_funcs
+            if f.endswith((" (unchanged since the DB commit)", "instrumented test)"))
+        }
+        fallback_count = len(set(cov.no_data_funcs) - caller_bounded - skipped_no_row)
         bound = {
             "file": "bounded to each file's whole test set",
+            "functions": "bounded to each file's non-import functions",
             "importers": "bounded via importers",
             "ignore": "NOT bounded",
-        }[no_data_policy]
+        }[effective_policy]
         bounds: list[str] = []
         if caller_bounded:
             bounds.append(f"{len(caller_bounded)} bounded via local callers")
@@ -230,7 +275,7 @@ def apply_coverage_tier(
             bounds.append(f"{fallback_count} {bound}")
         nd = f"; new/uncovered function(s), {', '.join(bounds)}: {shown}{more}"
 
-    known = db.known_by_family()
+    known = selector._known_by_family() if native_mode != NATIVE_OFF else db.known_by_family()
     untrusted = selector.untrusted_families()
     removed, dropped, must_run_reasons = _build_narrowing(
         cov, stages, yaml_index, rule_block_filters, known, untrusted
@@ -238,15 +283,22 @@ def apply_coverage_tier(
     n_impacted = sum(len(v) for v in cov.impacted.values())
     n_removed = sum(len(v) for v in removed.values())
     narrowed = bool(removed or dropped)
+    n_native = len(cov.native_files)
+    n_py = len(residual) - n_native
+    file_desc = (
+        f"{n_py} core file(s) + {n_native} native"
+        if (native_mode != NATIVE_OFF and n_native)
+        else f"{len(residual)} core file(s)"
+    )
     if narrowed:
         reason = (
-            f"coverage: {len(residual)} core file(s), {n_impacted} impacted test(s), "
+            f"coverage: {file_desc}, {n_impacted} impacted test(s), "
             f"{cov.n_untrusted} untrusted forced-run; "
             f"removed {n_removed} case(s), dropped {len(dropped)} single-node stage(s){nd}"
         )
     else:
         reason = (
-            f"coverage: {len(residual)} core file(s), {n_impacted} impacted test(s), "
+            f"coverage: {file_desc}, {n_impacted} impacted test(s), "
             f"{cov.n_untrusted} untrusted; nothing removable (all impacted / untrusted / not-in-DB){nd}"
         )
     result = CoverageTierResult(
@@ -264,8 +316,13 @@ def apply_coverage_tier(
             "removed_cases": n_removed,
             "dropped_stages": len(dropped),
             "outcome": "narrowed" if narrowed else "nothing_removable",
-            "no_data_policy": no_data_policy,
+            "no_data_policy": effective_policy,
             "no_diff_files": len(cov.no_diff_files),
+            **(
+                {"native_mode": native_mode, "native_files": n_native}
+                if native_mode != NATIVE_OFF
+                else {}
+            ),
             **({"no_data_funcs": list(cov.no_data_funcs)} if cov.no_data_funcs else {}),
             **(
                 {"caller_bounded_funcs": list(cov.caller_bounded_funcs)}

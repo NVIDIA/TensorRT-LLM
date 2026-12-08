@@ -39,6 +39,7 @@ from typing import Optional
 import click
 
 from cbts.blocks import (
+    ALWAYS_RUN_STAGE_PREFIX,
     Stage,
     YAMLIndex,
     compute_stage_split_counts,
@@ -47,9 +48,16 @@ from cbts.blocks import (
     parse_stages_from_groovy,
     write_filtered_test_db,
 )
+from cbts.command.native_common import use_native_inputs
+from cbts.coverage.selection.native_selection import (
+    DEFAULT_NATIVE_MODE,
+    NATIVE_MODES,
+    NATIVE_OFF,
+    NativeFileImpact,
+)
+from cbts.coverage.selection.selector import DEFAULT_NO_DATA_POLICY, NO_DATA_POLICIES
+from cbts.coverage.selection.touch_db import split_stage, stage_family
 from cbts.coverage.tier import (
-    DEFAULT_NO_DATA_POLICY,
-    NO_DATA_POLICIES,
     apply_coverage_tier,
     compute_coverage_stage_counts,
     coverage_preflight,
@@ -73,6 +81,7 @@ from cbts.rules.waives import WaivesRule
 
 # Files the coverage tier maps to qualnames; without their diffs it stays file-level.
 COVERAGE_NEEDS_DIFF_FOR: tuple[str, ...] = ("**/*.py",)
+NATIVE_NEEDS_DIFF_FOR: tuple[str, ...] = ("cpp/**/*",)
 
 # --- Rule registry -----------------------------------------------------------
 
@@ -159,6 +168,9 @@ class SelectionResult:
     coverage_decline_category: str = ""
     # Residual files the forge API returned no patch for; they fall back to file level.
     coverage_no_diff_files: int = 0
+    native_mode: str = DEFAULT_NATIVE_MODE
+    native_impact: list[dict] = field(default_factory=list)
+    native_impacted_cases: int = 0
 
     def to_json(self) -> str:
         data = {
@@ -186,6 +198,10 @@ class SelectionResult:
             "coverage_decline_category": self.coverage_decline_category,
             "coverage_no_diff_files": self.coverage_no_diff_files,
         }
+        if self.native_mode != NATIVE_OFF:
+            data["native_mode"] = self.native_mode
+            data["native_impact"] = list(self.native_impact)
+            data["native_impacted_cases"] = self.native_impacted_cases
         return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
 
@@ -203,6 +219,12 @@ def _load_coverage_db_meta(path: Optional[str]) -> dict:
 
 def _coverage_decline_category(reason: str) -> str:
     """Map a human-readable Tier-2 decline reason to a stable telemetry category."""
+    if not reason:
+        return ""
+    body = reason.removeprefix("coverage tier declined:").strip()
+    head = body.partition(":")[0].strip()
+    if head.startswith("native_"):
+        return head
     categories = (
         ("a rule forced fallback", "rule_forced_fallback"),
         ("no residual", "no_residual"),
@@ -216,11 +238,7 @@ def _coverage_decline_category(reason: str) -> str:
         ("closure change", "closure_change"),
         ("coverage tier errored", "tier_error"),
     )
-    return (
-        next((category for text, category in categories if text in reason), "other")
-        if reason
-        else ""
-    )
+    return next((category for text, category in categories if text in reason), "other")
 
 
 def _rule_reason(rule, r) -> dict:
@@ -303,7 +321,13 @@ class Selector:
             return SelectionResult(
                 scope=None,
                 reasons=rule_reasons
-                + [{"source": "fallback", "reason": "unhandled_files", "files": unhandled}],
+                + [
+                    {
+                        "source": "fallback",
+                        "reason": "unhandled_files",
+                        "files": unhandled,
+                    }
+                ],
             )
 
         if not pairs:
@@ -317,10 +341,18 @@ class Selector:
             # scope=None is a rule's force-fallback signal; attribute it, not a scope conflict.
             forced = sorted({rule.name for rule, r in pairs if r.scope is None})
             if forced:
-                fb = {"source": "fallback", "reason": "forced_by_rules", "rules": forced}
+                fb = {
+                    "source": "fallback",
+                    "reason": "forced_by_rules",
+                    "rules": forced,
+                }
             else:
                 actionable = sorted({r.scope for _, r in pairs if r.scope and r.scope != "noop"})
-                fb = {"source": "fallback", "reason": "scopes_uncombinable", "scopes": actionable}
+                fb = {
+                    "source": "fallback",
+                    "reason": "scopes_uncombinable",
+                    "scopes": actionable,
+                }
             return SelectionResult(scope=None, reasons=rule_reasons + [fb])
 
         affected_stages: set[str] = set()
@@ -448,11 +480,27 @@ def _load_pr_inputs(input_json_path: Path, repo_root: Path) -> PRInputs:
 @click.option(
     "--no-data-policy",
     type=click.Choice(NO_DATA_POLICIES),
-    default=DEFAULT_NO_DATA_POLICY,
+    default=None,
     help="How to treat a changed function with no rows in the coverage DB: "
-    "'file' force-runs every test entering that file, 'importers' only the "
-    "file's <module> touch set, 'ignore' treats it as impacting nothing "
-    f"(default: {DEFAULT_NO_DATA_POLICY}).",
+    "'file' force-runs every test entering that file, 'functions' only non-import "
+    "functions, 'importers' only the file's <module> touch set, 'ignore' treats it "
+    f"as impacting nothing (default: {DEFAULT_NO_DATA_POLICY} when off, 'functions' otherwise).",
+)
+@click.option(
+    "--native-mode",
+    type=click.Choice(NATIVE_MODES),
+    default=DEFAULT_NATIVE_MODE,
+    help="C/C++ native change selection mode ('off', 'enabled', 'enhanced').",
+)
+@click.option(
+    "--native-build-records",
+    multiple=True,
+    help="Path(s) to post-merge native_build_record_<arch>.json files.",
+)
+@click.option(
+    "--native-prebuilt-imports",
+    default=None,
+    help="Path to post-merge native_prebuilt_imports.json manifest.",
 )
 def main(
     input_json,
@@ -463,6 +511,9 @@ def main(
     coverage_db,
     coverage_db_meta,
     no_data_policy,
+    native_mode,
+    native_build_records,
+    native_prebuilt_imports,
 ):
     """CBTS — Change-Based Testing Selection for TRT-LLM CI."""
     args = _Args(
@@ -474,6 +525,9 @@ def main(
         coverage_db=coverage_db,
         coverage_db_meta=coverage_db_meta,
         no_data_policy=no_data_policy,
+        native_mode=native_mode,
+        native_build_records=tuple(native_build_records),
+        native_prebuilt_imports=native_prebuilt_imports,
     )
     sys.exit(_run(args))
 
@@ -487,12 +541,17 @@ class _Args:
     groovy_file: Optional[str]
     coverage_db: Optional[str]
     coverage_db_meta: Optional[str]
-    no_data_policy: str
+    no_data_policy: Optional[str] = None
+    native_mode: str = DEFAULT_NATIVE_MODE
+    native_build_records: tuple[str, ...] = ()
+    native_prebuilt_imports: Optional[str] = None
 
 
 def _run(args: _Args) -> int:
     if args.list_needed_diffs:
         patterns: set[str] = set(COVERAGE_NEEDS_DIFF_FOR)
+        if args.native_mode != NATIVE_OFF:
+            patterns.update(NATIVE_NEEDS_DIFF_FOR)
         for cls in RULE_CLASSES:
             patterns.update(cls.needs_diff_for)
         for p in sorted(patterns):
@@ -533,9 +592,10 @@ def _run(args: _Args) -> int:
     rules = build_rules(yaml_index, stages, repo_root)
     selector = Selector(stages)
     result = selector.run(pr, rules)
+    result.native_mode = args.native_mode
     if result.scope is None:
         result.coverage_residual_files, result.coverage_decline_reason = coverage_preflight(
-            pr, selector.pairs, selector.handled
+            pr, selector.pairs, selector.handled, native_mode=args.native_mode
         )
         result.coverage_decline_category = _coverage_decline_category(
             result.coverage_decline_reason
@@ -559,21 +619,42 @@ def _run(args: _Args) -> int:
     if args.coverage_db and result.scope is None:
         tier = None
         result.coverage_freshness = "ok" if result.coverage_db_drift is not None else "unknown"
+        native_out: dict[str, NativeFileImpact] = {}
         try:
-            db = open_db(args.coverage_db)
-            tier, note = apply_coverage_tier(
-                pr,
-                selector.pairs,
-                selector.handled,
-                stages,
-                yaml_index,
-                repo_root,
-                db,
-                no_data_policy=args.no_data_policy,
-            )
+            with use_native_inputs(
+                args.coverage_db,
+                args.native_build_records,
+                args.native_prebuilt_imports,
+            ):
+                db = open_db(args.coverage_db)
+                tier, note = apply_coverage_tier(
+                    pr,
+                    selector.pairs,
+                    selector.handled,
+                    stages,
+                    yaml_index,
+                    repo_root,
+                    db,
+                    no_data_policy=args.no_data_policy,
+                    native_mode=args.native_mode,
+                    collection_commit=result.coverage_db_commit,
+                    native_out=native_out,
+                )
         except Exception as e:  # noqa: BLE001 — CBTS must never break CI
             note = f"coverage tier errored: {e}"
             tier = None
+        if args.native_mode != NATIVE_OFF and native_out:
+            result.native_impact = [native_out[p].to_json() for p in sorted(native_out)]
+            result.native_impacted_cases = len(
+                {
+                    (stage_family(st), nid)
+                    for imp in native_out.values()
+                    if imp.status in ("mapped", "no_op", "test_only")
+                    for t in imp.tests
+                    for st, nid in (split_stage(t),)
+                    if st and not stage_family(st).startswith(ALWAYS_RUN_STAGE_PREFIX)
+                }
+            )
         if tier is not None:
             result.scope = "coverage"
             result.scopes = sorted(

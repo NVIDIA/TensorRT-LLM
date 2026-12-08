@@ -446,3 +446,63 @@ so the decline rate is queryable per verdict rather than only readable in `s_rea
 Groovy filters stages by `affected_stages` and renders each stage's test list from
 `test_db_dir_override`; when that YAML is absent the stage falls back to the source test-db, i.e.
 runs in full.
+
+## 10. C++ changes (`--native-mode`)
+
+When `--native-mode` is `enabled` or `enhanced` (default: `off`), Tier 2 also accepts residual
+`cpp/` files and modeling-V2 native sources (`is_native_path`) instead of declining them in
+`coverage_preflight` as non-Python residual files (full design and empirical reference:
+`./SELECTION_NATIVE.md`).
+
+Each changed native file is mapped to impacted TouchDB test cases in five steps:
+
+1. **Change decomposition (`native_change_analysis.py`, `native_scopes.py`, `native_macros.py`, `native_paste.py`)**:
+   - Classifies the path (`analysed`, `modeling_v2`, `test_only`, `cubin_archive`, `prebuilt_archive`, `jit_source`, `unsupported`).
+   - Masks comments and literals, checks bracket balance, and parses C/C++/CUDA regions (`CppRegion`) and Torch / nanobind binding statements (`BindingStatement`).
+   - Compares pre- and post-image tokens per hunk: comment-only or whitespace-only edits produce `no_op`; effective edits produce declaration seeds (`Seed`), direct binding entries (`BindingEntry`), `#include` changes (`IncludeChange`), or namespace-scope macro calls (`MacroCall`).
+   - Maps implicitly invoked declarations (free operators, exception translators, external template specializations, constructors/destructors) to proxy type seeds (`Seed.proxy_for`).
+
+2. **Checkout and build facts (`native_checkout.py`, `native_cmake.py`, `native_cmake_change.py`, `native_generators.py`, `native_jit.py`, `native_python_jit.py`, `native_prebuilt.py`, `native_build.py`)**:
+   - Evaluates tracked `CMakeLists.txt` and `*.cmake` files statically (`CMakeBuild`), resolves the forward and reverse `#include` graph (`visible_from`), models the four C++ runtime-compiled kernel systems (XQA, trtllm-gen FMHA, DeepGEMM, fmha_v2) and Python runtime compilation sites (`cpp_extension.load*`, NVRTC, CuPy), and loads the post-merge Git LFS prebuilt imports manifest (`native_prebuilt_imports.json`) and build records (`native_build_record_<arch>.json`).
+
+3. **Reverse reference walk and dead-code check (`native_reference_index.py`, `native_dead_code.py`)**:
+   - Walks backward from changed seeds through `#include`-visible C/C++/CUDA files (`git grep` + token-context disambiguation `_valid_reference_site`) until reaching Python-visible binding entries (`torch_op`, `torch_class`, `nanobind`, `extern_c`, `python_jit`).
+   - Bounds generic or protocol class members through their enclosing class hierarchy (`BoundClass` and class-type proxy seeds) instead of unselective bare-word expansion.
+   - Checks unreferenced seeds against hidden external uses (`DeadCodeMixin`: third-party template `TemplateSite` instantiation points, code-generator `Generated` sites, linker version scripts, and prebuilt library imports); seeds with no internal or external uses are recorded in `dead`.
+
+4. **Python bridge and receiver filtering (`native_bridge.py`, `native_listing.py`, `python_receivers.py`)**:
+   - Resolves reached `BindingEntry`s to product call sites (`consumers`), registration/listing reads (`registration`, `listing`), and test-tree references (`test_rows`, `test_paths`, `ToolFile`).
+   - Excludes `TORCH_CLASS` member sites whose receiver type (`ReceiverIndex.classify`) is provably disjoint from the target class.
+   - Resolves test-tree references via TouchDB function rows (`recorded_tests`) when recorded, direct `test_*.py` / `conftest.py` entries, or `ToolFile` static importer resolution (`tool_tests`).
+
+5. **Selection and reporting (`native_selection.py`, `selector.py`, `tier.py`)**:
+   - Maps product consumer sites to their enclosing Python functions' TouchDB rows (with local call-graph and cross-module caller bounding `_cross_module_caller_impact` for 0-row functions, plus `functions` no-data policy fallback and `_compile_compensation`).
+   - Adds compiled-graph op companion cases (`::<compiled graph ops>`, or `Backend.__call__` on older DBs) for reached `torch_op` entries.
+   - Skips `registration` and `listing` sites when a change only reaches an entry through kernel implementation files (`reach.kernel_only()`) and does not alter library load-time code.
+   - Declines the whole PR if any native file declines (`status == "declined"`), stopping after `NATIVE_DECLINES_TO_STOP = 3` declined files or when the per-file (90 s) / per-call (120 s) deadline expires (`native_too_broad:time`).
+
+### 10.1 Unsound extensions in `enhanced` mode
+
+`--native-mode enhanced` enables the following extensions on top of `enabled`:
+
+1. **`_skip_unchanged_no_row` (`UNCHANGED_SINCE_DB`)**: A 0-row changed function or native consumer function whose definition source matches the DB collection commit (`_unchanged_since_collection`) contributes 0 tests instead of falling back to all non-import functions of its file.
+2. **`_skip_compile_compensation`**: Narrowed bounds for 0-row functions do not add back the file's `Backend.__call__` / `<any backend>` compiling tests.
+3. **`BorrowedCaptureDB`**: A test that passed (`outcome == "passed"`) on an untrusted capture (e.g., `subscriber_confirmed_dead` subprocess taint or an uninstrumented `-Ray-` stage worker) borrows the coverage rows of the same `nodeid` from other stage families where every shard is trusted.
+4. **`std_includes_noop`**: Added or moved standard-library `#include <...>` directives (when still included in the post-image) are treated as `no_op`.
+5. **Generator string statements (`drop_statements=True`)**: Standalone docstring statements in Python code generators are ignored when extracting generated C++ identifier words.
+6. **`exclude_untyped` (`ReceiverIndex.held`)**: Untyped `TORCH_CLASS` member receivers are kept only when the module source contains the target class name (matched case-insensitively across the full module text, including comments and strings, rather than inspecting the receiver attribute name).
+7. **`members_by_class`**: Generic (`PYTHON_NAME_STOPLIST`) or dunder protocol member names on bound classes fall back to `BoundClass` (matching the class name) instead of declining with `native_member_too_generic` / `native_member_protocol`.
+
+### 10.2 Repository contract guards and `--fix` auto-repair
+
+CPU unit tests in `tests/unittest/scripts/cbts/test_native_selection.py` guard three external/repository contracts and print a one-line `--fix` command when an upgrade or refactoring shifts them:
+
+1. **PyTorch Dynamo / `Backend.__call__` compiled-graph handoff** (`compiled_ops.py`):
+   - Check: `PYTHONPATH=jenkins/scripts/cbts python3 -m cbts.coverage.collection.compiled_ops`
+   - Auto-repair: `PYTHONPATH=jenkins/scripts/cbts python3 -m cbts.coverage.collection.compiled_ops --fix` (probes the installed `torch._dynamo` and `Backend.__call__` signature and updates `COMPILE_BACKEND`, `GRAPH_HANDOFF`, and `GRAPH_ARGUMENT` in place).
+2. **`nanobind` submodule directory table** (`native_change_analysis.py`):
+   - Check: `PYTHONPATH=jenkins/scripts/cbts python3 -m cbts.coverage.selection.native_change_analysis`
+   - Auto-repair: `PYTHONPATH=jenkins/scripts/cbts python3 -m cbts.coverage.selection.native_change_analysis --fix` (re-scans `cpp/tensorrt_llm/nanobind/bindings.cpp` and updates `NANOBIND_SUBMODULE_DIRS` in place).
+3. **C++ runtime JIT compiler callers** (`native_jit.py`):
+   - Check: `PYTHONPATH=jenkins/scripts/cbts python3 -m cbts.coverage.selection.native_jit`
+   - Auto-repair: `PYTHONPATH=jenkins/scripts/cbts python3 -m cbts.coverage.selection.native_jit --fix` (auto-registers new NVRTC/nvJitLink/cuLink/nvPTXCompiler caller files into `PENDING_JIT_CALLERS` so they fail closed until their `entry_seeds` are modelled in `build_jit_systems()`).
