@@ -31,9 +31,11 @@ if TYPE_CHECKING:
     from pytest_split.algorithms import TestGroup
 
 OPTION = "--split-by-model"
-# Share of its recorded duration that a test takes when it follows a test of its model in a shard.
-# CI runs of this split measured the tests after the first of their model at 0.78-0.88 of their
-# 7-day medians.
+FACTOR_OPTION = "--split-by-model-follower-factor"
+# Share of its recorded duration that a test takes when it follows a test of its model in a shard,
+# for durations recorded without that order (``.test_durations`` averages each test over every
+# stage that runs it). CI runs of this split measured the tests after the first of their model at
+# 0.78-0.88 of their 7-day medians.
 FOLLOWER_DURATION_FACTOR = 0.85
 
 
@@ -45,6 +47,13 @@ def add_option(parser: pytest.Parser) -> None:
         default=False,
         help="With pytest-split's least_duration, keep the tests of one model in one shard.",
     )
+    parser.addoption(
+        FACTOR_OPTION,
+        type=float,
+        default=FOLLOWER_DURATION_FACTOR,
+        help="With --split-by-model, the share of its recorded duration that a test following a "
+        "test of its model in a shard counts when shards are filled.",
+    )
 
 
 def _model_key(item: pytest.Item) -> str | None:
@@ -54,7 +63,10 @@ def _model_key(item: pytest.Item) -> str | None:
 
 
 def build_units(
-    keys: Sequence[str | None], durations: Sequence[float], splits: int
+    keys: Sequence[str | None],
+    durations: Sequence[float],
+    splits: int,
+    follower_factor: float = FOLLOWER_DURATION_FACTOR,
 ) -> list[list[int]]:
     """Group test indices into the units that shards receive whole.
 
@@ -62,6 +74,7 @@ def build_units(
         keys: Per test, the model it loads, or None.
         durations: Per test, its recorded or estimated duration.
         splits: The number of shards.
+        follower_factor: The share of its duration that a test after the first of its piece counts.
 
     Returns:
         Units as lists of test indices in list order: the tests of one model, cut into pieces whose
@@ -82,10 +95,10 @@ def build_units(
         piece: list[int] = []
         piece_duration = 0.0
         for index in indices:
-            if piece and piece_duration + durations[index] * FOLLOWER_DURATION_FACTOR > share:
+            if piece and piece_duration + durations[index] * follower_factor > share:
                 units.append(piece)
                 piece, piece_duration = [], 0.0
-            piece_duration += durations[index] * (FOLLOWER_DURATION_FACTOR if piece else 1.0)
+            piece_duration += durations[index] * (follower_factor if piece else 1.0)
             piece.append(index)
         units.append(piece)
     if len(units) < splits <= len(keys):
@@ -126,11 +139,13 @@ def split_by_model(
     items: list[pytest.Item],
     durations: dict[str, float],
     model_key: Callable[[pytest.Item], str | None] = _model_key,
+    follower_factor: float = FOLLOWER_DURATION_FACTOR,
 ) -> list[TestGroup]:
     """``least_duration`` over units of one model's tests; returns pytest-split's ``TestGroup`` list.
 
     Tests without a recorded duration count the mean of the recorded ones, and ties go by
-    ``str(item)``, as in pytest-split.
+    ``str(item)``, as in pytest-split. A test after the first of its unit counts
+    ``follower_factor`` of its duration.
     """
     from pytest_split.algorithms import TestGroup
 
@@ -138,8 +153,10 @@ def split_by_model(
     mean = sum(recorded.values()) / len(recorded) if recorded else 1.0
     item_durations = [recorded.get(item.nodeid, mean) for item in items]
     names = [str(item) for item in items]
-    units = build_units([model_key(item) for item in items], item_durations, splits)
-    expected = expected_durations(units, item_durations)
+    units = build_units(
+        [model_key(item) for item in items], item_durations, splits, follower_factor
+    )
+    expected = expected_durations(units, item_durations, follower_factor)
     groups = []
     for indices in assign_units(units, expected, names, splits):
         chosen = set(indices)
@@ -153,19 +170,24 @@ def split_by_model(
     return groups
 
 
-def expected_durations(units: list[list[int]], durations: Sequence[float]) -> list[float]:
+def expected_durations(
+    units: list[list[int]],
+    durations: Sequence[float],
+    follower_factor: float = FOLLOWER_DURATION_FACTOR,
+) -> list[float]:
     """Per test, the duration expected when it runs in its unit.
 
-    Recorded durations come from runs where a test usually started cold. A test that runs right
-    after another test of its model reuses that test's worker pool and kernels, so every test of a
-    unit after the first counts ``FOLLOWER_DURATION_FACTOR`` of its recorded duration. Placing
-    units by these durations gives the shard that holds a unit the extra work its warm tests leave
-    room for, instead of leaving it idle at the end.
+    A test that runs right after another test of its model reuses that test's worker pool and
+    kernels, so every test of a unit after the first counts ``follower_factor`` of its recorded
+    duration: ``FOLLOWER_DURATION_FACTOR`` for durations recorded without that order, 1 for
+    durations a stage family recorded with it. Placing units by these durations gives the shard
+    that holds a unit the extra work its warm tests leave room for, instead of leaving it idle at
+    the end.
     """
     expected = list(durations)
     for unit in units:
         for index in unit[1:]:
-            expected[index] = durations[index] * FOLLOWER_DURATION_FACTOR
+            expected[index] = durations[index] * follower_factor
     return expected
 
 
@@ -184,6 +206,7 @@ def install_if_enabled(config: pytest.Config) -> bool:
     from pytest_split import algorithms
 
     original = algorithms.LeastDurationAlgorithm.__call__
+    follower_factor = config.getoption(FACTOR_OPTION, default=FOLLOWER_DURATION_FACTOR)
 
     def _call(
         self: algorithms.LeastDurationAlgorithm,
@@ -191,7 +214,7 @@ def install_if_enabled(config: pytest.Config) -> bool:
         items: list[pytest.Item],
         durations: dict[str, float],
     ) -> list[TestGroup]:
-        return split_by_model(splits, items, durations)
+        return split_by_model(splits, items, durations, follower_factor=follower_factor)
 
     algorithms.LeastDurationAlgorithm.__call__ = _call
     config.add_cleanup(lambda: setattr(algorithms.LeastDurationAlgorithm, "__call__", original))

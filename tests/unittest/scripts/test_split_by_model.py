@@ -183,7 +183,7 @@ def test_least_duration_is_replaced_only_under_the_option(monkeypatch: pytest.Mo
     assert cleanups == []
 
     on = types.SimpleNamespace(
-        getoption=lambda name, default=None: name == split_by_model.OPTION,
+        getoption=lambda name, default=None: True if name == split_by_model.OPTION else default,
         add_cleanup=cleanups.append,
     )
     assert split_by_model.install_if_enabled(on)
@@ -246,6 +246,41 @@ def test_a_model_is_cut_by_its_expected_duration() -> None:
     # One more 36 s test of the model does not fit (127.8 s) and starts the next piece.
     units = split_by_model.build_units(["/models/m"] * 4 + [None], [36, 36, 36, 36, 100], splits=2)
     assert [0, 1, 2] in units and [3] in units
+    # Counted at their recorded durations, the three tests take 108 s and are cut.
+    units = split_by_model.build_units(keys, [36, 36, 36, 50, 42], splits=2, follower_factor=1.0)
+    assert [0, 1] in units and [2] in units
+
+
+def test_the_follower_factor_option_sets_what_followers_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        algorithms.LeastDurationAlgorithm, "__call__", algorithms.LeastDurationAlgorithm.__call__
+    )
+    items, durations = _stage(
+        [
+            ("a.py::TestM::test_0", "/models/m", 60),
+            ("a.py::TestM::test_1", "/models/m", 40),
+            ("b.py::test_x", None, 100),
+        ]
+    )
+    for factor, expected in (
+        (None, [60 + 40 * split_by_model.FOLLOWER_DURATION_FACTOR, 100]),
+        (1.0, [100, 100]),
+    ):
+        options = {split_by_model.OPTION: True}
+        if factor is not None:
+            options[split_by_model.FACTOR_OPTION] = factor
+        cleanups: list[Callable[[], None]] = []
+        config = types.SimpleNamespace(
+            getoption=lambda name, default=None, options=options: options.get(name, default),
+            add_cleanup=cleanups.append,
+        )
+        assert split_by_model.install_if_enabled(config)
+        groups = _least_duration(2, items, durations)
+        for cleanup in cleanups:
+            cleanup()
+        assert sorted(g.duration for g in groups) == pytest.approx(sorted(expected))
 
 
 def test_nested_sessions_restore_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -258,7 +293,7 @@ def test_nested_sessions_restore_in_order(monkeypatch: pytest.MonkeyPatch) -> No
 
     def config(cleanups: list[Callable[[], None]]) -> types.SimpleNamespace:
         return types.SimpleNamespace(
-            getoption=lambda name, default=None: name == split_by_model.OPTION,
+            getoption=lambda name, default=None: True if name == split_by_model.OPTION else default,
             add_cleanup=cleanups.append,
         )
 

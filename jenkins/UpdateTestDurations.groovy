@@ -19,12 +19,16 @@ LLM_ROOT = "llm"
 
 UBUNTU_24_04_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/ubuntu:24.04"
 DURATION_FILE_PATH = "tests/integration/defs/.test_durations"
+// Per stage family: the mean of each test's latest passing runs in that family.
+STAGE_DURATION_FILE_PATH = "tests/integration/defs/.test_durations_by_stage"
 // Target repository the updated duration file is committed straight back into.
 TARGET_REPO = "NVIDIA/TensorRT-LLM"
 
-def sanityCheckItemCount(String oldPath, String newPath) {
+// nested: count the entries of every top-level value (the stage file's tests of all families).
+def sanityCheckItemCount(String oldPath, String newPath, boolean nested = false) {
+    def count = nested ? "sum(len(v) for v in d.values())" : "len(d)"
     def countItems = { path ->
-        sh(script: "python3 -c \"import json; print(len(json.load(open('${path}'))))\"",
+        sh(script: "python3 -c \"import json; d = json.load(open('${path}')); print(${count})\"",
            returnStdout: true).trim() as Integer
     }
     def oldCount = countItems(oldPath)
@@ -174,17 +178,19 @@ pipeline {
                         cd ${LLM_ROOT}
                         python3 jenkins/scripts/generate_duration.py \
                             --days ${params.DAYS} \
-                            --duration-file new_test_durations.json
+                            --duration-file new_test_durations.json \
+                            --stage-durations-file new_stage_test_durations.json
                         echo "Generated file size: \$(wc -l < new_test_durations.json) lines"
                         echo "Sample output (first 5 lines):"
                         head -5 new_test_durations.json
+                        echo "Generated stage file size: \$(wc -l < new_stage_test_durations.json) lines"
 
                     """
 
                     // Always archive the freshly generated file so the user can download
                     // it and upload manually if the job later refuses to auto-commit.
                     archiveArtifacts(
-                        artifacts: "${LLM_ROOT}/new_test_durations.json",
+                        artifacts: "${LLM_ROOT}/new_test_durations.json,${LLM_ROOT}/new_stage_test_durations.json",
                         fingerprint: true)
 
                     // Sanity gate for DRY_RUN only: fetch TARGET_REPO baseline via HTTP
@@ -201,6 +207,16 @@ pipeline {
                             sanityCheckItemCount(
                                 "${LLM_ROOT}/target_test_durations.json",
                                 "${LLM_ROOT}/new_test_durations.json")
+                            def stageBaseline = sh(
+                                script: """curl -sSf "https://raw.githubusercontent.com/${TARGET_REPO}/${params.TARGET_BRANCH}/${STAGE_DURATION_FILE_PATH}" \
+                                    -o ${LLM_ROOT}/target_stage_test_durations.json""",
+                                returnStatus: true)
+                            if (stageBaseline == 0) {
+                                sanityCheckItemCount(
+                                    "${LLM_ROOT}/target_stage_test_durations.json",
+                                    "${LLM_ROOT}/new_stage_test_durations.json",
+                                    true)
+                            }
                         }
                     }
                 }
@@ -247,21 +263,28 @@ pipeline {
                                 sanityCheckItemCount(
                                     "${LLM_ROOT}/${DURATION_FILE_PATH}",
                                     "${LLM_ROOT}/new_test_durations.json")
+                                if (fileExists("${LLM_ROOT}/${STAGE_DURATION_FILE_PATH}")) {
+                                    sanityCheckItemCount(
+                                        "${LLM_ROOT}/${STAGE_DURATION_FILE_PATH}",
+                                        "${LLM_ROOT}/new_stage_test_durations.json",
+                                        true)
+                                }
 
                                 sh "cp ${LLM_ROOT}/new_test_durations.json ${LLM_ROOT}/${DURATION_FILE_PATH}"
+                                sh "cp ${LLM_ROOT}/new_stage_test_durations.json ${LLM_ROOT}/${STAGE_DURATION_FILE_PATH}"
 
                                 def changeCount = sh(
-                                    script: "cd ${LLM_ROOT} && git diff --name-only ${DURATION_FILE_PATH} | wc -l",
+                                    script: "cd ${LLM_ROOT} && git status --porcelain ${DURATION_FILE_PATH} ${STAGE_DURATION_FILE_PATH} | wc -l",
                                     returnStdout: true).trim()
                                 echo "Changed duration-file count: ${changeCount}"
                                 if (changeCount == "0") {
-                                    echo "Duration file already up to date on ${params.TARGET_BRANCH}; nothing to push."
+                                    echo "Duration files already up to date on ${params.TARGET_BRANCH}; nothing to push."
                                     return
                                 }
 
                                 sh """
                                     cd ${LLM_ROOT}
-                                    git add ${DURATION_FILE_PATH}
+                                    git add ${DURATION_FILE_PATH} ${STAGE_DURATION_FILE_PATH}
                                     git commit -s -m "[None][infra] Auto-update test durations from OpenSearch (last ${params.DAYS} days)"
                                 """
 

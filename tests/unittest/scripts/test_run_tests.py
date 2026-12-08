@@ -49,13 +49,14 @@ def _import_runner_modules():
             importlib.import_module("ci_test_runner.execution"),
             importlib.import_module("ci_test_runner.render"),
             importlib.import_module("ci_test_runner.results"),
+            importlib.import_module("ci_test_runner.durations"),
         )
     finally:
         sys.path[:] = orig_sys_path
 
 
 _orig_sys_path = list(sys.path)
-run_tests, commands, execution, render, results = _import_runner_modules()
+run_tests, commands, execution, render, results, durations = _import_runner_modules()
 _sys_path_after_import = list(sys.path)
 RunOutcome = execution.RunOutcome
 
@@ -124,6 +125,7 @@ class RenderTestListTest(unittest.TestCase):
         splits=1,
         group=1,
         split_by_model=True,
+        follower_factor=None,
     ):
         tmp_dir = _tmp_dir(self)
         test_db = tmp_dir / "l0_test.txt"
@@ -163,6 +165,7 @@ class RenderTestListTest(unittest.TestCase):
                 splits=splits,
                 group=group,
                 split_by_model=split_by_model,
+                follower_factor=follower_factor,
             )
         return (
             Path(regular_file).read_text().splitlines(),
@@ -221,6 +224,20 @@ class RenderTestListTest(unittest.TestCase):
         self._render([GVR_FILE], collected, splits=2, split_by_model=False)
         self.assertNotIn("--split-by-model", self.collect_command)
         self.assertIn("--splitting-algorithm=least_duration", self.collect_command)
+
+    def test_follower_factor_reaches_the_grouped_collection_only(self) -> None:
+        collected = [f"test_unittests.py::test_unittests_v2[{GVR_FILE}]"]
+        factor_args = lambda: [  # noqa: E731
+            arg
+            for arg in self.collect_command
+            if arg.startswith("--split-by-model-follower-factor")
+        ]
+        self._render([GVR_FILE], collected, splits=2)
+        self.assertEqual(factor_args(), [])
+        self._render([GVR_FILE], collected, splits=2, follower_factor=1.0)
+        self.assertEqual(factor_args(), ["--split-by-model-follower-factor=1"])
+        self._render([GVR_FILE], collected, splits=2, split_by_model=False, follower_factor=1.0)
+        self.assertEqual(factor_args(), [])
 
     def test_only_verified_empty_cbts_intersection_is_a_noop(self) -> None:
         counts = dict(original_count=2, selected_count=0, removed_count=2, intentional_empty=True)
@@ -1261,6 +1278,53 @@ class RunExitCodeTest(unittest.TestCase):
                     self.assertEqual(run_tests.main(argv), 0)
                 self.assertIs(collect.call_args.kwargs["split_by_model"], grouped)
 
+    def test_stage_family_durations_reach_the_collection(self) -> None:
+        output_dir = _tmp_dir(self)
+        working_dir = _tmp_dir(self)
+        (working_dir / ".test_durations").write_text(json.dumps({"b.py::test_b": 5.0}))
+        (working_dir / ".test_durations_by_stage").write_text(
+            json.dumps({"DGX_B200-PyTorch": {"a.py::test_a": 3.0}})
+        )
+        rendered = ("regular.txt", "isolate.txt", 1, 0, False)
+        for stage, family_recorded in (
+            ("DGX_B200-PyTorch-2", True),
+            ("DGX_B200-PyTorch-2-cbts", True),
+            ("DGX_H100-PyTorch-2", False),
+        ):
+            with self.subTest(stage=stage):
+                argv = [
+                    "--test-db-list",
+                    str(output_dir / "l0.txt"),
+                    "--pytest-base-cmd",
+                    "pytest",
+                    "--stage-name",
+                    stage,
+                    "--output-dir",
+                    str(output_dir),
+                    "--working-dir",
+                    str(working_dir),
+                ]
+                with (
+                    mock.patch.object(
+                        run_tests, "render_test_list", return_value=rendered
+                    ) as collect,
+                    mock.patch.object(
+                        run_tests, "run_regular_tests", return_value=RunOutcome("results.xml")
+                    ),
+                    mock.patch.object(run_tests, "merge_results"),
+                ):
+                    self.assertEqual(run_tests.main(argv), 0)
+                durations_path = collect.call_args.args[4]
+                if family_recorded:
+                    self.assertEqual(
+                        json.loads(Path(durations_path).read_text()),
+                        {"a.py::test_a": 3.0, "b.py::test_b": 5.0},
+                    )
+                    self.assertEqual(collect.call_args.kwargs["follower_factor"], 1.0)
+                else:
+                    self.assertIsNone(durations_path)
+                    self.assertIsNone(collect.call_args.kwargs["follower_factor"])
+
     def test_cpp_collection_is_narrowed_without_duplicating_execution_targets(self) -> None:
         output_dir = _tmp_dir(self)
         args = run_tests.parse_args(
@@ -1346,6 +1410,78 @@ class RunExitCodeTest(unittest.TestCase):
         self.assertEqual(suite.get("failures"), "0")
         self.assertEqual(suite.find("testcase").get("name"), "original-shard-empty-intersection")
         self.assertIsNotNone(suite.find("testcase/skipped"))
+
+
+class StageDurationsTest(unittest.TestCase):
+    def _working_dir(self, shared, by_stage):
+        working_dir = _tmp_dir(self)
+        if shared is not None:
+            (working_dir / ".test_durations").write_text(json.dumps(shared))
+        if by_stage is not None:
+            (working_dir / ".test_durations_by_stage").write_text(json.dumps(by_stage))
+        return working_dir
+
+    def test_every_shard_of_a_stage_maps_to_one_family(self) -> None:
+        for stage, family in (
+            ("DGX_B200-PyTorch-3", "DGX_B200-PyTorch"),
+            ("DGX_B200-PyTorch-12", "DGX_B200-PyTorch"),
+            ("DGX_B200-4_GPUs-PyTorch-Post-Merge-2-cbts", "DGX_B200-4_GPUs-PyTorch-Post-Merge"),
+            ("GB300-4_GPUs-PyTorch-1", "GB300-4_GPUs-PyTorch"),
+        ):
+            with self.subTest(stage=stage):
+                self.assertEqual(durations.stage_family(stage), family)
+
+    def test_family_durations_take_precedence_over_the_shared_file(self) -> None:
+        spec = "unittest/_torch/modules/mamba"
+        node = f"test_unittests.py::test_unittests_v2[{spec}]"
+        working_dir = self._working_dir(
+            {"a.py::test_a": 10.0, spec: 20.0, node: 20.0, "b.py::test_b": 5.0},
+            {
+                "DGX_B200-PyTorch": {"a.py::test_a": 3.0, spec: 7.0},
+                "DGX_H100-PyTorch": {"b.py::test_b": 1.0},
+            },
+        )
+        output_dir = _tmp_dir(self)
+        path, recorded = durations.write_stage_durations(
+            str(working_dir), "DGX_B200-PyTorch-2", None, str(output_dir)
+        )
+        self.assertEqual(recorded, 2)
+        self.assertEqual(
+            json.loads(Path(path).read_text()),
+            {"a.py::test_a": 3.0, spec: 7.0, node: 7.0, "b.py::test_b": 5.0},
+        )
+
+    def test_an_explicit_durations_file_replaces_the_shared_one(self) -> None:
+        working_dir = self._working_dir(
+            {"b.py::test_b": 5.0}, {"GB200-4_GPUs-PyTorch": {"a.py::test_a": 3.0}}
+        )
+        cluster = working_dir / ".test_durations_cluster"
+        cluster.write_text(json.dumps({"c.py::test_c": 2.0}))
+        for base, expected in (
+            (cluster, {"a.py::test_a": 3.0, "c.py::test_c": 2.0}),
+            # A cluster file that was never recorded leaves the family's durations alone.
+            (working_dir / ".test_durations_absent", {"a.py::test_a": 3.0}),
+        ):
+            with self.subTest(base=base.name):
+                path, _ = durations.write_stage_durations(
+                    str(working_dir), "GB200-4_GPUs-PyTorch-1", str(base), str(_tmp_dir(self))
+                )
+                self.assertEqual(json.loads(Path(path).read_text()), expected)
+
+    def test_a_stage_without_family_durations_keeps_its_file(self) -> None:
+        for by_stage in (
+            None,
+            {"DGX_H100-PyTorch": {"b.py::test_b": 1.0}},
+            {"DGX_B200-PyTorch": {}},
+        ):
+            with self.subTest(by_stage=by_stage):
+                working_dir = self._working_dir({"b.py::test_b": 5.0}, by_stage)
+                self.assertEqual(
+                    durations.write_stage_durations(
+                        str(working_dir), "DGX_B200-PyTorch-1", None, str(_tmp_dir(self))
+                    ),
+                    (None, 0),
+                )
 
 
 class CountXmlResultsTest(unittest.TestCase):
