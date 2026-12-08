@@ -28,7 +28,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, List, Literal, Optional, Tuple
+from typing import Any, List, Literal, NamedTuple, Optional, Tuple
 from unittest.mock import ANY, MagicMock, Mock, patch
 
 import pytest
@@ -60,6 +60,7 @@ from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.moe.fused_moe import (
     DeepSeekV3MoeRoutingMethod,
+    DeepSeekV4MoeRoutingMethod,
     DefaultMoeRoutingMethod,
     RenormalizeMoeRoutingMethod,
     RenormalizeNaiveMoeRoutingMethod,
@@ -75,7 +76,7 @@ from tensorrt_llm._torch.moe.fused_moe.activation import (
     install_activation_params,
     materialize_activation_params,
 )
-from tensorrt_llm._torch.moe.fused_moe.communication import NVLinkOneSided
+from tensorrt_llm._torch.moe.fused_moe.communication import DeepEP, NVLinkOneSided
 from tensorrt_llm._torch.moe.fused_moe.communication.deep_ep_low_latency import DeepEPLowLatency
 from tensorrt_llm._torch.moe.fused_moe.configurable_moe import ConfigurableMoE
 from tensorrt_llm._torch.moe.fused_moe.create_moe import create_moe_backend
@@ -1264,6 +1265,338 @@ def test_scheduler_selects_cutedsl_deep_ep_direct_metadata(
     assert backend.can_use_deep_ep_direct_metadata(supports_post_quant) is expected
 
 
+class _Fc1ZeroEnv(NamedTuple):
+    backend: TrtllmCutedslGroupedGemmNvfp4Impl
+    mapping: Mapping
+    tuner: AutoTuner
+    memset_calls: list[dict[str, object]]
+    fc1_zero_calls: list[dict[str, object]]
+    fc1_plain_calls: list[dict[str, object]]
+
+
+def _setup_cutedsl_nvfp4_fc1_zero_env(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    moe_ep_size: int,
+    num_experts: int = 128,
+    top_k: int = 6,
+    hidden_size: int = 128,
+    intermediate_size: int = 128,
+    num_tokens: int = 4,
+) -> _Fc1ZeroEnv:
+    """Build a GPU-free TrtllmCutedslGroupedGemmNvfp4Impl with stubbed FC1/FC2/memset ops."""
+    import tensorrt_llm._torch.moe.fused_moe.cutedsl.grouped_gemm.nvfp4 as nvfp4_mod
+    import tensorrt_llm._torch.moe.fused_moe.cutedsl.runners as runners_mod
+
+    class _DummyEvent:
+        def record(self, stream: object | None = None) -> None:
+            return None
+
+        def wait(self, stream: object | None = None) -> None:
+            return None
+
+    monkeypatch.setattr(torch.cuda, "Stream", lambda *args, **kwargs: object())
+    monkeypatch.setattr(torch.cuda, "Event", lambda *args, **kwargs: _DummyEvent())
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda *args, **kwargs: "GB300")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args, **kwargs: (10, 3))
+    _record_streams(monkeypatch)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, _stream: None)
+    monkeypatch.setattr(nvfp4_mod, "get_sm_version", lambda: 103)
+    monkeypatch.setattr(runners_mod, "get_sm_version", lambda: 103)
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "get", classmethod(lambda cls: tuner))
+
+    bias = torch.zeros(num_experts, dtype=torch.float32)
+    routing_method = DeepSeekV4MoeRoutingMethod(
+        top_k=top_k,
+        n_group=1,
+        topk_group=1,
+        routed_scaling_factor=1.5,
+        callable_e_score_correction_bias=lambda: bias,
+        callable_tid2eid=lambda: torch.zeros(0, dtype=torch.int32),
+        is_hashed=False,
+    )
+    mapping = Mapping(
+        world_size=moe_ep_size,
+        rank=0,
+        tp_size=moe_ep_size,
+        moe_ep_size=moe_ep_size,
+        moe_tp_size=1,
+        enable_attention_dp=True,
+    )
+    model_config = ModelConfig(
+        quant_config=QuantConfig(quant_algo=QuantAlgo.NVFP4),
+        mapping=mapping,
+    )
+    backend = TrtllmCutedslGroupedGemmNvfp4Impl(
+        routing_method=routing_method,
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        dtype=torch.bfloat16,
+        model_config=model_config,
+    )
+
+    memset_calls: list[dict[str, object]] = []
+    fc1_zero_calls: list[dict[str, object]] = []
+    fc1_plain_calls: list[dict[str, object]] = []
+
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "moe_sort",
+        lambda **kwargs: tuple(torch.zeros(1, dtype=torch.int32) for _ in range(6)),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "moe_output_memset_inplace",
+        lambda **kwargs: memset_calls.append(kwargs),
+        raising=False,
+    )
+
+    def _fake_fc1_out() -> tuple[torch.Tensor, torch.Tensor]:
+        return (
+            torch.zeros((num_tokens, intermediate_size // 2), dtype=torch.uint8),
+            torch.zeros((num_tokens, intermediate_size // 16), dtype=torch.uint8),
+        )
+
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell",
+        lambda **kwargs: (fc1_plain_calls.append(kwargs), _fake_fc1_out())[1],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_zero_blackwell",
+        lambda **kwargs: (fc1_zero_calls.append(kwargs), _fake_fc1_out())[1],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "cute_dsl_nvfp4_grouped_gemm_finalize_inplace_blackwell",
+        lambda **kwargs: None,
+        raising=False,
+    )
+
+    return _Fc1ZeroEnv(
+        backend=backend,
+        mapping=mapping,
+        tuner=tuner,
+        memset_calls=memset_calls,
+        fc1_zero_calls=fc1_zero_calls,
+        fc1_plain_calls=fc1_plain_calls,
+    )
+
+
+def _build_deepep_scheduler_plan(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    mapping: Mapping,
+    num_slots: int,
+    hidden_size: int,
+    use_cuda_graph: bool,
+    moe_output: torch.Tensor,
+) -> MoECommPlan:
+    """Build a production MoECommPlan via ExternalCommMoEScheduler for a mocked DeepEP comm."""
+    import tensorrt_llm._torch.moe.fused_moe.communication.deep_ep as deep_ep_mod
+    from tensorrt_llm._torch.moe.fused_moe.moe_scheduler import ExternalCommMoEScheduler
+
+    monkeypatch.setattr(DeepEP, "is_platform_supported", staticmethod(lambda: True))
+    monkeypatch.setattr(deep_ep_mod, "local_mpi_size", lambda: mapping.moe_ep_size)
+    fake_buffer = SimpleNamespace(reserve=lambda *args, **kwargs: None)
+    monkeypatch.setattr(deep_ep_mod.buffer_pool, "get_buffer", lambda _mapping: fake_buffer)
+
+    comm = DeepEP(
+        mapping=mapping,
+        num_slots=num_slots,
+        hidden_size=hidden_size,
+        weight_dtype=torch.bfloat16,
+        quant_config=QuantConfig(quant_algo=QuantAlgo.NVFP4),
+        expert_size_per_partition=num_slots // mapping.moe_ep_size,
+        use_cuda_graph=use_cuda_graph,
+    )
+    scheduler = ExternalCommMoEScheduler(SimpleNamespace(comm=comm, enable_alltoall=True))
+    plan = scheduler._build_comm_plan(
+        all_rank_num_tokens=[moe_output.size(0)] * mapping.moe_ep_size,
+        output_dtype=torch.bfloat16,
+        do_finalize=True,
+    )
+    return dataclasses.replace(plan, moe_output=moe_output)
+
+
+def _seed_fc1_zero_baseline_cache(
+    env: _Fc1ZeroEnv,
+    *,
+    x: torch.Tensor,
+    experts: torch.Tensor,
+    scales: torch.Tensor,
+    x_sf: torch.Tensor,
+    moe_output: torch.Tensor,
+    num_experts: int,
+    effective_top_k: int,
+    moe_ep_size: int,
+) -> None:
+    """Seed the default workload_identity=None AutoTuner cache entry with tile_size=256."""
+    baseline_runner = CuteDslFusedMoENvfp4Runner(
+        forward_impl=env.backend.run_moe_nvfp4_impl,
+        num_experts=num_experts,
+        top_k=effective_top_k,
+        num_local_experts=num_experts // moe_ep_size,
+        local_expert_offset=0,
+        enable_finalize_fusion=True,
+        enable_alltoall=True,
+        spread_tuning_tokens=True,
+    )
+    weight_view = env.backend._build_local_weight_view()
+    input_shapes = tuple(
+        env.tuner._get_input_sizes([x, experts, scales, x_sf, moe_output, weight_view])
+    )
+    baseline_key = env.tuner.profiling_cache.get_cache_key(
+        "CuteDslFusedMoE::run_moe_nvfp4",
+        baseline_runner,
+        input_shapes,
+        baseline_runner.get_tuning_config(),
+        apply_map_to_tuning_buckets=True,
+    )
+    env.tuner.profiling_cache.cache[baseline_key] = (0, 256, 0.1)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "plan_source,moe_ep_size,effective_top_k,expect_fc1_zero",
+    [
+        ("hand_built", 8, 6, True),
+        ("hand_built", 2, 1, False),
+        ("hand_built", 16, 6, False),
+        ("eager_deepep", 8, 3, True),
+        ("cuda_graph_deepep", 4, 3, True),
+        ("cuda_graph_deepep", 8, 3, False),
+    ],
+    ids=[
+        "hand_built_dense_ep8_k6",
+        "hand_built_sparse_ep2_k1",
+        "hand_built_sparse_ep16_k6",
+        "eager_deepep_compact_ep8_k3",
+        "cuda_graph_deepep_dense_ep4_k3",
+        "cuda_graph_deepep_sparse_ep8_k3",
+    ],
+)
+def test_cutedsl_nvfp4_fc1_zero_dispatch_and_cache_key(
+    monkeypatch: pytest.MonkeyPatch,
+    plan_source: Literal["hand_built", "eager_deepep", "cuda_graph_deepep"],
+    moe_ep_size: int,
+    effective_top_k: int,
+    expect_fc1_zero: bool,
+) -> None:
+    """FC1 whole-buffer zeroing runs on compact receives and dense padded layouts
+    (moe_ep_size < FC1_ZERO_MAX_EP_PER_TOP_K * effective_top_k) under the default
+    AutoTuner key; sparse padded layouts use moe_output_memset_inplace under a
+    separate key."""
+    from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoERunContext
+
+    num_experts, num_tokens, hidden_size = 128, 4, 128
+    env = _setup_cutedsl_nvfp4_fc1_zero_env(
+        monkeypatch,
+        moe_ep_size=moe_ep_size,
+        num_experts=num_experts,
+        top_k=effective_top_k,
+        hidden_size=hidden_size,
+        num_tokens=num_tokens,
+    )
+    x = torch.zeros((num_tokens, hidden_size // 2), dtype=torch.uint8)
+    x_sf = torch.zeros((num_tokens, hidden_size // 16), dtype=torch.uint8)
+    experts = torch.zeros((num_tokens, effective_top_k), dtype=torch.int32)
+    scales = torch.ones((num_tokens, effective_top_k), dtype=torch.float32)
+    moe_output = torch.empty((num_tokens, hidden_size), dtype=torch.bfloat16)
+
+    _seed_fc1_zero_baseline_cache(
+        env,
+        x=x,
+        experts=experts,
+        scales=scales,
+        x_sf=x_sf,
+        moe_output=moe_output,
+        num_experts=num_experts,
+        effective_top_k=effective_top_k,
+        moe_ep_size=moe_ep_size,
+    )
+
+    if plan_source == "hand_built":
+        plan = MoECommPlan(
+            input_sf_swizzled=False,
+            enable_alltoall=True,
+            moe_output=moe_output,
+            payload_in_workspace=False,
+        )
+    else:
+        use_cuda_graph = plan_source == "cuda_graph_deepep"
+        plan = _build_deepep_scheduler_plan(
+            monkeypatch,
+            mapping=env.mapping,
+            num_slots=num_experts,
+            hidden_size=hidden_size,
+            use_cuda_graph=use_cuda_graph,
+            moe_output=moe_output,
+        )
+
+    ctx = MoERunContext(
+        x=x,
+        x_sf=x_sf,
+        token_selected_experts=experts,
+        token_final_scales=scales,
+        comm_plan=plan,
+    )
+    out = env.backend.run_moe(ctx)
+    assert out is moe_output
+    if expect_fc1_zero:
+        assert len(env.fc1_zero_calls) == 1
+        assert env.fc1_zero_calls[0]["zero_out"] is moe_output
+        assert env.fc1_zero_calls[0]["tile_size"] == 256
+        assert len(env.fc1_plain_calls) == 0
+        assert len(env.memset_calls) == 0
+    else:
+        assert len(env.fc1_zero_calls) == 0
+        assert len(env.fc1_plain_calls) == 1
+        assert env.fc1_plain_calls[0]["tile_size"] == 128
+        assert len(env.memset_calls) == 1
+        assert env.memset_calls[0]["input"] is moe_output
+        assert env.memset_calls[0]["ep_size"] == moe_ep_size
+        assert env.memset_calls[0]["top_k"] == effective_top_k
+        assert env.memset_calls[0]["enable_alltoall"] is True
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "use_cuda_graph,expected_compact",
+    [(False, True), (True, False)],
+    ids=["eager_deepep", "cuda_graph_deepep"],
+)
+def test_scheduler_sets_compact_dispatch_output_for_eager_deepep(
+    monkeypatch: pytest.MonkeyPatch,
+    use_cuda_graph: bool,
+    expected_compact: bool,
+) -> None:
+    """ExternalCommMoEScheduler._build_comm_plan mirrors DeepEP.dispatch_output_is_compact."""
+    mapping = Mapping(
+        world_size=8,
+        rank=0,
+        tp_size=8,
+        moe_ep_size=8,
+        moe_tp_size=1,
+        enable_attention_dp=True,
+    )
+    plan = _build_deepep_scheduler_plan(
+        monkeypatch,
+        mapping=mapping,
+        num_slots=128,
+        hidden_size=128,
+        use_cuda_graph=use_cuda_graph,
+        moe_output=torch.empty((4, 128), dtype=torch.bfloat16),
+    )
+    assert plan.compact_dispatch_output is expected_compact
+
+
 @pytest.mark.cpu_only
 def test_other_backend_rejects_deep_ep_direct_metadata() -> None:
     backend = TrtllmCutlassNvfp4Impl.__new__(TrtllmCutlassNvfp4Impl)
@@ -1345,6 +1678,7 @@ def test_scheduler_threads_deep_ep_expert_metadata_to_cutedsl(
         assert plan.recv_expert_count is None
         assert plan.deep_ep_expert_capacity is None
     assert plan.use_deep_ep_direct_metadata is expected
+    assert plan.compact_dispatch_output is False
 
 
 @pytest.mark.parametrize(
@@ -1696,6 +2030,7 @@ def test_a_hook_that_returns_the_padded_hidden_size_is_caught():
 def _onesided_scheduler(*, workspace_tensor=None):
     comm = MagicMock(spec=NVLinkOneSided)
     comm.get_combine_payload_tensor_in_workspace.return_value = workspace_tensor
+    comm.dispatch_output_is_compact.return_value = False
     backend = MagicMock()
     backend.supports_moe_output_in_alltoall_workspace.return_value = True
     backend.input_requirement.onesided_workspace_dtype = None
@@ -2213,6 +2548,7 @@ def test_cutedsl_finalize_weights_once_with_the_router_weight_on_the_input(leaf_
             recv_expert_count=None,
             deep_ep_expert_capacity=None,
             use_deep_ep_direct_metadata=False,
+            compact_dispatch_output=False,
         ),
     )
     leaf_cls.run_moe(backend, ctx)
@@ -5235,8 +5571,16 @@ def test_sm107_glm52_genphase_rows_apply_to_their_key_only(monkeypatch: pytest.M
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("model", ["deepseek_v4_1_flash", "kimi_k3_1", "glm_5_2"])
-def test_sm107_ep16_genphase_rows_apply_to_their_key_only(model: str) -> None:
+@pytest.mark.parametrize(
+    ("model", "world_size"),
+    [
+        ("deepseek_v4_1_flash", 16),
+        ("kimi_k3_1", 16),
+        ("kimi_k3_1", 32),
+        ("glm_5_2", 16),
+    ],
+)
+def test_sm107_ep16_genphase_rows_apply_to_their_key_only(model: str, world_size: int) -> None:
     from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as megamoe_op
 
     shapes = {
@@ -5265,21 +5609,61 @@ def test_sm107_ep16_genphase_rows_apply_to_their_key_only(model: str) -> None:
             apply_topk_in_fc1=True,
         ),
     }
-    n128_lead14 = ([256, 128, 256], [4, 1, 1], None, ("decode", 14), "atomic_counter")
-    n128_lead27 = ([256, 128, 256], [4, 1, 1], None, ("decode", 27), "atomic_counter")
-    n256_lead14 = ([256, 256, 256], [4, 1, 1], None, ("decode", 14), "atomic_counter")
+    n128_lead14 = megamoe_op._unpack_tactic(
+        (
+            [256, 128, 256],
+            [4, 1, 1],
+            None,
+            ("decode", 14),
+            "atomic_counter",
+            "epi_warps",
+            True,
+            1,
+            1,
+            (2, 4),
+        )
+    )
+    n128_lead27 = megamoe_op._unpack_tactic(
+        (
+            [256, 128, 256],
+            [4, 1, 1],
+            None,
+            ("decode", 27),
+            "atomic_counter",
+            "epi_warps",
+            True,
+            1,
+            1,
+            (1, 1),
+        )
+    )
+    n256_lead14 = megamoe_op._unpack_tactic(
+        (
+            [256, 256, 256],
+            [4, 1, 1],
+            None,
+            ("decode", 14),
+            "atomic_counter",
+            "epi_warps",
+            True,
+            2,
+            1,
+            (1, 1),
+        )
+    )
     rows = {
-        "deepseek_v4_1_flash": {
+        ("deepseek_v4_1_flash", 16): {
             192: n128_lead14,
             256: n128_lead14,
             384: n256_lead14,
             512: n128_lead14,
         },
-        "kimi_k3_1": {256: n128_lead27, 384: n256_lead14, 512: n256_lead14},
-        "glm_5_2": {384: n128_lead14, 512: n128_lead14},
-    }[model]
+        ("kimi_k3_1", 16): {256: n128_lead27, 384: n256_lead14, 512: n256_lead14},
+        ("kimi_k3_1", 32): {b: n256_lead14 for b in (192, 256, 384, 512)},
+        ("glm_5_2", 16): {384: n128_lead14, 512: n128_lead14},
+    }[(model, world_size)]
 
-    def default(world_size: int, capacity: int) -> Tuple:
+    def default(ep_size: int, capacity: int) -> Tuple:
         fields = dict(shapes[model])
         experts = fields.pop("num_experts")
         intermediate = fields["intermediate_size_per_partition"]
@@ -5287,8 +5671,8 @@ def test_sm107_ep16_genphase_rows_apply_to_their_key_only(model: str) -> None:
             **{
                 **dict(
                     sm_version=107,
-                    world_size=world_size,
-                    num_experts_per_rank=experts // world_size,
+                    world_size=ep_size,
+                    num_experts_per_rank=experts // ep_size,
                     expand_intermediate_size_per_partition=2 * intermediate,
                     max_tokens_per_rank=capacity,
                     output_dtype=torch.bfloat16,
@@ -5308,14 +5692,14 @@ def test_sm107_ep16_genphase_rows_apply_to_their_key_only(model: str) -> None:
         return megamoe_op._unpack_tactic(megamoe_op._SM107_GENPHASE_TACTICS[bucket])
 
     for bucket, row in rows.items():
-        # Any capacity that rounds up to the bucket takes the row at EP16 ...
+        # Any capacity that rounds up to the bucket takes the row at world_size ...
         for capacity in (bucket - 1, bucket):
-            assert default(16, capacity)[:5] == row, (bucket, capacity)
+            assert default(world_size, capacity) == row, (bucket, capacity)
         # ... and EP8 keeps the bucket entry (GLM 5.2 at EP4 has its own rows).
         assert default(8, bucket) == bucket_entry(bucket), bucket
     # Buckets without a row keep their bucket entry.
-    for capacity in (128, 1024):
-        assert default(16, capacity) == bucket_entry(capacity), capacity
+    for capacity in (128, 768, 1024):
+        assert default(world_size, capacity) == bucket_entry(capacity), capacity
 
 
 @pytest.mark.cpu_only

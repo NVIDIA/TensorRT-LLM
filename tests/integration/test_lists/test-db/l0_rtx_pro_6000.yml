@@ -53,6 +53,11 @@ l0_rtx_pro_6000:
   - unittest/_torch/modules/test_gemma4_fused_qkv_prep.py
   - unittest/_torch/modeling/test_gemma4_fused_ops.py
   - unittest/_torch/kernels/parallel_hw_agnostic/test_cublas_mm.py::test_cublas_mm_lm_head
+  # The Qwen3.8-27B modeling_v2 target's ops, certified on sm_120, and the catalog
+  # entries it calls.
+  - unittest/_torch/modeling_v2/models/qwen3_5
+  - unittest/_torch/modeling_v2/gemm/test_modeling_v2_cublas_mm.py
+  - unittest/_torch/modeling_v2/quantization/test_modeling_v2_fp4_quantize.py
   - test_e2e.py::test_ptp_quickstart_bert[VANILLA-BertForSequenceClassification-bert/bert-base-uncased-yelp-polarity]
   - test_e2e.py::test_ptp_quickstart_bert[TRTLLM-BertForSequenceClassification-bert/bert-base-uncased-yelp-polarity]
   - test_e2e.py::test_ptp_quickstart_advanced[Qwen3-30B-A3B-Qwen3/Qwen3-30B-A3B] # 3mins
@@ -82,6 +87,8 @@ l0_rtx_pro_6000:
   # 59.5 min against the 60 min default. https://nvbugs/6523751
   - test_e2e.py::test_ptp_quickstart_advanced[GPT-OSS-120B-gpt_oss/gpt-oss-120b] TIMEOUT (75)
   - accuracy/test_llm_api_pytorch.py::TestQwen3_6_35B_A3B::test_nvfp4_w4a16
+  - accuracy/modeling_v2/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_accuracy.py::TestModelingV2Qwen3827BNvfp4Sm120Tp1::test_gsm8k_and_shared_prefix_retrieval
+  - accuracy/modeling_v2/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_accuracy.py::TestModelingV2Qwen3827BNvfp4Sm120Tp1::test_shared_prefix_retrieval_two_before_end
 
 - condition:
     ranges:
