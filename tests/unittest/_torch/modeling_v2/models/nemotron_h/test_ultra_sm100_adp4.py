@@ -3,6 +3,7 @@
 """Ultra ADP4 routing and replicated weight geometry, without allocating GPU memory."""
 
 import sys
+from importlib import import_module
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -53,6 +54,32 @@ def _mapping(rank: int = 0, **overrides) -> Mapping:
     )
     fields.update(overrides)
     return Mapping(**fields)
+
+
+@pytest.mark.parametrize(
+    "layout,suffix,main_tactic",
+    [
+        ("dep4", "Dep4", "trtllm.trtllm_gen.fused_moe.nvfp4"),
+        ("dep4", "Dep4CuteDsl", "trtllm.cutedsl.grouped_gemm.nvfp4"),
+        ("tep4", "Tep4", "trtllm.trtllm_gen.fused_moe.nvfp4"),
+    ],
+)
+def test_target_recurrent_state_and_moe_tactics(layout, suffix, main_tactic):
+    from tensorrt_llm._torch.modeling_v2._router_index import _refuse_unhonored_moe_tactic
+
+    module = import_module(f"{_FAMILY}.nemotron3_ultra_nvfp4__sm_100__{layout}.modeling")
+    target = getattr(module, f"ModelingV2Nemotron3UltraNvfp4Sm100{suffix}")
+    assert target.resets_recurrent_state_in_context is True
+    draft_tactic = "trtllm.cutlass.grouped_gemm.none"
+    for tactic, honored in (
+        (main_tactic, target.moe_impls_honored),
+        (draft_tactic, target.draft_moe_impls_honored),
+    ):
+        _refuse_unhonored_moe_tactic("tactic", tactic, None, target, honored, "experts")
+    with pytest.raises(NoTarget):
+        _refuse_unhonored_moe_tactic(
+            "tactic", main_tactic, None, target, target.draft_moe_impls_honored, "draft experts"
+        )
 
 
 def _model_config(mapping: Mapping) -> SimpleNamespace:

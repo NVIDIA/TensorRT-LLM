@@ -20,7 +20,7 @@ def _store(
     PHILOX_ROUNDS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     offset = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     slot = tl.load(slots + row).to(tl.int64)
     active = (slot >= 0) & (offset < STATE_SIZE)
