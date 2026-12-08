@@ -1390,6 +1390,41 @@ def test_speculative_decoding_and_lora_arguments_reach_the_decoder():
     assert call["orig_input_ids"] is input_ids
 
 
+def test_a_media_step_passes_the_prompt_ids_beside_the_merged_embeddings(monkeypatch):
+    """Once media is merged, the decoder gets `inputs_embeds` and no `input_ids`.
+
+    A one-engine drafter then reads the prompt's token IDs from
+    `orig_input_ids`. The merge itself is stubbed: this pins what the wrapper
+    hands the decoder after it.
+    """
+    from tensorrt_llm._torch.models.modeling_multimodal_mixin import (  # noqa: PLC0415
+        PreparedLlmInputs,
+    )
+
+    llm = _RecordingLLM()
+    wrapper = _wrapper_with(llm)
+    input_ids = torch.arange(5, dtype=torch.int32)
+    merged = torch.zeros(5, llm.config.hidden_size)
+    monkeypatch.setattr(
+        wrapper,
+        "prepare_multimodal_inputs",
+        lambda **kwargs: PreparedLlmInputs(input_ids=None, inputs_embeds=merged),
+    )
+
+    wrapper.forward(
+        attn_metadata=_attn(num_contexts=1),
+        input_ids=input_ids,
+        position_ids=torch.arange(5, dtype=torch.int32),
+        spec_metadata=object(),
+        multimodal_params=[object()],
+    )
+
+    call = llm.calls[0]
+    assert call["input_ids"] is None
+    assert call["inputs_embeds"] is merged
+    assert call["orig_input_ids"] is input_ids
+
+
 def test_the_mixins_opt_in_features_stay_off():
     """Encoder cache and item scheduling are separate decisions, not free riders.
 
