@@ -7873,27 +7873,38 @@ class KVCacheManagerV2(BaseResourceManager):
         The delta is computed from ``_allocated_draft_lens`` (recorded by
         ``try_allocate_generation``) vs the current draft length (post-padding).
         """
-        allocated = self._allocated_draft_lens.get(request.py_request_id)
-        if allocated is None:
-            return
-        current_draft_len = get_draft_token_length(request)
-        delta = current_draft_len - allocated
-        if delta <= 0:
-            return
-        kv_cache = self.kv_cache_map[request.py_request_id]
-        new_capacity = kv_cache.capacity + delta
-        success = kv_cache.resize(new_capacity)
-        if not success:
+        if not self.try_extend_capacity_for_tokens(request):
+            delta = (
+                get_draft_token_length(request) - self._allocated_draft_lens[request.py_request_id]
+            )
+            new_capacity = self.kv_cache_map[request.py_request_id].capacity + delta
             raise ValueError(
                 f"Failed to extend capacity of KV cache for request "
                 f"{request.py_request_id} by {delta} tokens "
                 f"(target capacity {new_capacity})"
             )
+
+    def try_extend_capacity_for_tokens(self, request: LlmRequest) -> bool:
+        """Extend like ``extend_capacity_for_tokens``, returning False if the pool is full.
+
+        A failed extension leaves the request's capacity and draft widths unchanged.
+        """
+        allocated = self._allocated_draft_lens.get(request.py_request_id)
+        if allocated is None:
+            return True
+        current_draft_len = get_draft_token_length(request)
+        delta = current_draft_len - allocated
+        if delta <= 0:
+            return True
+        kv_cache = self.kv_cache_map[request.py_request_id]
+        if not kv_cache.resize(kv_cache.capacity + delta):
+            return False
         self._allocated_draft_lens[request.py_request_id] = current_draft_len
         # The padding widens the newest in-flight allocation.
         inflight = self._inflight_draft_lens.get(request.py_request_id)
         if inflight:
             inflight[-1] = current_draft_len
+        return True
 
     def suspend_request(self, req: LlmRequest) -> None:
         """Suspend a request's KV cache, allowing pages to migrate to a secondary tier."""
