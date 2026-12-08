@@ -259,10 +259,20 @@ class TestTransformersGuard:
 # ---------------------------------------------------------------------------
 # Per-video token counts without the processor's replacement offsets
 # ---------------------------------------------------------------------------
-# transformers 5.23 and later set valid_processor_kwargs without _defaults.
-@pytest.mark.parametrize("kwargs_without_defaults", [False, True])
-@pytest.mark.parametrize("use_image_id", [True, False])
-def test_video_token_counts_do_not_need_local_ids(use_image_id, kwargs_without_defaults):
+# transformers 5.23 and later set valid_processor_kwargs without _defaults. A
+# processor that reports its replacements needs no start marker, so one ID
+# layout covers it.
+@pytest.mark.parametrize(
+    "use_image_id,kwargs",
+    [
+        (True, "absent"),
+        (False, "absent"),
+        (True, "without_defaults"),
+        (False, "without_defaults"),
+        (True, "offsets"),
+    ],
+)
+def test_video_token_counts_do_not_need_local_ids(use_image_id, kwargs):
     from tensorrt_llm._torch.models.modeling_minicpmv4_6 import MiniCPMV4_6InputProcessor
     from tensorrt_llm.inputs.multimodal import MultimodalParams
     from tensorrt_llm.inputs.multimodal_data import VideoData
@@ -282,12 +292,17 @@ def test_video_token_counts_do_not_need_local_ids(use_image_id, kwargs_without_d
     processor._tokenizer = mock.Mock()
     processor._tokenizer.convert_tokens_to_ids = {"<image>": start, "<image_id>": id_start}.get
     attributes = {"image_start_token": "<image>", "image_id_start_token": "<image_id>"}
-    if kwargs_without_defaults:
+    processed = {"input_ids": torch.tensor([ids])}
+    if kwargs == "without_defaults":
         attributes["valid_processor_kwargs"] = type("Kwargs", (dict,), {})
+    elif kwargs == "offsets":
+        defaults = {"text_kwargs": {"return_text_replacement_offsets": False}}
+        attributes = {"valid_processor_kwargs": SimpleNamespace(_defaults=defaults)}
+        processed["text_replacement_offsets"] = [
+            [{"text": "<video>", "replacement": "<video>" * count} for count in (5, 4)]
+        ]
     processor._processor = mock.Mock(
-        spec=["__call__", *attributes],
-        return_value={"input_ids": torch.tensor([ids])},
-        **attributes,
+        spec=["__call__", *attributes], return_value=processed, **attributes
     )
     clips = [VideoData([torch.zeros(3, 4, 4)] * frames, {}) for frames in (2, 1)]
 
@@ -297,7 +312,12 @@ def test_video_token_counts_do_not_need_local_ids(use_image_id, kwargs_without_d
 
     metadata = MultimodalParams(multimodal_data=extra["multimodal_data"]).item_metadata
     assert metadata is not None
+    assert metadata.item_refs == (("video", 0), ("video", 1))
     assert metadata.output_embedding_lengths == (5, 4)
+    text_kwargs = processor._processor.call_args.kwargs.get("text_kwargs")
+    assert text_kwargs == (
+        {"return_text_replacement_offsets": True} if kwargs == "offsets" else None
+    )
 
 
 # ---------------------------------------------------------------------------
