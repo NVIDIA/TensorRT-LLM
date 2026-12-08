@@ -155,7 +155,11 @@ that reuses the blocks of an identical attached image fails in
 `fuse_input_embeds` with a token-count mismatch.
 
 The processor accepts dense FP16, BF16 and FP32 embeddings. Every value must
-be finite and have an absolute value at most 1024.
+be finite and have an absolute value at most 1024. After
+`_attach_multimodal_embeddings_impl`, each item's embedding must be 2-D with
+its `output_embedding_lengths` entry as the first dimension, all items must
+have one width, and the prompt must have one embedding slot per embedding
+vector.
 `trtllm-serve` also limits the serialized embeddings of one request to
 `TRTLLM_MM_EMBEDS_MAX_BYTES` (256 MiB by default). The LLM API accepts larger
 in-process tensors.
