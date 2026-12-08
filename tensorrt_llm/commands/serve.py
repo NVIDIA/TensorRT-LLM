@@ -287,7 +287,11 @@ def get_llm_args(
 
     explicit_cli_keys = explicit_cli_keys or set()
 
-    if gpus_per_node is None:
+    if gpus_per_node is None and os.getenv("RAY_LOCAL_WORLD_SIZE") is None:
+        # Under Ray the visible-device count describes the launcher, not the
+        # rank placement: leave gpus_per_node unset so the LLM args validator
+        # resolves it from Ray's world size instead of mistaking this
+        # synthesized default for an operator choice.
         gpus_per_node = device_count()
         if gpus_per_node == 0:
             raise no_visible_gpu_error()

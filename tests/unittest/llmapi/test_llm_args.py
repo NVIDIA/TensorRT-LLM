@@ -5292,6 +5292,25 @@ class TestServeDefaults:
         with patch("tensorrt_llm.commands.serve.device_count", return_value=1):
             yield
 
+    def test_ray_omitted_gpus_per_node_defers_to_llm_args(self, monkeypatch):
+        monkeypatch.setenv("RAY_LOCAL_WORLD_SIZE", "4")
+
+        llm_args, _ = get_llm_args(model=llama_model_path,
+                                   backend="pytorch",
+                                   tensor_parallel_size=8)
+
+        assert "gpus_per_node" not in llm_args
+
+    def test_ray_explicit_gpus_per_node_is_forwarded(self, monkeypatch):
+        monkeypatch.setenv("RAY_LOCAL_WORLD_SIZE", "4")
+
+        llm_args, _ = get_llm_args(model=llama_model_path,
+                                   backend="pytorch",
+                                   tensor_parallel_size=8,
+                                   gpus_per_node=4)
+
+        assert llm_args["gpus_per_node"] == 4
+
     def test_serve_get_llm_args_preserves_model_defaults(self):
         # No explicit CLI flags: only required params and serve-side defaults
         # reach the constructor; everything else is left for YAML / model
