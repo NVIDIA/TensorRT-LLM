@@ -582,7 +582,7 @@ class BaseMultimodalInputProcessor(ABC):
         rather than the wrapper `attach_multimodal_embeddings` itself. The
         returned `multimodal_data` holds `multimodal_embedding` and a
         `MultimodalItemMetadata` record whose `output_embedding_lengths` give
-        each item's embedding rows in prompt order. The wrapper has already
+        each item's embedding vectors in prompt order. The wrapper has already
         validated each modality's items. Each tensor is dense, on CPU or CUDA,
         and holds bounded finite FP16, BF16 or FP32 values. Its logical size
         in bytes fits in its backing storage. The tensor is detached and

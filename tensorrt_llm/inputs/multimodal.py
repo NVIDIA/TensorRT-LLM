@@ -354,6 +354,7 @@ def split_multimodal_embedding_items(
     ``"mm_embeddings"`` and per-item metadata by field name, for example
     ``{"mm_embeddings": tensor, "image_grid_thw": [1, 34, 46]}``. A bare
     tensor has no metadata. A single item may be passed without a list.
+    ``name`` starts the error message for a dict without ``"mm_embeddings"``.
     """
     if isinstance(items, (torch.Tensor, dict)):
         items = [items]
