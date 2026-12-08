@@ -170,6 +170,14 @@ class World(m.GitHub):
             "/pull/123", "/pull/4829"
         )
 
+    def writes_since(self, index: int = 0) -> list[tuple[str, str, dict | None]]:
+        return [
+            (method, endpoint, payload)
+            for method, endpoint, payload in self.calls[index:]
+            if method != "GET"
+            and not (endpoint == "graphql" and payload and payload["query"].startswith("query("))
+        ]
+
     def args(self, **overrides: object) -> argparse.Namespace:
         values = dict(
             source_pr="17",
@@ -278,9 +286,14 @@ class World(m.GitHub):
                             "isInMergeQueue": self.in_queue,
                             "autoMergeRequest": pr["auto_merge"],
                             "merged": pr["merged"],
+                            "closed": pr["state"] == "closed",
                         }
                     }
                 }
+            if "dequeuePullRequest" in query:
+                assert payload["variables"]["id"] == pr["node_id"] and self.in_queue
+                self.in_queue = False
+                return {"data": {}}
             if "disablePullRequestAutoMerge" in query:
                 pr["auto_merge"] = None
                 return {"data": {}}
@@ -569,9 +582,16 @@ def test_bot_attribution_survives_retry_and_squash_merge(world: World, merge_pat
         assert "enablePullRequestAutoMerge" in mutations[0]
         assert world.in_queue if merge_path == "queue-ready" else saved
         squash_message = f"{original.title} (#99)\n"
+        if merge_path == "queue-ready":
+            # A repository can use the editable PR description as the squash body.
+            assert "downstream adaptation" in followup["body"]
+            squash_message += followup["body"].replace(
+                "downstream adaptation", "edited attribution"
+            )
     else:
         squash_message = f"{saved['commit_title']}\n\n{saved['commit_message']}\n"
     tree = _git(world.consumer, "rev-parse", f"{followup['head']['sha']}^{{tree}}")
+    pre_merge_sha = world.main
     world.main = _git(
         world.consumer,
         "commit-tree",
@@ -582,10 +602,14 @@ def test_bot_attribution_survives_retry_and_squash_merge(world: World, merge_pat
     )
     followup.update(merged=True, merged_at="today", state="closed", merge_commit_sha=world.main)
     if queued:
-        world.queue_removals = [{"reason": "manual", "beforeCommit": {"oid": world.main}}]
+        if merge_path == "queue-waiting":
+            world.queue_removals = [{"reason": "manual", "beforeCommit": {"oid": world.main}}]
+            with pytest.raises(ValueError, match="no matching completed queue merge"):
+                m._make_plan(args, world)
+        world.queue_removals = [{"reason": "merged", "beforeCommit": {"oid": pre_merge_sha}}]
         with pytest.raises(ValueError, match="no matching completed queue merge"):
             m._make_plan(args, world)
-        world.queue_removals[0]["reason"] = "merged"
+        world.queue_removals[0]["beforeCommit"]["oid"] = world.main
     completed = m._make_plan(args, world)
     assert completed.completed_pr["merged"]
     assert completed.record == original.record
@@ -786,6 +810,38 @@ def test_auto_merge_tampering_disables_request(world: World) -> None:
     with pytest.raises(ValueError, match="verification failed"):
         m._publish(args, world, m._make_plan(args, world))
     assert world.prs[99]["auto_merge"] is None
+
+
+@pytest.mark.parametrize("already_armed", [True, False], ids=["pending-before", "queued-after"])
+def test_changed_followup_head_cancels_queue_request(
+    world: World, monkeypatch: pytest.MonkeyPatch, already_armed: bool
+) -> None:
+    world.overrides[f"repos/{_CONSUMER}/rules/branches/main"] = [
+        {"type": "merge_queue", "parameters": {"merge_method": "SQUASH"}}
+    ]
+    args = world.args(publish=True)
+    plan = m._make_plan(args, world)
+    pr = m._publish(args, world, plan)
+    live = world.prs[pr["number"]]
+    if already_armed:
+        live["auto_merge"] = {"enabled_by": {"login": "maintainer"}}
+        live["head"]["sha"] = "b" * 40
+    else:
+        world.state = "CLEAN"
+        api = world.api
+
+        def change_after_request(
+            endpoint: str, *, method: str = "GET", payload: dict | None = None
+        ) -> dict | list:
+            response = api(endpoint, method=method, payload=payload)
+            if world.in_queue:
+                live["head"]["sha"] = "b" * 40
+            return response
+
+        monkeypatch.setattr(world, "api", change_after_request)
+    with pytest.raises(ValueError, match="head changed"):
+        m._arm_auto_merge(world, plan, pr, "")
+    assert live["auto_merge"] is None and not world.in_queue
 
 
 @pytest.mark.parametrize("field,value", [("merged", False), ("base", {"ref": "release"})])
@@ -1853,7 +1909,7 @@ def test_completed_promotion_ignores_later_live_state(
     assert resumed.completed_pr["merge_commit_sha"] == merged
     assert resumed.record == plan.record
     m._publish(args, world, resumed)
-    assert all(method == "GET" for method, _, _ in world.calls)
+    assert not world.writes_since()
     assert not any(call[0] in ("fetch", "push", "commit", "worktree") for call in world.git_calls)
     assert len(world.comments) == 1
 
@@ -2174,20 +2230,9 @@ def test_bot_recovers_publication_after_cache_loss(
     if not pr.get("merged"):
         saved = copy.deepcopy(pr["auto_merge"])
         assert saved["merge_method"] == "squash"
-        writes = [
-            (method, endpoint, payload)
-            for method, endpoint, payload in world.calls
-            if method != "GET"
-            and (endpoint != "graphql" or payload["query"].startswith("mutation"))
-        ]
+        writes = world.writes_since()
         resumed.inspect(17)
-        repeated = [
-            (method, endpoint, payload)
-            for method, endpoint, payload in world.calls
-            if method != "GET"
-            and (endpoint != "graphql" or payload["query"].startswith("mutation"))
-        ]
-        assert writes == repeated
+        assert writes == world.writes_since()
         tree = _git(world.consumer, "rev-parse", f"{pr['head']['sha']}^{{tree}}")
         world.main = _git(
             world.consumer,
@@ -2212,7 +2257,7 @@ def test_bot_recovers_publication_after_cache_loss(
     final = b.Monitor(args, world, store)
     final.inspect(17)
     assert store.get("complete:17") == pr["html_url"]
-    assert all(method == "GET" for method, _, _ in world.calls[calls_before:])
+    assert not world.writes_since(calls_before)
     assert m._lock_at(world, _CONSUMER, world.main).commit == world.reviewed
     if committed:
         assert (

@@ -944,8 +944,6 @@ def _verify_followup(gh: GitHub, plan: Promotion, pr: dict) -> str:
         return _verify_remote_commit(gh, plan, gh.consumer_repo, pr["head"]["sha"])
     landed = _sha(pr["merge_commit_sha"])
     message = _verified_lock_change(gh, plan, gh.consumer_repo, landed, landed=True)
-    if re.search(r"(?:BEGIN|END) (?:VENDOR|PRIMTS) PROMOTION", message):
-        return _verify_record(gh, plan, message)
     # GitHub chooses the squash message for a merge queue. Bind the signed-off
     # PR head to the landed commit using the queue's own completion event.
     result = gh.api(
@@ -962,13 +960,16 @@ def _verify_followup(gh: GitHub, plan: Promotion, pr: dict) -> str:
     )
     node = result["data"]["node"]
     head = _sha(pr["head"]["sha"])
-    if (
-        node["headRefOid"] != head
-        or node["mergeCommit"] != {"oid": landed}
-        or node["timelineItems"]["nodes"] != [{"reason": "merged", "beforeCommit": {"oid": landed}}]
-    ):
-        raise ValueError("Missing promotion provenance and no matching completed queue merge.")
-    return _verify_remote_commit(gh, plan, gh.consumer_repo, head)
+    if node["headRefOid"] != head or node["mergeCommit"] != {"oid": landed}:
+        raise ValueError("Follow-up head or landed commit changed during verification.")
+    events = node["timelineItems"]["nodes"]
+    if events and events[0]["reason"] == "merged":
+        if events[0]["beforeCommit"] != {"oid": landed}:
+            raise ValueError("Landed SHA has no matching completed queue merge.")
+        return _verify_remote_commit(gh, plan, gh.consumer_repo, head)
+    if re.search(r"(?:BEGIN|END) (?:VENDOR|PRIMTS) PROMOTION", message):
+        return _verify_record(gh, plan, message)
+    raise ValueError("Missing promotion provenance and no matching completed queue merge.")
 
 
 def _check_document_change(before: dict, after: dict, plan: Promotion) -> None:
@@ -1173,20 +1174,38 @@ def _report_merged(pr: dict) -> None:
     )
 
 
-def _arm_auto_merge(gh: GitHub, plan: Promotion, pr: dict, message: str) -> None:
-    queued_base = _check_auto_merge(gh)
-    _check_current(gh, plan)
-    number, head = pr["number"], pr["head"]["sha"]
+def _checked_merge_status(gh: GitHub, pr: dict) -> dict:
+    """Return the verified head's status or disarm an open follow-up whose head moved."""
     status_query = {
         "query": (
             "query($id:ID!){node(id:$id){... on PullRequest{headRefOid mergeStateStatus "
-            "isMergeQueueEnabled isInMergeQueue autoMergeRequest{enabledAt} merged}}}"
+            "isMergeQueueEnabled isInMergeQueue autoMergeRequest{enabledAt} merged closed}}}"
         ),
         "variables": {"id": pr["node_id"]},
     }
     node = gh.api("graphql", method="POST", payload=status_query)["data"]["node"]
-    if node["headRefOid"] != head:
-        raise ValueError("Follow-up PR head changed; revalidate before enabling auto-merge.")
+    if node["headRefOid"] == pr["head"]["sha"]:
+        return node
+    if not node["closed"] and node["isInMergeQueue"]:
+        gh.api(
+            "graphql",
+            method="POST",
+            payload={
+                "query": "mutation($id:ID!){dequeuePullRequest(input:{id:$id}){clientMutationId}}",
+                "variables": {"id": pr["node_id"]},
+            },
+        )
+        node = gh.api("graphql", method="POST", payload=status_query)["data"]["node"]
+    if not node["closed"] and node["autoMergeRequest"]:
+        _disable_auto_merge(gh, pr)
+    raise ValueError("Follow-up PR head changed; revalidate before enabling auto-merge.")
+
+
+def _arm_auto_merge(gh: GitHub, plan: Promotion, pr: dict, message: str) -> None:
+    queued_base = _check_auto_merge(gh)
+    _check_current(gh, plan)
+    number, head = pr["number"], pr["head"]["sha"]
+    node = _checked_merge_status(gh, pr)
     if node["merged"]:
         _verify_followup(gh, plan, gh.get(f"repos/{gh.consumer_repo}/pulls/{number}"))
         return
@@ -1206,9 +1225,7 @@ def _arm_auto_merge(gh: GitHub, plan: Promotion, pr: dict, message: str) -> None
                 "variables": {"input": {"pullRequestId": pr["node_id"], "expectedHeadOid": head}},
             },
         )
-        latest = gh.api("graphql", method="POST", payload=status_query)["data"]["node"]
-        if latest["headRefOid"] != head:
-            raise ValueError("Follow-up PR head changed while requesting the merge queue.")
+        latest = _checked_merge_status(gh, pr)
         if latest["merged"]:
             _verify_followup(gh, plan, gh.get(f"repos/{gh.consumer_repo}/pulls/{number}"))
         elif not (latest["isInMergeQueue"] or latest["autoMergeRequest"]):

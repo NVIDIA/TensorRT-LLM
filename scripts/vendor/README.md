@@ -257,6 +257,8 @@ The bot requests a squash merge when publishing. On a base branch with a
 squash merge queue, it enqueues the reviewed head if eligible or enables
 auto-merge while checks and owner reviews are pending. GitHub chooses the
 queued squash message. The follow-up head retains the signed-off provenance.
+If either admission check observes a changed head on an open follow-up, the
+bot dequeues it or disables pending auto-merge before requiring revalidation.
 
 ```bash
 python scripts/vendor/bot.py status --workdir /path/to/private/vendor-bot-state
@@ -471,10 +473,12 @@ Recovery checks the deterministic promotion PR/branch and its signed-off commit
 before parsing the source PR description or consulting upstream PR heads. It
 verifies the operation identity, lock-only diff, and provenance, then resumes
 the recorded operation. Completed promotions are verified against their squash
-commit without requiring the old source fork or mutable PR metadata. For a
-queued squash that omits the record, the tool verifies GitHub's completed
-queue event for that PR and landed SHA, the exact lock-only change on the
-consumer base, and the signed-off record and lock change on the PR head.
+commit without requiring the old source fork or mutable PR metadata. The tool
+checks the PR's queue history before choosing where to read the record. For a
+queued squash it verifies the completed queue event and landed SHA, the exact
+lock-only change on the consumer base, and the signed-off record and lock
+change on the PR head. This also applies when the squash body contains a copy
+of the record. Direct squashes use the verified landed message.
 For refresh audits, fetch the follow-up PR's head commit (for example,
 `git fetch origin refs/pull/NUMBER/head`) to read the record. Existing
 feedback, reviews, CI-skip comments, and auto-merge settings are discovered from
