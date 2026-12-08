@@ -9820,11 +9820,15 @@ class PyExecutor:
             # Targets without lm_head can expose their unpadded output vocabulary.
             vocab_size = getattr(self.model_engine.model,
                                  "embedding_bias_vocab_size", None)
-        if vocab_size is None:
-            return
 
         for idx, val in embedding_bias:
-            if not 0 <= idx < vocab_size:
+            if idx < 0:
+                if vocab_size is not None:
+                    raise ValueError(
+                        f"Embedding bias index must be in [0, {vocab_size - 1}]"
+                    )
+                raise ValueError("Embedding bias index must be non-negative")
+            if vocab_size is not None and idx >= vocab_size:
                 raise ValueError(
                     f"Embedding bias index must be in [0, {vocab_size - 1}]")
             if not math.isfinite(val):

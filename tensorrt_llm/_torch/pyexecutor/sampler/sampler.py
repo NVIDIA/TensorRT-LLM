@@ -1279,6 +1279,8 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
     @override
     def release_request(self, request: LlmRequest) -> None:
         self._finish_reasons_handler.release_request(request)
+        if self._embedding_bias_cache is not None:
+            self._embedding_bias_cache.release_request(request)
         # The staged batch is reused only by the same requests on a later step, which a released
         # request never joins again; dropping it keeps it from holding the request (and the
         # outputs it owns, such as generation logits) after its output was returned.
@@ -2650,11 +2652,9 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
 
         # Handle embedding bias
         if self._embedding_bias_cache is None:
-            # Always initializing to ensure correct KV cache sizing
             self._embedding_bias_cache = EmbeddingBiasCache(
                 logit_dtype=logits_cuda.dtype,
                 vocab_size=logits_cuda.size(-1),
-                max_seq_slots=self.max_num_sequences,
                 device=logits_cuda.device,
             )
         self._embedding_bias_cache.apply_bias(

@@ -971,9 +971,22 @@ def test_sparse_offload_admission_fails_only_prefill_request(
     assert executor._handle_errors.call_count == int(offload)
 
 
-@pytest.mark.parametrize("bad_id", [-1, 10])
-def test_embedding_bias_rejection_is_per_request(bad_id: int) -> None:
-    model = types.SimpleNamespace(embedding_bias_vocab_size=10)
+@pytest.mark.parametrize(
+    ("vocab_size", "bad_id", "expected_error"),
+    [
+        (10, -1, "Embedding bias index must be in [0, 9]"),
+        (10, 10, "Embedding bias index must be in [0, 9]"),
+        (None, -1, "Embedding bias index must be non-negative"),
+    ],
+)
+def test_embedding_bias_rejection_is_per_request(
+    vocab_size: int | None, bad_id: int, expected_error: str
+) -> None:
+    model = (
+        types.SimpleNamespace(embedding_bias_vocab_size=vocab_size)
+        if vocab_size is not None
+        else types.SimpleNamespace()
+    )
     requests = [_make_admission_request(i) for i in range(3)]
     for request, token_id in zip(requests, (0, bad_id, 9)):
         request.py_embedding_bias = ((token_id, 1.0),)
@@ -986,7 +999,7 @@ def test_embedding_bias_rejection_is_per_request(bad_id: int) -> None:
     assert PyExecutor._fetch_and_activate_new_requests(executor) == [requests[0], requests[2]]
     assert executor.active_requests == [requests[0], requests[2]]
     executor._handle_errors.assert_called_once_with(
-        "Embedding bias index must be in [0, 9]", requests=[requests[1]], charge_budget=False
+        expected_error, requests=[requests[1]], charge_budget=False
     )
 
 
