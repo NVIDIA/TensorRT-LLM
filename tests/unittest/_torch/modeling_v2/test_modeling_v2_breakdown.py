@@ -23,8 +23,7 @@ from tensorrt_llm._torch.modeling_v2.breakdown import (
 
 _needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
-# GPU work between two probes: a few milliseconds on any recent GPU, which hides the host's launch
-# of the probes after it.
+# GPU work between two probes: a few milliseconds on any recent GPU.
 _SLEEP_CYCLES = 10_000_000
 
 
@@ -128,8 +127,6 @@ def test_eager_recording():
         (FORWARD_END, None),
     ]
     assert all(s.ms >= 0 for s in segments)
-    # The busy segment holds the sleep; the empty ones only a probe.
-    assert segments[0].ms > max(segments[1].ms, segments[2].ms)
     stamps = recording.timestamps_ns(forward)
     assert sum(s.ms for s in segments) == pytest.approx((stamps[-1] - stamps[0]) / 1e6)
 
@@ -167,7 +164,10 @@ def test_captured_forward_is_rewritten_by_every_replay():
     graph.replay()
     second = recording.timestamps_ns(forward)
     assert second[0] > first[-1]
-    assert recording.segments(forward)[0].ms > 0
+    # A replay launches every kernel at once, so no host pause falls between two probes: the busy
+    # segment holds the sleep, the empty ones only a probe.
+    segments = recording.segments(forward)
+    assert segments[0].ms > max(segments[1].ms, segments[2].ms)
 
 
 @_needs_gpu

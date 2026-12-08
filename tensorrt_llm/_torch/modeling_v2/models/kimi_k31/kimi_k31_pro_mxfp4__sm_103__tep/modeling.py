@@ -139,7 +139,16 @@ from tensorrt_llm._torch.attention.backends.interface import (
 )
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import step_contract_enabled
-from tensorrt_llm._torch.modeling_v2.breakdown import forward_end, forward_start, probe
+from tensorrt_llm._torch.modeling_v2.breakdown import (
+    ATTN,
+    COMM,
+    MHC,
+    MLP,
+    MOE,
+    forward_end,
+    forward_start,
+    probe,
+)
 from tensorrt_llm._torch.modeling_v2.catalog.attention.mla_rope_generation import (
     mla_rope_generation,
 )
@@ -4207,10 +4216,12 @@ class K31DecoderLayer(nn.Module):
             num_snapshots += 1
             valid_block_residual = block_residual[:num_snapshots]
             prefix_sum = None
-        # Breakdown segments of a layer (``modeling_v2/breakdown.py``): ``mix`` (the previous layer's pending MoE
-        # add, the attention-residual mix and the input norm), ``mixer`` (KDA or MLA + DSA, without an o_proj the
-        # next mix finishes), ``post_mixer`` (that o_proj, the mix and the post-attention norm) and ``mlp``.
-        probe("mix", self.layer_idx)
+        # Breakdown segments of a layer, one per module (``modeling_v2/breakdown.py``): MHC (the attention-residual
+        # mix, its norm and the block snapshot; the mix kernel also adds a pending MoE output of the previous layer),
+        # ATTN (KDA or MLA + DSA; with its o_proj and that o_proj's all-reduce where no push chain defers them), MHC
+        # (the mix before the MLP; the push chain's o_proj and all-reduce run in its kernel) and MOE (router, routed
+        # and shared experts, and the fused tail with its collectives) or MLP.
+        probe(MHC, self.layer_idx)
 
         if self.is_kda:
             # On a residual-add layer the mix below finishes the o_proj all-reduce.
@@ -4227,7 +4238,7 @@ class K31DecoderLayer(nn.Module):
                 hidden_states = self.self_attn(hidden_states, attn_metadata)
             finally:
                 mixer._k31_defer_oproj = False
-        probe("mixer", self.layer_idx)
+        probe(ATTN, self.layer_idx)
 
         if isinstance(hidden_states, _K31PendingOproj):
             pending = hidden_states
@@ -4274,12 +4285,12 @@ class K31DecoderLayer(nn.Module):
                 self.mlp_res_norm,
                 self.post_attention_layernorm,
             )
-        probe("post_mixer", self.layer_idx)
+        probe(MHC, self.layer_idx)
         if self.is_moe:
             if self._k31_pending_out:
                 pending = self.block_sparse_moe.forward_pending(hidden_states, prefix_sum)
                 if pending is not None:
-                    probe("mlp", self.layer_idx)
+                    probe(MOE, self.layer_idx)
                     return pending, num_snapshots
             moe_out = self.block_sparse_moe(
                 hidden_states,
@@ -4290,7 +4301,7 @@ class K31DecoderLayer(nn.Module):
                 if _k31_residual_add_fits(prefix_sum, routed_out, shared_out):
                     # prefix + (routed + shared) in one kernel, bitwise to the two adds.
                     out = k31_moe_residual_add(prefix_sum, routed_out, shared_out)
-                    probe("mlp", self.layer_idx)
+                    probe(MOE, self.layer_idx)
                     return out, num_snapshots
                 moe_out = routed_out + shared_out
             hidden_states = moe_out
@@ -4298,7 +4309,7 @@ class K31DecoderLayer(nn.Module):
             hidden_states = self.mlp.low_m_forward(hidden_states)
 
         prefix_sum = prefix_sum + hidden_states
-        probe("mlp", self.layer_idx)
+        probe(MOE if self.is_moe else MLP, self.layer_idx)
         return prefix_sum, num_snapshots
 
     @property
@@ -4358,16 +4369,18 @@ class K31DecoderLayer(nn.Module):
             num_snapshots += 1
             valid_block_residual = block_residual[:num_snapshots]
             prefix_sum = None
-        # The breakdown segments of ``forward``; here ``mixer`` and ``mlp`` include their all-gather and
-        # reduce-scatter.
-        probe("mix", self.layer_idx)
+        # The breakdown segments of ``forward``, and COMM for the all-gather and the reduce-scatter around the
+        # attention mixer and the dense MLP; the MoE block runs its own collectives (in MOE).
+        probe(MHC, self.layer_idx)
         full = sp.gather([hidden_states])[0][: sp.num_tokens]
+        probe(COMM, self.layer_idx)
         if self.is_kda:
             partial = self.linear_attn(full, attn_metadata, reduce_output=False)
         else:
             partial = self.self_attn(full, attn_metadata, reduce_output=False)
+        probe(ATTN, self.layer_idx)
         hidden_states = sp.reduce_scatter([partial])[0]
-        probe("mixer", self.layer_idx)
+        probe(COMM, self.layer_idx)
 
         if prefix_sum is None:
             prefix_sum = hidden_states
@@ -4387,28 +4400,35 @@ class K31DecoderLayer(nn.Module):
                 self.mlp_res_norm,
                 self.post_attention_layernorm,
             )
-        probe("post_mixer", self.layer_idx)
+        probe(MHC, self.layer_idx)
         if self.is_moe:
             routed_out, shared_out = self.block_sparse_moe.forward_seq_parallel(hidden_states, sp)
             if _k31_residual_add_fits(prefix_sum, routed_out, shared_out):
                 # prefix + (routed + shared) in one kernel, bitwise to the two adds.
                 out = k31_moe_residual_add(prefix_sum, routed_out, shared_out)
-                probe("mlp", self.layer_idx)
+                probe(MOE, self.layer_idx)
                 return out, num_snapshots
             hidden_states = routed_out + shared_out
+            last_segment = MOE
         elif self.mlp_tp_size == self.tp_size:
             full = sp.gather([hidden_states])[0]
+            probe(COMM, self.layer_idx)
             partial = self.mlp(full, reduce=False)
+            probe(MLP, self.layer_idx)
             hidden_states = sp.reduce_scatter([partial])[0]
+            last_segment = COMM
         else:
             # The dense MLP is sharded over a subgroup of the TP ranks (and replicated across subgroups), so its
             # partials do not sum over the whole TP group: run it on all rows and keep this rank's.
-            full = self.mlp(sp.gather([hidden_states])[0])
+            full = sp.gather([hidden_states])[0]
+            probe(COMM, self.layer_idx)
+            full = self.mlp(full)
             begin = sp.mapping.tp_rank * sp.rows
             hidden_states = full[begin : begin + sp.rows]
+            last_segment = MLP
 
         prefix_sum = prefix_sum + hidden_states
-        probe("mlp", self.layer_idx)
+        probe(last_segment, self.layer_idx)
         return prefix_sum, num_snapshots
 
     def skip_forward(
@@ -4616,8 +4636,9 @@ class K31TextModel(DecoderModel):
             self.output_attn_res_norm,
             self.norm,
         )
-        out = sp.gather([out])[0][: sp.num_tokens]
         probe("final_norm")
+        out = sp.gather([out])[0][: sp.num_tokens]
+        probe(COMM)
         return out
 
     def _forward_layers(

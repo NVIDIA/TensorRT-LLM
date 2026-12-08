@@ -74,8 +74,8 @@ def _tool_result():
     )
     segments = [
         {"name": "embed", "layer": None, "ms": [0.05]},
-        {"name": "mixer", "layer": 0, "ms": [1.5]},
-        {"name": "mlp", "layer": 0, "ms": [4.0]},
+        {"name": "attn", "layer": 0, "ms": [1.5]},
+        {"name": "moe", "layer": 0, "ms": [4.0]},
         {"name": "end", "layer": None, "ms": [0.1]},
     ]
     measured = {"forward_ms": [5.5], "probed_forward_ms": [5.65], "segments": segments}
@@ -103,18 +103,19 @@ def test_harness_reads_the_tool_metric_lines(harness):
     for metrics in parsed.values():
         assert set(harness["E2E_BREAKDOWN_REQUIRED_METRICS"]) <= set(metrics)
         assert metrics["forward"] == pytest.approx(5.5)
-        assert metrics["kda_moe_mlp"] == pytest.approx(4.0)
+        assert metrics["layers_moe"] == pytest.approx(4.0)
+        assert metrics["kda_moe_moe"] == pytest.approx(4.0)
 
 
 def test_regression_metrics_are_reported_metrics(harness):
     reported = {
         f"d_eb_{name}" for name in report.summary_metrics(_tool_result()["cases"]["decode_b8_kv8k"])
     }
+    # Only the unprobed forward gates a build; the probe overhead is uploaded and never compared.
+    assert harness["E2E_BREAKDOWN_REGRESSION_METRICS"] == ["d_eb_forward"]
+    assert tuple(harness["E2E_BREAKDOWN_UNCOMPARED_METRICS"]) == ("d_eb_probe_overhead",)
     assert set(harness["E2E_BREAKDOWN_REGRESSION_METRICS"]) <= reported
     assert set(harness["E2E_BREAKDOWN_UNCOMPARED_METRICS"]) <= reported
-    assert not set(harness["E2E_BREAKDOWN_REGRESSION_METRICS"]) & set(
-        harness["E2E_BREAKDOWN_UNCOMPARED_METRICS"]
-    )
 
 
 def test_breakdown_case_db_fields(harness):

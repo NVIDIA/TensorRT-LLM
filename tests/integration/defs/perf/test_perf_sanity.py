@@ -6159,11 +6159,9 @@ class PerfSanityTestConfig:
         device_count = get_device_count()
         launches = []
         for server_idx, server_cmd in enumerate(commands.server_cmds):
+            # It runs the E2E breakdown, which starts no server.
             if server_idx in self.server_breakdown_configs:
-                pytest.skip(
-                    f"{self.server_configs[server_idx].name} runs the E2E breakdown, which "
-                    "starts no server"
-                )
+                continue
             if self.runtime == GEN_ONLY_NO_CONTEXT_RUNTIME:
                 server_config = self.server_configs[server_idx][1]
                 server_cmd = server_cmd[0]
@@ -6195,6 +6193,10 @@ class PerfSanityTestConfig:
                     server_name,
                     server_idx,
                 )
+            )
+        if not launches:
+            pytest.skip(
+                "Every server config of the case runs the E2E breakdown, which starts no server"
             )
         for server_cmd, server_env, model_dirs, num_frontends, server_name, server_idx in launches:
             run_cold_warmup(

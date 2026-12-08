@@ -76,10 +76,8 @@ def parse_cases(entries: Any) -> List[BreakdownCase]:
         if not isinstance(name, str) or not _NAME.match(name):
             raise ValueError(f"breakdown case {index}: name {name!r} must match {_NAME.pattern}")
 
-        def integer(key: str, minimum: int, default: Optional[int] = None) -> Optional[int]:
+        def integer(key: str, minimum: int, default: Optional[int] = None) -> int:
             value = entry.get(key, default)
-            if value is None:
-                return None
             if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
                 raise ValueError(f"breakdown case {name}: {key} must be an integer >= {minimum}")
             return value
@@ -90,7 +88,8 @@ def parse_cases(entries: Any) -> List[BreakdownCase]:
                 batch_size=integer("batch_size", 1),
                 input_len=integer("input_len", 1),
                 kv_len=integer("kv_len", 0, 0),
-                iterations=integer("iterations", 1),
+                # Without one, the case runs the tool's iteration count.
+                iterations=None if entry.get("iterations") is None else integer("iterations", 1),
             )
         )
     names = [case.name for case in cases]
@@ -112,14 +111,17 @@ def engine_llm_args(
     *,
     tokens_per_decode_step: int,
     load_format: str,
+    greedy_graphs_only: bool = False,
 ) -> Dict[str, Any]:
     """``llm_args``, a serving configuration, as the breakdown builds its engine from it.
 
-    The weights come in ``load_format``; the batch and token bounds just fit the cases, so that
-    the startup warmup autotunes and captures no more than the cases run; the decode CUDA graphs
-    are those of the decode cases' batch sizes (none without a decode case) and prefill runs
-    eagerly. ``max_seq_len`` keeps the serving value, which sizes the attention workspaces of the
-    decode graphs, unless a case needs more.
+    The weights come in ``load_format``; the batch and token bounds just fit the cases; the decode
+    CUDA graphs are those of the decode cases' batch sizes (none without a decode case) and
+    prefill runs eagerly. ``max_seq_len`` keeps the serving value, which sizes the attention
+    workspaces of the decode graphs, unless a case needs more. The cases' requests decode
+    greedily: with ``greedy_graphs_only`` (one-engine speculative decoding, which captures a graph
+    per sampling variant) only the greedy graphs are captured, unless the serving configuration
+    lists sampling variants without them.
     """
     args = dict(llm_args)
     args["load_format"] = load_format
@@ -138,6 +140,8 @@ def engine_llm_args(
         graphs = dict(args.get("cuda_graph_config") or {})
         graphs.pop("max_batch_size", None)
         graphs["batch_sizes"] = decode_batch_sizes
+        if greedy_graphs_only and "greedy" in (graphs.get("sampling_variants") or ["greedy"]):
+            graphs["sampling_variants"] = ["greedy"]
         args["cuda_graph_config"] = graphs
     else:
         args["cuda_graph_config"] = None

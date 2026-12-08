@@ -1,14 +1,29 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# E2E breakdown of Kimi K3.1 Pro MXFP4 modeling_v2 TEP8 on GB300 (2 nodes x 4 GPUs), target
-# kimi_k31_pro_mxfp4__sm_103__tep: the engine of the TEP8 DFlash2 (verify width 5) 8k1k serving
-# configuration, built with dummy weights, times one forward of each case and splits it at the
-# target's probes (per layer: mix, mixer, post_mixer, mlp; per kind: KDA or MLA, MoE or dense).
-# No server or client runs.
+# E2E breakdown of Kimi K3.1 Pro MXFP4 modeling_v2 on GB300 (4 GPUs per node). Each server config
+# is the engine of one serving role of the Kimi K3.1 MXFP4 perf-sanity cases (aggregated,
+# disaggregated context, disaggregated generation), built with dummy weights: its parallel layout,
+# batch and token limits, sparse attention, speculative decoding and kernel environment. Its cases
+# are the batches that role typically runs. The tool times one forward of each case and splits it
+# at the target's probes into the modules of every layer (attn, moe or mlp, mhc), summed per
+# module and per layer kind (KDA or MLA, MoE or dense). No server or client runs.
 #
-# Decode cases (input_len 1) replay their CUDA graph on kv_len cached tokens of seeded random
-# KV cache and KDA state; prefill cases run eagerly, after kv_len cached tokens.
+# Decode cases (input_len 1) replay their CUDA graph on kv_len cached tokens of seeded random KV
+# cache and KDA state; prefill cases run eagerly after kv_len cached tokens, also the chunks of up
+# to 4096 tokens that a context server replays as CUDA graphs. Under attention DP every rank runs
+# the case's batch. KV block reuse and KDA state snapshots stay off. No engine has a cache
+# transceiver, so the DFlash2 drafter keeps its context in a ring of 1056 rows per request, where a
+# disaggregated server keeps it in KV cache pages, and a prefill case also drafts, where the drafter
+# of a disaggregated context server only stores the prompt's context. The tool sizes the KV cache
+# pool by its memory fraction, without the estimation that the config-time check of the drafter
+# context buffers assumes, so every config skips that check. Without it the fraction applies to the
+# memory that a serving engine keeps for its activations as well, so the TEP8 context server's
+# fraction is lower than its serving config's: the timed forwards must fit beside the pool, as the
+# tool checks. The 8k1k cases decode at kv_len 8704 (8192 + 1024 / 2).
+# The AgentX lengths are medians of the semianalysis_cc_traces_weka_062126 trace replay at a 1M
+# context: decode KV 220160, the KV under an 8192-token prefill chunk 96256 and under a 16384-token
+# chunk 94208, and a 2048-token turn on its 137216 cached tokens.
 metadata:
   model_name: kimi_k3.1_pro_mxfp4
   supported_gpus:
@@ -16,14 +31,13 @@ metadata:
 hardware:
   gpus_per_node: 4
 server_configs:
+# TEP8 aggregated (kimi_k31_pro_mxfp4__sm_103__tep): the 8k1k con8/con1 server.
 - name: kimi_k31_pro_mxfp4_tep8_dflash2w5_breakdown
   model_name: kimi_k3.1_pro_mxfp4
   gpus: 8
   server_env_var: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True TLLM_DISABLE_ALLREDUCE_AUTOTUNE=1 TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.25
   modeling_v2: require
   trust_remote_code: true
-  print_iter_log: true
-  enable_iter_perf_stats: true
   tensor_parallel_size: 8
   moe_expert_parallel_size: 8
   pipeline_parallel_size: 1
@@ -33,8 +47,6 @@ server_configs:
   max_batch_size: 8
   max_num_tokens: 8192
   max_seq_len: 16384
-  stream_interval: 20
-  num_postprocess_workers: 4
   cuda_graph_config:
     enable_padding: true
     batch_sizes: [1, 2, 3, 4, 5, 6, 7, 8]
@@ -55,21 +67,302 @@ server_configs:
     max_draft_len: 4
     speculative_model: Kimi-K3.1-Dflash2-Preview
     use_rejection_sampling: true
+    skip_ctx_buffer_budget_check: true
   breakdown_configs:
-  # A decode step of con1 and con8 on an 8k prompt
-  - name: decode_b1_kv8k
-    batch_size: 1
-    input_len: 1
-    kv_len: 8192
-  - name: decode_b8_kv8k
+  - name: decode_b8_kv8704
     batch_size: 8
     input_len: 1
-    kv_len: 8192
-  # An 8k prompt in one chunk, and its second 4k chunk
+    kv_len: 8704
+  - name: decode_b1_kv8704
+    batch_size: 1
+    input_len: 1
+    kv_len: 8704
   - name: prefill_b1_8k
     batch_size: 1
     input_len: 8192
-  - name: prefill_b1_4k_on_4k
+
+# TEP8 disaggregated context server (kimi_k31_pro_mxfp4__sm_103__tep): of the 8k1k con128 case
+# (two 8k prompts per 16k-token step) and of the AgentX con1 and con56 cases. The AgentX con1
+# context server drafts 7 tokens, this one 4.
+- name: kimi_k31_pro_mxfp4_tep8_ctx_dflash2w5_breakdown
+  model_name: kimi_k3.1_pro_mxfp4
+  gpus: 8
+  server_env_var: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True NCCL_GRAPH_MIXING_SUPPORT=0 CUDA_SCALE_LAUNCH_QUEUES=4x TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET=2147483648 TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.25
+  modeling_v2: require
+  trust_remote_code: true
+  tensor_parallel_size: 8
+  moe_expert_parallel_size: 8
+  pipeline_parallel_size: 1
+  enable_attention_dp: false
+  enable_chunked_prefill: true
+  disable_mm_encoder: true
+  max_batch_size: 8
+  max_num_tokens: 16384
+  max_seq_len: 1048576
+  moe_config:
+    max_num_tokens: 33024
+  kv_cache_config:
+    use_kv_cache_manager_v2: true
+    dtype: fp8
+    tokens_per_block: 64
+    enable_block_reuse: false
+    mamba_ssm_cache_dtype: float32
+    free_gpu_memory_fraction: 0.3
+  sparse_attention_config:
+    algorithm: dsa
+    indexer_k_dtype: fp8
+    q_split_threshold: 1024
+  speculative_config:
+    decoding_type: DFlash
+    max_draft_len: 4
+    speculative_model: Kimi-K3.1-Dflash2-Preview
+    use_rejection_sampling: true
+    skip_ctx_buffer_budget_check: true
+  breakdown_configs:
+  - name: prefill_b2_8k
+    batch_size: 2
+    input_len: 8192
+  - name: prefill_b1_16k_on_94208
     batch_size: 1
-    input_len: 4096
-    kv_len: 4096
+    input_len: 16384
+    kv_len: 94208
+  - name: prefill_b1_2k_on_137216
+    batch_size: 1
+    input_len: 2048
+    kv_len: 137216
+
+# TEP8 disaggregated generation server with MoE TP4 x EP2 (kimi_k31_pro_mxfp4__sm_103__tep): of
+# the AgentX con56 case (about 18 sessions on each of its three servers).
+- name: kimi_k31_pro_mxfp4_tep8_moetp4_gen_dflash2w5_breakdown
+  model_name: kimi_k3.1_pro_mxfp4
+  gpus: 8
+  server_env_var: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True NCCL_GRAPH_MIXING_SUPPORT=0 TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET=536870912 TLLM_DISABLE_ALLREDUCE_AUTOTUNE=1 TLLM_TRTLLMGEN_FORCE_SEPARATED_ROUTING=1 TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.25
+  modeling_v2: require
+  trust_remote_code: true
+  tensor_parallel_size: 8
+  moe_tensor_parallel_size: 4
+  moe_expert_parallel_size: 2
+  pipeline_parallel_size: 1
+  enable_attention_dp: false
+  disable_mm_encoder: true
+  max_batch_size: 32
+  max_num_tokens: 192
+  max_seq_len: 1048576
+  cuda_graph_config:
+    enable_padding: true
+  kv_cache_config:
+    use_kv_cache_manager_v2: true
+    dtype: fp8
+    tokens_per_block: 64
+    enable_block_reuse: false
+    mamba_ssm_cache_dtype: float32
+    free_gpu_memory_fraction: 0.8
+    avg_seq_len: 170000
+  sparse_attention_config:
+    algorithm: dsa
+    indexer_k_dtype: fp8
+  speculative_config:
+    decoding_type: DFlash
+    max_draft_len: 4
+    speculative_model: Kimi-K3.1-Dflash2-Preview
+    use_rejection_sampling: true
+    skip_ctx_buffer_budget_check: true
+  breakdown_configs:
+  - name: decode_b16_kv220160
+    batch_size: 16
+    input_len: 1
+    kv_len: 220160
+
+# TEP32 disaggregated generation server with MoE TP4 x EP8 and DFlash2 verify width 8
+# (kimi_k31_pro_mxfp4__sm_103__tep): of the AgentX con1 case.
+- name: kimi_k31_pro_mxfp4_tep32_moetp4_gen_dflash2w8_breakdown
+  model_name: kimi_k3.1_pro_mxfp4
+  gpus: 32
+  server_env_var: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True NCCL_GRAPH_MIXING_SUPPORT=0 TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET=536870912 TLLM_DISABLE_ALLREDUCE_AUTOTUNE=1 TLLM_TRTLLMGEN_FORCE_SEPARATED_ROUTING=1 TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.68
+  modeling_v2: require
+  trust_remote_code: true
+  tensor_parallel_size: 32
+  moe_tensor_parallel_size: 4
+  moe_expert_parallel_size: 8
+  pipeline_parallel_size: 1
+  enable_attention_dp: false
+  disable_mm_encoder: true
+  max_batch_size: 32
+  max_num_tokens: 256
+  max_seq_len: 1048576
+  cuda_graph_config:
+    enable_padding: true
+  kv_cache_config:
+    use_kv_cache_manager_v2: true
+    dtype: fp8
+    tokens_per_block: 64
+    enable_block_reuse: false
+    mamba_ssm_cache_dtype: float32
+    free_gpu_memory_fraction: 0.8
+    avg_seq_len: 310000
+  sparse_attention_config:
+    algorithm: dsa
+    indexer_k_dtype: fp8
+  speculative_config:
+    decoding_type: DFlash
+    max_draft_len: 7
+    speculative_model: Kimi-K3.1-Dflash2-Preview
+    use_rejection_sampling: true
+    skip_ctx_buffer_budget_check: true
+  breakdown_configs:
+  - name: decode_b1_kv220160
+    batch_size: 1
+    input_len: 1
+    kv_len: 220160
+
+# DEP16 aggregated (kimi_k31_pro_mxfp4__sm_103__dep): the 8k1k con128/con16 (8 and 1 requests per
+# rank) and AgentX con64 (4 sessions per rank) servers, with the AgentX server's max_seq_len,
+# memory fraction and NCCL_GRAPH_MIXING_SUPPORT.
+- name: kimi_k31_pro_mxfp4_dep16_dflash2w5_breakdown
+  model_name: kimi_k3.1_pro_mxfp4
+  gpus: 16
+  server_env_var: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True NCCL_GRAPH_MIXING_SUPPORT=0 CUDA_SCALE_LAUNCH_QUEUES=4x TLLM_DISABLE_ALLREDUCE_AUTOTUNE=1 TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.25
+  modeling_v2: require
+  trust_remote_code: true
+  tensor_parallel_size: 16
+  moe_expert_parallel_size: 16
+  pipeline_parallel_size: 1
+  enable_attention_dp: true
+  enable_chunked_prefill: true
+  disable_mm_encoder: true
+  max_batch_size: 8
+  max_num_tokens: 8192
+  max_seq_len: 1048576
+  cuda_graph_config:
+    enable_padding: true
+    batch_sizes: [1, 2, 3, 4, 5, 6, 7, 8]
+  moe_config:
+    max_num_tokens: 32768
+  kv_cache_config:
+    use_kv_cache_manager_v2: true
+    dtype: fp8
+    tokens_per_block: 64
+    enable_block_reuse: false
+    mamba_ssm_cache_dtype: float32
+    free_gpu_memory_fraction: 0.65
+  sparse_attention_config:
+    algorithm: dsa
+    indexer_k_dtype: fp8
+  speculative_config:
+    decoding_type: DFlash
+    max_draft_len: 4
+    speculative_model: Kimi-K3.1-Dflash2-Preview
+    use_rejection_sampling: true
+    skip_ctx_buffer_budget_check: true
+  breakdown_configs:
+  - name: decode_b8_kv8704
+    batch_size: 8
+    input_len: 1
+    kv_len: 8704
+  - name: decode_b1_kv8704
+    batch_size: 1
+    input_len: 1
+    kv_len: 8704
+  - name: prefill_b1_8k
+    batch_size: 1
+    input_len: 8192
+  - name: decode_b4_kv220160
+    batch_size: 4
+    input_len: 1
+    kv_len: 220160
+  - name: prefill_b1_8k_on_96256
+    batch_size: 1
+    input_len: 8192
+    kv_len: 96256
+
+# DEP16 disaggregated generation server (kimi_k31_pro_mxfp4__sm_103__dep): of the 8k1k con128
+# case (8 requests per rank) and of the AgentX con540 case, whose ranks hold about 20 requests of
+# the median length (a rank's KV cache takes 4.4M tokens), 16 here. The AgentX con540 generation
+# server also places its experts by an EPLB file and samples drafts with advanced_sampling_mode
+# no_topk; this one does neither.
+- name: kimi_k31_pro_mxfp4_dep16_gen_dflash2w5_breakdown
+  model_name: kimi_k3.1_pro_mxfp4
+  gpus: 16
+  server_env_var: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True NCCL_GRAPH_MIXING_SUPPORT=0 TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET=536870912 TLLM_DISABLE_ALLREDUCE_AUTOTUNE=1 TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.25
+  modeling_v2: require
+  trust_remote_code: true
+  tensor_parallel_size: 16
+  moe_expert_parallel_size: 16
+  pipeline_parallel_size: 1
+  enable_attention_dp: true
+  disable_mm_encoder: true
+  max_batch_size: 32
+  max_num_tokens: 256
+  max_seq_len: 1048576
+  cuda_graph_config:
+    enable_padding: true
+  kv_cache_config:
+    use_kv_cache_manager_v2: true
+    dtype: fp8
+    tokens_per_block: 64
+    enable_block_reuse: false
+    mamba_ssm_cache_dtype: float32
+    free_gpu_memory_fraction: 0.9
+    avg_seq_len: 140000
+  sparse_attention_config:
+    algorithm: dsa
+    indexer_k_dtype: fp8
+  speculative_config:
+    decoding_type: DFlash
+    max_draft_len: 4
+    speculative_model: Kimi-K3.1-Dflash2-Preview
+    use_rejection_sampling: true
+    skip_ctx_buffer_budget_check: true
+  breakdown_configs:
+  - name: decode_b8_kv8704
+    batch_size: 8
+    input_len: 1
+    kv_len: 8704
+  - name: decode_b16_kv220160
+    batch_size: 16
+    input_len: 1
+    kv_len: 220160
+
+# DEP16 disaggregated context server (kimi_k31_pro_mxfp4__sm_103__dep): of the AgentX con540 case.
+- name: kimi_k31_pro_mxfp4_dep16_ctx_dflash2w5_breakdown
+  model_name: kimi_k3.1_pro_mxfp4
+  gpus: 16
+  server_env_var: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True NCCL_GRAPH_MIXING_SUPPORT=0 CUDA_SCALE_LAUNCH_QUEUES=4x TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET=2147483648 TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.25
+  modeling_v2: require
+  trust_remote_code: true
+  tensor_parallel_size: 16
+  moe_expert_parallel_size: 16
+  pipeline_parallel_size: 1
+  enable_attention_dp: true
+  enable_chunked_prefill: true
+  disable_mm_encoder: true
+  max_batch_size: 16
+  max_num_tokens: 8192
+  max_seq_len: 1048576
+  moe_config:
+    max_num_tokens: 65536
+  kv_cache_config:
+    use_kv_cache_manager_v2: true
+    dtype: fp8
+    tokens_per_block: 64
+    enable_block_reuse: false
+    mamba_ssm_cache_dtype: float32
+    free_gpu_memory_fraction: 0.7
+  sparse_attention_config:
+    algorithm: dsa
+    indexer_k_dtype: fp8
+  speculative_config:
+    decoding_type: DFlash
+    max_draft_len: 4
+    speculative_model: Kimi-K3.1-Dflash2-Preview
+    use_rejection_sampling: true
+    skip_ctx_buffer_budget_check: true
+  breakdown_configs:
+  - name: prefill_b1_8k_on_96256
+    batch_size: 1
+    input_len: 8192
+    kv_len: 96256
+  - name: prefill_b1_2k_on_137216
+    batch_size: 1
+    input_len: 2048
+    kv_len: 137216

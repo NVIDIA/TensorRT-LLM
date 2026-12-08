@@ -68,6 +68,8 @@ def test_parse_cases():
         ([{"name": "a", "batch_size": True, "input_len": 1}], "batch_size must be an integer"),
         ([{"name": "a", "batch_size": 1, "input_len": 0}], "input_len must be an integer >= 1"),
         ([{"name": "a", "batch_size": 1, "input_len": 1, "kv_len": -1}], "kv_len must be"),
+        ([{"name": "a", "batch_size": 1, "input_len": 1, "kv_len": None}], "kv_len must be"),
+        ([{"name": "a", "batch_size": None, "input_len": 1}], "batch_size must be"),
         ([{"name": "a", "batch_size": 1, "input_len": 1, "iterations": 0}], "iterations must be"),
         (
             [
@@ -144,14 +146,48 @@ def test_engine_llm_args_graph_settings():
     ] == {"batch_sizes": [1]}
 
 
+@pytest.mark.parametrize(
+    "variants, captured",
+    [
+        (None, ["greedy"]),
+        (["greedy", "advanced"], ["greedy"]),
+        # Without greedy graphs, greedy batches replay the sampled ones, as in serving.
+        (["advanced"], ["advanced"]),
+    ],
+)
+def test_engine_llm_args_capture_the_greedy_graphs(variants, captured):
+    decode = parse_cases([_CASES[0]])
+    graphs = {"enable_padding": True}
+    if variants is not None:
+        graphs["sampling_variants"] = variants
+    serving = {**_SERVING, "cuda_graph_config": graphs}
+
+    def capture(greedy_graphs_only):
+        return engine_llm_args(
+            serving,
+            decode,
+            tokens_per_decode_step=5,
+            load_format="dummy",
+            greedy_graphs_only=greedy_graphs_only,
+        )["cuda_graph_config"]
+
+    assert capture(True) == {
+        "enable_padding": True,
+        "batch_sizes": [1],
+        "sampling_variants": captured,
+    }
+    # Engines that capture no per-variant graphs keep the serving setting.
+    assert capture(False) == {"batch_sizes": [1], **graphs}
+
+
 def _segments(scale):
     """One forward's segments: model segments around two layers of different kinds."""
     return [
         {"name": "embed", "layer": None, "ms": [0.1 * scale, 0.3 * scale]},
-        {"name": "mixer", "layer": 0, "ms": [1.0 * scale, 1.0 * scale]},
-        {"name": "mlp", "layer": 0, "ms": [2.0 * scale, 2.0 * scale]},
-        {"name": "mixer", "layer": 1, "ms": [3.0 * scale, 3.0 * scale]},
-        {"name": "mlp", "layer": 1, "ms": [4.0 * scale, 4.0 * scale]},
+        {"name": "attn", "layer": 0, "ms": [1.0 * scale, 1.0 * scale]},
+        {"name": "moe", "layer": 0, "ms": [2.0 * scale, 2.0 * scale]},
+        {"name": "attn", "layer": 1, "ms": [3.0 * scale, 3.0 * scale]},
+        {"name": "moe", "layer": 1, "ms": [4.0 * scale, 4.0 * scale]},
         {"name": "lm_head", "layer": None, "ms": [0.5 * scale, 0.5 * scale]},
         {"name": "end", "layer": None, "ms": [0.2 * scale, 0.2 * scale]},
     ]
@@ -203,16 +239,18 @@ def test_aggregate(result):
         {"rank": 1, "forward_ms": 11.0, "probed_forward_ms": 12.5},
     ]
     assert case["model_segments_ms"] == pytest.approx({"embed": 0.3, "lm_head": 0.75, "end": 0.3})
+    # Each module's time over all layers.
+    assert case["modules_ms"] == pytest.approx({"attn": 6.0, "moe": 9.0})
     assert case["layer_kinds"] == {
         "kda_moe": {
             "layers": 1,
             "total": pytest.approx(4.5),
-            "segments_ms": pytest.approx({"mixer": 1.5, "mlp": 3.0}),
+            "segments_ms": pytest.approx({"attn": 1.5, "moe": 3.0}),
         },
         "mla-moe": {
             "layers": 1,
             "total": pytest.approx(10.5),
-            "segments_ms": pytest.approx({"mixer": 4.5, "mlp": 6.0}),
+            "segments_ms": pytest.approx({"attn": 4.5, "moe": 6.0}),
         },
     }
     assert [layer["layer"] for layer in case["layers"]] == [0, 1]
@@ -245,27 +283,30 @@ def test_summary_metrics(result):
         "embed",
         "lm_head",
         "end",
+        "layers_attn",
+        "layers_moe",
         "kda_moe",
-        "kda_moe_mixer",
-        "kda_moe_mlp",
+        "kda_moe_attn",
+        "kda_moe_moe",
         "mla_moe",
-        "mla_moe_mixer",
-        "mla_moe_mlp",
+        "mla_moe_attn",
+        "mla_moe_moe",
     ]
     assert metrics["forward"] == pytest.approx(11.0)
-    assert metrics["mla_moe_mlp"] == pytest.approx(6.0)
+    assert metrics["layers_moe"] == pytest.approx(9.0)
+    assert metrics["mla_moe_moe"] == pytest.approx(6.0)
 
 
 def test_summary_metrics_reject_two_metrics_of_one_name(result):
     case = result["cases"]["decode_b1_kv8k"]
     with pytest.raises(ValueError, match="'forward'"):
         report.summary_metrics({**case, "model_segments_ms": {"forward": 1.0}})
-    # The layer kind "kda" with the segment "moe_mixer" would also be "kda_moe_mixer".
+    # The layer kind "kda" with the segment "moe_attn" would also be "kda_moe_attn".
     kinds = {
         **case["layer_kinds"],
-        "kda": {"layers": 1, "total": 1.0, "segments_ms": {"moe_mixer": 1.0}},
+        "kda": {"layers": 1, "total": 1.0, "segments_ms": {"moe_attn": 1.0}},
     }
-    with pytest.raises(ValueError, match="'kda_moe_mixer'"):
+    with pytest.raises(ValueError, match="'kda_moe_attn'"):
         report.summary_metrics({**case, "layer_kinds": kinds})
 
 
@@ -286,5 +327,6 @@ def test_format_table(result):
         "decode_b1_kv8k: decode, 1 requests x 1 new tokens on 8192 cached, 2 iterations x 2 ranks"
     )
     assert "after the last probe" in table
+    assert "layers, by module" in table
     assert "mla-moe x1" in table
     assert report.format_table(result, case="other") == ""

@@ -18,6 +18,13 @@ work the forward forks to auxiliary streams has joined back; a segment then hold
 stream waited for between its two probes. Work that a sublayer leaves running on another stream
 joins, and is counted, in the segment of the probe that follows the join.
 
+A decoder layer's probes sit between the coarse modules it calls, never inside a module's own
+forward or a fused kernel, and each names the module its segment ends with: :data:`ATTN`,
+:data:`MOE` or :data:`MLP`, :data:`MHC` (residual mixing, hyper-connections or attention
+residuals, with the norm fused into it) and :data:`COMM` (a collective the layer itself runs
+between two modules). A kernel that fuses work of two modules is counted in one segment, and a
+module's own collectives in its segment; the ModelCore's comments say which.
+
 The probes are not free, which is why only the breakdown tool records them: each one is a
 kernel launch eagerly and a kernel node in a graph, and it serializes the two kernels around it,
 so a programmatic dependent launch (PDL) across a probe loses its overlap. A ``bracket``
@@ -40,6 +47,18 @@ import torch
 FORWARD_START = "start"
 #: The probe a forward ends with (:func:`forward_end`).
 FORWARD_END = "end"
+
+#: The names of a decoder layer's segments: the attention mixer (softmax, sparse or linear
+#: attention, with its projections).
+ATTN = "attn"
+#: A mixture-of-experts block.
+MOE = "moe"
+#: A dense MLP.
+MLP = "mlp"
+#: Residual mixing (hyper-connections or attention residuals) and the norm fused into it.
+MHC = "mhc"
+#: A collective the layer runs between two modules.
+COMM = "comm"
 
 #: Probe slots of one recording: enough for a few dozen forwards of a model with hundreds of layers.
 DEFAULT_CAPACITY = 1 << 15

@@ -77,11 +77,13 @@ def _aggregate_case(
 
     model_segments: Dict[str, float] = defaultdict(float)
     layers: Dict[int, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    modules: Dict[str, float] = defaultdict(float)
     for (name, layer), ms in zip(layout, segment_ms):
         if layer is None:
             model_segments[name] += ms
         else:
             layers[layer][name] += ms
+            modules[name] += ms
     by_kind: Dict[str, Dict[str, Any]] = {}
     for layer, segments in layers.items():
         kind = by_kind.setdefault(
@@ -102,6 +104,7 @@ def _aggregate_case(
         "probed_forward_ms": probed,
         "probe_overhead_ms": probed - forward,
         "model_segments_ms": dict(model_segments),
+        "modules_ms": dict(modules),
         "layer_kinds": by_kind,
         "layers": [
             {
@@ -126,7 +129,8 @@ def summary_metrics(case_result: Mapping[str, Any]) -> Dict[str, float]:
     """A case's summary metrics in milliseconds, in report order.
 
     They are ``forward`` (the unprobed reference), ``probed_forward``, ``probe_overhead``, the model
-    segments by name (the one before the forward's end as ``end``), and per layer kind its total
+    segments by name (the one before the forward's end as ``end``), each layer segment's total over
+    all layers (``layers_<segment>``: the time of a module), and per layer kind its total
     (``<kind>``) and its segments (``<kind>_<segment>``).
     """
     metrics = {
@@ -145,6 +149,8 @@ def summary_metrics(case_result: Mapping[str, Any]) -> Dict[str, float]:
 
     for name, ms in case_result["model_segments_ms"].items():
         add(name, ms)
+    for name, ms in case_result["modules_ms"].items():
+        add(f"layers_{name}", ms)
     for kind, summary in case_result["layer_kinds"].items():
         add(kind, summary["total"])
         for name, ms in summary["segments_ms"].items():
@@ -196,11 +202,15 @@ def format_table(result: Mapping[str, Any], case: Optional[str] = None) -> str:
         for segment, ms in case_result["model_segments_ms"].items():
             label = "after the last probe" if segment == FORWARD_END else segment
             lines.append(f"  {label:<28}{ms:>10.3f} ms {100 * ms / probed:>6.1f}%")
+        lines.append("  layers, by module")
+        for segment, ms in case_result["modules_ms"].items():
+            lines.append(f"    {segment:<26}{ms:>10.3f} ms {100 * ms / probed:>6.1f}%")
+        lines.append("  layers, by kind")
         for kind, summary in case_result["layer_kinds"].items():
             lines.append(
-                f"  {kind + ' x' + str(summary['layers']):<28}{summary['total']:>10.3f} ms "
+                f"    {kind + ' x' + str(summary['layers']):<26}{summary['total']:>10.3f} ms "
                 f"{100 * summary['total'] / probed:>6.1f}%"
             )
             for segment, ms in summary["segments_ms"].items():
-                lines.append(f"    {segment:<26}{ms:>10.3f} ms {100 * ms / probed:>6.1f}%")
+                lines.append(f"      {segment:<24}{ms:>10.3f} ms {100 * ms / probed:>6.1f}%")
     return "\n".join(lines)
