@@ -2341,6 +2341,15 @@ def takes_balanced(units: int, num_sms: int) -> bool:
     return BALANCED_MIN_UNITS <= units <= num_sms
 
 
+def reaches_balanced(max_groups: int, kv_heads: int, num_sms: int) -> bool:
+    """Whether a launch of some group count in `MIN_GROUPS..max_groups` takes the balanced
+    plan."""
+    return any(
+        takes_balanced(n_groups * kv_heads, num_sms)
+        for n_groups in range(MIN_GROUPS, max(MIN_GROUPS, max_groups) + 1)
+    )
+
+
 def _plan_words(bt_width: int, tpb: int) -> int:
     """Bitmap words (32 four-token groups each) of a plan CTA over a block table."""
     return -(-(bt_width * tpb // 4) // 32)
@@ -2458,9 +2467,7 @@ def sparse_gqa_grouped(
     n_whole = None
     n_sms = _num_sms(q.device.index or 0)
     words = _plan_words(block_table.shape[1], tpb)
-    bal_fits = (
-        words <= MAX_PLAN_WORDS and units <= n_sms <= THREADS and _layout(rpr, group, width, 1)
-    )
+    bal_fits = words <= MAX_PLAN_WORDS and n_sms <= THREADS and _layout(rpr, group, width, 1)
     bal = bool(bal_fits and takes_balanced(units, n_sms))
     if bal:
         splits = 1
@@ -2613,7 +2620,6 @@ def sparse_gqa_grouped(
         f_key = key[:13] + (f_gated,) + key[14:]
         if f_key[:5] + f_key[7:] in _PLANNED:
             continue
-        _PLANNED.add(f_key[:5] + f_key[7:])
         f_kw = dict(kern_kw, gated=f_gated)
         f_args = grouped_args(f_gate, f_stride, f_hs)
         f_merge = merge_args_of(f_gate, f_stride, f_hs)
@@ -2625,9 +2631,10 @@ def sparse_gqa_grouped(
             _compile_grouped(f_key[:5] + (plan_splits_, plan_tail) + f_key[7:], f_kw, f_args)
             if plan_tail or plan_splits_ > 1:
                 _compile_merge(num_q_heads, plan_splits_, f_gated, use_pdl, f_merge, f_gate.dim())
-        if bal_fits:
+        if bal_fits and reaches_balanced(block_table.shape[0], num_kv_heads, n_sms):
             _compile_grouped(f_key[:5] + (1, "bal") + f_key[7:], f_kw, f_args)
             _compile_plan(pkey, plan_kw, plan_args)
+        _PLANNED.add(f_key[:5] + f_key[7:])
     fn = _compile_grouped(key, kern_kw, compile_args)
     if bal:
         pfn = _compile_plan(pkey, plan_kw, plan_args)

@@ -2302,7 +2302,7 @@ _DSP_HQ, _DSP_HK, _DSP_D = 2, 1, 8
 
 class _StubKernel:
     """A decode kernel that serves every call, records `(name, rows[, rows_per_request])` and
-    returns zeros."""
+    returns its q."""
 
     def __init__(self, name, log):
         self._name, self._log = name, log
@@ -2313,7 +2313,7 @@ class _StubKernel:
     def __call__(self, q, *args):
         rpr = (args[7],) if self._name == "grouped" else ()
         self._log.append((self._name, q.shape[0], *rpr))
-        return torch.zeros(q.shape, dtype=q.dtype)
+        return q.clone()
 
 
 def _stub_decode_kernels(monkeypatch) -> list:
@@ -2324,7 +2324,7 @@ def _stub_decode_kernels(monkeypatch) -> list:
 
     def context(q, **kw):
         log.append(("context", q.shape[0]))
-        return torch.zeros(q.shape, dtype=q.dtype)
+        return q.clone()
 
     monkeypatch.setattr(M, "qsa_paged_sparse_gqa", context)
     return log
@@ -2439,12 +2439,16 @@ def test_draft_extend_generation_rows_dispatch(requests, rpr, want, monkeypatch)
     )
     target = SimpleNamespace(core=core)
     draft = SimpleNamespace(index_cache=None, kv=kv)
-    qkv = torch.zeros(rows, core.qkv_width, dtype=torch.bfloat16)
+    # Packed row r holds r (float32 holds every row index exactly).
+    qkv = torch.arange(rows, dtype=torch.float32)[:, None].repeat(1, core.qkv_width)
     out, query = M.PrefillTarget._draft_extend_query_rows(
         target, md, draft, qkv, torch.zeros(rows, 4), num_ctx, rows, rpr
     )
     n = num_contexts + requests * rpr
-    assert out.shape == (n, core.q_width) and query.tolist() == [2, 6] + list(range(num_ctx, rows))
+    # Each context request's last row, then every generation row.
+    order = [2, 6] + list(range(num_ctx, rows))
+    assert query.tolist() == order
+    assert torch.equal(out, qkv[order, : core.q_width]), "each output row is its query row's"
     if want[0][0] == "grouped":
         assert log == [("splitk", num_contexts)] + want
     else:
@@ -2457,26 +2461,22 @@ def test_draft_extend_generation_rows_dispatch(requests, rpr, want, monkeypatch)
 )
 def test_mixed_step_generation_rows_take_the_grouped_kernel(monkeypatch) -> None:
     """A mixed step's generation rows (a row slice of the step's packed q and selection, ungated)
-    after a decode step's gated call of the geometry: `_sparse_gqa` takes the grouped kernel,
-    which compiles nothing more, within the band of the reference and of the split-K entry."""
+    after a decode warmup's gated calls of the geometry, the first past one wave: at a split plan
+    and at the balanced one, `_sparse_gqa` takes the grouped kernel and neither the gated nor the
+    ungated batch compiles anything more, within the band of the reference and of the split-K
+    entry."""
     monkeypatch.setattr(_sgg_mod, "_COMPILED", {})
     monkeypatch.setattr(_sgg_mod, "_PLANNED", set())
-    spec = _sgg_mod._grouped(_sgg_mod._TEP2, 40, step=400, **_sgg_mod._TEP2_ROW)
+    first = _sgg_mod._num_sms(0) + 8
+    spec = _sgg_mod._grouped(
+        dict(_sgg_mod._TEP2, slots=first), first, step=300, **_sgg_mod._TEP2_ROW
+    )
     rpr, seed = spec["rows_per_request"], 6100
     args = _sgc_build(spec, seed)
     args["selected_tokens"].copy_(_sgg_selection(spec, seed + 5))
-    _sgg_op(**args, rows_per_request=rpr)  # the decode step's first (gated) call
+    _sgg_op(**args, rows_per_request=rpr)  # the decode warmup's first (gated) call: past one wave
     compiled = set(_sgg_mod._COMPILED)
-    q, sel = args["q"], args["selected_tokens"]
-    rows, ctx, hq, kv_heads = q.shape[0], 7, spec["q_heads"], spec["kv_heads"]
-    # The step's packed rows `[q | k | v]`, context rows first.
-    packed = torch.zeros(ctx + rows, hq + 2 * kv_heads, q.shape[2], device=DEV, dtype=q.dtype)
-    packed[ctx:, :hq] = q
-    q_gen = packed[ctx:, :hq]
-    assert q_gen.stride() == q.stride(), "the decode call's geometry"
-    wide = torch.full((ctx + rows, sel.shape[1]), -1, dtype=torch.int32, device=DEV)
-    wide[ctx:] = sel
-    sel_gen = wide[ctx:]
+    ctx, hq, kv_heads = 7, spec["q_heads"], spec["kv_heads"]
     taken = []
     grouped = M.qsa_sparse_gqa_grouped_cute
 
@@ -2491,14 +2491,33 @@ def test_mixed_step_generation_rows_take_the_grouped_kernel(monkeypatch) -> None
     core = SimpleNamespace(softmax_scale=args["softmax_scale"], compress_ratio=4)
     kv = SimpleNamespace(k=args["k_cache"], v=args["v_cache"], k_scale=None)
     block_table, tpb = args["block_table"], args["tokens_per_block"]
-    req = args["request_indices"]
-    out = M._sparse_gqa(core, kv, q_gen, block_table, sel_gen, req, tpb, None, rows_per_request=rpr)
-    assert taken == [rows]
-    assert set(_sgg_mod._COMPILED) == compiled, "the ungated call compiled a kernel"
-    ungated = {k_: v for k_, v in args.items() if k_ != "output_gate"}
-    ungated.update(q=q_gen, selected_tokens=sel_gen)
-    _gqa_compare(out, _sgg_op.reference(**ungated, rows_per_request=rpr))
-    _gqa_compare(out, _sgc_op(**ungated))
+    sliced = ("q", "selected_tokens", "request_indices", "output_gate")
+    # A split plan, then the balanced plan (one KV head: a unit a request).
+    for requests in (40, _sgg_mod.BALANCED_MIN_UNITS):
+        rows = requests * rpr
+        batch = {k_: (v[:rows] if k_ in sliced else v) for k_, v in args.items()}
+        _sgg_op(**batch, rows_per_request=rpr)  # the decode warmup's (gated) call of the batch
+        assert set(_sgg_mod._COMPILED) == compiled, f"{requests} gated requests compiled"
+        q, sel = batch["q"], batch["selected_tokens"]
+        # The step's packed rows `[q | k | v]`, context rows first.
+        packed = torch.zeros(ctx + rows, hq + 2 * kv_heads, q.shape[2], device=DEV, dtype=q.dtype)
+        packed[ctx:, :hq] = q
+        q_gen = packed[ctx:, :hq]
+        assert q_gen.stride() == q.stride(), "the decode call's geometry"
+        wide = torch.full((ctx + rows, sel.shape[1]), -1, dtype=torch.int32, device=DEV)
+        wide[ctx:] = sel
+        sel_gen = wide[ctx:]
+        req = batch["request_indices"]
+        taken.clear()
+        out = M._sparse_gqa(
+            core, kv, q_gen, block_table, sel_gen, req, tpb, None, rows_per_request=rpr
+        )
+        assert taken == [rows]
+        assert set(_sgg_mod._COMPILED) == compiled, f"{requests} ungated requests compiled"
+        ungated = {k_: v for k_, v in batch.items() if k_ != "output_gate"}
+        ungated.update(q=q_gen, selected_tokens=sel_gen)
+        _gqa_compare(out, _sgg_op.reference(**ungated, rows_per_request=rpr))
+        _gqa_compare(out, _sgc_op(**ungated))
 
 
 # ---- the FP8 KV range probe (`TRTLLM_MODELING_V2_VALIDATE` over an fp8 pool) ----------------
