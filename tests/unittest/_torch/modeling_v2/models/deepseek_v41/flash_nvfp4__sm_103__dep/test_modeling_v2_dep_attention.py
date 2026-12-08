@@ -462,3 +462,50 @@ def test_generation_step_cuda_graph_replays_the_eager_layers():
         assert torch.equal(g_picks, want_picks)
         for got, ref in zip(g_outs, want):
             assert torch.equal(got, ref)
+
+
+def test_query_gemm_rope_prewarm_avoids_mixed_compile(monkeypatch):
+    """DecoderWarmup's decode-kernel prewarm compiles dep's BF16 query_gemm_rope variant so a
+    legal 1025-row mixed step (1024 context + 1 generation, shared=False) hits the cache."""
+    import cutlass.cute as cute
+    from _torch.pyexecutor.engine.runners.decoder.utils import decoder_config, decoder_warmup
+
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import query_projection
+
+    max_num_tokens = 1025
+    layer = _layer(0)
+    cute_compiles = []
+    orig_cute_compile = cute.compile
+
+    def spy_cute_compile(fn, *args, **kwargs):
+        cute_compiles.append(getattr(fn, "__qualname__", getattr(fn, "__name__", str(fn))))
+        return orig_cute_compile(fn, *args, **kwargs)
+
+    monkeypatch.setattr(cute, "compile", spy_cute_compile)
+    monkeypatch.setattr(query_projection, "_COMPILED", {})
+
+    def run_decode_prewarm(token_limit: int) -> None:
+        warmup = decoder_warmup(
+            decoder_config(max_num_tokens=token_limit),
+            model=torch.nn.ModuleList([layer]),
+        )
+        warmup._prewarm_model_decode_kernels(None)
+
+    run_decode_prewarm(1023)
+    assert not any(name.endswith("wrapper_query") for name in cute_compiles), cute_compiles
+
+    run_decode_prewarm(max_num_tokens)
+    cute_compiles.clear()
+
+    dispatched = []
+    orig_op = att.csa2_query_gemm_rope
+
+    def spy_op(*args, **kwargs):
+        dispatched.append(args[0].shape[0])
+        return orig_op(*args, **kwargs)
+
+    monkeypatch.setattr(att, "csa2_query_gemm_rope", spy_op)
+    out = _run(0, [1024, 1], [0, 128], shared=False)
+    assert torch.isfinite(out).all()
+    assert dispatched
+    assert not any(name.endswith("wrapper_query") for name in cute_compiles), cute_compiles
