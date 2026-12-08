@@ -84,7 +84,7 @@ def _assert_same_tokens(output: RequestOutput, reference: RequestOutput) -> None
         (a, lp_a), (b, lp_b) = top
         return {a, b} == {got[step], want[step]} and lp_a.logprob - lp_b.logprob <= 0.125
 
-    tied = is_tied_flip(output) or is_tied_flip(reference)
+    tied = is_tied_flip(output) and is_tied_flip(reference)
     assert step >= _MIN_MATCHED_TOKENS and tied, (step, got, want)
 
 
