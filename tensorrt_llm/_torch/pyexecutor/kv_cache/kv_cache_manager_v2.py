@@ -2483,6 +2483,9 @@ class KVCacheManagerV2(BaseResourceManager):
     # The lender sharing.attach_lender installs, one per manager for its life; None without one.
     # On the class so it exists without running __init__.
     _sharing = None
+    # TRTLLM_KV_FRESH_PAGE_FILL's value, None when the fill is off; on the class so it exists
+    # without running __init__.
+    _fresh_page_fill = None
     # Branch snapshots (block_reuse_config.enable_branch_snapshot); declared on
     # the class for instances built without running __init__.
     _commit_branch_snapshots = False
@@ -11414,9 +11417,15 @@ class KVCacheManagerV2(BaseResourceManager):
                     f"to capacity {new_capacity} and history length "
                     f"{history_length} tokens at generation update"
                 )
-            # Inline check: without a lender this per-request hot path makes no extra call.
-            if new_capacity is not None and self._sharing is not None:
-                self._after_shrink(req.py_request_id, kv_cache)
+            # Inline checks: without a lender or the fresh-page fill this per-request hot path
+            # makes no extra call.
+            if new_capacity is not None:
+                if self._sharing is not None:
+                    self._after_shrink(req.py_request_id, kv_cache)
+                if self._fresh_page_fill is not None:
+                    # A fill follows every resize, so a page released here and handed back later
+                    # is filled again.
+                    self._fill_fresh_kv_pages(req.py_request_id)
             self._allocated_draft_lens.pop(req.py_request_id, None)
             self.try_commit_generation_blocks(req)
 
