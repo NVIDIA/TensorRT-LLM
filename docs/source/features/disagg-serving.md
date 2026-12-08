@@ -507,6 +507,9 @@ seek returns other pixels than an in-order decode, so a server keys the KV
 cache and the encoder outputs it computes from frames decoded through fast seek
 apart from those of an in-order decode.
 
+Enable fast seek only for trusted inputs: a crafted file can make each seek
+decode most of the file again.
+
 With `schedule_style: generation_first`, the generation server decodes the
 video itself and stores the KV it receives from the context server under its
 own key. The context and generation servers of such a deployment must decode
@@ -522,6 +525,13 @@ computed from other frames. To change the setting, restart the context servers
 first and the generation servers last: a generation server that ran while the
 two roles differed can keep that KV until it restarts. Until then, a request
 for a video can be answered from either decode.
+
+Matching settings do not cover an error on one server. A server that cannot
+read a video's index, or whose seek fails, decodes that video in order while
+the other server can still seek, and a repeated request for that video can
+then reuse KV from the other decode. The handoff does not compare how the two
+servers decoded a video. Leave `enable_fast_seek` off in a `generation_first`
+deployment that cannot accept this.
 
 Servers started with `--grpc` and the servers that
 `trtllm-serve disaggregated_mpi_worker` launches do not apply
