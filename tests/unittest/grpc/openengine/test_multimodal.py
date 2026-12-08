@@ -1307,6 +1307,15 @@ def test_media_io_rejects_representation_overrides(image_llm, monkeypatch, sourc
             request_mapping._media_io_for_model(llm, "image", media_io.ImageMediaIO)
 
 
+def test_request_cannot_enable_fast_seek(image_llm):
+    """Only the server can turn the video seek on, as on the chat route."""
+    llm, _ = image_llm
+    request = generation_pb2.GenerateRequest(prompt="hello")
+    request.extra.update({"media_io_kwargs": {"video": {"enable_fast_seek": True}}})
+    with pytest.raises(ValueError, match=r"media_io_kwargs\.video\.enable_fast_seek"):
+        request_mapping._prepare_input_from_request(request, llm)
+
+
 @pytest.mark.asyncio
 async def test_image_sources_preserve_order_and_uuid(image_llm, monkeypatch):
     llm, _ = image_llm

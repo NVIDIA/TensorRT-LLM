@@ -328,15 +328,23 @@ def test_the_engine_tokenizes_the_text_unless_the_native_renderers_ids_are_the_p
     assert tokenizer.tokenize_requests == [False]
 
 
-def test_chat_rejects_media_device_even_without_media(tmp_path):
+@pytest.mark.parametrize(
+    ("modality", "option", "value"),
+    [
+        ("audio", "device", "cpu"),
+        # Only the server can enable a seek, since a crafted file makes it slow.
+        ("video", "enable_fast_seek", True),
+    ],
+)
+def test_chat_rejects_media_option_even_without_media(tmp_path, modality, option, value):
     server = make_stub_openai_server(tmp_path, "test-vlm", _StubModelConfig(), None)
     response = TestClient(server.app).post(
         "/v1/chat/completions",
         json={
             "model": "test-vlm",
             "messages": [{"role": "user", "content": "hello"}],
-            "media_io_kwargs": {"audio": {"device": "cpu"}},
+            "media_io_kwargs": {modality: {option: value}},
         },
     )
     assert response.status_code == 400
-    assert "media_io_kwargs.audio.device" in response.text
+    assert f"media_io_kwargs.{modality}.{option}" in response.text

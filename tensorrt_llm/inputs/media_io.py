@@ -1184,6 +1184,7 @@ def _load_video_by_cv2(
     raw_bytes_hash: Optional[str] = None,
     max_decoded_frame_bytes: Optional[int] = None,
     decoded_memory_reserver: Optional[_DecodedMemoryReserver] = None,
+    enable_fast_seek: bool = False,
 ) -> VideoData:
     """Decode a video and return the sampled frames and source metadata.
 
@@ -1194,10 +1195,12 @@ def _load_video_by_cv2(
     tempfile required. Callers that have no stream-buffered backend
     available should spill to a tempfile themselves and pass a path.
 
-    Sparse, indexed H.264 and HEVC MP4s can seek with FFmpeg when each seek
+    Frames are decoded in order unless `enable_fast_seek` is set. Then
+    sparse, indexed H.264 and HEVC MP4s can seek with FFmpeg when each seek
     starts at an IDR picture. A seek does not see parameter sets that only
     skipped samples carry. A failed position check restarts decoding
-    sequentially.
+    sequentially. Enable it only for trusted inputs: header checks cannot
+    stop a crafted file from making one seek decode most of the file again.
 
     `format` controls the return type:
       `"pt"`  - list[torch.Tensor], dtype=float32, shape=(C, H, W), range
@@ -1279,7 +1282,7 @@ def _load_video_by_cv2(
         # affected (e.g. every frame retrieves with a drifted shape).
         skip_warned = False
         seek_plan = None
-        if hasattr(cv2, "CAP_PROP_PTS") and _has_video_seek_gap(indices):
+        if enable_fast_seek and hasattr(cv2, "CAP_PROP_PTS") and _has_video_seek_gap(indices):
             try:
                 if vidcap.get(cv2.CAP_PROP_BACKEND) == cv2.CAP_FFMPEG:
                     # Read the index through a cursor the decoder does not use.
@@ -2161,11 +2164,15 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
         extract_audio: bool = False,
         max_decoded_frame_bytes: Optional[int] = None,
         decoded_memory_reserver: Optional[_DecodedMemoryReserver] = None,
+        enable_fast_seek: bool = False,
     ) -> None:
         if format not in _SUPPORTED_VIDEO_FORMATS:
             raise ValueError(f"format must be one of {_SUPPORTED_VIDEO_FORMATS}, got {format!r}")
         if max_decoded_frame_bytes is not None and max_decoded_frame_bytes <= 0:
             raise ValueError("max_decoded_frame_bytes must be positive")
+        # A JSON string such as "false" is truthy and would turn the seek on.
+        if not isinstance(enable_fast_seek, bool):
+            raise ValueError(f"enable_fast_seek must be a boolean, got {enable_fast_seek!r}")
         self._num_frames = num_frames
         self._fps = fps
         self._format = format
@@ -2173,6 +2180,7 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
         self._extract_audio = extract_audio
         self._max_decoded_frame_bytes = max_decoded_frame_bytes
         self._decoded_memory_reserver = decoded_memory_reserver
+        self._enable_fast_seek = enable_fast_seek
 
     @classmethod
     def merge_kwargs(
@@ -2214,6 +2222,7 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
                 raw_bytes_hash=raw_bytes_hash,
                 max_decoded_frame_bytes=self._max_decoded_frame_bytes,
                 decoded_memory_reserver=self._decoded_memory_reserver,
+                enable_fast_seek=self._enable_fast_seek,
             )
         with tempfile.NamedTemporaryFile(suffix=".mp4", dir=_VIDEO_TEMPFILE_DIR) as tmp:
             tmp.write(data)
@@ -2228,6 +2237,7 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
                 raw_bytes_hash=raw_bytes_hash,
                 max_decoded_frame_bytes=self._max_decoded_frame_bytes,
                 decoded_memory_reserver=self._decoded_memory_reserver,
+                enable_fast_seek=self._enable_fast_seek,
             )
 
     def load_base64(self, media_type: str, data: str) -> VideoData:

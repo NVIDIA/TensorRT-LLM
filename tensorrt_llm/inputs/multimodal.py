@@ -1393,8 +1393,14 @@ class MultimodalParams:
         return bool(self.multimodal_input or self.multimodal_data)
 
 
-def _validate_media_io_kwargs(media_io_kwargs: Optional[_Mapping]) -> None:
-    """Check every modality before loading media or merging overrides."""
+def _validate_media_io_kwargs(media_io_kwargs: Optional[_Mapping],
+                              *,
+                              request: bool = False) -> None:
+    """Check every modality before loading media or merging overrides.
+
+    A request cannot set `video.enable_fast_seek`: only the server decides
+    whether its inputs are trusted enough to seek.
+    """
     if not isinstance(media_io_kwargs, _Mapping):
         return
     for modality, options in media_io_kwargs.items():
@@ -1405,6 +1411,10 @@ def _validate_media_io_kwargs(media_io_kwargs: Optional[_Mapping]) -> None:
                         f"media_io_kwargs.{modality}.{key} is unsupported. "
                         "Remove this key to use the default media representation."
                     )
+            if request and modality == "video" and "enable_fast_seek" in options:
+                raise ValueError(
+                    "media_io_kwargs.video.enable_fast_seek cannot be set per "
+                    "request. Set it in the server's --media_io_kwargs.")
 
 
 @dataclass
