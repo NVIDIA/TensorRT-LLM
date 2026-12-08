@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # DeepSeek-V4.1-Flash NVFP4 on one 8-GPU node: DEP4 context + DEP4 generation,
-# DSpark k=5 on the generation worker only, 2 GiB host KV cache per worker.
+# DSpark k=5 on both workers, 2 GiB host KV cache per worker.
 # Worker settings follow the V4.1 serving baseline (deepseek_v41_serving.py).
 # The accepted draft length is pinned to 2.51 of 5, as in the aggregated
 # DeepSeek-V4.1-Flash NVFP4 perf-sanity configs.
@@ -34,6 +34,7 @@ hardware:
   num_gen_servers: 1
 environment:
   worker_env_var: TRTLLM_NIXL_KVCACHE_BACKEND=UCX TRTLLM_NIXL_NUM_THREADS=1
+  ctx_worker_env_var: TRTLLM_DISAGG_ROLE=context
   gen_worker_env_var: TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.51
 worker_config:
   ctx: &v41_worker
@@ -67,6 +68,9 @@ worker_config:
     cache_transceiver_config:
       backend: NIXL
       transceiver_runtime: PYTHON
+    speculative_config:
+      decoding_type: DSpark
+      max_draft_len: 5
     cuda_graph_config: null
     disable_overlap_scheduler: true
   gen:
@@ -75,6 +79,3 @@ worker_config:
       enable_padding: true
       batch_sizes: [1, 2, 4, 8]
     disable_overlap_scheduler: false
-    speculative_config:
-      decoding_type: DSpark
-      max_draft_len: 5

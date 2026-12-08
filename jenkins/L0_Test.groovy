@@ -5186,7 +5186,7 @@ def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=nu
     def ciVersions = fileExists(ciVersionsPath)
         ? readProperties(file: ciVersionsPath)
         : [TRT_TEST_DB_VERSION: "1.8.5+bc6df7"]
-    sh "pip3 install --extra-index-url https://urm.nvidia.com/artifactory/api/pypi/sw-tensorrt-pypi/simple --ignore-installed trt-test-db==${ciVersions.TRT_TEST_DB_VERSION}"
+    sh "pip3 install --extra-index-url https://artifactory.nvidia.com/artifactory/api/pypi/sw-tensorrt-llm-pypi-local/simple --ignore-installed trt-test-db==${ciVersions.TRT_TEST_DB_VERSION}"
     // CBTS Layer 3: read the pre-built cbts_test_db/ tarball that the
     // orchestrator published (see getCbtsResult in L0_MergeRequest.groovy)
     // through the read helper, or take it from the reads that the caller made
@@ -7399,7 +7399,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     ]
     // PerfSanity post-merge stages end in -k_of_N and run on the official post-merge builds whose
     // BUILD_NUMBER % N == k % N: key models (DeepSeek-V4.1-Flash, Mistral Large 4, and the
-    // modeling_v2 cases of Kimi-K3 and MiniMax-M3) every 2 builds, the other cases (including the
+    // modeling_v2 cases of Kimi-K3, MiniMax-M3, and GLM-5.3-Flash) every 2 builds, the other cases (including the
     // modeling V1 cases of MiniMax-M3, Kimi-K3, and GLM-5.3-Flash) every 4. buildStageConfigs gives
     // split k slot k, so a list whose split count is not a multiple of N runs more splits on some
     // builds. A stage with a single split names its slot, chosen to offset this and keep each GPU
@@ -7427,6 +7427,16 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "auto:gb300-x4",
         "l0_gb300_multi_gpus_perf_sanity_warmup",
         4,
+        4,
+        1, true
+    )
+    // GLM-5.3-Flash NVFP4 modeling_v2 AgentX Pareto points (con1/con16/con32): one case per split,
+    // each case every 4 post-merge builds.
+    SBSASlurmTestConfigs += buildStageConfigs(
+        "GB300-4_GPUs-PyTorch-PerfSanity-AgentX-GLM53-Post-Merge-{split}_of_4",
+        "auto:gb300-x4",
+        "l0_gb300_multi_gpus_perf_sanity_glm53_agentx",
+        3,
         4,
         1, true
     )

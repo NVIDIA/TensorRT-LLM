@@ -167,6 +167,7 @@ RUN --mount=type=bind,source=docker/common,target=/opt/docker/common \
 
 FROM ${DEVEL_IMAGE} AS wheel
 WORKDIR /src/tensorrt_llm
+COPY contracts contracts
 COPY cpp cpp
 COPY docker docker
 COPY scripts scripts
