@@ -787,9 +787,10 @@ class TestMakeMediaIo:
 
     def test_fast_seek_must_be_a_boolean(self):
         """The JSON string "false" is truthy, so it must not turn the seek on."""
-        server = MultimodalServerConfig(media_io_kwargs={"video": {"enable_fast_seek": "false"}})
-        with pytest.raises(ValueError, match="enable_fast_seek must be a boolean"):
-            _make_media_io("video", server, None)
+        with pytest.raises(
+            ValueError, match=r"media_io_kwargs\.video\.enable_fast_seek must be a boolean"
+        ):
+            MultimodalServerConfig(media_io_kwargs={"video": {"enable_fast_seek": "false"}})
 
     def test_other_modalities_fall_back_to_server(self):
         server = MultimodalServerConfig(media_io_kwargs={"video": {"fps": 4}})

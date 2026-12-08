@@ -1411,10 +1411,15 @@ def _validate_media_io_kwargs(media_io_kwargs: Optional[_Mapping],
                         f"media_io_kwargs.{modality}.{key} is unsupported. "
                         "Remove this key to use the default media representation."
                     )
-            if request and modality == "video" and "enable_fast_seek" in options:
-                raise ValueError(
-                    "media_io_kwargs.video.enable_fast_seek cannot be set per "
-                    "request. Set it in the server's --media_io_kwargs.")
+            if modality == "video" and "enable_fast_seek" in options:
+                if request:
+                    raise ValueError(
+                        "media_io_kwargs.video.enable_fast_seek cannot be set per "
+                        "request. Remove this key from the request.")
+                if not isinstance(options["enable_fast_seek"], bool):
+                    raise ValueError(
+                        "media_io_kwargs.video.enable_fast_seek must be a boolean."
+                    )
 
 
 @dataclass

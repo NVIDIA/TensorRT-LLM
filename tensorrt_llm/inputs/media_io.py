@@ -1282,7 +1282,13 @@ def _load_video_by_cv2(
         # affected (e.g. every frame retrieves with a drifted shape).
         skip_warned = False
         seek_plan = None
-        if enable_fast_seek and hasattr(cv2, "CAP_PROP_PTS") and _has_video_seek_gap(indices):
+        # Custom capture options can discard frames and change sequential frame ordinals.
+        if (
+            enable_fast_seek
+            and not os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS")
+            and hasattr(cv2, "CAP_PROP_PTS")
+            and _has_video_seek_gap(indices)
+        ):
             try:
                 if vidcap.get(cv2.CAP_PROP_BACKEND) == cv2.CAP_FFMPEG:
                     # Read the index through a cursor the decoder does not use.
