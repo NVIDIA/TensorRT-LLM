@@ -24,7 +24,9 @@ The engine is stubbed, so what these tests read is the prompt dict as it leaves
 """
 
 import base64
+import inspect
 import io
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -277,8 +279,13 @@ class _MistralNativeModelConfig(_StubModelConfig):
     ],
 )
 def test_refused_media_is_rejected_before_any_is_loaded(
-    tmp_path, route, model_config, make_parts, prompt_token_ids, error
-):
+    tmp_path: Path,
+    route: str,
+    model_config: type,
+    make_parts: list,
+    prompt_token_ids: list[int] | None,
+    error: str,
+) -> None:
     """A request a route refuses for its media loads and decodes none of it."""
     generate_async = Mock()
     server = make_stub_openai_server(tmp_path, MODEL, model_config(), generate_async)
@@ -296,14 +303,25 @@ def test_refused_media_is_rejected_before_any_is_loaded(
     if prompt_token_ids is not None:
         body["prompt_token_ids"] = prompt_token_ids
 
+    loads, started = [], []
+
+    def park_load(media_io: object, url: str) -> object:
+        async def load() -> None:
+            started.append(url)
+
+        loads.append(load())
+        return loads[-1]
+
     with (
-        patch("tensorrt_llm.serve.chat_utils._load_request_media") as load,
+        patch("tensorrt_llm.serve.chat_utils._load_request_media", park_load),
         patch("tensorrt_llm.serve.chat_utils.async_load_base64_tensor") as decode,
     ):
         response = TestClient(app).post(route, json=body)
 
     assert response.status_code == 400, response.text
     assert error in response.text
-    load.assert_not_awaited()
+    # Each parked load was closed before it started.
+    assert not started
+    assert all(inspect.getcoroutinestate(load) == inspect.CORO_CLOSED for load in loads)
     decode.assert_not_awaited()
     generate_async.assert_not_called()

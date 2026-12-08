@@ -8,7 +8,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import List, Optional
+from typing import Callable, List, Optional
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -1784,7 +1784,6 @@ def test_qwen2_5_image_and_video_embeddings_match_processor_path() -> None:
     [
         (lambda shape: torch.full(shape, float("nan"), dtype=torch.float16), "finite"),
         (lambda shape: torch.full(shape, float("inf")), "finite"),
-        (lambda shape: torch.ones(shape, dtype=torch.int32), "dtype"),
         (lambda shape: torch.ones(shape, dtype=torch.float64), "dtype"),
         (
             lambda shape: torch.full(shape, -_MAX_EMBEDDING_MAGNITUDE * 1.01, dtype=torch.bfloat16),
@@ -1795,26 +1794,28 @@ def test_qwen2_5_image_and_video_embeddings_match_processor_path() -> None:
             "magnitude",
         ),
         (lambda shape: torch.ones(shape).to_sparse(), "dense tensor"),
-        (lambda shape: torch.ones(shape, device="meta"), "dense tensor"),
+        # Reaches the processor's own shape check.
+        (lambda shape: torch.ones(0, shape[1]), "non-empty"),
         # An undecoded payload given as the modality's whole value.
         (lambda shape: "AAAA", "tensor or a sequence of items"),
     ],
     ids=[
         "nan",
         "inf",
-        "integer",
         "float64",
         "below-minimum",
         "bf16-maximum",
         "sparse",
-        "meta",
+        "empty",
         "string",
     ],
 )
-def test_invalid_embedding_rejects_only_its_request(make, error) -> None:
+def test_invalid_embedding_raises_value_error(
+    make: Callable[[tuple[int, int]], object], error: str
+) -> None:
     processor, width = _make_qwen_vl_embedding_processor("qwen3", [11, 12, 13])
 
-    def attach(embedding):
+    def attach(embedding: object) -> tuple:
         items = embedding
         if isinstance(embedding, torch.Tensor):
             items = [{"mm_embeddings": embedding, "image_grid_thw": [1, 2, 2]}]

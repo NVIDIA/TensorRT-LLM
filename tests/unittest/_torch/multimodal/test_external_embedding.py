@@ -377,8 +377,9 @@ def test_llava_next_attached_embeddings_are_keyed_per_image() -> None:
     pytest.param([9, 9], [torch.ones(2, 4), torch.ones(2, 3)], id="list"),
     pytest.param([9], torch.ones(1, 2, 3), id="tensor"),
 ])
-def test_llava_next_rejects_mismatched_embedding_width(prompt_token_ids,
-                                                       embeddings) -> None:
+def test_llava_next_rejects_mismatched_embedding_width(
+        prompt_token_ids: list[int],
+        embeddings: torch.Tensor | list[torch.Tensor]) -> None:
     processor = _make_llava_next_processor(hidden_size=4, image_token_index=9)
     with pytest.raises(ValueError,
                        match="width 3 must match model hidden size 4"):
