@@ -90,7 +90,7 @@ def _validate_embedding_items(
     if is_text or not isinstance(items, Iterable):
         raise ValueError(
             f"{name} must be an embedding tensor or a sequence of items")
-    tensors, metadata = split_multimodal_embedding_items(items)
+    tensors, metadata = split_multimodal_embedding_items(items, name=name)
     validated = []
     for index, (tensor, extra) in enumerate(zip(tensors, metadata)):
         item = f"{name} item {index}"

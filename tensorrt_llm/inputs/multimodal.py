@@ -345,7 +345,9 @@ def validate_multimodal_output_lengths(multimodal_data: dict) -> None:
 
 
 def split_multimodal_embedding_items(
-        items: Any) -> Tuple[List[torch.Tensor], List[Dict[str, Any]]]:
+        items: Any,
+        name: str = "Embedding"
+) -> Tuple[List[torch.Tensor], List[Dict[str, Any]]]:
     """Split one modality's external embedding items into tensors and metadata.
 
     An item is an embedding tensor, or a dict that holds the tensor under
@@ -360,7 +362,7 @@ def split_multimodal_embedding_items(
         if not isinstance(item, dict):
             item = {"mm_embeddings": item}
         elif "mm_embeddings" not in item:
-            raise ValueError(f"Embedding item {index} must hold its tensor "
+            raise ValueError(f"{name} item {index} must hold its tensor "
                              "under 'mm_embeddings'")
         item = dict(item)
         tensors.append(item.pop("mm_embeddings"))
