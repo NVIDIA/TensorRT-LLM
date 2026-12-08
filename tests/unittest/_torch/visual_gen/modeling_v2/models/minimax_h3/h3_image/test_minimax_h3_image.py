@@ -9,13 +9,17 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
-from tensorrt_llm._torch.visual_gen.models import MiniMaxH3ImagePipeline
-from tensorrt_llm._torch.visual_gen.models.minimax_h3_image.packing import (
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_image import (
+    MiniMaxH3ImagePipeline,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_image.packing import (
     generation_canvas,
     text_image_positions,
 )
-from tensorrt_llm._torch.visual_gen.models.minimax_h3_image.schedule import ImagePDDSchedule
-from tensorrt_llm._torch.visual_gen.models.minimax_h3_image.transformer_minimax_h3_image import (
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_image.schedule import (
+    ImagePDDSchedule,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_image.transformer import (
     MiniMaxH3ImageTransformer2DModel,
 )
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PIPELINE_REGISTRY, AutoPipeline
@@ -189,6 +193,34 @@ def test_image_transformer_nvfp4_requires_dynamic_activation_scales():
     )
     with pytest.raises(ValueError, match="force_dynamic_quantization=True"):
         MiniMaxH3ImageTransformer2DModel(config)
+
+
+@torch.inference_mode()
+def test_image_transformer_loads_all_pdd_heads():
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.linear import (
+        Linear,
+    )
+
+    source = MiniMaxH3ImageTransformer2DModel(_image_config())
+    weights = {}
+    for name, module in source.named_modules():
+        for field, parameter in module.named_parameters(recurse=False):
+            parameter.copy_(torch.randn_like(parameter))
+            fused = getattr(module, "fused_weight_shard_indices_mapping", None)
+            if isinstance(module, Linear) and fused and field == "weight":
+                for label, (start, length) in fused.items():
+                    prefix = name.rpartition(".")[0]
+                    key = "to_" + label if label in ("q", "k", "v") else label
+                    weights[f"{prefix}.{key}.{field}"] = parameter[start : start + length].clone()
+            else:
+                weights[f"{name}.{field}"] = parameter.clone()
+    target = MiniMaxH3ImageTransformer2DModel(_image_config())
+    target.load_weights(weights)
+    for name, parameter in source.named_parameters():
+        torch.testing.assert_close(dict(target.named_parameters())[name], parameter, atol=0, rtol=0)
+    del weights["pdd_proj_out.5.weight"]
+    with pytest.raises(ValueError, match="pdd_proj_out.5.weight"):
+        target.load_weights(weights)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="TRTLLM RMSNorm requires CUDA")

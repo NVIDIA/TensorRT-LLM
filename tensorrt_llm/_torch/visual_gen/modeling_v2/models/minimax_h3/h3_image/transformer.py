@@ -8,10 +8,12 @@ import math
 import torch
 from torch import nn
 
+from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from ...config import DiffusionModelConfig
-from ..minimax_h3.transformer_minimax_h3 import (
+from ..components.linear import Linear
+from ..components.transformer import (
     MiniMaxH3AdaLayerNormOut,
     MiniMaxH3RotaryPosEmbed,
     MiniMaxH3StaticContext,
@@ -19,7 +21,6 @@ from ..minimax_h3.transformer_minimax_h3 import (
     MiniMaxH3Transformer3DModel,
     MiniMaxH3TransformerBlock,
 )
-from ..modeling import BaseDiffusionModel
 from .schedule import NUM_PDD_STEPS
 
 
@@ -95,8 +96,6 @@ class MiniMaxH3ImageTransformer2DModel(MiniMaxH3Transformer3DModel):
         self.apply_quant_config_exclude_modules()
 
     def post_load_weights(self) -> None:
-        from tensorrt_llm._torch.modules.linear import Linear
-
         for module in self.modules():
             if isinstance(module, Linear):
                 module.post_load_weights()

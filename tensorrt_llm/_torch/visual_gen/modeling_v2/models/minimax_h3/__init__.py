@@ -19,6 +19,7 @@
 
 # Importing the router registers MiniMaxH3ModularPipeline.
 from . import pipeline_registry  # noqa: F401
+from .h3_image import MiniMaxH3ImagePipeline
 from .h3_pipeline.pipeline import MiniMaxH3Pipeline
 
-__all__ = ["MiniMaxH3Pipeline"]
+__all__ = ["MiniMaxH3Pipeline", "MiniMaxH3ImagePipeline"]

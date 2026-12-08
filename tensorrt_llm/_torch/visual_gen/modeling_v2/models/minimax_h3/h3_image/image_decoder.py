@@ -10,7 +10,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from ..minimax_h3.transformer_minimax_h3 import apply_minimax_h3_rotary_emb
+from ..ops.rope import apply_minimax_h3_rotary_emb
 
 
 class _DecoderAttention(nn.Module):

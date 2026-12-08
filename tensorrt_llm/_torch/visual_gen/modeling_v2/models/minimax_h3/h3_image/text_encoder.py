@@ -6,17 +6,15 @@
 import torch
 import torch.nn.functional as F
 
-from tensorrt_llm._torch.distributed import AllReduceParams
-
-from ..minimax_h3.text_encoder_tp import MiniMaxH3TensorParallelTextEncoder
+from ..components.text_encoder_tp import MiniMaxH3TensorParallelTextEncoder
 
 
-def _normalize(x, norm):
+def _normalize(x, weight, eps):
     # The checkpoint's learned scale applies to the rounded normalized vector,
     # not to the fp32 product. The difference accumulates over 50 layers.
     xf = x.float()
-    inv = torch.rsqrt(xf.square().mean(-1, keepdim=True) + norm.variance_epsilon)
-    return (xf * inv).to(x.dtype) * norm.weight
+    inv = torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps)
+    return (xf * inv).to(x.dtype) * weight
 
 
 def _rotate(x, cos, sin):
@@ -43,11 +41,13 @@ class MiniMaxH3ImageTextEncoder(MiniMaxH3TensorParallelTextEncoder):
 
     @torch.inference_mode()
     def encode(self, input_ids: torch.Tensor) -> torch.Tensor:
-        backbone = self.model.model
-        x = backbone.embed_tokens(input_ids.reshape(-1).to(self.device, torch.long))
-        first = backbone.layers[0].self_attn
-        dim = first.head_dim
-        theta = first.pos_embd_params.rope.theta
+        input_ids = input_ids.reshape(-1).to(self.device, torch.long)
+        valid = (input_ids >= self.vocab_start) & (input_ids < self.vocab_stop)
+        ids = (input_ids - self.vocab_start).masked_fill(~valid, 0)
+        x = self.reduce(F.embedding(ids, self.embedding).masked_fill(~valid.unsqueeze(-1), 0))
+        first = self.layers[0]
+        dim = first.dim
+        theta = first.theta
         indices = torch.arange(0, dim, 2, dtype=torch.float32, device="cpu")
         inv_freq = (1.0 / (theta ** (indices / dim))).to(x.device)
         angles = torch.outer(
@@ -56,12 +56,11 @@ class MiniMaxH3ImageTextEncoder(MiniMaxH3TensorParallelTextEncoder):
         angles = torch.cat((angles, angles), dim=-1).unsqueeze(1)
         cos, sin = angles.cos().to(x.dtype), angles.sin().to(x.dtype)
 
-        for layer in backbone.layers:
-            attn = layer.self_attn
-            h = _normalize(x, layer.input_layernorm)
-            q, k, v = _project(h, attn.qkv_proj, (attn.q_size, attn.kv_size, attn.kv_size))
-            q = _rotate(_normalize(q.unflatten(-1, (-1, dim)), attn.q_norm), cos, sin)
-            k = _rotate(_normalize(k.unflatten(-1, (-1, dim)), attn.k_norm), cos, sin)
+        for layer in self.layers:
+            h = _normalize(x, layer.input_norm, layer.eps)
+            q, k, v = _project(h, layer.qkv_proj, (layer.q_width, layer.kv_width, layer.kv_width))
+            q = _rotate(_normalize(q.unflatten(-1, (-1, dim)), layer.q_norm, layer.eps), cos, sin)
+            k = _rotate(_normalize(k.unflatten(-1, (-1, dim)), layer.k_norm, layer.eps), cos, sin)
             v = v.unflatten(-1, (-1, dim))
             heads = F.scaled_dot_product_attention(
                 q.transpose(0, 1)[None],
@@ -71,18 +70,10 @@ class MiniMaxH3ImageTextEncoder(MiniMaxH3TensorParallelTextEncoder):
                 enable_gqa=q.size(1) != k.size(1),
             )
             h = heads[0].transpose(0, 1).reshape(x.size(0), -1)
-            x = x + attn.o_proj(
-                h,
-                all_reduce_params=AllReduceParams(
-                    enable_allreduce=not layer.disable_attn_allreduce
-                ),
-            )
-            h = _normalize(x, layer.post_attention_layernorm)
-            packed = layer.mlp.gate_up_proj
+            x = x + self.reduce(F.linear(h, layer.o_proj.weight, layer.o_proj.bias))
+            h = _normalize(x, layer.post_attn_norm, layer.eps)
+            packed = layer.gate_up_proj
             gate, up = _project(h, packed, packed.weight.size(0) // 2)
             h = F.silu(gate) * up
-            x = x + layer.mlp.down_proj(
-                h,
-                all_reduce_params=AllReduceParams(enable_allreduce=not layer.disable_mlp_allreduce),
-            )
+            x = x + self.reduce(F.linear(h, layer.down_proj.weight, layer.down_proj.bias))
         return x.unsqueeze(0)

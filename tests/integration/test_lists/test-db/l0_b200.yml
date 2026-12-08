@@ -480,7 +480,7 @@ l0_b200:
   - examples/visual_gen/test_visual_gen_flux.py::test_flux3_lpips_against_golden[klein]
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_example[nano-1gpu]
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_edge_policy_droid_example TIMEOUT (20)
-  - examples/visual_gen/test_visual_gen_minimax_h3_image.py::test_minimax_h3_image_example
+  - visual_gen/modeling_v2/minimax_h3/h3_image/test_generation.py::test_minimax_h3_image_example
   - unittest/_torch/visual_gen/test_cosmos3_edge.py
   # Directory-level VisualGen B200 batches (see tests/unittest/_torch/visual_gen/AGENTS.md):
   # slow attention files, CBTS-keyed targets, and multi-GPU-only files stay separate via --ignore.
@@ -490,13 +490,12 @@ l0_b200:
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_projection.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_low_m_mma_gemm.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_cute_bf16_gemm.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_low_m_mma_gemm.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_projection.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_ulysses_qkv.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/ops
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/kernels
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_loading.py::test_minimax_h3_public_visual_gen_api_smoke TIMEOUT (60)
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[t2va] TIMEOUT (60)
-  - unittest/_torch/visual_gen/test_minimax_h3_image.py
-  - unittest/_torch/visual_gen/test_minimax_h3_image_decoder.py
-  - unittest/_torch/visual_gen/test_minimax_h3_image_text_encoder.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_image/test_minimax_h3_image.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_image/test_minimax_h3_image_decoder.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_image/test_minimax_h3_image_text_encoder.py
 - condition:
     ranges:
       system_gpu_count:
