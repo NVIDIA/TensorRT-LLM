@@ -14,6 +14,7 @@ from typing import get_args
 import numpy as np
 import pytest
 import torch
+from blake3 import blake3
 from PIL import Image
 
 from tensorrt_llm.inputs.media_io import MEDIA_IO_REGISTRY, BaseMediaIO, ImageMediaIO, MediaModality
@@ -1186,6 +1187,28 @@ def test_processor_settings_scope_item_identity(monkeypatch, tmp_path):
     assert identity({}) == first
     target.metadata["frames_indices"] = [2, 3]
     assert identity({}) != first
+
+
+def test_clip_decoded_by_the_processor_is_keyed_by_its_source_bytes() -> None:
+    clip = VideoData(np.zeros((2, 4, 4, 3), dtype=np.uint8), {"frames_indices": [0, 1]})
+
+    class Processor(_KwargsHashFakeProcessor):
+        # Decodes encoded clips with its own sampling, as Kimi K2.5 does.
+        def __call__(self, inputs, sampling_params):
+            if inputs["multi_modal_data"]["video"] == [b"encoded"]:
+                inputs = {**inputs, "multi_modal_data": {"video": [clip]}}
+            return super().__call__(inputs, sampling_params)
+
+    process = create_input_processor_with_hash(Processor())
+
+    def identity(video):
+        _, extra = process({"prompt": "unused", "multi_modal_data": {"video": [video]}}, None)
+        return extra["multimodal_input"].multimodal_hashes
+
+    # The key reads the source digest and the metadata, not every frame.
+    loaded = VideoData(clip.frames, clip.metadata, raw_bytes_hash=blake3(b"encoded").hexdigest())
+    assert identity(b"encoded") == identity(loaded) != identity(clip)
+    assert clip.raw_bytes_hash is None
 
 
 def test_processor_fingerprint_keeps_its_checkpoint_snapshot(tmp_path, monkeypatch):
