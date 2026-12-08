@@ -132,7 +132,7 @@ def _qwen_processor_for_media(input_processor: "Qwen2VLInputProcessorBase",
                               kwargs: dict, images: list | None,
                               videos: list | None) -> AutoProcessor:
     """Set per-request rescaling while keeping HF's other options in their original scope."""
-    processor = input_processor.processor
+    processor: Any = input_processor.processor  # The class comes from the checkpoint.
     if "do_rescale" in kwargs:
         return processor
 

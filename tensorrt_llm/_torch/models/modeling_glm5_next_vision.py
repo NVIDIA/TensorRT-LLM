@@ -1002,7 +1002,8 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         if images and video_datas:
             # Images and video frames expand to one token; the text markers
             # give the prompt order.
-            image_token, video_token = self.processor.image_token, self.processor.video_token
+            processor: Any = self.processor  # The class comes from the checkpoint.
+            image_token, video_token = processor.image_token, processor.video_token
             seen = {"image": 0, "video": 0}
             refs = []
             pattern = f"{re.escape(image_token)}|{re.escape(video_token)}"

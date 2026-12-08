@@ -1373,6 +1373,8 @@ class BaseLLM:
             if disaggregated_params.multimodal_input_layout is not None:
                 layout_kwargs[
                     "encoder_inputs"] = disaggregated_params.multimodal_input_layout
+            assert hasattr(self.input_processor,
+                           "build_disagg_prefill_multimodal_inputs")
             prompt_token_ids, multimodal_params = (
                 self.input_processor.build_disagg_prefill_multimodal_inputs(
                     inputs,
