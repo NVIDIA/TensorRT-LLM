@@ -428,8 +428,11 @@ def check_trtllm_composition(M) -> None:
     rank's runner over every rank's rows, partial sums added), row for row, on a fence step and a sentinel step."""
     from mpi4py import MPI
 
-    # the MoE tests' helpers (`tests/unittest/_torch/modeling_v2/moe`)
-    sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "moe"))
+    # the modeling_v2 test root (`_precision`, `_validating`) and MoE helpers (`_fp4_moe_test_utils`)
+    mv2_tests = Path(__file__).resolve().parents[4]
+    for helper_dir in (mv2_tests, mv2_tests / "moe"):
+        if str(helper_dir) not in sys.path:
+            sys.path.insert(0, str(helper_dir))
     from _fp4_moe_test_utils import _build, _scalars
 
     from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
