@@ -1049,6 +1049,24 @@ def test_free_mid_generation_publishes_deferred_generation_tokens(resource_guard
     assert follower.prepopulated_prompt_len == 7
 
 
+def test_block_fill_publishes_deferred_generation_tokens_while_decoding(resource_guard) -> None:
+    request = _create_llm_request(1, list(range(5)), max_new_tokens=8)
+    manager = resource_guard(_create_manager(gpu_bytes=16 << 20), request)
+    _decode_into_partial_block(manager, request)
+
+    # This step's KV fills the second block, so it commits the deferred tokens with it.
+    _decode_step_v2(manager, request, 8)
+    kv_cache = manager.kv_cache_map[request.py_request_id]
+    assert kv_cache.is_active
+    assert kv_cache.num_committed_tokens == 8
+
+    # The producer is still decoding; a follower reuses both full blocks, not just the first.
+    follower = _StatsRequest(2, list(range(8)) + [100], context_remaining_length=9)
+    resource_guard(manager, follower)
+    assert manager.prepare_context(follower)
+    assert follower.prepopulated_prompt_len == 8
+
+
 def test_suspend_mid_generation_commits_deferred_generation_tokens(resource_guard) -> None:
     request = _create_llm_request(1, list(range(5)), max_new_tokens=8)
     manager = resource_guard(_create_manager(gpu_bytes=16 << 20), request)
