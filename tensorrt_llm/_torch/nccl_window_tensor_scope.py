@@ -308,39 +308,6 @@ def _release_first_request_leases(args: tuple, kwargs: dict[str, Any], output: A
     torch.ops.trtllm.release_nccl_window_tensor_scope_leases(inputs, outputs)
 
 
-def _install_forward_scope(module: torch.nn.Module) -> _ForwardScopeHandle:
-    # A per-instance forward keeps nn.Module calls on their hook-free fast path; eager
-    # decoder layers run once per layer per iteration.
-    previous = module.__dict__.get("forward")
-    forward = module.forward
-    window_buffers_requested = False
-
-    @wraps(forward)
-    def forward_in_scope(*args: Any, **kwargs: Any) -> Any:
-        nonlocal window_buffers_requested
-        # Before the process requests an NCCL window buffer, no input carries a window lease
-        # and a layer scope has nothing to adopt or release. Every rank makes these requests
-        # from the same operations, so all ranks start scoping at the same call and scope
-        # every call after it.
-        if not window_buffers_requested:
-            window_buffers_requested = torch.ops.trtllm.has_requested_nccl_window_buffers()
-            if not window_buffers_requested:
-                output = forward(*args, **kwargs)
-                window_buffers_requested = torch.ops.trtllm.has_requested_nccl_window_buffers()
-                if window_buffers_requested:
-                    # This call made the first request. Its window temporaries are released
-                    # now, as its layer scope would have released them, so the next layers
-                    # reuse their buffers.
-                    _release_first_request_leases(args, kwargs, output)
-                return output
-        scope = _NCCLWindowTensorScope._for_module_call(args, kwargs)
-        with scope:
-            return scope.escape(forward(*args, **kwargs))
-
-    module.forward = forward_in_scope
-    return _ForwardScopeHandle(module, previous, forward_in_scope)
-
-
 def install_eager_nccl_window_tensor_scopes(
     model: torch.nn.Module,
 ) -> list[_ForwardScopeHandle]:
@@ -348,10 +315,46 @@ def install_eager_nccl_window_tensor_scopes(
 
     Run the model inside ``nccl_window_tensor_scope``, as ``ModelCaller`` does. Layer calls run
     unscoped until the process's first window request, and the call that makes it releases its
-    window temporaries from that enclosing scope.
+    window temporaries from that enclosing scope. All installed layers share the request cache.
     """
+    window_buffers_requested = False
+
+    def install_forward_scope(module: torch.nn.Module) -> _ForwardScopeHandle:
+        # A per-instance forward keeps nn.Module calls on their hook-free fast path; eager
+        # decoder layers run once per layer per iteration.
+        previous = module.__dict__.get("forward")
+        forward = module.forward
+
+        @wraps(forward)
+        def forward_in_scope(*args: Any, **kwargs: Any) -> Any:
+            nonlocal window_buffers_requested
+            # Before the process requests an NCCL window buffer, no input carries a window lease
+            # and a layer scope has nothing to adopt or release. Every rank makes these requests
+            # from the same operations, so all ranks start scoping at the same call and scope
+            # every call after it.
+            if not window_buffers_requested:
+                window_buffers_requested = torch.ops.trtllm.has_requested_nccl_window_buffers()
+                if not window_buffers_requested:
+                    output = forward(*args, **kwargs)
+                    if not window_buffers_requested:
+                        window_buffers_requested = (
+                            torch.ops.trtllm.has_requested_nccl_window_buffers()
+                        )
+                    if window_buffers_requested:
+                        # This call made the first request. Its window temporaries are released
+                        # now, as its layer scope would have released them, so the next layers
+                        # reuse their buffers.
+                        _release_first_request_leases(args, kwargs, output)
+                    return output
+            scope = _NCCLWindowTensorScope._for_module_call(args, kwargs)
+            with scope:
+                return scope.escape(forward(*args, **kwargs))
+
+        module.forward = forward_in_scope
+        return _ForwardScopeHandle(module, previous, forward_in_scope)
+
     return [
-        _install_forward_scope(module)
+        install_forward_scope(module)
         for module in model.modules()
         if is_nccl_window_tensor_scoped_module(type(module))
     ]

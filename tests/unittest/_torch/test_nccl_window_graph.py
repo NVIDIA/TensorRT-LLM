@@ -782,6 +782,59 @@ def test_eager_decoder_layer_scopes_after_first_window_request(
     ]
 
 
+def test_eager_decoder_layers_share_first_window_request_state(
+    tensor_scope_events: list[tuple], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensorrt_llm._torch.modules.decoder_layer import DecoderLayer
+
+    requested = False
+    queries = []
+
+    class TestLayer(DecoderLayer):
+        def forward(self, hidden_states: list[object]) -> list[object]:
+            nonlocal requested
+            requested = True
+            return hidden_states
+
+    def has_requested_nccl_window_buffers() -> bool:
+        queries.append(requested)
+        return requested
+
+    def release_nccl_window_tensor_scope_leases(
+        inputs: list[object], outputs: list[object]
+    ) -> None:
+        tensor_scope_events.append(("release", inputs, outputs))
+
+    monkeypatch.setattr(
+        torch.ops.trtllm, "has_requested_nccl_window_buffers", has_requested_nccl_window_buffers
+    )
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "release_nccl_window_tensor_scope_leases",
+        release_nccl_window_tensor_scope_leases,
+    )
+    model = torch.nn.Sequential(TestLayer(), TestLayer())
+    handles = nccl_window_tensor_scope.install_eager_nccl_window_tensor_scopes(model)
+    output = [object()]
+    try:
+        assert model(output) is output
+        assert model(output) is output
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    assert queries == [False, True]
+    assert [event[0] for event in tensor_scope_events] == [
+        "release",
+        "begin",
+        "end",
+        "begin",
+        "end",
+        "begin",
+        "end",
+    ]
+
+
 def test_eager_decoder_layer_scopes_after_failed_first_window_request(
     tensor_scope_events: list[tuple], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -867,9 +920,7 @@ def test_nested_eager_layers_release_after_first_window_request(
             self.inner_outputs.append(self.inner(hidden_states=self.inner_inputs))
             return hidden_states
 
-    # Before the outer and the inner call; after the inner call, which makes the first request;
-    # after the outer call.
-    requested_states = [False, False, True, True]
+    requested_states = [False, False, True]
     queries = []
 
     def has_requested_nccl_window_buffers() -> bool:
@@ -904,7 +955,7 @@ def test_nested_eager_layers_release_after_first_window_request(
         for handle in handles:
             handle.remove()
 
-    assert queries == [False, False, True, True]
+    assert queries == [False, False, True]
     assert [event[0] for event in tensor_scope_events] == [
         "release",
         "release",
@@ -1446,39 +1497,3 @@ def test_preallocation_preserves_legacy_and_byte_size_signatures():
         fake_input = torch.ones((3, 8), dtype=torch.float32)
         assert op(fake_input, [0, 1], 2) is None
         assert op.bytes(fake_input, [0, 1], 2, 1024) is False
-
-
-def test_first_request_lease_release_survives_fake_tracing_and_aot():
-    from torch._functorch.aot_autograd import aot_module_simplified
-
-    class ScopeReleaseModel(torch.nn.Module):
-        def forward(self, hidden_states):
-            output = hidden_states + 1
-            torch.ops.trtllm.release_nccl_window_tensor_scope_leases([hidden_states], [output])
-            return (output,)
-
-    aot_graphs = []
-
-    def compile_graph(graph_module, example_inputs):
-        def record_graph(aot_graph, aot_inputs):
-            aot_graph.graph.lint()
-            aot_graphs.append(aot_graph)
-            return aot_graph.forward
-
-        return aot_module_simplified(graph_module, example_inputs, fw_compiler=record_graph)
-
-    torch._dynamo.reset()
-    try:
-        compiled = torch.compile(ScopeReleaseModel(), backend=compile_graph, fullgraph=True)
-        (result,) = compiled(torch.ones(1))
-    finally:
-        torch._dynamo.reset()
-
-    assert torch.equal(result, torch.full((1,), 2.0))
-    assert len(aot_graphs) == 1
-    effect_ops = [
-        node.args[1]
-        for node in aot_graphs[0].graph.nodes
-        if node.target is torch.ops.higher_order.with_effects
-    ]
-    assert effect_ops == [torch.ops.trtllm.release_nccl_window_tensor_scope_leases.default]

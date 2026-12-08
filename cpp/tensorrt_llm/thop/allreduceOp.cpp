@@ -1648,6 +1648,18 @@ namespace
 {
 using TensorScopeInputs = std::pair<std::vector<c10::StorageImpl const*>, int>;
 
+int getTensorScopeDevice(torch::List<torch::Tensor> const& tensors)
+{
+    for (torch::Tensor const& tensor : tensors)
+    {
+        if (tensor.is_cuda())
+        {
+            return tensor.get_device();
+        }
+    }
+    TLLM_THROW("NCCL window tensor scope requires at least one CUDA tensor");
+}
+
 TensorScopeInputs getTensorScopeInputs(torch::List<torch::Tensor> const& tensors)
 {
     std::vector<c10::StorageImpl const*> storages;
@@ -1705,7 +1717,7 @@ void endTrackedNCCLWindowTensorScope(torch::List<torch::Tensor> const& inputs,
     torch::List<torch::Tensor> const& outputs, bool failed, int64_t entryDepth)
 {
 #if ENABLE_MULTI_DEVICE
-    auto const device = getTensorScopeInputs(inputs).second;
+    auto const device = getTensorScopeDevice(inputs);
     auto outputStorages = getTensorStorages(outputs);
     tensorrt_llm::common::nccl_util::NCCLWindowAllocator::getInstance().endTensorLeaseScope(outputStorages, device,
         at::cuda::getCurrentCUDAStream(device), failed,
@@ -1728,7 +1740,7 @@ void releaseNCCLWindowTensorScopeLeases(
     torch::List<torch::Tensor> const& inputs, torch::List<torch::Tensor> const& outputs)
 {
 #if ENABLE_MULTI_DEVICE
-    auto const device = getTensorScopeInputs(inputs).second;
+    auto const device = getTensorScopeDevice(inputs);
     tensorrt_llm::common::nccl_util::NCCLWindowAllocator::getInstance().releaseTensorLeaseScopeLeases(
         getTensorStorages(outputs), device, at::cuda::getCurrentCUDAStream(device));
 #else

@@ -3327,10 +3327,6 @@ _NCCL_WINDOW_EFFECT_HANDLES = (
         torch.ops.trtllm.end_nccl_window_tensor_scope.default,
         _EffectType.ORDERED,
     ),
-    _register_effectful_op(
-        torch.ops.trtllm.release_nccl_window_tensor_scope_leases.default,
-        _EffectType.ORDERED,
-    ),
 )
 
 

@@ -201,6 +201,16 @@ TEST(NCCLWindowLifecycleAssertionTest, UnexpectedWarningIsFatal)
     auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
     ASSERT_DEATH(nccl_util::NCCLWindowAllocatorTestAccess::assertLifecycleWarning(allocator), "");
 }
+
+TEST(NCCLWindowLifecycleAssertionTest, UnscopedLeaseReleaseIsFatal)
+{
+    auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
+    {
+        ExpectedLifecycleWarning const expectedWarning{allocator};
+        allocator.releaseTensorLeaseScopeLeases({}, 0, nullptr);
+    }
+    ASSERT_DEATH(allocator.releaseTensorLeaseScopeLeases({}, 0, nullptr), "");
+}
 #endif
 
 TEST(NCCLWindowAllocatorWarningTest, FallbackWarningsAreLatchedIndependentlyPerCommunicator)
@@ -1524,6 +1534,7 @@ TEST_F(CreateNCCLWindowTensorTest, ScopeLeaseReleaseWithoutScopeReleasesNothing)
     using nccl_util::createNCCLWindowTensor;
 
     auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
+    ExpectedLifecycleWarning const expectedWarning{allocator};
     int const device = at::cuda::current_device();
     cudaStream_t const stream = at::cuda::getCurrentCUDAStream();
     auto [tensor, buffer] = createNCCLWindowTensor(mComm, {16, 16}, torch::kFloat32);

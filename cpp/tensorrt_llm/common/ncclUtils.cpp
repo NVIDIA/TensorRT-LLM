@@ -615,7 +615,7 @@ NCCLWindowBuffer NCCLWindowAllocator::requestBuffer(ncclComm_t comm, size_t size
         return NCCLWindowBuffer();
     }
     // Recorded whatever the outcome below: every rank makes this request.
-    mBufferRequested.store(true);
+    mBufferRequested.store(true, std::memory_order_relaxed);
 
     TLLM_CHECK_WITH_INFO(comm != nullptr, "NCCL communicator cannot be null");
     TLLM_CHECK_WITH_INFO(size > 0, "Buffer size must be greater than 0");
@@ -1054,6 +1054,7 @@ void NCCLWindowAllocator::releaseTensorLeaseScopeLeases(
                     "Unscoped window tensor destructors can quarantine their buffers and abort when lifecycle "
                     "assertions are enabled. Run eager models inside nccl_window_tensor_scope.");
             });
+        assertLifecycleWarning();
         return;
     }
     auto& scope = stackIt->second.back();
@@ -1287,7 +1288,7 @@ size_t NCCLWindowAllocator::getBufferCount(ncclComm_t comm) const
 
 bool NCCLWindowAllocator::hasRequestedBuffers() const noexcept
 {
-    return mBufferRequested.load();
+    return mBufferRequested.load(std::memory_order_relaxed);
 }
 
 size_t NCCLWindowAllocator::getBufferInUseCount(ncclComm_t comm) const
