@@ -258,8 +258,10 @@ def parse_chat_message_content_part(
 
     part_type, content = _parse_chat_message_content_mm_part(part)
 
-    # if part_type is text/image_url/video_url/audio_url but content is None, log a warning and skip
-    if part_type in VALID_MESSAGE_CONTENT_MM_PART_TYPES and content is None:
+    # A media or text part with no content is skipped with a warning; an
+    # embeddings part without its object is rejected by its validator below.
+    if (part_type in VALID_MESSAGE_CONTENT_MM_PART_TYPES and content is None
+            and part_type not in ("image_embeds", "video_embeds")):
         logger.warning(
             "Skipping multimodal part '%s' (type: '%s') with empty / unparsable content.",
             part, part_type)

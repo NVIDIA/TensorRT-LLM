@@ -1284,6 +1284,8 @@ class TestEmbedsParts:
             ({"type": "image_embeds", "image_embeds": {"data": "AA==", "fps": 1.0}}, "Unsupported"),
             ({"type": "video_embeds", "video_embeds": {"data": 3}}, "base64 'data'"),
             ({"type": "video_embeds", "video_embeds": "AA=="}, "must be an object"),
+            ({"type": "video_embeds"}, "must be an object"),
+            ({"type": "image_embeds", "image_embeds": None}, "must be an object"),
         ],
     )
     def test_malformed_parts_are_rejected_before_decode(self, mm_tracker, part, match):
