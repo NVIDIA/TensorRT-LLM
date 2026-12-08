@@ -393,6 +393,7 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
             world_size=4,
             agent_buffer_size_mb=0,
             bounce_params={},
+            enable_fabric_d2d_transfer=False,
         )
         cpp_agent.assert_called_once_with(base_config.return_value)
 

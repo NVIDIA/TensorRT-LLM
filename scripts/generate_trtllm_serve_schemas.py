@@ -319,6 +319,13 @@ def _cross_field_rules(definitions: dict) -> None:
             ),
         ]
     )
+    # CacheTransceiverConfig.validate_bounce_config().
+    definitions["CacheTransceiverConfig"].setdefault("allOf", []).append(
+        when(
+            _is_set_to("enable_fabric_d2d_transfer", {"const": True}),
+            {"properties": {"kv_cache_bounce_size_mb": {"const": 0}}},
+        )
+    )
     # SchedulerConfig.validate_waiting_queue_max_wait_s().
     definitions["SchedulerConfig"].setdefault("allOf", []).append(
         when(

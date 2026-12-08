@@ -907,25 +907,23 @@ NixlTransferAgent::NixlTransferAgent(BaseAgentConfig const& config)
     // Bring up bounce v2 now, if enabled, so its shared arena is registered before any peer fetches
     // our metadata. This is a no-op when bounce is disabled or not built.
     maybeInitBounce(config.agentBufferSizeMb, config.bounceParams);
-    maybeInitPostXferFabric(config.enableFabricD2dTransfer);
+    maybeInitPostXferFabric(config.enableFabricD2dTransfer, config.agentBufferSizeMb);
 }
 
-void NixlTransferAgent::maybeInitPostXferFabric(bool enableFabricD2dTransfer)
+void NixlTransferAgent::maybeInitPostXferFabric(bool enableFabricD2dTransfer, size_t agentBufferSizeMb)
 {
     if (!enableFabricD2dTransfer)
     {
         return;
     }
-#ifdef TLLM_BOUNCE_V2
-    if (mBounce != nullptr)
+    if (agentBufferSizeMb > 0)
     {
         TLLM_LOG_WARNING(
-            "NixlTransferAgent(%s): enable_fabric_d2d_transfer cannot be combined with bounce buffer; disabling "
-            "PostXfer Fabric D2D",
+            "NixlTransferAgent(%s): enable_fabric_d2d_transfer cannot be combined with agentBufferSizeMb > 0; "
+            "disabling PostXfer Fabric D2D",
             mName.c_str());
         return;
     }
-#endif
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess)
     {
@@ -1009,17 +1007,21 @@ void NixlTransferAgent::loadRemoteAgent(std::string const& name, AgentDesc const
         (void) mPostXferFabric->importRemoteRegions(name, agentDesc.getFabricRegions(), agentDesc.getVramRegions());
     }
 
-    // Store remote VMM region info for chunk boundary calculations in
-    // VmmDescSplitter::splitAndCoalesceTransferDescs. Per-agent map because different remote agents may have
-    // overlapping virtual addresses.
+    // Replace remote VMM region info with the latest AgentDesc snapshot so stale regions from a
+    // prior registration cannot linger across peer reloads.
     auto const& regions = agentDesc.getVramRegions();
     if (!regions.empty())
     {
-        auto& remoteMap = mRemoteVramRegionInfo[name];
+        VramRegionMap updatedMap;
         for (auto const& r : regions)
         {
-            remoteMap[r.baseAddr] = {r.totalLen, r.chunkSize};
+            updatedMap[r.baseAddr] = {r.totalLen, r.chunkSize};
         }
+        mRemoteVramRegionInfo[name] = std::move(updatedMap);
+    }
+    else
+    {
+        mRemoteVramRegionInfo.erase(name);
     }
 }
 
@@ -1343,10 +1345,6 @@ bool NixlTransferAgent::checkRemoteDescs(std::string const& name, MemoryDescs co
 {
     std::shared_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::checkRemoteDescs called after shutdown");
-    if (mPostXferFabric && mPostXferFabric->canCoverRemoteDescs(name, memoryDescs))
-    {
-        return true;
-    }
     static VramRegionMap const kEmptyMap;
     auto const remoteIt = mRemoteVramRegionInfo.find(name);
     auto const& remoteRegionMap = (remoteIt != mRemoteVramRegionInfo.end()) ? remoteIt->second : kEmptyMap;

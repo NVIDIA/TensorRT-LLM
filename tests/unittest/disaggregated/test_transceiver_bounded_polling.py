@@ -951,6 +951,7 @@ def _make_cache_config(**overrides) -> SimpleNamespace:
         kv_transfer_sender_future_timeout_ms=1_000,
         kv_cache_bounce_size_mb=0,
         agent_bounce_params=None,
+        enable_fabric_d2d_transfer=False,
         enable_pipelined_transfer=False,
     )
     fields.update(overrides)

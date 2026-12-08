@@ -206,15 +206,35 @@ TEST(AgentDescTest, DeserializeTruncatedData)
 
 TEST(AgentDescTest, FabricRegionsRoundTripAndDefaultWireInvariance)
 {
+    auto buildLegacyWire
+        = [](std::string const& nixlBlob, std::vector<VramRegionMeta> const& regs, std::string const& bounceHs)
+    {
+        std::string wire;
+        appendSize(wire, nixlBlob.size());
+        wire += nixlBlob;
+        appendSize(wire, regs.size());
+        for (auto const& r : regs)
+        {
+            wire.append(reinterpret_cast<char const*>(&r.baseAddr), sizeof(r.baseAddr));
+            wire.append(reinterpret_cast<char const*>(&r.totalLen), sizeof(r.totalLen));
+            wire.append(reinterpret_cast<char const*>(&r.chunkSize), sizeof(r.chunkSize));
+        }
+        appendSize(wire, bounceHs.size());
+        wire += bounceHs;
+        return wire;
+    };
+
     std::vector<VramRegionMeta> const regions{{0x200000UL, 64ULL << 20, 2ULL << 20}};
     AgentDesc const withoutFabric{"nixl_blob", regions, "bounce_hs"};
     AgentDesc const emptyFabric{"nixl_blob", regions, "bounce_hs", ""};
+    EXPECT_EQ(withoutFabric.serialize(), buildLegacyWire("nixl_blob", regions, "bounce_hs"));
     EXPECT_EQ(withoutFabric.serialize(), emptyFabric.serialize());
     EXPECT_TRUE(AgentDesc::deserialize(withoutFabric.serialize()).getFabricRegions().empty());
 
     // Empty bounce handshake with empty vs non-empty fabric regions (common when bounce is OFF).
     AgentDesc const emptyBoth3{"nixl_blob", regions, ""};
     AgentDesc const emptyBoth4{"nixl_blob", regions, "", ""};
+    EXPECT_EQ(emptyBoth3.serialize(), buildLegacyWire("nixl_blob", regions, ""));
     EXPECT_EQ(emptyBoth3.serialize(), emptyBoth4.serialize());
 
     std::string const fabricBlob = std::string("PXF2\x01\x00\x00\x00", 8) + std::string(16, '\x5a');

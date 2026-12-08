@@ -49,7 +49,6 @@ public:
         std::string const& peerName, std::string const& blob, std::vector<VramRegionMeta> const& registeredRegions);
     void forgetPeer(std::string const& peerName);
     [[nodiscard]] bool hasPeer(std::string const& peerName) const;
-    [[nodiscard]] bool canCoverRemoteDescs(std::string const& peerName, MemoryDescs const& memoryDescs) const;
     [[nodiscard]] std::unique_ptr<TransferStatus> trySubmitWrite(std::string const& peerName,
         TransferDescs const& srcDescs, TransferDescs const& dstDescs, VramRegionMap const& localRegions);
 
@@ -61,6 +60,7 @@ public:
     [[nodiscard]] CUresult queryEvent(CUevent event) const noexcept;
     void returnEvent(CUevent event) noexcept;
     void retireInFlightEvent(CUevent event) noexcept;
+    [[nodiscard]] bool tryDrainCopyStream() noexcept;
     [[nodiscard]] bool isShutdown() const noexcept;
 
 private:

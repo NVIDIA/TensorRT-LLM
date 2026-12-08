@@ -102,6 +102,7 @@ def _profile(monkeypatch: pytest.MonkeyPatch, enabled: bool) -> tuple[SimpleName
         transceiver_runtime="PYTHON",
         kv_transfer_timeout_ms=1000,
         kv_cache_bounce_size_mb=0,
+        enable_fabric_d2d_transfer=False,
         enable_pipelined_transfer=False,
     )
     monkeypatch.setenv(transceiver_mod._FP4_MLA_OWNERSHIP_BRIDGE_ENV, "1" if enabled else "0")

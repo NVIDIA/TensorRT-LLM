@@ -6,7 +6,10 @@ from __future__ import annotations
 
 import os
 import struct
+import time
 import uuid
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -32,6 +35,36 @@ def test_cache_transceiver_config_enable_fabric_d2d_default_off() -> None:
         CacheTransceiverConfig(
             backend="NIXL", kv_cache_bounce_size_mb=64, enable_fabric_d2d_transfer=True
         )
+
+
+@pytest.mark.cpu_only
+def test_cpp_transceiver_warns_when_fabric_d2d_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """BindKvCacheTransceiver (C++ transceiver) logs a warning and ignores enable_fabric_d2d_transfer."""
+    from tensorrt_llm._torch.disaggregation import kv_cache_transceiver as kct
+
+    warnings: list[str] = []
+    monkeypatch.setattr(kct.logger, "warning", lambda msg, *a, **kw: warnings.append(str(msg)))
+    kv_mgr = SimpleNamespace(
+        total_num_kv_heads_per_layer=[1],
+        num_kv_heads_per_layer=[1],
+        head_dim=64,
+        tokens_per_block=16,
+        dtype=DataType.BF16,
+        impl=MagicMock(),
+        enable_indexer_k_cache=False,
+    )
+    dist = SimpleNamespace(pp_allgather=lambda x: [x])
+    mapping = Mapping(world_size=1, rank=0, tp_size=1)
+    cfg = CacheTransceiverConfig(backend="NIXL", enable_fabric_d2d_transfer=True)
+    with patch.object(kct, "CacheTransceiverCpp", return_value=MagicMock()):
+        kct.BindKvCacheTransceiver(
+            mapping=mapping,
+            dist=dist,
+            kv_cache_manager=kv_mgr,
+            attention_type=kct.AttentionTypeCpp.DEFAULT,
+            cache_transceiver_config=cfg,
+        )
+    assert any("enable_fabric_d2d_transfer" in msg for msg in warnings), warnings
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -243,16 +276,25 @@ def _two_proc_worker(
 
         if role == "ctx":
             ctx_to_gen.put(transceiver._context_info_endpoint)
+            gen_vram_base = 0
+            gen_head_bytes = b""
             for rnd in range(2):
                 disagg_id, req = 1000 + rnd, make_req(rnd)
                 req.py_disaggregated_params = DisaggregatedParams(disagg_request_id=disagg_id)
                 assert manager.prepare_context(req) and manager.resize_context(req, prompt_len)
+                # Fill each allocated page with a distinct deterministic pattern to catch page-offset errors.
                 for idx, (layer, csa_role, _) in enumerate(_iter_csa2_target(manager)):
-                    val = (rnd * 41 + layer * 13 + idx * 5 + 3) % 251
-                    manager.get_buffers(layer, csa_role).view(torch.uint8).fill_(val)
+                    buf = manager.get_buffers(layer, csa_role).view(torch.uint8)
+                    for page_idx in manager.get_cache_indices(rnd, layer, csa_role):
+                        if page_idx >= 0:
+                            val = (rnd * 41 + layer * 13 + idx * 5 + page_idx * 19 + 3) % 251
+                            buf[page_idx].fill_(val)
                 for stg, lid in enumerate(manager.draft_layer_ids, start=1):
-                    val = (rnd * 67 + stg * 29 + 7) % 251
-                    manager.get_buffers(lid, kv_layout="HND").view(torch.uint8).fill_(val)
+                    buf = manager.get_buffers(lid, kv_layout="HND").view(torch.uint8)
+                    for page_idx in manager.get_batch_cache_indices([rnd], lid)[0]:
+                        if page_idx >= 0:
+                            val = (rnd * 67 + stg * 29 + page_idx * 23 + 7) % 251
+                            buf[page_idx].fill_(val)
                 torch.cuda.synchronize()
                 req.context_current_position = prompt_len
                 req.add_new_token(prompt_len, 0)
@@ -261,21 +303,28 @@ def _two_proc_worker(
                 manager.update_context_resources(batch)
                 ctx_to_gen.put((disagg_id, _snapshot_pages(manager, rnd, prompt_len)))
                 transceiver.respond_and_send_async(req)
-                status = transceiver.check_context_transfer_status(1, mark_complete=True)
-                assert disagg_id in status.completed_request_ids
+                deadline = time.monotonic() + 60
+                while (
+                    disagg_id
+                    not in transceiver.check_context_transfer_status(
+                        1, mark_complete=True
+                    ).completed_request_ids
+                ):
+                    assert time.monotonic() < deadline, f"context transfer {disagg_id} timed out"
                 ack = gen_to_ctx.get(timeout=60)
                 assert ack[0] == f"verified_{rnd}"
-                gen_vram_base = ack[1]
+                gen_vram_base, gen_head_bytes = ack[1], ack[2]
                 manager.free_resources(req)
             peer = next(iter(transceiver._transfer_worker._sender._loaded_remote_agents))
-            # Verify ScopedCudaContext restores caller's active device even when on another GPU.
+            # Exercise get_local_agent_desc() (which enters ScopedCudaContext) while on another GPU.
             other_dev = 1 - dev
             torch.cuda.set_device(other_dev)
+            assert len(agent.get_local_agent_desc()) > 0
+            assert torch.cuda.current_device() == other_dev
+            torch.cuda.set_device(dev)
             assert agent.check_remote_descs(
                 peer, MemoryDescs(MemoryType.VRAM, [(gen_vram_base, 4096, 1)])
             )
-            assert torch.cuda.current_device() == other_dev
-            torch.cuda.set_device(dev)
             assert not agent.check_remote_descs(
                 peer, MemoryDescs(MemoryType.VRAM, [(gen_vram_base, 4096, 99)])
             )
@@ -283,8 +332,39 @@ def _two_proc_worker(
                 peer, MemoryDescs(MemoryType.VRAM, [(0x1000, 4096, 1)])
             )
             was_peer_fabric = agent.peer_supports_fabric_d2d(peer)
+            # On an actively Fabric-mapped peer, READ and sync_message writes must fall back to NIXL.
+            from tensorrt_llm.tensorrt_llm_transfer_agent_binding import TransferOp, TransferRequest
+
+            submits_before = agent.fabric_d2d_submit_count
+            fallbacks_before = agent.fabric_d2d_fallback_count
+            aux_vram.zero_()
+            torch.cuda.synchronize()
+            read_req = TransferRequest(
+                TransferOp.READ,
+                MemoryDescs(MemoryType.VRAM, [(aux_vram.data_ptr(), 4096, dev)]),
+                MemoryDescs(MemoryType.VRAM, [(gen_vram_base, 4096, 1)]),
+                peer,
+                None,
+            )
+            read_st = agent.submit_transfer_requests(read_req)
+            assert read_st.wait(timeout_ms=30_000) and read_st.release()
+            torch.cuda.synchronize()
+            assert aux_vram.cpu().numpy().tobytes() == gen_head_bytes
+            sync_req = TransferRequest(
+                TransferOp.WRITE,
+                MemoryDescs(MemoryType.VRAM, [(aux_vram.data_ptr(), 4096, dev)]),
+                MemoryDescs(MemoryType.VRAM, [(gen_vram_base, 4096, 1)]),
+                peer,
+                "sync_ping",
+            )
+            sync_st = agent.submit_transfer_requests(sync_req)
+            assert sync_st.wait(timeout_ms=30_000) and sync_st.release()
+            assert agent.fabric_d2d_submit_count == submits_before
+            if agent.fabric_d2d_enabled:
+                assert agent.fabric_d2d_fallback_count == fallbacks_before + 2
             agent.invalidate_remote_agent(peer)
             assert not agent.peer_supports_fabric_d2d(peer)
+            ctx_to_gen.put("done")
             res = (
                 True,
                 agent.fabric_d2d_enabled,
@@ -311,15 +391,21 @@ def _two_proc_worker(
                 req.context_current_position = prompt_len
                 req.add_new_token(prompt_len, 0)
                 transceiver.request_and_receive_async(req)
-                assert disagg_id in transceiver.check_gen_transfer_status(1).completed_request_ids
+                deadline = time.monotonic() + 60
+                while (
+                    disagg_id not in transceiver.check_gen_transfer_status(1).completed_request_ids
+                ):
+                    assert time.monotonic() < deadline, f"gen transfer {disagg_id} timed out"
                 torch.cuda.synchronize()
                 actual = _snapshot_pages(manager, 100 + rnd, prompt_len)
                 assert actual == expected and any(k.startswith("d_") for k in actual)
-                gen_vram_base = manager.get_buffers(
-                    manager.draft_layer_ids[0], kv_layout="HND"
-                ).data_ptr()
-                gen_to_ctx.put((f"verified_{rnd}", gen_vram_base))
+                draft_buf = manager.get_buffers(manager.draft_layer_ids[0], kv_layout="HND")
+                gen_head_bytes = (
+                    draft_buf.view(torch.uint8).reshape(-1)[:4096].cpu().numpy().tobytes()
+                )
+                gen_to_ctx.put((f"verified_{rnd}", draft_buf.data_ptr(), gen_head_bytes))
                 manager.free_resources(req)
+            assert ctx_to_gen.get(timeout=60) == "done"
             result_q.put(("gen", (True, agent.fabric_d2d_enabled)))
     except BaseException as exc:
         result_q.put((role, (False, f"{type(exc).__name__}: {exc}")))
@@ -336,7 +422,8 @@ def _two_proc_worker(
 @pytest.mark.timeout(180)
 def test_fabric_d2d_two_process_csa2_with_dspark_private_kv() -> None:
     """2-process cross-GPU PostXfer Fabric D2D with CSA2 and unified DSpark PRIVATE draft KV."""
-    if torch.cuda.get_device_capability(0)[0] < 10:
+    major, minor = torch.cuda.get_device_capability(0)
+    if major < 10:
         pytest.skip("CSA2 requires Blackwell (SM100+) GPUs")
     ctx = mp.get_context("spawn")
     ctx_to_gen, gen_to_ctx, result_q = ctx.Queue(), ctx.Queue(), ctx.Queue()
@@ -357,5 +444,8 @@ def test_fabric_d2d_two_process_csa2_with_dspark_private_kv() -> None:
                 proc.terminate()
                 proc.join(timeout=10)
     assert results["ctx"][0] and results["gen"][0], results
-    if results["ctx"][1] and results["gen"][1]:
-        assert results["ctx"][2] is True and results["ctx"][3] >= 2 and results["ctx"][4] > 0
+    if not (results["ctx"][1] and results["gen"][1]):
+        if (major, minor) >= (10, 3) and os.path.exists("/dev/nvidia-caps-imex-channels"):
+            pytest.fail(f"Fabric D2D unexpectedly disabled on IMEX-capable SM103 host: {results}")
+        pytest.skip(f"CU_MEM_HANDLE_TYPE_FABRIC unavailable in this environment: {results}")
+    assert results["ctx"][2] is True and results["ctx"][3] >= 2 and results["ctx"][4] > 0

@@ -252,7 +252,7 @@ private:
     std::shared_ptr<PostXferFabricTransport> mPostXferFabric;
 
     /// Lazily create the PostXfer Fabric D2D transport when enabled.
-    void maybeInitPostXferFabric(bool enableFabricD2dTransfer);
+    void maybeInitPostXferFabric(bool enableFabricD2dTransfer, size_t agentBufferSizeMb);
 
     /// Lazily create the bounce transport (ctor, before any metadata exchange) when enabled.
     /// @param agentBufferSizeMb bounce buffer size in MiB from BaseAgentConfig; 0 keeps bounce disabled.

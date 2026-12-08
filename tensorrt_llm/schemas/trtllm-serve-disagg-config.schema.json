@@ -656,6 +656,27 @@
     },
     "CacheTransceiverConfig": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "enable_fabric_d2d_transfer": {
+                "const": true
+              }
+            },
+            "required": [
+              "enable_fabric_d2d_transfer"
+            ]
+          },
+          "then": {
+            "properties": {
+              "kv_cache_bounce_size_mb": {
+                "const": 0
+              }
+            }
+          }
+        }
+      ],
       "description": "Configuration for the cache transceiver.",
       "properties": {
         "agent_bounce_buffer_enable": {

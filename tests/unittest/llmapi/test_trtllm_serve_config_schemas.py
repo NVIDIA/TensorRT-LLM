@@ -150,6 +150,50 @@ _COLD_PAGE_FORMAT_CASES = [
         ),
         (
             generator.SERVE_SCHEMA,
+            {
+                "cache_transceiver_config": {
+                    "backend": "NIXL",
+                    "kv_cache_bounce_size_mb": 0,
+                    "enable_fabric_d2d_transfer": True,
+                }
+            },
+            True,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {
+                "cache_transceiver_config": {
+                    "backend": "NIXL",
+                    "kv_cache_bounce_size_mb": 64,
+                    "enable_fabric_d2d_transfer": False,
+                }
+            },
+            True,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {
+                "cache_transceiver_config": {
+                    "backend": "NIXL",
+                    "kv_cache_bounce_size_mb": 64,
+                    "enable_fabric_d2d_transfer": True,
+                }
+            },
+            False,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
+            {
+                "cache_transceiver_config": {
+                    "backend": "NIXL",
+                    "kv_cache_bounce_size_mb": 64,
+                    "enable_fabric_d2d_transfer": True,
+                }
+            },
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
             {"cache_transceiver_config": {"backend": "NIXL", "enable_fabric_d2d_transfer": "yes"}},
             False,
         ),
