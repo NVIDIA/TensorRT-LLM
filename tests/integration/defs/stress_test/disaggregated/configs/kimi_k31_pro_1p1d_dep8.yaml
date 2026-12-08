@@ -5,7 +5,6 @@ model: Kimi-K3.1-Pro
 
 timeouts:
   case: 10800
-  pytest: 12600
   cleanup: 600
   coordination: 300
   worker_startup: 7200

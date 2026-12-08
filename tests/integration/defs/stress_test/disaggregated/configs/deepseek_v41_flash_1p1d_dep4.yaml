@@ -4,10 +4,9 @@
 model: DeepSeek-V4.1-Flash-NVFP4
 
 # All timeouts are in seconds. Phase limits share the case budget, including
-# cleanup. The pytest safety limit leaves 30 minutes before the 4-hour job limit.
+# cleanup. CI controls the outer allocation timeout.
 timeouts:
   case: 10800
-  pytest: 12600
   cleanup: 600
   coordination: 300
   worker_startup: 7200

@@ -16,7 +16,7 @@ Kimi uses the MPI QA entry: four nodes and sixteen ranks under
 
 Worker settings and timeouts come from each case's YAML. All phases share
 one case budget, including reserved time for server teardown and log archival.
-A longer pytest timeout provides the outer safety limit.
+CI controls the outer allocation timeout.
 The per-node launch uses one node per worker. The MPI launch partitions the QA
 worker pool into context and generation groups; each group spans the nodes its
 parallelism needs. Both paths share the load, accuracy, health and cleanup gates.
@@ -141,7 +141,6 @@ class _StressConfig:
         config = cls(**data)
         phases = {
             "case",
-            "pytest",
             "cleanup",
             "coordination",
             "worker_startup",
@@ -160,16 +159,9 @@ class _StressConfig:
             not 2 * 60 + config.timeouts["peer_completion"]
             < config.timeouts["cleanup"]
             < config.timeouts["case"]
-            < config.timeouts["pytest"]
         ):
-            raise ValueError(
-                "Timeouts must reserve cleanup within case, with a longer pytest safety limit"
-            )
+            raise ValueError("Timeouts must reserve cleanup within the case budget")
         return config
-
-    @property
-    def test_timeout(self) -> int:
-        return self.timeouts["pytest"]
 
 
 @dataclass(frozen=True)
@@ -864,7 +856,6 @@ def _run_stress_test(cluster: _Cluster) -> None:
     )
 
 
-@pytest.mark.timeout(_load_stress_config("test_deepseek_v41_flash_1p1d_dep4").test_timeout)
 @pytest.mark.skip_less_device(4)
 @pytest.mark.skip_less_device_memory(140000)
 def test_deepseek_v41_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
@@ -873,7 +864,6 @@ def test_deepseek_v41_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
     disagg_cluster.succeeded = True
 
 
-@pytest.mark.timeout(_load_stress_config("test_kimi_k31_pro_1p1d_dep8").test_timeout)
 @pytest.mark.skip_less_device(4)
 @pytest.mark.skip_less_device_memory(250000)
 def test_kimi_k31_pro_1p1d_dep8(
