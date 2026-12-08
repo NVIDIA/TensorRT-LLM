@@ -625,6 +625,33 @@ class TestMmItemOrderReturn:
         _, _, _, item_order = parse_chat_messages_coroutines(messages, _StubConfig(), None)
         assert item_order == expected
 
+    def test_item_order_regroups_modalities_within_each_message(self) -> None:
+        # The Nemotron-H template emits image, then video, within each message.
+        messages = [
+            {"role": "user", "content": [{"type": "video_url", "video_url": {"url": "a"}}]},
+            {"role": "assistant", "content": "ok"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "video_url", "video_url": {"url": "b"}},
+                    {"type": "image_url", "image_url": {"url": "c"}},
+                ],
+            },
+        ]
+        conversation, _, _, item_order = parse_chat_messages_coroutines(
+            messages, None, model_type_override="NemotronH_Nano_VL_V2"
+        )
+        assert [(e["modality"], e["index"]) for e in item_order] == [
+            ("video", 0),
+            ("image", 0),
+            ("video", 1),
+        ]
+        # Each message gets the placeholders of its own items.
+        placeholders = [e["placeholder"] for e in item_order]
+        assert conversation[0]["content"].count(placeholders[0]) == 1
+        assert placeholders[1] not in conversation[0]["content"]
+        assert placeholders[1] in conversation[2]["content"]
+
 
 class TestParseChatMessageContentPart:
     """Unit tests for parse_chat_message_content_part."""

@@ -879,6 +879,9 @@ class MultimodalDataTracker:
         # `add_data` (skipping `is_embedding=True` items — the interleave
         # manifest addresses raw payload only).
         self._item_order: list[dict[str, Union[str, int]]] = []
+        # Message index of each item, for templates that regroup per message.
+        self._item_message: list[int] = []
+        self._message_index = 0
         # The same entries for every item, embeddings included, in send
         # order; `index` counts both kinds. Placeholder insertion follows it.
         self._placeholder_order: list[dict[str, Union[str, int]]] = []
@@ -1011,6 +1014,7 @@ class MultimodalDataTracker:
         placeholder = retrieve_multimodal_placeholder(self._model_type,
                                                       media_type, current_count)
         if not is_embedding:
+            self._item_message.append(self._message_index)
             self._item_order.append({
                 "modality": media_type,
                 "index": len(self._data[media_type]),
@@ -1046,12 +1050,12 @@ class MultimodalDataTracker:
 
         Items are recorded in chat-part send order. When the model's chat
         template regroups placeholders by modality (declared via
-        `MultimodalPlaceholderMetadata.prompt_modality_order`), sort by
-        that priority so the returned list matches what the template
-        actually emits — preserving per-modality send order as the tie
-        break.
+        `MultimodalPlaceholderMetadata.prompt_modality_order`), sort the
+        items of each chat message by that priority so the returned list
+        matches what the template actually emits — preserving per-modality
+        send order as the tie break.
         """
-        return self._in_prompt_order(self._item_order)
+        return self._in_prompt_order(self._item_order, self._item_message)
 
     def placeholder_order(self,
                           start: int = 0) -> List[Dict[str, Union[str, int]]]:
@@ -1068,19 +1072,30 @@ class MultimodalDataTracker:
         return len(self._placeholder_order)
 
     def _in_prompt_order(
-        self, entries: List[Dict[str, Union[str, int]]]
+        self,
+        entries: List[Dict[str, Union[str, int]]],
+        messages: Optional[List[int]] = None
     ) -> List[Dict[str, Union[str, int]]]:
-        """Sort entries by the template's modality order, if it declares one."""
+        """Sort entries by the template's modality order, if it declares one.
+
+        `messages` holds the chat message of each entry; the entries are then
+        sorted inside their message only.
+        """
         prompt_order = MULTIMODAL_PLACEHOLDER_REGISTRY.get_prompt_modality_order(
             self._model_type)
         if not prompt_order:
             return list(entries)
         rank = {m: i for i, m in enumerate(prompt_order)}
-        return sorted(
-            entries,
-            key=lambda e:
-            (rank.get(e["modality"], len(prompt_order)), e["index"]),
+        ordered = sorted(
+            zip(messages or [0] * len(entries), entries),
+            key=lambda e: (e[0], rank.get(e[1]["modality"], len(prompt_order)),
+                           e[1]["index"]),
         )
+        return [entry for _, entry in ordered]
+
+    def next_message(self) -> None:
+        """Start the items of the next chat message."""
+        self._message_index += 1
 
 
 def add_multimodal_placeholders(
