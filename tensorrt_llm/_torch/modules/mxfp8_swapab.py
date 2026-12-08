@@ -138,9 +138,33 @@ _SPLITK_CONFIGS: tuple[_CuTeGemmConfig, ...] = (
 
 _COMPILED: dict = {}
 _ALPHA: dict[int, torch.Tensor] = {}
+_ACTIVE_CLUSTERS_CACHE: dict[tuple[int, int, int], int] = {}
 
 # SM103 zero-copy TMA row-alignment targets: 24 -> 32 and 48 -> 64.
 _TMA_PAD_TARGETS: dict[int, int] = {24: 32, 48: 64}
+
+
+def cached_max_active_clusters(device_id: int, cluster_size: int) -> int | None:
+    """Return max active clusters cached by ``(device_id, cluster_size, sm_reserve())``.
+
+    Warmup populates the entry once per ``(device_id, cluster_size, sm_reserve())`` so
+    warm hot-path calls and CUDA graph capture never invoke CuTe DSL's
+    ``HardwareInfo.get_max_active_clusters()`` occupancy probe (which compiles and loads a
+    probe CUBIN). Returns ``None`` on a cache miss during CUDA graph capture.
+    """
+    from ..cute_dsl_utils import sm_reserve
+
+    key = (device_id, cluster_size, sm_reserve())
+    cached = _ACTIVE_CLUSTERS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    import cutlass
+
+    value = cutlass.utils.HardwareInfo(device_id=device_id).get_max_active_clusters(cluster_size)
+    _ACTIVE_CLUSTERS_CACHE[key] = value
+    return value
 
 
 def is_force_deterministic() -> bool:
@@ -297,7 +321,9 @@ def _run_cutedsl_mxfp8_gemm(
     sf_m, sf_n, sf_k = _pad(m_exec, 128) // 128, _pad(n, 128) // 128, _pad(k // 32, 4) // 4
     alpha = _get_alpha(act.device)
 
-    clusters = cutlass.utils.HardwareInfo().get_max_active_clusters(cfg.cluster[0] * cfg.cluster[1])
+    clusters = cached_max_active_clusters(act.device.index, cfg.cluster[0] * cfg.cluster[1])
+    if clusters is None:
+        raise RuntimeError("Compile the CuTe DSL MXFP8 GEMM before CUDA graph capture")
     store = _resolve_cache(cache)
     key = (
         cfg.tile,

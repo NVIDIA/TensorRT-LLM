@@ -21,6 +21,7 @@ from tensorrt_llm._torch.autotuner import (
 )
 from tensorrt_llm._torch.modules.mxfp8_swapab import (
     alloc_tma_padded,
+    cached_max_active_clusters,
     can_tma_pad_input,
     tma_padded_row_target,
 )
@@ -333,11 +334,9 @@ def fixup_fp8_query(q: torch.Tensor, quant_q: torch.Tensor, quant_scale: torch.T
     )
 
 
-@cache
-def _max_active_clusters(cluster_size: int) -> int:
-    import cutlass
-
-    return cutlass.utils.HardwareInfo().get_max_active_clusters(cluster_size)
+def _max_active_clusters(cluster_size: int, device_index: int | None = None) -> int | None:
+    dev = torch.cuda.current_device() if device_index is None else device_index
+    return cached_max_active_clusters(dev, cluster_size)
 
 
 # Rows from which 2-CTA 256x256 tiles beat 256x192 ones on GB300.
@@ -436,7 +435,17 @@ def _run_fp8_query_gemm(
 
     m, k = activation.shape
     n = weight.shape[0]
-    active = _max_active_clusters(cluster[0] * cluster[1])
+    active = _max_active_clusters(cluster[0] * cluster[1], activation.device.index)
+    if active is None:
+        logger.warning(
+            "[CSA2] Skipping fp8_query_gemm during CUDA graph capture: occupancy not cached for "
+            "cluster=%s shape=(m=%d, n=%d, k=%d)",
+            cluster,
+            m,
+            n,
+            k,
+        )
+        return False
     if cluster == (tile[0] // 128, 1) and m <= tile[0]:
         # With every row in one row of tiles, the fewest clusters that finish in as many rounds
         # leave the other SMs to the KV-cache write and staging running beside Q-B.

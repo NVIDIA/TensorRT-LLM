@@ -3907,6 +3907,60 @@ def test_grouped_output_mxfp8_fast_epilogue_and_autotuner_bitwise(monkeypatch, r
         )
     assert missed is None
 
+    # Skip-warmup capture fallback: if M=24 compiled a non-default tactic (tid=1) and M=48 enters
+    # graph capture with a profiling cache miss (tactic=-1), capture reuses compiled tid=1 cleanly.
+    if rows == 24:
+        skip_cache: dict = {}
+        monkeypatch.setattr(proj_mod, "_COMPILED", skip_cache)
+        monkeypatch.setattr(GroupedOutputMXFP8Runner, "kernel_cache", skip_cache)
+        monkeypatch.setattr(proj_mod, "inverse_rope_mxfp8", inverse_rope_mxfp8)
+        monkeypatch.setattr(AutoTuner, "_instance", AutoTuner())
+        runner(runner_inputs, tactic=1)
+        out48 = torch.randn(48, groups * depth, device="cuda", dtype=torch.bfloat16, generator=gen)
+        pos48 = torch.randint(0, 256, (48,), device="cuda", dtype=torch.int32, generator=gen)
+        g48 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g48):
+            res48 = grouped_output_mxfp8(
+                out48, pos48, cos_sin, weight, weight_scale, alpha, quantize_output=True, tune=False
+            )
+        assert res48 is not None
+        g48.replay()
+        torch.cuda.synchronize()
+        ref48_bf16 = grouped_output_mxfp8(
+            out48, pos48, cos_sin, weight, weight_scale, alpha, quantize_output=False, tune=False
+        )
+        ref48_q, _ = torch.ops.trtllm.mxfp8_quantize(ref48_bf16, True)
+        assert torch.equal(res48[0].view(torch.uint8), ref48_q.view(torch.uint8))
+
+    # Exercise quantized 2x2 cluster + mode-2 PDL tactic (idx=12) at rank=512.
+    if rows == 130:
+        rank512 = 512
+        w512 = (torch.randn(groups, rank512, depth, device="cuda", generator=gen) * 0.5).to(
+            torch.float8_e4m3fn
+        )
+        ws512 = mxfp8_weight_scale(
+            torch.exp2(
+                torch.randint(
+                    -9, -4, (groups, rank512 // 128, depth // 128), device="cuda", generator=gen
+                ).float()
+            )
+        )
+        assert ws512 is not None
+        monkeypatch.setattr(proj_mod, "inverse_rope_mxfp8", inverse_rope_mxfp8)
+        bf16_512 = grouped_output_mxfp8(
+            output, positions, cos_sin, w512, ws512, alpha, quantize_output=False, tune=False
+        )
+        exp512_q, exp512_sf = torch.ops.trtllm.mxfp8_quantize(bf16_512, True)
+        inp512 = [quantized, scales, w512, ws512, alpha]
+        tactics512 = runner.get_valid_tactics(inp512, None)
+        assert 12 in tactics512
+        q512, sf512 = runner(inp512, tactic=12)
+        assert torch.equal(q512.view(torch.uint8), exp512_q.view(torch.uint8))
+        assert torch.equal(
+            unswizzle(sf512.view(sf_rows, -1))[:rows],
+            unswizzle(exp512_sf.view(sf_rows, -1))[:rows],
+        )
+
     # dense_mxfp8_gemm preserves the 256-column alignment requirement of its (256, 256) tile.
     w_bad = weight[0, :128].contiguous()
     ws_bad = weight_scale.reshape(groups, -1)[0, : 128 * depth // 32].contiguous()

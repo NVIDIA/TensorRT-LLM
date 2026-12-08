@@ -28,6 +28,7 @@ from tensorrt_llm._torch.custom_ops.torch_custom_ops import mxfp8_gemm_autotuned
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modules.mxfp8_swapab import (
     alloc_tma_padded,
+    cached_max_active_clusters,
     can_tma_pad_input,
     mxfp8_splitk_allowed,
     tma_padded_row_target,
@@ -1221,10 +1222,24 @@ def _grouped_output_cache_key(
     )
 
 
-def _max_active_clusters_for(cluster: tuple[int, int]) -> int:
-    import cutlass
+def _max_active_clusters_for(device_index: int, cluster: tuple[int, int]) -> int | None:
+    return cached_max_active_clusters(device_index, cluster[0] * cluster[1])
 
-    return cutlass.utils.HardwareInfo().get_max_active_clusters(cluster[0] * cluster[1])
+
+def _valid_grouped_output_tactics(rows: int, rank: int, quantize_output: bool) -> list[int]:
+    valid: list[int] = []
+    for idx, tactic in enumerate(_GROUPED_OUTPUT_TACTICS):
+        if rows < tactic.min_rows or (tactic.max_rows is not None and rows > tactic.max_rows):
+            continue
+        if tactic.require_quantized and not quantize_output:
+            continue
+        tile, cluster = tactic.tile, tactic.cluster
+        if tile[1] == 256 and rank % 256 != 0:
+            continue
+        if cluster[1] > 1 and rank < tile[1] * cluster[1]:
+            continue
+        valid.append(idx)
+    return valid
 
 
 def _run_grouped_output_mxfp8(
@@ -1248,12 +1263,16 @@ def _run_grouped_output_mxfp8(
     tile, cluster = tactic.tile, tactic.cluster
     reclaim_sc = quantize_output
     wide_fp8_epi = quantize_output and tile[1] % 64 == 0 and rank % 64 == 0
-    active = _max_active_clusters_for(cluster)
+    active = _max_active_clusters_for(quantized.device.index, cluster)
     store = cache if isinstance(cache, jit_share.SharedKernelCache) else _COMPILED
-    key = _grouped_output_cache_key(
-        quantized.device.index, tactic, rank, depth, groups, quantize_output, active
+    key = (
+        None
+        if active is None
+        else _grouped_output_cache_key(
+            quantized.device.index, tactic, rank, depth, groups, quantize_output, active
+        )
     )
-    if key not in store and torch.cuda.is_current_stream_capturing():
+    if (key is None or key not in store) and torch.cuda.is_current_stream_capturing():
         logger.warning(
             "[CSA2] Skipping grouped_output_mxfp8 during CUDA graph capture: uncompiled kernel "
             "for tile=%s cluster=%s shape=(rows=%d, groups=%d, rank=%d, depth=%d, quant=%s)",
@@ -1266,6 +1285,7 @@ def _run_grouped_output_mxfp8(
             quantize_output,
         )
         return None
+    assert key is not None and active is not None
     sf_rows = triton.cdiv(rows, 128) * 128
     if quantize_output:
         projected, _ = alloc_tma_padded(
@@ -1348,21 +1368,9 @@ class GroupedOutputMXFP8Runner(TunableRunner):
         self, inputs: list[torch.Tensor], profile: OptimizationProfile | None, **kwargs
     ) -> list[int]:
         quantized, scales, weight, weight_scale, alpha = inputs
-        rows = quantized.shape[1]
-        rank = weight.shape[1]
-        valid: list[int] = []
-        for idx, tactic in enumerate(_GROUPED_OUTPUT_TACTICS):
-            if rows < tactic.min_rows or (tactic.max_rows is not None and rows > tactic.max_rows):
-                continue
-            if tactic.require_quantized and not self.quantize_output:
-                continue
-            tile, cluster = tactic.tile, tactic.cluster
-            if tile[1] == 256 and rank % 256 != 0:
-                continue
-            if cluster[1] > 1 and rank < tile[1] * cluster[1]:
-                continue
-            valid.append(idx)
-        return valid
+        return _valid_grouped_output_tactics(
+            quantized.shape[1], weight.shape[1], self.quantize_output
+        )
 
     def forward(self, inputs: list[torch.Tensor], *, tactic: int = -1):
         quantized, scales, weight, weight_scale, alpha = inputs
@@ -1438,6 +1446,7 @@ def grouped_output_mxfp8(
         tune = _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.get() or AutoTuner.get().is_tuning_mode
     runner = GroupedOutputMXFP8Runner(quantize_output)
     tuner = AutoTuner.get()
+    tactic: int = -1
     if not tune:
         sf_rows = triton.cdiv(rows, 128) * 128
         input_shapes = (
@@ -1447,15 +1456,15 @@ def grouped_output_mxfp8(
             weight_scale.shape,
             alpha.shape,
         )
-        hit, _, tactic, _ = tuner.profiling_cache.search_cache(
+        hit, _, cached_tactic, _ = tuner.profiling_cache.search_cache(
             CSA2_GROUPED_OUTPUT_AUTOTUNED_OP,
             [runner],
             input_shapes,
             runner.tuning_config,
             apply_map_to_tuning_buckets=False,
         )
-        if not hit:
-            tactic = -1
+        if hit:
+            tactic = cached_tactic
         # Check kernel compilation BEFORE running inverse_rope_mxfp8 so capture misses do not
         # record discarded inverse-RoPE kernels into the CUDA graph.
         if capturing:
@@ -1469,27 +1478,53 @@ def grouped_output_mxfp8(
                 if isinstance(runner.kernel_cache, jit_share.SharedKernelCache)
                 else _COMPILED
             )
-            key = _grouped_output_cache_key(
-                output.device.index,
-                cfg,
-                rank,
-                depth,
-                groups,
-                quantize_output,
-                _max_active_clusters_for(cfg.cluster),
-            )
-            if key not in store:
-                logger.warning(
-                    "[CSA2] Skipping grouped_output_mxfp8 during CUDA graph capture: tactic=%s "
-                    "not compiled for shape=(rows=%d, groups=%d, rank=%d, depth=%d, quant=%s)",
-                    tactic,
-                    rows,
-                    groups,
-                    rank,
-                    depth,
-                    quantize_output,
+            active = _max_active_clusters_for(output.device.index, cfg.cluster)
+            key = (
+                None
+                if active is None
+                else _grouped_output_cache_key(
+                    output.device.index, cfg, rank, depth, groups, quantize_output, active
                 )
-                return None
+            )
+            if key is None or key not in store:
+                # If no exact-row profile existed (e.g. warmup pass skipped), reuse any already
+                # compiled valid tactic for this shape instead of failing capture.
+                fallback_tactic: int | None = None
+                if tactic == -1:
+                    for cand_idx in _valid_grouped_output_tactics(rows, rank, quantize_output):
+                        cand_cfg = _GROUPED_OUTPUT_TACTICS[cand_idx]
+                        cand_active = _max_active_clusters_for(
+                            output.device.index, cand_cfg.cluster
+                        )
+                        if cand_active is None:
+                            continue
+                        cand_key = _grouped_output_cache_key(
+                            output.device.index,
+                            cand_cfg,
+                            rank,
+                            depth,
+                            groups,
+                            quantize_output,
+                            cand_active,
+                        )
+                        if cand_key in store:
+                            fallback_tactic = cand_idx
+                            break
+                if fallback_tactic is not None:
+                    tactic = fallback_tactic
+                else:
+                    logger.warning(
+                        "[CSA2] Skipping grouped_output_mxfp8 during CUDA graph capture: "
+                        "tactic=%s not compiled for shape=(rows=%d, groups=%d, rank=%d, depth=%d, "
+                        "quant=%s)",
+                        tactic,
+                        rows,
+                        groups,
+                        rank,
+                        depth,
+                        quantize_output,
+                    )
+                    return None
     quantized, scales = (
         prequantized
         if prequantized is not None

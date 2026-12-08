@@ -1691,6 +1691,19 @@ def test_mxfp8_dense_cutedsl_and_tma_pad_bitwise(rows, n, k):
     torch.cuda.synchronize()
     assert torch.equal(captured, expected)
 
+    # Direct dense_mxfp8_gemm with SM103 M=48 padded input vs exact-size caller out tensor.
+    if rows == 48 and n % 256 == 0:
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import dense_mxfp8_gemm
+
+        dense_padded = dense_mxfp8_gemm(padded_act, act_scale, weight, weight_scale, alpha)
+        assert torch.equal(dense_padded, expected)
+        exact_out = torch.empty((rows, n), dtype=torch.bfloat16, device=act.device)
+        dense_out = dense_mxfp8_gemm(
+            padded_act, act_scale, weight, weight_scale, alpha, out=exact_out
+        )
+        assert dense_out is exact_out
+        assert torch.equal(dense_out, expected)
+
 
 @pytest.mark.skipif(
     not _mxfp8_cutlass_op_available()
@@ -1807,3 +1820,110 @@ def test_mxfp8_splitk_cutedsl_accuracy_and_determinism_guard(monkeypatch, tmp_pa
         fresh[0], fresh[1], fresh[2], fresh[3], alpha, -1
     )
     assert torch.equal(cap_det, expected_fresh)
+
+    # Cover 2-CTA Split-K configurations (indices 3 and 4, 128 < M <= 256) eagerly & in graphs.
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    m2, n2, k2 = 192, 512, 4096
+    inputs2 = _mxfp8_swapab_inputs(m2, n2, k2)
+    expected2 = MXFP8GemmRunner(torch.bfloat16).mxfp8_gemm_runner.run_gemm(
+        inputs2[0], inputs2[1], inputs2[2], inputs2[3], alpha, -1
+    )
+    tactics2 = runner.get_valid_tactics(inputs2, None)
+    assert 3 in tactics2 and 4 in tactics2, tactics2
+    for tid2 in (3, 4):
+        eager2 = runner(inputs2, tactic=tid2)
+        assert (
+            F.cosine_similarity(eager2.float().flatten(), expected2.float().flatten(), dim=0).item()
+            > 0.9999
+        )
+        g2 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g2):
+            cap2 = runner(inputs2, tactic=tid2)
+        g2.replay()
+        torch.cuda.synchronize()
+        assert (
+            F.cosine_similarity(cap2.float().flatten(), expected2.float().flatten(), dim=0).item()
+            > 0.9999
+        )
+
+
+@pytest.mark.skipif(
+    not _mxfp8_cutlass_op_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="Needs SM100/SM103 and native MXFP8 GEMM",
+)
+@torch.inference_mode()
+def test_mxfp8_cutedsl_and_grouped_output_cache_occupancy_queries(monkeypatch):
+    """Occupancy queries (HardwareInfo.get_max_active_clusters) must be cached per
+    (device_id, cluster_size, sm_reserve()) so warm calls and CUDA graph capture perform zero
+    probe queries, while changing sm_reserve refreshes the entry."""
+    import cutlass.utils
+
+    from tensorrt_llm._torch import cute_dsl_utils
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+        grouped_output_mxfp8,
+        mxfp8_weight_scale,
+    )
+    from tensorrt_llm._torch.modules import mxfp8_swapab
+
+    queries: list[int] = []
+    orig_query = cutlass.utils.HardwareInfo.get_max_active_clusters
+
+    def counting_query(self, cluster_size, *args, **kwargs):
+        queries.append(cluster_size)
+        return orig_query(self, cluster_size, *args, **kwargs)
+
+    monkeypatch.setattr(cutlass.utils.HardwareInfo, "get_max_active_clusters", counting_query)
+    monkeypatch.setattr(mxfp8_swapab, "_ACTIVE_CLUSTERS_CACHE", {})
+
+    # 1) MXFP8DenseCuTeDSLRunner warm call + CUDA graph capture must query occupancy once on cold
+    # warmup and zero times on subsequent warm calls and graph capture.
+    inputs = _mxfp8_swapab_inputs(24, 1792, 5120)
+    dense_runner = mxfp8_swapab.MXFP8DenseCuTeDSLRunner(torch.bfloat16)
+    dense_runner(inputs, tactic=0)
+    assert len(queries) == 1
+    queries.clear()
+    dense_runner(inputs, tactic=0)
+    assert queries == []
+    g_dense = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_dense):
+        dense_runner(inputs, tactic=0)
+    assert queries == []
+
+    # 2) grouped_output_mxfp8 reuses the same cached occupancy for warm calls and graph capture.
+    groups, rank, depth, rows = 2, 256, 2048, 24
+    gen = torch.Generator(device="cuda").manual_seed(303)
+    w = (torch.randn(groups, rank, depth, device="cuda", generator=gen) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    ws = mxfp8_weight_scale(
+        torch.exp2(
+            torch.randint(
+                -9, -4, (groups, rank // 128, depth // 128), device="cuda", generator=gen
+            ).float()
+        )
+    )
+    assert ws is not None
+    out = torch.randn(rows, groups * depth, device="cuda", dtype=torch.bfloat16, generator=gen)
+    pos = torch.randint(0, 64, (rows,), device="cuda", dtype=torch.int32, generator=gen)
+    cos_sin = (torch.rand(64, 2, 32, device="cuda", generator=gen) * 2 - 1).contiguous()
+    alpha = torch.ones(1, device="cuda")
+    grouped_output_mxfp8(out, pos, cos_sin, w, ws, alpha, quantize_output=True, tune=False)
+    queries.clear()
+    grouped_output_mxfp8(out, pos, cos_sin, w, ws, alpha, quantize_output=True, tune=False)
+    assert queries == []
+    g_oa = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_oa):
+        cap_oa = grouped_output_mxfp8(
+            out, pos, cos_sin, w, ws, alpha, quantize_output=True, tune=False
+        )
+    assert cap_oa is not None
+    assert queries == []
+
+    # 3) Changing sm_reserve keys a distinct occupancy entry instead of hiding the reservation.
+    full_clusters = mxfp8_swapab.cached_max_active_clusters(out.device.index, 1)
+    assert full_clusters is not None
+    monkeypatch.setattr(cute_dsl_utils, "sm_reserve", lambda: 8)
+    reserved_clusters = mxfp8_swapab.cached_max_active_clusters(out.device.index, 1)
+    assert queries == [1]
+    assert reserved_clusters is not None and reserved_clusters < full_clusters
