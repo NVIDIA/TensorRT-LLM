@@ -1,0 +1,38 @@
+model: DeepSeek-V4-Flash
+hostname: localhost
+backend: pytorch
+context_servers:
+  num_instances: 1
+  tensor_parallel_size: 2
+  pipeline_parallel_size: 1
+  moe_expert_parallel_size: 2
+  max_num_tokens: 16640
+  max_seq_len: 8232
+  max_batch_size: 128
+  disable_overlap_scheduler: true
+  kv_cache_config:
+    enable_block_reuse: false
+    free_gpu_memory_fraction: 0.5
+  print_iter_log: true
+  cache_transceiver_config:
+    backend: NIXL
+    transceiver_runtime: PYTHON
+generation_servers:
+  num_instances: 1
+  tensor_parallel_size: 2
+  pipeline_parallel_size: 1
+  moe_expert_parallel_size: 2
+  enable_attention_dp: true
+  max_num_tokens: 10240
+  max_seq_len: 10240
+  max_batch_size: 128
+  disable_overlap_scheduler: true
+  kv_cache_config:
+    enable_block_reuse: false
+    free_gpu_memory_fraction: 0.5
+  moe_config:
+    tactic: trtllm_gen
+  print_iter_log: true
+  cache_transceiver_config:
+    backend: NIXL
+    transceiver_runtime: PYTHON
