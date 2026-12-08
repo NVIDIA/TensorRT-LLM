@@ -46,7 +46,7 @@ from pydantic import ValidationError
 from test_beam_search_util import DummyConfigLoader, DummyWeightLoader
 from torch._dynamo.testing import CompileCounterWithBackend
 
-from tensorrt_llm import LLM, SamplingParams
+from tensorrt_llm import LLM, SamplingParams, TorchLlmArgs
 from tensorrt_llm._torch.models.checkpoints import HfCheckpointLoader
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState, SamplingConfig
 from tensorrt_llm._torch.pyexecutor.sampler import TorchSampler
@@ -77,12 +77,24 @@ def fixed_params() -> dict[str, Any]:
     return {"max_tokens": 8, "max_beam_width": 2}
 
 
+@contextmanager
+def _single_process_context() -> Generator[None, None, None]:
+    prev = os.environ.get("TLLM_WORKER_USE_SINGLE_PROCESS")
+    os.environ["TLLM_WORKER_USE_SINGLE_PROCESS"] = "1"
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop("TLLM_WORKER_USE_SINGLE_PROCESS", None)
+        else:
+            os.environ["TLLM_WORKER_USE_SINGLE_PROCESS"] = prev
+
+
 def _build_llm(
     fixed_params: dict[str, Any],
     input_prompts: list[list[int]],
     *,
     enable_speculative_beam_history_d2h: bool = False,
-    sampler_force_async_worker: bool = False,
 ) -> LLM:
     return LLM(
         model=_pl.Path("dummy_path"),
@@ -96,9 +108,48 @@ def _build_llm(
         max_beam_width=fixed_params["max_beam_width"],
         disable_overlap_scheduler=True,
         cuda_graph_config=None,
-        sampler_force_async_worker=sampler_force_async_worker,
         enable_speculative_beam_history_d2h=enable_speculative_beam_history_d2h,
     )
+
+
+@pytest.fixture(scope="module")
+def reference_outputs(
+    fixed_params: dict[str, Any],
+    input_prompts: list[list[int]],
+) -> dict[tuple[int, ...] | None, list[GenerationResult]]:
+    """Run the default (non-speculative) beam-search path once per stop-token config."""
+    gc.collect(2)
+    with _single_process_context():
+        llm = _build_llm(fixed_params, input_prompts, enable_speculative_beam_history_d2h=False)
+    with llm:
+        outputs = {
+            None: _generate(llm, input_prompts, _make_sampling_params(fixed_params, None)),
+            (15,): _generate(llm, input_prompts, _make_sampling_params(fixed_params, [15])),
+        }
+    gc.collect(2)
+    return outputs
+
+
+@pytest.fixture(scope="module")
+def speculative_llm(
+    fixed_params: dict[str, Any],
+    input_prompts: list[list[int]],
+    reference_outputs: dict[tuple[int, ...] | None, list[GenerationResult]],
+) -> Generator[LLM, None, None]:
+    """Shared in-process speculative LLM for real-predictor and patched-handler tests.
+
+    Depends on ``reference_outputs`` so the baseline engine is shut down before
+    this in-process engine starts, avoiding concurrent ``LLM`` instances.
+    """
+    del reference_outputs
+    gc.collect(2)
+    with _single_process_context():
+        llm = _build_llm(fixed_params, input_prompts, enable_speculative_beam_history_d2h=True)
+    with llm:
+        # Warm up once before any test attaches method patches.
+        _generate(llm, input_prompts, _make_sampling_params(fixed_params, None))
+        yield llm
+    gc.collect(2)
 
 
 def _make_sampling_params(
@@ -161,58 +212,24 @@ def _assert_outputs_equal(
             )
 
 
-def _run_with_env(
+def _run_speculative(
+    speculative_llm: LLM,
     fixed_params: dict[str, Any],
     input_prompts: list[list[int]],
     monkeypatch: pytest.MonkeyPatch,
     *,
-    speculative: bool,
     stop_token_ids: list[int] | None,
     predictor_override: Any = None,
-    sampler_force_async_worker: bool = False,
     handler_method_patches: dict[str, Any] | None = None,
 ) -> list[GenerationResult]:
-    """Build a fresh LLM with the speculative flag configured, run beam search, tear down.
-
-    Opt-in is via `TorchLlmArgs.enable_speculative_beam_history_d2h`.
-    `predictor_override` patches
-    `BeamSearchHandler.predict_is_likely_finishing` and
-    `handler_method_patches` patches arbitrary `BeamSearchHandler` methods;
-    either forces `TLLM_WORKER_USE_SINGLE_PROCESS=1` so class-level patches
-    reach the sampler. The method patches are installed after a warmup
-    generate, so they only observe the measured run.
-    `sampler_force_async_worker` enables the AsyncWorkerMixin path.
-    """
-    method_patches = bool(handler_method_patches)
-    needs_single_process = predictor_override is not None or method_patches
-    if needs_single_process:
-        # Class-level patches do not cross process boundaries; force the
-        # sampler to run in-process so the patch is observed.
-        monkeypatch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
-    if predictor_override is not None:
-        monkeypatch.setattr(BeamSearchHandler, "predict_is_likely_finishing", predictor_override)
-
-    gc.collect(2)
-    llm = _build_llm(
-        fixed_params,
-        input_prompts,
-        enable_speculative_beam_history_d2h=speculative,
-        sampler_force_async_worker=sampler_force_async_worker,
-    )
-    try:
-        with llm:
-            sampling_params = _make_sampling_params(fixed_params, stop_token_ids)
-            if method_patches:
-                # Warmup before installing the hooks.
-                _generate(llm, input_prompts, sampling_params)
-            with monkeypatch.context() if method_patches else nullcontext() as p:
-                for name, replacement in (handler_method_patches or {}).items():
-                    p.setattr(BeamSearchHandler, name, replacement)
-                # Run with the hooks installed.
-                return _generate(llm, input_prompts, sampling_params)
-    finally:
-        del llm
-        gc.collect(2)
+    """Run beam search on the shared in-process speculative LLM with scoped patches."""
+    sampling_params = _make_sampling_params(fixed_params, stop_token_ids)
+    with monkeypatch.context() as p:
+        if predictor_override is not None:
+            p.setattr(BeamSearchHandler, "predict_is_likely_finishing", predictor_override)
+        for name, replacement in (handler_method_patches or {}).items():
+            p.setattr(BeamSearchHandler, name, replacement)
+        return _generate(speculative_llm, input_prompts, sampling_params)
 
 
 # ---------------------------------------------------------------------------
@@ -227,6 +244,8 @@ def _run_with_env(
 )
 @pytest.mark.threadleak(enabled=False)
 def test_speculative_d2h_parity_real_predictor(
+    speculative_llm: LLM,
+    reference_outputs: dict[tuple[int, ...] | None, list[GenerationResult]],
     fixed_params: dict[str, Any],
     input_prompts: list[list[int]],
     stop_token_ids: list[int] | None,
@@ -241,17 +260,11 @@ def test_speculative_d2h_parity_real_predictor(
     triggering predictor misses that fall back to a synchronous
     `.cpu()` in `_builder`.
     """
-    with monkeypatch.context() as mp_off:
-        out_off = _run_with_env(
-            fixed_params, input_prompts, mp_off, speculative=False, stop_token_ids=stop_token_ids
-        )
-
-    with monkeypatch.context() as mp_on:
-        out_on = _run_with_env(
-            fixed_params, input_prompts, mp_on, speculative=True, stop_token_ids=stop_token_ids
-        )
-
-    _assert_outputs_equal(out_on, out_off)
+    ref_key = tuple(stop_token_ids) if stop_token_ids is not None else None
+    out_on = _run_speculative(
+        speculative_llm, fixed_params, input_prompts, monkeypatch, stop_token_ids=stop_token_ids
+    )
+    _assert_outputs_equal(out_on, reference_outputs[ref_key])
 
 
 # ---------------------------------------------------------------------------
@@ -278,6 +291,8 @@ def _pinned_predictor(value: bool) -> tuple[Any, dict[str, int]]:
 
 @pytest.mark.threadleak(enabled=False)
 def test_speculative_d2h_predictor_miss_fallback(
+    speculative_llm: LLM,
+    reference_outputs: dict[tuple[int, ...] | None, list[GenerationResult]],
     fixed_params: dict[str, Any],
     input_prompts: list[list[int]],
     monkeypatch: pytest.MonkeyPatch,
@@ -291,31 +306,26 @@ def test_speculative_d2h_predictor_miss_fallback(
     host-blocking transfer.
     """
     _always_miss, miss_state = _pinned_predictor(False)
-
-    with monkeypatch.context() as mp_off:
-        out_off = _run_with_env(
-            fixed_params, input_prompts, mp_off, speculative=False, stop_token_ids=[15]
-        )
-
-    with monkeypatch.context() as mp_on:
-        out_on = _run_with_env(
-            fixed_params,
-            input_prompts,
-            mp_on,
-            speculative=True,
-            stop_token_ids=[15],
-            predictor_override=_always_miss,
-        )
+    out_on = _run_speculative(
+        speculative_llm,
+        fixed_params,
+        input_prompts,
+        monkeypatch,
+        stop_token_ids=[15],
+        predictor_override=_always_miss,
+    )
 
     assert miss_state["calls"] > 0, (
         "predictor patch was never invoked; the speculative path did not run "
         "(check that enable_speculative_beam_history_d2h is honored)"
     )
-    _assert_outputs_equal(out_on, out_off)
+    _assert_outputs_equal(out_on, reference_outputs[(15,)])
 
 
 @pytest.mark.threadleak(enabled=False)
 def test_speculative_d2h_fallback_builder_runs_only_on_finishing_step(
+    speculative_llm: LLM,
+    reference_outputs: dict[tuple[int, ...] | None, list[GenerationResult]],
     fixed_params: dict[str, Any],
     input_prompts: list[list[int]],
     monkeypatch: pytest.MonkeyPatch,
@@ -334,21 +344,15 @@ def test_speculative_d2h_fallback_builder_runs_only_on_finishing_step(
 
         return _builder
 
-    with monkeypatch.context() as mp_off:
-        out_off = _run_with_env(
-            fixed_params, input_prompts, mp_off, speculative=False, stop_token_ids=None
-        )
-
-    with monkeypatch.context() as mp_on:
-        out_on = _run_with_env(
-            fixed_params,
-            input_prompts,
-            mp_on,
-            speculative=True,
-            stop_token_ids=None,
-            predictor_override=_always_miss,
-            handler_method_patches={"_speculative_builder": _counting_speculative_builder},
-        )
+    out_on = _run_speculative(
+        speculative_llm,
+        fixed_params,
+        input_prompts,
+        monkeypatch,
+        stop_token_ids=None,
+        predictor_override=_always_miss,
+        handler_method_patches={"_speculative_builder": _counting_speculative_builder},
+    )
 
     assert miss_state["calls"] > 0, (
         "predictor patch was never invoked; the speculative path did not run "
@@ -359,7 +363,7 @@ def test_speculative_d2h_fallback_builder_runs_only_on_finishing_step(
         f"step; it ran {len(builder_results)} times for {len(input_prompts)} requests"
     )
     assert all(builder_results), "every fallback builder invocation must finalize its request"
-    _assert_outputs_equal(out_on, out_off)
+    _assert_outputs_equal(out_on, reference_outputs[None])
 
 
 # ---------------------------------------------------------------------------
@@ -369,6 +373,8 @@ def test_speculative_d2h_fallback_builder_runs_only_on_finishing_step(
 
 @pytest.mark.threadleak(enabled=False)
 def test_speculative_d2h_predictor_always_hit(
+    speculative_llm: LLM,
+    reference_outputs: dict[tuple[int, ...] | None, list[GenerationResult]],
     fixed_params: dict[str, Any],
     input_prompts: list[list[int]],
     monkeypatch: pytest.MonkeyPatch,
@@ -381,31 +387,26 @@ def test_speculative_d2h_predictor_always_hit(
     path itself produces bit-exact parity with the default code path.
     """
     _always_hit, hit_state = _pinned_predictor(True)
-
-    with monkeypatch.context() as mp_off:
-        out_off = _run_with_env(
-            fixed_params, input_prompts, mp_off, speculative=False, stop_token_ids=None
-        )
-
-    with monkeypatch.context() as mp_on:
-        out_on = _run_with_env(
-            fixed_params,
-            input_prompts,
-            mp_on,
-            speculative=True,
-            stop_token_ids=None,
-            predictor_override=_always_hit,
-        )
+    out_on = _run_speculative(
+        speculative_llm,
+        fixed_params,
+        input_prompts,
+        monkeypatch,
+        stop_token_ids=None,
+        predictor_override=_always_hit,
+    )
 
     assert hit_state["calls"] > 0, (
         "predictor patch was never invoked; the speculative path did not run "
         "(check that enable_speculative_beam_history_d2h is honored)"
     )
-    _assert_outputs_equal(out_on, out_off)
+    _assert_outputs_equal(out_on, reference_outputs[None])
 
 
 @pytest.mark.threadleak(enabled=False)
 def test_speculative_d2h_skips_only_when_no_request_can_finish(
+    speculative_llm: LLM,
+    reference_outputs: dict[tuple[int, ...] | None, list[GenerationResult]],
     fixed_params: dict[str, Any],
     input_prompts: list[list[int]],
     monkeypatch: pytest.MonkeyPatch,
@@ -434,27 +435,21 @@ def test_speculative_d2h_skips_only_when_no_request_can_finish(
         seen_verdicts.append(verdict)
         return verdict
 
-    with monkeypatch.context() as mp_off:
-        out_off = _run_with_env(
-            fixed_params, input_prompts, mp_off, speculative=False, stop_token_ids=None
-        )
-
-    with monkeypatch.context() as mp_on:
-        out_on = _run_with_env(
-            fixed_params,
-            input_prompts,
-            mp_on,
-            speculative=True,
-            stop_token_ids=None,
-            predictor_override=_one_finisher,
-        )
+    out_on = _run_speculative(
+        speculative_llm,
+        fixed_params,
+        input_prompts,
+        monkeypatch,
+        stop_token_ids=None,
+        predictor_override=_one_finisher,
+    )
 
     assert seen_verdicts, "predictor patch was never invoked; the speculative path did not run"
     assert any(seen_verdicts) and not all(seen_verdicts), (
         "the test needs a step where the verdicts disagree, so that the group "
         f"decision is observable; got {set(seen_verdicts)}"
     )
-    _assert_outputs_equal(out_on, out_off)
+    _assert_outputs_equal(out_on, reference_outputs[None])
 
 
 # ---------------------------------------------------------------------------
@@ -463,11 +458,9 @@ def test_speculative_d2h_skips_only_when_no_request_can_finish(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only
 @pytest.mark.threadleak(enabled=False)
-def test_speculative_d2h_rejects_async_worker_combo(
-    fixed_params: dict[str, Any],
-    input_prompts: list[list[int]],
-) -> None:
+def test_speculative_d2h_rejects_async_worker_combo() -> None:
     """`TorchLlmArgs.validate_speculative_beam_history_d2h` must raise when
     both `enable_speculative_beam_history_d2h=True` and
     `sampler_force_async_worker=True` are passed.
@@ -476,9 +469,8 @@ def test_speculative_d2h_rejects_async_worker_combo(
     relies on, so the combination is rejected at config validation time.
     """
     with pytest.raises(ValidationError, match="enable_speculative_beam_history_d2h"):
-        _build_llm(
-            fixed_params,
-            input_prompts,
+        TorchLlmArgs(
+            model=_pl.Path("dummy_path"),
             enable_speculative_beam_history_d2h=True,
             sampler_force_async_worker=True,
         )

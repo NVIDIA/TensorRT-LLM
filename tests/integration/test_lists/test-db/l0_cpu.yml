@@ -15,6 +15,7 @@ l0_cpu:
       orchestrator: mpi
   tests:
   - unittest/_torch/sampler/test_beam_search.py
+  - unittest/_torch/sampler/test_beam_search_speculative_d2h.py
   - unittest/_torch/sampler/test_logits_logprobs.py
   - unittest/_torch/modeling_v2/models/minimax_m3/test_collective_launcher_cleanup.py
   # MiniMax-M3.1-Flash Rubin tp2ctx target: its device-free (cpu_only) tests.
