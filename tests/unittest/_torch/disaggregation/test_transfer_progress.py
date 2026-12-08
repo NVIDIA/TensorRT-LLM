@@ -331,3 +331,193 @@ def test_a_put_that_races_the_queue_check_ends_the_pace(doorbell, monkeypatch):
     c.pace_idle()
     assert time.monotonic() - start < 1.0, "the put's ring did not end the pace"
     assert requests.qsize() == 1
+
+
+def test_a_watched_descriptor_ends_the_wait_as_a_ring(doorbell):
+    """A queue whose puts come from another process rings nothing here, so the doorbell watches its
+    descriptor: one that turns readable ends the parked wait and counts as a ring. Unwatched, it
+    no longer does."""
+    read_end, write_end = os.pipe()
+    try:
+        doorbell.watch(read_end)
+        since = doorbell.rings()
+        writer = threading.Timer(0.05, os.write, (write_end, b"x"))
+        writer.start()
+        start = time.monotonic()
+        assert doorbell.wait(since, 5.0) is True
+        assert time.monotonic() - start < 1.0
+        writer.join()
+        assert doorbell.rings() == since + 1
+        doorbell.unwatch(read_end)
+        assert doorbell.wait(doorbell.rings(), 0.05) is False  # still readable, no longer watched
+    finally:
+        os.close(read_end)
+        os.close(write_end)
+
+
+def test_a_watched_descriptor_closed_under_the_wait_is_dropped(doorbell):
+    """A watched descriptor that closes can never turn readable again: the wait drops it instead
+    of returning at once on every later wait."""
+    read_end, write_end = os.pipe()
+    doorbell.watch(read_end)
+    os.close(read_end)
+    os.close(write_end)
+    since = doorbell.rings()
+    assert doorbell.wait(since, 5.0) is False  # the poll reports the closed descriptor
+    start = time.monotonic()
+    assert doorbell.wait(since, 0.05) is False
+    assert time.monotonic() - start >= 0.04
+
+
+def test_watching_before_start_does_nothing():
+    read_end, write_end = os.pipe()
+    try:
+        progress = TransferProgress()
+        progress.watch(read_end)
+        progress.unwatch(read_end)
+    finally:
+        os.close(read_end)
+        os.close(write_end)
+
+
+def _paced_single_rank(coordinator_module, doorbell, has_queued_requests):
+    """A single rank's coordinator with a transfer pending and its park gate open; its wait for
+    progress is bounded at 5 s."""
+    c = object.__new__(coordinator_module.DisaggTransferCoordinator)
+    c._retiring_gen_receives = {}
+    c._transfers = SimpleNamespace(has_any_inflight_requests=lambda: True)
+    c._registry = SimpleNamespace(has_queued_requests=has_queued_requests)
+    c._dist = None
+    c._paces_on_progress = True
+    c._pace_group = None  # no group: this rank paces alone
+    c._pause_hang_detector = contextlib.nullcontext
+    c._idle_wait_timeout = lambda: (False, 5.0)
+    c._progress_seen = c._progress_counted = doorbell.rings()
+    c._progress_quiet_paces = coordinator_module._QUIET_PARK_PACES  # the gate is open: it parks
+    c._progress_gap = 0.0
+    c._progress_decays = 0
+    return c
+
+
+def _governor_executor(queue):
+    """Rank 0 of a single-rank executor that paces on progress, with the resource governor."""
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    executor = object.__new__(PyExecutor)
+    executor.dist = SimpleNamespace(rank=0, broadcast=lambda value, root=0: value)
+    executor._paces_on_transfer_progress = True
+    executor._resource_governor_enabled = True
+    executor._resource_governor_queue = queue
+    return executor
+
+
+def _governor_queues(kind):
+    """The governor's end and the executor's end of a resource governor queue."""
+    if kind == "in_process":
+        from tensorrt_llm.executor.utils import IntraProcessQueue
+
+        queue = IntraProcessQueue()
+        return queue, queue
+    from tensorrt_llm.executor.ipc import ZeroMqQueue
+
+    sender = ZeroMqQueue(is_server=True, name="test_resource_governor")
+    return sender, ZeroMqQueue(sender.address, is_server=False, name="test_resource_governor")
+
+
+@pytest.mark.parametrize("kind", ["in_process", "zeromq"])
+def test_a_resource_governor_request_ends_the_single_rank_pace(doorbell, monkeypatch, kind):
+    """A single rank paces on transfer progress with the resource governor too. Rank 0's governor
+    sync at the loop head lets each later request end the wait: an in-process queue rings the
+    doorbell after its put, and the doorbell watches the multi-process queue's ZeroMQ socket,
+    whose puts come from another process. The request waits for the next loop head's drain.
+    Fail-before: the governor kept the fixed sleep, and nothing ended a wait for its requests."""
+    from tensorrt_llm._torch.disaggregation.orchestration import coordinator as coordinator_module
+    from tensorrt_llm._torch.pyexecutor import py_executor
+
+    monkeypatch.setattr(coordinator_module, "TRANSFER_PROGRESS", doorbell)
+    monkeypatch.setattr(py_executor, "TRANSFER_PROGRESS", doorbell)
+    sender, governor = _governor_queues(kind)
+    try:
+        executor = _governor_executor(governor)
+        executor._sync_and_process_resource_governor_queue()  # the loop head: nothing yet
+        c = _paced_single_rank(coordinator_module, doorbell, lambda: False)
+        putter = threading.Timer(0.05, sender.put, ("truncate",))
+        putter.start()
+        start = time.monotonic()
+        c.pace_idle()
+        elapsed = time.monotonic() - start
+        putter.join()
+        assert elapsed < 1.0, "the governor's request did not end the pace"
+        assert governor.drain() == ["truncate"]
+    finally:
+        if kind == "zeromq":
+            governor.close()
+            sender.close()
+
+
+def test_a_swapped_resource_governor_queue_takes_over_at_the_next_drain(doorbell, monkeypatch):
+    """Rank 0 swaps to the multi-process governor queue after construction
+    (set_resource_governor_queue). The next drain moves the wake: the old in-process queue's puts
+    ring nothing any more, and the doorbell watches the new queue's socket instead. Fail-before:
+    neither queue's requests ended a wait."""
+    from tensorrt_llm._torch.pyexecutor import py_executor
+
+    monkeypatch.setattr(py_executor, "TRANSFER_PROGRESS", doorbell)
+    old, _ = _governor_queues("in_process")
+    sender, new = _governor_queues("zeromq")
+    try:
+        executor = _governor_executor(old)
+        executor._sync_and_process_resource_governor_queue()
+        since = doorbell.rings()
+        old.put("truncate")
+        assert doorbell.rings() == since + 1
+        assert old.drain() == ["truncate"]
+        executor.set_resource_governor_queue(new)
+        executor._sync_and_process_resource_governor_queue()
+        since = doorbell.rings()
+        old.put("stale")
+        assert doorbell.rings() == since
+        putter = threading.Timer(0.05, sender.put, ("truncate",))
+        putter.start()
+        start = time.monotonic()
+        assert doorbell.wait(since, 5.0) is True
+        assert time.monotonic() - start < 1.0
+        putter.join()
+        assert new.drain() == ["truncate"]
+    finally:
+        new.close()
+        sender.close()
+
+
+def test_a_queued_resource_governor_request_is_work_the_next_pass_takes():
+    """A governor request that came before the pace's wait shows only in the queued-request check,
+    which keeps a single rank from pacing. It counts even with a control request pending, since
+    the loop head drains the governor's queue whatever the fetch takes, and only on rank 0, which
+    drains it. Fail-before: the check read the request queue alone."""
+    from tensorrt_llm._torch.pyexecutor.disagg_adapter import PyExecutorRequestRegistry
+
+    governor, _ = _governor_queues("in_process")
+    executor = _governor_executor(governor)
+    executor.control_requests = [object()]
+    executor.request_accumulated = []
+    registry = PyExecutorRequestRegistry(executor)
+    assert registry.has_queued_requests() is False
+    governor.put("truncate")
+    assert registry.has_queued_requests() is True
+    executor.dist = SimpleNamespace(rank=1)
+    assert registry.has_queued_requests() is False
+
+
+def test_a_ring_that_fails_leaves_the_governor_put_done():
+    """The in-process governor queue rings after its put: a ring that raises leaves the request
+    queued, as the request queue's does."""
+    from tensorrt_llm.executor.utils import IntraProcessQueue
+
+    def ring():
+        raise OSError(errno.EBADF, "closed")
+
+    governor = IntraProcessQueue()
+    governor.set_ring(ring)
+    governor.put("truncate")
+    governor.put("again")
+    assert governor.drain() == ["truncate", "again"]

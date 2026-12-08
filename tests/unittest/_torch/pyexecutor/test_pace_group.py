@@ -1628,9 +1628,9 @@ def test_the_group_pace_rings_on_request_queue_puts_only_while_its_group_is_up(m
     "world_size, tp_size, cp_size, attention_dp, governor, paces, group",
     [
         (1, 1, 1, False, False, True, False),
-        (1, 1, 1, False, True, False, False),
+        (1, 1, 1, False, True, True, False),
         (4, 4, 1, True, False, False, True),
-        (4, 4, 1, True, True, False, False),
+        (4, 4, 1, True, True, False, True),
         (4, 2, 2, True, False, False, True),
         (4, 2, 1, True, False, False, False),
         (4, 2, 2, False, False, False, True),
@@ -1648,9 +1648,10 @@ def test_the_group_pace_rings_on_request_queue_puts_only_while_its_group_is_up(m
 def test_the_paces_keep_the_sleep_where_a_change_rings_nothing_or_the_vote_misses_ranks(
     monkeypatch, world_size, tp_size, cp_size, attention_dp, governor, paces, group
 ):
-    """The executor's exact statements. A put on the resource governor's own queue rings nothing,
-    so with it neither pace waits on progress. With attention DP every rank's vote must reach
-    every rank: the loop head's TP allgather does when TP is the whole world, and the batch-size
+    """The executor's exact statements. The resource governor's requests end a pace's wait too
+    (test_transfer_progress.py), so the governor no longer rules a pace out; a group pace also
+    needs MPI idle notification, which does not run with it. With attention DP every rank's vote
+    must reach every rank: the loop head's TP allgather does when TP is the whole world, and the batch-size
     allgather over TP and CP does with CP. With TP2 of a world of 4 and no CP (pipeline stages)
     neither does, so every rank keeps the fixed sleep. Without attention DP the vote rides the
     request count broadcast, which reaches every rank."""

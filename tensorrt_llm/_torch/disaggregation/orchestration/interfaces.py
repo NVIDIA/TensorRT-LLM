@@ -89,5 +89,8 @@ class ActiveRequestRegistry(Protocol):
     def canceled_request_ids(self) -> Collection[int]: ...
 
     def has_queued_requests(self) -> bool:
-        """Whether this rank's request queue holds a request its next fetch takes."""
+        """Whether this rank's request queue holds a request its next fetch takes.
+
+        A resource governor request that the next loop head drains counts too.
+        """
         ...
