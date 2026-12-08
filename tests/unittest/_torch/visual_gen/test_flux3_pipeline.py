@@ -56,12 +56,14 @@ from tensorrt_llm._torch.visual_gen.models.flux3.pipeline_flux3 import (
     trim_for_text,
 )
 from tensorrt_llm._torch.visual_gen.models.flux3.transformer_flux3 import Flux3Attention
+from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 from tensorrt_llm._torch.visual_gen.pipeline_registry import (
     PIPELINE_REGISTRY,
     AutoPipeline,
     PipelineComponent,
 )
+from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen import VisualGen
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
@@ -112,6 +114,8 @@ def config_stub(flow_map: bool = False, **overrides) -> SimpleNamespace:
         cpu_offload_config=SimpleNamespace(enable=False),
         parallel=SimpleNamespace(parallel_vae_size=1),
         cache=None,
+        cache_backend=None,
+        cuda_graph=SimpleNamespace(enable=False),
         attention=SimpleNamespace(sparse_attention_config=None, quant_attention_config=None),
         quant_config=SimpleNamespace(quant_algo=None),
         dynamic_weight_quant=False,
@@ -299,11 +303,6 @@ def test_reference_slot_accepts_at_most_ten_images():
             id="cache_dit_separate_cfg",
         ),
         pytest.param(
-            dict(cache=CacheDiTConfig(), cuda_graph=SimpleNamespace(enable=True)),
-            "cuda_graph_config.enable to false or remove cache_config",
-            id="cache_dit_cuda_graphs",
-        ),
-        pytest.param(
             dict(
                 runtime_lora=SimpleNamespace(path="lora"),
                 visual_gen_mapping=VisualGenMapping(world_size=2, rank=0, tp_size=2),
@@ -417,6 +416,41 @@ def test_sequence_parallel_sizes_that_divide_heads_and_text_windows_load(ulysses
                 torch_compile=SimpleNamespace(enable=False),
             )
         )
+
+
+# Cache-DiT with CUDA graphs, which captures each block as its own graph.
+BLOCK_GRAPHS = dict(
+    cache=CacheDiTConfig(), cache_backend="cache_dit", cuda_graph=SimpleNamespace(enable=True)
+)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "cls, blocks",
+    [
+        pytest.param(Flux3Pipeline, ["image_mode_blocks", "single_transformer_blocks"], id="base"),
+        pytest.param(
+            Flux3DistilledPipeline,
+            ["image_mode_blocks", "txt_mode_blocks", "single_transformer_blocks"],
+            id="klein",
+        ),
+    ],
+)
+def test_cache_dit_with_cuda_graphs_captures_the_blocks_forward_runs(cls, blocks):
+    """Cache-DiT with CUDA graphs loads and graphs only the blocks forward runs."""
+    config = config_stub(cls.flow_map, torch_compile=SimpleNamespace(enable=False), **BLOCK_GRAPHS)
+    cls._check_pipeline_config(config)
+    pipeline = bare_pipeline(cls, config)
+    assert pipeline._uses_blockwise_cuda_graphs()
+    pipeline.transformer = torch.nn.Module()
+    for stack in ("image_mode_blocks", "image_cond_mode_blocks", "txt_mode_blocks"):
+        setattr(pipeline.transformer, stack, torch.nn.ModuleList([torch.nn.Identity()] * 2))
+    pipeline.transformer.single_transformer_blocks = torch.nn.ModuleList([torch.nn.Identity()] * 2)
+    pipeline.offloader = SimpleNamespace(stages=list)
+    pipeline._setup_blockwise_cuda_graphs()
+    assert list(pipeline._cuda_graph_runners) == [
+        f"transformer.{stack}.{index}" for stack in blocks for index in range(2)
+    ]
 
 
 class RecordingCacheAccelerator:
@@ -1146,6 +1180,53 @@ def test_run_warmup_skips_the_edit_when_ulysses_cannot_split_its_reference():
     assert pipeline._warmup_reference_keys == set()
 
 
+def warm_up(pipeline: Flux3Pipeline) -> None:
+    """Flux3Pipeline.warmup with the base warmup reduced to one 64 x 80, two-step pass."""
+
+    def base_warmup(self):
+        self._warmed_up_shapes = {self.warmup_cache_key(64, 80)}
+        self._run_warmup(64, 80, 1, 2)
+
+    with patch.object(BasePipeline, "warmup", base_warmup):
+        pipeline.warmup()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "cls, windows",
+    [
+        pytest.param(Flux3Pipeline, [(80, 80), (160, 80)], id="base"),
+        pytest.param(Flux3DistilledPipeline, [(80,), (160,)], id="klein"),
+    ],
+)
+def test_block_graph_warmup_keys_add_the_text_windows(cls, windows):
+    pipeline = cpu_pipeline(cls, config_stub(cls.flow_map, **BLOCK_GRAPHS))
+
+    def key(*references, prompt="a red fox", **params):
+        req = make_request(*references, height=64, width=80)
+        req.prompt = [prompt]
+        vars(req.params).update(params)
+        pipeline.prepare_request(req)
+        return pipeline.request_warmup_cache_key(req)
+
+    # Without warmed keys the executor compares nothing, so the prompt is not tokenized.
+    assert key() == (64, 80)
+    assert pipeline.text_encoder.tokenized == []
+
+    warm_up(pipeline)
+    edit = (64, 80, 1, ((64, 80),))
+    assert pipeline._warmed_up_shapes == {(64, 80, window) for window in windows} | {edit}
+    assert pipeline._warmup_reference_keys == {edit}
+
+    assert key() == (64, 80, windows[0])
+    assert key(png_bytes(80, 64)) == edit
+    # 200 words and 3 template tokens pad to 240 tokens.
+    assert key(prompt=" ".join(["fox"] * 200)) == (64, 80, (240, *windows[0][1:]))
+    if not cls.flow_map:
+        assert key(negative_prompt=" ".join(["blurry"] * 100)) == (64, 80, (80, 160))
+        assert key(guidance_scale=1.0) == (64, 80, (80,))
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "seq_size, kwargs, message",
@@ -1516,3 +1597,126 @@ def test_cache_dit_matches_uncached_at_threshold_zero_and_stays_close_when_force
     # Forced caching changes the image, but far less than another seed does.
     error = (images[1.0] - expected).abs().mean()
     assert 0 < error < 0.5 * (other_seed - expected).abs().mean()
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    "flow_map, sol, vc",
+    [
+        pytest.param(True, False, False, id="klein"),
+        pytest.param(False, False, False, id="base"),
+        pytest.param(True, True, False, id="klein-sol", marks=requires_sm100),
+        pytest.param(False, True, False, id="base-sol", marks=requires_sm100),
+        pytest.param(True, False, True, id="klein-vc", marks=requires_sm100),
+        pytest.param(False, False, True, id="base-vc", marks=requires_sm100),
+    ],
+)
+def test_cache_dit_block_graphs_match_eager_and_capture_text_to_image_only(
+    tmp_path, monkeypatch, flow_map, sol, vc
+):
+    """Warmup captures each block a text-to-image step runs, per size, text window and phase."""
+    # Two blocks per mode stack, so the second mode block reads the first one's output in place.
+    write_gpu_checkpoint(tmp_path, flow_map, num_layers=2, **(HEAD_DIM_128 if sol or vc else {}))
+    attention = AttentionConfig(backend="VANILLA")
+    if sol:
+        sparse = SolAttentionConfig(**SOL_SETTINGS)
+        attention = AttentionConfig(backend="TRTLLM", sparse_attention_config=sparse)
+    if vc:
+        monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+        quant = VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8")
+        attention = AttentionConfig(backend="TRTLLM", quant_attention_config=quant)
+    # SOL-Attn needs streams longer than one 64-token block. Graphs are keyed on token counts,
+    # so the sizes differ in area.
+    sizes = [(144, 160), (160, 160)] if sol else [(64, 64), (64, 80)]
+    # Steps 2 and later skip every single block after the first.
+    cache = CacheDiTConfig(
+        max_warmup_steps=2, residual_diff_threshold=1.0, max_continuous_cached_steps=-1
+    )
+    eager = load_gpu_pipeline(tmp_path, monkeypatch, attention_config=attention, cache_config=cache)
+    graphed = load_gpu_pipeline(
+        tmp_path,
+        monkeypatch,
+        attention_config=attention,
+        cache_config=cache,
+        cuda_graph_config=CudaGraphConfig(enable=True),
+        compilation_config=CompilationConfig(resolutions=sizes),
+    )
+    runners = graphed._cuda_graph_runners
+    stacks = ["image_mode_blocks", "single_transformer_blocks"]
+    if flow_map:
+        stacks.insert(1, "txt_mode_blocks")
+    height, width = sizes[0]
+    long_prompt = " ".join(["fox"] * 200)
+
+    def generate(pipeline, prompt="a red fox", steps=4, **kwargs):
+        image = pipeline.forward(prompt, num_inference_steps=steps, seed=0, **kwargs).image
+        stats = pipeline.cache_accelerator.get_stats()["transformer_0"]
+        return image, [tuple(entry.cached_steps) for entry in stats]
+
+    try:
+        graphed.warmup()
+        assert list(runners) == [
+            f"transformer.{stack}.{index}"
+            for stack in stacks
+            for index in range(len(getattr(graphed.transformer, stack)))
+        ]
+        # The second warmup step is past SOL's dense prefix and VC's V-Smooth window.
+        num_phases = 2 if sol or vc else 1
+        num_graphs = len(sizes) * len(WARMUP_TEXT_WINDOWS) * num_phases
+        assert {len(runner.graphs) for runner in runners.values()} == {num_graphs}
+        req = make_request(height=height, width=width)
+        graphed.prepare_request(req)
+        assert graphed.request_warmup_cache_key(req) in graphed._warmed_up_shapes
+        req.prompt = [long_prompt]
+        assert graphed.request_warmup_cache_key(req) not in graphed._warmed_up_shapes
+
+        requests = [dict(height=h, width=w) for h, w in sizes]
+        # A warmed edit size and one warmup never saw.
+        requests += [
+            dict(image=png_bytes(width, height)),
+            dict(image=png_bytes(width + 32, height)),
+        ]
+        long_request = dict(prompt=long_prompt, height=height, width=width)
+        if vc and not flow_map:
+            # Both CFG samples in one text window run as one call, so VC keeps the same token
+            # grouping with and without graphs.
+            long_request["negative_prompt"] = long_prompt
+        requests.append(long_request)
+        with patch.object(logger, "warning_once") as warning_once:
+            for kwargs in requests:
+                expected, expected_steps = generate(eager, **kwargs)
+                actual, steps = generate(graphed, **kwargs)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                assert steps == expected_steps and set(steps) == {(2, 3)}
+        # Only the long prompt runs blocks without graphs. Each block logs its inputs once per
+        # SOL or VC phase; the blocks of a stack share them.
+        logged = [call for call in warning_once.call_args_list if "CUDA graphs" in call.args[0]]
+        assert len(logged) == len(runners) * num_phases
+        assert len({call.kwargs["key"] for call in logged}) == len(stacks) * num_phases
+        assert {len(runner.graphs) for runner in runners.values()} == {num_graphs}
+
+        if vc:
+            # 20 steps reach VC phases 1 (steps 1 to 3) and 2 (step 4), which the 2-step warmup
+            # did not capture: those steps run their blocks eagerly at captured shapes.
+            expected, expected_steps = generate(eager, steps=20, height=height, width=width)
+            modes, prepare = [], visual_trtllm.prepare_vc_operands
+
+            def recording(*args, mode=None, **kwargs):
+                modes.append(mode)
+                return prepare(*args, mode=mode, **kwargs)
+
+            monkeypatch.setattr(visual_trtllm, "prepare_vc_operands", recording)
+            with patch.object(logger, "warning_once") as warning_once:
+                actual, steps = generate(graphed, steps=20, height=height, width=width)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            assert steps == expected_steps and set(steps) == {tuple(range(2, 20))}
+            # The eager calls name the preprocessor path of their phase, as the graphs do.
+            assert {"keep", "warm"} <= set(modes)
+            logged = [call for call in warning_once.call_args_list if "CUDA graphs" in call.args[0]]
+            assert {dict(call.kwargs["key"][1])["vc_smooth_phase"] for call in logged} == {1, 2}
+            assert {len(runner.graphs) for runner in runners.values()} == {num_graphs}
+    finally:
+        for runner in runners.values():
+            runner.clear()
+        eager.cache_accelerator.unwrap()
+        graphed.cache_accelerator.unwrap()

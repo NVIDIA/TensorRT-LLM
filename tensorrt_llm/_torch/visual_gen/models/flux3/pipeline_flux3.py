@@ -325,6 +325,10 @@ class Flux3Pipeline(BasePipeline):
 
     supports_image_edit = True
     derive_output_size_from_reference = True
+    # Text is padded to TEXT_PAD_MULTIPLE windows, so a text-to-image request uses the block graphs
+    # of the warmup run with its size and text windows; Klein Base warms the empty negative prompt.
+    # Other windows, guidance_scale 1 and edits run their blocks without graphs.
+    supports_blockwise_cuda_graphs = True
     flow_map = False
     default_num_inference_steps = 50
     default_guidance_scale: Optional[float] = 3.5
@@ -359,12 +363,6 @@ class Flux3Pipeline(BasePipeline):
             raise ValueError(
                 "FLUX 3 runs all CFG samples in one transformer call per step; "
                 "leave cache_config.enable_separate_cfg unset."
-            )
-        if cache is not None and config.cuda_graph.enable:
-            # Capture would freeze one per-step cache decision into every replay.
-            raise ValueError(
-                "FLUX 3 Cache-DiT decides on the host each step, which CUDA graph replay "
-                "skips; set cuda_graph_config.enable to false or remove cache_config."
             )
         sparse = config.attention.sparse_attention_config
         if sparse is not None and sparse.algorithm == "vsa":
@@ -546,10 +544,17 @@ class Flux3Pipeline(BasePipeline):
         return (height, width, len(references.images), references.shapes)
 
     def request_warmup_cache_key(self, req: Any) -> tuple:
+        params = req.params
         references = req.prepared_inputs.get("references")
-        if references is None:
-            return super().request_warmup_cache_key(req)
-        return self._reference_cache_key(req.params.height, req.params.width, references)
+        if references is not None:
+            return self._reference_cache_key(params.height, params.width, references)
+        key = super().request_warmup_cache_key(req)
+        prompts = [req.prompt] if isinstance(req.prompt, str) else req.prompt
+        if self._uses_blockwise_cuda_graphs() and self._warmed_up_shapes and len(prompts) == 1:
+            # Block graphs are keyed on every block input shape, which the text windows set.
+            # Without warmed keys there is nothing to compare, so the prompt is not tokenized.
+            key += (self._text_windows(prompts[0], params.negative_prompt, params.guidance_scale),)
+        return key
 
     def classify_request_failure(self, exc: BaseException) -> Optional[str]:
         return classify_worker_error(exc)
@@ -604,6 +609,15 @@ class Flux3Pipeline(BasePipeline):
     def warmup(self) -> None:
         self._warmup_reference_keys = set()
         super().warmup()
+        if self._uses_blockwise_cuda_graphs() and self._warmed_up_shapes:
+            # Block graph keys also hold the text windows of the prompts _run_warmup ran.
+            windows = {
+                self._text_windows(self._warmup_prompt(window), None, None)
+                for window in WARMUP_TEXT_WINDOWS
+            }
+            self._warmed_up_shapes = {
+                (*key, text) for key in self._warmed_up_shapes for text in windows
+            }
         self._warmed_up_shapes |= self._warmup_reference_keys
         # Runs without a capture pass have not read rank 0's Prims-TS tactics yet.
         with prims_ts.autotune_context(self.device, load=True):
@@ -733,6 +747,22 @@ class Flux3Pipeline(BasePipeline):
         if vgm is not None and vgm.cfg_size >= 2:
             return ((_COND,) if vgm.is_cfg_conditional else (_UNCOND,)), True
         return (_COND, _UNCOND), False
+
+    def _text_windows(
+        self, prompt: str, negative_prompt: Optional[str], guidance_scale: Optional[float]
+    ) -> Tuple[int, ...]:
+        """Padded text length of each sample this rank runs, as forward packs them."""
+        samples, _ = self._cfg_samples(self._resolve_guidance(guidance_scale, None))
+        prompts = {_COND: prompt, _UNCOND: negative_prompt or ""}
+        return tuple(self._tokenize(prompts[sample])[0].shape[1] for sample in samples)
+
+    def _setup_blockwise_cuda_graphs(self) -> None:
+        super()._setup_blockwise_cuda_graphs()
+        # Edits, the only users of the reference blocks, run without CUDA graphs. Klein Base
+        # runs its text blocks once per request in prepare_static_inputs, outside forward.
+        eager = {"image_cond_mode_blocks"} | (set() if self.flow_map else {"txt_mode_blocks"})
+        for name in [name for name in self._cuda_graph_runners if name.split(".")[-2] in eager]:
+            self._cuda_graph_runners.pop(name).enabled = False
 
     @contextmanager
     def _temporarily_disable_cuda_graphs(self, disable: bool) -> Iterator[None]:

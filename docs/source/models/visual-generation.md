@@ -88,7 +88,7 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 
 \*\* SeaCache on Cosmos3: single-GPU base (non-distilled) checkpoints, multi-frame video generation without audio, action or transfer controls; see [SeaCache](#seacache).
 
-\*\*\* With CUDA graphs on, Cache-DiT caches blocks only on FLUX.1 and FLUX.2, which capture each block as its own graph. Other models capture the whole transformer forward, so Cache-DiT caches nothing; disable `cuda_graph_config.enable` to use Cache-DiT with them. See [VisualGen CUDA Graphs](../features/visualgen-cuda-graph.md).
+\*\*\* With CUDA graphs on, Cache-DiT caches blocks only on FLUX.1, FLUX.2 and FLUX 3, which capture each block as its own graph. Other models capture the whole transformer forward, so Cache-DiT caches nothing; disable `cuda_graph_config.enable` to use Cache-DiT with them. See [VisualGen CUDA Graphs](../features/visualgen-cuda-graph.md).
 
 † MiniMax-H3 Ulysses supports `VANILLA`, `FA4`, unquantized `FLASHINFER`, `TRTLLM` without a quantized recipe or `skip_softmax`, and `CUTEDSL` with DeCo-Attention (`algorithm: deco_attention`); other recipes fail at load. On `TRTLLM` sparse routes, a per-tensor FP8 recipe runs routed calls unquantized; use a block-scaled Sage recipe to quantize Q/K/V. `TRTLLM` attention on MiniMax-H3 is restricted to SM100 and SM103.
 
@@ -208,6 +208,13 @@ The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/
   and requests are not dynamically batched.
 - Under Ulysses, `ulysses_size` must divide the output and total reference token counts (one
   token per 16x16 pixels, after reference resizing).
+- With Cache-DiT and `cuda_graph_config.enable`, warmup captures each block of a text-to-image
+  step as its own CUDA graph, for the warmed sizes and the two text windows warmup runs: prompts
+  of at most 160 tokens with the chat template (Klein Base: also negative prompts of at most 80
+  tokens and `guidance_scale` other than 1). Other text-to-image requests run their blocks
+  without graphs and log a warning; edits always run without CUDA graphs. Block graphs pay off
+  only when the host limits the GPU, as with Klein at 1024x1024; GPU-bound runs (Klein Base,
+  2048x2048) can be slightly slower than Cache-DiT without CUDA graphs.
 
 ## Optimizations
 
