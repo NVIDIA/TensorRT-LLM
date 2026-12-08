@@ -14,7 +14,8 @@ raises the same message.
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any, Tuple
+import os
+from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 from ..._router_index import NoTarget, routes
 from .deployment import native_dspark
@@ -22,6 +23,19 @@ from .deployment import native_dspark
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+# Validation switch for the unified Mapping-driven default target
+# (`mistral_large_4_nvfp4__sm_10x__default`).
+# Why it exists: lets validation and serving tests exercise the unified default target on the
+# 4-rank sm_103 tp4/tep4/dep4 layouts without changing production routing for the six existing
+# per-layout targets.
+# Default off: when unset (or anything other than "1"), the six per-layout targets keep every
+# deployment they claim today, and the default target only takes the validated sm_103 fallback
+# deployments they refuse (dep4 with enable_lm_head_tp_in_adp=True, and tp4 with MoE TP2 x EP2).
+# When to set it: set TRTLLM_MISTRAL_LARGE4_DEFAULT_TARGET=1 in the environment of every rank
+# (or via llm_args.env_overrides) to route sm_103 4-rank tp4, tep4 and dep4 deployments
+# (speculation off) to ModelingV2MistralLarge4Nvfp4Sm10xDefault ahead of the per-layout branches.
+DEFAULT_TARGET_ENV = "TRTLLM_MISTRAL_LARGE4_DEFAULT_TARGET"
 
 _LAYERS = 72
 
@@ -132,6 +146,18 @@ def serves_images(pretrained_config: Any) -> bool:
     return getattr(pretrained_config, "vision_config", None) is not None
 
 
+def _default_target_enabled(llm_args: Optional[TorchLlmArgs]) -> bool:
+    """Whether the validation switch routes sm_103 tp4/tep4/dep4 to the unified default target.
+
+    Reads ``llm_args.env_overrides`` first (which reaches every worker rank) and falls back to
+    ``os.environ``. Enabled only when set to ``"1"``; defaults off.
+    """
+    overrides = getattr(llm_args, "env_overrides", None) or {}
+    if DEFAULT_TARGET_ENV in overrides:
+        return str(overrides[DEFAULT_TARGET_ENV]) == "1"
+    return os.environ.get(DEFAULT_TARGET_ENV) == "1"
+
+
 @routes("MistralLarge4ForCausalLM")
 def route(
     model_config: ModelConfig, llm_args: TorchLlmArgs, compute_capability: Tuple[int, int]
@@ -207,6 +233,50 @@ def route(
         and math_ok
         and nvfp4
     )
+
+    # Validated fallback layouts on 4 ranks that the six per-layout targets refuse:
+    # (a) dep4 with vocab-parallel lm_head under attention DP (enable_lm_head_tp_in_adp=True);
+    # (b) tp4 attention with routed experts split MoE TP2 x EP2.
+    dep4_lm_head_tp = (
+        mapping.world_size == 4
+        and mapping.tp_size == 4
+        and mapping.pp_size == 1
+        and mapping.moe_ep_size == 4
+        and mapping.moe_tp_size == 1
+        and mapping.enable_attention_dp
+        and mapping.enable_lm_head_tp_in_adp
+    )
+    tp4_moetp2_ep2 = (
+        mapping.world_size == 4
+        and mapping.tp_size == 4
+        and mapping.pp_size == 1
+        and mapping.moe_tp_size == 2
+        and mapping.moe_ep_size == 2
+        and not mapping.enable_attention_dp
+    )
+    if (
+        family_ok
+        and compute_capability == (10, 3)
+        and mapping.world_size == 4
+        and spec_config is None
+        and (
+            dep4_lm_head_tp
+            or tp4_moetp2_ep2
+            or ((tep or dep or tp) and _default_target_enabled(llm_args))
+        )
+    ):
+        # One line on purpose: the claims suite reads the routed targets off
+        # `from .<target>.modeling import <Class>` lines.
+        # fmt: off
+        # isort: off
+        from .mistral_large_4_nvfp4__sm_10x__default.modeling import ModelingV2MistralLarge4Nvfp4Sm10xDefault
+        # isort: on
+        # fmt: on
+
+        ModelingV2MistralLarge4Nvfp4Sm10xDefault.check_deployment(
+            model_config, llm_args, compute_capability
+        )
+        return ModelingV2MistralLarge4Nvfp4Sm10xDefault
 
     if family_ok and nvfp4_world and tep:
         if compute_capability == (10, 7):
@@ -288,6 +358,11 @@ def route(
 
     quant = "ModelOpt MIXED_PRECISION (NVFP4 experts, FP8_PB_WO linears)" if nvfp4 else "differs"
     spec = "off" if spec_config is None else spec_config.spec_dec_mode.name
+    sm107_default_note = (
+        " sm_107 is not validated for mistral_large_4_nvfp4__sm_10x__default."
+        if compute_capability == (10, 7) and (dep4_lm_head_tp or tp4_moetp2_ep2)
+        else ""
+    )
     raise NoTarget(
         f"compute capability {compute_capability}, config shape {shape}, "
         f"world_size={mapping.world_size} tp={mapping.tp_size} pp={mapping.pp_size} "
@@ -297,7 +372,8 @@ def route(
         f"per-layer NoPE/KV-sharing/indexer-sharing pattern "
         f"{'as written' if layers else 'differs'}, math switches "
         f"(SSMax, LeRoPE, soft-cap, softmax routing, YaRN magnitude 1, fp8 KV) "
-        f"{'as written' if math_ok else 'differ'}, quantization {quant}; the mistral_large4 "
+        f"{'as written' if math_ok else 'differ'}, quantization {quant};{sm107_default_note} "
+        "the mistral_large4 "
         "targets are Mistral-Large-4-1T-A52B-NVFP4 (ModelOpt MIXED_PRECISION: NVFP4 routed "
         "experts, FP8_PB_WO linears, group 16, its 475-module map) on sm103 or sm107 in the tep, "
         "dep and tp layouts; each target serves 4 ranks on one node or 8 ranks over two nodes of "
@@ -310,7 +386,10 @@ def route(
         "(every expert on every rank, cut by width), attention DP off (world_size=4 tp=4 pp=1 "
         "moe_ep=1 moe_tp=4, or world_size=8 tp=8 pp=1 moe_ep=1 moe_tp=8: tp8, or on sm107 "
         "world_size=16 tp=16 pp=1 moe_ep=1 moe_tp=16: tp16). "
-        "Speculative decoding is off or native DSpark: fixed block/depth 3, layers "
+        "The sm103 default target also serves dep4 with lm_head TP and tp4 with MoE TP2 x EP2. "
+        f"Set {DEFAULT_TARGET_ENV}=1 to select it for sm103 tp4, tep4 or dep4. "
+        "This target requires text only and speculative decoding off. "
+        "For the per-layout targets, speculative decoding is off or native DSpark: fixed block/depth 3, layers "
         "1,18,36,54,71, three dense draft layers, window 2048, eagle norm, "
         "position-specific masks and rank-512 RNN, AUTO/VANILLA attention with "
         "separate draft KV"
