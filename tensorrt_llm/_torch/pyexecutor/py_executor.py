@@ -14185,7 +14185,8 @@ class PyExecutor:
         if self.gather_all_responses or self.dist.rank == 0:
             self._response_channel.release(request.py_request_id)
             group = getattr(request, "py_sequence_group", None)
-            if (group is not None and group.retire(request.py_request_id)
+            if (group is not None
+                    and (group.size == 1 or group.retire(request.py_request_id))
                     and group.error_sent is True):
                 self._response_channel.retire(
                     request.parent_request_id if getattr(
@@ -15076,6 +15077,16 @@ class PyExecutor:
             group = getattr(request, "py_sequence_group", None)
             group_ended = (group is not None and group.error_sent is True
                            and not request.is_disagg_context_transmission_state)
+            if group_ended and self._transfer_owns_request_blocks(request):
+                # A pipelined send still reads the blocks unpinned: cancel it
+                # and park the sequence, which the held-failure sweep retires
+                # once the transfer lets go.
+                if getattr(request, "is_context_only_request", False) is True:
+                    self.disagg.request_cancellation(request)
+                if self._transfer_owns_request_blocks(request):
+                    self._held_transfer_failures().setdefault(
+                        id(request), (request, "sequence group failed"))
+                    group_ended = False
             if group_ended and not is_finished:
                 request.state = LlmRequestState.GENERATION_COMPLETE
                 is_finished = True

@@ -1212,6 +1212,56 @@ def test_ended_sequence_group_retires_without_another_response() -> None:
         assert bool(late_token()) is reopened
 
 
+@pytest.mark.parametrize("cancel_releases", [False, True])
+def test_ended_sequence_group_waits_for_an_unpinned_send(cancel_releases: bool) -> None:
+    """A surviving sequence whose pipelined send reads its blocks unpinned is cancelled, and parked until it lets go."""
+    request = _make_gen_only_stream_request(1, decoding_iter=20)
+    request.is_generation_only_request = False
+    request.is_context_only_request = True
+    request.is_disagg_context_transmission_state = False
+    request.is_disagg_context_complete_state = False
+    request.state = LlmRequestState.CONTEXT_INIT
+    request.py_sequence_group = SequenceGroupState(error_sent=True, size=2)
+    executor = _make_stream_executor([request])
+    executor.should_exclude_last_generation_logits = False
+    executor.force_terminate_ctx_for_partial_reuse = False
+    executor._terminate_request = MagicMock()
+    in_flight = [True]
+    executor.kv_cache_transceiver = MagicMock()
+    executor.kv_cache_transceiver.has_inflight_transfer.side_effect = lambda _: in_flight[0]
+    executor.async_transfer_manager = MagicMock()
+    executor.async_transfer_manager.requests_in_transfer.return_value = set()
+
+    def cancel(_: object) -> bool:
+        in_flight[0] = not cancel_releases
+        return cancel_releases
+
+    executor._disagg_coordinator = MagicMock()
+    executor.disagg.request_cancellation.side_effect = cancel
+
+    PyExecutor._handle_responses(executor)
+
+    executor.disagg.request_cancellation.assert_called_once_with(request)
+    request.create_response.assert_not_called()
+    if cancel_releases:
+        executor._terminate_request.assert_called_once_with(request)
+        assert executor.active_requests == []
+        assert executor._held_transfer_failures() == {}
+        return
+    executor._terminate_request.assert_not_called()
+    assert executor.active_requests == [request]
+    assert request.state == LlmRequestState.CONTEXT_INIT
+
+    executor._handle_errors = MagicMock()
+    PyExecutor._sweep_transfer_held_failures(executor)
+    executor._handle_errors.assert_not_called()
+    in_flight[0] = False
+    PyExecutor._sweep_transfer_held_failures(executor)
+    executor._handle_errors.assert_called_once_with(
+        "sequence group failed", requests=[request], charge_budget=False
+    )
+
+
 @pytest.mark.parametrize("replicas", [None, 1, 2])
 def test_inline_encoder_admission_rejects_only_incomplete_distributed_requests(replicas):
     from tensorrt_llm._torch.model_config import ModelConfig
