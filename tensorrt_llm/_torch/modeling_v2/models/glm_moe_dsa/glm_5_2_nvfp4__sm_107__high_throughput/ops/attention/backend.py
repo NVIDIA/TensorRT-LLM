@@ -12,6 +12,9 @@ import torch
 
 import tensorrt_llm
 import tensorrt_llm.bindings
+from tensorrt_llm._torch.attention.backends.fmha.prims_ts_dsa_sparse_mla import (
+    prims_ts_reads_nvfp4_mla_records,
+)
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
@@ -246,8 +249,16 @@ class RubinDSATrtllmAttention(TrtllmAttention):
             forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = scratch.data_ptr()
             return compact_indices, None
 
+        if (
+            kv_cache_dtype != tensorrt_llm.bindings.DataType.NVFP4
+            or prims_ts_reads_nvfp4_mla_records(metadata, self)
+        ):
+            return self._remap_topk_to_global(topk_indices, metadata, is_generation), None
+
+        # A layer that gathers needs both buffers even if metadata expected a direct read.
+        metadata.ensure_nvfp4_mla_generation_buffers()
         worklist = None
-        if kv_cache_dtype == tensorrt_llm.bindings.DataType.NVFP4 and is_generation:
+        if metadata.kv_cache_manager.mla_kv_cache_residual_dim == 64:
             worklist = getattr(metadata, "_glm_rubin_owner_worklist", None)
             signature = (
                 id(metadata.kv_cache_manager),
@@ -266,50 +277,47 @@ class RubinDSATrtllmAttention(TrtllmAttention):
 
         topk_indices_global = self._remap_topk_to_global(topk_indices, metadata, is_generation)
 
-        if kv_cache_dtype == tensorrt_llm.bindings.DataType.NVFP4:
-            scratch = metadata.nvfp4_mla_fp8_scratch
-            compact_indices = metadata.nvfp4_mla_compact_indices
-            if scratch is None or compact_indices is None:
-                raise RuntimeError("NVFP4 MLA scratch buffers were not allocated")
-            num_rows = topk_indices_global.shape[0]
-            # Medium decode batches split V rather than KV, avoiding a
-            # separate partial-output reduction.
-            if (
-                is_generation
-                and self.num_heads == 64
-                and self.head_dim == 576
-                and topk_indices_global.shape[1] == 2048
-                and 49 <= num_rows <= 106
-            ):
-                forward_args.sparse_runtime_params.max_num_ctas_per_seq_kv = 1
-            if num_rows > scratch.shape[0] or num_rows > compact_indices.shape[0]:
-                raise RuntimeError(
-                    "NVFP4 MLA generation rows exceed the allocated MTP "
-                    f"workspace: requested {num_rows}, capacity {scratch.shape[0]}"
-                )
-            scratch = scratch[:num_rows]
-            compact_indices = compact_indices[:num_rows]
+        scratch = metadata.nvfp4_mla_fp8_scratch
+        compact_indices = metadata.nvfp4_mla_compact_indices
+        if scratch is None or compact_indices is None:
+            raise RuntimeError("NVFP4 MLA scratch buffers were not allocated")
+        num_rows = topk_indices_global.shape[0]
+        # Medium decode batches split V rather than KV, avoiding a
+        # separate partial-output reduction.
+        if (
+            self.num_heads == 64
+            and self.head_dim == 576
+            and topk_indices_global.shape[1] == 2048
+            and 49 <= num_rows <= 106
+        ):
+            forward_args.sparse_runtime_params.max_num_ctas_per_seq_kv = 1
+        if num_rows > scratch.shape[0] or num_rows > compact_indices.shape[0]:
+            raise RuntimeError(
+                "NVFP4 MLA generation rows exceed the allocated MTP "
+                f"workspace: requested {num_rows}, capacity {scratch.shape[0]}"
+            )
+        scratch = scratch[:num_rows]
+        compact_indices = compact_indices[:num_rows]
+        if worklist is not None:
             owner_indices = worklist.try_gather(self, metadata, topk_indices_global, scratch)
             if owner_indices is not None:
                 forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = scratch.data_ptr()
                 return owner_indices, None
-            torch.ops.trtllm.nvfp4_mla_kv_cache_gather(
-                metadata.host_kv_cache_pool_pointers,
-                metadata.host_kv_cache_pool_mapping,
-                topk_indices_global,
-                scratch,
-                compact_indices,
-                self._nvfp4_mla_kv_scale_quant_orig,
-                local_layer_idx,
-                metadata.kv_cache_manager.mla_kv_cache_residual_dim,
-                metadata._cached_num_pool_tokens,
-            )
-            # Static sparse MLA treats indices as offsets from kvPtr. Feed it
-            # compact offsets and the FP8 scratch base; TRTLLMGen is unchanged.
-            forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = scratch.data_ptr()
-            return compact_indices, None
-
-        return topk_indices_global, None
+        torch.ops.trtllm.nvfp4_mla_kv_cache_gather(
+            metadata.host_kv_cache_pool_pointers,
+            metadata.host_kv_cache_pool_mapping,
+            topk_indices_global,
+            scratch,
+            compact_indices,
+            self._nvfp4_mla_kv_scale_quant_orig,
+            local_layer_idx,
+            metadata.kv_cache_manager.mla_kv_cache_residual_dim,
+            metadata._cached_num_pool_tokens,
+        )
+        # Static sparse MLA treats indices as offsets from kvPtr. Feed it
+        # compact offsets and the FP8 scratch base; TRTLLMGen is unchanged.
+        forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = scratch.data_ptr()
+        return compact_indices, None
 
     def _remap_topk_to_global(
         self,
