@@ -81,7 +81,7 @@ matplotlib # FIXME: this is added to make nvtx happy
 meson
 ninja
 blake3
-soundfile
+soundfile>=0.11
 # Public PyTorch 2.15.0 and NGC PyTorch 26.11 both use Triton 3.9.
 # The pin carries no local version, which keeps the container's own +nv build admissible -- it
 # must not be reinstalled underneath the rest of the stack that was built against it. This is

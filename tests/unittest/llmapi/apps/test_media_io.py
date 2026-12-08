@@ -27,10 +27,11 @@ pytestmark = pytest.mark.cpu_only
         (AudioMediaIO(), "Invalid audio data"),
     ],
 )
-def test_invalid_uploaded_media_has_sanitized_error(media, error):
-    with pytest.raises(ValueError, match=f"^{error}$") as exc:
+def test_invalid_uploaded_media_has_sanitized_error(
+    media: ImageMediaIO | AudioMediaIO, error: str
+) -> None:
+    with pytest.raises(ValueError, match=f"^{error}$"):
         media.load_bytes(b"not valid media")
-    assert "0x" not in str(exc.value)
 
 
 @pytest.mark.asyncio

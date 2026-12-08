@@ -1606,14 +1606,15 @@ class ImageMediaIO(BaseMediaIO[Union[Image.Image, torch.Tensor, np.ndarray]]):
         )
 
     def load_bytes(self, data: bytes) -> Union[Image.Image, torch.Tensor, np.ndarray]:
+        if self._format in ("np", "pt"):
+            decoded = _decode_jpeg_image(data)
+            if decoded is not None:
+                return self._postprocess_decoded(decoded)
         try:
-            if self._format in ("np", "pt"):
-                decoded = _decode_jpeg_image(data)
-                if decoded is not None:
-                    return self._postprocess_decoded(decoded)
-            return self._postprocess(_load_and_convert_image(BytesIO(data)))
+            image = _load_and_convert_image(BytesIO(data))
         except OSError:
             raise ValueError("Invalid image data") from None
+        return self._postprocess(image)
 
     def load_base64(
         self, media_type: str, data: str
