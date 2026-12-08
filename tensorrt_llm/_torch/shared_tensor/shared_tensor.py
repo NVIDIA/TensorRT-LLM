@@ -452,6 +452,10 @@ class SharedTensorContainer:
             dtype = str_to_torch_dtype(self.tensor_handle["dtype"])
             data = bytearray(base64.b64decode(self.tensor_handle["data"]))
             if not data:
+                if torch.Size(self.tensor_handle["tensor_size"]).numel() != 0:
+                    raise ValueError(
+                        "REBUILD_INLINE handle has no data for tensor_size "
+                        f"{self.tensor_handle['tensor_size']}.")
                 return torch.empty(self.tensor_handle["tensor_size"],
                                    dtype=dtype)
             return torch.frombuffer(data, dtype=dtype).reshape(
@@ -463,13 +467,14 @@ class SharedTensorContainer:
     @classmethod
     def release_dict(cls, tensor_info: Dict[str, Any]) -> None:
         """Consume an exported handle that will not be delivered to a consumer."""
-        if tensor_info[
-                'method_key'] == _SharedTensorRebuildMethodRegistry.REBUILD_CUDA:
+        method_key = tensor_info['method_key']
+        if method_key == _SharedTensorRebuildMethodRegistry.REBUILD_CUDA:
             torch.UntypedStorage._release_ipc_counter(
                 base64.b64decode(tensor_info['ref_counter_handle']),
                 tensor_info['ref_counter_offset'],
                 device=tensor_info['storage_device'])
-        else:
+        elif method_key != _SharedTensorRebuildMethodRegistry.REBUILD_INLINE:
+            # An inline handle holds no producer resource to consume.
             cls.from_dict(tensor_info).get_local_view()
 
     def dump_to_dict(self) -> Dict[str, Any]:
