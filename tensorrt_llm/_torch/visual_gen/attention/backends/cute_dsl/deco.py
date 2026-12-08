@@ -237,13 +237,7 @@ class DeCoAttention(AttentionBackend):
         )
         with torch.cuda.device(q.device):
             num_bytes = kernels.workspace_size(
-                batch_size,
-                seq_len,
-                num_heads,
-                q.device,
-                config.v_dtype,
-                self._rank,
-                bases=config.basis,
+                batch_size, seq_len, num_heads, q.device, config.v_dtype, self._rank
             )
             workspace = torch.empty(num_bytes, dtype=torch.uint8, device=q.device)
             operands = kernels.prepare(
@@ -256,7 +250,6 @@ class DeCoAttention(AttentionBackend):
                 rows=rows,
                 grams=grams,
                 valid_seq_lens=valid_lengths,
-                bases=config.basis,
             )
             return kernels.attention(operands, torch.empty_like(q))
 

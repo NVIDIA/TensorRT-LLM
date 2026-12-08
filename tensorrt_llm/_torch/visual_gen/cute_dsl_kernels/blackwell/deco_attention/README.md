@@ -108,10 +108,11 @@ attention(operands, out, rescale_threshold=2.0)
   directions, the K-residual term that of K on r_k directions; 0 drops a term. Up to 64 channels in all the QK has
   192 channels, above it 256; channels the terms do not fill are zero blocks. The attention kernels do not depend
   on how the channels are divided between the terms.
-- **Bases.** `bases="shared"` is the default in both VisualGen and the kernel API. It takes the leading r_q
-  and r_k eigenvectors of Gq / tr(Gq) + Gk / tr(Gk). `bases="separate"` takes the Q-residual directions
-  from Gk and the K-residual directions from Gq. With one separate term alone, the other operand supplies
-  its basis. A Gram matrix whose trace is below `MIN_GRAM_TRACE` (2^-100, `constants.py`) counts as
+- **Bases.** VisualGen self-attention uses the kernel default, `bases="shared"`. It takes the leading r_q
+  and r_k eigenvectors of Gq / tr(Gq) + Gk / tr(Gk). For kernel experiments, pass `bases="separate"` to
+  both `workspace_size` and `prepare`. This takes the Q-residual directions from Gk and the K-residual
+  directions from Gq. Two active terms need two eigensolves. A single active term uses the other operand's basis.
+  A Gram matrix whose trace is below `MIN_GRAM_TRACE` (2^-100, `constants.py`) counts as
   zero, as that of zero rows does: it leaves the sum, and a term whose sum is zero takes an orthonormal set that
   follows no token. Rows that small give scores too small to move a softmax weight, so the term has nothing to
   compensate.
@@ -122,10 +123,13 @@ attention(operands, out, rescale_threshold=2.0)
   `sample_rows(seq_len, rank=rank)`, holds 1/256 of the tokens and
   at least twice the channels of the larger term (never fewer than 64). `rate` and `min_rows` change both:
   `sample_rows(seq_len, rank=rank, rate=1 / 64, min_rows=256)`; the draws of one length are nested, a smaller one
-  being the start of a larger one. With `tokens` (bool `[B, seq_len]`, true for a token),
-  every batch element gets the draw of its own tokens, `[B, m]`. The draw visits valid
-  tokens in the same permutation order as the unmasked draw. Eager calls can reuse the last two draws when the
-  supplied mask has a matching identity and version counter. Inference tensors have no version counter,
+  being the start of a larger one. With a boolean `tokens` mask of shape `[B, seq_len]`, each sample draws
+  from its first `n` rows, where `n` is the number of true mask entries. Rows follow the unmasked permutation
+  order and repeat as needed to fill the `[B, m]` output. An empty prefix gives row 0.
+  Masked draws keep one int32 permutation-rank table on the device per distinct padded length `S`
+  (4 × `S` bytes). Keeping these tables lets a warmed length enter CUDA graph capture after other shapes run.
+  Eager calls can reuse the last two draws when the supplied mask has a matching identity and version counter.
+  Inference tensors have no version counter,
   so each call samples them again. A draw may hold fewer rows than the default. An empty one is rejected. A
   Gram matrix is summed in parts (`GRAM_PART_ROWS` rows, per family), so that a basis of many rows, up to every
   token, is as accurate as one of few.

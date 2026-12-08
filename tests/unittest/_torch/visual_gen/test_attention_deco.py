@@ -105,14 +105,12 @@ def _backend(num_heads: int, recipe: DeCoQuantAttentionConfig) -> DeCoAttention:
 
 
 def _kernel_recipe(v_dtype: str = "fp8", **overrides) -> DeCoQuantAttentionConfig:
-    """Match the standalone kernel's shared basis and unmasked draw for direct comparisons."""
+    """Match the standalone kernel's unmasked draw for direct comparisons."""
     rate = 1 / deco_attention.constants.SAMPLE_FRAC
     rank = (overrides["q_channels"], overrides["k_channels"]) if "q_channels" in overrides else None
     # The kernel's own minimum for the rank: its count for a sequence shorter than one sample.
     min_rows = deco_attention.sample_count(0, rank)
-    settings = dict(
-        basis="shared", q_sample_rate=rate, k_sample_rate=rate, min_sample_rows=min_rows
-    )
+    settings = dict(q_sample_rate=rate, k_sample_rate=rate, min_sample_rows=min_rows)
     return DeCoQuantAttentionConfig(v_dtype=v_dtype, **(settings | overrides))
 
 
@@ -386,6 +384,8 @@ def test_deco_default_recipe_reaches_the_kernels(require_deco_kernels, kernel_in
     tags[-500:] = 2
     valid = seq_len - 64
     mask = torch.arange(seq_len, device=device)[None] < valid
+    with pytest.raises(ValueError, match="token tags"):
+        attn.forward(q, k, v, token_tags=tags[:-1])
     actual = attn.forward(q, k, v, token_tags=tags, key_padding_mask=mask)
     rows, lengths, grams = kernel_inputs[-1]
     assert rows is None and lengths.tolist() == [valid]
@@ -400,7 +400,7 @@ def test_deco_default_recipe_reaches_the_kernels(require_deco_kernels, kernel_in
     )
     torch.testing.assert_close(grams, expected_grams, rtol=0, atol=0)
     expected = _kernels(
-        q, k, v, recipe.v_dtype, grams=expected_grams, bases=recipe.basis, valid_seq_lens=lengths
+        q, k, v, recipe.v_dtype, grams=expected_grams, bases="shared", valid_seq_lens=lengths
     )
     assert torch.equal(actual, expected)
     assert not expected[:, valid:].any()
@@ -447,6 +447,9 @@ def test_deco_temporary_inputs_require_pytorch_graph(require_deco_kernels) -> No
     must fail before recording any work on storage whose lifetime the raw graph cannot track."""
     from cuda.bindings import runtime
 
+    from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention.deco_attention import (
+        deco_attention as v2_deco_attention,
+    )
     from tensorrt_llm._utils import CUASSERT
 
     device = require_deco_kernels()
@@ -457,7 +460,8 @@ def test_deco_temporary_inputs_require_pytorch_graph(require_deco_kernels) -> No
     empty = q[:, :0]
     empty_tags = tags[:0]
     float_q, integer_mask = q.float(), mask.int()
-    rank_zero = _backend(1, DeCoQuantAttentionConfig(q_channels=0, k_channels=0))
+    recipe = DeCoQuantAttentionConfig(q_channels=0, k_channels=0)
+    rank_zero = _backend(1, recipe)
 
     def grams(x: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
         return deco_attention.modality_grams(
@@ -471,6 +475,7 @@ def test_deco_temporary_inputs_require_pytorch_graph(require_deco_kernels) -> No
         lambda: grams(empty, empty_tags),
         lambda: rank_zero.forward(q, q, q, key_padding_mask=integer_mask),
         lambda: rank_zero.forward(float_q, float_q, float_q, key_padding_mask=integer_mask),
+        lambda: v2_deco_attention(q, q, q, recipe=recipe, key_padding_mask=mask),
     )
     stream = torch.cuda.Stream(device=device)
     stream.wait_stream(torch.cuda.current_stream(device))
@@ -693,17 +698,17 @@ def test_deco_compensation_follows_the_shared_directions(
 
 
 @pytest.mark.parametrize(
-    "v_dtype, rank, bases",
+    "v_dtype, rank",
     [
-        pytest.param("fp8", (0, 48), "shared", id="fp8-single-term"),
-        pytest.param("fp8", (16, 32), "separate", id="fp8-separate"),
-        pytest.param("nvfp4", (48, 16), "separate", id="nvfp4-separate"),
-        pytest.param("fp8", (48, 32), "shared", id="fp8-80-channels"),
-        pytest.param("fp8", (96, 32), "shared", id="fp8-128-channels"),
+        pytest.param("fp8", (0, 48), id="fp8-single-term"),
+        pytest.param("fp8", (16, 32), id="fp8-unequal"),
+        pytest.param("nvfp4", (48, 16), id="nvfp4-unequal"),
+        pytest.param("fp8", (48, 32), id="fp8-80-channels"),
+        pytest.param("fp8", (96, 32), id="fp8-128-channels"),
     ],
 )
 def test_deco_compensation_fields_follow_the_scores(
-    require_deco_kernels, v_dtype: str, rank: tuple[int, int], bases: str
+    require_deco_kernels, v_dtype: str, rank: tuple[int, int]
 ) -> None:
     """One-sided and unequal compensation splits reach the kernels and follow the SDPA reference."""
     device = require_deco_kernels(v_dtype)
@@ -711,11 +716,11 @@ def test_deco_compensation_fields_follow_the_scores(
         pytest.skip(f"{sum(rank)} compensation channels have no kernel on this GPU.")
     num_heads = 2
     q, k, v = _random_qkv(1, 1024, num_heads, device, q_scale=4.0)
-    recipe = _kernel_recipe(v_dtype, q_channels=rank[0], k_channels=rank[1], basis=bases)
+    recipe = _kernel_recipe(v_dtype, q_channels=rank[0], k_channels=rank[1])
     out = _backend(num_heads, recipe).forward(q, k, v)
 
     _assert_follows_the_scores(out, q, k, v)
-    assert torch.equal(out, _kernels(q, k, v, v_dtype, rank=rank, bases=bases))
+    assert torch.equal(out, _kernels(q, k, v, v_dtype, rank=rank, bases="shared"))
     assert not torch.equal(out, _backend(num_heads, _kernel_recipe(v_dtype)).forward(q, k, v))
 
 
@@ -844,7 +849,7 @@ def _basis_gaps_from_grams(
 ) -> tuple[float, float]:
     """Compare the supplied directions with the principal subspaces of normalized Q and K Grams."""
     share_gap, deviation = 0.0, 0.0
-    for directions, (q_weight, channels) in zip(basis, terms):
+    for directions, (q_weight, channels) in zip(basis, terms, strict=True):
         gram = q_weight * grams[0] + (1.0 - q_weight) * grams[1]
         eigenvalues = torch.linalg.eigvalsh(gram)
         for num_channels in channels:
@@ -889,8 +894,12 @@ def test_deco_basis_spans_the_leading_eigenspace(
     )
     workspace = torch.empty(num_bytes, dtype=torch.uint8, device=device)
     rounds = torch.arange(3 * HEAD_DIM, dtype=torch.int32, device=device)
-    many_rounds = torch.arange(52 * HEAD_DIM, dtype=torch.int32, device=device) % seq_len
-    for rows in (rounds, rounds % 5, (rounds, rounds[: HEAD_DIM // 2]), many_rounds):
+    # The last 512 rows favor eight directions, so dropping the final Gram part changes its
+    # leading eigenspace on both kernel families.
+    full_parts = torch.arange(48 * HEAD_DIM, dtype=torch.int32, device=device) % seq_len
+    tail = torch.arange(4 * HEAD_DIM, dtype=torch.int32, device=device) % 8 + (HEAD_DIM - 8)
+    many_rows = torch.cat((full_parts, tail))
+    for rows in (rounds, rounds % 5, (rounds, rounds[: HEAD_DIM // 2]), many_rows):
         operands = deco_attention.prepare(q, k, v, workspace, "fp8", rank, rows=rows, bases=bases)
         basis = operands.basis if isinstance(operands.basis, tuple) else (operands.basis,)
         share_gap, deviation = _basis_gaps(q, k, rows, basis, terms)
@@ -1488,7 +1497,7 @@ def test_deco_sm120_nvfp4_split_units_merge_a_padded_half(require_deco_kernels) 
     """The SM120 NVFP4 PV kernel splits the units of a long sequence into two key halves when
     they do not fill the SMs; with a valid length in the second half the merged output of the
     valid rows follows FP32 SDPA, the padded rows are zero, and a second call on the same
-    workspace returns the same bits."""
+    workspace returns the same bits. This uses the direct kernel's separate 48/16 bases."""
     device = require_deco_kernels("nvfp4")
     seq_len, valid_seq_len, num_heads = 3200, 2049, 1
     split_plan = _split_plan("sm120.nvfp4pv")
@@ -1498,11 +1507,16 @@ def test_deco_sm120_nvfp4_split_units_merge_a_padded_half(require_deco_kernels) 
     assert split_units > 0 and full_units * 128 < valid_seq_len and split_tile * 128 < valid_seq_len
     q, k, v = _random_qkv(1, seq_len, num_heads, device, q_scale=4.0)
     lens = torch.tensor([valid_seq_len], dtype=torch.int32, device=device)
-    num_bytes = deco_attention.workspace_size(1, seq_len, num_heads, device, "nvfp4")
+    rank = (48, 16)
+    num_bytes = deco_attention.workspace_size(
+        1, seq_len, num_heads, device, "nvfp4", rank, bases="separate"
+    )
     workspace = torch.empty(num_bytes, dtype=torch.uint8, device=device)
 
     def run() -> torch.Tensor:
-        operands = deco_attention.prepare(q, k, v, workspace, "nvfp4", valid_seq_lens=lens)
+        operands = deco_attention.prepare(
+            q, k, v, workspace, "nvfp4", rank, bases="separate", valid_seq_lens=lens
+        )
         return deco_attention.attention(operands, torch.empty_like(q))
 
     out = run()
@@ -1682,22 +1696,12 @@ def test_deco_tagged_bases_against_fp64_grams(
     batch_size, seq_len, num_heads = 3, 384, 2
     q, k, v = _random_qkv(batch_size, seq_len, num_heads, device)
     rank = (16, 32)
-    config = DeCoQuantAttentionConfig(
-        v_dtype="fp8",
-        q_channels=rank[0],
-        k_channels=rank[1],
-        basis=bases,
-    )
-    attn = _backend(num_heads, config)
     valid_lengths = torch.tensor([seq_len - 8, 64, 0], dtype=torch.int32, device=device)
     mask = torch.arange(seq_len, device=device) < valid_lengths[:, None]
     tags = torch.zeros(seq_len, dtype=torch.int32, device=device)
     tags[:64] = 1
     tags[-80:] = 2
     tags[200:210] = -1
-    with pytest.raises(ValueError, match="token tags"):
-        attn.forward(q, k, v, token_tags=tags[:-1])
-
     workspace_size = deco_attention.workspace_size(
         batch_size, seq_len, num_heads, device, "fp8", rank, bases=bases
     )

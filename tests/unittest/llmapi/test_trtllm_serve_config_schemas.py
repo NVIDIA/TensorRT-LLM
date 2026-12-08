@@ -432,7 +432,6 @@ _COLD_PAGE_FORMAT_CASES = [
                         "v_dtype": "nvfp4",
                         "q_channels": 48,
                         "k_channels": 16,
-                        "basis": "separate",
                         "q_sample_rate": 0.01,
                         "min_sample_rows": 128,
                     },
@@ -746,9 +745,9 @@ def test_config_validation(
 
 
 _DECO_FIELD_CASES = [
-    ({"basis": "separate"}, True),
+    ({"basis": "shared"}, False),
+    ({"basis": "separate"}, False),
     ({"visual_weight": 0.7}, False),
-    ({"basis": None}, False),
     ({"min_sample_rows": None}, False),
     ({"v_dtype": None}, False),
     ({"v_dtype": "fp8", "min_sample_rows": 64}, True),

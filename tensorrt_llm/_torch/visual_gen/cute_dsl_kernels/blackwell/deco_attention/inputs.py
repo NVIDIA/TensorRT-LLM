@@ -69,10 +69,12 @@ class Compensation(NamedTuple):
     grams: torch.Tensor | None = None
 
 
-def rank_pair(rank: int | tuple[int, int] | list[int] | None) -> tuple[int, int]:
+def rank_pair(
+    rank: int | tuple[int | None, int | None] | list[int] | list[int | None] | None,
+) -> tuple[int, int]:
     """Return the rank (r_q, r_k), the channels of the Q-residual and of the K-residual compensation term, of a rank
     argument: None (the target's default rank for each), an int r (r each) or a pair, a tuple or a list
-    of two ints. A None term of a pair takes the target's default rank. ValueError for any other value, bools and
+    of two channel counts. A None count takes the target's default rank. ValueError for any other value, bools and
     floats among them, and unless both are multiples of QK_BLOCK from 0 up whose sum is within the target's
     max_comp_channels()."""
     default = target.default_rank()
@@ -83,7 +85,7 @@ def rank_pair(rank: int | tuple[int, int] | list[int] | None) -> tuple[int, int]
     return _explicit_rank(rank, target.family().max_comp_channels())
 
 
-def _explicit_rank(rank: int | tuple[int, int] | list[int], limit: int | None) -> tuple[int, int]:
+def _explicit_rank(rank: object, limit: int | None) -> tuple[int, int]:
     r_q = r_k = None
     if type(rank) is int:
         r_q = r_k = rank

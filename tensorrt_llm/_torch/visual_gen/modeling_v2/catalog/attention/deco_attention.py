@@ -128,7 +128,7 @@ def _launch(
     )
     with torch.cuda.device(q.device):
         num_bytes = kernels.workspace_size(
-            batch_size, seq_len, num_heads, q.device, recipe.v_dtype, rank, bases=recipe.basis
+            batch_size, seq_len, num_heads, q.device, recipe.v_dtype, rank
         )
         operands = kernels.prepare(
             q,
@@ -140,7 +140,6 @@ def _launch(
             rows=rows,
             grams=grams,
             valid_seq_lens=token_counts,
-            bases=recipe.basis,
         )
         return kernels.attention(operands, torch.empty_like(q))
 
@@ -151,9 +150,9 @@ class DeCoAttention(OpWrapper):
 
     ``key_padding_mask`` ``[B, S]`` is read as each sample's count of leading tokens; padded rows
     get no attention weight and return zero. With ``token_tags`` ``[S]`` (0 video, positive text
-    or audio, negative padding), the compensation bases come from the Grams of sampled video rows
-    and of all text and audio rows. The video rows take weight 0.7. ``recipe`` gives the
-    channels, the basis kind and the sampling.
+    or audio, negative padding), the two compensation terms share a basis computed from the Grams
+    of sampled video rows and all valid text and audio rows. Video gets weight 0.7 when both
+    groups are present. ``recipe`` sets the channels and sampling budgets.
     A self-attention call the kernels do not take (``deco_attention_ineligible_reason``) runs
     unquantized with the same padding semantics.
     """
@@ -193,6 +192,12 @@ class DeCoAttention(OpWrapper):
         reason = deco_attention_ineligible_reason(q, k, v)
         if reason is None:
             return _launch(q, k, v, recipe, key_padding_mask, token_tags)
+        if (
+            q.is_cuda
+            and not torch.compiler.is_compiling()
+            and torch.cuda.current_stream(q.device).is_capturing()
+        ):
+            _kernels().capture_graph(q.device)
         logger.warning_once(
             f"DeCo-Attention runs unquantized because of {reason}.",
             key=("deco_unquantized", reason),

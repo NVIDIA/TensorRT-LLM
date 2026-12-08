@@ -6,6 +6,7 @@
 import os
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -75,7 +76,7 @@ def _make_model_config(
                 v_dtype="fp8",
                 q_channels=16,
                 k_sample_rate=1 / 32,
-                min_sample_rows=512,
+                min_sample_rows=192,
             ),
         )
         if backend == "DECO"
@@ -244,14 +245,19 @@ def _logic_h3_ulysses_and_parallel_vae(
                 calls.append((kwargs["valid_seq_lens"], torch.isfinite(grams).all()))
                 return prepare(q, *args, **kwargs)
 
-            deco_attention.prepare = recording
-            try:
+            with (
+                patch.object(deco_attention, "prepare", recording),
+                patch.object(
+                    deco_attention.inputs, "modality_grams", wraps=deco_attention.modality_grams
+                ) as build_grams,
+            ):
                 actual = candidate(**inputs)
-            finally:
-                deco_attention.prepare = prepare
             # Every joint block sees the whole padded sequence for its head shard; only the
             # padded row is excluded, and the bases come from the tagged Grams.
-            assert len(calls) == len(candidate.transformer_blocks)
+            assert len(calls) == len(candidate.transformer_blocks) == build_grams.call_count
+            # At S=8194 the floor raises Q to 192 rows, while K takes 1/32 of the sequence.
+            for call in build_grams.call_args_list:
+                assert (call.kwargs["q_rows"], call.kwargs["k_rows"]) == (192, 256)
             for lens, finite_grams in calls:
                 assert lens.tolist() == [8193] and finite_grams
         else:

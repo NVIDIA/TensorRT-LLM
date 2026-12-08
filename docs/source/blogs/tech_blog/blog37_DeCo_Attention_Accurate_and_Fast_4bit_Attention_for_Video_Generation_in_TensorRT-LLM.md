@@ -352,7 +352,7 @@ Both halves are also general. The compensation needs no training, calibration, o
 
 DeCo-Attention was added to VisualGen's `CUTEDSL` backend in [#22614](https://github.com/NVIDIA/TensorRT-LLM/pull/22614). It runs on existing Wan2.2, HunyuanVideo-1.5, and MiniMax-H3 checkpoints.
 
-To serve Wan2.2 with NVFP4 QK and FP8 PV, save this YAML as `config.yml`. The default recipe uses one shared compensation basis. For Wan2.2 video self-attention, it samples 1/64 of the sequence with a minimum budget of 1,024 rows. The results in this post used the original recipe. That recipe has 32 compensation channels per term on every GPU and samples 1/256 of the sequence with at least 64 rows. The VR200 default is now 64 channels per term with a 256-channel QK. Setting `q_channels: 32` and `k_channels: 32` on VR200 selects the 192-channel build that the figures used.
+To serve Wan2.2 with NVFP4 QK and FP8 PV, save this YAML as `config.yml`. VisualGen uses one shared compensation basis. For Wan2.2 video self-attention, it samples 1/64 of the sequence with a minimum budget of 1,024 rows. The results in this post used the original recipe. That recipe has 32 compensation channels per term on every GPU and samples 1/256 of the sequence with at least 64 rows. The VR200 default is now 64 channels per term with a 256-channel QK. Setting `q_channels: 32` and `k_channels: 32` on VR200 selects the 192-channel build that the figures used.
 
 ```yaml
 attention_config:
@@ -382,7 +382,7 @@ args = VisualGenArgs(
 )
 ```
 
-FP8 PV is the default on B200 (SM100), GB300 (SM103), VR200 (SM107), and RTX PRO 6000 Blackwell (SM120). To use the 4-bit PV format measured on RTX in Figure 14, set `v_dtype: nvfp4` under `quant_attention_config` (SM120 only). DeCo runs eligible self-attention calls with a head dimension of 128 and at least 8,192 tokens. Other calls use unquantized attention. For guidance on compensation channels, basis, sampling, and modality weights, see [Tuning DeCo-Attention](../../features/visualgen-quantized-attention.md#tuning-deco-attention).
+FP8 PV is the default on B200 (SM100), GB300 (SM103), VR200 (SM107), and RTX PRO 6000 Blackwell (SM120). To use the 4-bit PV format measured on RTX in Figure 14, set `v_dtype: nvfp4` under `quant_attention_config` (SM120 only). DeCo runs eligible self-attention calls with a head dimension of 128 and at least 8,192 tokens. Other calls use unquantized attention. For guidance on compensation channels and sampling budgets, see [Tuning DeCo-Attention](../../features/visualgen-quantized-attention.md#tuning-deco-attention).
 
 ## Conclusion and Future Work
 

@@ -43,7 +43,7 @@ A recipe names its algorithm and its Q/K and V formats. The Fields column lists 
 | `CUTEDSL` | `bf16` | `fp8` | — | QK16PV8 |
 | `CUTEDSL` | `mxfp8` | `fp8` | `v_scale_granularity`: `per_tensor`, `per_channel` | MXFP8 Q/K |
 | `CUTEDSL` | `nvfp4` | `fp8` | `v_scale_granularity`: `per_tensor`, `per_channel` | NVFP4 Q/K |
-| `CUTEDSL` | `nvfp4` | `fp8` (default) or `nvfp4` (SM120 only) | `q_channels`, `k_channels` in nonnegative multiples of 16 or `null`<br>`basis` in {`shared`, `separate`}<br>`q_sample_rate`, `k_sample_rate` in (0, 1]<br>`min_sample_rows` ≥ 1 (integer) | DeCo-Attention (`algorithm: deco_attention`). See [`DeCoQuantAttentionConfig` field defaults](#configuration-surface). |
+| `CUTEDSL` | `nvfp4` | `fp8` (default) or `nvfp4` (SM120 only) | `q_channels`, `k_channels` in nonnegative multiples of 16 or `null`<br>`q_sample_rate`, `k_sample_rate` in (0, 1]<br>`min_sample_rows` ≥ 1 (integer) | DeCo-Attention (`algorithm: deco_attention`). See [`DeCoQuantAttentionConfig` field defaults](#configuration-surface). |
 | `FLASHINFER` | `mxfp8` | `fp8` | — | MXFP8 Q/K |
 | `FLASHINFER` | `nvfp4` | `fp8` | — | NVFP4 Q/K |
 | `FLASHINFER` | `nvfp4` | `nvfp4` | — | NVFP4 Attention |
@@ -63,7 +63,7 @@ Video quality is generally more sensitive to BMM1 accuracy than BMM2 accuracy, s
 - The `CUDNN` backend requires Q/K and V to use the same format. Use `fp8` for per-tensor scaling or `mxfp8` for block scaling.
 - For VC-Attention (`algorithm: vc_attention`), `repair_budget: 0.005` (0.5% of the tokens as repair rows) runs faster than the default tile means at unchanged quality; `0.005` to `0.02` is the useful range.
 - For `CUTEDSL` MXFP8 or NVFP4 recipes, `v_scale_granularity: per_channel` uses a separate V scale per head and channel, while `v_scale_granularity: per_tensor` uses one tensor-wide V scale. Try the per-channel variant when the tensor-wide scale loses quality.
-- DeCo-Attention (`algorithm: deco_attention`) defaults to a shared basis and FP8 PV on all supported GPUs, including RTX Blackwell. See [Tuning DeCo-Attention](#tuning-deco-attention) for quality and latency trade-offs.
+- DeCo-Attention (`algorithm: deco_attention`) uses one shared compensation basis and defaults to FP8 PV on all supported GPUs, including RTX Blackwell. See [Tuning DeCo-Attention](#tuning-deco-attention) for quality and latency trade-offs.
 
 After a recipe meets the quality target, benchmark its end-to-end throughput with the production workload.
 
@@ -82,7 +82,6 @@ After a recipe meets the quality target, benchmark its end-to-end throughput wit
 | `repair_budget` | float in `[0, 1)` | `0.0` | Fraction of tokens VC-Attention appends as V repair rows instead of restoring tile means. `0` restores the means. `VCQuantAttentionConfig` only. |
 | `q_channels` | int ≥ 0, multiple of 16, or `null` | `null` | Compensation channels of the Q-residual term of DeCo-Attention. `null` selects the GPU default (32, or 64 on SM107). `0` drops the term. `DeCoQuantAttentionConfig` only. |
 | `k_channels` | int ≥ 0, multiple of 16, or `null` | `null` | Compensation channels of the K-residual term of DeCo-Attention. `null` selects the GPU default (32, or 64 on SM107). `0` drops the term. `DeCoQuantAttentionConfig` only. |
-| `basis` | `"shared" \| "separate"` | `"shared"` | Bases of the two compensation terms: one shared basis, or one basis per term from the other operand's Gram matrix. `DeCoQuantAttentionConfig` only. |
 | `q_sample_rate` | float in `(0, 1]` | `1/64` | Fraction of the sequence length that gives the Q Gram sample budget. `DeCoQuantAttentionConfig` only. |
 | `k_sample_rate` | float in `(0, 1]` | `1/64` | Fraction of the sequence length that gives the K Gram sample budget. `DeCoQuantAttentionConfig` only. |
 | `min_sample_rows` | int ≥ 1 | `1024` | Minimum sample budget per Gram matrix. `DeCoQuantAttentionConfig` only. |
@@ -352,7 +351,7 @@ The two terms share the compensation channels that the kernels of the GPU offer:
 | SM100, SM103, SM120 | at most 64 | `32` / `32` |
 | SM107 | at most 128 | `64` / `64` |
 
-- **Channels and bases.** Each residual uses a multiple of 16 channels. Set either count to zero to drop that term. The default `basis: shared` uses one eigendecomposition of the sum of the trace-normalized Q and K Gram matrices for both residuals. With `basis: separate`, each residual uses the leading directions of the other operand's Gram matrix.
+- **Compensation channels.** Each residual uses a multiple of 16 channels. Set either count to zero to drop that term. VisualGen self-attention uses one shared basis for both residuals. A single eigendecomposition gives the leading directions of the sum of the trace-normalized Q and K Gram matrices.
 - **Sampling.** For a padded sequence of length `S`, the default budget is `min(S, max(1024, floor(S / 64)))`. For example, with 65,536 positions, 200 valid text or audio tokens and sufficient visual tokens, each Gram matrix uses 1,024 visual rows and all 200 text or audio rows. Padding is excluded from both groups.
 
 **Configuration.**
@@ -385,10 +384,12 @@ Start with the minimal YAML above and check that the target layer runs DeCo. Sel
 
 | Goal | What to change under `quant_attention_config` |
 |---|---|
-| Improve video fidelity | Leave `q_channels` and `k_channels` at the GPU defaults. Total compensation channels had the largest effect on video LPIPS in the ablations, and an even split worked well. To tune further, try `basis: separate` at the same channel counts and sample rates. It often lowered video LPIPS and costs a second eigensolve when both terms are active. |
-| Reduce preparation time | Keep `basis: shared` and lower `q_sample_rate` and `k_sample_rate` together. With the default `min_sample_rows: 1024`, halving both rates from 1/64 to `0.0078125` (1/128) cuts each sample budget from 2,048 to 1,024 at a padded length of 131,072. At 65,536 both rates give 1,024. A smaller budget there also requires lowering the floor. |
+| Improve video fidelity | Leave `q_channels` and `k_channels` at the GPU defaults. Total compensation channels had the largest effect on video LPIPS in the ablations, and an even split worked well. |
+| Reduce preparation time | Lower `q_sample_rate` and `k_sample_rate` together. With the default `min_sample_rows: 1024`, halving both rates from 1/64 to `0.0078125` (1/128) cuts each sample budget from 2,048 to 1,024 at a padded length of 131,072. At 65,536 both rates give 1,024. A smaller budget there also requires lowering the floor. |
 | Try a narrower QK product on Rubin (SM107) | Set `q_channels: 32` and `k_channels: 32` to take the product from the default 256 channels to 192. Compare full attention latency and LPIPS on the target workload. |
 | Prioritize throughput on RTX Blackwell (SM120) | Try `v_dtype: nvfp4`. Compare outputs per second at your production batch size and LPIPS against the `v_dtype: fp8` default. |
+
+For kernel experiments with separate Q and K compensation bases, pass `bases="separate"` to both `workspace_size` and `prepare`.
 
 ## Layer and step exclusions
 

@@ -270,10 +270,8 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
     """DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).
 
     nvfp4 Q/K are Hadamard-rotated and carry compensation channels for the first-order
-    quantization error of the scores, on bases estimated from sampled Q/K rows; V is smoothed
-    over blocks of keys and quantized to fp8, or to nvfp4 on SM120. The recipe sets every
-    scaling granularity itself, so the config names the element formats, the compensation
-    channels and how their bases are estimated.
+    quantization error of the scores. Both terms use one shared basis estimated from sampled
+    Q/K rows. V is smoothed over blocks of keys and quantized to fp8, or to nvfp4 on SM120.
     """
 
     algorithm: Literal["deco_attention"] = Field(
@@ -308,16 +306,6 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
         description=(
             "Compensation channels of the K-residual term, in multiples of 16. Use 0 to drop "
             "the term. Defaults to null, which selects the GPU's default channel count."
-        ),
-    )
-    basis: Literal["shared", "separate"] = Field(
-        "shared",
-        status="prototype",
-        description=(
-            "Bases of the two compensation terms. shared: one basis for both terms, from one "
-            "eigensolve on the sum of the trace-normalized Q and K Gram matrices. separate: "
-            "with both terms active, the Q-residual basis from the K Gram matrix and the "
-            "K-residual basis from the Q Gram matrix, which takes a second eigensolve."
         ),
     )
     q_sample_rate: DeCoSampleRate = Field(

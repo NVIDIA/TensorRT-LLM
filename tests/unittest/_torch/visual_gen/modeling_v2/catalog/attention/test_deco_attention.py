@@ -74,6 +74,10 @@ def test_deco_attention(spec, require_deco_kernels):
                 tokens, q.device, tokens=tokens_mask, rate=untagged_rate, min_rows=64
             )
             torch.testing.assert_close(prepare.call_args.kwargs["rows"], rows)
+            # Compare the op's non-default sampling recipe to the explicit shared kernel.
+            args, options = prepare.call_args
+            operands = provider.prepare(*args, **(options | {"bases": "shared"}))
+            assert torch.equal(actual, provider.attention(operands, torch.empty_like(actual)))
     assert torch.equal(actual[~tokens_mask], torch.zeros_like(actual[~tokens_mask]))
     expected = deco_attention.reference(q, k, v, **kwargs)
     out, ref = actual[tokens_mask], expected[tokens_mask]
