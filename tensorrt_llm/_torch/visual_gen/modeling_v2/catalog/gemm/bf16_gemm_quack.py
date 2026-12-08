@@ -88,7 +88,11 @@ def _bf16_gemm_quack(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         raise RuntimeError("QuACK gemm_tuned is unavailable.")
     gemm_fn, cfg = runner
     x_contig = x.contiguous()
+    if x_contig.data_ptr() % 16 != 0:
+        x_contig = x_contig.clone()
     w_contig = weight.contiguous()
+    if w_contig.data_ptr() % 16 != 0:
+        w_contig = w_contig.clone()
     out = x_contig.new_empty((x_contig.shape[0], w_contig.shape[0]))
     with torch.cuda.device(x_contig.device):
         gemm_fn(

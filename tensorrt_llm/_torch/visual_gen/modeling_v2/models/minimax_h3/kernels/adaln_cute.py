@@ -25,6 +25,8 @@ try:
 
     _CUTE_AVAILABLE = True
 except ImportError:
+    cute = None
+    dsl_user_op = None
     _CUTE_AVAILABLE = False
 
 D = 5376
@@ -52,7 +54,7 @@ KEEP = ".L1::evict_last"
 PART2 = THREADS * 32  # byte offset of the 16B-per-thread tail segment
 
 
-if _CUTE_AVAILABLE:
+if _CUTE_AVAILABLE and cute is not None and dsl_user_op is not None:
 
     def _asm(ret, args, s, cons, side=False, loc=None, ip=None):
         return llvm.inline_asm(
@@ -546,11 +548,11 @@ if _CUTE_AVAILABLE:
 
 
 def adaln_cute_available(device: torch.device) -> bool:
-    """Return True when SM100+ Blackwell CuTe-DSL AdaLN kernel is usable on ``device``."""
+    """Return True when SM100/SM103 Blackwell CuTe-DSL AdaLN kernel is usable on ``device``."""
     return (
         _CUTE_AVAILABLE
         and device.type == "cuda"
-        and torch.cuda.get_device_capability(device)[0] >= 10
+        and torch.cuda.get_device_capability(device) in ((10, 0), (10, 3))
     )
 
 

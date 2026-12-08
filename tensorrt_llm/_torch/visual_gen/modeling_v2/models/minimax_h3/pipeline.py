@@ -152,6 +152,7 @@ class H3PipelineBase(BasePipeline):
         self.audio_scheduler = None
         self.processor = None
         self._sleep_manager: Optional["PipelineSleepManager"] = None
+        self._sleep_loading: bool = False
         super().__init__(pipeline_config)
 
     def default_offload_stages(self) -> tuple[tuple[str, ...], ...]:
@@ -205,9 +206,13 @@ class H3PipelineBase(BasePipeline):
         manager = PipelineSleepManager(
             restore_mode, device, release_host_backup=release_host_backup
         )
-        with manager.loading():
-            yield
-        self._sleep_manager = manager
+        self._sleep_loading = True
+        try:
+            with manager.loading():
+                yield
+            self._sleep_manager = manager
+        finally:
+            self._sleep_loading = False
 
     def sleep(self) -> None:
         """Reject new generation and wait for the active call before releasing GPU memory."""
@@ -760,11 +765,13 @@ class H3PipelineBase(BasePipeline):
             return (None,) * n_results if n_results > 1 else None
 
         offloaded = self.offloader.requested_components() if hasattr(self, "offloader") else set()
+        device = getattr(self, "_device", None)
         can_overlap = (
             extra_latents is not None
             and len(extra_latents) == 1
             and "audio" in extra_latents
-            and self.device.type == "cuda"
+            and device is not None
+            and device.type == "cuda"
             and torch.cuda.is_available()
             and not self._parallel_vae_enabled
             and "vae" not in offloaded

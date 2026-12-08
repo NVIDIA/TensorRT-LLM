@@ -36,6 +36,8 @@ try:
 
     _CUTE_AVAILABLE = True
 except ImportError:
+    cutlass = None
+    cute = None
     _CUTE_AVAILABLE = False
 
 VAE_QKV_SEQ_LEN = 1797
@@ -47,7 +49,7 @@ VAE_QKV_ROTARY_DIM = 48
 VAE_QKV_EPS = 1e-5
 
 
-if _CUTE_AVAILABLE:
+if _CUTE_AVAILABLE and cutlass is not None and cute is not None:
     F16 = cutlass.Float16
     F32 = cutlass.Float32
     N = 256
@@ -792,8 +794,8 @@ if _CUTE_AVAILABLE:
 
 
 def vae_qkv_qk_rope_cute_available() -> bool:
-    """Return True when Blackwell SM100+ CuTe-DSL fused Video VAE QKV+QK-Norm+RoPE is usable."""
-    return _CUTE_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100
+    """Return True when Blackwell SM100/SM103 CuTe-DSL fused Video VAE QKV+QK-Norm+RoPE is usable."""
+    return _CUTE_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
 def _ensure_aligned_32(t: torch.Tensor) -> torch.Tensor:

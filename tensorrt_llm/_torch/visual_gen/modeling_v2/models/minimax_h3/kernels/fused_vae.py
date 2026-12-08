@@ -72,7 +72,9 @@ def _minimax_h3_vae_qk_norm_rope_fp16_kernel(
     qkv_row_stride,
     k_col_offset,
     out_row_stride,
+    cos_batch_stride,
     cos_row_stride,
+    sin_batch_stride,
     sin_row_stride,
     eps,
     HEAD_DIM: tl.constexpr,
@@ -99,6 +101,7 @@ def _minimax_h3_vae_qk_norm_rope_fp16_kernel(
 
     if TOKENS_PER_PROG == 1:
         tok64 = pid_t.to(tl.int64)
+        batch64 = (pid_t // SEQ_LEN).to(tl.int64)
         seq64 = (pid_t % SEQ_LEN).to(tl.int64)
         heads = (pid_h * HEADS_PER_PROG + tl.arange(0, HEADS_PER_PROG)).to(tl.int64)
 
@@ -130,8 +133,8 @@ def _minimax_h3_vae_qk_norm_rope_fp16_kernel(
 
         c8 = tl.arange(0, 8)
         c16 = tl.arange(0, 16)
-        c_off = seq64 * cos_row_stride
-        s_off = seq64 * sin_row_stride
+        c_off = batch64 * cos_batch_stride + seq64 * cos_row_stride
+        s_off = batch64 * sin_batch_stride + seq64 * sin_row_stride
 
         c_a0 = tl.load(cos_ptr + c_off + c8).to(tl.float32)[None, :]
         c_a1 = tl.load(cos_ptr + c_off + (8 + c16)).to(tl.float32)[None, :]
@@ -159,6 +162,7 @@ def _minimax_h3_vae_qk_norm_rope_fp16_kernel(
         head = pid_h * HEADS_PER_PROG + rows % HEADS_PER_PROG
         tok_ok = (tok < NUM_TOKENS)[:, None]
         tok64 = tok.to(tl.int64)
+        batch64 = (tok // SEQ_LEN).to(tl.int64)[:, None]
         seq64 = (tok % SEQ_LEN).to(tl.int64)[:, None]
 
         qkv_base = (
@@ -189,8 +193,8 @@ def _minimax_h3_vae_qk_norm_rope_fp16_kernel(
         y_b1 = x_b1 * inv_rms
         y_p = x_p * inv_rms
 
-        c_off = seq64 * cos_row_stride
-        s_off = seq64 * sin_row_stride
+        c_off = batch64 * cos_batch_stride + seq64 * cos_row_stride
+        s_off = batch64 * sin_batch_stride + seq64 * sin_row_stride
 
         c_a0 = tl.load(cos_ptr + c_off + o8, mask=tok_ok, other=1.0).to(tl.float32)
         c_a1 = tl.load(cos_ptr + c_off + (8 + o16), mask=tok_ok, other=1.0).to(tl.float32)
@@ -263,6 +267,17 @@ def launch_vae_qk_norm_rope_fp16(
         num_heads // heads_per_program,
         2,
     )
+    if cos_c.ndim == 3:
+        cos_batch_stride = cos_c.stride(0) if cos_c.shape[0] > 1 else 0
+        cos_row_stride = cos_c.stride(1)
+        sin_batch_stride = sin_c.stride(0) if sin_c.shape[0] > 1 else 0
+        sin_row_stride = sin_c.stride(1)
+    else:
+        cos_batch_stride = 0
+        cos_row_stride = cos_c.stride(0)
+        sin_batch_stride = 0
+        sin_row_stride = sin_c.stride(0)
+
     _minimax_h3_vae_qk_norm_rope_fp16_kernel[grid](
         qkv_c,
         q_out,
@@ -274,8 +289,10 @@ def launch_vae_qk_norm_rope_fp16(
         qkv_c.stride(1),
         hd,
         hd,
-        cos_c.stride(0),
-        sin_c.stride(0),
+        cos_batch_stride,
+        cos_row_stride,
+        sin_batch_stride,
+        sin_row_stride,
         float(eps),
         HEAD_DIM=head_dim,
         TOKENS_PER_PROG=tokens_per_program,
@@ -297,11 +314,15 @@ def _validate_vae_qk_norm_rope_inputs(
         raise ValueError(f"Expected head_dim={_VAE_HEAD_DIM} and num_heads>=1")
     if qkv.shape[2] < 2 * num_heads * head_dim:
         raise ValueError("qkv last dim must hold at least Q and K (2 * num_heads * head_dim)")
-    if cos.ndim != 2 or sin.shape != cos.shape:
-        raise ValueError("cos and sin must be 2D tensors [T, 48] with matching shapes")
-    if cos.shape[0] != qkv.shape[1] or cos.shape[1] != _VAE_ROTARY_DIM:
+    if cos.ndim not in (2, 3) or sin.shape != cos.shape:
+        raise ValueError("cos and sin must be matching 2D [T, 48] or 3D [1|B, T, 48] tensors")
+    if cos.ndim == 3 and cos.shape[0] not in (1, qkv.shape[0]):
         raise ValueError(
-            f"cos/sin must have shape [T={qkv.shape[1]}, {_VAE_ROTARY_DIM}], got {tuple(cos.shape)}"
+            f"3D cos/sin batch dim must be 1 or B={qkv.shape[0]}, got {tuple(cos.shape)}"
+        )
+    if cos.shape[-2] != qkv.shape[1] or cos.shape[-1] != _VAE_ROTARY_DIM:
+        raise ValueError(
+            f"cos/sin must end with [T={qkv.shape[1]}, {_VAE_ROTARY_DIM}], got {tuple(cos.shape)}"
         )
     for table in (cos, sin):
         if table.device != qkv.device or table.dtype not in (torch.float32, torch.float16):
@@ -357,15 +378,11 @@ def apply_vae_qk_norm_rope_fp16(
     """Per-head QK RMSNorm (affine=False) + partial 48/64 split-half RoPE from packed QKV."""
     if torch.is_grad_enabled() and any(t.requires_grad for t in (qkv, cos, sin)):
         raise ValueError("MiniMax-H3 fused Video VAE QK-norm RoPE does not support autograd")
-    # Accept 4D [1|B, T, 1, 48] stock tables, 3D [B, T, 48] cached tables, or 2D [T, 48] tables.
+    # Accept 4D [1|B, T, 1, 48] stock tables, 3D [1|B, T, 48] cached tables, or 2D [T, 48] tables.
     if cos.ndim == 4:
-        cos = cos[0, :, 0, :]
-    elif cos.ndim == 3:
-        cos = cos[0]
+        cos = cos[:, :, 0, :]
     if sin.ndim == 4:
-        sin = sin[0, :, 0, :]
-    elif sin.ndim == 3:
-        sin = sin[0]
+        sin = sin[:, :, 0, :]
     return torch.ops.trtllm.minimax_h3_v2_vae_qk_norm_rope_fp16(
         qkv, cos, sin, float(eps), int(num_heads), int(head_dim)
     )

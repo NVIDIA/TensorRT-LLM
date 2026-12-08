@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU-only unit tests for MiniMax-H3 V2 cross-step AdaLN precompute and layout-info fast paths."""
 
+import math
+
 import pytest
 import torch
 
@@ -23,13 +25,14 @@ def test_prepare_adaln_plan_and_layout_info_match_unbatched_forward():
     model = MiniMaxH3Transformer3DModel(cfg).eval()
     _initialize_weights(model)
 
+    patch_size = tuple(cfg.pretrained_config.patch_size)
     layout = build_packed_sequence(
         torch.full((4,), MINIMAX_H3_TEXT_TAG, dtype=torch.long),
-        video_frames=2,
-        video_height=2,
-        video_width=2,
-        audio_frames=3,
-        patch_size=(1, 2, 2),
+        num_latent_frames=2,
+        latent_height=2,
+        latent_width=2,
+        num_audio_latents=3,
+        patch_size=patch_size,
     )
     ts_plan = [
         build_row_timesteps(layout, 0.0, 0.0, 0.1, 1.0),
@@ -38,8 +41,9 @@ def test_prepare_adaln_plan_and_layout_info_match_unbatched_forward():
     ]
     g = torch.Generator().manual_seed(11)
     prompt = torch.randn((1, 4, cfg.pretrained_config.text_dim), generator=g, dtype=torch.bfloat16)
+    video_patch_dim = cfg.pretrained_config.in_channels * math.prod(patch_size)
     v_lat = torch.randn(
-        (1, layout.video_indices.numel(), cfg.pretrained_config.video_patch_dim),
+        (1, layout.video_indices.numel(), video_patch_dim),
         generator=g,
         dtype=torch.float32,
     )
@@ -109,11 +113,11 @@ def test_attach_layout_info_rejects_out_of_range_token_tags():
     model = MiniMaxH3Transformer3DModel(cfg).eval()
     layout = build_packed_sequence(
         torch.full((2,), MINIMAX_H3_TEXT_TAG, dtype=torch.long),
-        video_frames=1,
-        video_height=2,
-        video_width=2,
-        audio_frames=1,
-        patch_size=(1, 2, 2),
+        num_latent_frames=1,
+        latent_height=2,
+        latent_width=2,
+        num_audio_latents=1,
+        patch_size=tuple(cfg.pretrained_config.patch_size),
     )
     prompt = torch.zeros((1, 2, cfg.pretrained_config.text_dim), dtype=torch.bfloat16)
     ctx = model.prepare_static_context(prompt, layout.position_ids)

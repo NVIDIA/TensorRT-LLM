@@ -36,12 +36,14 @@ def test_prepare_audio_vae_decoder_folds_weight_norm_bit_exact():
     expected = conv(x).detach()
     removed = _prepare_audio_vae_decoder(conv)
     assert removed == 1
+    assert not hasattr(conv, "weight_g") and not hasattr(conv, "weight_v")
     actual = conv(x).detach()
     torch.testing.assert_close(actual, expected, rtol=0.0, atol=1e-6)
 
 
 @pytest.mark.cpu_only
-def test_h3_vae_qkv_qk_rope_guards_reject_invalid_module_or_inputs():
+def test_h3_vae_qkv_qk_rope_guards_reject_invalid_module_or_inputs(monkeypatch):
+    monkeypatch.setattr(h3_vae_qkv_qk_rope, "available", lambda: True)
     bad_attn = SimpleNamespace(
         heads=VAE_QKV_NUM_HEADS - 1,
         dim_head=VAE_QKV_HEAD_DIM,
@@ -135,10 +137,11 @@ def test_h3_vae_qk_norm_rope_matches_reference(cell):
 @pytest.mark.parametrize("cell", h3_vae_scale_res_rmsnorm.CELLS, ids=lambda cell: cell.why)
 def test_h3_vae_scale_res_rmsnorm_add_and_rmsnorm_match_reference(cell):
     rows, hidden = cell.spec["rows"], cell.spec["hidden"]
-    x = torch.randn((rows, hidden), dtype=torch.float32, device="cuda")
-    a = torch.randn((rows, hidden), dtype=torch.float16, device="cuda")
-    scale = torch.randn((hidden,), dtype=torch.float32, device="cuda") * 0.1
-    w = torch.ones((hidden,), dtype=torch.float32, device="cuda")
+    gen = torch.Generator(device="cuda").manual_seed(23)
+    x = torch.randn((rows, hidden), dtype=torch.float32, device="cuda", generator=gen)
+    a = torch.randn((rows, hidden), dtype=torch.float16, device="cuda", generator=gen)
+    scale = torch.randn((hidden,), dtype=torch.float32, device="cuda", generator=gen) * 0.1
+    w = 1.0 + 0.25 * torch.randn((hidden,), dtype=torch.float32, device="cuda", generator=gen)
     h3_vae_scale_res_rmsnorm.is_valid(x, a, scale, w, 1e-6)
     x1, norm = h3_vae_scale_res_rmsnorm(x, a, scale, w, 1e-6)
     x1_ref, norm_ref = h3_vae_scale_res_rmsnorm.reference(x, a, scale, w, 1e-6)

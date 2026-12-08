@@ -161,10 +161,15 @@ def _gate_up_swiglu_fp16(
     x_2d = x.reshape(-1, x.shape[-1]).contiguous()
     if x_2d.shape[0] == 0:
         return x.new_empty(out_shape)
+    if x_2d.data_ptr() % 16 != 0:
+        x_2d = x_2d.clone()
+    w_contig = weight_interleaved.contiguous()
+    if w_contig.data_ptr() % 16 != 0:
+        w_contig = w_contig.clone()
     bias_arg = bias_interleaved.contiguous() if bias_interleaved is not None else None
     _, out = gemm_act(
         x_2d,
-        weight_interleaved.contiguous().t(),
+        w_contig.t(),
         bias=bias_arg,
         activation="swiglu",
         store_preact=False,

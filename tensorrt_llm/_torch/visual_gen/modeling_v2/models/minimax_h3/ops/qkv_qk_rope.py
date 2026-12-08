@@ -146,8 +146,8 @@ class H3QkvQkNormRope(OpWrapper):
                 torch.bfloat16
             )
 
-        q = _rms(q_2d, norm_q_weight).view(1, seq_len, NUM_HEADS, HEAD_DIM)
-        k = _rms(k_2d, norm_k_weight).view(1, seq_len, NUM_HEADS, HEAD_DIM)
+        q = _rms(q_2d.view(1, seq_len, NUM_HEADS, HEAD_DIM), norm_q_weight)
+        k = _rms(k_2d.view(1, seq_len, NUM_HEADS, HEAD_DIM), norm_k_weight)
         q = apply_minimax_h3_rotary_emb(q, cos, sin).reshape(seq_len, hd)
         k = apply_minimax_h3_rotary_emb(k, cos, sin).reshape(seq_len, hd)
         return q, k, v_2d.contiguous()
@@ -164,9 +164,8 @@ class H3QkvQkNormRope(OpWrapper):
         assert x.is_cuda and x.dtype == torch.bfloat16 and x.ndim == 2 and x.shape[1] == K_DIM
         assert weight.device == x.device and weight.dtype == torch.bfloat16
         assert weight.shape == (N_QKV, K_DIM)
-        hd = NUM_HEADS * HEAD_DIM
-        assert norm_q_weight.shape == (hd,) and norm_q_weight.dtype == torch.bfloat16
-        assert norm_k_weight.shape == (hd,) and norm_k_weight.dtype == torch.bfloat16
+        assert norm_q_weight.shape == (HEAD_DIM,) and norm_q_weight.dtype == torch.bfloat16
+        assert norm_k_weight.shape == (HEAD_DIM,) and norm_k_weight.dtype == torch.bfloat16
         assert cos.shape == (x.shape[0], ROT) and sin.shape == (x.shape[0], ROT)
         assert cos.dtype in (torch.float32, torch.bfloat16) and sin.dtype in (
             torch.float32,

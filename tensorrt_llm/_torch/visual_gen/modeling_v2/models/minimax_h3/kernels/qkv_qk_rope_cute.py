@@ -54,6 +54,8 @@ CLUSTER_M = 2
 GROUP_M = 16
 
 _CUTE_DSL_AVAILABLE = False
+cutlass = None
+cute = None
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
         import cutlass
@@ -72,7 +74,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         _CUTE_DSL_AVAILABLE = False
 
 
-if _CUTE_DSL_AVAILABLE:
+if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None:
     BF16 = cutlass.BFloat16
     F32 = cutlass.Float32
 
@@ -838,12 +840,12 @@ _qkv_qk_rope_cute_failed = False
 
 
 def qkv_qk_rope_cute_available() -> bool:
-    """Return True when the SM100+ CuTe-DSL fused QKV+QK-Norm+RoPE kernel can run."""
+    """Return True when the SM100/SM103 CuTe-DSL fused QKV+QK-Norm+RoPE kernel can run."""
     return (
         not _qkv_qk_rope_cute_failed
         and _CUTE_DSL_AVAILABLE
         and torch.cuda.is_available()
-        and get_sm_version() >= 100
+        and get_sm_version() in (100, 103)
     )
 
 

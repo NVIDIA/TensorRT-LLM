@@ -4,12 +4,14 @@
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm.logger import logger
 
 from ..kernels import adaln_cute, fused_adaln
 
 _ADALN_CUTE_AVAILABLE = bool(
     torch.cuda.is_available() and adaln_cute.adaln_cute_available(torch.device("cuda", 0))
 )
+_ADALN_CUTE_FAILED_DEVICES: set[int] = set()
 
 
 def _pad_mod_rows(mod: torch.Tensor) -> torch.Tensor:
@@ -57,6 +59,7 @@ def _can_use_adaln_gate_res_norm_mod_cute(
     return (
         _ADALN_CUTE_AVAILABLE
         and x.is_cuda
+        and (x.device.index or 0) not in _ADALN_CUTE_FAILED_DEVICES
         and x.dtype == torch.bfloat16
         and a.dtype == torch.bfloat16
         and w.dtype == torch.bfloat16
@@ -120,11 +123,16 @@ class H3GateResNormMod(OpWrapper):
         if _can_use_adaln_gate_res_norm_mod_cute(
             x, a, w, mod, idx, eps, gate_col, scale_col, shift_col
         ):
-            if mod.shape[0] < adaln_cute.M_ROWS:
-                mod = _pad_mod_rows(mod)
-            if idx.dtype != torch.int32:
-                idx = idx.to(torch.int32)
-            return adaln_cute.adaln_gate_res_norm_mod_cute(x, a, w, mod, idx)
+            mod_padded = _pad_mod_rows(mod) if mod.shape[0] < adaln_cute.M_ROWS else mod
+            idx_i32 = idx.to(torch.int32) if idx.dtype != torch.int32 else idx
+            try:
+                return adaln_cute.adaln_gate_res_norm_mod_cute(x, a, w, mod_padded, idx_i32)
+            except (RuntimeError, ValueError, OSError, ImportError) as exc:
+                _ADALN_CUTE_FAILED_DEVICES.add(x.device.index or 0)
+                logger.warning(
+                    "MiniMax-H3 CuTe-DSL AdaLN failed (%s); falling back to Triton.",
+                    exc,
+                )
         return fused_adaln.h3_gate_res_norm_mod(
             x, a, w, mod, idx, eps, gate_col, scale_col, shift_col
         )

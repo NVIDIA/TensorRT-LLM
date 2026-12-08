@@ -21,7 +21,8 @@ from tensorrt_llm._utils import get_sm_version
 
 
 @pytest.mark.cpu_only
-def test_h3_qkv_qk_norm_rope_guards_reject_ineligible_module_or_cpu():
+def test_h3_qkv_qk_norm_rope_guards_reject_ineligible_module_or_cpu(monkeypatch):
+    monkeypatch.setattr(h3_qkv_qk_norm_rope, "available", lambda: True)
     proj = SimpleNamespace(
         has_any_quant=True,
         tp_size=1,
@@ -31,7 +32,7 @@ def test_h3_qkv_qk_norm_rope_guards_reject_ineligible_module_or_cpu():
         out_features=N_QKV,
     )
     norm = SimpleNamespace(
-        weight=torch.ones(NUM_HEADS * HEAD_DIM, dtype=torch.bfloat16),
+        weight=torch.ones(HEAD_DIM, dtype=torch.bfloat16),
         variance_epsilon=EPS,
     )
     assert not h3_qkv_qk_norm_rope.supports_module(
@@ -68,9 +69,12 @@ def test_h3_qkv_qk_norm_rope_matches_reference(cell):
         torch.randn((N_QKV, K_DIM), dtype=torch.bfloat16, device="cuda", generator=gen)
         * K_DIM**-0.5
     )
-    hd = NUM_HEADS * HEAD_DIM
-    wq = torch.ones((hd,), dtype=torch.bfloat16, device="cuda")
-    wk = torch.ones((hd,), dtype=torch.bfloat16, device="cuda")
+    wq = (
+        1.0 + 0.25 * torch.randn((HEAD_DIM,), dtype=torch.float32, device="cuda", generator=gen)
+    ).to(torch.bfloat16)
+    wk = (
+        1.0 + 0.25 * torch.randn((HEAD_DIM,), dtype=torch.float32, device="cuda", generator=gen)
+    ).to(torch.bfloat16)
     angles = torch.randn((tokens, ROT), dtype=torch.float32, device="cuda", generator=gen)
     cos, sin = torch.cos(angles), torch.sin(angles)
 

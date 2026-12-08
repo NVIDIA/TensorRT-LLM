@@ -286,14 +286,23 @@ class MiniMaxH3Pipeline(H3PipelineBase):
                     "MiniMax-H3 swapping fused 50-layer text encoder to HF Qwen3-VL "
                     "for vision-conditioned request."
                 )
-                self.text_encoder = None
-                if self.device.type == "cuda":
-                    torch.cuda.empty_cache()
-                self.text_encoder = super()._load_text_encoder(
-                    checkpoint_dir,
-                    self.device,
-                    self.offloader.requested_components(),
-                )
+                old_encoder = self.text_encoder
+                try:
+                    if old_encoder is not None:
+                        old_encoder.to("cpu")
+                    if self.device.type == "cuda":
+                        torch.cuda.empty_cache()
+                    self.text_encoder = super()._load_text_encoder(
+                        checkpoint_dir,
+                        self.device,
+                        self.offloader.requested_components(),
+                    )
+                except Exception:
+                    if old_encoder is not None:
+                        old_encoder.to(self.device)
+                        self.text_encoder = old_encoder
+                    raise
+                del old_encoder
                 self._text_encoder_is_fused = False
                 return super()._encode_text_tokens(token_ids, vision_inputs)
             input_ids = torch.tensor([token_ids], dtype=torch.long, device=self.device)
@@ -331,7 +340,18 @@ class MiniMaxH3Pipeline(H3PipelineBase):
         if self._uses_tensor_parallel_text_encoder:
             self._text_encoder_is_fused = True
             return self._load_tensor_parallel_text_encoder(checkpoint_dir, device)
-        if device.type == "cuda" and self.workflow != "ref2va" and "text_encoder" not in offloaded:
+        sleep_active = (
+            getattr(self, "_sleep_loading", False)
+            or getattr(self, "_sleep_manager", None) is not None
+        )
+        cpu_offload_cfg = getattr(self.pipeline_config, "cpu_offload_config", None)
+        offload_active = bool(offloaded) or bool(getattr(cpu_offload_cfg, "enable", False))
+        if (
+            device.type == "cuda"
+            and self.workflow != "ref2va"
+            and not sleep_active
+            and not offload_active
+        ):
             logger.info(
                 "MiniMax-H3 loading fused 50-layer text-only encoder at tp_size=1 "
                 "(replaces 64-layer HF Qwen3-VL for text-only prompts, saving ~15 GiB VRAM)"
