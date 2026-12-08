@@ -131,13 +131,14 @@ def test_gate_res_norm_mod_matches_single_rounding_residual_and_norm(hidden, bat
         return _wrapped
 
     monkeypatch.setattr(adaln_cute_module, "_get_compiled", _spy_get_compiled)
-    gate_res_norm_mod.is_valid(x, a, w, mod, idx, 1e-5, 2, 4, 3)
-    x1, m = gate_res_norm_mod(x, a, w, mod, idx, 1e-5, 2, 4, 3)
-    if (
+    expect_cute = (
         hidden == adaln_cute_module.D
         and batch == 1
         and adaln_cute_module.adaln_cute_available(x.device)
-    ):
+    )
+    gate_res_norm_mod.is_valid(x, a, w, mod, idx, 1e-5, 2, 4, 3)
+    x1, m = gate_res_norm_mod(x, a, w, mod, idx, 1e-5, 2, 4, 3)
+    if expect_cute:
         assert cute_calls == 1
     assert torch.equal(x1, expected_x1)
     assert (x1.float() - eager_x1.float()).abs().max() <= eager_x1.float().abs().max() * 2**-7

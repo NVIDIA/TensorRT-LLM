@@ -31,6 +31,15 @@ def gate_up_swiglu_quack_available() -> bool:
     )
 
 
+def gate_up_swiglu_quack_fp16_available(device: torch.device | None = None) -> bool:
+    """Return True when the tested SM100 FP16 QuACK SwiGLU path is usable on ``device``."""
+    if not torch.cuda.is_available() or _quack_gemm_act() is None:
+        return False
+    if device is None:
+        return get_sm_version() == 100
+    return device.type == "cuda" and torch.cuda.get_device_capability(device) == (10, 0)
+
+
 def gate_up_swiglu_quack_shape_ok(hidden_size: int, intermediate_size: int) -> bool:
     # TMA requires 16-byte alignment in each operand's contiguous dimension.
     return hidden_size % 8 == 0 and intermediate_size % 8 == 0

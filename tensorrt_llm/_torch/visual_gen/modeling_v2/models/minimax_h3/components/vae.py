@@ -23,8 +23,8 @@ from diffusers.models.attention_dispatch import dispatch_attention_fn
 from tensorrt_llm.logger import logger
 
 from ....catalog.gemm.gate_up_swiglu_quack import (
-    gate_up_swiglu_quack_available,
     gate_up_swiglu_quack_fp16,
+    gate_up_swiglu_quack_fp16_available,
     gate_up_swiglu_quack_shape_ok,
     pack_interleaved_swiglu_for_quack,
 )
@@ -508,9 +508,9 @@ def install_fused_vae_ffn(
         return None
 
     if backend == "auto":
-        selected = "quack" if gate_up_swiglu_quack_available() else "triton"
+        selected = "quack" if gate_up_swiglu_quack_fp16_available() else "triton"
     elif backend == "quack":
-        if not gate_up_swiglu_quack_available():
+        if not gate_up_swiglu_quack_fp16_available():
             raise RuntimeError("QuACK FP16 gemm_act is unavailable on this device.")
         selected = "quack"
     elif backend == "triton":

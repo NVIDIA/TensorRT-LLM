@@ -755,6 +755,17 @@ class H3PipelineBase(BasePipeline):
             self._audio_decode_stream = stream
         return stream
 
+    def cleanup(self) -> None:
+        self._audio_decode_stream = None
+        vae = getattr(self, "vae", None)
+        decoder = getattr(vae, "decoder", None) if vae is not None else None
+        if decoder is not None:
+            for attr in ("_cached_rope_tables", "_cached_rope_tables_2d"):
+                cache = getattr(decoder, attr, None)
+                if isinstance(cache, dict):
+                    cache.clear()
+        super().cleanup()
+
     def decode_latents(
         self,
         latents: torch.Tensor,

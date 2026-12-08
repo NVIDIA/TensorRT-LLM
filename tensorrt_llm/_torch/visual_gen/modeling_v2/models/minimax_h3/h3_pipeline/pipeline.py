@@ -310,12 +310,12 @@ class MiniMaxH3Pipeline(H3PipelineBase):
                     "for vision-conditioned request."
                 )
                 old_encoder = self.text_encoder
-                if old_encoder is not None:
-                    old_encoder.to("cpu")
-                if self.device.type == "cuda":
-                    torch.cuda.empty_cache()
                 err: Exception | None = None
                 try:
+                    if old_encoder is not None:
+                        old_encoder.to("cpu")
+                    if self.device.type == "cuda":
+                        torch.cuda.empty_cache()
                     candidate, embeds = self._try_load_and_encode_hf_text_encoder(
                         checkpoint_dir, token_ids, vision_inputs
                     )

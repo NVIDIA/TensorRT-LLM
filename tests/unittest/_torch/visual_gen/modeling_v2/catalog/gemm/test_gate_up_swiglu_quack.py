@@ -74,7 +74,7 @@ def test_quack_fp16_epilogue(cell):
         else None
     )
     wi, bi = ops.pack_interleaved_swiglu_for_quack(weight, bias, gate_first=False)
-    assert ops.gate_up_swiglu_quack_available()
+    assert ops.gate_up_swiglu_quack_fp16_available(x.device)
     ops.gate_up_swiglu_quack_fp16.is_valid(x, wi, bi)
     actual = ops.gate_up_swiglu_quack_fp16(x, wi, bi, tuned=False)
     expected = ops.gate_up_swiglu_quack_fp16.reference(x, wi, bi)

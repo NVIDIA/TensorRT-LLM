@@ -1278,6 +1278,8 @@ def _fallback_gate_up_swiglu(x: torch.Tensor, weight: torch.Tensor) -> torch.Ten
     ):
         try:
             return gate_up_swiglu_quack_bf16(x, weight)
+        except torch.cuda.OutOfMemoryError:
+            raise
         except Exception as exc:
             logger.warning(f"QuACK gemm_act fallback failed. Using unfused BF16 SwiGLU: {exc}")
     gate, up = F.linear(x, weight).chunk(2, dim=-1)

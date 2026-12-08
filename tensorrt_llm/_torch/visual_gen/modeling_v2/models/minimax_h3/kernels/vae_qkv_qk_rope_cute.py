@@ -768,18 +768,12 @@ if _CUTE_AVAILABLE and cutlass is not None and cute is not None:
     # Cache executable code by device and token count.
     _compiled: dict[tuple[int, int], object] = {}
 
-    def _run_vae_qkv_qk_rope_cute(x, weight, bias, cos, sin, q_out, k_out, v_out):
-        tensors = (
-            x.view(-1, VAE_QKV_HIDDEN_DIM),
-            weight,
-            bias,
-            cos.view(-1, VAE_QKV_ROTARY_DIM),
-            sin.view(-1, VAE_QKV_ROTARY_DIM),
-            q_out.view(-1, VAE_QKV_HIDDEN_DIM),
-            k_out.view(-1, VAE_QKV_HIDDEN_DIM),
-            v_out.view(-1, VAE_QKV_HIDDEN_DIM),
+    def _get_compiled_vae_qkv_qk_rope_cute(tensors):
+        device_idx = (
+            tensors[0].device.index
+            if tensors[0].device.index is not None
+            else torch.cuda.current_device()
         )
-        device_idx = x.device.index if x.device.index is not None else torch.cuda.current_device()
         key = (device_idx, tensors[0].shape[0])
         executable = _compiled.get(key)
         if executable is None:
@@ -792,6 +786,20 @@ if _CUTE_AVAILABLE and cutlass is not None and cute is not None:
                 options="--enable-tvm-ffi",
             )
             _compiled[key] = executable
+        return executable
+
+    def _run_vae_qkv_qk_rope_cute(x, weight, bias, cos, sin, q_out, k_out, v_out):
+        tensors = (
+            x.view(-1, VAE_QKV_HIDDEN_DIM),
+            weight,
+            bias,
+            cos.view(-1, VAE_QKV_ROTARY_DIM),
+            sin.view(-1, VAE_QKV_ROTARY_DIM),
+            q_out.view(-1, VAE_QKV_HIDDEN_DIM),
+            k_out.view(-1, VAE_QKV_HIDDEN_DIM),
+            v_out.view(-1, VAE_QKV_HIDDEN_DIM),
+        )
+        executable = _get_compiled_vae_qkv_qk_rope_cute(tensors)
         executable(*tensors)
 
 
@@ -902,26 +910,35 @@ def _vae_qkv_qk_rope_cute_op(
         return _fallback_vae_qkv_qk_rope(x, weight, bias, cos, sin)
 
     dev_idx = x.device.index if x.device.index is not None else torch.cuda.current_device()
-    x_c = _ensure_aligned_32(x)
-    w_c = _ensure_aligned_32(weight)
-    b_c = _ensure_aligned_32(bias)
-    cos_c = _ensure_aligned_32(cos)
-    sin_c = _ensure_aligned_32(sin)
-    q_out = torch.empty(out_shape, dtype=torch.float16, device=x.device)
-    k_out = torch.empty(out_shape, dtype=torch.float16, device=x.device)
-    v_out = torch.empty(out_shape, dtype=torch.float16, device=x.device)
-    key = (dev_idx, batch * seq_len)
-    was_compiled = key in _compiled
-    try:
+
+    def _prepare_and_compile():
+        x_c = _ensure_aligned_32(x)
+        w_c = _ensure_aligned_32(weight)
+        b_c = _ensure_aligned_32(bias)
+        cos_c = _ensure_aligned_32(cos)
+        sin_c = _ensure_aligned_32(sin)
+        q_out = torch.empty(out_shape, dtype=torch.float16, device=x.device)
+        k_out = torch.empty(out_shape, dtype=torch.float16, device=x.device)
+        v_out = torch.empty(out_shape, dtype=torch.float16, device=x.device)
+        tensors = (
+            x_c.view(-1, VAE_QKV_HIDDEN_DIM),
+            w_c,
+            b_c,
+            cos_c.view(-1, VAE_QKV_ROTARY_DIM),
+            sin_c.view(-1, VAE_QKV_ROTARY_DIM),
+            q_out.view(-1, VAE_QKV_HIDDEN_DIM),
+            k_out.view(-1, VAE_QKV_HIDDEN_DIM),
+            v_out.view(-1, VAE_QKV_HIDDEN_DIM),
+        )
         with torch.cuda.device(x_c.device):
-            _run_vae_qkv_qk_rope_cute(x_c, w_c, b_c, cos_c, sin_c, q_out, k_out, v_out)
-        return q_out, k_out, v_out
+            _get_compiled_vae_qkv_qk_rope_cute(tensors)
+        return x_c, w_c, b_c, cos_c, sin_c, q_out, k_out, v_out
+
+    try:
+        x_c, w_c, b_c, cos_c, sin_c, q_out, k_out, v_out = _prepare_and_compile()
     except torch.cuda.OutOfMemoryError:
         raise
     except Exception as exc:
-        if was_compiled:
-            raise
-        del q_out, k_out, v_out, x_c, w_c, b_c, cos_c, sin_c
         _FAILED_DEVICES.add(dev_idx)
         logger.warning(
             "MiniMax-H3 CuTe-DSL VAE QKV compile failed on cuda:%d (%s); falling back to Triton.",
@@ -929,6 +946,9 @@ def _vae_qkv_qk_rope_cute_op(
             exc,
         )
         return _fallback_vae_qkv_qk_rope(x, weight, bias, cos, sin)
+    with torch.cuda.device(x_c.device):
+        _run_vae_qkv_qk_rope_cute(x_c, w_c, b_c, cos_c, sin_c, q_out, k_out, v_out)
+    return q_out, k_out, v_out
 
 
 @_vae_qkv_qk_rope_cute_op.register_fake

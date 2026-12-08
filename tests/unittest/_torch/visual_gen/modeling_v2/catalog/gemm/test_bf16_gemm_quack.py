@@ -31,7 +31,7 @@ def test_bf16_gemm_quack_shape_and_linear_guards():
     reason="QuACK SM100 BF16 GEMM requires SM100",
 )
 @pytest.mark.parametrize("cell", ops.bf16_gemm_quack.CELLS, ids=lambda cell: cell.why)
-def test_bf16_gemm_quack_matches_reference(cell):
+def test_bf16_gemm_quack_matches_reference(cell, monkeypatch):
     spec = cell.spec
     gen = torch.Generator(device="cuda").manual_seed(42)
     x = torch.randn((spec["m"], spec["k"]), dtype=torch.bfloat16, device="cuda", generator=gen)
@@ -39,8 +39,21 @@ def test_bf16_gemm_quack_matches_reference(cell):
         torch.randn((spec["n"], spec["k"]), dtype=torch.bfloat16, device="cuda", generator=gen)
         * spec["k"] ** -0.5
     )
-    assert ops.bf16_gemm_quack_available()
+    assert ops.bf16_gemm_quack_available(x.device)
+    runner = ops._quack_bf16_gemm_runner()
+    assert runner is not None
+    orig_gemm_fn, cfg = runner
+    quack_calls = 0
+
+    def _spy_gemm_fn(*args, **kwargs):
+        nonlocal quack_calls
+        result = orig_gemm_fn(*args, **kwargs)
+        quack_calls += 1
+        return result
+
+    monkeypatch.setattr(ops, "_quack_bf16_gemm_runner", lambda: (_spy_gemm_fn, cfg))
     ops.bf16_gemm_quack.is_valid(x, w)
     actual = torch.compile(ops.bf16_gemm_quack, fullgraph=True)(x, w)
+    assert quack_calls == 1
     expected = ops.bf16_gemm_quack.reference(x, w)
     torch.testing.assert_close(actual, expected, rtol=1e-2, atol=2e-3)
