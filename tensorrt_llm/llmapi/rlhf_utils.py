@@ -54,8 +54,29 @@ _IPC_WEIGHT_HANDLE_GLOBALS = {
 }
 
 
-def _is_nonneg_int_tuple(value: object) -> bool:
-    return isinstance(value, tuple) and all(type(item) is int and item >= 0 for item in value)
+def _scan_nonneg_int_tuple(value: tuple[object, ...]) -> tuple[bool, bool]:
+    has_zero = False
+    for item in value:
+        if type(item) is not int or item < 0:
+            return False, False
+        if item == 0:
+            has_zero = True
+    return True, has_zero
+
+
+def _check_nonneg_int_tuple(
+    value: object,
+    cache: dict[int, tuple[bool, bool]],
+) -> tuple[bool, bool]:
+    if not isinstance(value, tuple):
+        return False, False
+    key = id(value)
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    result = _scan_nonneg_int_tuple(value)
+    cache[key] = result
+    return result
 
 
 def _replay_ipc_weight_handles_pickle(pickled: bytes) -> object:
@@ -63,6 +84,7 @@ def _replay_ipc_weight_handles_pickle(pickled: bytes) -> object:
     stack: list[object] = []
     marks: list[int] = []
     memo: dict[int, object] = {}
+    size_memo: dict[int, tuple[tuple[object, ...], torch.Size]] = {}
     frame_end = 0
     prev_pos = -1
 
@@ -160,14 +182,23 @@ def _replay_ipc_weight_handles_pickle(pickled: bytes) -> object:
                 raise ValueError("Serialized weight handles pickle is malformed")
             call_args = stack.pop()
             func_token = stack.pop()
-            if (
-                func_token is not _SIZE_TOKEN
-                or type(call_args) is not tuple
-                or len(call_args) != 1
-                or not _is_nonneg_int_tuple(call_args[0])
-            ):
+            if func_token is not _SIZE_TOKEN or type(call_args) is not tuple or len(call_args) != 1:
                 raise ValueError("Unsupported REDUCE in serialized weight handles")
-            stack.append(torch.Size(call_args[0]))
+            dims = call_args[0]
+            if type(dims) is torch.Size:
+                stack.append(dims)
+                continue
+            cached_size = size_memo.get(id(dims))
+            if cached_size is not None:
+                stack.append(cached_size[1])
+            else:
+                if type(dims) is not tuple or not all(
+                    type(item) is int and item >= 0 for item in dims
+                ):
+                    raise ValueError("Unsupported REDUCE in serialized weight handles")
+                size_obj = torch.Size(dims)
+                size_memo[id(dims)] = (dims, size_obj)
+                stack.append(size_obj)
         elif name in _IPC_HANDLE_LITERAL_OPS:
             stack.append(arg)
         else:
@@ -188,6 +219,7 @@ def _deserialize_ipc_weight_handles(serialized_handles: str) -> list:
         )
 
     validated_handles = []
+    tuple_cache: dict[int, tuple[bool, bool]] = {}
     for index, entry in enumerate(raw_handles):
         if not isinstance(entry, (tuple, list)) or len(entry) != 2:
             raise ValueError(
@@ -230,9 +262,11 @@ def _deserialize_ipc_weight_handles(serialized_handles: str) -> list:
             raise ValueError(f"Tensor handle for {param_name!r} uses disallowed tensor class")
         if storage_cls_token is not _TYPED_STORAGE_TOKEN:
             raise ValueError(f"Tensor handle for {param_name!r} uses disallowed storage class")
+        size_valid, size_has_zero = _check_nonneg_int_tuple(tensor_size, tuple_cache)
+        stride_valid, _ = _check_nonneg_int_tuple(tensor_stride, tuple_cache)
         if not (
-            _is_nonneg_int_tuple(tensor_size)
-            and _is_nonneg_int_tuple(tensor_stride)
+            size_valid
+            and stride_valid
             and len(tensor_size) == len(tensor_stride)
             and type(tensor_offset) is int
             and tensor_offset >= 0
@@ -245,7 +279,7 @@ def _deserialize_ipc_weight_handles(serialized_handles: str) -> list:
             raise ValueError(f"Tensor handle for {param_name!r} has invalid metadata")
         if storage_handle is None or storage_size_bytes == 0:
             storage_valid = (
-                0 in tensor_size
+                size_has_zero
                 and (storage_handle is None or isinstance(storage_handle, bytes))
                 and (storage_handle is not None or storage_size_bytes == 0)
                 and (

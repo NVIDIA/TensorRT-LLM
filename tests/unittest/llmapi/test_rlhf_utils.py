@@ -26,6 +26,7 @@ import torch
 from torch import nn
 from torch.multiprocessing.reductions import rebuild_cuda_tensor, shared_cache
 
+from tensorrt_llm.llmapi import rlhf_utils
 from tensorrt_llm.llmapi.rlhf_utils import WorkerExtension
 
 pytestmark = pytest.mark.cpu_only
@@ -196,14 +197,53 @@ class _EagerStorageAllocation:
         return (torch.storage.TypedStorage, (4,))
 
 
+@pytest.fixture
+def cpu_ipc_reconstruction():
+    device_uuid = "GPU-test-uuid"
+    seen_devices: list[int] = []
+    seen_handles: list[tuple[bytes, bytes, bytes]] = []
+
+    def fake_new_shared_cuda(
+        device: int,
+        storage_handle: bytes,
+        _storage_size_bytes: int,
+        _storage_offset_bytes: int,
+        ref_counter_handle: bytes,
+        _ref_counter_offset: int,
+        event_handle: bytes,
+        _event_sync_required: bool,
+    ) -> torch.UntypedStorage:
+        seen_devices.append(device)
+        seen_handles.append((storage_handle, ref_counter_handle, event_handle))
+        return torch.UntypedStorage(32)
+
+    with (
+        patch.dict(shared_cache, clear=True),
+        patch("tensorrt_llm.llmapi.rlhf_utils.get_device_uuid", return_value=device_uuid),
+        patch("torch.cuda._lazy_init"),
+        patch("torch.cuda.ipc_collect"),
+        patch.object(
+            torch.storage.TypedStorage,
+            "_new_shared_cuda",
+            side_effect=fake_new_shared_cuda,
+        ),
+        patch.object(torch.storage.TypedStorage, "_release_ipc_counter"),
+    ):
+        yield SimpleNamespace(
+            device_uuid=device_uuid,
+            seen_devices=seen_devices,
+            seen_handles=seen_handles,
+        )
+
+
 @pytest.mark.parametrize("protocol", [3, 4, 5])
 @pytest.mark.parametrize("tensor_cls", [torch.Tensor, nn.Parameter])
 def test_update_weights_accepts_serialized_cuda_ipc_handles(
     protocol: int,
     tensor_cls: type,
+    cpu_ipc_reconstruction: SimpleNamespace,
 ) -> None:
     extension, model, model_loader = _make_worker_extension(device_id=3)
-    device_uuid = "GPU-test-uuid"
     dtypes = [
         torch.bfloat16,
         torch.float16,
@@ -222,8 +262,6 @@ def test_update_weights_accepts_serialized_cuda_ipc_handles(
     ]
     handles = []
     expected_handles = []
-    seen_devices = []
-    seen_handles = []
     for index, dtype in enumerate(dtypes):
         storage_handle = bytes([index + 1]) * 64
         ref_counter_handle = bytes([0x80 + index]) * 64
@@ -249,40 +287,14 @@ def test_update_weights_accepts_serialized_cuda_ipc_handles(
         handles.append((f"layer.{index}.weight", (rebuild_cuda_tensor, args)))
 
     serialized = base64.b64encode(pickle.dumps(handles, protocol=protocol)).decode("ascii")
-
-    def fake_new_shared_cuda(
-        device: int,
-        storage_handle: bytes,
-        _storage_size_bytes: int,
-        _storage_offset_bytes: int,
-        ref_counter_handle: bytes,
-        _ref_counter_offset: int,
-        event_handle: bytes,
-        _event_sync_required: bool,
-    ) -> torch.UntypedStorage:
-        seen_devices.append(device)
-        seen_handles.append((storage_handle, ref_counter_handle, event_handle))
-        return torch.UntypedStorage(32)
-
-    with (
-        patch.dict(shared_cache),
-        patch("tensorrt_llm.llmapi.rlhf_utils.get_device_uuid", return_value=device_uuid),
-        patch("torch.cuda._lazy_init"),
-        patch("torch.cuda.ipc_collect"),
-        patch.object(
-            torch.storage.TypedStorage,
-            "_new_shared_cuda",
-            side_effect=fake_new_shared_cuda,
-        ),
-    ):
-        extension.update_weights({device_uuid: serialized})
+    extension.update_weights({cpu_ipc_reconstruction.device_uuid: serialized})
 
     model_loader.begin_update_weights.assert_called_once_with()
     model_loader.reload.assert_called_once()
     model_loader.abort_update_weights.assert_not_called()
     assert hasattr(model, "first_pre_reload_weights")
-    assert seen_devices == [3] * len(dtypes)
-    assert seen_handles == expected_handles
+    assert cpu_ipc_reconstruction.seen_devices == [3] * len(dtypes)
+    assert cpu_ipc_reconstruction.seen_handles == expected_handles
     reloaded_weights = model_loader.reload.call_args.args[1]
     assert len(reloaded_weights) == len(dtypes)
     for index, dtype in enumerate(dtypes):
@@ -596,3 +608,83 @@ def test_update_weights_rejects_malformed_pickle_streams(
     match: str,
 ) -> None:
     _assert_update_weights_rejected(payload_bytes=payload_bytes, match=match)
+
+
+class _SizeRef:
+    def __init__(self, dims: object) -> None:
+        self._dims = dims
+
+    def __reduce__(self) -> tuple[object, tuple[object]]:
+        return (torch.Size, (self._dims,))
+
+
+def test_update_weights_accepts_high_rank_and_deduplicates_shared_dimensions(
+    cpu_ipc_reconstruction: SimpleNamespace,
+) -> None:
+    extension, _model, model_loader = _make_worker_extension(device_id=3)
+    high_rank_dims = (1,) * 65
+    high_rank_handles = [
+        (
+            "layer.0.weight",
+            (
+                rebuild_cuda_tensor,
+                _make_cuda_handle_args(
+                    tensor_cls=nn.Parameter,
+                    tensor_size=torch.Size(high_rank_dims),
+                    tensor_stride=high_rank_dims,
+                    storage_handle=b"\x01" * 64,
+                ),
+            ),
+        )
+    ]
+    serialized = base64.b64encode(pickle.dumps(high_rank_handles, protocol=4)).decode("ascii")
+    extension.update_weights({cpu_ipc_reconstruction.device_uuid: serialized})
+
+    model_loader.reload.assert_called_once()
+    tensor = model_loader.reload.call_args.args[1]["layer.0.weight"]
+    assert isinstance(tensor, nn.Parameter)
+    assert tensor.shape == torch.Size(high_rank_dims)
+    assert tensor.stride() == high_rank_dims
+
+    shared_dims = (1, 2, 2)
+    shared_stride = (4, 2, 1)
+    first_size = _SizeRef(shared_dims)
+    size_refs = (first_size, _SizeRef(shared_dims), _SizeRef(first_size))
+    small_handles = [
+        (
+            f"layer.{index}.weight",
+            (
+                rebuild_cuda_tensor,
+                _make_cuda_handle_args(
+                    tensor_size=size_ref,
+                    tensor_stride=shared_stride,
+                    storage_handle=bytes([index + 10]) * 64,
+                ),
+            ),
+        )
+        for index, size_ref in enumerate(size_refs)
+    ]
+    small_serialized = base64.b64encode(pickle.dumps(small_handles, protocol=4)).decode("ascii")
+
+    decoded = rlhf_utils._deserialize_ipc_weight_handles(small_serialized)
+    first_decoded_size = decoded[0][1][1][1]
+    assert first_decoded_size == torch.Size(shared_dims)
+    assert all(entry[1][1][1] is first_decoded_size for entry in decoded)
+    assert all(entry[1][1][2] == shared_stride for entry in decoded)
+
+    orig_scan = rlhf_utils._scan_nonneg_int_tuple
+    scanned_elements = 0
+
+    def count_scanned_elements(value: tuple[object, ...]) -> tuple[bool, bool]:
+        nonlocal scanned_elements
+        scanned_elements += len(value)
+        return orig_scan(value)
+
+    with patch.object(
+        rlhf_utils,
+        "_scan_nonneg_int_tuple",
+        side_effect=count_scanned_elements,
+    ):
+        rlhf_utils._deserialize_ipc_weight_handles(small_serialized)
+
+    assert scanned_elements == len(shared_dims) + len(shared_stride)
