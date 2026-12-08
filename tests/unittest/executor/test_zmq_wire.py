@@ -4757,8 +4757,11 @@ def test_shutdown_sentinel_return_multilane_and_proxy_bounded_join(
 
     proxy.shutdown()
     assert stop_called == [True]
-    assert len(join_timeouts) == 1
-    assert join_timeouts[0] is not None and join_timeouts[0] > 0
+    assert join_timeouts == [
+        GenerationExecutorProxy._DISPATCH_DRAIN_TIMEOUT_S,
+        GenerationExecutorProxy._DISPATCH_STOP_TIMEOUT_S,
+    ]
+    assert all(timeout is not None and timeout > 0 for timeout in join_timeouts)
 
 
 def test_streaming_prompt_logprobs_seq1_before_seq0_without_cached_first_token(

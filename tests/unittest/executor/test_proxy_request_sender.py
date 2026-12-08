@@ -1634,7 +1634,7 @@ def test_proxy_shutdown_stops_dispatcher_before_closing_result_queue(
     from tensorrt_llm.executor.ipc import FusedIpcQueue, RawServeEngineFrame
     from tensorrt_llm.llmapi.utils import ManagedThread
 
-    monkeypatch.setattr(GenerationExecutorProxy, "_DISPATCH_RESULT_POLL_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(GenerationExecutorProxy, "_DISPATCH_DRAIN_TIMEOUT_S", 0.05)
 
     class _Closable:
         def __init__(self) -> None:
@@ -1653,6 +1653,7 @@ def test_proxy_shutdown_stops_dispatcher_before_closing_result_queue(
                 is_server=True,
                 fuse_message=False,
                 socket_type=zmq.PAIR,
+                recv_timeout=0.05,
                 name="test_missing_sentinel_result_queue",
             )
             self.get_entered = threading.Event()
@@ -1725,7 +1726,7 @@ def test_proxy_shutdown_stops_dispatcher_before_closing_result_queue(
 
     # 2. If a non-interruptible custom dispatcher stays alive past join timeout, shutdown()
     #    skips result_queue.close() instead of closing the socket from another thread.
-    monkeypatch.setattr(GenerationExecutorProxy, "_DISPATCH_SHUTDOWN_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(GenerationExecutorProxy, "_DISPATCH_STOP_TIMEOUT_S", 0.05)
 
     class _StuckThread:
         def __init__(self) -> None:
