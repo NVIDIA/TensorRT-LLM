@@ -1102,11 +1102,21 @@ class BaseLLM:
                 "prompt_embeds of a generation-only request must match "
                 "the context request's.")
 
-        if (not self.args.mm_encoder_only and disaggregated_params is not None
-                and disaggregated_params.multimodal_input_layout is not None
-                and multimodal_params is not None and
-            (multimodal_params.multimodal_input is not None
-             or "multimodal_embedding" in multimodal_params.multimodal_data)):
+        if (is_gen_only and disaggregated_params is not None
+                and disaggregated_params.multimodal_embedding_handles is None
+                and
+            (disaggregated_params.multimodal_hashes is not None
+             or disaggregated_params.multimodal_input_layout is not None)):
+            # Preprocessing checked the context handoff and bound what decode
+            # needs into multimodal_params, so the worker gets neither field.
+            disaggregated_params = replace(disaggregated_params,
+                                           multimodal_hashes=None,
+                                           multimodal_input_layout=None)
+        elif (not self.args.mm_encoder_only and disaggregated_params is not None
+              and disaggregated_params.multimodal_input_layout is not None
+              and multimodal_params is not None and
+              (multimodal_params.multimodal_input is not None
+               or "multimodal_embedding" in multimodal_params.multimodal_data)):
             # The worker binds the occurrence from MultimodalParams. Its result
             # snapshots the admitted context for the next worker.
             disaggregated_params = replace(disaggregated_params,

@@ -495,6 +495,62 @@ def test_decode_keeps_its_identity_without_context_hashes():
     MultimodalParams(multimodal_data=sent.multimodal_data).release_handles()
 
 
+@pytest.mark.parametrize("decode_reuse", [False, True])
+def test_generation_only_submits_no_context_identity_fields(decode_reuse):
+    from tensorrt_llm.executor.zmq_wire.disagg_codec import \
+        unsupported_request_reason
+    from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
+    from tensorrt_llm.llmapi.llm import BaseLLM, RequestOutput
+
+    llm = object.__new__(BaseLLM)
+    llm.shutdown = Mock()
+    llm._encode_only = False
+    llm._executor = Mock()
+    llm._executor.is_shutdown.return_value = False
+    llm._check_arguments = Mock()
+    llm._is_encoder_decoder_model = Mock(return_value=False)
+    llm._tokenizer = None
+    llm._post_processor_hook = None
+    llm.args = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(enable_block_reuse=decode_reuse),
+        mm_encoder_only=False,
+        return_perf_metrics=False)
+    sampling = SamplingParams(max_tokens=1)
+    llm._prepare_sampling_params = Mock(return_value=sampling)
+    ids = [1, 7, 2]
+    layout = MultimodalInputLayout(ids, [1], [1], [1], [0, 1], [1], [1])
+    handoff = DisaggregatedParams(request_type="generation_only",
+                                  ctx_request_id=1,
+                                  first_gen_tokens=[3],
+                                  opaque_state=b"state",
+                                  multimodal_hashes=[[9] * 8],
+                                  multimodal_positions=[1],
+                                  multimodal_lengths=[1],
+                                  multimodal_input_layout=layout)
+    with patch.object(RequestOutput, "_from_generation_result"):
+        llm.generate_async(
+            {
+                "prompt": "<image>",
+                "multi_modal_data": {
+                    "image": ["expired.png"]
+                }
+            },
+            sampling,
+            disaggregated_params=handoff)
+    call = llm._executor.generate_async.call_args
+    sent = call.kwargs["disaggregated_params"]
+    assert unsupported_request_reason(
+        SimpleNamespace(disaggregated_params=sent)) is None
+    assert sent.multimodal_positions == [1]
+    assert handoff.multimodal_hashes == [[9] * 8]
+    assert handoff.multimodal_input_layout is layout
+    media = call.kwargs["multimodal_params"]
+    bound = media.multimodal_input if media is not None else None
+    assert (bound is not None) == decode_reuse
+    if bound is not None:
+        assert bound.multimodal_hashes == [[9] * 8]
+
+
 @pytest.mark.parametrize("postproc", [False, True])
 def test_encoder_reply_preserves_digest_and_handles(postproc):
     from tensorrt_llm._torch.pyexecutor.llm_request import (LlmResponse,
