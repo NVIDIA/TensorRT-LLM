@@ -15,6 +15,8 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheManagerV2,
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState, SamplingConfig
+from tensorrt_llm._torch.speculative.utils import update_draft_len
+from tensorrt_llm.llmapi.llm_args import DraftTargetDecodingConfig, PARDDecodingConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -549,6 +551,7 @@ def _draft_len_executor(
     runtime_draft_len: int,
     target: object,
     draft: object = None,
+    spec_config: object = None,
 ):
     """A PyExecutor holding only what draft length growth reads."""
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
@@ -558,7 +561,10 @@ def _draft_len_executor(
     executor.kv_cache_manager = target
     executor.draft_kv_cache_manager = draft
     executor.runtime_draft_len = runtime_draft_len
-    executor.model_engine = None
+    executor.model_engine = SimpleNamespace(
+        spec_config=spec_config,
+        max_draft_len=spec_config.max_draft_len if spec_config is not None else 0,
+    )
     return executor
 
 
@@ -640,6 +646,44 @@ def test_a_full_pool_keeps_the_draft_length_the_step_was_sized_for(
     manager.update_resources(batch)
     assert cache.capacity == request.max_beam_num_tokens - 1
     assert full_cache.capacity == starved.max_beam_num_tokens - 1
+
+
+@pytest.mark.parametrize(
+    "config_cls", [DraftTargetDecodingConfig, PARDDecodingConfig], ids=["draft_target", "pard"]
+)
+def test_a_full_pool_drafts_no_more_slots_than_a_request_holds(config_cls) -> None:
+    """PARD pads K proposals with K-1 placeholders, so its slots are not its draft length."""
+    config = config_cls(max_draft_len=3, speculative_model="dummy")
+    scheduled_slots = config.get_runtime_tokens_per_gen_step(2) - 1
+    manager, cache = _generation_manager(draft_len=scheduled_slots)
+    request = _generation_request(13, committed=101)
+    request.py_needs_onehot_draft_probs = False
+    # Sized for the previous step's two drafts.
+    request.py_draft_tokens = [7, 8] + [0] * (scheduled_slots - 2)
+    manager.kv_cache_map[request.py_request_id] = cache
+    batch = SimpleNamespace(generation_requests=[request])
+    assert manager.try_allocate_generation(request)
+    scheduled_capacity = cache.capacity
+
+    def resize_within_the_pool(new_capacity, history_length=None):
+        if new_capacity is not None:
+            if new_capacity > scheduled_capacity:
+                return False
+            cache.capacity = new_capacity
+        return True
+
+    cache.resize.side_effect = resize_within_the_pool
+    executor = _draft_len_executor(runtime_draft_len=3, target=manager, spec_config=config)
+    # The schedule then raises the step to three drafts.
+    update_draft_len(executor.model_engine, batch, draft_len=3)
+    executor._grow_kv_for_longer_drafts(batch)
+
+    # The pool has no room for the longer buffer, so the step drafts two
+    # tokens in the buffer the request holds slots for.
+    assert executor.runtime_draft_len == 2
+    assert request.py_draft_tokens == [7, 8] + [0] * (scheduled_slots - 2)
+    assert len(request.py_draft_tokens) == manager.allocated_draft_slots(request)
+    assert cache.capacity == scheduled_capacity
 
 
 def test_extend_capacity_for_tokens_raises_when_the_pool_is_full() -> None:
