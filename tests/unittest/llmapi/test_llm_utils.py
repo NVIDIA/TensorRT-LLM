@@ -156,6 +156,7 @@ def test_download_hf_model_warns_before_download_on_cache_miss(
         events.append("probe" if kwargs["local_files_only"] else "download")
         if kwargs["local_files_only"]:
             raise LocalEntryNotFoundError("cache miss")
+        (tmp_path / "dspark").mkdir()
         return str(tmp_path)
 
     def warn(message):
