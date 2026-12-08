@@ -183,14 +183,16 @@ class StreamingVisualGen(VisualGen):
         the session delivers results one advance at a time and accepts input while
         it runs.
 
-        Blocks until the worker has initialized the session. Behind an ordinary
-        ``generate()`` it waits as any request does. From the moment it is called
-        until the session has closed, the model instance takes no other work: a
-        second ``open_session`` and ``generate()`` raise ``EngineBusy`` without
-        waiting. Raises ``ValueError`` when the pipeline does not support sessions
-        (at once, and the model instance keeps taking other work), or when it
-        refuses the request and reports the request as the cause; ``MemoryError``
-        when it lacks the capacity; ``RuntimeError`` for any other failure to open.
+        Blocks until the worker has initialized the session; from async code use
+        ``open_session_async()``, which does not block the event loop. Behind an
+        ordinary ``generate()`` it waits as any request does. A model instance
+        serves one session at a time: from the moment this is called until the
+        session has closed, the instance takes no other work, and a second
+        ``open_session`` and ``generate()`` raise ``EngineBusy`` without waiting.
+        Raises ``ValueError`` when the pipeline does not support sessions (at
+        once, and the model instance keeps taking other work), or when it refuses
+        the request and reports the request as the cause; ``MemoryError`` when it
+        lacks the capacity; ``RuntimeError`` for any other failure to open.
         """
         executor = self._live_executor()
         executor.check_sessions_supported()

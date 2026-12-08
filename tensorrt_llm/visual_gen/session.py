@@ -315,8 +315,14 @@ class VisualGenSession:
         For a queued input the index is the advance that will consume the value;
         for a live input it is the next advance not yet dispatched when the value
         was admitted, so every advance from that index on reads this value or a
-        later one for the same input. Raises ``ValueError`` (invalid input),
-        ``SessionQueueFull`` (retry after the next advance) or ``SessionEnded``.
+        later one for the same input.
+
+        ``name`` is one of the inputs the pipeline declares in ``capabilities``.
+        ``value`` must have the type that input declares: ``float``, ``int``,
+        ``bool``, ``str``, ``list``, ``bytes`` or one of a set of allowed values;
+        the pipeline's validator may bound it further. Raises ``ValueError``
+        (invalid input), ``SessionQueueFull`` (retry after the next advance) or
+        ``SessionEnded``. From async code use ``submit_async()``.
         """
         fut = self._client.session_submit(self._channel, name, value)
         try:
@@ -347,7 +353,8 @@ class VisualGenSession:
         has not been taken, even if it has not arrived yet. If the session has
         already ended, returns the terminal result once without submitting; if
         it ends before the submitted advance produces media, returns the
-        terminal result instead. Later calls raise ``SessionEnded``.
+        terminal result instead. Later calls raise ``SessionEnded``. From async
+        code use ``advance_async()``.
         """
         name = self._advance_input()
         self._channel.reserve_read()
@@ -467,7 +474,8 @@ class VisualGenSession:
         """Cancel the session.
 
         Queued inputs and undelivered results are discarded, in-flight work runs to
-        its boundary, state is released. Idempotent.
+        its boundary, state is released. Idempotent. From async code use
+        ``close_async()``.
         """
         hold = self._expire_hold()
         fut = self._client.session_close(self._channel)
