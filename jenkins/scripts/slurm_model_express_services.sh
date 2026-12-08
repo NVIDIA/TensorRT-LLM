@@ -178,7 +178,13 @@ mx_import_image() {
         attempt=$((attempt + 1))
     done
     rm -rf "$tmpDir"
-    mv -f "$tmpFile" "$output"
+    if ! mv -f "$tmpFile" "$output"; then
+        echo "could not move the imported image of $uri to $output"
+        rm -f "$tmpFile"
+        trap - EXIT
+        flock -u 8 || true
+        return 1
+    fi
     trap - EXIT
     flock -u 8 || true
 }

@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import re
 import unittest
 from pathlib import Path
 
@@ -93,8 +94,13 @@ class InfraDryRunPipelineTest(unittest.TestCase):
         )
         self.assertRegex(sbatch, r"rm -f [^\n]*'\$\{mxCredsPathLocal\}'")
         # Only the service steps overlap: the test step stays a normal step, so it gets every
-        # GPU of the job.
-        self.assertNotIn('srunArgs.add("--overlap")', sbatch)
+        # GPU of the job. No code from the test step's argument list to its srun line adds the
+        # option.
+        test_step = sbatch[sbatch.index("def srunArgs = [") :]
+        test_step = test_step[: test_step.index("\n", test_step.index("srun --kill-on-bad-exit=1"))]
+        test_step_code = re.sub(r"//[^\n]*", "", test_step)
+        self.assertIn('${srunArgs.join(" ")}', test_step_code)
+        self.assertNotIn("--overlap", test_step_code)
         launch_definition = 'mxServicesLaunch = """'
         launch_start = sbatch.index(launch_definition) + len(launch_definition)
         launch = sbatch[launch_start : sbatch.index('"""', launch_start)]
