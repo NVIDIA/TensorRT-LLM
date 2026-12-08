@@ -34,6 +34,7 @@ once the pin is bumped (at which point the local shim can be removed).
 import copy
 import json
 from types import SimpleNamespace
+from typing import TypedDict
 from unittest import mock
 
 import pytest
@@ -259,9 +260,11 @@ class TestTransformersGuard:
 # ---------------------------------------------------------------------------
 # Per-video token counts without the processor's replacement offsets
 # ---------------------------------------------------------------------------
-# transformers 5.23 and later set valid_processor_kwargs without _defaults. A
-# processor that reports its replacements needs no start marker, so one ID
-# layout covers it.
+# A kwargs class can define no _defaults. transformers 5.23 and later do so and
+# take the offsets switch as a processor kwarg; 5.15 to 5.22 default it in
+# text_kwargs. A processor that reports its replacements needs no start marker,
+# so one ID layout covers it. A start marker typed into the text opens no frame.
+# A frame that the text opens itself, in place of a video, gives no lengths.
 @pytest.mark.parametrize(
     "use_image_id,kwargs",
     [
@@ -269,7 +272,10 @@ class TestTransformersGuard:
         (False, "absent"),
         (True, "without_defaults"),
         (False, "without_defaults"),
+        (False, "typed_marker"),
+        (False, "typed_frame"),
         (True, "offsets"),
+        (True, "top_level_offsets"),
     ],
 )
 def test_video_token_counts_do_not_need_local_ids(use_image_id, kwargs):
@@ -279,8 +285,12 @@ def test_video_token_counts_do_not_need_local_ids(use_image_id, kwargs):
 
     # Each frame is <image> video tokens </image>; an ID prefix may open each video.
     start, end, video, id_start, id_end = 10, 11, 7, 12, 13
-    ids = []
-    for index, frame_tokens in enumerate(([2, 3], [4])):
+    ids = [start, 1] if kwargs == "typed_marker" else []
+    expanded = ([2, 3], [4])
+    if kwargs == "typed_frame":
+        # An older processor expands the one video that the text names.
+        ids, expanded = [start, video, end, 1], ([2, 3],)
+    for index, frame_tokens in enumerate(expanded):
         ids += [id_start, 20 + index, id_end] if use_image_id else []
         for count in frame_tokens:
             ids += [start, *[video] * count, end]
@@ -291,13 +301,20 @@ def test_video_token_counts_do_not_need_local_ids(use_image_id, kwargs):
     processor.tllm_multimodal_token_id = 99
     processor._tokenizer = mock.Mock()
     processor._tokenizer.convert_tokens_to_ids = {"<image>": start, "<image_id>": id_start}.get
-    attributes = {"image_start_token": "<image>", "image_id_start_token": "<image_id>"}
+    attributes = {
+        "image_start_token": "<image>",
+        "image_id_start_token": "<image_id>",
+        "video_token": "<video>",
+    }
     processed = {"input_ids": torch.tensor([ids])}
+    switch = "return_text_replacement_offsets"
     if kwargs == "without_defaults":
         attributes["valid_processor_kwargs"] = type("Kwargs", (dict,), {})
-    elif kwargs == "offsets":
-        defaults = {"text_kwargs": {"return_text_replacement_offsets": False}}
+    elif "offsets" in kwargs:
+        defaults = {"text_kwargs": {switch: False}}
         attributes = {"valid_processor_kwargs": SimpleNamespace(_defaults=defaults)}
+        if kwargs == "top_level_offsets":
+            attributes = {"valid_processor_kwargs": TypedDict("Kwargs", {switch: bool})}
         processed["text_replacement_offsets"] = [
             [{"text": "<video>", "replacement": "<video>" * count} for count in (5, 4)]
         ]
@@ -306,18 +323,33 @@ def test_video_token_counts_do_not_need_local_ids(use_image_id, kwargs):
     )
     clips = [VideoData([torch.zeros(3, 4, 4)] * frames, {}) for frames in (2, 1)]
 
+    prompt = {
+        "typed_marker": "<image>(<video>)(<video>)",
+        "typed_frame": "<image><|placeholder|></image>(<video>)",
+    }.get(kwargs, "(<video>)(<video>)")
     _, extra = processor.call_with_text_prompt(
-        {"prompt": "(<video>)(<video>)", "multi_modal_data": {"video": clips}}, None
+        {
+            "prompt": prompt,
+            "multi_modal_data": {"video": clips},
+            # The caller's copy must not reach the processor at a second level.
+            "mm_processor_kwargs": {"text_kwargs": {switch: False}, switch: False},
+        },
+        None,
     )
 
     metadata = MultimodalParams(multimodal_data=extra["multimodal_data"]).item_metadata
+    if kwargs == "typed_frame":
+        assert metadata is None
+        return
     assert metadata is not None
     assert metadata.item_refs == (("video", 0), ("video", 1))
     assert metadata.output_embedding_lengths == (5, 4)
-    text_kwargs = processor._processor.call_args.kwargs.get("text_kwargs")
-    assert text_kwargs == (
-        {"return_text_replacement_offsets": True} if kwargs == "offsets" else None
-    )
+    passed = processor._processor.call_args.kwargs
+    requested = {
+        "offsets": ({switch: True}, None),
+        "top_level_offsets": (None, True),
+    }.get(kwargs, ({switch: False}, False))
+    assert (passed.get("text_kwargs"), passed.get(switch)) == requested
 
 
 # ---------------------------------------------------------------------------
