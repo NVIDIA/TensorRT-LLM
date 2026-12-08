@@ -14,6 +14,7 @@
 # the License.
 
 add_library(dsv3_min_latency_kernels OBJECT dsv3FusedAGemm.cu dsv3RouterGemm.cu)
+add_cuda_architectures(dsv3_min_latency_kernels 89)
 set_property(TARGET dsv3_min_latency_kernels PROPERTY POSITION_INDEPENDENT_CODE
                                                       ON)
 set_property(TARGET dsv3_min_latency_kernels
