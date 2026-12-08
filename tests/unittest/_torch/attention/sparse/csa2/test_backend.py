@@ -19,7 +19,7 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import (
 )
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Params
 
-from ._utils import _assert_fp8_close, _plan_indexer
+from ._utils import _assert_allocation_free, _assert_fp8_close, _plan_indexer
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
@@ -2057,12 +2057,7 @@ def test_prims_ts_packed_amplified_graph_reference(
         tensor.untyped_storage().data_ptr() == workspace.untyped_storage().data_ptr()
         for tensor in wrapper.workspace_tensors
     )
-    allocated = torch.cuda.memory_allocated()
-    torch.cuda.reset_peak_memory_stats()
-    launch()
-    torch.cuda.synchronize()
-    assert torch.cuda.memory_allocated() == allocated
-    assert torch.cuda.max_memory_allocated() == allocated
+    _assert_allocation_free(launch)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         launch()

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Independent CSA2 test fixtures and mathematical references."""
 
+import gc
+from collections.abc import Callable
 from copy import copy
 from types import SimpleNamespace
 
@@ -27,6 +29,28 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import (
     write_packed_index_rows,
 )
 from tensorrt_llm.mapping import Mapping
+
+
+def _assert_allocation_free(run: Callable[[], object]) -> None:
+    """Assert that ``run`` neither allocates nor frees CUDA memory.
+
+    The allocator's counters are process-wide, and the cyclic collector can free earlier tests'
+    tensors at any allocation, so it runs first and stays off while ``run`` is measured.
+    """
+    gc.collect()
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        torch.cuda.synchronize()
+        allocated = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        run()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_allocated() == allocated
+        assert torch.cuda.max_memory_allocated() == allocated
+    finally:
+        if collecting:
+            gc.enable()
 
 
 def _index_pages(rows: int, device="cpu") -> torch.Tensor:

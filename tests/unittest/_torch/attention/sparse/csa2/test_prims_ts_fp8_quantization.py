@@ -20,6 +20,8 @@ import torch
 from tensorrt_llm._torch.attention.backends.sparse.csa2._prims_ts_quantization import UnitScaleQuery
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import SwaCacheFormat
 
+from ._utils import _assert_allocation_free
+
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
@@ -88,13 +90,7 @@ def test_unit_scale_query_graph_live_and_allocation_free() -> None:
     q = _query()
     plan, q8 = _plan(q)
     plan.run(q, q8)
-    torch.cuda.synchronize()
-    allocated = torch.cuda.memory_allocated()
-    torch.cuda.reset_peak_memory_stats()
-    plan.run(q, q8)
-    torch.cuda.synchronize()
-    assert torch.cuda.memory_allocated() == allocated
-    assert torch.cuda.max_memory_allocated() == allocated
+    _assert_allocation_free(lambda: plan.run(q, q8))
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
