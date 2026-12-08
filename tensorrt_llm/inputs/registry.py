@@ -1886,18 +1886,22 @@ def create_input_processor_with_hash(
                        for m, items in inputs["multi_modal_data"].items()
                        if items is not None)):
             return prompt_ids, extra
-        # Items that cannot be matched to the prompt run without an identity.
-        # That says nothing about hashing support, so the latch stays as is.
-        if metadata is not None and set(metadata.item_refs) != set(refs):
-            return prompt_ids, extra
-        spans = input_processor.find_mm_item_positions(
-            prompt_ids,
-            metadata.item_refs if metadata else refs,
-            metadata,
-            ordered=bool(manifest or metadata),
-            item_run_cu_offsets=item_run_cu_offsets,
-            prompt_masks=masks)
+        spans = None
+        if metadata is None or set(metadata.item_refs) == set(refs):
+            spans = input_processor.find_mm_item_positions(
+                prompt_ids,
+                metadata.item_refs if metadata else refs,
+                metadata,
+                ordered=bool(manifest or metadata),
+                item_run_cu_offsets=item_run_cu_offsets,
+                prompt_masks=masks)
         if spans is None:
+            # Items that cannot be matched to the prompt run without an
+            # identity, and the latch stays as is. Once hashing works for this
+            # processor, mixed media is rejected instead.
+            if hashing_supported and len({m for m, _ in refs}) > 1:
+                raise ValueError("Mixed multimodal inputs require "
+                                 "prompt-ordered item metadata")
             return prompt_ids, extra
         refs, layout = spans
         try:

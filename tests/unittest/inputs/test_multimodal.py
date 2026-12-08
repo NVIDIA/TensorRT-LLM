@@ -735,6 +735,21 @@ def test_hashing_probe_latches_off_only_when_the_basic_path_alone_succeeds() -> 
     processor.concurrent_probe = True
     wrapped(inputs, None)
     assert processor.multimodal_hashing_supported is True
+    # Mixed media the search cannot place runs without an identity before a
+    # successful probe and is rejected after one.
+    processor.hash_error = processor.concurrent_probe = False
+    video = VideoData(frames=[np.full((2, 2, 3), 2, dtype=np.uint8)], metadata={})
+    mixed = {
+        "prompt": "unused",
+        "multi_modal_data": {**inputs["multi_modal_data"], "video": [video]},
+    }
+    processor.multimodal_hashing_supported = None
+    _, extra = wrapped(mixed, None)
+    assert "multimodal_input" not in extra
+    assert processor.multimodal_hashing_supported is None
+    processor.multimodal_hashing_supported = True
+    with pytest.raises(ValueError, match="Mixed multimodal inputs require prompt-ordered"):
+        wrapped(mixed, None)
 
 
 def test_mixed_hashing_uses_processor_metadata_without_frontend_order(mocker) -> None:
