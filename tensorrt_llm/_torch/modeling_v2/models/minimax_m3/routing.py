@@ -20,7 +20,8 @@ targets are text-only: they load no vision tower and refuse image input.
 MiniMax-M3.1-Flash has the same architecture class and text shape but another
 RoPE base, sparse attention on every layer and another quantization, so the
 MiniMax-M3 checks decline it. ``route`` then checks its own targets (sm107
-only, a standalone MiniMax DSpark drafter or no speculative decoding) before it
+with a standalone MiniMax DSpark drafter or no speculative decoding, and the
+sm103 16-rank low-latency decode worker with the DSpark drafter) before it
 raises; any other checkpoint keeps the MiniMax-M3 message.
 
 """
@@ -340,28 +341,16 @@ def _m31_disagg_generation(llm_args: TorchLlmArgs) -> bool:
     return llm_args.cache_transceiver_config is not None and not role.startswith(("context", "ctx"))
 
 
-def _m31_refused(
-    llm_args: TorchLlmArgs,
-    compute_capability: Tuple[int, int],
-    topology: Optional[str],
-    kv_cache_quant_algo: Any,
-    spec_config: Optional[Any],
+def _m31_engine_refused(
+    llm_args: TorchLlmArgs, spec_config: Optional[Any], generation_topology: bool
 ) -> List[str]:
-    """What the MiniMax-M3.1-Flash targets do not run for this deployment of the M3.1 checkpoint; empty when one is
-    admitted (``topology`` names it)."""
+    """What this engine cannot run for an M3.1 target whose speculation already matched (``spec_config`` None or a
+    standalone MiniMax DSpark drafter): a windowed drafter's needs and the engine defaults the targets rely on.
+    ``generation_topology``: the target can serve as a disaggregated generation worker."""
     from .runtime_hooks_compat import missing_defaults
 
     refused = []
-    speculation_miss = _m31_speculation_mismatch(spec_config)
-    if speculation_miss is not None:
-        refused.append(speculation_miss)
-    if compute_capability != _SM_RUBIN:
-        refused.append("not sm107 (Rubin)")
-    if kv_cache_quant_algo not in (QuantAlgo.FP8, QuantAlgo.NVFP4):
-        refused.append("a KV cache other than FP8 or NVFP4")
-    if topology is None:
-        refused.append("a parallel layout no target runs")
-    if spec_config is not None and speculation_miss is None:
+    if spec_config is not None:
         window = _m31_drafter_window(spec_config)
         max_seq_len = getattr(llm_args, "max_seq_len", None)
         windowed = window is not None and (max_seq_len is None or window < max_seq_len)
@@ -374,16 +363,98 @@ def _m31_refused(
                 f"a DSpark drafter with a {window}-token window, chunked prefill and no host KV cache, whose "
                 "separate draft pool needs a history-first resize this engine does not have"
             )
-        if (
-            windowed
-            and topology in ("tp2", "tp4", "tp8", "dep")
-            and _m31_disagg_generation(llm_args)
-        ):
+        if windowed and generation_topology and _m31_disagg_generation(llm_args):
             refused.append(
                 f"a disaggregated generation worker with a {window}-token DSpark draft window, which this engine "
                 "does not carry from the context worker"
             )
     refused.extend(missing_defaults())
+    return refused
+
+
+def _m31_refused(
+    llm_args: TorchLlmArgs,
+    compute_capability: Tuple[int, int],
+    topology: Optional[str],
+    kv_cache_quant_algo: Any,
+    spec_config: Optional[Any],
+) -> List[str]:
+    """What the MiniMax-M3.1-Flash Rubin targets do not run for this deployment of the M3.1 checkpoint; empty when
+    one is admitted (``topology`` names it)."""
+    refused = []
+    speculation_miss = _m31_speculation_mismatch(spec_config)
+    if speculation_miss is not None:
+        refused.append(speculation_miss)
+    if compute_capability != _SM_RUBIN:
+        refused.append("not sm107 (Rubin)")
+    if kv_cache_quant_algo not in (QuantAlgo.FP8, QuantAlgo.NVFP4):
+        refused.append("a KV cache other than FP8 or NVFP4")
+    if topology is None:
+        refused.append("a parallel layout no target runs")
+    refused.extend(
+        _m31_engine_refused(
+            llm_args,
+            spec_config if speculation_miss is None else None,
+            topology in ("tp2", "tp4", "tp8", "dep"),
+        )
+    )
+    return refused
+
+
+# MiniMax-M3.1-Flash on 16 GB300 GPUs: the low-latency decode worker, one request per step with the DSpark drafter's 7
+# draft tokens, so every decode step verifies 8 rows. The sm_103 tp16 ModelCore runs it as two TP8 replica groups whose
+# MoE layers split the routed experts of those 8 rows between the groups; it is written for exactly this step shape.
+_M31_SM103_TP16_WORLD = 16
+_M31_SM103_TP16_MAX_BATCH_SIZE = 1
+_M31_SM103_TP16_DRAFT_LEN = 7
+
+
+def _m31_sm103_tp16(m) -> bool:
+    """The sm_103 tp16 ModelCore's topology: 16 ranks of tensor-parallel attention and experts (MoE TP16, no EP),
+    attention DP off."""
+    return (
+        m.world_size == _M31_SM103_TP16_WORLD
+        and m.tp_size == _M31_SM103_TP16_WORLD
+        and m.pp_size == 1
+        and m.cp_size == 1
+        and m.moe_tp_size == _M31_SM103_TP16_WORLD
+        and m.moe_ep_size == 1
+        and not m.enable_attention_dp
+    )
+
+
+def _m31_sm103_tp16_refused(
+    llm_args: TorchLlmArgs,
+    compute_capability: Tuple[int, int],
+    mapping: Any,
+    kv_cache_quant_algo: Any,
+    spec_config: Optional[Any],
+) -> List[str]:
+    """What the MiniMax-M3.1-Flash sm_103 tp16 ModelCore does not run for this deployment of the M3.1 checkpoint;
+    empty when it is admitted."""
+    refused = []
+    if compute_capability != _SM:
+        refused.append("not sm103 (GB300)")
+    if not _m31_sm103_tp16(mapping):
+        refused.append(
+            "not 16 ranks of tensor-parallel attention and experts (MoE TP16, EP1) without attention DP"
+        )
+    if kv_cache_quant_algo not in (QuantAlgo.FP8, QuantAlgo.NVFP4):
+        refused.append("a KV cache other than FP8 or NVFP4")
+    max_batch_size = getattr(llm_args, "max_batch_size", None)
+    if max_batch_size != _M31_SM103_TP16_MAX_BATCH_SIZE:
+        refused.append(f"max_batch_size {max_batch_size}, not {_M31_SM103_TP16_MAX_BATCH_SIZE}")
+    if spec_config is None:
+        refused.append("no speculative decoding (needs the standalone MiniMax DSpark drafter)")
+        return refused
+    speculation_miss = _m31_speculation_mismatch(spec_config)
+    if speculation_miss is not None:
+        refused.append(speculation_miss)
+        return refused
+    draft_len = getattr(spec_config, "max_draft_len", None)
+    if draft_len != _M31_SM103_TP16_DRAFT_LEN:
+        refused.append(f"max_draft_len {draft_len}, not {_M31_SM103_TP16_DRAFT_LEN}")
+    refused.extend(_m31_engine_refused(llm_args, spec_config, generation_topology=True))
     return refused
 
 
@@ -521,6 +592,17 @@ def route(
     # (tp2ctx) or attention-DP (dep2ctx) attention; the DEP4/8/16 generation worker (dep, built only when
     # modeling_v2 is set). A standalone MiniMax DSpark drafter or no speculative decoding.
     if shape == _SHAPE and _m31_mismatch(pretrained_config, text_config, quant_algo) is None:
+        # The low-latency decode worker on 16 GB300 GPUs (sm103): one request with the DSpark drafter's 7 draft
+        # tokens per step, two TP8 replica groups that split the routed experts of each decode step.
+        sm103_tp16_refused = _m31_sm103_tp16_refused(
+            llm_args, compute_capability, mapping, kv_cache_quant_algo, spec_config
+        )
+        if not sm103_tp16_refused:
+            from .minimax_m3_1_flash_nvfp4__sm_103__tp16.modeling import (
+                ModelingV2MiniMaxM31FlashNvfp4Sm103Tp16,
+            )
+
+            return ModelingV2MiniMaxM31FlashNvfp4Sm103Tp16
         m31_topology = _m31_topology(mapping)
         m31_refused = _m31_refused(
             llm_args, compute_capability, m31_topology, kv_cache_quant_algo, spec_config
@@ -570,6 +652,8 @@ def route(
             )
 
             return ModelingV2MiniMaxM31FlashNvfp4Sm107Dep
+        if compute_capability == _SM and _m31_sm103_tp16(mapping):
+            m31_refused = sm103_tp16_refused
         raise NoTarget(
             f"MiniMax-M3.1-Flash: {'; '.join(m31_refused)}; got compute capability {compute_capability}, parallel "
             f"ws={mapping.world_size} tp={mapping.tp_size} pp={mapping.pp_size} cp={mapping.cp_size} "
@@ -580,7 +664,9 @@ def route(
             "with 2, 4 or 8 ranks of tensor-parallel attention and experts, 2 ranks of tensor-parallel or "
             "attention-DP attention with EP2 experts (the context worker), or attention DP with expert "
             "parallelism over 4, 8 or 16 ranks, with a standalone MiniMax DSpark drafter or no speculative "
-            "decoding, and an FP8 or NVFP4 KV cache"
+            "decoding, and an FP8 or NVFP4 KV cache; or on sm103 (GB300) with 16 ranks of tensor-parallel attention "
+            f"and experts at max_batch_size {_M31_SM103_TP16_MAX_BATCH_SIZE}, with a standalone MiniMax DSpark "
+            f"drafter at max_draft_len {_M31_SM103_TP16_DRAFT_LEN}, and an FP8 or NVFP4 KV cache"
         )
 
     raise NoTarget(

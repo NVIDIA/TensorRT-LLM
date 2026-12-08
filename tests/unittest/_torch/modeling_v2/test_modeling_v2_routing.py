@@ -2391,6 +2391,13 @@ _M31_LAYOUTS = {
     ),
     "dep": dict(world_size=8, tp_size=8, moe_tp_size=1, moe_ep_size=8, enable_attention_dp=True),
 }
+# The sm103 16-rank low-latency decode worker's ModelCore and topology: 16 ranks of tensor-parallel attention and
+# experts.
+_M31_SM103_TP16 = (
+    "minimax_m3_1_flash_nvfp4__sm_103__tp16",
+    "ModelingV2MiniMaxM31FlashNvfp4Sm103Tp16",
+)
+_M31_TP16 = dict(world_size=16, tp_size=16, moe_tp_size=16, moe_ep_size=1)
 # The standalone MiniMax DSpark drafter's config.json: the geometry and target layers the M3.1 targets serve.
 _M31_DRAFTER = dict(
     architectures=["DSparkMiniMaxDraftModel"],
@@ -2415,7 +2422,7 @@ def _m31_route(monkeypatch):
 
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import routing
 
-    for directory, name in _M31_TARGETS.values():
+    for directory, name in (*_M31_TARGETS.values(), _M31_SM103_TP16):
         stub = types.ModuleType(f"{_M3_TARGETS}.{directory}.modeling")
         setattr(stub, name, type(name, (), {"__module__": stub.__name__}))
         monkeypatch.setitem(sys.modules, stub.__name__, stub)
@@ -2601,6 +2608,78 @@ def test_minimax_m3_1_route_declines_a_windowed_drafter_on_a_generation_worker(
         _m31_route.route(config, args, (10, 7))
     monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
     assert _m31_route.route(config, args, (10, 7)).__name__ == _M31_TARGETS[topology][1]
+
+
+def _m31_tp16_args(kv_dtype="nvfp4", max_batch_size=1, **kwargs):
+    return _llm_args(
+        "auto", kv_cache_config=dict(dtype=kv_dtype), max_batch_size=max_batch_size, **kwargs
+    )
+
+
+@pytest.mark.parametrize("kv_dtype", ["fp8", "nvfp4"])
+def test_minimax_m3_1_route_takes_the_sm103_tp16_decode_worker(_m31_route, tmp_path, kv_dtype):
+    """On sm103 the 16-rank TP16 / MoE TP16 deployment at one request, with the standalone DSpark drafter's 7 draft
+    tokens, takes the sm103 tp16 ModelCore."""
+    config = _m31_model_config(_M31_TP16, _m31_dspark(tmp_path))
+    resolved = _m31_route.route(config, _m31_tp16_args(kv_dtype), (10, 3))
+    assert resolved.__module__ == f"{_M3_TARGETS}.{_M31_SM103_TP16[0]}.modeling"
+    assert resolved.__name__ == _M31_SM103_TP16[1]
+
+
+@pytest.mark.parametrize(
+    "case, reason",
+    [
+        ("max_batch_size", "max_batch_size 2, not 1"),
+        ("draft_len", "max_draft_len 3, not 7"),
+        ("no_speculation", "no speculative decoding"),
+        ("bf16_kv", "a KV cache other than FP8 or NVFP4"),
+        ("moe_ep16", "not sm107 (Rubin)"),
+        ("sm107", "a parallel layout no target runs"),
+    ],
+)
+def test_minimax_m3_1_route_declines_the_sm103_tp16_worker_with_the_reason(
+    _m31_route, tmp_path, case, reason
+):
+    """Another batch size, draft length, speculation, KV cache, expert split or GPU than the sm103 tp16 ModelCore is
+    written for is declined, with the reason. The sm103 tp16 topology names the ModelCore's own refusals."""
+    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+
+    topology = dict(_M31_TP16)
+    spec_config = _m31_dspark(tmp_path)
+    args = _m31_tp16_args()
+    capability = (10, 3)
+    if case == "max_batch_size":
+        args = _m31_tp16_args(max_batch_size=2)
+    elif case == "draft_len":
+        spec_config = type(spec_config)(
+            max_draft_len=3, speculative_model=spec_config.speculative_model
+        )
+    elif case == "no_speculation":
+        spec_config = None
+    elif case == "bf16_kv":
+        args = _m31_tp16_args("auto")
+    elif case == "moe_ep16":
+        topology = dict(world_size=16, tp_size=16, moe_tp_size=1, moe_ep_size=16)
+    elif case == "sm107":
+        capability = (10, 7)
+    with pytest.raises(NoTarget, match=f"^MiniMax-M3.1-Flash: .*{re.escape(reason)}"):
+        _m31_route.route(_m31_model_config(topology, spec_config), args, capability)
+
+
+def test_minimax_m3_1_route_declines_the_sm103_tp16_worker_with_a_windowed_drafter_on_a_generation_worker(
+    _m31_route, monkeypatch, tmp_path
+):
+    """As the Rubin targets: a disaggregated generation worker does not receive the drafter's windowed KV from the
+    context worker on this engine, so the sm103 tp16 ModelCore takes the windowed drafter only outside that role."""
+    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+
+    config = _m31_model_config(_M31_TP16, _m31_dspark(tmp_path, sliding_window=4096))
+    args = _m31_tp16_args(max_seq_len=65536)
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation")
+    with pytest.raises(NoTarget, match="disaggregated generation worker"):
+        _m31_route.route(config, args, (10, 3))
+    monkeypatch.delenv("TRTLLM_DISAGG_ROLE")
+    assert _m31_route.route(config, args, (10, 3)).__name__ == _M31_SM103_TP16[1]
 
 
 def test_minimax_m3_1_route_declines_when_the_kv_pool_is_not_zeroed(_m31_route, monkeypatch):
