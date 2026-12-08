@@ -595,6 +595,27 @@ def collectSlurmTimeoutEvidence(def pipeline, Map remote, String remoteLogPath, 
     }
 }
 
+def uploadPhaseTimeline(String llmSrc, String timelineFile, String stageName, String executionMode, String postTag = "", List extraEnv = []) {
+    if (!llmSrc || !timelineFile) {
+        return
+    }
+    try {
+        withEnv(extraEnv + [
+            "PHASE_TIMELINE_SCRIPT=${llmSrc}/jenkins/scripts/phase_timeline.py",
+            "PHASE_TIMELINE_FILE=${timelineFile}",
+            "PHASE_TIMELINE_STAGE_NAME=${stageName ?: ''}",
+            "PHASE_TIMELINE_EXECUTION_MODE=${executionMode ?: ''}",
+            "PHASE_TIMELINE_ATTEMPT_TAG=${postTag ?: ''}",
+        ]) {
+            sh(label: "Upload phase timeline", script: '[ -f "$PHASE_TIMELINE_FILE" ] && [ -f "$PHASE_TIMELINE_SCRIPT" ] && timeout 60 python3 "$PHASE_TIMELINE_SCRIPT" upload || true')
+        }
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        echo "[PhaseTimeline] ${stageName}: upload skipped (${e.message})"
+    }
+}
+
 // `postTag` uniquifies the uploaded tar filename, the Artifactory guard key and
 // the locally-staged result XMLs when the same stageName is uploaded more than
 // once in a build (e.g. SLURM infra-failure retries). First attempt passes "".
@@ -1628,7 +1649,12 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
             return classifyFailure(pipeline, err, InfraFailure.SLURM, retryContext)
         }
         try {
-            withEnv(["TRTLLM_CI_RUNTIME_IMAGE=${LLM_DOCKER_IMAGE}"]) {
+            withEnv([
+                "TRTLLM_CI_RUNTIME_IMAGE=${LLM_DOCKER_IMAGE}",
+                "PHASE_TIMELINE_CLUSTER=${partition.clusterName ?: ''}",
+                "PHASE_TIMELINE_LOGIN_HOST=${cluster?.host ?: ''}",
+                "PHASE_TIMELINE_SLURM_JOB_ID=${slurmJobID ?: ''}",
+            ]) {
                 executeLLMTestOnSlurm(pipeline, platform, testList, config, stageName, splitId, splits, skipInstallWheel, slurmRunner, postTag, useClusterDurations, retryContext, classifySlurmFailure)
             }
         } catch (InterruptedException e) {
@@ -1724,6 +1750,7 @@ def executeLLMTestOnSlurm(pipeline, platform, testList, config=VANILLA_CONFIG, s
             // Copy CPP test result
             sh "cp ${llmSrc}/cpp/build_backup/*.xml ${stageName} || true"
             sh "ls -al ${stageName}/"
+            uploadPhaseTimeline(llmSrc, "${stageName}/phase_timeline.jsonl", stageName, "agent", postTag)
         }, false, postTag, true, retryContext, true)
     }
 }
@@ -2174,6 +2201,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
     }
 
     clearTimeoutEvidence(stageName)
+    sh "rm -f '${WORKSPACE}/${stageName}/phase_timeline.jsonl'"
 
     Utils.exec(pipeline, script: "env | sort && pwd && ls -alh")
 
@@ -2182,6 +2210,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
     // an intermediate attempt and passes on retry leaves the build UNSTABLE.
     def caughtStageError = null
     Throwable primaryError = null
+    String llmSrcLocal = ""
 
     try {
         // Run ssh command to start node in desired cluster via SLURM
@@ -2196,7 +2225,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             def llmPath = sh (script: "realpath .", returnStdout: true).trim()
             def resourcePathNode = "/tmp"
             def llmSrcNode = "${resourcePathNode}/TensorRT-LLM/src"
-            def llmSrcLocal = "${llmPath}/TensorRT-LLM/src"
+            llmSrcLocal = "${llmPath}/TensorRT-LLM/src"
             def scriptRunLocalPath = "${llmSrcLocal}/jenkins/scripts/slurm_run.sh"
             def scriptRunPathNode = "${jobWorkspace}/${jobUID}-slurm_run.sh"
             def scriptInstallLocalPath = "${llmSrcLocal}/jenkins/scripts/slurm_install.sh"
@@ -3242,6 +3271,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 def scpUnfinishedCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/unfinished_test.txt", "${stageName}/")
                 // run_tests.py's merged rerun report; results*.xml above does not match it.
                 def scpRerunReportCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/rerun_results.xml", "${stageName}/")
+                def scpPhaseTimelineCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/phase_timeline.jsonl", "${stageName}/")
                 def scpCollectionCmd = useRunTests ? scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/collection", "${stageName}/") : ":"
                 def sshRefreshCacheCmd = Utils.sshUserCmd(remote, "\"ls '${remoteWorkspaceTrk}/' > /dev/null 2>&1; ls -la '${remoteWorkspaceTrk}/results.xml' > /dev/null 2>&1 || true\"")
                 def sshListPerfCmd = Utils.sshUserCmd(remote, "\"find '${remoteWorkspaceTrk}' -maxdepth 1 -type d \\( -name 'aggr*' -o -name 'disagg*' \\) -print 2>/dev/null || true\"")
@@ -3311,6 +3341,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                             rm -f '${WORKSPACE}/${stageName}'/results_isolated_*.xml
                             ${scpCollectionCmd} || echo "[PROGRESS-UPLOAD] ${stageName}: no collection logs to fetch"
                             ${scpRerunReportCmd} || echo "[PROGRESS-UPLOAD] ${stageName}: no rerun report to fetch"
+                            ${scpPhaseTimelineCmd} || echo "[PROGRESS-UPLOAD] ${stageName}: no phase_timeline.jsonl to fetch"
                             ${sshRefreshCacheCmd}
                             for _attempt in 1 2 3; do
                                 ${scpXmlCmd} && break
@@ -3438,6 +3469,11 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             // failure classifies as UserFailure -> not suppressed -> reported.
             boolean suppressTestReporting = (caughtStageError != null && retryContext != null) &&
                 retryContextAllowsRetry(pipeline, retryContext, caughtStageError, false)
+            uploadPhaseTimeline(llmSrcLocal, "${WORKSPACE}/${stageName}/phase_timeline.jsonl", stageName, "sbatch", postTag, [
+                "PHASE_TIMELINE_CLUSTER=${partition.clusterName ?: ''}",
+                "PHASE_TIMELINE_LOGIN_HOST=${cluster?.host ?: ''}",
+                "PHASE_TIMELINE_SLURM_JOB_ID=${placementContext?.slurmJobId ?: ''}",
+            ])
             uploadResults(pipeline, cluster, partition.clusterName, jobUID, stageName, postTag, suppressTestReporting)
         } finally {
             try {
