@@ -76,6 +76,14 @@ def _executor(attention_dp=False, gathered=None, stage=False, rank=0, gather_all
         _event_loop_error=None,
         _fatal_error=None,
         _event_loop_error_delivered=threading.Event(),
+        # What _handle_errors reads besides the above. The error budget is spent: any error is fatal.
+        active_requests=[],
+        _error_budget=SimpleNamespace(consume=lambda message: True, budget=0.0),
+        waiting_queue=None,
+        executor_request_queue=SimpleNamespace(enqueue_shutdown_request=lambda: None),
+        disagg=SimpleNamespace(retain_fatal_gen_receive=lambda request: None),
+        _pending_transfer_responses=[],
+        _pending_response_terminations=[],
     )
     executor._terminate_request = executor.terminated.append
     for name in (
@@ -85,6 +93,8 @@ def _executor(attention_dp=False, gathered=None, stage=False, rank=0, gather_all
         "_handle_special_queue_items",
         "_await_single_response",
         "_mark_loop_error_delivered",
+        "_handle_errors",
+        "_held_transfer_failures",
     ):
         setattr(executor, name, MethodType(getattr(PyExecutor, name), executor))
     return executor
@@ -358,6 +368,20 @@ def _sleeping_executor_waiter(executor, wait):
     return thread, raised
 
 
+def _errors_at_each_wake(executor):
+    """Record the executor's terminal error as each wake of its response waiters is sent."""
+    condition = executor._response_channel.response_cv
+    notify_all = condition.notify_all
+    errors = []
+
+    def record_then_notify_all():
+        errors.append(executor.execution_error)
+        notify_all()
+
+    condition.notify_all = record_then_notify_all
+    return errors
+
+
 def test_a_device_failure_reaches_an_encoder_waiter_that_the_shutdown_wakes_first():
     """The completion thread records a device error and queues a shutdown request. The loop's wake
     reaches a waiter before the loop records that error; the waiter raises it, not a generic shutdown,
@@ -385,9 +409,11 @@ def test_a_fatal_error_reaches_an_encoder_waiter_that_the_shutdown_wakes_first(m
     monkeypatch.setattr(scheduled_encoder_executor, "drain_queued_items", lambda *queues: [])
     executor = _encoder()
     thread, raised = _sleeping_executor_waiter(executor, executor._await_single)
+    errors_at_wake = _errors_at_each_wake(executor)
     executor._fail([], RuntimeError("the device was lost"))
     thread.join(timeout=5)
     assert raised == ["Event loop terminated with error: the device was lost"]
+    assert errors_at_wake == [executor._fatal_error]  # the wake came after the error was recorded
     assert not executor._event_loop_error_delivered.is_set()
 
 
@@ -409,21 +435,37 @@ def test_an_encoder_waiter_marks_the_loops_recorded_error_delivered():
     assert executor._event_loop_error_delivered.is_set()
 
 
-def test_a_fatal_error_reaches_a_waiter_that_the_shutdown_wakes_first():
+def test_a_fatal_error_reaches_a_waiter_that_the_shutdown_wakes_first(monkeypatch):
     """A fatal error wakes the response waiters before its error responses are published. A waiter
     whose response is not stored yet raises the fatal error, not a generic shutdown, and leaves the
-    delivery mark clear: a crash after a fatal error is what the rank-crash kill exists for.
+    delivery mark clear: a crash after a fatal error is what the rank-crash kill exists for. The test
+    holds the error responses until the waiter has raised, so only _handle_errors' own wake can reach
+    it, and it checks that each wake comes after the fatal error is recorded.
     Fail-before: the waiter raised a generic shutdown, as it read only the loop's recorded error; once it
     read the fatal error, it also marked it delivered."""
+    from tensorrt_llm._torch.pyexecutor import py_executor
+
+    monkeypatch.setattr(py_executor, "drain_queued_items", lambda *queues: [])
     executor = _executor()
+    executor.active_requests = [SimpleNamespace(py_request_id=7, py_client_id=None)]
     thread, raised = _sleeping_executor_waiter(executor, executor._await_single_response)
-    executor._fatal_error = RuntimeError("Fatal error: the device was lost")
-    # The wake _handle_errors makes on a fatal error, before it publishes the error responses.
-    with executor._response_channel.response_cv:
-        executor.is_shutdown = True
-        executor._response_channel.response_cv.notify_all()
+    errors_at_wake = _errors_at_each_wake(executor)
+    enqueue_responses = executor._enqueue_responses
+    published, raised_first = [], []
+
+    def enqueue_once_the_waiter_raised(responses):
+        thread.join(timeout=2)
+        raised_first.extend(raised)
+        published.extend(request_id for request_id, _ in responses)
+        enqueue_responses(responses)
+
+    executor._enqueue_responses = enqueue_once_the_waiter_raised
+    executor._handle_errors("the device was lost")
     thread.join(timeout=5)
-    assert raised == ["Event loop terminated with error: Fatal error: the device was lost"]
+    assert raised_first == ["Event loop terminated with error: Fatal error: the device was lost"]
+    assert published == [7]
+    # _handle_errors' own wake, then the one that publishes the error response.
+    assert errors_at_wake == [executor._fatal_error] * 2
     assert not executor._event_loop_error_delivered.is_set()
 
 
