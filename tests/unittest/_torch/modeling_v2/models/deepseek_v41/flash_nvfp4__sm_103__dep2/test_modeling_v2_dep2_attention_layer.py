@@ -488,15 +488,19 @@ def test_decode_step_cuda_graph_replays_the_eager_layers():
             assert torch.equal(got, ref)
 
 
-def test_query_gemm_rope_prewarm_avoids_non_shared_compile(monkeypatch):
+def test_query_gemm_rope_prewarm_avoids_non_shared_compile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """DecoderWarmup's decode-kernel prewarm compiles dep2's BF16 query_gemm_rope variant so a
     1024-row context step whose history naturally exceeds the shared-bank limit hits the cache."""
+    from typing import Any
+
     import cutlass.cute as cute
     from _torch.pyexecutor.engine.runners.decoder.utils import decoder_config, decoder_warmup
 
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import query_projection
 
-    max_num_tokens = 1025
+    max_num_tokens = 1024
     layer = _layer(20)
     # 64 requests x 16 tokens = 1024 rows at base 4096 -> span 4112 (< MAXSEQ 8192);
     # swa_rows + main_rows = 9153 + 263168 = 272321 > 1024 * (128 + 128) = 262144.
@@ -504,10 +508,10 @@ def test_query_gemm_rope_prewarm_avoids_non_shared_compile(monkeypatch):
     hidden = torch.randn(1024, 5120, device=DEV, dtype=torch.bfloat16)
     assert not att._shared_bank_fits(ctx, layer.window, layer.ratio, layer.index_topk, 1024)
 
-    cute_compiles = []
+    cute_compiles: list[str] = []
     orig_cute_compile = cute.compile
 
-    def spy_cute_compile(fn, *args, **kwargs):
+    def spy_cute_compile(fn: Any, *args: Any, **kwargs: Any) -> Any:
         cute_compiles.append(getattr(fn, "__qualname__", getattr(fn, "__name__", str(fn))))
         return orig_cute_compile(fn, *args, **kwargs)
 
@@ -529,17 +533,22 @@ def test_query_gemm_rope_prewarm_avoids_non_shared_compile(monkeypatch):
     assert not any(name.endswith("wrapper_query") for name in cute_compiles), cute_compiles
 
     run_decode_prewarm(max_num_tokens)
+    assert any(name.endswith("wrapper_query") for name in cute_compiles), cute_compiles
     cute_compiles.clear()
 
-    dispatched = []
+    dispatched: list[int] = []
     orig_op = att.csa2_query_gemm_rope
 
-    def spy_op(*args, **kwargs):
+    def spy_op(*args: Any, **kwargs: Any) -> Any:
         dispatched.append(args[0].shape[0])
         return orig_op(*args, **kwargs)
 
     monkeypatch.setattr(att, "csa2_query_gemm_rope", spy_op)
     out = layer(hidden, ctx)
+    torch.cuda.synchronize()
+    ref = _torch_forward(layer, hidden, _ctx(64, 16, 4096, False))
     assert torch.isfinite(out).all()
+    rel = float((out.float() - ref.float()).norm() / ref.float().norm())
+    assert rel < _gate(1024, True), rel
     assert dispatched
     assert not any(name.endswith("wrapper_query") for name in cute_compiles), cute_compiles

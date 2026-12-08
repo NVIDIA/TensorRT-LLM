@@ -464,9 +464,11 @@ def test_generation_step_cuda_graph_replays_the_eager_layers():
             assert torch.equal(got, ref)
 
 
-def test_query_gemm_rope_prewarm_avoids_mixed_compile(monkeypatch):
+def test_query_gemm_rope_prewarm_avoids_mixed_compile(monkeypatch: pytest.MonkeyPatch) -> None:
     """DecoderWarmup's decode-kernel prewarm compiles dep's BF16 query_gemm_rope variant so a
     legal 1025-row mixed step (1024 context + 1 generation, shared=False) hits the cache."""
+    from typing import Any
+
     import cutlass.cute as cute
     from _torch.pyexecutor.engine.runners.decoder.utils import decoder_config, decoder_warmup
 
@@ -474,10 +476,10 @@ def test_query_gemm_rope_prewarm_avoids_mixed_compile(monkeypatch):
 
     max_num_tokens = 1025
     layer = _layer(0)
-    cute_compiles = []
+    cute_compiles: list[str] = []
     orig_cute_compile = cute.compile
 
-    def spy_cute_compile(fn, *args, **kwargs):
+    def spy_cute_compile(fn: Any, *args: Any, **kwargs: Any) -> Any:
         cute_compiles.append(getattr(fn, "__qualname__", getattr(fn, "__name__", str(fn))))
         return orig_cute_compile(fn, *args, **kwargs)
 
@@ -495,17 +497,29 @@ def test_query_gemm_rope_prewarm_avoids_mixed_compile(monkeypatch):
     assert not any(name.endswith("wrapper_query") for name in cute_compiles), cute_compiles
 
     run_decode_prewarm(max_num_tokens)
+    assert any(name.endswith("wrapper_query") for name in cute_compiles), cute_compiles
     cute_compiles.clear()
 
-    dispatched = []
+    dispatched: list[int] = []
     orig_op = att.csa2_query_gemm_rope
 
-    def spy_op(*args, **kwargs):
+    def spy_op(*args: Any, **kwargs: Any) -> Any:
         dispatched.append(args[0].shape[0])
         return orig_op(*args, **kwargs)
 
     monkeypatch.setattr(att, "csa2_query_gemm_rope", spy_op)
-    out = _run(0, [1024, 1], [0, 128], shared=False)
+    ctx = _ctx([1024, 1], [0, 128])
+    ctx.nctx = 1024
+    hidden = torch.randn(
+        max_num_tokens, 5120, device=DEV, generator=torch.Generator(device=DEV).manual_seed(3)
+    ).bfloat16()
+    out = layer(hidden, ctx)
+    torch.cuda.synchronize()
+    ref_ctx = _ctx([1024, 1], [0, 128])
+    ref_ctx.nctx = 1024
+    ref = _torch_forward(layer, hidden, ref_ctx)
     assert torch.isfinite(out).all()
+    rel = float((out.float() - ref.float()).norm() / ref.float().norm())
+    assert rel < 0.35, rel
     assert dispatched
     assert not any(name.endswith("wrapper_query") for name in cute_compiles), cute_compiles

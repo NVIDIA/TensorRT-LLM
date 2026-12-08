@@ -3132,21 +3132,24 @@ def test_context_query_stays_unit_scale_fp8(monkeypatch, fused_context_cache, kv
 
 
 @skip_no_fused_context
-@pytest.mark.parametrize("fused_context_cache", [(2, (1025,), 1025)], indirect=True)
+@pytest.mark.parametrize("fused_context_cache", [(2, (1024,), 1024)], indirect=True)
 @torch.inference_mode()
-def test_fused_query_rope_prewarm_avoids_first_use_compiles(monkeypatch, fused_context_cache):
+def test_fused_query_rope_prewarm_avoids_first_use_compiles(
+    monkeypatch: pytest.MonkeyPatch, fused_context_cache: tuple
+) -> None:
     """DecoderWarmup's decode-kernel prewarm compiles query_gemm_rope and _fixup_fp8_query once
     for eligible layers (including the i64 N>=2^31 boundary) and skips ineligible configs."""
+    from typing import Any
+
     import cutlass.cute as cute
-    import triton.compiler.compiler as triton_compiler
+    import triton
     from _torch.pyexecutor.engine.runners.decoder.utils import decoder_config, decoder_warmup
-    from triton.runtime.jit import JITFunction
 
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import query_projection
 
     manager, requests = fused_context_cache
     max_num_tokens = manager.max_num_tokens
-    fixup_caches = getattr(query_projection._fixup_fp8_query, "device_caches", {})
+    fixup_caches = query_projection._fixup_fp8_query.device_caches
     saved_fixup_caches = {dev: dict(entry[0]) for dev, entry in fixup_caches.items()}
     try:
         torch.manual_seed(79)
@@ -3158,29 +3161,26 @@ def test_fused_query_rope_prewarm_avoids_first_use_compiles(monkeypatch, fused_c
             sum(req.prompt_len for req in requests), 256, device="cuda", dtype=torch.bfloat16
         )
 
-        cute_compiles = []
-        triton_compiles = []
+        cute_compiles: list[str] = []
+        triton_compiles: list[str] = []
         orig_cute_compile = cute.compile
-        orig_triton_compile = triton_compiler.compile
-        orig_do_compile = JITFunction._do_compile
+        prev_triton_hook = triton.knobs.runtime.jit_post_compile_hook
 
-        def spy_cute_compile(fn, *args, **kwargs):
+        def spy_cute_compile(fn: Any, *args: Any, **kwargs: Any) -> Any:
             cute_compiles.append(getattr(fn, "__qualname__", getattr(fn, "__name__", str(fn))))
             return orig_cute_compile(fn, *args, **kwargs)
 
-        def spy_triton_compile(src, *args, **kwargs):
-            triton_compiles.append(getattr(getattr(src, "fn", src), "__name__", str(src)))
-            return orig_triton_compile(src, *args, **kwargs)
-
-        def spy_do_compile(self, *args, **kwargs):
-            triton_compiles.append(getattr(getattr(self, "fn", self), "__name__", str(self)))
-            return orig_do_compile(self, *args, **kwargs)
+        def spy_triton_compile(*args: Any, **kwargs: Any) -> Any:
+            fn = kwargs.get("fn")
+            triton_compiles.append(
+                getattr(fn, "name", getattr(getattr(fn, "fn", fn), "__name__", str(fn)))
+            )
+            return prev_triton_hook(*args, **kwargs) if prev_triton_hook is not None else None
 
         monkeypatch.setattr(cute, "compile", spy_cute_compile)
-        monkeypatch.setattr(triton_compiler, "compile", spy_triton_compile)
-        monkeypatch.setattr(JITFunction, "_do_compile", spy_do_compile)
+        monkeypatch.setattr(triton.knobs.runtime, "jit_post_compile_hook", spy_triton_compile)
 
-        def run_decode_prewarm(module_layers, token_limit: int) -> None:
+        def run_decode_prewarm(module_layers: list[nn.Module], token_limit: int) -> None:
             warmup = decoder_warmup(
                 decoder_config(max_num_tokens=token_limit),
                 model=torch.nn.ModuleList(module_layers),
@@ -3199,15 +3199,20 @@ def test_fused_query_rope_prewarm_avoids_first_use_compiles(monkeypatch, fused_c
         assert "_fixup_fp8_query" not in triton_compiles, triton_compiles
 
         run_decode_prewarm(layers, max_num_tokens)
+        assert any(name.endswith("wrapper_query") for name in cute_compiles), cute_compiles
+        assert "_fixup_fp8_query" in triton_compiles, triton_compiles
         cute_compiles.clear()
         triton_compiles.clear()
 
-        dispatched = set()
+        dispatched: set[str] = set()
         for fn_name in ("query_gemm_rope", "fixup_fp8_query"):
 
             def spy_dispatch(
-                *args, _orig=getattr(query_projection, fn_name), _name=fn_name, **kwargs
-            ):
+                *args: Any,
+                _orig: Any = getattr(query_projection, fn_name),
+                _name: str = fn_name,
+                **kwargs: Any,
+            ) -> Any:
                 dispatched.add(_name)
                 return _orig(*args, **kwargs)
 
