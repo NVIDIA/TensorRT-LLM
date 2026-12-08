@@ -115,7 +115,7 @@ def run(args):
         collection_targets,
         output_dir=output_dir,
         # Model grouping applies to pre-merge stages; post-merge stages keep plain least_duration.
-        split_by_model=True,
+        split_by_model="Post-Merge" not in stage_name,
     )
     if regular_count == 0 and isolate_count == 0:
         if cbts_empty:
