@@ -1447,7 +1447,7 @@ class GenerationResult(GenerationResultBase):
         if mm_input is not None and disaggregated_params is not None:
             layout = disaggregated_params.multimodal_input_layout
             if disaggregated_params.request_type == "context_only":
-                # Decode must use the occurrence bound by this context worker.
+                # Decode must use the token layout bound by this context worker.
                 from ...inputs.multimodal import MultimodalInputLayout
 
                 lengths = list(mm_input.multimodal_lengths)

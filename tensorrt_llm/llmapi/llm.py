@@ -34,7 +34,7 @@ from transformers import PreTrainedTokenizerBase
 
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.checkpoint_format import CheckpointFormat
-from tensorrt_llm.inputs.multimodal import (_MM_OCCURRENCE_FIELDS,
+from tensorrt_llm.inputs.multimodal import (_MM_TOKEN_LAYOUT_FIELDS,
                                             MultimodalInput, MultimodalParams,
                                             _conflicting_mm_field,
                                             _validate_multimodal_run_order)
@@ -1117,7 +1117,7 @@ class BaseLLM:
               and multimodal_params is not None and
               (multimodal_params.multimodal_input is not None
                or "multimodal_embedding" in multimodal_params.multimodal_data)):
-            # The worker binds the occurrence from MultimodalParams. Its result
+            # The worker binds the token layout from MultimodalParams. Its result
             # snapshots the admitted context for the next worker.
             disaggregated_params = replace(disaggregated_params,
                                            multimodal_input_layout=None)
@@ -1360,19 +1360,17 @@ class BaseLLM:
                 raise ValueError(
                     "Multimodal disaggregated inference is not supported for this model"
                 )
-            build_prefill_inputs = getattr(
-                self.input_processor, "build_disagg_prefill_multimodal_inputs")
-            assert callable(build_prefill_inputs)
             mm_handles = disaggregated_params.multimodal_embedding_handles
             layout_kwargs = {}
             if disaggregated_params.multimodal_input_layout is not None:
                 layout_kwargs[
                     "encoder_inputs"] = disaggregated_params.multimodal_input_layout
-            prompt_token_ids, multimodal_params = build_prefill_inputs(
-                inputs,
-                mm_handles,
-                mm_hashes=disaggregated_params.multimodal_hashes,
-                **layout_kwargs)
+            prompt_token_ids, multimodal_params = (
+                self.input_processor.build_disagg_prefill_multimodal_inputs(
+                    inputs,
+                    mm_handles,
+                    mm_hashes=disaggregated_params.multimodal_hashes,
+                    **layout_kwargs))
             if not isinstance(multimodal_params, MultimodalParams):
                 raise TypeError(
                     "build_disagg_prefill_multimodal_inputs must return "
@@ -1539,11 +1537,12 @@ class BaseLLM:
                 )
             if (is_gen_only and mm_input is None and hashes
                     and self.args.kv_cache_config.enable_block_reuse):
-                supplied = MultimodalInput(multimodal_hashes=hashes,
-                                           **{
-                                               name: getattr(layout, name)
-                                               for name in _MM_OCCURRENCE_FIELDS
-                                           })
+                supplied = MultimodalInput(
+                    multimodal_hashes=hashes,
+                    **{
+                        name: getattr(layout, name)
+                        for name in _MM_TOKEN_LAYOUT_FIELDS
+                    })
                 multimodal_params = replace(
                     multimodal_params or MultimodalParams(),
                     multimodal_input=copy.deepcopy(supplied))

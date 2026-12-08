@@ -34,14 +34,15 @@ _INT32_MAX = 2**31 - 1
 MULTIMODAL_ENCODER_ITEM_METADATA_KEY = "multimodal_encoder_item_metadata"
 
 _MM_SPAN_FIELDS = ("multimodal_positions", "multimodal_lengths")
-_MM_OCCURRENCE_FIELDS = (*_MM_SPAN_FIELDS, "multimodal_item_run_cu_offsets",
-                         "multimodal_run_positions", "multimodal_run_lengths")
+_MM_TOKEN_LAYOUT_FIELDS = (*_MM_SPAN_FIELDS, "multimodal_item_run_cu_offsets",
+                           "multimodal_run_positions", "multimodal_run_lengths")
 
 
 def _conflicting_mm_field(
-        bound,
-        supplied,
-        fields: Iterable[str] = _MM_OCCURRENCE_FIELDS) -> str | None:
+        bound: object,
+        supplied: object,
+        fields: Iterable[str] = _MM_TOKEN_LAYOUT_FIELDS) -> str | None:
+    """Return the first field that both records set to different values."""
     for name in fields:
         actual, expected = getattr(bound, name), getattr(supplied, name)
         if actual is not None and expected is not None and actual != expected:
@@ -646,6 +647,7 @@ def _validate_multimodal_run_order(positions: list[int] | None,
                                    starts: list[int] | None,
                                    sizes: list[int] | None,
                                    prompt_len: int) -> None:
+    """Check that the token runs follow prompt order and match the item spans."""
     if starts is None:
         return
     if sizes is not None and len(starts) != len(sizes):

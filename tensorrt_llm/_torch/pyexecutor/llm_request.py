@@ -17,7 +17,7 @@ from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.bindings import executor as tllm_executor
 from tensorrt_llm.executor.logprobs import SimpleTokenLogprobs, TokenLogprobs
 from tensorrt_llm.inputs.multimodal import (
-    _MM_OCCURRENCE_FIELDS, _MM_SPAN_FIELDS, MultimodalEncoderRequestState,
+    _MM_SPAN_FIELDS, _MM_TOKEN_LAYOUT_FIELDS, MultimodalEncoderRequestState,
     MultimodalParams, _conflicting_mm_field,
     _validate_multimodal_positions_and_lengths, _validate_multimodal_run_order,
     _validate_multimodal_runs, get_multimodal_item_metadata)
@@ -2048,7 +2048,7 @@ def _check_mm_identity(req: LlmRequest, prompt_len: int) -> None:
 
     positions, lengths, offsets, starts, sizes = (
         getattr(req, name) if getattr(req, name) is not None or layout is None
-        else getattr(layout, name) for name in _MM_OCCURRENCE_FIELDS)
+        else getattr(layout, name) for name in _MM_TOKEN_LAYOUT_FIELDS)
     if (positions and lengths is not None and offsets is None and starts is None
             and sizes is None):
         # Without runs, the KV key reads each item span as one run.

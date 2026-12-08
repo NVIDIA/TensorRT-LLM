@@ -164,7 +164,7 @@ def _qwen_processor_for_media(input_processor: "Qwen2VLInputProcessorBase",
                 local = copy.copy(processor)
                 local_image_processor = copy.copy(image_processor)
                 local_image_processor.preprocess = preprocess
-                setattr(local, "image_processor", local_image_processor)
+                local.image_processor = local_image_processor
         else:
             rescale["images_kwargs"] = scales
     if "video" in chosen:
