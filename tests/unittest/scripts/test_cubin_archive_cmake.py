@@ -14,9 +14,10 @@
 # limitations under the License.
 """Builds of a toy project that embeds cubin archives through cpp/cmake/modules/tllm_cubin_archive.cmake.
 
-Each target's archives are extracted by one command; these tests check that the
-command runs once per change, keeps paths with `@` and non-ASCII characters intact,
-and refuses an archive that no longer holds its cubin.
+Each target's archives are extracted by one command; these tests check, under the
+Ninja and Makefile generators, that the command runs once per change, keeps paths
+with `@` and non-ASCII characters intact, finishes the work of a build that was
+killed part-way through, and refuses an archive that no longer holds its cubin.
 """
 
 from __future__ import annotations
@@ -34,9 +35,8 @@ pytestmark = [
     pytest.mark.cpu_only,
     pytest.mark.skipif(
         shutil.which("cmake") is None
-        or shutil.which("ninja") is None
         or not any(shutil.which(cxx) for cxx in ("c++", "g++", "clang++")),
-        reason="needs cmake, ninja and a C++ compiler",
+        reason="needs cmake and a C++ compiler",
     ),
 ]
 
@@ -46,6 +46,16 @@ EXTRACTING = "Extracting 3 cubins for cubins"
 # CMake opens an archive whose path is not ASCII only under a UTF-8 locale; under the
 # C locale it reads standard input instead and extracts nothing.
 BUILD_ENV = {**os.environ, "LC_ALL": "C.UTF-8"}
+GENERATORS = [
+    pytest.param(
+        "Ninja",
+        marks=pytest.mark.skipif(shutil.which("ninja") is None, reason="needs ninja"),
+    ),
+    pytest.param(
+        "Unix Makefiles",
+        marks=pytest.mark.skipif(shutil.which("make") is None, reason="needs make"),
+    ),
+]
 
 
 def _has_c_utf8_locale() -> bool:
@@ -75,7 +85,7 @@ def _write_archive(archives: Path, stem: str, payload: bytes, member: str | None
     (staging / name).unlink()
 
 
-def _configure(root: Path, archives: Path) -> Path:
+def _configure(root: Path, archives: Path, generator: str) -> Path:
     project = root / "project"
     project.mkdir()
     (project / "CMakeLists.txt").write_text(
@@ -91,7 +101,7 @@ def _configure(root: Path, archives: Path) -> Path:
     )
     build = root / "build"
     subprocess.run(
-        ["cmake", "-S", str(project), "-B", str(build), "-G", "Ninja"],
+        ["cmake", "-S", str(project), "-B", str(build), "-G", generator],
         env=BUILD_ENV,
         check=True,
         capture_output=True,
@@ -102,19 +112,20 @@ def _configure(root: Path, archives: Path) -> Path:
 
 def _build(build: Path) -> subprocess.CompletedProcess:
     return subprocess.run(
-        ["ninja", "-C", str(build)], env=BUILD_ENV, capture_output=True, text=True, timeout=300
+        ["cmake", "--build", str(build)], env=BUILD_ENV, capture_output=True, text=True, timeout=300
     )
 
 
-def _project_with_archives(root: Path) -> tuple[Path, Path, dict[str, bytes]]:
+def _project_with_archives(root: Path, generator: str) -> tuple[Path, Path, dict[str, bytes]]:
     archives = root / "archives"
     archives.mkdir(parents=True)
     payloads = {stem: f"{stem} payload".encode() for stem in STEMS}
     for stem, payload in payloads.items():
         _write_archive(archives, stem, payload)
-    return archives, _configure(root, archives), payloads
+    return archives, _configure(root, archives, generator), payloads
 
 
+@pytest.mark.parametrize("generator", GENERATORS)
 @pytest.mark.parametrize(
     "checkout",
     [
@@ -126,8 +137,8 @@ def _project_with_archives(root: Path) -> tuple[Path, Path, dict[str, bytes]]:
     ],
     ids=["at-signs", "at-signs-and-non-ascii"],
 )
-def test_one_extraction_per_change(tmp_path: Path, checkout: str) -> None:
-    archives, build, payloads = _project_with_archives(tmp_path / checkout)
+def test_one_extraction_per_change(tmp_path: Path, checkout: str, generator: str) -> None:
+    archives, build, payloads = _project_with_archives(tmp_path / checkout, generator)
 
     first = _build(build)
     assert first.returncode == 0, first.stdout + first.stderr
@@ -147,8 +158,43 @@ def test_one_extraction_per_change(tmp_path: Path, checkout: str) -> None:
     assert after.returncode == 0 and "Extracting" not in after.stdout
 
 
-def test_archive_without_its_cubin_fails_instead_of_linking_a_stale_copy(tmp_path: Path) -> None:
-    archives, build, _payloads = _project_with_archives(tmp_path)
+@pytest.mark.parametrize("generator", GENERATORS)
+def test_build_killed_during_extraction_extracts_again(tmp_path: Path, generator: str) -> None:
+    archives, build, _payloads = _project_with_archives(tmp_path, generator)
+    assert _build(build).returncode == 0
+
+    # KernelC's archive changes, and a build is killed after it has extracted KernelA and
+    # KernelB again but before it reaches KernelC: those two cubins are newer than every
+    # archive, while KernelC still has the old bytes.
+    time.sleep(1.1)
+    _write_archive(archives, "KernelC", b"KernelC payload v2")
+    time.sleep(1.1)
+    for stem in ("KernelA", "KernelB"):
+        os.utime(build / "cubins" / f"{stem}.cubin")
+
+    result = _build(build)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.count(EXTRACTING) == 1
+    assert (build / "cubins" / "KernelC.cubin").read_bytes() == b"KernelC payload v2"
+    assert b"KernelC payload v2" in (build / "libcubins.a").read_bytes()
+
+
+@pytest.mark.parametrize("generator", GENERATORS)
+def test_deleted_cubin_is_extracted_again(tmp_path: Path, generator: str) -> None:
+    _archives, build, payloads = _project_with_archives(tmp_path, generator)
+    assert _build(build).returncode == 0
+
+    (build / "cubins" / "KernelB.cubin").unlink()
+    result = _build(build)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (build / "cubins" / "KernelB.cubin").read_bytes() == payloads["KernelB"]
+
+
+@pytest.mark.parametrize("generator", GENERATORS)
+def test_archive_without_its_cubin_fails_instead_of_linking_a_stale_copy(
+    tmp_path: Path, generator: str
+) -> None:
+    archives, build, _payloads = _project_with_archives(tmp_path, generator)
     assert _build(build).returncode == 0
     assert (build / "cubins" / "KernelB.cubin").exists()
 

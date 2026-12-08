@@ -3,17 +3,28 @@
 #
 # Script mode helper for tllm_cubin_archive.cmake. Extracts every
 # `<stem>.cubin.tar.zst` listed in LIST_FILE (one absolute path per line) into
-# DEST, in this single CMake process:
+# DEST, in this single CMake process, and then writes STAMP:
 #
-# cmake -DLIST_FILE=<file> -DDEST=<dir> -P tllm_extract_cubins.cmake
+# cmake -DLIST_FILE=<f> -DDEST=<dir> -DSTAMP=<f> -P tllm_extract_cubins.cmake
 #
 # Producers pin the archive entry mtimes to 1970-01-01, so TOUCH stamps the
-# extracted files with the current time; otherwise every output would be older
-# than its archive and the build would rerun the extraction forever.
+# extracted cubins with the current time. Otherwise they would stay older than
+# their archives, and the objects that embed them would not be rebuilt.
+#
+# STAMP is the command's first output, the only one the Makefile generator
+# checks. It gets the time this run started, and only once every archive is
+# extracted: a run that stops early leaves it out of date, and an archive
+# rewritten while the run goes on stays newer than it.
 
-if(NOT LIST_FILE OR NOT DEST)
-  message(FATAL_ERROR "tllm_extract_cubins: LIST_FILE and DEST must be set")
+if(NOT LIST_FILE
+   OR NOT DEST
+   OR NOT STAMP)
+  message(
+    FATAL_ERROR "tllm_extract_cubins: LIST_FILE, DEST and STAMP must be set")
 endif()
+
+set(_started "${STAMP}.tmp")
+file(TOUCH "${_started}")
 
 # Without ENCODING, file(STRINGS) keeps only printable ASCII and would split a
 # path with non-ASCII characters into pieces.
@@ -32,3 +43,5 @@ foreach(_archive IN LISTS _archives)
       FATAL_ERROR "tllm_extract_cubins: ${_archive} did not contain ${_cubin}")
   endif()
 endforeach()
+
+file(RENAME "${_started}" "${STAMP}")

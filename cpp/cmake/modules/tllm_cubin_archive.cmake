@@ -183,10 +183,16 @@ function(tllm_add_cubin_archive_sources TARGET ARCHIVE_DIR)
     file(CONFIGURE OUTPUT "${_ARCHIVE_LIST}" CONTENT
          "@_ARCHIVE_LIST_CONTENT@\n" @ONLY)
     list(LENGTH _ARCHIVE_PATHS _NUM_ARCHIVES)
+    # The stamp is the first output because the Makefile generator checks only
+    # that one; the script writes it after the last cubin. With a cubin first, a
+    # build killed part-way through would leave the command up to date and the
+    # archives it had not reached would never be extracted again.
+    set(_EXTRACT_STAMP "${CMAKE_CURRENT_BINARY_DIR}/${TARGET}_cubins.stamp")
     add_custom_command(
-      OUTPUT ${_EXTRACTED_CUBINS}
-      COMMAND ${CMAKE_COMMAND} -DLIST_FILE=${_ARCHIVE_LIST}
-              -DDEST=${EXTRACT_DIR} -P ${_TLLM_CUBIN_EXTRACT_SCRIPT}
+      OUTPUT "${_EXTRACT_STAMP}" ${_EXTRACTED_CUBINS}
+      COMMAND
+        ${CMAKE_COMMAND} -DLIST_FILE=${_ARCHIVE_LIST} -DDEST=${EXTRACT_DIR}
+        -DSTAMP=${_EXTRACT_STAMP} -P ${_TLLM_CUBIN_EXTRACT_SCRIPT}
       DEPENDS ${_ARCHIVE_PATHS} "${_ARCHIVE_LIST}"
               "${_TLLM_CUBIN_EXTRACT_SCRIPT}"
       COMMENT "Extracting ${_NUM_ARCHIVES} cubins for ${TARGET}"
