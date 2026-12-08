@@ -544,61 +544,135 @@ def test_index_mapper_reservation_tracks_confidence_scheduling(
     assert _get_num_reserved_index_slots(spec_config, estimating_kv_cache) == expected
 
 
-def test_a_draft_length_raised_after_scheduling_gets_its_slots() -> None:
-    """A draft length schedule picks a step's length after the scheduler sized it."""
+def _draft_len_executor(
+    *,
+    recent: list[int],
+    runtime_draft_len: int,
+    target: object,
+    draft: object = None,
+):
+    """A PyExecutor holding only what draft length growth reads."""
     from collections import deque
 
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
+    executor = PyExecutor.__new__(PyExecutor)
+    executor._recent_runtime_draft_lens = deque(recent, maxlen=2)
+    executor._is_kv_manager_v2 = True
+    executor.kv_cache_manager = target
+    executor.draft_kv_cache_manager = draft
+    executor.runtime_draft_len = runtime_draft_len
+    executor.model_engine = None
+    return executor
+
+
+def test_a_draft_length_raised_after_scheduling_gets_its_slots() -> None:
+    """A draft length schedule picks a step's length after the scheduler sized it."""
     manager, cache = _generation_manager(draft_len=1)
+    draft_manager, draft_cache = _generation_manager(draft_len=1)
+    draft_manager.is_draft = True
     request = _generation_request(9, committed=101)
     manager.kv_cache_map[request.py_request_id] = cache
+    draft_manager.kv_cache_map[request.py_request_id] = draft_cache
     batch = SimpleNamespace(generation_requests=[request])
 
     # Scheduled with the previous step's single draft: 1 base + 1 draft.
     assert manager.try_allocate_generation(request)
-    assert cache.capacity == 102
+    assert draft_manager.try_allocate_generation(request)
+    assert cache.capacity == draft_cache.capacity == 102
     # The step then runs with three drafts.
     request.py_draft_tokens = [0, 0, 0]
-    executor = SimpleNamespace(
-        _recent_runtime_draft_lens=deque([1, 1], maxlen=2),
-        _is_kv_manager_v2=True,
-        kv_cache_manager=manager,
-        draft_kv_cache_manager=None,
-        runtime_draft_len=3,
+    executor = _draft_len_executor(
+        recent=[1, 1], runtime_draft_len=3, target=manager, draft=draft_manager
     )
-    PyExecutor._grow_kv_for_longer_drafts(executor, batch)
-    assert cache.capacity == 104
-    assert manager._inflight_draft_lens == {9: [3]}
+    executor._grow_kv_for_longer_drafts(batch)
+    assert executor.runtime_draft_len == 3
+    assert cache.capacity == draft_cache.capacity == 104
+    assert manager._inflight_draft_lens == draft_manager._inflight_draft_lens == {9: [3]}
 
     # Every draft is accepted; without the two extra slots the history would
     # outgrow the capacity.
     _finish_step(request, draft_len=3, accepted=3)
     manager.update_resources(batch)
+    draft_manager.update_resources(batch)
+    assert cache.capacity == draft_cache.capacity == request.max_beam_num_tokens - 1
+
+
+def test_a_full_pool_keeps_the_draft_length_the_step_was_sized_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
+
+    manager, cache = _generation_manager(draft_len=1)
+    _, full_cache = _generation_manager(draft_len=1)
+
+    def resize_up_to_102(new_capacity, history_length=None):
+        if new_capacity is not None:
+            if new_capacity > 102:
+                return False
+            full_cache.capacity = new_capacity
+        return True
+
+    full_cache.resize.side_effect = resize_up_to_102
+    request = _generation_request(10, committed=101)
+    starved = _generation_request(11, committed=101)
+    manager.kv_cache_map[request.py_request_id] = cache
+    manager.kv_cache_map[starved.py_request_id] = full_cache
+    batch = SimpleNamespace(generation_requests=[request, starved])
+    assert manager.try_allocate_generation(request)
+    assert manager.try_allocate_generation(starved)
+    request.py_draft_tokens = [0, 0, 0]
+    starved.py_draft_tokens = [0, 0, 0]
+
+    def update_draft_len(model_engine, scheduled_batch, *, draft_len):
+        for generation_request in scheduled_batch.generation_requests:
+            del generation_request.py_draft_tokens[draft_len:]
+        return draft_len
+
+    monkeypatch.setattr(py_executor_module, "update_draft_len", update_draft_len)
+    executor = _draft_len_executor(recent=[1, 1], runtime_draft_len=3, target=manager)
+    executor._grow_kv_for_longer_drafts(batch)
+
+    # The pool has no room for the second request's two extra slots, so the
+    # step drafts the single token it was sized for instead of failing.
+    assert executor.runtime_draft_len == 1
+    assert request.py_draft_tokens == starved.py_draft_tokens == [0]
+    assert list(executor._recent_runtime_draft_lens) == [1, 1]
+    assert full_cache.capacity == 102
+    assert manager._inflight_draft_lens == {10: [3], 11: [1]}
+
+    # The request extended before the pool ran out gives its spare slots back.
+    for generation_request in (request, starved):
+        _finish_step(generation_request, draft_len=1, accepted=1)
+    manager.update_resources(batch)
     assert cache.capacity == request.max_beam_num_tokens - 1
+    assert full_cache.capacity == starved.max_beam_num_tokens - 1
+
+
+def test_extend_capacity_for_tokens_raises_when_the_pool_is_full() -> None:
+    manager, cache = _generation_manager(draft_len=1)
+    request = _generation_request(12, committed=101)
+    manager.kv_cache_map[request.py_request_id] = cache
+    assert manager.try_allocate_generation(request)
+    cache.resize.side_effect = lambda new_capacity, history_length=None: False
+    request.py_draft_tokens = [0, 0, 0]
+
+    with pytest.raises(ValueError, match="by 2 tokens"):
+        manager.extend_capacity_for_tokens(request)
+    assert manager._inflight_draft_lens == {12: [1]}
 
 
 def test_kv_grows_only_when_the_draft_length_rises_after_scheduling() -> None:
-    from collections import deque
-
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-
     requests = [SimpleNamespace(py_request_id=i) for i in range(3)]
     batch = SimpleNamespace(generation_requests=requests)
     target, draft = MagicMock(), MagicMock()
-    executor = SimpleNamespace(
-        _recent_runtime_draft_lens=deque(maxlen=2),
-        _is_kv_manager_v2=True,
-        kv_cache_manager=target,
-        draft_kv_cache_manager=draft,
-        runtime_draft_len=0,
-    )
+    executor = _draft_len_executor(recent=[], runtime_draft_len=0, target=target, draft=draft)
     # The scheduler sized each step from the shorter of the two steps before it.
     for draft_len, grows in ((3, False), (1, False), (3, True), (3, True), (3, False), (2, False)):
         target.reset_mock()
         draft.reset_mock()
         executor.runtime_draft_len = draft_len
-        PyExecutor._grow_kv_for_longer_drafts(executor, batch)
+        executor._grow_kv_for_longer_drafts(batch)
         expected = len(requests) if grows else 0
-        assert target.extend_capacity_for_tokens.call_count == expected
-        assert draft.extend_capacity_for_tokens.call_count == expected
+        assert target.try_extend_capacity_for_tokens.call_count == expected
+        assert draft.try_extend_capacity_for_tokens.call_count == expected
