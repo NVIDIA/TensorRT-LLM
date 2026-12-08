@@ -33,8 +33,8 @@ class H3QkvQkNormRope(OpWrapper):
         ),
     )
 
-    def available(self) -> bool:
-        return qkv_qk_rope_cute_available()
+    def available(self, device: torch.device | None = None) -> bool:
+        return qkv_qk_rope_cute_available(device)
 
     def supports_module(
         self,
@@ -90,6 +90,7 @@ class H3QkvQkNormRope(OpWrapper):
         cos, sin = rotary_emb
         if (
             not hidden_states.is_cuda
+            or not self.available(hidden_states.device)
             or hidden_states.dtype != torch.bfloat16
             or hidden_states.ndim != 3
             or hidden_states.shape[0] != 1
@@ -140,16 +141,16 @@ class H3QkvQkNormRope(OpWrapper):
         hd = NUM_HEADS * HEAD_DIM
         q_2d, k_2d, v_2d = qkv[:, :hd], qkv[:, hd : 2 * hd], qkv[:, 2 * hd :]
 
-        def _rms(t: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        def _rms_fp32(t: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
             tf = t.float()
-            return (tf * torch.rsqrt(tf.pow(2).mean(-1, keepdim=True) + EPS) * w.float()).to(
-                torch.bfloat16
-            )
+            return tf * torch.rsqrt(tf.pow(2).mean(-1, keepdim=True) + EPS) * w.float()
 
-        q = _rms(q_2d.view(1, seq_len, NUM_HEADS, HEAD_DIM), norm_q_weight)
-        k = _rms(k_2d.view(1, seq_len, NUM_HEADS, HEAD_DIM), norm_k_weight)
-        q = apply_minimax_h3_rotary_emb(q, cos, sin).reshape(seq_len, hd)
-        k = apply_minimax_h3_rotary_emb(k, cos, sin).reshape(seq_len, hd)
+        cos_f32 = cos.float()
+        sin_f32 = sin.float()
+        q = _rms_fp32(q_2d.view(1, seq_len, NUM_HEADS, HEAD_DIM), norm_q_weight)
+        k = _rms_fp32(k_2d.view(1, seq_len, NUM_HEADS, HEAD_DIM), norm_k_weight)
+        q = apply_minimax_h3_rotary_emb(q, cos_f32, sin_f32).reshape(seq_len, hd).to(torch.bfloat16)
+        k = apply_minimax_h3_rotary_emb(k, cos_f32, sin_f32).reshape(seq_len, hd).to(torch.bfloat16)
         return q, k, v_2d.contiguous()
 
     def is_valid(

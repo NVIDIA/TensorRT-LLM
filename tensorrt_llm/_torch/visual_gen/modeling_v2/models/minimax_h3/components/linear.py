@@ -31,7 +31,6 @@ from tensorrt_llm._utils import get_sm_version, is_sm_100f, mpi_disabled
 from tensorrt_llm.bindings import ipc_nvls_supported
 from tensorrt_llm.bindings.internal.thop import BufferKind
 from tensorrt_llm.functional import AllReduceStrategy
-from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping, MpiTopology
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -461,17 +460,9 @@ class Linear(nn.Module):
                     enabled=self.use_quack_bf16_gemm, x=x, weight=self.weight, bias=bias
                 ):
                     orig = x.shape
-                    try:
-                        y = bf16_gemm_quack(x.reshape(-1, orig[-1]), self.weight).reshape(
-                            *orig[:-1], self.out_features
-                        )
-                    except (RuntimeError, ValueError, OSError, ImportError) as exc:
-                        logger.warning(
-                            "MiniMax-H3 QuACK BF16 GEMM failed (%s); falling back to F.linear.",
-                            exc,
-                        )
-                        self.use_quack_bf16_gemm = False
-                        y = F.linear(x, self.weight, bias)
+                    y = bf16_gemm_quack(x.reshape(-1, orig[-1]), self.weight).reshape(
+                        *orig[:-1], self.out_features
+                    )
                 else:
                     y = F.linear(x, self.weight, bias)
         if self.all_reduce is not None and not self.use_fused_gemm_allreduce:

@@ -18,6 +18,9 @@ import pytest
 import torch
 
 import tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.transformer as h3
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels import (
+    adaln_cute as adaln_cute_module,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels.fused_adaln import (
     h3_adaln_supported,
 )
@@ -81,23 +84,25 @@ def _inputs(rows=1029, hidden=1536, n_mod=6, seed=3, batch=1):
 def test_norm_mod_matches_reference_within_rounding(hidden, batch):
     x, _, w, mod, idx = _inputs(hidden=hidden, batch=batch)
     hidden = x.shape[-1]
-    scale, shift = mod[:, hidden : 2 * hidden], mod[:, :hidden]
-    expected = (
-        _rmsnorm_bf16(x, w, 1e-5).float() * (1.0 + scale.index_select(0, idx).float())
-        + shift.index_select(0, idx).float()
-    )
-    norm_mod.is_valid(x, w, mod, idx, 1e-5, 1, 0)
-    actual = norm_mod(x, w, mod, idx, 1e-5, 1, 0)
-    assert actual.shape == x.shape and actual.dtype == torch.bfloat16
-    # FP32 modulation with one rounding vs the FP32 formula: within one BF16 ulp of the output scale.
-    assert (actual.float() - expected).abs().max() <= expected.abs().max() * 2**-7
+    for table in (mod, mod[:, : 2 * hidden].contiguous()):
+        scale, shift = table[:, hidden : 2 * hidden], table[:, :hidden]
+        expected = (
+            _rmsnorm_bf16(x, w, 1e-5).float() * (1.0 + scale.index_select(0, idx).float())
+            + shift.index_select(0, idx).float()
+        )
+        norm_mod.is_valid(x, w, table, idx, 1e-5, 1, 0)
+        actual = norm_mod(x, w, table, idx, 1e-5, 1, 0)
+        ref = norm_mod.reference(x, w, table, idx, 1e-5, 1, 0)
+        assert actual.shape == x.shape and actual.dtype == torch.bfloat16
+        assert (actual.float() - expected).abs().max() <= expected.abs().max() * 2**-7
+        torch.testing.assert_close(ref, expected, rtol=1e-5, atol=1e-5)
 
 
 @requires_cuda
 @pytest.mark.parametrize(
     ("hidden", "batch"), [(c.spec["hidden"], c.spec["batch"]) for c in gate_res_norm_mod.CELLS]
 )
-def test_gate_res_norm_mod_matches_single_rounding_residual_and_norm(hidden, batch):
+def test_gate_res_norm_mod_matches_single_rounding_residual_and_norm(hidden, batch, monkeypatch):
     x, a, w, mod, idx = _inputs(hidden=hidden, batch=batch)
     hidden = x.shape[-1]
     gate = mod[:, 2 * hidden : 3 * hidden]
@@ -111,8 +116,29 @@ def test_gate_res_norm_mod_matches_single_rounding_residual_and_norm(hidden, bat
         _rmsnorm_bf16(expected_x1, w, 1e-5).float() * (1.0 + scale.index_select(0, idx).float())
         + shift.index_select(0, idx).float()
     )
+    cute_calls = 0
+    orig_get_compiled = adaln_cute_module._get_compiled
+
+    def _spy_get_compiled(device_idx: int):
+        fn = orig_get_compiled(device_idx)
+
+        def _wrapped(*args, **kwargs):
+            nonlocal cute_calls
+            result = fn(*args, **kwargs)
+            cute_calls += 1
+            return result
+
+        return _wrapped
+
+    monkeypatch.setattr(adaln_cute_module, "_get_compiled", _spy_get_compiled)
     gate_res_norm_mod.is_valid(x, a, w, mod, idx, 1e-5, 2, 4, 3)
     x1, m = gate_res_norm_mod(x, a, w, mod, idx, 1e-5, 2, 4, 3)
+    if (
+        hidden == adaln_cute_module.D
+        and batch == 1
+        and adaln_cute_module.adaln_cute_available(x.device)
+    ):
+        assert cute_calls == 1
     assert torch.equal(x1, expected_x1)
     assert (x1.float() - eager_x1.float()).abs().max() <= eager_x1.float().abs().max() * 2**-7
     assert (m.float() - expected_m).abs().max() <= expected_m.abs().max() * 2**-7

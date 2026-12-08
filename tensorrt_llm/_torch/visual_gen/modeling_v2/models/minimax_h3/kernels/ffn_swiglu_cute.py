@@ -183,6 +183,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
             self.threads_per_cta = 32 * (3 + len(self.epilogue_warp_id))
             self.epilog_sync_bar_id = (1, 3, 4, 5)
             self.tmem_alloc_sync_bar_id = 2
+            self.epilog_tmem_drain_bar_id = 6
             self.smem_capacity = 232448
 
         def _setup_attributes(self):
@@ -269,7 +270,6 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
             mX: cute.Tensor,  # (S, K)
             mW: cute.Tensor,  # (2I, K)
             mOut: cute.Tensor,  # (S, I)
-            max_active_clusters: cutlass.Constexpr,
             stream,
         ):
             S = mX.shape[0]
@@ -1039,6 +1039,10 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                 epilog_sync_barrier = pipeline.NamedBarrier(
                     barrier_id=epilog_bar_id, num_threads=128
                 )
+                epilog_tmem_drain_barrier = pipeline.NamedBarrier(
+                    barrier_id=self.epilog_tmem_drain_bar_id,
+                    num_threads=32 * len(self.epilogue_warp_id),
+                )
                 # TMA-store issuing warp of this group, and its private C staging buffers.
                 # First warp of each group issues that group's TMA stores.
                 is_store_warp = warp_idx == self.epilogue_warp_id[0]
@@ -1158,8 +1162,15 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                     )
 
                 c_pipeline.producer_tail()
+                epilog_tmem_drain_barrier.arrive_and_wait()
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
+
+    GateUpSwiGLU.ffn_swiglu_cute_kernel.set_name_prefix(
+        GateUpSwiGLU.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
     # Tuning knobs: cluster (2-CTA pairs along M) and N-group width of the tile walk.
     # L2 policy: the 16-N-tile weight panel stays resident (default policy) while x tiles
@@ -1176,17 +1187,29 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
 
 
 _compiled = {}
-_ffn_swiglu_cute_failed = False
+_ffn_swiglu_cute_failed_devices: set[int] = set()
+# grid.z = num_m_clusters * num_n_tiles = ceil(M / 512) * 56 must stay <= 65535 (CUDA limit).
+_MAX_ROWS_PER_LAUNCH = (65535 // 56) * 512  # 599,040
 
 
-def ffn_swiglu_cute_available() -> bool:
+def _is_sm100_device(device: torch.device | None = None) -> bool:
+    if not torch.cuda.is_available():
+        return False
+    if device is None:
+        return get_sm_version() == 100
+    return device.type == "cuda" and torch.cuda.get_device_capability(device) == (10, 0)
+
+
+def ffn_swiglu_cute_available(device: torch.device | None = None) -> bool:
     """Return True when the SM100 CuTe-DSL FFN Gate+Up+SwiGLU kernel can run."""
-    return (
-        not _ffn_swiglu_cute_failed
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() == 100
+    if not (_CUTE_DSL_AVAILABLE and _is_sm100_device(device)):
+        return False
+    dev_idx = (
+        device.index
+        if device is not None and device.index is not None
+        else torch.cuda.current_device()
     )
+    return dev_idx not in _ffn_swiglu_cute_failed_devices
 
 
 def ffn_swiglu_cute_shape_ok(weight_shape: tuple[int, ...], in_features: int) -> bool:
@@ -1202,16 +1225,13 @@ def _ensure_aligned_contiguous(tensor: torch.Tensor) -> torch.Tensor:
     return tensor
 
 
-def _get_compiled(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor):
-    key = (x.device.index,)
+def _get_compiled(device: torch.device):
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (dev_idx,)
     fn = _compiled.get(key)
     if fn is None:
-        with torch.cuda.device(x.device):
+        with torch.cuda.device(device):
             gemm = GateUpSwiGLU(**CONFIG)
-            hw = utils.HardwareInfo()
-            max_active_clusters = hw.get_max_active_clusters(
-                gemm.cluster_shape_mn[0] * gemm.cluster_shape_mn[1]
-            )
             s_sym = cute.sym_int()
             x_fake = cute.runtime.make_fake_tensor(
                 cutlass.BFloat16, (s_sym, K_DIM), stride=(K_DIM, 1), assumed_align=16
@@ -1227,7 +1247,6 @@ def _get_compiled(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor):
                 x_fake,
                 w_fake,
                 o_fake,
-                max_active_clusters,
                 cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
                 options="--enable-tvm-ffi",
             )
@@ -1238,8 +1257,14 @@ def _get_compiled(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor):
 @torch.no_grad()
 def run(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> None:
     """Execute the compiled CuTe-DSL FFN Gate+Up+SwiGLU kernel into preallocated ``out``."""
-    fn = _get_compiled(x, weight, out)
-    fn(x, weight, out)
+    fn = _get_compiled(x.device)
+    rows = x.shape[0]
+    if rows <= _MAX_ROWS_PER_LAUNCH:
+        fn(x, weight, out)
+        return
+    for start in range(0, rows, _MAX_ROWS_PER_LAUNCH):
+        end = min(start + _MAX_ROWS_PER_LAUNCH, rows)
+        fn(_ensure_aligned_contiguous(x[start:end]), weight, out[start:end])
 
 
 def _fallback_gate_up_swiglu(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -1276,28 +1301,31 @@ def ffn_swiglu_cute(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     if x.shape[0] == 0:
         return torch.empty((0, weight.shape[0] // 2), dtype=x.dtype, device=x.device)
     if (
-        not _ffn_swiglu_cute_failed
-        and _CUTE_DSL_AVAILABLE
-        and x.is_cuda
+        ffn_swiglu_cute_available(x.device)
         and weight.is_cuda
         and weight.device == x.device
         and x.dtype == torch.bfloat16
         and weight.dtype == torch.bfloat16
         and weight.shape == (N_DIM, K_DIM)
         and x.shape[1] == K_DIM
-        and torch.cuda.get_device_capability(x.device) == (10, 0)
     ):
+        dev_idx = x.device.index if x.device.index is not None else torch.cuda.current_device()
         try:
+            _get_compiled(x.device)
+        except torch.cuda.OutOfMemoryError:
+            raise
+        except Exception as exc:
+            _ffn_swiglu_cute_failed_devices.add(dev_idx)
+            logger.warning(
+                f"CuTe-DSL FFN Gate+Up+SwiGLU compile failed on cuda:{dev_idx}; "
+                f"falling back to QuACK/unfused BF16 SwiGLU: {exc}"
+            )
+        else:
             x_c = _ensure_aligned_contiguous(x)
             w_c = _ensure_aligned_contiguous(weight)
             out = torch.empty((x_c.shape[0], I_DIM), dtype=x_c.dtype, device=x_c.device)
             run(x_c, w_c, out)
             return out
-        except Exception as exc:
-            _ffn_swiglu_cute_failed = True
-            logger.warning(
-                f"CuTe-DSL FFN Gate+Up+SwiGLU failed; falling back to QuACK/unfused BF16 SwiGLU: {exc}"
-            )
     return _fallback_gate_up_swiglu(x, weight)
 
 

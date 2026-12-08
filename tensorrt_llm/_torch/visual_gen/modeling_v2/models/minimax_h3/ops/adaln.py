@@ -4,14 +4,8 @@
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
-from tensorrt_llm.logger import logger
 
 from ..kernels import adaln_cute, fused_adaln
-
-_ADALN_CUTE_AVAILABLE = bool(
-    torch.cuda.is_available() and adaln_cute.adaln_cute_available(torch.device("cuda", 0))
-)
-_ADALN_CUTE_FAILED_DEVICES: set[int] = set()
 
 
 def _pad_mod_rows(mod: torch.Tensor) -> torch.Tensor:
@@ -27,7 +21,8 @@ def _pad_mod_rows(mod: torch.Tensor) -> torch.Tensor:
 
 
 def _column(mod: torch.Tensor, idx: torch.Tensor, col: int, hidden: int) -> torch.Tensor:
-    return mod.reshape(mod.shape[0], 6, hidden)[:, col].index_select(0, idx).float()
+    num_cols = mod.shape[1] if mod.ndim == 3 else mod.shape[1] // hidden
+    return mod.reshape(mod.shape[0], num_cols, hidden)[:, col].index_select(0, idx).float()
 
 
 def _norm_mod_ref(x, w, mod, idx, eps, scale_col, shift_col):
@@ -38,18 +33,22 @@ def _norm_mod_ref(x, w, mod, idx, eps, scale_col, shift_col):
     return norm.float() * (1 + scale) + shift
 
 
-def _validate(x, w, mod, idx, *columns):
+def _validate(x, w, mod, idx, *columns, expected_cols: tuple[int, ...] = (6,)):
     hidden = x.shape[-1]
     # The kernel holds six 1024-element register chunks and rounds normalized values to BF16.
     assert 0 < hidden <= 6 * 1024 and x.dtype == torch.bfloat16
     assert w.shape == (hidden,) and w.is_contiguous()
     assert idx.ndim == 1 and idx.is_contiguous() and idx.dtype in (torch.int32, torch.int64)
-    assert (mod.ndim == 2 and mod.shape[1] == 6 * hidden) or (
-        mod.ndim == 3
-        and mod.shape[1:] == (6, hidden)
-        and (mod.stride(-1) != 1 or mod.stride(1) == hidden)
-    )
-    assert all(0 <= col < 6 for col in columns)
+    if mod.ndim == 2:
+        assert mod.shape[1] % hidden == 0
+        num_cols = mod.shape[1] // hidden
+    elif mod.ndim == 3:
+        assert mod.shape[2] == hidden and (mod.stride(-1) != 1 or mod.stride(1) == hidden)
+        num_cols = mod.shape[1]
+    else:
+        raise AssertionError(f"Expected 2D or 3D mod tensor, got shape {tuple(mod.shape)}")
+    assert num_cols in expected_cols
+    assert all(0 <= col < num_cols for col in columns)
     assert bool(((idx >= 0) & (idx < mod.shape[0])).all())
 
 
@@ -57,9 +56,8 @@ def _can_use_adaln_gate_res_norm_mod_cute(
     x, a, w, mod, idx, eps, gate_col, scale_col, shift_col
 ) -> bool:
     return (
-        _ADALN_CUTE_AVAILABLE
-        and x.is_cuda
-        and (x.device.index or 0) not in _ADALN_CUTE_FAILED_DEVICES
+        x.is_cuda
+        and adaln_cute.adaln_cute_available(x.device)
         and x.dtype == torch.bfloat16
         and a.dtype == torch.bfloat16
         and w.dtype == torch.bfloat16
@@ -112,7 +110,7 @@ class H3NormMod(OpWrapper):
         return _norm_mod_ref(x, w, mod, idx, eps, scale_col, shift_col)
 
     def is_valid(self, x, w, mod, idx, eps, scale_col, shift_col):
-        _validate(x, w, mod, idx, scale_col, shift_col)
+        _validate(x, w, mod, idx, scale_col, shift_col, expected_cols=(2, 6))
 
 
 class H3GateResNormMod(OpWrapper):
@@ -123,16 +121,7 @@ class H3GateResNormMod(OpWrapper):
         if _can_use_adaln_gate_res_norm_mod_cute(
             x, a, w, mod, idx, eps, gate_col, scale_col, shift_col
         ):
-            mod_padded = _pad_mod_rows(mod) if mod.shape[0] < adaln_cute.M_ROWS else mod
-            idx_i32 = idx.to(torch.int32) if idx.dtype != torch.int32 else idx
-            try:
-                return adaln_cute.adaln_gate_res_norm_mod_cute(x, a, w, mod_padded, idx_i32)
-            except (RuntimeError, ValueError, OSError, ImportError) as exc:
-                _ADALN_CUTE_FAILED_DEVICES.add(x.device.index or 0)
-                logger.warning(
-                    "MiniMax-H3 CuTe-DSL AdaLN failed (%s); falling back to Triton.",
-                    exc,
-                )
+            return adaln_cute.adaln_gate_res_norm_mod_cute(x, a, w, mod, idx)
         return fused_adaln.h3_gate_res_norm_mod(
             x, a, w, mod, idx, eps, gate_col, scale_col, shift_col
         )

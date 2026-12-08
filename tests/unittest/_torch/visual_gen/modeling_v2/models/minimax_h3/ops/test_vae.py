@@ -9,6 +9,9 @@ import torch
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.vae import (
     _prepare_audio_vae_decoder,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels import (
+    vae_qkv_qk_rope_cute as vae_qkv_cute_module,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels.vae_qkv_qk_rope_cute import (
     VAE_QKV_EPS,
     VAE_QKV_HEAD_DIM,
@@ -70,7 +73,7 @@ def test_h3_vae_qkv_qk_rope_guards_reject_invalid_module_or_inputs(monkeypatch):
     reason="MiniMax-H3 Video VAE CuTe-DSL QKV requires SM100",
 )
 @pytest.mark.parametrize("cell", h3_vae_qkv_qk_rope.CELLS, ids=lambda cell: cell.why)
-def test_h3_vae_qkv_qk_rope_matches_reference(cell):
+def test_h3_vae_qkv_qk_rope_matches_reference(cell, monkeypatch):
     batch = cell.spec["batch"]
     gen = torch.Generator(device="cuda").manual_seed(17)
     x = torch.randn(
@@ -96,9 +99,20 @@ def test_h3_vae_qkv_qk_rope_matches_reference(cell):
         generator=gen,
     )
     cos, sin = torch.cos(ang).contiguous(), torch.sin(ang).contiguous()
-    assert h3_vae_qkv_qk_rope.available()
+    cute_calls = 0
+    orig_run = vae_qkv_cute_module._run_vae_qkv_qk_rope_cute
+
+    def _spy_run(*args, **kwargs):
+        nonlocal cute_calls
+        result = orig_run(*args, **kwargs)
+        cute_calls += 1
+        return result
+
+    monkeypatch.setattr(vae_qkv_cute_module, "_run_vae_qkv_qk_rope_cute", _spy_run)
+    assert h3_vae_qkv_qk_rope.available(x.device)
     h3_vae_qkv_qk_rope.is_valid(x, w, b, cos, sin)
     q, k, v = h3_vae_qkv_qk_rope(x, w, b, cos, sin)
+    assert cute_calls == 1
     q_ref, k_ref, v_ref = h3_vae_qkv_qk_rope.reference(x, w, b, cos, sin)
     torch.testing.assert_close(q, q_ref, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(k, k_ref, rtol=2e-2, atol=2e-2)

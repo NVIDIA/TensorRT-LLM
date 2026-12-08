@@ -48,17 +48,59 @@ def _quack_bf16_gemm_runner():
     return gemm_tuned.fn, cfg
 
 
-def bf16_gemm_quack_available() -> bool:
-    return (
-        torch.cuda.is_available()
-        and get_sm_version() == 100
-        and _quack_bf16_gemm_runner() is not None
+_QUACK_BF16_FAILED_DEVICES: set[int] = set()
+
+
+def _is_sm100_device(device: torch.device | None = None) -> bool:
+    if not torch.cuda.is_available():
+        return False
+    if device is None:
+        return get_sm_version() == 100
+    return device.type == "cuda" and torch.cuda.get_device_capability(device) == (10, 0)
+
+
+def bf16_gemm_quack_available(device: torch.device | None = None) -> bool:
+    if not (_is_sm100_device(device) and _quack_bf16_gemm_runner() is not None):
+        return False
+    dev_idx = (
+        device.index
+        if device is not None and device.index is not None
+        else torch.cuda.current_device()
     )
+    return dev_idx not in _QUACK_BF16_FAILED_DEVICES
 
 
 def bf16_gemm_quack_shape_ok(in_features: int, out_features: int) -> bool:
     # TMA requires 16-byte alignment in each operand's contiguous dimension (8 BF16 elements).
     return in_features > 0 and out_features > 0 and in_features % 8 == 0 and out_features % 8 == 0
+
+
+def _is_recoverable_quack_setup_error(exc: Exception) -> bool:
+    if isinstance(exc, torch.cuda.OutOfMemoryError):
+        return False
+    if isinstance(
+        exc, (ImportError, AttributeError, FileNotFoundError, PermissionError, NotImplementedError)
+    ):
+        return True
+    name = type(exc).__name__.lower()
+    if any(
+        token in name for token in ("compiler", "compile", "dsl", "jit", "nvrtc", "ptx", "cache")
+    ):
+        return True
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "compile",
+            "compiler",
+            "nvrtc",
+            "ptxas",
+            "cutlass",
+            "tvm_ffi",
+            "cache",
+            "no module named",
+        )
+    )
 
 
 @torch.library.custom_op(
@@ -83,10 +125,13 @@ def _bf16_gemm_quack(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         )
     if x.shape[0] == 0:
         return x.new_empty((0, weight.shape[0]))
+    if not bf16_gemm_quack_available(x.device):
+        return F.linear(x, weight)
     runner = _quack_bf16_gemm_runner()
     if runner is None:
-        raise RuntimeError("QuACK gemm_tuned is unavailable.")
+        return F.linear(x, weight)
     gemm_fn, cfg = runner
+    dev_idx = x.device.index if x.device.index is not None else torch.cuda.current_device()
     x_contig = x.contiguous()
     if x_contig.data_ptr() % 16 != 0:
         x_contig = x_contig.clone()
@@ -94,17 +139,29 @@ def _bf16_gemm_quack(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     if w_contig.data_ptr() % 16 != 0:
         w_contig = w_contig.clone()
     out = x_contig.new_empty((x_contig.shape[0], w_contig.shape[0]))
-    with torch.cuda.device(x_contig.device):
-        gemm_fn(
-            x_contig,
-            w_contig.t(),
-            out,
-            C=None,
-            bias=None,
-            dynamic_scheduler=cfg.is_dynamic_persistent,
-            config=cfg,
+    try:
+        with torch.cuda.device(x_contig.device):
+            gemm_fn(
+                x_contig,
+                w_contig.t(),
+                out,
+                C=None,
+                bias=None,
+                dynamic_scheduler=cfg.is_dynamic_persistent,
+                config=cfg,
+            )
+        return out
+    except Exception as exc:
+        if not _is_recoverable_quack_setup_error(exc):
+            raise
+        del x_contig, w_contig, out
+        _QUACK_BF16_FAILED_DEVICES.add(dev_idx)
+        logger.warning(
+            "QuACK BF16 GEMM setup failed on cuda:%d (%s); falling back to F.linear.",
+            dev_idx,
+            exc,
         )
-    return out
+        return F.linear(x, weight)
 
 
 @_bf16_gemm_quack.register_fake
@@ -167,6 +224,7 @@ class Bf16GemmQuack(OpWrapper):
             or bias is not None
             or x.ndim < 2
             or not x.is_cuda
+            or not bf16_gemm_quack_available(x.device)
             or x.dtype != torch.bfloat16
             or weight.dtype != torch.bfloat16
             or weight.device != x.device

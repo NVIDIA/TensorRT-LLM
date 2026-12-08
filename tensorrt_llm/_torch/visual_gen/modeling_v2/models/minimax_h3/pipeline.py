@@ -371,7 +371,15 @@ class H3PipelineBase(BasePipeline):
         super().post_load_weights()
         self._configure_scheduler_shifts()
         if self.vae is not None and self.device.type == "cuda":
-            _prepare_vae_decoder(self.vae)
+            offloaded = (
+                self.offloader.requested_components() if hasattr(self, "offloader") else set()
+            )
+            managed_vae = (
+                getattr(self, "_sleep_loading", False)
+                or getattr(self, "_sleep_manager", None) is not None
+                or "vae" in offloaded
+            )
+            _prepare_vae_decoder(self.vae, cache_rope=not managed_vae)
         if self.audio_vae is not None:
             removed = _prepare_audio_vae_decoder(self.audio_vae)
             if removed:
@@ -740,10 +748,10 @@ class H3PipelineBase(BasePipeline):
     ) -> torch.Tensor:
         return decode_audio(self.audio_vae, self.offloader, self.device, rows, num_audio_latents)
 
-    def _get_audio_decode_stream(self) -> torch.cuda.Stream:
+    def _get_audio_decode_stream(self, device: torch.device) -> torch.cuda.Stream:
         stream = getattr(self, "_audio_decode_stream", None)
-        if stream is None or stream.device != self.device:
-            stream = torch.cuda.Stream(device=self.device)
+        if stream is None or stream.device != device:
+            stream = torch.cuda.Stream(device=device)
             self._audio_decode_stream = stream
         return stream
 
@@ -781,8 +789,8 @@ class H3PipelineBase(BasePipeline):
             return super().decode_latents(latents, decode_fn, extra_latents)
 
         audio_latents, audio_fn = extra_latents["audio"]
-        primary_stream = torch.cuda.current_stream(self.device)
-        audio_stream = self._get_audio_decode_stream()
+        primary_stream = torch.cuda.current_stream(device)
+        audio_stream = self._get_audio_decode_stream(primary_stream.device)
 
         denoise_done = torch.cuda.Event()
         denoise_done.record(primary_stream)
@@ -790,17 +798,14 @@ class H3PipelineBase(BasePipeline):
         if isinstance(audio_latents, torch.Tensor) and audio_latents.is_cuda:
             audio_latents.record_stream(audio_stream)
 
-        with torch.cuda.stream(audio_stream):
-            audio_result = audio_fn(audio_latents)
-        audio_done = torch.cuda.Event()
-        audio_done.record(audio_stream)
-        if isinstance(audio_result, torch.Tensor) and audio_result.is_cuda:
-            audio_result.record_stream(primary_stream)
-
         try:
+            with torch.cuda.stream(audio_stream):
+                audio_result = audio_fn(audio_latents)
+            if isinstance(audio_result, torch.Tensor) and audio_result.is_cuda:
+                audio_result.record_stream(primary_stream)
             video_result = decode_fn(latents)
         finally:
-            primary_stream.wait_event(audio_done)
+            primary_stream.wait_stream(audio_stream)
         return video_result, audio_result
 
     @torch.inference_mode()
@@ -1085,6 +1090,7 @@ class H3PipelineBase(BasePipeline):
                 )
         finally:
             adaln_plan = None
+            static_context = None
         if step_check_tensors:
             check_results = torch.stack([flags for _, flags in step_check_tensors]).tolist()
             for (step_idx, _), (v_fin, v_nz, a_fin, a_nz) in zip(

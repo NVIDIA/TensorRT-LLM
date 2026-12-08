@@ -6,6 +6,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels import (
+    qkv_qk_rope_cute as qkv_qk_rope_cute_module,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels.qkv_qk_rope_cute import (
     EPS,
     HEAD_DIM,
@@ -61,7 +64,7 @@ def test_h3_qkv_qk_norm_rope_guards_reject_ineligible_module_or_cpu(monkeypatch)
     reason="MiniMax-H3 CuTe-DSL QKV epilogue requires SM100",
 )
 @pytest.mark.parametrize("cell", h3_qkv_qk_norm_rope.CELLS, ids=lambda cell: cell.why)
-def test_h3_qkv_qk_norm_rope_matches_reference(cell):
+def test_h3_qkv_qk_norm_rope_matches_reference(cell, monkeypatch):
     tokens = cell.spec["tokens"]
     gen = torch.Generator(device="cuda").manual_seed(7)
     x = torch.randn((tokens, K_DIM), dtype=torch.bfloat16, device="cuda", generator=gen)
@@ -78,9 +81,20 @@ def test_h3_qkv_qk_norm_rope_matches_reference(cell):
     angles = torch.randn((tokens, ROT), dtype=torch.float32, device="cuda", generator=gen)
     cos, sin = torch.cos(angles), torch.sin(angles)
 
-    assert h3_qkv_qk_norm_rope.available()
+    cute_calls = 0
+    orig_cute_run = qkv_qk_rope_cute_module.run
+
+    def _spy_cute_run(*args, **kwargs):
+        nonlocal cute_calls
+        result = orig_cute_run(*args, **kwargs)
+        cute_calls += 1
+        return result
+
+    monkeypatch.setattr(qkv_qk_rope_cute_module, "run", _spy_cute_run)
+    assert h3_qkv_qk_norm_rope.available(x.device)
     h3_qkv_qk_norm_rope.is_valid(x, w, wq, wk, cos, sin)
     q, k, v = h3_qkv_qk_norm_rope(x, w, wq, wk, cos, sin)
+    assert cute_calls == 1
     q_ref, k_ref, v_ref = h3_qkv_qk_norm_rope.reference(x, w, wq, wk, cos, sin)
     torch.testing.assert_close(q, q_ref, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(k, k_ref, rtol=2e-2, atol=2e-2)

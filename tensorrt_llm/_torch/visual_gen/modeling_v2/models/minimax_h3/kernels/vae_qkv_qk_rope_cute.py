@@ -21,8 +21,10 @@ Contract:
 """
 
 import torch
+import torch.nn.functional as F
 
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.logger import logger
 
 try:
     import cuda.bindings.driver as cuda
@@ -793,9 +795,45 @@ if _CUTE_AVAILABLE and cutlass is not None and cute is not None:
         executable(*tensors)
 
 
-def vae_qkv_qk_rope_cute_available() -> bool:
+_FAILED_DEVICES: set[int] = set()
+
+
+def _is_sm100_device(device: torch.device | None = None) -> bool:
+    if not torch.cuda.is_available():
+        return False
+    if device is None:
+        return get_sm_version() == 100
+    return device.type == "cuda" and torch.cuda.get_device_capability(device) == (10, 0)
+
+
+def vae_qkv_qk_rope_cute_available(device: torch.device | None = None) -> bool:
     """Return True when Blackwell SM100 CuTe-DSL fused Video VAE QKV+QK-Norm+RoPE is usable."""
-    return _CUTE_AVAILABLE and torch.cuda.is_available() and get_sm_version() == 100
+    if not (_CUTE_AVAILABLE and _is_sm100_device(device)):
+        return False
+    dev_idx = (
+        device.index
+        if device is not None and device.index is not None
+        else torch.cuda.current_device()
+    )
+    return dev_idx not in _FAILED_DEVICES
+
+
+def _fallback_vae_qkv_qk_rope(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    from .fused_vae import apply_vae_qk_norm_rope_fp16
+
+    qkv = F.linear(x, weight, bias)
+    q, k = apply_vae_qk_norm_rope_fp16(
+        qkv, cos, sin, VAE_QKV_EPS, VAE_QKV_NUM_HEADS, VAE_QKV_HEAD_DIM
+    )
+    hd = VAE_QKV_NUM_HEADS * VAE_QKV_HEAD_DIM
+    v = qkv[..., 2 * hd :].unflatten(2, (VAE_QKV_NUM_HEADS, VAE_QKV_HEAD_DIM)).contiguous()
+    return q, k, v
 
 
 def _ensure_aligned_32(t: torch.Tensor) -> torch.Tensor:
@@ -854,21 +892,43 @@ def _vae_qkv_qk_rope_cute_op(
             )
 
     out_shape = (batch, seq_len, VAE_QKV_NUM_HEADS, VAE_QKV_HEAD_DIM)
-    q_out = torch.empty(out_shape, dtype=torch.float16, device=x.device)
-    k_out = torch.empty(out_shape, dtype=torch.float16, device=x.device)
-    v_out = torch.empty(out_shape, dtype=torch.float16, device=x.device)
     if batch == 0 or seq_len == 0:
-        return q_out, k_out, v_out
+        return (
+            torch.empty(out_shape, dtype=torch.float16, device=x.device),
+            torch.empty(out_shape, dtype=torch.float16, device=x.device),
+            torch.empty(out_shape, dtype=torch.float16, device=x.device),
+        )
+    if not vae_qkv_qk_rope_cute_available(x.device):
+        return _fallback_vae_qkv_qk_rope(x, weight, bias, cos, sin)
 
+    dev_idx = x.device.index if x.device.index is not None else torch.cuda.current_device()
     x_c = _ensure_aligned_32(x)
     w_c = _ensure_aligned_32(weight)
     b_c = _ensure_aligned_32(bias)
     cos_c = _ensure_aligned_32(cos)
     sin_c = _ensure_aligned_32(sin)
-
-    with torch.cuda.device(x_c.device):
-        _run_vae_qkv_qk_rope_cute(x_c, w_c, b_c, cos_c, sin_c, q_out, k_out, v_out)
-    return q_out, k_out, v_out
+    q_out = torch.empty(out_shape, dtype=torch.float16, device=x.device)
+    k_out = torch.empty(out_shape, dtype=torch.float16, device=x.device)
+    v_out = torch.empty(out_shape, dtype=torch.float16, device=x.device)
+    key = (dev_idx, batch * seq_len)
+    was_compiled = key in _compiled
+    try:
+        with torch.cuda.device(x_c.device):
+            _run_vae_qkv_qk_rope_cute(x_c, w_c, b_c, cos_c, sin_c, q_out, k_out, v_out)
+        return q_out, k_out, v_out
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except Exception as exc:
+        if was_compiled:
+            raise
+        del q_out, k_out, v_out, x_c, w_c, b_c, cos_c, sin_c
+        _FAILED_DEVICES.add(dev_idx)
+        logger.warning(
+            "MiniMax-H3 CuTe-DSL VAE QKV compile failed on cuda:%d (%s); falling back to Triton.",
+            dev_idx,
+            exc,
+        )
+        return _fallback_vae_qkv_qk_rope(x, weight, bias, cos, sin)
 
 
 @_vae_qkv_qk_rope_cute_op.register_fake

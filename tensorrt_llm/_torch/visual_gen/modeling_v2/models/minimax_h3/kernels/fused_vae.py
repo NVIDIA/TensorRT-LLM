@@ -22,7 +22,7 @@ for fullgraph ``torch.compile`` compatibility with dynamic tile-batch dimensions
    Vectorized ``x1 = x + a * scale`` preserving ``x.dtype``.
 5. ``trtllm::minimax_h3_v2_vae_swiglu_fp16``:
    Vectorized FP16 diffusers SwiGLU ``a * silu(gate)`` where ``a, gate = y.chunk(2, dim=-1)``.
-6. ``trtllm::minimax_h3_v2_vae_gate_up_swiglu_quack_fp16``:
+6. ``trtllm::visual_gen_v2_gate_up_swiglu_fp16`` (owned by ``catalog/gemm/gate_up_swiglu_quack.py``):
    SM100 QuACK FP16 ``gemm_act(activation="swiglu")`` with native bias epilogue on pre-interleaved
    ``[g0, u0, g1, u1, ...]`` weights and bias.
 """
@@ -379,9 +379,13 @@ def apply_vae_qk_norm_rope_fp16(
     if torch.is_grad_enabled() and any(t.requires_grad for t in (qkv, cos, sin)):
         raise ValueError("MiniMax-H3 fused Video VAE QK-norm RoPE does not support autograd")
     # Accept 4D [1|B, T, 1, 48] stock tables, 3D [1|B, T, 48] cached tables, or 2D [T, 48] tables.
-    if cos.ndim == 4:
+    if cos.ndim == 4 or sin.ndim == 4:
+        if cos.ndim != 4 or sin.ndim != 4 or cos.shape != sin.shape or cos.shape[2] != 1:
+            raise ValueError(
+                f"4D cos/sin must match with singleton head dim [1|B, T, 1, 48], "
+                f"got cos={tuple(cos.shape)}, sin={tuple(sin.shape)}"
+            )
         cos = cos[:, :, 0, :]
-    if sin.ndim == 4:
         sin = sin[:, :, 0, :]
     return torch.ops.trtllm.minimax_h3_v2_vae_qk_norm_rope_fp16(
         qkv, cos, sin, float(eps), int(num_heads), int(head_dim)

@@ -162,6 +162,28 @@ class MiniMaxH3FusedVideoTransformerBlock(torch.nn.Module):
         return h3_vae_scale_res_add(hidden_states, ff_out, self.scale2)
 
 
+def _compute_vae_rope_2d(
+    decoder,
+    num_frames: int,
+    height: int,
+    width: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    grids = [
+        2.0 * (torch.arange(0.5, size, dtype=torch.float32, device=device) / size) - 1.0
+        for size in (num_frames, height, width)
+    ]
+    position_ids = torch.stack(torch.meshgrid(*grids, indexing="ij"), dim=-1).flatten(0, 2)
+    position_ids = position_ids.unsqueeze(0)
+    suffix_ids = position_ids.new_zeros((1, decoder.num_register_tokens + 1, 3))
+    position_ids = torch.cat([position_ids, suffix_ids], dim=1)
+    cos_4d, sin_4d = decoder.rope(position_ids)
+    return (
+        cos_4d[0, :, 0, :].to(torch.float32).contiguous(),
+        sin_4d[0, :, 0, :].to(torch.float32).contiguous(),
+    )
+
+
 def _get_cached_vae_rope(
     decoder,
     batch_size: int,
@@ -175,8 +197,16 @@ def _get_cached_vae_rope(
     Pre-expanding and materializing contiguous ``[B, T, 48]`` FP32 buffers once per batch size
     satisfies ``vae_qkv_qk_rope_cute``'s ``cos.view(-1, 48)`` contract with zero per-block expansion
     cost across all 36 decoder blocks while reusing the cached 2D ``[T, 48]`` trigonometry across
-    tile-batch sizes (e.g. ``B=16`` and ``B=12``).
+    tile-batch sizes (e.g. ``B=16`` and ``B=12``). Under sleep or CPU offload, caching is bypassed
+    so request-time GPU allocations are not retained in plain dictionaries.
     """
+    if not getattr(decoder, "_cache_rope_tables", True):
+        cos_2d, sin_2d = _compute_vae_rope_2d(decoder, num_frames, height, width, device)
+        return (
+            cos_2d.unsqueeze(0).expand(batch_size, -1, -1).contiguous(),
+            sin_2d.unsqueeze(0).expand(batch_size, -1, -1).contiguous(),
+        )
+
     cache_3d = getattr(decoder, "_cached_rope_tables", None)
     if cache_3d is None:
         cache_3d = {}
@@ -193,17 +223,7 @@ def _get_cached_vae_rope(
     key_2d = (num_frames, height, width, device)
     entry_2d = cache_2d.get(key_2d)
     if entry_2d is None or entry_2d[0].device != device:
-        grids = [
-            2.0 * (torch.arange(0.5, size, dtype=torch.float32, device=device) / size) - 1.0
-            for size in (num_frames, height, width)
-        ]
-        position_ids = torch.stack(torch.meshgrid(*grids, indexing="ij"), dim=-1).flatten(0, 2)
-        position_ids = position_ids.unsqueeze(0)
-        suffix_ids = position_ids.new_zeros((1, decoder.num_register_tokens + 1, 3))
-        position_ids = torch.cat([position_ids, suffix_ids], dim=1)
-        cos_4d, sin_4d = decoder.rope(position_ids)
-        cos_2d = cos_4d[0, :, 0, :].to(torch.float32).contiguous()
-        sin_2d = sin_4d[0, :, 0, :].to(torch.float32).contiguous()
+        cos_2d, sin_2d = _compute_vae_rope_2d(decoder, num_frames, height, width, device)
         if len(cache_2d) >= _ROPE_CACHE_MAX_ENTRIES:
             cache_2d.clear()
         cache_2d[key_2d] = (cos_2d, sin_2d)
@@ -512,8 +532,9 @@ def install_fused_vae_ffn(
     return selected
 
 
-def _prepare_vae_decoder(vae: TiledAutoencoderKLMiniMaxH3) -> None:
+def _prepare_vae_decoder(vae: TiledAutoencoderKLMiniMaxH3, *, cache_rope: bool = True) -> None:
     """Prepare the FP16 video decoder, install fused CuTe-DSL/Triton/QuACK kernels, and calibrate tile batches."""
+    vae.decoder._cache_rope_tables = cache_rope
     for module in vae.decoder.modules():
         if isinstance(module, torch.nn.Linear):
             module.to(torch.float16)

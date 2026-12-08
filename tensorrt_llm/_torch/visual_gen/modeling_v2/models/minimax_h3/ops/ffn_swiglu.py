@@ -39,6 +39,8 @@ def gate_up_swiglu_quack_bf16(x: torch.Tensor, weight: torch.Tensor) -> torch.Te
     if not _quack_failed:
         try:
             return quack_gate_up_swiglu(x, weight)
+        except torch.cuda.OutOfMemoryError:
+            raise
         except Exception as exc:
             _quack_failed = True
             logger.warning(f"QuACK gemm_act failed. Using unfused BF16 SwiGLU: {exc}")
@@ -66,8 +68,8 @@ class H3GateUpSwiGLU(OpWrapper):
         ),
     )
 
-    def available(self) -> bool:
-        return ffn_swiglu_cute_available() or gate_up_swiglu_quack_available()
+    def available(self, device: torch.device | None = None) -> bool:
+        return ffn_swiglu_cute_available(device) or gate_up_swiglu_quack_available()
 
     def supports_projection(self, proj) -> bool:
         """Check load-invariant projection preconditions once at load time."""
@@ -98,14 +100,18 @@ class H3GateUpSwiGLU(OpWrapper):
             or weight.device != x.device
         ):
             return False
-        if ffn_swiglu_cute_available() and ffn_swiglu_cute_shape_ok(weight.shape, x.shape[-1]):
+        if ffn_swiglu_cute_available(x.device) and ffn_swiglu_cute_shape_ok(
+            weight.shape, x.shape[-1]
+        ):
             return True
         return gate_up_swiglu_quack_available() and gate_up_swiglu_quack_shape_ok(
             x.shape[-1], weight.shape[0] // 2
         )
 
     def __call__(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-        if ffn_swiglu_cute_available() and ffn_swiglu_cute_shape_ok(weight.shape, x.shape[-1]):
+        if ffn_swiglu_cute_available(x.device) and ffn_swiglu_cute_shape_ok(
+            weight.shape, x.shape[-1]
+        ):
             return ffn_swiglu_cute(x, weight)
         return gate_up_swiglu_quack_bf16(x, weight)
 

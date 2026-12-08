@@ -15,6 +15,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
@@ -39,6 +40,7 @@ from ..components.transformer import (
 )
 from ..packing import resolve_canvas_size
 from ..pipeline import H3PipelineBase
+from .ops.text_attention import text_causal_attention_available
 from .ref2va import load_references, prepare_references, validate_reference_order
 
 if TYPE_CHECKING:
@@ -261,6 +263,27 @@ class MiniMaxH3Pipeline(H3PipelineBase):
         dist.broadcast(tensor, src=0)
         return tensor
 
+    def _try_load_and_encode_hf_text_encoder(
+        self,
+        checkpoint_dir: str,
+        token_ids: list[int],
+        vision_inputs: dict[str, torch.Tensor],
+    ) -> tuple[object, torch.Tensor]:
+        candidate = super()._load_text_encoder(
+            checkpoint_dir,
+            self.device,
+            self.offloader.requested_components(),
+        )
+        prev = self.text_encoder
+        self.text_encoder = candidate
+        try:
+            embeds = super()._encode_text_tokens(token_ids, vision_inputs)
+            return candidate, embeds
+        except Exception:
+            self.text_encoder = prev
+            del candidate
+            raise
+
     def _encode_text_tokens(
         self, token_ids: list[int], vision_inputs: dict[str, torch.Tensor]
     ) -> torch.Tensor:
@@ -287,24 +310,31 @@ class MiniMaxH3Pipeline(H3PipelineBase):
                     "for vision-conditioned request."
                 )
                 old_encoder = self.text_encoder
+                if old_encoder is not None:
+                    old_encoder.to("cpu")
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
+                err: Exception | None = None
                 try:
-                    if old_encoder is not None:
-                        old_encoder.to("cpu")
+                    candidate, embeds = self._try_load_and_encode_hf_text_encoder(
+                        checkpoint_dir, token_ids, vision_inputs
+                    )
+                except Exception as exc:
+                    err = exc
+                if err is not None:
+                    # Break traceback references so any partially loaded candidate is freed before rollback.
+                    err.__traceback__ = None
+                    gc.collect()
                     if self.device.type == "cuda":
                         torch.cuda.empty_cache()
-                    self.text_encoder = super()._load_text_encoder(
-                        checkpoint_dir,
-                        self.device,
-                        self.offloader.requested_components(),
-                    )
-                except Exception:
                     if old_encoder is not None:
                         old_encoder.to(self.device)
                         self.text_encoder = old_encoder
-                    raise
+                    raise err
+                self.text_encoder = candidate
                 del old_encoder
                 self._text_encoder_is_fused = False
-                return super()._encode_text_tokens(token_ids, vision_inputs)
+                return embeds
             input_ids = torch.tensor([token_ids], dtype=torch.long, device=self.device)
             with self.offloader.context_if_requested("text_encoder"):
                 return self.text_encoder.encode(input_ids).to(device=self.device, dtype=self.dtype)
@@ -351,6 +381,7 @@ class MiniMaxH3Pipeline(H3PipelineBase):
             and self.workflow != "ref2va"
             and not sleep_active
             and not offload_active
+            and text_causal_attention_available()
         ):
             logger.info(
                 "MiniMax-H3 loading fused 50-layer text-only encoder at tp_size=1 "

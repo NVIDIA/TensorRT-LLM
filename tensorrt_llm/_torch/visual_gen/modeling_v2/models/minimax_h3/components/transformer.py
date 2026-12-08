@@ -283,7 +283,9 @@ class MiniMaxH3AdaLayerNormOut(nn.Module):
             tensor_parallel_mode=None,
             reduce_output=False,
         )
-        self._fused_adaln = h3_adaln_supported(hidden_size, model_config.torch_dtype)
+        self._fused_adaln = model_config.extra_attrs.get(
+            "workflow", "fl2va"
+        ) != "ref2va" and h3_adaln_supported(hidden_size, model_config.torch_dtype)
 
     def forward(
         self,
@@ -1044,44 +1046,55 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         if total_t == 0:
             return None
 
-        per_step_temb = [
-            self.time_embedder(self.time_proj(ts).to(self.time_embedder.linear_1.weight.dtype))
-            for ts in unique_timesteps_per_step
-        ]
-        all_temb = torch.cat(per_step_temb, dim=0)
-        all_silu_fp32 = F.silu(all_temb)
-        silu_by_dtype: dict[torch.dtype, torch.Tensor] = {}
-
-        def _silu_for(dtype: torch.dtype) -> torch.Tensor:
-            cached = silu_by_dtype.get(dtype)
-            if cached is None:
-                cached = all_silu_fp32.to(dtype)
-                silu_by_dtype[dtype] = cached
-            return cached
-
         mod_cols = 6 * self.config.hidden_size
-        num_steps = len(counts)
-        step_block_mods: list[list[torch.Tensor]] = [[] for _ in range(num_steps)]
-        for raw_block in raw_blocks:
-            all_mod = raw_block.adaln_proj.linear(_silu_for(raw_block.adaln_proj.linear.dtype))
-            offset = 0
-            for step_idx, n_t in enumerate(counts):
-                step_block_mods[step_idx].append(
-                    all_mod[offset : offset + n_t].view(n_t * MINIMAX_H3_MODALITY_NUM, mod_cols)
-                )
-                offset += n_t
+        # Bound cross-step modulation plan memory (50 blocks * 97 rows * 3 * 6 * 5376 BF16 ~= 895 MiB).
+        estimated_bytes = len(raw_blocks) * total_t * MINIMAX_H3_MODALITY_NUM * mod_cols * 2
+        if estimated_bytes > 1024 * 1024 * 1024:
+            return None
 
-        plan: list[MiniMaxH3StepAdaLN] = []
-        for step_idx, temb in enumerate(per_step_temb):
-            nmod = raw_norm_out.linear(F.silu(temb).to(raw_norm_out.linear.dtype))
-            plan.append(
-                MiniMaxH3StepAdaLN(
-                    temb=temb,
-                    block_mods=tuple(step_block_mods[step_idx]),
-                    norm_out_mod=nmod,
+        try:
+            per_step_temb = [
+                self.time_embedder(self.time_proj(ts).to(self.time_embedder.linear_1.weight.dtype))
+                for ts in unique_timesteps_per_step
+            ]
+            all_temb = torch.cat(per_step_temb, dim=0)
+            all_silu_fp32 = F.silu(all_temb)
+            silu_by_dtype: dict[torch.dtype, torch.Tensor] = {}
+
+            def _silu_for(dtype: torch.dtype) -> torch.Tensor:
+                cached = silu_by_dtype.get(dtype)
+                if cached is None:
+                    cached = all_silu_fp32.to(dtype)
+                    silu_by_dtype[dtype] = cached
+                return cached
+
+            num_steps = len(counts)
+            step_block_mods: list[list[torch.Tensor]] = [[] for _ in range(num_steps)]
+            for raw_block in raw_blocks:
+                all_mod = raw_block.adaln_proj.linear(_silu_for(raw_block.adaln_proj.linear.dtype))
+                offset = 0
+                for step_idx, n_t in enumerate(counts):
+                    step_block_mods[step_idx].append(
+                        all_mod[offset : offset + n_t].view(n_t * MINIMAX_H3_MODALITY_NUM, mod_cols)
+                    )
+                    offset += n_t
+
+            norm_out_silu = _silu_for(raw_norm_out.linear.dtype)
+            plan: list[MiniMaxH3StepAdaLN] = []
+            offset = 0
+            for step_idx, (temb, n_t) in enumerate(zip(per_step_temb, counts, strict=True)):
+                nmod = raw_norm_out.linear(norm_out_silu[offset : offset + n_t])
+                offset += n_t
+                plan.append(
+                    MiniMaxH3StepAdaLN(
+                        temb=temb,
+                        block_mods=tuple(step_block_mods[step_idx]),
+                        norm_out_mod=nmod,
+                    )
                 )
-            )
-        return plan
+            return plan
+        except torch.cuda.OutOfMemoryError:
+            return None
 
     def _validate_layout(
         self,

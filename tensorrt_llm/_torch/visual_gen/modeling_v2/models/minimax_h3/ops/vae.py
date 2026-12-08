@@ -62,8 +62,8 @@ class H3VaeQkvQkRope(OpWrapper):
     ARCHS = frozenset({Arch.SM_100})
     CELLS = (Cell("Video VAE tile batch B=4, S=1797, D=2048", dict(batch=4)),)
 
-    def available(self) -> bool:
-        return vae_qkv_qk_rope_cute_available()
+    def available(self, device: torch.device | None = None) -> bool:
+        return vae_qkv_qk_rope_cute_available(device)
 
     def supports_module(self, attn) -> bool:
         """Check load-invariant Video VAE attention module preconditions once at load time."""
@@ -94,6 +94,7 @@ class H3VaeQkvQkRope(OpWrapper):
             not enabled
             or rotary_emb is None
             or not hidden_states.is_cuda
+            or not self.available(hidden_states.device)
             or hidden_states.device != weight_device
             or hidden_states.ndim != 3
             or hidden_states.shape[1] != VAE_QKV_SEQ_LEN

@@ -413,6 +413,7 @@ def test_transformer_keeps_dynamic_fp8_linear_inputs_high_precision() -> None:
             self.dtype = output_dtype
             self.out_features = out_features
             self.output_dtype = output_dtype
+            self.has_any_quant = True
             self.input_dtypes: list[torch.dtype] = []
 
         def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -441,6 +442,7 @@ def test_transformer_keeps_dynamic_fp8_linear_inputs_high_precision() -> None:
 
     model(**_model_inputs("cuda"))
 
+    assert all(spy.input_dtypes for spy in spies.values())
     assert all(
         input_dtype != torch.float8_e4m3fn
         for spy in spies.values()
@@ -909,7 +911,8 @@ def test_forward_builds_timestep_modality_adaln_indices() -> None:
 
     # row = timestep_index * 3 + modality_tag
     torch.testing.assert_close(
-        capture_block.adaln_indices, torch.tensor([1, 3, 5, 0], device="cuda")
+        capture_block.adaln_indices,
+        torch.tensor([1, 3, 5, 0], dtype=torch.int32, device="cuda"),
     )
     torch.testing.assert_close(capture_block.attention_timestep, torch.tensor([1.0], device="cuda"))
 
@@ -1666,7 +1669,8 @@ def test_ulysses_forward_aligns_metadata_and_unpads_outputs(
     padded_length = ((sequence_length + world_size - 1) // world_size) * world_size
     pad = padded_length - sequence_length
     full_indices = F.pad(
-        inputs["timestep_indices"] * 3 + inputs["token_tags"].clamp(min=0), (0, pad)
+        (inputs["timestep_indices"] * 3 + inputs["token_tags"].clamp(min=0)).to(torch.int32),
+        (0, pad),
     )
     full_timesteps = F.pad(inputs["timestep_indices"], (0, pad))
     full_mask = F.pad(inputs["token_tags"] >= 0, (0, pad), value=False).unsqueeze(0)

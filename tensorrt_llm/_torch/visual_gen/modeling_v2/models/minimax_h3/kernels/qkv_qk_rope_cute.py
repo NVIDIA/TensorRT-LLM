@@ -834,19 +834,35 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None:
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
 
+    FusedQKVNormRope.qkv_qk_rope_cute_kernel.set_name_prefix(
+        FusedQKVNormRope.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
 
 _cache = {}
-_qkv_qk_rope_cute_failed = False
+_qkv_qk_rope_cute_failed_devices: set[int] = set()
 
 
-def qkv_qk_rope_cute_available() -> bool:
+def _is_sm100_device(device: torch.device | None = None) -> bool:
+    if not torch.cuda.is_available():
+        return False
+    if device is None:
+        return get_sm_version() == 100
+    return device.type == "cuda" and torch.cuda.get_device_capability(device) == (10, 0)
+
+
+def qkv_qk_rope_cute_available(device: torch.device | None = None) -> bool:
     """Return True when the SM100 CuTe-DSL fused QKV+QK-Norm+RoPE kernel can run."""
-    return (
-        not _qkv_qk_rope_cute_failed
-        and _CUTE_DSL_AVAILABLE
-        and torch.cuda.is_available()
-        and get_sm_version() == 100
+    if not (_CUTE_DSL_AVAILABLE and _is_sm100_device(device)):
+        return False
+    dev_idx = (
+        device.index
+        if device is not None and device.index is not None
+        else torch.cuda.current_device()
     )
+    return dev_idx not in _qkv_qk_rope_cute_failed_devices
 
 
 def _ensure_aligned_contiguous(tensor: torch.Tensor) -> torch.Tensor:
@@ -975,9 +991,7 @@ def qkv_qk_rope_cute(
             torch.empty((0, HD), dtype=x.dtype, device=x.device),
         )
     if (
-        not _qkv_qk_rope_cute_failed
-        and _CUTE_DSL_AVAILABLE
-        and x.is_cuda
+        qkv_qk_rope_cute_available(x.device)
         and weight.is_cuda
         and weight_q.is_cuda
         and weight_k.is_cuda
@@ -996,9 +1010,18 @@ def qkv_qk_rope_cute(
         and weight_k.shape == (HEAD_DIM,)
         and cos.shape == (seq_len, ROT)
         and sin.shape == (seq_len, ROT)
-        and torch.cuda.get_device_capability(x.device) == (10, 0)
     ):
+        dev_idx = x.device.index if x.device.index is not None else torch.cuda.current_device()
         try:
+            _get_compiled(x.device)
+        except torch.cuda.OutOfMemoryError:
+            raise
+        except Exception as exc:
+            _qkv_qk_rope_cute_failed_devices.add(dev_idx)
+            logger.warning(
+                f"CuTe-DSL fused QKV+QK-Norm+RoPE compile failed on cuda:{dev_idx}; falling back to stock path: {exc}"
+            )
+        else:
             x_c = _ensure_aligned_contiguous(x)
             w_c = _ensure_aligned_contiguous(weight)
             wq_c = _ensure_aligned_contiguous(weight_q)
@@ -1012,11 +1035,6 @@ def qkv_qk_rope_cute(
             v_out = torch.empty((seq_len, HD), dtype=torch.bfloat16, device=x_c.device)
             run(x_c, w_c, wq_c, wk_c, cos_c, sin_c, q_out, k_out, v_out)
             return q_out, k_out, v_out
-        except Exception as exc:
-            _qkv_qk_rope_cute_failed = True
-            logger.warning(
-                f"CuTe-DSL CuTe-DSL fused QKV+QK-Norm+RoPE failed; falling back to stock path: {exc}"
-            )
     return _fallback_qkv_qk_epilogue(x, weight, weight_q, weight_k, cos, sin)
 
 

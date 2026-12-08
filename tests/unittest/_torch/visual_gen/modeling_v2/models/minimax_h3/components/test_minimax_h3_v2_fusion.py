@@ -6,7 +6,14 @@ import math
 
 import pytest
 import torch
+import torch.nn.functional as F
 
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+    mlp as mlp_module,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+    transformer as transformer_module,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.transformer import (
     MiniMaxH3Transformer3DModel,
 )
@@ -19,8 +26,20 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.packing import
 from .test_minimax_h3_transformer import _initialize_weights, _make_model_config
 
 
+def _cpu_swiglu(x: torch.Tensor, scale: torch.Tensor | None = None) -> torch.Tensor:
+    del scale
+    gate, up = x.chunk(2, dim=-1)
+    return (F.silu(gate.float()) * up.float()).to(x.dtype)
+
+
+def _patch_cpu_ops(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(transformer_module, "h3_adaln_supported", lambda *args, **kwargs: False)
+    monkeypatch.setattr(mlp_module, "swiglu", _cpu_swiglu)
+
+
 @pytest.mark.cpu_only
-def test_prepare_adaln_plan_and_layout_info_match_unbatched_forward():
+def test_prepare_adaln_plan_and_layout_info_match_unbatched_forward(monkeypatch):
+    _patch_cpu_ops(monkeypatch)
     cfg = _make_model_config(num_layers=2, num_refiner_layers=1)
     model = MiniMaxH3Transformer3DModel(cfg).eval()
     _initialize_weights(model)
@@ -108,7 +127,8 @@ def test_prepare_adaln_plan_and_layout_info_match_unbatched_forward():
 
 
 @pytest.mark.cpu_only
-def test_attach_layout_info_rejects_out_of_range_token_tags():
+def test_attach_layout_info_rejects_out_of_range_token_tags(monkeypatch):
+    _patch_cpu_ops(monkeypatch)
     cfg = _make_model_config(num_layers=1, num_refiner_layers=0)
     model = MiniMaxH3Transformer3DModel(cfg).eval()
     layout = build_packed_sequence(

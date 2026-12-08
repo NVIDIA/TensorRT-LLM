@@ -15,6 +15,10 @@ Computes for ``D = 5376``, ``eps = 1e-5``, ``gate_col = 2``, ``shift_col = 3``, 
 
 import torch
 
+from tensorrt_llm.logger import logger
+
+from . import fused_adaln
+
 try:
     import cuda.bindings.driver as cuda
     import cutlass
@@ -547,13 +551,19 @@ if _CUTE_AVAILABLE and cute is not None and dsl_user_op is not None:
         return fn
 
 
+_FAILED_DEVICES: set[int] = set()
+
+
 def adaln_cute_available(device: torch.device) -> bool:
     """Return True when SM100 Blackwell CuTe-DSL AdaLN kernel is usable on ``device``."""
-    return (
+    if not (
         _CUTE_AVAILABLE
         and device.type == "cuda"
         and torch.cuda.get_device_capability(device) == (10, 0)
-    )
+    ):
+        return False
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    return dev_idx not in _FAILED_DEVICES
 
 
 def _pad_mod_rows(mod: torch.Tensor) -> torch.Tensor:
@@ -623,11 +633,32 @@ def _adaln_gate_res_norm_mod_cute_op(
             f"Expected idx length {rows} matching flattened x rows, got {idx.shape[0]}"
         )
 
+    if rows == 0:
+        return (
+            torch.empty(x.shape, dtype=torch.bfloat16, device=x.device),
+            torch.empty(x.shape, dtype=torch.bfloat16, device=x.device),
+        )
+
+    device_idx = x.device.index if x.device.index is not None else torch.cuda.current_device()
+    if not adaln_cute_available(x.device):
+        return fused_adaln.h3_gate_res_norm_mod(x, a, w, mod, idx, EPS, 2, 4, 3)
+
+    try:
+        with torch.cuda.device(x.device):
+            fn = _get_compiled(device_idx)
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except Exception as exc:
+        _FAILED_DEVICES.add(device_idx)
+        logger.warning(
+            "MiniMax-H3 CuTe-DSL AdaLN compile failed on cuda:%d (%s); falling back to Triton.",
+            device_idx,
+            exc,
+        )
+        return fused_adaln.h3_gate_res_norm_mod(x, a, w, mod, idx, EPS, 2, 4, 3)
+
     x1 = torch.empty((rows, D), dtype=torch.bfloat16, device=x2.device)
     m = torch.empty((rows, D), dtype=torch.bfloat16, device=x2.device)
-    if rows == 0:
-        return x1.view(x.shape), m.view(x.shape)
-
     a2 = _ensure_aligned_32(a.reshape(-1, D))
     w1 = _ensure_aligned_32(w)
     mod2 = _ensure_aligned_32(_pad_mod_rows(mod))
@@ -635,9 +666,8 @@ def _adaln_gate_res_norm_mod_cute_op(
     if not idx1.is_contiguous():
         idx1 = idx1.contiguous()
 
-    device_idx = x2.device.index if x2.device.index is not None else torch.cuda.current_device()
     with torch.cuda.device(x2.device):
-        _get_compiled(device_idx)(x2, a2, w1, mod2, idx1, x1, m)
+        fn(x2, a2, w1, mod2, idx1, x1, m)
     return x1.view(x.shape), m.view(x.shape)
 
 
