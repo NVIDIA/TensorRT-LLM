@@ -11,17 +11,21 @@ placeholder ids whose positions take the part's rows.
 
 Tensor payloads from clients are untrusted, so the server accepts them only when
 started with ``--enable_prompt_embeds``. Decoding is bounded by
-``TRTLLM_PROMPT_EMBEDS_MAX_BYTES`` per request and runs off the event loop.
+``TRTLLM_PROMPT_EMBEDS_MAX_BYTES`` per request, read once at server startup,
+and runs off the event loop.
 """
 
 import os
 import uuid
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
 
 import torch
 
 from tensorrt_llm.inputs.utils import load_base64_tensor_sized
+
+if TYPE_CHECKING:
+    from starlette.requests import Request
 
 PROMPT_EMBEDS_PART_TYPE = "prompt_embeds"
 
@@ -50,13 +54,23 @@ class ChatPromptEmbedsPart:
 
 
 def prompt_embeds_max_bytes() -> int:
-    """Return the per-request limit on decoded ``prompt_embeds`` bytes."""
+    """Return the per-request limit on decoded ``prompt_embeds`` bytes.
+
+    Raises:
+        ValueError: ``TRTLLM_PROMPT_EMBEDS_MAX_BYTES`` is set but is not a
+            positive integer.
+    """
     value = os.environ.get(PROMPT_EMBEDS_MAX_BYTES_ENV)
     if value is None:
         return DEFAULT_PROMPT_EMBEDS_MAX_BYTES
-    limit = int(value)
+    try:
+        limit = int(value)
+    except ValueError:
+        limit = 0
     if limit <= 0:
-        raise ValueError(f"{PROMPT_EMBEDS_MAX_BYTES_ENV} must be positive, got {value!r}")
+        raise ValueError(
+            f"{PROMPT_EMBEDS_MAX_BYTES_ENV} must be a positive integer byte count, got {value!r}."
+        )
     return limit
 
 
@@ -153,3 +167,20 @@ def has_prompt_embeds_parts(messages: Any) -> bool:
         ):
             return True
     return False
+
+
+async def raw_body_has_prompt_embeds(raw_request: Optional["Request"]) -> bool:
+    """Whether the raw chat body carries a ``prompt_embeds`` part.
+
+    Validated messages can hide content behind a single-pass iterator (e.g. a
+    tool message with ``tool_call_id``), so the raw JSON is checked as well;
+    the request already parsed it, and ``Request.json`` returns that parse. A
+    request without a readable body counts as having none.
+    """
+    if raw_request is None:
+        return False
+    try:
+        body = await raw_request.json()
+    except (ValueError, RuntimeError):
+        return False
+    return isinstance(body, dict) and has_prompt_embeds_parts(body.get("messages"))

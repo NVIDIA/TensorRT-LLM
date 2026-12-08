@@ -58,7 +58,8 @@ from tensorrt_llm.inputs.multimodal import (MultimodalServerConfig,
                                             _validate_media_io_kwargs)
 from tensorrt_llm.inputs.prefix_token_cache import tokenization_routing_key
 from tensorrt_llm.inputs.prompt_embeds import prebuild_prompt_embeds
-from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
+from tensorrt_llm.inputs.registry import (BaseMultimodalInputProcessor,
+                                          DefaultInputProcessor)
 from tensorrt_llm.inputs.utils import ConversationMessage
 from tensorrt_llm.llmapi import DisaggregatedParams as LlmDisaggregatedParams
 from tensorrt_llm.llmapi import MultimodalEncoder, SchedulingParams, tracing
@@ -150,7 +151,8 @@ from tensorrt_llm.serve.prompt_embeds import (DISABLED_MESSAGE,
                                               decode_prompt_embeds,
                                               has_prompt_embeds_parts,
                                               model_hidden_size,
-                                              prompt_embeds_max_bytes)
+                                              prompt_embeds_max_bytes,
+                                              raw_body_has_prompt_embeds)
 from tensorrt_llm.serve.render import (HarmonyConversionError, RenderResources,
                                        UnsupportedRenderError,
                                        mount_render_endpoints,
@@ -348,23 +350,6 @@ def _configure_parser_special_token_decoding(
         sampling_params.spaces_between_special_tokens = False
 
 
-async def _raw_body_has_prompt_embeds(raw_request: Optional[Request]) -> bool:
-    """Whether the raw chat body carries a prompt_embeds part.
-
-    Validated messages can hide content behind a single-pass iterator (e.g. a
-    tool message with ``tool_call_id``), so the raw JSON is checked as well;
-    the request already parsed it, and ``Request.json`` returns that parse. A
-    request without a readable body counts as having none.
-    """
-    if raw_request is None:
-        return False
-    try:
-        messages = (await raw_request.json()).get("messages")
-    except (ValueError, AttributeError, RuntimeError):
-        return False
-    return has_prompt_embeds_parts(messages)
-
-
 def _snapshot_embeds_prompt(prompt: Dict[str, Any]) -> Dict[str, Any]:
     """Validate a prompt_embeds prompt and take the engine's owned snapshot.
 
@@ -378,11 +363,11 @@ def _snapshot_embeds_prompt(prompt: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _prepare_completion_embeds(
-        payloads: List[str],
+        payloads: List[str], max_bytes: int,
         hidden_size: Optional[int]) -> List[Dict[str, Any]]:
     """Decode completion prompt_embeds payloads into engine prompts; blocking."""
     tensors = decode_prompt_embeds(payloads,
-                                   max_bytes=prompt_embeds_max_bytes(),
+                                   max_bytes=max_bytes,
                                    hidden_size=hidden_size)
     return [_snapshot_embeds_prompt({"prompt_embeds": t}) for t in tensors]
 
@@ -854,6 +839,9 @@ class OpenAIServer(_VideoRoutesMixin):
         self.allow_request_chat_template = allow_request_chat_template
         # Clients may send tensor payloads (prompt_embeds) only when enabled.
         self.enable_prompt_embeds = enable_prompt_embeds
+        # Read at startup so a bad TRTLLM_PROMPT_EMBEDS_MAX_BYTES fails here.
+        self._prompt_embeds_max_bytes = (prompt_embeds_max_bytes()
+                                         if enable_prompt_embeds else None)
         self._internal_disagg_auth_key = internal_disagg_auth_key
         self._enable_rl_control_endpoints = enable_rl_control_endpoints
         self._rl_control_api_key = rl_control_api_key
@@ -2496,18 +2484,30 @@ class OpenAIServer(_VideoRoutesMixin):
             self,
             disaggregated_params: Optional[LlmDisaggregatedParams]) -> None:
         """Reject a prompt_embeds request this server cannot serve."""
-        if not self.enable_prompt_embeds:
-            raise ValueError(DISABLED_MESSAGE)
+        # Disaggregated workers are launched without the flag, so the request
+        # type is checked first.
         if (disaggregated_params is not None and
                 disaggregated_params.request_type != "context_and_generation"):
             raise ValueError(
                 "prompt_embeds is not supported with disaggregated serving.")
+        if not self.enable_prompt_embeds:
+            raise ValueError(DISABLED_MESSAGE)
 
     def _check_chat_prompt_embeds(
             self, request: ChatCompletionRequest,
             disaggregated_params: Optional[LlmDisaggregatedParams]) -> None:
         """Reject a chat request whose options cannot apply to prompt_embeds parts."""
         self._check_prompt_embeds_allowed(disaggregated_params)
+        input_processor = getattr(self.generator, "input_processor", None)
+        if input_processor is not None and not isinstance(
+                input_processor, DefaultInputProcessor):
+            # Parts are placed with the text tokenizer, which these models
+            # (VLMs among them) do not prompt through.
+            raise ValueError(
+                "prompt_embeds content parts are not supported on "
+                "/v1/chat/completions for this model (its prompts are "
+                f"processed by {type(input_processor).__name__}); send the "
+                "embeddings as prompt_embeds to /v1/completions instead.")
         if request.prompt_token_ids is not None or request.prompt_token_ids_b64:
             raise ValueError(
                 "prompt_embeds parts cannot be combined with prompt_token_ids.")
@@ -2527,7 +2527,7 @@ class OpenAIServer(_VideoRoutesMixin):
         """Decode a request's prompt_embeds payloads off the event loop."""
         decode = functools.partial(decode_prompt_embeds,
                                    payloads,
-                                   max_bytes=prompt_embeds_max_bytes(),
+                                   max_bytes=self._prompt_embeds_max_bytes,
                                    hidden_size=model_hidden_size(
                                        self.model_config))
         return await asyncio.get_running_loop().run_in_executor(
@@ -3728,7 +3728,9 @@ class OpenAIServer(_VideoRoutesMixin):
         try:
             if isinstance(request.prompt, list) and not request.prompt:
                 return self.create_error_response("'prompt' must not be empty.")
-            if request.prompt is None:
+            if request.prompt is None or (request.prompt == "" and
+                                          request.prompt_embeds is not None):
+                # An empty prompt beside prompt_embeds is no prompt.
                 prompts = []
             elif isinstance(request.prompt, str) or \
                 (isinstance(request.prompt, list) and isinstance(request.prompt[0], int)):
@@ -3742,6 +3744,7 @@ class OpenAIServer(_VideoRoutesMixin):
                     request.prompt_embeds, list) else [request.prompt_embeds])
                 embeds_prompts = await self._run_input_processor(
                     functools.partial(_prepare_completion_embeds, payloads,
+                                      self._prompt_embeds_max_bytes,
                                       model_hidden_size(self.model_config)))
                 prompts = embeds_prompts + list(prompts)
                 embeds_prompts = None
@@ -3900,7 +3903,7 @@ class OpenAIServer(_VideoRoutesMixin):
         input_started = _start_input_processing()
         try:
             if has_prompt_embeds_parts(
-                    request.messages) or await _raw_body_has_prompt_embeds(
+                    request.messages) or await raw_body_has_prompt_embeds(
                         raw_request):
                 # Harmony renders messages itself and would drop the part.
                 return self.create_error_response(

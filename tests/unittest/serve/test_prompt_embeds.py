@@ -8,7 +8,7 @@ import io
 import json
 import warnings
 from types import SimpleNamespace
-from typing import Any, Dict, Iterator, List
+from typing import Any, Dict, Iterator, List, Optional
 
 import pytest
 import torch
@@ -185,12 +185,38 @@ def test_completion_byte_limit_counts_whole_archive(serve_env: ServeTestEnv, mon
     payload = _b64(torch.zeros(16, HIDDEN))
     archive = len(base64.b64decode(payload))
     assert archive > torch.zeros(16, HIDDEN).untyped_storage().nbytes()
+    for limit, status in ((2 * archive - 1, 400), (2 * archive, 200)):
+        # The limit is read when the server starts.
+        monkeypatch.setenv(PROMPT_EMBEDS_MAX_BYTES_ENV, str(limit))
+        server, client = _client(serve_env)
+        with client:
+            assert _completion(client, prompt_embeds=[payload, payload]).status_code == status
+        assert len(server.generator.generate_calls) == (2 if status == 200 else 0)
+
+
+@pytest.mark.parametrize("value", ["256MiB", "", "0", "-1"])
+def test_bad_byte_limit_fails_startup(
+    serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    """A bad TRTLLM_PROMPT_EMBEDS_MAX_BYTES stops a server that enables prompt_embeds."""
+    monkeypatch.setenv(PROMPT_EMBEDS_MAX_BYTES_ENV, value)
+    with pytest.raises(ValueError, match=PROMPT_EMBEDS_MAX_BYTES_ENV):
+        _client(serve_env)
+    # The variable is not read when prompt_embeds are disabled.
+    _client(serve_env, enabled=False)
+
+
+@pytest.mark.parametrize("prompt", ["", None])
+def test_completion_empty_prompt_beside_payload(
+    serve_env: ServeTestEnv, prompt: Optional[str]
+) -> None:
+    """An empty prompt next to prompt_embeds is no prompt, not a second one."""
     server, client = _client(serve_env)
     with client:
-        for limit, status in ((2 * archive - 1, 400), (2 * archive, 200)):
-            monkeypatch.setenv(PROMPT_EMBEDS_MAX_BYTES_ENV, str(limit))
-            assert _completion(client, prompt_embeds=[payload, payload]).status_code == status
-    assert len(server.generator.generate_calls) == 2
+        response = _completion(client, prompt_embeds=_b64(torch.zeros(2, HIDDEN)), prompt=prompt)
+    assert response.status_code == 200, response.text
+    assert len(server.generator.generate_calls) == 1
+    assert len(response.json()["choices"]) == 1
 
 
 def test_completion_line_wrapped_payload_near_limit(serve_env: ServeTestEnv, monkeypatch) -> None:
@@ -300,13 +326,17 @@ def test_chat_unsupported_combinations(
     assert server.generator.generate_calls == []
 
 
+@pytest.mark.parametrize("enabled", [True, False])
 @pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
 @pytest.mark.parametrize("route", ["completion", "chat"])
 def test_disaggregated_request_rejected(
-    serve_env: ServeTestEnv, route: str, request_type: str
+    serve_env: ServeTestEnv, route: str, request_type: str, enabled: bool
 ) -> None:
-    """A disaggregated worker refuses prompt_embeds on either route."""
-    server, client = _client(serve_env)
+    """A disaggregated worker refuses prompt_embeds on either route, with or without the flag.
+
+    Disaggregated workers are launched without the flag, so the request type is checked first.
+    """
+    server, client = _client(serve_env, enabled=enabled)
     rows = torch.zeros(2, HIDDEN)
     params = {"disaggregated_params": {"request_type": request_type}}
     with client:
@@ -360,6 +390,28 @@ def test_chat_part_without_data(serve_env: ServeTestEnv) -> None:
         )
     assert response.status_code == 400
     assert "needs data (or prompt_embeds.data)" in response.json()["message"]
+    assert server.generator.generate_calls == []
+
+
+class _OtherInputProcessor:
+    """An input processor that is not the default text one, as VLMs register."""
+
+    def __init__(self, tokenizer: Any) -> None:
+        self.tokenizer = tokenizer
+
+
+def test_chat_part_refused_for_non_default_input_processor(serve_env: ServeTestEnv) -> None:
+    """Parts are refused before decoding on models that do not prompt through the text tokenizer."""
+    server, client = _client(serve_env)
+    server.generator.input_processor = _OtherInputProcessor(server.tokenizer)
+    with client:
+        # Not a valid payload: decoding it would fail with a different message.
+        part = {"type": "prompt_embeds", "data": "not base64!"}
+        response = _chat(client, [{"role": "user", "content": [part]}])
+    assert response.status_code == 400
+    message = response.json()["message"]
+    assert "_OtherInputProcessor" in message
+    assert "/v1/completions" in message
     assert server.generator.generate_calls == []
 
 
