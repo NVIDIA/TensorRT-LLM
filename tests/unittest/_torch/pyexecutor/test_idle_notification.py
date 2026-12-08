@@ -554,6 +554,8 @@ def _ordinary_executor() -> SimpleNamespace:
             has_retiring_gen_receives=False,
             has_local_retiring_gen_receives=False,
             requires_gen_cancellation_consensus=False,
+            # No pace group (#23525's group pace): a tracked send waits as without one.
+            has_pace_group=False,
         ),
         drafter=None,
         draft_model_engine=None,

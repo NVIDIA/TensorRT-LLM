@@ -344,6 +344,11 @@ class DisaggTransferCoordinator:
             self._paces_on_progress = True
 
     @property
+    def has_pace_group(self) -> bool:
+        """Whether a pace group is installed (set_pace_group): idle passes pace as a group."""
+        return self._pace_group is not None
+
+    @property
     def _pace_rides_batch_gather(self) -> bool:
         """Whether every rank's pace vote rides ``PyExecutor._can_queue``'s batch-size allgather.
 
