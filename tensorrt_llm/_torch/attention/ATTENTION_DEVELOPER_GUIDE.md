@@ -1213,8 +1213,10 @@ to over a minute to compile; running it takes milliseconds.
 - Parametrize over configurations that dispatch can reach, such as the gate in
   `supports_dsv4_epilogue_fusion`, and reuse geometries across tests in a file
   so they share compiled kernels.
-- Compare against the Vanilla golden or a PyTorch reference. Adding another JIT
-  backend as a second comparison also builds that backend's kernels.
+- In a test of one kernel or backend, compare against the Vanilla golden or a
+  PyTorch reference. Adding another JIT backend as a second comparison also
+  builds that backend's kernels; cross-backend consistency is checked in
+  `test_attention_backends.py`.
 - Test planning, caching, and dispatch logic with fakes rather than real
   compiles.
 - Measure the cold and warm cost before adding a test: run

@@ -39,6 +39,13 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(autouse=True)
+def _trtllm_backend_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    # PrimTS serves the TRTLLM backend. test_attention_backends.py compares
+    # FlashInfer; comparing it here only adds cold FlashInfer JIT builds.
+    monkeypatch.setattr(backend_case, "BACKENDS_UNDER_TEST", ("TRTLLM",))
+
+
 _QWEN2_7B = {
     "num_heads": 28,
     "num_kv_heads": 4,
