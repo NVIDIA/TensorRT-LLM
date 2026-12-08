@@ -1853,7 +1853,7 @@ def test_generation_wrapper_plans_once_and_reads_live_fixed_metadata(
         )
     )
     wrapper = create_autospec(prims_decode_module.BatchDecodePagedTSWrapper, instance=True)
-    wrapper._plan_state = SimpleNamespace(
+    wrapper.plan_state = SimpleNamespace(
         policy=(
             ("use_split_kv", use_split_kv),
             ("use_separate_reduction_kernel", use_separate_reduction_kernel),
@@ -3510,11 +3510,11 @@ def test_prims_ts_decode_task_manager_builds_schedule_without_gpu(seq_len_kv: in
     pytest.importorskip("cutlass.experimental.task_scheduling")
     from cutlass.experimental.task_scheduling.task_manager import TaskManager
 
-    from tensorrt_llm._torch.attention.backends.prims_ts.kernels.fmha_decode.fmha_decode_config import (
-        make_decode_config,
-    )
-    from tensorrt_llm._torch.attention.backends.prims_ts.kernels.fmha_decode.fmha_decode_kernel import (
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.decode.kernel.kernel import (
         build_decode_task_manager,
+    )
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.decode.kernel.selection import (
+        make_decode_config,
     )
 
     cfg = make_decode_config(headdim=128)

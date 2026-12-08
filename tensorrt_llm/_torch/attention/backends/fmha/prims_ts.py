@@ -1982,7 +1982,7 @@ class PrimsTSFmha(PhasedFmha):
             softmax_scale=softmax_scale,
             output_scale=output_scale,
         )
-        plan_state = wrapper._plan_state
+        plan_state = wrapper.plan_state
         if plan_state is None:
             raise RuntimeError("PrimTS decode wrapper has no compiled plan.")
         # Only the fused global-memory reducer consumes the split-KV counter.
