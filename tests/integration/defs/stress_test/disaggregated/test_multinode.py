@@ -183,7 +183,10 @@ def _worker_config(config: _StressConfig, generation: bool) -> dict[str, object]
         from defs.accuracy.test_glm53_flash import TestGLM53FlashFP8
         from pydantic import BaseModel
 
-        baseline = TestGLM53FlashFP8._llm_kwargs()
+        baseline = TestGLM53FlashFP8._llm_kwargs(
+            tp_size=config.worker_config["tensor_parallel_size"],
+            ep_size=config.worker_config["moe_expert_parallel_size"],
+        )
         baseline = {
             key: value.model_dump(mode="json", exclude_none=True, exclude_unset=True)
             if isinstance(value, BaseModel)
