@@ -144,6 +144,14 @@ public:
             {
                 fail("ShmRing: ftruncate failed");
             }
+            int alloc = 0;
+            while ((alloc = posix_fallocate(mFd, 0, static_cast<off_t>(mTotalSize))) == EINTR)
+            {
+            }
+            if (alloc != 0)
+            {
+                fail("ShmRing: posix_fallocate failed");
+            }
         }
         else if (fstat(mFd, &st) != 0 || st.st_size < static_cast<off_t>(kHeaderBytes + kMinCap))
         {
@@ -198,7 +206,6 @@ public:
         bool const isOwner = (::getpid() == mOwnerPid);
         if (mHdr != nullptr && isOwner)
         {
-            (mIsWriter ? mHdr->closed : mHdr->readerClosed).store(1U, kSeq);
             futexOp(mHdr->notifySeq, FUTEX_WAKE, 1U);
             futexOp(mHdr->spaceSeq, FUTEX_WAKE, 1U);
         }
@@ -213,6 +220,12 @@ public:
             {
                 cpuRelax();
             }
+        }
+        if (mHdr != nullptr && isOwner)
+        {
+            (mIsWriter ? mHdr->closed : mHdr->readerClosed).store(1U, kSeq);
+            futexOp(mHdr->notifySeq, FUTEX_WAKE, 1U);
+            futexOp(mHdr->spaceSeq, FUTEX_WAKE, 1U);
         }
         if (mBase != nullptr)
         {
@@ -446,6 +459,8 @@ void initBindings(nb::module_& m)
             nb::arg("max_bytes") = size_t{2U * 1024U * 1024U})
         .def("unlink_shm", &ShmRing::unlinkShm)
         .def("close", &ShmRing::closeRing, nb::arg("unlink_shm") = false)
+        .def("is_writer_waiting",
+            [](ShmRing const& s) { return s.hdr() != nullptr && s.hdr()->writerWaiting.load(kAcq) != 0U; })
         .def("is_reader_closed", [](ShmRing const& s) { return !s.hdr() || s.hdr()->readerClosed.load(kAcq) != 0U; })
         .def("is_closed_and_empty",
             [](ShmRing const& s)
