@@ -200,6 +200,35 @@ def test_values_submitted_together_reach_the_same_advance():
     index, inputs = state.dispatch()
     assert index == 0 and set(inputs) == {"action", "camera", "gain"}
     assert inputs["action"] is action and inputs["camera"] is camera and inputs["gain"] == 2.0
+    # The second set carried no gain: the one applied at advance 0 still holds.
+    index, inputs = state.dispatch()
+    assert index == 1 and inputs["gain"] == 2.0 and inputs["camera"] is camera
+
+
+def test_live_value_given_with_a_set_waits_for_that_sets_advance():
+    state = SessionState(1, robot_caps())
+    action, camera = torch.ones(7), torch.eye(4)
+    assert state.admit({"action": action, "camera": camera}) == 0
+    assert state.admit({"action": action, "camera": camera, "gain": 2.0}) == 1
+    assert state.admit({"action": action, "camera": camera}) == 2
+    assert state.live == {"gain": 1.0}
+    assert state.dispatch()[1]["gain"] == 1.0  # advance 0 was submitted before the gain
+    assert state.dispatch()[1]["gain"] == 2.0
+    assert state.dispatch()[1]["gain"] == 2.0
+
+
+def test_live_value_given_alone_replaces_the_ones_waiting_with_sets():
+    state = SessionState(1, robot_caps())
+    action, camera = torch.ones(7), torch.eye(4)
+    assert state.admit({"action": action, "camera": camera}) == 0
+    assert state.admit({"action": action, "camera": camera, "gain": 2.0}) == 1
+    # Newer than the gain waiting with set 1: read from the next advance on, and
+    # set 1 no longer brings the older one back.
+    assert state.admit({"gain": 3.0}) == 0
+    assert [state.dispatch()[1]["gain"] for _ in range(2)] == [3.0, 3.0]
+    assert state.admit({"action": action, "camera": camera, "gain": 4.0}) == 2
+    index, inputs = state.dispatch()
+    assert index == 2 and inputs["gain"] == 4.0 and inputs["action"] is action
 
 
 def test_queued_values_are_admitted_as_one_set_or_not_at_all():

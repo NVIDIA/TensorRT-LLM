@@ -45,12 +45,13 @@ class SessionState:
         self.session_id = session_id
         self.capabilities = capabilities
         # The inputs of the advances not yet dispatched, oldest first: per
-        # advance, one value of every queued input. Holds up to the declared queue
-        # depth. A value is whatever the pipeline's validator accepted: opaque
-        # here, only carried to advance().
+        # advance, one value of every queued input, plus the live values submitted
+        # with that set, which take effect at that advance. Holds up to the
+        # declared queue depth. A value is whatever the pipeline's validator
+        # accepted: opaque here, only carried to advance().
         self.queue: Deque[Dict[str, object]] = deque()
-        # The current value of every live input: the default until the first
-        # submit, which later submits replace and every advance reads.
+        # The value of every live input as of the last dispatched advance and the
+        # live-only submits since: the default until the first submit.
         self.live: Dict[str, object] = {s.name: s.default for s in capabilities.live_inputs}
         # Advances dispatched so far; the next one gets this index.
         self.next_advance = 0
@@ -67,9 +68,13 @@ class SessionState:
     def admit(self, values: Dict[str, object]) -> int:
         """Validate and admit the values of one submit, all of them or none.
         Queued values come as one set, a value for every queued input, and wait
-        for the advance that consumes them; live values replace the current ones.
-        Returns the advance index: of the advance that will consume the queued
-        values, or with live values only, of the next advance to be dispatched.
+        for the advance that consumes them; live values submitted with a set take
+        effect at that advance and hold from then on. Live values submitted alone
+        take effect at the next advance to be dispatched and replace the values of
+        the same inputs still waiting with a set, so an advance never reads a live
+        value older than one an earlier advance read. Returns the advance index:
+        of the advance that will consume the set, or with live values only, of
+        the next advance to be dispatched.
         Raises ``ValueError`` (an unknown input, the declared type, the validator,
         an incomplete set), ``SessionQueueFull`` or ``SessionEnded``; a rejection
         changes nothing."""
@@ -89,6 +94,9 @@ class SessionState:
                 queued[name] = value
         if not queued:
             self.live.update(values)
+            for waiting in self.queue:
+                for name in values:
+                    waiting.pop(name, None)
             return self.next_advance
         missing = [s.name for s in self.capabilities.queue_inputs if s.name not in queued]
         if missing:
@@ -106,8 +114,7 @@ class SessionState:
             raise SessionQueueFull(
                 f"the queue holds the inputs of {depth} advances; retry after the next advance"
             )
-        self.live.update((name, value) for name, value in values.items() if name not in queued)
-        self.queue.append(queued)
+        self.queue.append(dict(values))
         return index
 
     def admitted_count(self) -> int:
@@ -138,13 +145,15 @@ class SessionState:
 
     def dispatch(self) -> Tuple[int, Dict[str, object]]:
         """Start the next advance: its index, and its inputs, the oldest waiting
-        value of every queued input and the current value of every live input."""
+        value of every queued input and the value of every live input, with the
+        live values submitted with that set applied."""
         index = self.next_advance
         self.next_advance = index + 1
-        inputs = dict(self.live)
-        if self.capabilities.queue_inputs:
-            inputs.update(self.queue.popleft())
-        return index, inputs
+        if not self.capabilities.queue_inputs:
+            return index, dict(self.live)
+        values = self.queue.popleft()
+        self.live.update((name, value) for name, value in values.items() if name in self.live)
+        return index, {**self.live, **values}
 
     # ---- results
 

@@ -353,12 +353,14 @@ class VisualGenSession:
         The values are admitted together or not at all, and one advance applies
         them at once. Each input appears at most once. Values of queued inputs
         come as one set, a value for every queued input; the index is the advance
-        that will consume the set. With live inputs only, the index is the next
-        advance not yet dispatched when the values were admitted, so every
-        advance from that index on reads these values or later ones for the same
-        inputs. Raises ``ValueError`` (invalid input), ``SessionQueueFull``
-        (retry after the next advance) or ``SessionEnded``. From async code use
-        ``submit_async()``.
+        that will consume the set, and live values given with the set take effect
+        at that advance, not before. With live inputs only, the index is the next
+        advance not yet dispatched when the values were admitted, and the values
+        replace those of the same inputs given with sets that still wait. Either
+        way, every advance from the index on reads these live values or ones
+        submitted later. Raises ``ValueError`` (invalid input),
+        ``SessionQueueFull`` (retry after the next advance) or ``SessionEnded``.
+        From async code use ``submit_async()``.
         """
         fut = self._client.session_submit(self._channel, self._values(inputs))
         try:
