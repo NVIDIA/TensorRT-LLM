@@ -22,6 +22,7 @@
 
 #if defined(TORCH_CUDA)
 #include "tensorrt_llm/common/profiler.h"
+#include <cuda.h>
 #include <limits>
 #endif
 
@@ -68,9 +69,16 @@ inline void addKvTransferMetadata(common::ProfilerMetadata& metadata, KvTransfer
     {
         return;
     }
+    // Looking up a stream ID can invalidate an active graph capture. Driver queries
+    // report errors directly, preserving the workload's CUDA Runtime last error.
+    CUstreamCaptureStatus captureStatus{};
+    if (cuStreamIsCapturing(stream, &captureStatus) != CUDA_SUCCESS || captureStatus != CU_STREAM_CAPTURE_STATUS_NONE)
+    {
+        return;
+    }
     unsigned long long streamId{};
-    auto const streamError = cudaStreamGetId(stream, &streamId);
-    if (streamError == cudaSuccess
+    auto const streamError = cuStreamGetId(stream, &streamId);
+    if (streamError == CUDA_SUCCESS
         && streamId <= static_cast<unsigned long long>(std::numeric_limits<std::int64_t>::max()))
     {
         metadata.add("kv.cuda_stream_id", static_cast<std::int64_t>(streamId));
