@@ -307,7 +307,10 @@ def _force_mhc_deterministic() -> bool:
 
 def _pre_mapping_deterministic_tactic(n_out: int) -> tuple[str, int, int, int]:
     """Fixed single-split FMA + BigFuse-256 tactic with a single reduction order."""
-    tile_n = next((tn for tn in (6, 4, 2, 1) if n_out % tn == 0), 1)
+    tile_n = next(
+        (tn for tn in reversed(_FMA_TILE_N_OPTIONS) if tn <= 6 and n_out % tn == 0),
+        1,
+    )
     return ("fma", tile_n, 1, _PRE_MAPPING_DETERMINISTIC_BIGFUSE_BS)
 
 
@@ -558,6 +561,9 @@ def mhc_pre_mapping_fused(
 
     Backend selection is handled by the autotuner at warmup.
     Falls back to FMA when DeepGEMM is unavailable or cache misses.
+    With ``FORCE_DETERMINISTIC=1`` or ``FORCE_MHC_KERNEL_DETERMINISTIC=1`` the
+    autotuner is bypassed and a fixed single-split FMA + BigFuse-256 tactic runs
+    so the reduction order does not vary across token buckets or engine replicas.
 
     Args:
         w_t: [N, K] float32 weight (row-major, pre-transposed).
