@@ -1807,14 +1807,17 @@ class Sender(SenderBase):
         if retirement_event is not None and not retirement_event.wait(self._retirement_timeout_s):
             # Keep the handle and its memory rooted. Ordinary error cleanup
             # cannot safely recycle these buffers after retirement times out.
-            self._fail_agent_recovery(generation, getattr(task, "_unique_rid", -1), started_at)
+            # A standalone task has a transfer key, not an executor-local ID.
+            self._fail_agent_recovery(
+                generation, session.request_id if session is not None else -1, started_at
+            )
             raise SystemExit("NIXL agent retirement timed out")
         return completed, detail
 
     def _fail_agent_recovery(
         self,
         generation: int,
-        request_id: int,
+        local_request_id: int,
         started_at: float,
         *,
         direction: Literal["send", "receive"] = "send",
@@ -1824,7 +1827,7 @@ class Sender(SenderBase):
         assert callback is not None
         callback(
             QuiescenceFatalEvent(
-                request_id=request_id,
+                request_id=local_request_id,
                 direction=direction,
                 reason=f"NIXL agent {self._agent.name}, generation={generation}: recovery timed out",
                 started_at=started_at,

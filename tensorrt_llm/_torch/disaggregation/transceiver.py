@@ -1656,7 +1656,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                     if recovery_enabled:
                         sender._fail_agent_recovery(
                             sender._agent_generation,
-                            rid,
+                            session.request_id,
                             started_at,
                             direction="receive" if isinstance(session, RxSession) else "send",
                         )

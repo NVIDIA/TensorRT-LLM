@@ -50,11 +50,11 @@ from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._utils import mpi_rank
-from tensorrt_llm.executor.executor import GenerationExecutor
+from tensorrt_llm.executor.mpi_session import MpiSession
 from tensorrt_llm.executor.utils import PostprocWorkerConfig
 from tensorrt_llm.executor.worker import GenerationExecutorWorker
+from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
 from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
-from tensorrt_llm.llmapi.mpi_session import MpiSession
 
 _CAPTURE_STOP = threading.Event()
 _capture_thread: threading.Thread | None = None
