@@ -4586,16 +4586,28 @@ class PyExecutor:
         when the length did not change, for example after it was suspended
         while the length grew. If the pool cannot hold the extra slots, the
         step drafts the longest length every request was sized for.
+
+        Ranks that run a forward together need the same draft length, but
+        with attention DP, context or pipeline parallelism each rank grows
+        its own pool, so one can run out where the others do not. The caller
+        runs this only for a batch every rank queues, so all ranks reach the
+        reduction together and draft the shortest length any of them holds.
         """
-        if not self._is_kv_manager_v2 or self._extend_kv_to_drafts(
-                scheduled_batch):
+        if not self._is_kv_manager_v2:
             return
-        # Requests extended before the pool ran out give the unused slots back
-        # when the step is reconciled.
-        self.runtime_draft_len = update_draft_len(
-            self.model_engine,
-            scheduled_batch,
-            draft_len=self._allocated_draft_len(scheduled_batch))
+        if self._extend_kv_to_drafts(scheduled_batch):
+            draft_len = self.runtime_draft_len
+        else:
+            draft_len = self._allocated_draft_len(scheduled_batch)
+        if self.dist is not None and self.dist.world_size > 1:
+            draft_len = self.dist.allreduce(draft_len, op=ReduceOp.MIN)
+        if draft_len == self.runtime_draft_len:
+            return
+        # Requests extended past the length the step drafts give the unused
+        # slots back when the step is reconciled.
+        self.runtime_draft_len = update_draft_len(self.model_engine,
+                                                  scheduled_batch,
+                                                  draft_len=draft_len)
 
     def _extend_kv_to_drafts(self, scheduled_batch: ScheduledRequests) -> bool:
         """Extend each generation request's KV to its drafts; False if one does not fit."""
