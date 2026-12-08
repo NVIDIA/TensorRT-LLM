@@ -46,7 +46,7 @@ from .transformer_flux3 import (
     TEXT,
     Flux3Transformer2DModel,
 )
-from .variants import load_variant_weights
+from .variants import check_variant, load_variant_weights
 
 # Constant timestep shift of the FLUX 3 sampling recipe.
 SCHEDULER_SHIFT = 6.93
@@ -71,11 +71,10 @@ TEXT_TOKEN_MULTIPLE = math.gcd(TEXT_PAD_MULTIPLE, TEXT_MAX_TOKENS)
 # Text windows that warmup compiles and captures, for t2i and the edit at each resolution.
 WARMUP_TEXT_WINDOWS = (TEXT_PAD_MULTIPLE, 2 * TEXT_PAD_MULTIPLE)
 
+_TRANSFORMER_PATTERN = "transformer/*"
 _DOWNLOAD_PATTERNS = [
     "modular_model_index.json",
-    "transformer/*",
-    # Pre-quantized transformers selected by pipeline_config.variant.
-    "variants/*",
+    _TRANSFORMER_PATTERN,
     "vae/*",
     "text_encoder/*",
     "LICENSE.md",
@@ -437,6 +436,18 @@ class Flux3Pipeline(BasePipeline):
     # -------------------------------------------------------------------------
     # Loading
     # -------------------------------------------------------------------------
+
+    @classmethod
+    def hf_download_patterns(
+        cls, patterns: List[str], pipeline_config: Dict[str, Any]
+    ) -> List[str]:
+        """With a variant, fetch its weights in place of the BF16 transformer weights."""
+        variant = check_variant(pipeline_config.get("variant"))
+        if variant is None:
+            return patterns
+        # A variant still takes its transformer config from transformer/config.json.
+        kept = [pattern for pattern in patterns if pattern != _TRANSFORMER_PATTERN]
+        return [*kept, "transformer/config.json", f"variants/{variant}/*"]
 
     def _init_transformer(self) -> None:
         self.transformer = Flux3Transformer2DModel(

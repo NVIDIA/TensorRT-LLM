@@ -187,9 +187,8 @@ The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/
 - FLUX 3 encodes the prompt as given, without prompt upsampling. Write full scene captions, or
   upsample offline with `black-forest-labs/flux-3-image-klein-pup`.
 - `pipeline_config.variant: nvfp4` or `fp8r` loads BFL's pre-quantized transformer weights.
-  Loading by Hugging Face ID downloads both variants. To download one, fetch
-  `modular_model_index.json`, `transformer/config.json`, `text_encoder/*`, `vae/*` and
-  `variants/<variant>/*`, then pass the local directory.
+  Loading by Hugging Face ID downloads only the transformer weights `variant` selects. With
+  `HF_HUB_OFFLINE=1`, run once online after changing `variant`.
 - `nvfp4` and `fp8r` checkpoints, and load-time `FP8_PER_CHANNEL_PER_TOKEN`, run fused GEMM
   kernels on SM100/SM103/SM107 (these need `TRTLLM_ENABLE_PDL=1`, the default) and, for `nvfp4`,
   on SM120/SM121 at `tp_size` 1. `TRTLLM_DISABLE_FLUX3_FUSED_KERNELS=1` turns them and the
