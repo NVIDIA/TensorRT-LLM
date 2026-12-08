@@ -203,7 +203,9 @@ def _loop_executor(monkeypatch, decoder, batches, log):
 
     def sample_async(scheduled_batch, batch_outputs):
         log.append(("sample", scheduled_batch.batch_no))
-        return SimpleNamespace(batch_no=scheduled_batch.batch_no, device=None)
+        return SimpleNamespace(
+            batch_no=scheduled_batch.batch_no, device=None, nonfinite_requests=[]
+        )
 
     def update_requests(sample_state, *args):
         log.append(("synchronize", sample_state.batch_no))
@@ -324,7 +326,7 @@ def test_pp_executed_batch_fails_the_request_once_its_batch_is_synchronized(monk
     executor._handle_responses = lambda **kwargs: log.append(("responses", 1)) or []
     executed_batch = SimpleNamespace(
         scheduled_requests=batch,
-        sample_state=SimpleNamespace(batch_no=1, device=None),
+        sample_state=SimpleNamespace(batch_no=1, device=None, nonfinite_requests=[]),
         guided_batch_id=1,
         microbatch_id=0,
     )
