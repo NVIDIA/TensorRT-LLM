@@ -870,14 +870,15 @@ class TestDraftBudgetCoversTheTargetPool:
 
     @pytest.mark.parametrize("joint_reuse", [False, True], ids=["unpaired", "paired"])
     def test_unpaired_draft_caps_cover_at_live_request_capacity(self, joint_reuse: bool) -> None:
-        """Small-batch/short-seq unpaired pools cap at max_batch_size * max_seq_len instead of
+        """Small-batch/short-seq unpaired pools cap at live-request capacity instead of
         inflating to a free-memory-derived target pool capacity; paired pools still cover target."""
         c = _make_creator(max_gpu_total_bytes=10 * GB)
         c._max_batch_size = 4
         c._max_seq_len = 8192
+        c._disable_overlap_scheduler = True
         c._joint_kv_cache_reuse = joint_reuse
         c._get_draft_cache_cost = Mock(return_value=CacheCost(slope=2317, intercept=0))
-        # Current budget covers 40k tokens (> 4 * 8192 = 32,768), far below target's 800k.
+        # Current budget covers 40k tokens (> ceil(4 * 8192 / 0.95) = 34,493), far below 800k.
         draft = KvCacheConfig(max_gpu_total_bytes=2317 * 40_000)
         reserve_fn = c._build_draft_gpu_reservation_fn(c._kv_cache_config, draft)
         assert reserve_fn is not None
@@ -890,6 +891,62 @@ class TestDraftBudgetCoversTheTargetPool:
         else:
             assert extra == 0
             assert result is draft
+
+    @pytest.mark.parametrize(
+        "disable_overlap, is_disagg, pp_size, expected_seqs",
+        [
+            (False, False, 1, 8),
+            (True, True, 1, 8),
+            (False, False, 2, 8),
+            (True, False, 1, 4),
+        ],
+        ids=["overlap-non-pp", "disagg", "pp2-overlap", "no-overlap"],
+    )
+    def test_unpaired_draft_cap_accounts_for_overlap_disagg_and_resume_util(
+        self, disable_overlap: bool, is_disagg: bool, pp_size: int, expected_seqs: int
+    ) -> None:
+        c = _make_creator(max_gpu_total_bytes=10 * GB)
+        c._max_batch_size = 4
+        c._max_seq_len = 8192
+        c._disable_overlap_scheduler = disable_overlap
+        c._is_disagg = is_disagg
+        c._mapping.pp_size = pp_size
+        c._joint_kv_cache_reuse = False
+        draft_cost = CacheCost(slope=2317, intercept=0)
+        c._get_draft_cache_cost = Mock(return_value=draft_cost)
+        target_cfg = KvCacheConfig(max_gpu_total_bytes=10 * GB, max_util_for_resume=0.95)
+        draft = KvCacheConfig(max_gpu_total_bytes=2317 * 10_000)
+
+        expected_tokens = math.ceil((expected_seqs * 8192) / 0.95)
+        expected_needed = 2317 * expected_tokens
+        reserve_fn = c._build_draft_gpu_reservation_fn(target_cfg, draft)
+        assert reserve_fn is not None
+        extra = reserve_fn(800_000)
+        assert extra == expected_needed - draft.max_gpu_total_bytes
+        target = self._target(800_000, gpu_bytes=10 * GB - extra)
+        grown = c._cover_target_tokens_with_draft_budget(target, target_cfg, draft)
+        assert grown.max_gpu_total_bytes == expected_needed
+
+    def test_explicit_max_tokens_scales_by_resume_util_and_zero_target_budget_is_noop(
+        self,
+    ) -> None:
+        c = _make_creator(max_gpu_total_bytes=10 * GB)
+        c._max_batch_size = 64
+        c._max_seq_len = 262_144
+        c._get_draft_cache_cost = Mock(return_value=CacheCost(slope=2317, intercept=0))
+        target_cfg = KvCacheConfig(
+            max_gpu_total_bytes=10 * GB, max_tokens=100_000, max_util_for_resume=0.95
+        )
+        draft = KvCacheConfig(max_gpu_total_bytes=2317 * 90_000)
+        expected_tokens = math.ceil(100_000 / 0.95)
+        expected_needed = 2317 * expected_tokens
+        extra = expected_needed - draft.max_gpu_total_bytes
+        target = self._target(100_000, gpu_bytes=10 * GB - extra)
+        grown = c._cover_target_tokens_with_draft_budget(target, target_cfg, draft)
+        assert grown.max_gpu_total_bytes == expected_needed
+
+        zero_target = KvCacheConfig(max_gpu_total_bytes=0, max_tokens=100_000)
+        assert c._cover_target_tokens_with_draft_budget(target, zero_target, draft) is draft
 
     def test_helix_cp_does_not_double_scale_draft_slope(self) -> None:
         cp = 4
@@ -992,9 +1049,11 @@ class TestDraftBudgetCoversTheTargetPool:
         ]
         if estimating:
             assert target_call_kwargs["draft_gpu_budget_reservation_fn"] is None
+            assert target_call_kwargs["sync_draft_gpu_reservation"] is False
             assert draft_cfg.max_gpu_total_bytes == total_gpu
         else:
             assert target_call_kwargs["draft_gpu_budget_reservation_fn"] is not None
+            assert target_call_kwargs["sync_draft_gpu_reservation"] is True
             assert draft_cfg.max_gpu_total_bytes == 20 * target_tokens
             target_mgr = resources[ResourceManagerType.KV_CACHE_MANAGER]
             assert target_mgr.get_gpu_cache_bytes() + draft_cfg.max_gpu_total_bytes == total_gpu

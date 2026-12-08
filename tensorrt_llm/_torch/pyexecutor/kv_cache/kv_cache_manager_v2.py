@@ -2412,6 +2412,8 @@ class KVCacheManagerV2(BaseResourceManager):
     # pre-split draft budget) used during pool allocation to shrink this target
     # pool in place so target + separate draft stay within the combined budget.
     _draft_gpu_budget_reservation_fn: Optional[Callable[[int], int]] = None
+    _sync_draft_gpu_reservation: bool = False
+    _sparse_reserved_gpu_bytes: int = 0
     # Deferred KvCache closes of finished generation-only requests (enable_deferred_close);
     # __init__ gives each instance its own queue.
     _defer_close_enabled: bool = False
@@ -2598,6 +2600,7 @@ class KVCacheManagerV2(BaseResourceManager):
         remote_donor: Optional["RemoteMemDonor"] = None,
         gen_preemption_headroom: int = 0,
         draft_gpu_budget_reservation_fn: Optional[Callable[[int], int]] = None,
+        sync_draft_gpu_reservation: bool = False,
         **kwargs,
     ) -> None:
         # A donation started before this manager (remote_donor.start_donation) is owned from here and closed by
@@ -2608,6 +2611,7 @@ class KVCacheManagerV2(BaseResourceManager):
             if remote_config is not None and remote_config.donor is not None:
                 self._planned_donation = remote_config
             self._draft_gpu_budget_reservation_fn = draft_gpu_budget_reservation_fn
+            self._sync_draft_gpu_reservation = bool(sync_draft_gpu_reservation)
         self.mapping = mapping
         self.gen_preemption_headroom = gen_preemption_headroom
         self.dtype = dtype
@@ -3161,6 +3165,7 @@ class KVCacheManagerV2(BaseResourceManager):
             self._get_sparse_batch_buffer_bytes(kv_cache_config, tokens_per_block=tokens_per_block)
         )
         reserved_bytes = reserved_arena_bytes + self._sparse_batch_buffer_bytes
+        self._sparse_reserved_gpu_bytes = int(reserved_bytes)
         offload_error: Optional[ValueError] = None
         if (
             kv_cache_config.max_gpu_total_bytes is not None
@@ -3490,13 +3495,18 @@ class KVCacheManagerV2(BaseResourceManager):
         # lets us cap the result to GPU-only capacity before pool sizing and
         # for callers like CUDA graph warmup.
         self._gpu_max_tokens = kv_cache_config.max_tokens
+        alloc_max_gpu_total_bytes = kv_cache_config.max_gpu_total_bytes
+        if alloc_max_gpu_total_bytes is not None and alloc_max_gpu_total_bytes > 0:
+            alloc_max_gpu_total_bytes = max(
+                0, int(alloc_max_gpu_total_bytes) - self._sparse_reserved_gpu_bytes
+            )
         if not sync_init_status:
             try:
                 candidate = self._allocate_cache_pools(
                     config,
                     event_manager=event_sink,
                     cold_page_codec=create_cold_page_codec(config),
-                    max_gpu_total_bytes=kv_cache_config.max_gpu_total_bytes,
+                    max_gpu_total_bytes=alloc_max_gpu_total_bytes,
                 )
             except KVCacheDiskOOMError as error:
                 raise _disk_tier_init_error(config.cache_tiers, error) from error
@@ -3511,7 +3521,7 @@ class KVCacheManagerV2(BaseResourceManager):
                         config,
                         event_manager=event_sink,
                         cold_page_codec=create_cold_page_codec(config),
-                        max_gpu_total_bytes=kv_cache_config.max_gpu_total_bytes,
+                        max_gpu_total_bytes=alloc_max_gpu_total_bytes,
                     )
                 except Exception as error:
                     if isinstance(error, KVCacheDiskOOMError):
@@ -3531,16 +3541,21 @@ class KVCacheManagerV2(BaseResourceManager):
                 raise RuntimeError("KV cache manager initialization failed on another rank")
 
         assert candidate is not None
+        if self._sync_draft_gpu_reservation and mapping.world_size > 1:
+            self._sync_gpu_token_capacity_after_draft_shrink(candidate, config, mapping)
         if host_tier_numa_node is not None:
             logger.info(f"KV cache manager v2 host tier bound to NUMA node {host_tier_numa_node}")
         if self._get_external_cache_bytes(candidate) or (
-            self._draft_gpu_budget_reservation_fn is not None
+            (self._draft_gpu_budget_reservation_fn is not None or self._sync_draft_gpu_reservation)
             and candidate.get_quota(GPU_LEVEL) < config.cache_tiers[0].quota
         ):
             config = replace(
                 config,
                 cache_tiers=[
-                    GpuCacheTierConfig(quota=candidate.get_quota(GPU_LEVEL)),
+                    GpuCacheTierConfig(
+                        quota=candidate.get_quota(GPU_LEVEL),
+                        enable_locality_domains=enable_locality_domains,
+                    ),
                     *config.cache_tiers[1:],
                 ],
             )
@@ -5268,8 +5283,12 @@ class KVCacheManagerV2(BaseResourceManager):
         return 0
 
     def get_gpu_cache_bytes(self) -> int:
-        """Return physical GPU bytes held by native pools plus external storage."""
-        return int(self.impl.get_quota(GPU_LEVEL)) + int(self._get_external_cache_bytes(self.impl))
+        """Return physical GPU bytes held by native pools, external storage, and sparse offload."""
+        return (
+            int(self.impl.get_quota(GPU_LEVEL))
+            + int(self._get_external_cache_bytes(self.impl))
+            + int(self._sparse_reserved_gpu_bytes)
+        )
 
     def _get_draft_budget_reservation_bytes(self, cache: KVCacheManagerPy) -> int:
         """Return extra GPU bytes to carve out of this pool for a separate draft pool."""
@@ -5283,6 +5302,78 @@ class KVCacheManagerV2(BaseResourceManager):
         if target_tokens <= 0 or target_tokens >= upper_bound:
             return 0
         return max(0, int(self._draft_gpu_budget_reservation_fn(target_tokens)))
+
+    def _sync_gpu_token_capacity_after_draft_shrink(
+        self,
+        cache: KVCacheManagerPy,
+        config: KVCacheManagerConfigPy,
+        mapping: Mapping,
+    ) -> None:
+        """Re-align GPU token capacity across ranks when a rank shrank for a separate draft pool.
+
+        With pipeline parallelism and EAGLE3/MTP, only the last PP rank owns a
+        separate draft pool and shrinks its target pool inside
+        ``_allocate_cache_pools``. Shrink any rank whose built token capacity
+        now exceeds the cross-rank minimum so every rank admits identical batches.
+        """
+        dist = Distributed.get(mapping)
+        local_shrunk = int(
+            self._draft_gpu_budget_reservation_fn is not None
+            and cache.get_quota(GPU_LEVEL) < config.cache_tiers[0].quota
+        )
+        if not dist.allreduce(local_shrunk, op=ReduceOp.MAX):
+            return
+        upper_bound = 1 << 30
+        local_tokens = int(
+            self._get_num_available_tokens_for_impl(cache, token_num_upper_bound=upper_bound)
+        )
+        min_tokens = int(dist.allreduce(local_tokens, op=ReduceOp.MIN))
+        if (
+            min_tokens <= 0
+            or min_tokens >= upper_bound
+            or local_tokens <= min_tokens
+            or local_tokens >= upper_bound
+        ):
+            return
+        initial_quota = cache.get_quota(GPU_LEVEL)
+        lower_quota = 0
+        upper_quota = initial_quota
+        pool_quota = min(upper_quota - 1, initial_quota * min_tokens // local_tokens)
+        best_quota = None
+        resized_quota = None
+        while lower_quota < pool_quota < upper_quota:
+            if not cache.resize(GPU_LEVEL, pool_quota):
+                resized_quota = None
+                if best_quota is None:
+                    lower_quota = pool_quota
+                else:
+                    upper_quota = pool_quota
+            else:
+                resized_quota = pool_quota
+                tokens = int(
+                    self._get_num_available_tokens_for_impl(
+                        cache, token_num_upper_bound=upper_bound
+                    )
+                )
+                if tokens <= min_tokens:
+                    best_quota = lower_quota = pool_quota
+                else:
+                    upper_quota = pool_quota
+            if best_quota is not None and upper_quota - lower_quota <= upper_quota >> 12:
+                break
+            pool_quota = (lower_quota + upper_quota) // 2
+        if best_quota is not None:
+            if resized_quota != best_quota:
+                cache.resize(GPU_LEVEL, best_quota)
+            logger.info(
+                "KV cache manager v2 synced GPU quota from %d to %d bytes to match "
+                "cross-rank token capacity %d after draft budget reservation.",
+                initial_quota,
+                cache.get_quota(GPU_LEVEL),
+                min_tokens,
+            )
+        elif resized_quota is not None and resized_quota != initial_quota:
+            cache.resize(GPU_LEVEL, initial_quota)
 
     @staticmethod
     def _search_gpu_quota(

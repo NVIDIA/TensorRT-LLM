@@ -1772,6 +1772,82 @@ def test_draft_budget_reservation_skips_resize_when_unneeded(monkeypatch, tokens
     assert pool.resize_calls == 0
 
 
+@pytest.mark.cpu_only
+def test_gpu_cache_bytes_includes_sparse_reserved_bytes():
+    manager = object.__new__(KVCacheManagerV2)
+    manager.impl = SimpleNamespace(get_quota=lambda level: 10 << 30)
+    manager._get_external_cache_bytes = lambda cache: 1 << 30
+    manager._sparse_reserved_gpu_bytes = 512 << 20
+    assert manager.get_gpu_cache_bytes() == (10 << 30) + (1 << 30) + (512 << 20)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "any_shrunk, peer_min_tokens, expect_shrink",
+    [
+        (1, 790_000, True),
+        (0, 790_000, False),
+    ],
+    ids=["peer-shrank", "no-rank-shrank"],
+)
+def test_sync_gpu_token_capacity_after_draft_shrink_aligns_non_last_pp_rank(
+    monkeypatch, any_shrunk: int, peer_min_tokens: int, expect_shrink: bool
+):
+    from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as module
+
+    target_budget = 20 << 30
+    granularity = 16 << 20
+    target_slope = 25_000
+
+    class Pool:
+        quota = target_budget
+        resize_calls = 0
+
+        def get_quota(self, level):
+            return self.quota
+
+        def clamp_max_seq_len_for_mem(self, batch_size, upper_bound):
+            return min(upper_bound, self.quota // target_slope)
+
+        def resize(self, level, quota):
+            self.resize_calls += 1
+            rounded = (quota + granularity - 1) // granularity * granularity
+            if rounded < (512 << 20):
+                return False
+            self.quota = rounded
+            return True
+
+    def fake_allreduce(value, op):
+        if op == module.ReduceOp.MAX:
+            return max(value, any_shrunk)
+        return min(value, peer_min_tokens)
+
+    monkeypatch.setattr(
+        module.Distributed,
+        "get",
+        staticmethod(lambda _mapping: SimpleNamespace(allreduce=fake_allreduce)),
+    )
+
+    manager = object.__new__(KVCacheManagerV2)
+    manager._draft_gpu_budget_reservation_fn = None
+    pool = Pool()
+    config = KVCacheManagerConfig(
+        tokens_per_block=32,
+        layers=[],
+        cache_tiers=[GpuCacheTierConfig(quota=target_budget, enable_locality_domains=True)],
+    )
+    mapping = Mapping(world_size=2, rank=0, pp_size=2, tp_size=1)
+
+    manager._sync_gpu_token_capacity_after_draft_shrink(pool, config, mapping)
+    if expect_shrink:
+        assert pool.resize_calls > 0
+        assert pool.quota < target_budget
+        assert pool.clamp_max_seq_len_for_mem(1, 1 << 30) <= peer_min_tokens
+    else:
+        assert pool.resize_calls == 0
+        assert pool.quota == target_budget
+
+
 @pytest.mark.parametrize("manager_cls", [KimiK3HybridCacheManager, Glm5NextCacheManager])
 @pytest.mark.parametrize("stochastic_rounding", [False, True])
 @pytest.mark.parametrize("replay", [False, True])
