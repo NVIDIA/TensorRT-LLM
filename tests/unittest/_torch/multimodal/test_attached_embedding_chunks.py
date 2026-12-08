@@ -23,6 +23,8 @@ _MODEL_DIR = llm_models_root() / "Qwen3" / "Qwen3-VL-2B-Instruct"
 _TEST_DATA = llm_models_root() / "multimodals" / "test_data"
 _CHUNK_TOKENS = 1024
 _IMAGE_TOKEN_ID = 151655
+# Earliest tied step seen across engines (B200: step 4 of "Describe the image in detail.").
+_MIN_MATCHED_TOKENS = 4
 # One max_seq_len gives every engine the same decode CUDA graphs.
 _COMMON = dict(model=_MODEL_DIR, trust_remote_code=True, max_batch_size=4, max_seq_len=16384)
 
@@ -67,6 +69,23 @@ def _generate(llm: LLM, inputs: dict, params: SamplingParams, **kwargs: str) -> 
     output = llm.generate(inputs, params, **kwargs)
     assert isinstance(output, RequestOutput)
     return output
+
+
+def _assert_same_tokens(output: RequestOutput, reference: RequestOutput) -> None:
+    """Token ids match, but a bf16 step (0.125) may flip a tied top-2 pair after the floor."""
+    got, want = output.outputs[0].token_ids, reference.outputs[0].token_ids
+    step = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), None)
+    if step is None:
+        assert got == want
+        return
+
+    def is_tied_flip(out: RequestOutput) -> bool:
+        top = sorted(out.outputs[0].logprobs[step].items(), key=lambda kv: -kv[1].logprob)[:2]
+        (a, lp_a), (b, lp_b) = top
+        return {a, b} == {got[step], want[step]} and lp_a.logprob - lp_b.logprob <= 0.125
+
+    tied = is_tied_flip(output) or is_tied_flip(reference)
+    assert step >= _MIN_MATCHED_TOKENS and tied, (step, got, want)
 
 
 def _load_inputs(llm: LLM, prompt: str, images: list[str]) -> dict:
@@ -123,7 +142,7 @@ def test_chunked_long_attachment_matches_raw_image(
     engines: tuple[LLM, LLM, MultimodalEncoder], images: dict[str, str]
 ) -> None:
     llm, chunked_llm, encoder = engines
-    params = SamplingParams(max_tokens=32)
+    params = SamplingParams(max_tokens=32, logprobs=2)
     media = [images["large"]]
     # The first attached request prefills cold, consuming every sliced row.
     # The second prompt shares the image but not the text after it, so it
@@ -139,10 +158,10 @@ def test_chunked_long_attachment_matches_raw_image(
         rows = inputs["multi_modal_embeddings"]["image"][0]["mm_embeddings"].shape[0]
         assert rows > 3 * _CHUNK_TOKENS
         expected = _generate(llm, raw_inputs, params)
-        assert _generate(llm, inputs, params).outputs[0].token_ids == expected.outputs[0].token_ids
+        _assert_same_tokens(_generate(llm, inputs, params), expected)
         output = _generate(chunked_llm, inputs, params)
         chunked_expected = _generate(chunked_llm, raw_inputs, params)
-        assert output.outputs[0].token_ids == chunked_expected.outputs[0].token_ids
+        _assert_same_tokens(output, chunked_expected)
         image_positions = [
             position
             for position, token in enumerate(expected.prompt_token_ids)
@@ -182,7 +201,7 @@ def test_chunked_attachment_without_item_scheduling(
     """A prefill-only worker (no MM encoder, so no item scheduler) slices too."""
     _, chunked_llm, encoder = engines
     media = [images["large"]]
-    params = SamplingParams(max_tokens=32)
+    params = SamplingParams(max_tokens=32, logprobs=2)
     raw_inputs = _load_inputs(chunked_llm, "Describe the image in detail.", media)
     inputs = _attached_inputs(encoder, raw_inputs, media, "cpu")
     # Same chunk boundaries; the salt keeps blocks cached by earlier tests out.
@@ -197,4 +216,4 @@ def test_chunked_attachment_without_item_scheduling(
     ) as prefill_llm:
         output = _generate(prefill_llm, inputs, params)
 
-    assert output.outputs[0].token_ids == expected.outputs[0].token_ids
+    _assert_same_tokens(output, expected)
