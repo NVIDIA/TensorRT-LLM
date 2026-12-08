@@ -64,9 +64,10 @@ def build_units(
         splits: The number of shards.
 
     Returns:
-        Units as lists of test indices in list order: the tests of one model, cut into pieces no
-        longer than ``sum(durations) / splits`` (a single longer test stays one piece), and one unit
-        per test without a model. When that gives fewer units than shards but there are at least
+        Units as lists of test indices in list order: the tests of one model, cut into pieces whose
+        expected duration (see :func:`expected_durations`) is no longer than
+        ``sum(durations) / splits`` (a single longer test stays one piece), and one unit per test
+        without a model. When that gives fewer units than shards but there are at least
         as many tests as shards, one unit per test instead, so that no shard is left empty.
     """
     share = sum(durations) / splits
@@ -81,11 +82,11 @@ def build_units(
         piece: list[int] = []
         piece_duration = 0.0
         for index in indices:
-            if piece and piece_duration + durations[index] > share:
+            if piece and piece_duration + durations[index] * FOLLOWER_DURATION_FACTOR > share:
                 units.append(piece)
                 piece, piece_duration = [], 0.0
+            piece_duration += durations[index] * (FOLLOWER_DURATION_FACTOR if piece else 1.0)
             piece.append(index)
-            piece_duration += durations[index]
         units.append(piece)
     if len(units) < splits <= len(keys):
         return [[index] for index in range(len(keys))]

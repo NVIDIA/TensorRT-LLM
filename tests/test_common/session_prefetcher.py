@@ -54,12 +54,15 @@ import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 # The spawn snapshot is shared with the session-reuse layer (both hand a
 # live pool to a test that did not spawn it — same invariant: workers freeze
 # the FULL env + sys.path at spawn).
 from test_common._session_utils import _isinstance_transparent_shim, _spawn_snapshot
+
+if TYPE_CHECKING:
+    import pytest
 
 # The only places in the library that construct MpiPoolSession for a bare
 # LLM(...); tests passing their own _mpi_session never reach these lines.
@@ -200,7 +203,7 @@ def _models_root():
         return None
 
 
-def _declared_model_dir(item):
+def _declared_model_dir(item: "pytest.Item") -> str | None:
     """The model dir of the ``prefetch_model_dir`` marker, else of a ``MODEL_PATH`` class attribute."""
     marker = item.get_closest_marker("prefetch_model_dir")
     if marker is not None and marker.args:
@@ -211,13 +214,16 @@ def _declared_model_dir(item):
     return None
 
 
-def model_ref_of(item):
+def model_ref_of(item: "pytest.Item") -> str | None:
     """The model a test item loads, as the test declares it, without resolving it on this host.
 
     Same discovery order as ``_model_dir_of``, but a relative ``model_folder``-style parameter
     stays relative instead of being joined to the models root. The CI shard split
     (``test_common/split_by_model.py``) groups tests by this value; every shard of a stage
     computes the split on its own host, so the value must not depend on the host's environment.
+    Tests are grouped only when they declare the same value: a class ``MODEL_PATH`` under the
+    models root and a relative ``model_folder`` parameter naming the same checkpoint stay apart,
+    since dropping the root would again depend on the host.
     """
     declared = _declared_model_dir(item)
     if declared is not None:

@@ -235,3 +235,42 @@ def test_relative_model_parameters_group_the_same_on_every_host(
     monkeypatch.setenv("LLM_MODELS_ROOT", "/scratch/models")
     assert stage() == without_root
     assert ["m.py::test_a[llama]", "m.py::test_b[llama]"] in without_root
+
+
+def test_a_model_is_cut_by_its_expected_duration() -> None:
+    # Share 200 / 2 = 100 s. Recorded, the model's tests add up to 108 s and would be cut; at the
+    # follower factor they take 36 + 2 * 30.6 = 97.2 s, so they stay one unit.
+    keys = ["/models/m"] * 3 + [None, None]
+    units = split_by_model.build_units(keys, [36, 36, 36, 50, 42], splits=2)
+    assert [0, 1, 2] in units
+    # One more 36 s test of the model does not fit (127.8 s) and starts the next piece.
+    units = split_by_model.build_units(["/models/m"] * 4 + [None], [36, 36, 36, 36, 100], splits=2)
+    assert [0, 1, 2] in units and [3] in units
+
+
+def test_nested_sessions_restore_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        algorithms.LeastDurationAlgorithm, "__call__", algorithms.LeastDurationAlgorithm.__call__
+    )
+    original = algorithms.LeastDurationAlgorithm.__call__
+    outer_cleanups: list[Callable[[], None]] = []
+    inner_cleanups: list[Callable[[], None]] = []
+
+    def config(cleanups: list[Callable[[], None]]) -> types.SimpleNamespace:
+        return types.SimpleNamespace(
+            getoption=lambda name, default=None: name == split_by_model.OPTION,
+            add_cleanup=cleanups.append,
+        )
+
+    assert split_by_model.install_if_enabled(config(outer_cleanups))
+    outer_patch = algorithms.LeastDurationAlgorithm.__call__
+    # A pytest session nested in the same interpreter installs the option again.
+    assert split_by_model.install_if_enabled(config(inner_cleanups))
+    for cleanup in inner_cleanups:
+        cleanup()
+    # The inner session's end leaves the outer session grouping by model ...
+    assert algorithms.LeastDurationAlgorithm.__call__ is outer_patch
+    for cleanup in outer_cleanups:
+        cleanup()
+    # ... and the outer session's end restores pytest-split's least_duration.
+    assert algorithms.LeastDurationAlgorithm.__call__ is original
