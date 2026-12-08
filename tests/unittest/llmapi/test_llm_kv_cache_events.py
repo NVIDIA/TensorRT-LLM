@@ -624,6 +624,8 @@ def test_int32_hexdigest_roundtrip():
         int32_values = hexdigest_to_int32(original_hex)
         recovered_hex = int32_to_hexdigest(int32_values)
         assert recovered_hex == original_hex, f"Roundtrip failed for {original_hex}"
+    with pytest.raises(ValueError, match="int32"):
+        int32_to_hexdigest([2**31] + [0] * 7)
 
 
 def test_multimodal_input_dataclass_with_uuids():

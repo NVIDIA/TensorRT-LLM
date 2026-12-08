@@ -233,6 +233,8 @@ def test_GenerationResult():
 def test_context_result_preserves_multimodal_spans() -> None:
     from dataclasses import replace
 
+    import numpy as np
+
     from tensorrt_llm.executor.base_worker import _get_params_for_first_rsp
     from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
     from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
@@ -303,6 +305,8 @@ def test_context_result_preserves_multimodal_spans() -> None:
         assert layout.multimodal_embedding_lengths == [1, 1]
     handoff = replace(params, request_type="generation_only")
     for inputs, text in ((ids, None), ({
+            "prompt_token_ids": np.array(ids)
+    }, None), ({
             "prompt": "<image>",
             "multi_modal_data": {
                 "image": ["expired.png"]

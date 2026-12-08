@@ -1804,6 +1804,8 @@ def create_input_processor_with_hash(
         item_counts = _mm_data_to_counts(media)
         if uuids := inputs.get("multi_modal_uuids"):
             MultimodalHasher.validate_mm_uuids(item_counts, uuids)
+        if not isinstance(input_processor, BaseMultimodalInputProcessor):
+            return input_processor(inputs, sampling_params)
         encoded_videos = []
         for modality, payload in media.items():
             items = payload if isinstance(payload, list) else [payload]
@@ -1841,8 +1843,6 @@ def create_input_processor_with_hash(
                 }
             }
         decoded_media = inputs.get("multi_modal_data") or {}
-        if not isinstance(input_processor, BaseMultimodalInputProcessor):
-            return input_processor(inputs, sampling_params)
         hashing_supported = input_processor.multimodal_hashing_supported
         with MultimodalHasher.capture_settings(decoded_media) as settings:
             prompt_ids, extra = input_processor(inputs, sampling_params)
@@ -1928,12 +1928,15 @@ def create_input_processor_with_hash(
                 for m, i in refs
             ]
         except Exception as error:
-            logger.warning(f"Multimodal hashing failed: {error}.")
             if hashing_supported:
+                logger.warning(f"Multimodal hashing failed: {error}.")
                 raise
             # The first failure turns hashing off for this processor unless a
             # concurrent first request succeeded.
-            logger.warning("Falling back to basic input processor.")
+            logger.warning_once(
+                "Multimodal hashing is off for "
+                f"{type(input_processor).__name__}: {error}",
+                key=f"mm_hashing_off_{type(input_processor).__qualname__}")
             with _HASHING_PROBE_LOCK:
                 if input_processor.multimodal_hashing_supported is None:
                     input_processor.multimodal_hashing_supported = False

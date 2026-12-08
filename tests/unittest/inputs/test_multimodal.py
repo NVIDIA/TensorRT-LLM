@@ -6,6 +6,7 @@ import asyncio
 import sys
 from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
+from pathlib import Path
 from types import SimpleNamespace
 from typing import get_args
 
@@ -291,7 +292,9 @@ def test_whisper_request_returns_encoder_features_without_decoder_identity(mocke
 
 
 @pytest.mark.parametrize("filename", ["oriented.jpg", "transparent.png"])
-def test_raw_image_locator_matches_server_pixels_and_identity(tmp_path, filename, mocker):
+def test_raw_image_locator_matches_server_pixels_and_identity(
+    tmp_path, filename, mocker, monkeypatch
+):
     from tensorrt_llm.inputs import media_io
 
     path = tmp_path / filename
@@ -324,6 +327,22 @@ def test_raw_image_locator_matches_server_pixels_and_identity(tmp_path, filename
         fetch.reset_mock()
         assert identity(payload) == expected
         assert fetch.call_count == 1
+    # A relative path is a local file even when its name looks like a URL.
+    monkeypatch.chdir(tmp_path)
+    path.rename(f"cam:1{path.suffix}")
+    assert identity(Path(f"cam:1{path.suffix}")) == expected
+
+
+def test_plain_input_processor_gets_media_unread(tmp_path):
+    def plain(inputs, sampling_params):
+        return [1], {"image": inputs["multi_modal_data"]["image"]}
+
+    missing = tmp_path / "missing.png"
+    process = create_input_processor_with_hash(plain)
+    assert process({"prompt": "", "multi_modal_data": {"image": [missing]}}, None) == (
+        [1],
+        {"image": [missing]},
+    )
 
 
 def test_mm_item_metadata_is_materialized_when_embedding_lengths_match():
