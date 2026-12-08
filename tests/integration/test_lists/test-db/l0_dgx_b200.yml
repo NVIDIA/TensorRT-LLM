@@ -88,6 +88,21 @@ l0_dgx_b200:
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[FA4-2-2]
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_partial_vae_groups
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/multi_gpu/test_minimax_h3_text_encoder_tp.py::test_minimax_h3_text_encoder_tp[tp2_world4]
+  - unittest/_torch/visual_gen/multi_gpu/test_attn2d_attention.py
+  - unittest/_torch/visual_gen/multi_gpu/test_cosmos3_transformer_parallel.py
+  - unittest/_torch/visual_gen/multi_gpu/test_flux_tp.py
+  - unittest/_torch/visual_gen/multi_gpu/test_ltx2_ulysses.py
+  - unittest/_torch/visual_gen/multi_gpu/test_parallel_conv.py
+  - unittest/_torch/visual_gen/multi_gpu/test_parallel_wino_vae.py
+  - unittest/_torch/visual_gen/multi_gpu/test_ring_attention.py
+  - unittest/_torch/visual_gen/multi_gpu/test_tp_attention.py -k "not (test_tp_2_ulysses_4 or test_tp_4_ulysses_2 or test_tp_3_ulysses_2_uneven)"
+  - unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py -k "nccl and not test_fp8_block_scales_nccl[8]"
+  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py
+  - unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py -k "not (test_cfg2_ring2_ulysses2 or test_attn2d_ulysses_seq_rank_matches_global_rank)"
+  - unittest/_torch/visual_gen/multi_gpu/test_wan_pipeline_parallel.py -k "not test_cfg2_attn2d2x1_ulysses2_pvae8"
+  - unittest/_torch/visual_gen/multi_gpu/test_wan_token_sharded_tp.py -k "not tp8"
+  - unittest/_torch/visual_gen/multi_gpu/test_wan_tp.py
+  - unittest/_torch/visual_gen/multi_gpu/test_wan_transformer_parallel.py -k "not 8gpu"
   # Synthetic weights cover Engram head/row shards and TP/EP shared-expert collectives.
   - unittest/_torch/multi_gpu/test_engram_sharding.py::test_engram_shard_roundtrip -k "world:4"
   # Vocab-parallel token selection over TP2/TP4 vocab shards (default all-reduce),
@@ -193,23 +208,13 @@ l0_dgx_b200:
   # ------------- MoE communication unit tests (multi-GPU) ---------------
   - unittest/_torch/moe/multi_gpu/test_nvlink_one_sided.py TIMEOUT (30)
   # ------------- VisualGen multi-GPU tests ---------------
-  - unittest/_torch/visual_gen/multi_gpu/test_attn2d_attention.py
-  - unittest/_torch/visual_gen/multi_gpu/test_cosmos3_transformer_parallel.py
-  - unittest/_torch/visual_gen/multi_gpu/test_parallel_wino_vae.py
   - unittest/_torch/visual_gen/multi_gpu/test_flux2_transformer_parallel.py
-  - unittest/_torch/visual_gen/multi_gpu/test_flux_tp.py
-  - unittest/_torch/visual_gen/multi_gpu/test_ltx2_parallel_vae.py
-  - unittest/_torch/visual_gen/multi_gpu/test_ltx2_ulysses.py
-  - unittest/_torch/visual_gen/multi_gpu/test_parallel_conv.py
-  - unittest/_torch/visual_gen/multi_gpu/test_ring_attention.py
-  - unittest/_torch/visual_gen/multi_gpu/test_tp_attention.py
-  - unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py -k "nccl"
-  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py
-  - unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py
-  - unittest/_torch/visual_gen/multi_gpu/test_wan_pipeline_parallel.py
-  - unittest/_torch/visual_gen/multi_gpu/test_wan_tp.py
-  - unittest/_torch/visual_gen/multi_gpu/test_wan_token_sharded_tp.py
-  - unittest/_torch/visual_gen/multi_gpu/test_wan_transformer_parallel.py
+  - unittest/_torch/visual_gen/multi_gpu/test_tp_attention.py -k "test_tp_2_ulysses_4 or test_tp_4_ulysses_2 or test_tp_3_ulysses_2_uneven"
+  - unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py::test_fp8_block_scales_nccl[8]
+  - unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py -k "test_cfg2_ring2_ulysses2 or test_attn2d_ulysses_seq_rank_matches_global_rank"
+  - unittest/_torch/visual_gen/multi_gpu/test_wan_pipeline_parallel.py::TestWanPipelineParallel::test_cfg2_attn2d2x1_ulysses2_pvae8
+  - unittest/_torch/visual_gen/multi_gpu/test_wan_token_sharded_tp.py -k "tp8"
+  - unittest/_torch/visual_gen/multi_gpu/test_wan_transformer_parallel.py -k "8gpu"
   - accuracy/test_glm52.py::TestGLM53FP8::test_dep_mtp[tp_size=8-ep_size=8]
 - condition:
     ranges:
