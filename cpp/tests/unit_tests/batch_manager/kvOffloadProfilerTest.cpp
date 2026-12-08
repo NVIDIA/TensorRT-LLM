@@ -15,6 +15,7 @@
  */
 
 #include "kvCacheManagerV2TestUtils.h"
+#include "kvCacheTransferProfiler.h"
 #include "kv_cache_manager_v2/kvCache.h"
 #include "kv_cache_manager_v2/kvCacheManager.h"
 #include "kv_cache_manager_v2/storageManager.h"
@@ -202,6 +203,44 @@ protected:
         }
     }
 };
+
+std::string kvTransferMetadata(cudaStream_t stream)
+{
+    using namespace tensorrt_llm::batch_manager::detail;
+    tc::ProfilerMetadata metadata{"trtllm::kv_cache_offload"};
+    addKvTransferMetadata(metadata, KvTransferOperation::kOffload, KvManagerVersion::kV1, 64, 2, stream);
+    return std::move(metadata).take();
+}
+
+TEST_F(KvOffloadProfilerTest, FailedStreamIdQueryLeavesRuntimeErrorClean)
+{
+    // Global capture makes the legacy stream implicitly depend on this blocking stream.
+    tr::CudaStream blockingStream{static_cast<unsigned int>(cudaStreamDefault)};
+    ASSERT_EQ(cudaStreamBeginCapture(blockingStream.get(), cudaStreamCaptureModeGlobal), cudaSuccess);
+    for (auto const stream : {cudaStreamLegacy, blockingStream.get()})
+    {
+        auto const fields = kvTransferMetadata(stream);
+        EXPECT_TRUE(hasField(fields, R"("kv.payload_bytes":128)"));
+        EXPECT_EQ(fields.find("kv.cuda_stream_id"), std::string::npos);
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    }
+
+    cudaGraph_t graph{};
+    ASSERT_EQ(cudaStreamEndCapture(blockingStream.get(), &graph), cudaSuccess);
+    EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+
+    unsigned long long streamId{};
+    ASSERT_EQ(cudaStreamGetId(cudaStreamLegacy, &streamId), cudaSuccess);
+    EXPECT_TRUE(hasField(kvTransferMetadata(cudaStreamLegacy), "\"kv.cuda_stream_id\":" + std::to_string(streamId)));
+}
+
+TEST_F(KvOffloadProfilerTest, StreamIdQueryPreservesPendingWorkloadError)
+{
+    tr::CudaStream stream;
+    ASSERT_EQ(cudaEventRecord(nullptr, stream.get()), cudaErrorInvalidResourceHandle);
+    EXPECT_EQ(kvTransferMetadata(stream.get()).find("kv.cuda_stream_id"), std::string::npos);
+    EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidResourceHandle);
+}
 
 class V2KvOffloadProfilerTest : public KvOffloadProfilerTest, public ::testing::WithParamInterface<bool>
 {
