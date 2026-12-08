@@ -284,11 +284,13 @@ class ProfileController:
         self._runtime_completion: _ProfileCompletion | None = None
         self._env_completion: _ProfileCompletion | None = None
         self._last_export_failure: tuple[int, str] | None = None
+        self._runtime_window_epoch: int = 0
 
         self.reset_iterations()
 
         # Window state owned by the executor thread inside ``iterations()``.
         self._window_open = False
+        self._active_cuda_profiler_started = False
         self._step = -1
         self._calibrator: Calibrator  # Assigned on entry to iterations().
         self._torch_profiler = None
@@ -433,6 +435,8 @@ class ProfileController:
                     profile_memory=profile_memory,
                     profile_prefix=profile_prefix,
                 )
+                with self._profile_state_lock:
+                    self._runtime_window_epoch += 1
                 started = True
             finally:
                 if not started:
@@ -611,6 +615,7 @@ class ProfileController:
                 runtime_completion = self._runtime_completion
                 env_completion = self._env_completion
                 retained_failure: tuple[int, str] | None = None
+                retained_epoch = self._runtime_window_epoch
                 if runtime_completion is None and self._last_export_failure is not None:
                     retained_failure = self._last_export_failure
                     self._last_export_failure = None
@@ -625,7 +630,10 @@ class ProfileController:
             except (RuntimeError, OSError, ValueError, AttributeError) as e:
                 if retained_failure is not None:
                     with self._profile_state_lock:
-                        if self._last_export_failure is None:
+                        if (
+                            self._last_export_failure is None
+                            and self._runtime_window_epoch == retained_epoch
+                        ):
                             self._last_export_failure = retained_failure
                 raise RuntimeError(
                     f"stop_profile: failed to enqueue profile-stop broadcast item: {e}"
@@ -640,7 +648,10 @@ class ProfileController:
             if remaining <= 0 or not completion.event.wait(timeout=remaining):
                 if retained_failure is not None:
                     with self._profile_state_lock:
-                        if self._last_export_failure is None:
+                        if (
+                            self._last_export_failure is None
+                            and self._runtime_window_epoch == retained_epoch
+                        ):
                             self._last_export_failure = retained_failure
                 raise RequestError(PROFILE_STOP_TIMEOUT)
 
@@ -652,7 +663,11 @@ class ProfileController:
                         completion
                     ):
                         self._last_export_failure = None
-                    elif retained_failure is not None and self._last_export_failure is None:
+                    elif (
+                        retained_failure is not None
+                        and self._last_export_failure is None
+                        and self._runtime_window_epoch == retained_epoch
+                    ):
                         self._last_export_failure = retained_failure
                 raise RequestError(f"stop_profile: trace export failed: {error}") from error
         if retained_failure is not None:
@@ -723,6 +738,7 @@ class ProfileController:
             self._runtime_profile_trace_path = trace_path
             self._runtime_profile_output_error = output_error
             self._last_export_failure = None
+            self._runtime_window_epoch += 1
             self._runtime_profile_activities = activities
             self._runtime_with_stack = config.get("with_stack", False)
             self._runtime_record_shapes = config.get("record_shapes", True)
@@ -1054,8 +1070,12 @@ class ProfileController:
                         cuda_err if isinstance(cuda_err, int) else getattr(cuda_err, "value", None)
                     )
                     if isinstance(err_code, int) and err_code != 0:
-                        torch.cuda.check_error(cuda_err)
-                    cuda_profiler_started = True
+                        logger.warning(
+                            f"cudaProfilerStart() returned status {cuda_err!r} on rank {self.rank}; "
+                            "continuing without marking CUDA profiler active."
+                        )
+                    else:
+                        cuda_profiler_started = True
                     if self._active_enable_torch_trace:
                         if self._active_env_trace:
                             self._torch_profiler = torch.profiler.profile(
@@ -1099,6 +1119,7 @@ class ProfileController:
                     raise
                 logger.info(f"Profiling started at iteration {iteration}.")
                 self._window_open = True
+                self._active_cuda_profiler_started = cuda_profiler_started
                 with self._profile_state_lock:
                     self._profile_enabled = True
                     # The scheduled start has arrived; clear the
@@ -1154,10 +1175,11 @@ class ProfileController:
                     else:
                         logger.debug(f"profile cleanup after {failure!r}: {error!r}")
                 finally:
-                    for stop in (
-                        lambda: torch.cuda.cudart().cudaProfilerStop(),
-                        self._calibrator.stop,
-                    ):
+                    stops = []
+                    if self._active_cuda_profiler_started:
+                        stops.append(lambda: torch.cuda.cudart().cudaProfilerStop())
+                    stops.append(self._calibrator.stop)
+                    for stop in stops:
                         try:
                             stop()
                         except Exception as error:
@@ -1180,6 +1202,7 @@ class ProfileController:
         finally:
             # Prevent context exit from retrying an already stopped observer.
             self._window_open = False
+            self._active_cuda_profiler_started = False
             self._torch_profiler = None
             self._active_torch_trace_path = None
             self._active_enable_torch_trace = False

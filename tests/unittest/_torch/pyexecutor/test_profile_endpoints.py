@@ -1303,7 +1303,13 @@ def test_env_and_runtime_window_overlaps_do_not_crash(monkeypatch, tmp_path, moc
                 loop.iter_counter = it
                 controller.end_iteration()
                 controller.begin_iteration()
+                if it < 5:
+                    assert controller.enabled and not controller._active_env_trace
             assert not controller.enabled
+            assert any(
+                "trtllm-trace-r1-rank-0.json" in c.args[0]
+                for c in mock_runtime_profiler.export_chrome_trace.call_args_list
+            )
 
             # Env 10-15 open when runtime start at 12 arrives: closes env locally, opens runtime cleanly
             controller.apply_start_config(
@@ -1335,6 +1341,7 @@ def test_retained_runtime_failure_reported_with_open_env_and_cleared_by_identity
 ):
     """Retained runtime failures survive an active env window and same-message replacements."""
     monkeypatch.setenv(profiling.PROFILE_START_STOP_ENV_VAR_NAME, "2-10")
+    monkeypatch.setenv(profiling.PROFILE_TRACE_ENV_VAR_NAME, str(tmp_path / "env.json"))
     profiling.load_iteration_indexes.cache_clear()
     try:
         controller, loop = _controller()
@@ -1364,8 +1371,11 @@ def test_retained_runtime_failure_reported_with_open_env_and_cleared_by_identity
             monkeypatch.setattr(env_comp.event, "wait", finish_env)
             with pytest.raises(RequestError, match="disk full"):
                 controller.stop_profile()
+            assert mock_runtime_profiler.export_chrome_trace.call_count == 2
+            assert "env-rank-0.json" in mock_runtime_profiler.export_chrome_trace.call_args.args[0]
     finally:
         monkeypatch.delenv(profiling.PROFILE_START_STOP_ENV_VAR_NAME, raising=False)
+        monkeypatch.delenv(profiling.PROFILE_TRACE_ENV_VAR_NAME, raising=False)
         profiling.load_iteration_indexes.cache_clear()
 
     # Window A and replacement window B both fail with identical error text:
@@ -1466,3 +1476,55 @@ def test_start_profile_rejects_prefix_exceeding_filesystem_name_max(monkeypatch,
     monkeypatch.setattr(profiling.os, "pathconf", lambda _p, _k: 64)
     with pytest.raises(ValueError, match="filesystem limit"):
         controller.start_profile(output_dir=tmp_path, profile_prefix="p" * 40, activities=["CPU"])
+
+
+@pytest.mark.cpu_only
+def test_profiler_startup_failure_rolls_back_locally_without_calibrator_collective(
+    monkeypatch, tmp_path
+):
+    calibrator = Mock()
+    cudart = Mock()
+    cudart.cudaProfilerStart.return_value = 0
+    profiler = Mock()
+    profiler.start.side_effect = RuntimeError("kineto start failed")
+    monkeypatch.setattr(profiling, "get_calibrator", Mock(return_value=calibrator))
+    monkeypatch.setattr(profiling.torch.cuda, "cudart", Mock(return_value=cudart))
+    monkeypatch.setattr(profiling.torch.profiler, "profile", Mock(return_value=profiler))
+
+    controller, loop = _controller()
+    monkeypatch.setattr(controller, "_broadcast_start", controller.apply_start_config)
+    controller.start_profile(output_dir=tmp_path, activities=["CPU"])
+    with pytest.raises(RuntimeError, match="kineto start failed"):
+        with controller.iterations():
+            loop.iter_counter = 1
+            controller.begin_iteration()
+
+    cudart.cudaProfilerStop.assert_called_once()
+    calibrator.start.assert_not_called()
+    calibrator.stop.assert_not_called()
+    with pytest.raises(RequestError, match="kineto start failed"):
+        controller.stop_profile()
+
+
+@pytest.mark.cpu_only
+def test_nonzero_cuda_profiler_start_exports_trace_without_cuda_stop(monkeypatch, tmp_path):
+    calibrator = Mock()
+    cudart = Mock()
+    cudart.cudaProfilerStart.return_value = 999
+    profiler = Mock()
+    monkeypatch.setattr(profiling, "get_calibrator", Mock(return_value=calibrator))
+    monkeypatch.setattr(profiling.torch.cuda, "cudart", Mock(return_value=cudart))
+    monkeypatch.setattr(profiling.torch.profiler, "profile", Mock(return_value=profiler))
+
+    controller, loop = _controller()
+    monkeypatch.setattr(controller, "_broadcast_start", controller.apply_start_config)
+    with controller.iterations():
+        controller.start_profile(output_dir=tmp_path, num_steps=1, activities=["CPU"])
+        loop.iter_counter = 1
+        controller.begin_iteration()
+        loop.iter_counter = 2
+        controller.end_iteration()
+
+    profiler.export_chrome_trace.assert_called_once()
+    calibrator.stop.assert_called_once()
+    cudart.cudaProfilerStop.assert_not_called()
