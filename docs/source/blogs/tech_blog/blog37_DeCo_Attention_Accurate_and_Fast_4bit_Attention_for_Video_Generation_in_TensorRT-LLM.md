@@ -352,7 +352,7 @@ Both halves are also general. The compensation needs no training, calibration, o
 
 DeCo-Attention was added to VisualGen's `CUTEDSL` backend in [#22614](https://github.com/NVIDIA/TensorRT-LLM/pull/22614). It runs on existing Wan2.2, HunyuanVideo-1.5, and MiniMax-H3 checkpoints.
 
-To serve Wan2.2 with NVFP4 QK and FP8 PV, save this YAML as `config.yml`. The default recipe uses one shared compensation basis. For Wan2.2 video self-attention, it samples 1/64 of the sequence with a minimum budget of 1,024 rows.
+To serve Wan2.2 with NVFP4 QK and FP8 PV, save this YAML as `config.yml`. The default recipe uses one shared compensation basis. For Wan2.2 video self-attention, it samples 1/64 of the sequence with a minimum budget of 1,024 rows. The results in this post used the original recipe. That recipe has 32 compensation channels per term on every GPU and samples 1/256 of the sequence with at least 64 rows. The VR200 default is now 64 channels per term with a 256-channel QK. Setting `q_channels: 32` and `k_channels: 32` on VR200 selects the 192-channel build that the figures used.
 
 ```yaml
 attention_config:
