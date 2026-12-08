@@ -306,3 +306,36 @@ def test_the_executor_passes_the_keep_flag_to_the_request(keep):
     (req,) = submitted
     req.__getstate__()
     assert ("_prompt_token_ids_wire" in req.__dict__) is keep
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_the_llm_passes_the_keep_flag_to_the_executor(keep):
+    from tensorrt_llm.executor.result import GenerationResult
+    from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs, RequestOutput
+
+    received = []
+
+    def generate_async(prompt_token_ids, **kwargs):
+        received.append(kwargs)
+        request = GenerationRequest(prompt_token_ids, sampling_params=kwargs["sampling_params"])
+        return GenerationResult(request)
+
+    # The real BaseLLM.generate_async on prepared token ids, in front of a fake executor.
+    llm = SimpleNamespace(
+        _encode_only=False,
+        _executor=SimpleNamespace(is_shutdown=lambda: False, generate_async=generate_async),
+        _prepare_sampling_params=lambda sampling_params: sampling_params,
+        _check_arguments=lambda *args, **kwargs: None,
+        args=SimpleNamespace(mm_encoder_only=False, return_perf_metrics=False),
+        tokenizer=None,
+        _post_processor_hook=None,
+    )
+    output = BaseLLM.generate_async(
+        llm,
+        PreprocessedInputs(prompt_token_ids=_ids().tolist()),
+        SamplingParams(max_tokens=1),
+        _keep_prompt_int32=keep,
+    )
+    (kwargs,) = received
+    assert kwargs.get("keep_prompt_int32") is keep
+    assert isinstance(output, RequestOutput)
