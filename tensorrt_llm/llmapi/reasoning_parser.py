@@ -750,6 +750,13 @@ _QWEN3_MODEL_TYPES = frozenset({
     "qwen3_next",
 })
 
+# GLM-4.5/4.6/4.7 (glm4_moe) and GLM-4.7-Flash (glm4_moe_lite), resolved from
+# the chat template.
+_GLM4_MOE_MODEL_TYPES = frozenset({
+    "glm4_moe",
+    "glm4_moe_lite",
+})
+
 # An empty, closed reasoning block, such as the "<think>\n\n</think>" that
 # Qwen3-Reranker prefills, opens no reasoning. "\\n" is a newline escaped in a
 # Jinja string literal.
@@ -982,8 +989,14 @@ def detect_auto_reasoning_parser(model: str) -> AutoReasoningParserResult:
     reports ``no_parser_needed``. It requires a Qwen ChatML
     (``<|im_start|>``) generation prompt that opens no ``<think>`` block,
     and a template that writes no reasoning elsewhere unless that prompt
-    closes an empty ``<think></think>`` block. Every other None result is a
-    detection failure.
+    closes an empty ``<think></think>`` block.
+
+    For GLM-4.5/4.6/4.7 (``glm4_moe``) and GLM-4.7-Flash (``glm4_moe_lite``),
+    picks ``glm47`` when the template's generation prompt prefills
+    ``<think>`` and ``glm45`` otherwise; without a readable template the
+    result is None.
+
+    Every other None result is a detection failure.
     """
     config_path = Path(model) / "config.json"
     if not config_path.exists():
@@ -1002,7 +1015,7 @@ def detect_auto_reasoning_parser(model: str) -> AutoReasoningParserResult:
     if model_type in _QWEN3_MODEL_TYPES:
         return _resolve_qwen3_reasoning_parser(model)
 
-    if model_type in ("glm4_moe", "glm4_moe_lite"):
+    if model_type in _GLM4_MOE_MODEL_TYPES:
         return _resolve_glm4_moe_reasoning_parser(model)
 
     return AutoReasoningParserResult(
