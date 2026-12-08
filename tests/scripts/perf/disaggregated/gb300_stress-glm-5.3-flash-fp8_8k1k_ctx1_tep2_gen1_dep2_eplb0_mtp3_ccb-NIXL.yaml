@@ -1,0 +1,70 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# GLM-5.3-Flash FP8 stress on one 4-GPU SM103 node: TEP2 context + DEP2
+# generation, MTP3 on both workers, 8k/1k at concurrency 64. The accepted
+# draft length is not pinned: forced acceptance would corrupt the generated
+# text that the accuracy task scores.
+metadata:
+  model_name: glm_5.3_flash_fp8_mtp
+  precision: fp8
+  supported_gpus:
+  - GB300
+benchmark:
+  mode: e2e
+  use_nv_sa_benchmark: false
+  multi_round: 20
+  benchmark_ratio: 0.0
+  streaming: true
+  concurrency_list: '64'
+  input_length: 8192
+  output_length: 1024
+  dataset_file: <dataset_file>
+hardware:
+  gpus_per_node: 4
+  single_node: true
+  num_ctx_servers: 1
+  num_gen_servers: 1
+accuracy:
+  enable_accuracy_test: true
+  env_var:
+    HF_HOME: <hf_home_path>
+  tasks:
+    gsm8k_local:
+      model: local-completions
+      model_args_extra: num_concurrent=64,max_retries=3,tokenized_requests=false,timeout=1200,max_gen_toks=256,max_length=4096
+      extra_kwargs:
+        trust_remote_code: true
+        custom_config: tests/integration/lm_eval_configs/gsm8k_local.yaml
+worker_config:
+  ctx: &glm_worker
+    tensor_parallel_size: 2
+    moe_expert_parallel_size: 2
+    pipeline_parallel_size: 1
+    trust_remote_code: true
+    disable_mm_encoder: true
+    max_batch_size: 64
+    max_num_tokens: 8192
+    max_seq_len: 9236
+    enable_chunked_prefill: true
+    enable_attention_dp: false
+    disable_overlap_scheduler: true
+    cuda_graph_config: null
+    kv_cache_config:
+      free_gpu_memory_fraction: 0.5
+      enable_block_reuse: false
+      tokens_per_block: 128
+    speculative_config:
+      decoding_type: MTP
+      max_draft_len: 3
+    cache_transceiver_config:
+      backend: NIXL
+      transceiver_runtime: PYTHON
+  gen:
+    <<: *glm_worker
+    max_num_tokens: 4096
+    enable_attention_dp: true
+    disable_overlap_scheduler: false
+    cuda_graph_config:
+      enable_padding: true
+      max_batch_size: 64
