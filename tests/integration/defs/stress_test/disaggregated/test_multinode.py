@@ -1,37 +1,47 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""YAML-configured two-node disaggregated stress tests.
+"""YAML-configured disaggregated stress tests.
 
 Each test loads ``configs/<test function name without test_>.yaml``.
 
-Run the same selected case on both nodes, with LLM_MODELS_ROOT set::
+Run DeepSeek on two nodes, with LLM_MODELS_ROOT set::
 
     srun --kill-on-bad-exit=1 --nodes=2 --ntasks-per-node=1 \
-        python -m pytest stress_test/disaggregated/test_multinode.py \
+        python -m pytest stress_test/disaggregated/test_multinode.py::test_deepseek_v41_flash_1p1d_dep4 \
         --output-dir=/path/to/results -sv
+
+Kimi uses the MPI QA entry: four nodes and sixteen ranks under
+``trtllm-llmapi-launch``, partitioned into two DEP8 worker groups.
 
 Worker settings and timeouts come from each case's YAML. All phases share
 one case budget, including reserved time for server teardown and log archival.
 A longer pytest timeout provides the outer safety limit.
-Node 0 owns the context worker, frontend and client; node 1 owns the generation
-worker. The nodes need HTTP and NIXL/UCX connectivity and a shared working
-filesystem for collecting all process logs.
+The per-node launch uses one node per worker. The MPI launch partitions the QA
+worker pool into context and generation groups; each group spans the nodes its
+parallelism needs. Both paths share the load, accuracy, health and cleanup gates.
+The nodes need HTTP and NIXL/UCX connectivity and a shared working filesystem.
 """
 
 import json
 import os
 import re
+import secrets
 import socket
+import subprocess
+import sys
 import time
+import traceback
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event, Thread
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TextIO
 
 import pytest
 import yaml
@@ -39,6 +49,7 @@ from defs.common import enforce_aiperf_error_rate
 from defs.conftest import skip_pre_blackwell, skip_x86
 from defs.deepseek_v41_serving import baseline_env, model_kwargs
 from multinode_utils import (
+    archive_logs,
     check_peer,
     log_writer_stack,
     peer_connection,
@@ -48,6 +59,7 @@ from multinode_utils import (
 )
 
 if TYPE_CHECKING:
+    from mpi4py import MPI
     from openai_server import RemoteDisaggOpenAIServer, RemoteOpenAIServer
 
     from tensorrt_llm.llmapi import SamplingParams
@@ -217,11 +229,179 @@ def _worker_env(config: _StressConfig) -> dict[str, str]:
     env = {
         key: value
         for key, value in env.items()
-        if not key.startswith(("SLURM_", "OMPI_", "PMI_", "PMIX_"))
-        and key not in {"MASTER_ADDR", "MASTER_PORT"}
+        if not key.startswith(("SLURM_", "OMPI_", "PMI_", "PMIX_", "TLLM_SPAWN_PROXY_PROCESS"))
+        and key not in {"MASTER_ADDR", "MASTER_PORT", "tllm_mpi_size"}
     }
     env.update(config.env)
     return env
+
+
+@contextmanager
+def _mpi_role_output(path: Path) -> Iterator[TextIO]:
+    """Append every rank's Python and native output to its role's worker log."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved_out, saved_err = os.dup(1), os.dup(2)
+    with (
+        os.fdopen(saved_out, "w", buffering=1) as original_out,
+        os.fdopen(saved_err, "w", buffering=1) as original_err,
+        path.open("a", buffering=1) as stream,
+    ):
+        os.dup2(stream.fileno(), 1)
+        os.dup2(stream.fileno(), 2)
+        try:
+            with redirect_stdout(stream), redirect_stderr(stream):
+                yield original_out
+        finally:
+            stream.flush()
+            os.dup2(original_out.fileno(), 1)
+            os.dup2(original_err.fileno(), 2)
+
+
+@contextmanager
+def _mpi_backend(
+    comm: "MPI.Comm",
+    work_dir: Path,
+    artifacts: Path,
+    rank: int,
+    budget: _TimeBudget,
+    config: _StressConfig,
+) -> Iterator[SimpleNamespace]:
+    """Serve one preallocated MPI group for an ordinary HTTP server process."""
+    from tensorrt_llm.llmapi.mpi_session import RemoteMpiCommSessionServer, find_free_ipc_addr
+
+    address = find_free_ipc_addr()
+    key = secrets.token_hex(32)
+    env = {
+        **_worker_env(config),
+        "TLLM_SPAWN_PROXY_PROCESS": "1",
+        "TLLM_SPAWN_PROXY_PROCESS_IPC_ADDR": address,
+        "TLLM_SPAWN_PROXY_PROCESS_IPC_HMAC_KEY": key,
+        "tllm_mpi_size": str(comm.Get_size()),
+    }
+    ready = Event()
+    errors: list[BaseException] = []
+
+    def serve() -> None:
+        try:
+            server = RemoteMpiCommSessionServer(
+                comm=comm, addr=address, hmac_key=bytes.fromhex(key)
+            )
+            ready.set()
+            server.serve()
+        except BaseException as error:
+            errors.append(error)
+            ready.set()
+
+    thread = Thread(target=serve, name=f"stress-mpi-{rank}", daemon=True)
+
+    def check() -> None:
+        if errors:
+            raise RuntimeError("MPI worker group failed") from errors[0]
+        if not thread.is_alive():
+            raise RuntimeError("MPI worker group exited while still needed")
+
+    path = work_dir / ("worker_gen_0.log" if rank else "worker_ctx_0.log")
+    with _mpi_role_output(path) as original_out:
+        thread.start()
+        try:
+            if not ready.wait(budget.timeout("coordination")):
+                raise TimeoutError("MPI worker group did not initialize")
+            check()
+            yield SimpleNamespace(env=env, check=check, original_out=original_out)
+        finally:
+            try:
+                if ready.is_set() and thread.is_alive() and not errors:
+                    # A fresh process has no cached key from the outer CI MPI session.
+                    subprocess.run(
+                        [
+                            sys.executable,
+                            "-c",
+                            "from tensorrt_llm.llmapi.mgmn_leader_node import stop_server_main; "
+                            "raise SystemExit(not stop_server_main(ack_timeout=1, max_attempts=20))",
+                        ],
+                        env=env,
+                        check=True,
+                        timeout=60,
+                    )
+            finally:
+                thread.join(timeout=120)
+                if thread.is_alive():
+                    archive_logs(work_dir, artifacts)
+                    comm.Abort(1)
+    comm.Barrier()
+    if errors:
+        raise RuntimeError("MPI worker group failed") from errors[0]
+
+
+def _run_mpi_stress_case(
+    config: _StressConfig, test_name: str, nodeid: str, output_dir: str
+) -> int:
+    """Run two worker groups inside the MPI ranks allocated by the QA launcher."""
+    from mpi4py import MPI
+    from mpi4py.futures import MPICommExecutor
+
+    from tensorrt_llm._utils import mpi_comm, set_mpi_comm, set_thread_local_mpi_comm
+
+    ranks = config.worker_config["tensor_parallel_size"]
+    gpus_per_node = config.worker_config["gpus_per_node"]
+    assert type(ranks) is int and type(gpus_per_node) is int
+    assert ranks > 0 and gpus_per_node > 0 and ranks % gpus_per_node == 0
+    world = MPI.COMM_WORLD
+    assert world.Get_size() == 2 * ranks
+    assert MPI.Query_thread() == MPI.THREAD_MULTIPLE
+    hosts = world.allgather(socket.gethostname())
+    assert len(set(hosts)) == 2 * ranks // gpus_per_node
+    assert all(
+        len(set(hosts[index : index + gpus_per_node])) == 1
+        for index in range(0, len(hosts), gpus_per_node)
+    ), hosts
+    rank, local_rank = divmod(world.Get_rank(), ranks)
+    comm = world.Split(rank, local_rank)
+    previous_comm = mpi_comm()
+    previous_size = os.environ.get("tllm_mpi_size")
+    previous_proxy = os.environ.get("TLLM_SPAWN_PROXY_PROCESS")
+    os.environ["tllm_mpi_size"] = str(ranks)
+    os.environ["TLLM_SPAWN_PROXY_PROCESS"] = "0"
+    set_mpi_comm(comm)
+    set_thread_local_mpi_comm(comm)
+    try:
+        if local_rank:
+            work_dir = Path(comm.bcast(None, root=0))
+            path = work_dir / ("worker_gen_0.log" if rank else "worker_ctx_0.log")
+            with _mpi_role_output(path), MPICommExecutor(comm) as executor:
+                assert executor is None
+            comm.Barrier()
+        else:
+            with _disagg_cluster(
+                test_name,
+                nodeid,
+                str(Path(output_dir) / f"role-{rank}"),
+                config,
+                rank,
+                [hosts[0], hosts[ranks]],
+                comm,
+            ) as cluster:
+                _run_stress_test(cluster)
+                cluster.succeeded = True
+        return world.Get_rank()
+    except BaseException:
+        # A missing participant must not strand the other ranks in MPI collectives.
+        traceback.print_exc()
+        world.Abort(1)
+        raise
+    finally:
+        set_mpi_comm(previous_comm)
+        set_thread_local_mpi_comm(previous_comm)
+        for name, value in (
+            ("tllm_mpi_size", previous_size),
+            ("TLLM_SPAWN_PROXY_PROCESS", previous_proxy),
+        ):
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        comm.Free()
 
 
 def _check_aiperf_request_counts(
@@ -290,9 +470,12 @@ class _Cluster:
     config: _StressConfig
     budget: _TimeBudget
     succeeded: bool = False
+    check_backend: Callable[[], None] | None = None
 
     def check_local(self) -> None:
         self.budget.timeout("case")
+        if self.check_backend is not None:
+            self.check_backend()
         for server in (self.worker, self.frontend):
             if server is not None:
                 from test_common.http_utils import fail_if_proc_died
@@ -467,6 +650,23 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
 def disagg_cluster(
     request: pytest.FixtureRequest, output_dir: str, stress_config: _StressConfig
 ) -> Iterator[_Cluster]:
+    rank, hosts = slurm_topology(os.environ)
+    with _disagg_cluster(
+        request.node.name, request.node.nodeid, output_dir, stress_config, rank, hosts
+    ) as cluster:
+        yield cluster
+
+
+@contextmanager
+def _disagg_cluster(
+    test_name: str,
+    nodeid: str,
+    output_dir: str,
+    stress_config: _StressConfig,
+    rank: int,
+    hosts: list[str],
+    comm: "MPI.Comm | None" = None,
+) -> Iterator[_Cluster]:
     timeouts = stress_config.timeouts
     budget = _TimeBudget(time.monotonic() + timeouts["case"] - timeouts["cleanup"], timeouts)
     from defs.common import resolve_llm_model_path
@@ -475,9 +675,8 @@ def disagg_cluster(
 
     from tensorrt_llm.llmapi.disagg_utils import ServerRole
 
-    rank, hosts = slurm_topology(os.environ)
     model_path = resolve_llm_model_path(stress_config.model)
-    test_name = re.sub(r"[^A-Za-z0-9._-]+", "_", request.node.name)[:200]
+    test_name = re.sub(r"[^A-Za-z0-9._-]+", "_", test_name)[:200]
     artifacts = Path(output_dir) / "disagg-logs" / test_name
     artifacts.mkdir(parents=True, exist_ok=True)
     log_root = Path.cwd() / "disagg-logs"
@@ -486,7 +685,7 @@ def disagg_cluster(
             rank,
             hosts[0],
             CONTROL_PORT,
-            request.node.nodeid,
+            nodeid,
             log_root,
             timeout=budget.timeout("coordination"),
         ) as connection,
@@ -498,7 +697,13 @@ def disagg_cluster(
             rank, connection, work_dir, timeouts["peer_completion"], destination=artifacts
         ) as servers:
             cluster = None
+            backend = None
             try:
+                if comm is not None:
+                    comm.bcast(str(work_dir), root=0)
+                    backend = servers.enter_context(
+                        _mpi_backend(comm, work_dir, artifacts, rank, budget, stress_config)
+                    )
                 worker = servers.enter_context(
                     RemoteOpenAIServer(
                         model_path,
@@ -506,14 +711,18 @@ def disagg_cluster(
                         port=GEN_PORT if rank else CTX_PORT,
                         role=ServerRole.GENERATION if rank else ServerRole.CONTEXT,
                         rank=0,
-                        env=_worker_env(stress_config),
+                        env=backend.env if backend is not None else _worker_env(stress_config),
                         extra_config=_worker_config(stress_config, generation=bool(rank)),
-                        log_path=str(
-                            work_dir / ("worker_gen_0.log" if rank else "worker_ctx_0.log")
-                        ),
+                        log_path=None
+                        if backend is not None
+                        else str(work_dir / ("worker_gen_0.log" if rank else "worker_ctx_0.log")),
                         wait=False,
                     )
                 )
+                if backend is not None:
+                    worker.log_path = str(
+                        work_dir / ("worker_gen_0.log" if rank else "worker_ctx_0.log")
+                    )
                 cluster = _Cluster(
                     rank,
                     hosts,
@@ -524,6 +733,7 @@ def disagg_cluster(
                     artifacts,
                     stress_config,
                     budget,
+                    check_backend=backend.check if backend is not None else None,
                 )
                 assert worker.log_path is not None
                 generation_ready = False
@@ -531,6 +741,8 @@ def disagg_cluster(
                 def check_startup_peer() -> None:
                     nonlocal generation_ready
                     budget.timeout("worker_startup")
+                    if backend is not None:
+                        backend.check()
                     allowed = b"R" if rank == 0 and not generation_ready else b""
                     if check_peer(connection, allowed=allowed):
                         generation_ready = True
@@ -572,7 +784,11 @@ def disagg_cluster(
                 yield cluster
             finally:
                 if cluster is None or not cluster.succeeded:
-                    _print_process_logs(work_dir, rank)
+                    if backend is not None:
+                        with redirect_stdout(backend.original_out):
+                            _print_process_logs(work_dir, rank)
+                    else:
+                        _print_process_logs(work_dir, rank)
 
 
 def _run_stress_test(cluster: _Cluster) -> None:
@@ -657,10 +873,25 @@ def test_deepseek_v41_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
     disagg_cluster.succeeded = True
 
 
-@pytest.mark.timeout(_load_stress_config("test_kimi_k31_pro_1p1d_dep4").test_timeout)
+@pytest.mark.timeout(_load_stress_config("test_kimi_k31_pro_1p1d_dep8").test_timeout)
 @pytest.mark.skip_less_device(4)
 @pytest.mark.skip_less_device_memory(250000)
-def test_kimi_k31_pro_1p1d_dep4(disagg_cluster: _Cluster) -> None:
-    """Stress Kimi context and generation workers on separate four-GPU nodes."""
-    _run_stress_test(disagg_cluster)
-    disagg_cluster.succeeded = True
+def test_kimi_k31_pro_1p1d_dep8(
+    request: pytest.FixtureRequest, output_dir: str, stress_config: _StressConfig
+) -> None:
+    """Stress two DEP8 worker groups across four four-GPU nodes."""
+    from mpi4py import MPI
+
+    from tensorrt_llm.executor.utils import create_mpi_comm_session
+    from tensorrt_llm.llmapi.mpi_session import get_mpi_world_size
+
+    ranks = stress_config.worker_config["tensor_parallel_size"]
+    assert type(ranks) is int
+    assert get_mpi_world_size() == 2 * ranks and MPI.COMM_WORLD.Get_size() == 1, (
+        "Run the MPI QA entry through trtllm-llmapi-launch"
+    )
+    session = create_mpi_comm_session(2 * ranks)
+    completed = session.submit_sync(
+        _run_mpi_stress_case, stress_config, request.node.name, request.node.nodeid, output_dir
+    )
+    assert sorted(completed) == list(range(2 * ranks)), completed

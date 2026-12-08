@@ -16,10 +16,11 @@ timeouts:
   post_stress_warmup: 30
   peer_completion: 300
 
-# Overrides of the shared MXFP4 Kimi baseline; each node owns one DEP4 worker.
+# Each DEP8 worker spans two four-GPU nodes.
 worker_config:
-  tensor_parallel_size: 4
-  moe_expert_parallel_size: 4
+  tensor_parallel_size: 8
+  moe_expert_parallel_size: 8
+  gpus_per_node: 4
   enable_attention_dp: true
   max_batch_size: 128
   max_num_tokens: 10240
