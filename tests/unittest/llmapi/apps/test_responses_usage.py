@@ -775,16 +775,17 @@ def test_kimi_k3_leaves_out_its_channel_opener_on_both_routes(tmp_path, text_onl
     assert responses[0] == chat[0] == len(chat_prompt) - 3
 
 
+@pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
 @pytest.mark.parametrize("as_b64", [False, True])
 @pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/responses"])
 def test_the_engine_keeps_the_int32_prompt_only_for_a_relayed_context_response(
-    serve, route, as_b64, stream
+    serve, route, as_b64, stream, request_type
 ):
     """The relay reuses the array the request encoded for its worker; no other request keeps it.
 
-    A streamed response never carries the base64 prompt, so a streamed request does not keep the
-    array even when it asks for that encoding.
+    Only a context-only response carries the prompt, and a streamed one never carries the base64
+    prompt, so no other request keeps the array, even when it asks for that encoding.
     """
     calls = []
     client, _ = serve("qwen3", calls=calls)
@@ -792,7 +793,7 @@ def test_the_engine_keeps_the_int32_prompt_only_for_a_relayed_context_response(
         "model": "test-model",
         "stream": stream,
         "disaggregated_params": {
-            "request_type": "context_only",
+            "request_type": request_type,
             "return_prompt_token_ids_b64": as_b64,
         },
     }
@@ -803,7 +804,8 @@ def test_the_engine_keeps_the_int32_prompt_only_for_a_relayed_context_response(
 
     response = client.post(route, json=body)
 
+    relayed = as_b64 and not stream and request_type == "context_only"
     assert response.status_code == 200, response.text
-    assert [call["_keep_prompt_int32"] for call in calls] == [as_b64 and not stream]
+    assert [call["_keep_prompt_int32"] for call in calls] == [relayed]
     if not stream:
-        assert bool(response.json().get("prompt_token_ids_b64")) is as_b64
+        assert bool(response.json().get("prompt_token_ids_b64")) is relayed

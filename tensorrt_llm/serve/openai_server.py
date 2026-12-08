@@ -537,11 +537,13 @@ def _relays_prompt_token_ids_b64(request) -> bool:
     """Whether this response returns its prompt as base64 int32 bytes.
 
     The disaggregated orchestrator asks a context server for that encoding
-    (``return_prompt_token_ids_b64``); a streamed response never carries it.
+    (``return_prompt_token_ids_b64``). Only a context-only response carries
+    the prompt, and a streamed response never does, so a request keeps its
+    int32 array only when the relay will send it.
     """
     params = request.disaggregated_params
-    return bool(params is not None and params.return_prompt_token_ids_b64
-                and not request.stream)
+    return bool(params is not None and params.request_type == "context_only"
+                and params.return_prompt_token_ids_b64 and not request.stream)
 
 
 def _encode_prompt_token_ids_b64(promise, prompt_token_ids) -> str:
