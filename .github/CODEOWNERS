@@ -539,11 +539,6 @@
 /tests/unittest/_torch/modeling_v2/models/nemotron_shortcut @BoyueZ
 /tests/integration/defs/accuracy/modeling_v2/nemotron_shortcut @BoyueZ
 
-# Inkling 2
-/tensorrt_llm/_torch/modeling_v2/models/inkling2 @NVIDIA/trt-llm-models-devs
-/tests/unittest/_torch/modeling_v2/models/inkling2 @NVIDIA/trt-llm-models-devs
-/tests/integration/defs/accuracy/modeling_v2/inkling2 @NVIDIA/trt-llm-models-devs
-
 # GLM family routing and accuracy tests are shared by its target owners.
 /tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa @dongfengy @Tabrizian @xwang233 @erictsai-nv @NVIDIA/trt-llm-modeling-fallback
 /tests/unittest/_torch/modeling_v2/models/glm_moe_dsa @dongfengy @Tabrizian @xwang233 @erictsai-nv @NVIDIA/trt-llm-modeling-fallback
