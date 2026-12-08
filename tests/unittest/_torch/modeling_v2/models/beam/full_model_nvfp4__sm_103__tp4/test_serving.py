@@ -205,6 +205,11 @@ def test_engine_resolver_honors_effective_kv_format(
     monkeypatch, mode, checkpoint_kv, runtime_kv, supported
 ):
     """The engine's complete routing call accepts BF16 and FP8 KV and refuses other formats."""
+    from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import (
+        BeamNvfp4CheckpointLoader,
+    )
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, TorchLlmArgs
+
     monkeypatch.setattr(_router_index, "_device_compute_capability", lambda: (10, 3))
     config = SimpleNamespace(
         mm_encoder_only=False,
@@ -216,17 +221,22 @@ def test_engine_resolver_honors_effective_kv_format(
         spec_config=None,
         quant_config=SimpleNamespace(kv_cache_quant_algo=checkpoint_kv),
     )
-    args = SimpleNamespace(
-        modeling_v2=mode,
-        checkpoint_format="beam_nvfp4",
-        kv_cache_config=SimpleNamespace(dtype=runtime_kv),
-    )
+    loader = None
     if checkpoint_kv == "FP8" or runtime_kv == "fp8":
-        from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import (
-            BeamNvfp4CheckpointLoader,
-        )
-
-        args.checkpoint_loader = BeamNvfp4CheckpointLoader(kv_cache_scales={"target": (1.0,) * 52})
+        loader = BeamNvfp4CheckpointLoader(kv_cache_scales={"target": (1.0,) * 52})
+    args = TorchLlmArgs(
+        model=_FILES["target"],
+        modeling_v2="require",
+        checkpoint_format="beam_nvfp4" if loader is None else None,
+        checkpoint_loader=loader,
+        cuda_graph_config=None,
+        disable_overlap_scheduler=True,
+        max_num_tokens=8192,
+        kv_cache_config=KvCacheConfig(dtype=runtime_kv, tokens_per_block=32),
+    )
+    # Public Beam loading requires "require". Exercise the resolver's own AUTO path as well.
+    if mode == "auto":
+        args = args.model_copy(update={"modeling_v2": mode})
     if supported:
         target = _router_index.modeling_v2_resolve(config, args)
         assert target.__name__ == "ModelingV2BeamFullModelNvfp4Sm103Tp4"
