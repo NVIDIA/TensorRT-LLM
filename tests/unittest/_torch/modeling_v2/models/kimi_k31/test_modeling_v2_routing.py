@@ -133,8 +133,9 @@ def _dflash2(
 def _dspark(max_draft_len=5, changes=None, layer=None, **top) -> DSparkDecodingConfig:
     """One-engine DSpark over a drafter directory holding the speculators-format config.json of a
     GQA drafter with a causal 2048-token sliding window (``layer`` backbone entries and ``top``
-    top-level entries on top; a None value drops the entry). ``changes`` are config fields set once
-    it read the checkpoint."""
+    top-level entries on top; a None value drops the entry). The config reads the checkpoint as
+    argument validation does (the mask token and the Markov rank); ``changes`` are config fields set
+    after that."""
     path = tempfile.mkdtemp(prefix="k31_dspark_")
     backbone = dict(
         model_type="qwen3",
@@ -171,6 +172,7 @@ def _dspark(max_draft_len=5, changes=None, layer=None, **top) -> DSparkDecodingC
     with open(os.path.join(path, "config.json"), "w") as f:
         json.dump({key: value for key, value in draft.items() if value is not None}, f)
     config = DSparkDecodingConfig(max_draft_len=max_draft_len, speculative_model=path)
+    config.resolve_draft_config_fields()
     for field, value in (changes or {}).items():
         setattr(config, field, value)
     return config
@@ -809,12 +811,46 @@ _DSPARK_ADMITTED = {
     "aggregated-rejection-sampling": dict(
         config_kwargs=dict(spec_config=_dspark(changes=dict(use_rejection_sampling=True)))
     ),
+    # A drafter whose config names no mask token takes the arguments'.
+    "mask-token-from-the-arguments": dict(
+        config_kwargs=dict(
+            spec_config=_dspark(mask_token_id=None, changes=dict(mask_token_id=163839))
+        )
+    ),
+    # A context server's drafter builds no MLP, so its width need not split over the ranks.
+    "disagg-context-mlp-width": dict(
+        env=dict(TRTLLM_DISAGG_ROLE="context"),
+        config_kwargs=dict(spec_config=_dspark(layer=dict(intermediate_size=14340))),
+        cache_transceiver_config=_DISAGG,
+    ),
 }
+
+# The batch size of the DSpark cases: the context ring of the default 2048 is refused
+# (``test_k31_dspark_bounds_the_context_ring``).
+_DSPARK_BATCH = dict(max_batch_size=8)
 
 
 @pytest.mark.parametrize("changes", list(_DSPARK_ADMITTED.values()), ids=list(_DSPARK_ADMITTED))
 def test_k31_dspark_runs_on_the_general_target(monkeypatch, changes):
     config, args = _deployment(monkeypatch, changes)
+    target = modeling_v2_resolve(config, _llm_args("require", **_DSPARK_BATCH, **args))
+    assert _qualified(target) == _TARGET
+
+
+def test_k31_dspark_bounds_the_context_ring(monkeypatch):
+    """Outside Helix the worker keeps a ring of the drafter's window for every sequence slot, beside the KV
+    cache: 2080 rows of 5 layers' 4096-byte ``[K | V]`` rows here, 40.6 MiB a slot, within 16 GiB a rank."""
+    config, args = _deployment(monkeypatch, dict(config_kwargs=dict(spec_config=_DSPARK)))
+    with pytest.raises(
+        ValueError, match=re.escape("max_batch_size 2048 (the default; it is unset)")
+    ):
+        modeling_v2_resolve(config, _llm_args("require", **args))
+    with pytest.raises(ValueError, match=re.escape("set max_batch_size to at most 402")):
+        modeling_v2_resolve(config, _llm_args("require", max_batch_size=403, **args))
+    target = modeling_v2_resolve(config, _llm_args("require", max_batch_size=402, **args))
+    assert _qualified(target) == _TARGET
+    # Under Helix the context lives in the unified draft cache: no ring to bound.
+    config, args = _deployment(monkeypatch, _DSPARK_ADMITTED["disagg-helix8-generation"])
     assert _qualified(modeling_v2_resolve(config, _llm_args("require", **args))) == _TARGET
 
 
@@ -898,6 +934,35 @@ _DSPARK_REFUSED = {
         ),
         "DSpark rejection sampling (use_rejection_sampling) on a disaggregated server",
     ),
+    # The Kimi K3.1 embedding has no row past its vocabulary for an unnamed mask token.
+    "no-mask-token": (
+        dict(config_kwargs=dict(spec_config=_dspark(mask_token_id=None))),
+        "names no mask token",
+    ),
+    # The drafter runs the Markov head its checkpoint ships (rank 512, vanilla).
+    "markov-rank-override": (
+        dict(config_kwargs=dict(spec_config=_dspark(changes=dict(markov_rank=0)))),
+        "speculative_config.markov_rank 0",
+    ),
+    "markov-head-type-override": (
+        dict(config_kwargs=dict(spec_config=_dspark(changes=dict(markov_head_type="gated")))),
+        "speculative_config.markov_head_type 'gated'",
+    ),
+    # 14340 is not a multiple of the 8 attention TP ranks the MLP is split over; 14336 is.
+    "mlp-width-over-tep8": (
+        dict(config_kwargs=dict(spec_config=_dspark(layer=dict(intermediate_size=14340)))),
+        "MLP width 14340 (intermediate_size) over the 8 ranks",
+    ),
+    "helix-max-concurrency": (
+        dict(
+            _HELIX8_NO_REUSE,
+            config_kwargs=dict(
+                mapping=_helix(8), spec_config=_dspark(changes=dict(max_concurrency=1))
+            ),
+            cache_transceiver_config=_DISAGG,
+        ),
+        "no max_concurrency",
+    ),
 }
 
 
@@ -906,12 +971,13 @@ def test_k31_dspark_refusals_name_the_setting(monkeypatch, case):
     changes, missed = case
     config, args = _deployment(monkeypatch, changes)
     with pytest.raises(ValueError, match=re.escape(missed)):
-        modeling_v2_resolve(config, _llm_args("require", **args))
+        modeling_v2_resolve(config, _llm_args("require", **_DSPARK_BATCH, **args))
 
 
 def test_k31_dspark_drafter_config_refusals():
     """What the general target reads off the drafter's own config: an MLA-shaped drafter, a backbone
-    other than Qwen3, attention biases and a Markov head other than the vanilla one are refused."""
+    other than Qwen3, attention biases, a RoPE other than the plain one and a Markov head other than
+    the vanilla one are refused."""
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec import dspark_config
 
     raw = dspark_config.dspark_checkpoint_config(_DSPARK.speculative_model)
@@ -927,6 +993,8 @@ def test_k31_dspark_drafter_config_refusals():
     assert "MLA-shaped" in refusal(layer=dict(kv_lora_rank=512, qk_rope_head_dim=64))
     assert "Qwen3 backbone" in refusal(layer=dict(model_type="llama"))
     assert "no bias" in refusal(layer=dict(attention_bias=True))
+    linear_rope = dict(rope_type="linear", rope_theta=10000.0, factor=2.0)
+    assert "rope_type 'linear'" in refusal(layer=dict(rope_parameters=linear_rope))
     assert "vanilla Markov head" in refusal(top=dict(markov_head_type="rnn"))
     assert "do not group" in refusal(layer=dict(num_key_value_heads=7))
     # The window fields are read from the backbone, else from the top level.

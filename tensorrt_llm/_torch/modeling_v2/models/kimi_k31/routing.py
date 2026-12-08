@@ -78,6 +78,8 @@ from .ops.spec.dspark_config import (
     dspark_backbone_config,
     dspark_checkpoint_config,
     dspark_drafter_mismatch,
+    dspark_head_setting,
+    dspark_sliding_window,
     is_standalone_dspark,
 )
 
@@ -463,10 +465,13 @@ def _dspark_mismatch(spec_config, mapping) -> Optional[str]:
     decodes its block with its own attention (``attention_backend`` VANILLA; ``AUTO`` stands for it) and keeps its
     context in the worker's ring or the unified draft cache. The target verifies a fixed block on every step, so
     the confidence head's verification scheduling is off; sampled drafts are drawn at every position at once from
-    the greedy-chained Markov logits, so ancestral draft sampling is off; and a prefix-cache hit keeps the
-    drafter's window with the reused blocks (the draft pages), so no prompt tail is recomputed. The drafter's
+    the greedy-chained Markov logits, so ancestral draft sampling is off; and no prompt tail is recomputed on a
+    prefix-cache hit: the drafter's window of a reused prefix comes with the draft pages on disaggregated and
+    Helix servers, and on an aggregated server the drafter starts from the uncached tokens. The drafter's
     config, once it is a local file, must be the GQA drafter the target builds
-    (``ops/spec/dspark_config.dspark_drafter_mismatch``) with heads that split over the layout's attention ranks.
+    (``ops/spec/dspark_config.dspark_drafter_mismatch``), name a mask token, and have heads and an MLP width that
+    split over the layout's ranks; a ``markov_rank`` or ``markov_head_type`` the arguments set must be the
+    checkpoint's.
     :func:`route` also refuses rejection sampling on a disaggregated server, whose generation requests arrive
     with a block it did not draft.
     """
@@ -494,8 +499,8 @@ def _dspark_mismatch(spec_config, mapping) -> Optional[str]:
     tail = getattr(spec_config, "context_recompute_tail", 0)
     if tail != 0:
         return (
-            f"speculative_config.context_recompute_tail {tail!r}: the Kimi K3.1 DSpark drafter's window stays "
-            "with the reused KV blocks (the draft pages), and no prompt tail is recomputed; leave it at 0"
+            f"speculative_config.context_recompute_tail {tail!r}: the Kimi K3.1 target recomputes no prompt tail "
+            "on a prefix-cache hit (the KDA recurrent state would turn it into a full re-prefill); leave it at 0"
         )
     raw = dspark_checkpoint_config(getattr(spec_config, "speculative_model", None))
     if raw is None:
@@ -503,6 +508,29 @@ def _dspark_mismatch(spec_config, mapping) -> Optional[str]:
         return None
     if (mismatch := dspark_drafter_mismatch(raw)) is not None:
         return mismatch
+    if getattr(spec_config, "mask_token_id", None) is None:
+        return (
+            "the DSpark drafter's config names no mask token (mask_token_id or dspark_noise_token_id), and "
+            "the Kimi K3.1 embedding has no row past its vocabulary to stand for one; set "
+            "speculative_config.mask_token_id"
+        )
+    # The drafter builds the Markov head its checkpoint declares: an override that asks for another one is
+    # refused, not dropped.
+    drafter_rank = int(dspark_head_setting(raw, "markov_rank") or 0)
+    rank = getattr(spec_config, "markov_rank", None)
+    if rank is not None and int(rank) != drafter_rank:
+        return (
+            f"speculative_config.markov_rank {rank!r}: the Kimi K3.1 DSpark drafter runs the Markov head of "
+            f"its checkpoint (markov_rank {drafter_rank}); leave markov_rank unset"
+        )
+    drafter_head_type = str(dspark_head_setting(raw, "markov_head_type") or "vanilla").lower()
+    head_type = getattr(spec_config, "markov_head_type", None)
+    if head_type is not None and str(head_type).lower() != drafter_head_type:
+        return (
+            f"speculative_config.markov_head_type {head_type!r}: the Kimi K3.1 DSpark drafter runs the "
+            f"Markov head of its checkpoint (markov_head_type {drafter_head_type!r}); leave markov_head_type "
+            "unset"
+        )
     backbone = dspark_backbone_config(raw)
     heads, kv_heads = backbone["num_attention_heads"], backbone["num_key_value_heads"]
     if mapping.has_cp_helix():
@@ -519,7 +547,63 @@ def _dspark_mismatch(spec_config, mapping) -> Optional[str]:
             f"{_layout_facts(mapping)}: the DSpark drafter splits its {heads} query heads and {kv_heads} KV heads "
             f"over the {mapping.tp_size} attention TP ranks, which must divide both"
         )
+    # The MLP is split over the TP group (the TP x CP group under Helix) and replicated under attention DP; a
+    # context server's drafter builds none.
+    mlp_ranks = 1 if mapping.enable_attention_dp else mapping.tp_size * mapping.cp_size
+    if server_role() != "context":
+        width = backbone.get("intermediate_size")
+        if type(width) is not int or width <= 0:
+            return "the DSpark drafter's config declares no intermediate_size"
+        if width % mlp_ranks:
+            return (
+                f"{_layout_facts(mapping)}: the DSpark drafter splits its MLP width {width} (intermediate_size) "
+                f"over the {mlp_ranks} ranks, which must divide it"
+            )
     return None
+
+
+#: The most of a rank's memory the DSpark drafter's context ring may take.
+_DSPARK_RING_BUDGET_BYTES = 16 << 30
+#: Tokens per page of the worker's private context arena.
+_DSPARK_RING_PAGE_SIZE = 32
+
+
+def _dspark_ring_mismatch(llm_args: TorchLlmArgs, spec_config, mapping) -> Optional[str]:
+    """Why the DSpark drafter's context ring does not fit ``max_batch_size``, or None.
+
+    Outside Helix the worker keeps a ring of the drafter's window for every sequence slot (``max_batch_size`` and
+    a scratch slot): each layer's ``[K | V]`` row of every KV head, whole on every rank, in BF16. The ring is
+    allocated beside the KV cache, which ``free_gpu_memory_fraction`` does not bound, so a batch size whose ring
+    passes ``_DSPARK_RING_BUDGET_BYTES`` is refused here instead of running out of memory at startup. Under
+    Helix the context lives in the unified draft cache and there is no ring.
+    """
+    from .ops.spec.dflash2_ring import dflash2_ring_rows
+
+    raw = dspark_checkpoint_config(getattr(spec_config, "speculative_model", None))
+    max_batch = llm_args.max_batch_size
+    if raw is None or mapping.has_cp_helix() or not max_batch:
+        return None
+    backbone = dspark_backbone_config(raw)
+    head_dim = (
+        backbone.get("head_dim") or backbone["hidden_size"] // backbone["num_attention_heads"]
+    )
+    shift_label = dspark_head_setting(raw, "shift_label")
+    block = spec_config.max_draft_len + (0 if shift_label is None or shift_label else 1)
+    rows = dflash2_ring_rows(
+        dspark_sliding_window(raw), spec_config.max_draft_len + 1, block, _DSPARK_RING_PAGE_SIZE
+    )
+    slot_bytes = (
+        rows * backbone["num_hidden_layers"] * 2 * backbone["num_key_value_heads"] * head_dim * 2
+    )
+    if (max_batch + 1) * slot_bytes <= _DSPARK_RING_BUDGET_BYTES:
+        return None
+    unset = "" if "max_batch_size" in llm_args.model_fields_set else " (the default; it is unset)"
+    return (
+        f"max_batch_size {max_batch}{unset}: the DSpark drafter's context ring takes {slot_bytes / 2**20:.1f} MiB "
+        f"per sequence slot on every rank, {(max_batch + 1) * slot_bytes / 2**30:.1f} GiB here, and the target "
+        f"gives it {_DSPARK_RING_BUDGET_BYTES >> 30} GiB; set max_batch_size to at most "
+        f"{_DSPARK_RING_BUDGET_BYTES // slot_bytes - 1}"
+    )
 
 
 def _draft_heads_mismatch(spec_config, mapping) -> Optional[str]:
@@ -1433,6 +1517,14 @@ def route(
                 f"max_draft_len {draft_len}: the Kimi K3.1 targets verify at most {_MAX_DRAFT_LEN} "
                 f"drafts; {_LONGER_DRAFT}"
             )
+        if (
+            model_config.mapping.has_cp_helix()
+            and getattr(spec_config, "max_concurrency", None) is not None
+        ):
+            raise NoTarget(
+                "Kimi K3.1 Helix drafts on every step: no max_concurrency (the cutoff turns drafting off "
+                "mid-flight, which leaves in-flight Helix requests on a one-token-per-step position formula)"
+            )
         if getattr(spec_config, "draft_len_schedule", None) is not None:
             raise NoTarget(
                 "the Kimi K3.1 targets verify a fixed block (the KDA replay width): no draft_len_schedule"
@@ -1459,6 +1551,12 @@ def route(
     if spec_config is not None:
         heads_mismatch = _dspark_mismatch if dspark else _draft_heads_mismatch
         if (mismatch := heads_mismatch(spec_config, model_config.mapping)) is not None:
+            raise NoTarget(mismatch)
+        if (
+            dspark
+            and (mismatch := _dspark_ring_mismatch(llm_args, spec_config, model_config.mapping))
+            is not None
+        ):
             raise NoTarget(mismatch)
         if (mismatch := _draft_cache_mismatch(llm_args, model_config.mapping)) is not None:
             raise NoTarget(mismatch)

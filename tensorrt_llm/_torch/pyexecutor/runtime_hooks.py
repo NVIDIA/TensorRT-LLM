@@ -162,6 +162,9 @@ class DFlashRuntimePolicy:
     uses_paged_context: Optional[Callable[[Mapping, bool], bool]] = None
     # The target worker can do rejection sampling over the flattened Helix TP group.
     supports_helix_rejection_sampling: bool = False
+    # The target keeps a standalone DSpark drafter's context in its worker's buffers or in the target KV cache
+    # manager's draft layers, so the engine builds no separate draft KV cache manager for it.
+    standalone_dspark_owns_context: bool = False
 
 
 class KvBalancedAdmissionPlanner(Protocol):

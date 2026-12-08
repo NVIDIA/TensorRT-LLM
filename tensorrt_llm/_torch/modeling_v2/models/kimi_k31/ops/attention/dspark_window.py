@@ -101,8 +101,11 @@ def gqa_window_attention(
         raise ValueError(f"{num_heads} query heads do not group over {local} KV heads")
     group = num_heads // local
     width = rows.shape[1]
-    kv = pool_rows[rows].view(batch, width, 2, num_kv_heads, head_dim)
-    kv = kv[:, :, :, kv_head_start : kv_head_start + local].to(query.dtype)
+    # This rank's KV heads are sliced out of the pool before the gather, which then copies them alone.
+    heads = pool_rows.view(-1, 2, num_kv_heads, head_dim)[
+        :, :, kv_head_start : kv_head_start + local
+    ]
+    kv = heads[rows].to(query.dtype)  # [B, R, 2, local, head_dim]
     key = kv[:, :, 0].transpose(1, 2)  # [B, local, R, head_dim]
     value = kv[:, :, 1].transpose(1, 2)
     # The query heads of one KV head attend together: [B, local, group * block, head_dim].
@@ -110,7 +113,7 @@ def gqa_window_attention(
     mask = visible[:, None, None].expand(batch, 1, group, block, width)
     mask = mask.reshape(batch, 1, group * block, width)
     out = F.scaled_dot_product_attention(grouped, key, value, attn_mask=mask)
-    return out.view(batch, num_heads, block, head_dim).permute(0, 2, 1, 3).contiguous()
+    return out.reshape(batch, num_heads, block, head_dim).permute(0, 2, 1, 3).contiguous()
 
 
 def gqa_window_attention_reference(
@@ -147,66 +150,93 @@ def gqa_window_attention_reference(
     return out.to(query.dtype)
 
 
+def helix_gqa_window_plan(
+    tables: torch.Tensor,
+    lengths: torch.Tensor,
+    block: int,
+    window: int,
+    page_size: int,
+    cp_size: int,
+    cp_rank: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The rows one Helix CP rank reads for a step's block decode, shared by every layer.
+
+    Global page ``g`` of a request belongs to CP rank ``g % cp_size``, which stores its pages back to back
+    (``ops/spec/helix_draft_shard``), so the past window rows a rank owns, positions ``[max(0, L - window + 1), L)``
+    on its pages, are one run of its local slots: at most ``ceil((window - 1) / (page_size * cp_size)) *
+    page_size`` of them. The block's rows are replicated on every rank, and each is counted by the rank that owns
+    its position.
+
+    Args:
+        tables: ``[B, max_pages]`` this rank's pages of each request, by rank-local position page.
+        lengths: ``[B]`` committed context lengths ``L`` (the block starts there).
+        block: queries per request.
+        window: positions a query attends, itself included.
+        page_size: tokens per pool page.
+        cp_size, cp_rank: the Helix CP group size and this rank.
+
+    Returns:
+        ``(pages, offsets, stored, visible)``: int64 ``[B, R]`` pool page and in-page offset of each past row
+        (``R`` the bound above; a slot past the rank's run reads page ``tables[b, 0]`` offset 0), bool ``[B, R]``
+        the slots that hold a row of the run, and bool ``[B, block, R + block]``, True where the query at block
+        slot ``j`` attends the past row or the block row on this rank.
+    """
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.helix_draft_shard import (
+        HelixDraftShard,
+    )
+
+    device = lengths.device
+    lengths = lengths.long()
+    shard = HelixDraftShard(cp_size, cp_rank, page_size)
+    bound = -(-(window - 1) // (page_size * cp_size)) * page_size
+    first = shard.local_lengths((lengths - (window - 1)).clamp_min(0))
+    count = shard.local_lengths(lengths) - first
+    index = torch.arange(bound, device=device)
+    stored = index < count[:, None]
+    slots = (first[:, None] + index).masked_fill(~stored, 0)
+    local_page = torch.div(slots, page_size, rounding_mode="floor")
+    offsets = slots % page_size
+    pages = tables.long().gather(1, local_page)
+    # Local page l of this rank is global page l * cp_size + cp_rank.
+    past = (local_page * cp_size + cp_rank) * page_size + offsets
+    future = lengths[:, None] + torch.arange(block, device=device)
+    _, block_owned = shard.local_slots(future)
+    # Every past row is below the block, so only the window's lower edge cuts it.
+    visible_past = stored[:, None] & (past[:, None] > future[:, :, None] - window)
+    visible_block = block_owned[:, None] & (future[:, None] <= future[:, :, None])
+    return pages, offsets, stored, torch.cat((visible_past, visible_block), dim=-1)
+
+
 def helix_gqa_window_partial(
     query: torch.Tensor,
     pool: torch.Tensor,
-    tables: torch.Tensor,
-    lengths: torch.Tensor,
+    plan: Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
     block_rows: torch.Tensor,
-    block: int,
-    window: int,
     num_kv_heads: int,
     head_dim: int,
-    cp_size: int,
-    cp_rank: int,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """One Helix CP rank's partial of the block decode over the rows it owns, in FP32.
-
-    Global page ``g`` of a request belongs to CP rank ``g % cp_size`` (``ops/spec/helix_draft_shard``). The rank
-    attends the window rows on its pages and the block rows whose positions fall on its pages; the block's rows are
-    replicated on every rank in ``block_rows``, so each is counted by its owner alone.
 
     Args:
         query: ``[B * block, H, head_dim]`` normalized, rotated queries of every query head.
         pool: ``[pages, page_size, 2 * num_kv_heads * head_dim]`` this rank's pages of rows ``[K | V]``.
-        tables: ``[B, max_pages]`` this rank's pages of each request, by rank-local position page.
-        lengths: ``[B]`` committed context lengths (the block starts there).
+        plan: the step's rows on this rank (:func:`helix_gqa_window_plan`).
         block_rows: ``[B * block, 2 * num_kv_heads * head_dim]`` the block's rows.
-        block: queries per request.
-        window: positions a query attends, itself included.
         num_kv_heads, head_dim: the layout of a row.
-        cp_size, cp_rank: the Helix CP group size and this rank.
 
     Returns:
         ``(partial, lse)``: ``[B * block, H, head_dim]`` this rank's attention output in the query's dtype (zeros
         for a query with no visible row here) and ``[B * block, H]`` the base-2 log-sum-exp of its scores (``-inf``
         there), which :func:`..spec.helix_draft_shard.combine_helix_partials` merges over the ranks.
     """
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.helix_draft_shard import (
-        HelixDraftShard,
-    )
-
-    batch = lengths.numel()
-    device = query.device
-    page_size = pool.shape[1]
+    pages, offsets, stored, visible = plan
+    batch, block = visible.shape[:2]
     num_heads = query.shape[1]
     group = num_heads // num_kv_heads
-    lengths = lengths.long()
-    past = lengths[:, None] + torch.arange(1 - window, 0, device=device)
-    future = lengths[:, None] + torch.arange(block, device=device)
-    shard = HelixDraftShard(cp_size, cp_rank, page_size)
-    slots, owned = shard.local_slots(past.clamp_min(0))
-    valid = owned & (past >= 0)
-    slots = slots.masked_fill(~valid, 0)
-    pages = tables.long().gather(1, slots // page_size)
-    context = pool[pages, slots % page_size].float()
-    context.masked_fill_(~valid[..., None], 0)
+    context = pool[pages, offsets].float()
+    # A slot past the rank's run holds another position's row, or none: it adds nothing, whatever it holds.
+    context.masked_fill_(~stored[..., None], 0)
     rows = torch.cat((context, block_rows.float().view(batch, block, -1)), dim=1)
-    positions = torch.cat((past, future), dim=1)
-    _, block_owned = shard.local_slots(future)
-    visible = (positions[:, None] >= 0) & (positions[:, None] <= future[:, :, None])
-    visible &= positions[:, None] > future[:, :, None] - window
-    visible &= torch.cat((owned, block_owned), dim=1)[:, None]
     kv = rows.view(batch, rows.shape[1], 2, num_kv_heads, head_dim)
     grouped = query.float().view(batch, block, num_kv_heads, group, head_dim)
     scores = torch.einsum("bqngd,bknd->bqngk", grouped, kv[:, :, 0]) / math.sqrt(head_dim)
@@ -221,11 +251,8 @@ def helix_gqa_window_partial(
 def helix_gqa_window_attention(
     query: torch.Tensor,
     pool: torch.Tensor,
-    tables: torch.Tensor,
-    lengths: torch.Tensor,
+    plan: Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
     block_rows: torch.Tensor,
-    block: int,
-    window: int,
     num_kv_heads: int,
     head_dim: int,
     mapping,
@@ -241,19 +268,7 @@ def helix_gqa_window_attention(
         combine_helix_partials,
     )
 
-    partial, lse = helix_gqa_window_partial(
-        query,
-        pool,
-        tables,
-        lengths,
-        block_rows,
-        block,
-        window,
-        num_kv_heads,
-        head_dim,
-        mapping.cp_size,
-        mapping.cp_rank,
-    )
+    partial, lse = helix_gqa_window_partial(query, pool, plan, block_rows, num_kv_heads, head_dim)
     return combine_helix_partials(
         cp_allgather(partial[None], mapping, dim=0), cp_allgather(lse[None], mapping, dim=0)
     )
@@ -265,4 +280,5 @@ __all__ = [
     "gqa_window_attention_reference",
     "helix_gqa_window_attention",
     "helix_gqa_window_partial",
+    "helix_gqa_window_plan",
 ]

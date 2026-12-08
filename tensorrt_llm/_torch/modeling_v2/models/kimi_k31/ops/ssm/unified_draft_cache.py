@@ -254,12 +254,10 @@ def _is_mla_dflash(spec_config: Any, draft_config: Any) -> bool:
     drafter keeps one row per token and layer, as the MLA drafter keeps one latent."""
     if spec_config is None or spec_config._use_shared_kv_cache or draft_config is None:
         return False
-    if is_standalone_dspark(spec_config):
-        return True
-    if not spec_config.spec_dec_mode.is_dflash():
-        return False
-    config = draft_config.pretrained_config
-    return (getattr(config, "dflash_config", None) or {}).get("attention_mode") == "mla"
+    if spec_config.spec_dec_mode.is_dflash():
+        config = draft_config.pretrained_config
+        return (getattr(config, "dflash_config", None) or {}).get("attention_mode") == "mla"
+    return is_standalone_dspark(spec_config)
 
 
 def _helix_sharded(mapping: Any) -> bool:

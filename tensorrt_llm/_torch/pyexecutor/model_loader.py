@@ -67,6 +67,7 @@ from .config_utils import (SSMStatePoolGeometry, is_hybrid_linear,
                            is_minimax_m3, is_mla, resolve_auto_ssm_cache_dtype,
                            supports_fp4_mla_attention, uses_fp4_mla_attention,
                            validate_kimi_kda_state_dtype)
+from .runtime_hooks import runtime_hooks_of
 
 _KV_CACHE_MAP = {
     "fp8": QuantAlgo.FP8.value,
@@ -376,6 +377,20 @@ def validate_fp4_mla_config(model_config: ModelConfig,
             # HP/V-scale side pools are not switched by draft_kv_cache_context.
             # Set this before models and workers consult the shared predicate.
             spec_config._allow_separate_draft_kv_cache = False
+
+
+def disable_unused_separate_draft_kv_cache(model_config: ModelConfig) -> None:
+    """Build no separate draft KV cache manager for a standalone DSpark drafter
+    whose resolved target keeps the drafter's context itself."""
+    spec_config = model_config.spec_config
+    if (spec_config is None or not spec_config.spec_dec_mode.is_dspark()
+            or spec_config.draft_is_embedded_in_target):
+        return
+    dflash_policy = runtime_hooks_of(
+        model_config.modeling_v2_target).dflash_policy
+    if dflash_policy.standalone_dspark_owns_context:
+        # Set before the model and the KV cache creator consult the shared predicate.
+        spec_config._allow_separate_draft_kv_cache = False
 
 
 def validate_encoder_decoder_kv_cache_config(model_config: ModelConfig,
@@ -2018,6 +2033,7 @@ class ModelLoader:
         config = resolved_config
 
         self.llm_args._validate_dflash_target(config)
+        disable_unused_separate_draft_kv_cache(config)
 
         if uses_mtp_head_checkpoint(self.spec_config):
             # `load_config_and_apply_defaults` already ran this, but against a

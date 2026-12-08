@@ -3181,7 +3181,9 @@ class K31ForCausalLM(DecoderModelForCausalLM[K31TextModel, Any]):
                 f"The Kimi K3.1 DSpark drafter {spec_config.speculative_model!r} has no readable config.json."
             )
         # The drafter's context lives in the worker's ring or the KV cache manager's unified draft cache, as the
-        # DFlash2 drafter's: the engine builds no separate draft KV cache manager for it.
+        # DFlash2 drafter's: the engine builds no separate draft KV cache manager for it. The model loader turns
+        # the flag off on the engine's config before the KV caches are built (the family's runtime hooks:
+        # ``standalone_dspark_owns_context``); this covers a config that did not come through the loader.
         spec_config._allow_separate_draft_kv_cache = False
         draft_config = dflash2_draft_config(model_config, spec_config)
         self.draft_config = draft_config
@@ -3194,6 +3196,14 @@ class K31ForCausalLM(DecoderModelForCausalLM[K31TextModel, Any]):
             context_kv_only=dflash2_context_kv_only(spec_config),
             helix_mapping=dspark_helix_mapping(draft_config),
         )
+        vocab_size = text_config_of(model_config.pretrained_config).vocab_size
+        if not draft_model.context_kv_only and not 0 <= draft_model.mask_token_id < vocab_size:
+            # The block's masked slots are looked up in the target's embedding, which has no row past its
+            # vocabulary.
+            raise ValueError(
+                f"The DSpark drafter's mask token {draft_model.mask_token_id} is not a row of the Kimi K3.1 "
+                f"embedding ({vocab_size} rows); set speculative_config.mask_token_id."
+            )
         draft_model.logits_processor = self.logits_processor
         self.draft_model = draft_model
         self.epilogue.append(draft_model)
@@ -4383,6 +4393,9 @@ class K31DFlashWorker(
             # Holding the old pool's tensors across that writes freed memory.
             logger.info("DFlash: KV cache manager replaced, rebinding the ctx cache.")
             self._ctx_buf_inited = False
+            # Released before the new arena is allocated, so the two never coexist.
+            self._ctx_kv_buf = None
+            self._ctx_page_table = None
         self._ctx_sized_by = cache_manager
 
         # Recorded even when the buffers stay private, so that the estimation

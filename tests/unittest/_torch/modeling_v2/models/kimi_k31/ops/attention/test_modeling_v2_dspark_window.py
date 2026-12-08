@@ -11,6 +11,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dspark_window
     gqa_window_attention,
     gqa_window_attention_reference,
     helix_gqa_window_partial,
+    helix_gqa_window_plan,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.helix_draft_shard import (
     combine_helix_partials,
@@ -97,7 +98,9 @@ def test_a_ring_too_small_for_the_window_is_refused():
 def test_helix_rank_partials_merge_to_dense_attention(cp_size):
     """Global page g of a request lives on CP rank g % cp_size as local page g // cp_size. Each rank attends the
     window rows on its pages and the block rows it owns; the merged partials equal the dense decode, also where a
-    rank owns no row of a query's window."""
+    rank owns no row of a query's window. A rank gathers only its own run of the window, padded to a fixed
+    width: the pool is NaN wherever it holds no committed row, so a padding slot that reached the result would
+    show."""
     ctx_len, keys, values, query = _inputs(seed=3)
     rows = _rows(keys, values)
     batch, positions = rows.shape[:2]
@@ -110,23 +113,16 @@ def test_helix_rank_partials_merge_to_dense_attention(cp_size):
     partials, lses = [], []
     for cp_rank in range(cp_size):
         table = torch.arange(batch * local_pages).view(batch, local_pages)
-        pool = torch.zeros(batch * local_pages, _PAGE, _ROW)
+        pool = torch.full((batch * local_pages, _PAGE, _ROW), torch.nan)
         for b in range(batch):
             for page in range(cp_rank, global_pages, cp_size):
-                held = rows[b, page * _PAGE : (page + 1) * _PAGE]
+                held = rows[b, page * _PAGE : min((page + 1) * _PAGE, int(ctx_len[b]))]
                 pool[table[b, page // cp_size], : held.shape[0]] = held
+        plan = helix_gqa_window_plan(table, ctx_len, _BLOCK, _WINDOW, _PAGE, cp_size, cp_rank)
+        # The most window rows one rank owns, in whole pages.
+        assert plan[0].shape == (batch, -(-(_WINDOW - 1) // (_PAGE * cp_size)) * _PAGE)
         partial, lse = helix_gqa_window_partial(
-            flat_query,
-            pool,
-            table,
-            ctx_len,
-            block_rows,
-            _BLOCK,
-            _WINDOW,
-            _KV_HEADS,
-            _HEAD_DIM,
-            cp_size,
-            cp_rank,
+            flat_query, pool, plan, block_rows, _KV_HEADS, _HEAD_DIM
         )
         partials.append(partial)
         lses.append(lse)

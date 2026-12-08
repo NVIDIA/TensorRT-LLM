@@ -101,10 +101,10 @@ def dflash2_draft_window(spec_config) -> Optional[int]:
     standalone DSpark drafter (``ops/spec/dspark_config``): the window the KV cache manager
     keeps of the drafter's context. None for any other speculative config.
     """
-    if is_standalone_dspark(spec_config):
-        return dspark_draft_window(spec_config)
-    if spec_config is None or not spec_config.spec_dec_mode.is_dflash():
+    if spec_config is None:
         return None
+    if not spec_config.spec_dec_mode.is_dflash():
+        return dspark_draft_window(spec_config)
     checkpoint = getattr(spec_config, "speculative_model", None)
     if checkpoint is None:
         return None

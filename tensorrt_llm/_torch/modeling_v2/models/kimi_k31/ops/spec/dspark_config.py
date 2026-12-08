@@ -161,8 +161,8 @@ def dspark_draft_window(spec_config: Any) -> Optional[int]:
 def dspark_drafter_mismatch(raw: dict) -> Optional[str]:
     """Why the Kimi K3.1 targets do not build this DSpark drafter, or None: the first check that fails.
 
-    They build a GQA drafter on a Qwen3 backbone (per-head RMSNorm of Q and K, no attention bias) with the vanilla
-    Markov head or none, decoding with one causal sliding window.
+    They build a GQA drafter on a Qwen3 backbone (per-head RMSNorm of Q and K, plain RoPE, no attention bias) with
+    the vanilla Markov head or none, decoding with one causal sliding window.
     """
     backbone = dspark_backbone_config(raw)
     if backbone.get("kv_lora_rank") and backbone.get("qk_rope_head_dim"):
@@ -175,6 +175,10 @@ def dspark_drafter_mismatch(raw: dict) -> Optional[str]:
         return f"the Kimi K3.1 DSpark drafter is a Qwen3 backbone (model_type 'qwen3'), got {model_type!r}"
     if backbone.get("attention_bias"):
         return "the Kimi K3.1 DSpark drafter's attention projections have no bias (attention_bias false)"
+    rope = backbone.get("rope_parameters") or backbone.get("rope_scaling") or {}
+    rope_type = rope.get("rope_type") or rope.get("type") or "default"
+    if rope_type != "default":
+        return f"the Kimi K3.1 DSpark drafter rotates with plain RoPE, got rope_type {rope_type!r}"
     for field in ("hidden_size", "num_attention_heads", "num_key_value_heads", "num_hidden_layers"):
         if type(backbone.get(field)) is not int or backbone[field] <= 0:
             return f"the DSpark drafter's config declares no {field}"

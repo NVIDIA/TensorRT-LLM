@@ -42,6 +42,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dspark_window
     dspark_window_rows,
     gqa_window_attention,
     helix_gqa_window_attention,
+    helix_gqa_window_plan,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.bf16_linear import K31Linear
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.norm.rms_norm import K31RMSNorm
@@ -636,13 +637,20 @@ class K31DSparkDraftModel(nn.Module):
         return self._rope_freqs
 
     def _build_fused_kv_buffers(self) -> None:
-        """Stack every layer's ``[k_proj | v_proj]`` rows and K norm weights."""
+        """Stack every layer's ``[k_proj | v_proj]`` rows and K norm weights. The per-layer projections then read
+        their rows of the stack, so the weights are held once."""
         if self._fused_kv_weight is not None:
             return
         attns = [layer.self_attn for layer in self.model.layers]
         self._fused_kv_weight = torch.cat(
             [torch.cat((a.k_proj.weight, a.v_proj.weight), 0) for a in attns], 0
         ).contiguous()
+        kv_size = attns[0].k_proj.weight.shape[0]
+        for i, a in enumerate(attns):
+            a.k_proj.weight.data = self._fused_kv_weight[2 * i * kv_size : (2 * i + 1) * kv_size]
+            a.v_proj.weight.data = self._fused_kv_weight[
+                (2 * i + 1) * kv_size : (2 * i + 2) * kv_size
+            ]
         self._k_norm_stacked = torch.stack([a.k_norm.weight.data for a in attns])
         self._k_norm_eps = attns[0].k_norm.variance_epsilon
 
@@ -718,6 +726,16 @@ class K31DSparkDraftModel(nn.Module):
             rows, visible = dspark_window_rows(
                 ctx_len, page_tables, block_size, page_size, self._window, self._ctx_ring_rows
             )
+        else:
+            helix_plan = helix_gqa_window_plan(
+                page_tables,
+                ctx_len,
+                block_size,
+                self._window,
+                page_size,
+                helix.cp_size,
+                helix.cp_rank,
+            )
         rotation = self._rope_table(device).index_select(0, query_positions.reshape(-1).long())
         rotation = rotation[:, None]
 
@@ -767,16 +785,7 @@ class K31DSparkDraftModel(nn.Module):
             else:
                 # Only the proposed block is replicated; committed history remains in CP-owned pages.
                 attn_out = helix_gqa_window_attention(
-                    query,
-                    pool,
-                    page_tables,
-                    ctx_len,
-                    block_rows,
-                    block_size,
-                    self._window,
-                    num_kv_heads,
-                    head_dim,
-                    helix,
+                    query, pool, helix_plan, block_rows, num_kv_heads, head_dim, helix
                 )
                 # o_proj is row-parallel over the CP group: this rank's heads.
                 heads = attn.num_heads_tp_cp
