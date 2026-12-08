@@ -7906,6 +7906,10 @@ class KVCacheManagerV2(BaseResourceManager):
             inflight[-1] = current_draft_len
         return True
 
+    def allocated_draft_len(self, request: LlmRequest) -> Optional[int]:
+        """Draft slots of the request's newest generation allocation, or None without one."""
+        return self._allocated_draft_lens.get(request.py_request_id)
+
     def suspend_request(self, req: LlmRequest) -> None:
         """Suspend a request's KV cache, allowing pages to migrate to a secondary tier."""
         kv_cache = self.kv_cache_map.get(req.py_request_id)
