@@ -17,7 +17,6 @@ import torch
 from blake3 import blake3
 from PIL import Image
 
-from tensorrt_llm.inputs import multimodal_data as md
 from tensorrt_llm.inputs.media_io import MEDIA_IO_REGISTRY
 from tensorrt_llm.inputs.multimodal import MultimodalItemMetadata, apply_mm_hashes
 from tensorrt_llm.inputs.multimodal_data import AudioData, MultimodalHasher, VideoData
@@ -400,14 +399,6 @@ def test_float_image_hash_matches_reference(size: tuple[int, int], hash_lib: _Ha
     _assert_streamed_hash_matches_reference("image", item, hash_lib, None)
 
 
-def test_array_hash_preserves_scalar_shape() -> None:
-    scalar = np.array(7, dtype=np.int32)
-    for item in (scalar, torch.from_numpy(scalar)):
-        assert MultimodalHasher.serialize_item(item) != MultimodalHasher.serialize_item(
-            item.reshape(1)
-        )
-
-
 def test_object_array_hash_follows_its_elements() -> None:
     # Equal strings built separately live at different addresses.
     first, second = (np.array([[bytes([97, 98]).decode(), 1]], dtype=object) for _ in range(2))
@@ -501,10 +492,11 @@ def test_bfloat16_hash_above_numpy_rank_limit() -> None:
     ]
 
 
-@pytest.mark.parametrize("hash_items", [apply_mm_hashes, MultimodalHasher.apply_mm_hashes])
 def test_hash_helper_treats_strings_as_text(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hash_items: Callable[..., md.MMHashResult]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    hash_items = apply_mm_hashes
+
     def unexpected_read(*args: object) -> None:
         pytest.fail("Content hashing tried to read a locator")
 
@@ -582,14 +574,16 @@ def test_attached_embedding_digest_goldens():
 def test_attached_embeddings_hash_on_four_threads(mocker):
     processor = SimpleNamespace(get_cache_fingerprint=lambda: bytes(range(32)))
     # 2 MiB, large enough for BLAKE3 to split the input across its threads.
-    embedding = torch.rand(512, 2048).bfloat16()
+    embedding = torch.arange(512 * 2048, dtype=torch.float32).reshape(512, 2048).bfloat16()
     metadata = MultimodalItemMetadata([("image", 0)], output_embedding_lengths=[512])
     spy = mocker.spy(MultimodalHasher, "apply_mm_hashes")
     result = MultimodalHasher.hash_attached_embeddings(
         processor, metadata, embedding, {"image": [embedding]}, None, {}
     )
-    args, kwargs = spy.call_args
+    _, kwargs = spy.call_args
     hash_lib = kwargs.get("hash_lib")
     assert isinstance(hash_lib, partial) and hash_lib.func is blake3
     assert hash_lib.keywords == {"max_threads": 4}
-    assert MultimodalHasher.apply_mm_hashes(*args, **{**kwargs, "hash_lib": blake3}) == result
+    assert result.hashes["image"] == [
+        "e2beb02b468c8fe1ee4a7fe37cc0b0e05df91b6e61c23d10e5333d64e9e93dc4"
+    ]

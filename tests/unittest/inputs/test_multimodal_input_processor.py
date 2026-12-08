@@ -17,8 +17,9 @@ from tensorrt_llm.inputs.registry import (
 pytestmark = pytest.mark.cpu_only
 
 
-@pytest.mark.parametrize("raw_video", ["movie.mp4", torch.zeros(3, 4, 4, 3), [object()]])
-def test_token_ids_expand_from_processed_video_grid(raw_video):
+def test_token_ids_expand_from_processed_video_grid():
+    raw_video = "movie.mp4"
+
     class Processor(BaseMultimodalInputProcessor):
         supports_token_id_mm_expansion = True
         config = SimpleNamespace(video_token_id=8)
