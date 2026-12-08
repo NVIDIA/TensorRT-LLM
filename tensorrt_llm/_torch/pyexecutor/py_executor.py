@@ -106,7 +106,8 @@ from ..moe.fused_moe.moe_warmup_placement import \
 from ..speculative.drafter import Drafter
 from ..speculative.spec_sampler_base import SpecSampler
 from ..speculative.speculation_gate import SpeculationGate
-from ..speculative.utils import get_static_draft_len, update_draft_len
+from ..speculative.utils import (get_draft_len_for_buffer_width,
+                                 get_static_draft_len, update_draft_len)
 from .adp_iter_stats import ADPIterStatsBuffer
 from .benchmark_request_stages import (BenchmarkRequestStage,
                                        parse_benchmark_request_stages)
@@ -4608,14 +4609,17 @@ class PyExecutor:
 
     def _allocated_draft_len(self, scheduled_batch: ScheduledRequests) -> int:
         """The longest draft length every generation request has KV slots for."""
-        allocated = [
-            draft_len
+        allocated_slots = [
+            slots
             for manager in (self.kv_cache_manager, self.draft_kv_cache_manager)
             if manager is not None
             for request in scheduled_batch.generation_requests
-            if (draft_len := manager.allocated_draft_len(request)) is not None
+            if (slots := manager.allocated_draft_slots(request)) is not None
         ]
-        return min(allocated, default=self.runtime_draft_len)
+        if not allocated_slots:
+            return self.runtime_draft_len
+        return get_draft_len_for_buffer_width(self.model_engine.spec_config,
+                                              min(allocated_slots))
 
     def _update_batch_acceptance_rate(
             self,

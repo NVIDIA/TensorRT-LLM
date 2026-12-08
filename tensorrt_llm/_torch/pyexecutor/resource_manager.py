@@ -1519,7 +1519,7 @@ class KVCacheManager(BaseResourceManager):
         """No-op for V1; interface kept consistent with V2."""
         return True
 
-    def allocated_draft_len(self, request: LlmRequest) -> Optional[int]:
+    def allocated_draft_slots(self, request: LlmRequest) -> Optional[int]:
         """None for V1, which reserves the drafts once their length is known."""
         return None
 
