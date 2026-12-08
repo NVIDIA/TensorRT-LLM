@@ -1044,7 +1044,10 @@ elif command == "scontrol":
 elif command == "scancel":
     job = next(job for job in jobs if job["id"] == args[-1])
     states = [arg.split("=", 1)[1] for arg in args if arg.startswith("--state=")]
-    if not states or job.get("state_at_cancel", job["state"]) in states:
+    # Without --ctld, scancel filters on the state it listed and then signals the job by id; with
+    # --ctld the controller applies the filter as it handles the request.
+    state = job.get("state_at_cancel", job["state"]) if "--ctld" in args else job["state"]
+    if not states or state in states:
         with open(os.environ["QUEUE_STUB_LOG"], "a", encoding="utf-8") as log:
             log.write(args[-1] + "\n")
 """

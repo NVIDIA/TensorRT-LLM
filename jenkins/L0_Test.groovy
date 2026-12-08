@@ -971,14 +971,14 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
         // A fat sqsh builder that this stage submitted must not start after the stage ends: it
         // would read the netrc and scripts deleted below. Its sbatch wrapper is the stage's own,
         // so its Command identifies it. A running builder is left to finish, since other stages
-        // may be waiting for it; scancel --state=PENDING lets the controller skip a builder that
-        // has started since squeue listed it.
+        // may be waiting for it. With --ctld the controller applies --state=PENDING when it handles
+        // the request, so it skips a builder that has started since squeue listed it.
         def cancelQueuedFatBuilder = """\
             for id in \$(squeue -h -u "\$(id -un)" -t PENDING -o '%i %j' 2>/dev/null | awk '\$2 ~ /^fat_build_/ {print \$1}'); do
                 command=\$(scontrol show job "\$id" 2>/dev/null | grep -oP '(?<=Command=)\\S+' || true)
                 if [ "\$command" = '${jobWorkspace}/${jobUID}-fat_build_sbatch.sh' ]; then
                     echo "Cancelling fat sqsh builder \$id of ${jobUID} unless it has started"
-                    scancel --state=PENDING "\$id" || true
+                    scancel --ctld --state=PENDING "\$id" || true
                 fi
             done
         """.stripIndent()
