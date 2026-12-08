@@ -650,18 +650,14 @@ class CSA2Indexer(Indexer):
         m, heads, dev = metadata.mapping, q_data.shape[1], q_data.device
         pbytes = [self._offload_part_bytes(p, heads) for p in plan.parts]
         total_pay, res_b = sum(pbytes), plan.rows * int(output.shape[1]) * 4
+        # Keep the step-level transport agreement unanimous: allow_faulted=True ensures a mid-step
+        # fault stays off NCCL allgather on this step instead of causing a cross-rank deadlock.
         chs = (
-            peer_offload_v2_channels(m)
+            peer_offload_v2_channels(m, allow_faulted=True)
             if plan.use_v2 and plan.parts and total_pay > 0 and res_b > 0
             else None
         )
-        use_v2 = (
-            chs is not None
-            and not chs[0].faulted
-            and not chs[1].faulted
-            and total_pay <= chs[0].slot_bytes
-            and res_b <= chs[1].slot_bytes
-        )
+        use_v2 = chs is not None and total_pay <= chs[0].slot_bytes and res_b <= chs[1].slot_bytes
 
         def _own(skip: set[int]) -> None:
             for idx, grp in enumerate(groups):
@@ -1610,6 +1606,9 @@ class CSA2Indexer(Indexer):
         # Host prefix bounds are valid for eager execution only. A graph must
         # admit every future replay's visibility, so use its configured bound.
         graph_mode = metadata.is_cuda_graph or torch.cuda.is_current_stream_capturing()
+        plan = (
+            self._peer_offload(metadata, layer, publish, graph_mode) if candidates is None else None
+        )
         short_bound = (
             max_positions
             if graph_mode
@@ -1628,6 +1627,7 @@ class CSA2Indexer(Indexer):
         if (
             self.options.skip_indexer_for_short_seqs
             and publish is None
+            and plan is None
             and short_bound <= self.index_topk
         ):
             positions = (
@@ -1683,7 +1683,6 @@ class CSA2Indexer(Indexer):
                 )
                 radix = (radix_indices, torch.empty_like(radix_indices, dtype=torch.float32))
             groups = metadata.csa2_indexer_groups[layer.kv_source]
-            plan = self._peer_offload(metadata, layer, publish, graph_mode)
             if plan is not None:
                 self._run_groups_with_peer_offload(
                     metadata,
