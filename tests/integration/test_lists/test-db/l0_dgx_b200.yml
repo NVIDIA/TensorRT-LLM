@@ -99,6 +99,7 @@ l0_dgx_b200:
   # Vocab-parallel token selection over TP2/TP4 vocab shards (default all-reduce),
   # and the pair exchange next to large bf16 one-shot all-reduces.
   - unittest/_torch/multi_gpu/test_vocab_parallel_selection.py
+  - unittest/_torch/multi_gpu/test_group_sharded_sampling.py
   - unittest/_torch/moe/test_deepseek_v41_shared_moe.py
   - accuracy/test_llm_api_pytorch.py::TestStep3p7SpeculativeDecoding::test_step3p7_mtp TIMEOUT (60)
   - disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_fp8_nixl[DeepSeek-V3-Lite-fp8]
@@ -291,7 +292,6 @@ l0_dgx_b200:
   - examples/visual_gen/test_visual_gen_multi_gpu.py::test_wan22_t2v_lpips_against_golden_tp[tp2_ulysses2]
   - examples/visual_gen/test_visual_gen_multi_gpu.py::test_wan22_t2v_lpips_against_golden_tp[tp2_attn2d_2x1]
   - examples/visual_gen/test_visual_gen_multi_gpu.py::test_wan22_t2v_lpips_against_golden_tp[cfg2_tp2_ts]
-  - disaggregated/test_disaggregated.py::test_disaggregated_mamba_conc_greater_than_mbs[NVIDIA-Nemotron-3-Super-120B-A12B-FP8]
   # ------------- MoE: test_multi_gpu (by backend x quant) ---------------
   # The entries that test_moe_multi_gpu_premerge replaces before merge, and the CUTLASS FP8
   # per-tensor (QDQ) slice.

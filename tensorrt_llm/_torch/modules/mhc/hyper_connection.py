@@ -6,7 +6,10 @@
 import functools
 import os
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional, Union
+
+if TYPE_CHECKING:
+    from .mhc_lowm import MoeCombinePlane, MoeSharedAdd
 
 import torch
 import triton
@@ -60,7 +63,7 @@ class HCState:
     residual: torch.Tensor
     post_mix: Optional[torch.Tensor] = None
     comb_mix: Optional[torch.Tensor] = None
-    x_prev: Optional[torch.Tensor] = None
+    x_prev: Optional[Union[torch.Tensor, "MoeCombinePlane", "MoeSharedAdd"]] = None
     # V4.1 only: the *previous* sublayer's `pre` coefficients, which this
     # sublayer collapses with (`pre_mapping_lagged`). V4 leaves it None, so
     # `is_deferred` and both constructors behave exactly as before.
@@ -85,6 +88,10 @@ class HCState:
 
     def reduced_x_prev(self) -> Optional[torch.Tensor]:
         """``x_prev`` summed over the tensor-parallel group (all-reduced here if still partial)."""
+        from .mhc_lowm import MoeCombinePlane, MoeSharedAdd
+
+        if isinstance(self.x_prev, (MoeSharedAdd, MoeCombinePlane)):
+            self.x_prev = self.x_prev.finalize()
         if self.x_prev is not None and self.x_prev_allreduce is not None:
             self.x_prev = self.x_prev_allreduce(self.x_prev)
             self.x_prev_allreduce = None
@@ -100,7 +107,7 @@ class HCState:
         residual: torch.Tensor,
         post_mix: torch.Tensor,
         comb_mix: torch.Tensor,
-        x_prev: torch.Tensor,
+        x_prev: Union[torch.Tensor, "MoeCombinePlane", "MoeSharedAdd"],
         pre_mix: Optional[torch.Tensor] = None,
         coeff_event: Optional[torch.cuda.Event] = None,
         x_prev_allreduce: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
@@ -830,7 +837,7 @@ class mHC(nn.Module):
 
     def split_hc_lagged(
         self,
-        x_prev: Optional[torch.Tensor],
+        x_prev: Optional[Union[torch.Tensor, "MoeCombinePlane", "MoeSharedAdd"]],
         residual_prev: torch.Tensor,
         post_mix_prev: Optional[torch.Tensor],
         comb_mix_prev: Optional[torch.Tensor],
@@ -875,6 +882,8 @@ class mHC(nn.Module):
         """
         from .mhc_lowm import (
             MMA_SYNC_MAX_TOKENS,
+            MoeCombinePlane,
+            MoeSharedAdd,
             mhc_allreduce_post_collapse_norm,
             mhc_post_collapse_norm,
         )
@@ -882,6 +891,8 @@ class mHC(nn.Module):
         _join_sinkhorn()
         n = self.mult
         res_in = residual_prev.reshape(-1, n, self.hidden_size)
+        if allreduce is not None and isinstance(x_prev, (MoeSharedAdd, MoeCombinePlane)):
+            x_prev = x_prev.finalize()
         # A resolved residual is complete before the critical half: above MMA_SYNC_MAX_TOKENS rows
         # its coefficients start beside it.
         early = (

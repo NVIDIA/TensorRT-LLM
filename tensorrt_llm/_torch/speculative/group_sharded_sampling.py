@@ -42,6 +42,7 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from ..distributed.peer_buffers import PeerBuffers, PeerTransport
@@ -171,6 +172,41 @@ def _wait_kernel(flags_ptr, calls_ptr, NRANKS: tl.constexpr):
             flags_ptr + member, tl.zeros([NRANKS], tl.int64), sem="acquire", scope="sys"
         )
         pending = tl.sum((got < want).to(tl.int32))
+
+
+@triton.jit
+def _publish_argmax_keys_kernel(
+    keys_ptr,
+    calls_ptr,
+    peers_ptr,
+    stats_offset,
+    max_total_rows,
+    rank,
+    total_rows,
+    NRANKS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Decode ordered argmax keys into ``(val_bits, global_col)``, publish to peers, and zero keys."""
+    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = row < total_rows
+    key = tl.load(keys_ptr + row, mask=valid, other=0)
+    tl.store(keys_ptr + row, tl.zeros_like(key), mask=valid)
+    hi = ((key >> 32) & 0xFFFFFFFF).to(tl.uint32)
+    lo = (key & 0xFFFFFFFF).to(tl.uint32)
+    global_col = (0xFFFFFFFF - lo).to(tl.uint32)
+    is_nan = hi == 0xFFFFFFFF
+    is_pos = (hi & 0x80000000) != 0
+    val_bits = tl.where(
+        is_nan, 0x7FC00000, tl.where(is_pos, hi & 0x7FFFFFFF, (~hi) & 0xFFFFFFFF)
+    ).to(tl.uint32)
+    tag = (tl.load(calls_ptr) & 0x7FFFFFFF) << 32
+    entry0 = tag | val_bits.to(tl.uint64).to(tl.int64)
+    entry1 = tag | global_col.to(tl.uint64).to(tl.int64)
+    for m in tl.static_range(NRANKS):
+        base = (tl.load(peers_ptr + m).to(tl.uint64) + stats_offset).to(tl.pointer_type(tl.int64))
+        off = (rank * max_total_rows + row) * 2
+        tl.atomic_xchg(base + off, entry0, mask=valid, sem="relaxed", scope="sys")
+        tl.atomic_xchg(base + off + 1, entry1, mask=valid, sem="relaxed", scope="sys")
 
 
 @triton.jit
@@ -494,8 +530,55 @@ class GroupShardedVerify:
         self.slice_logits = torch.empty(
             (total, self.local_vocab), dtype=torch.bfloat16, device="cuda"
         )
+        self._local_keys: Optional[torch.Tensor] = None
+        from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+
+        if IS_CUTLASS_DSL_AVAILABLE:
+            from ..kernels.blackwell.argmax_epilogue import supports_bf16_argmax_head
+
+            if supports_bf16_argmax_head(
+                total,
+                self.local_vocab,
+                self.hidden,
+                self.rows,
+                self.weight,
+                vocab_offset=self.vocab_offset,
+            ):
+                self._local_keys = torch.zeros((total,), dtype=torch.int64, device=weight.device)
+        self._fused_argmax_active = False
+        self._failed_fused_buckets: set[tuple] = set()
         self._count = 0
         self._sampled = False
+
+    def prewarm_fused_argmax(self, max_rows: int) -> int:
+        """Pre-compile reachable BF16 fused slice-argmax buckets up to ``group_size * max_rows``."""
+        if self._local_keys is None or max_rows <= 0:
+            return 0
+        from ..kernels.blackwell.argmax_epilogue import (
+            bf16_argmax_bucket_rows,
+            bf16_head_argmax_keys,
+            is_bf16_argmax_ready,
+        )
+
+        total_cap = min(self.group_size * max_rows, self._local_keys.numel())
+        compiled = 0
+        with torch.cuda.device(self.weight.device):
+            for rep_m in bf16_argmax_bucket_rows(total_cap, self.local_vocab):
+                if is_bf16_argmax_ready(rep_m, self.local_vocab, self.weight.device):
+                    continue
+                x_zero = torch.zeros(
+                    (rep_m, self.hidden), dtype=torch.bfloat16, device=self.weight.device
+                )
+                bf16_head_argmax_keys(
+                    x_zero,
+                    self.weight,
+                    self._local_keys,
+                    valid_n=self.local_vocab,
+                    vocab_offset=self.vocab_offset,
+                )
+                self._local_keys[:rep_m].zero_()
+                compiled += 1
+        return compiled
 
     @staticmethod
     def buffer_layout(group_size: int, max_rows: int, hidden: int) -> dict:
@@ -578,16 +661,59 @@ class GroupShardedVerify:
         seeds: Optional[torch.Tensor] = None,
         offsets: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """This rank's vocabulary slice of the group's logits, ``[G * R, vocab / G]`` in member order. With
-        ``temperatures`` (and the rows' Philox ``seeds`` / ``offsets``) rows above the greedy threshold are drawn by
-        :meth:`sample`; without them every row is greedy."""
+        """This rank's vocabulary slice of the group's logits, ``[G * R, vocab / G]`` in member order
+        (or a ``[G * R, 0]`` sentinel when greedy keys were computed in the fused Blackwell BF16
+        argmax epilogue and held in ``self._local_keys``). With ``temperatures`` (and the rows'
+        Philox ``seeds`` / ``offsets``) rows above the greedy threshold are drawn by :meth:`sample`;
+        without them every row is greedy."""
         count = rows.shape[0]
         rows = rows.contiguous()
         self._count = count
         g = self.group_size
+        total_rows = g * count
         row_words = self.hidden // 2
         sampled = temperatures is not None
         self._sampled = sampled
+        use_fused = False
+        if not sampled and self._local_keys is not None:
+            from ..kernels.blackwell.argmax_epilogue import (
+                _bf16_cache_key,
+                bf16_head_argmax_keys,
+                is_bf16_argmax_ready,
+            )
+
+            bucket_key = _bf16_cache_key("argmax", total_rows, self.local_vocab, self.weight.device)
+            if bucket_key not in self._failed_fused_buckets:
+                use_fused = is_bf16_argmax_ready(total_rows, self.local_vocab, self.weight.device)
+                if not use_fused and not torch.cuda.is_current_stream_capturing():
+                    # Resolve any eager JIT cache miss before _gather_kernel commits this rank to
+                    # the shared round; remember a failed bucket and fall back cleanly to torch.mm
+                    # so peers never hang in _select_kernel waiting for unpublished stats.
+                    try:
+                        x_zero = torch.zeros(
+                            (total_rows, self.hidden),
+                            dtype=torch.bfloat16,
+                            device=self.weight.device,
+                        )
+                        tmp_keys = torch.zeros(
+                            (total_rows,), dtype=torch.int64, device=self.weight.device
+                        )
+                        bf16_head_argmax_keys(
+                            x_zero,
+                            self.weight,
+                            tmp_keys,
+                            valid_n=self.local_vocab,
+                            vocab_offset=self.vocab_offset,
+                        )
+                        use_fused = is_bf16_argmax_ready(
+                            total_rows, self.local_vocab, self.weight.device
+                        )
+                    except Exception as e:
+                        self._failed_fused_buckets.add(bucket_key)
+                        logger.warning(
+                            f"GroupShardedVerify fused BF16 argmax compile failed for rows={total_rows}; "
+                            f"falling back to materialized logits: {type(e).__name__}: {e}"
+                        )
         dummy = self.calls
         _gather_kernel[(triton.cdiv(count * row_words, _PUSH_WORDS),)](
             rows.view(torch.int32),
@@ -611,8 +737,22 @@ class GroupShardedVerify:
             SAMPLED=sampled,
         )
         _wait_kernel[(1,)](self.arrival, self.calls, NRANKS=g)
-        out = self.slice_logits[: g * count]
-        torch.mm(self.rows[: g * count], self.weight.t(), out=out)
+        self._fused_argmax_active = False
+        if use_fused:
+            assert self._local_keys is not None
+            from ..kernels.blackwell.argmax_epilogue import bf16_head_argmax_keys
+
+            bf16_head_argmax_keys(
+                self.rows[:total_rows],
+                self.weight,
+                self._local_keys,
+                valid_n=self.local_vocab,
+                vocab_offset=self.vocab_offset,
+            )
+            self._fused_argmax_active = True
+            return self.slice_logits[:total_rows, :0]
+        out = self.slice_logits[:total_rows]
+        torch.mm(self.rows[:total_rows], self.weight.t(), out=out)
         return out
 
     def sample(self, slice_logits: torch.Tensor) -> torch.Tensor:
@@ -622,7 +762,21 @@ class GroupShardedVerify:
         g = self.group_size
         total = g * count
         params = self.params[:total]
-        if os.environ.get("TRTLLM_QWEN4_EXP_GSS_1CTA", "1") != "0" and total >= 512:
+        if self._fused_argmax_active and slice_logits.shape[1] == 0:
+            self._fused_argmax_active = False
+            _publish_argmax_keys_kernel[(triton.cdiv(total, 128),)](
+                self._local_keys,
+                self.calls,
+                self.peers,
+                self.layout["stats"],
+                g * self.max_rows,
+                self.rank,
+                total,
+                NRANKS=g,
+                BLOCK=128,
+            )
+        elif os.environ.get("TRTLLM_QWEN4_EXP_GSS_1CTA", "1") != "0" and total >= 512:
+            self._fused_argmax_active = False
             _slice_stats_1cta_kernel[(total,)](
                 slice_logits,
                 slice_logits.stride(0),
@@ -644,6 +798,7 @@ class GroupShardedVerify:
                 num_warps=4,
             )
         else:
+            self._fused_argmax_active = False
             _slice_stats_kernel[(total, self.num_chunks)](
                 slice_logits,
                 slice_logits.stride(0),
