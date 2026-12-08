@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import json
 import secrets
 import string
@@ -256,31 +257,39 @@ def parse_chat_message_content_parts(
     content_parts: list[Union[str, dict]] = []
 
     media_index = 0
-    for part in parts:
-        if isinstance(part,
-                      dict) and part.get("type") == PROMPT_EMBEDS_PART_TYPE:
-            if prompt_embeds_parts is None:
-                raise ValueError(
-                    "prompt_embeds content parts are only accepted "
-                    "by /v1/chat/completions.")
-            # Rendered as a marker; the chat route replaces it with the rows.
-            embeds_part = new_chat_part(part)
-            prompt_embeds_parts.append(embeds_part)
-            text_parts.append(embeds_part.marker)
-            content_parts.append(embeds_part.marker)
-            continue
-        parse_res = parse_chat_message_content_part(part, mm_data_tracker)
-        if parse_res:
-            if isinstance(parse_res, str):
-                text_parts.append(parse_res)
-                content_parts.append(parse_res)
-            else:
-                media_parts.append(parse_res)
-                content_parts.append({
-                    "type": parse_res["modality"],
-                    "media_index": media_index,
-                })
-                media_index += 1
+    try:
+        for part in parts:
+            if isinstance(part,
+                          dict) and part.get("type") == PROMPT_EMBEDS_PART_TYPE:
+                if prompt_embeds_parts is None:
+                    raise ValueError(
+                        "prompt_embeds content parts are only accepted "
+                        "by /v1/chat/completions.")
+                # Rendered as a marker; the chat route replaces it with the rows.
+                embeds_part = new_chat_part(part)
+                prompt_embeds_parts.append(embeds_part)
+                text_parts.append(embeds_part.marker)
+                content_parts.append(embeds_part.marker)
+                continue
+            parse_res = parse_chat_message_content_part(part, mm_data_tracker)
+            if parse_res:
+                if isinstance(parse_res, str):
+                    text_parts.append(parse_res)
+                    content_parts.append(parse_res)
+                else:
+                    media_parts.append(parse_res)
+                    content_parts.append({
+                        "type": parse_res["modality"],
+                        "media_index": media_index,
+                    })
+                    media_index += 1
+
+    except BaseException:
+        # Close this message's media loads; nothing will await them.
+        for media in media_parts:
+            if asyncio.iscoroutine(media["data"]):
+                media["data"].close()
+        raise
 
     text_prompt = "\n".join(text_parts)
 
@@ -582,15 +591,20 @@ def parse_chat_messages_coroutines(
     serving_extension = get_serving_extension(model_type)
     native_mistral = model_type in NATIVE_MISTRAL_MODEL_TYPES
     for msg in messages:
-        parsed_msg = parse_chat_message_content(
-            msg,
-            mm_data_tracker,
-            lenient_tool_call_arguments=serving_extension.
-            lenient_tool_call_arguments,
-            keep_message_tools=serving_extension.keeps_message_tools,
-            keep_text_parts=native_mistral,
-            raw_tool_call_arguments=native_mistral,
-            prompt_embeds_parts=prompt_embeds_parts)
+        try:
+            parsed_msg = parse_chat_message_content(
+                msg,
+                mm_data_tracker,
+                lenient_tool_call_arguments=serving_extension.
+                lenient_tool_call_arguments,
+                keep_message_tools=serving_extension.keeps_message_tools,
+                keep_text_parts=native_mistral,
+                raw_tool_call_arguments=native_mistral,
+                prompt_embeds_parts=prompt_embeds_parts)
+        except BaseException:
+            # Earlier messages' loads are parked in the tracker.
+            mm_data_tracker.discard_all()
+            raise
         conversation.append(parsed_msg)
 
         # Track placeholders added for this message only.

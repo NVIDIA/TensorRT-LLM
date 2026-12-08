@@ -319,20 +319,34 @@ def test_disaggregated_request_rejected(
     assert server.generator.generate_calls == []
 
 
-def test_chat_part_with_image_rejected(serve_env: ServeTestEnv) -> None:
-    """A part beside an image is refused before the image loads (this URL is never fetched)."""
+_IMAGE = {"type": "image_url", "image_url": {"url": "http://127.0.0.1:9/a.png"}}
+_EMPTY_PART = {"type": "prompt_embeds", "data": ""}
+
+
+@pytest.mark.parametrize(
+    ("contents", "match"),
+    [
+        ([[_part(torch.zeros(2, HIDDEN)), _IMAGE]], "multimodal"),
+        ([[_IMAGE, _EMPTY_PART]], "needs data"),
+        ([[_IMAGE], [_EMPTY_PART]], "needs data"),
+    ],
+    ids=["part_beside_image", "bad_part_after_image", "bad_part_in_later_message"],
+)
+def test_chat_part_with_image_rejected(
+    serve_env: ServeTestEnv, contents: List[List[Dict[str, Any]]], match: str
+) -> None:
+    """A refused part closes the parked image loads (this URL is never fetched)."""
     server = serve_env.build_openai_server(
         AggConfig(model_type="qwen2_vl", enable_prompt_embeds=True, hidden_size=HIDDEN)
     )
-    image = {"type": "image_url", "image_url": {"url": "http://127.0.0.1:9/a.png"}}
-    content = [_part(torch.zeros(2, HIDDEN)), image]
+    messages = [{"role": "user", "content": content} for content in contents]
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         with serve_env.client(server.app, lifespan=False) as client:
-            response = _chat(client, [{"role": "user", "content": content}])
+            response = _chat(client, messages)
         gc.collect()
     assert response.status_code == 400
-    assert "multimodal" in response.json()["message"]
+    assert match in response.json()["message"]
     assert server.generator.generate_calls == []
     assert not [w for w in caught if "never awaited" in str(w.message)]
 
