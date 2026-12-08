@@ -1339,6 +1339,9 @@ def test_child_sequences_share_the_attached_embedding() -> None:
 class MultimodalSetupTestCase(unittest.TestCase):
     def test_encoder_cache_isolates_identical_uuids_by_salt(self) -> None:
         model = MultimodalModelMixin()
+        model.model_config = SimpleNamespace(
+            multimodal_config=MultimodalConfig(encoder_cache_max_bytes=1 << 20)
+        )
         scheduler = bare_mm_item_scheduler(model)
         keys = []
         for salt in ("tenant-a", "tenant-a", "tenant-b"):
@@ -1370,6 +1373,9 @@ class MultimodalSetupTestCase(unittest.TestCase):
             keys.append(full_keys[0])
         self.assertEqual(keys[0], keys[1])
         self.assertNotEqual(keys[0], keys[2])
+        # A zero budget keeps every request on its own keys, also while live.
+        model.model_config.multimodal_config.encoder_cache_max_bytes = 0
+        self.assertIsNone(scheduler.item_cache_keys(request))
 
     def test_multimodal_encoder_max_seq_len(self) -> None:
         class CapturingEncoder(torch.nn.Module, MultimodalEncoderMixin):

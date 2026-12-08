@@ -660,9 +660,16 @@ class MultimodalItemScheduler:
             item_metadata = get_multimodal_item_metadata(mm_data)
         except (TypeError, ValueError) as error:
             raise MultimodalEncoderRequestError(str(error)) from error
+        # encoder_cache_max_bytes=0 also keeps live requests from sharing outputs.
+        multimodal_config = getattr(
+            getattr(self.model, "model_config", None), "multimodal_config", None
+        )
         keys = (
             None
-            if item_metadata is None or item_metadata.output_embedding_lengths is None
+            if multimodal_config is None
+            or multimodal_config.encoder_cache_max_bytes == 0
+            or item_metadata is None
+            or item_metadata.output_embedding_lengths is None
             else (
                 self.model.build_encoder_cache_item_keys(
                     request.multimodal_hashes,
