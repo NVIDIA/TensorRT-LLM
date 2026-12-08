@@ -16,7 +16,9 @@ accuracy/test_disaggregated_serving.py::TestDeepSeekV3Lite::test_guided_decoding
 accuracy/test_disaggregated_serving.py::TestDeepSeekV4Flash::test_auto_dtype
 accuracy/test_disaggregated_serving.py::TestDeepSeekV4Flash::test_gen_first
 accuracy/test_disaggregated_serving.py::TestDeepSeekV4FlashBase::test_auto_dtype
+accuracy/test_disaggregated_serving.py::TestDeepSeekV4FlashDSpark::test_gsm8k_1p1d_dep4 TIMEOUT (90)
 accuracy/test_disaggregated_serving.py::TestGLM52NVFP4::test_nvfp4_nixl[cache_mgr_v2]
+accuracy/test_disaggregated_serving.py::TestGLM53FlashFP8::test_tep2_dep2_mtp
 accuracy/test_disaggregated_serving.py::TestGPTOSS20B::test_beam_search
 accuracy/test_disaggregated_serving.py::TestGPTOSS::test_auto_dtype[False]
 accuracy/test_disaggregated_serving.py::TestGPTOSS::test_auto_dtype[True]
@@ -58,6 +60,7 @@ accuracy/test_glm52.py::TestGLM52NVFP4::test_mtp_index_share[tp_size=8-ep_size=8
 accuracy/test_glm52.py::TestGLM52NVFP4::test_runtime
 accuracy/test_glm52.py::TestGLM52NVFP4::test_tep[tp_size=8-ep_size=8]
 accuracy/test_glm52.py::TestGLM52NVFP4::test_tep_nvfp4kv[tp_size=8-ep_size=8]
+accuracy/test_glm52.py::TestGLM53FP8::test_dep_mtp[tp_size=8-ep_size=8]
 accuracy/test_glm52.py::TestGLM5FP8::test_8gpus[tp_size=8-ep_size=8]
 accuracy/test_glm53_flash.py::TestGLM53FlashFP8::test_attention_dp_mtp_and_fp8_kv[adp-mtp3-fp8-kv]
 accuracy/test_glm53_flash.py::TestGLM53FlashFP8::test_block_reuse[tp_size=4-ep_size=4]
@@ -381,7 +384,9 @@ accuracy/test_llm_api_pytorch.py::TestDeepSeekV4Pro::test_gsm8k_full_accuracy[dp
 accuracy/test_llm_api_pytorch.py::TestDeepSeekV4Pro::test_gsm8k_full_accuracy[dp8]
 accuracy/test_llm_api_pytorch.py::TestDeepSeekV4ProDSpark::test_gsm8k_megamoe_deepgemm[dp4]
 accuracy/test_llm_api_pytorch.py::TestDeepSeekV4ProDSpark::test_gsm8k_megamoe_deepgemm[dp8]
+accuracy/test_llm_api_pytorch.py::TestDeepSeekV4ProDSpark::test_gsm8k_megamoe_deepgemm_draft_len_schedule[dp8]
 accuracy/test_llm_api_pytorch.py::TestDeepSeekV4ProDSpark::test_gsm8k_dep4_megamoe_cutedsl
+examples/test_deepseek_v4_pro.py::test_short_token_boundary_smoke
 accuracy/test_llm_api_pytorch.py::TestDeepSeekV4Pro::test_gsm8k_dep4_megamoe_cutedsl_mtp
 accuracy/test_llm_api_pytorch.py::TestLagunaXS::test_bf16
 accuracy/test_llm_api_pytorch.py::TestLagunaXS::test_fp8
@@ -389,6 +394,10 @@ accuracy/test_llm_api_pytorch.py::TestLagunaXS::test_nvfp4
 accuracy/test_llm_api_pytorch.py::TestLagunaXS_2_1::test_bf16_dflash
 accuracy/test_llm_api_pytorch.py::TestLagunaXS_2_1::test_fp8_dflash
 accuracy/test_llm_api_pytorch.py::TestLagunaXS_2_1::test_nvfp4_dflash
+# ModelingV2 MiniMax-M3: 4 GB300 GPUs (SM103), piecewise prefill CUDA graphs.
+# Eager SM103 cases are intentionally outside this piecewise regression coverage.
+accuracy/modeling_v2/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/test_accuracy.py::TestModelingV2MiniMaxM3Nvfp4Sm103Tp4::test_eagle3_gsm8k_and_acceptance_piecewise_cuda_graph
+accuracy/modeling_v2/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/test_accuracy.py::TestModelingV2MiniMaxM3Nvfp4Sm103Tp4::test_gsm8k_piecewise_cuda_graph
 # ModelingV2 MiniMax-M3: 2 or 4 Rubin GPUs (SM107).
 accuracy/modeling_v2/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/test_accuracy.py::TestModelingV2MiniMaxM3Nvfp4Sm107Tp2::test_eagle3_gsm8k_and_acceptance
 accuracy/modeling_v2/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/test_accuracy.py::TestModelingV2MiniMaxM3Nvfp4Sm107Tp2::test_gsm8k_piecewise_cuda_graph
@@ -711,8 +720,6 @@ unittest/_torch/modeling/test_modeling_apertus.py::TestApertus1p5_8B
 
 # Single-GPU H3: >= 140 GiB GPU memory, 320 GiB host RAM budget, MiniMax-H3 checkpoint.
 # Smaller GPUs are skipped by the test. Run both policies sequentially.
-visual_gen/test_minimax_h3_sleep.py::test_minimax_h3_sleep_preserves_video_and_audio[False] TIMEOUT (30)
-visual_gen/test_minimax_h3_sleep.py::test_minimax_h3_sleep_preserves_video_and_audio[True] TIMEOUT (30)
 visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_minimax_h3_sleep.py::test_minimax_h3_sleep_preserves_video_and_audio[False] TIMEOUT (30)
 visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_minimax_h3_sleep.py::test_minimax_h3_sleep_preserves_video_and_audio[True] TIMEOUT (30)
 
