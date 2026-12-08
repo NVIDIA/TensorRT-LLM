@@ -275,6 +275,19 @@ def test_chat_rejected_when_disabled(serve_env: ServeTestEnv) -> None:
     assert server.generator.generate_calls == []
 
 
+def test_chat_request_byte_limit(serve_env: ServeTestEnv, monkeypatch) -> None:
+    """Parts of one chat request share the configured byte limit."""
+    monkeypatch.setenv(PROMPT_EMBEDS_MAX_BYTES_ENV, "10000")
+    part = _part(torch.zeros(16, HIDDEN))  # ~5 KB each
+    server, client = _client(serve_env)
+    with client:
+        assert _chat(client, [{"role": "user", "content": [part]}]).status_code == 200
+        response = _chat(client, [{"role": "user", "content": [part, part, part]}])
+    assert response.status_code == 400
+    assert "limit" in response.json()["message"]
+    assert len(server.generator.generate_calls) == 1
+
+
 def test_chat_part_placement(serve_env: ServeTestEnv) -> None:
     """Each part becomes a run of masked placeholder positions where it renders."""
     first, second = torch.randn(2, HIDDEN), torch.randn(3, HIDDEN)
