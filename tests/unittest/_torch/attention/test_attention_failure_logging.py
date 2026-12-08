@@ -119,6 +119,19 @@ def test_failure_context_reports_shapes_and_window(monkeypatch) -> None:
     assert "workspace_numel=2048" in capturing_logger.messages[0]
     assert "workspace_dtype=torch.uint8" in capturing_logger.messages[0]
 
+    # When ``effective_workspace`` is explicitly None, do not fall back to an
+    # inactive ``workspace`` tensor.
+    capturing_logger.messages.clear()
+    log_attention_failure_context(
+        "TrtllmAttention",
+        3,
+        _fake_metadata(workspace=torch.zeros(1024, dtype=torch.int8), effective_workspace=None),
+        2048,
+        RuntimeError("CUBLAS_STATUS_EXECUTION_FAILED"),
+    )
+    assert len(capturing_logger.messages) == 1
+    assert "workspace_numel=" not in capturing_logger.messages[0]
+
 
 def test_failure_context_tolerates_missing_fields() -> None:
     """A metadata object missing every optional field must not raise."""

@@ -163,7 +163,7 @@ class TestEagerWorkspaceReclaimer(unittest.TestCase):
                     orig_empty(4096, dtype=torch.int8),
                 ],
             )
-            eager_md.context_plan = object()
+            eager_md.context_plan = SimpleNamespace(workspace=eager_md.workspace)
 
             graph_ws = eager_md.cuda_graph_workspace
             graph_ld_ws = eager_md.locality_domain_cuda_graph_workspaces
@@ -180,10 +180,14 @@ class TestEagerWorkspaceReclaimer(unittest.TestCase):
         self.assertIs(graph_md.locality_domain_cuda_graph_workspaces, graph_ld_ws)
 
         old_eager_ws = weakref.ref(eager_md.workspace)
+        old_eager_ld_ws = [weakref.ref(t) for t in eager_md.locality_domain_workspaces]
+        eager_md.context_plan = None
+        eager_md.locality_domain_workspaces = None
         for _ in range(3):
             with reclaimer.forward(eager_md):
                 eager_md.workspace.resize_(8192)
         self.assertIsNone(old_eager_ws())
+        self.assertTrue(all(ref() is None for ref in old_eager_ld_ws))
         self.assertIs(graph_md.cuda_graph_workspace, graph_ws)
 
     def test_failed_and_overlapping_forwards(self) -> None:
