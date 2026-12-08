@@ -662,14 +662,19 @@ def group_pace(executor: PyExecutor) -> Iterator[None]:
         yield
         return
     executor.disagg.set_pace_group(group)
+    requests = executor.executor_request_queue
     # Without attention DP the leader's vote rides the request count; with it,
     # every rank's rides the loop-head vote (DisaggTransferCoordinator).
     broadcaster = executor.request_broadcaster
     if not executor.enable_attention_dp and broadcaster is not None:
         broadcaster.pace = executor.disagg
     try:
+        # A request-queue put rings the doorbell only while the group is up: on a
+        # rank whose group stays inactive, or before it forms, a put only queues.
+        requests.set_ring(TRANSFER_PROGRESS.ring)
         yield
     finally:
+        requests.set_ring(None)
         if broadcaster is not None:
             broadcaster.pace = None
         executor.disagg.set_pace_group(None)

@@ -1928,8 +1928,9 @@ class PyExecutor:
             stamp_admission_times=self._gen_admission.enabled
             or self._waiting_queue_needs_clock,
             ring_on_put=(TRANSFER_PROGRESS.ring
-                         if self._paces_on_transfer_progress
-                         or self._pace_group_eligible else None),
+                         if self._paces_on_transfer_progress else None),
+            # The group pace sets the ring only once its group is up.
+            ringable=self._pace_group_eligible,
         )
         if self._ctx_batch_wait_skip:
             self.executor_request_queue.skip_batch_wait_when = self._holds_context_work

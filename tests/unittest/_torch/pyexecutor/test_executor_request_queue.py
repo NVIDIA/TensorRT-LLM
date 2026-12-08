@@ -248,6 +248,51 @@ def test_a_queue_with_a_doorbell_rings_it_after_each_put(mock_dist):
 
 def test_a_queue_without_a_doorbell_is_a_plain_queue(executor_queue):
     assert type(executor_queue.request_queue) is queue.Queue
+    executor_queue.set_ring(None)  # clearing a ring is a no-op here
+    with pytest.raises(ValueError):
+        executor_queue.set_ring(lambda: None)
+
+
+def test_a_ring_that_fails_leaves_the_put_done(mock_dist):
+    """The item is queued before its ring, so a ring that raises must not fail
+    the submission: both items stay queued, and the shutdown request still
+    marks the queue inactive."""
+
+    def ring():
+        raise RuntimeError("the doorbell failed")
+
+    executor_queue = ExecutorRequestQueue(dist=mock_dist,
+                                          max_batch_size=8,
+                                          enable_iter_perf_stats=False,
+                                          batch_wait_timeout_ms=0.0,
+                                          ring_on_put=ring)
+
+    executor_queue.enqueue_cancel_request(42)
+    executor_queue.enqueue_shutdown_request()
+
+    assert executor_queue.request_queue.qsize() == 2
+    assert not executor_queue.active
+
+
+def test_a_ringable_queue_rings_only_while_its_ring_is_set(mock_dist):
+    """The group pace sets the ring once its group is up and clears it when the
+    group ends; before and after, a put only queues."""
+    sizes_at_ring = []
+    executor_queue = ExecutorRequestQueue(dist=mock_dist,
+                                          max_batch_size=8,
+                                          enable_iter_perf_stats=False,
+                                          batch_wait_timeout_ms=0.0,
+                                          ringable=True)
+
+    executor_queue.enqueue_cancel_request(1)
+    executor_queue.set_ring(
+        lambda: sizes_at_ring.append(executor_queue.request_queue.qsize()))
+    executor_queue.enqueue_cancel_request(2)
+    executor_queue.set_ring(None)
+    executor_queue.enqueue_cancel_request(3)
+
+    assert sizes_at_ring == [2]
+    assert executor_queue.request_queue.qsize() == 3
 
 
 def test_enqueue_cancel_request(executor_queue):
