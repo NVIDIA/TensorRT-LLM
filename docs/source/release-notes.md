@@ -42,7 +42,7 @@ All published functionality in the Release Notes has been fully tested and verif
   For each modality in one request, pass either float inputs or decoded PIL/uint8 inputs. Mixing them raises a `ValueError`.
   For requests that carry item digests, conflicting handoff values and malformed token layouts fail validation even when block reuse is disabled. See [multimodal cache identification](features/kvcache.md#multimodal-uuid-support-for-cache-identification).
   In KV cache V2 events, `mm_keys[].hash` covers the item content, any supplied UUID, the checkpoint configuration and processor settings. These digests do not match those of earlier releases. Workers on later versions match when their hash scheme and settings agree. Routers should read the worker's event hash. The Python `apply_mm_hashes` helper hashes values without the worker's processing context.
-  Workers that receive a caller's UUID can report it in `mm_keys[].uuid`, including aggregated serving, OpenEngine, and Python prefill/decode requests that carry the identity. Encoder-to-prefill handoffs carry only hashes and omit the UUID. HTTP prefill-to-decode handoffs carry no item hashes or UUIDs.
+  Workers that receive a caller's UUID can report it in `mm_keys[].uuid`, including aggregated serving, OpenEngine, and Python prefill/decode requests that carry the identity. Encoder-to-prefill handoffs and Python prefill-to-decode handoffs carry hashes and omit the UUID. HTTP prefill-to-decode handoffs carry no item hashes or UUIDs.
   Raw Python image locators use the server loader's orientation and transparency handling. For Qwen, a floating NumPy image with values entirely within `[0, 1]` is assumed scaled. Set `images_kwargs.do_rescale=True` to interpret it as byte-scale.
 - <span style="color: red">**[BREAKING CHANGE] Unified multimodal processor metadata.**</span>
   Multimodal processor extensions now use `get_mm_item_metadata()` and
@@ -56,9 +56,13 @@ All published functionality in the Release Notes has been fully tested and verif
   `multimodal_embedding_lengths` and `layout_metadata` keys in `multimodal_data`,
   `registry.get_multimodal_encoder_item_metadata`, and `LlmRequest.py_mm_item_order`.
   Read item order and output lengths through `MultimodalParams.item_metadata`.
-  Extensions using `find_mm_token_lengths`, `get_num_multimodal_tokens`, `get_num_tokens_per_image`, `get_num_tokens_per_video`, or `get_num_tokens_per_audio` should use `find_mm_item_positions` for expanded prompt runs and `get_mm_item_metadata` for per-item lengths and order.
   Grouped encoders must also include item metadata with exact output embedding lengths
   in `get_dummy_mm_data()` results used for startup profiling. See the
+  [multimodal developer guide](developer-guide/multimodal.md).
+- **Note for multimodal model developers: item metadata replaces the processor token-count hooks.**
+  Input processors that used `find_mm_token_lengths`, `get_num_multimodal_tokens`, `get_num_tokens_per_image`, `get_num_tokens_per_video`, or `get_num_tokens_per_audio` use `find_mm_item_positions` for expanded prompt runs and `get_mm_item_metadata` for per-item lengths and order.
+  A request whose media items cannot be placed in the prompt, or whose processor returns no multimodal data for its media, is rejected with a `ValueError` that names the processor.
+  `get_cache_fingerprint` and `get_cache_item_settings` supply the processor settings that each item's cache key includes. See the
   [multimodal developer guide](developer-guide/multimodal.md).
 - <span style="color: red">**[BREAKING CHANGE] One local media input policy for chat and VisualGen, and renamed variables.**</span>
   A VisualGen reference sent over HTTP with `format="path"` is now read only when the server is
