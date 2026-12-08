@@ -367,6 +367,9 @@ def test_seek_anchors_use_presentation_order(
             "sync_units": (_SPS, _PPS, _IDR_SLICE),
             "sync_units_at": {256: (_SPS, b"\x68\xce\x3c\x80", _IDR_SLICE)},
         },
+        # Every keyframe carries the same SPS and PPS, but the SPS is larger
+        # than the planner copies from one sample.
+        {"sync_units": (_SPS + bytes(1 << 16), _PPS, _IDR_SLICE)},
     ],
 )
 def test_sparse_video_without_safe_seek_stays_sequential(
