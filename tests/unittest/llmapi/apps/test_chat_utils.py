@@ -1112,6 +1112,7 @@ class TestRequestLocalMediaPaths:
         path = allowed / "clip.mp4"
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")  # pyrefly: ignore [missing-attribute]
         writer = cv2.VideoWriter(str(path), fourcc, 30, (8, 8))
+        assert writer.isOpened(), "OpenCV cannot open the mp4v video writer"
         for _ in range(2):
             writer.write(np.zeros((8, 8, 3), dtype=np.uint8))
         writer.release()

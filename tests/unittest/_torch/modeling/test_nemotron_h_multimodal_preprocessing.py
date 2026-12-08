@@ -2429,6 +2429,7 @@ class TestNemotronEpdEvs:
         path = tmp_path / "clip.mp4"
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")  # pyrefly: ignore [missing-attribute]
         writer = cv2.VideoWriter(str(path), fourcc, 30, (32, 32))
+        assert writer.isOpened(), "OpenCV cannot open the mp4v video writer"
         for i in range(3):
             writer.write(np.full((32, 32, 3), 40 * i, dtype=np.uint8))
         writer.release()
