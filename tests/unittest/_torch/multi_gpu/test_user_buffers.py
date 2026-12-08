@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 import pickle
 import sys
 import traceback
@@ -490,6 +491,75 @@ class UBTestModel(nn.Module):
         return res
 
 
+def _make_ar_rmsnorm_inputs(dtype):
+    torch.manual_seed(44)
+    tensor_parallel_size = 2
+    num_tokens = 16
+    hidden_size = 32
+    inner_dim = 16
+    lhs_input = torch.randn((num_tokens, inner_dim), dtype=dtype)
+    full_weight = torch.randn((inner_dim, hidden_size), dtype=dtype)
+    residual_input = torch.randn((num_tokens, hidden_size), dtype=dtype)
+    gamma = torch.randn((hidden_size, ), dtype=dtype)
+    scale = torch.full((1, ), 0.1, dtype=torch.float32)
+    return (tensor_parallel_size, lhs_input, full_weight, residual_input, gamma,
+            scale)
+
+
+def _create_ar_rmsnorm_model(mapping,
+                             dtype,
+                             tensor_parallel_size,
+                             rank,
+                             weight,
+                             gamma,
+                             eps,
+                             fusion_op,
+                             scale=None,
+                             live_scale=False):
+
+    class Model(nn.Module):
+
+        def __init__(self):
+            super().__init__()
+            self.allreduce = AllReduce(mapping=mapping,
+                                       strategy=AllReduceStrategy.AUTO,
+                                       dtype=dtype)
+
+        def forward(self, input_tensor, residual):
+            local = torch.chunk(input_tensor, tensor_parallel_size,
+                                1)[rank].contiguous()
+            hidden = torch.matmul(local, weight)
+            norm, fused_residual = self.allreduce(
+                hidden,
+                all_reduce_params=AllReduceParams(
+                    strategy=AllReduceStrategy.AUTO,
+                    fusion_op=AllReduceFusionOp.RESIDUAL_RMS_NORM,
+                    residual=residual,
+                    norm_weight=gamma,
+                    eps=eps,
+                ))
+            if fusion_op == AllReduceFusionOp.RESIDUAL_RMS_NORM_QUANT_FP8:
+                q_norm, q_scale = (
+                    torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(
+                        norm, scale))
+                if live_scale:
+                    # static_quantize_e4m3_per_tensor leaves its 2nd output
+                    # uninitialized (see fp8Op.cpp:112). Keep q_scale live so
+                    # the live-scale fusion pattern still matches, but override
+                    # its value with the input scale (in input.dtype) so eager
+                    # and fused outputs are comparable.
+                    q_scale = (q_scale.to(input_tensor.dtype) * 0 +
+                               scale.to(input_tensor.dtype))
+                    dequantized = dequant(q_norm, q_scale, input_tensor.dtype)
+                    return dequantized, fused_residual, q_scale
+                dequantized = dequant(q_norm, scale.to(input_tensor.dtype),
+                                      input_tensor.dtype)
+                return dequantized, fused_residual
+            return norm, fused_residual
+
+    return Model()
+
+
 def run_single_rank_ar_rms_norm_fp8_live_scale_compile(tensor_parallel_size, a,
                                                        b, c, gamma, scale):
     rank = tensorrt_llm.mpi_rank()
@@ -512,39 +582,18 @@ def run_single_rank_ar_rms_norm_fp8_live_scale_compile(tensor_parallel_size, a,
         weight = b_partial[rank].cuda()
         mapping = create_tp_mapping(tensor_parallel_size, rank)
 
-        class Model(nn.Module):
-
-            def __init__(self):
-                super().__init__()
-                self.allreduce = AllReduce(mapping=mapping,
-                                           strategy=AllReduceStrategy.AUTO,
-                                           dtype=dtype)
-
-            def forward(self, input, residual):
-                local = torch.chunk(input, tensor_parallel_size,
-                                    1)[rank].contiguous()
-                hidden = torch.matmul(local, weight)
-                norm, fused_residual = self.allreduce(
-                    hidden,
-                    all_reduce_params=AllReduceParams(
-                        strategy=AllReduceStrategy.AUTO,
-                        fusion_op=AllReduceFusionOp.RESIDUAL_RMS_NORM,
-                        residual=residual,
-                        norm_weight=gamma,
-                        eps=eps,
-                    ))
-                q_norm, q_scale = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(
-                    norm, scale)
-                # static_quantize_e4m3_per_tensor leaves its 2nd output
-                # uninitialized (see fp8Op.cpp:112). Keep q_scale live so the
-                # live-scale fusion pattern still matches, but override its
-                # value with the input scale (in input.dtype) so eager and
-                # fused outputs are comparable.
-                q_scale = q_scale.to(input.dtype) * 0 + scale.to(input.dtype)
-                dequantized = dequant(q_norm, q_scale, input.dtype)
-                return dequantized, fused_residual, q_scale
-
-        model = Model()
+        model = _create_ar_rmsnorm_model(
+            mapping=mapping,
+            dtype=dtype,
+            tensor_parallel_size=tensor_parallel_size,
+            rank=rank,
+            weight=weight,
+            gamma=gamma,
+            eps=eps,
+            fusion_op=AllReduceFusionOp.RESIDUAL_RMS_NORM_QUANT_FP8,
+            scale=scale,
+            live_scale=True,
+        )
         backend = Backend(enable_inductor=False,
                           enable_userbuffers=True,
                           mapping=mapping)
@@ -816,16 +865,7 @@ def test_user_buffers_pass(hidden, tokens, dtype, mpi_pool_executor):
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
 def test_user_buffers_ar_rms_norm_fp8_live_scale_compile(
         dtype, mpi_pool_executor):
-    torch.manual_seed(44)
-    tensor_parallel_size = 2
-    m = 16
-    n = 32
-    k = 16
-    a = torch.randn((m, k), dtype=dtype)
-    b = torch.randn((k, n), dtype=dtype)
-    c = torch.randn((m, n), dtype=dtype)
-    gamma = torch.randn((n), dtype=dtype)
-    scale = torch.full((1, ), 0.1, dtype=torch.float32)
+    tensor_parallel_size, a, b, c, gamma, scale = _make_ar_rmsnorm_inputs(dtype)
 
     results = mpi_pool_executor.map(
         run_single_rank_ar_rms_norm_fp8_live_scale_compile,
@@ -833,6 +873,203 @@ def test_user_buffers_ar_rms_norm_fp8_live_scale_compile(
              tensor_parallel_size))
     for r in results:
         assert r is True
+
+
+def _oneshot_finalize_skip_reason(num_tokens):
+    if not ub.ub_supported():
+        return "UserBuffer is not supported"
+    if "UB_SKIPMC" in os.environ:
+        return "UB_SKIPMC disables multicast UserBuffers"
+    oneshot_mode = int(os.environ.get("UB_ONESHOT", "1"))
+    if oneshot_mode == 1:
+        return None
+    if oneshot_mode == 2:
+        threshold = int(os.environ.get("UB_ONESHOT_FORCE_ENABLE_THRESHOLD",
+                                       "8"))
+        if num_tokens > threshold:
+            return (f"UB_ONESHOT=2 with threshold {threshold} selects "
+                    f"two-shot for {num_tokens} tokens")
+        return None
+    return f"UB_ONESHOT={oneshot_mode} disables oneshot kernels"
+
+
+def run_single_rank_oneshot_finalize_reuse(tensor_parallel_size, lhs_input,
+                                           full_weight, residual_input, gamma,
+                                           scale, fusion_op):
+    rank = tensorrt_llm.mpi_rank()
+    torch.cuda.set_device(rank)
+    try:
+        skip_reason = _oneshot_finalize_skip_reason(residual_input.shape[0])
+        all_skip_reasons = MPI.COMM_WORLD.allgather(skip_reason)
+        if any(all_skip_reasons):
+            first_reason = next(reason for reason in all_skip_reasons
+                                if reason is not None)
+            return f"SKIP:{first_reason}"
+        eps = 1e-6
+        dtype = lhs_input.dtype
+
+        lhs_input = lhs_input.cuda()
+        residual_input = residual_input.cuda()
+        gamma = gamma.cuda()
+        scale = scale.cuda()
+
+        ub_size = residual_input.nelement() * residual_input.element_size()
+        init_userbuffers_allocator(tensor_parallel_size, rank, ub_size)
+
+        weight = torch.chunk(full_weight, tensor_parallel_size, 0)[rank].cuda()
+        mapping = create_tp_mapping(tensor_parallel_size, rank)
+
+        model = _create_ar_rmsnorm_model(
+            mapping=mapping,
+            dtype=dtype,
+            tensor_parallel_size=tensor_parallel_size,
+            rank=rank,
+            weight=weight,
+            gamma=gamma,
+            eps=eps,
+            fusion_op=fusion_op,
+            scale=scale,
+            live_scale=False,
+        )
+        backend = Backend(enable_inductor=False,
+                          enable_userbuffers=True,
+                          mapping=mapping)
+        model_opt = torch.compile(model, backend=backend, fullgraph=True)
+
+        main_stream = torch.cuda.Stream()
+        bg_stream = torch.cuda.Stream()
+
+        with torch.cuda.stream(main_stream), torch.inference_mode(), (
+                nccl_window_tensor_scope((lhs_input, residual_input))):
+            ref_out, ref_res = (output.clone()
+                                for output in model(lhs_input, residual_input))
+            _ = tuple(output.clone()
+                      for output in model_opt(lhs_input, residual_input))
+        torch.cuda.synchronize()
+
+        with torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CUDA]) as profile:
+            with torch.cuda.stream(main_stream), torch.inference_mode(), (
+                    nccl_window_tensor_scope((lhs_input, residual_input))):
+                warm_out, warm_res = model_opt(lhs_input, residual_input)
+                warm_res_ptr = warm_res.data_ptr()
+                del warm_out, warm_res
+                probe_ub = create_userbuffers_tensor(residual_input.size(),
+                                                     dtype)
+                reused_ub0 = (warm_res_ptr == probe_ub.data_ptr())
+                del probe_ub
+            torch.cuda.synchronize()
+
+        expected_kernel = (
+            "userbuffers_fp16_sum_inplace_gpu_mc_rmsnorm_quant_oneshot"
+            if fusion_op == AllReduceFusionOp.RESIDUAL_RMS_NORM_QUANT_FP8 else
+            "userbuffers_fp16_sum_gpu_mc_rmsnorm_oneshot")
+        kernels = [event.name for event in profile.events()]
+        warmup_error = None
+        if not any(expected_kernel in name for name in kernels):
+            ub_kernels = [name for name in kernels if "userbuffers" in name]
+            warmup_error = (
+                f"Rank {rank}: expected {expected_kernel}; saw {ub_kernels}")
+        elif not reused_ub0:
+            warmup_error = (
+                f"Rank {rank}: expected userbuffers_allreduce_finalize to reuse ub0"
+            )
+        all_warmup_errors = MPI.COMM_WORLD.allgather(warmup_error)
+        if any(all_warmup_errors):
+            raise AssertionError("; ".join(err for err in all_warmup_errors
+                                           if err))
+
+        with torch.cuda.stream(main_stream), torch.inference_mode(), (
+                nccl_window_tensor_scope((lhs_input, residual_input))):
+            for _ in range(2):
+                _ = tuple(output.clone()
+                          for output in model_opt(lhs_input, residual_input))
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=main_stream), (
+                torch.inference_mode()), nccl_window_tensor_scope(
+                    (lhs_input, residual_input)):
+            graph_out, graph_res = model_opt(lhs_input, residual_input)
+            captured_out = graph_out.clone()
+            captured_res = graph_res.clone()
+            del graph_out, graph_res
+
+        with torch.cuda.stream(bg_stream):
+            bg_buf = (torch.ones(
+                (64 * 1024 * 1024, ), dtype=torch.float32, device="cuda")
+                      if rank == 0 else None)
+        with torch.cuda.stream(main_stream):
+            delay_lhs = (torch.randn(
+                (4096, 4096), dtype=torch.float16, device="cuda")
+                         if rank == 1 else None)
+            delay_rhs = (torch.randn(
+                (4096, 4096), dtype=torch.float16, device="cuda")
+                         if rank == 1 else None)
+        torch.cuda.synchronize()
+
+        first_error = None
+        for _ in range(150):
+            if rank == 1:
+                with torch.cuda.stream(main_stream):
+                    for _ in range(3):
+                        _ = torch.matmul(delay_lhs, delay_rhs)
+            with torch.cuda.stream(main_stream):
+                graph.replay()
+            if rank == 0:
+                with torch.cuda.stream(bg_stream):
+                    for _ in range(4):
+                        bg_buf.mul_(1.00001)
+            torch.cuda.synchronize()
+            if first_error is None:
+                try:
+                    torch.testing.assert_close(captured_out,
+                                               ref_out,
+                                               atol=5e-1,
+                                               rtol=1e-2)
+                    torch.testing.assert_close(captured_res,
+                                               ref_res,
+                                               atol=5e-1,
+                                               rtol=1e-2)
+                except AssertionError as exc:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+    except Exception:
+        traceback.print_exc()
+        raise
+    return True
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2,
+                    reason='needs 2 GPUs to run this test')
+@pytest.mark.parametrize(
+    "fusion_op",
+    [
+        AllReduceFusionOp.RESIDUAL_RMS_NORM,
+        AllReduceFusionOp.RESIDUAL_RMS_NORM_QUANT_FP8,
+    ],
+    ids=["rmsnorm", "rmsnorm_quant_fp8"],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16],
+                         ids=lambda dt: "fp16"
+                         if dt == torch.float16 else "bf16")
+@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
+def test_user_buffers_oneshot_finalize_reuse(fusion_op, dtype,
+                                             mpi_pool_executor):
+    (tensor_parallel_size, lhs_input, full_weight, residual_input, gamma,
+     scale) = _make_ar_rmsnorm_inputs(dtype)
+
+    results = list(
+        mpi_pool_executor.map(
+            run_single_rank_oneshot_finalize_reuse,
+            *zip(*[(tensor_parallel_size, lhs_input, full_weight,
+                    residual_input, gamma, scale, fusion_op)] *
+                 tensor_parallel_size)))
+    for result in results:
+        if isinstance(result, str) and result.startswith("SKIP:"):
+            pytest.skip(result.removeprefix("SKIP:"))
+        assert result is True
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2,
