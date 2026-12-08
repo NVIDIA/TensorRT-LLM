@@ -204,6 +204,7 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
         merge_tail(*merge)
 
 
+@torch.compiler.disable
 def cute_dsl_fmha_plpa_fp8_fwd(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, out: torch.Tensor, long: bool
 ) -> None:

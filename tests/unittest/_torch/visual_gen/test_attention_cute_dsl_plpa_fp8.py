@@ -160,6 +160,22 @@ def test_batch_entries_are_independent(long) -> None:
         assert torch.equal(single[0], out[b])
 
 
+def test_runs_inside_a_compiled_function() -> None:
+    _require_blackwell()
+    q, k, v = _inputs("gaussian", 1, 300, 200, 4, 2, seed=3)
+
+    def attend(q, k, v):
+        out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
+        cute_dsl_fmha_plpa_fp8_fwd(q, k, v, out, False)
+        return out
+
+    expected = attend(q, k, v)
+    torch.cuda.synchronize()
+    compiled = torch.compile(attend)(q, k, v)
+    torch.cuda.synchronize()
+    assert torch.equal(compiled, expected)
+
+
 def test_rejects_operands_it_would_have_to_copy() -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 1, 64, 64, 4, 2, seed=3)
