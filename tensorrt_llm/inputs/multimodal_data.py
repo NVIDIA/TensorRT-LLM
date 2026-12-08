@@ -598,7 +598,7 @@ serialize_item = MultimodalHasher.serialize_item
 
 def _media_format(value: Any) -> tuple[str, ...]:
     if isinstance(value, Image.Image):
-        return ("pil", value.mode, "base" if type(value) is Image.Image else "plugin")
+        return ("pil", value.mode)
     if isinstance(value, torch.Tensor):
         return ("pt", str(value.dtype), value.device.type)
     if isinstance(value, np.ndarray):
