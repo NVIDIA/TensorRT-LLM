@@ -2559,6 +2559,45 @@ def test_nemotron_nano_slices_attachments_unless_evs_meets_raw_videos(
     assert model.slices_attached_embeddings is slices
 
 
+@pytest.mark.parametrize(
+    "ids,refs,lengths,starts",
+    [
+        # <image><so_embedding>
+        ([19, 18, 18, 18, 20, 28, 27, 27, 29], [("image", 0), ("audio", 0)], [3, 2], [0, 5]),
+        # <image><image><so_embedding>
+        (
+            [19, 18, 20, 19, 18, 18, 20, 28, 27, 29],
+            [("image", 0), ("image", 1), ("audio", 0)],
+            [1, 2, 1],
+            [0, 3, 7],
+        ),
+        # A video that ends with its audio stream, then an image.
+        ([19, 18, 20, 28, 27, 29, 19, 18, 18, 20], [("video", 0), ("image", 0)], [2, 2], [0, 6]),
+        # <so_embedding><image>
+        ([28, 27, 29, 19, 18, 20], [("audio", 0), ("image", 0)], [1, 1], [0, 3]),
+        # <video><image> on a checkpoint without sound tokens.
+        ([19, 18, 20, 19, 18, 18, 20], [("video", 0), ("image", 0)], [1, 2], [0, 3]),
+    ],
+)
+def test_touching_items_are_cut_by_the_declared_framing(ids, refs, lengths, starts):
+    processor = object.__new__(NemotronHMultimodalInputProcessor)
+    processor._config = SimpleNamespace(llm_config=SimpleNamespace(vocab_size=1000))
+    processor.img_context_token_id = 18
+    processor._img_start_token_ids, processor._img_end_token_ids = [19], [20]
+    sound = (27, 28, 29) if 27 in ids else (None, None, None)
+    processor._sound_context_token_id = sound[0]
+    processor._sound_start_token_id, processor._sound_end_token_id = sound[1:]
+    metadata = MultimodalItemMetadata(refs, output_embedding_lengths=lengths)
+
+    placed = processor.find_mm_item_positions(ids, refs, metadata)
+    assert placed is not None
+    assert placed[1].multimodal_positions == starts
+    assert placed[1].multimodal_lengths == [b - a for a, b in zip(starts, [*starts[1:], len(ids)])]
+    # A closing token typed between the two items belongs to neither.
+    cut = starts[1]
+    assert processor.find_mm_item_positions([*ids[:cut], 20, *ids[cut:]], refs, metadata) is None
+
+
 def test_tokenized_image_and_video_preserve_prompt_order():
     model_path = get_checkpoint("NVIDIA-Nemotron-Nano-12B-v2-VL-BF16")
     tokenizer = transformers.AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)

@@ -1434,6 +1434,15 @@ class NemotronHMultimodalInputProcessor(
             ids.extend([self._sound_start_token_id, self._sound_end_token_id])
         return torch.tensor(ids)
 
+    def get_mm_framing_token_ids(self):
+        image = (self._img_start_token_ids,), (self._img_end_token_ids,)
+        framing = {"image": image, "video": image}
+        if self._sound_start_token_id is not None:
+            sound = ([self._sound_start_token_id],), ([self._sound_end_token_id],)
+            # A video whose audio the processor includes ends with the sound closing.
+            framing.update(audio=sound, video=(image[0], image[1] + sound[1]))
+        return framing
+
     def get_mm_token_ids(self):
         ids = [self.img_context_token_id]
         if self._sound_context_token_id is not None:

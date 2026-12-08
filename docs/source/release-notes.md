@@ -62,7 +62,8 @@ All published functionality in the Release Notes has been fully tested and verif
 - **Note for multimodal model developers: item metadata replaces the processor token-count hooks.**
   Input processors that used `find_mm_token_lengths`, `get_num_multimodal_tokens`, `get_num_tokens_per_image`, `get_num_tokens_per_video`, or `get_num_tokens_per_audio` use `find_mm_item_positions` for expanded prompt runs and `get_mm_item_metadata` for per-item lengths and order.
   A request whose media items cannot be placed in the prompt, or whose processor returns no multimodal data for its media, is rejected with a `ValueError` that names the processor.
-  `get_cache_fingerprint` and `get_cache_item_settings` supply the processor settings that each item's cache key includes. See the
+  `get_cache_fingerprint` and `get_cache_item_settings` supply the processor settings that each item's cache key includes.
+  A processor can declare the tokens that open and close its items in `get_mm_framing_token_ids`; the item search needs them where two items touch in a request with more than one modality. See the
   [multimodal developer guide](developer-guide/multimodal.md).
 - <span style="color: red">**[BREAKING CHANGE] One local media input policy for chat and VisualGen, and renamed variables.**</span>
   A VisualGen reference sent over HTTP with `format="path"` is now read only when the server is
