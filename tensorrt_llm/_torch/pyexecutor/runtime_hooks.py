@@ -394,7 +394,11 @@ class RuntimeHooks:
         Such a skip is sound only while no other engine writes those buffers, so the engine
         then gives its CUDA graph metadata a buffer pool of its own.
         """
-        return self.skip_unchanged_h2d or self.msa.skip_unchanged_block_offsets
+        return (
+            self.skip_unchanged_h2d
+            or self.msa.skip_unchanged_block_offsets
+            or self.qsa.steady_decode
+        )
 
 
 DEFAULT_RUNTIME_HOOKS = RuntimeHooks()
