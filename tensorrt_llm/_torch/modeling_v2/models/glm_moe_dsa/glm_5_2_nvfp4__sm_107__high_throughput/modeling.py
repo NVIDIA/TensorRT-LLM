@@ -142,7 +142,6 @@ class ModelingV2Glm52Nvfp4Sm107HighThroughput(
     """A GLM-owned decoder and MTP stack with DEP4/DEP16 checkpoint and KV layouts."""
 
     supports_nvfp4_kv_cache = True
-    runtime_hooks = RuntimeHooks(kv_cache_manager_cls=_RubinDSACacheManager)
     #: The step targets ``_select_target`` hands the steps to.
     step_targets = (PrefillTarget, DecodeTarget)
 
@@ -178,6 +177,8 @@ class ModelingV2Glm52Nvfp4Sm107HighThroughput(
         model_config = _weights.normalize_model_config(model_config)
         model = Glm52Nvfp4Sm107HighThroughputCore(model_config)
         super().__init__(model, model_config, mapping)
+        if model_config.extra_attrs.get("use_aggregated_kv_cache_manager_v2"):
+            self.runtime_hooks = RuntimeHooks(kv_cache_manager_cls=_RubinDSACacheManager)
 
     def cache_derived_state(self) -> None:
         super().cache_derived_state()

@@ -1932,6 +1932,8 @@ class ModelLoader:
             resolve_mtp_checkpoint_source, update_spec_config_from_model_config,
             uses_mtp_head_checkpoint)
 
+        from ._util import is_disagg_enabled
+
         resolve_mtp_checkpoint_source(self.spec_config, checkpoint_dir)
 
         # Mirror use_fine_grained_sync into env var so C++ getEnvUseFineGrainedSync()
@@ -2032,6 +2034,9 @@ class ModelLoader:
             'nvfp4_gemm_allowed_backends'] = config.nvfp4_gemm_allowed_backends
         config.extra_attrs[
             'kv_cache_dtype'] = self.llm_args.kv_cache_config.dtype
+        config.extra_attrs["use_aggregated_kv_cache_manager_v2"] = (
+            self.llm_args.kv_cache_config.use_kv_cache_manager_v2 is True
+            and not is_disagg_enabled(self.llm_args.cache_transceiver_config))
         config.extra_attrs["bounded_replay_on_generation"] = (
             self.llm_args.bounded_replay_on_generation)
         config.extra_attrs["breakable_prefill_cuda_graph"] = (
