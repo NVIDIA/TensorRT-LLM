@@ -19,9 +19,10 @@ from fastapi import FastAPI
 
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.serve.cluster_storage import (
-    HttpClusterStorageServer, StorageItem, WatchEvent, WatchEventType,
-    create_cluster_storage, create_cluster_storage_client, is_loopback_host,
-    jsonify, read_body_within, validate_http_cluster_storage_scope)
+    PUBLIC_STORAGE_HEADER, HttpClusterStorageServer, StorageItem, WatchEvent,
+    WatchEventType, create_cluster_storage, create_cluster_storage_client,
+    is_loopback_host, jsonify, read_body_within,
+    validate_http_cluster_storage_scope)
 from tensorrt_llm.serve.coordinator_auth import (CoordinatorAuthError,
                                                  CoordinatorAuthMiddleware)
 from tensorrt_llm.serve.disagg_auto_scaling import (WorkerInfo, get_worker_key,
@@ -397,6 +398,37 @@ async def test_keyed_worker_works_against_public_cluster_storage_routes(
             assert await keyed.get("/workers/a") == "record"
         finally:
             await keyed._session.close()
+
+
+@timeout(10)
+@pytest.mark.asyncio
+async def test_direct_set_ignores_public_query_param(unused_tcp_port):
+    """A direct /set route does not take ``public`` from the query string.
+
+    FastAPI binds a handler's scalar parameters to query parameters, so /set
+    is registered through a closure that keeps ``public`` a server-side
+    choice: the query string is ignored whether its value parses or not.
+    """
+    server, storage = http_server_storage(unused_tcp_port,
+                                          request_auth_key=None)
+    url = f"http://localhost:{unused_tcp_port}/set"
+    headers = {"Content-Type": "application/json"}
+    with server.run_in_thread():
+        async with aiohttp.ClientSession() as session:
+            for query, key in (("public=true", "/workers/a"),
+                               ("public=notabool", "/workers/b")):
+                body = json.dumps({"key": key, "value": "record"}).encode()
+                async with session.post(f"{url}?{query}",
+                                        data=body,
+                                        headers=headers) as resp:
+                    assert resp.status == 200
+                    assert PUBLIC_STORAGE_HEADER not in resp.headers
+                assert await storage.get(key) == "record"
+            async with session.post(f"{url}?public=true",
+                                    data=b"{not json",
+                                    headers=headers) as resp:
+                assert resp.status == 422
+                assert PUBLIC_STORAGE_HEADER not in resp.headers
 
 
 @pytest.mark.asyncio
@@ -779,28 +811,52 @@ async def test_registry_watch_add_events_is_atomic_against_cross_thread_delete(
 ):
     """A concurrent DELETE wins over a stale snapshot SET.
 
-    A DELETE arriving concurrently with initial snapshot add_events cannot be
-    overwritten by a stale snapshot SET.
+    A cross-thread DELETE that arrives while add_events is still merging an
+    initial snapshot must wait for the whole batch: it cannot land between two
+    snapshot events and be overwritten by a stale snapshot SET.
     """
     store = HttpClusterStorageServer("", "")
     handle = await store.watch("/w/")
-    # Hold the queue lock while a cross-thread DELETE waits to run; once add_events
-    # acquires and finishes atomically, the DELETE runs strictly after it and wins.
-    snap = [
+    items = [
         WatchEvent(storage_item=StorageItem(key=f"/w/k{i}", value="v"),
                    event_type=WatchEventType.SET) for i in range(50)
     ]
     delete_event = WatchEvent(storage_item=StorageItem(key="/w/k25"),
                               event_type=WatchEventType.DELETE)
-
+    started = threading.Event()
     done = threading.Event()
-    await handle.add_events(snap)
-    t = threading.Thread(
-        target=lambda: (handle.put_event(delete_event), done.set()))
-    t.start()
-    t.join(timeout=5)
+    completed_during_add_events = False
+
+    def _put_delete():
+        started.set()
+        handle.put_event(delete_event)
+        done.set()
+
+    thread = threading.Thread(target=_put_delete)
+
+    class _InterleavingEvents(list):
+
+        def __iter__(self):
+            nonlocal completed_during_add_events
+            for event in super().__iter__():
+                if event.storage_item.key == "/w/k25":
+                    if not started.is_set():
+                        thread.start()
+                        assert started.wait(timeout=5)
+                    if done.wait(timeout=0.1):
+                        completed_during_add_events = True
+                yield event
+
+    try:
+        await handle.add_events(_InterleavingEvents(items))
+    finally:
+        if thread.ident is not None:
+            thread.join(timeout=5)
+    assert started.is_set()
     assert done.is_set()
+    assert not completed_during_add_events
     drained = {e.storage_item.key: e.event_type for e in await handle.drain()}
+    assert len(drained) == 50
     assert drained["/w/k25"] == WatchEventType.DELETE
 
 
