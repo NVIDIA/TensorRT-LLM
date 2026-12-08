@@ -10,6 +10,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention.deco_attention
     DECO_MIN_SEQ_LEN,
     deco_attention,
 )
+from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
 
 def _relative_error(out: torch.Tensor, ref: torch.Tensor) -> float:
@@ -42,16 +43,17 @@ def test_deco_attention(spec, require_deco_kernels):
     v = (v + torch.randn((1, 1, 2, 128), device="cuda", generator=generator)).bfloat16()
     valid = torch.tensor([tokens - p for p in paddings], device="cuda")
     tokens_mask = torch.arange(tokens, device="cuda")[None] < valid[:, None]
-    kwargs = dict(v_dtype=v_dtype)
+    sampling = {}
+    if untagged_rate is not None:
+        sampling = dict(
+            q_sample_rate=untagged_rate, k_sample_rate=untagged_rate, min_sample_rows=64
+        )
+    kwargs = dict(recipe=DeCoQuantAttentionConfig(v_dtype=v_dtype, **sampling))
     if any(paddings):
         kwargs["key_padding_mask"] = tokens_mask
         k[~tokens_mask] = float("nan")
         v[~tokens_mask] = float("nan")
-        if untagged_rate is not None:
-            kwargs.update(
-                q_sample_rate=untagged_rate, k_sample_rate=untagged_rate, min_sample_rows=64
-            )
-        else:
+        if untagged_rate is None:
             tags = torch.zeros(tokens, dtype=torch.long, device="cuda")
             tags[:64], tags[64:96], tags[int(valid.max()) :] = 1, 2, -1
             kwargs["token_tags"] = tags
@@ -96,13 +98,14 @@ def test_deco_attention_keeps_its_caller_compiled(require_deco_kernels):
     key_padding_mask = torch.arange(tokens, device=device)[None] < tokens - 256
     token_tags = torch.zeros(tokens, dtype=torch.long, device=device)
     token_tags[:64], token_tags[tokens - 256 :] = 1, -1
+    recipe = DeCoQuantAttentionConfig(v_dtype="fp8")
 
     def caller(x, key_padding_mask, token_tags):
         out = deco_attention(
             x * 0.5,
             x * 0.25,
             x + 1.0,
-            v_dtype="fp8",
+            recipe=recipe,
             key_padding_mask=key_padding_mask,
             token_tags=token_tags,
         )

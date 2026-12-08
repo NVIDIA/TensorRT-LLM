@@ -152,12 +152,7 @@ class H3DenseAttention:
             assert isinstance(self.recipe, DeCoQuantAttentionConfig)
             from ....catalog.attention.deco_attention import deco_unavailable_reason
 
-            reason = deco_unavailable_reason(
-                self.recipe.qk_dtype,
-                self.recipe.v_dtype,
-                self.recipe.q_channels,
-                self.recipe.k_channels,
-            )
+            reason = deco_unavailable_reason(self.recipe)
             if reason is not None:
                 raise ValueError(reason)
         if backend == "CUDNN":
@@ -224,15 +219,9 @@ class H3DenseAttention:
             q,
             k,
             v,
-            v_dtype=self.recipe.v_dtype,
+            recipe=self.recipe,
             key_padding_mask=key_padding_mask,
             token_tags=token_tags,
-            q_channels=self.recipe.q_channels,
-            k_channels=self.recipe.k_channels,
-            basis=self.recipe.basis,
-            q_sample_rate=self.recipe.q_sample_rate,
-            k_sample_rate=self.recipe.k_sample_rate,
-            min_sample_rows=self.recipe.min_sample_rows,
         )
 
     def forward(self, q, k, v, *, key_padding_mask=None, timestep=None, **kwargs):
