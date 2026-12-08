@@ -5808,12 +5808,7 @@ class GenPreemptionConfig(StrictBaseModel):
 
 
 class ContextChunkCapConfig(StrictBaseModel):
-    """Per-request cap on the prompt tokens a context request computes in one step.
-
-    Used by the KV cache manager V2 scheduler with chunked prefill. A request
-    that would take most of a large step budget makes the step wait for its
-    recurrent-layer chain; the cap leaves the rest of the budget to others.
-    """
+    """Per-request cap on prompt tokens computed per step in KVCacheV2Scheduler."""
     max_tokens_per_request: PositiveInt = Field(
         description="Prompt tokens one context request computes at most per "
         "step while the cap applies. A capped chunk that ends before a forced "

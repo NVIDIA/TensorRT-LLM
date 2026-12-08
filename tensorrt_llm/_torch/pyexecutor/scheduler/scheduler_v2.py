@@ -317,8 +317,6 @@ class KVCacheV2Scheduler(RequestScheduler):
             self.chunking_policy = ctx_chunk_config[0]
             self.chunk_unit_size = ctx_chunk_config[1]
 
-        # Per-request chunk cap (scheduler_config.context_chunk_cap): set per pass, on while at
-        # least the configured number of context requests wait (see _schedule_loop).
         self._ctx_req_chunk_cap = (
             context_chunk_cap.max_tokens_per_request
             if context_chunk_cap is not None and self.chunking_enabled
@@ -404,11 +402,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._ctx_demote_exact = self._ctx_demote_uncached_tokens > 0 and exact_context_demotion
         # First-chunk requests ordered as short on the estimate alone this iteration.
         self._ctx_unverified_short: set[int] = set()
-        # context_demotion_probe (an unrouted disaggregated context server: Ulysses CP or DKV,
-        # no attention DP): only the attention-DP router publishes the estimate, so without it a
-        # context server would never demote. A context request without an estimate gets one,
-        # once, from probe_context_reuse: its prompt minus the prefix this pool can reuse now
-        # (under DKV the depth the group agreed on, so every rank orders the step alike).
         self._ctx_demote_probe = self._ctx_demote_uncached_tokens > 0 and bool(
             context_demotion_probe
         )
@@ -989,8 +982,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         # requests_list: phase 1 walks that list by index, pending_ctx is this
         # loop's own.
         arrival_ctx = pending_ctx
-        # Per-request chunk cap (scheduler_config.context_chunk_cap): on while enough context
-        # requests wait to fill the rest of the budget, so a lone request keeps the whole step.
         self._ctx_req_chunk_cap_active = (
             self._ctx_req_chunk_cap > 0 and len(pending_ctx) >= self._ctx_req_chunk_cap_min_waiting
         )
@@ -1313,10 +1304,7 @@ class KVCacheV2Scheduler(RequestScheduler):
     # ---- Long-prefill demotion ----
 
     def _probe_uncached_prefill(self, req: LlmRequest) -> int:
-        """Publish the uncached-prefill estimate of a request that arrived without one
-        (context_demotion_probe): its prompt minus the prefix this pool can reuse now, under DKV
-        the group's agreed depth. A request that already holds a cache, or runs with reuse off,
-        is judged by its own remainder. Once per request."""
+        """Probe and cache the uncached-prefill estimate once for an unestimated request."""
         req.py_uncached_prefill_probed = True
         reused = self.kv_cache_manager.probe_context_reuse(req)
         if reused is None:
@@ -1329,10 +1317,8 @@ class KVCacheV2Scheduler(RequestScheduler):
     def _is_long_context(self, req: LlmRequest) -> bool:
         """Whether the router's uncached-prefill estimate exceeds the threshold
         and, once mid-prefill, more than the threshold is actually left. A
-        request without an estimate is never long, unless context_demotion_probe
-        gives one to a request that arrived without it. No other radix probe here
-        unless TLLM_V2_CTX_DEMOTE_EXACT is on (then at most one per request): it
-        would walk the whole prompt for every request on every iteration."""
+        request without an estimate is never long unless context_demotion_probe
+        populates one. No other radix probe runs unless exact demotion is on."""
         if req.state_value == self._encoder_init_state_value:
             return False
         estimate = req.py_uncached_prefill_tokens
@@ -2026,8 +2012,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Run exactly the pre-grown chunk, or wait for a pass with enough budget;
         # a longer chunk would grow the capacity again before the history catches up.
         pregrown = self._pregrown_context_tokens(req)
-        # The per-request cap shortens a chunk like the budget does; an exact
-        # pre-grown replay is left to the budget alone.
+        # Apply per-request cap unless replaying a pre-grown chunk.
         limit = self._context_chunk_limit()
         if limit is not None and pregrown == 0:
             chunk_size = min(chunk_size, limit)

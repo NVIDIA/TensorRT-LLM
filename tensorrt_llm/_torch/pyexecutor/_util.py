@@ -5539,7 +5539,7 @@ def validate_seq_slot_pool_covers_admission(max_num_sequences: int,
 
 
 def _disagg_role(llm_args: Optional[TorchLlmArgs]) -> str:
-    overrides = getattr(llm_args, "env_overrides", None)
+    overrides = llm_args.env_overrides if llm_args is not None else None
     role = (overrides or {}).get("TRTLLM_DISAGG_ROLE")
     if role is None:
         role = os.environ.get("TRTLLM_DISAGG_ROLE")
@@ -5878,14 +5878,11 @@ def create_py_executor_resources(
                 model_engine.model).exact_context_demotion,
             context_chunk_cap=(scheduler_config.context_chunk_cap
                                if scheduler_config is not None else None),
-            # Only the attention-DP router publishes the uncached-prefill
-            # estimate: an unrouted disaggregated context server (Ulysses CP,
-            # DKV) probes its own.
-            context_demotion_probe=(
-                is_disagg and _disagg_role(llm_args) == "context"
-                and not mapping.enable_attention_dp
-                and (mapping.has_cp_ulysses()
-                     or getattr(kv_cache_manager, "dkv", None) is not None)),
+            # Non-ADP disaggregated context servers probe prefix reuse directly.
+            context_demotion_probe=(is_disagg
+                                    and _disagg_role(llm_args) == "context"
+                                    and not mapping.enable_attention_dp
+                                    and mapping.has_cp_ulysses()),
         )
     elif (scheduler_config is not None
           and scheduler_config.use_python_scheduler):
