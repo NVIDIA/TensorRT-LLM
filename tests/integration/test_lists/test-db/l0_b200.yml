@@ -160,6 +160,16 @@ l0_b200:
   - unittest/_torch/modules/kimi_kda/test_kda_mtp_replay.py
   - unittest/_torch/modules/kimi_kda/test_kda_mtp_replay_manager.py
   - unittest/_torch/modules/kimi_kda/test_kda_replay_acceptance.py
+  - unittest/_torch/modeling_v2/models/nemotron_h/test_gather_initial_state_fp32.py
+  - unittest/_torch/modeling_v2/models/nemotron_h/test_relu2_static_fp8.py
+  - unittest/_torch/modeling_v2/models/nemotron_h/test_ultra_mamba_norm_fp8.py
+  - unittest/_torch/modeling_v2/models/nemotron_h/test_ultra_mtp_input_fusion.py
+  - unittest/_torch/modeling_v2/models/nemotron_h/nemotron3_ultra_nvfp4__sm_100__dep4/test_ultra_sm100_mtp_row_pick.py
+  - unittest/_torch/modeling_v2/models/nemotron_h/ops/gemm/test_modeling_v2_cublas_scaled_mm.py
+  - unittest/_torch/modeling_v2/models/nemotron_h/ops/moe/test_modeling_v2_fp4_block_scale_moe_relu2.py
+  - unittest/_torch/modeling_v2/models/nemotron_h/ops/ssm/test_modeling_v2_mamba_chunk_scan_combined.py
+  - unittest/_torch/modeling_v2/models/nemotron_h/ops/ssm/test_modeling_v2_selective_state_update.py
+  - unittest/_torch/modeling_v2/models/nemotron_h/ops/ssm/test_stochastic_state_store.py
   # Shared catalog entries used by K3's generic path.
   - unittest/_torch/modeling_v2/moe/ops/test_modeling_v2_noaux_tc_op.py::test_kimi_k3_config
   - unittest/_torch/modeling_v2/quantization/test_modeling_v2_mxfp8_quantize.py::test_kimi_k3_routed_hidden
@@ -576,6 +586,9 @@ l0_b200:
       stage: post_merge
       backend: pytorch
   tests:
+  - unittest/_torch/modeling_v2/models/nemotron_h/test_cake_ssd_fp32.py
+  - unittest/_torch/modeling_v2/models/nemotron_h/test_cute_dsl_nvfp4_moe_relu2.py
+  - unittest/_torch/modeling_v2/models/nemotron_h/nemotron3_ultra_nvfp4__sm_100__dep4/test_ultra_breakable_prefill.py
   # ------------- Host perf module regression tests (6 representative scenarios) ---------------
   # These cases track performance in OpenSearch and perform comparison there:
   # each median is uploaded at session end, and the upload pipeline checks it

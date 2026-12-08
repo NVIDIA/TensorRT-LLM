@@ -1,11 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Local row-pick regression tests; full KV-manager/EP certification is separate.
+"""Row-pick regression tests for the ADP4 MTP layer.
 
 The GPU cases run Ultra's forward and production GEMM/norm operations with
 deterministic attention, EP and collective boundary doubles. They establish the
 row-selection contract, not attention-kernel or distributed-collective accuracy.
-No new CI list is registered: run these with the local Ultra integration gate.
 """
 
 import ast
