@@ -4,7 +4,7 @@
 
 The new contract must retain the BF16 rounding between normalization and
 quantization, clip to E4M3's finite range, and read changing graph inputs and
-the device scale. Local certification only; no new CI stage is registered.
+the device scale.
 Large cells cover ADP4 prefill operands with 8192 and 16384 rows.
 """
 
