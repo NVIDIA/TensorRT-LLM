@@ -15,6 +15,7 @@
 """SpecSampler.update_requests stops real requests exactly as add_token + handle_stop_criteria."""
 
 import random
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -209,25 +210,26 @@ class _RecordingReq(LlmRequest):
 def test_spec_host_switches_guards_and_plain_fallback(monkeypatch):
     """Default-OFF switches, bookkeeping parity, guards, and non-plain declines."""
     _clear_envs(monkeypatch)
+    fu, sc = spec_host.SPEC_HOST_FUSED_UPDATE_ENV_VAR, spec_host.SPEC_HOST_SCAN_SAMPLE_ENV_VAR
     assert spec_host.available() and not any(spec_host.enabled(v) for v in _SITE_ENVS)
-    before = dict(spec_host.counters())
-    ex = PyExecutor.__new__(PyExecutor)
+    before, ex = dict(spec_host.counters()), PyExecutor.__new__(PyExecutor)
     ex.max_draft_len = DRAFT_LEN
     ex._accumulate_spec_dec_stats(SimpleNamespace(requests=[_spec_req(0)]))
     assert spec_host.counters() == before
     monkeypatch.setenv(spec_host.SPEC_HOST_ACCEL_ENV_VAR, "1")
     assert all(spec_host.enabled(v) for v in _SITE_ENVS)
-    monkeypatch.setenv(spec_host.SPEC_HOST_FUSED_UPDATE_ENV_VAR, "0")
-    assert not spec_host.enabled(spec_host.SPEC_HOST_FUSED_UPDATE_ENV_VAR)
-    assert spec_host.enabled(spec_host.SPEC_HOST_SCAN_SAMPLE_ENV_VAR)
+    monkeypatch.setenv(fu, "0")
+    assert not spec_host.enabled(fu) and spec_host.enabled(sc)
     _clear_envs(monkeypatch)
-    monkeypatch.setenv(spec_host.SPEC_HOST_FUSED_UPDATE_ENV_VAR, "1")
-    assert spec_host.enabled(spec_host.SPEC_HOST_FUSED_UPDATE_ENV_VAR)
-    assert not spec_host.enabled(spec_host.SPEC_HOST_SCAN_SAMPLE_ENV_VAR)
+    monkeypatch.setenv(fu, "1")
+    assert spec_host.enabled(fu) and not spec_host.enabled(sc)
     assert spec_host.type_check(LlmRequest) == (True, "")
     sampler = SpecSampler.__new__(SpecSampler)
-    sampler.max_seq_len = MAX_SEQ_LEN
-    sampler.draft_len, sampler.max_accepted_path_len = DRAFT_LEN, DRAFT_LEN + 1
+    sampler.max_seq_len, sampler.draft_len, sampler.max_accepted_path_len = (
+        MAX_SEQ_LEN,
+        DRAFT_LEN,
+        DRAFT_LEN + 1,
+    )
     req_a = _spec_req(0)
     req_a.py_end_id = type("AliasEndId", (int,), {"__eq__": lambda _s, o: o == 7})(5)
     sampler.update_requests(_state([req_a], [[[3]], [[7]], [[5]], [[9]]], [4]))
@@ -238,21 +240,37 @@ def test_spec_host_switches_guards_and_plain_fallback(monkeypatch):
         " py_rewind_len py_draft_tokens py_decoding_iter"
     ).split()
     nt2 = [[[2], [3]], [[4], [6]], [[7], [8]], [[9], [1]]]
+
+    def _snap(rs):
+        return [(r.get_tokens(0), [getattr(r, f) for f in bk]) for r in rs]
+
     for rlen, lens, dl in ((0, [2, 1], [3, 3]), (2, [0, 3], None)):
         py_r, cpp_r = [_spec_req(0), _spec_req(1)], [_spec_req(0), _spec_req(1)]
-        monkeypatch.setenv(spec_host.SPEC_HOST_FUSED_UPDATE_ENV_VAR, "0")
-        sampler.update_requests(_state(py_r, nt2, lens, runtime_draft_len=rlen, draft_lens=dl))
-        monkeypatch.setenv(spec_host.SPEC_HOST_FUSED_UPDATE_ENV_VAR, "1")
-        sampler.update_requests(_state(cpp_r, nt2, lens, runtime_draft_len=rlen, draft_lens=dl))
-        assert [[getattr(r, f) for f in bk] for r in cpp_r] == [
-            [getattr(r, f) for f in bk] for r in py_r
-        ]
+        for val, rs in (("0", py_r), ("1", cpp_r)):
+            monkeypatch.setenv(fu, val)
+            sampler.update_requests(_state(rs, nt2, lens, runtime_draft_len=rlen, draft_lens=dl))
+        assert _snap(cpp_r) == _snap(py_r)
+    for mode in ("int64", "noncontig"):
+        py_r, cpp_r = [_spec_req(0), _spec_req(1)], [_spec_req(0), _spec_req(1)]
+        st_py, st_cpp = _state(py_r, nt2, [2, 1]), _state(cpp_r, nt2, [2, 1])
+        for st in (st_py, st_cpp):
+            h = st.host
+            if mode == "int64":
+                h.new_tokens, h.new_tokens_lens = h.new_tokens.long(), h.new_tokens_lens.long()
+                h.next_draft_tokens = h.next_draft_tokens.long()
+            else:
+                h.new_tokens = torch.cat([h.new_tokens] * 2, dim=1)[:, ::2, :]
+                assert not h.new_tokens.is_contiguous()
+        monkeypatch.setenv(fu, "0")
+        sampler.update_requests(st_py)
+        calls_u = spec_host.counters()["native_calls"]
+        monkeypatch.setenv(fu, "1")
+        sampler.update_requests(st_cpp)
+        assert spec_host.counters()["native_calls"] == calls_u and _snap(cpp_r) == _snap(py_r)
     nt_u, l_u = torch.ones((4, 2, 1), dtype=torch.int32), torch.tensor([1, 2], dtype=torch.int32)
-    mod_u = spec_host.get(spec_host.SPEC_HOST_FUSED_UPDATE_ENV_VAR)
     p1 = ([_spec_req(1)], nt_u.data_ptr(), l_u.data_ptr(), 0, 2, 4, 3, 0, [3], MAX_SEQ_LEN, 4)
     p2 = (LlmRequestState.GENERATION_COMPLETE, FinishReason.END_ID, FinishReason.LENGTH, None, 0)
-    assert mod_u.fused_update(*p1, *p2) == (True, "")
-
+    assert spec_host.get(fu).fused_update(*p1, *p2) == (True, "")
     with pytest.raises(ValueError, match="negative new_tokens_lens"):
         sampler.update_requests(_state([_spec_req(0)], [[[1]], [[2]], [[3]], [[4]]], [-1]))
     with pytest.raises(AssertionError, match="accepted 5 tokens"):
@@ -261,22 +279,17 @@ def test_spec_host_switches_guards_and_plain_fallback(monkeypatch):
     vl = torch.tensor([2], dtype=torch.int32)
     sampler.update_requests(_state([rr], [[[2]], [[3]], [[4]], [[6]]], [2], verify_lens=vl))
     assert spec_host.counters()["native_calls"] == calls0 and rr.py_num_draft_tokens_verified == 1
-
-    def _raise_attr(_s, k):
-        raise AttributeError(k)
-
     dyn_req = type("DynReq", (LlmRequest,), {})
     assert spec_host.type_check(dyn_req) == (True, "")
     dyn_req.py_rewind_len = property(lambda _s: 0)
-    bad = [
+    for cls, sub in (
         (_RecordingReq, "__setattr__"),
-        (type("GetAttrReq", (LlmRequest,), {"__getattr__": _raise_attr}), "__getattr__"),
+        (type("GetAttrReq", (LlmRequest,), {"__getattr__": lambda _s, k: 1 / 0}), "__getattr__"),
         (type("SlottedOnly", (), {"__slots__": ("py_seq_slot",)}), "__dict__"),
         (type("SlottedField", (LlmRequest,), {"__slots__": ("py_seq_slot",)}), "MRO"),
         (type("PropField", (LlmRequest,), {"py_rewind_len": property(lambda _s: 0)}), "MRO"),
         (dyn_req, "MRO"),
-    ]
-    for cls, sub in bad:
+    ):
         plain, reason = spec_host.type_check(cls)
         assert not plain and sub in reason
     req_sa, declines0 = _spec_req(0, cls=_RecordingReq), spec_host.counters()["declines"]
@@ -285,6 +298,27 @@ def test_spec_host_switches_guards_and_plain_fallback(monkeypatch):
     assert spec_host.counters()["declines"] == declines0 + 1
     assert req_sa.get_tokens(0) == [1, 2, 3, END_ID]
     assert {"py_draft_tokens", "py_decoding_iter"} <= set(_RecordingReq._writes)
+    bi, key = (
+        sys.modules["tensorrt_llm.bindings.internal"],
+        "tensorrt_llm.bindings.internal.spec_host",
+    )
+    for fake in (
+        None,
+        SimpleNamespace(ABI_VERSION=spec_host.ABI_VERSION + 1, ABI_TAG=spec_host.ABI_TAG),
+        SimpleNamespace(ABI_VERSION=spec_host.ABI_VERSION, ABI_TAG="wrong-tag"),
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(spec_host, "_module", None)
+            mp.setattr(spec_host, "_available", None)
+            mp.setitem(sys.modules, key, fake)
+            mp.delattr(bi, "spec_host", raising=False) if fake is None else mp.setattr(
+                bi, "spec_host", fake
+            )
+            assert spec_host.get(fu) is None and spec_host.counters() == {}
+            assert not spec_host.type_check(LlmRequest)[0]
+            r_fb = _spec_req(0)
+            sampler.update_requests(_state([r_fb], [[[3]], [[END_ID]], [[4]], [[6]]], [2]))
+            assert r_fb.get_tokens(0) == [1, 2, 3, END_ID] and r_fb.py_decoding_iter == 1
 
 
 def test_spec_host_scan_accumulate_and_filter_parity(monkeypatch):
@@ -293,12 +327,10 @@ def test_spec_host_scan_accumulate_and_filter_parity(monkeypatch):
     monkeypatch.setenv(spec_host.SPEC_HOST_ACCEL_ENV_VAR, "1")
     mod = spec_host.get(spec_host.SPEC_HOST_SCAN_SAMPLE_ENV_VAR)
     assert mod is not None
-
     reqs = [_spec_req(i) for i in range(4)] + [_spec_req(4, cls=_RecordingReq)]
     reqs[0].py_draft_tokens, reqs[0].py_draft_tokens_effective_len = [1, 2, 3], 2
     reqs[1].py_draft_tokens, reqs[1].py_draft_tokens_effective_len = [4, 5], None
-    reqs[2].py_draft_tokens, reqs[2].py_verify_len = [], 3
-    reqs[3].py_draft_tokens = None
+    reqs[2].py_draft_tokens, reqs[2].py_verify_len, reqs[3].py_draft_tokens = [], 3, None
     reqs[4].py_draft_tokens, reqs[4].py_draft_tokens_effective_len = [9, 8, 7], 1
     gen0 = spec_host.counters()["scan2_generic_types"]
     lens, slots, any_v = mod.scan_sample2(reqs, check_verify_len=True)
@@ -339,9 +371,10 @@ def test_spec_host_scan_accumulate_and_filter_parity(monkeypatch):
         "py_num_draft_tokens_verified py_total_draft_tokens"
         " py_total_accepted_draft_tokens py_per_pos_drafted py_per_pos_accepted"
     ).split()
-    got_a = [[getattr(r, f) for f in af] for r in cpp_b]
-    want_a = [[getattr(r, f) for f in af] for r in py_b]
-    assert spec_host.counters()["accumulate_calls"] == acc0 + 1 and got_a == want_a
+    assert spec_host.counters()["accumulate_calls"] == acc0 + 1
+    assert [[getattr(r, f) for f in af] for r in cpp_b] == [
+        [getattr(r, f) for f in af] for r in py_b
+    ]
     assert "py_total_draft_tokens" in _RecordingReq._writes
 
     def _run_filter(native: bool):
@@ -352,19 +385,24 @@ def test_spec_host_scan_accumulate_and_filter_parity(monkeypatch):
         batch[3].state, batch[3].py_decoding_iter = LlmRequestState.GENERATION_COMPLETE, 5
         batch[4].is_attention_dp_dummy, batch[5].py_decoding_iter = True, 1
         enq, term, ex_f = [], [], PyExecutor.__new__(PyExecutor)
-        ex_f.dist, ex_f._has_pending_preemption = SimpleNamespace(rank=0), lambda: False
-        ex_f.perf_manager = SimpleNamespace(enabled=False, get_timestamp=lambda: 0.0)
-        ex_f.stream_interval, ex_f.first_content_emit_iters = 4, 1
-        ex_f.disable_overlap_scheduler, ex_f.force_terminate_ctx_for_partial_reuse = True, False
-        ex_f.active_requests, ex_f._enqueue_responses = batch, enq.extend
-        ex_f._create_request_response = lambda r, _c: f"r-{r.py_request_id}"
-        ex_f._terminate_request = lambda r: term.append(r.py_request_id)
-        ex_f._disagg_coordinator = SimpleNamespace(fail_timed_out=lambda _r: None)
+        ex_f.__dict__.update(
+            dist=SimpleNamespace(rank=0),
+            _has_pending_preemption=lambda: False,
+            perf_manager=SimpleNamespace(enabled=False, get_timestamp=lambda: 0.0),
+            stream_interval=4,
+            first_content_emit_iters=1,
+            disable_overlap_scheduler=True,
+            force_terminate_ctx_for_partial_reuse=False,
+            active_requests=batch,
+            _enqueue_responses=enq.extend,
+            _create_request_response=lambda r, _c: f"r-{r.py_request_id}",
+            _terminate_request=lambda r: term.append(r.py_request_id),
+            _disagg_coordinator=SimpleNamespace(fail_timed_out=lambda _r: None),
+        )
         monkeypatch.setenv(spec_host.SPEC_HOST_FILTER_RESPONSES_ENV_VAR, "1" if native else "0")
         ex_f._handle_responses()
-        ids = [r.py_request_id for r in ex_f.active_requests]
         meta = [(batch[i].decoding_iter, list(batch[i].draft_tokens)) for i in (0, 2)]
-        return ids, enq, term, meta
+        return [r.py_request_id for r in ex_f.active_requests], enq, term, meta
 
     py_out, c0 = _run_filter(False), spec_host.counters()
     cpp_out, c1 = _run_filter(True), spec_host.counters()
