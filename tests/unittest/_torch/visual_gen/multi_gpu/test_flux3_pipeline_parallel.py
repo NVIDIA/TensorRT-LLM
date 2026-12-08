@@ -34,7 +34,6 @@ from flux3_test_utils import (
 
 from tensorrt_llm._torch.modules.linear import FP8RowwiseLinearMethod, NVFP4LinearMethod
 from tensorrt_llm._torch.visual_gen.attention.attention import apply_rotary_emb
-from tensorrt_llm._torch.visual_gen.models.flux3 import fused_gemm_common
 from tensorrt_llm._torch.visual_gen.models.flux3.transformer_flux3 import _Flux3Block
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 from tensorrt_llm.visual_gen.args import (
@@ -190,7 +189,7 @@ def _logic_tp2_fused_gemms(rank: int, world_size: int, *, checkpoint: str, varia
     pipelines = {}
     for fused in (True, False):
         with pytest.MonkeyPatch.context() as monkeypatch:
-            monkeypatch.setattr(fused_gemm_common, "FUSED_GEMMS", fused)
+            monkeypatch.setenv("TRTLLM_DISABLE_FLUX3_FUSED_KERNELS", "0" if fused else "1")
             pipelines[fused] = _load_pipeline(checkpoint, f"cuda:{rank}", variant, tp_size=2)
     method = FP8RowwiseLinearMethod if variant == "fp8r" else NVFP4LinearMethod
     blocks, trtllm_blocks = (

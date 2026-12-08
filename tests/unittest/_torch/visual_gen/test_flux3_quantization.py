@@ -807,7 +807,7 @@ def _variant_pipeline(tmp_path, monkeypatch, variant):
 def _trtllm_transformer(tmp_path, monkeypatch, variant):
     """The same checkpoint loaded with every block GEMM on TRT-LLM."""
     with monkeypatch.context() as patch:
-        patch.setattr(fused_gemm_common, "FUSED_GEMMS", False)
+        patch.setenv("TRTLLM_DISABLE_FLUX3_FUSED_KERNELS", "1")
         return load_gpu_pipeline(
             tmp_path, monkeypatch, pipeline_config={"variant": variant}
         ).transformer
@@ -907,19 +907,12 @@ def test_fused_gemms_can_be_disabled(tmp_path, monkeypatch):
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("value, fused", [(None, True), ("0", True), ("1", False)])
-def test_fused_kernels_env_switch_is_read_at_import(monkeypatch, value, fused):
-    """Read at import, so it reaches VisualGen's spawned workers, which import afresh."""
-    import importlib
-
+def test_fused_kernels_env_switch(monkeypatch, value, fused):
     if value is None:
         monkeypatch.delenv("TRTLLM_DISABLE_FLUX3_FUSED_KERNELS", raising=False)
     else:
         monkeypatch.setenv("TRTLLM_DISABLE_FLUX3_FUSED_KERNELS", value)
-    try:
-        assert importlib.reload(fused_gemm_common).FUSED_GEMMS is fused
-    finally:
-        monkeypatch.undo()
-        importlib.reload(fused_gemm_common)
+    assert fused_gemm_common.fused_kernels_enabled() is fused
 
 
 @requires_prims_ts

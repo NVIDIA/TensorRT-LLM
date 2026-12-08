@@ -723,7 +723,7 @@ class _Flux3Block(nn.Module):
         # LayerNorm + per-token modulate in one CuTe DSL kernel where the GPU supports it,
         # unless the fused kernels are off.
         self.fused_adaln = (
-            fused_gemm_common.FUSED_GEMMS
+            fused_gemm_common.fused_kernels_enabled()
             and pertoken_adaln.fused_pertoken_adaln is not None
             and pertoken_adaln.is_supported(hidden_size, config.torch_dtype or torch.bfloat16)
         )
@@ -1425,7 +1425,7 @@ class Flux3Transformer2DModel(BaseDiffusionModel):
         FP8-rowwise Q/K/V and gate/up GEMMs quantize their shared input once. Under tensor
         parallelism each rank decides from its own shards' shapes.
         """
-        enabled = fused_gemm_common.FUSED_GEMMS
+        enabled = fused_gemm_common.fused_kernels_enabled()
         blocks = [m for m in self.modules() if isinstance(m, _Flux3Block)]
         attentions = [m for m in self.modules() if isinstance(m, Flux3Attention)]
         fp8 = sum(prepare_prims_ts_fp8(block, enabled) is not None for block in blocks)
