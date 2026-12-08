@@ -209,12 +209,6 @@ def _smem_vector(pointer, size: int) -> cute.Tensor:
     return cute.make_tensor(aligned, cute.make_layout(size))
 
 
-def _smem_f32(pointer, size: int) -> cute.Tensor:
-    """`size` FP32 elements at a shared-memory address that is a multiple of 16 bytes."""
-    aligned = cute.make_ptr(Float32, pointer.toint(), cute.AddressSpace.smem, assumed_align=16)
-    return cute.make_tensor(aligned, cute.make_layout(size))
-
-
 def _vector_view(pointer, dtype, size: int) -> cute.Tensor:
     """`size` elements at a global-memory address that is a multiple of 16 bytes, typed so
     that they are loaded and stored 128 bits at a time."""
@@ -268,7 +262,6 @@ class BlackwellRotatedFp8Attention:
         q_multiplier,
         k_extent,
         v_scale,
-        v_center,
         packed_kv,
         partials,
         out,
@@ -373,7 +366,6 @@ class BlackwellRotatedFp8Attention:
             output_barriers: cute.struct.MemRange[Int64, 4]
             tmem_base: Int32
             references: cute.struct.MemRange[Float32, 2 * TILE * 2]
-            centers: cute.struct.Align[cute.struct.MemRange[Float32, 4 * TILE], 16]
             output_stage: cute.struct.Align[
                 cute.struct.MemRange[cutlass.BFloat16, 4 * 32 * 64], 1024
             ]
@@ -393,7 +385,6 @@ class BlackwellRotatedFp8Attention:
             query_scale,
             k_extent,
             v_scale,
-            v_center,
             packed_kv,
             partials,
             output,
@@ -420,7 +411,6 @@ class BlackwellRotatedFp8Attention:
         q_scale,
         k_extent,
         v_scale,
-        v_center,
         packed_kv,
         partials,
         output,
@@ -640,9 +630,7 @@ class BlackwellRotatedFp8Attention:
                 output,
                 out_tma,
                 v_scale,
-                v_center,
                 s.output_stage.data_ptr(),
-                s.centers.data_ptr(),
                 ref_reader0,
                 ref_reader1,
                 out_reader,
@@ -1201,9 +1189,7 @@ class BlackwellRotatedFp8Attention:
         output,
         out_tma,
         v_scale,
-        v_center,
         output_smem,
-        center_smem,
         ref0,
         ref1,
         pv_ready,
@@ -1214,8 +1200,6 @@ class BlackwellRotatedFp8Attention:
         local_thread = tid % TILE
         warp = local_thread // 32
         staged = output_smem + warp * (32 * 64)
-        warp_center = center_smem + warp * TILE
-        center_lane = 4 * cute.arch.lane_idx()
         coords = pv_thr.partition_C(cute.make_identity_tensor((TILE, TILE)))
         coords = cute.make_tensor(
             coords.iterator, cute.composition(coords.layout, cute.make_layout((TILE, 16)))
@@ -1232,14 +1216,7 @@ class BlackwellRotatedFp8Attention:
             row_b_safe = cutlass.min(row_b, self.queries - 1)
             clamp_a = row - row_a_safe
             clamp_b = row_b - row_b_safe
-            value_head = (head[0] // self.query_group) * TILE
             scales = Float32(v_scale[head[0] // self.query_group])
-            # The head's value center is read once per work tile into this warp's shared-memory
-            # copy; the store loop then reads it from there instead of from global memory.
-            _smem_f32(warp_center + center_lane, 4).store(
-                _vector_view(v_center.iterator + value_head + center_lane, Float32, 4).load()
-            )
-            center = cute.make_tensor(warp_center, cute.make_layout(TILE))
             reference_a = refs[None, lane, 0]
             reference_b = refs[None, lane, 1]
             if cutlass.const_expr(self.tail is not None):
@@ -1267,7 +1244,6 @@ class BlackwellRotatedFp8Attention:
                         PARTIAL_ROW_PITCH,
                         Int32(0),
                         scales,
-                        center,
                         True,
                         None,
                     )
@@ -1283,7 +1259,6 @@ class BlackwellRotatedFp8Attention:
                         PARTIAL_ROW_PITCH,
                         Int32(0),
                         scales,
-                        center,
                         True,
                         None,
                     )
@@ -1301,7 +1276,6 @@ class BlackwellRotatedFp8Attention:
                         (valid_a, valid_b),
                         (clamp_a, clamp_b),
                         scales,
-                        center,
                         lane,
                         staged,
                     )
@@ -1319,7 +1293,6 @@ class BlackwellRotatedFp8Attention:
                     (valid_a, valid_b),
                     (clamp_a, clamp_b),
                     scales,
-                    center,
                     lane,
                     staged,
                 )
@@ -1344,7 +1317,6 @@ class BlackwellRotatedFp8Attention:
         valid,
         clamp,
         scales,
-        center,
         lane,
         staged,
     ):
@@ -1369,7 +1341,6 @@ class BlackwellRotatedFp8Attention:
             self.heads * TILE,
             clamp[0],
             scales,
-            center,
             False,
             tma_a,
         )
@@ -1385,7 +1356,6 @@ class BlackwellRotatedFp8Attention:
             self.heads * TILE,
             clamp[1],
             scales,
-            center,
             False,
             tma_b,
         )
@@ -1405,7 +1375,6 @@ class BlackwellRotatedFp8Attention:
         row_stride,
         row_clamp,
         scales,
-        center,
         partial: cutlass.Constexpr[bool],
         tma_info,
     ):
@@ -1452,11 +1421,9 @@ class BlackwellRotatedFp8Attention:
                 values,
             )
             if cutlass.const_expr(not partial):
-                zero = cute.make_rmem_tensor(16, Float32)
-                zero.store(_smem_f32(center.iterator + 16 * chunk, 16).load())
                 for j in cutlass.range_constexpr(0, 16, 2):
-                    values[j], values[j + 1] = cute.arch.fma_packed_f32x2(
-                        (values[j], values[j + 1]), (normalizer, normalizer), (zero[j], zero[j + 1])
+                    values[j], values[j + 1] = cute.arch.mul_packed_f32x2(
+                        (values[j], values[j + 1]), (normalizer, normalizer)
                     )
             rounded = cute.make_rmem_tensor(16, cutlass.BFloat16)
             rounded.store(values.load().to(cutlass.BFloat16))
@@ -1578,7 +1545,6 @@ def _read_partial_stats(partials, offset):
 def _merge_tail(
     partials: cute.Tensor,
     v_scale: cute.Tensor,
-    v_center: cute.Tensor,
     out: cute.Tensor,
     queries: Int32,
     query_tiles: cutlass.Constexpr[int],
@@ -1591,7 +1557,6 @@ def _merge_tail(
     key_tiles: cutlass.Constexpr[int],
     period: cutlass.Constexpr[int],
     compact: cutlass.Constexpr[bool],
-    centered_values: cutlass.Constexpr[bool],
 ):
     row_block, tail, _ = cute.arch.block_idx()
     local_row = row_block * MERGE_WARPS + cute.arch.warp_idx()
@@ -1652,7 +1617,6 @@ def _merge_tail(
                 numerators.store(numerators.load() + values.load().to(Float32) * weight)
                 den = den + weight * sums[split]
 
-        value_offset = cute.assume(kv_head * 128 + channel, divby=4)
         scale = Float32(v_scale[kv_head])
         out_row = Int64(batch_index) * queries + Int64(row)
         out_offset = (out_row * heads_q + head_in_batch) * 128 + channel
@@ -1660,9 +1624,6 @@ def _merge_tail(
             out.iterator + cute.assume(out_offset, divby=4), cute.make_layout(4)
         )
         result = numerators.load() * (scale / den)
-        if cutlass.const_expr(centered_values):
-            center = cute.make_tensor(v_center.iterator + value_offset, cute.make_layout(4))
-            result = result + center.load()
         output.store(result.to(cutlass.BFloat16))
 
 
@@ -1670,7 +1631,6 @@ def _merge_tail(
 def launch_merge_tail(
     partials: cute.Tensor,
     v_scale: cute.Tensor,
-    v_center: cute.Tensor,
     out: cute.Tensor,
     queries: Int32,
     stream: cuda.CUstream,
@@ -1684,14 +1644,12 @@ def launch_merge_tail(
     key_tiles: cutlass.Constexpr[int],
     period: cutlass.Constexpr[int],
     compact: cutlass.Constexpr[bool],
-    centered_values: cutlass.Constexpr[bool],
 ):
     """Merge the partial rows of the last wave of work tiles (`tail_config`) into `out`
     (BF16)."""
     _merge_tail(
         partials,
         v_scale,
-        v_center,
         out,
         queries,
         query_tiles,
@@ -1704,7 +1662,6 @@ def launch_merge_tail(
         key_tiles,
         period,
         compact,
-        centered_values,
     ).launch(
         grid=((2 * TILE) // MERGE_WARPS, tail_ctas, 1),
         block=(32 * MERGE_WARPS, 1, 1),

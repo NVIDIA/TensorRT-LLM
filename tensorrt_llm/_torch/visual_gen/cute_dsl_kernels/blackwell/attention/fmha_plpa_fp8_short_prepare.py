@@ -12,9 +12,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Operands of the short FP8 PLPA attention kernel from raw BF16 Q, K and V: centers and extents
-of K and V, queries and centered keys rotated in 16-channel groups and stored as E4M3, centered
-values per key tile."""
+"""Operands of the short FP8 PLPA attention kernel from raw BF16 Q, K and V: key centers, extents
+of K and V, queries and centered keys rotated in 16-channel groups and stored as E4M3, values per
+key tile."""
 
 import math
 
@@ -101,7 +101,6 @@ def compute_centers(
     k,
     v,
     k_center,
-    v_center,
     k_extent,
     v_extent,
     peaks_out,
@@ -113,7 +112,7 @@ def compute_centers(
     channel = tid % DIM
     index = head * DIM + channel
     first_sample = tid // DIM * 16
-    key, value = Float32(0.0), Float32(0.0)
+    key = Float32(0.0)
     k_low, k_high = Float32.inf, -Float32.inf
     v_low, v_high = Float32.inf, -Float32.inf
     for j in cutlass.range_constexpr(16):
@@ -121,30 +120,28 @@ def compute_centers(
         offset = Int64(row) * (kv_heads * DIM) + index
         k_item, v_item = Float32(k[offset]), Float32(v[offset])
         key = key + k_item * Float32(1.0 / 64.0)
-        value = value + v_item * Float32(1.0 / 64.0)
         k_low, k_high = cute.arch.fmin(k_low, k_item), cute.arch.fmax(k_high, k_item)
         v_low, v_high = cute.arch.fmin(v_low, v_item), cute.arch.fmax(v_high, v_item)
     smem = utils.SmemAllocator()
-    scratch = smem.allocate_tensor(Float32, cute.make_layout((4 * DIM, 6)), byte_alignment=16)
+    scratch = smem.allocate_tensor(Float32, cute.make_layout((4 * DIM, 5)), byte_alignment=16)
     peaks = smem.allocate_tensor(Float32, cute.make_layout(8), byte_alignment=16)
-    scratch[tid, 0], scratch[tid, 1] = key, value
-    scratch[tid, 2], scratch[tid, 3] = k_low, k_high
-    scratch[tid, 4], scratch[tid, 5] = v_low, v_high
+    scratch[tid, 0] = key
+    scratch[tid, 1], scratch[tid, 2] = k_low, k_high
+    scratch[tid, 3], scratch[tid, 4] = v_low, v_high
     cute.arch.sync_threads()
     if tid < DIM:
-        key, value = scratch[tid, 0], scratch[tid, 1]
-        k_low, k_high = scratch[tid, 2], scratch[tid, 3]
-        v_low, v_high = scratch[tid, 4], scratch[tid, 5]
+        key = scratch[tid, 0]
+        k_low, k_high = scratch[tid, 1], scratch[tid, 2]
+        v_low, v_high = scratch[tid, 3], scratch[tid, 4]
         for group in cutlass.range_constexpr(1, 4):
             peer = tid + group * DIM
             key = key + scratch[peer, 0]
-            value = value + scratch[peer, 1]
-            k_low = cute.arch.fmin(k_low, scratch[peer, 2])
-            k_high = cute.arch.fmax(k_high, scratch[peer, 3])
-            v_low = cute.arch.fmin(v_low, scratch[peer, 4])
-            v_high = cute.arch.fmax(v_high, scratch[peer, 5])
-        k_center[index], v_center[index] = key, value
-        v_peak = cute.arch.fmax(v_high - value, value - v_low)
+            k_low = cute.arch.fmin(k_low, scratch[peer, 1])
+            k_high = cute.arch.fmax(k_high, scratch[peer, 2])
+            v_low = cute.arch.fmin(v_low, scratch[peer, 3])
+            v_high = cute.arch.fmax(v_high, scratch[peer, 4])
+        k_center[index] = key
+        v_peak = cute.arch.fmax(v_high, Float32(0.0) - v_low)
         k_peak = cute.arch.fmax(k_high - key, key - k_low)
         warp_peak = cute.arch.warp_redux_sync(k_peak, "fmax")
         warp_value_peak = cute.arch.warp_redux_sync(v_peak, "fmax")
@@ -178,16 +175,15 @@ def _bits_float(x):
 
 
 @cute.kernel
-def scan_peaks(k, v, k_center, v_center, peaks_out, rows: Int32, kv_heads: cutlass.Constexpr[int]):
-    """Largest centered key and value magnitude of each K/V head, over every row."""
+def scan_peaks(k, v, k_center, peaks_out, rows: Int32, kv_heads: cutlass.Constexpr[int]):
+    """Largest centered key magnitude and largest value magnitude of each K/V head, over every
+    row."""
     block, head, _ = cute.arch.block_idx()
     tid, _, _ = cute.arch.thread_idx()
     channel = (tid % 16) * 8
     index = head * DIM + channel
     kc = cute.make_rmem_tensor(8, Float32)
-    vc = cute.make_rmem_tensor(8, Float32)
     kc.store(vector(k_center.iterator + cute.assume(index, divby=8), 8).load())
-    vc.store(vector(v_center.iterator + cute.assume(index, divby=8), 8).load())
     key_peak, value_peak = Float32(0.0), Float32(0.0)
     for step in cutlass.range_constexpr(SCAN_ROWS // 16):
         row = block * SCAN_ROWS + step * 16 + tid // 16
@@ -197,7 +193,7 @@ def scan_peaks(k, v, k_center, v_center, peaks_out, rows: Int32, kv_heads: cutla
             values = vector(v.iterator + cute.assume(at, divby=8), 8).load().to(Float32)
             for c in cutlass.range_constexpr(8):
                 key_peak = cute.arch.fmax(key_peak, abs(keys[c] - kc[c]))
-                value_peak = cute.arch.fmax(value_peak, abs(values[c] - vc[c]))
+                value_peak = cute.arch.fmax(value_peak, abs(values[c]))
     key_peak = cute.arch.warp_redux_sync(key_peak, "fmax")
     value_peak = cute.arch.warp_redux_sync(value_peak, "fmax")
     if tid % 32 == 0:
@@ -227,7 +223,6 @@ def launch_centers(
     k,
     v,
     k_center,
-    v_center,
     k_extent,
     v_extent,
     peaks_out,
@@ -235,10 +230,10 @@ def launch_centers(
     stream: CUstream,
     kv_heads: cutlass.Constexpr[int],
 ):
-    compute_centers(k, v, k_center, v_center, k_extent, v_extent, peaks_out, rows, kv_heads).launch(
+    compute_centers(k, v, k_center, k_extent, v_extent, peaks_out, rows, kv_heads).launch(
         grid=[kv_heads, 1, 1], block=[4 * DIM, 1, 1], stream=stream
     )
-    scan_peaks(k, v, k_center, v_center, peaks_out, rows, kv_heads).launch(
+    scan_peaks(k, v, k_center, peaks_out, rows, kv_heads).launch(
         grid=[cute.ceil_div(rows, SCAN_ROWS), kv_heads, 1], block=[256, 1, 1], stream=stream
     )
     widen_extents(k_extent, v_extent, peaks_out).launch(
@@ -335,7 +330,6 @@ def _select_i32(cond, a, b):
 def pack_value_tile(
     raw,
     dst,
-    v_center,
     v_extent,
     first,
     segment,
@@ -352,13 +346,9 @@ def pack_value_tile(
     packed = smem.allocate_tensor(Int32, cute.make_layout(4 * 256), byte_alignment=128)
     output_panel = smem.allocate_tensor(Int32, cute.make_layout(V_ROWS * 8), byte_alignment=128)
     raw = staged_value_rows(raw, thread)
-    head_offset = head * DIM
     gain = Float32(448.0) / cute.arch.fmax(v_extent[head], Float32(1e-30))
 
     sector = lane % 4
-    channel = warp * 32 + sector * 8
-    centers = cute.make_rmem_tensor(8, Float32)
-    centers.store(vector(v_center.iterator + cute.assume(head_offset + channel, divby=8), 8).load())
     value_overflow = cutlass.Boolean(False)
     for iteration in cutlass.range_constexpr(4):
         local_key = lane // 4 + 8 * iteration
@@ -372,10 +362,9 @@ def pack_value_tile(
             )
             normalized = []
             for c in cutlass.range_constexpr(0, 8, 2):
-                centered = cute.arch.add_packed_f32x2(
-                    (value[c], value[c + 1]), (-centers[c], -centers[c + 1])
+                normalized.extend(
+                    cute.arch.mul_packed_f32x2((value[c], value[c + 1]), (gain, gain))
                 )
-                normalized.extend(cute.arch.mul_packed_f32x2(centered, (gain, gain)))
             p0, p1 = round_fp8_word(*normalized[:4]), round_fp8_word(*normalized[4:])
             if cutlass.const_expr(check_range):
                 peak0 = cute.arch.fmax(
@@ -445,7 +434,6 @@ def _pack_key_value(
     v,
     packed,
     k_center,
-    v_center,
     k_extent,
     v_extent,
     repairs,
@@ -505,7 +493,6 @@ def _pack_key_value(
     pack_value_tile(
         value_staging,
         dst,
-        v_center,
         v_extent,
         first,
         group,
@@ -523,7 +510,6 @@ def pack_key_value(
     v,
     packed,
     k_center,
-    v_center,
     k_extent,
     v_extent,
     repairs,
@@ -536,7 +522,6 @@ def pack_key_value(
         v,
         packed,
         k_center,
-        v_center,
         k_extent,
         v_extent,
         repairs,
@@ -554,7 +539,6 @@ def launch_key_value(
     v,
     packed,
     k_center,
-    v_center,
     k_extent,
     v_extent,
     repairs,
@@ -562,9 +546,7 @@ def launch_key_value(
     stream: CUstream,
     kv_heads: cutlass.Constexpr[int],
 ):
-    pack_key_value(
-        k, v, packed, k_center, v_center, k_extent, v_extent, repairs, rows, kv_heads
-    ).launch(
+    pack_key_value(k, v, packed, k_center, k_extent, v_extent, repairs, rows, kv_heads).launch(
         grid=[cute.ceil_div(rows, KEY_TILE) * (KEY_TILE // 32), kv_heads, 1],
         block=[DIM, 1, 1],
         stream=stream,

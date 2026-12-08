@@ -55,6 +55,9 @@ class _Kernel:
 
     attention: ModuleType
     prepare: ModuleType
+    # The kernels take a center per K/V head and channel: one for the keys, one for the values.
+    key_center: bool
+    value_center: bool
     # The K/V statistics run on the second stream, next to the query packing.
     statistics_on_side_stream: bool
     # Clusters of CTAs share K/V tiles when the work tiles of a K/V head fill whole clusters.
@@ -68,8 +71,8 @@ _SIDE_STREAMS: dict[torch.device, torch.cuda.Stream] = {}
 
 def _kernel(long: bool) -> "_Kernel":
     if long:
-        return _Kernel(fmha_plpa_fp8_long, fmha_plpa_fp8_long_prepare, True, True, 4)
-    return _Kernel(fmha_plpa_fp8_short, fmha_plpa_fp8_short_prepare, False, False, 6)
+        return _Kernel(fmha_plpa_fp8_long, fmha_plpa_fp8_long_prepare, True, True, True, True, 4)
+    return _Kernel(fmha_plpa_fp8_short, fmha_plpa_fp8_short_prepare, True, False, False, False, 6)
 
 
 def _view(tensor: torch.Tensor, dtype=None):
@@ -105,8 +108,11 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
     sms = torch.cuda.get_device_properties(device).multi_processor_count
     tail = attention.tail_config(sms, 1, q_tiles, heads, kv_heads, k_tiles, False)
 
-    k_center = torch.empty((kv_heads, HEAD_DIM), dtype=torch.float32, device=device)
-    v_center = torch.empty_like(k_center)
+    k_center = v_center = None
+    if kernel.key_center:
+        k_center = torch.empty((kv_heads, HEAD_DIM), dtype=torch.float32, device=device)
+    if kernel.value_center:
+        v_center = torch.empty((kv_heads, HEAD_DIM), dtype=torch.float32, device=device)
     k_extent = torch.empty((max(kv_heads, 4),), dtype=torch.float32, device=device)
     v_extent = torch.empty((max(kv_heads, 4),), dtype=torch.float32, device=device)
     repair_heads = torch.empty((max(2 * kv_heads, 4),), dtype=torch.int32, device=device)
@@ -127,24 +133,24 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
     )
 
     qv, kv, vv, ov = (_view(t) for t in (q, k, v, out))
-    k_center_v, v_center_v, k_extent_v, v_extent_v = (
-        _view(t) for t in (k_center, v_center, k_extent, v_extent)
-    )
+    key_center = () if k_center is None else (_view(k_center),)
+    value_center = () if v_center is None else (_view(v_center),)
+    k_extent_v, v_extent_v = _view(k_extent), _view(v_extent)
     q_codes = _view(rotated_query.view(torch.int32))
     kv_codes = _view(packed_kv.view(torch.int32))
     q_scale_v = _view(q_scale)
     q_fp8 = _view(rotated_query, cutlass.Float8E4M3FN)
     repairs = _view(repair_heads)
 
-    statistics = (kv, vv, k_center_v, v_center_v, k_extent_v, v_extent_v, repairs, keys)
+    statistics = (kv, vv, *key_center, *value_center, k_extent_v, v_extent_v, repairs, keys)
     pack_q = (qv, q_codes, q_scale_v, queries, main_stream)
-    pack_kv = (kv, vv, kv_codes, k_center_v, v_center_v, k_extent_v, v_extent_v, repairs, keys)
+    pack_kv = (kv, vv, kv_codes, *key_center, *value_center, k_extent_v, v_extent_v, repairs, keys)
     forward = (
         q_fp8,
         q_scale_v,
         k_extent_v,
         v_extent_v,
-        v_center_v,
+        *value_center,
         _view(packed_kv),
         _view(partials),
         ov,
@@ -152,7 +158,7 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
     )
     merge = None
     if tail is not None:
-        merge = (_view(partials), v_extent_v, v_center_v, ov, queries, main_stream)
+        merge = (_view(partials), v_extent_v, *value_center, ov, queries, main_stream)
 
     key = (kernel, device, queries, keys, heads, kv_heads)
     compiled = _COMPILED.get(key)
@@ -170,8 +176,9 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
             multicast=shares,
             kv_stages=kernel.kv_stages,
         )
+        launch_statistics = prepare.launch_centers if kernel.key_center else prepare.launch_extents
         compiled = (
-            cute.compile(prepare.launch_centers, *statistics, main_stream, kv_heads),
+            cute.compile(launch_statistics, *statistics, main_stream, kv_heads),
             cute.compile(prepare.launch_query, *pack_q, heads),
             cute.compile(prepare.launch_key_value, *pack_kv, side_stream, kv_heads),
             cute.compile(launcher, *forward),
@@ -183,18 +190,19 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
                 kv_heads,
                 *tail[1:7],
                 False,
-                True,
+                # The long kernel's merge adds the value centers.
+                *((True,) if kernel.value_center else ()),
             )
             if merge is not None
             else None,
         )
         _COMPILED[key] = compiled
-    centers, query, key_value, attend, merge_tail = compiled
+    k_v_statistics, query, key_value, attend, merge_tail = compiled
     if kernel.statistics_on_side_stream:
         side.wait_stream(main)
-        centers(*statistics, side_stream)
+        k_v_statistics(*statistics, side_stream)
     else:
-        centers(*statistics, main_stream)
+        k_v_statistics(*statistics, main_stream)
         side.wait_stream(main)
     key_value(*pack_kv, side_stream)
     query(*pack_q)
