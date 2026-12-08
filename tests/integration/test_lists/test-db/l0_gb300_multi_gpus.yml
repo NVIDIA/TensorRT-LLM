@@ -125,7 +125,8 @@ l0_gb300_multi_gpus:
   - unittest/_torch/modules/test_awq_quantization.py
   - unittest/_torch/modules/test_group_rmn_norm.py
   - unittest/_torch/modules/mamba
-  - unittest/_torch/modules/tests_lora_modules
+  # B300 runs Super PP1; keep PP2 and the other LoRA cases on GB300.
+  - unittest/_torch/modules/tests_lora_modules -k "not (TestNemotronHLoRA and test_lora_pp1_sanity)"
   # DWDP expert prefetch on real streams and copies, incl. the gather from
   # peer GPUs.
   - unittest/_torch/modules/dwdp/test_dwdp_prefetch_gpu.py

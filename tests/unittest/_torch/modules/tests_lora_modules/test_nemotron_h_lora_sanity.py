@@ -110,6 +110,7 @@ def _make_model_config(n_lora_layers):
     return cfg
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "n_layers,pp_size",
     [
@@ -139,6 +140,7 @@ def test_lora_layer_distribution_no_overlap(n_layers, pp_size):
     assert assigned == set(range(n_layers)), f"Missing layers: {set(range(n_layers)) - assigned}"
 
 
+@pytest.mark.cpu_only
 def test_lora_fallback_with_empty_layer_types_and_pp():
     """Tests for correct layer distribution when no layer types are set."""
     num_layers = 32
@@ -161,6 +163,7 @@ def test_lora_fallback_with_empty_layer_types_and_pp():
         assert cfg.num_lora_layers(pp_size, rank) == layers_per_rank
 
 
+@pytest.mark.cpu_only
 def test_moe_latent_lora_modules_use_correct_dimensions():
     """Test for correct dimensions of MoE latent projection layers."""
     hidden, mlp_hidden, moe_latent, tp = 6144, 3072, 1024, 2

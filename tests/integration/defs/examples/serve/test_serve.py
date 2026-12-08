@@ -546,12 +546,7 @@ _NO_THINK = {"chat_template_kwargs": {"enable_thinking": False}}
 
 @pytest.fixture(scope="module")
 def _nemotron3_nano_omni_server():
-    """Start the Nemotron-3-Nano-Omni-30B NVFP4 server once for all omni tests.
-
-    Module-scoped so the server starts once and stays alive across all four
-    test cases (text_reasoning_on, text_reasoning_off, image, video),
-    avoiding the cost of four separate server startups.
-    """
+    """Share one Omni server across the cases in this pytest process."""
     from defs.conftest import get_llm_root
     llm_root = get_llm_root()
     model_path = f"{llm_models_root()}/{_NEMOTRON3_NANO_OMNI_MODEL_DIR}"
@@ -663,6 +658,8 @@ def test_nemotron3_nano_omni_nvfp4(modality, _nemotron3_nano_omni_server):
         assert len(resp.choices) == 1
         msg = resp.choices[0].message
         assert len(msg.content) > 0, "empty content — direct answer missing"
+        assert not msg.model_dump().get("reasoning_content"), \
+            "reasoning_content returned with thinking disabled"
         print_info(f"[text_reasoning_off] content: {msg.content[:500]!r}...")
 
     elif modality == "text_streaming":
