@@ -117,6 +117,42 @@ def table_params(positions, delta):
     )
 
 
+def worker_max_tokens(llm, prompt, table):
+    """Enqueue the last submitted request on a worker with ``table`` rotary entries."""
+    from unittest.mock import Mock
+
+    from tensorrt_llm.executor.base_worker import BaseWorker
+    from tensorrt_llm.executor.request import GenerationRequest
+
+    submitted = llm._executor.requests[-1]
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.max_seq_len = llm.args.max_seq_len
+    # The engine sizes its table from the text config, which model_kwargs can
+    # resize. The outer value stays the checkpoint's and must not be read.
+    config = SimpleNamespace(
+        max_position_embeddings=Processor.config.max_position_embeddings,
+        text_config=SimpleNamespace(max_position_embeddings=table),
+    )
+    model = SimpleNamespace(model_config=SimpleNamespace(pretrained_config=config))
+    worker.engine = SimpleNamespace(
+        is_generation_model=True,
+        kv_cache_transceiver=object(),
+        model_engine=SimpleNamespace(model=model, original_max_total_draft_tokens=0),
+        enqueue_request=Mock(return_value=1),
+    )
+    worker._enqueue_request(
+        GenerationRequest(
+            prompt,
+            sampling_params=submitted["sampling_params"],
+            disaggregated_params=submitted["disaggregated_params"],
+            multimodal_params=submitted["multimodal_params"],
+        ).set_id(1)
+    )
+    return worker.engine.enqueue_request.call_args.args[0].max_tokens
+
+
 @pytest.mark.parametrize("missing", ["mrope_position_ids_handle", "mrope_position_deltas_handle"])
 def test_missing_mrope_fails_loudly(llm, missing):
     # With plain RoPE too: a request that sends one handle must send both.
@@ -467,13 +503,13 @@ def test_invalid_multimodal_identity_is_rejected(llm, update, error):
     [
         ([0, 1, 1, 2], -1, None),
         ([-1, 0, 0, 1], -2, "Qwen mRoPE positions exceed"),
-        ([0, 1, 1, 16], 13, "Qwen mRoPE positions exceed"),
         ([0, 1, 1, 2], -100, "inconsistent"),
     ],
-    ids=["valid", "negative", "past-table", "delta"],
+    ids=["valid", "negative", "delta"],
 )
 def test_mrope_positions_must_fit_the_rotary_table(llm, positions, delta, error):
-    # The worker indexes its rotary table with these values: a bad one fails the request here.
+    # A negative position or a delta that does not follow the positions fails
+    # the request here. The worker bounds the upper end by its own table.
     llm.input_processor = Processor()
     llm.args.kv_cache_config.enable_block_reuse = False
     disagg = table_params(positions, delta)
@@ -489,15 +525,33 @@ def test_mrope_positions_must_fit_the_rotary_table(llm, positions, delta, error)
     assert llm._executor.requests == []
 
 
+def test_native_handoff_is_bounded_by_the_workers_rotary_table(llm):
+    # model_kwargs can widen the rotary table of both engines to 32 entries,
+    # while the input processor reloads the checkpoint's 16. The worker bounds
+    # the handoff by its own table.
+    from tensorrt_llm.executor.utils import RequestError
+
+    llm.args.max_seq_len = 64
+    llm.args.kv_cache_config.enable_block_reuse = False
+    prompt = [1, 91, 91, 2]
+
+    def handoff(last, max_tokens):
+        disagg = replace(table_params([0, 1, 1, last], last - 3), disagg_request_id=1)
+        submit(llm, {"prompt_token_ids": prompt}, disagg, max_tokens=max_tokens)
+        return worker_max_tokens(llm, prompt, table=32)
+
+    # Decode forwards positions 17 through 31, the end of the worker's table.
+    assert handoff(16, None) == 16
+    for max_tokens in (None, 1):
+        with pytest.raises(RequestError, match="mRoPE decode positions exceed"):
+            handoff(32, max_tokens)
+
+
 @pytest.mark.parametrize("path", ["llm_api", "grpc"])
 def test_long_video_generation_stops_at_rotary_table(llm, path):
     # A long video's source-clock positions leave a positive delta. Its
     # default budget passes the table; decoding stops at the table's end.
-    from unittest.mock import Mock
-
     from tensorrt_llm._torch.models.modeling_qwen2vl import Qwen2VLInputProcessorBase
-    from tensorrt_llm.executor.base_worker import BaseWorker
-    from tensorrt_llm.executor.request import GenerationRequest
     from tensorrt_llm.grpc.openengine.bindings import generation_pb2, kv_pb2
     from tensorrt_llm.grpc.openengine.preparation import (
         _DECODE_PREPARATION_KEY,
@@ -537,29 +591,8 @@ def test_long_video_generation_stops_at_rotary_table(llm, path):
         request.kv.session.CopyFrom(session)
         inputs = _prepared_decode_from_request(request, llm)
     submit(llm, inputs, disagg, max_tokens=None)
-    submitted = llm._executor.requests[-1]
-
-    worker = object.__new__(BaseWorker)
-    worker.doing_shutdown = True
-    worker._lora_manager = None
-    worker.max_seq_len = llm.args.max_seq_len
-    model = SimpleNamespace(model_config=SimpleNamespace(pretrained_config=processor.config))
-    worker.engine = SimpleNamespace(
-        is_generation_model=True,
-        kv_cache_transceiver=object(),
-        model_engine=SimpleNamespace(model=model, original_max_total_draft_tokens=0),
-        enqueue_request=Mock(return_value=1),
-    )
-    worker._enqueue_request(
-        GenerationRequest(
-            prompt,
-            sampling_params=submitted["sampling_params"],
-            disaggregated_params=submitted["disaggregated_params"],
-            multimodal_params=submitted["multimodal_params"],
-        ).set_id(1)
-    )
     # Decode forwards positions 10 through 15, the end of the 16-position table.
-    assert worker.engine.enqueue_request.call_args.args[0].max_tokens == 7
+    assert worker_max_tokens(llm, prompt, table=16) == 7
 
 
 @pytest.mark.parametrize(

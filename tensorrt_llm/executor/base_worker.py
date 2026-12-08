@@ -765,31 +765,29 @@ class BaseWorker(GenerationExecutor):
                         needs_disagg_decode_check = (
                             sampling_config.beam_width != 1
                             or not can_finish_disagg_on_first_token)
-                        if max_tokens > 1 or needs_disagg_decode_check:
-                            # Decode forwards first + max_tokens - 2 at most,
-                            # plus the lookahead.
-                            fitting = limit + 1 - first - lookahead
-                            if first < 0 or fitting < (
-                                    2 if needs_disagg_decode_check else 1):
-                                raise ValueError(
-                                    "mRoPE decode positions exceed model bounds"
-                                )
-                            if max_tokens > fitting:
-                                # As max_tokens defaults to max_seq_len -
-                                # prompt_len, stop decoding at the end of the
-                                # rotary table.
-                                logger.debug(
-                                    f"Request {request.id}: capping max_tokens "
-                                    f"from {max_tokens} to {fitting} to fit the "
-                                    "mRoPE rotary table.")
-                                max_tokens = fitting
-                        # When a decode step runs, the first one can receive a
-                        # wider draft from context.
-                        first_end = first + len(handoff.draft_tokens or [])
-                        if ((max_tokens > 1 or needs_disagg_decode_check)
-                                and first_end >= limit):
+                        # The first token needs no forward here. Token k >= 2
+                        # forwards position first + k - 2, plus the lookahead,
+                        # and the first decode step can receive a wider draft
+                        # from context.
+                        fitting = limit + 1 - first - lookahead
+                        if first + len(handoff.draft_tokens or []) >= limit:
+                            fitting = min(fitting, 1)
+                        # The delta puts first right after the prompt's highest
+                        # position, which must be in this worker's table.
+                        if not 0 <= first <= limit or (needs_disagg_decode_check
+                                                       and fitting < 2):
                             raise ValueError(
                                 "mRoPE decode positions exceed model bounds")
+                        fitting = max(fitting, 1)
+                        if max_tokens > fitting:
+                            # As max_tokens defaults to max_seq_len -
+                            # prompt_len, stop decoding at the end of the
+                            # rotary table.
+                            logger.debug(
+                                f"Request {request.id}: capping max_tokens "
+                                f"from {max_tokens} to {fitting} to fit the "
+                                "mRoPE rotary table.")
+                            max_tokens = fitting
             # Report the max_tokens the request runs with: the mRoPE check
             # above can lower the deduced value.
             request._wire_effective_max_tokens = max_tokens

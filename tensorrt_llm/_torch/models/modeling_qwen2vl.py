@@ -404,9 +404,18 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             array = np.frombuffer(raw, dtype="<i8").astype(
                 np.int64).reshape(expected_shape)
             arrays[name] = array
-        self.check_mrope_positions(arrays["mrope_position_ids"],
-                                   int(arrays["mrope_position_deltas"][0, 0]),
-                                   prompt_length, max_length)
+        # The prompt of prepared state is bounded by the checkpoint's rotary
+        # table before any tensor or handle is made.
+        text_config = getattr(self.config, "text_config", self.config)
+        max_positions = getattr(text_config, "max_position_embeddings", None)
+        if type(max_positions) is not int or not 0 < max_positions <= 2**31:
+            raise ValueError("invalid Qwen mRoPE model position bound")
+        if np.any(arrays["mrope_position_ids"] >= max_positions):
+            raise ValueError("Qwen mRoPE positions exceed model bounds")
+        self.check_mrope_positions(
+            arrays["mrope_position_ids"],
+            int(arrays["mrope_position_deltas"][0, 0]), prompt_length,
+            max_positions if max_length is None else max_length)
         arrays["mrope_position_deltas"] = arrays[
             "mrope_position_deltas"].astype(np.int32)
         return {
@@ -424,17 +433,14 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         """Check the prompt's positions and delta for a handed-off prompt.
 
         The delta places the first decode position right after the highest
-        prompt position. The worker stops decoding at the rotary table's end.
+        prompt position. The rotary table is not read here: model_kwargs can
+        resize it on the worker, which bounds the prompt by its own table and
+        stops decoding at the table's end.
         """
-        text_config = getattr(self.config, "text_config", self.config)
-        max_positions = getattr(text_config, "max_position_embeddings", None)
-        if type(max_positions) is not int or not 0 < max_positions <= 2**31:
-            raise ValueError("invalid Qwen mRoPE model position bound")
-        if max_length is None:
-            max_length = max_positions
-        if prompt_length <= 0 or max_length < prompt_length:
+        if prompt_length <= 0 or (max_length is not None
+                                  and max_length < prompt_length):
             raise ValueError("invalid Qwen mRoPE prompt length")
-        if np.any(positions < 0) or np.any(positions >= max_positions):
+        if np.any(positions < 0):
             raise ValueError("Qwen mRoPE positions exceed model bounds")
         if delta != int(positions.max()) + 1 - prompt_length:
             raise ValueError("inconsistent Qwen mRoPE position delta")

@@ -1264,13 +1264,15 @@ def test_generation_mrope_budget_stops_at_rotary_table():
     worker.engine.disable_overlap_scheduler = False
     assert enqueued_max_tokens() == 8
     # With no room for a decode step, a request that can finish on the first
-    # token from context gets that token only. One position later fails, and
+    # token from context gets that token only, up to a prompt that ends at
+    # the table's last position. A prompt outside the table fails, and
     # prepared local state must fit the same lower bound as a wire handoff.
     delta.fill_(6)
     assert enqueued_max_tokens() == 2
-    delta.fill_(7)
-    assert enqueued_max_tokens() == 1
-    for value in (8, -5):
+    for value in (7, 8, 12):
+        delta.fill_(value)
+        assert enqueued_max_tokens() == 1
+    for value in (13, -5):
         delta.fill_(value)
         with pytest.raises(RequestError, match="mRoPE decode positions exceed"):
             worker._enqueue_request(make_request())
@@ -1278,7 +1280,7 @@ def test_generation_mrope_budget_stops_at_rotary_table():
         "mrope_position_deltas"] = torch.tensor([[0.5]])
     with pytest.raises(RequestError, match="integer position delta"):
         worker._enqueue_request(make_request())
-    assert worker.engine.enqueue_request.call_count == 6
+    assert worker.engine.enqueue_request.call_count == 8
 
 
 @pytest.mark.cpu_only

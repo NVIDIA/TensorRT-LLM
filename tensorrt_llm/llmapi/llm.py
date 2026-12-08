@@ -1354,8 +1354,9 @@ class BaseLLM:
         """Check the mRoPE handles of a generation-only request.
 
         The context worker sends both or neither. Byte handles are checked on
-        any prompt, and an input processor that knows its rotary table checks
-        the positions, so a bad value fails the request before the GPU.
+        any prompt, and an mRoPE input processor checks the positions and the
+        delta, so a bad value fails the request before the GPU. The worker
+        bounds them by its own rotary table.
         """
         names = ("mrope_position_ids_handle", "mrope_position_deltas_handle")
         handles = [getattr(disaggregated_params, name) for name in names]

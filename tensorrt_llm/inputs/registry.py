@@ -284,7 +284,7 @@ class BaseMultimodalInputProcessor(ABC):
                               delta: int,
                               prompt_length: int,
                               max_length: Optional[int] = None) -> None:
-        """Validate the model's rotary-table bounds for a handed-off prompt."""
+        """Validate the positions and the delta of a handed-off prompt."""
         if self.uses_mrope:
             raise ValueError(_MISSING_MROPE_POSITION_CHECK)
 

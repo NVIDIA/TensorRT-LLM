@@ -33,7 +33,11 @@ from tensorrt_llm._torch.disaggregation.orchestration.coordinator import (
     NoopDisaggCoordinator,
 )
 from tensorrt_llm._torch.pyexecutor.adp_iter_stats import ADPIterStatsBuffer
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmResponse
+from tensorrt_llm._torch.pyexecutor.llm_request import (
+    LlmRequest,
+    LlmResponse,
+    executor_request_to_llm_request,
+)
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.request_utils import partition_context_for_helix
@@ -49,6 +53,11 @@ from tensorrt_llm.bindings.executor import (
     RequestStage,
 )
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
+from tensorrt_llm.executor.base_worker import BaseWorker
+from tensorrt_llm.executor.request import GenerationRequest
+from tensorrt_llm.executor.utils import RequestError
+from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
 
@@ -1310,6 +1319,68 @@ def test_close_out_of_a_native_request_responds_and_releases_once(
     assert h.transceiver.call_log == ["commit_blocks_for_reuse:1"]
     executor.sampler.release_request.assert_called_once_with(request)
     executor.resource_manager.free_resources.assert_called_once_with(request)
+
+
+@pytest.mark.parametrize("max_tokens", [None, 1], ids=["default_budget", "max_tokens_1"])
+def test_close_out_ends_an_mrope_request_with_no_room_for_a_decode_step(max_tokens) -> None:
+    """The prompt ends at the last entry of a 16-entry rotary table, and one
+    draft token of lookahead leaves no room for a decode step. The worker caps
+    either budget at the context server's first token (41), which ends the
+    request on receipt with no forward on this server. Beam search and a
+    connector that moves KV need a decode step and are rejected at admission."""
+    executor = _flushing_executor(CoordinatorHarness().coordinator, [])
+    table = SimpleNamespace(max_position_embeddings=16)
+    # The engine has no forward to call.
+    executor.model_engine = SimpleNamespace(
+        model=SimpleNamespace(model_config=SimpleNamespace(pretrained_config=table)),
+        original_max_total_draft_tokens=1,
+    )
+    executor.disable_overlap_scheduler = True
+    executor.enqueue_request = Mock(return_value=1)
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.max_seq_len = 64
+    worker.engine = executor
+
+    def request(**sampling) -> GenerationRequest:
+        # The four prompt tokens reach position 15, so decode starts at 16.
+        delta = torch.tensor([[12]], dtype=torch.int32)
+        return GenerationRequest(
+            prompt_token_ids=[1, 91, 91, 2],
+            sampling_params=SamplingParams(max_tokens=max_tokens, **sampling),
+            disaggregated_params=DisaggregatedParams(
+                request_type="generation_only", disagg_request_id=1, first_gen_tokens=[41]
+            ),
+            multimodal_params=MultimodalParams(
+                multimodal_data={"mrope_config": {"mrope_position_deltas": delta}}
+            ),
+        ).set_id(1)
+
+    worker._enqueue_request(request())
+    received = executor_request_to_llm_request(
+        1,
+        executor.enqueue_request.call_args.args[0],
+        child_req_ids=[],
+        exclude_last_generation_logits=False,
+    )
+    received.state = _COMPLETE
+    executor.active_requests = [received]
+
+    executor._finish_gen_requests_ended_by_first_token()
+    executor._flush_pending_transfer_responses()
+
+    (response,) = executor._response_channel.responses[1]
+    result = response.result.get_result()
+    assert (result.output_token_ids, result.finish_reasons) == ([[41]], [FinishReason.LENGTH])
+    assert executor.active_requests == []
+
+    with pytest.raises(RequestError, match="mRoPE decode positions exceed"):
+        worker._enqueue_request(request(use_beam_search=True, best_of=2))
+    executor.kv_connector_manager = SimpleNamespace(capacity_only=False)
+    with pytest.raises(RequestError, match="mRoPE decode positions exceed"):
+        worker._enqueue_request(request())
+    executor.enqueue_request.assert_called_once()
 
 
 def _closed_out_response(request: LlmRequest) -> LlmResponse:
