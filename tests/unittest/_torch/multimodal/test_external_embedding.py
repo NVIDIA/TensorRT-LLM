@@ -372,6 +372,10 @@ def test_llava_next_attached_embeddings_are_keyed_per_image() -> None:
     assert uneven.multimodal_positions == [1, 4]
     assert uneven.multimodal_lengths == [2, 3]
 
+    error = r"^multi_modal_embeddings\['image'\] item 1.*'mm_embeddings'"
+    with pytest.raises(ValueError, match=error):
+        _attach(processor, inputs, [first, {}])
+
 
 @pytest.mark.parametrize("prompt_token_ids,embeddings", [
     pytest.param([9, 9], [torch.ones(2, 4), torch.ones(2, 3)], id="list"),
