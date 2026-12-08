@@ -7899,6 +7899,7 @@ class KVCacheManagerV2(BaseResourceManager):
         kv_cache = self.kv_cache_map[request.py_request_id]
         if not kv_cache.resize(kv_cache.capacity + delta):
             return False
+        self._fill_fresh_kv_pages(request.py_request_id)
         self._allocated_draft_lens[request.py_request_id] = current_draft_len
         # The padding widens the newest in-flight allocation.
         inflight = self._inflight_draft_lens.get(request.py_request_id)
