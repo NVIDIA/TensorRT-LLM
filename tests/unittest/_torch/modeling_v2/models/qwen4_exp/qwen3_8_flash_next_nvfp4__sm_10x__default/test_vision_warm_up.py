@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from tensorrt_llm._torch.configs import Qwen4ExpVisionConfig
@@ -109,11 +110,19 @@ def test_after_warm_up_no_grid_compiles_a_kernel():
         assert _variants() == warmed, f"{grid} compiled a kernel after the warm-up"
 
 
-def test_kept_rotary_tables_leave_the_rows_bitwise_unchanged(monkeypatch):
+@pytest.fixture
+def kept_tables():
+    """`_cached_rope_tables`, empty when the test starts and when it ends."""
+    tables = V._cached_rope_tables
+    tables.cache_clear()
+    yield tables
+    tables.cache_clear()
+
+
+def test_kept_rotary_tables_leave_the_rows_bitwise_unchanged(kept_tables, monkeypatch):
     """The second call of a grid reads the first call's tables and returns its rows bit for bit;
-    a call on another stream keeps tables of its own; every kept table stays as built."""
-    keep = V._cached_rope_tables
-    keep.cache_clear()
+    a call on another stream keeps tables of its own and returns the same rows; every kept table
+    stays as built."""
     tower = _tower()
     grid = [(1, 62, 90), (2, 8, 12)]
     rows = sum(t * h * w for t, h, w in grid)
@@ -121,14 +130,14 @@ def test_kept_rotary_tables_leave_the_rows_bitwise_unchanged(monkeypatch):
     pixels = torch.randn(rows, tower.pixel_width, generator=gen, device="cuda").to(tower.dtype)
     grid_thw = torch.tensor(grid, dtype=torch.int64)
     outs = [tower(pixels, grid_thw), tower(pixels, grid_thw)]
-    info = keep.cache_info()
+    info = kept_tables.cache_info()
     assert (info.hits, info.misses, info.currsize) == (1, 1, 1)
     side = torch.cuda.Stream()
     side.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(side):
-        tower(pixels, grid_thw)
+        outs.append(tower(pixels, grid_thw))
     torch.cuda.current_stream().wait_stream(side)
-    assert keep.cache_info().currsize == 2
+    assert kept_tables.cache_info().currsize == 2
 
     # Every call builds its tables afresh.
     monkeypatch.setattr(V, "_cached_rope_tables", lambda *key: V._rope_tables(*key[:-1]))
@@ -137,6 +146,7 @@ def test_kept_rotary_tables_leave_the_rows_bitwise_unchanged(monkeypatch):
         assert torch.equal(out, fresh)
     key = (tuple(grid), tower.merge, V.VISION_ROPE_THETA, tower.head_dim, pixels.device)
     for stream in (torch.cuda.current_stream(), side):
-        kept, built = keep(*key, stream), V._rope_tables(*key)
+        kept, built = kept_tables(*key, stream), V._rope_tables(*key)
         assert torch.equal(kept[0], built[0]) and torch.equal(kept[1], built[1])
-    keep.cache_clear()
+    info = kept_tables.cache_info()
+    assert (info.hits, info.misses, info.currsize) == (3, 2, 2)

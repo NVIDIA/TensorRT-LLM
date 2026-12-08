@@ -931,7 +931,8 @@ def _random_tower() -> V.VisionTower:
 @_needs_gpu
 def test_kept_rotary_tables_leave_the_rows_bitwise_unchanged(kept_tables, monkeypatch):
     """The second call of a grid reads the first call's tables and returns its rows bit for bit;
-    a call on another stream keeps tables of its own; every kept table stays as built."""
+    a call on another stream keeps tables of its own and returns the same rows; every kept table
+    stays as built."""
     tower = _random_tower()
     grid = [(1, 62, 90), (2, 8, 12)]
     gen = torch.Generator(device="cuda").manual_seed(13)
@@ -944,7 +945,7 @@ def test_kept_rotary_tables_leave_the_rows_bitwise_unchanged(kept_tables, monkey
     side = torch.cuda.Stream()
     side.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(side):
-        tower(pixels, grid_thw)
+        outs.append(tower(pixels, grid_thw))
     torch.cuda.current_stream().wait_stream(side)
     assert kept_tables.cache_info().currsize == 2
 
@@ -957,3 +958,5 @@ def test_kept_rotary_tables_leave_the_rows_bitwise_unchanged(kept_tables, monkey
     for stream in (torch.cuda.current_stream(), side):
         kept, built = kept_tables(*key, stream), V._rope_tables(*key)
         assert torch.equal(kept[0], built[0]) and torch.equal(kept[1], built[1])
+    info = kept_tables.cache_info()
+    assert (info.hits, info.misses, info.currsize) == (3, 2, 2)
