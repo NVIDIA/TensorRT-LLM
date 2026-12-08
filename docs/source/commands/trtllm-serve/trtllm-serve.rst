@@ -350,7 +350,9 @@ the video's grid and timing.
    and ``video_embeds`` alike, and counts every embeddings part the request
    carries, resent conversation history included. Both take float16, bfloat16 or float32
    tensors; cast float64 embeddings before sending them. Tensors holding NaN,
-   Inf or values outside +-1024 are rejected.
+   Inf or values outside +-1024 are rejected. The bound catches malformed
+   input; it does not make embeddings from untrusted clients safe, since rows
+   crafted within it can still overflow a model served in float16.
 
 **Audio**
 

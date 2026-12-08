@@ -100,10 +100,10 @@ VALID_MESSAGE_CONTENT_MM_PART_TYPES = frozenset([
 
 MM_EMBEDS_MAX_BYTES_ENV = "TRTLLM_MM_EMBEDS_MAX_BYTES"
 DEFAULT_MM_EMBEDS_MAX_BYTES = 256 * 1024 * 1024
-# Room for real projector outputs, deepstack levels included, while a client
-# row stays far inside float16's range through the residual and deepstack
-# additions it feeds; an overflow there reaches the logits as NaN, which fails
-# the sampler's device-side assert.
+# Rejects malformed tensors while leaving room for real projector outputs,
+# deepstack levels included, and keeps their sums far inside float16's range.
+# It does not make untrusted embeddings safe: rows crafted within it can still
+# overflow a model served in float16.
 _MM_EMBEDS_MAX_ABS = 1024.0
 
 # Metadata a client may send next to "data", per embeddings part type.
