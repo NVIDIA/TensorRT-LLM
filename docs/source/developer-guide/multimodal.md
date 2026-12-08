@@ -189,7 +189,7 @@ declaration, the loader decodes uniform frames and the processor keeps them.
 | `mm_processor_kwargs` `num_frames` or `fps` | The target of the model's rule, in HF meanings. Set at most one. | The request's target replaces the checkpoint's. |
 | `mm_processor_kwargs` `min_frames`, `max_frames` | The range of the rule's frame count. | The request, then the checkpoint. |
 | `mm_processor_kwargs` `do_sample_frames` | Whether the model's rule runs. Null means false. | The request, then on when the request sets a target, then the model's declaration, then the checkpoint. |
-| `mm_processor_kwargs` `video_metadata` | Source records of decoded clips. | A record with only `fps`, `duration`, `width` or `height` updates the decoder's record. One with `total_num_frames` or `frames_indices` replaces it. |
+| `mm_processor_kwargs` `video_metadata` | Source records of the request's videos, in order. | A record with only `fps`, `duration`, `width` or `height` updates the decoder's record, and its clock applies before the frames of a file are selected. One with `total_num_frames` or `frames_indices` replaces it; a `total_num_frames` equal to the decoder's keeps the decoder's source indices. |
 
 The media options are caps: the cap lowers the rule's own `num_frames` and
 `max_frames`, so the rule still places the frames, and a cap never adds
@@ -210,7 +210,8 @@ turns its rule on, and the checkpoint's rate still places the frames.
 
 The generic `load_video()` helper decodes uniform frames. A caller with model
 context, such as the Video-MME evaluator, passes
-`select_video_frames=INPUT_PROCESSOR_REGISTRY.video_frame_selector(llm.input_processor, mm_processor_kwargs)`.
+`select_video_frames=INPUT_PROCESSOR_REGISTRY.video_frame_selector(llm.input_processor, mm_processor_kwargs, clip)`,
+where `clip` is the video's position among the request's videos.
 trtllm-serve's chat route, `default_multimodal_input_loader(mm_processor_kwargs=...)`
 and `async_build_multimodal_prompt(input_processor=...)` bind it themselves.
 

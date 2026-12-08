@@ -394,8 +394,46 @@ def test_chat_video_url_binds_selector_with_null_video_options() -> None:
     )
     part = {"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"}}
     parse_chat_message_content_part(part, tracker)["data"].close()
-    selector = tracker.video_media_io_kwargs["video"]["select_video_frames"]
+    selector = tracker.video_media_io_kwargs()["video"]["select_video_frames"]
     assert selector(20, 10.0, 10) == [0, 5, 10, 15]
+
+
+@pytest.mark.cpu_only
+def test_encoded_and_complete_clips_select_with_the_request_source_clock(monkeypatch) -> None:
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+    from tensorrt_llm.inputs.utils import MultimodalDataTracker
+    from tensorrt_llm.inputs.video import prepare_video_inputs
+    from tensorrt_llm.serve import chat_utils
+
+    processor = Glm5NextInputProcessor("unused", _config(), tokenizer=Mock())
+    component = SimpleNamespace(do_sample_frames=True, fps=2.0, max_duration=0, max_frames=2048)
+    processor._processor = Mock(video_processor=component)
+    # Two 44-frame files report 22 FPS. The request corrects each clip's clock to 11 FPS.
+    records = [{"fps": 11.0}, {"total_num_frames": 44, "duration": 4.0}]
+    options = {"fps": 2, "video_metadata": records}
+    tracker = MultimodalDataTracker("glm5_next", processor=processor, mm_processor_kwargs=options)
+    make_media_io = Mock(wraps=chat_utils._make_media_io)
+    monkeypatch.setattr(chat_utils, "_make_media_io", make_media_io)
+    part = {"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"}}
+    pixels = torch.arange(44, dtype=torch.uint8).reshape(44, 1, 1, 1)
+    header = {"total_num_frames": 44, "fps": 22.0, "duration": 2.0}
+    encoded = []
+    for _ in records:
+        chat_utils.parse_chat_message_content_part(part, tracker)["data"].close()
+        # The loader plans the part within its budget of 10 frames and records the frames.
+        select = make_media_io.call_args.args[2]["video"]["select_video_frames"]
+        indices = select(44, 22.0, 10)
+        encoded.append(VideoData(pixels[indices], {**header, "frames_indices": indices}))
+    complete = [VideoData(pixels, {**header, "frames_indices": [*range(44)]})] * 2
+
+    def timelines(clips):
+        _, prepared = prepare_video_inputs(clips, options, component, processor.video_frame_sampler)
+        records = prepared["video_metadata"]
+        return [(r["frames_indices"], [i / r["fps"] for i in r["frames_indices"]]) for r in records]
+
+    expected = [0, 6, 11, 17, 22, 28, 33, 39]
+    assert timelines(encoded) == timelines(complete) == [(expected, [i / 11 for i in expected])] * 2
 
 
 @pytest.mark.cpu_only
