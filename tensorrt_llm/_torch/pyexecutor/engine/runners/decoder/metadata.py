@@ -116,7 +116,10 @@ class DecoderMetadata:
             max_beam_width=self._config.max_beam_width,
             attention_backend=self._config.attention_backend,
             attention_runtime_features=self._attention_runtime_features,
-            mapping=self.mapping,
+            # A model whose attention runs on a sub-group of the engine's ranks
+            # (a replica group) names that mapping, so the metadata's per-rank
+            # head counts follow its attention sharding.
+            mapping=getattr(self.model, "attention_metadata_mapping", None) or self.mapping,
             cache_indirection=self._buffers.cache_indirection
             if self._config.attention_backend.Metadata is TrtllmAttentionMetadata
             else None,

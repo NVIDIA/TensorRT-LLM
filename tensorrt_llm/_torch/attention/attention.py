@@ -671,17 +671,23 @@ class Attention(nn.Module):
 
         tp_size = self.mapping.tp_size
         pp_size = self.mapping.pp_size
-        cp_size = self.mapping.cp_size
+        # A replica-group mapping (``is_replica_group``: one of several
+        # identical TP groups of a larger world, whose group index is carried
+        # in the CP coordinates so that the TP-group collectives address the
+        # group) shards the attention as plain TP over its group: no CP head
+        # split, and its own TP group for the projections.
+        replica_group = bool(getattr(self.mapping, "is_replica_group", False))
+        cp_size = 1 if replica_group else self.mapping.cp_size
         dp_size = 1
         if self.mapping.enable_attention_dp:
             dp_size = tp_size
             tp_size = 1
 
-        if self.mapping.cp_size > 1:
+        if self.mapping.cp_size > 1 and not replica_group:
             assert self.mapping.has_cp_helix(
             ), f"CP type must be HELIX for Attention, but got {self.mapping.cp_config['cp_type']}."
 
-        mapping = Mapping(
+        mapping = self.mapping if replica_group else Mapping(
             world_size=dp_size * tp_size * pp_size * cp_size,
             tp_size=tp_size,
             pp_size=pp_size * dp_size,
@@ -704,7 +710,8 @@ class Attention(nn.Module):
         # folded prologue would leave the projection un-normalized.
         self.use_gqa_decode_fmha = (use_gqa_decode_fmha
                                     and config.attn_backend == "TRTLLM"
-                                    and not self.mapping.has_cp_helix())
+                                    and not self.mapping.has_cp_helix()
+                                    and not replica_group)
         gqa_decode = None
         if self.use_gqa_decode_fmha:
             # Consecutive TP ranks that hold the same KV head may split its pages in generation.
@@ -766,8 +773,9 @@ class Attention(nn.Module):
                                 [self.hidden_size])
 
         # For Helix CP, combine TP and CP for the output projection so each
-        # rank's o_proj input is num_heads_tp_cp * head_dim.
-        mapping_o = Mapping(
+        # rank's o_proj input is num_heads_tp_cp * head_dim. A replica group
+        # keeps its own TP group.
+        mapping_o = self.mapping if replica_group else Mapping(
             world_size=dp_size * tp_size * pp_size * cp_size,
             tp_size=tp_size * cp_size,
             pp_size=pp_size * dp_size,
