@@ -717,10 +717,10 @@ def test_hashing_probe_latches_off_only_when_the_basic_path_alone_succeeds() -> 
             ids = [10, 101, 102, 20] if self.media_tokens else [10, 20]
             return ids, {"multimodal_data": {"image": {}}}
 
-        def get_cache_geometry_keys(self, modality: str) -> tuple[str, ...]:
+        def get_cache_item_settings(self, *args) -> list[dict]:
             if self.hash_error:
                 raise ValueError("geometry unavailable")
-            return super().get_cache_geometry_keys(modality)
+            return super().get_cache_item_settings(*args)
 
     processor = Processor()
     wrapped = create_input_processor_with_hash(processor)
@@ -1114,7 +1114,7 @@ def test_processor_settings_scope_item_identity(monkeypatch, tmp_path):
     assert identity({}) != first
     processor.grid = (1, 32, 64)
     with monkeypatch.context() as patch:
-        patch.setattr(processor, "get_cache_geometry_keys", lambda modality: ())
+        patch.setattr(processor, "get_cache_item_settings", lambda *_: [{}])
         assert identity({}) != first
     request["multi_modal_data"]["image"][0] = request["multi_modal_data"]["image"][0].numpy()
     assert identity({}) != first
@@ -1125,6 +1125,13 @@ def test_processor_settings_scope_item_identity(monkeypatch, tmp_path):
     changed_sibling = identity({})
     assert changed_sibling[0] == homogeneous[0]
     assert changed_sibling[1] != homogeneous[1]
+    # A setting the processor resolves for one item changes only that item's key.
+    with monkeypatch.context() as patch:
+        patch.setattr(processor, "get_cache_item_settings", lambda *_: [{}, {"scale": 2}])
+        resolved = identity({})
+        patch.setattr(processor, "get_cache_item_settings", lambda *_: [{}, {}])
+        assert identity({})[0] == resolved[0]
+        assert identity({})[1] != resolved[1]
     # A decoded file and a converted copy of it have one identity.
     jpeg = tmp_path / "image.jpg"
     Image.new("RGB", (8, 8), (10, 20, 30)).save(jpeg)
@@ -1203,7 +1210,6 @@ def test_processor_fingerprint_keeps_its_checkpoint_snapshot(tmp_path, monkeypat
     snapshot = SimpleNamespace(_commit_hash="0123abcd")
     assert image_key(processor(config=snapshot)) == first
     assert image_key(processor(_use_fast=False)) != first
-    assert image_key(processor(_vision_gpu_normalize=True)) != first
     assert image_key(processor(get_cache_fingerprint=lambda: b"custom settings")) != first
     config.write_text('{"do_normalize":false}')
     assert image_key(original) == first

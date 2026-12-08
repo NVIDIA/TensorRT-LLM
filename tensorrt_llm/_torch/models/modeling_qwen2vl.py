@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, FrozenSet,
-                    List, Mapping, Optional, Tuple, Union)
+                    List, Mapping, Optional, Sequence, Tuple, Union)
 
 import numpy as np
 import torch
@@ -37,7 +37,6 @@ from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
     MultimodalItemPartition, MultimodalParams, split_multimodal_embedding_items)
-from tensorrt_llm.inputs.multimodal_data import MultimodalHasher
 
 from ..._utils import async_tensor_h2d, nvtx_range
 from ...inputs import (BaseMultimodalDummyInputsBuilder,
@@ -97,13 +96,11 @@ if TYPE_CHECKING:
     from ..pyexecutor.llm_request import LlmRequest
 
 
-def _qwen_processor_for_media(input_processor: "Qwen2VLInputProcessorBase",
-                              kwargs: dict, images: list | None,
-                              videos: list | None) -> AutoProcessor:
-    """Set per-request rescaling while keeping HF's other options in their original scope."""
-    processor = input_processor.processor
-    if "do_rescale" in kwargs:
-        return processor
+def _qwen_rescale(processor: AutoProcessor,
+                  kwargs: Mapping[str, Any],
+                  images: list | None = None,
+                  videos: list | None = None) -> dict[str, bool | list[bool]]:
+    """Return the rescaling of each given modality: one flag, or one flag per image."""
 
     def scaled_arrays(items: list) -> bool:
         # A black image or clip fits in [0, 1] even in a batch of raw pixels.
@@ -118,15 +115,36 @@ def _qwen_processor_for_media(input_processor: "Qwen2VLInputProcessorBase",
         return scaled_arrays(items)
 
     rescale = {}
-    local = processor
     if images:
         image_processor = getattr(processor, "image_processor", None)
         if (len(images) > 1 and type(image_processor) is Qwen2VLImageProcessor
                 and "do_rescale" not in kwargs.get("images_kwargs", {})):
-            scales = [not scaled_images([image]) for image in images]
+            rescale["image"] = [not scaled_images([image]) for image in images]
+        else:
+            rescale["image"] = not scaled_images(images)
+    if videos:
+        rescale["video"] = not (isinstance(videos[0][0], torch.Tensor)
+                                or scaled_arrays(videos))
+    return rescale
+
+
+def _qwen_processor_for_media(input_processor: "Qwen2VLInputProcessorBase",
+                              kwargs: dict, images: list | None,
+                              videos: list | None) -> AutoProcessor:
+    """Set per-request rescaling while keeping HF's other options in their original scope."""
+    processor = input_processor.processor
+    if "do_rescale" in kwargs:
+        return processor
+
+    chosen = _qwen_rescale(processor, kwargs, images, videos)
+    rescale = {}
+    local = processor
+    if "image" in chosen:
+        scales = chosen["image"]
+        if isinstance(scales, list):
             rescale["images_kwargs"] = any(scales)
-            MultimodalHasher.record_rescale("image", scales)
             if len(set(scales)) > 1:
+                image_processor = processor.image_processor
                 preprocess_image = image_processor.preprocess
 
                 # HF takes one scale per call. Pack each image's singleton patches
@@ -148,15 +166,9 @@ def _qwen_processor_for_media(input_processor: "Qwen2VLInputProcessorBase",
                 local_image_processor.preprocess = preprocess
                 setattr(local, "image_processor", local_image_processor)
         else:
-            rescale["images_kwargs"] = not scaled_images(images)
-            if "do_rescale" not in kwargs.get("images_kwargs", {}):
-                MultimodalHasher.record_rescale("image",
-                                                rescale["images_kwargs"])
-    if videos:
-        rescale["videos_kwargs"] = not (isinstance(videos[0][0], torch.Tensor)
-                                        or scaled_arrays(videos))
-        if "do_rescale" not in kwargs.get("videos_kwargs", {}):
-            MultimodalHasher.record_rescale("video", rescale["videos_kwargs"])
+            rescale["images_kwargs"] = scales
+    if "video" in chosen:
+        rescale["videos_kwargs"] = chosen["video"]
     if len(set(rescale.values())) < 2 and not rescale.keys() & kwargs.keys():
         kwargs["do_rescale"] = next(iter(rescale.values()), True)
         return local
@@ -528,6 +540,27 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
     @property
     def dtype(self) -> torch.dtype:
         return self._dtype
+
+    def get_cache_item_settings(
+        self,
+        modality: str,
+        items: Sequence[Any],
+        processed: Mapping[str, Any],
+        mm_processor_kwargs: Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        settings = super().get_cache_item_settings(modality, items, processed,
+                                                   mm_processor_kwargs)
+        # Without a request value, the scale of an item can depend on the
+        # other items of its modality.
+        if "do_rescale" not in mm_processor_kwargs and "do_rescale" not in (
+                mm_processor_kwargs.get(f"{modality}s_kwargs", {})):
+            media = [getattr(item, "frames", item) for item in items]
+            scale = _qwen_rescale(self.processor, mm_processor_kwargs,
+                                  **{f"{modality}s": media})[modality]
+            for i, entry in enumerate(settings):
+                entry["do_rescale"] = scale[i] if isinstance(scale,
+                                                             list) else scale
+        return settings
 
     def _build_mm_item_metadata(
         self,

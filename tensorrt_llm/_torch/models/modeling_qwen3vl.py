@@ -539,6 +539,19 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
             processed["vision_normalization"] = normalization
         return processed
 
+    def get_cache_item_settings(
+        self,
+        modality: str,
+        items: Sequence[Any],
+        processed: TypingMapping[str, Any],
+        mm_processor_kwargs: TypingMapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        settings = super().get_cache_item_settings(modality, items, processed, mm_processor_kwargs)
+        for entry in settings:
+            # A request can fall back to host normalization.
+            entry["device_normalize"] = "vision_normalization" in processed
+        return settings
+
     def _get_vision_normalization(
         self, mm_data: dict[str, Any], mm_processor_kwargs: dict[str, Any]
     ) -> dict[str, VisionNormalization]:

@@ -1637,6 +1637,48 @@ def test_qwen_uint8_tensor_is_rescaled_like_pil() -> None:
 
 
 @pytest.mark.cpu_only
+def test_qwen3vl_image_digest_includes_device_normalization() -> None:
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+
+    processor = _make_qwen_media_processor("qwen3")
+    processor._dtype = torch.bfloat16
+    for field, token in (
+        ("image_token_id", "<|image_pad|>"),
+        ("vision_start_token_id", "<|vision_start|>"),
+        ("vision_end_token_id", "<|vision_end|>"),
+    ):
+        setattr(processor.config, field, processor.processor.tokenizer.convert_tokens_to_ids(token))
+    process = create_input_processor_with_hash(processor)
+    request = {
+        "prompt": "<|vision_start|><|image_pad|><|vision_end|>",
+        "multi_modal_data": {"image": [Image.new("RGB", (64, 64), (10, 20, 30))]},
+    }
+    # Request kwargs make the host normalize the pixels.
+    host_request = {**request, "mm_processor_kwargs": {"do_convert_rgb": True}}
+    digests, host_digests = {}, {}
+    for device_normalize in (False, True):
+        processor._vision_gpu_normalize = device_normalize
+        processor._processor_fingerprint = None
+        _, extra = process(request, SamplingParams())
+        assert ("vision_normalization" in extra["multimodal_data"]["image"]) is device_normalize
+        digests[device_normalize] = extra["multimodal_input"].multimodal_hashes
+        _, extra = process(host_request, SamplingParams())
+        assert "vision_normalization" not in extra["multimodal_data"]["image"]
+        host_digests[device_normalize] = extra["multimodal_input"].multimodal_hashes
+    assert digests[False] != digests[True]
+    # Host-normalized pixels have one key, whatever the server flag is.
+    assert host_digests[False] == host_digests[True]
+    # An empty list of another modality has no item settings to read.
+    from tensorrt_llm.inputs.multimodal_data import MultimodalHasher
+
+    media = {**request["multi_modal_data"], "video": []}
+    scopes = MultimodalHasher.item_scopes(
+        processor, {"multi_modal_data": media}, {}, (("image", 0),), None
+    )
+    assert list(scopes) == [("image", 0)]
+
+
+@pytest.mark.cpu_only
 def test_qwen3vl_video_digest_includes_resolved_rescale() -> None:
     from tensorrt_llm.inputs.multimodal_data import VideoData
     from tensorrt_llm.inputs.registry import create_input_processor_with_hash

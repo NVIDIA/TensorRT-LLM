@@ -247,6 +247,7 @@ class BaseMultimodalInputProcessor(ABC):
     _prefix_token_cache: Optional[PrefixTokenCache] = None
     _prefix_token_cache_tokenizer: Optional[PreTrainedTokenizerBase] = None
     _processor_fingerprint: bytes | None = None
+    _use_fast: bool = True
     _multimodal_hashing_supported: Optional[bool] = None
 
     _decode_state_capture: ClassVar[ContextVar] = ContextVar(
@@ -287,8 +288,9 @@ class BaseMultimodalInputProcessor(ABC):
         checkpoints mounted at different paths share a fingerprint. A
         remote-code processor's module name includes its checkpoint directory,
         so such checkpoints match only under the same directory name.
-        Processors with additional output-affecting settings can extend this
-        digest.
+        A processor with a fixed setting outside these files that changes the
+        encoder output or the item layout overrides this method and adds the
+        setting to the digest.
         """
         if self._processor_fingerprint is not None:
             return self._processor_fingerprint
@@ -302,8 +304,7 @@ class BaseMultimodalInputProcessor(ABC):
             type(self).__qualname__,
             type(hf_processor).__module__,
             type(hf_processor).__qualname__,
-            bool(getattr(self, "_use_fast", True)),
-            bool(getattr(self, "_vision_gpu_normalize", False)),
+            self.use_fast,
         )
         digest = blake3(MultimodalHasher.serialize_item(settings))
         if model_path:
@@ -320,9 +321,37 @@ class BaseMultimodalInputProcessor(ABC):
         self._processor_fingerprint = digest.digest()
         return self._processor_fingerprint
 
-    def get_cache_geometry_keys(self, modality: str) -> tuple[str, ...]:
-        """Name the processed geometry fields with one entry per media item."""
-        return ("image_sizes", f"{modality}_grid_thw", "video_size")
+    def get_cache_item_settings(
+        self,
+        modality: str,
+        items: Sequence[Any],
+        processed: Mapping[str, Any],
+        mm_processor_kwargs: Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Return the preprocessing results that each item's cache key includes.
+
+        A result belongs here when the item, the fingerprint and the request
+        kwargs do not determine it, such as a size or a scale chosen from the
+        other items of the request. The default returns the processed geometry
+        of each item. A processor that resolves more per item extends it. The
+        hook is called for image and video items, not for audio.
+
+        Args:
+            modality: Modality of the items, "image" or "video".
+            items: Decoded media of this modality, in modality-local order.
+            processed: Processed data of this modality.
+            mm_processor_kwargs: Processor kwargs of the request.
+
+        Returns:
+            One mapping of serializable values per item.
+        """
+        settings: list[dict[str, Any]] = [{} for _ in items]
+        for name in ("image_sizes", f"{modality}_grid_thw", "video_size"):
+            sizes = processed.get(name)
+            if sizes is not None and len(sizes) == len(items):
+                for entry, size in zip(settings, sizes):
+                    entry[name] = size
+        return settings
 
     def get_disagg_prefill_inputs(
         self,
