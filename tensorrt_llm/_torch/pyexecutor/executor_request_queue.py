@@ -13,6 +13,7 @@ import numpy as np
 
 from tensorrt_llm.bindings.executor import Request
 from tensorrt_llm.disaggregated_params import get_local_request_id
+from tensorrt_llm.logger import logger
 
 from ..distributed import Distributed
 from .llm_request import ExecutorRequest
@@ -116,15 +117,30 @@ class RequestQueueItem:
 
 
 class _RingingQueue(queue.Queue):
-    """A queue that rings a doorbell after each put."""
+    """A queue that rings a doorbell after each put, while ``ring`` is set.
 
-    def __init__(self, ring: Callable[[], None]):
+    A ring that fails leaves the put done: the item is already queued, so the
+    submission stands. The first failure is logged.
+    """
+
+    def __init__(self, ring: Optional[Callable[[], None]] = None):
         super().__init__()
-        self._ring = ring
+        self.ring = ring
+        self._ring_failed = False
 
     def put(self, item, block=True, timeout=None):
         super().put(item, block, timeout)
-        self._ring()
+        ring = self.ring
+        if ring is None:
+            return
+        try:
+            ring()
+        except Exception as error:
+            if not self._ring_failed:
+                self._ring_failed = True
+                logger.warning(
+                    f"Request queue: the doorbell ring after a put failed "
+                    f"({error!r}); the item stays queued")
 
 
 class ExecutorRequestQueue:
@@ -138,6 +154,7 @@ class ExecutorRequestQueue:
         batch_wait_timeout_ms: float,
         stamp_admission_times: bool = False,
         ring_on_put: Optional[Callable[[], None]] = None,
+        ringable: bool = False,
     ):
         self.dist = dist
         self._stamp_admission_times = None
@@ -148,9 +165,11 @@ class ExecutorRequestQueue:
             self._stamp_admission_times = _stamp
         # With ring_on_put, every put rings it: the executor's idle pacing waits
         # on that doorbell (TRANSFER_PROGRESS) while a KV transfer is pending.
+        # A ringable queue rings nothing until its ring is set (set_ring): the
+        # group pace sets it only while its group is up.
         self.request_queue: queue.Queue[RequestQueueItem] = (
-            queue.Queue()
-            if ring_on_put is None else _RingingQueue(ring_on_put))
+            _RingingQueue(ring_on_put)
+            if ring_on_put is not None or ringable else queue.Queue())
         self.max_batch_size = max_batch_size
         self.enqueue_lock = threading.Lock()
         self.next_request_id = max_batch_size
@@ -169,6 +188,18 @@ class ExecutorRequestQueue:
         # Optional predicate: when it returns True on a non-blocking fetch, the
         # batch_wait_timeout_ms wait for more requests is skipped.
         self.skip_batch_wait_when: Optional[Callable[[], bool]] = None
+
+    def set_ring(self, ring: Optional[Callable[[], None]]) -> None:
+        """Set the doorbell that each later put rings; None rings nothing.
+
+        Only a queue built with ``ring_on_put`` or ``ringable`` rings; clearing
+        is a no-op on any other.
+        """
+        if not isinstance(self.request_queue, _RingingQueue):
+            if ring is not None:
+                raise ValueError("This request queue was not built to ring")
+            return
+        self.request_queue.ring = ring
 
     def close_checkpoint_admission(self, session: str) -> None:
         """Latch public admission independently of memory sleep/wakeup.

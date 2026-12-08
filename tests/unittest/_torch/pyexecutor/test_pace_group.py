@@ -1546,8 +1546,8 @@ def test_a_rank_that_opts_out_of_idle_notification_keeps_the_stock_request_queue
 ):
     """TLLM_MPI_IDLE_NOTIFICATION=0 gives back the stock executor: such a rank is not eligible for
     the group pace, so the executor's exact statements build the stock queue.Queue. Otherwise an
-    eligible multi-rank world builds the ringing queue, whose puts count nothing until the group
-    pace starts the doorbell."""
+    eligible multi-rank world builds a ringable queue, whose puts ring nothing until the group
+    pace sets its ring."""
     import queue
 
     from tensorrt_llm._torch.disaggregation.orchestration.coordinator import (
@@ -1558,6 +1558,9 @@ def test_a_rank_that_opts_out_of_idle_notification_keeps_the_stock_request_queue
 
     monkeypatch.setenv("TLLM_MPI_IDLE_NOTIFICATION", selected)
     doorbell = TransferProgress()
+    rings = []
+    # Before the statements run, so a queue that takes the ring at construction takes this one.
+    monkeypatch.setattr(doorbell, "ring", lambda: rings.append(1))
     owner = SimpleNamespace(
         dist=SimpleNamespace(rank=0, world_size=4),
         kv_cache_transceiver=SimpleNamespace(rings_transfer_progress=True),
@@ -1583,7 +1586,41 @@ def test_a_rank_that_opts_out_of_idle_notification_keeps_the_stock_request_queue
     ringing = type(owner.executor_request_queue.request_queue) is not queue.Queue
     assert ringing is owner._pace_group_eligible
     owner.executor_request_queue.request_queue.put(object())
-    assert not doorbell.started and doorbell.rings() == 0
+    assert rings == [] and not doorbell.started
+
+
+@pytest.mark.parametrize("formed", [True, False], ids=["group_up", "group_inactive"])
+def test_the_group_pace_rings_on_request_queue_puts_only_while_its_group_is_up(monkeypatch, formed):
+    """A rank whose group stays inactive (a rank opted out, or a setup step failed) keeps a queue
+    that rings nothing. A formed group's puts ring the doorbell until the group ends."""
+    from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
+
+    group = SimpleNamespace(close=Mock())
+    monkeypatch.setattr(
+        pace_group, "prepare_pace_group", lambda executor, runtime: group if formed else None
+    )
+    rings = []
+    monkeypatch.setattr(pace_group.TRANSFER_PROGRESS, "ring", lambda: rings.append(1))
+    requests = ExecutorRequestQueue(
+        dist=SimpleNamespace(rank=0, world_size=2),
+        max_batch_size=8,
+        enable_iter_perf_stats=False,
+        batch_wait_timeout_ms=0,
+        ringable=True,
+    )
+    executor = SimpleNamespace(
+        _idle_notification_runtime=object(),
+        disagg=SimpleNamespace(set_pace_group=Mock()),
+        enable_attention_dp=True,
+        request_broadcaster=None,
+        executor_request_queue=requests,
+    )
+    with pace_group.group_pace(executor):
+        requests.enqueue_cancel_request(1)
+    requests.enqueue_cancel_request(2)
+    assert rings == ([1] if formed else [])
+    assert group.close.call_count == (1 if formed else 0)
+    assert requests.request_queue.ring is None
 
 
 @pytest.mark.parametrize(
