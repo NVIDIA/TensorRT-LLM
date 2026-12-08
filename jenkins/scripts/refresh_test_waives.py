@@ -108,17 +108,15 @@ def _scoped_test_name(nodeid: str, stage_name: str, sm_version: int | None) -> s
     name = full_prefix + nodeid
     if name.startswith("full:"):
         name = name.removeprefix("full:")
-        sm_match = re.match(r"sm(\d+)/", name)
-        if sm_match:
+        scope, sep, rest = name.partition("/")
+        sm_match = re.fullmatch(r"sm(\d+)", scope)
+        if sep and sm_match:
             sm = int(sm_match.group(1))
             if not sm_version or sm != sm_version:
                 return None
-            name = name.replace(f"sm{sm}", stage_name)
-        else:
-            platform = stage_name.split("-")[0]
-            if platform not in name:
-                return None
-            name = name.replace(platform, stage_name)
+            name = f"{stage_name}/{rest}"
+        elif sep and scope == stage_name.split("-")[0]:
+            name = f"{stage_name}/{rest}"
     else:
         name = f"{stage_name}/{name}"
     if not name.startswith(stage_name + "/"):
