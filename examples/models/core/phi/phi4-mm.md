@@ -6,7 +6,7 @@ This document outlines the procedures for executing Phi-4-Multimodal (phi4-mm) u
 ## Overview
 * Supported BF16, FP8, NVFP4 model formats.
 * Supported single and multi-GPUs inference.
-* Supports chunked prefill and shared KV cache reuse for image-only or audio-only prompts.
+* Added support for KV cache reuse and chunked prefill for phi4-mm models
 * Enabled LoRA support for multi-modal inputs.
 * Configurable RoPE scaling: The model defaults to Long RoPE but automatically switches to Short RoPE when `--max_seq_len` is set to 4096 or lower.
 

@@ -138,8 +138,12 @@ two hooks and `mm_processor_kwargs`.
 `BaseMultimodalInputProcessor.find_mm_item_positions` maps the media items to
 their token runs in the expanded prompt. It returns `None` when the available
 markers and output lengths cannot identify every item. An item is placeable
-when its modality has its own token ID, or when the item metadata gives the
-prompt order and exact output embedding lengths. Items that share one token
+when the search can tell its modality's token from the others, or when the item
+metadata gives the prompt order and exact output embedding lengths. The search
+reads a modality's token only from `config.<modality>_token_id` or
+`config.<modality>_token_index`. Phi-4-MM has one token per modality that its
+config does not name this way, so its processor declares the order and the
+lengths of its items instead. Items that share one token
 group are cut in item order by those lengths. One item owns every placeholder
 of the prompt and needs no length. A request is rejected with a `ValueError`
 that names the processor and the items when its items cannot be placed: several
