@@ -1438,8 +1438,19 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                 if slot is not None and self._pending_steps[slot] > 0:
                     self._pending_steps[slot] -= 1
 
+        # Flagged requests read as complete only while this step is applied, so
+        # the update skips their tokens; the executor's failure of them then
+        # decides their state (it may park the failure behind a KV transfer).
+        held_states = self._hold_nonfinite_requests(state)
+        try:
+            self._apply_sampled_step(state)
+        finally:
+            for request, prior_state in held_states:
+                request.state = prior_state
+
+    def _apply_sampled_step(self, state: SampleStateTorch) -> None:
+        """Apply one synchronized step's tokens, finish reasons and logprobs."""
         assert state.host is not None
-        self._stop_nonfinite_requests(state)
         # Reuse sample_async's qualification instead of rechecking every
         # request after the asynchronous sample completes.
         if state.host.single_step_greedy:
@@ -1664,26 +1675,30 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
 
         self._penalty_handler.update_token_counts(finalized_token_updates)
 
-    @nvtx_range("_update_requests_single_beam_single_step")
     @staticmethod
-    def _stop_nonfinite_requests(state: SampleStateTorch) -> None:
-        """Stop the requests whose logits held NaN or +inf this step.
+    def _hold_nonfinite_requests(
+        state: SampleStateTorch,
+    ) -> list[tuple[LlmRequest, LlmRequestState]]:
+        """List the requests whose logits held NaN or +inf in ``state.nonfinite_requests``.
 
-        Marking them complete makes the update below skip their garbage tokens;
-        the executor then fails them from ``state.nonfinite_requests``. Dummy
-        requests are padding with no client, so they are left alone.
+        Marks them complete and returns their prior states for the caller to
+        restore. Dummy requests are padding with no client and are left alone.
         """
         assert state.host is not None
         nonfinite_rows = state.host.nonfinite_rows
         if nonfinite_rows is None:
-            return
+            return []
+        held_states = []
         for req_idx in nonfinite_rows.request_indices():
             request = state.requests[req_idx]
             if request.is_dummy or request.state == LlmRequestState.GENERATION_COMPLETE:
                 continue
+            held_states.append((request, request.state))
             request.state = LlmRequestState.GENERATION_COMPLETE
             state.nonfinite_requests.append(request)
+        return held_states
 
+    @nvtx_range("_update_requests_single_beam_single_step")
     def _update_requests_single_beam_single_step(self, state: SampleStateTorch) -> None:
         """Update the common greedy, single-token case without draft machinery."""
         assert state.host is not None

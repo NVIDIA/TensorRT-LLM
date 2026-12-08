@@ -90,9 +90,12 @@ def _sample(
     return state
 
 
-def _assert_only_bad_request_stopped(state: SampleStateTorch, requests: list[LlmRequest]) -> None:
+def _assert_only_bad_request_stopped(
+    state: SampleStateTorch, requests: list[LlmRequest], bad_prior_state: LlmRequestState
+) -> None:
     assert state.nonfinite_requests == [requests[BAD_REQUEST]]
-    assert requests[BAD_REQUEST].state == LlmRequestState.GENERATION_COMPLETE
+    # No token, and the state is left for the executor's failure handling to decide.
+    assert requests[BAD_REQUEST].state == bad_prior_state
     assert requests[BAD_REQUEST].get_num_tokens(0) == 3
     for i, request in enumerate(requests):
         if i == BAD_REQUEST:
@@ -117,12 +120,13 @@ def test_only_the_request_with_nonfinite_logits_stops(
     params: SamplingParams, no_repeat_ngram_size: int | None, in_graph: bool, bad_value: float
 ) -> None:
     requests = _requests(params, no_repeat_ngram_size)
+    bad_prior_state = requests[BAD_REQUEST].state
 
     state = _sample(_sampler(), requests, _logits(bad_value), in_graph=in_graph)
     # A device-side assert would surface here and poison the context for good.
     torch.cuda.synchronize()
 
-    _assert_only_bad_request_stopped(state, requests)
+    _assert_only_bad_request_stopped(state, requests, bad_prior_state)
 
 
 def test_negative_infinity_is_a_legal_mask_value() -> None:

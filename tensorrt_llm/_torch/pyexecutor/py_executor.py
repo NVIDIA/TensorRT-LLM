@@ -13826,13 +13826,21 @@ class PyExecutor:
             return
         if sample_state.nonfinite_requests:
             # Caused by one request's inputs, not by server health: fail only
-            # those requests and leave the error budget alone.
+            # those requests and leave the error budget alone. The sequences
+            # of an n>1 request share one client result, so they fail together.
+            group_ids = {
+                r.parent_request_id if r.is_child else r.py_request_id
+                for r in sample_state.nonfinite_requests
+            }
+            failed = [
+                r for r in self.active_requests
+                if (r.parent_request_id if r.is_child else r.py_request_id
+                    ) in group_ids
+            ]
             logger.warning(
-                "Failing request(s) "
-                f"{[r.py_request_id for r in sample_state.nonfinite_requests]}: "
-                "non-finite logits")
+                f"Failing request(s) {sorted(group_ids)}: non-finite logits")
             self._handle_errors(NONFINITE_LOGITS_ERROR,
-                                requests=sample_state.nonfinite_requests,
+                                requests=failed,
                                 charge_budget=False)
 
     def _accumulate_spec_dec_stats(self, sample_state: SampleState) -> None:

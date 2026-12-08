@@ -1109,8 +1109,17 @@ def _nonfinite_logits_executor(requests: list, update_requests: Mock) -> PyExecu
     )
 
 
+def _sequence(request_id: int, parent_request_id: int | None = None) -> types.SimpleNamespace:
+    return make_llm_request_stub(
+        py_request_id=request_id,
+        is_child=parent_request_id is not None,
+        parent_request_id=parent_request_id,
+        py_client_id=None,
+    )
+
+
 def test_nonfinite_logits_fail_only_the_flagged_request() -> None:
-    requests = [_make_admission_request(i) for i in range(3)]
+    requests = [_sequence(i) for i in range(3)]
     state = SampleState(requests=requests)
 
     def update_requests(sample_state: SampleState, resource_manager: object) -> None:
@@ -1126,8 +1135,27 @@ def test_nonfinite_logits_fail_only_the_flagged_request() -> None:
     executor._error_budget.consume.assert_not_called()
 
 
+def test_nonfinite_logits_fail_the_whole_sequence_group() -> None:
+    parent, other = _sequence(0), _sequence(2)
+    child = _sequence(1, parent_request_id=0)
+    requests = [parent, child, other]
+    state = SampleState(requests=requests)
+
+    def update_requests(sample_state: SampleState, resource_manager: object) -> None:
+        sample_state.nonfinite_requests.append(child)
+
+    executor = _nonfinite_logits_executor(requests, Mock(side_effect=update_requests))
+    executor._handle_errors = Mock()
+
+    executor._update_requests(state)
+
+    executor._handle_errors.assert_called_once_with(
+        NONFINITE_LOGITS_ERROR, requests=[parent, child], charge_budget=False
+    )
+
+
 def test_sampler_error_fails_the_batch_once() -> None:
-    requests = [_make_admission_request(i) for i in range(2)]
+    requests = [_sequence(i) for i in range(2)]
     state = SampleState(requests=requests, nonfinite_requests=[requests[0]])
     executor = _nonfinite_logits_executor(requests, Mock(side_effect=RuntimeError("boom")))
     executor._handle_errors = Mock()
