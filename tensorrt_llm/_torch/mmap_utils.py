@@ -46,6 +46,7 @@ __all__ = [
     "has_lustre_client",
     "lustre_lock_max_age_ms",
     "is_lustre_path",
+    "filter_lustre_paths",
 ]
 
 _MADV_DONTNEED = 4
@@ -409,32 +410,67 @@ def _unescape_mount_field(field: str) -> str:
     )
 
 
-def is_lustre_path(path: str) -> bool:
-    """Return whether ``path`` resolves to a Lustre mount according to ``/proc/mounts``."""
+def _read_mounts() -> list[tuple[str, str]]:
+    """Return ``(mount_point, fstype)`` entries in mount order from ``/proc/mounts``."""
     try:
-        resolved = os.path.realpath(path)
         with open(
             _MOUNTS_PATH, encoding=sys.getfilesystemencoding(), errors="surrogateescape"
         ) as mounts_file:
             mount_lines = mounts_file.readlines()
     except OSError:
-        return False
+        return []
 
-    best_len = -1
-    best_fstype = ""
+    mounts: list[tuple[str, str]] = []
     for line in mount_lines:
         parts = line.split()
         if len(parts) < 3:
             continue
         mount_point = _unescape_mount_field(parts[1])
-        fstype = parts[2]
+        if mount_point != "/":
+            mount_point = mount_point.rstrip("/")
+        mounts.append((mount_point, parts[2]))
+    return mounts
+
+
+def _is_resolved_lustre_path(resolved: str, mounts: list[tuple[str, str]]) -> bool:
+    best_len = -1
+    best_fstype = ""
+    for mount_point, fstype in mounts:
         if mount_point == "/":
             matches = resolved.startswith("/")
         else:
-            trimmed = mount_point.rstrip("/")
-            matches = resolved == trimmed or resolved.startswith(trimmed + "/")
-            mount_point = trimmed
+            matches = resolved == mount_point or resolved.startswith(mount_point + "/")
         if matches and len(mount_point) >= best_len:
             best_len = len(mount_point)
             best_fstype = fstype
     return best_fstype == "lustre"
+
+
+def is_lustre_path(path: str) -> bool:
+    """Return whether ``path`` resolves to a Lustre mount according to ``/proc/mounts``."""
+    try:
+        resolved = os.path.realpath(path)
+    except OSError:
+        return False
+    mounts = _read_mounts()
+    return _is_resolved_lustre_path(resolved, mounts)
+
+
+def filter_lustre_paths(paths: Iterable[str]) -> list[str]:
+    """Return paths whose resolved target lies on a Lustre mount, deduplicated by target."""
+    mounts = _read_mounts()
+    if not mounts:
+        return []
+    matched: list[str] = []
+    seen_targets: set[str] = set()
+    for path in paths:
+        try:
+            resolved = os.path.realpath(path)
+        except OSError:
+            continue
+        if resolved in seen_targets:
+            continue
+        if _is_resolved_lustre_path(resolved, mounts):
+            seen_targets.add(resolved)
+            matched.append(resolved)
+    return matched

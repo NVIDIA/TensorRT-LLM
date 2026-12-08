@@ -44,9 +44,10 @@ from ..locality_domain.policy import LocalityDomainPolicy
 from ..memory.monitor import claims as monitor_claims
 from ..memory.monitor import names as monitor_names
 from ..mmap_utils import (AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS,
-                          RELEASE_CHECKPOINT_PAGE_CACHE_ENV, has_lustre_client,
-                          is_lustre_path, lustre_lock_max_age_ms,
-                          page_cache_bytes, release_file_page_cache,
+                          RELEASE_CHECKPOINT_PAGE_CACHE_ENV,
+                          filter_lustre_paths, has_lustre_client,
+                          lustre_lock_max_age_ms, page_cache_bytes,
+                          release_file_page_cache,
                           wait_for_page_migration_to_settle)
 from ..model_config import ModelConfig
 from ..modeling_v2 import modeling_v2_resolve, modeling_v2_resolve_on_all_ranks
@@ -1192,8 +1193,15 @@ _MIN_ADVISED_BYTES_TO_SETTLE = 1 << 30
 _AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS = AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS
 
 
-def _drop_page_cache_of_dirs(checkpoint_dirs: list[str]) -> bool:
+def _drop_page_cache_of_dirs(checkpoint_dirs: list[str],
+                             *,
+                             lustre_only: bool = False) -> bool:
     """Drop the page cache of the top-level files in ``checkpoint_dirs``.
+
+    When ``lustre_only`` is True, filters the enumerated entries to resolved
+    paths on a Lustre mount (so symlinks from a local checkpoint view directory
+    to Lustre-backed weight shards are released while local files are skipped)
+    and returns False if no Lustre-backed files are found.
 
     Then waits for the page migration that follows to settle, unless the files
     total less than 1 GiB. The wait depends on the files' size, not on how
@@ -1210,6 +1218,10 @@ def _drop_page_cache_of_dirs(checkpoint_dirs: list[str]) -> bool:
     except OSError as error:
         logger.warning(f"Skipping the checkpoint page-cache release: {error}")
         return False
+    if lustre_only:
+        files = filter_lustre_paths(files)
+        if not files:
+            return False
     start = time.monotonic()
     cached_before = page_cache_bytes()
     advised_bytes = release_file_page_cache(files)
@@ -1236,8 +1248,8 @@ def _release_checkpoint_page_cache(
 
     Controlled by ``TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE``:
     - ``"1"``: always drop after loading.
-    - ``"auto"``: drop Lustre-backed checkpoint directories when this node's
-      Lustre client expires idle locks within 10 minutes
+    - ``"auto"``: drop Lustre-backed checkpoint files (resolving symlinks) when
+      this node's Lustre client expires idle locks within 10 minutes
       (``lru_max_age <= 600000`` ms).
     - unset, ``"0"``, or any other value: off.
 
@@ -1255,8 +1267,8 @@ def _release_checkpoint_page_cache(
     files are not coordinated with.
 
     Returns the seconds this rank spent here in mode ``"1"``, or in mode
-    ``"auto"`` when the dropper rank advised at least one Lustre-backed
-    directory; returns ``None`` when disabled, skipped, or no release ran.
+    ``"auto"`` when the dropper rank advised at least one Lustre-backed file;
+    returns ``None`` when disabled, skipped, or no release ran.
     """
     raw_env = os.environ.get(_RELEASE_CHECKPOINT_PAGE_CACHE_ENV, "0")
     raw_setting = raw_env.strip().lower()
@@ -1313,26 +1325,22 @@ def _release_checkpoint_page_cache(
                 max_age_ms = lustre_lock_max_age_ms()
                 if (max_age_ms is not None
                         and max_age_ms <= _AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS):
-                    dirs_to_drop = [
-                        directory for directory in checkpoint_dirs
-                        if is_lustre_path(directory)
-                    ]
-                    if not dirs_to_drop:
+                    did_drop = _drop_page_cache_of_dirs(checkpoint_dirs,
+                                                        lustre_only=True)
+                    if not did_drop:
                         logger.info(
                             f"{_RELEASE_CHECKPOINT_PAGE_CACHE_ENV}=auto skipped: "
-                            f"lustre lru_max_age={max_age_ms} ms, but none of "
-                            f"{checkpoint_dirs} is on a Lustre mount.")
+                            f"lustre lru_max_age={max_age_ms} ms, but no Lustre-backed "
+                            f"checkpoint files were found in {checkpoint_dirs}."
+                        )
                 else:
-                    dirs_to_drop = []
                     logger.info(
                         f"{_RELEASE_CHECKPOINT_PAGE_CACHE_ENV}=auto skipped: "
                         f"lustre lru_max_age={max_age_ms} ms exceeds "
                         f"{_AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS} ms or is unavailable."
                     )
             else:
-                dirs_to_drop = checkpoint_dirs
-            if dirs_to_drop:
-                did_drop = _drop_page_cache_of_dirs(dirs_to_drop)
+                did_drop = _drop_page_cache_of_dirs(checkpoint_dirs)
     finally:
         if node_comm is not None:
             node_comm.Barrier()

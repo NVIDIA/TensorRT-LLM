@@ -21,6 +21,7 @@ import pytest
 
 from tensorrt_llm._torch import mmap_utils
 from tensorrt_llm._torch.mmap_utils import (
+    filter_lustre_paths,
     has_lustre_client,
     is_lustre_path,
     lustre_lock_max_age_ms,
@@ -358,3 +359,26 @@ def test_is_lustre_path_handles_non_utf8_mount_entries(
     monkeypatch.setattr(mmap_utils, "_MOUNTS_PATH", str(mounts))
 
     assert is_lustre_path(os.fsdecode(ckpt_dir_bytes)) is True
+
+
+def test_filter_lustre_paths_resolves_symlinks_and_deduplicates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resolved_tmp = tmp_path.resolve()
+    lustre_root = resolved_tmp / "lustre_fs"
+    shard = lustre_root / "model.safetensors"
+    lustre_root.mkdir(parents=True)
+    shard.write_bytes(b"weights")
+
+    local_view = resolved_tmp / "local_view"
+    local_view.mkdir(parents=True)
+    local_cfg = local_view / "config.json"
+    local_cfg.write_text("{}")
+    shard_link = local_view / "model.safetensors"
+    shard_link.symlink_to(shard)
+
+    mounts = tmp_path / "mounts_filter"
+    mounts.write_text(f"dev / ext4 rw 0 0\nlustre-src {lustre_root} lustre rw 0 0\n")
+    monkeypatch.setattr(mmap_utils, "_MOUNTS_PATH", str(mounts))
+
+    assert filter_lustre_paths([str(local_cfg), str(shard_link), str(shard)]) == [str(shard)]

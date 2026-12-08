@@ -92,8 +92,8 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     monkeypatch.setattr(model_loader, "ENABLE_MULTI_DEVICE", True)
     monkeypatch.setattr(model_loader, "mpi_disabled", lambda: False)
 
-    def _record_drop(dirs: list[str]) -> bool:
-        recorded.append(f"drop {dirs}")
+    def _record_drop(dirs: list[str], *, lustre_only: bool = False) -> bool:
+        recorded.append(f"drop {dirs} lustre_only={lustre_only}" if lustre_only else f"drop {dirs}")
         return True
 
     monkeypatch.setattr(model_loader, "_drop_page_cache_of_dirs", _record_drop)
@@ -180,10 +180,14 @@ def test_auto_mode_fast_paths_off_without_lustre_client(
     assert calls == []
 
 
-def test_auto_mode_drops_only_lustre_dirs_when_lock_age_is_within_limit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[str]
+def test_auto_mode_drops_only_lustre_files_when_lock_age_is_within_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, released: dict
 ) -> None:
     monkeypatch.setenv(_ENV, "auto")
+    monkeypatch.setattr(model_loader, "ENABLE_MULTI_DEVICE", True)
+    monkeypatch.setattr(model_loader, "mpi_disabled", lambda: False)
+    _page_cache(monkeypatch, 5 << 30, 1 << 30)
+
     lustre_root = tmp_path / "shared_fs"
     ckpt_dir = lustre_root / "ckpt"
     draft_dir = lustre_root / "draft"
@@ -191,17 +195,55 @@ def test_auto_mode_drops_only_lustre_dirs_when_lock_age_is_within_limit(
     ckpt_dir.mkdir(parents=True)
     draft_dir.mkdir(parents=True)
     local_dir.mkdir(parents=True)
+    ckpt_file = ckpt_dir / "model.safetensors"
+    draft_file = draft_dir / "draft.safetensors"
+    local_file = local_dir / "local.safetensors"
+    ckpt_file.write_bytes(b"w")
+    draft_file.write_bytes(b"w")
+    local_file.write_bytes(b"w")
     symlink_ckpt = tmp_path / "ckpt_link"
     symlink_ckpt.symlink_to(ckpt_dir)
     _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000, lustre_root=lustre_root)
 
+    calls: list[str] = []
     comm = _FakeNodeComm(0, [[str(local_dir), str(draft_dir)]], calls)
     monkeypatch.setattr(model_loader, "local_mpi_comm", lambda: comm)
 
     seconds = model_loader._release_checkpoint_page_cache([str(symlink_ckpt)])
 
-    expected = sorted([str(symlink_ckpt), str(draft_dir)])
-    assert calls == ["allgather", f"drop {expected}", "barrier", "bcast"]
+    assert calls == ["allgather", "barrier", "bcast"]
+    assert released["files"] == sorted([str(ckpt_file.resolve()), str(draft_file.resolve())])
+    assert seconds is not None and seconds >= 0
+
+
+def test_auto_mode_drops_lustre_shards_symlinked_from_local_view_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, released: dict
+) -> None:
+    monkeypatch.setenv(_ENV, "auto")
+    monkeypatch.setattr(model_loader, "ENABLE_MULTI_DEVICE", True)
+    monkeypatch.setattr(model_loader, "mpi_disabled", lambda: False)
+    _page_cache(monkeypatch, 5 << 30, 1 << 30)
+
+    lustre_root = tmp_path / "shared_fs"
+    orig_ckpt = lustre_root / "orig_model"
+    orig_ckpt.mkdir(parents=True)
+    shard = orig_ckpt / "model-00001-of-00001.safetensors"
+    shard.write_bytes(b"weights")
+
+    local_view = tmp_path / "bf16-kv-model"
+    local_view.mkdir(parents=True)
+    (local_view / "config.json").write_text("{}")
+    (local_view / shard.name).symlink_to(shard)
+    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000, lustre_root=lustre_root)
+
+    calls: list[str] = []
+    comm = _FakeNodeComm(0, [], calls)
+    monkeypatch.setattr(model_loader, "local_mpi_comm", lambda: comm)
+
+    seconds = model_loader._release_checkpoint_page_cache([str(local_view)])
+
+    assert calls == ["allgather", "barrier", "bcast"]
+    assert released["files"] == [str(shard.resolve())]
     assert seconds is not None and seconds >= 0
 
 
@@ -212,6 +254,7 @@ def test_auto_mode_skips_when_lustre_lock_age_exceeds_limit(
     lustre_root = tmp_path / "shared_fs"
     ckpt_dir = lustre_root / "ckpt"
     ckpt_dir.mkdir(parents=True)
+    (ckpt_dir / "model.safetensors").write_bytes(b"w")
     _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_001, lustre_root=lustre_root)
 
     comm = _FakeNodeComm(0, [], calls)
@@ -222,19 +265,24 @@ def test_auto_mode_skips_when_lustre_lock_age_exceeds_limit(
 
 
 def test_auto_mode_skips_non_lustre_paths_on_short_lock_lustre_host(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, released: dict
 ) -> None:
     monkeypatch.setenv(_ENV, "auto")
+    monkeypatch.setattr(model_loader, "ENABLE_MULTI_DEVICE", True)
+    monkeypatch.setattr(model_loader, "mpi_disabled", lambda: False)
     lustre_root = tmp_path / "shared_fs"
     local_dir = tmp_path / "local_ckpt"
     lustre_root.mkdir(parents=True)
     local_dir.mkdir(parents=True)
+    (local_dir / "model.safetensors").write_bytes(b"w")
     _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000, lustre_root=lustre_root)
 
+    calls: list[str] = []
     comm = _FakeNodeComm(0, [], calls)
     monkeypatch.setattr(model_loader, "local_mpi_comm", lambda: comm)
 
     assert model_loader._release_checkpoint_page_cache([str(local_dir)]) is None
+    assert released["files"] is None
     assert calls == ["allgather", "barrier", "bcast"]
 
 
@@ -250,7 +298,7 @@ def test_auto_mode_bcast_runs_when_the_drop_fails(
     comm = _FakeNodeComm(0, [], calls)
     monkeypatch.setattr(model_loader, "local_mpi_comm", lambda: comm)
 
-    def fail(dirs: list[str]) -> None:
+    def fail(dirs: list[str], *, lustre_only: bool = False) -> bool:
         raise RuntimeError("drop failed")
 
     monkeypatch.setattr(model_loader, "_drop_page_cache_of_dirs", fail)
@@ -434,7 +482,7 @@ def test_auto_mode_normalizes_whitespace_and_case(
 
     seconds = model_loader._release_checkpoint_page_cache([str(ckpt_dir)])
 
-    assert calls == ["allgather", f"drop {[str(ckpt_dir)]}", "barrier", "bcast"]
+    assert calls == ["allgather", f"drop {[str(ckpt_dir)]} lustre_only=True", "barrier", "bcast"]
     assert seconds is not None and seconds >= 0
 
 
@@ -449,7 +497,7 @@ def test_auto_mode_returns_none_when_drop_skips_on_os_error(
 
     comm = _FakeNodeComm(0, [], calls)
     monkeypatch.setattr(model_loader, "local_mpi_comm", lambda: comm)
-    monkeypatch.setattr(model_loader, "_drop_page_cache_of_dirs", lambda _dirs: False)
+    monkeypatch.setattr(model_loader, "_drop_page_cache_of_dirs", lambda _dirs, **_kw: False)
 
     assert model_loader._release_checkpoint_page_cache([str(ckpt_dir)]) is None
     assert calls == ["allgather", "barrier", "bcast"]

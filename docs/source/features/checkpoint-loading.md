@@ -497,7 +497,7 @@ minutes into serving, where host threads that touch pages under migration stall.
 - unset or `0` (the `ModelLoader` default, preserving host page cache for
   non-serving `LLM(...)` and `trtllm-bench` runs): off.
 - `1`: always drop after loading.
-- `auto`: drop Lustre-backed checkpoint directories when this node's Lustre
+- `auto`: drop Lustre-backed checkpoint files (resolving symlinks) when this node's Lustre
   client expires idle locks within 10 minutes (`lru_max_age <= 600000` ms, the
   default of Lustre 2.16 and later clients).
 
