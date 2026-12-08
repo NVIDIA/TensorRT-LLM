@@ -896,6 +896,17 @@ def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
         remote for remote, found in entries.items() if any("atomic: true" in e for e in found)
     }
     assert atomic == {"testListPathNode", '"${testListPathNode}.cbts"'}
+    # An atomic entry goes up as <name>.tmp and is renamed over <name> only after tar has unpacked
+    # every file, so a reader sees the whole old or the whole new list.
+    helper = _groovy_function_body(_l0_test_code_lines(), "slurmUploadScripts")
+    assert 'String staged = file.atomic ? "${relative}.tmp" : relative' in helper
+    assert (
+        "renames << \"mv -f '${workspace}/${relative}.tmp' '${workspace}/${relative}'\"" in helper
+    )
+    assert (
+        "def unpack = ([\"mkdir -p '${workspace}'\", \"tar -xpmf - -C '${workspace}'\"] + renames)"
+        '.join(" && ")'
+    ) in helper
     # The scripts that the frontend and the nodes run stay executable.
     for remote in (
         "scriptRunPathNode",
@@ -1010,7 +1021,8 @@ def test_l0_early_fat_builder_submit_falls_back_to_prepare_container() -> None:
     )
 
 
-# Stands in for squeue, scontrol and scancel, as the cleanup's cancel script calls them.
+# Stands in for squeue, scontrol and scancel, as the cleanup's cancel script calls them. A job can
+# start between squeue and scancel: its "state_at_cancel" is the state scancel sees.
 _QUEUE_STUB = r"""
 import json
 import os
@@ -1030,8 +1042,11 @@ elif command == "scontrol":
     print(f"   JobState={job['state']}")
     print(f"   Command={job['command']}")
 elif command == "scancel":
-    with open(os.environ["QUEUE_STUB_LOG"], "a", encoding="utf-8") as log:
-        log.write(args[-1] + "\n")
+    job = next(job for job in jobs if job["id"] == args[-1])
+    states = [arg.split("=", 1)[1] for arg in args if arg.startswith("--state=")]
+    if not states or job.get("state_at_cancel", job["state"]) in states:
+        with open(os.environ["QUEUE_STUB_LOG"], "a", encoding="utf-8") as log:
+            log.write(args[-1] + "\n")
 """
 
 
@@ -1062,6 +1077,14 @@ def test_l0_slurm_cleanup_cancels_only_the_stages_queued_builder(tmp_path: Path)
         {"id": "103", "name": "fat_build_fat-b", "state": "RUNNING", "command": own_wrapper},
         {"id": "104", "name": "slurm_launch", "state": "PENDING", "command": own_wrapper},
         {"id": "105", "name": "fat_build_fat-c", "state": "PENDING", "command": own_wrapper + ".x"},
+        # Queued when squeue lists it, running by the time scancel reaches the controller.
+        {
+            "id": "106",
+            "name": "fat_build_fat-d",
+            "state": "PENDING",
+            "state_at_cancel": "RUNNING",
+            "command": own_wrapper,
+        },
     ]
     bin_dir = tmp_path / "stub_bin"
     bin_dir.mkdir()
@@ -1092,10 +1115,10 @@ def test_l0_slurm_cleanup_cancels_only_the_stages_queued_builder(tmp_path: Path)
     )
 
     assert result.returncode == 0, result.stderr
-    # Only the builder that this stage submitted and that has not started; a running builder may
-    # be the one that other stages wait for.
+    # Only the builder that this stage submitted and that has not started, even when it starts
+    # after squeue lists it; a running builder may be the one that other stages wait for.
     assert cancelled.read_text(encoding="utf-8").split() == ["101"]
-    assert f"Cancelling fat sqsh builder 101, which {job_uid} submitted" in result.stdout
+    assert f"Cancelling fat sqsh builder 101 of {job_uid} unless it has started" in result.stdout
 
     # The wrapper is the one the stage submits, and the cancel comes before the netrc goes.
     lines = _l0_test_code_lines()

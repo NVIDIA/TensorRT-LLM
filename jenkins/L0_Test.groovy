@@ -853,7 +853,7 @@ def uploadToSlurmWorkspace(pipeline, def remote, String workspace, List files) {
 def slurmUploadScripts(String stageDir, String workspace, List files) {
     def safePath = ~/[A-Za-z0-9._\/+-]+/
     if (!workspace.startsWith("/") || !(workspace ==~ safePath)) {
-        throw new IllegalArgumentException("Unsafe Slurm job workspace: ${workspace}")
+        throw new Exception("Unsafe Slurm job workspace: ${workspace}")
     }
     def lines = ["set -eu", "umask 077", "mkdir -p '${stageDir}'"]
     def members = [] as LinkedHashSet
@@ -864,23 +864,23 @@ def slurmUploadScripts(String stageDir, String workspace, List files) {
         String mode = file.mode
         String label = file.label
         if (!(mode in ["755", "644", "600"])) {
-            throw new IllegalArgumentException("Unsupported mode ${mode} for ${remotePath}")
+            throw new Exception("Unsupported mode ${mode} for ${remotePath}")
         }
         if (!local || local.contains("'")) {
-            throw new IllegalArgumentException("Unsafe local path for ${remotePath}: ${local}")
+            throw new Exception("Unsafe local path for ${remotePath}: ${local}")
         }
         if (!remotePath?.startsWith("${workspace}/")) {
-            throw new IllegalArgumentException("${remotePath} is outside ${workspace}")
+            throw new Exception("${remotePath} is outside ${workspace}")
         }
         String relative = remotePath.substring(workspace.length() + 1)
         if (!(relative ==~ safePath) || relative.split("/").any { it in ["", ".", ".."] }) {
-            throw new IllegalArgumentException("Unsafe path in the Slurm job workspace: ${remotePath}")
+            throw new Exception("Unsafe path in the Slurm job workspace: ${remotePath}")
         }
         String staged = file.atomic ? "${relative}.tmp" : relative
         lines << "install -D -m ${mode} '${local}' '${stageDir}/${staged}'"
         if (label) {
             if (mode == "600" || label.contains("'")) {
-                throw new IllegalArgumentException("Refusing to print ${remotePath} under label ${label}")
+                throw new Exception("Refusing to print ${remotePath} under label ${label}")
             }
             lines << "echo '${label}:'"
             lines << "cat '${local}'"
@@ -971,13 +971,14 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
         // A fat sqsh builder that this stage submitted must not start after the stage ends: it
         // would read the netrc and scripts deleted below. Its sbatch wrapper is the stage's own,
         // so its Command identifies it. A running builder is left to finish, since other stages
-        // may be waiting for it.
+        // may be waiting for it; scancel --state=PENDING lets the controller skip a builder that
+        // has started since squeue listed it.
         def cancelQueuedFatBuilder = """\
             for id in \$(squeue -h -u "\$(id -un)" -t PENDING -o '%i %j' 2>/dev/null | awk '\$2 ~ /^fat_build_/ {print \$1}'); do
                 command=\$(scontrol show job "\$id" 2>/dev/null | grep -oP '(?<=Command=)\\S+' || true)
                 if [ "\$command" = '${jobWorkspace}/${jobUID}-fat_build_sbatch.sh' ]; then
-                    echo "Cancelling fat sqsh builder \$id, which ${jobUID} submitted and which has not started"
-                    scancel "\$id" || true
+                    echo "Cancelling fat sqsh builder \$id of ${jobUID} unless it has started"
+                    scancel --state=PENDING "\$id" || true
                 fi
             done
         """.stripIndent()
