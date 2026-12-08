@@ -118,8 +118,11 @@ runs alone.
 ## Processor Hooks
 
 `BaseMultimodalInputProcessor.get_cache_fingerprint()` snapshots the checkpoint
-configuration and fixed preprocessing settings on first use. Override it when
-additional processor settings affect the encoded output. Use
+configuration and fixed preprocessing settings on first use. The same files
+give the same fingerprint at any path, except that a remote-code processor's
+module name includes its checkpoint directory, so such checkpoints match only
+under the same directory name. Override it when additional processor settings
+affect the encoded output. Use
 `get_cache_geometry_keys(modality)` to select output geometry fields that
 contain one entry per item. The default reads `image_sizes`, the modality's
 `*_grid_thw`, and `video_size`.
