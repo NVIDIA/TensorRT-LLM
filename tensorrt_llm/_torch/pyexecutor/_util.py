@@ -6313,7 +6313,8 @@ def _try_infer_num_experts(model_config: ModelConfig) -> int:
 _DEFAULT_TORCH_MEM_SAFETY_MARGIN = 1024**3
 
 
-def _adjust_torch_mem_fraction(safety_margin: Optional[int] = None):
+def _adjust_torch_mem_fraction(
+        safety_margin: Optional[int] = None) -> Optional[float]:
     """Cap PyTorch at the memory free at setup plus its reserve, minus a safety margin.
 
     ``safety_margin`` is the model's declared margin in bytes
@@ -6354,7 +6355,7 @@ def _adjust_torch_mem_fraction(safety_margin: Optional[int] = None):
     #       still mitigates OOM, although at a higher performance impact, because it
     #       effectively resets the allocator cache.
     if not _limit_torch_cuda_mem_fraction:
-        return
+        return None
     mem_reserved = torch.cuda.memory_reserved()
     mem_free, mem_total = torch.cuda.mem_get_info()
     # Keep room outside the PyTorch cap for driver allocations made after setup
@@ -6369,3 +6370,4 @@ def _adjust_torch_mem_fraction(safety_margin: Optional[int] = None):
         f"Setting PyTorch memory fraction to {mem_torch_fraction} ({mem_torch_max / 1024**3} GiB)"
     )
     torch.cuda.set_per_process_memory_fraction(mem_torch_fraction)
+    return mem_torch_fraction
