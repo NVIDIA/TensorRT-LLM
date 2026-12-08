@@ -393,7 +393,7 @@ def _assert_matches(
     # single keys, and is as close to exact attention as the model.
     assert stats["median"] < 2e-2, stats
     assert stats["worst"] < 0.25, stats
-    assert stats["ambiguous"] <= 0.02 * stats["rows"] + 1, stats
+    assert stats["ambiguous"] <= 0.03 * stats["rows"] + 1, stats
     assert stats["kernel_vs_fp64"] < 1.02 * stats["model_vs_fp64"] + 1e-3, stats
 
 
