@@ -27,8 +27,8 @@ def test_bf16_gemm_quack_shape_and_linear_guards():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or get_sm_version() not in (100, 103),
-    reason="QuACK SM100 BF16 GEMM requires SM100 or SM103",
+    not torch.cuda.is_available() or get_sm_version() != 100,
+    reason="QuACK SM100 BF16 GEMM requires SM100",
 )
 @pytest.mark.parametrize("cell", ops.bf16_gemm_quack.CELLS, ids=lambda cell: cell.why)
 def test_bf16_gemm_quack_matches_reference(cell):

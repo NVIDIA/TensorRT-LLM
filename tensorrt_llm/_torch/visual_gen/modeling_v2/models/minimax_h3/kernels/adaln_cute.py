@@ -548,11 +548,11 @@ if _CUTE_AVAILABLE and cute is not None and dsl_user_op is not None:
 
 
 def adaln_cute_available(device: torch.device) -> bool:
-    """Return True when SM100/SM103 Blackwell CuTe-DSL AdaLN kernel is usable on ``device``."""
+    """Return True when SM100 Blackwell CuTe-DSL AdaLN kernel is usable on ``device``."""
     return (
         _CUTE_AVAILABLE
         and device.type == "cuda"
-        and torch.cuda.get_device_capability(device) in ((10, 0), (10, 3))
+        and torch.cuda.get_device_capability(device) == (10, 0)
     )
 
 

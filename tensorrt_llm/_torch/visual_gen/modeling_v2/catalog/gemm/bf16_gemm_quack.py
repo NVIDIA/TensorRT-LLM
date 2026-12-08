@@ -51,7 +51,7 @@ def _quack_bf16_gemm_runner():
 def bf16_gemm_quack_available() -> bool:
     return (
         torch.cuda.is_available()
-        and get_sm_version() in (100, 103)
+        and get_sm_version() == 100
         and _quack_bf16_gemm_runner() is not None
     )
 
@@ -120,7 +120,7 @@ _QUACK_BF16_DEFAULT_MIN_N = 2048
 class Bf16GemmQuack(OpWrapper):
     """Apply pinned SM100 QuACK 2-CTA 256x512 swap_ab=True BF16 GEMM: x[M,K] @ weight[N,K].T."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100})
     CELLS = (
         Cell(
             "Large BF16 projection with partial token tile",

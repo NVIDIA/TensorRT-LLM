@@ -192,7 +192,7 @@ def _(
 class GateUpSwiGLUFp16(OpWrapper):
     """Apply QuACK FP16 GEMM + optional bias + SwiGLU to interleaved ``[g0, u0, ...]`` weights."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100})
     CELLS = (
         Cell(
             "FP16 SwiGLU with bias and partial token tile",

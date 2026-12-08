@@ -48,8 +48,8 @@ def test_pack_interleaved_swiglu_for_quack():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or get_sm_version() not in (100, 103),
-    reason="QuACK FP16 SwiGLU requires SM100 or SM103",
+    not torch.cuda.is_available() or get_sm_version() != 100,
+    reason="QuACK FP16 SwiGLU requires SM100",
 )
 @pytest.mark.parametrize("cell", ops.gate_up_swiglu_quack_fp16.CELLS, ids=lambda cell: cell.why)
 def test_quack_fp16_epilogue(cell):

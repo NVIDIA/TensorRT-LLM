@@ -25,7 +25,7 @@ from .rope import apply_minimax_h3_rotary_emb
 class H3QkvQkNormRope(OpWrapper):
     """Fused QKV BF16 projection + per-head Q/K RMSNorm + partial RoPE for MiniMax-H3 DiT."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100})
     CELLS = (
         Cell(
             "MiniMax-H3 released DiT hidden/head layout with non-power-of-two token count",

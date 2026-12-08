@@ -59,7 +59,7 @@ def _apply_vae_qk_norm_rope_ref(
 class H3VaeQkvQkRope(OpWrapper):
     """Fused FP16 Video VAE QKV projection + bias + QK RMSNorm + partial 48/64 RoPE (SM100+)."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100})
     CELLS = (Cell("Video VAE tile batch B=4, S=1797, D=2048", dict(batch=4)),)
 
     def available(self) -> bool:
@@ -165,7 +165,7 @@ class H3VaeQkvQkRope(OpWrapper):
 class H3VaeQkNormRope(OpWrapper):
     """Per-head weightless QK RMSNorm + partial 48/64 split-half RoPE from packed FP16 QKV."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100})
     CELLS = (
         Cell(
             "Video VAE ViT packed QKV B=2, S=1797, H=32, D=64",
@@ -224,7 +224,7 @@ class H3VaeQkNormRope(OpWrapper):
 class H3VaeScaleResRmsNorm(OpWrapper):
     """Fused FP32 residual ``x + a * scale`` + FP16-output RMSNorm for Video VAE ViT blocks."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100})
     CELLS = (
         Cell("Video VAE ViT power-of-two width D=2048", dict(rows=256, hidden=VAE_QKV_HIDDEN_DIM)),
         Cell("Video VAE ViT non-power-of-two width D=1536", dict(rows=64, hidden=1536)),
@@ -271,7 +271,7 @@ class H3VaeScaleResRmsNorm(OpWrapper):
 class H3VaeScaleResAdd(OpWrapper):
     """Vectorized scaled residual ``x + a * scale`` in FP32 preserving ``x.dtype``."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100})
     CELLS = (
         Cell("Video VAE ViT power-of-two width D=2048", dict(rows=256, hidden=VAE_QKV_HIDDEN_DIM)),
         Cell("Video VAE ViT non-power-of-two width D=1536", dict(rows=64, hidden=1536)),
@@ -292,7 +292,7 @@ class H3VaeScaleResAdd(OpWrapper):
 class H3VaeRmsNorm(OpWrapper):
     """FP16-output RMSNorm for Video VAE ViT blocks."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100})
     CELLS = (
         Cell("Video VAE ViT power-of-two width D=2048", dict(rows=256, hidden=VAE_QKV_HIDDEN_DIM)),
         Cell("Video VAE ViT non-power-of-two width D=1536", dict(rows=64, hidden=1536)),
@@ -314,7 +314,7 @@ class H3VaeRmsNorm(OpWrapper):
 class H3VaeSwiGLU(OpWrapper):
     """Vectorized FP16 diffusers SwiGLU ``a * silu(gate)`` where ``a, gate = y.chunk(2, -1)``."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100})
     CELLS = (
         Cell(
             "Video VAE ViT FFN tile-aligned intermediate I=8192", dict(rows=128, intermediate=8192)

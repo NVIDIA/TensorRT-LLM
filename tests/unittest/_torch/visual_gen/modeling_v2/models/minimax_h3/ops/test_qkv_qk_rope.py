@@ -57,8 +57,8 @@ def test_h3_qkv_qk_norm_rope_guards_reject_ineligible_module_or_cpu(monkeypatch)
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or get_sm_version() not in (100, 103),
-    reason="MiniMax-H3 CuTe-DSL QKV epilogue requires SM100 or SM103",
+    not torch.cuda.is_available() or get_sm_version() != 100,
+    reason="MiniMax-H3 CuTe-DSL QKV epilogue requires SM100",
 )
 @pytest.mark.parametrize("cell", h3_qkv_qk_norm_rope.CELLS, ids=lambda cell: cell.why)
 def test_h3_qkv_qk_norm_rope_matches_reference(cell):

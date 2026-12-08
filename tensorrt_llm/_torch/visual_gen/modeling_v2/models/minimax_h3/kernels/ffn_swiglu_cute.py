@@ -1180,12 +1180,12 @@ _ffn_swiglu_cute_failed = False
 
 
 def ffn_swiglu_cute_available() -> bool:
-    """Return True when the SM100/SM103 CuTe-DSL FFN Gate+Up+SwiGLU kernel can run."""
+    """Return True when the SM100 CuTe-DSL FFN Gate+Up+SwiGLU kernel can run."""
     return (
         not _ffn_swiglu_cute_failed
         and _CUTE_DSL_AVAILABLE
         and torch.cuda.is_available()
-        and get_sm_version() in (100, 103)
+        and get_sm_version() == 100
     )
 
 
@@ -1285,7 +1285,7 @@ def ffn_swiglu_cute(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         and weight.dtype == torch.bfloat16
         and weight.shape == (N_DIM, K_DIM)
         and x.shape[1] == K_DIM
-        and torch.cuda.get_device_capability(x.device)[0] >= 10
+        and torch.cuda.get_device_capability(x.device) == (10, 0)
     ):
         try:
             x_c = _ensure_aligned_contiguous(x)
@@ -1296,7 +1296,7 @@ def ffn_swiglu_cute(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         except Exception as exc:
             _ffn_swiglu_cute_failed = True
             logger.warning(
-                f"CuTe-DSL CuTe-DSL FFN Gate+Up+SwiGLU failed; falling back to QuACK/unfused BF16 SwiGLU: {exc}"
+                f"CuTe-DSL FFN Gate+Up+SwiGLU failed; falling back to QuACK/unfused BF16 SwiGLU: {exc}"
             )
     return _fallback_gate_up_swiglu(x, weight)
 

@@ -38,8 +38,8 @@ def test_h3_gate_up_swiglu_guards_reject_ineligible_projection_or_cpu(overrides)
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or get_sm_version() not in (100, 103),
-    reason="MiniMax-H3 fused BF16 FFN SwiGLU requires SM100 or SM103",
+    not torch.cuda.is_available() or get_sm_version() != 100,
+    reason="MiniMax-H3 fused BF16 FFN SwiGLU requires SM100",
 )
 @pytest.mark.parametrize("cell", h3_gate_up_swiglu.CELLS, ids=lambda cell: cell.why)
 def test_h3_gate_up_swiglu_matches_reference(cell):

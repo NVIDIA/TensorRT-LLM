@@ -66,8 +66,8 @@ def test_h3_vae_qkv_qk_rope_guards_reject_invalid_module_or_inputs(monkeypatch):
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or get_sm_version() not in (100, 103),
-    reason="MiniMax-H3 Video VAE CuTe-DSL QKV requires SM100 or SM103",
+    not torch.cuda.is_available() or get_sm_version() != 100,
+    reason="MiniMax-H3 Video VAE CuTe-DSL QKV requires SM100",
 )
 @pytest.mark.parametrize("cell", h3_vae_qkv_qk_rope.CELLS, ids=lambda cell: cell.why)
 def test_h3_vae_qkv_qk_rope_matches_reference(cell):

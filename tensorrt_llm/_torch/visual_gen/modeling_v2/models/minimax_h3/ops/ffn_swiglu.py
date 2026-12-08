@@ -54,7 +54,7 @@ def _(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 class H3GateUpSwiGLU(OpWrapper):
     """Fused BF16 ``gate_up_proj + SwiGLU`` dispatching SM100 H3 CuTe-DSL with QuACK fallback."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100})
     CELLS = (
         Cell(
             "Released MiniMax-H3 FFN shape (SM100 CuTe-DSL cluster=(4,1) kernel)",
