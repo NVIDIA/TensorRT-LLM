@@ -30,7 +30,7 @@ Optional amax and saturation diagnostic logs are disabled in this scenario.
 from __future__ import annotations
 
 import math
-from typing import Dict, Optional, Tuple
+from typing import Optional, Tuple
 
 import torch
 import torch.distributed._symmetric_memory as symm_mem
@@ -337,27 +337,23 @@ class _SymmAmax:
 
     def begin(self) -> Tuple[torch.Tensor, torch.Tensor]:
         """Zero the next buffer; returns (buffer, this rank's row) for the amax kernels."""
-        buf = self.bufs[self.i]
-        self.i ^= 1
+        buf = self.next_buffer()
         buf.zero_()
         return buf, buf[self.rank]
 
     def gather(self, buf: torch.Tensor) -> torch.Tensor:
         return torch.ops.symm_mem.one_shot_all_reduce(buf, "sum", self.group_name)
 
+    def cleanup(self) -> None:
+        """Release buffers after the owner has finished all calls and destroyed captured graphs."""
+        self.bufs.clear()
 
-_SYMM_AMAX: Dict[Tuple[object, int], _SymmAmax] = {}
-
-
-def _symm_amax_state(device: torch.device, group=None) -> Optional[_SymmAmax]:
-    if group is None or _amax_allreduce_mode() != "symm":
-        return None
-    key = (group, device.index if device.index is not None else 0)
-    st = _SYMM_AMAX.get(key)
-    if st is None:
-        st = _SymmAmax(group, device)
-        _SYMM_AMAX[key] = st
-    return st
+    def next_buffer(self) -> torch.Tensor:
+        if not self.bufs:
+            raise RuntimeError("Symmetric amax transport has been released")
+        buf = self.bufs[self.i]
+        self.i ^= 1
+        return buf
 
 
 def _launch_config() -> Tuple[int, int]:
@@ -473,6 +469,8 @@ def _qk_norm_rope_fp8_split(
     tensor_major=False,
     rope_halves_equal=False,
     group=None,
+    symm_buffer=None,
+    symm_rank=0,
 ):
     width = h * d
     grid = (rows,)
@@ -481,9 +479,10 @@ def _qk_norm_rope_fp8_split(
     planes = 1 if tensor_major else 3
     which = (0, 0, 0) if tensor_major else (0, 1, 2)
     static = static_descale is not None and not qk_static
-    symm = None
-    if not static:
-        symm = _symm_amax_state(qkv.device, group)
+    if symm_buffer is not None:
+        if group is None:
+            raise ValueError("Symmetric amax needs its process group")
+        symm_buffer.zero_()
     if static:
         # A custom op's output may not alias an input: copy the static table.
         descale = static_descale.to(torch.float32).contiguous().clone()
@@ -491,14 +490,14 @@ def _qk_norm_rope_fp8_split(
     elif qk_static:
         # Q / K descales fixed (slots 0 and 1 of the table, fp32); V dynamic: one amax launch
         # writes slot 2, and the cast of V stores its descale there.
-        if symm is not None:
-            symm_buf, amax = symm.begin()
+        if symm_buffer is not None:
+            amax = symm_buffer[symm_rank]
         else:
             amax = torch.zeros(3, dtype=torch.float32, device=qkv.device)
         descale = static_descale.to(torch.float32).contiguous().clone()
     else:
-        if symm is not None:
-            symm_buf, amax = symm.begin()
+        if symm_buffer is not None:
+            amax = symm_buffer[symm_rank]
         else:
             amax = torch.zeros(3, dtype=torch.float32, device=qkv.device)
         descale = torch.empty(3, dtype=torch.float32, device=qkv.device)
@@ -585,9 +584,9 @@ def _qk_norm_rope_fp8_split(
             )
     amax_n, amax_stride = 1, 1
     if not static:
-        if symm is not None:
-            amax = symm.gather(symm_buf)  # [U, 4]: row u = rank u's amax, exact
-            amax_n, amax_stride = symm.world, 4
+        if symm_buffer is not None:
+            amax = torch.ops.symm_mem.one_shot_all_reduce(symm_buffer, "sum", group.group_name)
+            amax_n, amax_stride = symm_buffer.shape[0], 4
         else:
             _reduce_amax(amax, group)
     for i in range(3):
@@ -672,6 +671,8 @@ def _qk_norm_rope_fp8_impl(
     rope_halves_equal=False,
     scale_mode="qkstatic",
     group=None,
+    symm_buffer=None,
+    symm_rank=0,
 ) -> Tuple[Tuple[torch.Tensor, ...], torch.Tensor]:
     """Shared body of the two ops. ``ulysses == 0``: three ``[B, S, H * D]`` FP8 outputs.
     ``ulysses = U > 1``: one packed Ulysses send buffer ``[U, S, 3, H / U, D]`` (B must be 1)."""
@@ -733,6 +734,8 @@ def _qk_norm_rope_fp8_impl(
             tensor_major=hl > 0 and RECV_INPLACE,
             rope_halves_equal=rope_halves_equal,
             group=group,
+            symm_buffer=symm_buffer,
+            symm_rank=symm_rank,
         )
         if hl > 0:
             # The packed op returns the whole send buffer (5-D in both layouts), not plane 0.
@@ -793,7 +796,7 @@ def _qk_norm_rope_fp8_impl(
     return outs, descale
 
 
-@torch.library.custom_op("h3_v2_fp8::qk_norm_rope_fp8_packed", mutates_args=())
+@torch.library.custom_op("h3_v2_fp8::qk_norm_rope_fp8_packed", mutates_args=("symm_buffer",))
 def qk_norm_rope_fp8_packed(
     qkv: torch.Tensor,
     weight_q: torch.Tensor,
@@ -809,6 +812,8 @@ def qk_norm_rope_fp8_packed(
     ulysses: int,
     scale_mode: str = "qkstatic",
     group_name: Optional[str] = None,
+    symm_buffer: Optional[torch.Tensor] = None,
+    symm_rank: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """The fused cast writing straight into the Ulysses send buffer ``[U, S, 3, H / U, D]`` (FP8),
     plus ``descale`` ``[3]``. ``qkv`` is ``[1, S, 3 * H * D]`` (one sequence shard); chunk ``u`` of
@@ -830,6 +835,8 @@ def qk_norm_rope_fp8_packed(
         ulysses,
         scale_mode=scale_mode,
         group=_resolve_group(group_name),
+        symm_buffer=symm_buffer,
+        symm_rank=symm_rank,
     )
     return outs[0], descale
 
@@ -850,6 +857,8 @@ def _qk_norm_rope_fp8_packed_fake(
     ulysses,
     scale_mode: str = "qkstatic",
     group_name: Optional[str] = None,
+    symm_buffer: Optional[torch.Tensor] = None,
+    symm_rank: int = 0,
 ):
     _, s, _ = qkv.shape
     shape = (
@@ -863,7 +872,7 @@ def _qk_norm_rope_fp8_packed_fake(
     )
 
 
-@torch.library.custom_op("h3_v2_fp8::qk_norm_rope_fp8", mutates_args=())
+@torch.library.custom_op("h3_v2_fp8::qk_norm_rope_fp8", mutates_args=("symm_buffer",))
 def qk_norm_rope_fp8(
     qkv: torch.Tensor,
     weight_q: torch.Tensor,
@@ -878,6 +887,8 @@ def qk_norm_rope_fp8(
     valid_len: Optional[torch.Tensor],
     scale_mode: str = "qkstatic",
     group_name: Optional[str] = None,
+    symm_buffer: Optional[torch.Tensor] = None,
+    symm_rank: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return FP8 ``q``, ``k``, ``v`` of shape ``[B, S, H * D]`` and ``descale`` ``[3]`` fp32.
 
@@ -899,6 +910,8 @@ def qk_norm_rope_fp8(
         0,
         scale_mode=scale_mode,
         group=_resolve_group(group_name),
+        symm_buffer=symm_buffer,
+        symm_rank=symm_rank,
     )
     return outs[0], outs[1], outs[2], descale
 
@@ -918,6 +931,8 @@ def _qk_norm_rope_fp8_fake(
     valid_len,
     scale_mode: str = "qkstatic",
     group_name: Optional[str] = None,
+    symm_buffer: Optional[torch.Tensor] = None,
+    symm_rank: int = 0,
 ):
     b, s, _ = qkv.shape
     out = qkv.new_empty((b, s, num_heads * head_dim), dtype=torch.float8_e4m3fn)
@@ -1521,9 +1536,6 @@ def norm_rope_tensor(
 # ----------------------------------------------------------------------------------------------
 
 
-_QK_STATIC_CACHE: Dict[Tuple[int, torch.device], torch.Tensor] = {}
-
-
 def qk_static_descale_value(head_dim: int) -> float:
     """Fixed Q and K descale ``s`` with ``s * s * sm_scale * log2(e) == 1``, ``sm_scale =
     head_dim ** -0.5``: the FP8 codes then satisfy ``q8 . k8 = q . k * sm_scale * log2 e``, the
@@ -1536,13 +1548,8 @@ def qk_static_descale(head_dim: int, device: torch.device) -> torch.Tensor:
     """``[3]`` fp32 ``[s, s, 0]`` for the ``qkstatic`` mode: slots 0 and 1 are the fixed Q / K
     descale (fp32, not rounded to BF16: the fold must hold to fp32 precision), slot 2 is written
     by the cast from V's amax."""
-    key = (head_dim, device)
-    cached = _QK_STATIC_CACHE.get(key)
-    if cached is None:
-        s = qk_static_descale_value(head_dim)
-        cached = torch.tensor([s, s, 0.0], dtype=torch.float32, device=device)
-        _QK_STATIC_CACHE[key] = cached
-    return cached
+    s = qk_static_descale_value(head_dim)
+    return torch.tensor([s, s, 0.0], dtype=torch.float32, device=device)
 
 
 def _sat_buffer(device: torch.device, n: int) -> Optional[torch.Tensor]:

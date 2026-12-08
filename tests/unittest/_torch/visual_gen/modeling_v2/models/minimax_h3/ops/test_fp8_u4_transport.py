@@ -187,16 +187,13 @@ class TestFp8U4OutputExchangeContracts(unittest.TestCase):
         keep = {
             "_LOG2E",
             "_QK_STATIC_DESCALE_128",
-            "_U4_SCRATCH",
-            "_QKSTATIC_SCRATCH",
             "_stream_key",
-            "_get_u4_scratch",
-            "_get_qkstatic_scratch",
+            "U4QkvWorkspace",
         }
         body = [
             node
             for node in tree.body
-            if (isinstance(node, ast.FunctionDef) and node.name in keep)
+            if (isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in keep)
             or (
                 isinstance(node, (ast.Assign, ast.AnnAssign))
                 and (
@@ -237,18 +234,28 @@ class TestFp8U4OutputExchangeContracts(unittest.TestCase):
             type = "cuda"
 
         dev = _FakeDev()
-        s1 = ns["_get_u4_scratch"](100, 1, dev)
-        s2 = ns["_get_u4_scratch"](200, 1, dev)
-        self.assertEqual(len(ns["_U4_SCRATCH"]), 1)
+        workspace = ns["U4QkvWorkspace"]()
+        other = ns["U4QkvWorkspace"]()
+        s1 = workspace.dynamic(100, 1, dev)
+        s2 = workspace.dynamic(200, 1, dev)
+        self.assertEqual(len(workspace._dynamic), 1)
         self.assertIsNot(s1, s2)
-        q1 = ns["_get_qkstatic_scratch"](100, dev)
-        q2 = ns["_get_qkstatic_scratch"](200, dev)
-        self.assertEqual(len(ns["_QKSTATIC_SCRATCH"]), 1)
+        q1 = workspace.static(100, dev)
+        q2 = workspace.static(200, dev)
+        self.assertEqual(len(workspace._static), 1)
         self.assertIsNot(q1, q2)
         stream_holder["id"] = 202
-        q3 = ns["_get_qkstatic_scratch"](200, dev)
-        self.assertEqual(len(ns["_QKSTATIC_SCRATCH"]), 2)
+        q3 = workspace.static(200, dev)
+        self.assertEqual(len(workspace._static), 2)
         self.assertIsNot(q2, q3)
+        self.assertIsNot(other.static(200, dev), q3)
+        workspace.cleanup()
+        self.assertEqual(workspace._dynamic, {})
+        self.assertEqual(workspace._static, {})
+        with self.assertRaisesRegex(RuntimeError, "released"):
+            workspace.static(200, dev)
+        self.assertEqual(len(other._static), 1)
+        other.cleanup()
 
     def test_v2_linear_sets_has_static_input_scale_only_when_checkpoint_provides_one(self):
         proj_path = (
@@ -297,6 +304,7 @@ def _check_u4_transport_worker(rank: int, init_method: str) -> None:
     )
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.fp8_u4_qkv_exchange import (
         _QK_STATIC_DESCALE_128,
+        U4QkvWorkspace,
         pack_qkstatic_u4,
         qk_norm_rope_pack_qkv,
         ulysses_fp8_qkv_pack,
@@ -311,6 +319,7 @@ def _check_u4_transport_worker(rank: int, init_method: str) -> None:
     dist.init_process_group(
         "nccl", rank=rank, world_size=4, init_method=init_method, timeout=timedelta(seconds=90)
     )
+    workspace = U4QkvWorkspace()
     try:
         rows, valid_rows = 5, 3
         per_rank_qkv = []
@@ -387,7 +396,15 @@ def _check_u4_transport_worker(rank: int, init_method: str) -> None:
                 (qn.view(1, rows, 56, 128), kn.view(1, rows, 56, 128), vn.view(1, rows, 56, 128))
             )
         fused_send, fused_descales = qk_norm_rope_pack_qkv(
-            per_rank_raw[rank], wq, wk, cos, sin, 1e-6, valid_rows, dist.group.WORLD
+            per_rank_raw[rank],
+            wq,
+            wk,
+            cos,
+            sin,
+            1e-6,
+            valid_rows,
+            dist.group.WORLD,
+            workspace=workspace,
         )
         expected_send, expected_descales = ulysses_fp8_qkv_pack.reference(
             per_rank_normed, valid_rows, rank
@@ -401,7 +418,15 @@ def _check_u4_transport_worker(rank: int, init_method: str) -> None:
 
         # Static Q/K + dynamic V pack (pack_qkstatic_u4) matches reference on the same static grid:
         static_send, static_descales = pack_qkstatic_u4(
-            per_rank_raw[rank], wq, wk, cos, sin, 1e-6, valid_rows, dist.group.WORLD
+            per_rank_raw[rank],
+            wq,
+            wk,
+            cos,
+            sin,
+            1e-6,
+            valid_rows,
+            dist.group.WORLD,
+            workspace=workspace,
         )
         assert (
             static_send.shape == (4, rows, 3, 14, 128) and static_send.dtype == torch.float8_e4m3fn
@@ -475,6 +500,7 @@ def _check_u4_transport_worker(rank: int, init_method: str) -> None:
         ).flatten(2)
         assert torch.equal(actual_bf16, expected_bf16)
     finally:
+        workspace.cleanup()
         dist.destroy_process_group()
 
 

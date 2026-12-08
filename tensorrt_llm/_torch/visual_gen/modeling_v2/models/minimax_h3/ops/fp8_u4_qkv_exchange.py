@@ -14,9 +14,6 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 _LOG2E = math.log2(math.e)
 _QK_STATIC_DESCALE_128 = math.sqrt(1.0 / ((128.0**-0.5) * _LOG2E))
-# Bounded O(1) per-(device, stream) scratch cache: retains at most one shape per stream.
-_U4_SCRATCH: dict[tuple[torch.device, int], tuple[tuple[int, int], dict[str, torch.Tensor]]] = {}
-_QKSTATIC_SCRATCH: dict[tuple[torch.device, int], tuple[int, dict[str, torch.Tensor]]] = {}
 
 
 @triton.jit
@@ -209,27 +206,69 @@ def _stream_key(device: torch.device) -> tuple[torch.device, int]:
     return (device, int(stream_id))
 
 
-def _get_u4_scratch(
-    rows: int, tokens_per_program: int, device: torch.device
-) -> dict[str, torch.Tensor]:
-    skey = _stream_key(device)
-    shape_key = (rows, tokens_per_program)
-    cached = _U4_SCRATCH.get(skey)
-    if cached is not None and cached[0] == shape_key:
-        return cached[1]
-    t_blocks = triton.cdiv(rows, tokens_per_program)
-    qk_tiles = t_blocks * (56 // 8)
-    v_tiles = max(1, triton.cdiv(rows * 56 * 128, 8192))
-    sc = {
-        "q_buf": torch.empty((1, rows, 56, 128), dtype=torch.bfloat16, device=device),
-        "k_buf": torch.empty((1, rows, 56, 128), dtype=torch.bfloat16, device=device),
-        "partials_qk": torch.empty((2, qk_tiles), dtype=torch.int32, device=device),
-        "partials_v": torch.empty((v_tiles,), dtype=torch.int32, device=device),
-        "maxima": torch.empty((3,), dtype=torch.float32, device=device),
-        "send": torch.empty((4, rows, 3, 14, 128), dtype=torch.uint8, device=device),
-    }
-    _U4_SCRATCH[skey] = (shape_key, sc)
-    return sc
+class U4QkvWorkspace:
+    """Caller-owned scratch: one dynamic and static shape per device/stream.
+
+    Returned sends alias this workspace until the next call on the same stream. The owner
+    must finish calls and discard captured graphs before cleanup.
+    """
+
+    def __init__(self):
+        self._dynamic = {}
+        self._static = {}
+        self._closed = False
+
+    def _check_open(self):
+        if self._closed:
+            raise RuntimeError("U4 QKV workspace has been released")
+
+    def cleanup(self):
+        self._dynamic.clear()
+        self._static.clear()
+        self._closed = True
+
+    def dynamic(
+        self, rows: int, tokens_per_program: int, device: torch.device
+    ) -> dict[str, torch.Tensor]:
+        self._check_open()
+        skey = _stream_key(device)
+        shape_key = (rows, tokens_per_program)
+        cached = self._dynamic.get(skey)
+        if cached is not None and cached[0] == shape_key:
+            return cached[1]
+        t_blocks = triton.cdiv(rows, tokens_per_program)
+        qk_tiles = t_blocks * (56 // 8)
+        v_tiles = max(1, triton.cdiv(rows * 56 * 128, 8192))
+        sc = {
+            "q_buf": torch.empty((1, rows, 56, 128), dtype=torch.bfloat16, device=device),
+            "k_buf": torch.empty((1, rows, 56, 128), dtype=torch.bfloat16, device=device),
+            "partials_qk": torch.empty((2, qk_tiles), dtype=torch.int32, device=device),
+            "partials_v": torch.empty((v_tiles,), dtype=torch.int32, device=device),
+            "maxima": torch.empty((3,), dtype=torch.float32, device=device),
+            "send": torch.empty((4, rows, 3, 14, 128), dtype=torch.uint8, device=device),
+        }
+        self._dynamic[skey] = (shape_key, sc)
+        return sc
+
+    def static(self, rows: int, device: torch.device) -> dict[str, torch.Tensor]:
+        self._check_open()
+        skey = _stream_key(device)
+        cached = self._static.get(skey)
+        if cached is not None and cached[0] == rows:
+            return cached[1]
+        v_tiles = max(1, triton.cdiv(rows * 56 * 128, 8192))
+        sc = {
+            "partials_v": torch.empty((v_tiles,), dtype=torch.int32, device=device),
+            "v_max": torch.empty((1,), dtype=torch.float32, device=device),
+            "scales": torch.tensor(
+                [_QK_STATIC_DESCALE_128, _QK_STATIC_DESCALE_128, 1.0],
+                dtype=torch.float32,
+                device=device,
+            ),
+            "send": torch.empty((4, rows, 3, 14, 128), dtype=torch.float8_e4m3fn, device=device),
+        }
+        self._static[skey] = (rows, sc)
+        return sc
 
 
 def qk_norm_rope_pack_qkv(
@@ -242,6 +281,7 @@ def qk_norm_rope_pack_qkv(
     valid_rows: int,
     group,
     *,
+    workspace: U4QkvWorkspace,
     tokens_per_program: int = 1,
     num_warps: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -249,7 +289,7 @@ def qk_norm_rope_pack_qkv(
     rows = qkv.shape[1]
     hd = 56 * 128
     qkv2 = qkv.view(rows, 3 * hd)
-    sc = _get_u4_scratch(rows, tokens_per_program, qkv.device)
+    sc = workspace.dynamic(rows, tokens_per_program, qkv.device)
     q_buf, k_buf = sc["q_buf"], sc["k_buf"]
     v_view = qkv[:, :, 2 * hd :].view(1, rows, 56, 128)
     t_blocks = triton.cdiv(rows, tokens_per_program)
@@ -309,26 +349,6 @@ def qk_norm_rope_pack_qkv(
     return send.view(torch.float8_e4m3fn), descales
 
 
-def _get_qkstatic_scratch(rows: int, device: torch.device) -> dict[str, torch.Tensor]:
-    skey = _stream_key(device)
-    cached = _QKSTATIC_SCRATCH.get(skey)
-    if cached is not None and cached[0] == rows:
-        return cached[1]
-    v_tiles = max(1, triton.cdiv(rows * 56 * 128, 8192))
-    sc = {
-        "partials_v": torch.empty((v_tiles,), dtype=torch.int32, device=device),
-        "v_max": torch.empty((1,), dtype=torch.float32, device=device),
-        "scales": torch.tensor(
-            [_QK_STATIC_DESCALE_128, _QK_STATIC_DESCALE_128, 1.0],
-            dtype=torch.float32,
-            device=device,
-        ),
-        "send": torch.empty((4, rows, 3, 14, 128), dtype=torch.float8_e4m3fn, device=device),
-    }
-    _QKSTATIC_SCRATCH[skey] = (rows, sc)
-    return sc
-
-
 def pack_qkstatic_u4(
     qkv: torch.Tensor,
     weight_q: torch.Tensor,
@@ -339,6 +359,7 @@ def pack_qkstatic_u4(
     valid_rows: int,
     group,
     *,
+    workspace: U4QkvWorkspace,
     symm_amax=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Single-pass static Q/K (folded sm_scale * log2 e) + dynamic V FP8 pack for SM107 U4."""
@@ -349,7 +370,7 @@ def pack_qkstatic_u4(
     rotation = cos.shape[-1]
     c0, c1, tail = fused_fp8_qk._v2_groups(128, rotation)
     cos_c, sin_c = cos.contiguous(), sin.contiguous()
-    sc = _get_qkstatic_scratch(rows, qkv.device)
+    sc = workspace.static(rows, qkv.device)
     send = sc["send"]
     scales = sc["scales"].clone()
     v_view = qkv[:, :, 2 * hd :].view(1, rows, 56, 128)
