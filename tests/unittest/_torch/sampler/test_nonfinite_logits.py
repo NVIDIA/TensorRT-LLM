@@ -149,3 +149,35 @@ def test_flagged_rows_map_to_their_requests() -> None:
     assert rows.request_indices() == [0, 2]
 
     assert NonfiniteLogitRows(flags=torch.zeros(4, dtype=torch.bool)).request_indices() == []
+
+
+def test_graph_replays_report_each_steps_own_flagged_row() -> None:
+    sampler = _sampler()
+    requests = _requests(SamplingParams(temperature=0.8, top_k=8))
+    _admit(sampler, requests)
+    batch = ScheduledRequests()
+    batch.generation_requests = list(requests)
+    logits = torch.randn(NUM_REQUESTS, VOCAB_SIZE, device="cuda")
+    outputs = {"logits": logits}
+
+    sampler.stage_in_graph_sampling(batch, SampleType.FAST)
+    side_stream = torch.cuda.Stream()
+    side_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side_stream):
+        sampler.sample_in_graph(outputs, SampleType.FAST)
+    torch.cuda.current_stream().wait_stream(side_stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        sampler.sample_in_graph(outputs, SampleType.FAST)
+
+    # Both steps are sampled before either is applied, as the overlap scheduler does.
+    states = []
+    for bad_request in (0, 2):
+        sampler.stage_in_graph_sampling(batch, SampleType.FAST)
+        logits.copy_(torch.randn(NUM_REQUESTS, VOCAB_SIZE, device="cuda"))
+        logits[bad_request, 5] = float("nan")
+        graph.replay()
+        states.append(sampler.sample_async(batch, outputs, num_context_logits_prefix_sum=[0]))
+    torch.cuda.synchronize()
+
+    assert [state.host.nonfinite_rows.request_indices() for state in states] == [[0], [2]]
