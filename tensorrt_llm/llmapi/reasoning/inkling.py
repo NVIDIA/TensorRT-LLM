@@ -222,7 +222,11 @@ class InklingInvocation:
         return "" if self.end is None else self.text[self.end + len(self.end_marker) :]
 
     def feed(self, text: str) -> None:
-        """Read more of the payload; sets `end` once an `<|end_message|>` ends the invocation."""
+        """Read more of the payload, and set `end` once an `<|end_message|>` ends the invocation.
+
+        That is the first one after which the payload is complete JSON, or the payload's first one
+        as soon as the payload is shown malformed, which text after that token can show.
+        """
         if self.end is not None:
             self._parts.append(text)
             self._length += len(text)
