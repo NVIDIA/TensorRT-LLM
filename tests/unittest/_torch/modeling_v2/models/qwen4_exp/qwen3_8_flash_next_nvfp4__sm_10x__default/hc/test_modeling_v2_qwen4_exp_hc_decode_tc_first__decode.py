@@ -80,8 +80,9 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by
 
 
 def test_guard_refuses_more_than_two_tiles_of_rows() -> None:
-    normed, first, rank, c, wi = _build(dict(rows=257), seed=4)
-    with validating(op), pytest.raises(AssertionError, match="at most 256 rows"):
+    max_rows = kernel_module.MAX_ROWS
+    normed, first, rank, c, wi = _build(dict(rows=max_rows + 1), seed=4)
+    with validating(op), pytest.raises(AssertionError, match=f"at most {max_rows} rows"):
         op(normed, first, rank, c, wi)
 
 

@@ -901,7 +901,7 @@ def _ikc_mapping(monkeypatch) -> dict:
     monkeypatch.setenv(M.DP_GDN_COMMIT_IN_REPLAY_ENV, "1")
     monkeypatch.delenv(M.DP_GDN_COMMIT_IN_REPLAY_MAP_ENV, raising=False)
     lo, hi, cfg = M._gdn_ikc_parse()
-    assert (lo, hi) == (CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE, 48)
+    assert (lo, hi) == M._GDN_IKC_DEFAULT
     assert cfg == dict(tpc=8, warps=4, pf=0, minb=4, early_acc=True)
     return cfg
 
@@ -1054,7 +1054,7 @@ def test_dp_commit_in_replay_bind_compiles_every_count(monkeypatch) -> None:
         num_v_heads=48,
     )
     M._gdn_ikc_bind(core, SimpleNamespace(replay_layer_group_id=None), state)
-    assert core._gdn_ikc == (16, 48, cfg)
+    assert core._gdn_ikc == (*M._GDN_IKC_DEFAULT, cfg)
     compiled = len(cr._COMPILED)
     assert compiled == 2
     for n in (17, 24, 28, 48):

@@ -11098,22 +11098,16 @@ def _moe_block(
         and torch.cuda.is_current_stream_capturing()
     ):
         # `DP_MOE_PACK_GATHER_ENV`: the packed gather in place of the bf16 one (None: not here).
-        packed = _dp_pack_block(
-            core,
-            pk,
-            x,
-            L,
-            rs_next,
-            shared_expert,
-            forked,
-            main,
-            side,
-            pre_gug=(
-                _pre_gug
-                if (not forked and not (decode_gemm is not None and L.sh_gu_g is not None))
-                else None
-            ),
-        )
+        if (
+            os.environ.get("TRTLLM_QWEN4_EXP_PACK_FUSED_RS", "0") != "0"
+            and not forked
+            and not (decode_gemm is not None and L.sh_gu_g is not None)
+        ):
+            packed = _dp_pack_block(
+                core, pk, x, L, rs_next, shared_expert, forked, main, side, pre_gug=_pre_gug
+            )
+        else:
+            packed = _dp_pack_block(core, pk, x, L, rs_next, shared_expert, forked, main, side)
         if packed is not None:
             routed, joined = packed
             if joined:
@@ -15773,7 +15767,11 @@ class DecodeTarget:
             )
             if share:
                 self._capture_selection(md, topk_indices, visible_blocks, gen_seqs, p)
-        gate_2d = gate.reshape(n, core.q_width) if gate.dim() == 3 else gate
+        gate_2d = (
+            gate.reshape(n, core.q_width)
+            if isinstance(gate, torch.Tensor) and gate.dim() == 3
+            else gate
+        )
         attn = _sparse_gqa_decode(
             core, kv, q, block_table, selected, q_req_idx, tokens_per_block, gate_2d,
             p if cont is None else 1,
