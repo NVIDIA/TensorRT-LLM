@@ -312,7 +312,9 @@ target_link_libraries(consumer PRIVATE family)
     assert "unusedGeneratedValue()" not in consumer_symbols
     assert "unusedArchitectureValue()" not in consumer_symbols
     if shared_facade:
-        facade = next(build_dir.glob("*facade.*"))
+        facade = next(
+            path for path in build_dir.glob("*facade.*") if path.suffix in (".so", ".dylib", ".dll")
+        )
         facade_symbols = subprocess.run(
             ["nm", "-C", str(facade)], capture_output=True, text=True, check=True, timeout=30
         ).stdout
@@ -375,7 +377,9 @@ target_link_libraries(consumer PRIVATE tllm::kernel_residual)
     ):
         result = subprocess.run(command, capture_output=True, text=True, timeout=30)
         assert result.returncode == 0, result.stdout + result.stderr
-    product = next(build_dir.glob("*product.*"))
+    product = next(
+        path for path in build_dir.glob("*product.*") if path.suffix in (".so", ".dylib", ".dll")
+    )
     symbols = subprocess.run(
         ["nm", "-C", "--defined-only", str(product)],
         capture_output=True,
@@ -520,7 +524,9 @@ target_link_libraries(consumer PRIVATE product)
         assert result.returncode == 0, result.stdout + result.stderr
     executable = "consumer.exe" if sys.platform == "win32" else "consumer"
     subprocess.run([str(build_dir / executable)], check=True, timeout=30)
-    product = next(build_dir.glob("*product.*"))
+    product = next(
+        path for path in build_dir.glob("*product.*") if path.suffix in (".so", ".dylib", ".dll")
+    )
     symbols = subprocess.check_output(["nm", "-C", str(product)], text=True, timeout=30)
     assert " T dependency()" in symbols
     assert " T backend()" not in symbols

@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <iterator>
 #include <span>
 
 struct TorchRegistration
@@ -54,7 +55,7 @@ inline void expectOnlyTorchFamily(std::span<TorchRegistration const> registratio
     auto const count = std::count_if(names.begin(), names.end(),
         [](auto const& name)
         { return (name.name.starts_with("trtllm::") || name.name.starts_with("tensorrt_llm::")); });
-    EXPECT_EQ(count, registrations.size());
+    EXPECT_EQ(count, std::ssize(registrations));
     for (auto const& name : names)
     {
         if ((name.name.starts_with("trtllm::") || name.name.starts_with("tensorrt_llm::")))
