@@ -641,6 +641,7 @@ def _run_stress_test(cluster: _Cluster) -> None:
     )
 
 
+@pytest.mark.timeout(10800)
 @pytest.mark.skip_less_device(4)
 @pytest.mark.skip_less_device_memory(140000)
 def test_deepseek_v41_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
@@ -649,6 +650,7 @@ def test_deepseek_v41_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
     disagg_cluster.succeeded = True
 
 
+@pytest.mark.timeout(10800)
 @pytest.mark.skip_less_device(4)
 @pytest.mark.skip_less_device_memory(140000)
 def test_glm_53_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
