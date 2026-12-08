@@ -4958,8 +4958,9 @@ def test_rank_local_parent_timeout_delivers_failure_to_each_idle_candidate(
         ]
         assert sorted(released) == sorted((parent.py_request_id, child.py_request_id))
     # The sequence group's client gets one terminal error, under the parent's id.
-    errors = engines[0]._await_any_response(timeout=0)
-    assert [response.request_id for response in errors if response.error_msg] == [11]
+    responses = engines[0]._await_any_response(timeout=0)
+    assert [response.request_id for response in responses] == [11]
+    assert responses[0].error_msg is not None
 
 
 @pytest.mark.parametrize("parent_has_fence", [False, True], ids=["child-fence", "both-fences"])
