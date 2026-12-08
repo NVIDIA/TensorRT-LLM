@@ -571,6 +571,25 @@ def _build_forced_tool_call_decoding(tools, tool_parser_name, forced_tool_name):
     return begin_prefix, guided
 
 
+def _resolve_unsigned_profile_output_dir(output_dir: str) -> str:
+    root_env = os.environ.get("TLLM_TORCH_PROFILER_DIR")
+    if not root_env:
+        raise ValueError("output_dir needs runtime-control request signing "
+                         "or TLLM_TORCH_PROFILER_DIR")
+
+    root = os.path.commonpath([os.path.abspath(root_env)])
+    target = os.path.abspath(os.path.join(root, output_dir))
+    if os.path.commonpath([root, target]) == root:
+        resolved_root = os.path.realpath(root)
+        resolved_target = os.path.realpath(target)
+        if os.path.commonpath([resolved_root,
+                               resolved_target]) == resolved_root:
+            return resolved_target
+
+    raise ValueError("output_dir must stay within TLLM_TORCH_PROFILER_DIR "
+                     "when request signing is disabled")
+
+
 def _new_media_dir(root: Path) -> Path:
     """Create a directory under ``root`` stamped with the current time.
 
@@ -4270,18 +4289,25 @@ class OpenAIServer(_VideoRoutesMixin):
         """
         if request is None:
             request = StartProfileRequest()
-        try:
-            await asyncio.to_thread(
-                self.generator.start_profile,
-                output_dir=request.output_dir,
-                num_steps=request.num_steps,
-                start_step=request.start_step,
-                activities=request.activities,
-                with_stack=request.with_stack,
-                record_shapes=request.record_shapes,
-                profile_memory=request.profile_memory,
-                profile_prefix=request.profile_prefix,
+
+        def _start_profile(profile_request: StartProfileRequest) -> None:
+            output_dir = profile_request.output_dir
+            if output_dir is not None and not getattr(
+                    self, "_runtime_control_api_key", None):
+                output_dir = _resolve_unsigned_profile_output_dir(output_dir)
+            self.generator.start_profile(
+                output_dir=output_dir,
+                num_steps=profile_request.num_steps,
+                start_step=profile_request.start_step,
+                activities=profile_request.activities,
+                with_stack=profile_request.with_stack,
+                record_shapes=profile_request.record_shapes,
+                profile_memory=profile_request.profile_memory,
+                profile_prefix=profile_request.profile_prefix,
             )
+
+        try:
+            await asyncio.to_thread(_start_profile, request)
         except (RuntimeError, OSError, ValueError, RPCError) as e:
             error = e.cause if isinstance(
                 e, RPCError) and e.cause is not None else e

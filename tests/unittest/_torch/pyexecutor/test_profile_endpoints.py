@@ -1183,6 +1183,58 @@ def test_fixed_length_export_failure_reported_on_later_stop_and_cleared_for_next
 
 
 @pytest.mark.cpu_only
+def test_stop_with_retained_runtime_failure_closes_peer_env_window(
+    monkeypatch, tmp_path, mock_runtime_profiler
+):
+    env_var = profiling.PROFILE_START_STOP_ENV_VAR_NAME
+    profiling.load_iteration_indexes.cache_clear()
+    try:
+        with monkeypatch.context() as env:
+            env.delenv(env_var, raising=False)
+            rank0, loop0 = _controller(rank=0)
+            env.setenv(env_var, "3-10")
+            profiling.load_iteration_indexes.cache_clear()
+            rank1, loop1 = _controller(rank=1)
+    finally:
+        profiling.load_iteration_indexes.cache_clear()
+
+    def broadcast_start(config):
+        rank0.apply_start_config(config)
+        rank1.apply_start_config(config)
+
+    def broadcast_stop():
+        rank0.apply_stop_config()
+        rank1.apply_stop_config()
+
+    monkeypatch.setattr(rank0, "_broadcast_start", broadcast_start)
+    monkeypatch.setattr(rank0, "_broadcast_stop", broadcast_stop)
+    mock_runtime_profiler.export_chrome_trace.side_effect = [OSError("disk full"), None]
+    with rank0.iterations(), rank1.iterations():
+        rank0.start_profile(output_dir=tmp_path, num_steps=1, activities=["CPU"])
+        loop0.iter_counter = loop1.iter_counter = 1
+        rank0.begin_iteration()
+        rank1.begin_iteration()
+        assert rank0.enabled and rank1.enabled
+
+        loop0.iter_counter = loop1.iter_counter = 2
+        rank0.end_iteration()
+        rank1.end_iteration()
+        assert not rank0.enabled and not rank1.enabled
+
+        loop0.iter_counter = loop1.iter_counter = 3
+        rank0.begin_iteration()
+        rank1.begin_iteration()
+        assert not rank0.enabled and rank1.enabled
+        with pytest.raises(RequestError, match="stop_profile: trace export failed: disk full"):
+            rank0.stop_profile()
+
+        loop0.iter_counter = loop1.iter_counter = 4
+        rank0.end_iteration()
+        rank1.end_iteration()
+        assert not rank1.enabled
+
+
+@pytest.mark.cpu_only
 def test_rank_local_env_window_cancels_pending_runtime_start_on_both_ranks(
     monkeypatch, tmp_path, mock_runtime_profiler
 ):
@@ -1527,4 +1579,68 @@ def test_nonzero_cuda_profiler_start_exports_trace_without_cuda_stop(monkeypatch
 
     profiler.export_chrome_trace.assert_called_once()
     calibrator.stop.assert_called_once()
+    cudart.cudaProfilerStop.assert_not_called()
+
+
+@pytest.mark.cpu_only
+def test_nonzero_cuda_profiler_start_warns_for_env_window_without_torch_trace(
+    monkeypatch, mock_runtime_profiler
+) -> None:
+    cudart = Mock()
+    cudart.cudaProfilerStart.return_value = 999
+    monkeypatch.setattr(profiling.torch.cuda, "cudart", Mock(return_value=cudart))
+    warning = Mock()
+    monkeypatch.setattr(profiling.logger, "warning", warning)
+
+    with monkeypatch.context() as env:
+        env.setenv(profiling.PROFILE_START_STOP_ENV_VAR_NAME, "1-2")
+        env.delenv(profiling.PROFILE_TRACE_ENV_VAR_NAME, raising=False)
+        profiling.load_iteration_indexes.cache_clear()
+        try:
+            controller, loop = _controller()
+            with controller.iterations():
+                loop.iter_counter = 1
+                controller.begin_iteration()
+                assert controller.enabled
+                loop.iter_counter = 2
+                controller.end_iteration()
+                assert not controller.enabled
+        finally:
+            profiling.load_iteration_indexes.cache_clear()
+
+    warning.assert_called_once()
+    assert "cudaProfilerStart() returned status 999" in warning.call_args.args[0]
+    mock_runtime_profiler.start.assert_not_called()
+    cudart.cudaProfilerStop.assert_not_called()
+
+
+@pytest.mark.cpu_only
+def test_nonzero_cuda_profiler_start_reports_failure_for_cuda_only_window(
+    monkeypatch, tmp_path, mock_runtime_profiler
+):
+    cudart = Mock()
+    cudart.cudaProfilerStart.return_value = 999
+    monkeypatch.setattr(profiling.torch.cuda, "cudart", Mock(return_value=cudart))
+
+    controller, loop = _controller()
+    monkeypatch.setattr(controller, "_broadcast_start", controller.apply_start_config)
+    with controller.iterations():
+        controller.start_profile(output_dir=tmp_path, activities=["CUDA_PROFILER"])
+        loop.iter_counter = 1
+        controller.begin_iteration()
+        assert controller.enabled
+        completion = controller._runtime_completion
+        assert completion is not None
+
+        def finish_window(timeout=None):
+            loop.iter_counter = 2
+            controller.end_iteration()
+            return completion.event.is_set()
+
+        monkeypatch.setattr(completion.event, "wait", finish_window)
+        with pytest.raises(RequestError, match=r"cudaProfilerStart\(\) returned status 999"):
+            controller.stop_profile()
+
+    assert not controller.enabled
+    mock_runtime_profiler.start.assert_not_called()
     cudart.cudaProfilerStop.assert_not_called()

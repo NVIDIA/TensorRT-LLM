@@ -291,6 +291,7 @@ class ProfileController:
         # Window state owned by the executor thread inside ``iterations()``.
         self._window_open = False
         self._active_cuda_profiler_started = False
+        self._active_cuda_start_error: RuntimeError | None = None
         self._step = -1
         self._calibrator: Calibrator  # Assigned on entry to iterations().
         self._torch_profiler = None
@@ -605,7 +606,11 @@ class ProfileController:
         if self.rank != 0:
             return
 
-        from tensorrt_llm.executor.request import PROFILE_STOP_TIMEOUT, PROFILE_STOP_TIMEOUT_S
+        from tensorrt_llm.executor.request import (
+            PROFILE_EXPORT_FAILED,
+            PROFILE_STOP_TIMEOUT,
+            PROFILE_STOP_TIMEOUT_S,
+        )
         from tensorrt_llm.executor.utils import RequestError
 
         # Queue ordering is shared with start_profile. The executor can finish
@@ -619,12 +624,6 @@ class ProfileController:
                 if runtime_completion is None and self._last_export_failure is not None:
                     retained_failure = self._last_export_failure
                     self._last_export_failure = None
-            if (
-                runtime_completion is None
-                and env_completion is None
-                and retained_failure is not None
-            ):
-                raise RequestError(f"stop_profile: trace export failed: {retained_failure[1]}")
             try:
                 self._broadcast_stop()
             except (RuntimeError, OSError, ValueError, AttributeError) as e:
@@ -641,6 +640,8 @@ class ProfileController:
 
         completions = [c for c in (runtime_completion, env_completion) if c is not None]
         if not completions:
+            if retained_failure is not None:
+                raise RequestError(f"{PROFILE_EXPORT_FAILED}: {retained_failure[1]}")
             return
         deadline = time.monotonic() + PROFILE_STOP_TIMEOUT_S
         for index, completion in enumerate(completions):
@@ -669,9 +670,9 @@ class ProfileController:
                         and self._runtime_window_epoch == retained_epoch
                     ):
                         self._last_export_failure = retained_failure
-                raise RequestError(f"stop_profile: trace export failed: {error}") from error
+                raise RequestError(f"{PROFILE_EXPORT_FAILED}: {error}") from error
         if retained_failure is not None:
-            raise RequestError(f"stop_profile: trace export failed: {retained_failure[1]}")
+            raise RequestError(f"{PROFILE_EXPORT_FAILED}: {retained_failure[1]}")
 
     # ---- broadcast handlers (called on every rank) -----------------
 
@@ -1070,10 +1071,14 @@ class ProfileController:
                         cuda_err if isinstance(cuda_err, int) else getattr(cuda_err, "value", None)
                     )
                     if isinstance(err_code, int) and err_code != 0:
-                        logger.warning(
-                            f"cudaProfilerStart() returned status {cuda_err!r} on rank {self.rank}; "
-                            "continuing without marking CUDA profiler active."
-                        )
+                        message = f"cudaProfilerStart() returned status {cuda_err!r}"
+                        if not self._active_env_trace and not self._active_enable_torch_trace:
+                            self._active_cuda_start_error = RuntimeError(message)
+                        else:
+                            logger.warning(
+                                f"{message} on rank {self.rank}; "
+                                "continuing without marking CUDA profiler active."
+                            )
                     else:
                         cuda_profiler_started = True
                     if self._active_enable_torch_trace:
@@ -1095,6 +1100,7 @@ class ProfileController:
                     # calibrator started or require calling collective calibrator.stop().
                     self._calibrator.start()
                 except Exception as error:
+                    self._active_cuda_start_error = None
                     if torch_profiler_started and self._torch_profiler is not None:
                         try:
                             self._torch_profiler.stop()
@@ -1142,7 +1148,9 @@ class ProfileController:
     def _stop_window(self, *, sync_ranks: bool = False) -> None:
         with self._profile_state_lock:
             output_error = None if self._active_env_trace else self._runtime_profile_output_error
-            failure: Exception | None = OSError(output_error) if output_error is not None else None
+        failure: Exception | None = (
+            OSError(output_error) if output_error is not None else self._active_cuda_start_error
+        )
         try:
             # Pause the hang detector only around local trace stop/export; the
             # cross-rank collective below runs under an explicit extended budget.
@@ -1203,6 +1211,7 @@ class ProfileController:
             # Prevent context exit from retrying an already stopped observer.
             self._window_open = False
             self._active_cuda_profiler_started = False
+            self._active_cuda_start_error = None
             self._torch_profiler = None
             self._active_torch_trace_path = None
             self._active_enable_torch_trace = False

@@ -226,7 +226,7 @@ For the full request body schema and response codes (including the `409` for dou
 
 ### Typical workflow: capture steady-state decode
 
-1. **Start the server** as usual (e.g. `trtllm-serve $MODEL --tp_size 2 ...`). The endpoints are registered automatically.
+1. **Start the server** with `TLLM_TORCH_PROFILER_DIR=/tmp/traces trtllm-serve $MODEL --tp_size 2 ...` to use `/tmp/traces` as the default trace directory. The endpoints are registered automatically.
 2. **Warm up and ramp to steady state** — send enough concurrent requests that the engine is consistently at or near `max_batch_size`. A short burst from `benchmark_serving.py` works well:
 
    ```bash
@@ -290,7 +290,7 @@ curl -s -X POST http://127.0.0.1:8000/start_profile \
 
 ### Troubleshooting
 
-> **Security & paths note**: `output_dir` is a server-side filesystem path created and written by every rank (for multi-node jobs, pass a shared directory visible to all ranks; when omitted, rank 0 creates a temporary directory and peers fall back to a local temporary directory if that path is not accessible). When `TRTLLM_RUNTIME_CONTROL_API_KEY` (or the server's `runtime_control_api_key`) is configured, both `POST /start_profile` and `POST /stop_profile` require runtime-control request signing.
+> `output_dir` is a server-side filesystem path created and written by every rank. For multi-node jobs, use a shared directory visible to all ranks. Without runtime-control request signing, an explicit `output_dir` requires a nonempty `TLLM_TORCH_PROFILER_DIR` and must resolve within it. Relative paths are resolved from that directory. If you omit `output_dir`, the server uses `TLLM_TORCH_PROFILER_DIR` when configured. Otherwise rank 0 creates a temporary directory, and peers use a local temporary directory if the rank 0 path is inaccessible. When `TRTLLM_RUNTIME_CONTROL_API_KEY` (or the server's `runtime_control_api_key`) is configured, both profiling endpoints require signed requests, and `/start_profile` may specify any server-side path.
 
 | Symptom | Cause / fix |
 | --- | --- |

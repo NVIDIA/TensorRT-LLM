@@ -30,6 +30,7 @@ import pytest
 from tensorrt_llm._torch.pyexecutor.profiling import ProfileController
 from tensorrt_llm.executor import worker as worker_module
 from tensorrt_llm.executor.request import (
+    PROFILE_EXPORT_FAILED,
     PROFILE_STOP_TIMEOUT,
     StartProfileRequest,
     StopProfileRequest,
@@ -271,27 +272,73 @@ def test_stop_profile_timeout_raises_without_hanging(bare_proxy):
     assert elapsed < 1.0
 
 
-@pytest.mark.parametrize("include_request_id", [True, False], ids=["previous-id", "missing-id"])
-def test_stop_profile_discards_delayed_ack_from_previous_stop(bare_proxy, include_request_id):
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "export-failure",
+        "worker-timeout",
+        "two-timeouts",
+        "rejected-start",
+        "successful-start",
+        "late-successful-start",
+        "matching-stop-error",
+        "missing-id",
+    ],
+)
+def test_stop_profile_discards_delayed_ack_from_previous_stop(bare_proxy, scenario):
     get_ack = bare_proxy.profile_ack_queue.get
-    get_ack.side_effect = queue.Empty
-    with pytest.raises(RuntimeError, match=PROFILE_STOP_TIMEOUT):
-        bare_proxy.stop_profile()
-    previous = bare_proxy.request_queue.put.call_args.args[0]
+    put_request = bare_proxy.request_queue.put
+    export_error = f"{PROFILE_EXPORT_FAILED}: disk full"
 
-    def get_delayed_then_current_ack():
-        if include_request_id:
-            yield ("stop", None, previous.request_id)
-        else:
-            yield ("stop", None)
-        current = bare_proxy.request_queue.put.call_args.args[0]
-        assert current.request_id != previous.request_id
-        yield ("stop", "current export failed", current.request_id)
+    def time_out_stop():
+        get_ack.side_effect = queue.Empty
+        with pytest.raises(RuntimeError, match=PROFILE_STOP_TIMEOUT):
+            bare_proxy.stop_profile()
+        return put_request.call_args.args[0].request_id
 
-    get_ack.side_effect = get_delayed_then_current_ack()
-    with pytest.raises(RuntimeError, match="current export failed"):
-        bare_proxy.stop_profile()
-    assert get_ack.call_count == 3
+    stop_id = time_out_stop()
+    delayed_acks = [("stop", export_error, stop_id)]
+    if scenario == "worker-timeout":
+        delayed_acks = [("stop", PROFILE_STOP_TIMEOUT, stop_id)]
+    elif scenario == "missing-id":
+        delayed_acks = [("stop", export_error)]
+    elif scenario == "two-timeouts":
+        delayed_acks.append(("stop", PROFILE_STOP_TIMEOUT, time_out_stop()))
+
+    def acks(kind, error=None):
+        yield from delayed_acks
+        current = put_request.call_args.args[0]
+        assert current.request_id != stop_id
+        yield (kind, error, current.request_id)
+
+    if scenario == "rejected-start":
+        get_ack.side_effect = acks("start", "start rejected")
+        with pytest.raises(RuntimeError, match="start rejected"):
+            bare_proxy.start_profile()
+        delayed_acks.clear()
+    elif scenario == "successful-start":
+        second_stop_id = time_out_stop()
+        get_ack.side_effect = acks("start")
+        bare_proxy.start_profile()
+        delayed_acks = [("stop", export_error, second_stop_id)]
+    elif scenario == "late-successful-start":
+        get_ack.side_effect = queue.Empty
+        bare_proxy.start_profile()
+        start_id = put_request.call_args.args[0].request_id
+        delayed_acks.append(("start", None, start_id))
+    elif scenario == "matching-stop-error":
+        get_ack.side_effect = acks("stop", "current stop failed")
+        with pytest.raises(RuntimeError, match="current stop failed"):
+            bare_proxy.stop_profile()
+        delayed_acks.clear()
+
+    get_ack.side_effect = acks("stop")
+    if scenario in {"export-failure", "two-timeouts", "rejected-start", "matching-stop-error"}:
+        with pytest.raises(RuntimeError, match=export_error):
+            bare_proxy.stop_profile()
+        delayed_acks.clear()
+        get_ack.side_effect = acks("stop")
+    bare_proxy.stop_profile()
 
 
 def test_profile_control_pinned_to_single_owner_thread(bare_proxy, tmp_path):

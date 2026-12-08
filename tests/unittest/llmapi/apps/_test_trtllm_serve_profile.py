@@ -12,6 +12,7 @@ with the right arguments.
 
 import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -79,11 +80,13 @@ def test_start_profile_none_body_uses_defaults(server_with_mock_generator):
     )
 
 
-def test_start_profile_custom_args(server_with_mock_generator, tmp_path):
+@pytest.mark.parametrize("relative", [False, True], ids=["absolute", "relative"])
+def test_start_profile_custom_args(server_with_mock_generator, tmp_path, monkeypatch, relative):
     server = server_with_mock_generator
-    custom_dir = str(tmp_path / "my_traces")
+    monkeypatch.setenv("TLLM_TORCH_PROFILER_DIR", str(tmp_path))
+    custom_dir = tmp_path / "my_traces"
     request = StartProfileRequest(
-        output_dir=custom_dir,
+        output_dir="my_traces" if relative else str(custom_dir),
         num_steps=10,
         start_step=3,
         activities=["CPU", "MEM"],
@@ -96,7 +99,7 @@ def test_start_profile_custom_args(server_with_mock_generator, tmp_path):
 
     assert response.status_code == 200
     server.generator.start_profile.assert_called_once_with(
-        output_dir=custom_dir,
+        output_dir=str(custom_dir.resolve()),
         num_steps=10,
         start_step=3,
         activities=["CPU", "MEM"],
@@ -105,6 +108,71 @@ def test_start_profile_custom_args(server_with_mock_generator, tmp_path):
         profile_memory=True,
         profile_prefix="capture",
     )
+
+
+def test_unsigned_start_profile_resolves_symlink_inside_root(
+    server_with_mock_generator: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = server_with_mock_generator
+    root = tmp_path / "traces"
+    target = root / "captures"
+    target.mkdir(parents=True)
+    (root / "link").symlink_to(target, target_is_directory=True)
+    monkeypatch.setenv("TLLM_TORCH_PROFILER_DIR", str(root))
+
+    response = asyncio.run(server.start_profile(StartProfileRequest(output_dir="link/run")))
+
+    assert response.status_code == 200
+    server.generator.start_profile.assert_called_once()
+    assert server.generator.start_profile.call_args.kwargs["output_dir"] == str(
+        (target / "run").resolve()
+    )
+
+
+@pytest.mark.parametrize("path_kind", ["absolute", "parent", "symlink"])
+def test_unsigned_start_profile_rejects_paths_outside_root(
+    server_with_mock_generator, tmp_path, monkeypatch, path_kind
+):
+    server = server_with_mock_generator
+    root = tmp_path / "traces"
+    root.mkdir()
+    monkeypatch.setenv("TLLM_TORCH_PROFILER_DIR", str(root))
+    outside = tmp_path / "traces-other"
+    if path_kind == "symlink":
+        outside.mkdir()
+        (root / "link").symlink_to(outside, target_is_directory=True)
+        output_dir = "link/capture"
+    elif path_kind == "parent":
+        output_dir = "../traces-other"
+    else:
+        output_dir = str(outside)
+    response = asyncio.run(server.start_profile(StartProfileRequest(output_dir=output_dir)))
+
+    assert response.status_code == 400
+    assert _extract_json(response) == {
+        "success": False,
+        "message": (
+            "output_dir must stay within TLLM_TORCH_PROFILER_DIR when request signing is disabled"
+        ),
+    }
+    server.generator.start_profile.assert_not_called()
+
+
+@pytest.mark.parametrize("root", [None, ""], ids=["unset", "empty"])
+def test_unsigned_start_profile_requires_root(server_with_mock_generator, monkeypatch, root):
+    server = server_with_mock_generator
+    if root is None:
+        monkeypatch.delenv("TLLM_TORCH_PROFILER_DIR", raising=False)
+    else:
+        monkeypatch.setenv("TLLM_TORCH_PROFILER_DIR", root)
+    response = asyncio.run(server.start_profile(StartProfileRequest(output_dir="my_traces")))
+
+    assert response.status_code == 400
+    assert _extract_json(response) == {
+        "success": False,
+        "message": "output_dir needs runtime-control request signing or TLLM_TORCH_PROFILER_DIR",
+    }
+    server.generator.start_profile.assert_not_called()
 
 
 def test_stop_profile(server_with_mock_generator):
@@ -170,12 +238,14 @@ def test_invalid_profile_options_rejected_by_http_schema(profile_client, payload
     server.generator.start_profile.assert_not_called()
 
 
-def test_profile_routes_enforce_runtime_control_auth_when_key_configured(tmp_path):
+def test_profile_routes_enforce_runtime_control_auth_when_key_configured(tmp_path, monkeypatch):
     from test_common.serve.app_factory import AggConfig, isolated_serve_env
 
     from tensorrt_llm.serve.runtime_control_auth import build_runtime_control_auth_headers
 
     key = "test-profile-control-key"
+    monkeypatch.setenv("TLLM_TORCH_PROFILER_DIR", str(tmp_path / "root"))
+    output_dir = str(tmp_path / "outside")
     with isolated_serve_env(tmp_path) as env:
         server = env.build_openai_server(AggConfig(env=(("TRTLLM_RUNTIME_CONTROL_API_KEY", key),)))
         server.generator.start_profile = MagicMock()
@@ -187,7 +257,7 @@ def test_profile_routes_enforce_runtime_control_auth_when_key_configured(tmp_pat
         server.generator.start_profile.assert_not_called()
         server.generator.stop_profile.assert_not_called()
 
-        body = b"{}"
+        body = json.dumps({"output_dir": output_dir}).encode("utf-8")
         start_headers = build_runtime_control_auth_headers(key, "POST", "/start_profile", body)
         assert (
             client.post(
@@ -200,6 +270,7 @@ def test_profile_routes_enforce_runtime_control_auth_when_key_configured(tmp_pat
         stop_headers = build_runtime_control_auth_headers(key, "POST", "/stop_profile", b"")
         assert client.post("/stop_profile", headers=stop_headers).status_code == 200
         server.generator.start_profile.assert_called_once()
+        assert server.generator.start_profile.call_args.kwargs["output_dir"] == output_dir
         server.generator.stop_profile.assert_called_once()
 
 

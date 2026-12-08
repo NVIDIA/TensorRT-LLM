@@ -48,6 +48,7 @@ __all__ = [
     "StopProfileRequest",
     "PostprocArgs",
     "PostprocParams",
+    "PROFILE_EXPORT_FAILED",
 ]
 
 # Mirrors C++ executor.h Request::kDefaultPriority
@@ -58,6 +59,7 @@ PROFILE_STOP_TIMEOUT_S = 30.0
 PROFILE_STOP_TIMEOUT = (
     "stop_profile: the profile window did not finish in time; "
     "its trace may still be written")
+PROFILE_EXPORT_FAILED = "stop_profile: trace export failed"
 
 
 def profile_trace_filename(profile_id: str, rank: int,

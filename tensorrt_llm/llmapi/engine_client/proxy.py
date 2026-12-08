@@ -45,9 +45,10 @@ from ...executor.executor import GenerationExecutor
 from ...executor.ipc import FusedIpcQueue, IpcQueue, RawServeEngineFrame
 from ...executor.postproc_worker import PostprocWorker
 from ...executor.prompt_tail import PromptTailPolicy
-from ...executor.request import (PROFILE_STOP_TIMEOUT, PROFILE_STOP_TIMEOUT_S,
-                                 CancellingRequest, GenerationRequest,
-                                 StartProfileRequest, StopProfileRequest)
+from ...executor.request import (PROFILE_EXPORT_FAILED, PROFILE_STOP_TIMEOUT,
+                                 PROFILE_STOP_TIMEOUT_S, CancellingRequest,
+                                 GenerationRequest, StartProfileRequest,
+                                 StopProfileRequest)
 from ...executor.result import GenerationResult, IterationResult
 from ...executor.rpc import RPCClient
 from ...executor.rpc.rpc_common import RPCError, get_unique_ipc_addr
@@ -919,40 +920,27 @@ class GenerationExecutorProxy(GenerationExecutor):
         cumulative ``timeout`` elapses across any number of stale-ack
         consumptions.
 
-        If a stale or out-of-order ack is read (e.g. the previous call
-        timed out and its ack arrived after we returned), we discard it
-        and keep waiting for the matching request.
+        Stale acks cannot complete the current request. An export failure
+        from a timed-out stop is reported on the next successful stop,
+        unless a successful start supersedes it. A matching successful
+        start also clears the IDs of stops that previously timed out.
 
         Validation errors retain their type across IPC. Other rejections
         raise ``RuntimeError``. On ``stop`` timeout we raise ``RuntimeError``
         carrying ``PROFILE_STOP_TIMEOUT`` so callers (and HTTP ``/stop_profile``
         via 504) never mistake a slow flush for a completed trace on disk.
         """
+        timed_out_stop_ids: set[str] = getattr(self, "_timed_out_stop_ids",
+                                               set())
+        self._timed_out_stop_ids = timed_out_stop_ids
+        self._late_stop_error: str | None = getattr(self, "_late_stop_error",
+                                                    None)
         deadline = time.monotonic() + timeout
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                if expected_kind == "stop":
-                    logger.warning(
-                        f"stop_profile: timed out waiting for worker ack after "
-                        f"{timeout:.1f}s.")
-                    raise RuntimeError(PROFILE_STOP_TIMEOUT)
-                logger.warning(
-                    f"{expected_kind}_profile: timed out waiting for "
-                    f"worker ack after {timeout:.1f}s.")
-                return
+        while (remaining := deadline - time.monotonic()) > 0:
             try:
                 ack = self.profile_ack_queue.get(timeout=remaining)
             except Empty:
-                if expected_kind == "stop":
-                    logger.warning(
-                        f"stop_profile: timed out waiting for worker ack after "
-                        f"{timeout:.1f}s.")
-                    raise RuntimeError(PROFILE_STOP_TIMEOUT)
-                logger.warning(
-                    f"{expected_kind}_profile: timed out waiting for "
-                    f"worker ack after {timeout:.1f}s.")
-                return
+                break
             if isinstance(ack, RawServeEngineFrame):
                 from ...executor.zmq_wire.worker_bridge import \
                     decode_profile_ack_raw_frame
@@ -961,10 +949,19 @@ class GenerationExecutorProxy(GenerationExecutor):
                     self.profile_ack_queue.hmac_key,
                     verify_hmac=False)
             kind, error, *rest = ack
-            if kind != expected_kind or len(rest) != 1 or rest[0] != request_id:
+            ack_id = rest[0] if len(rest) == 1 else None
+            if kind != expected_kind or ack_id != request_id:
+                if ack_id is not None:
+                    if kind == "stop" and ack_id in timed_out_stop_ids:
+                        timed_out_stop_ids.remove(ack_id)
+                        if error is not None and str(error).startswith(
+                                PROFILE_EXPORT_FAILED):
+                            self._late_stop_error = str(error)
+                    elif kind == "start" and error is None:
+                        self._late_stop_error = None
                 logger.warning(
                     f"Discarding stale profile ack for {kind!r} "
-                    f"(request ID {rest[0] if len(rest) == 1 else None!r}); "
+                    f"(request ID {ack_id!r}); "
                     f"waiting for {expected_kind!r} (request ID {request_id!r})."
                 )
                 continue
@@ -972,7 +969,20 @@ class GenerationExecutorProxy(GenerationExecutor):
                 raise error
             if error is not None:
                 raise RuntimeError(error)
+            if expected_kind == "start":
+                timed_out_stop_ids.clear()
+                self._late_stop_error = None
+            elif expected_kind == "stop" and self._late_stop_error is not None:
+                late_error = self._late_stop_error
+                self._late_stop_error = None
+                raise RuntimeError(late_error)
             return
+        logger.warning(
+            f"{expected_kind}_profile: timed out waiting for worker ack "
+            f"after {timeout:.1f}s.")
+        if expected_kind == "stop":
+            timed_out_stop_ids.add(request_id)
+            raise RuntimeError(PROFILE_STOP_TIMEOUT)
 
     def _ensure_profile_ack_queue(self):
         """Bind the ack channel, once, on first profile control request.
