@@ -6834,6 +6834,24 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "them, which saves the most writes; lower values keep more distinct blocks on disk when disk capacity, "
         "not write bandwidth, limits reuse. Only used by KV cache manager v2 with a disk cache."
     )
+    disk_direct_io: bool = Field(
+        default=False,
+        status="prototype",
+        description=
+        "Open disk KV cache backing files with O_DIRECT (bypassing the OS page cache) when cold pages are "
+        "4 KiB-aligned and the filesystem passes a 4 KiB direct I/O probe; falls back to buffered I/O otherwise. "
+        "Opt-in (default False). Only used by KV cache manager v2 with a disk cache."
+    )
+    disk_host_reserve_fraction: float = Field(
+        default=0.0,
+        ge=0.0,
+        lt=1.0,
+        status="prototype",
+        description=
+        "Fraction of host KV cache slots in [0, 1) to keep free by proactively writing the coldest host pages "
+        "to disk in the background ahead of demand. Requires `disk_io_threads` > 0 and is disabled automatically "
+        "on lock-step ranks (TP without attention DP, PP, or CP). Opt-in (default 0.0). Only used by KV cache "
+        "manager v2 with a disk cache.")
     cross_kv_cache_fraction: Optional[float] = Field(
         default=None,
         description=
@@ -7062,8 +7080,10 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         default=0,
         ge=0,
         description=
-        "Number of queued context requests to prefetch disk-tier KV cache blocks to host for. "
-        "Set to 0 to disable prefetch. Only effective with KV cache manager v2 and block reuse enabled."
+        "Maximum number of queued context requests concurrently prefetching disk-tier KV cache blocks to host. "
+        "When attention TP is 1 with no PP or CP and a disk tier is configured, context requests with disk-resident "
+        "prefix blocks wait out of scheduling until their async disk reads land in host memory rather than stalling "
+        "admission on disk I/O. Set to 0 to disable. Only effective with KV cache manager v2 and block reuse enabled."
     )
 
     # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
@@ -7323,6 +7343,10 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
             raise ValueError(
                 "kv_cache_config.disk_write_through requires disk_io_threads > 0"
             )
+        if self.disk_host_reserve_fraction > 0.0 and self.disk_io_threads == 0:
+            raise ValueError(
+                "kv_cache_config.disk_host_reserve_fraction > 0 requires disk_io_threads > 0"
+            )
         disk_options = [
             name for name, value in (
                 ("disk_io_threads", self.disk_io_threads > 0),
@@ -7331,6 +7355,9 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
                 ("disk_write_through", self.disk_write_through),
                 ("disk_protected_copy_fraction",
                  self.disk_protected_copy_fraction != 1.0),
+                ("disk_direct_io", self.disk_direct_io),
+                ("disk_host_reserve_fraction",
+                 self.disk_host_reserve_fraction > 0.0),
             ) if value
         ]
         if disk_options:
@@ -7341,6 +7368,11 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
             if self.use_kv_cache_manager_v2 is False:
                 raise ValueError(
                     f"kv_cache_config.{', '.join(disk_options)} requires use_kv_cache_manager_v2"
+                )
+            if self.disk_direct_io and self.disk_io_threads == 0:
+                logger.warning(
+                    "kv_cache_config.disk_direct_io is enabled with disk_io_threads=0: "
+                    "every disk transfer will run synchronously inside a CUDA host callback."
                 )
             if not self.enable_block_reuse and (
                     self.disk_keep_copy_after_restore

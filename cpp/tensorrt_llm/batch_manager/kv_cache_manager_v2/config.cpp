@@ -171,6 +171,19 @@ void DiskCacheTierConfig::validate() const
     {
         throw std::invalid_argument("DiskCacheTierConfig: protectedCopyFraction must be between 0 and 1");
     }
+    if (!(hostReserveFraction >= 0.0F && hostReserveFraction < 1.0F)) // also rejects NaN
+    {
+        throw std::invalid_argument("DiskCacheTierConfig: hostReserveFraction must be in [0, 1)");
+    }
+    if (hostReserveFraction > 0.0F && numIoThreads == 0)
+    {
+        throw std::invalid_argument("DiskCacheTierConfig: hostReserveFraction > 0 requires numIoThreads > 0");
+    }
+    if (lockStepDiskIo && (writeThrough || hostReserveFraction > 0.0F))
+    {
+        throw std::invalid_argument(
+            "DiskCacheTierConfig: lockStepDiskIo is incompatible with writeThrough and hostReserveFraction > 0");
+    }
 }
 
 void RemoteCacheTierConfig::validate() const

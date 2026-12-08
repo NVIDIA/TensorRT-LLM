@@ -68,6 +68,7 @@ def _manager() -> Mock:
     manager.kv_connector_manager = None
     manager.enable_block_reuse = False
     manager._has_cp_helix = False
+    manager._disk_tier_enabled = False
     manager.num_locality_domains = 1
     manager._keep_growth_block = False
     manager.num_extra_kv_tokens = 0
