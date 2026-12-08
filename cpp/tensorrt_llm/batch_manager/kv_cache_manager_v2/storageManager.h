@@ -938,11 +938,17 @@ private:
     //! what the codec said about each life cycle, and the pool groups that follow from it.
     struct ColdLayout
     {
+        explicit ColdLayout(std::unique_ptr<IKvCacheColdPageCodec> c)
+            : codec(std::move(c))
+            , maxPageBytes(0)
+        {
+        }
+
         std::unique_ptr<IKvCacheColdPageCodec> codec;
         TypedVec<LifeCycleId, LayerGroupId> batchingLayerGroupIds;   // codec batching representative per life cycle
         TypedVec<LifeCycleId, PageIndexLocation> pageIndexLocations; // codec-selected index-array location
         TypedVec<LifeCycleId, size_t> pageBytesByLifeCycle;
-        size_t maxPageBytes = 0;
+        size_t maxPageBytes;
         LifeCyclePoolGroupMapping poolGroupMapping;
         TypedVec<PoolGroupIndex, SlotDesc> slotDescList;
         TypedVec<PoolGroupIndex, TypedVec<PoolIndex, size_t>> slotSizeLists;

@@ -2025,14 +2025,18 @@ TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> KvCacheManager::_gatherPe
                     {
                         continue;
                     }
+                    // With a level table another chain can end elsewhere; its held pages are not this level's.
+                    if (pg->cacheLevel != level)
+                    {
+                        continue;
+                    }
                     // Mirrors Python assertions for invariant checking.
                     TLLM_CHECK_DEBUG_WITH_INFO(
                         pg->status() == PageStatus::HELD, "Page in suspended KvCache must be HELD");
                     TLLM_CHECK_DEBUG_WITH_INFO(
                         (pg->scheduledForEviction() == !mStorage->isEvictionChainTail(pg->cacheLevel)),
                         "Eviction scheduling invariant violated");
-                    // With a level table another chain can end elsewhere; its held pages are not this level's.
-                    if (pg->scheduledForEviction() || pg->cacheLevel != level)
+                    if (pg->scheduledForEviction())
                     {
                         continue;
                     }

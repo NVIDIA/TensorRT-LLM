@@ -347,11 +347,11 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     }
     if (layoutUsed[layoutIndex(CachePrecision::HIGH)])
     {
-        mColdLayouts[layoutIndex(CachePrecision::HIGH)].emplace().codec = createDefaultKvCacheColdPageCodec();
+        mColdLayouts[layoutIndex(CachePrecision::HIGH)].emplace(createDefaultKvCacheColdPageCodec());
     }
     if (layoutUsed[layoutIndex(CachePrecision::LOW)])
     {
-        mColdLayouts[layoutIndex(CachePrecision::LOW)].emplace().codec = std::move(coldPageCodec);
+        mColdLayouts[layoutIndex(CachePrecision::LOW)].emplace(std::move(coldPageCodec));
     }
     mLayerToLifeCycleIds = config.layerToLifeCycleIds();
     mSlotToPageIndices = computeSlotToPageIndices(config);
