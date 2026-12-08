@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -48,6 +49,24 @@ def test_hyperclovax_preserves_rgba_tensor_pixels():
     assert isinstance(converted, Image.Image)
     assert converted.mode == "RGBA"
     assert converted.getpixel((0, 0)) == (255, 127, 0, 255)
+
+
+@pytest.mark.parametrize("pad_before_second_image", [False, True])
+def test_hyperclovax_rejects_image_slots_the_prompt_drops(pad_before_second_image):
+    processor = HCXVisionInputProcessor.__new__(HCXVisionInputProcessor)
+    processor._config = SimpleNamespace(img_start_id=5, decoder_max_length=64)
+    processor._tokenizer = SimpleNamespace(pad_token_id=0)
+    processor.tllm_multimodal_token_id = 99
+    ids = [1, 5, 2, 0, 5, 3] if pad_before_second_image else [1, 5, 2, 5, 3]
+    preprocessed = {"vision_query_lengths": [[3, 3]], "pixel_values": [[torch.zeros(3, 2, 2)] * 2]}
+    processor._preprocess = lambda *args: (torch.tensor([ids]), preprocessed)
+    inputs = {"prompt": "", "multi_modal_data": {}}
+    if pad_before_second_image:
+        with pytest.raises(ValueError, match="fewer image slots than its images need"):
+            processor.call_with_text_prompt(inputs, None)
+    else:
+        fused, _ = processor.call_with_text_prompt(inputs, None)
+        assert fused.count(99) == 6
 
 
 def test_vila_decoded_video_pixels(monkeypatch):
