@@ -11,6 +11,10 @@ from tensorrt_llm.quantization.utils.fp8_utils import (
     unpack_col_major_tma_aligned_packed_tensor,
 )
 
+from ..kernels.kf_fp8_down_proj import K as KF_FP8_DOWN_PROJ_K
+from ..kernels.kf_fp8_down_proj import N as KF_FP8_DOWN_PROJ_N
+from ..kernels.kf_fp8_down_proj import kf_fp8_down_proj_available
+
 
 class TunableFp4Quantize(Fp4Quantize):
     CELLS = (
@@ -67,6 +71,20 @@ class Fp8ScaledGemm(OpWrapper):
             return torch.ops.trtllm.cute_dsl_fp8_per_tensor_gemm_rubin(
                 x, weight, input_scale=scale_x, weight_scale=scale_w, output_dtype=dtype
             )
+        if (
+            not cuda_core
+            and dtype == torch.bfloat16
+            and output_buffer_kind == int(BufferKind.DEFAULT)
+            and x.is_cuda
+            and weight.is_cuda
+            and x.dtype == torch.float8_e4m3fn
+            and weight.dtype == torch.float8_e4m3fn
+            and x.ndim == 2
+            and weight.shape == (KF_FP8_DOWN_PROJ_N, KF_FP8_DOWN_PROJ_K)
+            and x.shape[1] == KF_FP8_DOWN_PROJ_K
+            and kf_fp8_down_proj_available()
+        ):
+            return torch.ops.trtllm.minimax_h3_kf_fp8_down_proj(x, weight, scale_x, scale_w)
         mm = torch.ops.trtllm.cuda_scaled_mm if cuda_core else torch.ops.trtllm.cublas_scaled_mm
         return mm(
             x,

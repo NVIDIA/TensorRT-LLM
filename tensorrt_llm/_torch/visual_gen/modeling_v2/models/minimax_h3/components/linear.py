@@ -24,9 +24,6 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.quantization.fp8_quantiz
     native_fp8_per_tensor_quantize,
     native_static_fp8_per_tensor_quantize,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.quantization.fp8_static_quantize import (
-    fp8_static_quantize,
-)
 from tensorrt_llm._utils import get_sm_version, is_sm_100f, mpi_disabled
 from tensorrt_llm.bindings import ipc_nvls_supported
 from tensorrt_llm.bindings.internal.thop import BufferKind
@@ -35,6 +32,7 @@ from tensorrt_llm.mapping import Mapping, MpiTopology
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
+from ..kernels.fp8_static_quant import h3_fp8_static_quant
 from ..ops.nvfp4_gemm_allreduce import nvfp4_gemm_allreduce
 from ..ops.quantized_gemm import fp8_block_gemm, fp8_scaled_gemm, low_m_limit, tunable_fp4_quantize
 from .projection_weights import load_projection
@@ -363,12 +361,14 @@ class Linear(nn.Module):
                 x, scale = native_fp8_per_tensor_quantize(x)
                 scale = scale.float()
             elif (
-                not torch.compiler.is_compiling()
-                and x.dtype == torch.bfloat16
+                x.dtype == torch.bfloat16
                 and x.is_contiguous()
-                and x.numel() >= 1 << 23
+                and x.is_cuda
+                and scale.dtype == torch.float32
+                and scale.numel() == 1
+                and x.numel() >= 1 << 20
             ):
-                x = fp8_static_quantize(x, scale)
+                x = h3_fp8_static_quant(x, scale)
             else:
                 x = native_static_fp8_per_tensor_quantize(x, scale)
         kind, group = self._output_allocation()
@@ -389,9 +389,13 @@ class Linear(nn.Module):
     def _nvfp4(self, x, bias):
         orig = x.shape
         x = x.reshape(-1, orig[-1])
-        amax = x.abs().amax().float()
-        scale = (448.0 * 6.0) / amax
-        alpha = (amax / (448.0 * 6.0)) * self.weight_scale_2
+        if self.input_scale is None or self.force_dynamic_quantization:
+            amax = x.abs().amax().float()
+            scale = (448.0 * 6.0) / amax
+            alpha = (amax / (448.0 * 6.0)) * self.weight_scale_2
+        else:
+            scale = self.input_scale
+            alpha = self.alpha
         q, sf = tunable_fp4_quantize(x, scale, 16)
         if self.use_fused_gemm_allreduce:
             output = nvfp4_gemm_allreduce(

@@ -22,7 +22,11 @@ import torch
 from torch import nn
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.quantization.fp8_quantize import (
+    native_static_fp8_per_tensor_quantize,
+)
 
+from ..kernels.kf_fp8_qkv_rope import kf_fp8_qkv_rope, kf_fp8_qkv_rope_available
 from ..ops.qkv_qk_rope import h3_qkv_qk_norm_rope
 from ..ops.rope import apply_minimax_h3_qk_norm_rope_bf16, apply_minimax_h3_rotary_emb
 from ..ops.vsa import H3VSAMetadata, h3_vsa_attention
@@ -159,17 +163,7 @@ class MiniMaxH3Attention(nn.Module):
             dtype=model_config.torch_dtype,
             has_weights=True,
         )
-        self.fuse_qkv_qk_epilogue = (
-            not self.use_async_ulysses
-            and h3_qkv_qk_norm_rope.supports_module(
-                qkv_proj=self.qkv_proj,
-                norm_q=self.norm_q,
-                norm_k=self.norm_k,
-                local_num_heads=self.local_num_attention_heads,
-                local_num_kv_heads=self.local_num_key_value_heads,
-                head_dim=self.head_dim,
-            )
-        )
+        self.refresh_qkv_qk_epilogue()
         self.to_out = nn.ModuleList(
             [
                 Linear(
@@ -193,6 +187,19 @@ class MiniMaxH3Attention(nn.Module):
         )
         self.attn = wrap_parallel_attention(
             inner, visual_gen_mapping=vgm, async_ulysses=self.use_async_ulysses, config=model_config
+        )
+
+    def refresh_qkv_qk_epilogue(self) -> None:
+        self.fuse_qkv_qk_epilogue = (
+            not self.use_async_ulysses
+            and h3_qkv_qk_norm_rope.supports_module(
+                qkv_proj=self.qkv_proj,
+                norm_q=self.norm_q,
+                norm_k=self.norm_k,
+                local_num_heads=self.local_num_attention_heads,
+                local_num_kv_heads=self.local_num_key_value_heads,
+                head_dim=self.head_dim,
+            )
         )
 
     def get_qkv(self, x):
@@ -227,9 +234,14 @@ class MiniMaxH3Attention(nn.Module):
             if norm.allreduce is not None or norm.use_gemma or norm.weight.dtype != torch.bfloat16:
                 return False
         cos, sin = rotary_emb
+        valid_dtype = hidden_states.dtype == torch.bfloat16 or (
+            hidden_states.dtype == torch.float8_e4m3fn
+            and self.qkv_proj.has_fp8_qdq
+            and self.qkv_proj.dtype == torch.bfloat16
+        )
         if (
             not hidden_states.is_cuda
-            or hidden_states.dtype != torch.bfloat16
+            or not valid_dtype
             or hidden_states.ndim != 3
             or cos.shape != (hidden_states.shape[1], cos.shape[-1])
             or sin.shape != cos.shape
@@ -276,8 +288,104 @@ class MiniMaxH3Attention(nn.Module):
         )
         return self.to_out[0](hidden_states)
 
+    def _can_use_kf_fp8_qkv_rope(
+        self,
+        hidden_states: torch.Tensor,
+        rotary_emb: Optional[tuple[torch.Tensor, torch.Tensor]],
+    ) -> bool:
+        if (
+            not kf_fp8_qkv_rope_available()
+            or self.use_async_ulysses
+            or rotary_emb is None
+            or hidden_states.ndim != 3
+            or hidden_states.shape[0] != 1
+            or hidden_states.shape[2] != 5376
+            or not hidden_states.is_cuda
+            or hidden_states.dtype not in (torch.float8_e4m3fn, torch.bfloat16)
+        ):
+            return False
+        qkv_proj = self.qkv_proj
+        if (
+            not qkv_proj.has_fp8_qdq
+            or qkv_proj.force_dynamic_quantization
+            or qkv_proj.bias is not None
+            or qkv_proj.tp_size != 1
+            or qkv_proj.all_reduce is not None
+            or qkv_proj.input_scale is None
+            or qkv_proj.weight_scale is None
+            or qkv_proj.weight.shape != (21504, 5376)
+            or qkv_proj.weight.dtype != torch.float8_e4m3fn
+            or qkv_proj.weight.device != hidden_states.device
+        ):
+            return False
+        if (
+            self.local_num_attention_heads != 56
+            or self.local_num_key_value_heads != 56
+            or self.head_dim != 128
+            or self.norm_q.weight is None
+            or self.norm_k.weight is None
+            or self.norm_q.weight.shape != (128,)
+            or self.norm_k.weight.shape != (128,)
+            or self.norm_q.weight.dtype != torch.bfloat16
+            or self.norm_k.weight.dtype != torch.bfloat16
+            or self.norm_q.weight.device != hidden_states.device
+            or self.norm_k.weight.device != hidden_states.device
+            or abs(float(self.norm_q.variance_epsilon) - 1e-5) > 1e-12
+            or abs(float(self.norm_k.variance_epsilon) - 1e-5) > 1e-12
+        ):
+            return False
+        cos, sin = rotary_emb
+        seq_len = hidden_states.shape[1]
+        if (
+            not cos.is_cuda
+            or not sin.is_cuda
+            or cos.device != hidden_states.device
+            or sin.device != hidden_states.device
+            or cos.shape != (seq_len, 96)
+            or sin.shape != (seq_len, 96)
+            or cos.dtype not in (torch.float32, torch.bfloat16)
+            or sin.dtype not in (torch.float32, torch.bfloat16)
+        ):
+            return False
+        if torch.is_grad_enabled() and any(
+            t.requires_grad
+            for t in (
+                hidden_states,
+                qkv_proj.weight,
+                self.norm_q.weight,
+                self.norm_k.weight,
+                cos,
+                sin,
+            )
+        ):
+            return False
+        return True
+
     def _project_qkv(self, hidden_states, rotary_emb):
         batch_size, sequence_length = hidden_states.shape[:2]
+        if self._can_use_kf_fp8_qkv_rope(hidden_states, rotary_emb):
+            assert rotary_emb is not None
+            cos, sin = rotary_emb
+            x_2d = hidden_states.reshape(sequence_length, hidden_states.shape[-1])
+            if x_2d.dtype != torch.float8_e4m3fn:
+                x_2d = native_static_fp8_per_tensor_quantize(
+                    x_2d.contiguous(), self.qkv_proj.input_scale
+                )
+            q_2d, k_2d, v_2d = kf_fp8_qkv_rope(
+                x_2d,
+                self.qkv_proj.weight,
+                self.qkv_proj.input_scale,
+                self.qkv_proj.weight_scale,
+                self.norm_q.weight,
+                self.norm_k.weight,
+                cos,
+                sin,
+            )
+            return (
+                q_2d.view(batch_size, sequence_length, self.local_q_dim),
+                k_2d.view(batch_size, sequence_length, self.local_kv_dim),
+                v_2d.view(batch_size, sequence_length, self.local_kv_dim),
+            )
         if h3_qkv_qk_norm_rope.can_use(
             enabled=self.fuse_qkv_qk_epilogue and self.fuse_qk_norm_rope,
             weight=self.qkv_proj.weight,

@@ -1,12 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import torch
 from torch import nn
 
 from tensorrt_llm._utils import get_sm_version
 
 from ....catalog.activation.swiglu import swiglu
 from ....catalog.activation.swiglu_block_fp8 import swiglu_block_fp8
+from ..kernels.sp_fp8_ffn_cutedsl import K_DIM as _SP_FP8_FFN_K
+from ..kernels.sp_fp8_ffn_cutedsl import N_DIM as _SP_FP8_FFN_N2
+from ..kernels.sp_fp8_ffn_cutedsl import sp_fp8_ffn_cutedsl, sp_fp8_ffn_cutedsl_available
 from ..ops.ffn_swiglu import h3_gate_up_swiglu
 from .linear import Linear, projection_shard_bounds
 
@@ -68,6 +72,16 @@ class GatedMLP(nn.Module):
             self.fuse_bf16_gate_up_swiglu
             and h3_gate_up_swiglu.supports_projection(self.gate_up_proj)
         )
+        self._sp_fp8_ffn_cutedsl_supported = sp_fp8_ffn_cutedsl_available()
+
+    def refresh_bf16_gate_up_swiglu(self) -> None:
+        """Re-evaluate BF16 fused gate_up + SwiGLU eligibility after quantization exclusions."""
+        enable = not self.gate_up_proj.has_any_quant and self.gate_up_proj.dtype == torch.bfloat16
+        self.fuse_bf16_gate_up_swiglu = bool(enable and h3_gate_up_swiglu.available())
+        self._fuse_gate_up_swiglu_static = (
+            self.fuse_bf16_gate_up_swiglu
+            and h3_gate_up_swiglu.supports_projection(self.gate_up_proj)
+        )
 
     def _can_fuse_gate_up_swiglu_bf16(self, x):
         return h3_gate_up_swiglu.can_use(
@@ -76,7 +90,39 @@ class GatedMLP(nn.Module):
             x=x,
         )
 
+    def _can_fuse_gate_up_swiglu_fp8(self, x):
+        return (
+            self._sp_fp8_ffn_cutedsl_supported
+            and self.gate_up_proj.has_fp8_qdq
+            and self.down_proj.has_fp8_qdq
+            and not self.gate_up_proj.force_dynamic_quantization
+            and not self.down_proj.force_dynamic_quantization
+            and self.gate_up_proj.bias is None
+            and self.gate_up_proj.input_scale is not None
+            and self.gate_up_proj.weight_scale is not None
+            and self.down_proj.input_scale is not None
+            and self.gate_up_proj.weight.shape == (_SP_FP8_FFN_N2, _SP_FP8_FFN_K)
+            and self.gate_up_proj.weight.dtype == torch.float8_e4m3fn
+            and x.is_cuda
+            and x.ndim >= 2
+            and x.shape[-1] == _SP_FP8_FFN_K
+            and x.dtype in (torch.float8_e4m3fn, torch.bfloat16)
+            and self.gate_up_proj.weight.device == x.device
+            and not torch.is_grad_enabled()
+        )
+
     def forward(self, x):
+        if self._can_fuse_gate_up_swiglu_fp8(x):
+            orig_shape = x.shape
+            x_2d = x.reshape(-1, orig_shape[-1])
+            mid_fp8 = sp_fp8_ffn_cutedsl(
+                x_2d,
+                self.gate_up_proj.weight,
+                self.gate_up_proj.input_scale.reshape(1),
+                self.gate_up_proj.weight_scale.reshape(1),
+                self.down_proj.input_scale.reshape(1),
+            )
+            return self.down_proj(mid_fp8.reshape(*orig_shape[:-1], mid_fp8.shape[-1]))
         if self._can_fuse_gate_up_swiglu_bf16(x):
             h = h3_gate_up_swiglu(x.reshape(-1, x.shape[-1]), self.gate_up_proj.weight)
             return self.down_proj(h.reshape(*x.shape[:-1], h.shape[-1]))
