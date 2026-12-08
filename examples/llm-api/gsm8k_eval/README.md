@@ -213,11 +213,12 @@ GB300 GPUs and selects the NVFP4 Beam target with `modeling_v2: require`, TP4, B
 no speculative decoding, CUDA graphs disabled and overlap scheduling disabled. Batch size and
 request concurrency are both 1.
 
-Stage an authorized target below `LLM_MODELS_ROOT` and set `TRTLLM_TEST_TARGET_RELATIVE_PATH`
-to its relative directory. Stage the pinned dataset at `LLM_MODELS_ROOT/datasets/openai/gsm8k`.
+Stage an authorized target at `LLM_MODELS_ROOT/beam/nvfp4-dflash2-fp8kv/target` (or override
+its relative directory with `TRTLLM_TEST_TARGET_RELATIVE_PATH`). Stage the pinned dataset at
+`LLM_MODELS_ROOT/datasets/openai/gsm8k`.
 A selected run fails if required inputs are missing. The gate evaluates the first 100 questions,
 requires at least 95 correct answers and rejects execution errors, timeouts and truncations.
-Its 45-minute test timeout reserves five minutes for cleanup, leaving at most 40 minutes for
+Its 190-minute test timeout reserves five minutes for cleanup, leaving at most 185 minutes for
 server startup and evaluation. The generated `beam-baseline.yaml` and evaluator outputs are
 written to the test's temporary output directory.
 

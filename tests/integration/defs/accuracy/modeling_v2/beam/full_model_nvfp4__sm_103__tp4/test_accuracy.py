@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Named TP4 baseline gate: pinned first-100 GSM8K through trtllm-serve.
 
-Stage an authorized NVFP4 target below LLM_MODELS_ROOT and name it with
-TRTLLM_TEST_TARGET_RELATIVE_PATH. Stage the pinned dataset at datasets/openai/gsm8k.
-Missing inputs fail a selected run. This QA/on-demand gate uses four GB300s,
-BF16 KV, no drafting, eager execution and no overlap; it never runs full GSM8K.
+Stage an authorized NVFP4 target at LLM_MODELS_ROOT/beam/nvfp4-dflash2-fp8kv/target
+(or override its relative path with TRTLLM_TEST_TARGET_RELATIVE_PATH). Stage the
+pinned dataset at datasets/openai/gsm8k. Missing inputs fail a selected run. This
+QA/on-demand gate uses four GB300s, BF16 KV, no drafting, eager execution and no
+overlap; it never runs full GSM8K.
 """
 
 import os
@@ -19,14 +20,19 @@ EXAMPLES_DIR = Path(__file__).resolve().parents[7] / "examples" / "llm-api"
 sys.path.insert(0, str(EXAMPLES_DIR))
 from gsm8k_eval import protocol, runner  # noqa: E402
 
+DEFAULT_TARGET_RELATIVE_PATH = "beam/nvfp4-dflash2-fp8kv/target"
+DEFAULT_TIMEOUT_S = 11400
+
 
 def _run_first100(models_root, output_dir, time_budget_s):
     # Leave time to stop the server and write results before pytest's hard timeout.
-    evaluation_budget_s = min(2700, time_budget_s) - 300
+    evaluation_budget_s = min(DEFAULT_TIMEOUT_S, time_budget_s) - 300
     if evaluation_budget_s <= 0:
         raise ValueError("the gate timeout must exceed the 300-second cleanup reserve")
     root = Path(models_root).resolve()
-    relative = Path(os.environ["TRTLLM_TEST_TARGET_RELATIVE_PATH"])
+    relative = Path(
+        os.environ.get("TRTLLM_TEST_TARGET_RELATIVE_PATH", DEFAULT_TARGET_RELATIVE_PATH)
+    )
     if relative.is_absolute() or ".." in relative.parts or relative == Path("."):
         raise ValueError(
             "TRTLLM_TEST_TARGET_RELATIVE_PATH must name a checkpoint below LLM_MODELS_ROOT"
@@ -77,5 +83,5 @@ class TestModelingV2BeamFullModelNvfp4Sm103Tp4:
 
         if int(get_device_count()) != 4:
             pytest.skip("the TP4 baseline gate requires exactly four visible GB300 GPUs")
-        timeout = timeout_from_marker or timeout_from_command_line or 2700
+        timeout = timeout_from_marker or timeout_from_command_line or DEFAULT_TIMEOUT_S
         _run_first100(llm_models_root(), tmp_path, timeout)

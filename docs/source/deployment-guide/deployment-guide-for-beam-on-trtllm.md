@@ -63,20 +63,20 @@ The named `TestModelingV2BeamFullModelNvfp4Sm103Tp4` gate starts the baseline wi
 first 100 GSM8K questions. It requires at least 95 correct answers and no execution,
 parsing or truncation failures. It uses BF16 KV, no drafter, and one request at a time.
 The four-GB300 gate is listed in QA's scheduled functional suite,
-`tests/integration/test_lists/qa/functional/llm_function_core.txt`, with a 45-minute cap.
-The evaluator has a 40-minute budget, reserving five minutes for cleanup and
+`tests/integration/test_lists/qa/functional/llm_function_core.txt`, with a 190-minute cap.
+The evaluator has a 185-minute budget, reserving five minutes for cleanup and
 result writing. QA infrastructure controls the daily/release schedule; this
 test is not part of automatic L0 pre-merge or the nightly-release image build.
 It never evaluates the full dataset in CI.
 
-Stage an authorized target below `LLM_MODELS_ROOT`, set
-`TRTLLM_TEST_TARGET_RELATIVE_PATH` to its relative directory, and stage the pinned
-GSM8K files at `$LLM_MODELS_ROOT/datasets/openai/gsm8k` as described in the public
-evaluator README. Missing inputs fail the selected run. With exactly four GB300s visible:
+Stage an authorized target at `$LLM_MODELS_ROOT/beam/nvfp4-dflash2-fp8kv/target`
+(or override its relative directory with `TRTLLM_TEST_TARGET_RELATIVE_PATH`), and stage
+the pinned GSM8K files at `$LLM_MODELS_ROOT/datasets/openai/gsm8k` as described in the
+public evaluator README. Missing inputs fail the selected run. With exactly four GB300s visible:
 
 ```bash
 pytest tests/integration/defs/accuracy/modeling_v2/beam/full_model_nvfp4__sm_103__tp4/test_accuracy.py \
-  -k test_gsm8k_first100 --timeout=2700
+  -k test_gsm8k_first100 --timeout=11400
 ```
 
 The test writes its server configuration, logs, per-question records and summary

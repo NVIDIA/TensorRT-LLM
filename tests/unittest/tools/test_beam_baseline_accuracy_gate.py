@@ -19,7 +19,7 @@ spec.loader.exec_module(gate)
 
 
 @pytest.mark.parametrize("passed", [True, False])
-@pytest.mark.parametrize("timeout,budget", [(3600, 2400), (2700, 2400), (600, 300)])
+@pytest.mark.parametrize("timeout,budget", [(14400, 11100), (11400, 11100), (600, 300)])
 def test_gate_uses_baseline_and_propagates_public_verdict(
     tmp_path, monkeypatch, passed, timeout, budget
 ):
@@ -53,6 +53,7 @@ def test_gate_uses_baseline_and_propagates_public_verdict(
     assert config["modeling_v2"] == "require"
     assert config["checkpoint_format"] == "beam_nvfp4"
     assert config["tensor_parallel_size"] == 4
+    assert config["max_batch_size"] == 1
     assert config["cuda_graph_config"] is None and config["disable_overlap_scheduler"]
     assert "speculative_config" not in config
 
@@ -64,9 +65,34 @@ def test_timeout_must_allow_cleanup(tmp_path, monkeypatch, timeout):
         gate._run_first100(tmp_path, tmp_path / "results", timeout)
 
 
-@pytest.mark.parametrize("relative", ["../outside", "/outside", "missing"])
+@pytest.mark.parametrize("relative", ["", ".", "../outside", "/outside", "missing"])
 def test_missing_or_invalid_checkpoint_fails_before_launch(tmp_path, monkeypatch, relative):
+    (tmp_path / "beam/nvfp4-dflash2-fp8kv/target").mkdir(parents=True)
     monkeypatch.setenv("TRTLLM_TEST_TARGET_RELATIVE_PATH", relative)
     monkeypatch.setattr(gate.runner, "run", lambda **kwargs: pytest.fail("unexpected launch"))
     with pytest.raises(ValueError):
-        gate._run_first100(tmp_path, tmp_path / "results", 2700)
+        gate._run_first100(tmp_path, tmp_path / "results", 11400)
+
+
+def test_unset_target_env_uses_default_staged_checkpoint(tmp_path, monkeypatch):
+    root = tmp_path / "models"
+    default_target = root / "beam/nvfp4-dflash2-fp8kv/target"
+    default_target.mkdir(parents=True)
+    monkeypatch.delenv("TRTLLM_TEST_TARGET_RELATIVE_PATH", raising=False)
+    calls = []
+
+    def run(**kwargs):
+        calls.append(kwargs)
+        return {"verdict": {"passed": True, "problems": []}}
+
+    monkeypatch.setattr(gate.runner, "run", run)
+    gate._run_first100(root, tmp_path / "results", 11400)
+    (call,) = calls
+    assert call["managed"].argv[:3] == ("trtllm-serve", str(default_target), "--config")
+
+
+def test_unset_target_env_fails_when_default_checkpoint_missing(tmp_path, monkeypatch):
+    monkeypatch.delenv("TRTLLM_TEST_TARGET_RELATIVE_PATH", raising=False)
+    monkeypatch.setattr(gate.runner, "run", lambda **kwargs: pytest.fail("unexpected launch"))
+    with pytest.raises(ValueError, match="below LLM_MODELS_ROOT"):
+        gate._run_first100(tmp_path, tmp_path / "results", 11400)
