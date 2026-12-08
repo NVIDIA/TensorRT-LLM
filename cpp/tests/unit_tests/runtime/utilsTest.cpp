@@ -83,14 +83,18 @@ TEST_F(UtilsTest, LoadNpyRejectsExcessiveRank)
         auto const headerLength = static_cast<uint16_t>(header.size());
         file.write(reinterpret_cast<char const*>(&headerLength), sizeof(headerLength));
         file.write(header.data(), header.size());
+        file.close();
+        ASSERT_TRUE(file.good());
     }
-    EXPECT_THROW(utils::loadNpy(*mManager, filename.string(), MemoryType::kCPU), std::runtime_error);
+    EXPECT_THAT([&]() { (void) utils::loadNpy(*mManager, filename.string(), MemoryType::kCPU); },
+        testing::Throws<std::runtime_error>(
+            testing::Property(&std::runtime_error::what, testing::HasSubstr("Too many dimensions in npy file"))));
     fs::remove(filename);
 }
 
 TEST_F(UtilsTest, LoadStoreNpy)
 {
-    auto dims = ITensor::makeShape({2, 3, 4});
+    auto const dims = ITensor::makeShape({2, 1, 2, 1, 2, 1, 2, 1});
     auto constexpr dataType = tensorrt_llm::DataType::kFLOAT;
     ITensor::SharedPtr tensor{BufferManager::cpu(dims, dataType)};
     auto tensorRange = tensor->getBufferRange<float>();
@@ -101,10 +105,12 @@ TEST_F(UtilsTest, LoadStoreNpy)
     auto loadedTensor = utils::loadNpy(*mManager, filename, MemoryType::kCPU);
 
     ASSERT_EQ(loadedTensor->getSize(), tensor->getSize());
-    EXPECT_EQ(loadedTensor->getShape().nbDims, tensor->getShape().nbDims);
-    EXPECT_EQ(loadedTensor->getShape().d[0], tensor->getShape().d[0]);
-    EXPECT_EQ(loadedTensor->getShape().d[1], tensor->getShape().d[1]);
-    EXPECT_EQ(loadedTensor->getShape().d[2], tensor->getShape().d[2]);
+    auto const loadedShape = loadedTensor->getShape();
+    ASSERT_EQ(loadedShape.nbDims, tensorrt_llm::Dims::MAX_DIMS);
+    for (int i = 0; i < loadedShape.nbDims; ++i)
+    {
+        EXPECT_EQ(loadedShape.d[i], dims.d[i]);
+    }
 
     auto loadedTensorRange = loadedTensor->getBufferRange<float>();
     for (size_t i = 0; i < tensor->getSize(); ++i)
