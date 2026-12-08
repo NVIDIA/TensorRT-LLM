@@ -93,9 +93,20 @@ class TestSamplerHostWaitEvents:
     ) -> None:
         worker = AsyncWorkerMixin()
         worker._async_worker_init(False)
-        values = torch.arange(16, dtype=torch.float32, device="cuda").mul_(2)
+        # Allocate before the delay: allocation itself may synchronize CUDA.
+        values = torch.arange(16, dtype=torch.float32, device="cuda")
+        # Launch both kernels once first: under lazy module loading, a kernel's first launch can
+        # wait for the device to go idle, which would end the busy period before the check.
+        torch.cuda._sleep(1)
+        values.mul_(1)
+        torch.cuda.synchronize()
+        torch.cuda._sleep(200_000_000)  # keep the stream busy through the first check
+        values.mul_(2)
         event = worker._record_sampler_event()
+        # An event that was never recorded reports completion at once.
+        assert not event.cuda_event.query(), "the sampler event completed while its stream was busy"
         event.synchronize()
+        assert event.cuda_event.query()
         torch.testing.assert_close(values.cpu(), torch.arange(16).float() * 2)
         assert host_wait_event_calls == [{"blocking": True}]
 
