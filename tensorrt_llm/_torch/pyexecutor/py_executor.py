@@ -5953,6 +5953,7 @@ class PyExecutor:
                     finished_ctx_reqs = scheduled_requests.context_requests_last_chunk
                     self._send_kv_async(finished_ctx_reqs)
                 self._flush_pending_transfer_responses()
+                self._handle_nonfinite_logits(executed_batch.sample_state)
                 self._handle_capturable_guided_decoder_errors(
                     scheduled_requests, executed_batch.guided_batch_id)
                 self._handle_canceled_requests()
@@ -8336,6 +8337,7 @@ class PyExecutor:
                                 scheduled_batch)
                         self._send_kv_async(scheduled_batch.all_requests())
 
+                        self._handle_nonfinite_logits(sample_state)
                         self._handle_capturable_guided_decoder_errors(
                             scheduled_batch, guided_batch_id)
                         self._handle_canceled_requests()
@@ -8498,6 +8500,9 @@ class PyExecutor:
                         req_id
                         for req_id, _ in self._take_capturable_guided_failures(
                             batch)
+                    } | {
+                        request.py_request_id
+                        for request in batch.sample_state.nonfinite_requests
                     })
             else:
                 self._enqueue_responses([])
@@ -9535,8 +9540,9 @@ class PyExecutor:
                         # Early first-token emission. Must run after
                         # `_update_requests` (so `py_decoding_iter` is current)
                         # and `_send_kv_async` (so disagg ctx state has advanced).
-                        # The failed guided requests get their error from
-                        # _process_previous_batch instead of a first token.
+                        # The failed guided and non-finite logits requests get
+                        # their error from _process_previous_batch instead of
+                        # a first token.
                         self._stage_mark('send_kv')
                         self._emit_first_token_responses(
                             self.previous_batch.scheduled_requests,
@@ -9545,6 +9551,10 @@ class PyExecutor:
                                 for req_id, _ in
                                 self._take_capturable_guided_failures(
                                     self.previous_batch)
+                            } | {
+                                request.py_request_id
+                                for request in self.previous_batch.sample_state.
+                                nonfinite_requests
                             })
                     else:
                         # Pair the attention-DP gather invoked by
@@ -9732,8 +9742,10 @@ class PyExecutor:
         # records the page release that eviction and reuse wait on.
         self._update_v2_generation_resources(scheduled_requests)
         # The batch's sampler event was synchronized in _update_requests, so
-        # every guided decoding failure of the batch has been reported; fail
-        # those requests before their responses are built.
+        # every guided decoding failure and non-finite logits row of the batch
+        # has been reported; fail those requests before their responses are
+        # built.
+        self._handle_nonfinite_logits(self.previous_batch.sample_state)
         self._handle_guided_decoder_errors(
             scheduled_requests,
             self._take_capturable_guided_failures(self.previous_batch))
@@ -13823,27 +13835,38 @@ class PyExecutor:
             error_msg = str(e)
             logger.error(f"Encountered an error in sampling: {error_msg}")
             self._handle_errors(error_msg)
+
+    def _handle_nonfinite_logits(self, sample_state: SampleState) -> None:
+        """Fail the requests whose logits held NaN or +inf in a completed batch.
+
+        Call it where the batch's guided decoding failures are handled: after
+        _update_requests and, with the overlap scheduler, after the next batch
+        was sampled, so no in-flight sampling still uses a failed request's
+        sampler resources.
+        """
+        if not sample_state.nonfinite_requests:
             return
-        if sample_state.nonfinite_requests:
-            # Caused by one request's inputs, not by server health: fail only
-            # those requests and leave the error budget alone. The sequences
-            # of an n>1 request share one client result, so the ones sampled in
-            # this batch fail together; a sibling outside it may still own a
-            # connector load, which must not be failed from here.
-            group_ids = {
-                r.parent_request_id if r.is_child else r.py_request_id
-                for r in sample_state.nonfinite_requests
-            }
-            failed = [
-                r for r in sample_state.requests
-                if (r.parent_request_id if r.is_child else r.py_request_id
-                    ) in group_ids and r in self.active_requests
-            ]
-            logger.warning(
-                f"Failing request(s) {sorted(group_ids)}: non-finite logits")
-            self._handle_errors(NONFINITE_LOGITS_ERROR,
-                                requests=failed,
-                                charge_budget=False)
+        # Caused by one request's inputs, not by server health: fail only
+        # those requests and leave the error budget alone. The sequences of an
+        # n>1 request share one client result, so the ones sampled in this
+        # batch fail together; a sibling outside it may still own a connector
+        # load, which must not be failed from here.
+        group_ids = {
+            r.parent_request_id if r.is_child else r.py_request_id
+            for r in sample_state.nonfinite_requests
+        }
+        failed = [
+            r for r in sample_state.requests
+            if (r.parent_request_id if r.is_child else r.py_request_id
+                ) in group_ids and r in self.active_requests
+        ]
+        if not failed:
+            return
+        logger.warning(
+            f"Failing request(s) {sorted(group_ids)}: non-finite logits")
+        self._handle_errors(NONFINITE_LOGITS_ERROR,
+                            requests=failed,
+                            charge_budget=False)
 
     def _accumulate_spec_dec_stats(self, sample_state: SampleState) -> None:
         """Accumulate per-request spec-decode acceptance stats for one step.
