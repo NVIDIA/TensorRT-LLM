@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <cuda_runtime_api.h>
 #include <exception>
+#include <iterator>
 #include <utility>
 
 namespace tensorrt_llm::runtime
@@ -108,48 +109,19 @@ CUmemAccessDesc slotMemoryAccess(int device)
     return desc;
 }
 
-struct ScratchTileMapping
+// Maps the shared scratch at a segment of its size. Access is granted to a contiguous range of segments in one
+// cuMemSetAccess call once they are all mapped.
+struct ScratchConfigurator : CUDAVirtualMemoryChunk::Configurator
 {
-    size_t size;
-    CUmemGenericAllocationHandle handle;
-    std::shared_ptr<void const> owner;
-};
-
-// Maps an unbacked range with the largest shared scratch tiles of kScratchTileChunks that fit, then grants access in
-// one cuMemSetAccess call.
-struct TiledScratchConfigurator : CUDAVirtualMemoryChunk::Configurator
-{
-    TiledScratchConfigurator(
-        CUdeviceptr address, size_t size, std::vector<ScratchTileMapping> tiles, CUmemAccessDesc const& desc)
+    ScratchConfigurator(CUdeviceptr address, size_t size)
         : mAddress(address)
         , mSize(size)
-        , mTiles(std::move(tiles))
-        , mDesc(desc)
     {
     }
 
-    void setup(CUmemGenericAllocationHandle) override
+    void setup(CUmemGenericAllocationHandle handle) override
     {
-        size_t offset = 0;
-        for (auto const& tile : mTiles)
-        {
-            CUresult const result = cuMemMap(mAddress + offset, tile.size, 0, tile.handle, 0);
-            if (result != CUDA_SUCCESS)
-            {
-                if (offset > 0)
-                {
-                    cuMemUnmap(mAddress, offset);
-                }
-                TLLM_CU_CHECK(result);
-            }
-            offset += tile.size;
-        }
-        CUresult const result = cuMemSetAccess(mAddress, mSize, &mDesc, 1);
-        if (result != CUDA_SUCCESS)
-        {
-            cuMemUnmap(mAddress, mSize);
-            TLLM_CU_CHECK(result);
-        }
+        TLLM_CU_CHECK(cuMemMap(mAddress, mSize, 0, handle, 0));
     }
 
     void teardown(CUmemGenericAllocationHandle, bool) override
@@ -159,8 +131,6 @@ struct TiledScratchConfigurator : CUDAVirtualMemoryChunk::Configurator
 
     CUdeviceptr mAddress;
     size_t mSize;
-    std::vector<ScratchTileMapping> mTiles;
-    CUmemAccessDesc mDesc;
 };
 
 // Keeps the shared scratch allocation alive without creating or releasing a new handle.
@@ -226,59 +196,75 @@ UnbackedSlotMemory& UnbackedSlotMemory::getInstance()
     return *instance;
 }
 
-std::shared_ptr<UnbackedSlotMemory::Scratch const> UnbackedSlotMemory::getScratchTile(size_t tierIndex) const
+std::shared_ptr<UnbackedSlotMemory::Scratch const> UnbackedSlotMemory::getScratch(size_t size) const
 {
-    std::shared_ptr<Scratch const> scratch = mScratch[tierIndex].lock();
+    auto& cached = mScratch[size];
+    std::shared_ptr<Scratch const> scratch = cached.lock();
     if (!scratch)
     {
-        scratch
-            = std::make_shared<Scratch const>(slotMemoryProp(mDevice), kScratchTileChunks[tierIndex] * mGranularity);
-        mScratch[tierIndex] = scratch;
+        scratch = std::make_shared<Scratch const>(slotMemoryProp(mDevice), size);
+        cached = scratch;
     }
     return scratch;
 }
 
-CUDAVirtualMemoryChunk UnbackedSlotMemory::mapChunk(
-    CUdeviceptr address, size_t size, bool backed, bool hostAccessible) const
+size_t UnbackedSlotMemory::segmentEnd(std::vector<ChunkInfo> const& chunkInfo, size_t chunk, size_t end)
 {
-    CUDAVirtualMemoryChunk::CreatorPtr creator;
-    CUDAVirtualMemoryChunk::Configurators configurators;
-    if (backed)
+    ChunkInfo const& first = chunkInfo[chunk];
+    size_t next = chunk + 1;
+    while (next < end && chunkInfo[next].firstSlot == first.firstSlot && chunkInfo[next].lastSlot == first.lastSlot)
     {
-        creator = std::make_unique<SlotMemoryCreator>(mDevice, hostAccessible, size);
-        configurators.push_back(std::make_unique<UnicastConfigurator>(address, size, slotMemoryAccess(mDevice)));
-        if (hostAccessible)
-        {
-            configurators.push_back(std::make_unique<HostMappingConfigurator>(address, size));
-        }
+        ++next;
     }
-    else
+    return next;
+}
+
+CUDAVirtualMemoryChunk UnbackedSlotMemory::mapBacked(CUdeviceptr address, size_t size, bool hostAccessible) const
+{
+    CUDAVirtualMemoryChunk::CreatorPtr creator = std::make_unique<SlotMemoryCreator>(mDevice, hostAccessible, size);
+    CUDAVirtualMemoryChunk::Configurators configurators;
+    configurators.push_back(std::make_unique<UnicastConfigurator>(address, size, slotMemoryAccess(mDevice)));
+    if (hostAccessible)
     {
-        std::vector<ScratchTileMapping> tiles;
-        size_t remaining = size;
-        for (size_t tier = 0; tier < kScratchTileChunks.size() && remaining > 0; ++tier)
-        {
-            size_t const tileBytes = kScratchTileChunks[tier] * mGranularity;
-            if (remaining < tileBytes)
-            {
-                continue;
-            }
-            auto scratch = getScratchTile(tier);
-            while (remaining >= tileBytes)
-            {
-                tiles.push_back(ScratchTileMapping{tileBytes, scratch->handle, scratch});
-                remaining -= tileBytes;
-            }
-        }
-        TLLM_CHECK(remaining == 0 && !tiles.empty());
-        creator = std::make_unique<SharedCreator>(tiles.front().owner, tiles.front().handle);
-        configurators.push_back(
-            std::make_unique<TiledScratchConfigurator>(address, size, std::move(tiles), slotMemoryAccess(mDevice)));
+        configurators.push_back(std::make_unique<HostMappingConfigurator>(address, size));
     }
     CUDAVirtualMemoryChunk chunk(std::move(creator), std::move(configurators));
     // If this throws, the chunk's destructor releases what it made.
     chunk.materialize();
     return chunk;
+}
+
+std::vector<UnbackedSlotMemory::Run> UnbackedSlotMemory::mapRuns(
+    Allocation const& allocation, size_t firstChunk, size_t endChunk, bool backed) const
+{
+    CUdeviceptr const address = allocation.base + firstChunk * mGranularity;
+    size_t const size = (endChunk - firstChunk) * mGranularity;
+    std::vector<Run> runs;
+    if (backed)
+    {
+        runs.push_back(Run{
+            firstChunk, endChunk - firstChunk, /*backed=*/true, mapBacked(address, size, allocation.hostAccessible)});
+        return runs;
+    }
+    // If a mapping or the access grant throws, the runs' destructors unmap the segments mapped so far.
+    for (size_t chunk = firstChunk; chunk < endChunk;)
+    {
+        size_t const end = segmentEnd(allocation.chunkInfo, chunk, endChunk);
+        size_t const segmentBytes = (end - chunk) * mGranularity;
+        std::shared_ptr<Scratch const> scratch = getScratch(segmentBytes);
+        CUmemGenericAllocationHandle const handle = scratch->handle;
+        CUDAVirtualMemoryChunk::CreatorPtr creator = std::make_unique<SharedCreator>(std::move(scratch), handle);
+        CUDAVirtualMemoryChunk::Configurators configurators;
+        configurators.push_back(
+            std::make_unique<ScratchConfigurator>(allocation.base + chunk * mGranularity, segmentBytes));
+        CUDAVirtualMemoryChunk mapping(std::move(creator), std::move(configurators));
+        mapping.materialize();
+        runs.push_back(Run{chunk, end - chunk, /*backed=*/false, std::move(mapping)});
+        chunk = end;
+    }
+    CUmemAccessDesc const desc = slotMemoryAccess(mDevice);
+    TLLM_CU_CHECK(cuMemSetAccess(address, size, &desc, 1));
+    return runs;
 }
 
 void UnbackedSlotMemory::releaseChunks(Allocation& allocation) noexcept
@@ -391,12 +377,13 @@ void* UnbackedSlotMemory::allocate(
             size_t const size = (end - chunk) * mGranularity;
             if (!unbackable)
             {
-                allocation.alwaysBacked.push_back(mapChunk(address, size, /*backed=*/true, hostAccessible));
+                allocation.alwaysBacked.push_back(mapBacked(address, size, hostAccessible));
             }
             else
             {
-                allocation.runs.push_back(Run{
-                    chunk, end - chunk, /*backed=*/false, mapChunk(address, size, /*backed=*/false, hostAccessible)});
+                auto runs = mapRuns(allocation, chunk, end, /*backed=*/false);
+                allocation.runs.insert(
+                    allocation.runs.end(), std::make_move_iterator(runs.begin()), std::make_move_iterator(runs.end()));
             }
             chunk = end;
         }
@@ -550,12 +537,11 @@ size_t UnbackedSlotMemory::setBacked(std::vector<SlotRange> const& ranges, bool 
         bool backed;
     };
 
-    // Each Replacement replaces the contiguous run range [runBegin, runEnd) of allocation->runs with the runs of
-    // newSpecs. On backed==true, only unbacked runs with at least one newly backed chunk are replaced (already-backed
-    // runs stay untouched). On backed==false, a backed run is replaced only once none of its chunks needs backing:
-    // unbacking may run while forwards read the slots that stay backed, so a mapping that holds a live slot is never
-    // unmapped. The replaced runs plus any immediately adjacent unbacked runs are merged so unbacked scratch regions
-    // coalesce back into one run across repeated failover/rejoin cycles.
+    // Each Replacement replaces the run range [runBegin, runEnd) of allocation->runs, which maps one contiguous range,
+    // with the runs of newSpecs. A run is replaced only when it changes state as a whole. An unbacked run is one
+    // segment, so backing slots replaces only the segments holding their bytes and maps nothing else. Unbacking may run
+    // while forwards read the slots that stay backed, so a backed run is replaced only once none of its chunks needs
+    // backing: a mapping that holds a live slot is never unmapped.
     struct Replacement
     {
         Allocation* allocation;
@@ -586,45 +572,19 @@ size_t UnbackedSlotMemory::setBacked(std::vector<SlotRange> const& ranges, bool 
             }
             runChanges[i] = changes && !live;
         }
-        // Group runs to replace.
-        std::vector<bool> includeRun = runChanges;
-        if (!backed)
-        {
-            // Merge adjacent already-unbacked runs with runs that are becoming unbacked.
-            for (size_t i = 0; i < nRuns; ++i)
-            {
-                if (!runChanges[i])
-                {
-                    continue;
-                }
-                if (i > 0 && !runs[i - 1].backed
-                    && runs[i - 1].firstChunk + runs[i - 1].chunkCount == runs[i].firstChunk)
-                {
-                    includeRun[i - 1] = true;
-                }
-                if (i + 1 < nRuns && !runs[i + 1].backed
-                    && runs[i].firstChunk + runs[i].chunkCount == runs[i + 1].firstChunk)
-                {
-                    includeRun[i + 1] = true;
-                }
-            }
-        }
-        size_t addedRuns = 0;
+        // Group contiguous changing runs, so that each contiguous range is mapped and granted access once.
         for (size_t i = 0; i < nRuns;)
         {
-            if (!includeRun[i])
+            if (!runChanges[i])
             {
                 ++i;
                 continue;
             }
             size_t end = i + 1;
-            if (!backed)
+            while (end < nRuns && runChanges[end]
+                && runs[end - 1].firstChunk + runs[end - 1].chunkCount == runs[end].firstChunk)
             {
-                while (end < nRuns && includeRun[end]
-                    && runs[end - 1].firstChunk + runs[end - 1].chunkCount == runs[end].firstChunk)
-                {
-                    ++end;
-                }
+                ++end;
             }
             Replacement rep{};
             rep.allocation = allocation;
@@ -657,13 +617,9 @@ size_t UnbackedSlotMemory::setBacked(std::vector<SlotRange> const& ranges, bool 
                 rep.newSpecs.push_back(SubRunSpec{c, cEnd - c, want});
                 c = cEnd;
             }
-            addedRuns += rep.newSpecs.size();
             planList.push_back(std::move(rep));
             i = end;
         }
-        // The commit below must not allocate: a failed insert there would unmap the applied runs after every mapping
-        // has changed. Reserving here, before any mapping changes, bounds every intermediate size of the commit.
-        allocation->runs.reserve(nRuns + addedRuns);
     }
 
     size_t totalBytes = 0;
@@ -691,8 +647,11 @@ size_t UnbackedSlotMemory::setBacked(std::vector<SlotRange> const& ranges, bool 
                     continue;
                 }
                 auto const& spec = rep.oldSpecs[k];
-                CUdeviceptr const addr = rep.allocation->base + spec.firstChunk * mGranularity;
-                chunk = mapChunk(addr, spec.chunkCount * mGranularity, spec.backed, rep.allocation->hostAccessible);
+                // An unbacked run is one segment, so every old run maps back as one run.
+                chunk = std::move(
+                    mapRuns(*rep.allocation, spec.firstChunk, spec.firstChunk + spec.chunkCount, spec.backed)
+                        .front()
+                        .chunk);
             }
         };
 
@@ -708,13 +667,12 @@ size_t UnbackedSlotMemory::setBacked(std::vector<SlotRange> const& ranges, bool 
                     {
                         rep.allocation->runs[j].chunk.release();
                     }
-                    rep.appliedRuns.reserve(rep.newSpecs.size());
                     for (auto const& spec : rep.newSpecs)
                     {
-                        CUdeviceptr const addr = rep.allocation->base + spec.firstChunk * mGranularity;
-                        rep.appliedRuns.push_back(Run{spec.firstChunk, spec.chunkCount, spec.backed,
-                            mapChunk(
-                                addr, spec.chunkCount * mGranularity, spec.backed, rep.allocation->hostAccessible)});
+                        auto runs
+                            = mapRuns(*rep.allocation, spec.firstChunk, spec.firstChunk + spec.chunkCount, spec.backed);
+                        rep.appliedRuns.insert(rep.appliedRuns.end(), std::make_move_iterator(runs.begin()),
+                            std::make_move_iterator(runs.end()));
                     }
                 }
                 catch (std::exception const& error)
@@ -748,7 +706,9 @@ size_t UnbackedSlotMemory::setBacked(std::vector<SlotRange> const& ranges, bool 
             throw;
         }
 
-        // Commit the new run vectors per allocation in reverse order so earlier indices stay valid.
+        // Commit the new run vectors per allocation in reverse order so earlier indices stay valid. Every run maps
+        // whole segments, so an allocation never holds more runs than the one per segment that allocate made: the
+        // insert reuses the vector's capacity and cannot throw after the mappings changed.
         for (size_t k = planList.size(); k-- > 0;)
         {
             auto& rep = planList[k];

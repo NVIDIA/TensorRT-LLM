@@ -19,7 +19,6 @@
 
 #include "tensorrt_llm/runtime/virtualMemory.h"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cuda.h>
@@ -34,9 +33,10 @@ namespace tensorrt_llm::runtime
 //! \brief Device storage for an EPLB slot tensor whose unbacked (spare) slots hold no device memory of their own.
 //!
 //! The range stays fully mapped at a fixed address, because CUDA graphs capture it. It is mapped in chunks of the
-//! allocation granularity. Chunks wholly inside unbacked slots map shared scratch tiles, so a stray access reads or
-//! writes scratch instead of faulting. Backing a set of slots coalesces each contiguous run of newly backed chunks
-//! into one allocation and mapping at the same virtual address.
+//! allocation granularity. Chunks wholly inside unbacked slots form segments, each a maximal run of such chunks that
+//! hold bytes of the same slots. A segment maps the shared scratch of its size, so a stray access reads or writes
+//! scratch instead of faulting. Backing a set of slots unmaps only the segments holding their bytes and coalesces each
+//! contiguous run of them into one allocation and mapping at the same virtual address.
 class UnbackedSlotMemory
 {
 public:
@@ -77,10 +77,6 @@ public:
 private:
     struct Scratch;
 
-    // Shared scratch tile sizes in multiples of mGranularity, largest first, so large unbacked runs map in few
-    // cuMemMap calls while small runs still allocate only a single granularity chunk.
-    static constexpr std::array<size_t, 3> kScratchTileChunks = {16, 4, 1};
-
     //! Per-chunk slot coverage within an allocation.
     struct ChunkInfo
     {
@@ -91,8 +87,9 @@ private:
         bool unbackable;
     };
 
-    //! A maximal dynamically coalesced run of unbackable chunks mapped in one state (either one backed allocation or
-    //! shared scratch tiles). Runs within an allocation are sorted by firstChunk and disjoint.
+    //! A run of unbackable chunks mapped in one state. An unbacked run is one segment and maps the shared scratch of
+    //! its size; a backed run is one allocation over one or more contiguous segments. Runs within an allocation are
+    //! sorted by firstChunk and disjoint.
     struct Run
     {
         size_t firstChunk;
@@ -137,17 +134,24 @@ private:
     //! Return whether any unbacked slot overlapping the unbackable chunk is marked in backed.
     static bool chunkNeedsBacked(Allocation const& allocation, size_t chunk, std::vector<uint8_t> const& backed);
 
-    //! Map [address, address + size) to memory of its own if backed, else to tiled shared scratch.
-    CUDAVirtualMemoryChunk mapChunk(CUdeviceptr address, size_t size, bool backed, bool hostAccessible) const;
-    std::shared_ptr<Scratch const> getScratchTile(size_t tierIndex) const;
+    //! Return the end of the segment that starts at chunk, clipped to end.
+    static size_t segmentEnd(std::vector<ChunkInfo> const& chunkInfo, size_t chunk, size_t end);
+
+    //! Map [address, address + size) to memory of its own.
+    CUDAVirtualMemoryChunk mapBacked(CUdeviceptr address, size_t size, bool hostAccessible) const;
+    //! Map chunks [firstChunk, endChunk) of allocation, which start and end at segment boundaries, as one run of
+    //! memory of its own if backed, else as one run per segment, and grant access to the range in one call.
+    std::vector<Run> mapRuns(Allocation const& allocation, size_t firstChunk, size_t endChunk, bool backed) const;
+    //! Return the scratch of size bytes, creating it if no segment maps it.
+    std::shared_ptr<Scratch const> getScratch(size_t size) const;
     static void releaseChunks(Allocation& allocation) noexcept;
 
     std::mutex mMutex;
     std::map<CUdeviceptr, Allocation> mAllocations;
     int mDevice = -1;
     size_t mGranularity = 0;
-    // The chunks that map each scratch tile tier keep it alive.
-    mutable std::array<std::weak_ptr<Scratch const>, kScratchTileChunks.size()> mScratch;
+    // By size, the scratch that every unbacked segment of that size maps. The runs that map it keep it alive.
+    mutable std::map<size_t, std::weak_ptr<Scratch const>> mScratch;
 };
 
 } // namespace tensorrt_llm::runtime

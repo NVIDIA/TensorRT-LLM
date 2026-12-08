@@ -3,6 +3,7 @@
 
 import functools
 import gc
+import itertools
 import os
 import threading
 import time
@@ -710,7 +711,8 @@ def test_lost_expert_restored_into_spare_slot(monkeypatch,
     # slot fills no whole chunk, so it keeps its storage without spare slots).
     slot_elements = {"w": 1 << 21, "s": (3 << 18) + 1, "alpha": 1}
     mib = 1 << 20
-    # The one VMM chunk all unbacked pieces of the process map: released once no piece maps it.
+    # Slack of one VMM chunk for the scratch, which every unbacked segment of
+    # one size maps and which is released once no segment maps it.
     scratch = 2 * mib
     balancer = FaultTolerantMoeLoadBalancer(
         0,
@@ -965,7 +967,8 @@ def test_release_skips_empty_active_slot(monkeypatch):
     expert_count = 4
     # Slots of 8 MiB, whole VMM chunks.
     slot_elements = 1 << 21
-    # The one VMM chunk all unbacked pieces of the process map: released once no piece maps it.
+    # Slack of one VMM chunk for the scratch, which every unbacked segment of
+    # one size maps and which is released once no segment maps it.
     scratch = 2 << 20
     balancer = FaultTolerantMoeLoadBalancer(
         0,
@@ -1027,9 +1030,6 @@ def test_release_skips_empty_active_slot(monkeypatch):
 
 _EXPERTS, _HIDDEN, _INTERMEDIATE = 4, 4096, 4096
 _RELEASE_TIMEOUT_S = 120
-# The VMM chunks of the scratch tiles unbacked slots share, at most one tile of
-# each size in UnbackedSlotMemory::kScratchTileChunks per process.
-_SCRATCH_CHUNKS = 16 + 4 + 1
 
 
 def _vmm_granularity() -> int:
@@ -1045,6 +1045,33 @@ def _vmm_granularity() -> int:
         CU_MEM_ALLOC_GRANULARITY_MINIMUM)
     assert error == driver.CUresult.CUDA_SUCCESS
     return granularity
+
+
+def _scratch_bytes(layer: SingleLayerMoeLoadBalancer) -> int:
+    """The scratch the unbacked slot tensors of ``layer`` map.
+
+    The VMM chunks inside spare slots form segments, each a run of chunks
+    holding bytes of the same slots, and all segments of one size share one
+    scratch of that size.
+    """
+    chunk = _vmm_granularity()
+    spare_slots = set(layer.spare_slots)
+    sizes = set()
+    for tensor in layer.unbacked_slot_tensors.values():
+        slots = tensor.shape[0]
+        slot_bytes = tensor.nbytes // slots
+        # The first and last slot holding bytes of each chunk; slot number
+        # ``slots`` is the padding after the last slot.
+        holders = []
+        for start in range(0, tensor.nbytes, chunk):
+            first_slot = min(start // slot_bytes, slots)
+            last_slot = min((start + chunk - 1) // slot_bytes, slots)
+            holders.append((first_slot, last_slot))
+        for (first, last), segment in itertools.groupby(holders):
+            if all(slot == slots or slot in spare_slots
+                   for slot in range(first, last + 1)):
+                sizes.add(len(list(segment)) * chunk)
+    return sum(sizes)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -1195,6 +1222,7 @@ def _load_moe_layer(monkeypatch,
             "peak": peak,
             "after": torch.cuda.memory_allocated() - allocated + unbacked,
             "unbacked": sorted(layer.unbacked_slot_tensors),
+            "scratch": _scratch_bytes(layer),
             "loaded": list(moe.backend.initial_local_expert_ids),
             "w2": moe.backend.w2_weight[:2].float().mean(dim=(1, 2)).tolist(),
         }
@@ -1228,17 +1256,19 @@ def test_spare_slots_unbacked_while_loading(monkeypatch, meta_init, moe_backend,
     assert with_spares["loaded"] == without["loaded"] == [0, 1]
     assert {"w2_weight", "w3_w1_weight"} <= set(with_spares["unbacked"])
     assert without["unbacked"] == []
-    tolerance = (len(with_spares["unbacked"]) + 1 +
-                 _SCRATCH_CHUNKS) * _vmm_granularity()
+    tolerance = (len(with_spares["unbacked"]) + 1) * _vmm_granularity()
+    scratch = with_spares["scratch"]
     if quant_algo is None:
         assert with_spares["w2"] == without["w2"] == [1.0, 2.0]
         assert with_spares["unbacked"] == ["w2_weight", "w3_w1_weight"]
-        # Two spare slots of w3_w1 and w2 in bfloat16, which loading took before.
-        assert 2 * 3 * _HIDDEN * _INTERMEDIATE * 2 > 3 * tolerance
+        # Two spare slots of w3_w1 and w2 in bfloat16, which loading took
+        # before, take more than the scratch their segments of one slot each map.
+        assert scratch == 3 * _HIDDEN * _INTERMEDIATE * 2
+        assert 2 * 3 * _HIDDEN * _INTERMEDIATE * 2 > 3 * tolerance + scratch
     for key in ("peak", "after"):
         assert abs(with_spares[key] -
-                   without[key]) <= tolerance, (key, with_spares[key],
-                                                without[key])
+                   without[key]) <= tolerance + scratch, (key, with_spares[key],
+                                                          without[key], scratch)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")

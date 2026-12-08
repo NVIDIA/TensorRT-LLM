@@ -60,7 +60,7 @@ These are fixed for this feature. A change that needs to revisit one is a design
 | Decision | Reason |
 |---|---|
 | Fence path only | Only the fence path stops waiting on a failed rank: its waits read the active rank mask and poll the abort state. Under FT the all-to-all skips the sentinel transport, whose receivers poll the data itself |
-| Unbacked spare slots | Healthy memory and KV capacity equal FT off. A spare slot maps one shared scratch chunk until a restore backs it, and is unbacked again once it is empty |
+| Unbacked spare slots | Healthy memory and KV capacity equal FT off. A spare slot maps shared scratch until a restore backs it, and is unbacked again once it is empty |
 | Separate authority process, started by rank 0 | Membership decisions must not stall with any rank's executor (GIL, CUDA calls, a hang). Rank 0 is never replaced, so the authority adds no failure domain beyond node 0 |
 | Same CUDA graphs | Recapturing costs time and memory at every change. The kernels read the mask and the abort state through fixed addresses, and the remap keeps every address |
 | Process failures only | A hardware failure takes the launcher's processes on the node with it, and its recovery needs another GPU or node |
