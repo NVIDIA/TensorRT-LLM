@@ -30,7 +30,7 @@ hardware:
 server_configs:
   # ---- min latency: TEP4 (no attention DP), batch 1, MTP6 ----
   - name: "nemotron_ultra_v3_fp4_tep4_mtp6_50k2k"
-    server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3 TRTLLM_USE_MAMBA_REPLAY=1"
+    server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3 TRTLLM_USE_MAMBA_REPLAY=1 TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1"
     model_name: "nemotron_ultra_v3_fp4"
     gpus: 4
     tensor_parallel_size: 4
@@ -74,7 +74,7 @@ server_configs:
 
   # ---- balanced: DEP4 (attention DP), batch 32, MTP3 ----
   - name: "nemotron_ultra_v3_fp4_dep4_mtp3_50k2k"
-    server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2 TRTLLM_USE_MAMBA_REPLAY=1"
+    server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2 TRTLLM_USE_MAMBA_REPLAY=1 TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1"
     model_name: "nemotron_ultra_v3_fp4"
     gpus: 4
     tensor_parallel_size: 4
@@ -117,7 +117,7 @@ server_configs:
 
   # ---- max throughput: DEP4 (attention DP), batch 128, speculation OFF ----
   - name: "nemotron_ultra_v3_fp4_dep4_mtp0_50k2k"
-    server_env_var: "TRTLLM_USE_MAMBA_REPLAY=1"
+    server_env_var: "TRTLLM_USE_MAMBA_REPLAY=1 TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1"
     model_name: "nemotron_ultra_v3_fp4"
     gpus: 4
     tensor_parallel_size: 4
