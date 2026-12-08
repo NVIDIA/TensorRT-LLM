@@ -4033,6 +4033,12 @@ class PyExecutor:
                 release_compression_manager(observer)
         if self._torch_mem_fraction is not None:
             self._release_torch_mem_fraction()
+        from tensorrt_llm._torch.distributed.peer_offload_v2 import \
+            close_peer_offload_v2_channels
+
+        dist_mapping = getattr(getattr(self, "dist", None), "mapping", None)
+        if dist_mapping is not None:
+            close_peer_offload_v2_channels(dist_mapping)
         self._closed = True
         _LIVE_EXECUTORS.discard(self)
         self._mm_encoder_reuse_cache = None

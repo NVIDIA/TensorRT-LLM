@@ -240,11 +240,15 @@ def enter_decoder_replay(
     """Rebuild query views and carry encoder publications across the boundary."""
     request_state = get_csa2_metadata_v2(metadata)
     if request_state is not None:
+        request_state.csa2_indexer_offload = None
+        request_state._csa2_offload_pieces = None
         replay_step = request_state.begin_decoder_replay(plan, first_layer)
         if replay_step is not None:
             metadata.prepare_all(replay_step)
             request_state.carry_into_decoder_replay(plan)
         return
+    metadata.csa2_indexer_offload = None
+    metadata._csa2_offload_pieces = None
     if plan.replay_all_rank_num_tokens is not None:
         metadata.all_rank_num_tokens = plan.replay_all_rank_num_tokens
     if not plan.updates_local_metadata:
