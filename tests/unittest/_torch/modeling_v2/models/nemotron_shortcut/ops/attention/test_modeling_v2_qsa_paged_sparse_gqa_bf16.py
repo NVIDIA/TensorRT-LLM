@@ -94,3 +94,22 @@ def test_batch_invariant_matches_single_row_bitwise():
             }
         )
         assert torch.equal(batched[r : r + 1], single)
+
+
+@pytest.mark.parametrize("batch_invariant", [True, False], ids=["batch_invariant", "splitk"])
+def test_leading_padded_tile_matches_reference(batch_invariant: bool):
+    spec = {**qsa_paged_sparse_gqa_bf16.CELLS[1].spec, "rows": 3, "topk": 128}
+    spec["batch_invariant"] = batch_invariant
+    args = _make_inputs(spec, seed=99)
+    # Use nonzero values so collapsing to zero after an all-padded leading tile is unmistakable.
+    args["v_cache"].add_(1.5)
+    selected = torch.full((3, 128), -1, dtype=torch.int32, device="cuda")
+    selected[0, 64] = 5  # Full first 64-column tile padded (-1), then one valid token.
+    # Row 1 remains all-padded (-1) and must return zero.
+    selected[2, 0] = 5  # Control with valid entry in the first tile.
+    args["selected_tokens"] = selected
+    with true_fp32_matmul():
+        actual = qsa_paged_sparse_gqa_bf16(**args)
+        expected = qsa_paged_sparse_gqa_bf16.reference(**args)
+    torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+    assert torch.equal(actual[1], torch.zeros_like(actual[1]))
