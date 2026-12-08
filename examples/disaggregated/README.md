@@ -288,54 +288,55 @@ recommended (for example `openssl rand -hex 32`). A native transfer worker that 
 given a shorter key fails at startup with an error that names
 `internal_request_auth_key`.
 
-With a key, every control message sent through the native Python messenger between
-context and generation workers (RankInfo exchange and reply, peer registration,
-KV data requests, KV/aux transfer results, cancels, session-quiesced notices)
-carries an HMAC-SHA256 tag derived from the key.
-Workers drop messages that are unsigned, signed with another key, altered, or
-addressed to another worker, and keep serving. Authentication relies on the shared
-key only: every worker that holds the key is trusted. KV data itself moves over
-NIXL/UCX and is not covered. The control channel of the KV-cache bounce buffer
-(in use when `cache_transceiver_config.kv_cache_bounce_size_mb` is above 0) and the
-C++ transceiver (`cache_transceiver_config.transceiver_runtime: CPP`) do not use
-the key; their control messages carry no tag.
+With a key, every native Python messenger connection between context and generation
+workers uses ZeroMQ CURVE authentication and encryption. This includes RankInfo
+requests/replies, peer registration, KV data requests, KV/aux transfer results,
+cancels, and session-quiesced notices. Workers derive separate client and server
+long-term CURVE key pairs from `internal_request_auth_key` with purpose-specific
+HMAC-SHA256 derivation. Users configure the same shared key on all communicating
+workers; no certificate files or manually maintained public-key lists are needed.
+DEALER sockets pin the derived server public key. Each ROUTER runs a local ZAP
+authenticator that accepts only the derived client public key.
 
-Each signed message also carries a per-socket sequence number. For each sending
-socket, a receiver remembers the highest number it accepted and which of the 2048
-numbers up to it were accepted. It accepts each number once, so a repeated message
-is dropped. A message that arrives after later ones, which can happen when a
-connection is re-established, is accepted when it is less than 2048 numbers behind
-the highest one and dropped otherwise. A receiving socket keeps these numbers for
-up to 4096 sending sockets in memory. Once it holds 4096 and accepts a message
-from one more sending socket, it forgets the numbers of the socket it has least
-recently accepted a message from and logs a warning (at most one every 10
-seconds, with the total count), and the next message from that socket is
-accepted with any number. A newly opened socket (each RankInfo exchange opens one)
-and a restarted worker start with none, so the first message they get from a
-sending socket is accepted with any number. A reply is
-signed for the socket that sent the request, so another socket, such as the one a
-later RankInfo exchange opens, does not accept it.
+Authentication establishes membership in the deployment: every holder of the
+shared key is trusted and can act as any worker. Revoking a member requires
+rotating the shared key on all workers. CURVE requires a libzmq build with CURVE
+support; workers with authentication enabled fail at startup if it is unavailable.
+Each messenger owns and releases its sockets, context, and ZAP thread.
+
+libzmq establishes fresh transient keys and independent replay protection for each
+transport connection, including reconnects. Security checks happen before messages
+reach Python queues. There is no Python sequence-number window that can reject an
+already received message because a later connection delivered newer messages.
+CURVE protects the connection; application retries still need the request's
+existing state checks to avoid repeating an operation. Connection failures can
+still lose messages, and requests retain their configured transfer timeout.
+
+KV data itself moves over NIXL/UCX and is outside this protection. The control
+channel of the KV-cache bounce buffer (when
+`cache_transceiver_config.kv_cache_bounce_size_mb` is above 0) and the C++
+transceiver (`cache_transceiver_config.transceiver_runtime: CPP`) do not use
+these CURVE credentials. A worker warns when authentication and the bounce buffer
+are both enabled; securing that internal C++ channel is follow-up work.
 
 Upgrade communicating context and generation workers together before enabling
-native authentication. Existing deployments that already set
+native authentication. CURVE connections are incompatible with older native
+HMAC-over-frames authentication. Existing deployments that already set
 `internal_request_auth_key` for HTTP hand-off signing enable native authentication
-on upgrade as well. Native transfer workers accepted a key shorter than 16 bytes
-before and now fail at startup with it, so replace such a key before upgrading.
-Set the same key on all communicating context/generation workers, or leave it
-unset on all of them; mixed configurations fail at the first RankInfo exchange,
-within one round trip, with an error that names `internal_request_auth_key`. A
-context worker with a key answers a RankInfo request that fails verification with
-one fixed unsigned message, and a generation worker with a key does not accept an
-unsigned reply. Older workers without native authentication cannot talk to workers
-that have a key.
+on upgrade as well. Native transfer workers require at least 16 bytes; replace
+shorter keys before upgrading. Mixed keys or authentication settings fail the ZMQ
+security handshake. The RankInfo client reports a connection authentication error
+that names `internal_request_auth_key`; an unavailable peer can instead reach the
+RankInfo deadline. HTTP hand-off signing continues to use its existing key path.
 
-For gRPC, `internal_request_auth_key` is now accepted and forwarded to native
-transfer workers; previously the serving command rejected this field in gRPC mode.
-The RankInfo exchange uses the configured KV transfer timeout as one deadline for
-both replies (60 seconds for direct callers without a transfer timeout).
+For gRPC, `internal_request_auth_key` is accepted and forwarded to native transfer
+workers. The existing RankInfo challenge/proof exchange remains inside the CURVE
+connection and uses a separate derived key. One configured KV transfer deadline
+covers both replies (60 seconds for direct callers without a transfer timeout).
 The server retains at most 4096 pending challenges, each valid for 10 seconds.
-With a key configured, only signed requests reach this cache, so clients without
-the key cannot exhaust it.
+Only clients authenticated with the deployment's CURVE credentials can submit
+RankInfo requests to this cache. Trusted clients can still exhaust it, causing
+new registrations to fail with "server busy" until capacity becomes available.
 
 Clients can then send requests to the disaggregated server at `localhost:8000`, which is an OpenAI API compatible endpoint.
 Set `internal_request_auth_key` to the same non-empty secret in the disaggregated

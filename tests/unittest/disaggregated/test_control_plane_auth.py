@@ -1,9 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Control-plane frame authentication wired through the native transfer layer."""
+"""CURVE authentication wired through the native transfer layer."""
 
 import threading
-import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Optional
@@ -11,18 +10,13 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from tensorrt_llm._torch.disaggregation.native.messenger import (
-    FrameAuthenticationError,
-    FrameSigner,
-    ZMQMessenger,
-)
+from tensorrt_llm._torch.disaggregation.native.messenger import CurveAuth
 from tensorrt_llm._torch.disaggregation.native.rank_info import NATIVE_TRANSFER_PROTOCOL_VERSION
 from tensorrt_llm._torch.disaggregation.native.transfer import (
-    _NATIVE_CTL_AUTH_CONTEXT,
     RankInfoAuthenticationError,
     RankInfoServer,
     Receiver,
-    _make_native_frame_signer,
+    _make_native_curve_auth,
     _make_rank_info_auth_key,
 )
 
@@ -38,47 +32,25 @@ def test_derived_keys_are_distinct_per_use() -> None:
     rank_info_key = _make_rank_info_auth_key(_MASTER_KEY)
     assert rank_info_key != _MASTER_KEY
     assert rank_info_key != _make_rank_info_auth_key(_OTHER_MASTER_KEY)
-    # The frame signer uses neither the RankInfo key nor the configured key.
-    message = [b"KV_AGENT_RESULT"] + _make_native_frame_signer(_MASTER_KEY).sign(
-        [b"KV_AGENT_RESULT"],
-        sender_id=b"a",
-        recipient_id=b"b",
-        flow=FrameSigner.FLOW_TO_ROUTER,
-        seq=1,
-        stream_id=bytes(FrameSigner.STREAM_ID_SIZE),
-    )
+    auth = _make_native_curve_auth(_MASTER_KEY)
     for key in (rank_info_key, _MASTER_KEY):
-        with pytest.raises(FrameAuthenticationError, match="MAC mismatch"):
-            FrameSigner(key, _NATIVE_CTL_AUTH_CONTEXT).verify(
-                message, recipient_id=b"b", flow=FrameSigner.FLOW_TO_ROUTER
-            )
+        other = CurveAuth(key)
+        assert auth.client_public_key != other.client_public_key
+        assert auth.server_public_key != other.server_public_key
 
 
-def test_frame_signer_only_when_key_configured() -> None:
-    assert _make_native_frame_signer(None) is None
-    signer = _make_native_frame_signer(_MASTER_KEY)
-    message = [b"KV_AGENT_RESULT"] + signer.sign(
-        [b"KV_AGENT_RESULT"],
-        sender_id=b"a",
-        recipient_id=b"b",
-        flow=FrameSigner.FLOW_TO_ROUTER,
-        seq=1,
-        stream_id=bytes(FrameSigner.STREAM_ID_SIZE),
-    )
-    signer.verify(message, recipient_id=b"b", flow=FrameSigner.FLOW_TO_ROUTER)
-    with pytest.raises(PermissionError):
-        _make_native_frame_signer(_OTHER_MASTER_KEY).verify(
-            message, recipient_id=b"b", flow=FrameSigner.FLOW_TO_ROUTER
-        )
+def test_curve_auth_only_when_key_configured() -> None:
+    assert _make_native_curve_auth(None) is None
+    assert isinstance(_make_native_curve_auth(_MASTER_KEY), CurveAuth)
 
 
 def _make_receiver(master_key: Optional[bytes]) -> Receiver:
     receiver = Receiver.__new__(Receiver)
     receiver._sessions_lock = threading.Lock()
     receiver._shutdown = True
-    receiver._rank_info_timeout_s = 5.0
+    receiver._rank_info_timeout_s = 2.0
     receiver._rank_info_auth_key = _make_rank_info_auth_key(master_key)
-    receiver._frame_signer = _make_native_frame_signer(master_key)
+    receiver._curve_auth = _make_native_curve_auth(master_key)
     receiver._messenger = Mock(endpoint=_RECEIVER_ENDPOINT)
     receiver._incompatible_peers = {}
     receiver._sender_ep_instance_map = {}
@@ -95,7 +67,7 @@ def _rank_info_server(master_key: Optional[bytes]) -> Iterator[RankInfoServer]:
         server = RankInfoServer(
             rank_info,
             rank_info_auth_key=_make_rank_info_auth_key(master_key),
-            frame_signer=_make_native_frame_signer(master_key),
+            curve_auth=_make_native_curve_auth(master_key),
         )
     try:
         yield server
@@ -122,49 +94,16 @@ def test_rank_info_exchange_over_real_sockets(master_key: Optional[bytes]) -> No
 
 
 @pytest.mark.parametrize(
-    "receiver_key, server_key, match, server_drops",
-    [
-        # The signed server drops the request and answers with an unsigned
-        # challenge that carries no nonce.
-        (_OTHER_MASTER_KEY, _MASTER_KEY, "failed control-plane authentication", 1),
-        (None, _MASTER_KEY, "requires RankInfo authentication", 1),
-        # The unsigned reply fails verification on the signed receiver.
-        (_MASTER_KEY, None, "failed control-plane authentication", 0),
-    ],
-    ids=["wrong_key", "receiver_unsigned", "server_unsigned"],
+    "receiver_key,server_key",
+    [(_OTHER_MASTER_KEY, _MASTER_KEY), (None, _MASTER_KEY), (_MASTER_KEY, None)],
+    ids=["wrong_key", "receiver_plain", "server_plain"],
 )
-def test_rank_info_exchange_rejects_key_mismatch(
-    receiver_key: Optional[bytes], server_key: Optional[bytes], match: str, server_drops: int
-) -> None:
+def test_rank_info_exchange_rejects_key_mismatch(receiver_key, server_key) -> None:
     receiver = _make_receiver(receiver_key)
     with _rank_info_server(server_key) as server:
         receiver._extract_info_endpoint = Mock(return_value=server.endpoint)
-        with pytest.raises(RankInfoAuthenticationError, match=match):
+        with pytest.raises(RankInfoAuthenticationError, match="internal_request_auth_key"):
             receiver._get_sender_info(Mock())
-        assert server._messenger.auth_failures == server_drops
+        # An invalid connection must not prevent subsequent valid registration.
+        _fetch(_make_receiver(server_key), server)
     assert not receiver._incompatible_peers
-
-
-def _wait_for_auth_failures(server: RankInfoServer, count: int, timeout_s: float = 5.0) -> int:
-    deadline = time.monotonic() + timeout_s
-    while server._messenger.auth_failures < count and time.monotonic() < deadline:
-        time.sleep(0.01)
-    return server._messenger.auth_failures
-
-
-def test_signed_server_drops_message_without_payload_and_keeps_serving() -> None:
-    with _rank_info_server(_MASTER_KEY) as server:
-        auth_frames = _make_native_frame_signer(_MASTER_KEY).sign(
-            [],
-            sender_id=_RECEIVER_ENDPOINT.encode(),
-            recipient_id=server.endpoint.encode(),
-            flow=FrameSigner.FLOW_TO_ROUTER,
-            seq=1,
-            stream_id=bytes(FrameSigner.STREAM_ID_SIZE),
-        )
-        with ZMQMessenger("DEALER", server.endpoint, signer=None) as raw:
-            raw.send(auth_frames)
-            assert _wait_for_auth_failures(server, 1) == 1
-        _fetch(_make_receiver(_MASTER_KEY), server)
-        auth_failures = server._messenger.auth_failures
-    assert auth_failures == 1

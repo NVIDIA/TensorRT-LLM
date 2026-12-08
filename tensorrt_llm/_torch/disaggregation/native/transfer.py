@@ -75,8 +75,8 @@ from tensorrt_llm._torch.disaggregation.native.context_first_profile import (
 )
 from tensorrt_llm._torch.disaggregation.native.extent import Chunk
 from tensorrt_llm._torch.disaggregation.native.messenger import (
-    FrameAuthenticationError,
-    FrameSigner,
+    ConnectionAuthenticationError,
+    CurveAuth,
     ZMQMessenger,
     decode_message,
 )
@@ -132,15 +132,13 @@ _RANK_INFO_NONCE_BYTES = 32
 _RANK_INFO_AUTH_TAG_BYTES = 32
 _RANK_INFO_CHALLENGE_CACHE_SIZE = 4096
 _RANK_INFO_CHALLENGE_TTL_S = 10.0
-# Control-plane message authentication (ZMQMessenger FrameSigner).
-_NATIVE_CTL_AUTH_CONTEXT = b"trtllm-native-disagg-ctl-v1\0"
 _NATIVE_SUBKEY_CONTEXT = b"trtllm-native-auth-subkey-v1\0"
 
 
 def _validate_native_auth_key(key: Optional[bytes]) -> Optional[bytes]:
-    if key is not None and (not isinstance(key, bytes) or len(key) < FrameSigner.MIN_KEY_SIZE):
+    if key is not None and (not isinstance(key, bytes) or len(key) < CurveAuth.MIN_KEY_SIZE):
         raise ValueError(
-            f"Native transfer authentication keys must be at least {FrameSigner.MIN_KEY_SIZE} "
+            f"Native transfer authentication keys must be at least {CurveAuth.MIN_KEY_SIZE} "
             "bytes when configured (32 random bytes recommended, e.g. `openssl rand -hex 32`); "
             "use the same internal_request_auth_key on communicating peers"
         )
@@ -150,19 +148,17 @@ def _validate_native_auth_key(key: Optional[bytes]) -> Optional[bytes]:
 def _derive_native_auth_key(master_key: bytes, purpose: bytes) -> bytes:
     """Derive the key for one use of internal_request_auth_key.
 
-    Each use (RankInfo handshake, control-plane frames) gets its own key, so a
+    Each use (RankInfo handshake, CURVE credentials) gets its own key, so a
     tag computed for one can never verify in another, independently of the
     context strings those protocols also carry.
     """
     return hmac.digest(master_key, _NATIVE_SUBKEY_CONTEXT + purpose, "sha256")
 
 
-def _make_native_frame_signer(master_key: Optional[bytes]) -> Optional[FrameSigner]:
+def _make_native_curve_auth(master_key: Optional[bytes]) -> Optional[CurveAuth]:
     if master_key is None:
         return None
-    return FrameSigner(
-        _derive_native_auth_key(master_key, b"control-plane"), _NATIVE_CTL_AUTH_CONTEXT
-    )
+    return CurveAuth(_derive_native_auth_key(master_key, b"control-plane-curve-v1"))
 
 
 def _make_rank_info_auth_key(master_key: Optional[bytes]) -> Optional[bytes]:
@@ -732,11 +728,11 @@ class Sender(SenderBase):
         retirement_watchdog: Optional[RetirementWatchdog] = None,
         context_first_ownership: bool = False,
         *,
-        frame_signer: Optional[FrameSigner],
+        curve_auth: Optional[CurveAuth],
     ) -> None:
         self._registrar = peer_registrar
         self._device_id = peer_registrar.self_rank_info.device_id
-        self._frame_signer = frame_signer
+        self._curve_auth = curve_auth
         self._agent = agent
         self._enforce_physical_ownership = enforce_physical_ownership
         self._context_first_ownership = context_first_ownership
@@ -744,7 +740,7 @@ class Sender(SenderBase):
         self._peer_requests: dict = {}
         self._peer_requests_timestamps: dict[int, float] = {}  # unique_rid -> insert time
         self._peer_requests_lock = threading.Lock()
-        self._messenger = ZMQMessenger(mode="ROUTER", signer=frame_signer)
+        self._messenger = ZMQMessenger(mode="ROUTER", auth=curve_auth)
         self._dealers = {}  # used by listener thread only (single-threaded path)
         self._thread_local = threading.local()  # per-thread DEALER cache for worker threads
         self._sessions = {}  # unique_rid -> TxSession
@@ -1068,8 +1064,7 @@ class Sender(SenderBase):
         return ZMQMessenger(
             mode="DEALER",
             endpoint=endpoint,
-            signer=self._frame_signer,
-            identity=self._messenger.endpoint if self._frame_signer is not None else None,
+            auth=self._curve_auth,
         )
 
     def _get_result_dealer(
@@ -3211,7 +3206,7 @@ class Receiver(ReceiverBase):
         rank_info_auth_key: Optional[bytes] = None,
         rank_info_timeout_s: float = _FALLBACK_TX_OVERALL_TIMEOUT_S,
         *,
-        frame_signer: Optional[FrameSigner],
+        curve_auth: Optional[CurveAuth],
     ) -> None:
         self._registrar = peer_registrar
         self._agent = agent
@@ -3220,7 +3215,7 @@ class Receiver(ReceiverBase):
         self._retirement_watchdog = retirement_watchdog
         self._rank_info_auth_key = rank_info_auth_key
         self._rank_info_timeout_s = rank_info_timeout_s
-        self._frame_signer = frame_signer
+        self._curve_auth = curve_auth
         self._dealers = {}
         self._sender_ep_instance_map = {}
         # info_endpoint -> diagnostic message for peers that failed the
@@ -3232,7 +3227,7 @@ class Receiver(ReceiverBase):
         # its failures must not poison unrelated requests to the same endpoint.
         self._context_first_incompatible_peers: dict[str, str] = {}
 
-        self._messenger = ZMQMessenger(mode="ROUTER", signer=frame_signer)
+        self._messenger = ZMQMessenger(mode="ROUTER", auth=curve_auth)
         self._sessions = {}  # unique_rid -> RxSession
         self._sessions_lock = threading.Lock()  # Protects _sessions and _pre_cancelled_rids
         # unique_rid -> whether the peer asked, for cancels that arrive before the session exists.
@@ -3596,12 +3591,11 @@ class Receiver(ReceiverBase):
         return self._dealers[endpoint]
 
     def _new_dealer(self, endpoint: str) -> ZMQMessenger:
-        # Signed DEALERs speak for this Receiver's ROUTER endpoint.
+        # CURVE credentials authenticate membership in this deployment.
         return ZMQMessenger(
             mode="DEALER",
             endpoint=endpoint,
-            signer=self._frame_signer,
-            identity=self._messenger.endpoint if self._frame_signer is not None else None,
+            auth=self._curve_auth,
         )
 
     def _get_sender_info(self, params: DisaggregatedParams) -> RankInfo:
@@ -3665,9 +3659,9 @@ class Receiver(ReceiverBase):
                     f"RankInfo exchange with context peer at '{info_endpoint}' timed out; "
                     "retry the request and verify peer availability"
                 ) from error
-            except FrameAuthenticationError as error:
+            except ConnectionAuthenticationError as error:
                 raise RankInfoAuthenticationError(
-                    f"RankInfo reply failed control-plane authentication ({error}): use the same "
+                    f"RankInfo connection failed control-plane authentication ({error}): use the same "
                     "internal_request_auth_key and TensorRT-LLM version on communicating peers"
                 ) from error
             finally:
@@ -4777,7 +4771,7 @@ class RankInfoServer:
         port: Optional[int] = None,
         rank_info_auth_key: Optional[bytes] = None,
         *,
-        frame_signer: Optional[FrameSigner],
+        curve_auth: Optional[CurveAuth],
     ) -> None:
         self._rank_info = rank_info
         self._rank_info_auth_key = rank_info_auth_key
@@ -4787,7 +4781,7 @@ class RankInfoServer:
             endpoint = f"tcp://{get_local_ip()}:*"
         else:
             endpoint = f"tcp://{addr}:{port}"
-        self._messenger = ZMQMessenger(mode="ROUTER", endpoint=endpoint, signer=frame_signer)
+        self._messenger = ZMQMessenger(mode="ROUTER", endpoint=endpoint, auth=curve_auth)
         if self._rank_info_auth_key is None:
             logger.warning(
                 "Native transfer authentication is disabled: internal_request_auth_key is not "
@@ -4823,11 +4817,7 @@ class RankInfoServer:
                     logger.error(f"Instance info server received unknown message type: {msg[0]}")
             return True
 
-        # A request that fails verification is answered with a challenge that
-        # carries no nonce, so its sender fails without waiting for a timeout.
-        self._messenger.start_listener(
-            handle_message, rejection_reply=[MessageType.AUTHENTICATION_CHALLENGE]
-        )
+        self._messenger.start_listener(handle_message)
 
     def _handle_rank_info_request(self, send_id: bytes, message: list[bytes]):
         if self._rank_info_auth_key is None:
@@ -4974,7 +4964,7 @@ class TransferWorker:
             self._retirement_watchdog = RetirementWatchdog(self._on_quiescence_fatal)
         master_key = _validate_native_auth_key(config.native_auth_key)
         self._rank_info_auth_key = _make_rank_info_auth_key(master_key)
-        self._frame_signer = _make_native_frame_signer(master_key)
+        self._curve_auth = _make_native_curve_auth(master_key)
         kvm = config.kv_cache_manager
         self._aux_buffer = _make_aux_buffer(
             kvm, config.max_concurrent_sessions, config.max_draft_len
@@ -5084,7 +5074,7 @@ class TransferWorker:
             RankInfoServer(
                 self._rank_info,
                 rank_info_auth_key=self._rank_info_auth_key,
-                frame_signer=self._frame_signer,
+                curve_auth=self._curve_auth,
             )
             if kvm.mapping.rank == 0
             else None
@@ -5115,7 +5105,7 @@ class TransferWorker:
                 f"inactive on agent {self._agent.name} (init failed); standard "
                 "per-descriptor NIXL transfers are in use."
             )
-        if self._frame_signer is not None and getattr(self._agent, "bounce_enabled", False):
+        if self._curve_auth is not None and getattr(self._agent, "bounce_enabled", False):
             logger.warning(
                 "TransferWorker: internal_request_auth_key is configured and the transfer-agent "
                 "bounce buffer is active "
@@ -5134,7 +5124,7 @@ class TransferWorker:
                 enforce_physical_ownership=self._config.enforce_physical_ownership,
                 retirement_watchdog=self._retirement_watchdog,
                 context_first_ownership=self._config.context_first_ownership,
-                frame_signer=self._frame_signer,
+                curve_auth=self._curve_auth,
             )
             self._receiver = Receiver(
                 self._peer_registrar,
@@ -5144,7 +5134,7 @@ class TransferWorker:
                 context_first_ownership=self._config.context_first_ownership,
                 rank_info_auth_key=self._rank_info_auth_key,
                 rank_info_timeout_s=self._config.rx_timeout_s or _FALLBACK_TX_OVERALL_TIMEOUT_S,
-                frame_signer=self._frame_signer,
+                curve_auth=self._curve_auth,
             )
             self._rank_info.transfer_engine_info = bytes(self._agent.get_local_agent_desc())
             self._rank_info.self_endpoint = self._receiver.endpoint

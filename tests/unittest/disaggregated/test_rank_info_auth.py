@@ -42,7 +42,7 @@ def _make_receiver() -> Receiver:
     # receiver shut down so its destructor can safely run during any later test.
     receiver._sessions_lock = threading.Lock()
     receiver._shutdown = True
-    receiver._frame_signer = None
+    receiver._curve_auth = None
     return receiver
 
 
@@ -290,7 +290,7 @@ def test_server_warns_only_when_authentication_is_disabled(key):
         patch(f"{_TRANSFER_MODULE}.logger.warning") as warning,
     ):
         server = RankInfoServer(
-            Mock(), addr="127.0.0.1", port=1234, rank_info_auth_key=key, frame_signer=None
+            Mock(), addr="127.0.0.1", port=1234, rank_info_auth_key=key, curve_auth=None
         )
         if key is None:
             warning.assert_called_once()
@@ -595,8 +595,8 @@ def test_rank_info_timeout_uses_one_deadline_and_closes_socket(after_challenge):
 
 
 def test_messenger_receive_timeout_allows_subsequent_reply():
-    with ZMQMessenger("ROUTER", "tcp://127.0.0.1:*", signer=None) as server:
-        with ZMQMessenger("DEALER", server.endpoint, signer=None) as client:
+    with ZMQMessenger("ROUTER", "tcp://127.0.0.1:*", auth=None) as server:
+        with ZMQMessenger("DEALER", server.endpoint, auth=None) as client:
             with pytest.raises(TimeoutError):
                 client.receive(timeout_ms=10)
             client.send([b"request"])
