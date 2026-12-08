@@ -35,7 +35,7 @@ from transformers import PreTrainedTokenizerBase
 
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.checkpoint_format import CheckpointFormat
-from tensorrt_llm.inputs.multimodal import (_MM_OCCURRENCE_FIELDS,
+from tensorrt_llm.inputs.multimodal import (_MM_TOKEN_LAYOUT_FIELDS,
                                             MultimodalInput, MultimodalParams,
                                             _conflicting_mm_field,
                                             _validate_multimodal_run_order)
@@ -1250,7 +1250,7 @@ class BaseLLM:
                     and multimodal_params is not None and
                 (multimodal_params.multimodal_input is not None or
                  "multimodal_embedding" in multimodal_params.multimodal_data)):
-                # The worker binds the occurrence from MultimodalParams. Its result
+                # The worker binds the token layout from MultimodalParams. Its result
                 # snapshots the admitted context for the next worker.
                 disaggregated_params = replace(disaggregated_params,
                                                multimodal_input_layout=None)
@@ -1689,11 +1689,12 @@ class BaseLLM:
                 )
             if (is_gen_only and mm_input is None and hashes
                     and self.args.kv_cache_config.enable_block_reuse):
-                supplied = MultimodalInput(multimodal_hashes=hashes,
-                                           **{
-                                               name: getattr(layout, name)
-                                               for name in _MM_OCCURRENCE_FIELDS
-                                           })
+                supplied = MultimodalInput(
+                    multimodal_hashes=hashes,
+                    **{
+                        name: getattr(layout, name)
+                        for name in _MM_TOKEN_LAYOUT_FIELDS
+                    })
                 multimodal_params = replace(
                     multimodal_params or MultimodalParams(),
                     multimodal_input=copy.deepcopy(supplied))
