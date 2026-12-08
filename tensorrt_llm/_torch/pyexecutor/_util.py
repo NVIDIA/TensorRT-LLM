@@ -5543,7 +5543,8 @@ def _disagg_role(llm_args: Optional[TorchLlmArgs]) -> str:
     role = (overrides or {}).get("TRTLLM_DISAGG_ROLE")
     if role is None:
         role = os.environ.get("TRTLLM_DISAGG_ROLE")
-    return "context" if normalize_disagg_role(role) == "context" else "generation"
+    return "context" if normalize_disagg_role(
+        role) == "context" else "generation"
 
 
 def create_py_executor_resources(

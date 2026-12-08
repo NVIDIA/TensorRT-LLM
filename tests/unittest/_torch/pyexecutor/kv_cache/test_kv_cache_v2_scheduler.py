@@ -6768,14 +6768,18 @@ class TestLongContextDemotionProbe:
         sched, mgr = self._make(probe=True, exact=True, reused=reused)
         waiting = self._req(0, 10_000, estimate=None, prompt_len=10_000)
         short = self._req(1, 256, estimate=256, prompt_len=256)
-        sched._prefix_wait_planner = SimpleNamespace(plan=lambda reqs: {0: 99}, add_owner=lambda req: None)
+        sched._prefix_wait_planner = SimpleNamespace(
+            plan=lambda reqs: {0: 99}, add_owner=lambda req: None
+        )
         sched.schedule_request([waiting, short], set())
         assert waiting.py_uncached_prefill_tokens == 10_000
         assert waiting.py_uncached_prefill_probed is False
         assert mgr.probe_context_reuse.call_count == 1
         # Prefix finishes on the next pass: waiting is re-probed and promoted.
         reused[0] = 9_800
-        sched._prefix_wait_planner = SimpleNamespace(plan=lambda reqs: {}, add_owner=lambda req: None)
+        sched._prefix_wait_planner = SimpleNamespace(
+            plan=lambda reqs: {}, add_owner=lambda req: None
+        )
         out = sched.schedule_request([waiting, short], set())
         assert ids(out.context_requests) == [0]
         assert waiting.py_uncached_prefill_tokens == 200
