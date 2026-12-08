@@ -192,12 +192,14 @@ def _worker_config(config: _StressConfig, generation: bool) -> dict[str, object]
         from pydantic import BaseModel
 
         baseline = _K31Target()._llm_kwargs("dep16", 10240, {})
+        sparse_attention_algorithm = baseline["sparse_attention_config"].algorithm
         baseline = {
             key: value.model_dump(mode="json", exclude_none=True, exclude_unset=True)
             if isinstance(value, BaseModel)
             else value
             for key, value in baseline.items()
         }
+        baseline["sparse_attention_config"]["algorithm"] = sparse_attention_algorithm
     elif config.model == "DeepSeek-V4.1-Flash-NVFP4":
         baseline = model_kwargs(attention_dp=True)
     else:
