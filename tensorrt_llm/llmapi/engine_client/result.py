@@ -1472,8 +1472,6 @@ class GenerationResult(GenerationResultBase):
                         for name, values in mm_input.run_metadata().items()
                     },
                 )
-            else:
-                layout = copy.deepcopy(layout)
             self._disaggregated_params = dataclasses.replace(
                 disaggregated_params,
                 multimodal_hashes=self._multimodal_hashes,
