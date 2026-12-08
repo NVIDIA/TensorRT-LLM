@@ -15,21 +15,25 @@ from .model_paths import llama_model_path
 
 
 @skip_ray
-@pytest.mark.parametrize("num_requests", [1, 5, 10])
-def test_llm_rpc(num_requests: int):
+def test_llm_rpc():
     # TODO: remove the with-statement when shutdown hang issue is fixed
     with LLM(
         model=llama_model_path, kv_cache_config=global_kvcache_config, orchestrator_type="rpc"
     ) as llm:
         assert isinstance(llm._executor, GenerationExecutorRpcProxy)
 
-        res = llm.generate(
-            "Tell me a joke", sampling_params=SamplingParams(max_tokens=10, end_id=-1)
-        )
-        print(f"get result: {res}")
+        sampling_params = SamplingParams(max_tokens=4, ignore_eos=True)
+        single = llm.generate("Tell me a joke", sampling_params=sampling_params)
+        assert len(single.outputs) == 1
+        assert len(single.outputs[0].token_ids) == 4
 
-        assert len(res.outputs) == 1
-        assert len(res.outputs[0].token_ids) == 10
+        batch = llm.generate(
+            ["The capital of France is", "The capital of Japan is"], sampling_params=sampling_params
+        )
+        assert len(batch) == 2
+        for result in batch:
+            assert len(result.outputs) == 1
+            assert len(result.outputs[0].token_ids) == 4
 
 
 @skip_ray
@@ -41,15 +45,15 @@ async def test_llm_rpc_streaming():
     ) as llm:
         assert isinstance(llm._executor, GenerationExecutorRpcProxy)
 
-        outputs = []
+        token_counts = []
         async for output in llm.generate_async(
             "Tell me a joke",
-            sampling_params=SamplingParams(max_tokens=10, end_id=-1),
+            sampling_params=SamplingParams(max_tokens=10, ignore_eos=True),
             streaming=True,
         ):
-            outputs.append(output.outputs[0].text)
-        "".join(outputs)
-        print(f"get result: {outputs}")
+            token_counts.append(len(output.outputs[0].token_ids))
+        assert token_counts and token_counts[-1] == 10
+        assert token_counts == sorted(token_counts)
 
 
 @skip_ray

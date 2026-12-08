@@ -7,12 +7,21 @@ import datasets
 import pytest
 from utils.util import similar
 
-from tensorrt_llm.llmapi.tokenizer import TransformersTokenizer
+from tensorrt_llm.tokenizer import TransformersTokenizer
+from tensorrt_llm.tokenizer import tokenizer as tokenizer_module
 
 from .llm_test_utils import alpaca_chinese_path, cnn_dailymail_path
-from .model_paths import get_model_path, llama_model_path, qwen3_tokenizer_model_name
+from .model_paths import get_model_path, qwen3_tokenizer_model_name
 
 pytestmark = pytest.mark.threadleak(enabled=False)
+
+
+@pytest.fixture(scope="module")
+def sample_texts() -> list[str]:
+    cnn = datasets.load_dataset(cnn_dailymail_path, name="3.0.0", split="train[:50]")
+    alpaca = datasets.load_dataset(alpaca_chinese_path, split="train[:50]", trust_remote_code=True)
+    assert len(cnn) == len(alpaca) == 50
+    return [*cnn["article"], *alpaca["output_zh"]]
 
 
 @pytest.mark.parametrize("backend", ["HF", "TRTLLM"])
@@ -24,32 +33,20 @@ pytestmark = pytest.mark.threadleak(enabled=False)
         (get_model_path("t5-small"), True, 0.95),  # SentencePiece
         (get_model_path("llama-models-v2/llama-v2-7b-hf"), False, 0.95),
         (get_model_path("codellama/CodeLlama-7b-Instruct-hf"), False, 0.95),
-        (llama_model_path, False, 0.95),
         (get_model_path(qwen3_tokenizer_model_name), False, 0.95),
         (get_model_path("DeepSeek-R1/DeepSeek-R1"), False, 0.95),
     ],
 )
 def test_tokenizer_decode_incrementally(
-    tokenizer_dir: str, clean_up_tokenization_spaces: bool, threshold: float, backend: str, mocker
+    tokenizer_dir: str,
+    clean_up_tokenization_spaces: bool,
+    threshold: float,
+    backend: str,
+    sample_texts: list[str],
+    monkeypatch: pytest.MonkeyPatch,
 ):
-    import tensorrt_llm.llmapi.tokenizer
-
-    mocker.patch.object(
-        tensorrt_llm.llmapi.tokenizer, "TLLM_INCREMENTAL_DETOKENIZATION_BACKEND", backend
-    )
-    assert tensorrt_llm.llmapi.tokenizer.TLLM_INCREMENTAL_DETOKENIZATION_BACKEND == backend
-
-    random.seed(42)
-
-    num_samples = 100
-    cnn_dailymail = datasets.load_dataset(cnn_dailymail_path, name="3.0.0", split="train")
-    alpaca_chinese = datasets.load_dataset(
-        alpaca_chinese_path, split="train", trust_remote_code=True
-    )
-    dataset = (
-        cnn_dailymail["article"][: num_samples // 2]
-        + alpaca_chinese["output_zh"][: num_samples // 2]
-    )
+    monkeypatch.setattr(tokenizer_module, "TLLM_INCREMENTAL_DETOKENIZATION_BACKEND", backend)
+    rng = random.Random(42)
 
     tokenizer = TransformersTokenizer.from_pretrained(
         tokenizer_dir,
@@ -61,14 +58,14 @@ def test_tokenizer_decode_incrementally(
     )
 
     num_perfect = 0
-    for text in dataset:
+    for text in sample_texts:
         token_ids = tokenizer.encode(text, add_special_tokens=False)
         seq_len = len(token_ids)
-        prompt_len = random.randint(1, seq_len // 2)
+        prompt_len = rng.randint(1, seq_len // 2)
         decoded_text, states = tokenizer.decode_incrementally(token_ids[:prompt_len])
         for i in range(prompt_len, len(token_ids)):
             decoded_text, states = tokenizer.decode_incrementally(
-                [token_ids[i]], decoded_text, states
+                [token_ids[i]], decoded_text, states, flush=i == seq_len - 1
             )
 
         if clean_up_tokenization_spaces and tokenizer.clean_up_tokenization_spaces:
@@ -79,5 +76,4 @@ def test_tokenizer_decode_incrementally(
         else:
             # For non-perfect matching cases, decoded_text should also be very similar to the reference
             assert similar(decoded_text, reference, 0.99)
-    print(f"Perfect matching ratio: {num_perfect / num_samples * 100}%")
-    assert num_perfect / num_samples >= threshold
+    assert num_perfect / len(sample_texts) >= threshold

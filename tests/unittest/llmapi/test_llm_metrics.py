@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import asyncio
 import json
 
 import pytest
@@ -63,7 +62,7 @@ def test_llm_get_queued_stats():
 
         results = llm.get_stats(2)
 
-        for index, result in enumerate(results):
+        for result in results:
             if "requestStats" in result:
                 for requestStat in result["requestStats"]:
                     if requestStat["stage"] == "QUEUED":
@@ -72,7 +71,6 @@ def test_llm_get_queued_stats():
 
         if not has_queue_requests:
             print("No queued requests found, retrying...")
-            asyncio.sleep(1)
         else:
             print("Found queued requests, breaking out of the loop.")
 
@@ -236,21 +234,19 @@ def test_llm_prefix_cache_reuse(attn_backend):
 
 @skip_ray
 def test_llm_prometheus():
-    test_prompts = [
-        "Hello, my name is",
-        "The president of the United States is",
-        "The capital of France is",
-        "The future of AI is",
-    ]
-    sampling_params = SamplingParams(max_tokens=10, temperature=0.8, top_p=0.95)
-    llm = LLM(
+    # TPOT requires at least two generated tokens.
+    sampling_params = SamplingParams(max_tokens=3, temperature=0, ignore_eos=True)
+    with LLM(
         model=llama_model_path, return_perf_metrics=True, kv_cache_config=global_kvcache_config
-    )
-    for test_prompt in test_prompts:
-        request_output = llm.generate(test_prompt, sampling_params)
-        assert request_output.metrics_dict is not None
-        assert MetricNames.REQUEST_QUEUE_TIME in request_output.metrics_dict
-        assert MetricNames.TPOT in request_output.metrics_dict
-        assert MetricNames.TTFT in request_output.metrics_dict
-        assert MetricNames.E2E in request_output.metrics_dict
-        assert request_output.outputs is not None
+    ) as llm:
+        request_output = llm.generate("Hello, my name is", sampling_params)
+
+    assert len(request_output.outputs[0].token_ids) == 3
+    assert request_output.metrics_dict is not None
+    expected_metrics = {
+        MetricNames.REQUEST_QUEUE_TIME,
+        MetricNames.TPOT,
+        MetricNames.TTFT,
+        MetricNames.E2E,
+    }
+    assert expected_metrics <= request_output.metrics_dict.keys()

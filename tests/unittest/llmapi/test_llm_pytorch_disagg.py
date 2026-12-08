@@ -280,7 +280,7 @@ async def test_llm_disagg_gen_cancelled(transceiver_runtime):
 
             # Sleep a little to have tokens generated, between 0.2 and 0.7 seconds
             sleep_time = random.uniform(0.2, 0.7)
-            time.sleep(sleep_time)
+            await asyncio.sleep(sleep_time)
             # Abort the generation request.
             gen_output.abort()
             result = await asyncio.wait_for(
@@ -291,7 +291,7 @@ async def test_llm_disagg_gen_cancelled(transceiver_runtime):
             assert result.outputs[0].finish_reason == "cancelled"
 
             # Wait until KV cache blocks are released (usedNumBlocks == 0)
-            time.sleep(1.0)
+            await asyncio.sleep(1.0)
             max_retries = 10
             all_results = []
             for _ in range(max_retries):
@@ -300,7 +300,7 @@ async def test_llm_disagg_gen_cancelled(transceiver_runtime):
                 all_results.extend(results)
                 if all_results and all_results[-1]["kvCacheStats"]["usedNumBlocks"] == 0:
                     break
-                time.sleep(1)
+                await asyncio.sleep(1)
             else:
                 pytest.fail(f"KV cache blocks not released after {max_retries} retries")
             results = all_results
@@ -477,8 +477,6 @@ async def test_llm_disagg_streaming_gen_cancelled(transceiver_runtime):
                 return finished_reason, stop_after_tokens
 
             # Launch all requests concurrently
-            import asyncio
-
             results = await asyncio.gather(
                 *[process_request(i) for i in range(num_concurrent_requests)]
             )
@@ -489,14 +487,14 @@ async def test_llm_disagg_streaming_gen_cancelled(transceiver_runtime):
                 assert finished_reason == "cancelled"
 
             # Check that the number of free/used blocks is as expected
-            time.sleep(1.0)
+            await asyncio.sleep(1.0)
             max_retries = 10
             for _ in range(max_retries):
                 stats_results = llm_gen.get_stats(2)
                 print("len(stats_results):", len(stats_results))
                 if len(stats_results) > 0:
                     break
-                time.sleep(1)
+                await asyncio.sleep(1)
             else:
                 pytest.fail(f"Failed to get stats after {max_retries} retries")
 

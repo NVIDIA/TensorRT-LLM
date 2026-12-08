@@ -16,6 +16,5 @@ def test_llm_with_postprocess_parallel():
 
 
 @skip_ray
-@pytest.mark.parametrize("streaming", [True, False])
-def test_llm_with_postprocess_parallel_and_result_handler(streaming):
-    run_llm_with_postprocess_parallel_and_result_handler(streaming, "pytorch", tp_size=1)
+def test_llm_with_postprocess_parallel_and_result_handler():
+    run_llm_with_postprocess_parallel_and_result_handler("pytorch", tp_size=1)

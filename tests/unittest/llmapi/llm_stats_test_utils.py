@@ -322,17 +322,19 @@ def llm_get_stats_async_test_harness(
 
         prompt_len = None
 
-        async def task0():
+        async def task0(first_output: asyncio.Event):
             nonlocal prompt_len
             async for output in llm.generate_async(
                 long_prompts[0], streaming=True, sampling_params=sampling_params
             ):
                 print(output)
                 prompt_len = len(output.prompt_token_ids)
+                first_output.set()
+            assert first_output.is_set(), "generation yielded no outputs"
 
-        async def task1(repetition_index: int):
+        async def task1(repetition_index: int, first_output: asyncio.Event):
             results = []
-            await asyncio.sleep(4)  # ensure there's stats to collect for the assertion
+            await first_output.wait()
             async for stats in llm.get_stats_async(10):  # it will return immediately
                 results.append(stats)
 
@@ -354,6 +356,7 @@ def llm_get_stats_async_test_harness(
 
         async def main():
             for repetition_index in range(2):  # test recurrent usage
-                await asyncio.gather(task0(), task1(repetition_index))
+                first_output = asyncio.Event()
+                await asyncio.gather(task0(first_output), task1(repetition_index, first_output))
 
         asyncio.run(main())

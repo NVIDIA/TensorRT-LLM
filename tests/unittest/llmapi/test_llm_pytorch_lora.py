@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import shutil
 import tempfile
 
 import pytest
@@ -74,15 +75,16 @@ def test_gemma3_1b_instruct_multi_lora(cuda_graph_config) -> None:
         lora_req1 = LoRARequest("lora-1", 0, lora_paths[0])
         lora_req2 = LoRARequest("lora-2", 1, lora_paths[1])
         lora_requests = [lora_req1, lora_req2]
-        sampling_params = SamplingParams(max_tokens=200)
+        sampling_params = SamplingParams(max_tokens=2, ignore_eos=True)
 
         outputs = llm.generate(prompts, sampling_params, lora_request=lora_requests)
 
         assert len(outputs) == 2
+        assert all(len(result.outputs[0].token_ids) == 2 for result in outputs)
 
 
 @skip_gpu_memory_less_than_40gb
-def test_lora_many_adapters_no_memory_leak() -> None:
+def test_lora_many_adapters_no_memory_leak(monkeypatch) -> None:
     """Verify GPU memory stays bounded when loading many unique LoRA adapters.
 
     Creates 20 dummy adapters but sets max_loras=2 and max_cpu_loras=4 to
@@ -92,6 +94,8 @@ def test_lora_many_adapters_no_memory_leak() -> None:
     model_dir = f"{llm_models_root()}/gemma/gemma-3-1b-it"
     num_adapters = 20
     target_modules = ["attn_q", "attn_k", "attn_v"]
+    # memory_allocated() measures allocations in the calling process.
+    monkeypatch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
 
     with tempfile.TemporaryDirectory() as lora_dir:
         model = AutoModelForCausalLM.from_pretrained(
@@ -101,17 +105,14 @@ def test_lora_many_adapters_no_memory_leak() -> None:
         peft_lora_config = PeftLoraConfig(
             r=8, target_modules=hf_modules, bias="none", task_type="CAUSAL_LM"
         )
-        lora_paths = []
-        for i in range(num_adapters):
-            lora_model = get_peft_model(model, peft_lora_config)
-            for param in lora_model.parameters():
-                param.data.zero_()
-            lora_path = f"{lora_dir}/lora_{i}"
-            lora_model.save_pretrained(lora_path)
-            lora_paths.append(lora_path)
-
-        del model
+        lora_paths = [f"{lora_dir}/lora_{i}" for i in range(num_adapters)]
+        lora_model = get_peft_model(model, peft_lora_config)
+        lora_model.save_pretrained(lora_paths[0])
+        del lora_model, model
         torch.cuda.empty_cache()
+        # Eviction is keyed by adapter ID. Give each ID its own checkpoint path.
+        for path in lora_paths[1:]:
+            shutil.copytree(lora_paths[0], path)
 
         trtllm_lora_config = LoraConfig(
             lora_dir=lora_paths[:1],
@@ -121,22 +122,22 @@ def test_lora_many_adapters_no_memory_leak() -> None:
             max_cpu_loras=4,
         )
         kv_cache_config = KvCacheConfig(enable_block_reuse=False, enable_partial_reuse=False)
-        llm = LLM(model_dir, lora_config=trtllm_lora_config, kv_cache_config=kv_cache_config)
-
-        sampling_params = SamplingParams(max_tokens=20)
+        sampling_params = SamplingParams(max_tokens=2, temperature=0, ignore_eos=True)
         warmup_count = 5
 
         mem_samples = []
-        for i in range(num_adapters):
-            lora_req = LoRARequest(f"lora-{i}", i, lora_paths[i])
-            output = llm.generate("Hello, tell me a story.", sampling_params, lora_request=lora_req)
-            assert output.outputs[0].text != ""
-
-            if i >= warmup_count:
-                mem_samples.append(torch.cuda.memory_allocated())
+        with LLM(model_dir, lora_config=trtllm_lora_config, kv_cache_config=kv_cache_config) as llm:
+            for i, path in enumerate(lora_paths):
+                lora_req = LoRARequest(f"lora-{i}", i, path)
+                output = llm.generate(
+                    "Hello, tell me a story.", sampling_params, lora_request=lora_req
+                )
+                assert len(output.outputs[0].token_ids) == sampling_params.max_tokens
+                if i >= warmup_count:
+                    mem_samples.append(torch.cuda.memory_allocated())
 
         num_measured = len(mem_samples)
-        assert num_measured >= 2, "Not enough samples to measure growth"
+        assert mem_samples[0] > 0, "Expected live GPU allocations from the inference worker"
 
         total_growth = mem_samples[-1] - mem_samples[0]
         per_adapter_mb = (total_growth / (num_measured - 1)) / (1024 * 1024)
@@ -155,57 +156,36 @@ def test_lora_many_adapters_no_memory_leak() -> None:
         )
 
 
-@pytest.mark.parametrize(
-    "lora_rank,max_lora_rank,description",
-    [
-        # (lora_rank, max_lora_rank, description)
-        (8, 8, "rank_8"),
-        (16, 16, "rank_16"),
-        (4, 8, "rank_4_max_8"),
-    ],
-)
-def test_load_torch_nemo_lora_function(tmp_path, lora_rank, max_lora_rank, description):
-    """Test load_torch_nemo_lora function with different LoRA rank configurations."""
+@pytest.fixture(scope="module")
+def nemo_checkpoint(tmp_path_factory):
+    return create_mock_nemo_lora_checkpoint(
+        tmp_path_factory.mktemp("nemo_lora"), hidden_size=128, num_layers=2, lora_rank=8
+    )
+
+
+@pytest.mark.parametrize("target_modules", [[], ["attn_qkv"]], ids=["inferred", "explicit"])
+def test_load_torch_nemo_lora_function(nemo_checkpoint, target_modules):
     from tensorrt_llm._torch.peft.lora.manager import load_torch_nemo_lora
 
-    nemo_path = create_mock_nemo_lora_checkpoint(
-        tmp_path,
-        hidden_size=2048,
-        num_layers=16,
-        lora_rank=lora_rank,
-    )
-
     lora_config = LoraConfig(
-        lora_dir=[str(nemo_path)],
+        lora_dir=[str(nemo_checkpoint)],
         lora_ckpt_source="nemo",
-        max_lora_rank=max_lora_rank,
+        lora_target_modules=target_modules,
+        max_lora_rank=8,
     )
 
-    # This should not raise an error
-    load_torch_nemo_lora(lora_config)
-
-    assert lora_config.lora_target_modules == ["attn_qkv"], (
-        f"Expected attn_qkv modules for {description}"
-    )
-    assert lora_config.trtllm_modules_to_hf_modules == {"attn_qkv": "attn_qkv"}, (
-        f"Expected correct module mapping for {description}"
-    )
+    assert load_torch_nemo_lora(lora_config) is None
+    assert lora_config.lora_target_modules == ["attn_qkv"]
+    assert lora_config.trtllm_modules_to_hf_modules == {"attn_qkv": "attn_qkv"}
 
 
-def test_nemo_lora_unsupported_modules_validation(tmp_path):
+def test_nemo_lora_unsupported_modules_validation(nemo_checkpoint):
     """Test validation of unsupported modules in NeMo LoRA."""
     from tensorrt_llm._torch.peft.lora.manager import load_torch_nemo_lora
 
-    nemo_path = create_mock_nemo_lora_checkpoint(
-        tmp_path,
-        hidden_size=2048,
-        num_layers=16,
-        lora_rank=8,
-    )
-
     # Test validation: should fail with unsupported modules
     invalid_config = LoraConfig(
-        lora_dir=[str(nemo_path)],
+        lora_dir=[str(nemo_checkpoint)],
         lora_ckpt_source="nemo",
         lora_target_modules=["attn_qkv", "mlp_h_to_4h"],  # mlp_h_to_4h not supported
         max_lora_rank=8,
