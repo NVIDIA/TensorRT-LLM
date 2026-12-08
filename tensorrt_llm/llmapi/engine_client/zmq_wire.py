@@ -19,6 +19,7 @@ import datetime
 import struct
 import threading
 from collections.abc import Mapping, Sequence
+from copy import copy
 
 from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
@@ -26,7 +27,7 @@ from google.protobuf.message import Message as ProtoMessage
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
 from tensorrt_llm.executor.ipc import RawServeEngineFrame
-from tensorrt_llm.executor.logprobs import LogProbsResult
+from tensorrt_llm.executor.logprobs import Logprob, LogProbsResult
 from tensorrt_llm.executor.request import (
     CancellingRequest,
     GenerationRequest,
@@ -35,19 +36,28 @@ from tensorrt_llm.executor.request import (
 )
 from tensorrt_llm.executor.utils import ErrorResponse, ResponseWrapper
 from tensorrt_llm.executor.zmq_wire.codec import (
+    DENSE_BIAS_SIZE_SUB_TAG,
     ZmqFinishReason,
     ZmqStepResponse,
     ZmqStepResult,
     capture_encode_rollback,
     decode_step_server_message_bytes,
+    dense_embedding_bias_size,
     encode_cancel_batch,
     encode_generation_requests,
+    external_tensor_handles_in,
+    multimodal_requires_v1_3,
     shm_locations_in,
     unlink_untracked_shm,
 )
 from tensorrt_llm.executor.zmq_wire.disagg_codec import (
     DisaggNotSupportedError,
     unsupported_request_reason,
+)
+from tensorrt_llm.executor.zmq_wire.tensor_handles import (
+    is_local_tensor_handle,
+    release_external_tensor_handle,
+    request_tensor_handles,
 )
 from tensorrt_llm.executor.zmq_wire.transport import (
     ChannelTag,
@@ -64,6 +74,9 @@ from tensorrt_llm.executor.zmq_wire.worker_bridge import (
 )
 from tensorrt_llm.logger import logger
 
+from ..thinking_budget import ThinkingBudgetLogitsProcessor
+from .thinking_budget import ThinkingBudget
+
 # Highest frame_seq each frontend lane (optionally scoped by proxy session_key) has consumed;
 # reported back in every ClientMessage.
 _PROXY_SEQ_LOCK = threading.Lock()
@@ -74,6 +87,161 @@ _PROXY_CONSUMED_SEQ: dict[int | tuple[object, int], int] = {}
 _PROXY_PENDING_SHM: dict[int | tuple[object, int], dict[int, list[ProtoMessage]]] = {}
 # Deduplication keys (exc_type_name, code_field) for auto-mode pickle fallback warnings.
 _AUTO_FALLBACK_LOGGED: set[tuple[str, str]] = set()
+
+
+class ProxyThinkingBudget:
+    """Continue the classic proxy's wire requests under a stable GenerationResult."""
+
+    def __init__(
+        self, request: GenerationRequest, processor: ThinkingBudgetLogitsProcessor
+    ) -> None:
+        sp = request.sampling_params
+        dp = request.disaggregated_params
+        if (
+            (dp is not None and dp.request_type != "aggregated")
+            or (sp.best_of or 1) != 1
+            or sp.beam_width_array
+            or request.multimodal_params is not None
+            or request.encoder_input_token_ids is not None
+        ):
+            raise StrictProtoWireError(
+                "thinking_token_budget requires an aggregated decoder-only request with one "
+                "sequence and beam width 1"
+            )
+        if sp.params_imply_top_p_decay_active(sp.top_p_decay):
+            raise StrictProtoWireError("thinking_token_budget cannot continue top_p_decay state")
+
+        self.request = copy(request)
+        self.request.sampling_params = copy(sp)
+        self.request.sampling_params.logits_processor = None
+        self.request.streaming = True
+        assert request.id is not None
+        self.active_id = request.id
+        self.budget = ThinkingBudget(processor, request.prompt_token_ids)
+        self.aborted = False
+        self._generated: list[int] = []
+        self._pending_tokens: list[int] = []
+        self._pending_logprobs: list = []
+        self._prefix_len = len(sp._decoder_output_token_prefix)
+        self._max_tokens = sp.max_tokens
+        self._phase_max_tokens: int | None = None
+        self._phase_offset = 0
+        self._phase_cum_logprob = 0.0
+        self._cum_logprob: float | None = None
+        self._cached_tokens = 0
+        self._cutoff: tuple[ZmqStepResponse | ResponseWrapper, int | None] | None = None
+
+    def _continue(
+        self, response: ZmqStepResponse | ResponseWrapper, remaining: int | None
+    ) -> GenerationRequest | None:
+        step = response.result
+        assert step is not None
+        if self.aborted:
+            step.finish_reasons = [type(step.finish_reasons[0]).CANCELLED]
+            step.is_final = step.is_request_done = True
+        if step.is_final:
+            return None
+        self._phase_offset = len(self._generated)
+        self._phase_cum_logprob = self._cum_logprob or 0.0
+        self._phase_max_tokens = None
+        request = copy(self.request)
+        request.id = None
+        request.prompt_token_ids = self.request.prompt_token_ids + self._generated
+        sp = request.sampling_params = copy(self.request.sampling_params)
+        sp.max_tokens = remaining
+        if sp.min_tokens is not None:
+            sp.min_tokens = max(0, sp.min_tokens - self._phase_offset - self._prefix_len)
+        sp._decoder_output_token_prefix = ()
+        sp.prompt_logprobs = None
+        sp.return_context_logits = False
+        return request
+
+    def consume(
+        self, response: ZmqStepResponse | ResponseWrapper | ErrorResponse
+    ) -> tuple[
+        ZmqStepResponse | ResponseWrapper | ErrorResponse | None, bool, GenerationRequest | None
+    ]:
+        """Return the client response, whether to cancel, and any ready continuation."""
+        if isinstance(response, ErrorResponse) or response.has_error():
+            return response, False, None
+        step = response.result
+        if step is None or not step.finish_reasons or not step.output_token_ids:
+            return response, False, None
+        finish = step.finish_reasons[0]
+        if not self._phase_offset and (step.cached_tokens or step.is_request_done):
+            usage = step.usage
+            self._cached_tokens = usage["cached_tokens"] if usage else step.cached_tokens
+        step.cached_tokens = self._cached_tokens
+        if self._cutoff is not None:
+            if not step.is_request_done:
+                return None, False, None
+            cutoff, remaining = self._cutoff
+            self._cutoff = None
+            assert cutoff.result is not None
+            cutoff.result.cached_tokens = self._cached_tokens
+            return cutoff, False, self._continue(cutoff, remaining)
+
+        if step.effective_max_tokens:
+            self._phase_max_tokens = step.effective_max_tokens
+        new_tokens = step.output_token_ids[0]
+        tokens = self._pending_tokens + new_tokens
+        logprobs = self._pending_logprobs + (step.log_probs[0] if step.log_probs else [])
+        suffix = []
+        if self.aborted or finish.name in ("CANCELLED", "TIMED_OUT"):
+            keep = len(tokens)
+        else:
+            keep, suffix = self.budget.advance(
+                new_tokens,
+                final=step.is_request_done,
+                terminal=finish.name in ("END_ID", "STOP_WORDS", "LENGTH"),
+            )
+
+        cutoff = bool(suffix)
+        remaining = None
+        if cutoff:
+            limit = self._max_tokens - self._prefix_len if self._max_tokens is not None else None
+            if self._phase_max_tokens is not None:
+                phase_limit = self._phase_offset + self._phase_max_tokens
+                limit = phase_limit if limit is None else min(limit, phase_limit)
+            if limit is not None:
+                available = limit - len(self._generated) - keep
+                suffix = suffix[: max(0, available)]
+                remaining = available - len(suffix)
+
+        self._pending_tokens = [] if cutoff else tokens[keep:]
+        self._pending_logprobs = [] if cutoff else logprobs[keep:]
+        kept = tokens[:keep] + suffix
+        self._generated.extend(kept)
+        step.output_token_ids = [kept]
+        if step.cum_log_probs and step.cum_log_probs[0] is not None:
+            cumulative = self._phase_cum_logprob + step.cum_log_probs[0]
+            if cutoff and keep < len(tokens):
+                if len(logprobs) == len(tokens):
+                    cumulative -= sum(
+                        lp if isinstance(lp, float) else lp[tok].logprob
+                        for tok, lp in zip(tokens[keep:], logprobs[keep:])
+                    )
+                else:
+                    cumulative = self._cum_logprob
+            self._cum_logprob = cumulative
+            step.cum_log_probs = [cumulative] if cumulative is not None else None
+        if logprobs or self.request.sampling_params.logprobs is not None:
+            simple = self.request.sampling_params.logprobs_simple_format
+            step.log_probs = [
+                logprobs[:keep]
+                + [0.0 if simple else {tok: Logprob(logprob=0.0, rank=1)} for tok in suffix]
+            ]
+        if not cutoff:
+            return response, False, None
+
+        was_done = step.is_request_done
+        finished = remaining is not None and remaining <= 0
+        step.is_final = step.is_request_done = finished
+        step.finish_reasons = [type(finish).LENGTH if finished else type(finish).NOT_FINISHED]
+        if was_done:
+            return response, False, self._continue(response, remaining)
+        self._cutoff = (response, remaining)
+        return None, True, None
 
 
 def _seq_state_key(frontend_id: int, session_key: object = None) -> int | tuple[object, int]:
@@ -226,7 +394,7 @@ def merge_raw_submit_frames(
             tag, sub_tag, payload = unpack_raw_frame(frame.data, hmac_key, verify_hmac=False)
         except (FrameFormatError, FrameAuthError, ValueError):
             return None
-        if tag != ChannelTag.CLIENT_MESSAGE:
+        if tag != ChannelTag.CLIENT_MESSAGE or sub_tag & DENSE_BIAS_SIZE_SUB_TAG:
             return None
         if common_sub_tag is None:
             common_sub_tag = sub_tag
@@ -285,6 +453,8 @@ def proxy_send_request(
     frontend_id: int = 0,
     request_sender: object = None,
     session_key: object = None,
+    peer_protocol_minor: int | None = None,
+    original_request: GenerationRequest | None = None,
 ) -> bool:
     """Send ``request`` as a serve_engine.v1 frame.
 
@@ -292,19 +462,50 @@ def proxy_send_request(
     which happens only in ``auto`` mode; in ``strict`` mode such a request raises
     StrictProtoWireError.
     """
+    handles = []
+    unmaterializable_handles: list[object] = []
+    if isinstance(request, GenerationRequest):
+        if isinstance(request.multimodal_params, pb.request_pb2.MultimodalInput):
+            unmaterializable_handles.extend(external_tensor_handles_in(request.multimodal_params))
+        if request.disaggregated_params is not None:
+            unmaterializable_handles.extend(
+                h
+                for h in (
+                    *(
+                        getattr(request.disaggregated_params, "multimodal_embedding_handles", None)
+                        or ()
+                    ),
+                    getattr(request.disaggregated_params, "mrope_position_ids_handle", None),
+                    getattr(request.disaggregated_params, "mrope_position_deltas_handle", None),
+                )
+                if h is not None
+            )
+        handles.extend(unmaterializable_handles)
+        handles.extend(h for h in request_tensor_handles(request) if not is_local_tensor_handle(h))
+    export_lock = threading.Lock() if handles else None
+
+    def _release_exports() -> None:
+        if export_lock is not None:
+            with export_lock:
+                while handles:
+                    release_external_tensor_handle(handles.pop())
+
     if mode == "off":
         return False
     strict = mode == "strict"
+    if any(is_local_tensor_handle(handle) for handle in unmaterializable_handles):
+        if strict:
+            _release_exports()
+            raise StrictProtoWireError(
+                "Process-local tensor handle cannot be submitted across processes"
+            )
+        _bump_stat("pickle_fallbacks")
+        return False
+    legacy_multimodal = peer_protocol_minor is not None and peer_protocol_minor < 3
 
     if isinstance(request, GenerationRequest):
-        reason = unsupported_request_reason(request)
-        if reason is not None:
-            if strict:
-                raise DisaggNotSupportedError(
-                    f"Strict serve_engine ZMQ mode cannot send request {request.id}: {reason}"
-                )
-            _bump_stat("pickle_fallbacks")
-            return False
+        original_request = original_request if original_request is not None else request
+        original_request._wire_generated_only = False
 
     zmq_q = getattr(request_queue, "queue", request_queue)
     has_hmac_key = bool(getattr(zmq_q, "hmac_key", None))
@@ -325,9 +526,48 @@ def proxy_send_request(
         consumed_seq = _PROXY_CONSUMED_SEQ.get(state_key, 0)
     try:
         if isinstance(request, GenerationRequest):
+            if peer_protocol_minor is not None and peer_protocol_minor < 2:
+                sp = request.sampling_params
+                if (
+                    sp.watermarking is not None
+                    or sp._decoder_output_token_prefix
+                    or request._prompt_tail_tokens > 0
+                ):
+                    if strict:
+                        raise StrictProtoWireError(
+                            f"Request {request.id} uses features that require protocol v1.2 "
+                            f"(engine supports v1.{peer_protocol_minor})"
+                        )
+                    _bump_stat("pickle_fallbacks")
+                    return False
+            reason = unsupported_request_reason(request)
+            if reason is not None:
+                if strict:
+                    raise DisaggNotSupportedError(
+                        f"Strict serve_engine ZMQ mode cannot send request {request.id}: {reason}"
+                    )
+                _bump_stat("pickle_fallbacks")
+                return False
+
+            if legacy_multimodal and handles:
+                raise StrictProtoWireError(
+                    f"Request {request.id} uses multimodal features that require protocol v1.3 "
+                    f"(engine supports v1.{peer_protocol_minor})"
+                )
+            dense_size = dense_embedding_bias_size(request.sampling_params)
+            if (
+                dense_size is not None
+                and peer_protocol_minor is not None
+                and peer_protocol_minor < 2
+            ):
+                raise StrictProtoWireError("Dense embedding_bias requires protocol v1.2")
+            sub_tag = frontend_id if dense_size is None else DENSE_BIAS_SIZE_SUB_TAG | dense_size
             with capture_encode_rollback() as rb_journal:
                 cmsg = encode_generation_requests(
-                    [request], consumed_frame_seq=consumed_seq, strict=strict
+                    [request],
+                    consumed_frame_seq=consumed_seq,
+                    strict=strict,
+                    legacy_multimodal=legacy_multimodal,
                 )
             shm_locs = shm_locations_in(cmsg)
             req_handle: int | None = None
@@ -355,21 +595,36 @@ def proxy_send_request(
                     unlink_untracked_shm(shm_locs)
                 rb_journal.rollback()
 
+            def _cleanup_on_drop() -> None:
+                _cleanup_on_unsent()
+                _release_exports()
+
             sent = 0
             try:
+                wire_request = cmsg.submit_batch.requests[0]
+                if legacy_multimodal and multimodal_requires_v1_3(wire_request.mm):
+                    raise StrictProtoWireError(
+                        f"Request {request.id} uses multimodal features that require protocol v1.3 "
+                        f"(engine supports v1.{peer_protocol_minor})"
+                    )
+                wire_request.accepts_external_tensor_results = not legacy_multimodal
                 if req_handle is not None:
                     # Register before sending so a fast worker response or concurrent on_drop
                     # cannot race ahead of tracking and leave a stale entry behind.
                     _track_pending_shm(state_key, req_handle, shm_locs)
+                # The response can arrive as soon as the request is sent, and a
+                # mixed batch can use pickle even for this protobuf submission.
+                assert original_request is not None
+                original_request._wire_generated_only = True
                 sent = send_raw_proto(
                     request_queue,
                     ChannelTag.CLIENT_MESSAGE,
-                    frontend_id,
+                    sub_tag,
                     cmsg,
                     strict=strict,
                     request_sender=request_sender,
-                    on_drop=_cleanup_on_unsent
-                    if (request_sender is not None and has_rollback)
+                    on_drop=_cleanup_on_drop
+                    if (request_sender is not None and (has_rollback or handles))
                     else None,
                 )
             finally:
@@ -380,8 +635,11 @@ def proxy_send_request(
                 # _cleanup_on_unsent once. Successfully sent SHM handles remain tracked until any
                 # response for the handle arrives, or until engine death / session reset.
                 if sent == 0:
+                    original_request._wire_generated_only = False
                     _cleanup_on_unsent()
             if sent == 0:
+                if strict:
+                    _release_exports()
                 return _dropped_or_fallback()
             return True
         if isinstance(request, CancellingRequest):
@@ -424,6 +682,7 @@ def proxy_send_request(
         # Includes UnsupportedCallableError (a Python logits processor) and
         # DisaggNotSupportedError: fields the contract cannot carry.
         if strict:
+            _release_exports()
             raise
         _bump_stat("pickle_fallbacks")
         return False
@@ -437,6 +696,7 @@ def proxy_send_request(
         struct.error,
     ) as exc:
         if strict:
+            _release_exports()
             if isinstance(exc, OSError):
                 logger.error(
                     "Failed to encode %s over strict serve_engine ZMQ wire: %s",

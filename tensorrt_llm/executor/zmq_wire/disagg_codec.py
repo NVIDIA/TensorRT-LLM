@@ -19,18 +19,18 @@ Results:
   - ``ctx_usage`` maps to ``PromptInfo.prefill_usage`` on a non-final first row and to
     ``FinalInfo.prefill_usage`` on a final row.
 
-State with no field in the contract (multimodal embedding and mRoPE IPC handles, the
-multimodal input layout, and the prompt-tail transport) is reported by
-``unsupported_request_reason`` / ``unsupported_result_reason``; callers take the pickle path in
-``auto`` mode and raise ``DisaggNotSupportedError`` in ``strict`` mode.
+Encoder disaggregation carries external tensor descriptors in Request.mm and
+RowExtra. These descriptors are forwarded without opening the source tensors.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import json
 import math
+import struct
 from collections.abc import Callable
-from typing import Mapping, Optional, Sequence
+from typing import Mapping, Optional, Sequence, cast
 
 from google.protobuf.message import Message as ProtoMessage
 
@@ -38,6 +38,11 @@ from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
 
 from .codec import ZmqLogprob, _split_logprob_entry, decode_inline_tensor, encode_inline_tensor
+from .tensor_handles import (
+    decode_external_tensor_handle,
+    encode_external_tensor_handle,
+    is_local_tensor_handle,
+)
 from .transport import StrictProtoWireError
 
 # ============================================================================
@@ -65,32 +70,26 @@ _SCHEDULE_STYLE_NAME_TO_PROTO: dict[str, int] = {
     "generation_first": pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST,
 }
 
-# DisaggregatedParams fields with no counterpart in the contract.
-_UNSUPPORTED_PARAM_FIELDS = (
-    "multimodal_embedding_handles",
-    "multimodal_hashes",
-    "mrope_position_ids_handle",
-    "mrope_position_deltas_handle",
-    "multimodal_input_layout",
-)
-# Engine result fields with no counterpart in the contract.
-_UNSUPPORTED_RESULT_FIELDS = (
-    "mm_embedding_handles",
-    "mrope_position_ids_handle",
-    "mrope_position_deltas_handle",
+_MROPE_FIELDS = {
+    "mrope_position_ids_handle": "mrope_position_ids",
+    "mrope_position_deltas_handle": "mrope_position_deltas",
+}
+_RESULT_MROPE_FIELDS = {field: field for field in _MROPE_FIELDS}
+_LAYOUT_FIELDS = (
+    "prompt_token_ids",
+    "multimodal_lengths",
+    "multimodal_positions",
+    "multimodal_embedding_lengths",
+    "multimodal_item_run_cu_offsets",
+    "multimodal_run_positions",
+    "multimodal_run_lengths",
+    "special_token_offsets",
+    "item_types",
 )
 
 
 class DisaggNotSupportedError(StrictProtoWireError):
-    """A request or result carries disaggregated-serving state the contract has no field for."""
-
-
-def _has_value(value: object) -> bool:
-    if value is None:
-        return False
-    if isinstance(value, (list, tuple, dict)):
-        return len(value) > 0
-    return True
+    """A request or result carries disaggregated-serving state the contract cannot represent."""
 
 
 _NESTED_FIRST_GEN_LOGPROBS_REASON = (
@@ -160,17 +159,14 @@ def _signed_handoff_unsupported_reason(signed: object) -> Optional[str]:
 
 def unsupported_request_reason(req: object) -> Optional[str]:
     """Return why a GenerationRequest cannot be encoded, or None if it can."""
-    if getattr(req, "_prompt_tail_tokens", 0):
-        return "it uses the prompt-tail transport (gen_prompt_tail_tokens)"
     dp = getattr(req, "disaggregated_params", None)
+    request_type = getattr(dp, "request_type", None)
+    if getattr(req, "_prompt_tail_tokens", 0) and str(request_type).lower() != "generation_only":
+        return "its prompt-tail transport requires a generation-only request"
     if dp is None:
         return None
-    request_type = getattr(dp, "request_type", None)
     if request_type is not None and str(request_type).lower() not in REQUEST_TYPE_TO_PHASE:
         return f"its disaggregated request_type {request_type!r} is unknown"
-    for name in _UNSUPPORTED_PARAM_FIELDS:
-        if _has_value(getattr(dp, name, None)):
-            return f"its disaggregated_params.{name} has no serve_engine.v1 field"
     signed_handoff = getattr(dp, "signed_handoff", None)
     signed_reason = _signed_handoff_unsupported_reason(signed_handoff)
     if signed_reason is not None:
@@ -244,6 +240,17 @@ def _read_result_logprob_field(res: object, field_name: str) -> object:
     return getattr(res, field_name, None)
 
 
+def _encode_handles(
+    value: object,
+    encode_handle: Callable[
+        [object], pb.common_pb2.ExternalTensorHandle
+    ] = encode_external_tensor_handle,
+) -> list[pb.common_pb2.ExternalTensorHandle]:
+    if not isinstance(value, (list, tuple)):
+        raise TypeError("External tensor handles must be a sequence")
+    return [encode_handle(handle) for handle in value]
+
+
 def unsupported_result_reason(
     res: object,
     *,
@@ -252,9 +259,20 @@ def unsupported_result_reason(
     """Return why an engine result cannot be encoded, or None if it can."""
     if res is None:
         return None
-    for name in _UNSUPPORTED_RESULT_FIELDS:
-        if _has_value(getattr(res, name, None)):
-            return f"its {name} has no serve_engine.v1 field"
+    for field in ("mm_embedding_handles", *_MROPE_FIELDS):
+        value = getattr(res, field, None)
+        if value is None:
+            continue
+        try:
+            descriptors = (
+                _encode_handles(value)
+                if field == "mm_embedding_handles"
+                else [encode_external_tensor_handle(value)]
+            )
+            if any(is_local_tensor_handle(handle) for handle in descriptors):
+                return f"its {field} contains a process-local tensor handle"
+        except (TypeError, ValueError) as exc:
+            return f"its {field} is invalid: {exc}"
     res_dict = getattr(res, "__dict__", None)
     tmp_cpp_loaded = False
     tmp_cpp_result: object = None
@@ -333,6 +351,150 @@ def unsupported_result_reason(
                     if lp_reason is not None:
                         return lp_reason
     return None
+
+
+def _copy_handles(
+    src: object,
+    dst: ProtoMessage,
+    names: Mapping[str, str],
+    encode_handle: Callable[
+        [object], pb.common_pb2.ExternalTensorHandle
+    ] = encode_external_tensor_handle,
+) -> None:
+    for native, wire in names.items():
+        value = getattr(src, native, None)
+        if value is not None:
+            getattr(dst, wire).CopyFrom(encode_handle(value))
+
+
+def _restore_handles(
+    src: ProtoMessage,
+    names: Mapping[str, str],
+    decode_handle: Callable[
+        [pb.common_pb2.ExternalTensorHandle], object
+    ] = decode_external_tensor_handle,
+) -> dict[str, object]:
+    return {
+        native: decode_handle(getattr(src, wire))
+        for native, wire in names.items()
+        if src.HasField(wire)
+    }
+
+
+def _pack_hashes(hashes: object) -> list[bytes]:
+    if not isinstance(hashes, (list, tuple)):
+        raise TypeError("Multimodal hashes must be a sequence")
+    packed = []
+    for words in hashes:
+        if (
+            not isinstance(words, (list, tuple))
+            or len(words) != 8
+            or any(type(word) is not int or not -(2**31) <= word < 2**31 for word in words)
+        ):
+            raise ValueError("Multimodal hash must have eight int32 words")
+        packed.append(struct.pack("<8i", *words))
+    return packed
+
+
+def encode_request_multimodal(
+    dp: object,
+    mm: pb.request_pb2.MultimodalInput,
+    *,
+    legacy_handoff: pb.disagg_pb2.SignedHandoff | None = None,
+    encode_handle: Callable[[object], pb.common_pb2.ExternalTensorHandle],
+) -> None:
+    """Populate encoder-disaggregation fields independent of the request's MM mode."""
+    handles = getattr(dp, "multimodal_embedding_handles", None)
+    if handles is not None:
+        encoded = _encode_handles(handles, encode_handle)
+        mm.disagg_embedding_handles.extend(encoded)
+        if not encoded:
+            mm.has_empty_disagg_embedding_handles = True
+    hashes = getattr(dp, "multimodal_hashes", None)
+    if hashes is not None:
+        packed = _pack_hashes(hashes)
+        mm.multimodal_hashes.extend(packed)
+        if not packed:
+            mm.has_empty_multimodal_hashes = True
+    _copy_handles(dp, mm, _MROPE_FIELDS, encode_handle)
+
+    layout = getattr(dp, "multimodal_input_layout", None)
+    if layout is not None:
+        mm.multimodal_input_layout = json.dumps(
+            {
+                field: value
+                for field in _LAYOUT_FIELDS
+                if (value := getattr(layout, field)) is not None
+            },
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+
+    handoff_mm = _unpack_unsigned(legacy_handoff).multimodal if legacy_handoff is not None else None
+    for field, wire, legacy_field in (
+        ("multimodal_positions", "disagg_prompt_offsets", "positions"),
+        ("multimodal_lengths", "disagg_token_lengths", "lengths"),
+    ):
+        values = getattr(dp, field, None)
+        if values is not None:
+            if (
+                values
+                and handoff_mm is not None
+                and list(values) == list(getattr(handoff_mm, legacy_field))
+            ):
+                continue
+            getattr(mm, wire).values.extend(values)
+
+
+def _decode_request_multimodal(
+    mm: pb.request_pb2.MultimodalInput,
+    decode_handle: Callable[[pb.common_pb2.ExternalTensorHandle], object],
+) -> dict[str, object]:
+    params = _restore_handles(mm, _MROPE_FIELDS, decode_handle)
+    if mm.disagg_embedding_handles or mm.has_empty_disagg_embedding_handles:
+        params["multimodal_embedding_handles"] = [
+            decode_handle(handle) for handle in mm.disagg_embedding_handles
+        ]
+    if mm.multimodal_hashes or mm.has_empty_multimodal_hashes:
+        if any(len(digest) != 32 for digest in mm.multimodal_hashes):
+            raise ValueError("Multimodal hash must contain 32 bytes")
+        params["multimodal_hashes"] = [
+            list(struct.unpack("<8i", digest)) for digest in mm.multimodal_hashes
+        ]
+    if mm.HasField("multimodal_input_layout"):
+        layout = json.loads(mm.multimodal_input_layout)
+        if not isinstance(layout, dict) or layout.keys() - set(_LAYOUT_FIELDS):
+            raise ValueError("Invalid multimodal_input_layout object")
+        params["multimodal_input_layout"] = layout
+    for field, wire in (
+        ("multimodal_positions", "disagg_prompt_offsets"),
+        ("multimodal_lengths", "disagg_token_lengths"),
+    ):
+        if mm.HasField(wire):
+            params[field] = list(getattr(mm, wire).values)
+    return params
+
+
+def encode_result_multimodal(res: object) -> pb.output_pb2.RowExtra | None:
+    """Carry encoder exports on the first result row."""
+    handles = getattr(res, "mm_embedding_handles", None)
+    if handles is None and all(getattr(res, field, None) is None for field in _MROPE_FIELDS):
+        return None
+    extra = pb.output_pb2.RowExtra()
+    if handles is not None:
+        extra.mm_embedding_handles.extend(_encode_handles(handles))
+        extra.has_empty_mm_embedding_handles = not extra.mm_embedding_handles
+    _copy_handles(res, extra, _RESULT_MROPE_FIELDS)
+    return extra
+
+
+def apply_result_multimodal(res: object, extra: pb.output_pb2.RowExtra) -> None:
+    if extra.mm_embedding_handles or extra.has_empty_mm_embedding_handles:
+        res.mm_embedding_handles = [
+            decode_external_tensor_handle(handle) for handle in extra.mm_embedding_handles
+        ]
+    for field, value in _restore_handles(extra, _RESULT_MROPE_FIELDS).items():
+        setattr(res, field, value)
 
 
 def schedule_style_to_proto(style: object) -> int:
@@ -526,13 +688,16 @@ def _sign_unsigned(handoff: ProtoMessage) -> ProtoMessage:
     return wc.sign_handoff(handoff)
 
 
-def _unpack_unsigned(signed: ProtoMessage) -> ProtoMessage:
+def _unpack_unsigned(signed: ProtoMessage) -> pb.disagg_pb2.KvHandoff:
     """Parse the KvHandoff of a SignedHandoff of integrity scheme NONE; a signed one is rejected."""
+    signed = cast(pb.disagg_pb2.SignedHandoff, signed)
     if signed.mac or signed.key_id:
         raise DisaggNotSupportedError(
             "SignedHandoff carries a MAC; this wire accepts integrity scheme NONE only"
         )
-    return wc.verify_and_unpack_handoff(signed, require_signature=False)
+    return cast(
+        pb.disagg_pb2.KvHandoff, wc.verify_and_unpack_handoff(signed, require_signature=False)
+    )
 
 
 def _set_multimodal(
@@ -557,16 +722,18 @@ def _set_multimodal(
 # ============================================================================
 
 
-def encode_request_disagg(dp: object) -> tuple[int, Optional[ProtoMessage]]:
+def encode_request_disagg(
+    dp: object, *, prompt_tail_omitted_tokens: int = 0
+) -> tuple[int, Optional[pb.request_pb2.DisaggParams]]:
     """Encode DisaggregatedParams into (Request.phase, request_pb2.DisaggParams or None)."""
-    if dp is None:
+    if dp is None and not prompt_tail_omitted_tokens:
         return pb.common_pb2.PHASE_AGGREGATED, None
     request_type = str(getattr(dp, "request_type", None) or "context_and_generation").lower()
     phase = REQUEST_TYPE_TO_PHASE.get(request_type)
     if phase is None:
         raise ValueError(f"Unknown disaggregated request_type: {request_type!r}")
 
-    msg = pb.request_pb2.DisaggParams()
+    msg = pb.request_pb2.DisaggParams(prompt_tail_omitted_tokens=prompt_tail_omitted_tokens)
     disagg_request_id = getattr(dp, "disagg_request_id", None)
     ctx_request_id = getattr(dp, "ctx_request_id", None)
     if disagg_request_id is not None:
@@ -702,7 +869,12 @@ def decode_handoff(signed: ProtoMessage, *, prefer_torch: bool = True) -> dict[s
 
 
 def decode_request_disagg(
-    req: ProtoMessage, *, prefer_torch: bool = True
+    req: pb.request_pb2.Request,
+    *,
+    prefer_torch: bool = True,
+    decode_handle: Callable[
+        [pb.common_pb2.ExternalTensorHandle], object
+    ] = decode_external_tensor_handle,
 ) -> Optional[dict[str, object]]:
     """Decode Request.phase / Request.disagg into the fields of DisaggregatedParams.
 
@@ -712,12 +884,12 @@ def decode_request_disagg(
     request_type = PHASE_TO_REQUEST_TYPE.get(int(req.phase))
     if request_type is None:
         raise ValueError(f"Request {int(req.handle)} has unknown phase {int(req.phase)}")
+    multimodal = _decode_request_multimodal(req.mm, decode_handle) if req.HasField("mm") else {}
     if not req.HasField("disagg"):
-        if req.phase == pb.common_pb2.PHASE_AGGREGATED:
+        if req.phase == pb.common_pb2.PHASE_AGGREGATED and not multimodal:
             return None
-        if req.phase == pb.common_pb2.PHASE_GENERATION_ONLY:
-            raise ValueError(f"GENERATION_ONLY request {int(req.handle)} carries no handoff")
-        return {"request_type": request_type}
+        if req.phase != pb.common_pb2.PHASE_GENERATION_ONLY:
+            return {"request_type": request_type, **multimodal}
     d = req.disagg
     params: dict[str, object] = {
         "request_type": request_type,
@@ -754,6 +926,7 @@ def decode_request_disagg(
             multimodal_positions=mm.get("positions") or None,
             multimodal_lengths=mm.get("lengths") or None,
         )
+    params.update(multimodal)
     if req.HasField("queue_age_us"):
         params["orig_elapsed_s"] = int(req.queue_age_us) / 1_000_000
     return params

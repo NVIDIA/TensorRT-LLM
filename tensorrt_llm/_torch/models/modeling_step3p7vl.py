@@ -1183,15 +1183,14 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
         multimodal_data: Dict[str, Any] = {"image": {}}
         image_dict = multimodal_data["image"]
         image_dict["pixel_values"] = processed["pixel_values"].to(self._dtype)
-        if "patch_pixel_values" in processed:
-            image_dict["patch_pixel_values"] = processed["patch_pixel_values"].to(self._dtype)
-        if "num_patches" in processed:
-            np_val = processed["num_patches"]
+        if (patch_pixels := processed.get("patch_pixel_values")) is not None:
+            image_dict["patch_pixel_values"] = patch_pixels.to(self._dtype)
+        if (np_val := processed.get("num_patches")) is not None:
             image_dict["num_patches"] = (
                 np_val.tolist() if isinstance(np_val, torch.Tensor) else list(np_val)
             )
-        if "patch_newline_mask" in processed:
-            image_dict["patch_newline_mask"] = processed["patch_newline_mask"]
+        if (newline_mask := processed.get("patch_newline_mask")) is not None:
+            image_dict["patch_newline_mask"] = newline_mask
 
         return input_ids.to(torch.int32).tolist(), {"multimodal_data": multimodal_data}
 

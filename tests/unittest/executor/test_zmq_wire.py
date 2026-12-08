@@ -553,8 +553,7 @@ def test_guided_decoding_all_6_kinds_and_callable_rejection() -> None:
         assert decoded[idx].guided["kind"] == expected_kind
     assert decoded[5].guided["choices"] == ["alpha", "beta", "gamma"]
 
-    # Request.thinking_budget was removed from v1.1 wire contract; callable ThinkingBudgetLogitsProcessor
-    # is rejected in strict proto mode just like any other arbitrary Python callable.
+    # The proxy consumes its built-in thinking processor before invoking the wire codec.
     tb_proc = ThinkingBudgetLogitsProcessor(64, [151667], [151668])
     tb_req = _MockGenerationRequest(
         id=99,
@@ -1227,6 +1226,14 @@ def test_proxy_send_request_round_trip() -> None:
     sender.send = sender.items.append
     assert proxy_send_request(q, _real_generation_request(), mode="strict", request_sender=sender)
     assert len(q.sent) == 1 and len(sender.items) == 1
+
+    req = _real_generation_request()
+    assert proxy_send_request(q, req, mode="auto")
+    assert req._wire_generated_only
+    no_hmac_q = types.SimpleNamespace(hmac_key=None)
+    assert proxy_send_request(no_hmac_q, req, mode="auto") is False
+    assert not req._wire_generated_only
+    assert get_global_wire_stats()["pickle_fallbacks"] == 1
     reset_global_wire_stats()
 
 
@@ -1411,7 +1418,7 @@ class _WordTokenizer:
         return list(self.WORDS[text])
 
 
-def _send_real_request(req: object, mode: str = "auto") -> object:
+def _send_real_request(req: object, mode: str = "auto", *, worker: object = None) -> object:
     """Send ``req`` like the proxy and rebuild it like rank 0; None if it took the pickle path."""
     from tensorrt_llm.executor.zmq_wire.worker_bridge import worker_decode_raw_frame
     from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_send_request
@@ -1421,7 +1428,7 @@ def _send_real_request(req: object, mode: str = "auto") -> object:
     if not proxy_send_request(q, req, mode=mode):
         assert q.sent == []
         return None
-    (decoded,) = worker_decode_raw_frame(q.sent[0], key)
+    (decoded,) = worker_decode_raw_frame(q.sent[0], key, worker=worker)
     return decoded
 
 
@@ -1499,17 +1506,23 @@ def test_auto_pickles_a_python_logits_processor_and_strict_rejects_it() -> None:
     reset_global_wire_stats()
 
 
-def test_strict_rejects_postprocess_workers() -> None:
+@pytest.mark.parametrize("mode", ["off", "auto", "strict"])
+def test_frontend_postprocess_worker_config(mode: str) -> None:
     from tensorrt_llm.executor.utils import PostprocWorkerConfig
     from tensorrt_llm.llmapi.engine_client.proxy import _serve_engine_postproc_config
 
-    config = PostprocWorkerConfig(num_postprocess_workers=2)
-    assert _serve_engine_postproc_config(config, "auto") is config
-    assert (
-        _serve_engine_postproc_config(PostprocWorkerConfig(), "strict").num_postprocess_workers == 0
-    )
-    with pytest.raises(ValueError, match="num_postprocess_workers"):
-        _serve_engine_postproc_config(config, "strict")
+    config = PostprocWorkerConfig(num_postprocess_workers=2, post_processor_hook="my.Hook")
+    frontend, worker = _serve_engine_postproc_config(config, mode)
+    assert frontend is config
+    assert frontend.num_postprocess_workers == 2
+    assert frontend.post_processor_hook == "my.Hook"
+    if mode == "off":
+        assert worker is config
+    else:
+        assert worker.num_postprocess_workers == 0
+
+    disabled = PostprocWorkerConfig()
+    assert _serve_engine_postproc_config(disabled, mode) == (disabled, disabled)
 
 
 def test_await_response_helper_ignores_the_env_without_ipc_queues(
@@ -1525,8 +1538,6 @@ def test_await_response_helper_ignores_the_env_without_ipc_queues(
 
 def _uncarried_cases() -> list[tuple[str, dict[str, object], dict[str, object]]]:
     return [
-        ("exclude_input_from_output", dict(exclude_input_from_output=False), {}),
-        ("watermarking", dict(watermarking=False), {}),
         ("prompt_adapter_request", {}, dict(prompt_adapter_request=types.SimpleNamespace(id=1))),
     ]
 
@@ -1573,14 +1584,229 @@ def test_carried_output_fields_round_trip(sp_kwargs: dict[str, object]) -> None:
         assert getattr(decoded.sampling_params, name) == value, name
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+def test_strict_wire_restores_input_on_frontend(streaming: bool) -> None:
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
+    from tensorrt_llm.llmapi.llm import RequestOutput
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    req = GenerationRequest(
+        [1, 2], sampling_params=SamplingParams(exclude_input_from_output=False), streaming=streaming
+    ).set_id(83)
+    worker_req = _send_real_request(req, mode="strict")
+    assert worker_req.sampling_params.exclude_input_from_output
+
+    result = RequestOutput._from_generation_result(
+        GenerationResult(req),
+        tokenizer=types.SimpleNamespace(decode=lambda tokens, **_: "".join(map(str, tokens))),
+    )
+    chunks = [[3], [4]] if streaming else [[3, 4]]
+    for i, tokens in enumerate(chunks):
+        final = i == len(chunks) - 1
+        response = ZmqStepResponse(
+            client_id=req.id,
+            request_id=req.id,
+            result=ZmqStepResult(
+                output_token_ids=[tokens],
+                is_final=final,
+                is_request_done=final,
+                finish_reasons=[ZmqFinishReason.LENGTH if final else ZmqFinishReason.NOT_FINISHED],
+            ),
+        )
+        (decoded,) = decode_step_frame(encode_step_responses([response], frame_seq=i + 1))
+        result._handle_response(decoded)
+        out = result.outputs[0]
+        assert out.token_ids_diff == ([1, 2, *tokens] if i == 0 else tokens)
+        assert out.text_diff == "".join(map(str, out.token_ids_diff))
+    assert result.outputs[0].token_ids == [1, 2, 3, 4]
+    assert result.outputs[0].length == 2
+
+
+def test_auto_wire_does_not_echo_the_prompt_from_a_pickle_request_twice() -> None:
+    from tensorrt_llm.bindings.executor import FinishReason
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.zmq_wire.worker_bridge import worker_publish_responses
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    req = GenerationRequest(
+        [1, 2],
+        sampling_params=SamplingParams(
+            exclude_input_from_output=False, logits_processor=lambda *args: None
+        ),
+    ).set_id(84)
+    assert _send_real_request(req, mode="auto") is None
+    response = ZmqStepResponse(
+        client_id=req.id,
+        request_id=req.id,
+        result=ZmqStepResult(
+            output_token_ids=[[1, 2, 3]],
+            is_final=True,
+            is_request_done=True,
+            finish_reasons=[FinishReason.LENGTH],
+        ),
+    )
+    q = _CapQueue(os.urandom(32))
+    worker = _fake_worker(result_queue=q, _wire_request_origins={req.id: False})
+    assert not worker_publish_responses(worker, [response], mode="auto")
+    assert not q.sent
+    result = GenerationResult(req)
+    result._handle_response(response)
+    assert result.outputs[0].token_ids == [1, 2, 3]
+    assert "_wire_prompt_len" not in result.outputs[0].__getstate__()
+    assert "_wire_prompt_text" not in result.outputs[0].__getstate__()
+
+
+def test_single_beam_wire_appends_decoder_prefix_logprobs_once() -> None:
+    from tensorrt_llm.bindings.executor import FinishReason
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    params = SamplingParams(use_beam_search=True, logprobs=1)
+    params._decoder_output_token_prefix = (12,)
+    request = GenerationRequest([1, 12], sampling_params=params, streaming=True).set_id(85)
+    result = GenerationResult(request)
+    for token, finish in [(3, FinishReason.NOT_FINISHED), (4, FinishReason.LENGTH)]:
+        result._handle_response(
+            ZmqStepResponse(
+                client_id=request.id,
+                request_id=request.id,
+                result=ZmqStepResult(
+                    output_token_ids=[[token]],
+                    log_probs=[[{token: ZmqLogprob(logprob=-1.0, rank=1)}]],
+                    is_final=finish == FinishReason.LENGTH,
+                    finish_reasons=[finish],
+                ),
+            )
+        )
+    out = result.outputs[0]
+    assert out.token_ids == [12, 3, 4]
+    assert [lp[token].logprob for token, lp in zip(out.token_ids, out.logprobs)] == [
+        0.0,
+        -1.0,
+        -1.0,
+    ]
+
+
+def test_strict_proxy_continues_builtin_thinking_budget_without_pickle() -> None:
+    import threading
+    from queue import Queue
+
+    from tensorrt_llm.bindings.executor import FinishReason
+    from tensorrt_llm.executor.request import CancellingRequest, GenerationRequest
+    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
+    from tensorrt_llm.llmapi.thinking_budget import (
+        ThinkingBudgetLogitsProcessor as BuiltinThinkingBudgetLogitsProcessor,
+    )
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    class _Proxy:
+        _serve_engine_wire_mode = "strict"
+        _prompt_tail = None
+        _engine_dead = False
+        _fatal_error = None
+        doing_shutdown = False
+        _frontend_id = 0
+        _wire_session_key = object()
+        _wire_decode_logged_handles = None
+        submit = GenerationExecutorProxy.submit
+        dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
+        _get_result_queue_item = GenerationExecutorProxy._get_result_queue_item
+        _retire_postprocessed_result = GenerationExecutorProxy._retire_postprocessed_result
+
+        def __init__(self) -> None:
+            self._get_next_client_id = iter([101, 102]).__next__
+            self._results = {}
+            self._thinking_requests = {}
+            self._thinking_lock = threading.Lock()
+            self.result_queue = Queue()
+            self.requests = []
+
+        def _send_request(self, request: object) -> None:
+            worker_request = _send_real_request(request, mode="strict")
+            if isinstance(request, CancellingRequest):
+                assert isinstance(worker_request, CancellingRequest)
+            else:
+                assert isinstance(worker_request, GenerationRequest)
+            self.requests.append(worker_request)
+
+        def _start_dispatch_threads(self) -> None:
+            pass
+
+        def _handle_background_error(self) -> None:
+            pass
+
+        def _get_logprob_params(self, request: GenerationRequest) -> None:
+            return None
+
+        def respond(self, cid: int, tokens: list[int], finish: FinishReason) -> None:
+            final = finish != FinishReason.NOT_FINISHED
+            self.result_queue.put(
+                ZmqStepResponse(
+                    client_id=cid,
+                    request_id=cid,
+                    result=ZmqStepResult(
+                        output_token_ids=[tokens],
+                        is_final=final,
+                        is_request_done=final,
+                        finish_reasons=[finish],
+                    ),
+                )
+            )
+            assert self.dispatch_result_task()
+
+    proxy = _Proxy()
+    result = proxy.submit(
+        GenerationRequest(
+            [1, 28],
+            sampling_params=SamplingParams(
+                end_id=2,
+                max_tokens=5,
+                logits_processor=BuiltinThinkingBudgetLogitsProcessor(1, [28], [30, 31]),
+            ),
+        )
+    )
+    (phase_one,) = proxy.requests
+    assert phase_one.streaming and phase_one.sampling_params.logits_processor is None
+    proxy.respond(101, [10, 12], FinishReason.NOT_FINISHED)
+    assert len(proxy.requests) == 2
+    assert proxy.requests[1].id == 101
+    proxy.respond(101, [12], FinishReason.CANCELLED)
+    phase_two = proxy.requests[2]
+    assert phase_two.id == 102
+    assert phase_two.prompt_token_ids == [1, 28, 10, 30, 31]
+    assert phase_two.sampling_params.max_tokens == 2
+    proxy.respond(102, [20], FinishReason.END_ID)
+    result.result()
+    assert result.request_id == 101
+    assert result.outputs[0].token_ids == [10, 30, 31, 20]
+    assert not proxy._results and not proxy._thinking_requests
+
+
+@pytest.mark.parametrize("watermarking", [None, True, False])
+def test_watermarking_and_decoder_prefix_round_trip(watermarking: bool | None) -> None:
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    sp = SamplingParams(max_tokens=8, watermarking=watermarking)
+    sp._decoder_output_token_prefix = (12, 13)
+    req = GenerationRequest([1, 12, 13], sampling_params=sp).set_id(82)
+    rebuilt = _send_real_request(req, mode="strict").sampling_params
+    assert rebuilt.watermarking is watermarking
+    assert rebuilt._decoder_output_token_prefix == (12, 13)
+    assert rebuilt.max_tokens == 8
+
+
 @pytest.mark.parametrize(
     "mm_data",
     [
-        {"image": {"pixel_values": [1, 2], "aspect_ratio": None}},
-        {"image": {"extra": {}}},
+        {"image": {"extra": object()}},
         {"image": {"a.b": [1, 2]}},
+        {"image": {None: [1, 2]}},
     ],
-    ids=["none", "empty_mapping", "dotted_key"],
+    ids=["non_pod", "dotted_key", "none_key"],
 )
 def test_multimodal_data_without_a_lossless_form_raises(mm_data: dict[str, object]) -> None:
     req = _MockGenerationRequest(
@@ -1619,10 +1845,8 @@ def test_multimodal_scalar_model_inputs_roundtrip() -> None:
     assert mi["image.num_frames"] == 8 and type(mi["image.num_frames"]) is int
     assert mi["image.fps"] == pytest.approx(2.5) and type(mi["image.fps"]) is float
     assert mi["image.layout"] == "nhwc"
-    assert mi["image.flags.__list__.0"] is True
-    assert mi["image.flags.__list__.1"] is False
-    assert mi["image.tags.__list__.0"] == "a"
-    assert mi["image.tags.__list__.1"] == "b"
+    assert mi["image.flags"] == [True, False]
+    assert mi["image.tags"] == ["a", "b"]
 
 
 def test_failed_encode_unlinks_the_shm_it_wrote(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1659,7 +1883,7 @@ def test_failed_encode_unlinks_the_shm_it_wrote(monkeypatch: pytest.MonkeyPatch)
         id=93,
         prompt_token_ids=[1, 2, 3],
         sampling_params=_MockSamplingParams(),
-        multimodal_params={"multimodal_data": {"image": {"bad_none": None}}},
+        multimodal_params={"multimodal_data": {"image": {"bad_object": object()}}},
     )
     with pytest.raises(TypeError):
         encode_generation_requests(
@@ -1746,15 +1970,26 @@ def test_embedding_bias_sparse_and_dense_validation() -> None:
     assert isinstance(rebuilt.sampling_params.embedding_bias, tuple)
     assert rebuilt.sampling_params.embedding_bias == ((42, -0.5), (-1, -2.5), (999999, 1.0))
 
-    # Dense embedding_bias falls back to pickle in auto mode and raises StrictProtoWireError
-    # in strict mode so C++ length/shape checks are never silently bypassed.
+    from tensorrt_llm.executor.utils import ErrorResponse
+
+    # Trailing zeros are compressed, but the worker still checks the original dense length.
     reset_global_wire_stats()
-    sp_dense = SamplingParams(max_tokens=4, embedding_bias=[1.0] * 5)
+    sp_dense = SamplingParams(max_tokens=4, embedding_bias=[0.0, 1.5, 0.0, -2.25, 0.0])
     req_dense = GenerationRequest([1, 2, 3], sampling_params=sp_dense).set_id(202)
-    assert _send_real_request(req_dense, mode="auto") is None
-    assert get_global_wire_stats()["pickle_fallbacks"] == 1
-    with pytest.raises(StrictProtoWireError, match="embedding_bias"):
+    rebuilt = _send_real_request(
+        req_dense, mode="strict", worker=types.SimpleNamespace(vocab_size=5)
+    )
+    assert rebuilt.sampling_params.embedding_bias == ((1, 1.5), (3, -2.25))
+    for vocab_size in (4, 6):
+        invalid = _send_real_request(
+            req_dense, mode="strict", worker=types.SimpleNamespace(vocab_size=vocab_size)
+        )
+        assert isinstance(invalid, ErrorResponse)
+        assert f"embedding_bias length 5 must equal vocab_size {vocab_size}" in invalid.error_msg
+    sp_dense.embedding_bias = [float("nan")]
+    with pytest.raises(StrictProtoWireError, match="values must be finite"):
         _send_real_request(req_dense, mode="strict")
+    assert get_global_wire_stats()["pickle_fallbacks"] == 0
     reset_global_wire_stats()
 
     # Helper-level _extract_logit_bias still sparsifies valid 1D dense lists and rejects non-1D.
@@ -1897,7 +2132,7 @@ def test_native_time_breakdown_and_perf_metrics_roundtrip() -> None:
 
 def test_prompt_and_gen_logprobs_out_of_topk_rank_and_native_type() -> None:
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import LogProbsResult, ResponseWrapper
+    from tensorrt_llm.llmapi.engine_client.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
     from tensorrt_llm.sampling_params import SamplingParams
 
@@ -2657,7 +2892,6 @@ def test_worker_bridge_and_codec_edge_cases(monkeypatch: pytest.MonkeyPatch) -> 
     from tensorrt_llm.executor import worker as worker_mod
     from tensorrt_llm.executor.ipc import RawServeEngineFrame
     from tensorrt_llm.executor.request import GenerationRequest
-    from tensorrt_llm.executor.result import GenerationResult
     from tensorrt_llm.executor.utils import ErrorResponse, WorkerCommIpcAddrs
     from tensorrt_llm.executor.zmq_wire.worker_bridge import (
         get_global_wire_stats,
@@ -2666,6 +2900,7 @@ def test_worker_bridge_and_codec_edge_cases(monkeypatch: pytest.MonkeyPatch) -> 
         worker_publish_responses,
     )
     from tensorrt_llm.inputs.multimodal import MultimodalInput, MultimodalParams
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
     from tensorrt_llm.llmapi.engine_client.zmq_wire import (
         proxy_decode_raw_frame,
         proxy_send_request,
@@ -3175,8 +3410,8 @@ def test_client_first_gen_token_worker_isolation(
 
     from tensorrt_llm.executor import base_worker
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client.result import LogProbsResult, ResponseWrapper
 
     class _WeakrefWorker:
         def __init__(self, **attrs: object) -> None:
@@ -3533,8 +3768,8 @@ def test_streaming_prompt_logprobs_dedup_and_seq_index_alignment(
     """Streaming prompt_logprobs skip chunks 2+ per (client, seq) and only seq 0 seeds first-token cache."""
     from tensorrt_llm.executor import base_worker
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.metrics.enums import RequestEventTiming
 
     key = os.urandom(32)
@@ -4284,7 +4519,7 @@ def test_failed_encode_rolls_back_only_new_blob_store_shm(
         id=handle + 1,
         prompt_token_ids=[1, 2, 3],
         sampling_params=_MockSamplingParams(),
-        multimodal_params={"multimodal_data": {"image": {"bad_none": None}}},
+        multimodal_params={"multimodal_data": {"image": {"bad_object": object()}}},
     )
     try:
         with pytest.raises(TypeError):
@@ -4391,8 +4626,8 @@ def test_streaming_prompt_logprobs_after_chunk1_pickle_fallback_preserves_first_
     """Chunk 2 published over proto after chunk 1 pickle fallback preserves chunk 1's first token."""
     from tensorrt_llm.executor import base_worker
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client.result import LogProbsResult, ResponseWrapper
 
     key = os.urandom(32)
     cap_q = _CapQueue(key)
@@ -4767,8 +5002,8 @@ def test_streaming_prompt_logprobs_seq1_before_seq0_without_cached_first_token(
     """Streaming n=2 seq 1 arriving before seq 0 infers prompt_logprobs[-1] target from last_entry."""
     from tensorrt_llm.executor import base_worker
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client.result import LogProbsResult, ResponseWrapper
 
     key = os.urandom(32)
     cap_q = _CapQueue(key)
@@ -5042,6 +5277,7 @@ def test_zero_delta_last_token_timing_distinguishes_final_from_streaming() -> No
 def test_proxy_submit_pops_results_when_request_sender_closed() -> None:
     """proxy.submit pops request.id from _results when closed _request_sender drops the request."""
     import queue as _queue
+    import threading
 
     from tensorrt_llm.executor.request import GenerationRequest
     from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy, _RequestSender
@@ -5060,6 +5296,9 @@ def test_proxy_submit_pops_results_when_request_sender_closed() -> None:
         proxy._engine_dead = False
         proxy._fatal_error = None
         proxy._results = {}
+        proxy.doing_shutdown = False
+        proxy._thinking_requests = {}
+        proxy._thinking_lock = threading.Lock()
         proxy._last_client_id = 0
         proxy._num_frontends = 1
         proxy._frontend_id = 0
@@ -5110,8 +5349,8 @@ def test_non_streaming_n2_prompt_logprobs_uses_per_sequence_first_token(
     """Non-streaming n=2 uses each sequence's own first output token without polluting shared cache."""
     from tensorrt_llm.executor import base_worker
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client.result import LogProbsResult, ResponseWrapper
 
     key = os.urandom(32)
     monkeypatch.setattr(worker_bridge, "_PUBLISH_HELPERS", None)
@@ -5367,8 +5606,8 @@ def test_worker_publish_empty_by_lane_empty_perf_and_send_seq_rollback(
     """Empty by_lane skips iter bump, empty perf dict unwraps, and send error rolls back seq."""
     from tensorrt_llm.executor import base_worker
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client.result import LogProbsResult, ResponseWrapper
 
     key = os.urandom(32)
     monkeypatch.setattr(worker_bridge, "_PUBLISH_HELPERS", None)
@@ -5527,8 +5766,8 @@ def test_ipc_auto_mode_rejects_malformed_magic_frames_before_pickle(
     with monkeypatch.context() as mp:
         mp.setattr(ipc_mod.pickle, "loads", _fail_pickle)
 
-        # (a) Signed frame starting with 0x53 and unknown channel_tag 0x06 raises FrameFormatError.
-        unknown_tag_body = bytes([FRAME_MAGIC, 0x06]) + b"\x00" * 10
+        # (a) Signed frame starting with 0x53 and unknown channel_tag 0xff raises FrameFormatError.
+        unknown_tag_body = bytes([FRAME_MAGIC, 0xFF]) + b"\x00" * 10
         unknown_tag_sig = hmac.new(key, unknown_tag_body, hashlib.sha256).digest()
         with pytest.raises(FrameFormatError, match="Unknown serve_engine channel_tag"):
             q_auto._parse_data(unknown_tag_body + unknown_tag_sig)
@@ -5554,8 +5793,8 @@ def test_worker_publish_sent_zero_rolls_back_seq_and_cleans_done_client(
     """send_raw_proto returning 0 rolls back seq, skips prompt_lp commit, clears caches, and pops done client."""
     from tensorrt_llm.executor import base_worker
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client.result import LogProbsResult, ResponseWrapper
 
     key = os.urandom(32)
     cid = 981
@@ -6906,8 +7145,8 @@ def test_streaming_multi_seq_prompt_logprobs_no_mutate_and_seq1_before_seq0(
     """Multi-seq streaming prompt_logprobs uses get_result() without mutating _result and resolves seq1 first."""
     from tensorrt_llm.executor import base_worker
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.sampling_params import SamplingParams
 
     key = os.urandom(32)
@@ -7337,8 +7576,8 @@ def test_streaming_prompt_logprobs_seq1_first_with_duplicate_ranks_does_not_misb
     """Streaming seq_idx=1 arriving first skips binding rank-2 candidate when last_entry has tied ranks."""
     from tensorrt_llm.executor import base_worker
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client.result import LogProbsResult, ResponseWrapper
 
     key = os.urandom(32)
     cap_q = _CapQueue(key)
@@ -9491,8 +9730,10 @@ def test_empty_message_error_response_encodes_and_decodes_as_error_row() -> None
     assert dec_proxy.client_id == 2010
 
 
-def test_multimodal_model_inputs_reject_tuple_and_numpy_and_preserve_mixed_list_types() -> None:
-    """Multimodal model_inputs reject tuple/numpy scalars/ndarrays and keep int vs float in mixed lists."""
+def test_legacy_multimodal_model_inputs_reject_tuple_and_numpy_and_preserve_mixed_list_types() -> (
+    None
+):
+    """Legacy inputs reject unsupported types and retain mixed-list element types."""
     import numpy as np
 
     from tensorrt_llm.executor.request import GenerationRequest
@@ -9522,15 +9763,15 @@ def test_multimodal_model_inputs_reject_tuple_and_numpy_and_preserve_mixed_list_
                 multimodal_params=MultimodalParams(multimodal_data={"image": {label: bad_val}}),
             ).set_id(idx)
             with pytest.raises(TypeError):
-                encode_generation_requests([req], strict=True)
+                encode_generation_requests([req], strict=True, legacy_multimodal=True)
 
             cap_auto = _CapQueue(key)
-            assert proxy_send_request(cap_auto, req, mode="auto") is False
+            assert proxy_send_request(cap_auto, req, mode="auto", peer_protocol_minor=2) is False
             assert cap_auto.sent == []
 
             cap_strict = _CapQueue(key)
             with pytest.raises(StrictProtoWireError):
-                proxy_send_request(cap_strict, req, mode="strict")
+                proxy_send_request(cap_strict, req, mode="strict", peer_protocol_minor=2)
             assert cap_strict.sent == []
 
         assert get_global_wire_stats()["pickle_fallbacks"] == len(rejected_values)
@@ -9696,10 +9937,10 @@ def test_proxy_decode_preserves_empty_additional_outputs_dicts() -> None:
     assert decoded_stream.result.additional_generation_outputs == {}
 
 
-def test_trimmed_prompt_tail_request_in_worker_publish_and_strict_proxy_rejection(
+def test_trimmed_prompt_tail_request_in_worker_publish_and_strict_peer_validation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Trimmed GenerationRequest works in auto worker_publish/pickle tracking; strict rejects prompt tail."""
+    """Track full length after pickle trimming and validate the strict peer version."""
     from tensorrt_llm.executor import base_worker
     from tensorrt_llm.executor.request import GenerationRequest
     from tensorrt_llm.executor.zmq_wire import worker_bridge
@@ -9777,12 +10018,13 @@ def test_trimmed_prompt_tail_request_in_worker_publish_and_strict_proxy_rejectio
         assert dec_rsp.result.usage is not None
         assert dec_rsp.result.usage["prompt_tokens"] == 6
 
-        # 3. Strict mode rejects gen_prompt_tail_tokens at proxy construction (validator + frontend proxy).
-        _validate_serve_engine_prompt_tail(64, "auto")
-        _validate_serve_engine_prompt_tail(0, "strict")
-        _validate_serve_engine_prompt_tail(None, "strict")
+        # 3. A strict frontend requires v1.2 to send trimmed prompts.
+        _validate_serve_engine_prompt_tail(64, "auto", 1)
+        _validate_serve_engine_prompt_tail(0, "strict", 1)
+        _validate_serve_engine_prompt_tail(None, "strict", 1)
+        _validate_serve_engine_prompt_tail(64, "strict", 2)
         with pytest.raises(ValueError, match="gen_prompt_tail_tokens"):
-            _validate_serve_engine_prompt_tail(64, "strict")
+            _validate_serve_engine_prompt_tail(64, "strict", 1)
 
         with monkeypatch.context() as mp:
             mp.setenv("TLLM_ENGINE_PROTO_MODE", "strict")

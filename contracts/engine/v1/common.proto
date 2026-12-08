@@ -212,6 +212,8 @@ enum ErrorCode {
   // Internal error (post) (500). The host also rewrites to this code any enum value an adapter emits that
   // is outside the session minor.
   ERROR_CODE_INTERNAL = 13;
+  // The requested control operation conflicts with the current engine state (409).
+  ERROR_CODE_FAILED_PRECONDITION = 14;
 
   // ---- Disaggregated serving codes use 100-149; 150-199 are reserved ----
   // In parentheses: pre/post, the RetryScope the host sets, and the HTTP status.
@@ -400,6 +402,93 @@ message BlobLocation {
   uint64 size = 2;
   // Optional content digest (SHA-256, 32 B) to verify after fetching.
   bytes digest = 3;
+  // PyTorch filename-based shared storage. Exclusive with blob_id and digest.
+  TorchShmTensorHandle torch_shm = 4;
+}
+
+// Same-host PyTorch CUDA IPC rebuild descriptor. Offsets are relative to the
+// shared allocation (bytes) and to storage (elements), respectively.
+message CudaIpcTensorHandle {
+  bytes storage_handle = 1;  // Opaque PyTorch caching allocator IPC descriptor.
+  uint64 byte_offset = 2;
+  optional string device_uuid = 3;
+  optional string host_id = 4;
+  uint32 storage_device = 5;
+  uint64 storage_size_bytes = 6;
+  uint64 tensor_offset = 7;
+  bool requires_grad = 8;
+  bytes ref_counter_handle = 9;
+  uint64 ref_counter_offset = 10;
+  bytes event_handle = 11;  // Raw cudaIpcEventHandle_t (64 bytes) when used.
+  bool event_sync_required = 12;
+}
+
+message TorchShmTensorHandle {
+  bytes manager_handle = 1;
+  bytes storage_handle = 2;
+  uint64 storage_size = 3;  // Elements in the typed storage.
+  uint64 tensor_storage_offset = 4;  // Elements.
+  optional string host_id = 5;
+}
+
+message NixlTensorHandle {
+  string agent_name = 1;
+  string endpoint = 2;
+  bytes xfer_descriptor = 3;
+  string lease_id = 4;
+}
+
+// An in-process export can only be consumed by its producer process.
+message LocalTensorHandle {
+  uint64 local_token = 1;
+  uint32 producer_pid = 2;
+  optional string host_id = 3;
+}
+
+// POD metadata accompanying one model input, without tensor or resource references.
+message ModelInputValue {
+  oneof value {
+    int64 integer = 1;
+    double real = 2;
+    bool boolean = 3;
+    string text = 4;
+    bytes raw = 5;
+    ModelInputValueList sequence = 6;
+    ModelInputProperties mapping = 7;
+    bool null_value = 8;
+  }
+}
+
+message ModelInputValueList {
+  repeated ModelInputValue values = 1;
+  bool is_tuple = 2;
+}
+
+message ModelInputProperties {
+  map<string, ModelInputValue> values = 1;
+}
+
+// Descriptor for a tensor owned outside this message. The transport discriminant
+// identifies the rebuild method. Strides and shape are in elements and byte_size
+// is the logical tensor size. Process-local tokens omit the tensor metadata.
+message ExternalTensorHandle {
+  DType dtype = 1;
+  repeated uint64 shape = 2;
+  repeated uint64 strides = 3;
+  uint64 byte_size = 4;
+  optional uint64 expires_at_unix_ms = 5;
+  // The sender filled in the host for a native dict that omitted it.
+  bool inferred_host_id = 6;
+  // Optional model-specific metadata for this tensor, such as a Qwen-VL grid.
+  ModelInputProperties metadata = 7;
+  // Equal indexes within a request refer to the same one-shot export.
+  optional uint32 request_export_index = 8;
+  oneof transport {
+    CudaIpcTensorHandle cuda_ipc = 10;
+    BlobLocation shm_or_blob = 11;
+    NixlTensorHandle nixl = 12;
+    LocalTensorHandle local = 13;
+  }
 }
 
 // Tensor reference: `location` says where the data lives. Used for context / generation logits,

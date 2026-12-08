@@ -82,7 +82,10 @@ message Request {
   // W3C trace context; unset = none.
   TraceContext trace = 69;
   // Disaggregated serving fields; must not be set when phase = AGGREGATED.
+  // Prompt-tail trimming applies to GENERATION_ONLY.
   DisaggParams disagg = 70;
+  // ZMQ frontends opt in to receiving v1.3 external tensor results for this request.
+  bool accepts_external_tensor_results = 71;
 
   // 74-79 are reserved for disaggregated n > 1 and encoder disaggregation.
   reserved 74 to 79;
@@ -103,6 +106,8 @@ enum MultimodalMode {
   // Preprocessed mode: the frontend runs the input processor and sends the expanded tokens, the layout
   // and the model input tensors (the TensorRT-LLM default).
   MULTIMODAL_MODE_PREPROCESSED = 2;
+  // The frontend supplies precomputed embeddings in expanded prompt order.
+  MULTIMODAL_MODE_EMBEDDINGS = 3;
 }
 
 // One media item in media mode (in order of appearance).
@@ -155,8 +160,25 @@ message ModelInput {
     int64 i64_value = 6;
     double f64_value = 7;
     string string_value = 8;
+    ModelInputList sequence = 9;
+    ModelInputMapping mapping = 10;
+    ModelInputNull null_value = 11;
+    ExternalTensorHandle external_tensor = 12;
+    uint32 embedding_index = 13;  // Index into MultimodalInput.embedding_items.
+    bytes bytes_value = 14;
   }
 }
+
+message ModelInputList {
+  repeated ModelInput values = 1;  // Paths are empty.
+  bool is_tuple = 2;
+}
+
+message ModelInputMapping {
+  repeated ModelInput entries = 1;  // Paths are literal keys.
+}
+
+message ModelInputNull {}
 
 // Precomputed embedding (skips the vision encoder); mutually exclusive with model_inputs for the same
 // item.
@@ -165,6 +187,24 @@ message PrecomputedEmbedding {
   uint32 item_index = 1;
   // Embedding tensor; may be a CUDA IPC or blob reference.
   TensorRef tensor = 2;
+}
+
+// One precomputed embedding tensor and its prompt metadata, when known.
+message MultimodalEmbeddingItem {
+  string modality = 1;
+  bytes item_hash = 2;
+  optional uint32 prompt_offset = 3;
+  optional uint32 token_length = 4;
+  oneof payload {
+    TensorRef tensor = 10;
+    ExternalTensorHandle handle = 11;
+  }
+}
+
+message MultimodalRuntimeData {
+  uint64 past_seen_token_num = 1;
+  uint64 chunk_end_pos = 2;
+  TensorRef embed_mask_cumsum = 3;
 }
 
 // Reference to one item of the native MultimodalItemMetadata.
@@ -184,6 +224,10 @@ message MultimodalPartition {
   optional uint32 item_axis = 3;
   // Length of each item along the item axis.
   repeated uint32 item_lengths = 4;
+  // Distinguishes a zero-item packed partition from a batched partition.
+  bool has_item_lengths = 5;
+  // Negative tensor axes use this field; item_axis carries nonnegative axes.
+  optional sint32 negative_item_axis = 6;
 }
 
 // Preprocessed mode: native MultimodalItemMetadata. Must be complete before admission; required when
@@ -196,6 +240,7 @@ message MultimodalItemMetadata {
   // Output embedding length of each item; unset = none.
   U32List output_embedding_lengths = 3;
   repeated MultimodalPartition partitions = 4;
+  repeated string empty_partition_modalities = 5;
 }
 
 // Multimodal input. Capability: Capabilities.mm.
@@ -219,6 +264,27 @@ message MultimodalInput {
   repeated PrecomputedEmbedding embeddings = 7;
   // Preprocessed mode: item metadata.
   MultimodalItemMetadata item_metadata = 8;
+  // Explicit UUID slots were provided, and every slot was None.
+  bool has_null_uuids = 9;
+  repeated MultimodalEmbeddingItem embedding_items = 11;
+  ExternalTensorHandle mrope_position_ids = 12;
+  ExternalTensorHandle mrope_position_deltas = 13;
+  // JSON object carrying the encoder prompt layout (integer arrays). Required
+  // keys: prompt_token_ids, multimodal_lengths, multimodal_positions and
+  // multimodal_embedding_lengths. Optional keys: multimodal_item_run_cu_offsets,
+  // multimodal_run_positions, multimodal_run_lengths, special_token_offsets and item_types.
+  optional string multimodal_input_layout = 14;
+  repeated bytes multimodal_hashes = 15;  // Each entry is 8 little-endian int32s.
+  repeated ExternalTensorHandle disagg_embedding_handles = 16;
+  // Shape of the native embedding payload (single tensor, sequence or mapping).
+  // Tensor values refer to entries in embedding_items by index.
+  ModelInput embedding_structure = 17;
+  MultimodalRuntimeData runtime = 18;
+  optional uint64 input_ids_start_offset = 19;
+  U32List disagg_prompt_offsets = 20;
+  U32List disagg_token_lengths = 21;
+  bool has_empty_disagg_embedding_handles = 22;
+  bool has_empty_multimodal_hashes = 23;
 }
 
 // ============================================================================
@@ -300,6 +366,10 @@ message SamplingParams {
   // Explicitly select beam search even when beam_width == 1 and beam_width_array is empty.
   // Unset or false: beam mode is inferred from beam_width > 1 or non-empty beam_width_array.
   optional bool use_beam_search = 23;
+  // Unset = engine default; true requests watermarking and false opts out.
+  optional bool watermarking = 24;
+  // Decoder output tokens already present in the decoder input prefix.
+  repeated sfixed32 decoder_output_token_prefix = 25;
 }
 
 // ============================================================================
@@ -557,6 +627,9 @@ message DisaggParams {
   // On GENERATION_ONLY, copied by the frontend from the context result (FinalInfo.prefill_usage of the
   // context leg); the engine may ignore it (used for echo and consistency checks).
   PrefillUsage prefill_usage = 4;
+  // Number of leading prompt tokens omitted on the wire. The worker restores
+  // them as zeros. Zero means Request.prompt_tokens contains the full prompt.
+  uint32 prompt_tail_omitted_tokens = 5;
 
   // 10-19 are reserved for disaggregated n > 1 (an independent disagg_request_id per sequence); 20-29
   // for encoder disaggregation.

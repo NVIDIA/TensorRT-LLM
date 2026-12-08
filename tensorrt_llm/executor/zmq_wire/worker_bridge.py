@@ -47,16 +47,19 @@ from tensorrt_llm.logger import logger
 
 from ..ipc import RawServeEngineFrame
 from .codec import (
+    DENSE_BIAS_SIZE_SUB_TAG,
     DecodedRequest,
     capture_untracked_shm,
     decode_cancel_batch,
     decode_request_proto,
     encode_step_responses_bytes,
+    external_tensor_handles_in,
     shm_locations_in,
     unlink_untracked_shm,
     unsupported_result_tensor_reason,
 )
 from .disagg_codec import DisaggNotSupportedError, unsupported_result_reason
+from .tensor_handles import release_external_tensor_handle
 from .transport import (
     ChannelTag,
     FrameFormatError,
@@ -524,6 +527,9 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> object:
         if val is not None:
             sp_kwargs[dst_k] = val
 
+    if s.get("watermarking") is not None:
+        sp_kwargs["watermarking"] = s["watermarking"]
+
     bw = s.get("beam_width")
     nseq = s.get("num_sequences")
     bwa = s.get("beam_width_array")
@@ -698,6 +704,7 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> object:
         sp = SamplingParams(**base_filtered)
         sp.n = orig_n
         sp.best_of = orig_best_of
+    sp._decoder_output_token_prefix = tuple(s.get("decoder_output_token_prefix", ()))
     # The contract carries stop and bad words as token sequences only. The rank-0 worker reads
     # them through _get_stop_words / _get_bad_words, which return _stop_word_ids / _bad_word_ids
     # only while ``stop`` / ``bad`` is set, so one non-empty placeholder string per sequence is
@@ -718,7 +725,7 @@ _WIRE_WORD_PLACEHOLDER = "<serve_engine.v1 token sequence>"
 
 
 def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None) -> object:
-    """Rebuild a native GenerationRequest on rank0 from a protocol v1.1 DecodedRequest."""
+    """Rebuild a native GenerationRequest on rank0 from a decoded request."""
     from tensorrt_llm.conversation_params import ConversationParams
     from tensorrt_llm.executor.request import GenerationRequest, LoRARequest
     from tensorrt_llm.scheduling_params import SchedulingParams
@@ -848,11 +855,6 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
     # and reconstruct MultimodalInput + MultimodalItemMetadata for native PyExecutor.
     mm_params = None
     if dreq.mm:
-        if dreq.mm.get("embeddings"):
-            raise StrictProtoWireError(
-                "Precomputed MultimodalInput.embeddings cannot be reconstructed into native "
-                "MultimodalParams on the rank-0 worker"
-            )
         if dreq.mm.get("mode") == "media" or dreq.mm.get("media"):
             raise StrictProtoWireError(
                 "MULTIMODAL_MODE_MEDIA inputs cannot be reconstructed into native "
@@ -864,38 +866,60 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
             MultimodalItemMetadata,
             MultimodalItemPartition,
             MultimodalParams,
+            MultimodalRuntimeData,
         )
 
         flat_inputs = dreq.mm.get("model_inputs") or {}
         nested_mm: dict[str, object] = {}
         list_buckets: dict[str, dict[int, object]] = {}
-        for k, v in flat_inputs.items():
-            if ".__list__." in k:
-                base_k, idx_s = k.rsplit(".__list__.", 1)
-                list_buckets.setdefault(base_k, {})[int(idx_s)] = v
-                continue
-            parts = k.split(".")
+
+        def set_path(path: str, value: object) -> None:
+            parts = path.split(".")
             cur = nested_mm
-            for p in parts[:-1]:
-                nxt = cur.setdefault(p, {})
-                if not isinstance(nxt, dict):
-                    raise ValueError(f"Conflicting multimodal model_input path at {k!r}")
+            for part in parts[:-1]:
+                nxt = cur.setdefault(part, {})
+                if type(nxt) is not dict:
+                    raise ValueError(f"Conflicting multimodal model_input path at {path!r}")
                 cur = nxt
-            cur[parts[-1]] = v
-        for base_k, idx_map in list_buckets.items():
-            ordered = [idx_map[i] for i in sorted(idx_map)]
-            parts = base_k.split(".")
-            cur = nested_mm
-            for p in parts[:-1]:
-                nxt = cur.setdefault(p, {})
-                if not isinstance(nxt, dict):
-                    raise ValueError(f"Conflicting multimodal model_input path at {base_k!r}")
-                cur = nxt
-            cur[parts[-1]] = ordered
+            if parts[-1] in cur:
+                raise ValueError(f"Conflicting multimodal model_input path at {path!r}")
+            cur[parts[-1]] = value
+
+        # Older peers used qualified paths with a synthetic list index.
+        for path, value in flat_inputs.items():
+            if ".__list__." in path:
+                base, index_text = path.rsplit(".__list__.", 1)
+                bucket = list_buckets.setdefault(base, {})
+                index = int(index_text)
+                if index in bucket:
+                    raise ValueError(f"Duplicate multimodal list index at {path!r}")
+                bucket[index] = value
+            else:
+                set_path(path, value)
+        for base, indexed in list_buckets.items():
+            if sorted(indexed) != list(range(len(indexed))):
+                raise ValueError(f"Non-contiguous multimodal list at {base!r}")
+            set_path(base, [indexed[i] for i in range(len(indexed))])
+        if "embeddings" in dreq.mm:
+            embeddings = dreq.mm["embeddings"]
+            if dreq.mm.get("legacy_embeddings"):
+                items = dreq.mm.get("items") or []
+                item_refs = (dreq.mm.get("item_metadata") or {}).get("item_refs") or []
+                known_count = len(items) or len(item_refs)
+                count = embeddings[-1]["item_index"] + 1
+                if count > (known_count or len(dreq.prompt_tokens)):
+                    raise ValueError("Legacy multimodal embedding index exceeds prompt items")
+                sparse = [None] * (known_count or count)
+                for entry in embeddings:
+                    sparse[entry["item_index"]] = entry["tensor"]
+                embeddings = sparse
+            set_path("multimodal_embedding", embeddings)
 
         im_dict = dreq.mm.get("item_metadata")
         if im_dict:
-            partitions_map: dict[str, dict[str, MultimodalItemPartition]] = {}
+            partitions_map: dict[str, dict[str, MultimodalItemPartition]] = {
+                modality: {} for modality in im_dict.get("empty_partition_modalities") or ()
+            }
             for p in im_dict.get("partitions") or ():
                 partitions_map.setdefault(p["modality"], {})[p["field"]] = MultimodalItemPartition(
                     item_axis=p.get("item_axis"),
@@ -917,6 +941,8 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
             positions = [int(it["position"]) for it in items]
             lengths = [int(it["length"]) for it in items]
             uuids = [it.get("uuid") for it in items]
+            if not dreq.mm.get("has_null_uuids") and all(u is None for u in uuids):
+                uuids = None
             has_runs = any(it.get("run_positions") for it in items)
             if has_runs:
                 cu = [0]
@@ -930,7 +956,7 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
                     hashes,
                     positions,
                     lengths,
-                    mm_uuids=uuids if any(u is not None for u in uuids) else None,
+                    mm_uuids=uuids,
                     mm_item_run_cu_offsets=cu,
                     mm_run_positions=rpos,
                     mm_run_lengths=rlen,
@@ -940,16 +966,29 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
                     hashes,
                     positions,
                     lengths,
-                    mm_uuids=uuids if any(u is not None for u in uuids) else None,
+                    mm_uuids=uuids,
                 )
 
+        runtime = dreq.mm.get("runtime")
         mm_params = MultimodalParams(
             multimodal_input=mm_input_obj,
             multimodal_data=nested_mm,
+            multimodal_runtime=(
+                MultimodalRuntimeData(
+                    past_seen_token_num=runtime["past_seen_token_num"],
+                    chunk_end_pos=runtime["chunk_end_pos"],
+                    embed_mask_cumsum=runtime["embed_mask_cumsum"],
+                )
+                if runtime is not None
+                else None
+            ),
+            input_ids_start_offset=dreq.mm.get("input_ids_start_offset", 0),
         )
+        mm_params._require_verified_handles = True
 
+    omitted = dreq.prompt_tail_omitted_tokens
     req_kwargs: dict[str, object] = {
-        "prompt_token_ids": list(dreq.prompt_tokens),
+        "prompt_token_ids": [0] * omitted + dreq.prompt_tokens,
         "sampling_params": sp,
         "encoder_input_token_ids": (
             list(dreq.encoder_input_tokens) if dreq.encoder_input_tokens else None
@@ -972,6 +1011,10 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
         req_kwargs["arrival_time"] = datetime.timedelta(microseconds=int(arrival_time_ns) / 1000.0)
     gen_req = GenerationRequest(**req_kwargs)
     gen_req.set_id(int(dreq.handle))
+    gen_req._decoded_from_proto_wire = True
+    gen_req._accepts_external_tensor_results = bool(
+        dreq.raw_proto is not None and dreq.raw_proto.accepts_external_tensor_results
+    )
     if dreq.trace:
         gen_req.trace_headers = dict(dreq.trace)
     if worker is not None:
@@ -980,7 +1023,7 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
             _CLIENT_STREAM_STATE[(worker_key, int(dreq.handle))] = _ClientStreamState(
                 is_beam=bool(getattr(sp, "use_beam_search", False)),
                 is_streaming=bool(dreq.streaming),
-                prompt_len=len(dreq.prompt_tokens),
+                prompt_len=len(gen_req.prompt_token_ids),
             )
     return gen_req
 
@@ -1179,7 +1222,16 @@ def worker_decode_raw_frame(
         raise FrameFormatError(f"Malformed serve_engine ClientMessage protobuf: {exc}") from exc
     kind = cmsg.WhichOneof("payload")
     if kind == "submit_batch":
-        return [_decode_and_reconstruct_or_error(req, worker) for req in cmsg.submit_batch.requests]
+        requests = cmsg.submit_batch.requests
+        dense_size = None
+        if sub_tag & DENSE_BIAS_SIZE_SUB_TAG:
+            if len(requests) != 1:
+                raise StrictProtoWireError("Dense embedding_bias size requires a single request")
+            dense_size = sub_tag & (DENSE_BIAS_SIZE_SUB_TAG - 1)
+        return [
+            _decode_and_reconstruct_or_error(req, worker, dense_bias_size=dense_size)
+            for req in requests
+        ]
     if kind == "cancel_batch":
         cb = decode_cancel_batch(cmsg.cancel_batch)
         handles: list[int] = []
@@ -1207,7 +1259,12 @@ def worker_decode_raw_frame(
     return []
 
 
-def _decode_and_reconstruct_or_error(req_proto: ProtoMessage, worker: object) -> object:
+def _decode_and_reconstruct_or_error(
+    req_proto: pb.request_pb2.Request,
+    worker: object,
+    *,
+    dense_bias_size: int | None = None,
+) -> object:
     """Decode and rebuild one request, or return an ErrorResponse that fails only that request.
 
     The frame itself is already authenticated and parsed, so a per-request decode or
@@ -1224,12 +1281,41 @@ def _decode_and_reconstruct_or_error(req_proto: ProtoMessage, worker: object) ->
             with _GLOBAL_LOCK:
                 _clear_client_prompt_lp_state_locked(worker_key, handle)
     try:
+        omitted = req_proto.disagg.prompt_tail_omitted_tokens
+        if omitted:
+            if (
+                req_proto.phase != pb.common_pb2.PHASE_GENERATION_ONLY
+                or not req_proto.prompt_tokens
+            ):
+                raise ValueError(
+                    "Prompt-tail omission requires generation_only and a non-empty tail"
+                )
+            max_seq_len = (
+                getattr(worker, "max_seq_len", None)
+                or getattr(getattr(worker, "engine", None), "max_seq_len", None)
+                or (1 << 20)
+            )
+            if len(req_proto.prompt_tokens) + omitted > max_seq_len:
+                raise ValueError("Prompt length exceeds max_seq_len")
+        if dense_bias_size is not None:
+            engine = getattr(worker, "engine", None)
+            model = getattr(getattr(engine, "model_engine", None), "model", None)
+            vocab_size = (
+                getattr(engine, "_num_embeddings", None)
+                or getattr(model, "embedding_bias_vocab_size", None)
+                or getattr(worker, "vocab_size", None)
+            )
+            if vocab_size and dense_bias_size != vocab_size:
+                raise ValueError(
+                    f"embedding_bias length {dense_bias_size} must equal vocab_size {vocab_size}"
+                )
         dreq = decode_request_proto(req_proto, unlink_shm=True)
         return _reconstruct_generation_request(dreq, worker=worker)
     except (
         RequestError,
         StrictProtoWireError,
         DecodeError,
+        AssertionError,
         ValueError,
         TypeError,
         OverflowError,
@@ -1240,6 +1326,14 @@ def _decode_and_reconstruct_or_error(req_proto: ProtoMessage, worker: object) ->
         # Clean up any SHM segments referenced by this request that were not yet unlinked before
         # decode failed (already-unlinked segments raise FileNotFoundError and are ignored).
         unlink_untracked_shm(shm_locations_in(req_proto))
+        released_exports: set[int] = set()
+        for tensor_handle in external_tensor_handles_in(req_proto.mm):
+            if tensor_handle.HasField("request_export_index"):
+                index = tensor_handle.request_export_index
+                if index in released_exports:
+                    continue
+                released_exports.add(index)
+            release_external_tensor_handle(tensor_handle)
         logger.error("Failed to decode/rebuild serve_engine.v1 request %s: %s", handle, exc)
         if isinstance(exc, OSError):
             return ErrorResponse(handle, "Invalid request: shared memory or I/O error", handle)
@@ -1250,7 +1344,7 @@ def _decode_and_reconstruct_or_error(req_proto: ProtoMessage, worker: object) ->
 
 
 def _unsupported_response_reason(worker: object, response: object) -> Optional[str]:
-    """Why a result that would be published has no serve_engine.v1 field, or None.
+    """Return a descriptor validation error for a result that will be published.
 
     Responses that are never published as results are skipped: errors, responses of refused
     clients (dropped), and every response while the worker has a background error (replaced by
@@ -1269,6 +1363,12 @@ def _unsupported_response_reason(worker: object, response: object) -> Optional[s
     res = getattr(response, "result", None)
     raw_cid = getattr(response, "client_id", None)
     cid = 0 if raw_cid is None else int(raw_cid)
+    if (
+        getattr(res, "mm_embedding_handles", None) is not None
+        or getattr(res, "mrope_position_ids_handle", None) is not None
+        or getattr(res, "mrope_position_deltas_handle", None) is not None
+    ) and cid not in getattr(worker, "_wire_external_tensor_result_clients", ()):
+        return "the frontend did not opt in to protocol v1.3 external tensor results"
     res_dict = getattr(res, "__dict__", None)
     is_ser_cpp = isinstance(res_dict, dict) and isinstance(res_dict.get("_result"), bytes)
     if is_ser_cpp:
@@ -1725,8 +1825,12 @@ def worker_publish_responses(
             return False
 
     if not strict:
+        origins = getattr(worker, "_wire_request_origins", {})
         for rsp in responses:
-            if _unsupported_response_reason(worker, rsp) is not None:
+            if (
+                origins.get(getattr(rsp, "client_id", None)) is False
+                or _unsupported_response_reason(worker, rsp) is not None
+            ):
                 _bump_stat("pickle_fallbacks")
                 return False
 
