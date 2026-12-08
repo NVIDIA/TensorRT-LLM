@@ -251,11 +251,23 @@ class Gemma4UnifiedInputProcessor(Gemma4InputProcessor):
             if not lengths:
                 return metadata
             if metadata is None:
-                refs = (
-                    [(entry["modality"], entry["index"]) for entry in mm_item_order]
-                    if mm_item_order
-                    else [(m, i) for m, counts in lengths.items() for i in range(len(counts))]
-                )
+                if mm_item_order:
+                    refs = [(entry["modality"], entry["index"]) for entry in mm_item_order]
+                elif len(lengths) == 1:
+                    refs = [(m, i) for m, counts in lengths.items() for i in range(len(counts))]
+                else:
+                    # Each modality has its own token: order the items by their first slot.
+                    ids = torch.as_tensor(prompt_token_ids)
+                    starts = []
+                    for m, counts in lengths.items():
+                        slots = (ids == getattr(self.config, f"{m}_token_id")).nonzero().flatten()
+                        first = 0
+                        for i, count in enumerate(counts):
+                            starts.append(
+                                (int(slots[first]) if first < len(slots) else len(ids), m, i)
+                            )
+                            first += count
+                    refs = [(m, i) for _, m, i in sorted(starts)]
                 metadata = MultimodalItemMetadata(refs)
             if all(m in lengths for m, _ in metadata.item_refs):
                 metadata = replace(

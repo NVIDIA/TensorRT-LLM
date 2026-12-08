@@ -913,14 +913,28 @@ class Phi4MMInputProcessor(BaseMultimodalInputProcessor,
         multimodal_data['audio_attention_mask'] = inputs['audio_attention_mask']
         multimodal_data['audio_projection_mode'] = inputs[
             'audio_projection_mode']
-        if (images is None) != (audios is None):
-            modality, counts = (("image", image_inputs["num_img_tokens"])
-                                if images is not None else
-                                ("audio", audio_inputs["audio_embed_sizes"]))
-            multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = (
-                MultimodalItemMetadata(
-                    [(modality, i) for i in range(len(counts))],
-                    output_embedding_lengths=counts.tolist()))
+        # Images and clips fill the runs of their own token in prompt order.
+        sources = []
+        if images is not None:
+            sources.append(("image", _IMAGE_SPECIAL_TOKEN_ID,
+                            image_inputs["num_img_tokens"]))
+        if audios is not None:
+            sources.append(("audio", _AUDIO_SPECIAL_TOKEN_ID,
+                            audio_inputs["audio_embed_sizes"]))
+        items = []
+        for modality, token, counts in sources:
+            counts = torch.as_tensor(counts).tolist()
+            slots = (inputs['input_ids'][0] == token).nonzero().flatten()
+            if len(slots) == sum(counts) and min(counts) > 0:
+                start = 0
+                for i, count in enumerate(counts):
+                    items.append((int(slots[start]), (modality, i), count))
+                    start += count
+        items.sort()
+        multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = (
+            MultimodalItemMetadata(
+                [ref for _, ref, _ in items],
+                output_embedding_lengths=[count for _, _, count in items]))
         return inputs['input_ids'][0].to(torch.int32).tolist(), {
             "multimodal_data": multimodal_data,
         }
