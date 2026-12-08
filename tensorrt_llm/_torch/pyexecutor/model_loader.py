@@ -27,6 +27,7 @@ from tensorrt_llm._utils import (ENABLE_MULTI_DEVICE, get_sm_version,
                                  str_dtype_to_torch)
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
+                                          DSparkDecodingConfig,
                                           ExecutorMemoryType,
                                           ModelExpressConfig, MultimodalConfig,
                                           PrefillCudaGraphBackend,
@@ -383,7 +384,7 @@ def disable_unused_separate_draft_kv_cache(model_config: ModelConfig) -> None:
     """Build no separate draft KV cache manager for a standalone DSpark drafter
     whose resolved target keeps the drafter's context itself."""
     spec_config = model_config.spec_config
-    if (spec_config is None or not spec_config.spec_dec_mode.is_dspark()
+    if (not isinstance(spec_config, DSparkDecodingConfig)
             or spec_config.draft_is_embedded_in_target):
         return
     dflash_policy = runtime_hooks_of(
