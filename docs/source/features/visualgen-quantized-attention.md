@@ -85,10 +85,12 @@ After a recipe meets the quality target, benchmark its end-to-end throughput wit
 
 To migrate a configuration from an earlier release:
 
-- For SageAttention, add `algorithm: sage_attention` and keep the Q and K block sizes. Remove `v_block_size` because SageAttention always uses per-channel V scaling.
-- For a default recipe, remove the legacy block-size fields. For CUTEDSL MXFP8 and NVFP4 recipes, `v_block_size: 1` becomes `v_scale_granularity: per_channel`.
-- For VC-Attention, replace `vc_attention: true` with `algorithm: vc_attention` and rename `vc_repair_budget` to `repair_budget`. Remove any explicit block-size fields because the algorithm fixes their values.
-- For DeCo-Attention, replace `deco_attention: true` with `algorithm: deco_attention` and remove any explicit block-size fields.
+- For VC-Attention, replace `vc_attention: true` with `algorithm: vc_attention` (`VCQuantAttentionConfig` in Python) and rename `vc_repair_budget` to `repair_budget`. Remove any explicit block-size fields because the algorithm fixes their values.
+- For DeCo-Attention, replace `deco_attention: true` with `algorithm: deco_attention` (`DeCoQuantAttentionConfig` in Python) and remove any explicit block-size fields.
+- On `TRTLLM`, a recipe with nonzero `q_block_size` and `k_block_size` and neither legacy flag enabled uses SageAttention. Add `algorithm: sage_attention` (`SageQuantAttentionConfig` in Python) and keep the Q and K block sizes. Remove `v_block_size` because SageAttention always uses per-channel V scaling.
+- For other recipes, use the default recipe (`QuantAttentionConfig` in Python). For `CUTEDSL` MXFP8 and NVFP4 recipes, first replace `v_block_size: 1` with `v_scale_granularity: per_channel`. Then remove any remaining legacy block-size fields.
+
+Remove any remaining `vc_attention`, `deco_attention`, and `vc_repair_budget` fields, including values set to `false` or `0.0`. Keep `smooth_k` and `smooth_v` only for SageAttention.
 
 Routing (`tensorrt_llm/_torch/visual_gen/attention/backends/utils.py`) forwards the validated `quant_attention_config` into the backend constructor: `TrtllmAttention` for `TRTLLM`, `CuDNNAttention` for `CUDNN`, `FlashInferAttention` for `FLASHINFER`, and for `CUTEDSL` the dense `CuTeDSLAttention` FMHA backend, or `DeCoAttention` for a `DeCoQuantAttentionConfig`.
 

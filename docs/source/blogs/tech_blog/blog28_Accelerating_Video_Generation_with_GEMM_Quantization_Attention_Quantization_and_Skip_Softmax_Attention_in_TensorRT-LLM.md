@@ -54,11 +54,12 @@ An attention OP performs two matrix multiplications around softmax: `QKᵀ` prod
 
 A quantization block is a group of values that shares one scale. The SAGE Attention recipe uses the following formats and scaling granularities:
 
+- `algorithm: sage_attention` selects SAGE Attention. Omitting `algorithm` selects the default recipe, which uses per-tensor scales on `TRTLLM` and accepts no block-size fields.
 - `qk_dtype` selects the low-precision format for `QKᵀ`. The `TRTLLM` SAGE attention kernels support `int8` and `fp8`; this post uses `int8`.
 - `v_dtype` selects the low-precision format for `PV`. The `TRTLLM` SAGE attention kernels currently only support `fp8` (E4M3).
 - `q_block_size` is the number of consecutive query tokens that share a Q scale. A value of `1` gives each query token its own scale.
 - `k_block_size` is the number of consecutive key tokens that share a K scale. A value of `16` shares one scale across 16 key tokens.
-- V uses one scale per channel within each attention head, computed across the tokens. TensorRT LLM 1.3.0rc26 used `v_block_size: 1` to select this granularity.
+- V uses one scale per channel within each attention head, computed across the tokens. TensorRT LLM releases from 1.3.0rc26 through 1.4.0rc5 use `v_block_size: 1` to select this granularity.
 
 ### Sparse Attention with Skip Softmax
 
@@ -91,7 +92,7 @@ We evaluate the three techniques on a fixed Wan 2.2 workload while varying GEMM 
 | GPU | NVIDIA B200 |
 | Generated video | 1280×720, 81 frames at 16 FPS |
 | Denoising | 40 steps; guidance 4.0 for the high-noise expert and 3.0 for the low-noise expert |
-| Attention paths | Dense, or SAGE with INT8 `QKᵀ`, FP8 `PV`, and Q/K/V block sizes of 1/16/1 |
+| Attention paths | Dense, or SAGE with INT8 `QKᵀ`, FP8 `PV`, and Q/K block sizes of 1/16 with per-channel V scales |
 
 The ModelOpt checkpoints have already included calibrated Skip Softmax metadata. For the BF16 Skip Softmax rows, the same metadata is added to the BF16 checkpoint.
 
@@ -216,7 +217,7 @@ The measurements use TensorRT LLM 1.3.0rc26. The ModelOpt [static FP8 per-tensor
 
 ### VisualGen configuration
 
-For current TensorRT LLM builds, save the following configuration as `visual_gen.yaml`. It enables SAGE and the conservative Skip Softmax setting used by the stars in Figure 2:
+For TensorRT LLM builds that include the quantized attention format introduced in [PR #23019](https://github.com/NVIDIA/TensorRT-LLM/pull/23019) after 1.4.0rc5, save the following configuration as `visual_gen.yaml`. It enables SAGE and the conservative Skip Softmax setting used by the stars in Figure 2:
 
 ```yaml
 attention_config:
@@ -237,7 +238,7 @@ torch_compile_config:
   enable_autotune: false
 ```
 
-For TensorRT LLM 1.3.0rc26, remove `algorithm: sage_attention` and add `v_block_size: 1` under `quant_attention_config`. The [VisualGen Quantized Attention guide](../../features/visualgen-quantized-attention.md) describes the current configuration fields.
+For TensorRT LLM releases from 1.3.0rc26 through 1.4.0rc5, remove `algorithm: sage_attention` and add `v_block_size: 1` under `quant_attention_config`. The [VisualGen Quantized Attention guide](../../features/visualgen-quantized-attention.md) describes the current configuration fields.
 
 SAGE Attention and Skip Softmax can be disabled independently by removing the `quant_attention_config` and `sparse_attention_config` blocks, respectively. See [Attention Optimizations](#attention-optimizations) for the meaning of each option.
 
