@@ -504,15 +504,6 @@
           "status": "prototype",
           "title": "V Dtype",
           "type": "string"
-        },
-        "visual_weight": {
-          "default": 0.7,
-          "description": "Weight of the visual mean in each tagged Q and K Gram matrix. The combined text and audio group receives the remaining weight. A sole valid group receives weight 1.",
-          "maximum": 1.0,
-          "minimum": 0.0,
-          "status": "prototype",
-          "title": "Visual Weight",
-          "type": "number"
         }
       },
       "title": "DeCoQuantAttentionConfig",

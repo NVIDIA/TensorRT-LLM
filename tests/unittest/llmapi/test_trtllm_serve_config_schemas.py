@@ -747,12 +747,7 @@ def test_config_validation(
 
 _DECO_FIELD_CASES = [
     ({"basis": "separate"}, True),
-    ({"visual_weight": 0}, True),
-    ({"visual_weight": 1, "v_dtype": "nvfp4"}, True),
-    ({"visual_weight": 0.25, "basis": "shared"}, True),
-    ({"visual_weight": -0.1}, False),
-    ({"visual_weight": 1.1}, False),
-    ({"visual_weight": None}, False),
+    ({"visual_weight": 0.7}, False),
     ({"basis": None}, False),
     ({"min_sample_rows": None}, False),
     ({"v_dtype": None}, False),

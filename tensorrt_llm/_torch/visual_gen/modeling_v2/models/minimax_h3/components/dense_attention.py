@@ -230,7 +230,6 @@ class H3DenseAttention:
             q_channels=self.recipe.q_channels,
             k_channels=self.recipe.k_channels,
             basis=self.recipe.basis,
-            visual_weight=self.recipe.visual_weight,
             q_sample_rate=self.recipe.q_sample_rate,
             k_sample_rate=self.recipe.k_sample_rate,
             min_sample_rows=self.recipe.min_sample_rows,

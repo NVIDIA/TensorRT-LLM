@@ -102,7 +102,6 @@ def _launch(
     q_channels: int | None,
     k_channels: int | None,
     basis: str,
-    visual_weight: float,
     q_sample_rate: float,
     k_sample_rate: float,
     min_sample_rows: int,
@@ -128,7 +127,6 @@ def _launch(
         key_padding_mask,
         token_counts,
         token_tags,
-        visual_weight=visual_weight,
         q_rate=q_sample_rate,
         k_rate=k_sample_rate,
         min_rows=min_sample_rows,
@@ -159,7 +157,7 @@ class DeCoAttention(OpWrapper):
     ``key_padding_mask`` ``[B, S]`` is read as each sample's count of leading tokens; padded rows
     get no attention weight and return zero. With ``token_tags`` ``[S]`` (0 video, positive text
     or audio, negative padding), the compensation bases come from the Grams of sampled video rows
-    and of all text and audio rows, weighted by ``visual_weight``. The channel, basis and sampling
+    and of all text and audio rows. The video rows take weight 0.7. The channel, basis and sampling
     arguments are the fields of ``DeCoQuantAttentionConfig``, with its defaults.
     A self-attention call the kernels do not take (``deco_attention_ineligible_reason``) runs
     unquantized with the same padding semantics.
@@ -197,7 +195,6 @@ class DeCoAttention(OpWrapper):
         q_channels: int | None = None,
         k_channels: int | None = None,
         basis: str = "shared",
-        visual_weight: float = 0.7,
         q_sample_rate: float = 1 / 64,
         k_sample_rate: float = 1 / 64,
         min_sample_rows: int = 1024,
@@ -216,7 +213,6 @@ class DeCoAttention(OpWrapper):
                 q_channels,
                 k_channels,
                 basis,
-                visual_weight,
                 q_sample_rate,
                 k_sample_rate,
                 min_sample_rows,
@@ -242,7 +238,6 @@ class DeCoAttention(OpWrapper):
         q_channels: int | None = None,
         k_channels: int | None = None,
         basis: str = "shared",
-        visual_weight: float = 0.7,
         q_sample_rate: float = 1 / 64,
         k_sample_rate: float = 1 / 64,
         min_sample_rows: int = 1024,
@@ -276,7 +271,6 @@ class DeCoAttention(OpWrapper):
         q_channels: int | None = None,
         k_channels: int | None = None,
         basis: str = "shared",
-        visual_weight: float = 0.7,
         q_sample_rate: float = 1 / 64,
         k_sample_rate: float = 1 / 64,
         min_sample_rows: int = 1024,

@@ -320,18 +320,6 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
             "K-residual basis from the Q Gram matrix, which takes a second eigensolve."
         ),
     )
-    visual_weight: float = Field(
-        0.7,
-        ge=0.0,
-        le=1.0,
-        strict=True,
-        allow_inf_nan=False,
-        status="prototype",
-        description=(
-            "Weight of the visual mean in each tagged Q and K Gram matrix. The combined text "
-            "and audio group receives the remaining weight. A sole valid group receives weight 1."
-        ),
-    )
     q_sample_rate: DeCoSampleRate = Field(
         1 / 64,
         status="prototype",

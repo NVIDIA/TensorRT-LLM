@@ -18,7 +18,7 @@ The CuTe DSL kernels take BF16 Q/K/V in [B, S, H, 128] layout. VisualGen routes
 cross-attention layers to VANILLA. Self-attention interprets a key padding mask as
 one valid prefix per sample, including GQA layers that delegate to VANILLA.
 
-Tagged Q/K Grams weight the mean outer products of sampled visual rows by visual_weight
+Tagged Q/K Grams weight the mean outer products of sampled visual rows by 0.7
 and those of all valid text/audio rows by the remaining weight. A single valid group gets
 full weight. Untagged inputs use uniform sampling. Warm up each kernel configuration before
 CUDA graph capture.
@@ -231,7 +231,6 @@ class DeCoAttention(AttentionBackend):
             key_padding_mask,
             valid_lengths,
             token_tags,
-            visual_weight=config.visual_weight,
             q_rate=config.q_sample_rate,
             k_rate=config.k_sample_rate,
             min_rows=config.min_sample_rows,

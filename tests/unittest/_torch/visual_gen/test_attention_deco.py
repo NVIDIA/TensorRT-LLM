@@ -396,7 +396,7 @@ def test_deco_default_recipe_reaches_the_kernels(require_deco_kernels, kernel_in
         mask,
         q_rows=recipe.min_sample_rows,
         k_rows=recipe.min_sample_rows,
-        visual_weight=recipe.visual_weight,
+        visual_weight=deco_attention.constants.VISUAL_WEIGHT,
     )
     torch.testing.assert_close(grams, expected_grams, rtol=0, atol=0)
     expected = _kernels(
@@ -748,7 +748,6 @@ def test_deco_sample_rates_and_minimum_set_the_basis_rows(
             q_sample_rate=1 / 128,
             k_sample_rate=1 / 16,
             min_sample_rows=num_q_rows,
-            visual_weight=0.25,
         ),
     )
     out = attn.forward(q, k, v)
@@ -775,7 +774,13 @@ def test_deco_sample_rates_and_minimum_set_the_basis_rows(
     rows, valid_seq_lens, grams = kernel_inputs[-1]
     assert rows is None and valid_seq_lens.tolist() == lengths.tolist()
     expected_grams = deco_attention.modality_grams(
-        q, k, token_tags, key_padding_mask, q_rows=num_q_rows, k_rows=num_k_rows, visual_weight=0.25
+        q,
+        k,
+        token_tags,
+        key_padding_mask,
+        q_rows=num_q_rows,
+        k_rows=num_k_rows,
+        visual_weight=deco_attention.constants.VISUAL_WEIGHT,
     )
     torch.testing.assert_close(grams, expected_grams, rtol=0, atol=0)
     assert not out[~key_padding_mask].any() and torch.isfinite(out).all()
@@ -1665,10 +1670,10 @@ def test_deco_h3_visual_sampling_boundary(require_deco_kernels) -> None:
     [("separate", 0.0), ("shared", 1.0), ("separate", 0.25), ("shared", 0.7)],
 )
 def test_deco_tagged_bases_against_fp64_grams(
-    require_deco_kernels, kernel_inputs, bases: str, visual_weight: float
+    require_deco_kernels, bases: str, visual_weight: float
 ) -> None:
-    """Check the configured visual weight, single-group fallback and empty samples against
-    independent FP64 Grams and their leading eigenspaces."""
+    """Check a visual weight, the single-group fallback and empty samples against independent
+    FP64 Grams and their leading eigenspaces."""
     device = require_deco_kernels()
     batch_size, seq_len, num_heads = 3, 384, 2
     q, k, v = _random_qkv(batch_size, seq_len, num_heads, device)
@@ -1678,11 +1683,10 @@ def test_deco_tagged_bases_against_fp64_grams(
         q_channels=rank[0],
         k_channels=rank[1],
         basis=bases,
-        visual_weight=visual_weight,
     )
     attn = _backend(num_heads, config)
-    lengths = torch.tensor([seq_len - 8, 64, 0], device=device)
-    mask = torch.arange(seq_len, device=device) < lengths[:, None]
+    valid_lengths = torch.tensor([seq_len - 8, 64, 0], dtype=torch.int32, device=device)
+    mask = torch.arange(seq_len, device=device) < valid_lengths[:, None]
     tags = torch.zeros(seq_len, dtype=torch.int32, device=device)
     tags[:64] = 1
     tags[-80:] = 2
@@ -1697,17 +1701,17 @@ def test_deco_tagged_bases_against_fp64_grams(
     rotation = deco_attention.inputs.hadamard(device).double()
     terms = [(0.0, (rank[0],)), (1.0, (rank[1],))] if bases == "separate" else [(0.5, rank)]
     for modalities in (tags, torch.zeros_like(tags)):
-        out = attn.forward(q, k, v, token_tags=modalities, key_padding_mask=mask)
-        rows, valid_lengths, grams = kernel_inputs[-1]
-        assert rows is None and valid_lengths.tolist() == lengths.tolist()
+        grams = deco_attention.modality_grams(
+            q, k, modalities, mask, q_rows=seq_len, k_rows=seq_len, visual_weight=visual_weight
+        )
         expected = _all_rows_modality_grams(q, k, modalities, mask, visual_weight=visual_weight)
         torch.testing.assert_close(grams.double(), expected, rtol=2e-5, atol=2e-6)
-        assert not out[~mask].any() and torch.isfinite(out).all()
 
         operands = deco_attention.prepare(
             q, k, v, workspace, "fp8", rank, grams=grams, valid_seq_lens=valid_lengths, bases=bases
         )
-        assert torch.equal(out, deco_attention.attention(operands, torch.empty_like(q)))
+        out = deco_attention.attention(operands, torch.empty_like(q))
+        assert not out[~mask].any() and torch.isfinite(out).all()
         basis = operands.basis if isinstance(operands.basis, tuple) else (operands.basis,)
         # Only the two nonempty samples have defined principal directions.
         rotated = rotation.mT @ expected[:, :2] @ rotation

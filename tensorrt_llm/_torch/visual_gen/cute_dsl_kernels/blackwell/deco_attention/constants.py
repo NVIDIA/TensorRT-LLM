@@ -28,6 +28,9 @@ MIN_SAMPLE_ROWS = 64
 # A Gram matrix of the rows of a compensation basis whose trace is below this counts as zero, like the one of zero
 # rows: the squares of its tokens are too close to the smallest FP32 to hold its directions
 MIN_GRAM_TRACE = 2.0**-100
+# Visual weight of the Gram matrices of a tagged sequence. The mean outer product of the sampled visual rows takes
+# this weight. The mean outer product of the text and audio rows takes the remaining weight.
+VISUAL_WEIGHT = 0.7
 
 HEAD_DIM = 128  # channels of q, k, v and o per head
 KEY_TILE = 128  # keys of a KV tile of the attention, and of a block of the preparation passes

@@ -28,7 +28,7 @@ import triton
 import triton.language as tl
 
 from . import target
-from .constants import HEAD_DIM, MIN_SAMPLE_ROWS, QK_BLOCK, SAMPLE_FRAC
+from .constants import HEAD_DIM, MIN_SAMPLE_ROWS, QK_BLOCK, SAMPLE_FRAC, VISUAL_WEIGHT
 from .runtime import Basis, not_under_capture
 
 # Sort key of a position outside the order of a tagged sequence. The key exceeds every priority.
@@ -497,16 +497,15 @@ def basis_inputs(
     valid_seq_lens: torch.Tensor | None,
     token_tags: torch.Tensor | None,
     *,
-    visual_weight: float,
     q_rate: float,
     k_rate: float,
     min_rows: int,
 ) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None, torch.Tensor | None]:
     """Return the rows and grams arguments of prepare for a call. One of the two is None.
 
-    A tagged sequence gets modality-weighted Grams from modality_grams. An untagged sequence gets sampled rows
-    from sample_rows. The rows are one draw when Q and K have equal sample budgets and a pair of draws otherwise.
-    Both results are None without compensation channels.
+    A tagged sequence gets modality-weighted Grams from modality_grams at VISUAL_WEIGHT. An untagged sequence gets
+    sampled rows from sample_rows. The rows are one draw when Q and K have equal sample budgets and a pair of draws
+    otherwise. Both results are None without compensation channels.
 
     * rank is the rank (r_q, r_k) that rank_pair returns.
     * tokens is the caller's mask [B, S], or None. The sampler keeps its last draws by mask identity and version.
@@ -525,7 +524,7 @@ def basis_inputs(
             positions = torch.arange(seq_len, dtype=torch.int32, device=q.device)
             tokens = positions < valid_seq_lens[:, None]
         grams = modality_grams(
-            q, k, token_tags, tokens, q_rows=q_budget, k_rows=k_budget, visual_weight=visual_weight
+            q, k, token_tags, tokens, q_rows=q_budget, k_rows=k_budget, visual_weight=VISUAL_WEIGHT
         )
         return None, grams
     rows = sample_rows(seq_len, q.device, rank, tokens, rate=q_rate, min_rows=min_rows)
