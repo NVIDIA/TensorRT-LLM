@@ -14204,7 +14204,7 @@ class PyExecutor:
                 if self._staged_responses:
                     # A staged response of the group must still meet the
                     # closed key.
-                    self._staged_retirements.append(key)
+                    self._staged_retirements = [*self._staged_retirements, key]
                 else:
                     self._response_channel.retire(key)
 
