@@ -98,10 +98,14 @@ def prefetch_files_to_host_cache(
 ) -> bool:
     """Warm checkpoint files in host page cache across distributed local ranks.
 
-    Returns True only when all selected files were already prefetched or were
-    prefetched successfully. If prefetch is skipped or fails, returns False
-    when ignore_errors=True and raises otherwise. The optional process-local
-    cache records only files assigned to this rank.
+    All ranks in the default process group must call this function the same
+    number of times, including ranks with empty inputs or fully cached files.
+
+    Returns True when this rank has no pending files or finishes prefetching
+    its assigned files; this does not imply success on other ranks. A low-memory
+    skip returns False regardless of ignore_errors. Other failures return False
+    when ignore_errors=True and raise otherwise. On success, prefetched_paths
+    is updated in place with this rank's assigned files.
     """
     local_paths: list[str] = []
     success = False
@@ -125,14 +129,13 @@ def prefetch_files_to_host_cache(
             )
             return False
 
-        if local_paths:
-            logger.info(
-                f"Prefetching {prefetch_size / (1024**3):.2f}GB {description} "
-                "files across distributed local ranks."
-            )
-            max_workers = min(multiprocessing.cpu_count() * 2, 16, len(local_paths))
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                list(executor.map(lambda path: _prefetch_file(path, description), local_paths))
+        logger.info(
+            f"Prefetching {prefetch_size / (1024**3):.2f}GB {description} "
+            "files across distributed local ranks."
+        )
+        max_workers = min(multiprocessing.cpu_count() * 2, 16, len(local_paths))
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            list(executor.map(lambda path: _prefetch_file(path, description), local_paths))
 
         success = True
         return True

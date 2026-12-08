@@ -89,9 +89,30 @@ def test_memory_limit_uses_only_actual_node_peers(
         calls = _distributed(monkeypatch, rank, hosts, memory)
         reads = []
         monkeypatch.setattr(prefetch, "_prefetch_file", lambda path, _: reads.append(path))
-        result = prefetch.prefetch_files_to_host_cache(shards, description="test")
+        cache: set[str] = set()
+        result = prefetch.prefetch_files_to_host_cache(
+            shards, description="test", prefetched_paths=cache
+        )
         assert result == (hosts[rank] == "a")
+        assert cache == (set(shards[rank // 2 :: 2]) if result else set())
         assert sorted(reads) == sorted(shards[rank // 2 :: 2] if result else [])
+        assert calls == ["gather", "barrier"]
+
+
+def test_memory_limit_counts_all_node_shards(
+    monkeypatch: pytest.MonkeyPatch, shards: list[str]
+) -> None:
+    # Each rank's 64-byte share fits, but the node's 128-byte total does not.
+    for rank in range(2):
+        calls = _distributed(monkeypatch, rank, ["a", "a"], [100, 100])
+        reads: list[str] = []
+        cache: set[str] = set()
+        monkeypatch.setattr(prefetch, "_prefetch_file", lambda path, _: reads.append(path))
+        assert not prefetch.prefetch_files_to_host_cache(
+            shards, description="test", prefetched_paths=cache
+        )
+        assert reads == []
+        assert cache == set()
         assert calls == ["gather", "barrier"]
 
 
@@ -161,13 +182,22 @@ def test_single_process_prefetch_reads_files(
     monkeypatch.setattr(prefetch.dist, "is_initialized", lambda: False)
     monkeypatch.setattr(prefetch.psutil, "virtual_memory", lambda: SimpleNamespace(available=10000))
     cache = set()
+    reads: list[str] = []
+    original_read = prefetch._prefetch_file
+
+    def read(path: str, description: str) -> None:
+        original_read(path, description)
+        reads.append(path)
+
+    monkeypatch.setattr(prefetch, "_prefetch_file", read)
     assert prefetch.prefetch_files_to_host_cache(
         shards + shards, description="test", prefetched_paths=cache
     )
+    assert sorted(reads) == sorted(shards)
     assert cache == set(shards)
-    for path in shards:
-        Path(path).unlink()
+    reads.clear()
     assert prefetch.prefetch_files_to_host_cache(shards, description="test", prefetched_paths=cache)
+    assert reads == []
 
 
 def test_uneven_host_membership_ignores_stale_launcher_size(

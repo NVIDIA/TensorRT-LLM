@@ -52,13 +52,13 @@ def _prefetch_worker(rank: int, world_size: int, directory: str) -> None:
             paths, description="first", prefetched_paths=cache
         )
         assert result == (rank == 1)
-        assert len(reads) == (0 if rank == 0 else 8)
+        assert sorted(reads) == ([] if rank == 0 else sorted(Path(path).name for path in paths))
         reads.clear()
         memory.return_value = SimpleNamespace(available=10000)
         assert prefetch.prefetch_files_to_host_cache(
             paths, description="second", prefetched_paths=cache
         )
-        assert len(reads) == (8 if rank == 0 else 0)
+        assert sorted(reads) == (sorted(Path(path).name for path in paths) if rank == 0 else [])
         assert cache == set(paths)
         # Exercise empty input versus uncached input on the same group.
         assert prefetch.prefetch_files_to_host_cache(
