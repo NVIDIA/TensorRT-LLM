@@ -841,6 +841,7 @@ def test_sm103_lowm_moe_fc1_fc2_frontiers_and_cuda_graph(num_tokens, monkeypatch
             prerouted=None,
             lamport_out=lamport_buf,
         )
+        assert fc1_out[3].shape == (num_tokens, shape.top_k)
         got = decode_moe.run_sm103_lowm_fc2(
             fc1_out, args, lamport_buf, cubin_tile_k=tile_k, variant_override=variant
         )
@@ -955,6 +956,31 @@ def test_sm103_lowm_moe_fc1_fc2_frontiers_and_cuda_graph(num_tokens, monkeypatch
         _assert_same_table_rows(tuned_out, expected, table_kwargs, num_tokens, shape.top_k)
         assert len(fc2_variants) == 2 and fc2_variants[0] == fc2_variants[1]
         expected_variant = fc2_variants[0]
+        # Verify default FC2 variant selector cutoff at max_ctas=16 vs 17.
+        assert (
+            decode_moe._sm103_fc2_default_variant(16) == decode_moe.SM103_FC2_COMPACT_3CTA
+            and decode_moe._sm103_fc2_default_variant(17) == decode_moe.SM103_FC2_PIPELINED_2CTA
+        )
+        # Verify nonzero routing_max_ctas bound strictly sizes workspace and preserves parity.
+        if table_kwargs:
+            ti8 = list(table_kwargs["routing_tiles"]).index(decode_moe.TILE_N)
+            active_ctas = max(1, int(table_kwargs["routing_tables"][ti8, 4, 0].item()))
+            bounded_fc1 = decode_moe.run_sm103_lowm_fc1(
+                args,
+                top_k=shape.top_k,
+                local_expert_offset=0,
+                local_num_experts=shape.local,
+                routing_tables=table_kwargs["routing_tables"],
+                routing_tiles=table_kwargs["routing_tiles"],
+                routing_max_ctas=active_ctas,
+                prerouted=None,
+                lamport_out=None,
+            )
+            assert bounded_fc1[0].shape[0] == active_ctas * decode_moe.TILE_N
+            bounded_out = decode_moe.run_sm103_lowm_fc2(
+                bounded_fc1, args, None, cubin_tile_k=tile_k
+            )
+            _assert_same_table_rows(bounded_out, expected, table_kwargs, num_tokens, shape.top_k)
 
         # Capture with sentinel-filled Lamport buffer: verify deterministic variant, precedes(), and replay.
         lamport_buf = torch.full(
@@ -1113,6 +1139,53 @@ def test_sm103_lowm_moe_fc1_fc2_frontiers_and_cuda_graph(num_tokens, monkeypatch
                 torch.zeros((1,), dtype=torch.int32, device="cuda"),
                 1,
                 torch.zeros((8, shape.hidden), dtype=torch.bfloat16, device="cuda"),
+                0,
+                1,
+                True,
+                0,
+                False,
+            )
+        # Misaligned offset views of h_ws (1B off) and FC2 out (2B off) must be rejected before launch.
+        bad_h_ws = torch.empty(8 * (shape.inter // 2) + 8, dtype=torch.uint8, device="cuda")[
+            1 : 8 * (shape.inter // 2) + 1
+        ].view(8, shape.inter // 2)
+        with pytest.raises(RuntimeError, match="8-byte aligned"):
+            torch.ops.trtllm.sm103_lowm_moe_fc1(
+                args.hidden_states.view(torch.uint8),
+                args.hidden_states_scale.view(torch.uint8).reshape(num_tokens, -1).contiguous(),
+                torch.zeros((8,), dtype=torch.int32, device="cuda"),
+                torch.zeros((1,), dtype=torch.int32, device="cuda"),
+                torch.zeros((1,), dtype=torch.int32, device="cuda"),
+                torch.zeros((1,), dtype=torch.int32, device="cuda"),
+                1,
+                args.gemm1_weights.view(torch.uint8),
+                args.gemm1_weights_scale.view(torch.uint8),
+                args.output1_scale_scalar.contiguous(),
+                args.output1_scale_gate_scalar.contiguous(),
+                None,
+                bad_h_ws,
+                torch.zeros(((shape.inter // 64) * 32,), dtype=torch.uint8, device="cuda"),
+                False,
+                1,
+                3,
+                True,
+                -1,
+            )
+        bad_fc2_out = torch.empty(8 * shape.hidden + 4, dtype=torch.bfloat16, device="cuda")[
+            1 : 8 * shape.hidden + 1
+        ].view(8, shape.hidden)
+        with pytest.raises(RuntimeError, match="8-byte aligned"):
+            torch.ops.trtllm.sm103_lowm_moe_fc2(
+                torch.zeros((8, shape.inter // 2), dtype=torch.uint8, device="cuda"),
+                torch.zeros(((shape.inter // 64) * 32,), dtype=torch.uint8, device="cuda"),
+                args.gemm2_weights.view(torch.uint8),
+                args.gemm2_weights_scale.view(torch.uint8),
+                args.output2_scale_scalar.contiguous(),
+                torch.zeros((1,), dtype=torch.int32, device="cuda"),
+                torch.zeros((1,), dtype=torch.int32, device="cuda"),
+                torch.zeros((1,), dtype=torch.int32, device="cuda"),
+                1,
+                bad_fc2_out,
                 0,
                 1,
                 True,

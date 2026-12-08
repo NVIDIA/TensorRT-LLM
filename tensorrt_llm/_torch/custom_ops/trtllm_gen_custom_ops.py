@@ -68,7 +68,9 @@ _MOE_AUTOTUNE_DUMMY_DISTRIBUTION_ENV = (
 #      caller appended a `tune_max_num_tokens` bucket past it, route
 #      there — the caller added that bucket precisely so the kernel
 #      gets timed at runtime scale instead of being clamped to 8192.
-#   4. Otherwise clamp into the small pow2 ladder.
+#   4. Otherwise clamp into the small pow2 ladder, then apply any ascending
+#      `split_rows` boundaries (`b <= r < deflated -> r + 1`) so rows above a
+#      native-kernel row cutoff are tuned separately on the cubin path.
 _BALANCED = "balanced"
 _RANDOM = "random"
 
@@ -535,10 +537,21 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
         self.sm103_lowm_moe_rows = sm103_lowm_moe_rows
         self.use_dp = use_dp
 
-        from ..moe.fused_moe.trtllm_gen import decode_moe
-        split_rows = (sm103_lowm_moe_rows
-                      if sm103_lowm_moe_rows > 0 and not use_dp
-                      and decode_moe.sm103_lowm_moe_supported() else 0)
+        split_rows: Tuple[int, ...] = ()
+        if sm103_lowm_moe_rows > 0 and not use_dp:
+            from ..moe.fused_moe.trtllm_gen import decode_moe
+            if decode_moe.sm103_lowm_moe_supported():
+                # Split buckets at every row count after which the runner switches kernels:
+                # the native FC1 limit and native rows; without decode tuning also cute_fc2_rows
+                # for weights where native FC2 declines and falls back to cubins above cute_fc2_rows.
+                points = {
+                    min(sm103_lowm_moe_rows,
+                        decode_moe.SM103_LOWM_FC1_MAX_TOKENS),
+                    sm103_lowm_moe_rows,
+                }
+                if not decode_tuning and cute_fc2_rows > 0:
+                    points.add(cute_fc2_rows)
+                split_rows = tuple(sorted(points))
         self.tuning_config = FP4BlockScaleMoERunner.get_tuning_config(
             self.num_experts // self.local_num_experts,
             tune_max_num_tokens=tune_max_num_tokens,
@@ -846,12 +859,13 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
 
     @classmethod
     def get_dynamic_tensor_specs(
-            cls,
-            ep_size: int,
-            tune_max_num_tokens: int = 8192,
-            use_dp: bool = False,
-            decode_tuning: bool = False,
-            split_rows: int = 0) -> Tuple[DynamicTensorSpec, ...]:
+        cls,
+        ep_size: int,
+        tune_max_num_tokens: int = 8192,
+        use_dp: bool = False,
+        decode_tuning: bool = False,
+        split_rows: Tuple[int, ...] = ()
+    ) -> Tuple[DynamicTensorSpec, ...]:
         HIDDEN_STATES_IDX = 2
         TUNED_DIM = 0
         MAX_PROFILE_BUCKET = 8192
@@ -863,8 +877,9 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
             m_values = tuple(
                 sorted(
                     set(m_values) | set(range(1, 8)) | set(range(8, 129, 8))))
-        if 0 < split_rows < MAX_PROFILE_BUCKET:
-            m_values = tuple(sorted(set(m_values) | {split_rows + 1}))
+        extra_splits = {r + 1 for r in split_rows if 0 < r < MAX_PROFILE_BUCKET}
+        if extra_splits:
+            m_values = tuple(sorted(set(m_values) | extra_splits))
         if tune_max_num_tokens > MAX_PROFILE_BUCKET:
             m_values = tuple(m_values) + (tune_max_num_tokens, )
 
@@ -882,8 +897,9 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
             else:
                 value = last_positive_power_of_2(deflated)
                 b = min(max(1, value), MAX_PROFILE_BUCKET)
-            if 0 < split_rows < MAX_PROFILE_BUCKET and b <= split_rows < deflated:
-                return split_rows + 1
+            for r in split_rows:
+                if 0 < r < MAX_PROFILE_BUCKET and b <= r < deflated:
+                    b = r + 1
             return b
 
         specs = (DynamicTensorSpec(HIDDEN_STATES_IDX,
@@ -950,16 +966,20 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
 
     @classmethod
     @lru_cache(maxsize=None)
-    def get_tuning_config(cls,
-                          ep_size: int,
-                          tune_max_num_tokens: int = 8192,
-                          use_dp: bool = False,
-                          decode_tuning: bool = False,
-                          split_rows: int = 0) -> TuningConfig:
+    def get_tuning_config(
+        cls,
+        ep_size: int,
+        tune_max_num_tokens: int = 8192,
+        use_dp: bool = False,
+        decode_tuning: bool = False,
+        split_rows: Tuple[int, ...] = ()
+    ) -> TuningConfig:
         """``decode_tuning`` (declared by the model): exact buckets for the decode
         steps' token counts, and every rank runs rank 0's tactic, as ranks that
         time a decode shape differently would run different tactics and the
-        slowest rank sets every layer's pace."""
+        slowest rank sets every layer's pace. ``split_rows``: ascending row cutoffs
+        where the runner switches kernels; each cutoff ``r`` adds bucket ``r + 1``
+        so rows just above ``r`` are tuned separately from bucket ``<= r``."""
 
         dynamic_tensor_specs = cls.get_dynamic_tensor_specs(
             ep_size, tune_max_num_tokens, use_dp, decode_tuning, split_rows)

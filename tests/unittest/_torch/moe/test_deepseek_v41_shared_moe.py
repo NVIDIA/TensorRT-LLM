@@ -415,7 +415,10 @@ def _run_shared_moe(
                     moe.eager_overlap_min_tokens = counts[rank] + 1
                 actual = moe(x, all_rank_num_tokens=all_rank_num_tokens, **routed_input)
                 torch.cuda.synchronize()
-                assert all(kw == {"use_sm103_fast_fc1": False} for kw in piece_kwargs)
+                if not attention_dp and moe._full_tp_shared(x) is not None:
+                    assert piece_kwargs == [{"use_sm103_fast_fc1": False}]
+                else:
+                    assert all(kw == {"use_sm103_fast_fc1": False} for kw in piece_kwargs)
                 assert shared_expert_streams == [torch.cuda.current_stream()], (
                     "the serial forward forked"
                 )

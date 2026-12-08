@@ -603,3 +603,27 @@ def test_sm103_splitk_route_quant_is_bitwise_and_cuda_graph_safe(
                 real_partials, bias, x_real, global_scale, top_k, SCALING, weights_dtype
             )
             _assert_equal(e2e_got[:4], e2e_want[:4])
+            if m_real == 48:
+                # Sliced partials keep the parent's 48-row split stride (scheduler chunking).
+                prev_calls = native_calls
+                sl_got = dsv4_route_nvfp4_quant(
+                    real_partials[24:48],
+                    bias,
+                    x_real[24:48],
+                    global_scale,
+                    top_k,
+                    SCALING,
+                    weights_dtype,
+                    native_sm103=True,
+                )
+                assert native_calls == prev_calls + 1
+                sl_want = dsv4_route_nvfp4_quant(
+                    real_partials[24:48],
+                    bias,
+                    x_real[24:48],
+                    global_scale,
+                    top_k,
+                    SCALING,
+                    weights_dtype,
+                )
+                _assert_equal(sl_got[:4], sl_want[:4])

@@ -135,6 +135,8 @@ void sm103LowMMoeFc1(at::Tensor const& xq, at::Tensor const& xsf, at::Tensor con
     TORCH_CHECK(hWs.dim() == 2 && hWs.scalar_type() == at::kByte && hWs.is_contiguous()
             && hsf8x4Ws.scalar_type() == at::kByte && hsf8x4Ws.is_contiguous(),
         "sm103_lowm_moe_fc1: h_ws [rows, I/2] and hsf_8x4_ws must be contiguous CUDA uint8 tensors");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(hWs.data_ptr()) % 8 == 0,
+        "sm103_lowm_moe_fc1: h_ws must be 8-byte aligned for v2.b32 stores");
 
     int64_t const numLocalExperts = w31.size(0);
     int64_t const hiddenSize = w31.size(2) * 2;
@@ -225,6 +227,8 @@ void sm103LowMMoeFc2(at::Tensor const& act, at::Tensor const& actSf, at::Tensor 
         "sm103_lowm_moe_fc2: routing tables must be contiguous CUDA int32 tensors");
     TORCH_CHECK(out.dim() == 2 && out.scalar_type() == at::kBFloat16 && out.is_contiguous(),
         "sm103_lowm_moe_fc2: out must be contiguous CUDA bfloat16 [rows, hidden]");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(out.data_ptr()) % 8 == 0,
+        "sm103_lowm_moe_fc2: out must be 8-byte aligned for v2.b32 stores");
     TORCH_CHECK(variant == 0 || variant == 1, "sm103_lowm_moe_fc2: variant must be 0 (3cta) or 1 (2cta)");
 
     int64_t const numLocalExperts = w2.size(0);

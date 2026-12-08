@@ -908,9 +908,13 @@ def test_fp4_block_scale_moe_decode_tuning(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("do_finalize", [False, True])
+@pytest.mark.parametrize("decode_tuning", [False, True])
 @pytest.mark.parametrize("sm103_lowm_moe_rows", [0, 48])
 def test_fp4_block_scale_decode_tactic_key_matches_tuning(
-    monkeypatch: pytest.MonkeyPatch, do_finalize: bool, sm103_lowm_moe_rows: int
+    monkeypatch: pytest.MonkeyPatch,
+    do_finalize: bool,
+    decode_tuning: bool,
+    sm103_lowm_moe_rows: int,
 ) -> None:
     """``decode_tactic`` finds the entry the MoE op's own lookup finds for a call of that ``do_finalize``: the
     entry is stored under the runner, tuning config and shapes that ``_run_fp4_block_scale_moe`` builds. A
@@ -918,12 +922,14 @@ def test_fp4_block_scale_decode_tactic_key_matches_tuning(
     from tensorrt_llm._torch.autotuner import AutoTunerProfilingCache
     from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import _run_fp4_block_scale_moe
     from tensorrt_llm._torch.moe.fused_moe.routing import RenormalizeMoeRoutingMethod
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
     from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.fp4_block_scale import (
         TRTLLMGenFp4BlockScaleBase,
     )
     from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.kernel_inputs import to_trtllm_gen_act_type
     from tensorrt_llm._torch.utils import ActivationType
 
+    monkeypatch.setattr(decode_moe, "sm103_lowm_moe_supported", lambda *_a, **_kw: True)
     tuned_tactic = [8, 3]
     # Bypasses __init__, which queries the device.
     cache = AutoTunerProfilingCache.__new__(AutoTunerProfilingCache)
@@ -951,7 +957,7 @@ def test_fp4_block_scale_decode_tactic_key_matches_tuning(
         "get",
         (classmethod(lambda cls: tuner)),
     )
-    num_slots, top_k, num_local, inter, hidden, m = 512, 10, 64, 512, 4096, 14
+    num_slots, top_k, num_local, inter, hidden, m = 512, 10, 64, 512, 4096, 20
 
     def meta(*shape):
         return torch.empty(shape, dtype=torch.uint8, device="meta")
@@ -965,7 +971,8 @@ def test_fp4_block_scale_decode_tactic_key_matches_tuning(
         activation_type=ActivationType.Swiglu,
         max_num_tokens=8192,
         use_dp=False,
-        decode_tuning=True,
+        decode_tuning=decode_tuning,
+        cute_fc2_rows=16,
         sm103_lowm_moe_rows=sm103_lowm_moe_rows,
         bias=False,
         act_alpha=None,
@@ -1018,6 +1025,7 @@ def test_fp4_block_scale_decode_tactic_key_matches_tuning(
             tune_max_num_tokens=backend.max_num_tokens,
             use_dp=backend.use_dp,
             decode_tuning=backend.decode_tuning,
+            cute_fc2_rows=0 if decode_tuning else backend.cute_fc2_rows,
             sm103_lowm_moe_rows=backend.sm103_lowm_moe_rows,
         )
     assert (
@@ -1028,34 +1036,64 @@ def test_fp4_block_scale_decode_tactic_key_matches_tuning(
         )
         == tuned_tactic
     )
-    # The other do_finalize runs other kernels and is tuned apart.
-    assert (
-        TRTLLMGenFp4BlockScaleBase.decode_tactic(
-            (backend),
-            m,
-            not do_finalize,
+    if decode_tuning:
+        # The other do_finalize runs other kernels and is tuned apart.
+        assert (
+            TRTLLMGenFp4BlockScaleBase.decode_tactic(
+                (backend),
+                m,
+                not do_finalize,
+            )
+            is None
         )
-        is None
-    )
 
 
 @pytest.mark.cpu_only
-def test_fp4_block_scale_split_rows_tuning_buckets() -> None:
-    """``split_rows`` gives rows right above the SM103 low-M cutoff their own tuning bucket so
-    cubin runs above the cutoff never inherit a tactic profiled on native SM103 kernels."""
+def test_fp4_block_scale_split_rows_tuning_buckets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``split_rows`` gives rows right above each SM103 kernel-switch cutoff their own tuning
+    bucket so cubin runs above a cutoff never inherit a tactic profiled on native kernels."""
     from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import FP4BlockScaleMoERunner
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
 
-    cfg_std = FP4BlockScaleMoERunner.get_tuning_config(1, decode_tuning=False, split_rows=48)
+    cfg_std = FP4BlockScaleMoERunner.get_tuning_config(1, decode_tuning=False, split_rows=(16, 48))
     spec_std = cfg_std.dynamic_tensor_specs[0]
-    assert 49 in spec_std.gen_tuning_buckets
+    assert 17 in spec_std.gen_tuning_buckets and 49 in spec_std.gen_tuning_buckets
     rule_std = spec_std.map_to_tuning_buckets
-    assert (rule_std(48), rule_std(49), rule_std(63), rule_std(64)) == (32, 49, 49, 64)
+    assert (
+        rule_std(16),
+        rule_std(17),
+        rule_std(31),
+        rule_std(32),
+        rule_std(48),
+        rule_std(49),
+        rule_std(63),
+        rule_std(64),
+    ) == (16, 17, 17, 32, 32, 49, 49, 64)
 
-    cfg_dec = FP4BlockScaleMoERunner.get_tuning_config(1, decode_tuning=True, split_rows=48)
+    cfg_dec = FP4BlockScaleMoERunner.get_tuning_config(1, decode_tuning=True, split_rows=(48,))
     spec_dec = cfg_dec.dynamic_tensor_specs[0]
     assert 49 in spec_dec.gen_tuning_buckets
     rule_dec = spec_dec.map_to_tuning_buckets
     assert (rule_dec(48), rule_dec(49), rule_dec(55), rule_dec(56)) == (48, 49, 49, 56)
+
+    # Verify the split points FP4BlockScaleMoERunner.__init__ constructs for each mode.
+    def _runner_rule(*, sm103: bool, decode_tuning: bool = False, use_dp: bool = False):
+        with monkeypatch.context() as mp:
+            mp.setattr(decode_moe, "sm103_lowm_moe_supported", lambda *_a, **_kw: sm103)
+            runner = FP4BlockScaleMoERunner(
+                256, 8, None, None, 512, 0, 256, None, 1, False, 0,
+                use_dp=use_dp, decode_tuning=decode_tuning, cute_fc2_rows=16, sm103_lowm_moe_rows=48,
+            )  # fmt: skip
+        return runner.tuning_config.dynamic_tensor_specs[0].map_to_tuning_buckets
+
+    r_sm103 = _runner_rule(sm103=True)
+    assert (r_sm103(17), r_sm103(31), r_sm103(49)) == (17, 17, 49)
+    r_dec = _runner_rule(sm103=True, decode_tuning=True)
+    assert (r_dec(17), r_dec(49)) == (16, 49)
+    r_dp = _runner_rule(sm103=True, use_dp=True)
+    assert (r_dp(17), r_dp(49)) == (16, 32)
+    r_off = _runner_rule(sm103=False)
+    assert (r_off(17), r_off(49)) == (16, 32)
 
 
 @pytest.mark.cpu_only

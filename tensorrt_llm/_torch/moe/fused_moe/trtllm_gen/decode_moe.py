@@ -867,7 +867,7 @@ def run_sm103_lowm_fc1(
         enable_pdl,
         pdl_kt,
     )
-    empty_wts = torch.empty((0,), dtype=torch.bfloat16, device=dev)
+    empty_wts = torch.empty((m, top_k), dtype=torch.bfloat16, device=dev)
     return [h_ws, hsf_ws, gemm2_out, empty_wts, perm_out, cta_batch, cta_limit, num_ctas]
 
 
