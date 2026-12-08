@@ -338,6 +338,33 @@ class QsaPagedKvStore(OpWrapper):
             "171362-page e4m3 pool",
             spec=_engine(_DEP4_FP8, "dep4", _DECODE_32, PAGES_DEP4_FP8),
         ),
+        # The multi-row kernel over a contiguous pool and a 292-column table. Each cell adds
+        # rows that resolve to no slot: a negative and an out-of-table request, a negative and
+        # an out-of-table position, a page past the pool and an unallocated page.
+        Cell(
+            why="2048 rows, the multi-row kernel's first launch: hkv 2 off the fused "
+            "projection row, plus rows that resolve to no slot",
+            spec=_spec(((5, 2048),), pages=200, width=292, row_pad_heads=27, hole="no_slot_rows"),
+        ),
+        Cell(
+            why="8197 rows into an e4m3 pool: the multi-row kernel's last program masked, "
+            "plus rows that resolve to no slot",
+            spec=_spec(
+                ((2047, 7169), (0, 1028)),
+                pages=1200,
+                width=292,
+                row_pad_heads=27,
+                cache_dtype=_F8,
+                hole="no_slot_rows",
+            ),
+        ),
+        Cell(
+            why="65536 rows of one KV head on the multi-row kernel: 8 requests x 8192 off the "
+            "packed [6 + 1 + 1] row, plus rows that resolve to no slot",
+            spec=_spec(
+                ((0, 8192),) * 8, pages=2600, width=292, hkv=1, heads_q=6, hole="no_slot_rows"
+            ),
+        ),
     )
 
     note = """
@@ -375,9 +402,8 @@ class QsaPagedKvStore(OpWrapper):
     Strides and the pool/table extents are Triton constexprs: each distinct
     layout or pool size compiles its own kernel (once per engine, at its
     pool's page count). CUDA-graph capturable (captured at 256 rows, 32 MTP7
-    verify blocks, at 128 tep4 decode rows over the 257109-page pool, and on
-    the multi-row kernel at 8192 rows); a replay follows positions rewritten
-    in place.
+    verify blocks, and at 128 tep4 decode rows over the 257109-page pool); a
+    replay follows positions rewritten in place.
 
     The engine's pool, as the stock manager lays it out at tp4 / tep4 / dep4:
     one page holds the K and V planes of all 12 attention layers, so a
@@ -395,12 +421,13 @@ class QsaPagedKvStore(OpWrapper):
     positions stay below 2^14 at `max_seq_len` 16384 with MTP.
 
     Not certified: duplicate destinations, multiple devices, a scaled fp8
-    pool (there is no scale argument), fp8 conversion of values past 448, the
-    packed-QKV-row (MTP draft layer) layout over a bf16 pool,
+    pool (there is no scale argument), fp8 conversion of values past 448,
     fp16 rows, head geometry other than D 256 with Hkv 1 or 2 and 32-token
     pages, int32 positions or int64 request indices, head-major rows, sliced
-    or transposed tables, `rows == 0`, and of the rows that resolve to no slot
-    any but an unallocated (`-1`) table entry (the reference skips each).
+    or transposed tables, `rows == 0`, and below 2048 rows the packed-QKV-row
+    (MTP draft layer) layout over a bf16 pool and, of the rows that resolve
+    to no slot, any but an unallocated (`-1`) table entry (the reference
+    skips each).
     Pools at a page count not driven here: tp4's own engine (tep4's count
     stands in: a tp4 rank's pool has the same per-page shape), the MTP
     engine's at tep4 (its draft layer has a separate cache, so its trunk
