@@ -1442,24 +1442,41 @@ def test_the_mixins_opt_in_features_stay_off():
 
 
 def test_the_wrapper_opts_into_breakable_prefill_graphs():
-    """The engine refuses breakable prefill for a mixin model without the flag.
-
-    The flag is declared on the wrapper itself, and the mixin's default input
-    staging is kept: the decoder reads no per-step body input other than
-    `inputs_embeds`.
-    """
-    from tensorrt_llm._torch.models.modeling_multimodal_mixin import (  # noqa: PLC0415
-        MultimodalModelMixin,
-    )
+    """The engine refuses breakable prefill for a mixin model without the flag."""
     from tensorrt_llm._torch.models.modeling_musespark_open_omni import (  # noqa: PLC0415
         MuseSparkForConditionalGeneration as Omni,
     )
 
     assert vars(Omni)["supports_multimodal_breakable_cuda_graph"] is True
-    assert (
-        Omni.prepare_breakable_cuda_graph_inputs
-        is MultimodalModelMixin.prepare_breakable_cuda_graph_inputs
+
+
+def test_text_and_media_steps_stage_the_same_breakable_body_inputs():
+    """Text and media steps replay one captured decoder body.
+
+    Both stage `[num_tokens, hidden_size]` raw embeddings and no token IDs, so
+    neither kind of step falls back to eager for having a different input
+    tree. Text rows are the raw embedding: the decoder body applies its norm
+    itself.
+    """
+    llm = _RecordingLLM()
+    with torch.no_grad():
+        llm.model.embed_tokens.weight.normal_()
+    wrapper = _wrapper_with(llm)
+    input_ids = torch.tensor([1, 2, 3])
+    text = {"input_ids": input_ids, "inputs_embeds": None}
+    media = {"input_ids": None, "inputs_embeds": torch.randn(3, llm.config.hidden_size)}
+
+    staged_text = wrapper.prepare_breakable_cuda_graph_inputs(text)
+    staged_media = wrapper.prepare_breakable_cuda_graph_inputs(media)
+
+    assert staged_text.keys() == staged_media.keys()
+    assert staged_text["input_ids"] is None and staged_media["input_ids"] is None
+    assert staged_text["inputs_embeds"].shape == staged_media["inputs_embeds"].shape
+    assert staged_text["inputs_embeds"].dtype == staged_media["inputs_embeds"].dtype
+    torch.testing.assert_close(
+        staged_text["inputs_embeds"], llm.model.embed_tokens(input_ids), atol=0, rtol=0
     )
+    assert text["input_ids"] is input_ids
 
 
 # -- encoder row order ------------------------------------------------------

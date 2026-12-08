@@ -199,7 +199,7 @@ speculative_config:
   attention_backend: TRTLLM
 ```
 
-With `attention_backend: TRTLLM`, the drafter keeps the context it attends to in the shared KV-cache pool, so the recommended `max_batch_size: 256` stays. On GB300 the KV cache shrinks from about 108 GiB to about 98 GiB per GPU.
+In aggregated serving with `attention_backend: TRTLLM`, the drafter keeps the context it attends to in the shared KV-cache pool, so the recommended `max_batch_size: 256` stays. On GB300 the KV cache shrinks from about 108 GiB to about 98 GiB per GPU. Disaggregated workers share it only as described in [DFlash draft KV cache](../features/speculative-decoding.md#dflash-draft-kv-cache).
 
 The default backend, `VANILLA`, instead keeps a context buffer, sized for `max_seq_len`, for every request slot of the executor, and the executor keeps twice `max_batch_size` plus one request slots. At `max_seq_len: 49152` each slot takes about 0.23 GiB per GPU, so every unit of `max_batch_size` adds about 0.47 GiB per GPU, and that memory comes out of the KV cache. At `max_batch_size: 256` the buffer would take about 120 GiB per GPU, most of the memory left after the weights even on GB300. With `VANILLA`, lower `max_batch_size` (or `max_seq_len`) and set `cuda_graph_config.max_batch_size` to the same value. On B200 the `VANILLA` buffer fits up to `max_batch_size: 48` at `max_seq_len: 49152`, which leaves about 6 GiB per GPU for the KV cache; `max_batch_size: 32` leaves about 12 GiB. To keep `max_batch_size: 64`, halve `max_seq_len` to 24576, which also leaves about 12 GiB.
 
@@ -291,7 +291,7 @@ speculative_config:
   attention_backend: TRTLLM
 ```
 
-and set `kv_cache_config.pool_ratio` to `[0.29, 0.71]`: the drafter's layers join the sliding-window group, and this ratio keeps the two groups' share of tokens as in the recipes. Draft acceptance is strict; rejection sampling (`use_rejection_sampling: true`) does not start with these recipes yet.
+and set `kv_cache_config.pool_ratio` to `[0.29, 0.71]`: the drafter's layers join the sliding-window group, and this ratio keeps the two groups' share of tokens as in the recipes. Draft acceptance is strict. Leave `use_rejection_sampling` unset: with these recipes it passes validation, then fails during warm-up with an index-out-of-bounds error in a gather.
 
 The drafter trades time to first token for output speed. Results of 20-minute runs (2026-12-07), with a mean acceptance length of about 2.6 tokens per step:
 
@@ -445,7 +445,7 @@ Before running the benchmark, adjust `ISL` and `OSL` for the server configuratio
 ## Troubleshooting Tips
 
 * **Startup fails with a paged-context FMHA error naming head dimension 64 on `SM103`:** chunked prefill, KV-cache block reuse, and speculative decoding require the FP8 KV cache for this model on `SM103` (`kv_cache_config.dtype: fp8`); a 16-bit KV cache in that combination is refused by design. Either keep the FP8 KV cache (recommended) or disable chunked prefill, block reuse, and speculative decoding.
-* **CUDA out-of-memory errors:** Reduce `kv_cache_config.free_gpu_memory_fraction`, `max_batch_size`, or `max_seq_len`. With DFlash2 on B200, see the batch sizes in [Speculative Decoding](#speculative-decoding).
+* **CUDA out-of-memory errors:** Reduce `kv_cache_config.free_gpu_memory_fraction`, `max_batch_size`, or `max_seq_len`. With DFlash2 and the default `VANILLA` drafter backend, see the batch sizes for B200 in [Speculative Decoding](#speculative-decoding); `attention_backend: TRTLLM` keeps the drafter's context in the KV cache instead.
 * **The server stops making progress (0 % GPU utilization) with speculative decoding:** if the configuration also sets `guided_decoding_backend`, remove it unless requests need structured output (see [Speculative Decoding](#speculative-decoding)).
 * **Disaggregated serving produces attention-kernel errors:** Set `TLLM_FMHA_LIBS=-fallback` in the server environment for the affected configuration.
 * **Startup refuses the cache transceiver configuration:** keep the defaults (`backend: NIXL`, `transceiver_runtime: PYTHON`); the model needs the KV cache manager v2, and disaggregated serving supports it only on that route.
