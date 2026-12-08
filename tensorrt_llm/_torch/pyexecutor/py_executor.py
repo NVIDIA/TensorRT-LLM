@@ -15016,9 +15016,9 @@ class PyExecutor:
                 f'------before _handle_responses, rank = {self.dist.rank}, output = {self.active_requests}'
             )
 
-        # Usually empty: healthy steps skip the group lookup below.
-        ended_groups = self._ended_sequence_groups()
-        any_ended_group = bool(ended_groups)
+        # Usually empty, which leaves the loop below untouched.
+        ended_survivors = (self._take_ended_group_survivors()
+                           if self._ended_sequence_groups() else [])
         batch_token_time = self.perf_manager.get_timestamp()
         gpu_times_cache = {}
         check_preemption = self._has_pending_preemption()
@@ -15093,27 +15093,6 @@ class PyExecutor:
                     new_active_requests.append(request)
                     continue
 
-            # The group's error ended its client result: a surviving sequence
-            # emits nothing more and retires through the finish path below,
-            # once no context transfer reads its blocks.
-            in_ended_group = any_ended_group and id(
-                getattr(request, "py_sequence_group", None)) in ended_groups
-            group_ended = (in_ended_group
-                           and not request.is_disagg_context_transmission_state)
-            if group_ended and self._transfer_owns_request_blocks(request):
-                # A pipelined send still reads the blocks unpinned: cancel it
-                # and park the sequence, which the held-failure sweep retires
-                # once the transfer lets go.
-                if getattr(request, "is_context_only_request", False) is True:
-                    self.disagg.request_cancellation(request)
-                if self._transfer_owns_request_blocks(request):
-                    self._held_transfer_failures().setdefault(
-                        id(request), (request, "sequence group failed"))
-                    group_ended = False
-            if group_ended and not is_finished:
-                request.state = LlmRequestState.GENERATION_COMPLETE
-                is_finished = True
-
             publish_execution_metadata(request)
 
             # append_step_metrics returns immediately while metrics are off.
@@ -15151,7 +15130,7 @@ class PyExecutor:
             if (should_emit and not is_finished and not request.streaming
                     and not request.return_perf_metrics):
                 should_emit = False
-            if should_emit and not in_ended_group:
+            if should_emit:
                 response = self._create_request_response(
                     request, gpu_times_cache)
                 if response:
@@ -15159,7 +15138,6 @@ class PyExecutor:
                         request.py_gen_first_emitted = True
                     request_done = request.is_finished
                     new_responses.append((req_id, response))
-            request_done = request_done or group_ended
 
             if request_done:
                 # PP=1-only early termination; release_transfer completes it
@@ -15188,11 +15166,50 @@ class PyExecutor:
         self._enqueue_responses(new_responses)
         for request in requests_to_terminate:
             self._terminate_request(request)
+        for request in ended_survivors:
+            self._terminate_request(request)
         # Under multi-rank ADP the coordinator defers the error response to
         # its synced drain; an in-place tp_allgather here would desync
         # (reached from per-rank-divergent gates).
         self.disagg.fail_timed_out(timed_out_requests)
-        return requests_to_terminate + requests_finished_by_transfer
+        return (requests_to_terminate + requests_finished_by_transfer +
+                ended_survivors)
+
+    def _take_ended_group_survivors(self) -> List[LlmRequest]:
+        """Take the surviving sequences of ended groups out of ``active_requests``.
+
+        A group's error ended its client result, so a survivor emits nothing
+        more; the caller terminates the returned ones. A sequence in context
+        transmission stays until the transfer completes, and one the context
+        reap already terminated stays for its stats. One whose pipelined
+        send still reads its blocks unpinned has the send cancelled and stays,
+        parked for the held-failure sweep, until the transfer lets go.
+
+        Returns:
+            The survivors to terminate, marked complete.
+        """
+        ended_groups = self._ended_sequence_groups()
+        survivors = []
+        remaining = []
+        for request in self.active_requests:
+            if (id(getattr(request, "py_sequence_group",
+                           None)) not in ended_groups
+                    or request.is_disagg_context_transmission_state
+                    or request.is_disagg_context_complete_state):
+                remaining.append(request)
+                continue
+            if self._transfer_owns_request_blocks(request):
+                if getattr(request, "is_context_only_request", False) is True:
+                    self.disagg.request_cancellation(request)
+                if self._transfer_owns_request_blocks(request):
+                    self._held_transfer_failures().setdefault(
+                        id(request), (request, "sequence group failed"))
+                    remaining.append(request)
+                    continue
+            request.state = LlmRequestState.GENERATION_COMPLETE
+            survivors.append(request)
+        self.active_requests[:] = remaining
+        return survivors
 
     def _await_any_response(self,
                             timeout: Optional[float] = None

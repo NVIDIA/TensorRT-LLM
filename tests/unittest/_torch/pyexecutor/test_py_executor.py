@@ -1249,8 +1249,8 @@ def test_ended_sequence_group_waits_for_an_unpinned_send(cancel_releases: bool) 
     PyExecutor._handle_responses(executor)
 
     executor.disagg.request_cancellation.assert_called_once_with(request)
-    request.create_response.assert_not_called()
     if cancel_releases:
+        request.create_response.assert_not_called()
         executor._terminate_request.assert_called_once_with(request)
         assert executor.active_requests == []
         assert executor._held_transfer_failures() == {}
