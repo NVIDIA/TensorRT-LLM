@@ -2963,6 +2963,132 @@ class TestFlashInferAttention(unittest.TestCase):
                                            atol=1e-2,
                                            rtol=1e-2)
 
+                # Under trtllm-gen + FP8 KV cache, the Triton custom-mask prefill
+                # fallback must receive compute-dtype Q/K/V (while decode still uses
+                # FP8 Q when generation tokens are present).
+                fp8_kv_cache = torch.empty_like(kv_cache_manager.get_buffers(
+                    flashinfer_attn.layer_idx,
+                    kv_layout=attn_metadata.kv_layout),
+                                                dtype=torch.float8_e4m3fn)
+                with mock.patch.object(
+                        flashinfer_attn, "flashinfer_backend",
+                        "trtllm-gen"), mock.patch.object(
+                            flashinfer_attn, "has_fp8_kv_cache",
+                            True), mock.patch.object(
+                                kv_cache_manager,
+                                "get_buffers",
+                                return_value=fp8_kv_cache), mock.patch.object(
+                                    flashinfer_backend, "_append_paged_kv_cache"
+                                ) as append_kv, mock.patch.object(
+                                    triton_prefill,
+                                    "triton_prefill_with_custom_mask"
+                                ) as fp8_prefill, mock.patch.object(
+                                    attn_metadata,
+                                    "plan") as fp8_plan, mock.patch.object(
+                                        attn_metadata,
+                                        "get_decode_wrapper") as get_decode:
+                    flashinfer_attn.forward(
+                        q,
+                        k,
+                        v,
+                        attn_metadata,
+                        attention_window_size=window,
+                        attention_mask=CustomAttentionMask.CUSTOM,
+                        attention_mask_data=dense_mask_flat)
+                append_kv.assert_called_once()
+                self.assertEqual(append_kv.call_args.kwargs["append_key"].dtype,
+                                 torch.float8_e4m3fn)
+                self.assertEqual(
+                    append_kv.call_args.kwargs["append_value"].dtype,
+                    torch.float8_e4m3fn)
+                fp8_prefill.assert_called_once()
+                self.assertEqual(fp8_prefill.call_args.kwargs["q"].dtype,
+                                 q.dtype)
+                self.assertEqual(fp8_prefill.call_args.kwargs["k"].dtype,
+                                 k.dtype)
+                self.assertEqual(fp8_prefill.call_args.kwargs["v"].dtype,
+                                 v.dtype)
+                fp8_plan.assert_called_once()
+                self.assertEqual(fp8_plan.call_args.kwargs["q_dtype"],
+                                 torch.float8_e4m3fn)
+                get_decode.return_value.run.assert_called_once()
+                decode_q_arg = get_decode.return_value.run.call_args.args[0]
+                self.assertEqual(decode_q_arg.dtype, torch.float8_e4m3fn)
+                expected_decode_q = q[attn_metadata.num_ctx_tokens:].view(
+                    -1, num_heads, head_dim).to(torch.float8_e4m3fn).to(q.dtype)
+                torch.testing.assert_close(decode_q_arg.to(q.dtype),
+                                           expected_decode_q,
+                                           rtol=0,
+                                           atol=0)
+
+                # When the batch has no generation tokens, trtllm-gen + FP8 KV +
+                # Triton custom-mask prefill must skip casting Q to FP8 altogether.
+                with mock.patch.object(
+                        flashinfer_attn, "flashinfer_backend",
+                        "trtllm-gen"), mock.patch.object(
+                            flashinfer_attn, "has_fp8_kv_cache", True
+                        ), mock.patch.object(
+                            type(attn_metadata),
+                            "num_generations",
+                            new_callable=mock.PropertyMock,
+                            return_value=0), mock.patch.object(
+                                kv_cache_manager,
+                                "get_buffers",
+                                return_value=fp8_kv_cache), mock.patch.object(
+                                    flashinfer_backend, "_append_paged_kv_cache"
+                                ), mock.patch.object(
+                                    triton_prefill,
+                                    "triton_prefill_with_custom_mask"
+                                ) as fp8_ctx_only_prefill:
+                    flashinfer_attn.forward(
+                        q,
+                        k,
+                        v,
+                        attn_metadata,
+                        attention_window_size=window,
+                        attention_mask=CustomAttentionMask.CUSTOM,
+                        attention_mask_data=dense_mask_flat)
+                fp8_ctx_only_prefill.assert_called_once()
+                self.assertEqual(
+                    fp8_ctx_only_prefill.call_args.kwargs["q"].dtype, q.dtype)
+                self.assertEqual(
+                    fp8_ctx_only_prefill.call_args.kwargs["k"].dtype, k.dtype)
+                self.assertEqual(
+                    fp8_ctx_only_prefill.call_args.kwargs["v"].dtype, v.dtype)
+
+                # Without a custom mask (use_triton_prefill=False), trtllm-gen +
+                # FP8 KV must still cast Q to FP8 for both prefill and decode.
+                with (
+                        mock.patch.object(flashinfer_attn, "flashinfer_backend",
+                                          "trtllm-gen"),
+                        mock.patch.object(flashinfer_attn, "has_fp8_kv_cache",
+                                          True),
+                        mock.patch.object(kv_cache_manager,
+                                          "get_buffers",
+                                          return_value=fp8_kv_cache),
+                        mock.patch.object(flashinfer_backend,
+                                          "_append_paged_kv_cache"),
+                        mock.patch.object(attn_metadata,
+                                          "plan") as fp8_no_mask_plan,
+                        mock.patch.object(attn_metadata,
+                                          "get_prefill_wrapper") as get_prefill,
+                        mock.patch.object(attn_metadata, "get_decode_wrapper")
+                        as get_decode_no_mask,
+                ):
+                    flashinfer_attn.forward(q,
+                                            k,
+                                            v,
+                                            attn_metadata,
+                                            attention_window_size=window)
+                self.assertEqual(fp8_no_mask_plan.call_args.kwargs["q_dtype"],
+                                 torch.float8_e4m3fn)
+                self.assertEqual(
+                    get_prefill.return_value.run.call_args.args[0].dtype,
+                    torch.float8_e4m3fn)
+                self.assertEqual(
+                    get_decode_no_mask.return_value.run.call_args.args[0].dtype,
+                    torch.float8_e4m3fn)
+
                 # The same cached-prefix mixed batch must work in NHD as well.
                 nhd_reference = flashinfer_attn.forward(
                     q, k, v, nhd_metadata, attention_window_size=window)
