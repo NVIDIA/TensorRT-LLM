@@ -97,6 +97,7 @@ _CLEARED_ENV_VARS = (
     # With a runtime-control key, the GPU memory monitor's full mode adds GET /memory_report.
     "TLLM_MEM_MONITOR",
     "TRTLLM_RUNTIME_CONTROL_API_KEY",
+    "TRTLLM_PROMPT_EMBEDS_MAX_BYTES",
 )
 
 

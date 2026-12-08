@@ -155,6 +155,7 @@ def test_serve_wires_every_server_option_into_launch_server(
             "--media_io_kwargs", '{"video": {"num_frames": 3}}',
             "--served_model_name", "served-x",
             "--allow_request_chat_template",
+            "--enable_prompt_embeds",
             "--num_input_processor_workers", "3",
             "--num_media_load_workers", "5",
             "--report_addr", report_addr,
@@ -179,6 +180,7 @@ def test_serve_wires_every_server_option_into_launch_server(
     )
     wiring.expect("served_model_name", "served-x")
     wiring.expect("allow_request_chat_template", True, same_object=True)
+    wiring.expect("enable_prompt_embeds", True, same_object=True)
     wiring.expect("num_input_processor_workers", 3)
     wiring.expect("num_media_load_workers", 5)
     wiring.expect("internal_disagg_auth_key", "key-x")

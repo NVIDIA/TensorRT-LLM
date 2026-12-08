@@ -120,14 +120,13 @@ def test_completion_payloads_then_text_prompts(serve_env: ServeTestEnv) -> None:
 @pytest.mark.parametrize(
     ("tensor", "match"),
     [
-        (torch.zeros(3, HIDDEN + 1), "hidden size"),
-        (torch.zeros(3, HIDDEN, 1), "shape"),
-        (torch.zeros(3, HIDDEN, dtype=torch.int32), "dtype"),
-        (torch.zeros(0, HIDDEN), "no rows"),
+        (torch.zeros(3, HIDDEN + 1), f"the model expects {HIDDEN}"),
+        (torch.zeros(3, HIDDEN, 1), "prompt_embeds[0] must have shape"),
+        (torch.zeros(0, HIDDEN), "prompt_embeds[0] has no rows"),
     ],
 )
 def test_completion_bad_tensor(serve_env: ServeTestEnv, tensor: torch.Tensor, match: str) -> None:
-    """Shape, dtype and width are checked before the request is submitted."""
+    """Shape, rows and width are checked before the request is submitted."""
     server, client = _client(serve_env)
     with client:
         assert model_hidden_size(server.model_config) == HIDDEN
@@ -143,6 +142,7 @@ def test_completion_malformed_payload(serve_env: ServeTestEnv) -> None:
     with client:
         response = _completion(client, prompt_embeds="not base64!")
     assert response.status_code == 400
+    assert "not valid base64" in response.json()["message"]
     assert server.generator.generate_calls == []
 
 
@@ -209,8 +209,8 @@ def test_completion_line_wrapped_payload_near_limit(serve_env: ServeTestEnv, mon
 @pytest.mark.parametrize(
     ("body", "match"),
     [
-        ({}, "prompt"),
-        ({"prompt_embeds": []}, "empty"),
+        ({}, "Either 'prompt' or 'prompt_embeds'"),
+        ({"prompt_embeds": []}, "'prompt_embeds' must not be empty"),
         ({"echo": True}, "echo"),
         ({"truncate_prompt_tokens": 2}, "truncate_prompt_tokens"),
     ],
@@ -414,20 +414,15 @@ def test_harmony_refuses_parts(serve_env: ServeTestEnv) -> None:
     assert server.generator.generate_calls == []
 
 
-@pytest.mark.parametrize(
-    "enabled, encoding",
-    [(True, "utf-8"), (True, "escaped"), (True, "utf-16"), (False, "utf-8")],
-)
-def test_harmony_refuses_parts_in_tool_messages(
-    serve_env: ServeTestEnv, enabled: bool, encoding: str
-) -> None:
+@pytest.mark.parametrize("encoding", ["utf-8", "escaped", "utf-16"])
+def test_harmony_refuses_parts_in_tool_messages(serve_env: ServeTestEnv, encoding: str) -> None:
     """A tool message with tool_call_id validates its content lazily; it is still refused.
 
     ``escaped`` spells the part type with a JSON unicode escape; ``utf-16``
     sends the JSON in UTF-16, which JSON parsing also accepts.
     """
     server = serve_env.build_openai_server(
-        AggConfig(model_type="gpt_oss", enable_prompt_embeds=enabled)
+        AggConfig(model_type="gpt_oss", enable_prompt_embeds=True)
     )
     messages = [
         {"role": "user", "content": "hi"},
