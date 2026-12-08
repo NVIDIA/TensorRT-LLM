@@ -744,7 +744,7 @@ def test_per_manager_cache_cost_resolves_mtp_replay_from_model(
     mapping = Mapping(world_size=1, rank=0, tp_size=1, pp_size=1)
     kv_cache_config = KvCacheConfig(enable_block_reuse=False)
 
-    def _make_creator(model: object) -> KvCacheCreator:
+    def _make_creator(model: object, manager_cls: type[KVCacheManagerV2]) -> KvCacheCreator:
         creator = object.__new__(KvCacheCreator)
         creator._model_engine = SimpleNamespace(model=model)
         creator._mapping = mapping
@@ -754,10 +754,16 @@ def test_per_manager_cache_cost_resolves_mtp_replay_from_model(
         creator._gen_preemption_headroom = 0
         creator._max_num_tokens = 256
         creator._kv_cache_config = kv_cache_config
+        creator._kv_cache_manager_cls = manager_cls
+        creator._is_kv_cache_manager_v2 = True
+        creator._draft_config = None
         creator._speculative_config = spec_config
         creator._is_disagg = False
         creator._disable_overlap_scheduler = False
-        creator._should_unify_dflash_kv_cache = lambda: False
+        creator._should_unify_dflash_kv_cache = mock_target(
+            "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._should_unify_dflash_kv_cache",
+            bound=True,
+        )(lambda: False)
         return creator
 
     # GDN: model with eligible PyTorch GDN layers selects GDNMtpReplayState in the estimate.
@@ -786,15 +792,15 @@ def test_per_manager_cache_cost_resolves_mtp_replay_from_model(
     gdn_model = torch.nn.ModuleList([gdn_layer])
     plain_model = torch.nn.ModuleList([torch.nn.Linear(2, 2)])
 
-    gdn_with_model = _make_creator(gdn_model)._per_manager_cache_cost(
+    gdn_with_model = _make_creator(gdn_model, Qwen35HybridCacheManager)._per_manager_cache_cost(
         Qwen35HybridCacheManager, gdn_model_config
     )
-    gdn_explicit = _make_creator(plain_model)._per_manager_cache_cost(
+    gdn_explicit = _make_creator(plain_model, Qwen35HybridCacheManager)._per_manager_cache_cost(
         Qwen35HybridCacheManager, gdn_model_config, gdn_mtp_replay=True
     )
-    gdn_without_model = _make_creator(plain_model)._per_manager_cache_cost(
-        Qwen35HybridCacheManager, gdn_model_config
-    )
+    gdn_without_model = _make_creator(
+        plain_model, Qwen35HybridCacheManager
+    )._per_manager_cache_cost(Qwen35HybridCacheManager, gdn_model_config)
     assert gdn_with_model == gdn_explicit
     assert gdn_with_model != gdn_without_model
 
@@ -810,15 +816,15 @@ def test_per_manager_cache_cost_resolves_mtp_replay_from_model(
     kda_layer.gate_lower_bound = -5.0
     kda_model = torch.nn.ModuleList([kda_layer])
 
-    kda_with_model = _make_creator(kda_model)._per_manager_cache_cost(
+    kda_with_model = _make_creator(kda_model, KimiK3HybridCacheManager)._per_manager_cache_cost(
         KimiK3HybridCacheManager, kda_model_config
     )
-    kda_explicit = _make_creator(plain_model)._per_manager_cache_cost(
+    kda_explicit = _make_creator(plain_model, KimiK3HybridCacheManager)._per_manager_cache_cost(
         KimiK3HybridCacheManager, kda_model_config, kda_mtp_replay=True
     )
-    kda_without_model = _make_creator(plain_model)._per_manager_cache_cost(
-        KimiK3HybridCacheManager, kda_model_config
-    )
+    kda_without_model = _make_creator(
+        plain_model, KimiK3HybridCacheManager
+    )._per_manager_cache_cost(KimiK3HybridCacheManager, kda_model_config)
     assert kda_with_model == kda_explicit
     assert kda_with_model != kda_without_model
 
@@ -1280,7 +1286,10 @@ def _capture_nemotron_manager_kwargs(
         max_num_tokens=256,
         max_beam_width=1,
         kv_connector_manager=None,
-        model_config=SimpleNamespace(pretrained_config=config, quant_config=quant_config),
+        model_config=ModelConfig(
+            pretrained_config=config,
+            quant_config=quant_config if quant_config is not None else QuantConfig(),
+        ),
         dtype=torch.bfloat16,
         is_draft=False,
     )
@@ -2419,7 +2428,15 @@ def test_attention_dp_dummy_has_reserved_slot_with_batch_size_one():
     assert mgr.mamba_cache_index[100] != mgr._attention_dp_dummy_slot
     assert mgr.mamba_cache_index[ATTENTION_DP_DUMMY_REQUEST_ID] == mgr._attention_dp_dummy_slot
 
-    mgr.free_resources(SimpleNamespace(py_request_id=ATTENTION_DP_DUMMY_REQUEST_ID))
+    mgr.free_resources(
+        LlmRequest(
+            request_id=ATTENTION_DP_DUMMY_REQUEST_ID,
+            max_new_tokens=1,
+            input_tokens=[0],
+            sampling_config=SamplingConfig(),
+            is_streaming=False,
+        )
+    )
     assert mgr._attention_dp_dummy_slot not in mgr.mamba_cache_free_blocks
 
 
@@ -3585,7 +3602,11 @@ def test_v2_hybrid_typical_batch_splits_capacity_across_ssm_states_and_dummies()
     mgr.enable_swa_scratch_reuse = False
     mgr.enable_stats = False
     mgr.num_extra_kv_tokens = 0
-    mgr.get_layer_bytes_per_token = lambda **kwargs: 8
+    mgr.get_layer_bytes_per_token = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "get_layer_bytes_per_token",
+        bound=True,
+    )(lambda local_layer_idx, data_role: 8)
     mgr._minimum_live_gpu_quota = lambda: 0
     kv_cache_config = KvCacheConfig(
         enable_partial_reuse=True,
@@ -3791,7 +3812,11 @@ def _live_quota_floor_stub(
     mgr.max_attention_window_vec = [128, 128]
     mgr.max_num_tokens = 128
     mgr.enable_swa_scratch_reuse = False
-    mgr.get_layer_bytes_per_token = lambda **kwargs: 8
+    mgr.get_layer_bytes_per_token = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "get_layer_bytes_per_token",
+        bound=True,
+    )(lambda local_layer_idx, data_role: 8)
     mgr._attention_cache_bytes_per_token = lambda: 16
     mgr.kv_cache_config = KvCacheConfig(enable_partial_reuse=False)
     return mgr
@@ -3969,7 +3994,11 @@ def test_v2_hybrid_pure_mamba_rank_does_not_reserve_attention_page():
     mgr.max_attention_window_vec = [128]
     mgr.max_num_tokens = 128
     mgr.enable_swa_scratch_reuse = False
-    mgr.get_layer_bytes_per_token = lambda **kwargs: 0
+    mgr.get_layer_bytes_per_token = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "get_layer_bytes_per_token",
+        bound=True,
+    )(lambda local_layer_idx, data_role: 0)
     mgr._attention_cache_bytes_per_token = lambda: 0
     mgr.kv_cache_config = KvCacheConfig(enable_block_reuse=False)
 
@@ -4136,9 +4165,11 @@ def test_v2_block_reuse_commit_saves_ssm_snapshot_at_snapshot_point():
     mgr.local_num_mamba_layers = 1
     mgr._branch_snapshot_points = {}
     mgr._branch_snapshots_taken_total = 0
-    mgr._augment_tokens_for_block_reuse = lambda tokens, request, start, end: list(
-        tokens[start:end]
-    )
+    mgr._augment_tokens_for_block_reuse = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "_augment_tokens_for_block_reuse",
+        bound=True,
+    )(lambda tokens, req, start=0, end=None: list(tokens[start:end]))
     mgr._mark_context_position_as_history = MagicMock()
 
     token_ids = list(range(150))
@@ -4283,7 +4314,11 @@ def test_v2_hybrid_pool_ratio_controls_allocated_memory():
         mgr.enable_swa_scratch_reuse = False
         mgr.enable_stats = False
         mgr.num_extra_kv_tokens = 0
-        mgr.get_layer_bytes_per_token = lambda **kwargs: 8
+        mgr.get_layer_bytes_per_token = mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+            "get_layer_bytes_per_token",
+            bound=True,
+        )(lambda local_layer_idx, data_role: 8)
 
         kv_cache_config = KvCacheConfig(
             pool_ratio=pool_ratio,
@@ -5937,7 +5972,11 @@ def test_branch_snapshot_drops_the_point_once_prefill_passes_it():
 def test_branch_snapshot_taken_counts_successful_commit_once():
     mgr = _branch_snapshot_manager()
     mgr.is_draft = False
-    mgr._augment_tokens_for_block_reuse = lambda tokens, request, start, end: tokens[start:end]
+    mgr._augment_tokens_for_block_reuse = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "_augment_tokens_for_block_reuse",
+        bound=True,
+    )(lambda tokens, req, start=0, end=None: tokens[start:end])
     request = _fake_context_request(prompt_len=256, context_current_position=64)
     request.context_remaining_length = 192
     request.get_tokens_view = lambda beam_idx: list(range(256))
@@ -6123,9 +6162,11 @@ def test_v2_hybrid_saves_conversation_plan_only_after_final_context_chunk():
     mgr._branch_snapshots_taken_total = 0
     mgr.block_reuse_policy = BlockReusePolicy.PER_CONVERSATION
     events = []
-    mgr._augment_tokens_for_block_reuse = lambda tokens, request, start, end: list(
-        tokens[start:end]
-    )
+    mgr._augment_tokens_for_block_reuse = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "_augment_tokens_for_block_reuse",
+        bound=True,
+    )(lambda tokens, req, start=0, end=None: list(tokens[start:end]))
     mgr._mark_context_position_as_history = MagicMock()
     mgr.conversation_manager = MagicMock()
     mgr.conversation_manager.save_drop_plan.side_effect = lambda request, kv_cache: events.append(

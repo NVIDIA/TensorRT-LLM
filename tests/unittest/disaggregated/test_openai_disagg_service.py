@@ -19,7 +19,7 @@ from contextlib import AsyncExitStack
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
-from unittest.mock import AsyncMock
+from unittest.mock import DEFAULT, AsyncMock
 
 import aiohttp
 import msgspec
@@ -30,6 +30,7 @@ from aiohttp.test_utils import TestServer
 from fastapi import HTTPException
 from openai.types.responses import ResponseErrorEvent, ResponseFailedEvent, ResponseStatus
 from starlette.requests import Request
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import (
     ConversationAwareADPRouter,
@@ -637,9 +638,17 @@ async def test_subagent_affinity_http_worker_adp_placement(
         server.chat_template = None
         server.harmony_adapter = mock.Mock()
         server.harmony_adapter.get_stop_tokens.return_value = [999]
-        server.await_disconnected = AsyncMock()
 
-        async def postprocess(promise, postproc_params, raw_request, disaggregated_params):
+        @mock_target("tensorrt_llm.serve.openai_server:OpenAIServer.await_disconnected", bound=True)
+        async def await_disconnected_side_effect(raw_request, promise):
+            return DEFAULT
+
+        server.await_disconnected = AsyncMock(side_effect=await_disconnected_side_effect)
+
+        @mock_target(
+            "tensorrt_llm.serve.openai_server:OpenAIServer._create_chat_response", bound=True
+        )
+        async def postprocess(promise, postproc_params, raw_request, disaggregated_params=None):
             return _make_chat_response(
                 "length" if role == ServerRole.CONTEXT else "stop",
                 disagg_request_id=disaggregated_params.disagg_request_id,
@@ -722,8 +731,6 @@ async def test_subagent_affinity_http_worker_adp_placement(
 
 @pytest.mark.asyncio
 async def test_create_chat_response_sets_prompt_token_ids_for_context_only():
-    from tensorrt_llm.serve.openai_server import OpenAIServer
-
     prompt_token_ids = [101, 102, 103]
 
     class FakePromise:
@@ -738,7 +745,12 @@ async def test_create_chat_response_sets_prompt_token_ids_for_context_only():
     server = OpenAIServer.__new__(OpenAIServer)
     server.generator = mock.MagicMock()
     server.generator.args.num_postprocess_workers = 0
-    server._extract_metrics = mock.AsyncMock()
+
+    @mock_target("tensorrt_llm.serve.openai_server:OpenAIServer._extract_metrics", bound=True)
+    async def extract_metrics_side_effect(res, raw_request):
+        return DEFAULT
+
+    server._extract_metrics = mock.AsyncMock(side_effect=extract_metrics_side_effect)
 
     post_processor = mock.Mock(
         return_value=_make_chat_response(

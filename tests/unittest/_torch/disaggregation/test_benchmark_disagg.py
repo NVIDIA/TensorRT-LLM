@@ -28,9 +28,10 @@ cover:
 
 import datetime
 import threading
-from unittest.mock import Mock, patch
+from unittest.mock import DEFAULT, Mock, patch
 
 import pytest
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.pyexecutor.benchmark_request_stages import (
     BenchmarkRequestStage,
@@ -108,6 +109,10 @@ def _stub_transfer_entry_points(ex) -> None:
     """
     build = ex._build_disagg_coordinator
 
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._build_disagg_coordinator",
+        bound=True,
+    )
     def build_and_stub():
         coordinator = build()
         coordinator.poll_gen_transfers = Mock()
@@ -916,7 +921,9 @@ class TestPrepareAndScheduleBatchNoBlock:
         ex._fill_admit_cap = 0
         ex.enable_attention_dp = False
         ex.num_fetch_requests = 0
-        ex.dist = Mock(rank=0, tp_size=1)
+        ex.dist = Mock()
+        ex.dist.rank = 0
+        ex.dist.tp_size = 1
         ex.dist.allreduce = Mock(side_effect=lambda v, op=None: v)
         ex.is_shutdown = False
         ex._is_warmup = False
@@ -930,11 +937,27 @@ class TestPrepareAndScheduleBatchNoBlock:
         ex.kv_connector_manager = None
         ex.enable_partial_reuse_for_disagg = False
 
-        mock_fetch = Mock(return_value=[])
+        mock_fetch = Mock(
+            return_value=[],
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._fetch_and_activate_new_requests",
+                bound=True,
+            )(lambda: DEFAULT),
+        )
         ex._fetch_and_activate_new_requests = mock_fetch
         _stub_transfer_entry_points(ex)
-        ex._pad_attention_dp_dummy_request = Mock()
-        ex._schedule = Mock(return_value=(ScheduledRequests(), [], 0))
+        ex._pad_attention_dp_dummy_request = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pad_attention_dp_dummy_request",
+                bound=True,
+            )(lambda: DEFAULT)
+        )
+        ex._schedule = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._schedule", bound=True
+            )(lambda: DEFAULT),
+            return_value=(ScheduledRequests(), [], 0),
+        )
 
         ex._prepare_and_schedule_batch()
 
@@ -1334,7 +1357,11 @@ class TestFailFastDuringBenchmarkFill:
         ex._fill_admit_cap = 0
         ex.enable_attention_dp = False
         ex.num_fetch_requests = num_fetch_requests
-        ex.dist = Mock(rank=0, tp_size=1, cp_size=1, world_size=1)
+        ex.dist = Mock()
+        ex.dist.rank = 0
+        ex.dist.tp_size = 1
+        ex.dist.cp_size = 1
+        ex.dist.world_size = 1
         ex.dist.allreduce.return_value = 0
         ex.is_shutdown = False
         ex._is_warmup = False
@@ -1351,16 +1378,43 @@ class TestFailFastDuringBenchmarkFill:
         ready_reqs = [_make_active_request() for _ in range(5)]
         ex.active_requests = init_reqs + ready_reqs
 
-        ex._fetch_and_activate_new_requests = Mock(return_value=[])
+        ex._fetch_and_activate_new_requests = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._fetch_and_activate_new_requests",
+                bound=True,
+            )(lambda: DEFAULT),
+            return_value=[],
+        )
         _stub_transfer_entry_points(ex)
-        ex._pad_attention_dp_dummy_request = Mock()
+        ex._pad_attention_dp_dummy_request = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pad_attention_dp_dummy_request",
+                bound=True,
+            )(lambda: DEFAULT)
+        )
         if stub_error_handling:
-            ex._handle_errors = Mock()
+            ex._handle_errors = Mock(
+                side_effect=mock_target(
+                    "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_errors",
+                    bound=True,
+                )(
+                    lambda error_msg=None,
+                    *,
+                    requests=None,
+                    charge_budget=True,
+                    fatal_is_collective_aligned=False: DEFAULT
+                )
+            )
 
         scheduled = ScheduledRequests()
         if fitting_init_requests is None:
             fitting_init_requests = []
-        ex._schedule = Mock(return_value=(scheduled, fitting_init_requests, 0))
+        ex._schedule = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._schedule", bound=True
+            )(lambda: DEFAULT),
+            return_value=(scheduled, fitting_init_requests, 0),
+        )
 
         return ex
 
@@ -1748,7 +1802,9 @@ class TestFillPhaseEndToEnd:
         ex.num_fetch_requests = 0
         ex.max_num_active_requests = self.MAX_BATCH_SIZE
         ex.adp_router = None
-        ex.dist = Mock(rank=0, tp_size=self.TP_SIZE)
+        ex.dist = Mock()
+        ex.dist.rank = 0
+        ex.dist.tp_size = self.TP_SIZE
         ex.dist.tp_allreduce.return_value = 0
         ex.dist.tp_allgather.return_value = [(0, False)] * self.TP_SIZE
         ex.is_shutdown = False
@@ -1763,13 +1819,39 @@ class TestFillPhaseEndToEnd:
         ex.enable_partial_reuse_for_disagg = False
         ex.active_requests = []
 
-        ex._fetch_and_activate_new_requests = Mock(return_value=[])
+        ex._fetch_and_activate_new_requests = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._fetch_and_activate_new_requests",
+                bound=True,
+            )(lambda: DEFAULT),
+            return_value=[],
+        )
         _stub_transfer_entry_points(ex)
-        ex._pad_attention_dp_dummy_request = Mock()
-        ex._handle_errors = Mock()
+        ex._pad_attention_dp_dummy_request = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pad_attention_dp_dummy_request",
+                bound=True,
+            )(lambda: DEFAULT)
+        )
+        ex._handle_errors = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_errors", bound=True
+            )(
+                lambda error_msg=None,
+                *,
+                requests=None,
+                charge_budget=True,
+                fatal_is_collective_aligned=False: DEFAULT
+            )
+        )
 
         scheduled = ScheduledRequests()
-        ex._schedule = Mock(return_value=(scheduled, [], 0))
+        ex._schedule = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._schedule", bound=True
+            )(lambda: DEFAULT),
+            return_value=(scheduled, [], 0),
+        )
 
         return ex
 

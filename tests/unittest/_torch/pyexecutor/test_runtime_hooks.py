@@ -20,8 +20,10 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
+from test_common.interface_checks import mock_target
 
 import tensorrt_llm
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import (
     DEFAULT_RUNTIME_HOOKS,
@@ -160,7 +162,6 @@ def test_engine_classes_declare_the_hooks_off():
     """Every object that holds a hook declares it off at class level."""
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import DecoderInputPreparer
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import DecoderRunner
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
     assert DecoderInputPreparer.decode_prologue is None
     assert DecoderRunner.runtime_hooks is DEFAULT_RUNTIME_HOOKS
@@ -237,24 +238,26 @@ class _StreamRecorder:
         yield
 
 
-def _scope_executor(armed: bool, **overrides):
+def _scope_executor(
+    armed: bool,
+    *,
+    drafter=None,
+    draft_model_engine=None,
+    guided_decoder=None,
+    kv_connector_manager=None,
+    is_encoder_decoder=False,
+    _mm_encoder_item_scheduling_enabled=False,
+):
     """A ``PyExecutor`` with only the attributes ``_overlap_loop_stream_scope`` reads."""
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-
     executor = PyExecutor.__new__(PyExecutor)
     executor._execution_stream_loop_armed = armed
     executor.execution_stream = object()
-    attrs = dict(
-        drafter=None,
-        draft_model_engine=None,
-        guided_decoder=None,
-        kv_connector_manager=None,
-        is_encoder_decoder=False,
-        _mm_encoder_item_scheduling_enabled=False,
-    )
-    attrs.update(overrides)
-    for name, value in attrs.items():
-        setattr(executor, name, value)
+    executor.drafter = drafter
+    executor.draft_model_engine = draft_model_engine
+    executor.guided_decoder = guided_decoder
+    executor.kv_connector_manager = kv_connector_manager
+    executor.is_encoder_decoder = is_encoder_decoder
+    executor._mm_encoder_item_scheduling_enabled = _mm_encoder_item_scheduling_enabled
     return executor
 
 
@@ -674,7 +677,6 @@ class _Event:
 def _forward_step_executor(monkeypatch, log: list):
     """A ``PyExecutor`` with only what ``_forward_step`` reads, logging its stream work."""
     from tensorrt_llm._torch.pyexecutor import py_executor
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
     current = _Stream("current", log)
 
@@ -698,18 +700,61 @@ def _forward_step_executor(monkeypatch, log: list):
     executor.resource_manager = object()
     executor.sampler = types.SimpleNamespace(get_cache_indirection=lambda: None)
     executor.model_engine = types.SimpleNamespace(
-        forward=lambda *args, **kwargs: log.append("forward") or "outputs",
+        forward=mock_target(
+            "tensorrt_llm._torch.pyexecutor.model_engine:ModelEngine.forward",
+            bound=True,
+        )(
+            lambda batch,
+            resource_manager=None,
+            new_tensors_device=None,
+            cache_indirection_buffer=None,
+            *,
+            enable_spec_decode=False,
+            runtime_draft_len=0: log.append("forward") or "outputs"
+        ),
         route_capture=None,
     )
     executor._iter_adp_dummy_ctx_tokens = 0
     executor._iter_adp_dummy_gen_tokens = 0
-    executor._compute_adp_dummy_tokens = lambda requests: (0, 0)
-    executor._maybe_record_hang_diagnostic_phase = lambda *args, **kwargs: None
-    executor._attach_encoder_output_to_execution_stream = lambda requests: None
-    executor._mark_cross_kv_projection_consumed = lambda requests: None
-    executor._kv_connector_wait_for_save = lambda: None
+    executor._compute_adp_dummy_tokens = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._compute_adp_dummy_tokens"
+    )(staticmethod(lambda scheduled_requests: (0, 0)))
+    executor._maybe_record_hang_diagnostic_phase = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._maybe_record_hang_diagnostic_phase",
+        bound=True,
+    )(lambda phase, scheduled_requests=None, forward_completion="keep": None)
+    executor._attach_encoder_output_to_execution_stream = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:"
+        "PyExecutor._attach_encoder_output_to_execution_stream",
+        bound=True,
+    )(lambda scheduled_requests: None)
+    executor._mark_cross_kv_projection_consumed = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._mark_cross_kv_projection_consumed",
+        bound=True,
+    )(lambda scheduled_requests: None)
+    executor._kv_connector_wait_for_save = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._kv_connector_wait_for_save",
+        bound=True,
+    )(lambda: None)
     executor._stream_ordering_events = (_Event(), _Event())
     executor._finish_inforward_snapshots = False
+    executor.enable_attention_dp = False
+    executor.kv_connector_manager = None
+    executor.kv_cache_manager = None
+    executor._kv_cache_capacity = {}
+    executor._route_cache_capacity = None
+    executor.enable_kv_cache_reuse = False
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_errors",
+        bound=True,
+    )
+    def handle_errors(
+        error_msg=None, *, requests=None, charge_budget=True, fatal_is_collective_aligned=False
+    ):
+        log.append(f"forward error: {error_msg}")
+
+    executor._handle_errors = handle_errors
     return executor
 
 
@@ -748,13 +793,14 @@ def _cleanup_executor(events, completed: bool):
     """A ``PyExecutor`` with only what ``_executor_loop_cleanup`` reads, without pipeline stages."""
     import threading
 
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-
     executor = PyExecutor.__new__(PyExecutor)
     executor._response_channel = ResponseChannel()
     executor.shutdown_event = threading.Event()
     executor._intake_window = threading.Event()
     executor.num_micro_batches = 0
+    executor.send_handles = []
+    executor.send_schedule_handles = []
+    executor.send_expected_batch_num_handles = []
     executor._event_loop_completed = completed
     if events is not None:
         executor._executor_events = events
@@ -792,7 +838,6 @@ def test_the_overlap_loop_calls_the_events_optional_per_iteration_call(
     monkeypatch: pytest.MonkeyPatch, events: str
 ) -> None:
     from tensorrt_llm._torch.pyexecutor import py_executor
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
     log = []
     callbacks = types.SimpleNamespace(
@@ -804,36 +849,38 @@ def test_the_overlap_loop_calls_the_events_optional_per_iteration_call(
     monkeypatch.setattr(torch.cuda, "set_device", Mock())
     monkeypatch.setattr(py_executor, "CUASSERT", Mock())
     monkeypatch.setattr(py_executor.cudart, "cudaSetDevice", Mock())
-    executor = Mock(
-        spec=PyExecutor,
-        device_id=0,
-        iter_counter=7,
-        is_benchmark_disagg=False,
-        previous_batch=None,
-        kv_connector_manager=None,
-        _executor_events=declared,
-        _defer_generation_only_release=False,
-        enable_iter_perf_stats=False,
-        _resource_governor_enabled=False,
-        _is_kv_manager_v2=False,
-        _packed_sync_enabled=False,
-        _mm_encoder_item_scheduling_enabled=False,
-        _kv_connector_moves_kv=False,
-        enable_early_first_token_response=False,
-        enable_kv_cache_events=False,
-        enable_attention_dp=False,
-    )
+    executor = Mock(spec=PyExecutor)
+    executor.device_id = 0
+    executor.iter_counter = 7
+    executor.is_benchmark_disagg = False
+    executor.previous_batch = None
+    executor.kv_connector_manager = None
+    executor._executor_events = declared
+    executor._defer_generation_only_release = False
+    executor.enable_iter_perf_stats = False
+    executor._resource_governor_enabled = False
+    executor._is_kv_manager_v2 = False
+    executor._packed_sync_enabled = False
+    executor._mm_encoder_item_scheduling_enabled = False
+    executor._kv_connector_moves_kv = False
+    executor.enable_early_first_token_response = False
+    executor.enable_kv_cache_events = False
+    executor.enable_attention_dp = False
+    executor.hang_detector = MagicMock()
     executor._overlap_loop_stream_scope.return_value = contextlib.nullcontext()
     executor._postlaunch_admission_scope.return_value = contextlib.nullcontext()
     executor._profiler.return_value = contextlib.nullcontext(lambda: log.append("profile step"))
-    executor.hang_detector = MagicMock()
     executor.hang_detector.checkpoint.side_effect = [None, None, StopIteration]
     executor.disagg.handle_errors_synced.return_value = False
     executor._check_benchmark_disagg_gate.return_value = (True, False)
     executor._can_queue.return_value = (False, False)
     batch = types.SimpleNamespace(paused_requests=[], encoder_requests=[])
 
-    def schedule(**_: object) -> tuple[types.SimpleNamespace, None]:
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._prepare_and_schedule_batch",
+        bound=True,
+    )
+    def schedule(defer_gen_receives=False) -> tuple[types.SimpleNamespace, None]:
         log.append(f"schedule {executor.iter_counter}")
         return batch, None
 

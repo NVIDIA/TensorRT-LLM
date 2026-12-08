@@ -22,6 +22,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
     FlashInferTrtllmGenFmha,
@@ -223,13 +224,19 @@ def test_virtual_pool_is_rooted_at_the_draft_k_page():
     assert op_pools == [(1, 0)]
 
 
-def test_block_offset_copy_fills_the_virtual_pool_from_the_source_pool(monkeypatch):
+def test_block_offset_copy_fills_the_virtual_pool_from_the_source_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The base copy fills the storage pools; the override then fills the virtual pool
     from the source pool's slot ids, does nothing extra without virtual pools, and
     nothing at all without attention-op pools.
     """
     calls = []
 
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:"
+        "KVCacheManagerV2.copy_batch_block_offsets"
+    )
     def fake_base_copy(
         self, dst_tensor, request_ids, beam_width, num_contexts, num_seqs, max_blocks=None
     ):
@@ -250,6 +257,7 @@ def test_block_offset_copy_fills_the_virtual_pool_from_the_source_pool(monkeypat
     manager.num_pools = 1
     manager._draft_index_scales = torch.tensor([SCALE], dtype=torch.int32)
     manager._draft_kv_offsets = torch.tensor([1], dtype=torch.int32)
+    manager._unchanged_copies = {}
     manager.host_kv_cache_block_offsets = torch.zeros((1, 4, 2, 8), dtype=torch.int32)
     copy_idx = torch.tensor([2, 0], dtype=torch.int32)
     manager.index_mapper = SimpleNamespace(get_copy_index=lambda ids, nc, bw: copy_idx)
@@ -273,6 +281,9 @@ def test_block_offset_copy_fills_the_virtual_pool_from_the_source_pool(monkeypat
     calls.clear()
     plain = MiniMaxM3KVCacheManagerV2.__new__(MiniMaxM3KVCacheManagerV2)
     plain.num_attention_op_pools = 1
+    plain._draft_op_pools = ()
+    plain.skip_unchanged_block_offsets = False
+    plain.host_kv_cache_block_offsets = manager.host_kv_cache_block_offsets
     plain.copy_batch_block_offsets(dst, [7], 1, 0, 1)
     assert calls == [("base", [7], 1, None)]
 
@@ -299,6 +310,10 @@ def test_shared_draft_page_tables_use_real_materialization(
     table[0, 2, 0, -1] = BAD_PAGE_INDEX
     stream = torch.cuda.current_stream()
 
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:"
+        "KVCacheManagerV2._prepare_page_table_tensor"
+    )
     def prepare_base(self, index_mapper_capacity: int) -> None:
         # Only storage setup is stubbed. Both initialization of the draft
         # materializers and all row gathers, H2D copies and kernels are real.
@@ -315,12 +330,12 @@ def test_shared_draft_page_tables_use_real_materialization(
         self.kv_cache_pool_mapping = torch.tensor([[0, 0], [0, 1], [0, 2]], dtype=torch.int32)
 
     monkeypatch.setattr(KVCacheManagerV2, "_prepare_page_table_tensor", prepare_base)
-    monkeypatch.setattr(
-        MiniMaxM3KVCacheManagerV2,
-        "_kv_slot_geometry",
-        lambda self, layer: (0, None, 4, 5 + 2 * layer, None),
-    )
     manager = MiniMaxM3KVCacheManagerV2.__new__(MiniMaxM3KVCacheManagerV2)
+    manager._kv_slot_geometry = mock_target(
+        "tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager:"
+        "MiniMaxM3KVCacheManagerV2._kv_slot_geometry",
+        bound=True,
+    )(lambda layer_idx, kv_layout=None: (0, None, 4, 5 + 2 * layer_idx, None))
     manager._shared_draft_layer_ids = [1, 2]
     manager.dtype = DataType.FP8
     manager.layer_offsets = {0: 0, 1: 1, 2: 2}
@@ -329,6 +344,7 @@ def test_shared_draft_page_tables_use_real_materialization(
     manager.tokens_per_block = 128
     manager.max_copy_beam_width = 1
     manager.kv_cache_type = CacheType.SELF
+    # Preparation initializes the page-table state that the copy below consumes.
     manager._prepare_page_table_tensor(4)
     assert manager._draft_op_pools == ((1, 0), (2, 0))
     assert len(manager._draft_page_table_materializers) == (2 if setting == "1" else 0)
@@ -356,11 +372,17 @@ def test_shared_draft_page_tables_use_real_materialization(
 
 @pytest.mark.parametrize("dtype", [DataType.FP8, DataType.NVFP4])
 @pytest.mark.parametrize("swa_scratch_reuse", [False, True])
-def test_per_layer_page_tables_get_no_virtual_pools(monkeypatch, dtype, swa_scratch_reuse):
+def test_per_layer_page_tables_get_no_virtual_pools(
+    monkeypatch: pytest.MonkeyPatch, dtype: DataType, swa_scratch_reuse: bool
+) -> None:
     """With per-layer page tables every layer already has its own pool."""
     pointers = torch.tensor([[0x6000_0000 + i, 0] for i in range(61)])
     mapping = torch.tensor([[i, 0] for i in range(61)], dtype=torch.int32)
 
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:"
+        "KVCacheManagerV2._prepare_page_table_tensor"
+    )
     def fake_base_prepare(self, index_mapper_capacity):
         self._use_per_layer_page_tables = True
         self.kv_cache_pool_pointers = pointers.clone()
@@ -400,13 +422,19 @@ def test_per_layer_page_tables_get_no_virtual_pools(monkeypatch, dtype, swa_scra
         (DataType.NVFP4, 128, set()),
     ],
 )
-def test_separate_draft_manager_opts_into_p128(monkeypatch, dtype, tokens_per_block, expected):
+def test_separate_draft_manager_opts_into_p128(
+    monkeypatch: pytest.MonkeyPatch, dtype: DataType, tokens_per_block: int, expected: set[int]
+) -> None:
     """A separate (is_draft) manager holds only native draft layers: at 128-token pages
     it lists 128 as a trtllm-gen extra page size (the only P128 route on SM107) and
     builds no virtual pools."""
     pointers = torch.tensor([[0x6000_0000, 0]])
     mapping = torch.tensor([[0, 0]], dtype=torch.int32)
 
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:"
+        "KVCacheManagerV2._prepare_page_table_tensor"
+    )
     def fake_base_prepare(self, index_mapper_capacity):
         self._use_per_layer_page_tables = False
         self.kv_cache_pool_pointers = pointers.clone()
@@ -433,7 +461,14 @@ def test_separate_draft_manager_opts_into_p128(monkeypatch, dtype, tokens_per_bl
 def test_update_resources_refuses_tree_relocation(monkeypatch):
     """Linear acceptance rewinds through the base; tree acceptance is refused."""
     calls = []
-    monkeypatch.setattr(KVCacheManagerV2, "update_resources", lambda self, *a: calls.append(a))
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2.update_resources"
+    )
+    def update_resources(self, scheduled_batch, attn_metadata=None, kv_cache_dtype_byte_size=None):
+        calls.append((scheduled_batch, attn_metadata, kv_cache_dtype_byte_size))
+
+    monkeypatch.setattr(KVCacheManagerV2, "update_resources", update_resources)
     manager = MiniMaxM3KVCacheManagerV2.__new__(MiniMaxM3KVCacheManagerV2)
     manager.dtype = DataType.FP8
     linear = SimpleNamespace(
@@ -527,8 +562,22 @@ def test_index_k_cache_follows_the_config_sparse_layers(
 
     monkeypatch.setattr(KVCacheManagerV2, "__init__", fake_base_init)
     monkeypatch.setattr(KVCacheManagerV2, "get_index_k_buffer", fake_get_index_k_buffer)
-    monkeypatch.setattr(MiniMaxM3KVCacheManagerV2, "_compute_num_total_slots", lambda self: 0)
-    monkeypatch.setattr(MiniMaxM3KVCacheManagerV2, "get_buffers", lambda self, *args: None)
+    monkeypatch.setattr(
+        MiniMaxM3KVCacheManagerV2,
+        "_compute_num_total_slots",
+        mock_target(
+            "tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager:"
+            "MiniMaxM3KVCacheManagerV2._compute_num_total_slots"
+        )(lambda self: 0),
+    )
+    monkeypatch.setattr(
+        MiniMaxM3KVCacheManagerV2,
+        "get_buffers",
+        mock_target(
+            "tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager:"
+            "MiniMaxM3KVCacheManagerV2.get_buffers"
+        )(lambda self, layer_idx, kv_layout=None: None),
+    )
     mode = SimpleNamespace(
         is_mtp_eagle_one_model=lambda: False,
         is_mtp_vanilla=lambda: False,
@@ -608,8 +657,8 @@ def test_draft_kv_cache_view_accessor_respects_local_layers(
 )
 @pytest.mark.parametrize("site", ["separate_draft_manager", "nvfp4_draft_view"])
 def test_p128_opt_in_fails_fast_without_the_flashinfer_route(
-    monkeypatch, sm, fmha_libs, error, site
-):
+    monkeypatch: pytest.MonkeyPatch, sm: int, fmha_libs: str | None, error: str | None, site: str
+) -> None:
     """On SM107 the P128 opt-in is checked when the KV manager is set up, not at the
     first prefill: a missing FlashInfer route raises an error that names the fix."""
     monkeypatch.setattr(f"{_CACHE_MANAGER_MODULE}.get_sm_version", lambda: sm)
@@ -619,11 +668,15 @@ def test_p128_opt_in_fails_fast_without_the_flashinfer_route(
         monkeypatch.setenv("TLLM_FMHA_LIBS", fmha_libs)
 
     if site == "separate_draft_manager":
-        monkeypatch.setattr(
-            KVCacheManagerV2,
-            "_prepare_page_table_tensor",
-            lambda self, capacity: setattr(self, "_use_per_layer_page_tables", False),
+
+        @mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:"
+            "KVCacheManagerV2._prepare_page_table_tensor"
         )
+        def fake_base_prepare(self: KVCacheManagerV2, index_mapper_capacity: int) -> None:
+            self._use_per_layer_page_tables = False
+
+        monkeypatch.setattr(KVCacheManagerV2, "_prepare_page_table_tensor", fake_base_prepare)
         manager = MiniMaxM3KVCacheManagerV2.__new__(MiniMaxM3KVCacheManagerV2)
         manager.dtype = DataType.FP8
         manager._shared_draft_layer_ids = []
@@ -633,7 +686,7 @@ def test_p128_opt_in_fails_fast_without_the_flashinfer_route(
         manager.tokens_per_block = 128
         setup = lambda: manager._prepare_page_table_tensor(8)  # noqa: E731
     else:
-        # Stop right after the check: the rest of the view needs real pools.
+        # An empty layer map stops construction immediately after the route check.
         manager = SimpleNamespace(tokens_per_block=128, layer_offsets={})
         setup = lambda: MiniMaxM3DraftKVCacheView(manager, [DRAFT_LOCAL_LAYER])  # noqa: E731
 
@@ -652,16 +705,22 @@ def test_p128_opt_in_fails_fast_without_the_flashinfer_route(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("shared_draft", [False, True])
-def test_p128_target_fails_fast_only_with_a_shared_draft_layer(monkeypatch, shared_draft):
+def test_p128_target_fails_fast_only_with_a_shared_draft_layer(
+    monkeypatch: pytest.MonkeyPatch, shared_draft: bool
+) -> None:
     """On SM107 a BF16 target's dense layers keep SDPA, so a missing FlashInfer route only
     fails setup when a shared draft layer needs it."""
     monkeypatch.setattr(f"{_CACHE_MANAGER_MODULE}.get_sm_version", lambda: 107)
     monkeypatch.setenv("TLLM_FMHA_LIBS", "-flashinfer_trtllm_gen")
-    monkeypatch.setattr(
-        KVCacheManagerV2,
-        "_prepare_page_table_tensor",
-        lambda self, capacity: setattr(self, "_use_per_layer_page_tables", True),
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:"
+        "KVCacheManagerV2._prepare_page_table_tensor"
     )
+    def fake_base_prepare(self: KVCacheManagerV2, index_mapper_capacity: int) -> None:
+        self._use_per_layer_page_tables = True
+
+    monkeypatch.setattr(KVCacheManagerV2, "_prepare_page_table_tensor", fake_base_prepare)
     manager = MiniMaxM3KVCacheManagerV2.__new__(MiniMaxM3KVCacheManagerV2)
     manager.dtype = DataType.HALF
     manager.is_draft = False
@@ -756,9 +815,15 @@ def test_speculative_validation_precedes_cache_setup(
 
 
 @pytest.mark.cpu_only
-def test_dense_layers_get_virtual_pools_without_speculation(monkeypatch):
+def test_dense_layers_get_virtual_pools_without_speculation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Dense target layers need the same stride correction as draft layers."""
 
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:"
+        "KVCacheManagerV2._prepare_page_table_tensor"
+    )
     def fake_base_prepare(self, index_mapper_capacity):
         self._page_table_materializer = SimpleNamespace(uses_device_expansion=False)
         self._use_per_layer_page_tables = False
@@ -775,7 +840,11 @@ def test_dense_layers_get_virtual_pools_without_speculation(monkeypatch):
     manager.is_draft = False
     manager.enable_swa_scratch_reuse = False
     manager.tokens_per_block = 128
-    manager._kv_slot_geometry = lambda i: (0x7000_0000 + i * 4096, None, 8, 9, None)
+    manager._kv_slot_geometry = mock_target(
+        "tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager:"
+        "MiniMaxM3KVCacheManagerV2._kv_slot_geometry",
+        bound=True,
+    )(lambda layer_idx, kv_layout=None: (0x7000_0000 + layer_idx * 4096, None, 8, 9, None))
     manager._prepare_page_table_tensor(8)
     assert manager.kv_cache_pool_mapping.tolist() == [[1, 0], [2, 0], [3, 0], [0, 3]]
     assert manager.kv_cache_pool_pointers[1:, 0].tolist() == [
@@ -799,13 +868,23 @@ def test_sparse_view_writes_native_hnd_storage_without_copy(monkeypatch):
     )
     before = storage.clone()
     manager = MiniMaxM3KVCacheManagerV2.__new__(MiniMaxM3KVCacheManagerV2)
+    manager.layer_offsets = {0: 0}
+    manager._legacy_draft_layer_ids = set()
     manager._kv_buffers = {}
-    manager._kv_slot_geometry = lambda i, layout: (
-        storage.data_ptr(),
-        storage.dtype,
-        3,
-        7,
-        [heads, 8, 16],
+    manager._pool_views = {}
+    manager._index_k_buffers = {}
+    manager._kv_slot_geometry = mock_target(
+        "tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager:"
+        "MiniMaxM3KVCacheManagerV2._kv_slot_geometry",
+        bound=True,
+    )(
+        lambda layer_idx, kv_layout=None: (
+            storage.data_ptr(),
+            storage.dtype,
+            3,
+            7,
+            [heads, 8, 16],
+        )
     )
     monkeypatch.setattr(m3_cache_manager, "convert_to_torch_tensor", lambda wrapper: storage)
     nhd = manager.get_buffers(0)
@@ -867,6 +946,7 @@ def test_m3_budget_estimate_covers_actual_paged_buffers(
     manager._shared_draft_layer_ids = [60]
     manager.sparse_index_dim = 128
     manager.indexer_kv_dtype = index_dtype
+    manager._m3_topk_blocks = 0
     manager.tokens_per_block = 128
     manager._ledger_tokens_per_block = 128
     manager._generation_kv_capacity_headroom = 1
@@ -885,6 +965,9 @@ def test_m3_budget_estimate_covers_actual_paged_buffers(
     manager.reuse_match_backoff = 0
     manager.enable_stats = False
     manager._has_cp_helix = False
+    manager.mapping = Mapping()
+    manager.is_disagg = False
+    manager._disable_overlap_scheduler = False
     manager.layer_specs = None
     manager.kv_connector_manager = None
 

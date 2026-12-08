@@ -12,10 +12,12 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from torch import nn
+from transformers import PretrainedConfig
 
 from tensorrt_llm._errors import RuntimeInitError
 from tensorrt_llm._torch import memory as memory_mod
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.checkpoints import memory_init, model_hooks
 from tensorrt_llm._torch.models.checkpoints.gms import model_loading as gms_loading
 from tensorrt_llm._torch.models.checkpoints.mx import model_loading as mx_loading
@@ -133,21 +135,20 @@ def _make_loader(monkeypatch, *, events, spec_config=None):
         MagicMock(wraps=gms_loading.load_gms_weights),
     )
     loader._load_and_validate_config = MagicMock(
-        return_value=SimpleNamespace(
-            name="config",
-            mapping=SimpleNamespace(),
-            pretrained_config=SimpleNamespace(
+        return_value=ModelConfig(
+            pretrained_config=PretrainedConfig(
                 architectures=["TinyForCausalLM"],
                 model_type="tiny",
             ),
+            max_num_tokens=128,
+            max_seq_len=128,
         )
     )
 
     monkeypatch.setattr(model_loader_mod, "timing_metric", lambda *_args, **_kwargs: nullcontext())
     monkeypatch.setattr(model_loader_mod, "maybe_create_moe_load_balancer", _moe_context)
     monkeypatch.setattr(memory_init, "MetaInitMode", lambda: nullcontext())
-    # These tests stub ModelConfig, while SourceIdentity has dedicated
-    # coverage. Keep this file focused on ModelLoader GMS branch behavior.
+    # SourceIdentity has separate coverage. Isolate the GMS loading path here.
 
     def _build_artifact_identity(_cls, checkpoint_dir):
         assert checkpoint_dir == "/ckpt"
@@ -798,8 +799,7 @@ def test_gms_unexpected_lock_state_raises(monkeypatch):
 def test_gms_rejects_localized_weights_before_model_init(monkeypatch):
     events = []
     loader = _make_loader(monkeypatch, events=events)
-    loader._load_and_validate_config.return_value = SimpleNamespace(
-        mapping=SimpleNamespace(),
+    loader._load_and_validate_config.return_value = ModelConfig(
         locality_domain_policy=LocalityDomainPolicy(enabled=True),
     )
     checkpoint_loader = MagicMock(name="checkpoint_loader")

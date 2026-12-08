@@ -4,9 +4,10 @@
 
 import contextlib
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import DEFAULT, Mock, patch
 
 import pytest
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.dummy_requests import DummyRequestFactory
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import DecoderCudaGraphs
@@ -20,6 +21,16 @@ pytestmark = pytest.mark.cpu_only
 
 
 def _warmup_fixture(context_only: bool, available: int = 64):
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "get_num_available_tokens",
+        bound=True,
+    )
+    def get_num_available_tokens(
+        *, token_num_upper_bound: int, batch_size: int = 1, max_num_draft_tokens: int = 0
+    ) -> int:
+        return min(available, token_num_upper_bound)
+
     manager = SimpleNamespace(
         context_swa_layer_limit=20 if context_only else None,
         is_context_only_cache=False,
@@ -28,18 +39,38 @@ def _warmup_fixture(context_only: bool, available: int = 64):
         _kv_alloc_extra_tokens=0,
         num_locality_domains=1,
         _has_cp_helix=False,
+        _helix_cp_rank=0,
+        _helix_cp_size=1,
+        _next_locality_domain=0,
         _stream=SimpleNamespace(cuda_stream=0),
         _create_kv_cache=Mock(
-            side_effect=lambda *_args, **_kwargs: Mock(
-                num_committed_tokens=0,
-                capacity=0,
-                resume=Mock(return_value=True),
-                resize=Mock(return_value=True),
+            side_effect=mock_target(
+                "tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager:CSA2CacheManager."
+                "_create_kv_cache",
+                bound=True,
+            )(
+                lambda request_id, lora_task_id, input_tokens, **kwargs: Mock(
+                    num_committed_tokens=0,
+                    capacity=0,
+                    resume=Mock(return_value=True),
+                    resize=Mock(return_value=True),
+                )
             )
         ),
-        _ensure_generation_beam_width=Mock(return_value=True),
-        get_num_available_tokens=lambda **kwargs: min(available, kwargs["token_num_upper_bound"]),
-        get_num_free_blocks=lambda: 64,
+        _ensure_generation_beam_width=Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+                "_ensure_generation_beam_width",
+                bound=True,
+            )(lambda req, kv_cache: DEFAULT),
+            return_value=True,
+        ),
+        get_num_available_tokens=get_num_available_tokens,
+        get_num_free_blocks=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+            "get_num_free_blocks",
+            bound=True,
+        )(lambda: 64),
     )
 
     def add_dummy_requests(request_ids, **kwargs):

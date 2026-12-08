@@ -24,11 +24,12 @@ with stubbed collaborators and record the order of the calls that matter.
 
 import threading
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import DEFAULT, MagicMock, Mock
 
 import pytest
+from test_common.interface_checks import mock_target
 
-from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.py_executor import BatchStatePP, PyExecutor
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
 
 _ERROR = "Guided decoding error: matcher compile error"
@@ -78,7 +79,17 @@ def _batch(*requests, batch_no: int = 0) -> ScheduledRequests:
 def _shell(decoder) -> PyExecutor:
     executor = object.__new__(PyExecutor)
     executor.capturable_guided_decoder = decoder
-    executor._handle_errors = MagicMock()
+    executor._handle_errors = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_errors", bound=True
+        )(
+            lambda error_msg=None,
+            *,
+            requests=None,
+            charge_budget=True,
+            fatal_is_collective_aligned=False: DEFAULT
+        )
+    )
     return executor
 
 
@@ -137,11 +148,17 @@ def _loop_executor(monkeypatch, decoder, batches, log):
     executor.device_id = 0
     profiler = MagicMock()
     profiler.__enter__.return_value = Mock()
-    executor._profiler = Mock(return_value=profiler)
-    executor._profile_enabled = False
-    executor._overlap_loop_stream_scope = MagicMock()
+    executor._profiler = Mock(
+        return_value=profiler,
+        side_effect=lambda: DEFAULT,
+    )
+    executor._overlap_loop_stream_scope = MagicMock(side_effect=lambda: DEFAULT)
     executor.hang_detector = MagicMock()
-    executor._step_scope = MagicMock()
+    executor._step_scope = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._step_scope", bound=True
+        )(lambda scheduled_batch, phase=None: DEFAULT)
+    )
     executor.perf_manager = MagicMock()
     executor.perf_manager.enabled = False
     executor.perf_manager.create_timing_events.return_value = (None, None, None)
@@ -171,8 +188,7 @@ def _loop_executor(monkeypatch, decoder, batches, log):
     executor.model_engine = SimpleNamespace(
         attn_metadata=None, kv_cache_dtype_byte_size=None, spec_metadata=None
     )
-    # The setter mirrors the flag into the model engine, so it needs one.
-    executor.is_warmup = False
+    executor._is_warmup = False
     executor.previous_batch = None
     executor._disagg_pp_termination_handler = None
     executor.has_previous_draft_tokens = False
@@ -182,36 +198,69 @@ def _loop_executor(monkeypatch, decoder, batches, log):
     executor._transfer_held_failures = {}
     executor.is_shutdown = False
     executor._intake_window = threading.Event()
-    executor.dist = Mock(tp_size=1, world_size=1)
+    executor.dist = Mock()
+    executor.dist.tp_size = 1
+    executor.dist.world_size = 1
     executor._disagg_coordinator = MagicMock()  # read through the `disagg` property
     executor.resource_manager = MagicMock()
     executor.resource_manager.resource_managers.get.return_value = None
 
     schedule = iter([*((batch, None) for batch in batches), (None, None)])
-    executor._prepare_and_schedule_batch = lambda defer_gen_receives=False: next(schedule)
-    executor._can_queue = Mock(return_value=(True, True))
-    executor._kv_connector_start_batch = Mock(return_value=(True, True))
-    executor._check_benchmark_disagg_gate = Mock(return_value=(True, False))
+    executor._prepare_and_schedule_batch = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._prepare_and_schedule_batch",
+        bound=True,
+    )(lambda defer_gen_receives=False: next(schedule))
+    executor._can_queue = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._can_queue", bound=True
+        )(lambda scheduled_batch: DEFAULT),
+        return_value=(True, True),
+    )
+    executor._kv_connector_start_batch = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._kv_connector_start_batch",
+            bound=True,
+        )(lambda scheduled_batch: DEFAULT),
+        return_value=(True, True),
+    )
+    executor._check_benchmark_disagg_gate = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._check_benchmark_disagg_gate",
+            bound=True,
+        )(lambda scheduled_batch, can_forward: DEFAULT),
+        return_value=(True, False),
+    )
     current = {"batch_no": None}
 
-    def forward_step(scheduled_batch, *args):
+    @mock_target("tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._forward_step", bound=True)
+    def forward_step(scheduled_requests, new_tensors_device=None, *, microbatch_id=None):
         # The model engine hands every forwarded batch to the decoder.
         decoder.add_batch()
-        current["batch_no"] = scheduled_batch.batch_no
-        log.append(("forward", scheduled_batch.batch_no))
+        current["batch_no"] = scheduled_requests.batch_no
+        log.append(("forward", scheduled_requests.batch_no))
         return {"logits": object()}
 
+    @mock_target("tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._sample_async", bound=True)
     def sample_async(scheduled_batch, batch_outputs):
         log.append(("sample", scheduled_batch.batch_no))
         return SimpleNamespace(batch_no=scheduled_batch.batch_no, device=None)
 
-    def update_requests(sample_state, *args):
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._update_requests", bound=True
+    )
+    def update_requests(sample_state, resource_manager=None):
         log.append(("synchronize", sample_state.batch_no))
 
-    def handle_errors(error_msg, *, requests, charge_budget):
+    @mock_target("tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_errors", bound=True)
+    def handle_errors(
+        error_msg=None, *, requests=None, charge_budget=True, fatal_is_collective_aligned=False
+    ):
         log.append(("fail", tuple(request.py_request_id for request in requests), charge_budget))
 
-    def handle_responses(**kwargs):
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_responses", bound=True
+    )
+    def handle_responses(emit_first_iter=True):
         previous = executor.previous_batch
         batch_no = (
             previous.scheduled_requests.batch_no if previous is not None else current["batch_no"]
@@ -321,8 +370,17 @@ def test_pp_executed_batch_fails_the_request_once_its_batch_is_synchronized(monk
     decoder = _FakeCapturableDecoder({1: [(7, _ERROR)]})
     batch = _batch(_request(7), _request(8), batch_no=1)
     executor = _loop_executor(monkeypatch, decoder, [batch], log)
-    executor._handle_responses = lambda **kwargs: log.append(("responses", 1)) or []
-    executed_batch = SimpleNamespace(
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_responses",
+        bound=True,
+    )
+    def handle_responses(emit_first_iter: bool = True):
+        log.append(("responses", 1))
+        return []
+
+    executor._handle_responses = handle_responses
+    executed_batch = BatchStatePP(
         scheduled_requests=batch,
         sample_state=SimpleNamespace(batch_no=1, device=None),
         guided_batch_id=1,
@@ -344,8 +402,12 @@ def test_overlap_loop_withholds_the_first_token_of_a_failed_request(monkeypatch)
     executor = _loop_executor(monkeypatch, decoder, _three_batches()[:2], log)
     executor.enable_early_first_token_response = True
 
-    def emit_first_token_responses(batch, skip_request_ids=frozenset()):
-        log.append(("first_tokens", batch.batch_no, frozenset(skip_request_ids)))
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._emit_first_token_responses",
+        bound=True,
+    )
+    def emit_first_token_responses(prev_scheduled_requests, skip_request_ids=None):
+        log.append(("first_tokens", prev_scheduled_requests.batch_no, frozenset(skip_request_ids)))
 
     executor._emit_first_token_responses = emit_first_token_responses
 

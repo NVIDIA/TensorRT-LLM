@@ -26,6 +26,7 @@ import pytest
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.serve.openai_protocol import (ChatCompletionToolsParam,
                                                 FunctionDefinition)
+from tensorrt_llm.serve.openai_server import OpenAIServer
 from tensorrt_llm.serve.postprocess_handlers import (ChatPostprocArgs,
                                                      forced_tool_arguments_end)
 from tensorrt_llm.serve.tool_parser.base_tool_parser import (_MAX_FINISH_PASSES,
@@ -8074,7 +8075,6 @@ class TestConfigureParserSpecialTokenDecoding:
 
         import tensorrt_llm.serve.openai_server as server_module
         from tensorrt_llm.serve.openai_protocol import ResponsesRequest
-        from tensorrt_llm.serve.openai_server import OpenAIServer
 
         async def fake_preprocess(**kwargs):
             return [1, 2, 3], SamplingParams()

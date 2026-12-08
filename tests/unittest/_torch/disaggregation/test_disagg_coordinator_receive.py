@@ -19,7 +19,7 @@ import copy
 import datetime
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import DEFAULT, Mock, call
 
 import numpy as np
 import pytest
@@ -27,6 +27,7 @@ import torch
 from _torch.pyexecutor.llm_request_factory import make_llm_request
 from coordinator_harness import CoordinatorHarness, TransferRequest
 from fake_dist import FakeDistGroup
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import (
     DisaggTransferCoordinator,
@@ -722,7 +723,18 @@ def _executor_over(coordinator: DisaggTransferCoordinator, events: list) -> PyEx
     executor.model_engine = SimpleNamespace()
     executor.draft_model_engine = None
     executor.enable_spec_decode = False
-    executor._handle_errors = Mock()
+    executor.device_id = 0
+    executor._handle_errors = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_errors", bound=True
+        )(
+            lambda error_msg=None,
+            *,
+            requests=None,
+            charge_budget=True,
+            fatal_is_collective_aligned=False: DEFAULT
+        )
+    )
 
     finish = coordinator.try_finish_gen_receive
 
@@ -866,7 +878,10 @@ def test_receive_tail_does_not_finish_requests_that_sampler_setup_failed() -> No
 
     executor.sampler = SimpleNamespace(setup_sampler_step=raise_in_sampler)
 
-    def terminate_all(error_msg, **_kwargs):
+    @mock_target("tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_errors", bound=True)
+    def terminate_all(
+        error_msg=None, *, requests=None, charge_budget=True, fatal_is_collective_aligned=False
+    ):
         events.append(("handle_errors", error_msg))
         for req in executor.active_requests:
             req.state = LlmRequestState.GENERATION_COMPLETE
@@ -953,15 +968,32 @@ def _closing_executor(
     executor.kv_cache_transceiver = Mock()
     executor.canceled_req_ids = []
     executor.enable_iter_perf_stats = False
+    executor.enable_iter_req_stats = False
+    executor.iter_perf_stats_interval = 1
+    executor._pending_num_completed_requests = 0
+    executor._pending_close_out_requests = []
     executor._is_kv_manager_v2 = False
+    executor.kv_cache_manager = None
     executor._benchmark_fill_phase_active = False
+    executor._benchmark_completed_gen_transfer_ids = set()
+    executor._benchmark_first_token_finished_ids = set()
+    executor.gather_all_responses = False
+    executor.device_id = 0
     executor.iter_counter = 7
     executor.perf_manager = Mock()
     executor.sampler = SimpleNamespace(max_seq_len=max_seq_len)
     executor.should_exclude_last_generation_logits = False
     executor.resource_manager = SimpleNamespace(resource_managers={})
-    executor._enqueue_responses = Mock()
-    executor._terminate_request = Mock()
+    executor._enqueue_responses = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._enqueue_responses", bound=True
+        )(lambda responses: DEFAULT)
+    )
+    executor._terminate_request = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._terminate_request", bound=True
+        )(lambda request: DEFAULT)
+    )
     executor._pending_transfer_responses = []
     executor._pending_response_terminations = []
     executor._first_token_timer = None
@@ -1428,7 +1460,20 @@ def _stats_executor(coordinator: DisaggTransferCoordinator, active) -> PyExecuto
         get_request_queue=lambda: SimpleNamespace(queue=[])
     )
 
-    def update_iter_stats(stats, _iter_latency_ms, num_completed_requests, *_args, **_kwargs):
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._update_iter_stats",
+        bound=True,
+    )
+    def update_iter_stats(
+        stats,
+        iter_latency_ms,
+        num_completed_requests,
+        scheduled_batch,
+        micro_batch_id,
+        scheduled_batch_stats=None,
+        consume_deltas=True,
+        current_batch=None,
+    ):
         stats.num_completed_requests = num_completed_requests
         return stats
 
@@ -1501,8 +1546,15 @@ def test_close_outs_in_an_unsampled_iteration_get_no_request_stats_entry() -> No
     h = CoordinatorHarness()
     executor = _stats_executor(h.coordinator, [_native_received_request(1, max_tokens=1)])
     executor.iter_perf_stats_interval = 2  # iteration 7 is skipped
-    executor._get_new_active_requests_queue_latency = lambda: 0.0
-    executor._get_init_iter_stats = lambda _num_new, _latency: IterationStats()
+    executor._get_new_active_requests_queue_latency = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor."
+        "_get_new_active_requests_queue_latency",
+        bound=True,
+    )(lambda: 0.0)
+    executor._get_init_iter_stats = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._get_init_iter_stats",
+        bound=True,
+    )(lambda num_new_active_requests, new_active_requests_queue_latency_ms: IterationStats())
 
     executor._finish_gen_requests_ended_by_first_token()
     # No request is left, so the skipped iteration emits a drain record.
@@ -1553,7 +1605,11 @@ def _adp_stats_rank(
         executor.dist.cp_allgather_int64 = cp_allgather_int64
     executor.adp_router = DefaultADPRouter(executor.dist)
     executor._adp_iter_stats = ADPIterStatsBuffer()
-    executor._append_stats_rows = Mock()
+    executor._append_stats_rows = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._append_stats_rows", bound=True
+        )(lambda rows, take_encoder_stats=True: DEFAULT)
+    )
     for iter_id in pending_iters:
         stats = IterationStats()
         stats.iter = iter_id
@@ -1674,7 +1730,10 @@ def test_close_out_response_carries_the_prepended_first_token_logits() -> None:
     logits = object()
     req = _ClosingRequest(1, py_result=SimpleNamespace(get_latest_logits_unexcluded=lambda: logits))
     executor = _closing_executor(h.coordinator, [req])
-    executor._has_prepended_logits = lambda _req: True
+    executor._has_prepended_logits = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._has_prepended_logits",
+        bound=True,
+    )(lambda req: True)
 
     executor._finish_gen_requests_ended_by_first_token()
 

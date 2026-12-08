@@ -95,6 +95,181 @@ def test_selected_members_skip_only_unknown_compiled_base_members(tmp_path: Path
     assert [error["code"] for error in results[1]["diagnostics"]] == ["missing-initialization"]
 
 
+def test_instance_scope_skips_unknown_fields_of_compiled_bases(tmp_path: Path) -> None:
+    results = _check(
+        tmp_path,
+        """
+        from tensorrt_llm.bindings import NativeBase
+
+        class Real(NativeBase):
+            x: int
+        """,
+        """
+        from types import SimpleNamespace
+        from test_common.interface_checks import verify_instance
+
+        verify_instance(SimpleNamespace(x=1, native_field=2), "production:Real")
+        verify_instance(SimpleNamespace(native_field=2), "production:Real")
+        """,
+    )
+    assert [result["status"] for result in results] == ["skipped", "mismatched"]
+    assert [error["code"] for error in results[1]["diagnostics"]] == ["missing-initialization"]
+    assert results[0]["skipped_checks"][0]["member"] == "tensorrt_llm.bindings.NativeBase"
+
+
+def test_instance_requires_fields_initialized_on_every_branch(tmp_path: Path) -> None:
+    results = _check(
+        tmp_path,
+        """
+        class Real:
+            def __init__(self, enabled):
+                if enabled:
+                    self.optional = 1
+                    self.required = 2
+                else:
+                    self.required = 3
+
+            def fill_cache(self):
+                self.cache = {}
+        """,
+        """
+        from production import Real
+        from test_common.interface_checks import verify_instance
+
+        fixture = object.__new__(Real)
+        verify_instance(fixture, "production:Real")
+        fixture.required = 3
+        verify_instance(fixture, "production:Real")
+        """,
+    )
+    assert [result["status"] for result in results] == ["mismatched", "matched"]
+    assert [(error["code"], error["message"]) for error in results[0]["diagnostics"]] == [
+        ("missing-initialization", "required")
+    ]
+
+
+@pytest.mark.parametrize("dataclass_options", ["", "(kw_only=True)"])
+def test_instance_requires_dataclass_factories_when_bypassing_init(
+    tmp_path: Path, dataclass_options: str
+) -> None:
+    results = _check(
+        tmp_path,
+        f"""
+        from dataclasses import dataclass, field
+
+        @dataclass{dataclass_options}
+        class Batch:
+            count: int = 0
+            failures: list = field(default_factory=list)
+
+            def count_failures(self):
+                return len(self.failures)
+        """,
+        """
+        from production import Batch
+        from test_common.interface_checks import verify_instance
+
+        batch = object.__new__(Batch)
+        verify_instance(batch, "production:Batch", members_only=True)
+        batch.failures = []
+        verify_instance(batch, "production:Batch", members_only=True)
+        """,
+    )
+    assert [result["status"] for result in results] == ["mismatched", "matched"]
+    assert [
+        error["message"]
+        for error in results[0]["diagnostics"]
+        if error["code"] == "missing-initialization"
+    ] == ["failures"]
+
+
+def test_mock_keywords_establish_only_explicit_fields(tmp_path: Path) -> None:
+    results = _check(
+        tmp_path,
+        """
+        class Real:
+            ready: bool
+            count: int
+
+            def read(self):
+                return self.ready, self.count
+        """,
+        """
+        from unittest.mock import Mock
+        from test_common.interface_checks import verify_instance
+
+        fixture = Mock(ready=True, name="fixture", return_value=1)
+        verify_instance(fixture, "production:Real", members=("ready", "count"))
+        fixture.count = 0
+        verify_instance(fixture, "production:Real", members=("ready", "count"))
+        """,
+    )
+    assert [result["status"] for result in results] == ["mismatched", "matched"]
+    assert [
+        error["message"]
+        for error in results[0]["diagnostics"]
+        if error["code"].endswith("initialization")
+    ] == ["count"]
+
+
+def test_instance_accepts_inherited_fields_with_an_unresolved_initializer(tmp_path: Path) -> None:
+    results = _check(
+        tmp_path,
+        """
+        class Base:
+            def __init__(self):
+                self.count = 0
+
+        class Real(Base):
+            def __init__(self):
+                initialize(self)
+        """,
+        """
+        from production import Real
+        from test_common.interface_checks import verify_instance
+
+        fixture = object.__new__(Real)
+        fixture.count = 0
+        verify_instance(fixture, "production:Real")
+        """,
+    )
+    assert [result["status"] for result in results] == ["unverified"]
+    assert [error["code"] for error in results[0]["diagnostics"]] == ["unverified-state"]
+
+
+def test_signature_reports_unresolved_http_status_defaults(tmp_path: Path) -> None:
+    results = _check(
+        tmp_path,
+        """
+        from http import HTTPStatus
+
+        def emit(status=HTTPStatus.BAD_REQUEST):
+            pass
+        """,
+        """
+        from http import HTTPStatus as Status
+        from test_common.interface_checks import mock_target
+
+        @mock_target("production:emit")
+        def same(status=Status.BAD_REQUEST):
+            pass
+
+        @mock_target("production:emit")
+        def different(status=Status.NOT_FOUND):
+            pass
+
+        def shadow(Status):
+            @mock_target("production:emit")
+            def replacement(status=Status.BAD_REQUEST):
+                pass
+        """,
+    )
+    assert [result["status"] for result in results] == ["unverified"] * 3
+    for result in results:
+        assert [error["code"] for error in result["diagnostics"]] == ["unverified-signature"]
+        assert result["diagnostics"][0]["message"].endswith("unresolved defaults")
+
+
 def test_selected_members_account_for_custom_lookup(tmp_path: Path):
     results = _check(
         tmp_path,
@@ -234,6 +409,220 @@ def test_method_replacement_requires_compatible_binding(tmp_path: Path):
         assert [error["code"] for error in result["diagnostics"]] == ["signature"]
 
 
+@pytest.mark.parametrize(
+    ("setup", "status", "code"),
+    [
+        ("stub.send = send", "matched", None),
+        ("stub.send = Mock(side_effect=send)", "matched", None),
+        (
+            "stub.send = Mock(side_effect=send)\nsend.__kwdefaults__ = {}",
+            "unverified",
+            "unverified-callable",
+        ),
+        (
+            'stub.send = mock_target("production:Real.send", bound=True)(lambda *, key=1: None)',
+            "matched",
+            None,
+        ),
+        (
+            'stub.send = mock_target("production:Real.other", bound=True)(lambda: None)',
+            "mismatched",
+            "signature",
+        ),
+        (
+            'stub.send = Mock(side_effect=mock_target("production:Real.send", bound=True)'
+            "(lambda *, key=1: None))",
+            "matched",
+            None,
+        ),
+        (
+            'stub.send = Mock(side_effect=mock_target("production:Real.other", bound=True)'
+            "(lambda: None))",
+            "mismatched",
+            "signature",
+        ),
+        (
+            'stub.send = Mock(side_effect=mock_target("production:Real.send", bound=True)'
+            "(lambda *, key=1: None))\nstub.send.side_effect = factory()",
+            "unverified",
+            "unverified-callable",
+        ),
+        (
+            "stub.send = send\nsend.__kwdefaults__ = {}",
+            "unverified",
+            "unverified-callable",
+        ),
+        (
+            "stub.send = send\nif flag:\n    stub.send = factory()",
+            "unverified",
+            "unverified-callable",
+        ),
+    ],
+)
+def test_instance_checks_registered_callable_signature(
+    tmp_path: Path, setup: str, status: str, code: str | None
+) -> None:
+    results = _check(
+        tmp_path,
+        """
+        class Real:
+            def send(self, *, key=1):
+                pass
+
+            def other(self):
+                pass
+        """,
+        dedent(
+            """
+            from production import Real
+            from test_common.interface_checks import mock_target, verify_instance
+            from unittest.mock import Mock
+
+            def test_stub(flag, factory):
+                @mock_target("production:Real.send", bound=True)
+                def send(*, key=1):
+                    pass
+
+                stub = object.__new__(Real)
+            """
+        )
+        + indent(setup, " " * 4)
+        + '\n    verify_instance(stub, "production:Real")\n',
+    )
+    result = next(result for result in results if result["kind"] == "instance")
+    assert result["status"] == status
+    assert [diagnostic["code"] for diagnostic in result["diagnostics"]] == (
+        [] if code is None else [code]
+    )
+
+
+def test_instance_checks_registered_async_mock_callback(tmp_path: Path) -> None:
+    results = _check(
+        tmp_path,
+        """
+        class Real:
+            async def send(self, *, key=1):
+                pass
+        """,
+        """
+        from types import SimpleNamespace
+        from unittest.mock import DEFAULT, AsyncMock
+        from test_common.interface_checks import mock_target, verify_instance
+
+        @mock_target("production:Real.send", bound=True)
+        async def send(*, key=1):
+            return DEFAULT
+
+        def test_stub():
+            stub = SimpleNamespace(send=AsyncMock(side_effect=send))
+            verify_instance(stub, "production:Real")
+
+            @mock_target("production:Real.send", bound=True)
+            async def local_send(*, key=1):
+                return DEFAULT
+
+            stub.send = AsyncMock(side_effect=local_send)
+            verify_instance(stub, "production:Real")
+        """,
+    )
+    assert [result["status"] for result in results] == [
+        "matched",
+        "unverified",
+        "matched",
+        "matched",
+    ]
+    # A function body cannot borrow a module-level callback's tracked state.
+    assert [error["code"] for error in results[1]["diagnostics"]] == ["unverified-callable"]
+
+
+def test_context_manager_wrappers_use_declared_generator_signature(tmp_path: Path) -> None:
+    results = _check(
+        tmp_path,
+        """
+        from contextlib import contextmanager
+
+        class Real:
+            @contextmanager
+            def scope(self, *, limit=None):
+                yield
+        """,
+        """
+        from test_common.interface_checks import mock_target
+
+        @mock_target("production:Real.scope", bound=True)
+        def scope(*, limit=None):
+            yield
+
+        @mock_target("production:Real.scope", bound=True)
+        def wrong_scope(*, limit=None):
+            pass
+        """,
+    )
+    assert [result["status"] for result in results] == ["matched", "mismatched"]
+    assert [error["code"] for error in results[1]["diagnostics"]] == ["signature"]
+
+
+def test_ignores_wrapper_decorators_on_methods(tmp_path: Path) -> None:
+    results = _check(
+        tmp_path,
+        """
+        from tracing import trace
+
+        class Real:
+            @trace("schedule")
+            def schedule(self):
+                return 7
+
+        @trace("schedule")
+        def schedule():
+            pass
+        """,
+        """
+        from test_common.interface_checks import mock_target
+
+        mock_target("production:Real.schedule", bound=True)(lambda: None)
+        mock_target("production:Real.schedule", bound=True)(lambda request: None)
+        mock_target("production:schedule")(lambda: None)
+        """,
+    )
+    assert [result["status"] for result in results] == ["matched", "mismatched", "unverified"]
+    assert [error["code"] for error in results[1]["diagnostics"]] == ["signature"]
+    assert [error["code"] for error in results[2]["diagnostics"]] == ["unverified-signature"]
+
+
+def test_instance_checks_explicitly_bound_method(tmp_path: Path) -> None:
+    results = _check(
+        tmp_path,
+        """
+        from tracing import trace
+
+        class Real:
+            data: int
+
+            @trace("read")
+            def read(self, *, count):
+                return self.data * count
+
+            def reset(self):
+                self.data = 0
+        """,
+        """
+        from production import Real
+        from test_common.interface_checks import verify_instance
+        from types import MethodType
+
+        stub = object.__new__(Real)
+        stub.data = 3
+        stub.read = MethodType(Real.read, stub)
+        verify_instance(stub, "production:Real")
+        stub.read = MethodType(Real.reset, stub)
+        verify_instance(stub, "production:Real")
+        """,
+    )
+    assert [result["status"] for result in results] == ["matched", "mismatched"]
+    assert [error["code"] for error in results[1]["diagnostics"]] == ["signature"]
+
+
 @pytest.mark.parametrize(("binding", "receiver"), [("staticmethod", ""), ("classmethod", "cls, ")])
 def test_replacements_preserve_descriptor_binding(
     tmp_path: Path, binding: str, receiver: str
@@ -241,8 +630,11 @@ def test_replacements_preserve_descriptor_binding(
     results = _check(
         tmp_path,
         f"""
+        from tracing import trace
+
         class Factory:
             @{binding}
+            @trace("make")
             def make({receiver}key):
                 pass
         """,

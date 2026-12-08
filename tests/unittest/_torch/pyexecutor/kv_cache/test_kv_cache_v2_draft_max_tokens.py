@@ -15,6 +15,7 @@
 """Tests for the V2 one-model draft max_tokens backstop in the GPU budget split."""
 
 import pytest
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.pyexecutor._util import CacheCost, KvCacheCreator
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
@@ -36,10 +37,20 @@ def _make_creator(
     c._kv_cache_config = KvCacheConfig(max_gpu_total_bytes=GB, max_tokens=user_max_tokens)
     c._is_kv_cache_manager_v2 = is_v2
     c._max_batch_size = 8
-    c._should_create_separate_draft_kv_cache = lambda: separate_draft
-    c._get_kv_size_per_token = lambda *args, **kwargs: CacheCost(slope=slope)
+    c._should_create_separate_draft_kv_cache = mock_target(
+        "tensorrt_llm._torch.pyexecutor._util:"
+        "KvCacheCreator._should_create_separate_draft_kv_cache",
+        bound=True,
+    )(lambda: separate_draft)
+    c._get_kv_size_per_token = mock_target(
+        "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_kv_size_per_token",
+        bound=True,
+    )(lambda kv_cache_config=None, *, include_cross=True: CacheCost(slope=slope))
     costs = (CacheCost(slope=80), CacheCost(slope=20)) if costs_available else None
-    c._get_target_and_draft_cache_costs = lambda *args, **kwargs: costs
+    c._get_target_and_draft_cache_costs = mock_target(
+        "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_target_and_draft_cache_costs",
+        bound=True,
+    )(lambda kv_cache_config=None, *, include_request_cost=False: costs)
     return c
 
 

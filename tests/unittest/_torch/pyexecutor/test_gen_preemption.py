@@ -3,15 +3,18 @@
 """GEN preemption policy, startup prerequisites, and resident-state regressions."""
 
 import math
-from types import MethodType, SimpleNamespace
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import DEFAULT, Mock, patch
 
 import pytest
+from test_common.interface_checks import mock_target
 
+from tensorrt_llm._torch.disaggregation.orchestration.coordinator import NoopDisaggCoordinator
 from tensorrt_llm._torch.pyexecutor._util import compute_max_num_sequences
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler import gen_preemption
 from tensorrt_llm._torch.pyexecutor.scheduler.gen_admission_queue import (
@@ -431,35 +434,104 @@ def drafter(kind, num_slots=4):
 
 
 def executor_for_preemption(p, reqs, scheduler):
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-
     # As the base scheduler: no request lost its KV pages to a failed remote cache level.
-    scheduler.take_lost_kv_requests.return_value = []
-    executor = SimpleNamespace(
-        _gen_preemption=p,
-        scheduler=scheduler,
-        active_requests=reqs,
-        inflight_req_ids=set(),
-        canceled_req_ids=[],
-        _held_transfer_failures=lambda: {},
-        kv_cache_manager=Mock(spec=["prepare_expect_snapshot_points"]),
-        kv_cache_transceiver=None,
-        _cancelled_disagg_model_request_ids=lambda: set(),
-        ctx_decoder_batcher=None,
-        is_encoder_decoder=False,
-        enable_attention_dp=False,
-        enable_batch_waiting=False,
-        _cap_context_by_total_kv_len=lambda requests: requests,
-        _maybe_record_hang_diagnostic_phase=Mock(),
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.scheduler.scheduler:RequestScheduler.take_lost_kv_requests",
+        bound=True,
     )
-    executor._cancelled_disagg_model_request_ids = MethodType(
-        PyExecutor._cancelled_disagg_model_request_ids, executor
+    def take_lost_kv_requests() -> list[tuple[LlmRequest, str]]:
+        return []
+
+    scheduler.take_lost_kv_requests.side_effect = take_lost_kv_requests
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._cap_context_by_total_kv_len",
+        bound=True,
     )
-    executor._encoder_requests_in_arrival_order = MethodType(
-        PyExecutor._encoder_requests_in_arrival_order, executor
+    def cap_context_by_total_kv_len(context_requests):
+        return context_requests
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._held_transfer_failures",
+        bound=True,
     )
-    executor._fit_encoder_requests_to_encoder_step = MethodType(
-        PyExecutor._fit_encoder_requests_to_encoder_step, executor
+    def held_transfer_failures():
+        return {}
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._build_disagg_coordinator",
+        bound=True,
+    )
+    def build_disagg_coordinator() -> NoopDisaggCoordinator:
+        return NoopDisaggCoordinator()
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_errors",
+        bound=True,
+    )
+    def handle_errors(
+        error_msg: str | None = None,
+        *,
+        requests: list[LlmRequest] | None = None,
+        charge_budget: bool = True,
+        fatal_is_collective_aligned: bool = False,
+    ) -> None:
+        raise RuntimeError(f"Unexpected scheduler failure: {error_msg}")
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._balance_adp_requests",
+        bound=True,
+    )
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._waiting_requests",
+        bound=True,
+    )
+    def keep_context_requests(
+        context_requests: list[LlmRequest], generation_requests: list[LlmRequest]
+    ) -> list[LlmRequest]:
+        return context_requests
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._waiting_encoder_requests",
+        bound=True,
+    )
+    def keep_encoder_requests(
+        encoder_requests: list[LlmRequest],
+        context_requests: list[LlmRequest],
+        generation_requests: list[LlmRequest],
+    ) -> list[LlmRequest]:
+        return encoder_requests
+
+    executor = object.__new__(PyExecutor)
+    executor._gen_preemption = p
+    executor.scheduler = scheduler
+    executor.active_requests = reqs
+    executor.inflight_req_ids = set()
+    executor.canceled_req_ids = []
+    executor._held_transfer_failures = held_transfer_failures
+    executor._build_disagg_coordinator = build_disagg_coordinator
+    executor._handle_errors = handle_errors
+    executor._balance_adp_requests = keep_context_requests
+    executor._waiting_requests = keep_context_requests
+    executor._waiting_encoder_requests = keep_encoder_requests
+    executor.kv_cache_manager = Mock(spec=["prepare_expect_snapshot_points"])
+    executor.draft_kv_cache_manager = None
+    executor.enable_joint_kv_cache_reuse = False
+    executor.kv_cache_transceiver = None
+    executor.dist = SimpleNamespace(pp_size=1)
+    executor.model_engine = None
+    executor.ctx_decoder_batcher = None
+    executor.is_encoder_decoder = False
+    executor.enable_attention_dp = False
+    executor.attention_dp_enable_balance = False
+    executor.enable_batch_waiting = False
+    executor._remote_tail_phase = None
+    executor._cap_context_by_total_kv_len = cap_context_by_total_kv_len
+    executor._maybe_record_hang_diagnostic_phase = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._maybe_record_hang_diagnostic_phase",
+            bound=True,
+        )(lambda phase, scheduled_requests=None, forward_completion="keep": DEFAULT)
     )
     return executor
 
@@ -467,8 +539,7 @@ def executor_for_preemption(p, reqs, scheduler):
 @pytest.mark.parametrize("kind", ["dflash", "dspark"])
 @pytest.mark.parametrize("settings", [ON, SLO])
 def test_forced_resume_accounting_and_drafter_lifecycle(kind, settings):
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SchedulerOutput
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import RequestList, SchedulerOutput
 
     p = policy(settings)
     # Request ID 0 is reserved for the attention-DP dummy and gets no drafter slot.
@@ -476,15 +547,25 @@ def test_forced_resume_accounting_and_drafter_lifecycle(kind, settings):
     p._pause(reqs[0])
     reqs[0].py_batch_idx = None
     assert p.step(reqs, 108.0, 1, 2, queue()) == 2  # forced resume blocks admission
-    scheduler = Mock()
-    scheduler.schedule_request.side_effect = lambda requests, _: SchedulerOutput(
-        [],
-        [],
-        sorted(requests, key=lambda req: req.py_request_id not in p.resumed_ids)[:1],
-        [],
-        [],
-        1,
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.scheduler.scheduler:RequestScheduler.schedule_request",
+        bound=True,
     )
+    def schedule_request(
+        active_requests: RequestList, inflight_request_ids: set[int]
+    ) -> SchedulerOutput:
+        return SchedulerOutput(
+            [],
+            [],
+            sorted(active_requests, key=lambda req: req.py_request_id not in p.resumed_ids)[:1],
+            [],
+            [],
+            1,
+        )
+
+    scheduler = Mock()
+    scheduler.schedule_request.side_effect = schedule_request
     ex = executor_for_preemption(p, reqs, scheduler)
     worker, prepare = drafter(kind)
     prepare([1, 2])
@@ -526,8 +607,7 @@ def test_forced_resume_accounting_and_drafter_lifecycle(kind, settings):
 @pytest.mark.parametrize("replay_only", [False, True])
 def test_unrelated_unscheduled_decodes_keep_pause_budget(settings, force_resume, replay_only):
     """Replay-only batches must not turn skipped decodes into preemption victims."""
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SchedulerOutput
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import RequestList, SchedulerOutput
 
     p = policy(settings)
     reqs = running(p, start_id=1)
@@ -535,12 +615,21 @@ def test_unrelated_unscheduled_decodes_keep_pause_budget(settings, force_resume,
         p._pause(reqs[0])
         assert p.step(reqs, 108.0, 1, 2, queue()) == 2
         assert p.forced_resumed_ids == {1}
-    scheduler = Mock()
     reqs[1].py_batch_idx = None
     generation = [] if replay_only else reqs[:1]
-    scheduler.schedule_request.return_value = SchedulerOutput(
-        [], [], generation, [], [], len(generation)
+    output = SchedulerOutput([], [], generation, [], [], len(generation))
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.scheduler.scheduler:RequestScheduler.schedule_request",
+        bound=True,
     )
+    def schedule_request(
+        active_requests: RequestList, inflight_request_ids: set[int]
+    ) -> SchedulerOutput:
+        return output
+
+    scheduler = Mock()
+    scheduler.schedule_request.side_effect = schedule_request
     ex = executor_for_preemption(p, reqs, scheduler)
     before = {rid: r.pauses for rid, r in p._reqs.items()}
     for now in (108.0, 110.0):

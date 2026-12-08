@@ -17,10 +17,11 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import NamedTuple
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import DEFAULT, MagicMock, Mock, patch
 
 import pytest
 import torch
+from test_common.interface_checks import mock_target
 from transformers import PretrainedConfig
 
 import tensorrt_llm.bindings.internal.batch_manager as batch_manager
@@ -622,19 +623,29 @@ def _make_creator(
     max_attention_window=None,
     max_beam_width=1,
 ):
-    """Build a minimal KvCacheCreator (bypasses __init__) wired up for
-    _get_token_num_for_estimation only."""
+    """Build a minimal KvCacheCreator for token budgeting and estimation."""
     c = object.__new__(KvCacheCreator)
 
     c._tokens_per_block = tokens_per_block
     c._max_beam_width = max_beam_width
     c._net_max_seq_len = 2048
+    c._max_seq_len = model_max_seq_len
+    c._unification_max_seq_len = model_max_seq_len
+    c._max_num_tokens = batch_size * model_max_seq_len
+    c._max_batch_size = batch_size
     c._speculative_config = None
+    c._draft_config = None
+    c._sparse_attention_config = None
     c._dummy_reqs = dummy_reqs
 
     c._mapping = Mock(enable_attention_dp=enable_attention_dp, tp_size=tp_size, cp_config={})
 
-    c._llm_args = Mock(disable_overlap_scheduler=True)
+    c._llm_args = Mock(disable_overlap_scheduler=True, cache_transceiver_config=None)
+    c._disable_overlap_scheduler = True
+    c._cache_transceiver_config = None
+    c._is_disagg = False
+    c._profiling_stage_data = None
+    c._skip_est = False
 
     pretrained = SimpleNamespace(
         layer_types=layer_types,
@@ -646,16 +657,19 @@ def _make_creator(
     model_config = Mock()
     model_config.pretrained_config = pretrained
 
-    c._model_engine = Mock(
-        batch_size=batch_size,
-        max_seq_len=model_max_seq_len,
-        max_cuda_graph_batch_size=max_cuda_graph_batch_size,
-    )
+    c._model_engine = Mock()
+    c._model_engine.batch_size = batch_size
+    c._model_engine.max_seq_len = model_max_seq_len
+    c._model_engine.max_cuda_graph_batch_size = max_cuda_graph_batch_size
     c._model_engine.model = Mock(model_config=model_config)
 
     c._kv_cache_config = Mock(
-        free_gpu_memory_fraction=0.9, max_attention_window=max_attention_window, pool_ratio=None
+        free_gpu_memory_fraction=0.9,
+        max_attention_window=max_attention_window,
+        max_gpu_total_bytes=None,
+        pool_ratio=None,
     )
+    c._max_gpu_total_bytes_in = c._kv_cache_config.max_gpu_total_bytes
 
     # _get_token_num_for_estimation gates pool-group scaling on V2 (the
     # split-pool layout that motivates the scaling). Mamba hybrid uses
@@ -835,8 +849,13 @@ def test_reserve_adds_unprofiled_store_and_chunk_copies(
 
 
 def test_downstream_pp_rank_without_encoder_store_reserves_no_memory() -> None:
+    model_engine = object.__new__(ModelEngine)
+    model_engine._cleanup_done = True
+    model_engine.model = torch.nn.Identity()
+    model_engine._mm_item_scheduler = None
     creator = object.__new__(KvCacheCreator)
-    creator._model_engine = SimpleNamespace(mm_encoder_cache=None)
+    creator._model_engine = model_engine
+    creator._max_num_tokens = 1
 
     assert creator._get_multimodal_encoder_memory_reserve() == 0
 
@@ -1012,7 +1031,7 @@ def test_plain_v2_collapses_unsupported_full_sliding_metadata(
 
 
 def test_uniform_window_overrides_mixed_attention_metadata() -> None:
-    config = SimpleNamespace(
+    config = PretrainedConfig(
         num_hidden_layers=2,
         layer_types=["sliding_attention", "full_attention"],
         sliding_window=128,
@@ -1020,7 +1039,7 @@ def test_uniform_window_overrides_mixed_attention_metadata() -> None:
 
     assert (
         _get_num_pool_groups_for_estimation(
-            SimpleNamespace(pretrained_config=config),
+            ModelConfig(pretrained_config=config),
             4096,
             KvCacheConfig(max_attention_window=[512]),
         )
@@ -1060,18 +1079,20 @@ def test_pool_group_estimation_uses_resolved_spec_windows(
     expected_windows: list[int] | None,
     expected_groups: int,
 ) -> None:
-    model_config = SimpleNamespace(
-        pretrained_config=SimpleNamespace(
+    model_config = ModelConfig(
+        pretrained_config=PretrainedConfig(
             num_hidden_layers=3,
             layer_types=layer_types,
             sliding_window=512,
         ),
-        kv_cache_layer_specs=tuple(
+    )
+    model_config.set_kv_cache_layer_specs(
+        [
             ModelKVCacheLayerSpec(
                 head_dim=head_dim, num_q_heads=8, num_kv_heads=2, attention_window=window
             )
             for head_dim, window in [(128, 128), (256, 256), (128, None)]
-        ),
+        ]
     )
     kv_cache_config = KvCacheConfig(**config_kwargs)
     assert (
@@ -1091,7 +1112,7 @@ def test_pool_group_estimation_keeps_uniform_geometry_profiling_full_context() -
         ["sliding_attention", "full_attention"],
         sliding_window=128,
     )
-    model_config = SimpleNamespace(pretrained_config=pretrained)
+    model_config = ModelConfig(pretrained_config=PretrainedConfig(**vars(pretrained)))
     kv_cache_config = KvCacheConfig()
     manager_config = _create_manager_and_capture_config(
         pretrained,
@@ -1481,7 +1502,13 @@ def test_creator_uses_v2_affine_cache_cost():
     creator._max_batch_size = 3
     creator._max_num_tokens = 1024
     creator._kv_cache_config = KvCacheConfig()
+    creator._draft_config = None
     creator._speculative_config = None
+    creator._sparse_attention_config = None
+    creator._unification_max_seq_len = creator._max_seq_len
+    creator._kv_cache_manager_cls = FakeV2Manager
+    creator._is_kv_cache_manager_v2 = True
+    creator._llm_args = TorchLlmArgs(model="dummy")
     creator._is_disagg = False
     creator._disable_overlap_scheduler = False
 
@@ -1524,9 +1551,20 @@ def test_v2_layer_spec_costing_preserves_sink_and_reuse_policy() -> None:
 
     manager = object.__new__(KVCacheManagerV2)
     manager.layer_specs = tuple(layers)
+    manager.pp_layers = [layer.global_layer_id for layer in layers]
+    manager.num_local_layers = len(layers)
+    manager.num_kv_heads_per_layer = [layer.num_kv_heads for layer in layers]
+    manager.head_dim_per_layer = [layer.head_dim for layer in layers]
+    manager.dtype = windowed.dtype
+    manager.kv_cache_type = batch_manager.CacheType.SELF
+    manager.kv_factor = len(windowed.buffer_roles)
+    manager._shared_kv_layers = set()
+    manager._plain_draft_layers = set()
     manager._has_cp_helix = False
+    manager._helix_cp_size = 1
     manager.max_attention_window_vec = [128, 128, 128, None]
     manager.tokens_per_block = 64
+    manager._ledger_tokens_per_block = manager.tokens_per_block
     manager.max_batch_size = 2
     manager.max_num_tokens = 256
     manager._generation_kv_capacity_headroom = 1
@@ -1635,23 +1673,27 @@ def test_v2_quota_from_max_tokens_models_context_swa_scratch(preemption):
     manager = object.__new__(KVCacheManagerV2)
     manager.layer_specs = None
     manager._has_cp_helix = False
+    manager._helix_cp_size = 1
     manager.num_local_layers = 3
     manager.pp_layers = [4, 5, 6]
     manager.max_attention_window_vec = [128, 128, None]
     manager.tokens_per_block = 64
+    manager._ledger_tokens_per_block = manager.tokens_per_block
+    manager.enable_swa_scratch_reuse = False
     manager.max_batch_size = 4
     manager.gen_preemption_headroom = 2 if preemption else 0
     manager.max_num_tokens = 1000
     manager._generation_kv_capacity_headroom = 1
-    manager.get_layer_bytes_per_token = lambda local_layer_idx, data_role: [10, 10, 20][
-        local_layer_idx
-    ]
+    manager.get_layer_bytes_per_token = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:"
+        "KVCacheManagerV2.get_layer_bytes_per_token",
+        bound=True,
+    )(lambda local_layer_idx, data_role: [10, 10, 20][local_layer_idx])
 
     max_tokens = 1200
     residents = 6 if preemption else 4  # active batch plus the paused cap
     assert manager._get_generation_request_capacity() == residents
 
-    manager.enable_swa_scratch_reuse = False
     no_scratch_quota = manager._get_quota_from_max_tokens(max_tokens)
     assert no_scratch_quota == (
         max_tokens * 20 + manager.max_num_tokens * 20 + residents * 2 * 192 * 10
@@ -1918,9 +1960,20 @@ def _run_mla_workspace_estimation(
         patch.object(
             creator,
             "_get_token_num_for_estimation",
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_token_num_for_estimation",
+                bound=True,
+            )(lambda: DEFAULT),
             return_value=estimation_max_tokens,
         ),
-        patch.object(creator, "_cal_max_memory", return_value=(1024, 512)),
+        patch.object(
+            creator,
+            "_cal_max_memory",
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._cal_max_memory", bound=True
+            )(lambda peak_memory, total_gpu_memory, fraction, allocated_bytes: DEFAULT),
+            return_value=(1024, 512),
+        ),
         patch.object(torch.cuda, "mem_get_info", return_value=(768, 1024)),
         patch.object(
             torch.cuda,
@@ -1928,7 +1981,15 @@ def _run_mla_workspace_estimation(
             return_value={"allocated_bytes.all.current": 128, "allocated_bytes.all.peak": 256},
         ),
         patch.object(creator, "_encode_dummy_inputs", return_value=None),
-        patch.object(creator, "_get_kv_size_per_token", return_value=kv_cost),
+        patch.object(
+            creator,
+            "_get_kv_size_per_token",
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_kv_size_per_token",
+                bound=True,
+            )(lambda kv_cache_config=None, *, include_cross=True: DEFAULT),
+            return_value=kv_cost,
+        ),
         patch.object(torch.cuda, "empty_cache"),
         patch.object(torch.cuda, "reset_peak_memory_stats"),
         # Use a nonzero backend cost: the 512-byte budget splits into 384 bytes
@@ -2234,9 +2295,8 @@ def test_csa2_creation_preserves_resolved_context_cache_boundary(estimating, lay
         vocab_size=32000,
     )
     derived = {} if layer_limit is None else {"csa2_context_swa_layer_limit": layer_limit}
-    model_config = SimpleNamespace(
-        pretrained_config=pretrained, quant_config=None, extra_attrs=derived
-    )
+    model_config = ModelConfig(pretrained_config=PretrainedConfig(**vars(pretrained)))
+    model_config.extra_attrs.update(derived)
     _create_kv_cache_manager(
         model_engine=None,
         kv_cache_manager_cls=RecordingManager,
@@ -2321,7 +2381,8 @@ def test_manager_estimation_clamps_only_temporary_avg_seq_len(
 
 def _one_model_draft_creator(target_pool_ratio, mapping, draft_config) -> KvCacheCreator:
     creator = object.__new__(KvCacheCreator)
-    creator._model_engine = Mock(max_cuda_graph_batch_size=4)
+    creator._model_engine = Mock()
+    creator._model_engine.max_cuda_graph_batch_size = 4
     # The drafter declares no KV pool dtype (a bare Mock attribute is not a torch.dtype).
     creator._model_engine.model.draft_model.draft_kv_dtype = None
     creator._kv_cache_config = KvCacheConfig(
@@ -2353,17 +2414,49 @@ def _create_one_model_draft_manager(creator: KvCacheCreator, **kwargs) -> Mock:
     effective_draft_config.sparse_attention_config = None
 
     with (
-        patch.object(creator, "_get_num_draft_layers", return_value=1),
-        patch.object(creator, "_get_one_model_draft_layer_mask", return_value=[True]),
+        patch.object(
+            creator,
+            "_get_num_draft_layers",
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_num_draft_layers",
+                bound=True,
+            )(lambda: DEFAULT),
+            return_value=1,
+        ),
+        patch.object(
+            creator,
+            "_get_one_model_draft_layer_mask",
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_one_model_draft_layer_mask",
+                bound=True,
+            )(lambda: DEFAULT),
+            return_value=[True],
+        ),
         patch.object(
             creator,
             "_get_effective_draft_config",
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_effective_draft_config",
+                bound=True,
+            )(lambda: DEFAULT),
             return_value=effective_draft_config,
         ),
-        patch.object(creator, "_enable_kv_cache_stats", return_value=False),
+        patch.object(
+            creator,
+            "_enable_kv_cache_stats",
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._enable_kv_cache_stats",
+                bound=True,
+            )(lambda: DEFAULT),
+            return_value=False,
+        ),
         patch.object(
             creator,
             "_validate_or_fallback_kv_cache_manager_v2",
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._validate_or_fallback_kv_cache_manager_v2",
+                bound=True,
+            )(lambda kv_cache_manager_cls, model_config, kv_cache_config=None: DEFAULT),
             return_value=KVCacheManagerV2,
         ),
         patch(
@@ -2559,15 +2652,13 @@ def test_create_kv_cache_manager_preserves_storage_layer_specs(
         target,
         replace(target, global_layer_id=1, owner=KVCacheLayerOwner.DRAFT, dtype=DataType.BF16),
     )
-    model_config = SimpleNamespace(
-        pretrained_config=_mixed_schedule_pretrained([_FULL]),
-        quant_config=None,
-        kv_cache_layer_specs=(
-            (ModelKVCacheLayerSpec(head_dim=128, num_kv_heads=8, num_q_heads=8),)
-            if publish_model_geometry
-            else None
-        ),
+    model_config = ModelConfig(
+        pretrained_config=PretrainedConfig(**vars(_mixed_schedule_pretrained([_FULL])))
     )
+    if publish_model_geometry:
+        model_config.set_kv_cache_layer_specs(
+            [ModelKVCacheLayerSpec(head_dim=128, num_kv_heads=8, num_q_heads=8)]
+        )
     _create_kv_cache_manager(
         model_engine=None,
         kv_cache_manager_cls=RecordingManager,
@@ -2773,15 +2864,24 @@ def test_unified_estimation_scales_by_target_pool_groups_only(
     )
     baseline = _make_creator(tpb, [_make_mock_request(128)], False, 1)
     baseline._speculative_config = spec_config
-    baseline._build_unified_dflash_layer_specs = lambda kv_cache_config: ()
+    baseline._build_unified_dflash_layer_specs = mock_target(
+        "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._build_unified_dflash_layer_specs",
+        bound=True,
+    )(lambda kv_cache_config: ())
     unified = _make_creator(tpb, [_make_mock_request(128)], False, 1)
     unified._speculative_config = spec_config
     specs = _fp8_target_bf16_draft_specs(draft_window=128)
     specs[0] = replace(specs[0], sliding_window_size=target_window)
     # Fewer draft heads keep the draft pages apart from either target group's.
     specs[-1] = replace(specs[-1], num_kv_heads=2)
-    unified._build_unified_dflash_layer_specs = lambda kv_cache_config: tuple(specs)
-    unified._kv_cache_manager_hosts_draft_layers = lambda: hosting
+    unified._build_unified_dflash_layer_specs = mock_target(
+        "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._build_unified_dflash_layer_specs",
+        bound=True,
+    )(lambda kv_cache_config: tuple(specs))
+    unified._kv_cache_manager_hosts_draft_layers = mock_target(
+        "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._kv_cache_manager_hosts_draft_layers",
+        bound=True,
+    )(lambda: hosting)
     target_groups = 1 if target_window is None else 2
 
     assert _get_num_storage_pool_groups(specs, tpb) == target_groups + 1
@@ -2884,14 +2984,13 @@ def test_create_kv_cache_manager_preserves_explicit_storage_specs(
 
 @pytest.mark.parametrize("attention_dp", [False, True])
 def test_unified_layout_uses_model_provided_geometry(attention_dp: bool) -> None:
-    model_config = SimpleNamespace(
-        pretrained_config=SimpleNamespace(
+    model_config = ModelConfig(
+        pretrained_config=PretrainedConfig(
             num_attention_heads=16, num_key_value_heads=8, head_dim=128
         ),
-        quant_config=None,
-        kv_cache_layer_specs=(ModelKVCacheLayerSpec(head_dim=256, num_kv_heads=4, num_q_heads=16),)
-        * 3,
     )
+    layer_specs = (ModelKVCacheLayerSpec(head_dim=256, num_kv_heads=4, num_q_heads=16),) * 3
+    model_config.set_kv_cache_layer_specs(layer_specs)
     creator = object.__new__(KvCacheCreator)
     creator._mapping = SimpleNamespace(tp_size=2, enable_attention_dp=attention_dp)
 
@@ -2902,8 +3001,8 @@ def test_unified_layout_uses_model_provided_geometry(attention_dp: bool) -> None
         False,
     )
 
-    model_config.kv_cache_layer_specs += (
-        ModelKVCacheLayerSpec(head_dim=512, num_kv_heads=4, num_q_heads=16),
+    model_config.set_kv_cache_layer_specs(
+        (*layer_specs, ModelKVCacheLayerSpec(head_dim=512, num_kv_heads=4, num_q_heads=16))
     )
     assert creator._dflash_kv_layout(model_config, torch.bfloat16) is None
 
@@ -2914,7 +3013,30 @@ def test_profiling_failure_releases_resources_and_restores_response_state():
     creator._kv_cache_config = SimpleNamespace(free_gpu_memory_fraction=0.9)
     creator._skip_est = False
     creator._dummy_reqs = []
-    creator._encode_dummy_inputs = Mock(return_value=None)
+    creator._mla_chunked_profile_length = None
+    creator._profiled_prompt_len = 0
+    creator._fp8_ctx_mla_kv_len_cap = None
+    creator._max_seq_len = 1024
+    creator._model_engine = Mock(spec=ModelEngine)
+    creator._max_kv_tokens_in = None
+    creator._max_gpu_total_bytes_in = None
+    creator._pool_ratio_in = None
+    creator._avg_seq_len_in = None
+    creator._max_num_tokens = creator._max_seq_len
+    creator._max_beam_width = 1
+    creator._llm_args = SimpleNamespace(cuda_graph_config=None)
+    creator._speculative_config = None
+    creator._sparse_attention_config = None
+    creator._tokens_per_block = 32
+    creator._unification_max_seq_len = creator._max_seq_len
+    creator._max_batch_size = 1
+    creator._profiling_stage_data = None
+    creator._is_disagg = False
+    creator._cache_transceiver_config = None
+    creator._kv_cache_manager_cls = KVCacheManagerV2
+    creator._is_kv_cache_manager_v2 = True
+    creator._disable_overlap_scheduler = True
+    creator._draft_config = None
     executor = Mock()
     warmup_scope = MagicMock()
     warmup_scope.__exit__.return_value = False
@@ -3138,8 +3260,23 @@ def test_helix_estimation_profiles_agg_and_keeps_fraction_for_disagg(is_disagg: 
     py_executor.resource_manager.resource_managers.get.side_effect = [kv_manager, None]
 
     with (
-        patch.object(creator, "_get_token_num_for_estimation", return_value=256),
-        patch.object(creator, "_cal_max_memory", return_value=(1024, 512)),
+        patch.object(
+            creator,
+            "_get_token_num_for_estimation",
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_token_num_for_estimation",
+                bound=True,
+            )(lambda: DEFAULT),
+            return_value=256,
+        ),
+        patch.object(
+            creator,
+            "_cal_max_memory",
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._cal_max_memory", bound=True
+            )(lambda peak_memory, total_gpu_memory, fraction, allocated_bytes: DEFAULT),
+            return_value=(1024, 512),
+        ),
         patch.object(torch.cuda, "mem_get_info", return_value=(768, 1024)),
         patch.object(
             torch.cuda,
@@ -3147,7 +3284,15 @@ def test_helix_estimation_profiles_agg_and_keeps_fraction_for_disagg(is_disagg: 
             return_value={"allocated_bytes.all.current": 128, "allocated_bytes.all.peak": 256},
         ),
         patch.object(creator, "_encode_dummy_inputs", return_value=None),
-        patch.object(creator, "_get_kv_size_per_token", return_value=CacheCost(slope=3)),
+        patch.object(
+            creator,
+            "_get_kv_size_per_token",
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_kv_size_per_token",
+                bound=True,
+            )(lambda kv_cache_config=None, *, include_cross=True: DEFAULT),
+            return_value=CacheCost(slope=3),
+        ),
         patch.object(torch.cuda, "empty_cache"),
         patch.object(torch.cuda, "reset_peak_memory_stats"),
         patch(
@@ -3247,8 +3392,23 @@ def _configure_context_mla_capacity(
 
     with (
         patch("tensorrt_llm._torch.pyexecutor._util.get_sm_version", return_value=100),
-        patch.object(creator, "_get_token_num_for_estimation", return_value=256),
-        patch.object(creator, "_cal_max_memory", return_value=(1024, kv_budget)),
+        patch.object(
+            creator,
+            "_get_token_num_for_estimation",
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_token_num_for_estimation",
+                bound=True,
+            )(lambda: DEFAULT),
+            return_value=256,
+        ),
+        patch.object(
+            creator,
+            "_cal_max_memory",
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._cal_max_memory", bound=True
+            )(lambda peak_memory, total_gpu_memory, fraction, allocated_bytes: DEFAULT),
+            return_value=(1024, kv_budget),
+        ),
         patch.object(torch.cuda, "mem_get_info", return_value=(768, 1024)),
         patch.object(
             torch.cuda,
@@ -3256,7 +3416,15 @@ def _configure_context_mla_capacity(
             return_value={"allocated_bytes.all.current": 128, "allocated_bytes.all.peak": 256},
         ),
         patch.object(creator, "_encode_dummy_inputs", return_value=None),
-        patch.object(creator, "_get_kv_size_per_token", return_value=CacheCost(slope=3)),
+        patch.object(
+            creator,
+            "_get_kv_size_per_token",
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_kv_size_per_token",
+                bound=True,
+            )(lambda kv_cache_config=None, *, include_cross=True: DEFAULT),
+            return_value=CacheCost(slope=3),
+        ),
         patch.object(torch.cuda, "empty_cache"),
         patch.object(torch.cuda, "reset_peak_memory_stats"),
         patch(

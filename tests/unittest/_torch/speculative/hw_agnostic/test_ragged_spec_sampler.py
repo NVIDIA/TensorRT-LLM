@@ -52,15 +52,13 @@ def _make_worker(value: Optional[float] = None) -> _StubSpecWorker:
 
 
 def _penalty_mapping_meta(
-    slot_ids: list[int], verify_lens: Optional[list[int]] = None
-) -> types.SimpleNamespace:
-    metadata = types.SimpleNamespace(
+    slot_ids: list[int], verify_lens: Optional[list[int]] = None, *, max_draft_len: int = 0
+) -> SpecMetadata:
+    metadata = SpecMetadata(
+        max_num_requests=len(slot_ids),
+        max_draft_len=max_draft_len,
+        max_total_draft_tokens=max_draft_len,
         batch_slot_ids=torch.tensor(slot_ids, dtype=torch.int64),
-        is_ragged_verify=verify_lens is not None,
-        verify_lens=None,
-        qo_indptr=None,
-        total_verify_tokens=None,
-        rejection_sample_method="standard",
     )
     if verify_lens is not None:
         lens = torch.tensor(verify_lens, dtype=torch.int32)
@@ -295,9 +293,12 @@ def test_sampling_parameter_rows_follow_metadata_not_stale_request_windows(ragge
             ]
         )
     ]
-    metadata = types.SimpleNamespace(
+    metadata = SpecMetadata(
+        max_num_requests=len(requests),
+        max_draft_len=5,
+        max_total_draft_tokens=5,
         runtime_draft_len=5,
-        is_ragged_verify=ragged,
+        verify_lens=torch.tensor([2, 4], dtype=torch.int32) if ragged else None,
         dummy_slot_row=9,
         group_all_greedy_sample=None,
         group_all_temperature_only=None,
@@ -309,7 +310,7 @@ def test_sampling_parameter_rows_follow_metadata_not_stale_request_windows(ragge
         use_rejection_sampling=False,
         enable_penalty=False,
     )
-    normalized, slots = SpecMetadata._scan_one_model_sampling(metadata, requests)
+    normalized, slots = metadata._scan_one_model_sampling(requests)
     assert [row[-1] for row in normalized] == ([1, 2, 4] if ragged else [1, 6, 6])
     assert [row[3] for row in normalized] == [0.1] * 3
     assert slots == [0, 1, 2]
@@ -376,8 +377,9 @@ def test_rejection_preserves_sampling_params_and_caps_acceptance(monkeypatch, ra
     """Exercise packing around the backend boundary, without a CUDA kernel."""
     worker = _make_worker(0.0)
     widths = [2, 4] if ragged else [4, 4]
-    metadata = _penalty_mapping_meta([4, 2, 9], widths if ragged else None)
-    metadata.rng_accept_slot = 2 * worker.max_draft_len + 1
+    metadata = _penalty_mapping_meta(
+        [4, 2, 9], widths if ragged else None, max_draft_len=worker.max_draft_len
+    )
     metadata.dummy_slot_row = 9
     rows = 1 + sum(widths)
     metadata.temperatures = torch.arange(rows, dtype=torch.float32) + 0.5
@@ -521,8 +523,11 @@ def test_rejection_retains_request_local_bonus_distribution(
     # Reuse expansion storage with different windows in the same token bucket.
     for local_windows in [windows, windows[::-1]]:
         lens = torch.tensor(local_windows * trials, dtype=torch.int32)
-        metadata = _penalty_mapping_meta([5, *slots.tolist()], lens.tolist() if ragged else None)
-        metadata.rng_accept_slot = 2 * worker.max_draft_len + 1
+        metadata = _penalty_mapping_meta(
+            [5, *slots.tolist()],
+            lens.tolist() if ragged else None,
+            max_draft_len=worker.max_draft_len,
+        )
         metadata.dummy_slot_row = 9
         metadata.runtime_draft_len = width
         metadata.enable_penalty = False

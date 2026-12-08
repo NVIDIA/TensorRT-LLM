@@ -2009,42 +2009,23 @@ def test_needed_resource_uses_context_swa_scratch_slope():
     manager.num_extra_kv_tokens = 0
     manager.enable_swa_scratch_reuse = True
 
-    context_request = SimpleNamespace(
-        is_context_init_state=True,
-        is_generation_in_progress_state=False,
-        is_generation_to_complete_state=False,
-        is_disagg_generation_init_state=False,
-        state=LlmRequestState.CONTEXT_INIT,
-        prompt_len=10,
-        max_new_tokens=100,
-    )
-    longer_context_request = SimpleNamespace(
-        is_context_init_state=True,
-        is_generation_in_progress_state=False,
-        is_generation_to_complete_state=False,
-        is_disagg_generation_init_state=False,
-        state=LlmRequestState.CONTEXT_INIT,
-        prompt_len=11,
-        max_new_tokens=100,
-    )
-    generation_request = SimpleNamespace(
-        is_context_init_state=False,
-        is_generation_in_progress_state=True,
-        is_generation_to_complete_state=False,
-        is_disagg_generation_init_state=False,
-        state=LlmRequestState.GENERATION_IN_PROGRESS,
-        prompt_len=10,
-        max_new_tokens=20,
-    )
-    longer_generation_request = SimpleNamespace(
-        is_context_init_state=False,
-        is_generation_in_progress_state=True,
-        is_generation_to_complete_state=False,
-        is_disagg_generation_init_state=False,
-        state=LlmRequestState.GENERATION_IN_PROGRESS,
-        prompt_len=10,
-        max_new_tokens=21,
-    )
+    def make_request(
+        request_id: int, prompt_len: int, max_new_tokens: int, state: LlmRequestState
+    ) -> LlmRequest:
+        request = LlmRequest(
+            request_id=request_id,
+            max_new_tokens=max_new_tokens,
+            input_tokens=list(range(prompt_len)),
+            sampling_config=SamplingConfig(),
+            is_streaming=False,
+        )
+        request.state = state
+        return request
+
+    context_request = make_request(1, 10, 100, LlmRequestState.CONTEXT_INIT)
+    longer_context_request = make_request(2, 11, 100, LlmRequestState.CONTEXT_INIT)
+    generation_request = make_request(3, 10, 20, LlmRequestState.GENERATION_IN_PROGRESS)
+    longer_generation_request = make_request(4, 10, 21, LlmRequestState.GENERATION_IN_PROGRESS)
 
     non_sliding_attn_size_per_token = manager.get_cache_bytes_per_token()
     context_bytes = manager.get_needed_resource_to_completion(context_request)

@@ -14,10 +14,12 @@
 # limitations under the License.
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import DEFAULT, Mock
 
 import pytest
+from test_common.interface_checks import mock_target
 
+from tensorrt_llm._torch.attention.backends.interface import AttentionRuntimeFeatures
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
     KvCacheConnectorSchedulerOutputRequest,
 )
@@ -27,9 +29,11 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
     MambaCacheManager,
     MixedMambaHybridCacheManager,
 )
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-from tensorrt_llm.bindings import LlmRequestState
+from tensorrt_llm.bindings import SamplingConfig
 from tensorrt_llm.bindings.executor import KvCacheRetentionConfig
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig, CacheTier, SsmLayerConfig
 
 pytestmark = pytest.mark.cpu_only
@@ -81,7 +85,8 @@ def _connector_executor(
 
 
 def _v2_cache(*layer_types: type, tier: CacheTier = CacheTier.GPU_MEM) -> Mock:
-    cache = Mock(spec=KVCacheManagerV2, enable_block_reuse=True)
+    cache = Mock(spec=KVCacheManagerV2)
+    cache.enable_block_reuse = True
     cache.impl = SimpleNamespace(
         init_config=SimpleNamespace(
             cache_tiers=[SimpleNamespace(tier=tier)],
@@ -223,23 +228,63 @@ def test_connector_retention_request_validation(
 ) -> None:
     executor = object.__new__(PyExecutor)
     executor._is_kv_manager_v2 = use_v2
-    executor.model_engine = SimpleNamespace(_dspark_confidence_enabled=False)
+    executor._mm_encoder_item_scheduling_enabled = False
+    executor.disable_overlap_scheduler = False
+    executor.dist = SimpleNamespace(pp_size=1, mapping=Mapping())
+    executor.max_beam_width = 1
+    executor.model_engine = SimpleNamespace(
+        _dspark_confidence_enabled=False,
+        spec_config=None,
+        attn_runtime_features=AttentionRuntimeFeatures(),
+    )
     executor.kv_connector_manager = (
         None if connector_mode is None else _connector(capacity_only=connector_mode == "capacity")
     )
     executor.kv_cache_manager = SimpleNamespace(num_pools=num_groups)
     executor.kv_cache_transceiver = None
-    executor._configure_csa2_remote_tail = Mock()
-    executor._validate_token_id_range = Mock()
-    executor._validate_request_budget = Mock()
-    executor._validate_token_id_range = Mock()
-    executor._validate_embedding_bias = Mock()
+    executor._configure_csa2_remote_tail = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._configure_csa2_remote_tail",
+            bound=True,
+        )(lambda request: DEFAULT)
+    )
+    executor._validate_token_id_range = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._validate_token_id_range",
+            bound=True,
+        )(lambda request: DEFAULT)
+    )
+    executor._validate_request_budget = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._validate_request_budget",
+            bound=True,
+        )(lambda request: DEFAULT)
+    )
+    executor._validate_token_id_range = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._validate_token_id_range",
+            bound=True,
+        )(lambda request: DEFAULT)
+    )
+    executor._validate_embedding_bias = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._validate_embedding_bias",
+            bound=True,
+        )(lambda request: DEFAULT)
+    )
     executor.sampler = Mock()
     request = SimpleNamespace(
         kv_cache_retention_config=KvCacheRetentionConfig([]) if with_retention else None,
         py_disaggregated_params=None,
         sampling_config=None,
-        raise_if_validation_failed=Mock(),
+        is_generation_only_request=False,
+        py_beam_width=1,
+        raise_if_validation_failed=Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.llm_request:LlmRequest.raise_if_validation_failed",
+                bound=True,
+            )(lambda: DEFAULT)
+        ),
     )
 
     if rejected:
@@ -255,19 +300,24 @@ def test_single_group_priorities_follow_new_page_ordinals() -> None:
     manager.tokens_per_block = 16
     cache = Mock()
     manager.kv_cache_map = {7: cache}
-    manager.get_page_indices_by_layer_group.return_value = [[12, 4]]
-    cache.get_page_priorities.return_value = [80, 10]
-    req = Mock(
-        request_id=7,
-        py_request_id=7,
-        state=LlmRequestState.CONTEXT_INIT,
-        context_current_position=0,
-        context_remaining_length=64,
-        context_chunk_size=64,
-        kv_cache_retention_config=KvCacheRetentionConfig([]),
-        cache_salt=None,
+    manager.get_page_indices_by_layer_group = Mock(
+        return_value=[[12, 4]],
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:"
+            "KVCacheManagerV2.get_page_indices_by_layer_group",
+            bound=True,
+        )(lambda request: DEFAULT),
     )
-    req.get_tokens.return_value = list(range(64))
+    cache.get_page_priorities.return_value = [80, 10]
+    req = LlmRequest(
+        request_id=7,
+        max_new_tokens=1,
+        input_tokens=list(range(64)),
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+        kv_cache_retention_config=KvCacheRetentionConfig([]),
+    )
+    req.context_chunk_size = 64
     tracker = KvCacheConnectorSchedulerOutputRequest()
 
     first = tracker.update_and_build_data(req, manager)

@@ -21,11 +21,12 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Optional
+from typing import NoReturn, Optional
 from unittest.mock import Mock
 
 import pytest
 from test_common.host_cache_manager import make_host_cache_manager
+from test_common.interface_checks import mock_target
 from test_common.llm_request_stubs import make_llm_request_stub
 
 import tensorrt_llm._torch.disaggregation.native.transfer as transfer_mod
@@ -563,10 +564,15 @@ def test_ctx_tp_consensus_does_not_complete_when_peer_times_out(peer_failed) -> 
     transceiver._ctx_need_tp_sync = True
     transceiver._ctx_need_pp_sync = False
     transceiver._dist = SimpleNamespace(
-        tp_allgather=lambda payload: [
-            payload,
-            [[], [21], [], [21], [21]] if peer_failed else [[], [], [], [], [21]],
-        ],
+        tp_allgather=mock_target(
+            "tensorrt_llm._torch.distributed.communicator:Distributed.tp_allgather",
+            bound=True,
+        )(
+            lambda obj, *, small_payload=False: [
+                obj,
+                [[], [21], [], [21], [21]] if peer_failed else [[], [], [], [], [21]],
+            ]
+        ),
     )
 
     cancelled, failed, completed, quiesced, _ = transceiver._ctx_consensus_outcome(
@@ -595,10 +601,14 @@ def test_ctx_tp_vote_spreads_an_executor_observed_deadline(observed_here) -> Non
     transceiver._ctx_need_tp_sync = True
     transceiver._ctx_need_pp_sync = False
 
-    def tp_allgather(payload):
-        sent.append(payload)
+    @mock_target(
+        "tensorrt_llm._torch.distributed.communicator:Distributed.tp_allgather",
+        bound=True,
+    )
+    def tp_allgather(obj, *, small_payload=False):
+        sent.append(obj)
         # Both writers finished; only one rank's executor saw the deadline expire.
-        return [payload, [[], [], [21], [21], [] if observed_here else [21]]]
+        return [obj, [[], [], [21], [21], [] if observed_here else [21]]]
 
     transceiver._dist = SimpleNamespace(tp_allgather=tp_allgather)
 
@@ -623,7 +633,10 @@ def test_ctx_consensus_keeps_failure_evidence_with_cancel(local_failure) -> None
     transceiver._ctx_need_tp_sync = True
     transceiver._ctx_need_pp_sync = False
     transceiver._dist = SimpleNamespace(
-        tp_allgather=lambda payload: [payload, [[21], [], [], [21], []]],
+        tp_allgather=mock_target(
+            "tensorrt_llm._torch.distributed.communicator:Distributed.tp_allgather",
+            bound=True,
+        )(lambda obj, *, small_payload=False: [obj, [[21], [], [], [21], []]]),
     )
 
     cancelled, failed, completed, quiesced, backend_failed = transceiver._ctx_consensus_outcome(
@@ -635,14 +648,21 @@ def test_ctx_consensus_keeps_failure_evidence_with_cancel(local_failure) -> None
 
 
 def test_ctx_pp_consensus_does_not_complete_when_peer_times_out() -> None:
+    @mock_target(
+        "tensorrt_llm._torch.distributed.communicator:Distributed.tp_allgather",
+        bound=True,
+    )
+    def unexpected_tp_allgather(obj: object, *, small_payload: bool = False) -> NoReturn:
+        raise AssertionError("TP allgather must be skipped")
+
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._send_sessions = {}
     transceiver._send_reqs = {}
     transceiver._ctx_need_tp_sync = False
     transceiver._ctx_need_pp_sync = True
     transceiver._dist = SimpleNamespace(
-        tp_allgather=Mock(side_effect=AssertionError("TP allgather must be skipped")),
-        pp_allgather=lambda payload: [payload, [[], [], [], [], []]],
+        tp_allgather=Mock(side_effect=unexpected_tp_allgather),
+        pp_allgather=lambda obj: [obj, [[], [], [], [], []]],
     )
 
     cancelled, failed, completed, quiesced, _ = transceiver._ctx_consensus_outcome(
@@ -1853,11 +1873,14 @@ def test_sync_receive_timeout_keeps_destination_until_silent_writer_reports(
         )
     )
 
-    request = SimpleNamespace(
+    request = LlmRequest(
         request_id=rid,
-        py_request_id=rid,
-        py_disaggregated_params=DisaggregatedParams(disagg_request_id=rid),
+        max_new_tokens=1,
+        input_tokens=[0],
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
     )
+    request.py_disaggregated_params = DisaggregatedParams(disagg_request_id=rid)
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._recv_sessions = {}
     transceiver._recv_reqs = {}

@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from test_common.interface_checks import mock_target
 from torch import nn
 
 import tensorrt_llm._torch.pyexecutor.breakable_cuda_graph.breakable_cuda_graph as bcg
@@ -37,6 +38,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import Decoder
 from tensorrt_llm._torch.pyexecutor.engine.runners.interface import ScheduledInputs
 from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+from tensorrt_llm._torch.speculative.interface import SpecMetadata
 from tensorrt_llm._torch.utils import (
     get_per_request_prefill_cuda_graph_flag,
     make_weak_ref,
@@ -838,11 +840,17 @@ def test_padded_context_replay_with_spec_worker_matches_eager():
     padded = buffer[..., :16]
     assert not padded.is_contiguous()
     attn_metadata = SimpleNamespace(num_contexts=1, padded_num_tokens=16, num_tokens=12)
-    spec_metadata = SimpleNamespace(
+    spec_metadata = SpecMetadata(
+        max_num_requests=1,
+        max_draft_len=0,
+        max_total_draft_tokens=0,
         gather_ids=torch.arange(12, device="cuda"),
-        is_layer_capture=lambda layer_idx: False,
         skip_verify_row_gather=False,
     )
+    spec_metadata.is_layer_capture = mock_target(
+        "tensorrt_llm._torch.speculative.interface:SpecMetadata.is_layer_capture",
+        bound=True,
+    )(lambda layer_id: False)
 
     def forward():
         return model.forward(attn_metadata, position_ids=padded, spec_metadata=spec_metadata)

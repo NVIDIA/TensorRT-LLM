@@ -5,6 +5,7 @@
 from types import SimpleNamespace
 
 import pytest
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import ADPShapeAgreement
 from tensorrt_llm._torch.pyexecutor.py_executor import (
@@ -219,11 +220,16 @@ def test_exact_bucket_must_match_the_selected_graph_key():
 def test_can_queue_reuses_policy_agreement_without_another_collective(peer_sizes, expected):
     batch = _Batch([object()] * 3)
 
-    def reject_allgather(_value):
+    @mock_target(
+        "tensorrt_llm._torch.distributed.communicator:Distributed.tp_allgather",
+        bound=True,
+    )
+    def reject_allgather(obj, *, small_payload=False):
         raise AssertionError("cached agreement issued another collective")
 
     executor = PyExecutor.__new__(PyExecutor)
     executor.enable_attention_dp = True
+    executor.active_requests = []
     executor.dist = SimpleNamespace(tp_size=8, tp_allgather=reject_allgather)
     executor.model_engine = SimpleNamespace(
         _dspark_confidence_enabled=True,
@@ -234,7 +240,10 @@ def test_can_queue_reuses_policy_agreement_without_another_collective(peer_sizes
     executor.drafter = None
     executor.iter_counter = 9
     executor._dspark_dynamic_handled_signature = (9, id(batch), 3, 0, 3)
-    executor._handle_dynamic_draft_len = lambda _batch: None
+    executor._handle_dynamic_draft_len = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_dynamic_draft_len",
+        bound=True,
+    )(lambda scheduled_batch: None)
 
     assert executor._can_queue(batch) == expected
 
@@ -263,6 +272,7 @@ def _draft_len_executor(*, confidence_enabled):
     )
     executor.speculation_permanently_disabled = False
     executor.iter_counter = 9
+    executor.dist = None
     return executor
 
 
@@ -286,7 +296,11 @@ def test_confidence_draft_len_runs_only_once_per_iteration():
     batch = _Batch([request])
     calls = 0
 
-    def select_draft_len(_batch):
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._dspark_confidence_draft_len",
+        bound=True,
+    )
+    def select_draft_len(scheduled_batch):
         nonlocal calls
         calls += 1
         return 3
@@ -390,7 +404,10 @@ def _policy_executor():
     runner.agreed_ragged_bucket = 99
     runner.ragged_pad_verify_len = 4
     runner.ragged_zero_real_high_rows = 2
-    executor.model_engine._get_spec_worker = lambda: worker
+    executor.model_engine._get_spec_worker = mock_target(
+        "tensorrt_llm._torch.pyexecutor.model_engine:ModelEngine._get_spec_worker",
+        bound=True,
+    )(lambda: worker)
     executor.model_engine._dspark_trims_submitted_tokens = True
     executor.model_engine._dspark_device_budget = 99
     executor.model_engine.fit_ragged_verify_lens = Mock(return_value=12)

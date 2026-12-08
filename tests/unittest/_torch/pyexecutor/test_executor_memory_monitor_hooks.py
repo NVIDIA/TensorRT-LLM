@@ -28,9 +28,11 @@ import contextlib
 import threading
 from types import MethodType, SimpleNamespace
 from unittest import mock
+from unittest.mock import DEFAULT
 
 import pytest
 import torch
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch import virtual_memory
 from tensorrt_llm._torch.memory.monitor import tagging, triggers
@@ -57,12 +59,21 @@ class _FailingManager:
 def reported(monkeypatch):
     """Messages ``materialize_with_tag`` hands to the monitor."""
     seen = []
+
+    @mock_target("tensorrt_llm._torch.memory.monitor.triggers:notify_error")
+    def notify_error(
+        message: str | None = None,
+        *,
+        error: BaseException | None = None,
+        owner: object | None = None,
+        background: bool = False,
+    ) -> None:
+        seen.append(message)
+
     monkeypatch.setattr(virtual_memory, "get_virtual_memory_manager", _FailingManager)
-    monkeypatch.setattr(
-        virtual_memory.monitor_triggers, "notify_error", lambda m, **_: seen.append(m)
-    )
+    monkeypatch.setattr(virtual_memory.monitor_triggers, "notify_error", notify_error)
     # A second report from the executor would land here.
-    monkeypatch.setattr(pe.monitor_triggers, "notify_error", lambda m, **_: seen.append(m))
+    monkeypatch.setattr(pe.monitor_triggers, "notify_error", notify_error)
     return seen
 
 
@@ -99,6 +110,8 @@ def test_single_rank_wakeup_reports_a_failed_materialize(reported, monkeypatch):
 
 def test_sleep_listener_reports_a_failed_wakeup_once(reported, monkeypatch):
     """The listener thread of a rank > 0 catches the failure itself."""
+    from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
+
     monkeypatch.setattr(pe, "set_thread_local_mpi_comm", lambda *_: None)
     monkeypatch.setattr(pe, "CUASSERT", lambda *_: None)
     monkeypatch.setattr(pe, "cudart", SimpleNamespace(cudaSetDevice=lambda *_: None))
@@ -115,11 +128,64 @@ def test_sleep_listener_reports_a_failed_wakeup_once(reported, monkeypatch):
     executor.device_id = 0
     executor.dist = SimpleNamespace(rank=1)
     executor._sleep_wakeup_comm = comm
-    executor.control_request_barrier = threading.Event()
-    executor.control_request_barrier.set()
+    control_request_barrier = threading.Event()
+    control_request_barrier.set()
+    executor.control_request_barrier = control_request_barrier
     executor.control_action_done = threading.Event()
     executor._active_control_id = None
-    executor._run_mnnvl_checkpoint_resources = mock.Mock()
+    executor._sleep_wakeup_pending_aborts = {}
+    executor._sleep_wakeup_pending_abort_lock = threading.Lock()
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._has_mnnvl_checkpoint_resources",
+        bound=True,
+    )
+    def has_mnnvl_checkpoint_resources(tags: list[ExecutorMemoryType]) -> bool:
+        return False
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor.validate_sleep_tags",
+        bound=True,
+    )
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor.validate_sleep_config",
+        bound=True,
+    )
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor.validate_memory_release",
+        bound=True,
+    )
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor.invalidate_v1_prefix_cache_for_sleep",
+        bound=True,
+    )
+    def reject_sleep_operation(tags: list[ExecutorMemoryType]) -> None:
+        raise RuntimeError(f"Unexpected sleep operation for {tags}")
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor.release_memory",
+        bound=True,
+    )
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor.materialize_memory",
+        bound=True,
+    )
+    def reject_native_memory_operation(tags: tuple[str, ...]) -> None:
+        raise RuntimeError(f"Unexpected native memory operation for {tags}")
+
+    executor._has_mnnvl_checkpoint_resources = has_mnnvl_checkpoint_resources
+    executor.validate_sleep_tags = reject_sleep_operation
+    executor.validate_sleep_config = reject_sleep_operation
+    executor.validate_memory_release = reject_sleep_operation
+    executor.invalidate_v1_prefix_cache_for_sleep = reject_sleep_operation
+    executor.release_memory = reject_native_memory_operation
+    executor.materialize_memory = reject_native_memory_operation
+    executor._run_mnnvl_checkpoint_resources = mock.Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._run_mnnvl_checkpoint_resources",
+            bound=True,
+        )(lambda action, tags: DEFAULT)
+    )
 
     executor._sleep_wakeup_listener_loop()
 
@@ -203,7 +269,10 @@ def test_crashed_rank_arms_its_watchdog_before_the_report(monkeypatch):
     executor.dist = SimpleNamespace(world_size=2)
     executor.garbage_collection_gen0_threshold = None
     executor._event_loop_error_delivered = threading.Event()
-    executor._executor_loop_cleanup = lambda: events.append("cleanup")
+    executor._executor_loop_cleanup = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._executor_loop_cleanup",
+        bound=True,
+    )(lambda: events.append("cleanup"))
 
     def crash():
         raise torch.OutOfMemoryError("CUDA out of memory")
@@ -303,12 +372,17 @@ def test_a_loop_that_ends_without_shutdown_leaves_the_monitor(monitor_state, mon
     executor.garbage_collection_gen0_threshold = None
     executor._memory_monitor_token = token
     executor._rank_reporter = None
+    executor.dist = SimpleNamespace(rank=0, world_size=1)
+    executor._event_loop_error_delivered = threading.Event()
 
     def loop():
         executor._event_loop_completed = True
 
     executor.event_loop = loop
-    executor._executor_loop_cleanup = lambda: None
+    executor._executor_loop_cleanup = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._executor_loop_cleanup",
+        bound=True,
+    )(lambda: None)
 
     executor._event_loop_wrapper()
 
@@ -351,12 +425,20 @@ def test_a_failed_shutdown_step_still_leaves_the_monitor(monkeypatch):
     executor = object.__new__(pe.PyExecutor)
     executor._openengine_node_server = None
     executor.worker_started = True
+    executor._memory_monitor_token = None
 
-    def fail():
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.executor_request_queue:ExecutorRequestQueue.enqueue_shutdown_request",
+        bound=True,
+    )
+    def fail() -> None:
         raise RuntimeError("KV connector shutdown failed")
 
     executor.executor_request_queue = SimpleNamespace(enqueue_shutdown_request=fail)
-    executor._release_memory_monitor = lambda: released.append(True)
+    executor._release_memory_monitor = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._release_memory_monitor",
+        bound=True,
+    )(lambda: released.append(True))
 
     with pytest.raises(RuntimeError, match="KV connector shutdown failed"):
         executor._release_execution_resources()
@@ -468,6 +550,7 @@ def test_an_unmonitored_executor_says_why_it_has_no_reports(monkeypatch):
     executor._memory_monitor_released = False
     executor._disable_mpi = False
     executor.dist = SimpleNamespace(rank=0, world_size=2)
+    executor.llm_args = SimpleNamespace(memory_monitor_config=None)
     rank_one = {
         "tag": "on_demand",
         "rank": 1,

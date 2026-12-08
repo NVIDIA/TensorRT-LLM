@@ -23,7 +23,7 @@ from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import ANY, Mock, call, patch
+from unittest.mock import ANY, DEFAULT, Mock, call, patch
 
 import numpy as np
 import pytest
@@ -62,7 +62,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import (
     sparse_arena_shapes,
     sparse_batch_shape,
 )
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState, LlmRequestType
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
@@ -447,7 +447,11 @@ def _make_cache_config_for_test(
     cache_manager._can_publish_block_reuse = not is_draft
     cache_manager.enable_joint_kv_cache_reuse = False
     cache_manager.reuse_match_backoff = 0
-    cache_manager.get_layer_bytes_per_token = lambda **_: 128
+    cache_manager.get_layer_bytes_per_token = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "get_layer_bytes_per_token",
+        bound=True,
+    )(lambda local_layer_idx, data_role: 128)
     # Mirrors __init__: without helix the ledger block equals the physical
     # page (the helper re-enacts construction for partial instances).
     cache_manager._ledger_tokens_per_block = 128
@@ -2683,20 +2687,30 @@ def test_extra_tokens_are_in_context_capacity() -> None:
 
 @pytest.mark.parametrize("guard", [None, "context_only", "compression", "connector"])
 def test_try_commit_blocks_at_context_end(guard: str | None) -> None:
-    request = SimpleNamespace(
-        py_request_id=1,
-        is_dummy_request=False,
-        is_context_only_request=guard == "context_only",
-        context_current_position=10,
-        context_remaining_length=0,
-        get_tokens_view=lambda beam_id: np.arange(10, dtype=np.int32),
+    request_type = (
+        LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY
+        if guard == "context_only"
+        else LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION
     )
+    request = LlmRequest(
+        request_id=1,
+        max_new_tokens=1,
+        input_tokens=list(range(10)),
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+        llm_request_type=request_type,
+    )
+    request.context_current_position = 10
     kv_cache = _FakeKVCache(num_committed_tokens=4)
     manager = _make_publishing_manager(BlockReusePolicy.ALL_REUSABLE)
     manager.kv_compression_manages_history = guard == "compression"
     manager.kv_connector_manager = Mock() if guard == "connector" else None
     manager.kv_cache_map = {request.py_request_id: kv_cache}
-    manager._augment_tokens_for_block_reuse = lambda tokens, request, start, end: tokens[start:end]
+    manager._augment_tokens_for_block_reuse = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "_augment_tokens_for_block_reuse",
+        bound=True,
+    )(lambda tokens, req, start=0, end=None: tokens[start:end])
 
     manager.try_commit_blocks(request)
 
@@ -2857,6 +2871,12 @@ def test_long_spec_rejection_rewinds_real_cache(
     manager.kv_compression_manages_history = False
     manager._sharing = None
     manager.enable_block_reuse = False
+    manager.block_reuse_policy = BlockReusePolicy.ALL_REUSABLE
+    manager.kv_connector_manager = None
+    manager.tokens_per_block = 64
+    manager.max_beam_width = 1
+    manager.vocab_size = None
+    manager._kept_growth_slack = {}
     req = SimpleNamespace(
         py_request_id=1,
         state=LlmRequestState.GENERATION_IN_PROGRESS,
@@ -2957,7 +2977,12 @@ def test_drop_context_allocation_frees_and_rewinds() -> None:
     request = _revert_context_request(93)
     manager = object.__new__(KVCacheManagerV2)
     manager.tokens_per_block = 64
-    manager.free_resources = Mock()
+    manager.free_resources = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2.free_resources",
+            bound=True,
+        )(lambda request, pin_on_release=False: DEFAULT)
+    )
 
     manager.drop_context_allocation(request)
 
@@ -2993,9 +3018,17 @@ def test_draft_manager_keeps_shared_progress_across_context_and_generation() -> 
     manager._mirror_uses_draft_view = True
     manager.kv_cache_map = {request.py_request_id: kv_cache}
     observed_progress_views = []
+    expected_cache = kv_cache
 
-    def resume_and_restore(request_id, current_cache):
-        assert (request_id, current_cache) == (request.py_request_id, kv_cache)
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "_resume_and_restore",
+        bound=True,
+    )
+    def resume_and_restore(
+        req_id: int, kv_cache, optional_reuse_groups=None, *, optional_reuse_endpoints=None
+    ) -> bool:
+        assert (req_id, kv_cache) == (request.py_request_id, expected_cache)
         observed_progress_views.append(request.use_draft_model)
         return True
 
@@ -3953,7 +3986,13 @@ def _prefill(manager: KVCacheManagerV2, prompt: list[int], boundaries: list[int]
     )
     kv_cache = _FakeKVCache(num_committed_tokens=0)
     manager.kv_cache_map[request.py_request_id] = kv_cache
-    manager._reuse_token_source = Mock(return_value=prompt)
+    manager._reuse_token_source = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._reuse_token_source",
+            bound=True,
+        )(lambda req: DEFAULT),
+        return_value=prompt,
+    )
     for end in boundaries:
         request.context_current_position = end
         request.context_remaining_length = len(prompt) - end
@@ -4286,13 +4325,15 @@ def _adp_dummy_executor(
 
     executor = object.__new__(PyExecutor)
     executor.resource_manager = ResourceManager(managers)
-    executor.kv_cache_manager = managers[ResourceManagerType.KV_CACHE_MANAGER]
-    executor.draft_kv_cache_manager = managers[ResourceManagerType.DRAFT_KV_CACHE_MANAGER]
+    kv_cache_manager = managers[ResourceManagerType.KV_CACHE_MANAGER]
+    draft_kv_cache_manager = managers[ResourceManagerType.DRAFT_KV_CACHE_MANAGER]
+    executor.kv_cache_manager = kv_cache_manager
+    executor.draft_kv_cache_manager = draft_kv_cache_manager
     executor.scheduler = KVCacheV2Scheduler(
         max_batch_size=4,
         max_num_tokens=128,
-        kv_cache_manager=executor.kv_cache_manager,
-        draft_kv_cache_manager=executor.draft_kv_cache_manager,
+        kv_cache_manager=kv_cache_manager,
+        draft_kv_cache_manager=draft_kv_cache_manager,
         scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
     )
     executor.enable_attention_dp = True
@@ -4311,6 +4352,7 @@ def _adp_dummy_executor(
     executor._enable_scheduler_aware_adp_dummy = False
     executor._enable_non_overlap_adp_forward_intent = False
     executor._benchmark_fill_phase_active = False
+    executor.num_fetch_requests = 0
     executor._is_kv_manager_v2 = True
     executor.enable_joint_kv_cache_reuse = joint_reuse
     return executor, managers
@@ -4849,15 +4891,39 @@ def test_preemption_waits_for_a_connector_still_reading_the_victims_pages(
     # Reports a save in flight for every request, which is the only answer the
     # deferral depends on; the rest is what free_resources reaches for.
     connector = SimpleNamespace(
-        request_finished=lambda *_args: True,
+        request_finished=mock_target(
+            "tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector:KvCacheConnectorManager."
+            "request_finished",
+            bound=True,
+        )(lambda req, cache_block_ids, cache_block_ids_by_layer_group=None: True),
         capacity_only=False,
         prefix_reservations_enabled=False,
         # Declining keeps the allocation hooks out of a preemption test.
-        should_add_sequence=lambda _req: False,
-        release_unstarted_prefix_loads=lambda _req: None,
-        has_pending_load=lambda _req: False,
-        release_prefix_reservation=lambda _req: None,
-        reset_request_state=lambda _req: None,
+        should_add_sequence=mock_target(
+            "tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector:KvCacheConnectorManager."
+            "should_add_sequence",
+            bound=True,
+        )(lambda request: False),
+        release_unstarted_prefix_loads=mock_target(
+            "tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector:KvCacheConnectorManager."
+            "release_unstarted_prefix_loads",
+            bound=True,
+        )(lambda request: None),
+        has_pending_load=mock_target(
+            "tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector:KvCacheConnectorManager."
+            "has_pending_load",
+            bound=True,
+        )(lambda request: False),
+        release_prefix_reservation=mock_target(
+            "tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector:KvCacheConnectorManager."
+            "release_prefix_reservation",
+            bound=True,
+        )(lambda request: None),
+        reset_request_state=mock_target(
+            "tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector:KvCacheConnectorManager."
+            "reset_request_state",
+            bound=True,
+        )(lambda request: None),
     )
     manager.kv_connector_manager = connector
     try:
@@ -5422,7 +5488,11 @@ def test_live_storage_stats_use_the_manager_api() -> None:
     manager = make_host_cache_manager()
     manager.impl = Mock(wraps=core, cache_tier_list=core.cache_tier_list)
     manager.tokens_per_block = TOKENS_PER_BLOCK
-    manager._storage_pool_groups_by_window = lambda: {}
+    manager._storage_pool_groups_by_window = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "_storage_pool_groups_by_window",
+        bound=True,
+    )(lambda: {})
     manager._cold_pool_group_membership_cache = None
     cache = core.create_kv_cache()
     try:
@@ -5482,16 +5552,49 @@ def test_iteration_stats_reports_physical_pool_groups_without_window_metadata(
         get_and_reset_iteration_reused_blocks_by_level=lambda: {},
         get_and_reset_iteration_connector_reused_blocks=lambda: {},
     )
-    manager._stats_life_cycle_metadata = lambda: {3: (1, None, "ssm")}
-    manager._storage_pool_groups_by_window = lambda: {}
-    manager._get_and_reset_iteration_peak_block_stats_by_level = lambda num_levels: [
-        [None, None] for _ in range(num_levels)
-    ]
-    manager._get_storage_statistics = lambda _level: [
-        SimpleNamespace(slot_sizes=[64], total=10, free=3, evictable=6),
-        SimpleNamespace(slot_sizes=[1024], total=20, free=10, evictable=5),
-    ]
-    manager._build_pool_group_iteration_stats = lambda pool_group_id, *_args: pool_group_id
+    manager._stats_life_cycle_metadata = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "_stats_life_cycle_metadata",
+        bound=True,
+    )(lambda: {3: (1, None, "ssm")})
+    manager._storage_pool_groups_by_window = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "_storage_pool_groups_by_window",
+        bound=True,
+    )(lambda: {})
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "_get_and_reset_iteration_peak_block_stats_by_level",
+        bound=True,
+    )
+    def get_peak_block_stats(num_cache_levels: int) -> list[list[None]]:
+        return [[None, None] for _ in range(num_cache_levels)]
+
+    manager._get_and_reset_iteration_peak_block_stats_by_level = get_peak_block_stats
+    manager._get_storage_statistics = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "_get_storage_statistics",
+        bound=True,
+    )(
+        lambda cache_level: [
+            SimpleNamespace(slot_sizes=[64], total=10, free=3, evictable=6),
+            SimpleNamespace(slot_sizes=[1024], total=20, free=10, evictable=5),
+        ]
+    )
+    manager._build_pool_group_iteration_stats = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "_build_pool_group_iteration_stats",
+        bound=True,
+    )(
+        lambda pool_group_id,
+        windows_by_pool_group,
+        primary_stats,
+        secondary_stats_by_level,
+        primary_peak_stats,
+        secondary_peak_stats_by_level,
+        pool_group_delta: pool_group_id
+    )
 
     stats = manager.get_iteration_stats()
 
@@ -5535,11 +5638,19 @@ def _make_admission_manager(
     manager.kv_cache_type = CacheType.SELF
     manager.is_estimating_kv_cache = is_estimating_kv_cache
     manager._spec_recompute_tail = 0
-    manager._disagg_transfer_overwrites_whole_cached_prefix = lambda: overwrites_whole_cached_prefix
+    manager._disagg_transfer_overwrites_whole_cached_prefix = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "_disagg_transfer_overwrites_whole_cached_prefix",
+        bound=True,
+    )(lambda: overwrites_whole_cached_prefix)
     manager._allocation_stream = None
     manager._on_allocation_stream = set()
     manager._allocation_ready = {}
-    manager._resume_and_restore = lambda _req_id, _kv_cache: True
+    manager._resume_and_restore = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "_resume_and_restore",
+        bound=True,
+    )(lambda req_id, kv_cache, optional_reuse_groups=None, *, optional_reuse_endpoints=None: True)
     kv_cache = SimpleNamespace(
         is_active=False,
         num_committed_tokens=7,
@@ -5683,7 +5794,11 @@ def test_disagg_gen_init_drops_everything_in_gen_only_benchmark_mode(
 
 def test_cold_pool_group_iteration_stats_sum_all_cold_levels() -> None:
     manager = make_host_cache_manager()
-    manager._cold_pool_group_membership = lambda: ((0, frozenset({0, 1})),)
+    manager._cold_pool_group_membership = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "_cold_pool_group_membership",
+        bound=True,
+    )(lambda: ((0, frozenset({0, 1})),))
     life_cycle_metadata = {
         0: (0, 32, "attention"),
         1: (1, 64, "attention"),
@@ -6516,7 +6631,11 @@ def _host_tier_growth_manager(pinned: int, *, world_size: int = 1) -> KVCacheMan
     quotas = {GPU_LEVEL: 6 << 30, CACHE_LEVEL1: 2 << 30}
     manager.impl.get_quota = lambda level: quotas[level]
     manager.impl.resize = Mock(return_value=True)
-    manager._get_host_backed_pool_bytes = lambda: pinned
+    manager._get_host_backed_pool_bytes = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "_get_host_backed_pool_bytes",
+        bound=True,
+    )(lambda: pinned)
     manager._host_pinnable_bytes = float(10 << 30)
     manager._sparse_batch_staging_bytes = 1 << 30
     manager._host_history_budget = 7 << 30
@@ -7050,6 +7169,9 @@ def test_request_larger_than_host_history_is_rejected_on_arrival() -> None:
     manager = _gen_init_manager(host_capacity_blocks=10)
     manager._host_history_capacity_blocks = 10
     executor = PyExecutor.__new__(PyExecutor)
+    executor.model_engine = SimpleNamespace(
+        max_num_tokens=manager.max_num_tokens, encoder_max_num_tokens=None
+    )
     executor.resource_manager = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: manager})
 
     assert manager.kv_block_budget_applies()
@@ -7095,9 +7217,11 @@ def _offload_setup_manager(
     manager.max_total_draft_tokens = max_total_draft_tokens
     manager.tokens_per_block = 128
     manager.kv_cache_map = {kv_cache_v2_module._GUARD_PAGE_REQUEST_ID: Mock()} if guard_page else {}
-    manager.get_host_backed_pool_groups = lambda: [
-        SimpleNamespace(num_slots=n) for n in local_slots
-    ]
+    manager.get_host_backed_pool_groups = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "get_host_backed_pool_groups",
+        bound=True,
+    )(lambda: [SimpleNamespace(num_slots=n) for n in local_slots])
     return manager
 
 
@@ -7316,7 +7440,14 @@ def test_free_resources_releases_host_history() -> None:
     manager.kv_cache_map = {}
     manager.impl = Mock()
 
-    manager.free_resources(SimpleNamespace(py_request_id=1, request_id=1))
+    request = LlmRequest(
+        request_id=1,
+        max_new_tokens=1,
+        input_tokens=[0],
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+    )
+    manager.free_resources(request)
 
     assert manager._host_history_reservations.reserved_blocks == 0
 
@@ -7803,8 +7934,15 @@ def _make_fresh_fill_manager(
     manager.layer_offsets = {0: 0}
     manager.layer_to_pool_mapping_dict = {0: 0}
     manager.kv_factor = 1
-    manager.get_buffers = lambda layer_idx: buffer
-    manager.get_layer_page_index_scale = lambda layer_idx: 1
+    manager.get_buffers = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2.get_buffers",
+        bound=True,
+    )(lambda layer_idx, kv_layout="NHD", *, mixed_precision_pool="low": buffer)
+    manager.get_layer_page_index_scale = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "get_layer_page_index_scale",
+        bound=True,
+    )(lambda layer_idx: 1)
     return manager
 
 
@@ -7817,7 +7955,14 @@ def test_fresh_fill_covers_pages_on_allocation(monkeypatch: pytest.MonkeyPatch) 
     manager.pp_layers = [0, 1]
     manager.layer_offsets = {0: 0, 1: 1}
     manager.layer_to_pool_mapping_dict = {0: 0, 1: 0}
-    manager.get_buffers = lambda layer_idx: (buffer, other_buffer)[layer_idx]
+    manager.get_buffers = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2.get_buffers",
+        bound=True,
+    )(
+        lambda layer_idx, kv_layout="NHD", *, mixed_precision_pool="low": (buffer, other_buffer)[
+            layer_idx
+        ]
+    )
     order = Mock()
     order.attach_mock(torch.cuda.current_stream.return_value, "stream")
     fill = Mock(wraps=kv_cache_v2_module._fill_kv_pages)
@@ -7991,7 +8136,7 @@ def test_fresh_fill_preserves_kv_across_block_onboard(
 def test_sleep_warns_when_host_capacity_below_gpu(
     host_tiers: list[int], mode: RestoreMode, warning: str | None
 ) -> None:
-    manager = object.__new__(KVCacheManagerV2)
+    manager = make_host_cache_manager()
     # Hot and cold GPU levels both count toward the backup capacity.
     tiers = [GpuCacheTierConfig(quota=16 << 20), GpuCacheTierConfig(quota=16 << 20)]
     tiers.extend(HostCacheTierConfig(quota=quota) for quota in host_tiers)
@@ -8021,7 +8166,7 @@ def test_sleep_rejects_missing_backup_tier_before_native_mutation(
         tiers.append(HostCacheTierConfig(quota=0))
     elif layout == "host_before_last_gpu":
         tiers.extend([HostCacheTierConfig(quota=32 << 20), GpuCacheTierConfig(quota=16 << 20)])
-    manager = object.__new__(KVCacheManagerV2)
+    manager = make_host_cache_manager()
     manager._sleep_restore_mode = None
     manager.impl = Mock(init_config=SimpleNamespace(cache_tiers=tiers))
 
@@ -8044,7 +8189,7 @@ def test_sleep_rejects_missing_backup_tier_before_native_mutation(
 @pytest.mark.parametrize("mode", [RestoreMode.CPU, RestoreMode.PINNED])
 def test_sleep_accepts_disk_backup_without_host_tier(mode: RestoreMode, tmp_path: Path) -> None:
     """Leave disk-backed preservation capacity to the native preflight."""
-    manager = object.__new__(KVCacheManagerV2)
+    manager = make_host_cache_manager()
     manager.impl = Mock(
         init_config=SimpleNamespace(
             cache_tiers=[
@@ -8060,7 +8205,7 @@ def test_sleep_accepts_disk_backup_without_host_tier(mode: RestoreMode, tmp_path
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("mode", [RestoreMode.CPU, RestoreMode.MEMSET])
 def test_sleep_preflight_retires_only_owned_padding_and_guard(mode: RestoreMode) -> None:
-    manager = object.__new__(KVCacheManagerV2)
+    manager = make_host_cache_manager()
     manager.impl = Mock(
         init_config=SimpleNamespace(
             cache_tiers=[GpuCacheTierConfig(quota=32 << 20), HostCacheTierConfig(quota=32 << 20)]
@@ -8077,10 +8222,15 @@ def test_sleep_preflight_retires_only_owned_padding_and_guard(mode: RestoreMode)
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("mode", [RestoreMode.CPU, RestoreMode.PINNED])
 def test_sleep_host_warning_is_deduplicated_across_release_checks(mode: RestoreMode) -> None:
-    manager = object.__new__(KVCacheManagerV2)
+    manager = make_host_cache_manager()
     manager._sleep_restore_mode = None
     manager.event_manager = None
-    manager._restore_memory_bindings = Mock()
+    manager._restore_memory_bindings = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._restore_memory_bindings",
+            bound=True,
+        )(lambda: DEFAULT)
+    )
     manager.impl = Mock(
         init_config=SimpleNamespace(
             cache_tiers=[GpuCacheTierConfig(quota=32 << 20), HostCacheTierConfig(quota=16 << 20)]
@@ -8132,7 +8282,7 @@ def test_sleep_host_warning_is_per_manager_without_retaining_managers() -> None:
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("gpu_quota,host_quota", [(48 << 20, 32 << 20), (32 << 20, 8 << 20)])
 def test_sleep_host_warning_changes_with_capacity(gpu_quota: int, host_quota: int) -> None:
-    manager = object.__new__(KVCacheManagerV2)
+    manager = make_host_cache_manager()
     manager.impl = Mock(
         init_config=SimpleNamespace(
             cache_tiers=[GpuCacheTierConfig(quota=32 << 20), HostCacheTierConfig(quota=16 << 20)]
@@ -8157,7 +8307,7 @@ def test_sleep_host_warning_changes_with_capacity(gpu_quota: int, host_quota: in
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("mode", list(RestoreMode))
 def test_sleep_rechecks_lender_after_successful_validation(mode: RestoreMode) -> None:
-    manager = object.__new__(KVCacheManagerV2)
+    manager = make_host_cache_manager()
     manager._sleep_restore_mode = None
     manager.impl = Mock(
         init_config=SimpleNamespace(
@@ -8178,7 +8328,7 @@ def test_sleep_rechecks_lender_after_successful_validation(mode: RestoreMode) ->
 def test_sleep_rechecks_native_capacity_after_host_warning() -> None:
     from tensorrt_llm.runtime.kv_cache_manager_v2 import OutOfPagesError
 
-    manager = object.__new__(KVCacheManagerV2)
+    manager = make_host_cache_manager()
     manager.impl = Mock(
         init_config=SimpleNamespace(
             cache_tiers=[GpuCacheTierConfig(quota=32 << 20), HostCacheTierConfig(quota=16 << 20)]
@@ -8205,7 +8355,7 @@ def test_sleep_rechecks_native_capacity_after_host_warning() -> None:
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("mode", list(RestoreMode))
 def test_sleep_rejects_locality_domains_before_mutation(mode: RestoreMode) -> None:
-    manager = object.__new__(KVCacheManagerV2)
+    manager = make_host_cache_manager()
     manager._sleep_restore_mode = None
     manager.impl = Mock(num_locality_domains=2)
     for operation in (
@@ -8223,7 +8373,7 @@ def test_sleep_rejects_locality_domains_before_mutation(mode: RestoreMode) -> No
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("mode", list(RestoreMode))
 def test_sleep_rejects_attached_lender_before_mutation(mode: RestoreMode) -> None:
-    manager = object.__new__(KVCacheManagerV2)
+    manager = make_host_cache_manager()
     manager._sharing = Mock()
     manager._sleep_restore_mode = None
     manager.impl = Mock()
@@ -8257,13 +8407,18 @@ def test_wakeup_zeroes_fresh_pools_in_every_mode(mode: RestoreMode) -> None:
 
 @pytest.mark.cpu_only
 def test_wakeup_keeps_native_batch_bindings() -> None:
-    manager = object.__new__(KVCacheManagerV2)
+    manager = make_host_cache_manager()
     manager._sleep_restore_mode = RestoreMode.CPU
     cache = Mock(batch_row=1, is_active=True)
     manager.kv_cache_map = {1: cache}
     manager._stream = Mock()
     manager.impl = Mock()
-    manager._restore_page_index_bufs = Mock()
+    manager._restore_page_index_bufs = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._restore_page_index_bufs",
+            bound=True,
+        )(lambda request_id, kv_cache: DEFAULT)
+    )
 
     manager.materialize_memory()
 
@@ -8281,11 +8436,21 @@ def test_release_failure_does_not_publish_sleep_state(native_ready: bool, error_
     from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError
     from tensorrt_llm.runtime import kv_cache_manager_v2 as native
 
-    manager = object.__new__(KVCacheManagerV2)
+    manager = make_host_cache_manager()
     manager.event_manager = None
     manager._sleep_restore_mode = None
-    manager.validate_sleep_config = Mock()
-    manager._restore_memory_bindings = Mock()
+    manager.validate_sleep_config = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2.validate_sleep_config",
+            bound=True,
+        )(lambda mode: DEFAULT)
+    )
+    manager._restore_memory_bindings = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._restore_memory_bindings",
+            bound=True,
+        )(lambda: DEFAULT)
+    )
     manager.impl = Mock()
     native_error = getattr(native, error_name)
     manager.impl.release_gpu_memory.side_effect = native_error("offload failed")
@@ -8303,8 +8468,13 @@ def test_release_failure_does_not_publish_sleep_state(native_ready: bool, error_
 def test_release_preflight_normalizes_native_capacity_error() -> None:
     from tensorrt_llm.runtime.kv_cache_manager_v2 import OutOfPagesError
 
-    manager = object.__new__(KVCacheManagerV2)
-    manager.validate_sleep_config = Mock()
+    manager = make_host_cache_manager()
+    manager.validate_sleep_config = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2.validate_sleep_config",
+            bound=True,
+        )(lambda mode: DEFAULT)
+    )
     manager.impl = Mock()
     manager.impl.validate_memory_release.side_effect = OutOfPagesError("held pages exceed capacity")
     with pytest.raises(ValueError, match="held pages exceed capacity"):
@@ -8322,11 +8492,21 @@ def test_release_abort_clears_metadata_only_after_reuse_change(
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import ConversationManager
     from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError
 
-    manager = object.__new__(KVCacheManagerV2)
+    manager = make_host_cache_manager()
     manager.event_manager = None
     manager._sleep_restore_mode = None
-    manager.validate_sleep_config = Mock()
-    manager._restore_memory_bindings = Mock()
+    manager.validate_sleep_config = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2.validate_sleep_config",
+            bound=True,
+        )(lambda mode: DEFAULT)
+    )
+    manager._restore_memory_bindings = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._restore_memory_bindings",
+            bound=True,
+        )(lambda: DEFAULT)
+    )
     manager.kv_cache_map = {}
     manager._fresh_pages_filled = {1: {}}
     manager._sharing = None
@@ -8379,10 +8559,15 @@ def test_release_abort_clears_metadata_only_after_reuse_change(
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("mode", list(RestoreMode))
 def test_sleep_reset_notifies_dependent_caches_only_for_discard(mode: RestoreMode) -> None:
-    manager = object.__new__(KVCacheManagerV2)
+    manager = make_host_cache_manager()
     manager.event_manager = None
     manager._sleep_restore_mode = None
-    manager.validate_sleep_config = Mock()
+    manager.validate_sleep_config = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2.validate_sleep_config",
+            bound=True,
+        )(lambda mode: DEFAULT)
+    )
     manager.kv_cache_map = {}
     manager._fresh_pages_filled = {1: {}}
     manager.conversation_manager = Mock()
@@ -8404,10 +8589,15 @@ def test_sleep_reset_notifies_dependent_caches_only_for_discard(mode: RestoreMod
 def test_release_recovery_requires_restored_python_bindings() -> None:
     from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError
 
-    manager = object.__new__(KVCacheManagerV2)
+    manager = make_host_cache_manager()
     manager.event_manager = None
     manager._sleep_restore_mode = None
-    manager.validate_sleep_config = Mock()
+    manager.validate_sleep_config = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2.validate_sleep_config",
+            bound=True,
+        )(lambda mode: DEFAULT)
+    )
     manager.impl = Mock()
     manager.impl.release_gpu_memory.side_effect = MemoryError("backup allocation failed")
     manager.impl.is_memory_ready.return_value = True
@@ -8420,13 +8610,18 @@ def test_release_recovery_requires_restored_python_bindings() -> None:
 
 @pytest.mark.cpu_only
 def test_native_owns_unbatched_resume_intent() -> None:
-    manager = object.__new__(KVCacheManagerV2)
+    manager = make_host_cache_manager()
     manager._sleep_restore_mode = RestoreMode.CPU
     active = Mock(is_active=True, batch_row=None)
     inactive = Mock(is_active=False, batch_row=None)
     manager.kv_cache_map = {1: active, 2: inactive}
     manager.impl = Mock()
-    manager._restore_page_index_bufs = Mock()
+    manager._restore_page_index_bufs = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._restore_page_index_bufs",
+            bound=True,
+        )(lambda request_id, kv_cache: DEFAULT)
+    )
     manager._stream = Mock()
 
     manager.materialize_memory()
@@ -8440,7 +8635,7 @@ def test_native_owns_unbatched_resume_intent() -> None:
 
 @pytest.mark.cpu_only
 def test_release_repeats_require_matching_restore_mode() -> None:
-    manager = object.__new__(KVCacheManagerV2)
+    manager = make_host_cache_manager()
     manager._sleep_restore_mode = RestoreMode.CPU
     manager.impl = Mock()
     manager.release_memory(RestoreMode.CPU)
@@ -8456,10 +8651,20 @@ def test_event_publication_failure_preserves_release_outcome(native_failure: boo
     from tensorrt_llm._torch.pyexecutor.kv_cache_events import StreamingKVCacheEventManager
     from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError
 
-    manager = object.__new__(KVCacheManagerV2)
+    manager = make_host_cache_manager()
     manager._sleep_restore_mode = None
-    manager.validate_sleep_config = Mock()
-    manager._restore_memory_bindings = Mock()
+    manager.validate_sleep_config = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2.validate_sleep_config",
+            bound=True,
+        )(lambda mode: DEFAULT)
+    )
+    manager._restore_memory_bindings = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._restore_memory_bindings",
+            bound=True,
+        )(lambda: DEFAULT)
+    )
     manager.impl = Mock()
     manager.event_manager = Mock(spec=StreamingKVCacheEventManager, dropped_batches=0)
     manager.flush_iteration_events = Mock(side_effect=RuntimeError("event sink failed"))
@@ -8538,15 +8743,38 @@ def _make_guard_manager(
         manager.impl.release_gpu_memory.side_effect = lambda **kwargs: kv_cache.suspend()
         manager.impl.materialize_gpu_memory.side_effect = lambda **kwargs: kv_cache.resume(None)
 
-    def create_kv_cache(request_id: int, *args: object, **kwargs: object) -> object | None:
-        del args, kwargs
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._create_kv_cache",
+        bound=True,
+    )
+    def create_kv_cache(
+        request_id: int,
+        lora_task_id: int | None,
+        input_tokens: object,
+        *,
+        cache_salt: str | None = None,
+        is_dummy: bool = False,
+        enable_request_stats: bool = False,
+        expected_prompt_length: int | None = None,
+        kv_cache_retention_config: object = None,
+        custom_priority_callback: object = None,
+        locality_domain_id: int | None = None,
+        optional_reuse_max_backtrack: int = 0,
+    ) -> object | None:
         if kv_cache is not None:
             manager.kv_cache_map[request_id] = kv_cache
         return kv_cache
 
     manager._create_kv_cache = create_kv_cache
-    manager.get_buffers = lambda layer_idx: buffer
-    manager.get_batch_cache_indices = lambda request_ids, layer_idx: [[page]]
+    manager.get_buffers = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2.get_buffers",
+        bound=True,
+    )(lambda layer_idx, kv_layout="NHD", *, mixed_precision_pool="low": buffer)
+    manager.get_batch_cache_indices = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "get_batch_cache_indices",
+        bound=True,
+    )(lambda request_ids, layer_idx=None, num_blocks_per_seq=None, *, raw_indices=False: [[page]])
     return manager
 
 
@@ -8686,7 +8914,10 @@ def test_warmup_zeroing_preserves_guard_page(monkeypatch: pytest.MonkeyPatch) ->
     manager.layer_offsets = {0: 0}
     manager.layer_specs = None
     manager.layer_to_pool_mapping_dict = {0: 0}
-    manager.get_buffers = lambda layer_idx, kv_layout="NHD": buffer
+    manager.get_buffers = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2.get_buffers",
+        bound=True,
+    )(lambda layer_idx, kv_layout="NHD", *, mixed_precision_pool="low": buffer)
     manager._guard_page_by_layer = {0: guard_page}
     manager._guard_page_value = float("nan")
 
@@ -8704,7 +8935,10 @@ def test_warmup_scan_leaves_host_backed_history_alone(offload: bool) -> None:
     manager.layer_offsets = {0: 0, 1: 1}
     manager.layer_to_pool_mapping_dict = {0: 0, 1: 1}
     manager.layer_specs = None
-    manager.get_buffers = lambda layer_idx, kv_layout="NHD": torch.ones(2)
+    manager.get_buffers = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2.get_buffers",
+        bound=True,
+    )(lambda layer_idx, kv_layout="NHD", *, mixed_precision_pool="low": torch.ones(2))
     # Layer 0's KEY pages are offloaded history; layer 1's are device memory.
     manager.impl = SimpleNamespace(
         is_sparse=lambda layer_id, role: layer_id == LayerId(0) and role == Role.KEY
@@ -8763,13 +8997,23 @@ def _make_window_crossing_manager() -> KVCacheManagerV2:
     return manager
 
 
+def _make_window_crossing_request(request_id: int = 1) -> LlmRequest:
+    return LlmRequest(
+        request_id=request_id,
+        max_new_tokens=1,
+        input_tokens=[0],
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+    )
+
+
 def test_window_crossing_logs_once_with_capacity_and_blocks(monkeypatch) -> None:
     manager = _make_window_crossing_manager()
     fake_logger = _FakeLogger()
     monkeypatch.setattr(kv_cache_v2_module, "logger", (fake_logger))
 
     kv_cache = _FakeWindowedKVCache({0: [7, 8, 9]})
-    request = SimpleNamespace(py_request_id=42)
+    request = _make_window_crossing_request(42)
 
     manager._log_window_crossing(request, kv_cache, 2047, 2049, "generation")
 
@@ -8805,7 +9049,7 @@ def test_window_crossing_is_silent_without_a_crossing(
     monkeypatch.setattr(kv_cache_v2_module, "logger", (fake_logger))
 
     manager._log_window_crossing(
-        SimpleNamespace(py_request_id=1),
+        _make_window_crossing_request(),
         _FakeWindowedKVCache({0: [1]}),
         pre_capacity,
         new_capacity,
@@ -8845,7 +9089,7 @@ def test_window_crossing_does_not_query_the_logger_without_a_crossing(
     monkeypatch.setattr(kv_cache_v2_module, "logger", (fake_logger))
 
     manager._log_window_crossing(
-        SimpleNamespace(py_request_id=1),
+        _make_window_crossing_request(),
         _FakeWindowedKVCache({0: [1]}),
         pre_capacity,
         new_capacity,
@@ -8872,7 +9116,11 @@ def test_window_crossing_follows_the_logger_severity_order(monkeypatch, level, e
     monkeypatch.setattr(kv_cache_v2_module, "logger", (fake_logger))
 
     manager._log_window_crossing(
-        SimpleNamespace(py_request_id=1), _FakeWindowedKVCache({0: [1]}), 2047, 2049, "context"
+        _make_window_crossing_request(),
+        _FakeWindowedKVCache({0: [1]}),
+        2047,
+        2049,
+        "context",
     )
 
     assert len(fake_logger.messages) == expected
@@ -8910,7 +9158,11 @@ def test_window_crossing_honours_per_module_log_levels(
 
     manager = _make_window_crossing_manager()
     manager._log_window_crossing(
-        SimpleNamespace(py_request_id=1), _FakeWindowedKVCache({0: [1]}), 2047, 2049, "context"
+        _make_window_crossing_request(),
+        _FakeWindowedKVCache({0: [1]}),
+        2047,
+        2049,
+        "context",
     )
 
     assert len(recorded) == expected
@@ -8927,7 +9179,11 @@ def test_window_crossing_survives_unreadable_page_indices(monkeypatch) -> None:
             raise KeyError("no base buffer")
 
     manager._log_window_crossing(
-        SimpleNamespace(py_request_id=1), _BrokenKVCache(), 2047, 2049, "context"
+        _make_window_crossing_request(),
+        _BrokenKVCache(),
+        2047,
+        2049,
+        "context",
     )
 
     assert len(fake_logger.messages) == 1
@@ -9145,20 +9401,25 @@ def test_generation_token_slice_shares_token_view() -> None:
 def test_try_commit_generation_blocks_commits_only_materialized_prefix(
     prompt_len: int, augments: bool
 ) -> None:
-    request = SimpleNamespace(
-        py_request_id=1,
-        is_dummy_request=False,
-        is_context_only_request=False,
-        prompt_len=prompt_len,
-        max_beam_num_tokens=15,
-        state=LlmRequestState.GENERATION_IN_PROGRESS,
-        get_tokens_view=lambda beam_id: np.arange(15, dtype=np.int32),
+    request = LlmRequest(
+        request_id=1,
+        max_new_tokens=15 - prompt_len,
+        input_tokens=list(range(prompt_len)),
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
     )
+    request.state = LlmRequestState.GENERATION_IN_PROGRESS
+    for token in range(prompt_len, 15):
+        request.add_new_token(token, 0)
     kv_cache = _FakeKVCache(num_committed_tokens=10)
     manager = _make_publishing_manager(BlockReusePolicy.ALL_REUSABLE)
     manager.kv_cache_map = {request.py_request_id: kv_cache}
     manager._augment_tokens_for_block_reuse = Mock(
-        side_effect=lambda tokens, request, start, end: tokens[start:end]
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+            "_augment_tokens_for_block_reuse",
+            bound=True,
+        )(lambda tokens, req, start=0, end=None: tokens[start:end])
     )
 
     manager.try_commit_generation_blocks(request)
@@ -9170,13 +9431,14 @@ def test_try_commit_generation_blocks_commits_only_materialized_prefix(
 
 
 def test_try_commit_generation_blocks_finalizes_without_new_tokens() -> None:
-    request = SimpleNamespace(
-        py_request_id=1,
-        is_dummy_request=False,
-        is_context_only_request=False,
-        max_beam_num_tokens=11,
-        state=LlmRequestState.GENERATION_COMPLETE,
+    request = LlmRequest(
+        request_id=1,
+        max_new_tokens=1,
+        input_tokens=list(range(11)),
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
     )
+    request.state = LlmRequestState.GENERATION_COMPLETE
     kv_cache = _FakeKVCache(num_committed_tokens=10)
     manager = _make_publishing_manager(BlockReusePolicy.ALL_REUSABLE)
     manager.kv_cache_map = {request.py_request_id: kv_cache}
@@ -9623,11 +9885,10 @@ class TestVetoedContextChunk:
     @staticmethod
     def _veto(manager, output):
         """Another attention-DP rank had nothing to run, so this batch is skipped."""
-        from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-
         executor = object.__new__(PyExecutor)
         executor._is_kv_manager_v2 = True
         executor.kv_cache_manager = manager
+        executor.draft_kv_cache_manager = None
         executor.kv_connector_manager = None
         executor.enable_joint_kv_cache_reuse = False
         executor._num_skipped_forward_ctx_chunks = 0
@@ -9643,8 +9904,6 @@ class TestVetoedContextChunk:
     def test_chunk_dropped_after_scheduling_is_given_back(self, manager) -> None:
         """A chunk the scheduler grew but _schedule drops (here the KV-length cap) gives the growth
         back, so the next iteration's different chunk resizes from capacity == history."""
-        from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-
         scheduler = self._scheduler(manager, 256)
         short_turn = self._request(1, 96, "short", estimate=96)
         long_turn = self._request(2, 1500, "long", estimate=1500)
@@ -9661,9 +9920,16 @@ class TestVetoedContextChunk:
         executor.enable_batch_waiting = False
         executor._is_kv_manager_v2 = True
         executor.enable_joint_kv_cache_reuse = False
-        executor._cap_context_by_total_kv_len = lambda requests: [
-            r for r in requests if r.py_request_id != long_turn.py_request_id
-        ]
+        executor.draft_kv_cache_manager = None
+
+        @mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._cap_context_by_total_kv_len",
+            bound=True,
+        )
+        def cap_context_by_total_kv_len(context_requests):
+            return [r for r in context_requests if r.py_request_id != long_turn.py_request_id]
+
+        executor._cap_context_by_total_kv_len = cap_context_by_total_kv_len
         scheduled, _, _ = PyExecutor._schedule(executor)
         assert long_turn.py_request_id not in [r.py_request_id for r in scheduled.context_requests]
 

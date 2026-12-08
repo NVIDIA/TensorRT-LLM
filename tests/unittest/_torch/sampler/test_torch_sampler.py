@@ -22,6 +22,7 @@ import numpy as np
 import pytest
 import torch
 from scipy.stats import power_divergence
+from test_common.interface_checks import mock_target
 from utils.util import UutProvider, assert_no_cuda_sync, force_ampere, run_test_with_warmup
 
 import tensorrt_llm._torch.pyexecutor.sampler.sampler as sampler_module
@@ -78,13 +79,17 @@ class TestSetupSamplerStepRequestSelection:
         is_attention_dp_dummy: bool = False,
         is_finished: bool = False,
     ) -> LlmRequest:
-        return cast(
-            LlmRequest,
-            SimpleNamespace(
-                is_attention_dp_dummy=is_attention_dp_dummy,
-                is_finished=is_finished,
-            ),
+        request = LlmRequest(
+            request_id=1,
+            max_new_tokens=1,
+            input_tokens=[0],
+            sampling_config=SamplingConfig(),
+            is_streaming=False,
         )
+        request.is_attention_dp_dummy = is_attention_dp_dummy
+        if is_finished:
+            request.state = LlmRequestState.GENERATION_COMPLETE
+        return request
 
     def test_collect_new_requests_for_setup_includes_adp_dummy_generation_requests(self):
         scheduled_requests = ScheduledRequests()
@@ -3222,13 +3227,13 @@ class TestRequestSeed:
         device = torch.device("cpu")
 
         def unseeded(request_id: int) -> LlmRequest:
-            return cast(
-                LlmRequest,
-                SimpleNamespace(
-                    py_seq_slot=0,
-                    py_request_id=request_id,
-                    sampling_config=SamplingConfig(SamplingParams()._get_sampling_config()),
-                ),
+            return LlmRequest(
+                request_id=request_id,
+                max_new_tokens=1,
+                input_tokens=[0],
+                sampling_config=SamplingConfig(SamplingParams()._get_sampling_config()),
+                is_streaming=False,
+                seq_slot=0,
             )
 
         manager.observe([unseeded(1)])
@@ -3519,7 +3524,10 @@ class TestTopPDecay:
             # single-beam, so the static admission width is 1.
             py_beam_width=1,
         )
-        req.get_beam_width_by_iter = lambda for_next_iteration=False: 1
+        req.get_beam_width_by_iter = mock_target(
+            "tensorrt_llm._torch.pyexecutor.llm_request:LlmRequest.get_beam_width_by_iter",
+            bound=True,
+        )(lambda for_next_iteration=False: 1)
         return cast(LlmRequest, req)
 
     @pytest.mark.cpu_only
@@ -3585,10 +3593,14 @@ def test_embedding_bias():
     ]
 
     def _mock_request(seq_slot: int, bias: EmbeddingBias | None, request_id: int) -> LlmRequest:
-        return SimpleNamespace(
-            py_seq_slot=seq_slot,
-            py_embedding_bias=bias,
-            py_request_id=request_id,
+        return LlmRequest(
+            request_id=request_id,
+            max_new_tokens=1,
+            input_tokens=[0],
+            sampling_config=SamplingConfig(),
+            is_streaming=False,
+            seq_slot=seq_slot,
+            embedding_bias=bias,
         )
 
     requests = [

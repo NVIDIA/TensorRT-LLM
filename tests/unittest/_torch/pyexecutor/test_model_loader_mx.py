@@ -1188,13 +1188,13 @@ def _make_loader(monkeypatch, *, events, spec_config=None):
         MagicMock(side_effect=lambda fn, weights, mapper, **kwargs: fn(weights, mapper)),
     )
     loader._load_and_validate_config = MagicMock(
-        return_value=SimpleNamespace(
-            name="config",
-            mapping=SimpleNamespace(),
-            pretrained_config=SimpleNamespace(
+        return_value=ModelConfig(
+            pretrained_config=PretrainedConfig(
                 architectures=["TinyForCausalLM"],
                 model_type="tiny",
             ),
+            max_num_tokens=128,
+            max_seq_len=128,
         )
     )
 
@@ -1202,8 +1202,7 @@ def _make_loader(monkeypatch, *, events, spec_config=None):
     monkeypatch.setattr(model_loader_mod, "maybe_create_moe_load_balancer", _moe_context)
     monkeypatch.setattr(memory_init_mod, "MetaInitMode", lambda: nullcontext())
 
-    # These tests stub ModelConfig, while SourceIdentity has dedicated
-    # coverage. Keep this file focused on ModelLoader MX branch behavior.
+    # SourceIdentity has separate coverage. Isolate the MX loading path here.
 
     def _build_artifact_identity(_cls, checkpoint_dir):
         assert checkpoint_dir == "/ckpt"

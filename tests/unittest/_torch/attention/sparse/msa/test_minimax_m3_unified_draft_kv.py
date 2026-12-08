@@ -22,6 +22,7 @@ from typing import Optional
 
 import pytest
 import torch
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager import (
     MiniMaxM3KVCacheManagerV2,
@@ -828,8 +829,14 @@ def _dspark_creator(*, is_disagg: bool, context_kernel: bool = False) -> KvCache
     creator._unification_max_seq_len = 8192
     creator._max_seq_len = 8192
     creator._is_disagg = is_disagg
-    creator._get_draft_kv_model_config = lambda: draft
-    creator._get_draft_max_attention_window = lambda *_: [4096]
+    creator._get_draft_kv_model_config = mock_target(
+        "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_draft_kv_model_config",
+        bound=True,
+    )(lambda: draft)
+    creator._get_draft_max_attention_window = mock_target(
+        "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_draft_max_attention_window",
+        bound=True,
+    )(lambda max_seq_len, kv_cache_config: [4096])
     return creator
 
 
@@ -875,7 +882,10 @@ def _gate_creator(
         del draft.pretrained_config.sliding_window
         draft_window = None
     window = creator._unification_max_seq_len if draft_window is None else draft_window
-    creator._get_draft_max_attention_window = lambda *_: [window]
+    creator._get_draft_max_attention_window = mock_target(
+        "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator._get_draft_max_attention_window",
+        bound=True,
+    )(lambda max_seq_len, kv_cache_config: [window])
     if pool_ratio is not None:
         creator._pool_ratio_in = pool_ratio
     creator._sparse_attention_config = SimpleNamespace(implementation=implementation)

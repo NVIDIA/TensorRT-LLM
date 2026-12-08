@@ -16,10 +16,10 @@ import gc
 import threading
 import time
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import DEFAULT, MagicMock, Mock, patch
 
 import numpy as np
 import pytest
@@ -37,7 +37,10 @@ from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import GenTransferS
 from tensorrt_llm._torch.disaggregation.orchestration.admission import (
     DisaggTransferAdmissionController,
 )
-from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
+from tensorrt_llm._torch.disaggregation.orchestration.coordinator import (
+    DisaggTransferCoordinator,
+    NoopDisaggCoordinator,
+)
 from tensorrt_llm._torch.disaggregation.orchestration.interfaces import ExecutorEffects
 from tensorrt_llm._torch.distributed.communicator import ReduceOp
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
@@ -82,6 +85,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler import (
     ScheduledRequests,
     SchedulerOutput,
     SerializableSchedulerOutput,
+    WaitingQueue,
 )
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
     split_encoder_from_decoder_context_requests,
@@ -173,7 +177,12 @@ def test_shutdown_graph_lifecycle(shutdown_method: str, releases_model_owned_gra
     executor.hang_detector.detected.return_value = False
     executor.worker_thread = Mock()
     executor.dist = types.SimpleNamespace(pp_size=1)
-    executor._shutdown_sleep_wakeup_listeners = Mock()
+    executor._shutdown_sleep_wakeup_listeners = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._shutdown_sleep_wakeup_listeners",
+            bound=True,
+        )(lambda: DEFAULT)
+    )
     executor.encoder_launch_executor = None
     executor.kv_connector_manager = None
     executor.model_engine = engine
@@ -184,6 +193,12 @@ def test_shutdown_graph_lifecycle(shutdown_method: str, releases_model_owned_gra
     executor.dwdp_manager = None
     executor.dense_dwdp_manager = None
     executor._profile_manager = Mock()
+    executor._pp_mpi_progress_stop = threading.Event()
+    executor._pp_mpi_progress_quiesced = threading.Event()
+    executor._mpi_progress_thread = None
+    executor._mpi_progress_thread_exit_hook = None
+    executor.executed_batch_queue = None
+    executor.broadcast_sample_state_handler = None
 
     with patch("torch.cuda.is_available", return_value=False):
         getattr(executor, shutdown_method)()
@@ -628,7 +643,6 @@ def test_context_model_capacity_profile_uses_real_dummy_requests(
                 pretrained_config=types.SimpleNamespace(vocab_size=512)
             )
         ),
-        use_mrope=False,
     )
     with patch.object(
         KvCacheCreator, "_get_model_kv_cache_manager_cls", return_value=KVCacheManager
@@ -886,6 +900,9 @@ def test_remote_tail_rejects_replay_window_larger_than_batch(limited_by: str) ->
 def test_model_without_remote_tail_does_not_inspect_request() -> None:
     executor = object.__new__(PyExecutor)
     executor.model_engine = types.SimpleNamespace(model=None)
+    executor.scheduler = types.SimpleNamespace(max_context_length=8192)
+    executor.kv_cache_transceiver = None
+    executor.max_num_tokens = 8192
     request = _request_with_end_id(None)
 
     with patch.object(
@@ -1213,6 +1230,8 @@ def test_disagg_generation_model_state_is_prepared_after_first_token(
         prepare_disagg_generation_request=lambda req: events.append(("draft", req))
     )
     executor = object.__new__(PyExecutor)
+    executor.global_rank = 0
+    executor.dist = types.SimpleNamespace(tp_rank=0, pp_rank=0, cp_rank=0)
     executor.model_engine = types.SimpleNamespace(model=target, max_total_draft_tokens=0)
     executor.enable_spec_decode = enable_spec_decode
     executor.draft_model_engine = types.SimpleNamespace(model=draft)
@@ -1229,9 +1248,24 @@ def test_disagg_generation_model_state_is_prepared_after_first_token(
         completed_gen_receives=lambda batch: batch.generation_requests,
         try_finish_gen_receive=lambda req: True,
     )
-    executor._setup_sampler_step = Mock()
-    executor._update_sampler_state_for_disagg_gen_request = Mock(return_value=accepted)
-    executor._maybe_prepend_logprobs_and_logits = Mock()
+    executor._setup_sampler_step = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._setup_sampler_step", bound=True
+        )(lambda requests: DEFAULT)
+    )
+    executor._update_sampler_state_for_disagg_gen_request = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._update_sampler_state_for_disagg_gen_request",
+            bound=True,
+        )(lambda req, beam_width, first_gen_tokens: DEFAULT),
+        return_value=accepted,
+    )
+    executor._maybe_prepend_logprobs_and_logits = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._maybe_prepend_logprobs_and_logits",
+            bound=True,
+        )(lambda req, beam_width, logits_device=None: DEFAULT)
+    )
     PyExecutor._prepare_disagg_gen_transmission_complete(
         executor,
         types.SimpleNamespace(generation_requests=[request]),
@@ -1258,15 +1292,24 @@ def test_disagg_generation_rebuilds_imported_cache_before_first_forward(
         context_phase_params=types.SimpleNamespace(first_gen_tokens=[18], draft_tokens=None),
     )
 
-    def setup_sampler_step(_requests):
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._setup_sampler_step",
+        bound=True,
+    )
+    def setup_sampler_step(requests: ScheduledRequests):
         events.append(
-            ("sampler", [req.py_request_id for req in _requests.context_requests_last_chunk])
+            ("sampler", [req.py_request_id for req in requests.context_requests_last_chunk])
         )
         # A failed sampler setup terminates the request before generation.
         terminated.is_disagg_generation_transmission_complete = False
 
-    def finish_gen_receive(req):
-        events.append(("finish", req.py_request_id))
+    @mock_target(
+        "tensorrt_llm._torch.disaggregation.orchestration.coordinator:"
+        "DisaggTransferCoordinator.try_finish_gen_receive",
+        bound=True,
+    )
+    def finish_gen_receive(request: LlmRequest) -> bool:
+        events.append(("finish", request.py_request_id))
         return False
 
     kv_cache_manager = types.SimpleNamespace(
@@ -1277,16 +1320,37 @@ def test_disagg_generation_rebuilds_imported_cache_before_first_forward(
     )
     executor = object.__new__(PyExecutor)
     executor.enable_spec_decode = enable_spec_decode
+    executor.device_id = 0
+    executor.global_rank = 0
+    executor.dist = types.SimpleNamespace(tp_rank=0, pp_rank=0, cp_rank=0)
+    executor.model_engine = types.SimpleNamespace(
+        model=None, max_total_draft_tokens=int(enable_spec_decode)
+    )
+    executor.draft_model_engine = None
     executor.resource_manager = types.SimpleNamespace(
         resource_managers={
             ResourceManagerType.SEQ_SLOT_MANAGER: Mock(),
             ResourceManagerType.KV_CACHE_MANAGER: kv_cache_manager,
         }
     )
-    executor._disagg_coordinator = types.SimpleNamespace(
-        completed_gen_receives=lambda batch: batch.generation_requests,
+    coordinator = types.SimpleNamespace(
+        completed_gen_receives=mock_target(
+            "tensorrt_llm._torch.disaggregation.orchestration.coordinator:"
+            "DisaggTransferCoordinator.completed_gen_receives",
+            bound=True,
+        )(lambda scheduled_batch: scheduled_batch.generation_requests),
         try_finish_gen_receive=finish_gen_receive,
     )
+    executor._disagg_coordinator = coordinator
+    executor._build_disagg_coordinator = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._build_disagg_coordinator",
+        bound=True,
+    )(lambda: coordinator)
+    executor._update_sampler_state_for_disagg_gen_request = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:"
+        "PyExecutor._update_sampler_state_for_disagg_gen_request",
+        bound=True,
+    )(lambda req, beam_width, first_gen_tokens: pytest.fail("No receive finished"))
     executor._setup_sampler_step = setup_sampler_step
 
     PyExecutor._prepare_disagg_gen_transmission_complete(
@@ -1308,6 +1372,8 @@ def test_free_request_resources_releases_target_and_draft_model_state() -> None:
     sampler = Mock()
     sampler.release_request.side_effect = lambda request: events.append(request.py_seq_slot)
     executor = object.__new__(PyExecutor)
+    executor.global_rank = 0
+    executor.dist = types.SimpleNamespace(tp_rank=0, pp_rank=0, cp_rank=0)
     executor.sampler = sampler
     executor.model_engine = types.SimpleNamespace(model=target)
     executor.draft_model_engine = types.SimpleNamespace(model=draft)
@@ -1507,6 +1573,8 @@ def _make_encoder_batch_wait_executor(
     engine = object.__new__(ModelEngine)
     engine._cleanup_done = True
     engine._runner = _encoder_decoder_runner(runner_batch_sizes, pad_to_limit=pad_to_limit)
+    engine.model_loader = None
+    engine._torch_compile_backend = None
     return make_partial_executor(
         is_encoder_decoder=True,
         llm_args=types.SimpleNamespace(
@@ -1720,6 +1788,8 @@ def test_encoder_fallback_distinguishes_inflight_encoder_and_decoder_work():
     engine._runner = None
     engine.encoder_batch_size = 8
     engine.encoder_max_num_tokens = 32
+    engine.model_loader = None
+    engine._torch_compile_backend = None
     executor = make_partial_executor(
         is_encoder_decoder=True,
         llm_args=types.SimpleNamespace(encoder_cuda_graph_config=None, encoder_max_batch_size=None),
@@ -1843,9 +1913,10 @@ def test_tp_encoder_step_synchronizes_and_publishes_inline():
     executor._publish_encoder_step = Mock()
     executor.execution_stream = execution_stream
     executor.encoder_stream = encoder_stream
-    executor._publish_encoder_step.side_effect = lambda requests, encoder_result: call_order.append(
-        "publish"
-    )
+    executor._publish_encoder_step.side_effect = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._publish_encoder_step",
+        bound=True,
+    )(lambda encoder_requests, result: call_order.append("publish"))
     request = types.SimpleNamespace(request_id=13, state=LlmRequestState.ENCODER_INIT)
 
     executor._submit_encoder_step([request])
@@ -2300,8 +2371,12 @@ def test_idle_entry_refreshes_load_before_waiting():
     class ReachedIdleWait(Exception):
         pass
 
-    def idle_wait(waiting_queue, num_active, **kwargs):
-        assert num_active == 0
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._fetch_and_enqueue_requests",
+        bound=True,
+    )
+    def idle_wait(waiting_queue, total_num_live_requests, new_requests_hint=None):
+        assert total_num_live_requests == 0
         assert executor.get_kv_cache_load()["usedKvBlocks"] == 0
         raise ReachedIdleWait
 
@@ -2386,7 +2461,11 @@ def test_adp_running_counts_update_without_a_new_block_sample():
     class ReachedWait(Exception):
         pass
 
-    def stop_at_wait(*args, **kwargs):
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._fetch_and_enqueue_requests",
+        bound=True,
+    )
+    def stop_at_wait(waiting_queue, total_num_live_requests, new_requests_hint=None):
         raise ReachedWait
 
     executor._fetch_and_enqueue_requests = stop_at_wait
@@ -2752,7 +2831,11 @@ class TestDeferUnreadyGenReceivesGate:
         executor.kv_cache_transceiver = Mock()
         executor._is_kv_manager_v2 = kv_manager_v2
         executor.disable_overlap_scheduler = not overlap
-        executor.dist = Mock(rank=0, tp_size=1, world_size=pp_size, pp_size=pp_size)
+        executor.dist = Mock()
+        executor.dist.rank = 0
+        executor.dist.tp_size = 1
+        executor.dist.world_size = pp_size
+        executor.dist.pp_size = pp_size
         executor.kv_connector_manager = Mock() if kv_connector else None
         return executor._build_disagg_coordinator()
 
@@ -2787,15 +2870,25 @@ class TestDisaggTransferAdmissionPP:
         executor = object.__new__(PyExecutor)
         executor.kv_connector_manager = None
         executor.dense_dwdp_manager = None
-        executor.dist = Mock(
-            rank=0, is_first_pp_rank=True, is_last_pp_rank=True, tp_size=1, cp_size=1
-        )
+        executor.dist = Mock()
+        executor.dist.rank = 0
+        executor.dist.is_first_pp_rank = True
+        executor.dist.is_last_pp_rank = True
+        executor.dist.tp_size = 1
+        executor.dist.cp_size = 1
         executor.enable_attention_dp = False
+        executor.active_requests = []
+        executor.send_schedule_handles = [None]
         executor._disagg_coordinator = Mock()
         executor._disagg_coordinator.admit.return_value = ([], True)
         scheduled_batch = ScheduledRequests()
         candidate = _make_disagg_transfer_request(2, 32)
-        executor._schedule = Mock(return_value=(scheduled_batch, [candidate], 0))
+        executor._schedule = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._schedule", bound=True
+            )(lambda: DEFAULT),
+            return_value=(scheduled_batch, [candidate], 0),
+        )
 
         scheduled, fitting, num_fitting, wait_for_progress = PyExecutor._pp_schedule_and_propagate(
             executor,
@@ -2812,23 +2905,33 @@ class TestDisaggTransferAdmissionPP:
         executor = object.__new__(PyExecutor)
         executor.kv_connector_manager = None
         executor.dense_dwdp_manager = None
-        executor.dist = Mock(
-            rank=0,
-            is_first_pp_rank=True,
-            is_last_pp_rank=False,
-            tp_size=1,
-            cp_size=1,
-            pp_size=2,
-            next_pp_rank=1,
-        )
+        executor.dist = Mock()
+        executor.dist.rank = 0
+        executor.dist.is_first_pp_rank = True
+        executor.dist.is_last_pp_rank = False
+        executor.dist.tp_size = 1
+        executor.dist.cp_size = 1
+        executor.dist.pp_size = 2
+        executor.dist.next_pp_rank = 1
         executor.enable_attention_dp = False
+        executor.active_requests = []
         executor.send_schedule_handles = [None]
-        executor.wait_on_pp_send_handles = Mock()
+        executor.wait_on_pp_send_handles = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor.wait_on_pp_send_handles",
+                bound=True,
+            )(lambda send_handles, microbatch_id: DEFAULT)
+        )
         executor._disagg_coordinator = Mock()
         executor._disagg_coordinator.admit.return_value = ([], True)
         scheduled_batch = ScheduledRequests()
         candidate = _make_disagg_transfer_request(2, 32)
-        executor._schedule = Mock(return_value=(scheduled_batch, [candidate], 0))
+        executor._schedule = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._schedule", bound=True
+            )(lambda: DEFAULT),
+            return_value=(scheduled_batch, [candidate], 0),
+        )
 
         scheduled, fitting, num_fitting, wait_for_progress = PyExecutor._pp_schedule_and_propagate(
             executor,
@@ -2855,15 +2958,23 @@ class TestDisaggTransferAdmissionPP:
         executor = object.__new__(PyExecutor)
         executor.kv_connector_manager = None
         executor.dense_dwdp_manager = None
-        executor.dist = Mock(
-            rank=1,
-            is_first_pp_rank=False,
-            is_last_pp_rank=True,
-            prev_pp_rank=0,
-            tp_size=1,
-            cp_size=1,
-        )
+        executor.dist = Mock()
+        executor.dist.rank = 1
+        executor.dist.is_first_pp_rank = False
+        executor.dist.is_last_pp_rank = True
+        executor.dist.prev_pp_rank = 0
+        executor.dist.tp_size = 1
+        executor.dist.cp_size = 1
         executor.enable_attention_dp = False
+        executor.kv_cache_transceiver = None
+        executor.send_schedule_handles = [None]
+        executor._schedule = mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._schedule", bound=True
+        )(lambda: pytest.fail("The receiving pipeline rank must use the propagated schedule"))
+        executor._build_disagg_coordinator = mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._build_disagg_coordinator",
+            bound=True,
+        )(lambda: NoopDisaggCoordinator())
         executor.active_requests = [
             _make_disagg_transfer_request(1, 32, in_progress=True),
             _make_disagg_transfer_request(2, 32),
@@ -2895,9 +3006,11 @@ def _snapshot_point_manager(
     """A recording stand-in, no manager, or a plain V1 or V2 manager."""
     if manager_kind == "hook":
         manager = Mock()
-        manager.prepare_expect_snapshot_points.side_effect = lambda requests: calls.append(
-            ("prepare", requests)
-        )
+        manager.prepare_expect_snapshot_points.side_effect = mock_target(
+            "tensorrt_llm._torch.pyexecutor.resource_manager:"
+            "BaseResourceManager.prepare_expect_snapshot_points",
+            bound=True,
+        )(lambda requests: calls.append(("prepare", requests)))
         return manager
     manager_cls = {"none": None, "v1": KVCacheManager, "v2": KVCacheManagerV2}[manager_kind]
     return None if manager_cls is None else object.__new__(manager_cls)
@@ -2920,21 +3033,55 @@ def test_nonzero_pp_rank_prepares_snapshot_points_before_local_schedule(
     executor.kv_connector_manager = None
     executor.dense_dwdp_manager = None
     executor._is_kv_manager_v2 = False
-    executor.dist = Mock(pp_rank=1, rank=1, is_first_pp_rank=False)
+    executor.enable_attention_dp = False
+    executor.dist = Mock()
+    executor.dist.pp_rank = 1
+    executor.dist.rank = 1
+    executor.dist.is_first_pp_rank = False
     executor.device_id = 0
     profiler = MagicMock()
     profiler.__enter__.return_value = Mock()
-    executor._profiler = Mock(return_value=profiler)
+    executor._profiler = Mock(
+        return_value=profiler,
+        side_effect=lambda: DEFAULT,
+    )
     executor.hang_detector = MagicMock()
     executor.enable_iter_perf_stats = False
-    executor._fetch_and_activate_new_requests = Mock(return_value=[])
+    executor._fetch_and_activate_new_requests = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._fetch_and_activate_new_requests",
+            bound=True,
+        )(lambda: DEFAULT),
+        return_value=[],
+    )
     executor.is_shutdown = False
-    executor._handle_control_request = Mock()
+    executor._handle_control_request = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_control_request",
+            bound=True,
+        )(lambda: DEFAULT)
+    )
     executor.kv_cache_transceiver = None
-    executor._pad_attention_dp_dummy_request = Mock()
+    executor._pad_attention_dp_dummy_request = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pad_attention_dp_dummy_request",
+            bound=True,
+        )(lambda: DEFAULT)
+    )
     scheduled_batch = Mock()
-    executor._pp_schedule_and_propagate = Mock(return_value=(scheduled_batch, [], 0, False))
-    executor._pp_retry_until_can_schedule = Mock()
+    executor._pp_schedule_and_propagate = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pp_schedule_and_propagate",
+            bound=True,
+        )(lambda microbatch_id: DEFAULT),
+        return_value=(scheduled_batch, [], 0, False),
+    )
+    executor._pp_retry_until_can_schedule = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pp_retry_until_can_schedule",
+            bound=True,
+        )(lambda scheduled_batch: DEFAULT)
+    )
     request = Mock()
     executor.active_requests = [request]
     executor.inflight_req_ids = set()
@@ -2943,8 +3090,12 @@ def test_nonzero_pp_rank_prepares_snapshot_points_before_local_schedule(
     request.expect_snapshot_points = [13]
     executor.scheduler = Mock()
 
-    def stop_after_schedule(requests, inflight_req_ids):
-        calls.append(("schedule", requests, inflight_req_ids))
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.scheduler.scheduler:RequestScheduler.schedule_request",
+        bound=True,
+    )
+    def stop_after_schedule(active_requests, inflight_request_ids):
+        calls.append(("schedule", active_requests, inflight_request_ids))
         raise StopLocalSchedule
 
     executor.scheduler.schedule_request.side_effect = stop_after_schedule
@@ -2989,21 +3140,52 @@ def test_each_pp_rank_schedules_once_per_iteration(
     executor.dense_dwdp_manager = None
     executor._is_kv_manager_v2 = True
     executor._pp_rebalance_drain_iters = None
-    executor._can_pause_for_rebalance = Mock(return_value=False)
+    executor._can_pause_for_rebalance = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._can_pause_for_rebalance",
+            bound=True,
+        )(lambda: DEFAULT),
+        return_value=False,
+    )
     executor.enable_attention_dp = enable_attention_dp
-    executor.dist = Mock(rank=rank, pp_rank=rank // 2, tp_size=2, is_first_pp_rank=is_first_pp_rank)
+    executor.dist = Mock()
+    executor.dist.rank = rank
+    executor.dist.pp_rank = rank // 2
+    executor.dist.tp_size = 2
+    executor.dist.is_first_pp_rank = is_first_pp_rank
     executor.device_id = 0
     profiler = MagicMock()
     profiler.__enter__.return_value = Mock()
     executor._profiler = Mock(return_value=profiler)
     executor.hang_detector = MagicMock()
     executor.enable_iter_perf_stats = False
-    executor._fetch_and_activate_new_requests = Mock(return_value=[])
+    executor._fetch_and_activate_new_requests = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._fetch_and_activate_new_requests",
+            bound=True,
+        )(lambda: DEFAULT),
+        return_value=[],
+    )
     executor.is_shutdown = False
-    executor._handle_control_request = Mock()
+    executor._handle_control_request = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_control_request",
+            bound=True,
+        )(lambda: DEFAULT)
+    )
     executor.kv_cache_transceiver = None
-    executor._pad_attention_dp_dummy_request = Mock()
-    executor._pp_retry_until_can_schedule = Mock()
+    executor._pad_attention_dp_dummy_request = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pad_attention_dp_dummy_request",
+            bound=True,
+        )(lambda: DEFAULT)
+    )
+    executor._pp_retry_until_can_schedule = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pp_retry_until_can_schedule",
+            bound=True,
+        )(lambda scheduled_batch: DEFAULT)
+    )
     executor._mm_encoder_item_scheduling_enabled = False
     executor._terminate_recompute_paused_requests = Mock(side_effect=StopAfterSchedule)
     executor.active_requests = [Mock()]
@@ -3014,6 +3196,10 @@ def test_each_pp_rank_schedules_once_per_iteration(
         failed_requests=[], fitting_disagg_gen_init_requests=[]
     )
 
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pp_schedule_and_propagate",
+        bound=True,
+    )
     def schedule_and_propagate(microbatch_id):
         if executor._pp_rank_schedules():
             # PyExecutor._schedule runs the scheduler.
@@ -3045,9 +3231,14 @@ def test_nonzero_pp_rank_reconciles_local_only_disagg_allocations(
     executor.kv_connector_manager = None
     executor.dense_dwdp_manager = None
     executor.enable_attention_dp = False
-    executor.dist = Mock(
-        pp_rank=1, rank=1, tp_size=1, cp_size=1, pp_size=2, world_size=2, is_first_pp_rank=False
-    )
+    executor.dist = Mock()
+    executor.dist.pp_rank = 1
+    executor.dist.rank = 1
+    executor.dist.tp_size = 1
+    executor.dist.cp_size = 1
+    executor.dist.pp_size = 2
+    executor.dist.world_size = 2
+    executor.dist.is_first_pp_rank = False
     executor.device_id = 0
     profiler = MagicMock()
     profiler.__enter__.return_value = Mock()
@@ -3056,17 +3247,58 @@ def test_nonzero_pp_rank_reconciles_local_only_disagg_allocations(
     executor.enable_iter_perf_stats = False
     executor._is_kv_manager_v2 = True
     executor._pp_rebalance_drain_iters = None
-    executor._can_pause_for_rebalance = Mock(return_value=False)
-    executor._fetch_and_activate_new_requests = Mock(return_value=[])
+    executor._can_pause_for_rebalance = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._can_pause_for_rebalance",
+            bound=True,
+        )(lambda: DEFAULT),
+        return_value=False,
+    )
+    executor._fetch_and_activate_new_requests = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._fetch_and_activate_new_requests",
+            bound=True,
+        )(lambda: DEFAULT),
+        return_value=[],
+    )
     executor.is_shutdown = False
-    executor._handle_control_request = Mock()
+    executor._handle_control_request = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_control_request",
+            bound=True,
+        )(lambda: DEFAULT)
+    )
     executor.kv_cache_transceiver = Mock()
-    executor._pad_attention_dp_dummy_request = Mock()
-    executor._pp_retry_until_can_schedule = Mock()
+    executor._pad_attention_dp_dummy_request = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pad_attention_dp_dummy_request",
+            bound=True,
+        )(lambda: DEFAULT)
+    )
+    executor._pp_retry_until_can_schedule = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pp_retry_until_can_schedule",
+            bound=True,
+        )(lambda scheduled_batch: DEFAULT)
+    )
     executor._mm_encoder_item_scheduling_enabled = False
-    executor._terminate_recompute_paused_requests = Mock()
-    executor._pause_recompute_paused_requests = Mock()
-    executor._revert_ctx_alloc = Mock()
+    executor._terminate_recompute_paused_requests = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._terminate_recompute_paused_requests",
+            bound=True,
+        )(lambda scheduled_batch: DEFAULT)
+    )
+    executor._pause_recompute_paused_requests = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pause_recompute_paused_requests",
+            bound=True,
+        )(lambda scheduled_batch: DEFAULT)
+    )
+    executor._revert_ctx_alloc = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._revert_ctx_alloc", bound=True
+        )(lambda dropped_context_requests: DEFAULT)
+    )
     executor.inflight_req_ids = set()
     executor.kv_cache_manager = Mock()
     executor.scheduler = Mock()
@@ -3077,7 +3309,11 @@ def test_nonzero_pp_rank_reconciles_local_only_disagg_allocations(
     executor.active_requests = [canonical, local_only]
     scheduled_batch = ScheduledRequests()
     executor._pp_schedule_and_propagate = Mock(
-        return_value=(scheduled_batch, [canonical], 0, False)
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pp_schedule_and_propagate",
+            bound=True,
+        )(lambda microbatch_id: DEFAULT),
+        return_value=(scheduled_batch, [canonical], 0, False),
     )
     executor.scheduler.schedule_request.return_value = types.SimpleNamespace(
         fitting_disagg_gen_init_requests=[local_canonical, local_only], failed_requests=[]
@@ -3120,8 +3356,14 @@ def test_schedule_prepares_snapshot_points_before_scheduling(manager_kind: str) 
     request.expect_snapshot_points = [13]
     executor.scheduler = Mock()
 
-    def stop_after_schedule(requests, inflight_req_ids):
-        calls.append(("schedule", requests, inflight_req_ids))
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.scheduler.scheduler:RequestScheduler.schedule_request",
+        bound=True,
+    )
+    def stop_after_schedule(
+        active_requests: list[LlmRequest], inflight_request_ids: set[int]
+    ) -> None:
+        calls.append(("schedule", active_requests, inflight_request_ids))
         raise StopSchedule
 
     executor.scheduler.schedule_request.side_effect = stop_after_schedule
@@ -3147,10 +3389,18 @@ def test_held_transfer_failure_keeps_other_lora_requests_schedulable(pp_size):
     healthy = types.SimpleNamespace(py_request_id=2, lora_task_id=8)
     executor.active_requests = [held, healthy]
     executor.inflight_req_ids = ReqIdsSet()
-    executor.inflight_req_ids.insert(9)
     executor.kv_cache_manager = Mock()
     executor.scheduler = Mock()
-    executor.scheduler.schedule_request.side_effect = StopSchedule
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.scheduler.scheduler:RequestScheduler.schedule_request",
+        bound=True,
+    )
+    def stop_after_schedule(active_requests, inflight_request_ids):
+        raise StopSchedule
+
+    executor.scheduler.schedule_request.side_effect = stop_after_schedule
+    executor.inflight_req_ids.insert(9)
     executor._held_transfer_failures()[id(held)] = (held, "transfer failed")
 
     with pytest.raises(StopSchedule):
@@ -3246,20 +3496,47 @@ def _partial_prefill_rank(dist, tp_size, *, write_in_flight):
     coordinator._check_transfer_errors = Mock()
 
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
+    executor._kv_connector_failed = False
+    executor.gather_all_responses = False
+    executor.waiting_queue = []
+    executor.executor_request_queue = Mock()
     executor._error_budget = Mock()
     executor._fatal_error = None
     executor.enable_attention_dp = False
-    executor.dist = Mock(world_size=tp_size)
+    executor.dist = Mock()
+    executor.dist.world_size = tp_size
     executor._pending_transfer_responses = []
     executor._pending_response_terminations = []
     executor.kv_cache_transceiver = transceiver
     executor._disagg_coordinator = coordinator
+    executor._build_disagg_coordinator = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._build_disagg_coordinator",
+        bound=True,
+    )(lambda: coordinator)
     executor.async_transfer_manager = Mock()
     executor.async_transfer_manager.requests_in_transfer.return_value = {}
     responses = []
-    executor._enqueue_responses = Mock(side_effect=responses.extend)
-    executor._terminate_request = Mock()
-    executor._wait_for_model_engine_input_copy = Mock()
+    collect_responses = responses.extend
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._enqueue_responses", bound=True
+    )
+    def enqueue_responses(responses: Iterable[tuple[int, LlmResponse]]) -> None:
+        collect_responses(responses)
+
+    executor._enqueue_responses = Mock(side_effect=enqueue_responses)
+    executor._terminate_request = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._terminate_request", bound=True
+        )(lambda request: DEFAULT)
+    )
+    executor._wait_for_model_engine_input_copy = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._wait_for_model_engine_input_copy",
+            bound=True,
+        )(lambda: DEFAULT)
+    )
     executor.active_requests = [request]
     return types.SimpleNamespace(
         request=request,
@@ -4090,7 +4367,7 @@ def _make_adp_executor(
     executor._num_reverted_ctx_tokens = 0
     executor.enable_attention_dp = enable_attention_dp
     executor.kv_cache_transceiver = kv_cache_transceiver
-    executor.is_warmup = is_warmup
+    executor._is_warmup = is_warmup
     executor.benchmark_req_queues_size = benchmark_req_queues_size
     executor._benchmark_fill_phase_active = False
     executor.num_fetch_requests = 0
@@ -4114,11 +4391,10 @@ def _make_adp_executor(
         else enable_non_overlap_adp_forward_intent
     )
     executor.add_dummy_calls = []
-    executor.model_engine = Mock(
-        max_num_tokens=max_num_tokens,
-        max_seq_len=max_seq_len,
-        _dspark_confidence_enabled=False,
-    )
+    executor.model_engine = Mock()
+    executor.model_engine.max_num_tokens = max_num_tokens
+    executor.model_engine.max_seq_len = max_seq_len
+    executor.model_engine._dspark_confidence_enabled = False
 
     executor.dist = Mock()
     # Peers are modeled through peer_forward_intent; tp_size only tells the
@@ -4126,7 +4402,10 @@ def _make_adp_executor(
     executor.dist.tp_size = tp_size
     executor.dist.cp_size = 1
     executor.dist.tp_rank = 0
-    executor.dist.tp_allgather.side_effect = lambda value: [value]
+    executor.dist.tp_allgather.side_effect = mock_target(
+        "tensorrt_llm._torch.distributed.communicator:Distributed.tp_allgather",
+        bound=True,
+    )(lambda obj, *, small_payload=False: [obj])
     executor.dist.tp_allreduce.side_effect = lambda value, op: max(value, int(peer_forward_intent))
     executor.adp_router = Mock(exclude_retiring_requests=exclude_retiring_requests)
 
@@ -4167,6 +4446,7 @@ def _make_adp_executor(
 
     executor.resource_manager = Mock()
     executor.resource_manager.get_resource_manager.return_value = None
+    # add_dummy_calls records the fixture's observations for the assertions.
     return executor
 
 
@@ -4501,27 +4781,67 @@ def _run_non_adp_fetch(active_requests, *, exclude_retiring_requests, max_num_ac
         num_fetch_requests=0,
         dist=Mock(cp_config={}, cp_rank=0, cp_size=1, rank=0),
         kv_cache_transceiver=None,
-        _should_exclude_last_generation_logits=lambda: False,
+        kv_connector_manager=None,
+        _should_exclude_last_generation_logits=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor."
+            "_should_exclude_last_generation_logits",
+            bound=True,
+        )(lambda: False),
         _kv_load_tracker=KvLoadTracker(None, rank=0, enabled=False),
         _kv_cache_capacity={},
         track_unique_tokens=False,
         _postlaunch_build=False,
         _is_kv_manager_v2=False,
         _num_embeddings=1234,
+        _gen_preemption=None,
     )
     seen = {}
-    stub._cancel_queued_requests = types.MethodType(PyExecutor._cancel_queued_requests, stub)
     stub._stage_postlaunch_items = types.MethodType(PyExecutor._stage_postlaunch_items, stub)
-    stub._fetch_and_enqueue_requests = lambda waiting_queue, live, **kw: seen.update(live=live)
+    stub._fetch_and_enqueue_requests = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._fetch_and_enqueue_requests",
+        bound=True,
+    )(
+        lambda waiting_queue, total_num_live_requests, new_requests_hint=None: seen.update(
+            live=total_num_live_requests
+        )
+    )
 
-    def _pop(waiting_queue, total_num_active_requests, all_ranks_num_active_requests):
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pop_from_waiting_queue",
+        bound=True,
+    )
+    def _pop(waiting_queue, total_num_active_requests, all_rank_states=None):
         seen["active"] = total_num_active_requests
-        seen["all_ranks"] = all_ranks_num_active_requests
+        seen["all_ranks"] = all_rank_states
         return [], {}
 
     stub._pop_from_waiting_queue = _pop
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._cancel_queued_requests",
+        bound=True,
+    )
+    def cancel_queued_requests(waiting_queue: WaitingQueue) -> None:
+        return None
+
+    stub._cancel_queued_requests = cancel_queued_requests
+
+    @mock_target("tensorrt_llm._torch.pyexecutor.request_utils:merge_requests")
+    def merge_requests(
+        new_requests: list[RequestQueueItem],
+        cp_config: dict,
+        cp_rank: int,
+        cp_size: int,
+        exclude_last_generation_logits: bool,
+        is_disagg: bool,
+        track_unique_tokens: bool = True,
+        *,
+        vocab_size: int | None = None,
+    ) -> list[LlmRequest]:
+        return []
+
     with patch(
-        "tensorrt_llm._torch.pyexecutor.py_executor.merge_requests", return_value=[]
+        "tensorrt_llm._torch.pyexecutor.py_executor.merge_requests", side_effect=merge_requests
     ) as merge:
         assert PyExecutor._fetch_new_requests(stub, Mock(), active_requests) == []
     merge.assert_called_once()
@@ -4594,7 +4914,11 @@ def test_non_adp_fetch_pops_a_full_batch_beside_retiring_requests(
         num_fetch_requests=0,
         dist=Mock(cp_config={}, cp_rank=0, cp_size=1, rank=0, tp_size=1),
         kv_cache_transceiver=None,
-        _should_exclude_last_generation_logits=lambda: False,
+        _should_exclude_last_generation_logits=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor."
+            "_should_exclude_last_generation_logits",
+            bound=True,
+        )(lambda: False),
         _kv_load_tracker=KvLoadTracker(None, rank=0, enabled=False),
         _kv_cache_capacity={},
         track_unique_tokens=False,
@@ -4610,7 +4934,14 @@ def test_non_adp_fetch_pops_a_full_batch_beside_retiring_requests(
     ):
         setattr(stub, name, types.MethodType(getattr(PyExecutor, name), stub))
     live = []
-    stub._fetch_and_enqueue_requests = lambda queue, num_live, **kw: live.append(num_live)
+    stub._fetch_and_enqueue_requests = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._fetch_and_enqueue_requests",
+        bound=True,
+    )(
+        lambda waiting_queue, total_num_live_requests, new_requests_hint=None: live.append(
+            total_num_live_requests
+        )
+    )
 
     with patch(
         "tensorrt_llm._torch.pyexecutor.py_executor.merge_requests",
@@ -4952,7 +5283,14 @@ def test_update_request_states_uses_common_dummy_cleanup():
 
 @pytest.mark.parametrize("cp_type", [CpType.ULYSSES, CpType.RING, CpType.HELIX])
 def test_update_request_states_single_cp_rank_takes_tp_path(cp_type):
-    stub = Mock(dist=Mock(cp_config={"cp_type": cp_type}, cp_size=1))
+    stub = Mock()
+    stub.dist = Mock(cp_config={"cp_type": cp_type}, cp_size=1)
+    stub._update_request_states_tp = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._update_request_states_tp",
+            bound=True,
+        )(lambda scheduled_requests: DEFAULT)
+    )
     scheduled_requests = Mock(context_requests=[])
 
     PyExecutor._update_request_states(stub, scheduled_requests)
@@ -4961,7 +5299,14 @@ def test_update_request_states_single_cp_rank_takes_tp_path(cp_type):
 
 
 def test_update_request_states_rejects_unsupported_cp_type_with_context_parallelism():
-    stub = Mock(dist=Mock(cp_config={"cp_type": CpType.ULYSSES}, cp_size=2))
+    stub = Mock()
+    stub.dist = Mock(cp_config={"cp_type": CpType.ULYSSES}, cp_size=2)
+    stub._update_request_states_tp = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._update_request_states_tp",
+            bound=True,
+        )(lambda scheduled_requests: DEFAULT)
+    )
 
     with pytest.raises(NotImplementedError, match="Unsupported cp type ULYSSES"):
         PyExecutor._update_request_states(stub, Mock(context_requests=[]))
@@ -5377,6 +5722,7 @@ def test_skipped_context_chunk_keeps_pages_a_moving_connector_was_told_about(
     stub.kv_connector_manager = Mock(capacity_only=capacity_only)
     stub._is_kv_manager_v2 = True
     stub.kv_cache_manager = Mock()
+    stub.draft_kv_cache_manager = None
     stub.enable_joint_kv_cache_reuse = False
     context_request = _make_adp_request(LlmRequestState.CONTEXT_INIT, request_id=5)
     context_request.py_connector_allocation_reported = reported
@@ -5439,6 +5785,7 @@ def test_reset_prefix_cache_preserves_routes_only_if_native_clear_fails(failure_
     stub.kv_connector_manager = None
     stub.dense_dwdp_manager = None
     stub.kv_cache_manager = manager
+    stub.draft_kv_cache_manager = None
     stub.enable_joint_kv_cache_reuse = False
     stub.model_engine = types.SimpleNamespace(route_capture=route_capture)
 
@@ -5458,11 +5805,14 @@ def test_sleep_routes_native_kv_memory_around_runtime_vmm(monkeypatch, estimatin
     stub = object.__new__(PyExecutor)
     stub._is_kv_manager_v2 = True
     stub._sleeping_memory_tags = set()
+    stub._sleep_guard_managers = []
+    stub._sleep_padding_dummies = []
     stub.llm_args = types.SimpleNamespace(
         sleep_config=SleepConfig(restore_modes={ExecutorMemoryType.KV_CACHE: "CPU"})
     )
     main = Mock(spec=KVCacheManagerV2, is_estimating_kv_cache=False)
     draft = Mock(spec=KVCacheManagerV2, is_estimating_kv_cache=estimating)
+    stub.kv_cache_manager = main
     # Aliased managers are released once.
     managers = {"main": main, "alias": main, "draft": draft, "spec": Mock()}
     stub.resource_manager = types.SimpleNamespace(resource_managers=managers)
@@ -5523,6 +5873,7 @@ def test_mixed_kv_managers_reject_kv_sleep_but_allow_weight_sleep(
     executor.resource_manager = types.SimpleNamespace(
         resource_managers={name: Mock(spec=cls) for name, cls in zip(("main", "draft"), classes)}
     )
+    executor.kv_cache_transceiver = None
     executor.validate_sleep_tags([ExecutorMemoryType.MODEL_ENGINE_MAIN])
     with pytest.raises(ValueError, match="mixed V1/V2"):
         executor.validate_sleep_tags([ExecutorMemoryType.KV_CACHE])
@@ -5611,11 +5962,11 @@ def test_sleep_validation_collects_errors_from_all_unique_managers() -> None:
         name: Mock(spec=KVCacheManagerV2, is_estimating_kv_cache=name == "estimate")
         for name in ("main", "draft", "estimate")
     }
-    for name, manager in managers.items():
-        manager.validate_sleep_config.side_effect = ValueError(f"{name} rejected")
     executor.resource_manager = types.SimpleNamespace(
         resource_managers={**managers, "main_alias": managers["main"]}
     )
+    for name, manager in managers.items():
+        manager.validate_sleep_config.side_effect = ValueError(f"{name} rejected")
 
     with pytest.raises(ValueError) as caught:
         executor.validate_sleep_config([ExecutorMemoryType.KV_CACHE])
@@ -5656,11 +6007,14 @@ def test_native_release_abort_restores_earlier_resources(monkeypatch, rollback_f
     executor = object.__new__(PyExecutor)
     executor._is_kv_manager_v2 = True
     executor._sleeping_memory_tags = {ExecutorMemoryType.MODEL_ENGINE_MAIN}
+    executor._sleep_guard_managers = []
+    executor._sleep_padding_dummies = []
     executor.llm_args = types.SimpleNamespace(
         sleep_config=SleepConfig(restore_modes={ExecutorMemoryType.KV_CACHE: mode})
     )
     main = Mock(spec=KVCacheManagerV2, is_estimating_kv_cache=False)
     draft = Mock(spec=KVCacheManagerV2, is_estimating_kv_cache=False)
+    executor.kv_cache_manager = main
     executor.resource_manager = types.SimpleNamespace(
         resource_managers={"main": main, "draft": draft}
     )
@@ -5692,6 +6046,8 @@ def test_native_release_wires_route_reset_to_main_manager_only(monkeypatch) -> N
     executor = object.__new__(PyExecutor)
     executor._is_kv_manager_v2 = True
     executor._sleeping_memory_tags = set()
+    executor._sleep_guard_managers = []
+    executor._sleep_padding_dummies = []
     executor.llm_args = types.SimpleNamespace(sleep_config=SleepConfig())
     main = Mock(spec=KVCacheManagerV2)
     draft = Mock(spec=KVCacheManagerV2)
@@ -5724,6 +6080,8 @@ def test_sleep_recreates_internal_caches_in_order(
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: events.append("sync"))
     executor = object.__new__(PyExecutor)
     executor._sleeping_memory_tags = set()
+    executor._sleep_guard_managers = []
+    executor._sleep_padding_dummies = []
     executor.llm_args = types.SimpleNamespace(
         sleep_config=SleepConfig(restore_modes={ExecutorMemoryType.KV_CACHE: mode})
     )
@@ -5741,6 +6099,7 @@ def test_sleep_recreates_internal_caches_in_order(
     runner.restore_padding_dummies.side_effect = lambda *_: events.append("dummy_restore")
     executor.model_engine = types.SimpleNamespace(cuda_graph_runner=runner)
     executor.draft_model_engine = executor.model_engine
+    executor.kv_cache_manager = manager
     executor.resource_manager = types.SimpleNamespace(resource_managers={"main": manager})
 
     def release(_mode: object) -> None:
@@ -5833,11 +6192,17 @@ def test_sleep_rebuild_waits_for_all_tagged_dependencies(
     assert not executor._sleeping_memory_tags
 
 
+def _unexpected_response_termination(request: LlmRequest) -> None:
+    raise AssertionError("The fixture has no pending requests to terminate")
+
+
 class TestPendingTransferResponseFlush:
     def test_rank_local_fatal_error_does_not_issue_adp_response_gather(self) -> None:
         """A lone fatal rank must fail locally rather than desynchronize TP."""
         executor = object.__new__(PyExecutor)
         executor.kv_connector_manager = None
+        executor.kv_cache_transceiver = None
+        executor._kv_connector_failed = False
         executor.dense_dwdp_manager = None
         executor._error_budget = Mock()
         executor._error_budget.consume.return_value = True
@@ -5845,15 +6210,37 @@ class TestPendingTransferResponseFlush:
         executor._fatal_error = None
         executor.is_shutdown = False
         executor.enable_attention_dp = True
-        executor.dist = Mock(world_size=2)
+        executor.dist = Mock()
+        executor.dist.world_size = 2
         executor.waiting_queue = []
         executor.executor_request_queue = Mock()
         executor.executor_request_queue.get_request_queue.return_value.empty.return_value = True
         executor.gather_all_responses = False
         executor.active_requests = []
         executor._pending_transfer_responses = []
-        executor._enqueue_responses = Mock()
-        executor._terminate_request = Mock()
+        executor._pending_response_terminations = []
+        executor._build_disagg_coordinator = mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._build_disagg_coordinator",
+            bound=True,
+        )(lambda: NoopDisaggCoordinator())
+        executor.model_engine = types.SimpleNamespace(
+            wait_for_input_copy=mock_target(
+                "tensorrt_llm._torch.pyexecutor.model_engine:ModelEngine.wait_for_input_copy",
+                bound=True,
+            )(lambda: None)
+        )
+        executor._enqueue_responses = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._enqueue_responses",
+                bound=True,
+            )(lambda responses: DEFAULT)
+        )
+        executor._terminate_request = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._terminate_request",
+                bound=True,
+            )(lambda request: DEFAULT)
+        )
 
         with pytest.raises(RuntimeError, match="Fatal error: local failure"):
             PyExecutor._handle_errors(
@@ -5872,7 +6259,17 @@ class TestPendingTransferResponseFlush:
         executor._pending_transfer_responses = []
         executor._pending_response_terminations = []
         executor.enable_attention_dp = True
-        executor._enqueue_responses = Mock()
+        executor.gather_all_responses = False
+        executor.dist = types.SimpleNamespace(world_size=2)
+        executor._terminate_request = mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._terminate_request", bound=True
+        )(lambda request: _unexpected_response_termination(request))
+        executor._enqueue_responses = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._enqueue_responses",
+                bound=True,
+            )(lambda responses: DEFAULT)
+        )
 
         executor._flush_pending_transfer_responses()
 
@@ -5886,7 +6283,17 @@ class TestPendingTransferResponseFlush:
         executor._pending_transfer_responses = responses
         executor._pending_response_terminations = []
         executor.enable_attention_dp = False
-        executor._enqueue_responses = Mock()
+        executor.gather_all_responses = False
+        executor.dist = types.SimpleNamespace(world_size=1)
+        executor._terminate_request = mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._terminate_request", bound=True
+        )(lambda request: _unexpected_response_termination(request))
+        executor._enqueue_responses = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._enqueue_responses",
+                bound=True,
+            )(lambda responses: DEFAULT)
+        )
 
         executor._flush_pending_transfer_responses()
 
@@ -5909,12 +6316,16 @@ class TestPendingTransferResponseFlush:
         executor._pending_response_terminations = [request]
         executor.enable_attention_dp = False
         executor.gather_all_responses = False
-        executor.dist = Mock(rank=0)
+        executor.dist = Mock()
+        executor.dist.rank = 0
         executor.dist.mapping.tp_group = [0]
         executor._response_channel = ResponseChannel()
         executor._response_channel.register([request_id], result_queue)
         executor._terminate_request = Mock(
-            side_effect=lambda _: executor._response_channel.result_wait_queues.pop(request_id)
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._terminate_request",
+                bound=True,
+            )(lambda request: executor._response_channel.result_wait_queues.pop(request_id))
         )
 
         executor._flush_pending_transfer_responses()
@@ -5927,12 +6338,18 @@ class TestPendingTransferResponseFlush:
     def _make_executor_loop_stub() -> PyExecutor:
         executor = object.__new__(PyExecutor)
         executor.kv_connector_manager = None
+        executor.kv_cache_manager = None
         executor.dense_dwdp_manager = None
+        executor.active_requests = []
+        executor._response_channel = ResponseChannel()
         executor.enable_attention_dp = False
         executor.device_id = 0
         profiler = MagicMock()
         profiler.__enter__.return_value = Mock()
-        executor._profiler = Mock(return_value=profiler)
+        executor._profiler = Mock(
+            return_value=profiler,
+            side_effect=lambda: DEFAULT,
+        )
         executor.hang_detector = MagicMock()
         executor.enable_iter_perf_stats = False
         executor._resource_governor_enabled = False
@@ -5941,7 +6358,12 @@ class TestPendingTransferResponseFlush:
         executor.is_benchmark_disagg = False
         executor.previous_batch = None
         executor.enable_kv_cache_events = False
-        executor._flush_pending_transfer_responses = Mock()
+        executor._flush_pending_transfer_responses = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._flush_pending_transfer_responses",
+                bound=True,
+            )(lambda merge=False: DEFAULT)
+        )
         executor._packed_sync_enabled = False
         executor._stage_timing = False
         return executor
@@ -6120,12 +6542,11 @@ class TestOneModelMTPDraftTokenScheduling:
             use_rejection_sampling=use_rejection_sampling,
             draft_len_schedule={1: cls.MAX_TOTAL_DRAFT_TOKENS},
         )
-        ex.model_engine = Mock(
-            is_spec_decode=True,
-            spec_config=spec_config,
-            max_draft_len=cls.MAX_TOTAL_DRAFT_TOKENS,
-            max_total_draft_tokens=cls.MAX_TOTAL_DRAFT_TOKENS,
-        )
+        ex.model_engine = Mock()
+        ex.model_engine.is_spec_decode = True
+        ex.model_engine.spec_config = spec_config
+        ex.model_engine.max_draft_len = cls.MAX_TOTAL_DRAFT_TOKENS
+        ex.model_engine.max_total_draft_tokens = cls.MAX_TOTAL_DRAFT_TOKENS
         ex.kv_cache_transceiver = None
         ex.is_shutdown = False
         ex.enable_iter_perf_stats = False
@@ -6136,11 +6557,34 @@ class TestOneModelMTPDraftTokenScheduling:
         ex._stage_timing = False
         ex.waiting_queue = []
         ex.canceled_req_ids = []
+        ex.iter_counter = 0
+        ex.dist = None
 
-        ex._fetch_and_activate_new_requests = Mock(return_value=[])
-        ex._pad_attention_dp_dummy_request = Mock()
-        ex._prefetch_for_context_requests = Mock()
-        ex._schedule = Mock(return_value=(ScheduledRequests(), [], 0))
+        ex._fetch_and_activate_new_requests = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._fetch_and_activate_new_requests",
+                bound=True,
+            )(lambda: DEFAULT),
+            return_value=[],
+        )
+        ex._pad_attention_dp_dummy_request = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pad_attention_dp_dummy_request",
+                bound=True,
+            )(lambda: DEFAULT)
+        )
+        ex._prefetch_for_context_requests = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._prefetch_for_context_requests",
+                bound=True,
+            )(lambda: DEFAULT)
+        )
+        ex._schedule = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._schedule", bound=True
+            )(lambda: DEFAULT),
+            return_value=(ScheduledRequests(), [], 0),
+        )
         return ex
 
     def test_one_model_mtp_populates_draft_tokens_for_scheduling(self):
@@ -6305,10 +6749,17 @@ def _make_pp_relay_executor(*, pp_size: int, is_last_pp_rank: bool) -> PyExecuto
     executor = PyExecutor.__new__(PyExecutor)
     executor.kv_connector_manager = None
     executor.dense_dwdp_manager = None
-    executor.dist = Mock(pp_size=pp_size, is_last_pp_rank=is_last_pp_rank)
+    executor.dist = Mock()
+    executor.dist.pp_size = pp_size
+    executor.dist.is_last_pp_rank = is_last_pp_rank
     executor.num_micro_batches = pp_size
     executor.send_handles = [object() for _ in range(pp_size)]
-    executor.wait_on_pp_send_handles = Mock()
+    executor.wait_on_pp_send_handles = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor.wait_on_pp_send_handles",
+            bound=True,
+        )(lambda send_handles, microbatch_id: DEFAULT)
+    )
     return executor
 
 
@@ -6357,13 +6808,34 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
     executor.enable_iter_perf_stats = False
     executor.capturable_guided_decoder = None
     events = []
-    executor._handle_canceled_requests = Mock(side_effect=lambda: events.append("cancel"))
-    executor.kv_cache_manager.update_resources.side_effect = lambda *args: events.append(
-        "target_update"
+    executor._handle_canceled_requests = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_canceled_requests",
+            bound=True,
+        )(lambda: events.append("cancel"))
     )
-    executor._handle_responses = Mock(side_effect=lambda **kwargs: events.append("responses"))
-    executor.resource_manager.update_resources.side_effect = lambda *args, **kwargs: events.append(
-        "other_updates"
+    executor.kv_cache_manager.update_resources.side_effect = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2.update_resources",
+        bound=True,
+    )(
+        lambda scheduled_batch, attn_metadata=None, kv_cache_dtype_byte_size=None: events.append(
+            "target_update"
+        )
+    )
+    executor._handle_responses = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_responses",
+            bound=True,
+        )(lambda emit_first_iter=True: events.append("responses"))
+    )
+    executor.resource_manager.update_resources.side_effect = mock_target(
+        "tensorrt_llm._torch.pyexecutor.resource_manager:ResourceManager.update_resources",
+        bound=True,
+    )(
+        lambda scheduled_batch,
+        attn_metadata=None,
+        kv_cache_dtype_byte_size=None,
+        skip_kv_cache_manager=False: events.append("other_updates")
     )
 
     if loop == "overlap":
@@ -6373,15 +6845,44 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
         executor.enable_early_first_token_response = False
         executor._process_previous_batch()
     else:
-        executor._update_requests = Mock()
+        executor._update_requests = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._update_requests", bound=True
+            )(lambda sample_state, resource_manager=None: DEFAULT)
+        )
         executor.speculation_gate = None
-        executor._update_v2_context_resources = Mock()
+        executor._update_v2_context_resources = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._update_v2_context_resources",
+                bound=True,
+            )(lambda scheduled_batch: DEFAULT)
+        )
         executor.kv_cache_transceiver = None
-        executor._flush_pending_transfer_responses = Mock()
+        executor._flush_pending_transfer_responses = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._flush_pending_transfer_responses",
+                bound=True,
+            )(lambda merge=False: DEFAULT)
+        )
         executor._disagg_coordinator = Mock()
-        executor._remove_inflight_ids = Mock()
-        executor._commit_kv_cache_stats = Mock()
-        executor._flush_iter_stats_synced = Mock()
+        executor._remove_inflight_ids = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._remove_inflight_ids",
+                bound=True,
+            )(lambda scheduled_requests: DEFAULT)
+        )
+        executor._commit_kv_cache_stats = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._commit_kv_cache_stats",
+                bound=True,
+            )(lambda scheduled_batch: DEFAULT)
+        )
+        executor._flush_iter_stats_synced = Mock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._flush_iter_stats_synced",
+                bound=True,
+            )(lambda: DEFAULT)
+        )
         executor._disagg_pp_termination_handler = None
         executor._handle_executed_batch(
             verify_instance(
@@ -6445,13 +6946,41 @@ def _first_token_executor(*, overlap: bool) -> PyExecutor:
     executor = object.__new__(PyExecutor)
     executor.kv_connector_manager = None
     executor.dense_dwdp_manager = None
+    executor.kv_cache_transceiver = None
+    executor.kv_cache_manager = None
+    executor.model_engine = None
     executor.should_exclude_last_generation_logits = overlap
+    executor.disable_overlap_scheduler = not overlap
+    executor.device_id = 0
+    executor.iter_counter = 1
+    executor.stream_interval = 1
+    executor.first_content_emit_iters = 1
+    executor.active_requests = []
+    executor.perf_manager = Mock()
+    executor.force_terminate_ctx_for_partial_reuse = False
+    executor._prefetched_request_ids = set()
+    executor._pending_transfer_responses = []
     executor.dist = types.SimpleNamespace(
         rank=0, world_size=1, mapping=types.SimpleNamespace(tp_group=[0])
     )
     executor.enable_attention_dp = False
     executor.gather_all_responses = False
-    executor._response_channel = ResponseChannel()
+    response_channel = ResponseChannel()
+    executor._response_channel = response_channel
+    executor._build_disagg_coordinator = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._build_disagg_coordinator",
+        bound=True,
+    )(lambda: NoopDisaggCoordinator())
+    executor._gather_and_publish_responses = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._gather_and_publish_responses",
+        bound=True,
+    )(lambda responses: response_channel.publish(responses))
+    executor._terminate_request = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._terminate_request",
+            bound=True,
+        )(lambda request: DEFAULT)
+    )
     return executor
 
 
@@ -6474,6 +7003,7 @@ def test_prefill_logprobs_lead_the_generation_logprobs_one_entry_per_token():
     executor = object.__new__(PyExecutor)
     executor.kv_connector_manager = None
     executor.dense_dwdp_manager = None
+    executor.device_id = 0
     py_result = PyResult(prompt_len=4, max_new_tokens=4, return_log_probs=True)
     first_token = {7: types.SimpleNamespace(logprob=-0.5, rank=None)}
     request = _prepared_gen_request(1, py_result, first_gen_log_probs=[first_token])
@@ -6500,7 +7030,6 @@ def test_first_token_response_carries_the_prefill_logits(monkeypatch, overlap):
     so the executor snapshots it onto the response; that snapshot must survive
     the next decode step appending its own logits."""
     executor = _first_token_executor(overlap=overlap)
-    executor.device_id = 0
     # The prepend moves each transferred tensor onto the executor's CUDA
     # device; on this CPU-only test that placement resolves to the CPU.
     monkeypatch.setattr("tensorrt_llm._torch.pyexecutor.py_executor.torch", _CpuPlacedTorch())
@@ -6550,6 +7079,10 @@ def _make_stream_executor(requests):
     executor = object.__new__(PyExecutor)
     executor.kv_connector_manager = None
     executor.dense_dwdp_manager = None
+    executor.kv_cache_manager = None
+    executor.model_engine = types.SimpleNamespace(route_capture=None)
+    executor._prefetched_request_ids = set()
+    executor.force_terminate_ctx_for_partial_reuse = False
     executor.active_requests = list(requests)
     executor.perf_manager = MagicMock()
     executor.iter_counter = 1
@@ -6559,7 +7092,19 @@ def _make_stream_executor(requests):
     executor.dist = types.SimpleNamespace(rank=0, world_size=1)
     executor.kv_cache_transceiver = None
     executor.enable_attention_dp = False
-    executor._enqueue_responses = MagicMock()
+    executor._build_disagg_coordinator = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._build_disagg_coordinator",
+        bound=True,
+    )(lambda: NoopDisaggCoordinator())
+    executor._terminate_request = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._terminate_request",
+        bound=True,
+    )(lambda request: _unexpected_response_termination(request))
+    executor._enqueue_responses = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._enqueue_responses", bound=True
+        )(lambda responses: DEFAULT)
+    )
     return executor
 
 
@@ -6614,12 +7159,6 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() 
     from tensorrt_llm.bindings import executor as native
 
     executor = _first_token_executor(overlap=True)
-    executor.perf_manager = Mock()
-    executor.iter_counter = 1
-    executor.stream_interval = 1
-    executor.kv_cache_transceiver = None
-    executor.force_terminate_ctx_for_partial_reuse = False
-    executor._terminate_request = Mock()
     request = LlmRequest(
         request_id=42,
         input_tokens=[1, 2, 3],

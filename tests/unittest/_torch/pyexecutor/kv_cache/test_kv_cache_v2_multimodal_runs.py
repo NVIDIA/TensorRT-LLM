@@ -6,6 +6,7 @@ from unittest.mock import Mock, call
 
 import pytest
 import torch
+from test_common.interface_checks import mock_target
 
 import tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 as resource_manager
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -320,12 +321,20 @@ def test_multimodal_events_keep_chunked_commit_incremental(hybrid):
     manager.is_draft = False
     manager.event_manager = object()
     manager.kv_cache_map = {req.py_request_id: kv_cache}
-    manager._reuse_token_source = lambda request: tokens
+    manager._reuse_token_source = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "_reuse_token_source",
+        bound=True,
+    )(lambda req: tokens)
     manager._augment_tokens_for_block_reuse = Mock(wraps=manager._augment_tokens_for_block_reuse)
     manager.local_num_mamba_layers = 0
     manager._mark_context_position_as_history = Mock()
     # Prompt-only commit: the cache stops at the last context chunk.
-    manager._can_commit_generation_blocks = lambda request: False
+    manager._can_commit_generation_blocks = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "_can_commit_generation_blocks",
+        bound=True,
+    )(lambda request: False)
 
     request = SimpleNamespace(
         py_request_id=req.py_request_id,

@@ -20,7 +20,7 @@ Kernel-specific regression coverage lives in dedicated modules such as
 hooks and pass predictions through ``SparseRuntimeParams``.
 """
 
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from unittest.mock import Mock, patch
 
 import pytest
@@ -444,7 +444,9 @@ def test_skip_softmax_model_selects_its_dense_kv_cache_manager(
     use_kv_cache_manager_v2: bool, variable_geometry: bool
 ) -> None:
     """Variable per-layer KV geometry needs V2 even when V1 is requested."""
-    from tensorrt_llm._torch.model_config import KVCacheLayerSpec
+    from transformers import PretrainedConfig
+
+    from tensorrt_llm._torch.model_config import KVCacheLayerSpec, ModelConfig
     from tensorrt_llm._torch.pyexecutor._util import get_kv_cache_manager_cls
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
@@ -457,13 +459,13 @@ def test_skip_softmax_model_selects_its_dense_kv_cache_manager(
     kv_cache_config = KvCacheConfig(use_kv_cache_manager_v2=use_kv_cache_manager_v2)
 
     def select(sparse_attention_config):
-        model_config = SimpleNamespace(
-            pretrained_config=SimpleNamespace(
+        model_config = ModelConfig(
+            pretrained_config=PretrainedConfig(
                 architectures=["LlamaForCausalLM"], num_hidden_layers=len(head_dims)
             ),
             sparse_attention_config=sparse_attention_config,
-            kv_cache_layer_specs=layer_specs,
         )
+        model_config.set_kv_cache_layer_specs(layer_specs)
         return get_kv_cache_manager_cls(model_config, kv_cache_config)
 
     selected = select(SkipSoftmaxAttentionConfig(threshold_scale_factor=1000.0))

@@ -16,6 +16,7 @@ import pytest
 import torch
 from _torch.helpers import create_mock_cuda_graph_runner
 from PIL import Image
+from test_common.interface_checks import mock_target
 from test_modeling_multimodal import MultimodalScenario, TestModelingMultimodal
 from test_modeling_qwen2vl import _make_vision_attention
 from transformers import PretrainedConfig, Qwen3VLConfig
@@ -4060,7 +4061,9 @@ def test_replicated_encoder_rows_match_default(tower, attention_dp, monkeypatch)
     assert expected.shape == (4 * output_length, 16)
     status_groups = set()
 
-    def communicator(mapping):
+    @mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")
+    @staticmethod
+    def communicator(mapping: Mapping):
         def gather_status(values, *, prefer_cpu):
             assert prefer_cpu
             status_groups.add(tuple(mapping.tp_group))

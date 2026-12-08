@@ -22,6 +22,7 @@ from unittest import mock
 
 import pytest
 
+from tensorrt_llm.serve.openai_server import OpenAIServer
 from tensorrt_llm.serve.render import RenderResources, render_chat
 from tensorrt_llm.serve.router_utils import KV_CACHE_HASH_ALGO_DEFAULT
 
@@ -667,8 +668,6 @@ class TestServerInfoFingerprint:
         import asyncio
         import json
 
-        from tensorrt_llm.serve.openai_server import OpenAIServer
-
         where = []
 
         class Resources:
@@ -703,18 +702,19 @@ class TestCountTokens:
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
 
-        from tensorrt_llm.serve.openai_server import OpenAIServer
-
         app = FastAPI()
         server = object.__new__(OpenAIServer)
         server.model = "m"
         server.tokenizer = tokenizer
         server.chat_template = chat_template
+        server.use_harmony = use_harmony
         if use_harmony:
-            server.use_harmony = True
             server.model_config = SimpleNamespace(model_type="gpt_oss")
         elif model_type is not None:
             server.model_config = SimpleNamespace(model_type=model_type)
+        else:
+            server.model_config = None
+        server.generator = None
         if input_processor is not None:
             server.generator = SimpleNamespace(input_processor=input_processor)
         app.add_api_route(

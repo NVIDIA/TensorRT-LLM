@@ -28,6 +28,7 @@ from transformers import Qwen3NextConfig
 
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
+from tensorrt_llm._torch.speculative.interface import SpecMetadata
 from tensorrt_llm._torch.utils import torch_compiling
 
 skip_no_cuda = pytest.mark.skipif(
@@ -1033,7 +1034,12 @@ def test_gdn_mtp_replay_in_mixed_step_takes_the_raw_decode_rows(monkeypatch):
     out = layer.forward_extend(
         "conv_states",
         "ssm_states",
-        spec_metadata=SimpleNamespace(runtime_draft_len=tokens - 1),
+        spec_metadata=SpecMetadata(
+            max_num_requests=1 + num_decodes,
+            max_draft_len=tokens - 1,
+            max_total_draft_tokens=tokens - 1,
+            runtime_draft_len=tokens - 1,
+        ),
         intermediate_conv_states="candidates",
         is_target_verify=True,
         mixed_qkv=mixed_qkv,

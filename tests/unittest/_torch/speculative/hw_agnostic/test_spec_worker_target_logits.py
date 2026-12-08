@@ -15,7 +15,7 @@ from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
 from tensorrt_llm._torch.speculative import interface
 from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker
-from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
+from tensorrt_llm._torch.speculative.interface import SpecMetadata, SpecWorkerBase
 
 pytestmark = pytest.mark.cpu_only
 
@@ -186,8 +186,12 @@ def test_the_spec_model_hands_the_workers_target_logits_to_its_forward():
     model.spec_worker = Worker()
     model.spec_decode_fast_paths = False
     model.lm_head, model.logits_processor, model.draft_model = "lm_head", "processor", "drafter"
-    spec_metadata = SimpleNamespace(
-        is_layer_capture=lambda layer: False, gather_ids=gather_ids, skip_verify_row_gather=False
+    spec_metadata = SpecMetadata(
+        max_num_requests=1,
+        max_draft_len=0,
+        max_total_draft_tokens=0,
+        gather_ids=gather_ids,
+        skip_verify_row_gather=False,
     )
     attn_metadata = SimpleNamespace(padded_num_tokens=None, num_tokens=4)
 
@@ -218,7 +222,13 @@ def test_verify_row_gather_preserves_rows_and_only_bypasses_identity(
     model = SimpleNamespace(
         spec_worker=worker, lm_head=None, logits_processor=None, draft_model=None
     )
-    metadata = SimpleNamespace(gather_ids=gather_ids, skip_verify_row_gather=True)
+    metadata = SpecMetadata(
+        max_num_requests=1,
+        max_draft_len=0,
+        max_total_draft_tokens=0,
+        gather_ids=gather_ids,
+        skip_verify_row_gather=True,
+    )
     attention = SimpleNamespace(num_contexts=int(mode == "context"))
 
     logits, sharded = SpecDecOneEngineForCausalLM._verify_logits(model, hidden, attention, metadata)

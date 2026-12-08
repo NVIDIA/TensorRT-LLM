@@ -21,6 +21,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.speculative.eagle3_dynamic_tree import Eagle3OneModelDynamicTreeWorker
+from tensorrt_llm._torch.speculative.interface import SpecMetadata
 from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -126,7 +127,13 @@ def test_rejection_target_probs_use_each_request_params() -> None:
     worker.tree_ops_converter = MagicMock()
     worker.tree_ops_converter.verify_dynamic_tree_rejection_out.return_value = (None, None, None)
     worker._finalize_dynamic_tree_verify_outputs = MagicMock()
-    metadata = SimpleNamespace(
+    metadata = SpecMetadata(
+        max_num_requests=num_gens,
+        max_draft_len=worker.spec_config.max_draft_len,
+        max_total_draft_tokens=NODES - 1,
+        num_generations=num_gens,
+        is_spec_dec_tree=True,
+        is_spec_dec_dynamic_tree=True,
         advanced_sampling_mode=AdvancedSamplingMode.FULL,
         is_cuda_graph=False,
         request_temperatures=torch.ones(num_gens, dtype=torch.float32, device=DEV),
@@ -135,7 +142,6 @@ def test_rejection_target_probs_use_each_request_params() -> None:
         request_min_ps=min_ps,
         request_seeds=torch.zeros(num_gens, dtype=torch.int64, device=DEV),
         request_offsets=torch.zeros(num_gens, dtype=torch.int64, device=DEV),
-        rng_accept_slot=0,
         draft_tokens=torch.zeros(num_gens * (NODES - 1), dtype=torch.int32, device=DEV),
     )
 

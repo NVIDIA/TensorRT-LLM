@@ -12,11 +12,11 @@ import queue
 from contextlib import nullcontext
 from datetime import timedelta
 from types import MethodType, SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import DEFAULT, Mock, call
 
 import pytest
 from fake_dist import FakeDistGroup, FakeDistRank
-from test_common.interface_checks import verify_instance
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.disaggregation.orchestration.cancellation import ReceiveCancellation
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
@@ -89,11 +89,6 @@ def _executor(dist: FakeDistRank | None = None) -> PyExecutor:
     engine.enable_iter_perf_stats = False
     engine.model_engine = None
     engine.dense_dwdp_manager = None
-    verify_instance(
-        engine,
-        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor",
-        members=("model_engine", "dense_dwdp_manager"),
-    )
     engine.active_requests = []
     engine.canceled_req_ids = []
     engine.waiting_queue = FCFSWaitingQueue()
@@ -107,11 +102,12 @@ def _executor(dist: FakeDistRank | None = None) -> PyExecutor:
     engine.previous_batch = None
     engine.inflight_req_ids = set()
     engine._disagg_pp_termination_handler = None
-    engine.dist = dist or SimpleNamespace(
+    dist = dist or SimpleNamespace(
         rank=0, tp_size=1, pp_size=1, cp_size=1, world_size=1, has_pp=False
     )
+    engine.dist = dist
     engine.executor_request_queue = ExecutorRequestQueue(
-        dist=engine.dist,
+        dist=dist,
         max_batch_size=8,
         enable_iter_perf_stats=False,
         batch_wait_timeout_ms=0.0,
@@ -120,6 +116,17 @@ def _executor(dist: FakeDistRank | None = None) -> PyExecutor:
     cache.store_blocks_for_reuse.return_value = 91
     engine.async_transfer_manager = AsyncTransferManager(
         SimpleNamespace(resource_managers={ResourceManagerType.KV_CACHE_MANAGER: cache})
+    )
+    engine._enqueue_responses = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._enqueue_responses", bound=True
+        )(lambda responses: DEFAULT)
+    )
+    engine._do_terminate_request = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._do_terminate_request",
+            bound=True,
+        )(lambda request: DEFAULT)
     )
     engine.kv_cache_transceiver = Mock()
     engine._disagg_coordinator = Mock(
@@ -146,8 +153,6 @@ def _executor(dist: FakeDistRank | None = None) -> PyExecutor:
     engine.disagg.request_cancellation.return_value = False
     engine.disagg.inflight_cancel_active.return_value = False
     engine.disagg.requires_gen_cancellation_consensus = False
-    engine._enqueue_responses = Mock()
-    engine._do_terminate_request = Mock()
     return engine
 
 
@@ -317,9 +322,24 @@ def test_staged_context_cancellation_survives_retirement(executor: PyExecutor) -
     executor._stage_responses = True
     executor._staged_responses = []
     executor.dist.mapping = SimpleNamespace(tp_group=[0])
-    executor._maybe_record_hang_diagnostic_phase = Mock()
-    executor._free_request_resources = Mock()
-    executor._release_multimodal_resources = Mock()
+    executor._maybe_record_hang_diagnostic_phase = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._maybe_record_hang_diagnostic_phase",
+            bound=True,
+        )(lambda phase, scheduled_requests=None, forward_completion="keep": DEFAULT)
+    )
+    executor._free_request_resources = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._free_request_resources",
+            bound=True,
+        )(lambda request: DEFAULT)
+    )
+    executor._release_multimodal_resources = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._release_multimodal_resources",
+            bound=True,
+        )(lambda request: DEFAULT)
+    )
     executor._enqueue_responses = MethodType(PyExecutor._enqueue_responses, executor)
     executor._do_terminate_request = MethodType(PyExecutor._do_terminate_request, executor)
     _consume_abort(executor, request.py_client_id, request.py_request_id)
@@ -513,8 +533,19 @@ def test_fetch_preserves_admission_result_when_completing_queued_context_cancel(
     executor._kv_cache_capacity = 0
     executor.adp_router = SimpleNamespace(exclude_retiring_requests=False)
     executor.dist = SimpleNamespace(rank=0, tp_size=1, cp_config=None, cp_rank=0, cp_size=1)
-    executor._fetch_and_enqueue_requests = Mock()
-    executor._should_exclude_last_generation_logits = Mock(return_value=False)
+    executor._fetch_and_enqueue_requests = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._fetch_and_enqueue_requests",
+            bound=True,
+        )(lambda waiting_queue, total_num_live_requests, new_requests_hint=None: DEFAULT)
+    )
+    executor._should_exclude_last_generation_logits = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._should_exclude_last_generation_logits",
+            bound=True,
+        )(lambda: DEFAULT),
+        return_value=False,
+    )
     executor._num_embeddings = 1234
     # Keep the real queued cancellation and capacity admission. Conversion
     # is unrelated to the admission API's (requests, placement) return value.
@@ -659,7 +690,12 @@ def test_draining_control_waits_for_retained_transfer(
     executor.control_action_done = Mock()
     executor.hang_detector = SimpleNamespace(pause=nullcontext)
     executor.dwdp_manager = None
-    executor._retire_inflight_batch_for_control = Mock()
+    executor._retire_inflight_batch_for_control = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._retire_inflight_batch_for_control",
+            bound=True,
+        )(lambda: DEFAULT)
+    )
     synchronize = Mock()
     monkeypatch.setattr("torch.cuda.synchronize", synchronize)
     # Even an already-expired legacy timer cannot release protected ownership.
@@ -1043,6 +1079,10 @@ def test_cancellation_enqueue_rechecks_state_after_worker_admission(
     request_queue = executor.executor_request_queue
     request_queue.begin_sleep_transition(["model"])
 
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._can_enqueue_cancellation",
+        bound=True,
+    )
     def stale_admission() -> bool:
         request_queue.complete_sleep_transition()
         return True

@@ -17,6 +17,7 @@ from unittest.mock import Mock, create_autospec
 
 import pytest
 import torch
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import (
     MiniMaxM3KVCacheManagerV2,
@@ -286,8 +287,22 @@ def test_cache_manager_honors_executor_sparse_attention_config(
 
     monkeypatch.setattr(KVCacheManagerV2, "__init__", fake_base_init)
     monkeypatch.setattr(KVCacheManagerV2, "get_index_k_buffer", fake_get_index_k_buffer)
-    monkeypatch.setattr(MiniMaxM3KVCacheManagerV2, "_compute_num_total_slots", lambda self: 0)
-    monkeypatch.setattr(MiniMaxM3KVCacheManagerV2, "get_buffers", lambda self, *args: None)
+    monkeypatch.setattr(
+        MiniMaxM3KVCacheManagerV2,
+        "_compute_num_total_slots",
+        mock_target(
+            "tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager:"
+            "MiniMaxM3KVCacheManagerV2._compute_num_total_slots",
+        )(lambda self: 0),
+    )
+    monkeypatch.setattr(
+        MiniMaxM3KVCacheManagerV2,
+        "get_buffers",
+        mock_target(
+            "tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager:"
+            "MiniMaxM3KVCacheManagerV2.get_buffers",
+        )(lambda self, layer_idx, kv_layout=None: None),
+    )
     sparse_config = MiniMaxM3SparseAttentionConfig.model_construct(
         sparse_index_dim=configured_sparse_index_dim,
         indexer_kv_dtype=indexer_kv_dtype,
@@ -396,8 +411,22 @@ def test_index_k_views_are_fullgraph_safe(
 
     monkeypatch.setattr(KVCacheManagerV2, "__init__", fake_base_init)
     monkeypatch.setattr(KVCacheManagerV2, "get_index_k_buffer", resolve_index_view)
-    monkeypatch.setattr(MiniMaxM3KVCacheManagerV2, "_compute_num_total_slots", lambda self: 0)
-    monkeypatch.setattr(MiniMaxM3KVCacheManagerV2, "get_buffers", lambda self, *args: None)
+    monkeypatch.setattr(
+        MiniMaxM3KVCacheManagerV2,
+        "_compute_num_total_slots",
+        mock_target(
+            "tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager:"
+            "MiniMaxM3KVCacheManagerV2._compute_num_total_slots",
+        )(lambda self: 0),
+    )
+    monkeypatch.setattr(
+        MiniMaxM3KVCacheManagerV2,
+        "get_buffers",
+        mock_target(
+            "tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager:"
+            "MiniMaxM3KVCacheManagerV2.get_buffers",
+        )(lambda self, layer_idx, kv_layout=None: None),
+    )
     config = MiniMaxM3SparseAttentionConfig.model_construct(
         implementation=implementation, indexer_kv_dtype=indexer_kv_dtype
     )
@@ -507,7 +536,11 @@ def _buffer_metadata(**manager_fields):
     metadata.kv_cache_manager = SimpleNamespace(
         max_blocks_per_seq=MAX_BLOCKS_PER_SEQ,
         tokens_per_block=128,
-        get_index_k_buffer=lambda layer_idx: None,
+        get_index_k_buffer=mock_target(
+            "tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager:"
+            "MiniMaxM3KVCacheManagerV2.get_index_k_buffer",
+            bound=True,
+        )(lambda layer_idx, kv_layout=None: None),
         **manager_fields,
     )
     metadata.is_cuda_graph = True
@@ -553,7 +586,11 @@ def test_msa_buffers_stage_local_cache_views(monkeypatch: pytest.MonkeyPatch, nv
     scale_cache = torch.zeros(2, 2, 1, 128, 8, dtype=torch.uint8)
     manager = metadata.kv_cache_manager
     manager.get_buffers = Mock(return_value=main_cache)
-    manager.is_nvfp4_layer = lambda layer_idx: nvfp4
+    manager.is_nvfp4_layer = mock_target(
+        "tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager:"
+        "MiniMaxM3KVCacheManagerV2.is_nvfp4_layer",
+        bound=True,
+    )(lambda layer_idx: nvfp4)
     manager.get_block_scale_buffers = Mock(return_value=scale_cache)
     manager.get_index_k_buffer = create_autospec(
         MiniMaxM3KVCacheManagerV2, instance=True, spec_set=True

@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from fmha_test_utils import FakeAttention
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
     FlashInferTrtllmGenFmha,
@@ -145,16 +146,20 @@ def test_flashinfer_quantized_kv_context_avoids_fp16_bf16_fallback(
         "tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen.get_sm_version",
         lambda: sm_version,
     )
-    fmha = object.__new__(FlashInferTrtllmGenFmha)
-    fmha.kv_factor = 2
-    monkeypatch.setattr(fmha, "_get_total_num_blocks", lambda _: 0)
-    attn = SimpleNamespace(
-        is_mla_enable=False,
-        sparse_params=None,
-        position_embedding_type=0,
-        head_dim=256,
-        num_heads=32,
-        num_kv_heads=2,
+    attn = FakeAttention()
+    attn.sparse_params = None
+    attn.position_embedding_type = 0
+    attn.head_dim = 256
+    attn.num_heads = 32
+    attn.num_kv_heads = 2
+    fmha = FlashInferTrtllmGenFmha(attn)
+    monkeypatch.setattr(
+        fmha,
+        "_get_total_num_blocks",
+        mock_target(
+            "tensorrt_llm._torch.attention.backends.fmha.phased:PhasedFmha._get_total_num_blocks",
+            bound=True,
+        )(lambda meta: 0),
     )
     q_hidden_size = attn.num_heads * attn.head_dim
     qkv_hidden_size = q_hidden_size + 2 * attn.num_kv_heads * attn.head_dim
@@ -209,8 +214,17 @@ def test_flashinfer_availability_by_sm(
     expected: bool,
 ) -> None:
     monkeypatch.setattr(f"{_FLASHINFER_TRTLLM_GEN_MODULE}.IS_FLASHINFER_AVAILABLE", True)
+
+    @mock_target(
+        "tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen:"
+        "FlashInferTrtllmGenFmha._missing_fused_nanobind_ops",
+    )
+    @staticmethod
+    def missing_fused_nanobind_ops() -> list[str]:
+        return []
+
     monkeypatch.setattr(
-        FlashInferTrtllmGenFmha, "_missing_fused_nanobind_ops", staticmethod(lambda: [])
+        FlashInferTrtllmGenFmha, "_missing_fused_nanobind_ops", missing_fused_nanobind_ops
     )
     monkeypatch.setattr(f"{_FLASHINFER_TRTLLM_GEN_MODULE}.get_sm_version", lambda: sm_version)
     attn = FakeAttention()
@@ -251,16 +265,20 @@ def test_sm107_serves_only_extra_page_sizes(
 ) -> None:
     """FP8-KV GQA 16:1 head-128 paged attention, the MiniMax-M3 Eagle3 draft layer shape."""
     monkeypatch.setattr(f"{_FLASHINFER_TRTLLM_GEN_MODULE}.get_sm_version", lambda: sm_version)
-    fmha = object.__new__(FlashInferTrtllmGenFmha)
-    fmha.kv_factor = 2
-    monkeypatch.setattr(fmha, "_get_total_num_blocks", lambda _: 0)
-    attn = SimpleNamespace(
-        is_mla_enable=False,
-        sparse_params=None,
-        position_embedding_type=0,
-        head_dim=128,
-        num_heads=16,
-        num_kv_heads=1,
+    attn = FakeAttention()
+    attn.sparse_params = None
+    attn.position_embedding_type = 0
+    attn.head_dim = 128
+    attn.num_heads = 16
+    attn.num_kv_heads = 1
+    fmha = FlashInferTrtllmGenFmha(attn)
+    monkeypatch.setattr(
+        fmha,
+        "_get_total_num_blocks",
+        mock_target(
+            "tensorrt_llm._torch.attention.backends.fmha.phased:PhasedFmha._get_total_num_blocks",
+            bound=True,
+        )(lambda meta: 0),
     )
     is_context = input_type == AttentionInputType.context_only
     num_tokens = 4

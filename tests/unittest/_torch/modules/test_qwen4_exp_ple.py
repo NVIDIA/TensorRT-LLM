@@ -44,6 +44,7 @@ from tensorrt_llm._torch.modules.qwen4_exp.ple import (
     _splitmix64,
     _uses_scaled_fp8_ngram_table,
 )
+from tensorrt_llm._torch.speculative.interface import SpecMetadata
 
 # Parity is measured against an independent per-token reference whose GEMMs /
 # conv have a different reduction shape than the batched module. TF32 (default-on
@@ -935,7 +936,12 @@ def test_model_mixed_mtp_step_matches_per_sequence_execution(monkeypatch, dtype,
         state_indices_long=slots,
         has_initial_states=torch.tensor([False, True], device=device),
     )
-    spec_metadata = SimpleNamespace(runtime_draft_len=3)
+    spec_metadata = SpecMetadata(
+        max_num_requests=num_slots,
+        max_draft_len=3,
+        max_total_draft_tokens=3,
+        runtime_draft_len=3,
+    )
 
     metadata, conv_pool, context_pool, speculative_record = model._prepare_ple_state(
         attn_metadata, tokens, mamba_metadata, spec_metadata

@@ -934,6 +934,8 @@ def test_executor_shares_lora_configuration_with_real_cache_constructor(
     engine.spec_config = None
     engine._lora_owner = engine._lora_model = None
     engine._runner = _runner_for_lora(DecoderRunner, model, graph_lora_settings[1])
+    engine.model_loader = None
+    engine._torch_compile_backend = None
     engine._runner._graphs.enabled = graphs_enabled
     mapping = Mapping()
     configs = []

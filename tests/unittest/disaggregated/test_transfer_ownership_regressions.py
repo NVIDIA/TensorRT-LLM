@@ -25,6 +25,7 @@ from unittest.mock import DEFAULT, Mock
 
 import numpy as np
 import pytest
+from test_common.interface_checks import mock_target
 
 import tensorrt_llm._torch.disaggregation.native.transfer as transfer_mod
 import tensorrt_llm._torch.disaggregation.transceiver as transceiver_mod
@@ -42,8 +43,10 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp
-from tensorrt_llm.bindings import DataType, LlmRequestState
+from tensorrt_llm.bindings import DataType, LlmRequestState, SamplingConfig
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 
 _KV_RESULT_REPORT_TOKEN = b"report-token-123"
@@ -198,6 +201,22 @@ def _make_owned_receiver() -> Receiver:
     return receiver
 
 
+def _make_transfer_request(
+    request_id: int, params: DisaggregatedParams | None = None
+) -> LlmRequest:
+    request = LlmRequest(
+        request_id=request_id,
+        max_new_tokens=1,
+        input_tokens=[0],
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+    )
+    request.py_disaggregated_params = (
+        params if params is not None else DisaggregatedParams(disagg_request_id=request_id)
+    )
+    return request
+
+
 @pytest.mark.cpu_only
 def test_failed_writer_cannot_authorize_reuse_while_sibling_is_active() -> None:
     sibling_started = threading.Event()
@@ -206,10 +225,7 @@ def test_failed_writer_cannot_authorize_reuse_while_sibling_is_active() -> None:
     receiver = _ReceiverProbe()
     session = _make_rx_session(receiver, rid=41)
     session.receive(_sole_piece())
-    request = SimpleNamespace(
-        request_id=41,
-        py_disaggregated_params=DisaggregatedParams(disagg_request_id=41),
-    )
+    request = _make_transfer_request(41)
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._wait_reqs = {}
     transceiver._send_sessions = {}
@@ -937,10 +953,7 @@ def test_cancel_before_dispatch_closes_unpublished_task() -> None:
 @pytest.mark.parametrize("direction", ("send", "recv"))
 def test_cancel_request_retains_session_when_close_refuses(direction: str) -> None:
     rid = 83
-    request = SimpleNamespace(
-        request_id=rid,
-        py_disaggregated_params=DisaggregatedParams(disagg_request_id=rid),
-    )
+    request = _make_transfer_request(rid)
     session = SimpleNamespace(
         cancel=Mock(),
         has_transferring_tasks=Mock(return_value=False),
@@ -1106,16 +1119,7 @@ def test_direct_send_cancellation_keeps_a_committed_outcome(
 ) -> None:
     """A send retired by cancel_request still reports what it committed before the abort."""
     rid = 87
-    request = SimpleNamespace(
-        request_id=rid,
-        py_request_id=rid,
-        parent_request_id=None,
-        is_child=False,
-        py_disaggregated_params=DisaggregatedParams(disagg_request_id=rid),
-        py_kv_send_session_retired=False,
-        py_kv_transfer_timed_out=False,
-        py_kv_transfer_committed_cause=None,
-    )
+    request = _make_transfer_request(rid)
     # A committed timeout is also a committed failure; the timeout wins.
     session = SimpleNamespace(
         cancel=Mock(),
@@ -1168,16 +1172,7 @@ def test_failed_send_poll_before_cancellation_counts_once(
 ) -> None:
     """A send the poll retires as failed, before any transfer claim, is counted at cancellation."""
     rid = 98
-    request = SimpleNamespace(
-        request_id=rid,
-        py_request_id=rid,
-        parent_request_id=None,
-        is_child=False,
-        py_disaggregated_params=DisaggregatedParams(disagg_request_id=rid),
-        py_kv_send_session_retired=False,
-        py_kv_transfer_timed_out=False,
-        py_kv_transfer_committed_cause=None,
-    )
+    request = _make_transfer_request(rid)
     session = SimpleNamespace(
         _enforce_physical_ownership=False,
         status=SessionStatus.CANCELLED if committed is None else SessionStatus.ERROR,
@@ -2745,8 +2740,6 @@ def test_sender_failed_result_routes_messages_directly_in_order(monkeypatch) -> 
 
 @pytest.mark.cpu_only
 def test_pre_cancelled_sender_does_not_publish_from_transceiver() -> None:
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-
     rid = 106
     sender = _make_owned_sender()
     sender._peer_requests_lock = threading.Lock()
@@ -2773,7 +2766,12 @@ def test_pre_cancelled_sender_does_not_publish_from_transceiver() -> None:
     transceiver._ctx_need_pp_sync = False
     transceiver._sender_future_timeout_ms = None
     transceiver.kv_transfer_timeout_ms = None
-    transceiver._dist = SimpleNamespace(tp_allgather=lambda values: [values])
+    transceiver._dist = SimpleNamespace(
+        tp_allgather=mock_target(
+            "tensorrt_llm._torch.distributed.communicator:Distributed.tp_allgather",
+            bound=True,
+        )(lambda obj, *, small_payload=False: [obj])
+    )
     transceiver._send_sessions = {}
     transceiver._send_reqs = {}
     transceiver._validate_bridge_req = Mock(return_value=True)
@@ -2853,8 +2851,6 @@ def test_bridge_rejection_releases_only_without_physical_owner(
     has_inflight: bool,
     releases_claim: bool,
 ) -> None:
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-
     rid = 107
     request = SimpleNamespace(
         is_context_only_request=True,
@@ -3274,7 +3270,7 @@ def test_legacy_send_cancellation_waits_for_active_write() -> None:
     task = transfer_mod.SendTaskBase(params)
     task.status = transfer_mod.TaskStatus.TRANSFERRING
     session.kv_tasks = [task]
-    request = SimpleNamespace(request_id=rid, py_disaggregated_params=params)
+    request = _make_transfer_request(rid, params)
     ctx = object.__new__(KvCacheTransceiverV2)
     ctx._wait_reqs = {}
     ctx._send_sessions = {rid: session}
@@ -3431,8 +3427,6 @@ def test_recovery_gen_cancellation_preserves_tp_retirement_vote(monkeypatch) -> 
 @pytest.mark.cpu_only
 def test_recovery_failure_retains_aux_slot_after_kv_settles(monkeypatch) -> None:
     monkeypatch.setattr(transfer_mod.tensorrt_llm.bindings, "global_steady_clock_now", lambda: 0)
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-
     aux = transfer_mod.AuxBuffer(max_slot_num=1, beam_width=1, max_draft_len=1)
     rid = 120
     receiver, session, gen, request = _two_writer_receive_failed_by_one(
@@ -3445,11 +3439,31 @@ def test_recovery_failure_retains_aux_slot_after_kv_settles(monkeypatch) -> None
     request.finish_by_reason = Mock()
     executor = object.__new__(PyExecutor)
     executor.kv_cache_transceiver = gen
+    executor.kv_connector_manager = None
+    executor.kv_cache_manager = None
+    executor.async_transfer_manager = None
     executor.active_requests = [request]
     executor.waiting_queue = Mock()
     executor.canceled_req_ids = [rid]
-    executor._try_cancel_request = gen.cancel_request
-    executor._handle_errors = Mock()
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._try_cancel_request", bound=True
+    )
+    def try_cancel_request(request: LlmRequest) -> bool:
+        return gen.cancel_request(request)
+
+    executor._try_cancel_request = try_cancel_request
+    executor._handle_errors = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_errors", bound=True
+        )(
+            lambda error_msg=None,
+            *,
+            requests=None,
+            charge_budget=True,
+            fatal_is_collective_aligned=False: DEFAULT
+        )
+    )
     for peer in (3, 4):
         receiver._process_kv_agent_result(
             b"ctx",
@@ -3496,8 +3510,6 @@ def test_recovery_failure_retains_aux_slot_after_kv_settles(monkeypatch) -> None
 def test_sync_recovery_failure_retires_after_delayed_aux_result(
     monkeypatch, failure_marker_first
 ) -> None:
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-
     monkeypatch.setenv("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", "1")
     monkeypatch.setattr(transfer_mod.tensorrt_llm.bindings, "global_steady_clock_now", lambda: 0)
     aux = transfer_mod.AuxBuffer(max_slot_num=1, beam_width=1, max_draft_len=1)
@@ -3522,10 +3534,28 @@ def test_sync_recovery_failure_retires_after_delayed_aux_result(
     executor._fatal_error = None
     executor._pending_transfer_responses = []
     executor._pending_response_terminations = []
-    executor._prepare_disagg_gen_resources = Mock()
-    executor._wait_for_model_engine_input_copy = Mock()
-    executor._enqueue_responses = Mock()
-    executor._terminate_request = Mock()
+    executor._prepare_disagg_gen_resources = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._prepare_disagg_gen_resources",
+            bound=True,
+        )(lambda requests: DEFAULT)
+    )
+    executor._wait_for_model_engine_input_copy = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._wait_for_model_engine_input_copy",
+            bound=True,
+        )(lambda: DEFAULT)
+    )
+    executor._enqueue_responses = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._enqueue_responses", bound=True
+        )(lambda responses: DEFAULT)
+    )
+    executor._terminate_request = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._terminate_request", bound=True
+        )(lambda request: DEFAULT)
+    )
 
     def fetch(*args, **kwargs):
         for peer in (3, 4):
@@ -3968,10 +3998,7 @@ def test_context_send_waits_for_peer_until_every_rank_asked(
             rid: SimpleNamespace(status=status, receiver_ready=receiver_ready, peer_ready_time=7.0)
         }
     )
-    request = SimpleNamespace(
-        py_request_id=rid,
-        py_disaggregated_params=DisaggregatedParams(disagg_request_id=rid),
-    )
+    request = _make_transfer_request(rid)
 
     assert transceiver.context_transfer_is_waiting_for_peer(request) is waiting
     expected_ready_time = None if status is None else 7.0
@@ -4979,6 +5006,7 @@ def test_fp4_mla_bridge_roots_send_and_receive_requests_before_admission() -> No
         py_disaggregated_params=params,
         py_request_id=rid,
         state=LlmRequestState.GENERATION_IN_PROGRESS,
+        py_kv_receive_cancel_outcome=None,
         set_kv_cache_transfer_start=lambda _timestamp: None,
     )
     receiver = object.__new__(KvCacheTransceiverV2)

@@ -29,7 +29,7 @@ from unittest.mock import Mock, create_autospec
 import pytest
 import torch
 from safetensors import safe_open
-from test_common.interface_checks import mock_target, verify_instance
+from test_common.interface_checks import mock_target
 from torch import nn
 from torch._dynamo.backends.common import aot_autograd
 from torch._functorch.aot_autograd import make_boxed_func
@@ -43,7 +43,11 @@ from utils.util import skip_blackwell_geforce, skip_pre_blackwell
 import tensorrt_llm._torch.models.modeling_minimaxm3 as modeling_minimaxm3
 from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha
 from tensorrt_llm._torch.attention.backends.fmha.msa_prefill import _aligned_nvfp4_dequant_scales
-from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs, AttentionMetadata
+from tensorrt_llm._torch.attention.backends.interface import (
+    AttentionForwardArgs,
+    AttentionMask,
+    AttentionMetadata,
+)
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import (
     MiniMaxM3MsaSparseAttention,
     MiniMaxM3SparseRuntimeBackend,
@@ -3700,17 +3704,17 @@ def test_minimax_m3_dense_backend_library_order(
 
     monkeypatch.setenv("TLLM_FMHA_LIBS", libraries)
     legacy = object()
-    native = verify_instance(
-        SimpleNamespace(
-            skip_correction_threshold=0.0,
-            support_fused_qkv=TrtllmAttention.support_fused_qkv,
-        ),
-        "tensorrt_llm._torch.attention.backends.trtllm:TrtllmAttention",
-        members=("skip_correction_threshold", "support_fused_qkv"),
+    native = SimpleNamespace(
+        skip_correction_threshold=0.0,
+        support_fused_qkv=TrtllmAttention.support_fused_qkv,
     )
     construct = create_autospec(TrtllmAttention, return_value=native)
     monkeypatch.setattr(modeling_minimaxm3, "TrtllmAttention", construct)
 
+    @mock_target(
+        "tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen:"
+        "FlashInferTrtllmGenFmha.is_environment_available",
+    )
     @mock_target(
         "tensorrt_llm._torch.models.modeling_minimaxm3:FlashInferTrtllmGenFmha.is_environment_available"
     )
@@ -3783,8 +3787,13 @@ def test_minimax_m3_dense_backend_library_order(
 
     # Exercise native forward up to FMHA selection and execution.
     backend = TrtllmAttention.__new__(TrtllmAttention)
+    backend.cache_context_plan = False
     backend.sparse_params = None
     backend.is_mla_enable = False
+    backend.kv_lora_rank = None
+    backend.qk_nope_head_dim = None
+    backend.qk_rope_head_dim = None
+    backend.rope_append = None
     backend.num_heads = layer.num_heads
     backend.num_kv_heads = layer.num_key_value_heads
     backend.head_dim = layer.head_dim
@@ -3793,12 +3802,31 @@ def test_minimax_m3_dense_backend_library_order(
     backend.kv_scale_orig_quant = None
     backend.kv_scale_quant_orig = None
     backend.print_skip_softmax_stat = False
+    backend.skip_softmax_stat = torch.zeros(2, dtype=torch.uint32)
     backend._ensure_rope_table_size = mock_target(
         "tensorrt_llm._torch.attention.backends.trtllm:TrtllmAttention._ensure_rope_table_size",
         bound=True,
     )(lambda required_max_positions: None)
 
+    @mock_target(
+        "tensorrt_llm._torch.attention.backends.trtllm:TrtllmAttention.create_output",
+        bound=True,
+    )
+    def create_output(
+        q: torch.Tensor,
+        *,
+        is_quantize_output: bool,
+        metadata: TrtllmAttentionMetadata,
+        attention_mask: AttentionMask,
+        is_gen_only: bool,
+        **kwargs: object,
+    ) -> list[torch.Tensor]:
+        raise RuntimeError("Dense attention must use the output buffer supplied by this test")
+
+    backend.create_output = create_output
     attn_metadata = object.__new__(TrtllmAttentionMetadata)
+    attn_metadata.max_num_requests = 1
+    attn_metadata.max_num_tokens = 2
     lengths = torch.tensor([2], dtype=torch.int32)
     attn_metadata._seq_lens = attn_metadata._seq_lens_kv = lengths
     attn_metadata.kv_lens_runtime = attn_metadata.kv_lens_cuda_runtime = lengths
@@ -3815,28 +3843,6 @@ def test_minimax_m3_dense_backend_library_order(
     attn_metadata.max_context_q_len_override = None
     attn_metadata.kv_cache_manager = SimpleNamespace(
         dtype=DataType.BF16, max_attention_window_vec=[128], max_seq_len=128
-    )
-    verify_instance(
-        attn_metadata,
-        "tensorrt_llm._torch.attention.backends.trtllm:TrtllmAttentionMetadata",
-        members=(
-            "_seq_lens",
-            "_seq_lens_kv",
-            "kv_lens_runtime",
-            "kv_lens_cuda_runtime",
-            "prompt_lens_cuda_runtime",
-            "prompt_lens_cpu_runtime",
-            "host_request_types_runtime",
-            "cu_q_seqlens",
-            "cu_kv_seqlens",
-            "num_contexts",
-            "num_generations",
-            "enable_flash_mla",
-            "spec_bl_tree_first_sparse_mask_offset_kv",
-            "spec_decoding_bl_tree_mask",
-            "max_context_q_len_override",
-            "kv_cache_manager",
-        ),
     )
     query = torch.randn(2, layer.num_heads * layer.head_dim, dtype=torch.bfloat16)
     k = torch.randn(2, layer.num_key_value_heads * layer.head_dim, dtype=query.dtype)
@@ -3867,11 +3873,6 @@ def test_minimax_m3_dense_backend_library_order(
     kernel.supports_workspace_reclamation = (
         modeling_minimaxm3.FlashInferTrtllmGenFmha.supports_workspace_reclamation
     )
-    verify_instance(
-        kernel,
-        "tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen:FlashInferTrtllmGenFmha",
-        members=("forward", "supports_workspace_reclamation"),
-    )
 
     @mock_target(
         "tensorrt_llm._torch.attention.backends.fmha.manager:FmhaManager.select", bound=True
@@ -3887,29 +3888,7 @@ def test_minimax_m3_dense_backend_library_order(
         return kernel
 
     select = Mock(side_effect=select_fmha)
-    backend._fmha_manager = verify_instance(
-        SimpleNamespace(select=select),
-        "tensorrt_llm._torch.attention.backends.fmha.manager:FmhaManager",
-        members=("select",),
-    )
-    verify_instance(
-        backend,
-        "tensorrt_llm._torch.attention.backends.trtllm:TrtllmAttention",
-        members=(
-            "sparse_params",
-            "is_mla_enable",
-            "num_heads",
-            "num_kv_heads",
-            "head_dim",
-            "layer_idx",
-            "local_layer_idx",
-            "kv_scale_orig_quant",
-            "kv_scale_quant_orig",
-            "print_skip_softmax_stat",
-            "_ensure_rope_table_size",
-            "_fmha_manager",
-        ),
-    )
+    backend._fmha_manager = SimpleNamespace(select=select)
     layer.attn = backend
     layer.is_sparse_attention_layer = False
     result = MiniMaxM3Attention._dispatch_attention_backend(

@@ -33,6 +33,7 @@ from tensorrt_llm._torch.models.modeling_glm5_next_vision import (
     Glm5NextVisionModelBase,
     Glm5NextVLM,
 )
+from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
 from tensorrt_llm._torch.pyexecutor.config_utils import get_glm5_next_layer_masks, is_glm5_next
 from tensorrt_llm._torch.pyexecutor.engine.multimodal import setup_mm_encoder_cuda_graphs
 from tensorrt_llm.llmapi.llm_args import MultimodalConfig, MultimodalEncoderCudaGraphConfig
@@ -480,7 +481,6 @@ def test_profiling_dummy_has_encoder_item_metadata(num_images: int) -> None:
         MultimodalModelMixin,
         encode_multimodal_by_groups,
     )
-    from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
 
     processor = Glm5NextInputProcessor("unused", _config(), tokenizer=Mock())
     image_processor = Mock(
@@ -1686,7 +1686,7 @@ def test_indexer_topk_without_cute_dsl(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_breakable_graph_registry_keys_are_unique():
     from tensorrt_llm._torch.models import modeling_glm5_next as glm
 
-    model_config = SimpleNamespace(extra_attrs={})
+    model_config = ModelConfig()
     first, second = torch.nn.Linear(1, 1), torch.nn.Linear(1, 1)
     keys = [
         glm._register_graph_layer(model_config, "glm5_sparse_layers", 3, module)
@@ -1767,7 +1767,7 @@ def test_kda_layers_resolve_through_the_shared_breakable_graph_registry(monkeypa
     from tensorrt_llm._torch.utils import model_extra_attrs
 
     config = _config().text_config
-    model_config = SimpleNamespace(extra_attrs={})
+    model_config = ModelConfig()
     with patch("tensorrt_llm._torch.modules.kimi_kda.kimi_kda_mixer.AllReduce"):
         # The second layer 0 stands for a draft layer reusing a target index.
         layers = [
@@ -1845,7 +1845,7 @@ def test_sparse_attention_breakable_graph_replays_live_rows_of_padded_batches(mo
             # A metadata-dependent term: replays must read the current metadata.
             return hidden_states @ weight + ctx.offset
 
-    model_config = SimpleNamespace(extra_attrs={})
+    model_config = ModelConfig()
     layer = _SparseLayer()
     layer._graph_key = glm._register_graph_layer(model_config, "glm5_sparse_layers", 5, layer)
     monkeypatch.setattr(glm, "build_glm5_next_runtime_context", lambda metadata: metadata)

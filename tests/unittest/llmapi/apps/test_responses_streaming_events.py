@@ -27,17 +27,19 @@ import json
 import os
 import re
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import DEFAULT, AsyncMock
 
 import aiohttp
 import pytest
 from openai.types.responses.tool import FunctionTool
 from starlette.requests import ClientDisconnect
+from test_common.interface_checks import mock_target
 
 import tensorrt_llm.serve.responses_utils as responses_utils
 from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.executor import EngineDeadError, RequestError
 from tensorrt_llm.serve.openai_protocol import ResponsesRequest
+from tensorrt_llm.serve.openai_server import OpenAIServer
 from tensorrt_llm.serve.responses_utils import (
     ClosingStreamingResponse,
     ResponsesStreamingEventsHelper,
@@ -948,7 +950,6 @@ def _server_streaming(monkeypatch, steps, yielded_at=None):
     The server clock's time as the generator yields each result is appended to ``yielded_at``.
     """
     import tensorrt_llm.serve.openai_server as server_module
-    from tensorrt_llm.serve.openai_server import OpenAIServer
 
     yielded_at = [] if yielded_at is None else yielded_at
     server = object.__new__(OpenAIServer)
@@ -964,8 +965,16 @@ def _server_streaming(monkeypatch, steps, yielded_at=None):
     server.tool_parser = None
     server.metrics_collector = None
     server.conversation_store = None
-    server._validate_internal_disagg_request = lambda request, raw_request: None
-    server._extract_metrics = AsyncMock()
+    server._validate_internal_disagg_request = mock_target(
+        "tensorrt_llm.serve.openai_server:OpenAIServer._validate_internal_disagg_request",
+        bound=True,
+    )(lambda request, raw_request: None)
+
+    @mock_target("tensorrt_llm.serve.openai_server:OpenAIServer._extract_metrics", bound=True)
+    async def extract_metrics_side_effect(res, raw_request):
+        return DEFAULT
+
+    server._extract_metrics = AsyncMock(side_effect=extract_metrics_side_effect)
     server._adjusted_steady_clock = AdjustedSteadyClock()
 
     class Generation:

@@ -24,10 +24,10 @@ import queue
 import threading
 from collections.abc import Callable
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import DEFAULT, MagicMock, Mock
 
 import pytest
-from test_common.interface_checks import verify_instance
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
     CtxTransferStatus,
@@ -43,6 +43,7 @@ from tensorrt_llm._torch.pyexecutor.disagg_adapter import (
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
+from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
     ScheduledRequests,
@@ -119,26 +120,27 @@ def _idle_executor(monkeypatch, calls: list) -> PyExecutor:
     executor = object.__new__(PyExecutor)
     executor.model_engine = None
     executor.dense_dwdp_manager = None
-    verify_instance(
-        executor,
-        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor",
-        members=("model_engine", "dense_dwdp_manager"),
-    )
-    executor._reset_scheduler_failure_state()
     executor._disagg_coordinator = _recording_coordinator(calls)
-    executor._flush_pending_transfer_responses = lambda **kwargs: calls.append(
-        ("flush_pending_transfer_responses",)
-    )
+    executor._flush_pending_transfer_responses = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._flush_pending_transfer_responses",
+        bound=True,
+    )(lambda merge=False: calls.append(("flush_pending_transfer_responses",)))
     executor.kv_cache_transceiver = Mock()
     executor.async_transfer_manager = Mock()
     executor.async_transfer_manager.has_any_inflight_requests.return_value = False
     executor.async_transfer_manager.requests_in_transfer.return_value = {}
     executor.kv_connector_manager = None
+    executor.kv_cache_manager = None
+    executor._response_channel = ResponseChannel()
+    executor._stage_timing = False
 
     executor.device_id = 0
     profiler = MagicMock()
     profiler.__enter__.return_value = Mock()
-    executor._profiler = Mock(return_value=profiler)
+    executor._profiler = Mock(
+        side_effect=lambda: DEFAULT,
+        return_value=profiler,
+    )
     executor.hang_detector = MagicMock()
     executor.enable_iter_perf_stats = False
     executor.enable_kv_cache_events = False
@@ -160,6 +162,10 @@ def _idle_executor(monkeypatch, calls: list) -> PyExecutor:
     executor._intake_window = threading.Event()
     executor._intake_window_started = 0.0
 
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._fetch_and_activate_new_requests",
+        bound=True,
+    )
     def fetch_new_requests():
         if fetch_new_requests.called:
             executor.is_shutdown = True
@@ -168,10 +174,36 @@ def _idle_executor(monkeypatch, calls: list) -> PyExecutor:
 
     fetch_new_requests.called = False
     executor._fetch_and_activate_new_requests = fetch_new_requests
-    executor._schedule = Mock(return_value=(ScheduledRequests(), [], 0))
-    executor._can_queue = Mock(return_value=(False, False))
-    executor._check_benchmark_disagg_gate = Mock(return_value=(True, False))
-    executor._sync_gen_only_benchmark_has_insufficient_kv = Mock(return_value=False)
+    executor._schedule = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._schedule", bound=True
+        )(lambda: DEFAULT),
+        return_value=(ScheduledRequests(), [], 0),
+    )
+    executor._can_queue = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._can_queue", bound=True
+        )(lambda scheduled_batch: DEFAULT),
+        return_value=(False, False),
+    )
+    executor._check_benchmark_disagg_gate = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._check_benchmark_disagg_gate",
+            bound=True,
+        )(lambda scheduled_batch, can_forward: DEFAULT),
+        return_value=(True, False),
+    )
+    executor._sync_gen_only_benchmark_has_insufficient_kv = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._sync_gen_only_benchmark_has_insufficient_kv",
+            bound=True,
+        )(
+            lambda scheduler_fitting_disagg_gen_init_requests,
+            wait_for_disagg_gen_transfer_progress: DEFAULT
+        ),
+        return_value=False,
+    )
+    executor._reset_scheduler_failure_state()
     for name in (
         "_poll_encoder_steps",
         "_handle_control_request",
@@ -189,22 +221,29 @@ def _idle_executor(monkeypatch, calls: list) -> PyExecutor:
     return executor
 
 
+def _single_rank_dist() -> Mock:
+    dist = Mock()
+    dist.tp_size = 1
+    dist.world_size = 1
+    return dist
+
+
 def _pp_executor(monkeypatch, calls: list, *, rank: int) -> PyExecutor:
     """Idle executor on a two-stage pipeline; rank 0 schedules, rank 1 receives
     the schedule from its predecessor and re-runs the scheduler locally."""
     executor = _idle_executor(monkeypatch, calls)
-    executor.dist = Mock(
-        rank=rank,
-        pp_rank=rank,
-        pp_size=2,
-        tp_size=1,
-        cp_size=1,
-        world_size=2,
-        is_first_pp_rank=rank == 0,
-        is_last_pp_rank=rank == 1,
-        next_pp_rank=1 - rank,
-        prev_pp_rank=1 - rank,
-    )
+    dist = Mock()
+    dist.rank = rank
+    dist.pp_rank = rank
+    dist.pp_size = 2
+    dist.tp_size = 1
+    dist.cp_size = 1
+    dist.world_size = 2
+    dist.is_first_pp_rank = rank == 0
+    dist.is_last_pp_rank = rank == 1
+    dist.next_pp_rank = 1 - rank
+    dist.prev_pp_rank = 1 - rank
+    executor.dist = dist
     executor.num_micro_batches = 1
     executor.micro_batches = [None]
     executor.send_handles = [None]
@@ -253,7 +292,7 @@ def test_executor_loop_transcript(monkeypatch) -> None:
     """The timeout-consensus drain precedes the response flush in this loop."""
     calls = []
     executor = _idle_executor(monkeypatch, calls)
-    executor.dist = Mock(tp_size=1, world_size=1)
+    executor.dist = _single_rank_dist()
 
     PyExecutor._executor_loop(executor)
 
@@ -272,7 +311,7 @@ def test_executor_loop_overlap_transcript(monkeypatch) -> None:
     on its own."""
     calls = []
     executor = _idle_executor(monkeypatch, calls)
-    executor.dist = Mock(tp_size=1, world_size=1)
+    executor.dist = _single_rank_dist()
 
     PyExecutor._executor_loop_overlap(executor)
 
@@ -290,7 +329,7 @@ def _deferred_close_executor(monkeypatch, calls: list) -> PyExecutor:
     """Idle overlap executor with kv_cache_config.defer_generation_only_release, recording the manager's
     deferred-close calls among the coordinator calls."""
     executor = _idle_executor(monkeypatch, calls)
-    executor.dist = Mock(tp_size=1, world_size=1)
+    executor.dist = _single_rank_dist()
     executor._defer_generation_only_release = True
     executor.kv_cache_manager = SimpleNamespace(
         enable_deferred_close=lambda enabled: calls.append(("enable_deferred_close", enabled)),
@@ -343,20 +382,33 @@ def test_kv_pool_rebalance_flushes_deferred_closes_before_adjust(defer: bool) ->
     executor = object.__new__(PyExecutor)
     executor.model_engine = None
     executor.dense_dwdp_manager = None
-    verify_instance(
-        executor,
-        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor",
-        members=("model_engine", "dense_dwdp_manager"),
-    )
-    executor._reset_scheduler_failure_state()
+    executor.dist = SimpleNamespace(rank=0, world_size=1)
     executor._defer_generation_only_release = defer
     manager = Mock()
     manager.is_request_active.return_value = True
     executor.kv_cache_manager = manager
     executor.active_requests = [SimpleNamespace(py_request_id=3)]
-    executor._suspend_padding_dummies_for_rebalance = Mock(return_value=[])
-    executor._resume_padding_dummies_after_rebalance = Mock()
-    executor._read_kv_cache_capacity = Mock(return_value=0)
+    executor._suspend_padding_dummies_for_rebalance = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._suspend_padding_dummies_for_rebalance",
+            bound=True,
+        )(lambda mgr: DEFAULT),
+        return_value=[],
+    )
+    executor._resume_padding_dummies_after_rebalance = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._resume_padding_dummies_after_rebalance",
+            bound=True,
+        )(lambda mgr, suspended: DEFAULT)
+    )
+    executor._read_kv_cache_capacity = Mock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._read_kv_cache_capacity",
+            bound=True,
+        )(lambda: DEFAULT),
+        return_value=0,
+    )
+    executor._reset_scheduler_failure_state()
 
     PyExecutor._rebalance_kv_pools_now(executor)
 
@@ -371,9 +423,12 @@ def test_executor_loop_publishes_kv_events_after_the_flush_on_every_pass(monkeyp
     finished without a batch, so their events go out in the same pass."""
     calls = []
     executor = _idle_executor(monkeypatch, calls)
-    executor.dist = Mock(tp_size=1, world_size=1)
+    executor.dist = _single_rank_dist()
     executor.enable_kv_cache_events = True
-    executor._add_kv_cache_events = lambda: calls.append(("add_kv_cache_events",))
+    executor._add_kv_cache_events = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._add_kv_cache_events",
+        bound=True,
+    )(lambda: calls.append(("add_kv_cache_events",)))
 
     PyExecutor._executor_loop(executor)
 
@@ -410,8 +465,13 @@ def test_overlap_close_out_stats_wait_for_a_deferred_previous_batch(
     iter_stats = object()
     executor._init_iter_stats_if_sampled = Mock(return_value=iter_stats)
     executor._flush_iter_stats_synced = Mock()
-    executor._process_close_out_iter_stats = lambda stats, _start_time: calls.append(
-        ("process_close_out_iter_stats", stats)
+    executor._process_close_out_iter_stats = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._process_close_out_iter_stats",
+        bound=True,
+    )(
+        lambda iter_stats, iter_start_time: calls.append(
+            ("process_close_out_iter_stats", iter_stats)
+        )
     )
     executor._maybe_emit_quiescent_stats = Mock()
     deferred = previous_batch == "deferred"
@@ -444,11 +504,6 @@ def test_overlap_kv_events_keep_adp_collectives_aligned(
         manager = object.__new__(KVCacheManagerV2)
         manager.is_estimating_kv_cache = False
         manager.kv_connector_manager = None
-        verify_instance(
-            manager,
-            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2",
-            members=("is_estimating_kv_cache", "kv_connector_manager"),
-        )
         manager.event_manager = KVCacheEventManager(
             max_kv_event_entries=8, attention_dp_rank=rank, attention_dp_gather=gather
         )
@@ -565,12 +620,18 @@ def test_insufficient_kv_fail_fast_ends_the_loop_before_the_benchmark_gate(
     preparation, forward, sampling) never run for the doomed batch."""
     calls = []
     executor = _idle_executor(monkeypatch, calls)
-    executor.dist = Mock(tp_size=1, world_size=1)
+    executor.dist = _single_rank_dist()
     executor.active_requests = [Mock(), Mock()]
     executor.benchmark_req_queues_size = 2  # quoted in the error message
     executor._sync_gen_only_benchmark_has_insufficient_kv = Mock(return_value=True)
-    executor._handle_errors = lambda error_msg, *, requests: calls.append(
-        ("fail_requests", len(requests))
+    executor._handle_errors = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_errors", bound=True
+    )(
+        lambda error_msg=None,
+        *,
+        requests=None,
+        charge_budget=True,
+        fatal_is_collective_aligned=False: calls.append(("fail_requests", len(requests)))
     )
 
     loop(executor)

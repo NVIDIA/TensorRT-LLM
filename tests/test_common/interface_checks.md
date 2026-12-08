@@ -48,7 +48,8 @@ source normally through the same hook.
 
 Registrations targeting compiled `tensorrt_llm.bindings` interfaces are skipped.
 For a Python subclass, the checker records the excluded compiled base in
-`skipped_checks` and still checks the Python-defined members. An otherwise
+`skipped_checks` and still checks the Python-defined members. Instance fields
+without a Python declaration may belong to that compiled base. An otherwise
 clean registration that excludes a compiled interface has status `skipped`.
 
 ## Named mock classes and functions
@@ -82,6 +83,10 @@ Function and method checks compare parameter names, order, kinds, literal defaul
 async/generator kind and method binding.
 Overload declarations are compared in order. Function bodies may behave
 differently; this is an interface check, not a behavioral equivalence test.
+
+The checker uses the declared method signature and ignores wrapper decorators.
+Descriptors and overloads define the declared interface. Test assertions cover
+the values produced when methods run.
 
 Method targets use the signature accessed through the class: ordinary methods
 include their receiver, while classmethods and staticmethods expose their bound
@@ -141,9 +146,9 @@ def test_client():
 `Client.__new__(Client)` is also recognized when the checker can establish
 that the class inherits the default allocator. Allocator assignments outside
 the class declaration can make that call unverified. Required fields come from
-class annotations and direct `self.field` assignments in the class and its
-single-inheritance chain. An optional type does
-not make initialization optional: `field: str | None` still needs a value.
+class annotations and assignments guaranteed by the active initializer.
+Use `members` to select fields declared by assignments on some branches or in
+later methods. A required field typed as `str | None` still needs a value.
 Existing class defaults are available to an instance. A bare annotation in the
 test (`client.endpoint: str`) does not initialize the field.
 
@@ -177,7 +182,8 @@ This checks direct member names and whether required members are initialized.
 It does not check member-value types, callable signatures, or nested members
 inside values such as `previous_batch.sample_state`. Missing members and
 unexpected members still fail; `allow_extra=True` separately permits extras.
-Plain dataclass fields are supported. A real instance can use class defaults,
+Dataclass fields are supported with plain `@dataclass` or a literal `kw_only`
+option. A real instance can use class defaults,
 but fields with a `default_factory` must be assigned when bypassing `__init__`.
 A namespace must supply all fields itself. Reports label this scope
 `direct-members`. The default scope also checks callable signatures.
@@ -193,6 +199,19 @@ verify_instance(creator, "production.cache:KvCacheCreator", members=("_cache_tra
 class and available in the inferred fixture state. Additional fields are
 allowed. For a `Mock`, assign the selected fields explicitly before the
 checkpoint. Attributes synthesized by the mock do not establish initialization.
+
+An instance can supply a replacement for a production method. The checker can
+compare its effective signature when the assigned value is a function or lambda
+registered with `mock_target` and the assignment remains statically resolvable.
+This includes registered callbacks passed as the `side_effect` of a `Mock`
+or `MagicMock`, and registered async callbacks passed to `AsyncMock`.
+The checker can also compare a production method bound explicitly with
+`types.MethodType` when it can resolve the source declaration.
+For example, a function assigned to `executor.flush` receives the caller's
+arguments directly, without an implicit `self`.
+
+An inherited field can be a valid declaration even when the checker cannot
+resolve the subclass's initializer call.
 
 ## Attribute-only namespaces
 
@@ -216,6 +235,11 @@ check. The flag must be a literal boolean so the checker can read it statically.
 Callable namespace members currently need
 separate named mock definitions; their equality is not inferred from an arbitrary
 callable value.
+
+Standard `unittest.mock` constructors can also supply fields as explicit keyword
+arguments, such as `Mock(limit=8)`. Mock configuration arguments such as `spec`
+and `return_value` are separate from those fields. Dynamically generated
+members still leave a whole-interface check unverified.
 
 ## Run and retain results
 

@@ -15,6 +15,7 @@ import pytest
 from coordinator_harness import CoordinatorHarness, TransferRequest
 from fake_dist import FakeDistGroup
 from fake_kv_cache_transceiver import FakeKvCacheTransceiver
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
 from tensorrt_llm._torch.disaggregation.orchestration.transfer_manager import AsyncTransferManager
@@ -376,6 +377,10 @@ def _executor_with_real_error_path(
     monkeypatch.delenv("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", raising=False)
     executor = object.__new__(PyExecutor)
     executor.kv_connector_manager = None
+    executor.kv_cache_manager = None
+    executor.async_transfer_manager = None
+    executor.execution_stream = None
+    executor.executor_request_queue = Mock()
     executor.sampler = Mock(spec=["release_request"])
     executor.active_requests = []
     executor.canceled_req_ids = []
@@ -388,7 +393,12 @@ def _executor_with_real_error_path(
     executor.dist = SimpleNamespace(
         rank=0, world_size=1, tp_size=1, pp_size=1, mapping=SimpleNamespace(tp_group=[0])
     )
-    executor._response_channel = ResponseChannel()
+    response_channel = ResponseChannel()
+    executor._response_channel = response_channel
+    executor._gather_and_publish_responses = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._gather_and_publish_responses",
+        bound=True,
+    )(lambda responses: response_channel.publish(responses))
     executor._disagg_pp_termination_handler = None
     executor._prefetched_request_ids = set()
     executor.resource_manager = Mock(spec=["free_resources"])
@@ -402,6 +412,8 @@ def _executor_with_real_error_path(
     executor.iter_counter = 0
     executor.disable_overlap_scheduler = True
     executor.stream_interval = 1
+    executor.first_content_emit_iters = 1
+    executor.global_rank = 0
     executor.force_terminate_ctx_for_partial_reuse = False
     transceiver = FakeKvCacheTransceiver()
     executor.kv_cache_transceiver = transceiver
@@ -413,17 +425,24 @@ def _executor_with_real_error_path(
     transfers = AsyncTransferManager(
         SimpleNamespace(resource_managers={ResourceManagerType.KV_CACHE_MANAGER: kv_cache_manager})
     )
-    coordinator = DisaggTransferCoordinator(
-        transceiver=transceiver,
-        transfer_manager=transfers,
-        kv_cache_manager=kv_cache_manager,
-        dist=executor.dist,
-        effects=PyExecutorEffects(executor),
-        registry=PyExecutorRequestRegistry(executor),
-        enable_attention_dp=False,
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._build_disagg_coordinator",
+        bound=True,
     )
-    executor._disagg_coordinator = coordinator
-    return executor, coordinator, transceiver
+    def build_coordinator() -> DisaggTransferCoordinator:
+        return DisaggTransferCoordinator(
+            transceiver=transceiver,
+            transfer_manager=transfers,
+            kv_cache_manager=kv_cache_manager,
+            dist=executor.dist,
+            effects=PyExecutorEffects(executor),
+            registry=PyExecutorRequestRegistry(executor),
+            enable_attention_dp=False,
+        )
+
+    executor._build_disagg_coordinator = build_coordinator
+    return executor, executor.disagg, transceiver
 
 
 @pytest.mark.parametrize("outcome", ["complete", "error"])
@@ -705,10 +724,15 @@ def test_idle_legacy_gen_timeout_defers_adp_failure_to_existing_error_vote(monke
     executor = object.__new__(PyExecutor)
     executor.active_requests = [request]
     executor._is_kv_manager_v2 = False
+    executor.kv_cache_manager = None
+    executor.execution_stream = None
+    executor.executor_request_queue = Mock()
     executor.perf_manager = Mock()
     executor.iter_counter = 0
     executor.stream_interval = 1
     executor.first_content_emit_iters = 1
+    executor.disable_overlap_scheduler = True
+    executor.force_terminate_ctx_for_partial_reuse = False
     executor.gather_all_responses = False
     executor.enable_attention_dp = True
     executor.dist = ranks[0].dist
@@ -717,8 +741,27 @@ def test_idle_legacy_gen_timeout_defers_adp_failure_to_existing_error_vote(monke
     ranks[0].dist.tp_gather = Mock(return_value=[[], []])
     executor._response_channel = ResponseChannel()
     executor._pending_transfer_responses = []
-    executor._is_preemption_pending = lambda request: False
-    executor._disagg_coordinator = ranks[0].coordinator
+    executor._is_preemption_pending = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._is_preemption_pending",
+        bound=True,
+    )(lambda request: False)
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._build_disagg_coordinator",
+        bound=True,
+    )
+    def build_coordinator() -> DisaggTransferCoordinator:
+        return ranks[0].coordinator
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._terminate_request",
+        bound=True,
+    )
+    def terminate_request(request: LlmRequest) -> None:
+        raise RuntimeError(f"Unexpected termination of request {request.py_request_id}")
+
+    executor._build_disagg_coordinator = build_coordinator
+    executor._terminate_request = terminate_request
     request.py_decoding_iter = 1
     assert executor._handle_responses() == []
     assert executor.active_requests == [request]

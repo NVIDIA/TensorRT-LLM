@@ -14,7 +14,13 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     BlockReusePolicy,
     KVCacheManagerV2,
 )
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState, SamplingConfig
+from tensorrt_llm._torch.pyexecutor.llm_request import (
+    LlmRequest,
+    LlmRequestState,
+    LlmRequestType,
+    SamplingConfig,
+)
+from tensorrt_llm.bindings.executor import ContextPhaseParams
 
 pytestmark = pytest.mark.cpu_only
 
@@ -36,6 +42,7 @@ def _manager(
     manager.kv_cache_type = CacheType.SELF
     manager.is_draft = is_draft
     manager.max_beam_width = 1
+    manager.max_total_draft_tokens = 0
     manager._has_cp_helix = False
     manager.kv_compression_manages_history = kv_compression_manages_history
     manager._kv_reserve_draft_tokens = kv_reserve_draft_tokens
@@ -291,15 +298,28 @@ def test_llm_request_has_no_compression_consumer_marker() -> None:
     assert "py_kv_cache_compaction" not in vars(request)
 
 
+def _completed_disagg_generation_request(
+    draft_tokens: list[int] | None = None, *, disable_speculation: bool = False
+) -> LlmRequest:
+    request = LlmRequest(
+        request_id=1,
+        max_new_tokens=8,
+        input_tokens=[0],
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+        llm_request_type=LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY,
+        context_phase_params=ContextPhaseParams([100], 1, None, draft_tokens, None, None),
+    )
+    request.state = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+    request.py_draft_tokens = []
+    request.py_disable_speculative_decoding = disable_speculation
+    return request
+
+
 def test_disagg_gen_transition_reserves_target_drafts_without_context_drafts():
     manager = _manager(is_draft=False)
     manager.max_total_draft_tokens = 4
-    request = SimpleNamespace(
-        py_draft_tokens=[],
-        is_disagg_generation_transmission_complete=True,
-        context_phase_params=SimpleNamespace(draft_tokens=None),
-        py_disable_speculative_decoding=False,
-    )
+    request = _completed_disagg_generation_request()
 
     assert manager._effective_draft_len(request) == 4
     assert manager._required_gen_capacity(request, 128) == 133
@@ -308,12 +328,7 @@ def test_disagg_gen_transition_reserves_target_drafts_without_context_drafts():
 def test_disagg_gen_transition_does_not_reserve_disabled_speculation():
     manager = _manager(is_draft=False)
     manager.max_total_draft_tokens = 4
-    request = SimpleNamespace(
-        py_draft_tokens=[],
-        is_disagg_generation_transmission_complete=True,
-        context_phase_params=SimpleNamespace(draft_tokens=None),
-        py_disable_speculative_decoding=True,
-    )
+    request = _completed_disagg_generation_request(disable_speculation=True)
 
     assert manager._effective_draft_len(request) == 0
 
@@ -324,12 +339,7 @@ def test_disagg_gen_transition_reserves_padded_context_drafts(ctx_draft_len, exp
     # max_draft_len 1) up to max_total_draft_tokens before its first forward.
     manager = _manager(is_draft=False)
     manager.max_total_draft_tokens = 4
-    request = SimpleNamespace(
-        py_draft_tokens=[],
-        is_disagg_generation_transmission_complete=True,
-        context_phase_params=SimpleNamespace(draft_tokens=list(range(ctx_draft_len))),
-        py_disable_speculative_decoding=False,
-    )
+    request = _completed_disagg_generation_request(list(range(ctx_draft_len)))
 
     assert manager._effective_draft_len(request) == expected
 

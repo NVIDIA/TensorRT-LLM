@@ -10,11 +10,15 @@ from unittest.mock import Mock, call, patch
 
 import msgpack
 import pytest
+from test_common.interface_checks import mock_target
 
+from tensorrt_llm._torch.disaggregation.base import TokenRange
+from tensorrt_llm._torch.disaggregation.native.extent import Chunk
 from tensorrt_llm._torch.disaggregation.native.messenger import ZMQMessenger
 from tensorrt_llm._torch.disaggregation.native.rank_info import NATIVE_TRANSFER_PROTOCOL_VERSION
 from tensorrt_llm._torch.disaggregation.native.transfer import (
     _RANK_INFO_CHALLENGE_TTL_S,
+    KVRecvTask,
     MessageType,
     PeerIncompatibleError,
     RankInfoAuthenticationError,
@@ -30,7 +34,8 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
 from tensorrt_llm._torch.disaggregation.orchestration.cancellation import ReceiveCancellation
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
-from tensorrt_llm.bindings import LlmRequestState
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+from tensorrt_llm.bindings import LlmRequestState, SamplingConfig
 from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 
 pytestmark = pytest.mark.cpu_only
@@ -206,7 +211,20 @@ def test_authentication_failure_fails_only_affected_task(ownership):
     receiver._get_sender_info = Mock(side_effect=RankInfoAuthenticationError("wrong key"))
     session = Mock(lock=threading.Lock())
     receiver._get_session = Mock(return_value=session)
-    task = Mock(_enforce_physical_ownership=ownership)
+    task = KVRecvTask(
+        unique_rid=1,
+        chunk=Chunk([], [], TokenRange(0, 0), True),
+        slice_id=0,
+        params=DisaggregatedParams(ctx_dp_rank=0),
+        aux_slot=None,
+    )
+    task._enforce_physical_ownership = ownership
+
+    @mock_target("tensorrt_llm._torch.disaggregation.native.transfer:KVRecvTask.fail", bound=True)
+    def fail(exc: Exception) -> None:
+        pass
+
+    task.fail = Mock(side_effect=fail)
     receiver.dispatch_task(task)
     task.fail.assert_called_once()
     assert isinstance(task.fail.call_args.args[0], RankInfoAuthenticationError)
@@ -576,7 +594,13 @@ def test_receive_start_failure_preserves_collectives_and_ownership(
 def test_cancel_pending_rank_info_admission_does_not_publish():
     tc = object.__new__(KvCacheTransceiverV2)
     tc._init_receive_cancellation_state()
-    req = SimpleNamespace(py_request_id=7, request_id=7, py_disaggregated_params=None)
+    req = LlmRequest(
+        request_id=7,
+        max_new_tokens=1,
+        input_tokens=[0],
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+    )
     tc._pending_rank_info_admissions = {7: (req, None)}
     tc._wait_reqs, tc._send_sessions, tc._recv_sessions = {}, {}, {}
     tc._gen_allgather = Mock(return_value=[([], {}), ([], {7: None})])

@@ -25,6 +25,7 @@ from typing import Callable, ContextManager, List, Set
 import numpy as np
 import pytest
 import torch
+from test_common.interface_checks import mock_target
 from utils.util import skip_pre_blackwell
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -190,6 +191,9 @@ def sparse_layers(monkeypatch, indices):
 
     build = KVCacheManagerV2._build_cache_config
 
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._build_cache_config"
+    )
     def with_sparse_layers(self, config):
         layers = list(config.layers)
         for index in indices:
@@ -1790,6 +1794,11 @@ def test_the_fresh_page_fill_lets_a_freed_publisher_s_copy_run_first(
         def reject_device_sync(*args, **kwargs):
             raise AssertionError("the diagnostic fill waited for the whole device")
 
+        @mock_target(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+            "_fill_fresh_kv_pages",
+            bound=True,
+        )
         def recording_fill(request_id):
             unrelated_stream = torch.cuda.Stream()
             with kit.held_stream(unrelated_stream, strict=False) as unrelated_gate:

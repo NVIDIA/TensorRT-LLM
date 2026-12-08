@@ -1,10 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
+from typing import Literal
 
 import pytest
 import torch
+from fmha_test_utils import FakeAttention
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.attention.backends.fmha import (
     flashinfer_trtllm_gen as flashinfer_trtllm_gen_module,
@@ -42,11 +45,8 @@ def test_flashinfer_uses_v2_page_index_upper_bound(per_layer: bool, expansion: i
         get_page_index_upper_bound=get_page_index_upper_bound,
         get_page_index_converter=lambda *_: SimpleNamespace(layer_offset=4, expansion=expansion),
     )
-    fmha = object.__new__(FlashInferTrtllmGenFmha)
-    fmha.kv_factor = 2
-    fmha._v1_total_num_blocks_cache = None
-    attn = SimpleNamespace(local_layer_idx=7)
-    fmha._attn_ref = lambda: attn
+    attn = FakeAttention(local_layer_idx=7)
+    fmha = FlashInferTrtllmGenFmha(attn)
     metadata = SimpleNamespace(
         kv_cache_manager=manager,
         host_kv_cache_pool_mapping=None,
@@ -78,11 +78,9 @@ def test_flashinfer_uses_remaining_v1_selected_pool_extent(kv_factor: int) -> No
     )
     manager = object.__new__(KVCacheManager)
     manager.impl = SimpleNamespace(get_primary_pool_data=get_primary_pool_data)
-    fmha = object.__new__(FlashInferTrtllmGenFmha)
+    attn = FakeAttention(local_layer_idx=4)
+    fmha = FlashInferTrtllmGenFmha(attn)
     fmha.kv_factor = kv_factor
-    fmha._v1_total_num_blocks_cache = None
-    attn = SimpleNamespace(local_layer_idx=4)
-    fmha._attn_ref = lambda: attn
     metadata = SimpleNamespace(
         kv_cache_manager=manager,
         host_kv_cache_pool_mapping=pool_mapping,
@@ -95,10 +93,8 @@ def test_flashinfer_uses_remaining_v1_selected_pool_extent(kv_factor: int) -> No
 
 
 def test_phased_fmha_rejects_unknown_kv_cache_manager_type() -> None:
-    fmha = object.__new__(FlashInferTrtllmGenFmha)
-    fmha.kv_factor = 2
-    fmha._v1_total_num_blocks_cache = None
-    fmha._attn_ref = lambda: SimpleNamespace(local_layer_idx=0)
+    attn = FakeAttention()
+    fmha = FlashInferTrtllmGenFmha(attn)
     metadata = SimpleNamespace(kv_cache_manager=SimpleNamespace())
 
     with pytest.raises(TypeError, match="Unsupported KV cache manager: SimpleNamespace"):
@@ -146,10 +142,10 @@ def test_prepare_workspace_sizes_counter_for_max_num_sequences(
         check_counter_size_args,
     )
 
-    fmha = SimpleNamespace(
-        attn=SimpleNamespace(num_heads=num_heads),
-        _multi_processor_count=sm_count,
-    )
+    attn = FakeAttention()
+    attn.num_heads = num_heads
+    fmha = FlashInferTrtllmGenFmha(attn)
+    fmha._multi_processor_count = sm_count
     metadata = SimpleNamespace(
         max_num_requests=max_num_requests,
         beam_width=beam_width,
@@ -252,20 +248,31 @@ def test_flashinfer_generation_uses_phase_batch_size_for_padded_cross_batch(
         num_requests=1,
         is_cross=True,
     )
-    fmha = SimpleNamespace(
-        _layout="HND",
-        _enable_pdl=False,
-        USE_SHARED_PAGED_KV_IDX=False,
-        _multi_processor_count=1,
-        _use_fp8_context_fmha=lambda _output, _input_type: False,
-        _get_multi_ctas_kv_counter_buffer=lambda: None,
-    )
-    fmha._run_generation_preprocess = MethodType(
-        FlashInferTrtllmGenFmha._run_generation_preprocess, fmha
-    )
-    fmha._run_generation_decode = MethodType(FlashInferTrtllmGenFmha._run_generation_decode, fmha)
 
-    FlashInferTrtllmGenFmha.run_generation(fmha, params)
+    class _GenerationFmha(FlashInferTrtllmGenFmha):
+        USE_SHARED_PAGED_KV_IDX = False
+
+        @mock_target(
+            "tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen:"
+            "FlashInferTrtllmGenFmha._use_fp8_context_fmha",
+        )
+        def _use_fp8_context_fmha(
+            self, output: torch.Tensor, attention_input_type: AttentionInputType
+        ) -> bool:
+            return False
+
+        @mock_target(
+            "tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen:"
+            "FlashInferTrtllmGenFmha._get_multi_ctas_kv_counter_buffer",
+        )
+        def _get_multi_ctas_kv_counter_buffer(self):
+            return None
+
+    fmha = object.__new__(_GenerationFmha)
+    fmha._layout = "HND"
+    fmha._enable_pdl = False
+    fmha._multi_processor_count = 1
+    fmha.run_generation(params)
 
     assert preprocess_calls[0][24] == batch_size
     assert len(decode_calls) == 1
@@ -295,8 +302,19 @@ def test_cute_dsl_mla_v2_per_layer_indices_read_correct_pages(
     # retain the full pool's storage and let an incorrect rebase hide the bug.
     layer_buffer = physical_pool[local_layer_idx:].clone()
 
-    def get_buffers(requested_layer_idx: int) -> torch.Tensor:
-        assert requested_layer_idx == layer_idx
+    expected_layer_idx = layer_idx
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2.get_buffers",
+        bound=True,
+    )
+    def get_buffers(
+        layer_idx: int,
+        kv_layout: str = "NHD",
+        *,
+        mixed_precision_pool: Literal["low", "high"] = "low",
+    ) -> torch.Tensor:
+        assert layer_idx == expected_layer_idx
         return layer_buffer
 
     def get_page_index_converter(requested_local_idx: int, role: object) -> SimpleNamespace:
@@ -318,7 +336,10 @@ def test_cute_dsl_mla_v2_per_layer_indices_read_correct_pages(
     )
     attn = SimpleNamespace(
         layer_idx=layer_idx,
-        get_local_layer_idx=lambda meta: meta.kv_cache_manager.layer_offsets[layer_idx],
+        get_local_layer_idx=mock_target(
+            "tensorrt_llm._torch.attention.backends.trtllm:TrtllmAttention.get_local_layer_idx",
+            bound=True,
+        )(lambda metadata: metadata.kv_cache_manager.layer_offsets[layer_idx]),
         num_heads=1,
         kv_lora_rank=latent_dim,
         qk_rope_head_dim=rope_dim,
