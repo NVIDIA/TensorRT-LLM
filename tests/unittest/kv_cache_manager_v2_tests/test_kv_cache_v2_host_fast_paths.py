@@ -280,6 +280,13 @@ def test_disagg_prealloc_credit_consumption_revert_and_fallback(monkeypatch):
     mgr.update_resources(types.SimpleNamespace(generation_requests=[s1]))
     assert kv_ov.capacity == 196 and mgr._disagg_prealloc_credit[9] == 88
 
+    # Prealloc cap must never shrink base_target when base_target already exceeds max_cap.
+    kv_near_max = _FakeKvCache(capacity=0, history_length=0)
+    mgr.kv_cache_map[101] = kv_near_max
+    req_near_max = _make_req(101, 511, 511, draft_len=3)
+    assert mgr._prepare_disagg_gen_init_cache(req_near_max)
+    assert kv_near_max.capacity == 514 and 101 not in mgr._disagg_prealloc_credit
+
     # revert_unexecuted_context_chunk must drop prealloc credit when rolling back capacity.
     kv_ctx = _FakeKvCache(capacity=0, history_length=0)
     mgr.kv_cache_map[10] = kv_ctx
@@ -366,6 +373,24 @@ def test_swa_lazy_sync_combined_with_disagg_prealloc_and_gating(monkeypatch):
     assert mgr.try_allocate_generation(_make_req(12, 32, 32))
     assert 12 not in mgr._logical_cap and kv_seated.capacity == 33
 
+    # First lazy step exceeding preallocated capacity must still preserve pre_capacity on revert.
+    kv_small_credit = _FakeKvCache(capacity=98, history_length=96)
+    mgr.kv_cache_map[13] = kv_small_credit
+    mgr._disagg_prealloc_credit[13] = 2
+    req_small = _make_req(13, 96, 96, draft_len=3)
+    assert mgr.try_allocate_generation(req_small)
+    assert mgr._prealloc_floor_cpp[13] == 98 and kv_small_credit.capacity == 128
+    mgr.revert_allocate_generation(req_small)
+    assert mgr._logical_cap[13] == 96 and kv_small_credit.capacity == 98
+
+    # Bare instances built via object.__new__ (without __init__) must not raise AttributeError.
+    monkeypatch.setenv("TRTLLM_KV2_SWA_LAZY_SYNC", "0")
+    bare = object.__new__(KVCacheManagerV2)
+    bare.kv_cache_map = {99: _FakeKvCache(capacity=32, history_length=32)}
+    assert not bare._can_swa_lazy_sync()
+    assert bare.get_history_length(_make_req(99, 32, 32)) == 32
+    bare._clear_deferred_tracking(99)
+
 
 @pytest.mark.cpu_only
 def test_remote_donor_min_rank_colocated_counting(monkeypatch):
@@ -385,14 +410,20 @@ def test_remote_donor_min_rank_colocated_counting(monkeypatch):
         ("other-node", True, False),
         ("other-node", True, False),
     ]
+    sent_unstarted: list[tuple[str, bool, bool]] = []
     monkeypatch.setattr(
         kv2_mod.Distributed,
         "get",
-        staticmethod(lambda _m: types.SimpleNamespace(allgather=lambda _v: unstarted_entries)),
+        staticmethod(
+            lambda _m: types.SimpleNamespace(
+                allgather=lambda v: (sent_unstarted.append(v), unstarted_entries)[1]
+            )
+        ),
     )
     for rank in range(4):
         m = Mapping(world_size=6, rank=rank, tp_size=6, pp_size=1)
         assert _count_unstarted_local_donors(m, donation_started=False) == 2
+        assert sent_unstarted[-1] == (host, rank >= 2, False)
 
     started_entries = [
         (host, False, False),
@@ -400,14 +431,133 @@ def test_remote_donor_min_rank_colocated_counting(monkeypatch):
         (host, True, True),
         (host, True, True),
     ]
+    sent_started: list[tuple[str, bool, bool]] = []
     monkeypatch.setattr(
         kv2_mod.Distributed,
         "get",
-        staticmethod(lambda _m: types.SimpleNamespace(allgather=lambda _v: started_entries)),
+        staticmethod(
+            lambda _m: types.SimpleNamespace(
+                allgather=lambda v: (sent_started.append(v), started_entries)[1]
+            )
+        ),
     )
     for rank in range(4):
         m = Mapping(world_size=4, rank=rank, tp_size=4, pp_size=1)
         assert _count_unstarted_local_donors(m, donation_started=(rank >= 2)) == 0
+        assert sent_started[-1] == (host, rank >= 2, rank >= 2)
+
+
+@pytest.mark.cpu_only
+def test_host_numa_fallback_and_early_donor_rank_gate_wiring(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
+    from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2_mod
+    from tensorrt_llm._torch.pyexecutor.kv_cache import remote_donor as remote_donor_mod
+
+    # 1. Verify KVCacheManagerV2.__init__ host-tier NUMA wiring for fallback vs strict mode.
+    class _CapturedConfig(Exception):
+        def __init__(self, config, mgr):
+            self.config = config
+            self.mgr = mgr
+
+    def capture_alloc(self, config, **_kwargs):
+        raise _CapturedConfig(config, self)
+
+    monkeypatch.setattr(KVCacheManagerV2, "_allocate_cache_pools", capture_alloc)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda: types.SimpleNamespace(cuda_stream=0))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(kv2_mod, "_resolve_gpu_host_numa_node", lambda: 0)
+
+    def build_and_capture() -> tuple[object, KVCacheManagerV2]:
+        try:
+            KVCacheManagerV2(
+                KvCacheConfig(
+                    max_gpu_total_bytes=64 << 20,
+                    host_cache_size=32 << 20,
+                    host_cache_bind_to_gpu_numa_node=True,
+                ),
+                CacheType.SELF,
+                num_layers=1,
+                num_kv_heads=2,
+                head_dim=64,
+                tokens_per_block=16,
+                max_seq_len=128,
+                max_batch_size=2,
+                mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+                dtype=DataType.HALF,
+                vocab_size=1024,
+                execution_stream=types.SimpleNamespace(cuda_stream=0),
+            )
+        except _CapturedConfig as caught:
+            return caught.config, caught.mgr
+        raise AssertionError("Expected _allocate_cache_pools to capture config")
+
+    monkeypatch.setenv("TRTLLM_KV2_HOST_NUMA_FALLBACK", "1")
+    monkeypatch.setattr(
+        kv2_mod,
+        "_host_tier_numa_node",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("strict path must not run")),
+    )
+    cfg_fb, mgr_fb = build_and_capture()
+    assert cfg_fb.host_mem_backing is not None
+    assert cfg_fb.host_mem_backing.numa_node == 0
+    assert cfg_fb.host_mem_backing.allow_remote_numa_fallback is True
+    assert mgr_fb._donation_prefers_gpu_node is True
+
+    monkeypatch.delenv("TRTLLM_KV2_HOST_NUMA_FALLBACK", raising=False)
+    strict_calls: list[int] = []
+    monkeypatch.setattr(
+        kv2_mod, "_host_tier_numa_node", lambda quota, _m: (strict_calls.append(quota), 0)[1]
+    )
+    cfg_strict, mgr_strict = build_and_capture()
+    assert len(strict_calls) == 1
+    assert cfg_strict.host_mem_backing is not None
+    assert cfg_strict.host_mem_backing.numa_node == 0
+    assert cfg_strict.host_mem_backing.allow_remote_numa_fallback is False
+    assert mgr_strict._donation_prefers_gpu_node is False
+
+    # 2. Verify KvCacheCreator._start_remote_donation early rank gate with min_rank=2.
+    monkeypatch.setenv("TRTLLM_REMOTE_KV_DONOR_MIN_RANK", "2")
+    started_calls: list[dict[str, object]] = []
+
+    class _FakeDonor:
+        def __init__(self):
+            self.wait_calls = 0
+
+        def wait_started(self):
+            self.wait_calls += 1
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        remote_donor_mod,
+        "start_donation",
+        lambda cfg, dev, **kw: (started_calls.append({"dev": dev, **kw}), _FakeDonor())[1],
+    )
+    remote_cfg = types.SimpleNamespace(donor=types.SimpleNamespace(size=1 << 20))
+
+    creator_r1 = object.__new__(KvCacheCreator)
+    creator_r1._kv_cache_config = types.SimpleNamespace(
+        remote_cache_config=remote_cfg,
+        host_cache_bind_to_gpu_numa_node=False,
+        host_cache_size=0,
+    )
+    creator_r1._mapping = Mapping(world_size=4, rank=1, tp_size=4, pp_size=1)
+    creator_r1._remote_donor = None
+    creator_r1._start_remote_donation()
+    assert creator_r1._remote_donor is None and not started_calls
+
+    creator_r2 = object.__new__(KvCacheCreator)
+    creator_r2._kv_cache_config = types.SimpleNamespace(
+        remote_cache_config=remote_cfg,
+        host_cache_bind_to_gpu_numa_node=True,
+        host_cache_size=32 << 20,
+    )
+    creator_r2._mapping = Mapping(world_size=4, rank=2, tp_size=4, pp_size=1)
+    creator_r2._remote_donor = None
+    monkeypatch.setenv("TRTLLM_KV2_HOST_NUMA_FALLBACK", "1")
+    creator_r2._start_remote_donation()
+    assert isinstance(creator_r2._remote_donor, _FakeDonor)
+    assert creator_r2._remote_donor.wait_calls == 1
+    assert started_calls == [{"dev": 0, "prefer_gpu_numa_node": True}]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -547,15 +697,16 @@ def test_gpu_cpp_fast_paths_commit_evict_restore_bitwise():
                 stream.cuda_stream,
             )
             assert err == drv.CUresult.CUDA_SUCCESS
-        for i, page_idx in enumerate(kvc.get_base_page_indices(1)):
-            if int(page_idx) >= 0:
-                (err,) = drv.cuMemcpyHtoDAsync(
-                    int(base1) + int(page_idx) * int(stride1),
-                    expected1[i].data_ptr(),
-                    buf_bytes,
-                    stream.cuda_stream,
-                )
-                assert err == drv.CUresult.CUDA_SUCCESS
+        initial1 = [int(idx) for idx in kvc.get_base_page_indices(1)]
+        assert len(initial1) == 16 and all(idx >= 0 for idx in initial1[12:16])
+        for i in range(12, 16):
+            (err,) = drv.cuMemcpyHtoDAsync(
+                int(base1) + initial1[i] * int(stride1),
+                expected1[i].data_ptr(),
+                buf_bytes,
+                stream.cuda_stream,
+            )
+            assert err == drv.CUresult.CUDA_SUCCESS
         kvc.commit(tokens, is_end=False)
         kvc.suspend()
 
@@ -577,17 +728,18 @@ def test_gpu_cpp_fast_paths_commit_evict_restore_bitwise():
             assert err == drv.CUresult.CUDA_SUCCESS
             stream.synchronize()
             assert torch.equal(readback, expected0[i])
-        for i, page_idx in enumerate(kvc.get_base_page_indices(1)):
-            if int(page_idx) >= 0:
-                (err,) = drv.cuMemcpyDtoHAsync(
-                    readback.data_ptr(),
-                    int(base1) + int(page_idx) * int(stride1),
-                    buf_bytes,
-                    stream.cuda_stream,
-                )
-                assert err == drv.CUresult.CUDA_SUCCESS
-                stream.synchronize()
-                assert torch.equal(readback, expected1[i])
+        restored1 = [int(idx) for idx in kvc.get_base_page_indices(1)]
+        assert len(restored1) == 16 and all(idx >= 0 for idx in restored1[12:16])
+        for i in range(12, 16):
+            (err,) = drv.cuMemcpyDtoHAsync(
+                readback.data_ptr(),
+                int(base1) + restored1[i] * int(stride1),
+                buf_bytes,
+                stream.cuda_stream,
+            )
+            assert err == drv.CUresult.CUDA_SUCCESS
+            stream.synchronize()
+            assert torch.equal(readback, expected1[i])
         kvc.close()
 
         reused = mgr.create_kv_cache(id=3, input_tokens=tokens)
