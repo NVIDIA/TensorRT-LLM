@@ -107,6 +107,11 @@ def _validate_embedding_items(
         if tensor.dtype not in _ATTACHED_EMBEDDING_DTYPES:
             raise ValueError(f"{item} must have dtype float16, bfloat16 or "
                              f"float32, got {tensor.dtype}")
+        # A broadcast view (stride 0) claims more elements than its storage
+        # holds, and a model that concatenates items would allocate them all.
+        if tensor.untyped_storage().nbytes() < tensor.nbytes:
+            raise ValueError(f"{item} must not be a self-overlapping view; "
+                             "pass a contiguous copy")
         tensor = tensor.detach()
         # A value within the bound stays within it when the model later
         # casts it to FP16, BF16 or FP32.
@@ -577,12 +582,13 @@ class BaseMultimodalInputProcessor(ABC):
         returned `multimodal_data` holds `multimodal_embedding` and a
         `MultimodalItemMetadata` record whose `output_embedding_lengths` give
         each item's embedding rows in prompt order. The wrapper has already
-        validated each modality's items: each tensor is dense, on CPU or CUDA,
-        FP16, BF16 or FP32 with bounded finite values, detached, and holds
-        only its own storage. After this hook, the wrapper rejects the request
-        unless each item's `multimodal_embedding` is 2-D with its output
-        length as the first dimension, all items have one width, and the
-        prompt has one embedding slot per embedding vector.
+        validated each modality's items: each tensor is dense, not a
+        self-overlapping view, on CPU or CUDA, FP16, BF16 or FP32 with bounded
+        finite values, detached, and holds only its own storage. After this
+        hook, the wrapper rejects the request unless each item's
+        `multimodal_embedding` is 2-D with its output length as the first
+        dimension, all items have one width, and the prompt has one embedding
+        slot per embedding vector.
         Default raises NotImplementedError.
         """
         raise NotImplementedError(

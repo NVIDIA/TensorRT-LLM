@@ -312,13 +312,8 @@ def _check_attached_embedding(embedding: torch.Tensor,
     """Check the rank-2 shape of an attached embedding.
 
     `attach_multimodal_embeddings` has already checked its type, layout,
-    device, dtype and values.
+    device, dtype and values, and that it is not a self-overlapping view.
     """
-    # A broadcast view (stride 0) claims more rows than its storage holds.
-    if (embedding.untyped_storage().nbytes()
-            < embedding.numel() * embedding.element_size()):
-        raise ValueError(f"{name} must not be a self-overlapping view; "
-                         "pass a contiguous copy")
     if embedding.dim() != 2:
         raise ValueError(
             f"{name} must be rank 2, got shape {tuple(embedding.shape)}")
