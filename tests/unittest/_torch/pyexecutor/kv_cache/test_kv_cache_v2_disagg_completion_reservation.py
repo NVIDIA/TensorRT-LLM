@@ -185,6 +185,7 @@ def _context_reservation_manager(available: int) -> KVCacheManagerV2:
     manager = object.__new__(KVCacheManagerV2)
     manager._reserves_disagg_completion = True
     manager.max_total_draft_tokens = 0
+    manager._kv_reserve_draft_tokens = 0
     manager._shared_draft_block_width = 0
     manager._ledger_tokens_per_block = 4
     manager.num_extra_kv_tokens = 0
@@ -262,8 +263,9 @@ def test_completion_bound_covers_a_prompt_longer_than_max_seq_len() -> None:
     manager.max_seq_len = 32
     request = _first_chunk(prompt_len=40, max_new_tokens=8, is_context_only_request=False)
 
-    # 40 prompt tokens in 4-token ledger blocks; capping at max_seq_len would count only 8.
-    assert manager._completion_blocks_required(request) == 10
+    # 40 prompt tokens and the first decode's token in 4-token ledger blocks; capping at
+    # max_seq_len would count only 8.
+    assert manager._completion_blocks_required(request) == 11
     # Arrival validation and the generation-init bound size off the same end.
     assert manager._disagg_generation_limit(request, 40) == manager._disagg_completion_limit(40)
 
@@ -272,17 +274,18 @@ def test_completion_bound_covers_a_prompt_longer_than_max_seq_len() -> None:
 @pytest.mark.parametrize(
     "draft_tokens, disabled, is_draft, required",
     [
-        # 13 prompt + 1 output tokens fit 4 blocks, but the resize asks for 13 + 3 + 1 = 17.
-        ([1, 2, 3], False, False, 5),
+        # 13 prompt + 1 output tokens fit 4 blocks, but generation init holds
+        # 13 + 3 carried + 1 extra = 17 and the first decode grows it by 1 + 3 to 21.
+        ([1, 2, 3], False, False, 6),
         # Above a drafter's cutoff a request carries no drafts, but it is widened to the
-        # configured 3 once concurrency falls, so it is charged that width.
+        # configured 3 once concurrency falls, so it is charged that width: 14 + 1 + 3.
         ([], False, False, 5),
         (None, False, False, 5),
-        # Speculation is off for this request for good: only the 14 tokens it needs.
+        # Speculation is off for this request for good: 14 + 1 for the first decode.
         ([], True, False, 4),
         (None, True, False, 4),
-        # Carried drafts still count when speculation is off.
-        ([1, 2, 3], True, False, 5),
+        # Carried drafts still count when speculation is off: 17 + 1 + 3.
+        ([1, 2, 3], True, False, 6),
         # A draft manager is never widened to the target's configured width.
         ([], False, True, 4),
     ],
@@ -299,7 +302,7 @@ def test_completion_bound_covers_a_prompt_longer_than_max_seq_len() -> None:
 def test_gen_init_completion_covers_its_draft_width(
     draft_tokens: list[int] | None, disabled: bool, is_draft: bool, required: int
 ) -> None:
-    """The draft width a request can reach and the extra KV tokens count, and nothing more.
+    """The first decode's growth on top of generation init counts, and nothing more.
 
     A request that may still speculate is charged the configured width, since its
     generation resize will need it. One whose speculation is off for good is charged
@@ -324,6 +327,54 @@ def test_gen_init_completion_covers_its_draft_width(
             manager.validate_completion_capacity(request)
     else:
         manager.validate_completion_capacity(request)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "draft_tokens, disabled, admitted",
+    [
+        # Generation init holds 56 + 4 = 60 slots; the first decode asks for 65.
+        ([1, 2, 3, 4], False, False),
+        # Init holds 56; the first decode asks for 56 + 1 + 4 = 61.
+        ([], False, True),
+        # Speculation off for good: init 56, first decode 57.
+        ([], True, True),
+    ],
+    ids=["carried_drafts", "empty_drafts", "disabled"],
+)
+def test_gen_init_completion_covers_the_first_decode(
+    draft_tokens: list[int], disabled: bool, admitted: bool
+) -> None:
+    """Admission charges what generation init holds plus the first decode's growth.
+
+    Two 32-slot blocks, a 56-token prompt and 4 output tokens: only the carried-draft
+    case needs a third block, at its first decode rather than at generation init.
+    """
+    manager = _context_reservation_manager(available=100)
+    manager._ledger_tokens_per_block = 32
+    manager._disagg_completion_capacity = 2
+    manager._completion_dummy_ids = set()
+    manager.max_total_draft_tokens = 4
+    request = _first_chunk(
+        is_context_only_request=False,
+        prompt_len=56,
+        max_new_tokens=4,
+        py_draft_tokens=draft_tokens,
+        py_disable_speculative_decoding=disabled,
+        is_disagg_generation_transmission_complete=True,
+        context_phase_params=SimpleNamespace(draft_tokens=None),
+    )
+    # The capacities the allocation paths ask for: generation init's resize target,
+    # then the first decode's growth from it.
+    init_capacity = request.prompt_len + len(draft_tokens) + manager._kv_alloc_extra_tokens
+    first_decode = manager._required_gen_capacity(request, init_capacity)
+    fits = -(-first_decode // 32) <= 2
+    assert fits is admitted
+    if admitted:
+        manager.validate_completion_capacity(request)
+    else:
+        with pytest.raises(ValueError, match="after retained padding allocations"):
+            manager.validate_completion_capacity(request)
 
 
 @pytest.mark.cpu_only
