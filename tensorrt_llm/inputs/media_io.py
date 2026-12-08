@@ -865,6 +865,9 @@ _ISO_MAX_BOXES = 4096
 _ISO_MAX_TABLE_BYTES = 8 * 1024 * 1024
 # Parameter sets, SEI and delimiters precede the first slice of a sample.
 _ISO_MAX_LEADING_NAL_UNITS = 16
+# The SPS and PPS units of a sample are copied to compare them. Real ones take
+# far less; an `avcC` or `hvcC` box cannot hold one of 64 KiB.
+_ISO_MAX_PARAMETER_SET_BYTES = 64 * 1024
 # Every listed sync sample is read: over 9 hours of one keyframe every 2 s.
 _ISO_MAX_SYNC_SAMPLES = 16384
 
@@ -882,9 +885,10 @@ def _iso_video_seek_anchors(
     not start with an H.264 or HEVC IDR picture. FFmpeg keeps the parameter
     sets it parsed before a seek, so also return None if a sync sample after
     the first two frames carries an SPS or a PPS before its first slice, unless
-    every such sample and every seek start carry the same ones, or if `stss`
-    lists too many samples to read. A seek does not see a parameter-set change
-    in a sample that is not a keyframe. The reader has its own cursor.
+    every such sample and every seek start carry the same ones, or if one of
+    them carries more parameter-set bytes, or `stss` lists more samples, than
+    the limits allow. A seek does not see a parameter-set change in a sample
+    that is not a keyframe. The reader has its own cursor.
     """
     try:
         reader.seek(0, os.SEEK_END)
@@ -1127,6 +1131,8 @@ def _iso_video_seek_anchors(
                 if not (kind >= 32 if hevc else 6 <= kind <= 18):
                     break
                 if kind in parameter_sets:
+                    if len(carried) + size > _ISO_MAX_PARAMETER_SET_BYTES:
+                        return None
                     carried += read_at(start, size, end)
                 start += size
             else:
