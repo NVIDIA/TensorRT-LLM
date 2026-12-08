@@ -1736,10 +1736,12 @@ def test_fused_qsa_sparse_gqa_matches_reference(
         device="cuda",
     )
     if rows > 4:
-        # Past 512 programs an e4m3 cache takes two splits of 128-token tiles.
+        # Past 512 programs an e4m3 cache takes two splits of 128-token tiles. Every other row
+        # leaves the second split's first tile without a valid selection.
         request_indices = torch.arange(rows, dtype=torch.int32, device="cuda") % 2
-        selected = torch.randint(-1, 32, (rows, 192), dtype=torch.int32, device="cuda")
-        assert _qsa_splitk_launch_config(rows, num_kv_heads, 192, cache_dtype) == (128, 2, 4)
+        selected = torch.randint(-1, 32, (rows, 448), dtype=torch.int32, device="cuda")
+        selected[::2, 256:384] = -1
+        assert _qsa_splitk_launch_config(rows, num_kv_heads, 448, cache_dtype) == (128, 2, 4)
     metadata = SimpleNamespace(
         qsa_block_table=block_table,
         kv_cache_manager=SimpleNamespace(tokens_per_block=tokens_per_block),
@@ -1828,6 +1830,41 @@ def test_qsa_splitk_merge_output_gate_matches_separate_gate(
     fused_sigmoid_mul_inplace(expected.view(rows, num_q_heads * head_dim), output_gate)
 
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_qsa_causal_prefix_launch_rejects_an_output_gate() -> None:
+    # Past 512 programs an e4m3 cache fuses the gate into its split-K merge, but query positions
+    # take the causal-prefix kernel instead.
+    rows = 300
+    num_kv_heads = 2
+    head_dim = 64
+    tokens_per_block = 8
+    q = torch.randn(rows, 6, head_dim, dtype=torch.bfloat16, device="cuda")
+    k_cache = torch.randn(
+        2, num_kv_heads, tokens_per_block, head_dim, dtype=torch.bfloat16, device="cuda"
+    ).to(torch.float8_e4m3fn)
+    selected = torch.full((rows, 259), -1, dtype=torch.int32, device="cuda")
+    output_gate = torch.randn_like(q)
+    metadata = SimpleNamespace(
+        qsa_block_table=torch.zeros(1, 2, dtype=torch.int32, device="cuda"),
+        kv_cache_manager=SimpleNamespace(tokens_per_block=tokens_per_block),
+    )
+    assert can_fuse_qsa_splitk_output_gate(q, k_cache, selected, output_gate)
+
+    with pytest.raises(ValueError, match="causal-prefix launch cannot fuse an output gate"):
+        qsa_sparse_gqa(
+            q=q,
+            k_cache=k_cache,
+            v_cache=k_cache,
+            selected_tokens=selected,
+            request_indices=torch.zeros(rows, dtype=torch.int32, device="cuda"),
+            metadata=metadata,
+            softmax_scale=head_dim**-0.5,
+            query_positions=torch.zeros(rows, dtype=torch.int32, device="cuda"),
+            compress_ratio=4,
+            output_gate=output_gate,
+        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
