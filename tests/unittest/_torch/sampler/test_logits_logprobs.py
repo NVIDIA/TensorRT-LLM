@@ -42,7 +42,7 @@ global_kvcache_config_prompt_logprobs = KvCacheConfig(
 
 
 @pytest.fixture(autouse=True)
-def _dynamo_recompile_headroom(request: pytest.FixtureRequest):
+def _dynamo_recompile_headroom(request: pytest.FixtureRequest) -> Generator[None, None, None]:
     """Recompile headroom for the fullgraph=True beam-search step.
 
     The beam-search cases here build a fresh engine per parametrization in one
@@ -92,7 +92,7 @@ class CacheSalter:
 
 
 @pytest.fixture(scope="module")
-def llm(scheduler_mode: tuple[bool, bool]):
+def llm(scheduler_mode: tuple[bool, bool]) -> Generator[LLM, None, None]:
     disable_overlap_scheduler, enable_early_first_token_response = scheduler_mode
     llm = LLM(
         model=os.path.join(llm_models_root(), "Qwen3", "Qwen3-0.6B"),
@@ -163,6 +163,8 @@ def check_generated_output(
 
 
 @force_ampere  # Save H100 resource
+# Context logits with cache reuse are omitted until https://nvbugs/5577178 is fixed:
+# context logits may be missing for reused blocks.
 @pytest.mark.parametrize(
     "gather_context_logits,gather_generation_logits,return_log_probs,reuse_cache",
     [
@@ -177,7 +179,7 @@ def check_generated_output(
 @pytest.mark.timeout(120, method="signal")
 @pytest.mark.threadleak(enabled=False)
 def test_generation_with_return_logits(
-    llm,
+    llm: LLM,
     gather_context_logits: bool,
     gather_generation_logits: bool,
     reuse_cache: bool,
@@ -1122,8 +1124,11 @@ class TestLogsprobsInBatchedSampling:
                 )
             )
 
-        # Representative mixed batches covering ordering and strategy/mode interplay
-        # without enumerating every ordered 3-tuple and partial-permutation variant.
+        # Mixed batches, each in contiguous and shuffled order. Raw/processed logprobs handling
+        # does not interact with beam width, so mixes of raw, processed, and no logprobs use the
+        # "single" strategy only. Beam-search requests mix only with raw logprobs=0 or none:
+        # top-k and processed logprobs are not supported for beam search, and BASE_CASES has no
+        # logprobs=3 cases when include_beam_search is set.
         def _mix(
             sub_batches: tuple[list[SamplingParams], ...], labels: tuple[str, ...]
         ) -> list[tuple[list[SamplingParams], str]]:
@@ -1140,47 +1145,34 @@ class TestLogsprobsInBatchedSampling:
             size = int(rng.integers(low=2, high=5))
             return [BASE_CASES[key]] * size, f"{key}_x{size}"
 
+        def _mix_keys(*keys: str) -> list[tuple[list[SamplingParams], str]]:
+            sub_batches, labels = zip(*(_make_sub_batch(key) for key in keys))
+            return _mix(sub_batches, labels)
+
+        single_mix_groups: list[tuple[str, ...]] = [
+            ("single-nologprobs", "single-raw_logprobs0", "single-proc_logprobs0"),
+        ]
         if include_beam_search:
-            single_mix_groups = [
-                ("single-nologprobs", "single-raw_logprobs0", "single-proc_logprobs0"),
-                ("single-proc_logprobs0", "single-raw_logprobs0"),
-            ]
+            single_mix_groups.append(("single-proc_logprobs0", "single-raw_logprobs0"))
         else:
-            single_mix_groups = [
-                ("single-nologprobs", "single-raw_logprobs0", "single-proc_logprobs0"),
+            single_mix_groups += [
                 ("single-raw_logprobs3", "single-proc_logprobs3", "single-nologprobs"),
                 ("single-raw_logprobs0", "single-raw_logprobs3", "single-proc_logprobs0"),
                 ("single-proc_logprobs3", "single-raw_logprobs0", "single-proc_logprobs0"),
             ]
 
         for keys in single_mix_groups:
-            built = [_make_sub_batch(k) for k in keys]
-            sub_batches = tuple(b for b, _ in built)
-            labels = tuple(lbl for _, lbl in built)
-            for batch, label in _mix(sub_batches, labels):
+            for batch, label in _mix_keys(*keys):
                 # Prepend a different sampling strategy to test interplay of strategy
                 # batching and logprob output.
                 test_cases.append(([SamplingParams(temperature=0.7)] * 2 + batch, label))
 
         if include_beam_search:
-            beam_sub = tuple(
-                _make_sub_batch(k) for k in ("beamsearch-nologprobs", "beamsearch-raw_logprobs0")
-            )
-            test_cases += _mix(
-                tuple(b for b, _ in beam_sub),
-                tuple(lbl for _, lbl in beam_sub),
-            )
-            mixed_raw_sub = tuple(
-                _make_sub_batch(k)
-                for k in (
-                    "single-raw_logprobs0",
-                    "beamsearch-raw_logprobs0",
-                    "beamsearch-nologprobs",
-                )
-            )
-            test_cases += _mix(
-                tuple(b for b, _ in mixed_raw_sub),
-                tuple(lbl for _, lbl in mixed_raw_sub),
+            test_cases += _mix_keys("beamsearch-nologprobs", "beamsearch-raw_logprobs0")
+            test_cases += _mix_keys(
+                "single-raw_logprobs0",
+                "beamsearch-raw_logprobs0",
+                "beamsearch-nologprobs",
             )
 
         # Raw logprobs of rows the sampler rewrites before sampling (embedding bias, bad words,
