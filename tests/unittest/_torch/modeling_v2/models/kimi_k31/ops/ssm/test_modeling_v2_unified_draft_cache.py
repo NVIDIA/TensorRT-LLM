@@ -444,6 +444,7 @@ class _Generation:
         manager._kv_reserve_draft_tokens = 0
         manager.max_total_draft_tokens = MAX_DRAFT
         manager._allocated_draft_lens, manager._inflight_draft_lens = {}, {}
+        manager._retained_generation_allocations = {}
         manager._has_cp_helix = helix
         manager.kv_compression_manages_history = False
         manager._sharing = None

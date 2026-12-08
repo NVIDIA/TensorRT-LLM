@@ -10,6 +10,7 @@ import sys
 from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -53,6 +54,9 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
 )
 
 from .replay_region import REPLAY_STATE_REGION, KDAReplayRegion, ReplayLayout
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.model_config import ModelConfig
 
 _MAMBA_SSM_SEED_MASK = (1 << 62) - 1
 _MAMBA_SSM_UINT64_MASK = (1 << 64) - 1
@@ -629,8 +633,14 @@ class KDAReplayState:
             getattr(quant_config, "mamba_ssm_stochastic_rounding", False)
             and params.mamba_ssm_cache_dtype == torch.float16,
         )
+        kda_mtp_replay = kwargs.get("kda_mtp_replay")
+        if kda_mtp_replay is None:
+            model = kwargs.get("model")
+            kda_mtp_replay = bool(
+                spec_config is not None and model is not None and uses_kda_mtp_replay(model)
+            )
         state = cls(num_spec, draft_records=kwargs.get("kda_draft_records", False))
-        if kwargs.get("kda_mtp_replay", False):
+        if kda_mtp_replay:
             num_heads = params.num_heads // tp_size
             reason = kda_mtp_replay_unsupported_reason(
                 tokens_per_gen_step=num_spec + 1,
@@ -1536,13 +1546,16 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
     @override
     def __init__(
         self,
-        *args,
+        *,
         kda_replay_num_spec: int | None = None,
-        kda_draft_records: bool = False,
-        kda_mtp_replay: bool = False,
+        kda_draft_records: bool | None = None,
+        kda_mtp_replay: bool | None = None,
         use_replay_state_update: bool = False,
         layer_specs: Sequence[KVCacheLayerSpec] | None = None,
-        **kwargs,
+        model_config: ModelConfig | None = None,
+        model: torch.nn.Module | None = None,
+        sparse_attention_config: object = None,
+        **pool_args,
     ) -> None:
         """See the class docstring.
 
@@ -1550,26 +1563,50 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
             kda_replay_num_spec: Draft tokens per KDA fused-verify replay step;
                 taken from the speculative configuration when ``None``.
             kda_draft_records: Whether the replay state keeps the drafts'
-                records in the recurrent-state slots.
+                records in the recurrent-state slots; resolved from ``model``
+                when ``None``.
             use_replay_state_update: Mamba2 replay; rejected for KDA.
             layer_specs: Draft-owned attention layers a standalone drafter
                 keeps in this manager, appended after the target layers that
                 the mask arguments describe (see ``_append_draft_layers``).
             kda_mtp_replay: Whether the model's KDA layers can verify drafts
-                with the KDA MTP replay kernels instead of the fused verify.
+                with the KDA MTP replay kernels instead of the fused verify;
+                resolved from ``model`` when ``None``.
+            model_config: Model config from ``_create_kv_cache_manager``. When
+                provided, sets the absorbed MLA attention geometry (one key-only
+                head of latent + RoPE width) and forwards ``pretrained_config``.
+            model: Built model, used to resolve KDA speculative options when
+                ``kda_draft_records`` or ``kda_mtp_replay`` is ``None``.
         """
         if use_replay_state_update:
             raise ValueError("KDA replay and Mamba2 replay are mutually exclusive")
+        if model_config is not None:
+            from tensorrt_llm._torch.pyexecutor.config_utils import unwrap_kimi_text_config
+
+            text_config = unwrap_kimi_text_config(model_config.pretrained_config)
+            # The MLA layers keep the absorbed latent cache: one head of the latent and RoPE widths.
+            pool_args["kv_cache_type"] = CacheTypeCpp.SELFKONLY
+            pool_args["num_kv_heads"] = 1
+            pool_args["head_dim"] = text_config.kv_lora_rank + text_config.qk_rope_head_dim
+            # The manager reads the MLA geometry and the per-layer KV dtype policy from the model
+            # config when it composes the FP4 MLA cache layout.
+            pool_args.setdefault("pretrained_config", model_config.pretrained_config)
+        kda_draft_records, kda_mtp_replay = resolve_kda_spec_options(
+            pool_args.get("spec_config"),
+            model,
+            kda_draft_records=kda_draft_records,
+            kda_mtp_replay=kda_mtp_replay,
+        )
         self._draft_layer_specs = tuple(layer_specs or ())
-        self._mamba_ssm_stochastic_rounding = kwargs.pop("mamba_ssm_stochastic_rounding", False)
-        self.kda_context_only = _is_disagg_context_server(kwargs.get("is_disagg", False))
+        self._mamba_ssm_stochastic_rounding = pool_args.pop("mamba_ssm_stochastic_rounding", False)
+        self.kda_context_only = _is_disagg_context_server(pool_args.get("is_disagg", False))
         self._requested_num_spec = kda_replay_num_spec
         self._requested_draft_records = kda_draft_records
         self._kda_mtp_replay = kda_mtp_replay
         self._kda_replay: KDAReplayState | None = None
         self._kda_replay_region: KDAReplayRegion | None = None
-        kwargs.setdefault("conv_state_layout", "q_k_v")
-        super().__init__(*args, **kwargs)
+        pool_args.setdefault("conv_state_layout", "q_k_v")
+        super().__init__(**pool_args)
 
     @staticmethod
     def _append_draft_layers(
@@ -2093,10 +2130,10 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
             )
 
     @override
-    def revert_allocate_generation(self, request) -> None:
+    def _undo_generation_step(self, request) -> None:
         if self._kda_replay is not None:
             self._kda_replay.acceptance_pending.discard(request.py_request_id)
-        super().revert_allocate_generation(request)
+        super()._undo_generation_step(request)
 
     @override
     def free_resources(self, request, pin_on_release: bool = False) -> None:
@@ -2251,11 +2288,12 @@ def resolve_kimi_ssm_cache_dtype(config) -> torch.dtype:
 
     declared = resolve_ssm_cache_dtype(config)
     if declared is not None and declared != torch.float32:
-        logger.info(
+        logger.info_once(
             "Kimi K3: the checkpoint declares "
             f"mamba_ssm_cache_dtype={declared}; keeping the fp32 "
             "recurrent-state pool (kv_cache_config.mamba_ssm_cache_dtype "
-            "opts in to bfloat16)."
+            "opts in to bfloat16).",
+            key=f"kimi_k3_kda_ssm_cache_dtype_{declared}",
         )
     return torch.float32
 
@@ -2275,6 +2313,33 @@ def validate_kimi_state_cache_dtype(
             "nearest; mamba_ssm_stochastic_rounding is not supported with a "
             f"{mamba_ssm_cache_dtype} state cache."
         )
+
+
+def resolve_kda_spec_options(
+    spec_config: object,
+    model: torch.nn.Module | None,
+    *,
+    kda_draft_records: bool | None = None,
+    kda_mtp_replay: bool | None = None,
+) -> tuple[bool, bool]:
+    """Resolve KDA speculative flags from the built model when not passed explicitly.
+
+    Args:
+        spec_config: Speculative decoding config, if any.
+        model: The built model, or ``None`` when the manager is created without one.
+        kda_draft_records: Explicit override, or ``None`` to read from ``model.model``.
+        kda_mtp_replay: Explicit override, or ``None`` to inspect ``model``.
+    """
+    if kda_draft_records is None:
+        backbone = getattr(model, "model", None)
+        kda_draft_records = bool(
+            spec_config is not None and getattr(backbone, "kda_draft_records", False)
+        )
+    if kda_mtp_replay is None:
+        kda_mtp_replay = bool(
+            spec_config is not None and model is not None and uses_kda_mtp_replay(model)
+        )
+    return kda_draft_records, kda_mtp_replay
 
 
 def get_kimi_cache_params(config, *, spec_config=None, quant_config=None):
@@ -2316,6 +2381,7 @@ __all__ = [
     "get_kda_replay_num_spec",
     "get_kimi_cache_params",
     "kda_mtp_replay_unsupported_reason",
+    "resolve_kda_spec_options",
     "resolve_kimi_ssm_cache_dtype",
     "select_kda_replay_state",
     "uses_kda_mtp_replay",

@@ -20,7 +20,9 @@ _HELPERS = runpy.run_path(
 assert_token_parity = _HELPERS["assert_token_parity"]
 assert_host_fetches = _HELPERS["assert_host_fetches"]
 assert_concurrent_decode = _HELPERS["assert_concurrent_decode"]
+expected_gated_schedule = _HELPERS["expected_gated_schedule"]
 make_boundary_prompts = _HELPERS["make_boundary_prompts"]
+wait_for_generation_stats = _HELPERS["wait_for_generation_stats"]
 DecodeBatchGate = _HELPERS["DecodeBatchGate"]
 
 
@@ -115,6 +117,56 @@ def test_concurrency_gate_rejects_an_incomplete_first_batch() -> None:
     stats = [{"inflightBatchingStats": {"numGenRequests": count}} for count in [0, 1] + [2] * 128]
     with pytest.raises(AssertionError, match="Parity wave started with 1 of 2 requests"):
         assert_concurrent_decode(stats, min_batched_steps=128, expected_initial_batch_size=2)
+
+
+@pytest.mark.parametrize(
+    ("output_lengths", "counts"),
+    [([256, 256], [2] * 255), ([512, 256], [2] * 255 + [1] * 256)],
+    ids=["equal", "mixed"],
+)
+def test_concurrency_gate_requires_the_full_decode_schedule(
+    output_lengths: list[int], counts: list[int]
+) -> None:
+    stats = [{"inflightBatchingStats": {"numGenRequests": count}} for count in counts]
+    expected = expected_gated_schedule(output_lengths)
+    assert_concurrent_decode(stats, min_batched_steps=128, expected_batch_sizes=expected)
+
+    stats.insert(12, {"inflightBatchingStats": {"numGenRequests": 1}})
+    with pytest.raises(AssertionError, match="Expected decode batch sizes"):
+        assert_concurrent_decode(stats, min_batched_steps=128, expected_batch_sizes=expected)
+
+
+@pytest.mark.parametrize("output_lengths", [[256, 256], [256, 512]], ids=["equal", "mixed"])
+def test_generation_stats_include_late_final_decode_step(
+    monkeypatch: pytest.MonkeyPatch, output_lengths: list[int]
+) -> None:
+    expected = expected_gated_schedule(output_lengths)
+    steps = [
+        {
+            "inflightBatchingStats": {"numGenRequests": count},
+            "numCompletedRequests": output_lengths.count(generated),
+        }
+        for generated, count in enumerate(expected, start=2)
+    ]
+    batches = iter([steps[:-1], [], steps[-1:]])
+    monkeypatch.setattr(_HELPERS["time"], "sleep", lambda _: None)
+
+    stats = wait_for_generation_stats(lambda: next(batches), expected_requests=2)
+
+    assert_concurrent_decode(stats, min_batched_steps=128, expected_batch_sizes=expected)
+
+
+def test_generation_stats_reject_incomplete_wave(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0.0
+
+    def read_stats() -> list[dict]:
+        nonlocal now
+        now += 11
+        return [{"numCompletedRequests": 1}]
+
+    monkeypatch.setattr(_HELPERS["time"], "monotonic", lambda: now)
+    with pytest.raises(AssertionError, match="Generation stats cover 1/2 requests"):
+        wait_for_generation_stats(read_stats, expected_requests=2)
 
 
 def test_decode_gate_waits_orders_and_allows_retirement() -> None:

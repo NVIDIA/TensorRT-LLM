@@ -148,11 +148,22 @@ def test_loading_registers_the_pipeline_then_arms(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_the_worker_is_one_monitored_executor_from_load_to_shutdown():
+def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch):
     """Loading registers the worker, arming follows the load, and release undoes both."""
+    startup_windows = []
+    real_window = triggers.startup_snapshot_window
+
+    @contextlib.contextmanager
+    def _track_window(rank=None):
+        startup_windows.append(rank)
+        with real_window(rank):
+            yield
+
+    monkeypatch.setattr(triggers, "startup_snapshot_window", _track_window)
     monitor = WorkerMemoryMonitor(device_id=None, rank=0, world_size=1)
     with monitor.startup():
         assert providers.current_executor() is not None
+    assert startup_windows == [0]
     assert monitor.monitored and providers.monitor_held()
     monitor.arm()
     assert triggers._armed is not None, "the default mode arms OOM reporting once loaded"
@@ -164,14 +175,21 @@ def test_the_worker_is_one_monitored_executor_from_load_to_shutdown():
 
 
 @pytest.mark.cpu_only
-def test_a_worker_started_next_to_a_monitored_executor_runs_without_the_monitor():
+def test_a_worker_started_next_to_a_monitored_executor_runs_without_the_monitor(monkeypatch):
     """The monitor follows one executor per process; a second one is not armed."""
+    startup_windows = []
+    monkeypatch.setattr(
+        triggers,
+        "startup_snapshot_window",
+        lambda rank=None: startup_windows.append(rank) or contextlib.nullcontext(),
+    )
     held = providers.begin_executor()
     try:
         monitor = WorkerMemoryMonitor(device_id=None, rank=0, world_size=1)
         with monitor.startup():
             pass
         assert not monitor.monitored
+        assert startup_windows == [], "unmonitored worker must not open a startup snapshot window"
         monitor.arm()
         assert triggers._armed is None
         monitor.release()

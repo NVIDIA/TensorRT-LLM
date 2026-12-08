@@ -30,7 +30,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from types import FrameType
 from typing import (TYPE_CHECKING, Any, Dict, Iterator, Literal, NoReturn,
-                    Optional, Sequence, Set, Tuple)
+                    Optional, Sequence, Set)
 
 import click
 import pydantic
@@ -43,7 +43,9 @@ from torch.cuda import device_count
 from tensorrt_llm import LLM as PyTorchLLM
 from tensorrt_llm import MultimodalEncoder
 from tensorrt_llm._errors import ConfigInputError
-from tensorrt_llm._utils import mpi_rank, set_prometheus_multiproc_dir
+from tensorrt_llm._utils import mpi_rank
+from tensorrt_llm._utils import normalize_disagg_role as _serving_role
+from tensorrt_llm._utils import set_prometheus_multiproc_dir
 from tensorrt_llm.commands import _telemetry as _command_telemetry
 from tensorrt_llm.commands._config_overrides import (ConfigOverride,
                                                      ConfigOverrideError,
@@ -469,8 +471,11 @@ def _provision_kv_cache_pool(llm_args: dict,
         yield llm_args
 
 
-def _bind_launcher_uds(llm) -> Tuple[socket.socket, str]:
-    """Bind the Unix socket attached frontends forward launcher-owned routes to.
+def _listen_on_launcher_uds(llm: PyTorchLLM) -> tuple[socket.socket, str]:
+    """Bind and listen on the Unix socket for launcher-owned forwarded routes.
+
+    Queued startup probes are answered as soon as uvicorn accepts, instead of
+    waiting for the next connection-refusal retry in an attached frontend.
 
     It lives in the multi-frontend ipc dir, which is private to the user and
     removed, socket file included, when the executor proxy shuts down.
@@ -485,6 +490,7 @@ def _bind_launcher_uds(llm) -> Tuple[socket.socket, str]:
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         sock.bind(path)
+        sock.listen(socket.SOMAXCONN)
     except OSError:
         sock.close()
         raise
@@ -506,10 +512,15 @@ def _share_prometheus_multiproc_dir(llm, ipc_dir: str) -> None:
             f"Shared PROMETHEUS_MULTIPROC_DIR for all frontends: {path}")
 
 
-def _resolve_default_num_serve_frontends(llm_args: dict, *, requested: bool,
-                                         port: int, grpc: bool,
-                                         report_addr: Optional[str],
-                                         enable_sleep_mode: bool) -> dict:
+def _resolve_default_num_serve_frontends(
+        llm_args: dict,
+        *,
+        requested: bool,
+        port: int,
+        grpc: bool,
+        report_addr: Optional[str],
+        enable_sleep_mode: bool,
+        enable_checkpoint_mode: bool = False) -> dict:
     """Fall back to one frontend where the default count cannot run.
 
     An explicit count (CLI, --config YAML or --set) is left alone, so the
@@ -532,6 +543,8 @@ def _resolve_default_num_serve_frontends(llm_args: dict, *, requested: bool,
         reason = "enable_resource_governor"
     elif enable_sleep_mode:
         reason = "--enable_sleep_mode"
+    elif enable_checkpoint_mode:
+        reason = "--enable_checkpoint_mode"
     else:
         return llm_args
     logger.info(
@@ -571,21 +584,6 @@ _DENSE_DWDP_FOR_CONTEXT_ONLY = (
     "dwdp_config.enable_dense is for context servers only: dense DWDP gathers "
     "the dense weights of every covered layer in every forward, decode steps "
     "included.")
-
-
-def _serving_role(role: Optional[str]) -> Optional[str]:
-    """``"context"`` or ``"generation"`` for a ``TRTLLM_DISAGG_ROLE`` value.
-
-    Matched as the usage telemetry matches it: case-insensitive, with the
-    compatible legacy values that start with ``ctx`` or ``gen`` (``ctx0``,
-    ``gen0``). None for any other value.
-    """
-    normalized = (role or "").lower()
-    if normalized == "context" or normalized.startswith("ctx"):
-        return "context"
-    if normalized.startswith("gen"):
-        return "generation"
-    return None
 
 
 def _check_context_only_settings(llm_args: dict, *, warn: bool) -> None:
@@ -680,7 +678,8 @@ def launch_server(
         internal_disagg_auth_key: Optional[str] = None,
         report_addr: Optional[str] = None,
         enable_runtime_control_endpoints: bool = False,
-        runtime_control_api_key: Optional[str] = None) -> None:
+        runtime_control_api_key: Optional[str] = None,
+        enable_checkpoint_mode: bool = False) -> None:
 
     # Model validation normalizes graph settings; keep those changes local to
     # this launch as well as edits to the outer mapping.
@@ -808,7 +807,7 @@ def launch_server(
             launcher_uds_sock = None
             try:
                 if multi_frontend.is_launcher:
-                    launcher_uds_sock, launcher_uds_path = _bind_launcher_uds(
+                    launcher_uds_sock, launcher_uds_path = _listen_on_launcher_uds(
                         llm)
                     _share_prometheus_multiproc_dir(
                         llm, os.path.dirname(launcher_uds_path))
@@ -842,6 +841,7 @@ def launch_server(
                     enable_runtime_control_endpoints=
                     enable_runtime_control_endpoints,
                     runtime_control_api_key=runtime_control_api_key,
+                    enable_checkpoint_mode=enable_checkpoint_mode,
                     multi_frontend_serving=multi_frontend_serving,
                     graceful_shutdown_timeout=llm.args.
                     serve_graceful_shutdown_timeout_s)
@@ -859,7 +859,7 @@ def launch_server(
                 if frontend_children:
                     _terminate_attached_frontends(frontend_children)
                 if launcher_uds_sock is not None:
-                    # Its file goes with the ipc dir (see _bind_launcher_uds).
+                    # Its file goes with the ipc dir (see _listen_on_launcher_uds).
                     launcher_uds_sock.close()
 
 
@@ -1620,6 +1620,13 @@ def launch_visual_gen_server(
     "front.",
     status="prototype")
 @stability_option(
+    "--enable_checkpoint_mode",
+    is_flag=True,
+    default=False,
+    help=
+    "Enable experimental resident checkpoint lifecycle and authenticated control endpoints.",
+    status="prototype")
+@stability_option(
     "--enable_sleep_mode",
     is_flag=True,
     default=False,
@@ -1684,6 +1691,7 @@ def serve(
     report_addr: Optional[str],
     enable_locality_domains: bool,
     enable_sleep_mode: bool,
+    enable_checkpoint_mode: bool,
 ) -> None:
     """Running an OpenAI API compatible server
 
@@ -1694,6 +1702,19 @@ def serve(
         # VisualGen reports no startup error category or startup state.
         _mark_visual_gen()
     logger.set_level(log_level)
+    if enable_checkpoint_mode and enable_sleep_mode:
+        raise click.UsageError(
+            "--enable_checkpoint_mode and --enable_sleep_mode cannot be combined. "
+            "Resident checkpoint mode does not release memory.")
+    if enable_checkpoint_mode and grpc:
+        raise click.UsageError(
+            "--enable_checkpoint_mode requires the PyTorch HTTP server.")
+    if enable_checkpoint_mode and any(
+            value is not None for value in (server_role, disagg_cluster_uri,
+                                            metadata_server_config_file)):
+        raise click.UsageError(
+            "Checkpoint mode does not support --server_role, "
+            "--disagg_cluster_uri or --metadata_server_config_file.")
     if enable_sleep_mode and backend != "pytorch":
         raise click.UsageError(
             "--enable_sleep_mode is only supported by the PyTorch backend.")
@@ -1701,11 +1722,11 @@ def serve(
         raise click.UsageError(
             "--enable_sleep_mode is only supported by the HTTP server.")
     runtime_control_api_key = None
-    if enable_sleep_mode:
+    if enable_sleep_mode or enable_checkpoint_mode:
         runtime_control_api_key = os.getenv("TRTLLM_RUNTIME_CONTROL_API_KEY")
         if not runtime_control_api_key:
             raise click.UsageError(
-                "--enable_sleep_mode requires TRTLLM_RUNTIME_CONTROL_API_KEY.")
+                "Runtime controls require TRTLLM_RUNTIME_CONTROL_API_KEY.")
 
     if not grpc and grpc_protocol != "smg":
         raise click.UsageError("--grpc-protocol requires --grpc")
@@ -1807,9 +1828,9 @@ def serve(
             param_hint="--set")
     parsed_config_overrides = _parse_config_overrides(config_overrides)
 
-    if enable_sleep_mode and is_visual_gen:
+    if (enable_sleep_mode or enable_checkpoint_mode) and is_visual_gen:
         raise click.UsageError(
-            "--enable_sleep_mode is only supported by the HTTP "
+            "Runtime controls are only supported by the HTTP "
             "text-generation server.")
 
     try:
@@ -1890,15 +1911,47 @@ def serve(
         llm_args = _apply_config_overrides(llm_args, parsed_config_overrides)
         if enable_sleep_mode and llm_args.get("sleep_config") is None:
             llm_args = {**llm_args, "sleep_config": SleepConfig()}
+        if enable_checkpoint_mode:
+            from tensorrt_llm.executor.checkpoint import (
+                CHECKPOINT_ENABLE_ENV, CHECKPOINT_REQUIRED_ENV)
+            if llm_args.get("kv_connector_config") is not None:
+                raise click.UsageError(
+                    "Checkpoint mode does not support KV connectors.")
+            explicit_frontends = (
+                "num_serve_frontends" in explicit_cli_keys
+                or "num_serve_frontends" in llm_args_extra_dict
+                or "num_serve_frontends" in set_top_level_fields)
+            if explicit_frontends and llm_args.get("num_serve_frontends",
+                                                   1) != 1:
+                raise click.UsageError(
+                    "Checkpoint mode requires num_serve_frontends=1.")
+            overrides = dict(llm_args.get("env_overrides") or {})
+            overrides[CHECKPOINT_ENABLE_ENV] = "1"
+            for key, value in CHECKPOINT_REQUIRED_ENV.items():
+                previous = overrides.get(key, os.environ.get(key))
+                if previous is not None and previous != value:
+                    logger.warning(
+                        f"Checkpoint mode overrides {key}: {previous} -> {value}."
+                    )
+                overrides[key] = value
+            llm_args["env_overrides"] = overrides
+        else:
+            from tensorrt_llm.executor.checkpoint import checkpoint_enabled
+            if checkpoint_enabled(llm_args.get("env_overrides")):
+                raise click.UsageError(
+                    "Native checkpoint controls require --enable_checkpoint_mode."
+                )
 
         llm_args = _resolve_default_num_serve_frontends(
             llm_args,
             requested=("num_serve_frontends" in explicit_cli_keys
-                       or "num_serve_frontends" in llm_args_extra_dict),
+                       or "num_serve_frontends" in llm_args_extra_dict
+                       or "num_serve_frontends" in set_top_level_fields),
             port=port,
             grpc=grpc,
             report_addr=report_addr,
-            enable_sleep_mode=enable_sleep_mode)
+            enable_sleep_mode=enable_sleep_mode,
+            enable_checkpoint_mode=enable_checkpoint_mode)
 
         llm_args = _apply_effective_telemetry_config(llm_args,
                                                      telemetry=telemetry)
@@ -2033,6 +2086,7 @@ def serve(
                 internal_disagg_auth_key=internal_disagg_auth_key,
                 report_addr=report_addr,
                 enable_runtime_control_endpoints=enable_sleep_mode,
+                enable_checkpoint_mode=enable_checkpoint_mode,
                 runtime_control_api_key=runtime_control_api_key)
 
     def _serve_visual_gen():

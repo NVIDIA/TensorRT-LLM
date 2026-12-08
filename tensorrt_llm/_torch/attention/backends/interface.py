@@ -705,7 +705,19 @@ class AttentionMetadata:
     ) -> None:
         """
         Hook to be called when using helix parallelism.
+
+        Args:
+            helix_position_offsets: Position offsets for helix parallelism with shape (num_tokens,).
+            helix_is_inactive_rank: Whether the current rank is inactive with shape (batch_size,).
+            helix_owned_new_tokens: Per-sequence count of this step's new
+                tokens owned by this rank (speculative verify groups). None on
+                the single-token path, where the boolean flag carries it.
         """
+        if helix_owned_new_tokens is not None:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not consume helix_owned_new_tokens; "
+                "helix speculative decode requires a backend whose "
+                "update_helix_param override handles the owned counts.")
 
     def create_cross_metadata(
         self,
@@ -946,7 +958,12 @@ class RopeParams:
         if not isinstance(head_dim, int):
             head_dim = hidden_size // num_attention_heads
         rope_scaling = getattr(config, 'rope_scaling', None)
-        if rope_scaling is None and normalized_rope_parameters is not None:
+        # In transformers 5.x ``rope_scaling`` is an alias of
+        # ``rope_parameters``, so for a per-layer-type config it is the dict
+        # keyed by layer type. Read the scaling from the selected entry, or the
+        # full-attention scaling (e.g. Gemma 3's linear factor 8) is dropped.
+        if normalized_rope_parameters is not None and (
+                rope_scaling is None or rope_scaling is hf_rope_parameters):
             rope_scaling = normalized_rope_parameters
         rope_params.max_positions = config.max_position_embeddings
         rope_params.theta = get_hf_rope_theta(config, 10000.0)

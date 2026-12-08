@@ -495,12 +495,17 @@ reuse is enabled (Encoder SWA is `PRIVATE` when reuse is disabled):
 | GLOBAL main/index | KV-source layers; 288-byte main and 68-byte index records sharing physical pages | `REQUIRED` |
 | Encoder SWA | Per layer; 528-byte E4M3 rows | `REQUIRED`, or `OPTIONAL` with Encoder replay |
 | Decoder SWA | Per layer; same row format | `PRIVATE` for eligible bounded replay; ordinary lifecycle for full prefill |
+| Embedded DSpark draft KV | One BF16 key buffer per draft stage in the target manager | `PRIVATE` with decoder bounded replay, `REQUIRED` otherwise |
 | Ratio-two compressor state | Source owners; FP32 partial-group values/scores | Managed with the owner's page lifecycle |
 
 `CSA2TrtllmMetadata.prepare()` publishes owner tables, compression inputs,
 visibility and SWA read/write slots. Live accepted-length updates refresh
 captured buffers in place. Graph clones share reserved index arenas and query
 tiles; eager shape eviction must preserve every graph-owned allocation.
+
+Context workers seed the draft pages from captured target hidden states, and
+generation uses the draft page table. Native transfer carries these pages
+unless remote-tail generation rebuilds the draft KV locally.
 
 #### 3.2.1 Common paged-KV model
 
@@ -523,16 +528,51 @@ The main differences across backends:
 
 #### 3.2.2 `TRTLLM` internal FMHA libraries
 
-Each `TrtllmAttention` owns a per-instance `FmhaManager`. The manager builds
-the ordered list of internal FMHA libraries from the registry, performs
-phase-aware selection, and caches request-dependent selections. These are not
-separate attention backends. Check `fmha/registry.py` for the current libraries,
-defaults, and canonical order.
+Each `TrtllmAttention` owns a `FmhaManager` that constructs the layer's FMHA
+libraries, performs phase-aware selection, and caches request-dependent
+selections. Existing callers can omit `fmha_libs` to keep using the ordered
+`DEFAULT_FMHA_LIBS` in `fmha/registry.py`.
 
-`update_quant_config()` replaces the manager, rebuilding the library list and
-starting with an empty selection cache. `TrtllmAttention` prepares the complete
-per-forward state, passes itself to the manager for selection, and then executes
-the selected library.
+For a shared library that callers can opt into, decorate the class with
+`@fmha_lib("name")` and import its module in `fmha/__init__.py`. This makes the
+name available to `fmha_libs` and `TLLM_FMHA_LIBS`. Choose a unique name
+in the process-wide registry. Registration alone leaves the default
+candidates unchanged. Add the name to `DEFAULT_FMHA_LIBS` only
+when layers using the defaults should consider the library automatically.
+Validate its availability, request support, and position in the default
+order as part of that change.
+
+For a Modeling V2 target that customizes TRTLLM attention, keep a model-only
+implementation in its family or target and pass the unregistered `Fmha`
+subclass directly in `fmha_libs`. List every candidate the model intends to
+use in order, including any shared libraries needed as fallbacks after
+preferred libraries. Maintain that list in the model so that changes to
+`DEFAULT_FMHA_LIBS` do not carry over to explicit lists. If a model-owned
+library needs selection by name through `TLLM_FMHA_LIBS`, register it
+without adding it to the defaults and import its module before the
+environment variable is parsed. The name is visible process-wide after
+import. Keep its availability and support checks aligned with the model's
+requirements.
+
+Use `fmha_libs` for new Modeling V2 targets that customize FMHA selection.
+`prepended_fmha_lib_classes` remains available to existing targets during
+migration. The legacy hook will be removed after those targets move to
+`fmha_libs`.
+
+Pass `fmha_libs` to `create_attention()` or `TrtllmAttention` to supply the
+layer's complete ordered base list. Its entries are names registered with
+`@fmha_lib("name")` or FMHA classes that accept the owning attention in their
+constructor. `None` selects the defaults, while `[]` selects an empty base
+list. The resolver places legacy `prepended_fmha_lib_classes` before the
+resolved base candidates and keeps the first occurrence of each class.
+For dense FP4 MLA, an explicit list must include a library that can serve the
+FP8 context path. The temporary FP8 attention view uses the same list and
+checks availability for its own KV cache type.
+
+`update_quant_config()` replaces the manager with the same layer configuration,
+constructing fresh library instances and starting with an empty selection cache.
+`TrtllmAttention` prepares the per-forward state and executes the library that
+the manager selects.
 
 Libraries with a shared JIT module can implement `Fmha.can_prewarm()` and
 `Fmha.prewarm()`. The first checks static layer, dtype and page-size eligibility
@@ -597,28 +637,42 @@ and DeepSeek-V4 sparse MLA with an `fp8_ds_mla` KV cache or on SM120f.
 
 ##### 3.2.2.1 Selection order (`TLLM_FMHA_LIBS`)
 
-`TLLM_FMHA_LIBS` controls the ordered selection. Dense PrimTS is opt-in because
-it may add host overhead, except for MLA generation on SM107. On SM100 and
-SM103, MLA generation is opt-in too: its decode kernels compile at startup for
-each new configuration, which takes minutes on a cold cache. Use
-`TLLM_FMHA_LIBS=+prims_ts` to add it to the defaults or
-`TLLM_FMHA_LIBS=fallback` (the group of the native
-libraries) to force the native path. Generic
-block-sparse PrimTS remains enabled by default because a dense fallback cannot
-preserve its routing semantics. The PrimTS sparse MLA library
-(`prims_ts_sparse_mla`) is also enabled by default: it serves only DeepSeek-V4
-generation on SM100 and sits ahead of the TRTLLM-Gen libraries, so DeepSeek-V4
-decode on B200/GB200 runs on it unless `TLLM_FMHA_LIBS=-prims_ts_sparse_mla`
-removes it. With sparse KV cache offload, it reads the compress-ratio-4
-layers' compressed rows from the sparse cache arena (§3.2.5). Delta entries update the
-default membership and follow canonical registry order, while an exact list
-preserves the user-specified order.
+`TLLM_FMHA_LIBS` accepts an exact list of registered names in selection order
+or a list of `+name` and `-name` entries. An exact list replaces the base
+candidates, including any anonymous classes supplied through `fmha_libs`.
+In a signed list, `+name` moves or adds the class to the front of the base
+candidates in the order written, and `-name` removes it from those candidates.
+The last operation for a name determines whether it is included.
+These overrides apply only to the base candidates. Legacy
+`prepended_fmha_lib_classes` remain first in either mode.
+Set `use_fmha_libs_env=False` to skip the candidate-list overrides for a layer.
+Managers register the classes they instantiate in a process-wide set that
+retains entries across manager rebuilds. Shared planning and statistics use
+this set, including classes
+selected through an explicit layer list. The `fallback` alias expands to
+the six native libraries in their default relative order in both
+`fmha_libs` and `TLLM_FMHA_LIBS`. Each operation on the alias applies to all
+six members.
+
+The default candidate list places dense PrimTS ahead of CuTe DSL MLA. Its
+default performance policy considers only supported MLA generation on SM107.
+On SM100 and SM103, MLA decode requires an explicit `TLLM_FMHA_LIBS` opt-in
+because compiling decode kernels for a new configuration can take minutes on a
+cold cache. Use `TLLM_FMHA_LIBS=+prims_ts` to prioritize it and consider other
+supported requests, or `TLLM_FMHA_LIBS=-prims_ts` to remove it.
+Generic block-sparse PrimTS remains enabled
+by default because a dense fallback cannot preserve its routing semantics.
+The PrimTS sparse MLA library (`prims_ts_sparse_mla`) is also enabled by default.
+It serves DeepSeek-V4 generation on SM100, ahead of the TRTLLM-Gen libraries,
+unless `TLLM_FMHA_LIBS=-prims_ts_sparse_mla` removes it. With sparse KV cache
+offload, it reads the compress-ratio-4 layers' compressed rows from the sparse
+cache arena (§3.2.5).
 
 ##### 3.2.2.2 Library contract
 
-Each FMHA library exposes `is_available()` for module/static environment checks
-and `is_supported()` for per-forward request checks.
-`AttentionForwardArgs.sparse_runtime_params` is the sole
+Each FMHA library exposes `is_available()`
+for module/static environment checks and `is_supported()` for per-forward
+request checks. `AttentionForwardArgs.sparse_runtime_params` is the sole
 per-call lowered sparse runtime carrier and defaults to an empty
 `SparseRuntimeParams()`. The core forward installs the predicted carrier in a new arguments object,
 leaving the caller's `sparse_runtime_params` unchanged. The carrier holds both flat `AttentionOp` parameters and optional
@@ -709,13 +763,14 @@ A library whose support depends on host work done once per step overrides the
 class hooks of `Fmha` instead of adding calls to the backend or the executor:
 
 - `plan_step(metadata)` runs from `TrtllmAttentionMetadata.prepare()` for every
-  enabled library that overrides it (`registry.step_planning_fmha_lib_classes`),
+  class initialized by a manager in the process that overrides it, including
+  anonymous classes supplied through `fmha_libs`. Planning runs
   ahead of every forward of the step, so under CUDA graphs it precedes both
   capture and replay. Device tables it refreshes keep fixed addresses. Plan state
   that lives across steps belongs in `metadata.fmha_plan_caches`; per-step device
   tensors that several layers of one forward share (page tables) belong in
   `metadata.fmha_step_caches`, which `prepare()` empties. An enabled planning
-  library disables `prepare_steady_decode_step`.
+  library disables `prepare_steady_decode_step` and `prepare_steady_gen_step`.
 - `selection_cache_key(metadata)` returns the plan state `is_supported` reads;
   the manager adds it to the selection cache key of the layers that have the
   library.
@@ -777,9 +832,9 @@ The FMHA package is split by role:
   generation library reads them (`_page_size_exclusive_to_cute_dsl`): the
   fallback thop op has TRTLLM-Gen MLA generation kernels for 32-token pages
   only, FlashInfer TRTLLM-Gen reads 128-token pages only when the KV cache
-  manager lists them in `trtllm_gen_extra_tokens_per_block`, and the opt-in
-  PrimTS library reads them on SM100/SM103 from an FP8 or BF16 KV cache
-  manager. Every other page size keeps the default routing.
+  manager lists them in `trtllm_gen_extra_tokens_per_block`. Earlier candidates,
+  including PrimTS, have already declined the request when default selection
+  reaches CuTe DSL MLA. Every other page size keeps the default routing.
 - `fmha/prims_ts_sparse_mla.py` runs DeepSeek-V4 generation on the vendored
   PrimTS two-source sparse MLA kernel (SM100 only; SM103 stays on TRTLLM-Gen);
   it is in the default library set and `TLLM_FMHA_LIBS=-prims_ts_sparse_mla`

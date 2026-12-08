@@ -175,7 +175,6 @@ _DRAFT_HISTORY_DTYPE = torch.float8_e4m3fn
 _K31 = MappingProxyType(
     {
         "hidden_size": 7168,
-        "num_hidden_layers": 93,
         "vocab_size": 163840,
         "num_attention_heads": 96,
         "q_lora_rank": 1536,
@@ -4311,7 +4310,7 @@ class ModelingV2KimiK31ProNvfp4Sm107Helix8(
         frozen, model_config._frozen = model_config._frozen, False
         model_config.pretrained_config = cfg
         model_config._frozen = frozen
-        # The cache manager the executor builds later reads these (extra_init_kwargs).
+        # The cache manager the executor builds later reads these in __init__.
         bind_kv_cache_args(text, **_CACHE_ARGS[core.role])
         self.spec_config = text.spec_config
         self.draft_config = draft_config_for(text)

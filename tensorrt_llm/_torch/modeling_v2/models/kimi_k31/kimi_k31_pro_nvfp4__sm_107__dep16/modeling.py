@@ -198,7 +198,6 @@ _DRAFT_HISTORY_DTYPE = torch.float8_e4m3fn
 _K31 = MappingProxyType(
     {
         "hidden_size": 7168,
-        "num_hidden_layers": 93,
         "vocab_size": 163840,
         "num_attention_heads": 96,
         "q_lora_rank": 1536,
@@ -4777,6 +4776,12 @@ class KimiK31ProNvfp4Sm107Dep16Core(DecoderModel):
         # disable_mm_encoder, the table holds the vision tower (Dims.vision).
         self.vision_config = vision_config
         self.dims = _weights.dims(self)
+        if self.dims.expert_placement:
+            logger.info_once(
+                "Kimi K3.1 dep16 expert placement: on (moe_config.load_balancer; "
+                f"{len(self.dims.expert_placement)} of {len(self.dims.moe_layers)} MoE layers placed)",
+                key="k31_dep16_expert_placement",
+            )
         if self.dims.vision:
             _check_vision(vision_config)
         # The checkpoint processor's image limits, which the shell's load_weights reads.
@@ -4989,7 +4994,7 @@ class ModelingV2KimiK31ProNvfp4Sm107Dep16(
         frozen, model_config._frozen = model_config._frozen, False
         model_config.pretrained_config = cfg
         model_config._frozen = frozen
-        # The cache manager the executor builds later reads these (extra_init_kwargs).
+        # The cache manager the executor builds later reads these in __init__.
         bind_kv_cache_args(text, **_CACHE_ARGS[core.role])
         self.spec_config = text.spec_config
         self.draft_config = draft_config_for(text)

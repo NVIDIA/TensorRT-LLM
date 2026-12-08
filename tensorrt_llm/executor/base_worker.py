@@ -22,7 +22,7 @@ import time
 import traceback
 import uuid
 import weakref
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Lock, RLock
@@ -54,19 +54,19 @@ from ..llmapi.utils import _SyncQueue, configure_cpu_affinity, logger_debug
 from ..sampling_params import SamplingParams
 from .executor import GenerationExecutor
 from .ipc import IpcQueue
-from .postproc_worker import (PostprocParams, PostprocWorker,
-                              PostprocWorkerConfig)
-from .request import GenerationRequest, LoRARequest
-from .result import (GenerationResult, LogProbsResult, ResponseWrapper,
-                     compute_prompt_logprobs, get_metrics_dict,
-                     prompt_logprobs_from_reduced, reduce_prompt_logprobs)
-from .utils import (ErrorResponse, PackedResponses, RequestError,
-                    bucket_responses_by_frontend,
+from .logprobs import (LogProbsResult, compute_prompt_logprobs,
+                       prompt_logprobs_from_reduced, reduce_prompt_logprobs)
+from .postproc_worker import PostprocWorker
+from .request import GenerationRequest, LoRARequest, PostprocParams
+from .result import GenerationResult
+from .utils import (ErrorResponse, PackedResponses, PostprocWorkerConfig,
+                    RequestError, ResponseWrapper, bucket_responses_by_frontend,
                     context_length_exceeded_message, frontend_lane_index,
-                    is_llm_response)
+                    get_metrics_dict, is_llm_response)
 
 if TYPE_CHECKING:
     from .._torch.disaggregation.kv_cache_transceiver import KvCacheTransceiver
+    from .._torch.pyexecutor.checkpoint import NativeCheckpoint
     from ..disaggregated_params import DisaggregatedParams
 
 __all__ = [
@@ -637,6 +637,8 @@ class BaseWorker(GenerationExecutor):
                     scheduling_params=request.scheduling_params,
                     conversation_params=request.conversation_params,
                     kv_hints=request.kv_hints,
+                    checkpoint_validation_token=request.
+                    _checkpoint_validation_token,
                     arrival_time=request.arrival_time,
                     watermarking=request.sampling_params.watermarking,
                     prompt_trimmed_prefix=trimmed_prefix,
@@ -653,6 +655,69 @@ class BaseWorker(GenerationExecutor):
             return req_id
         except Exception as e:
             raise RequestError(str(e)) from e
+
+    def _native_checkpoint(self) -> "NativeCheckpoint | None":
+        """Find the native lifecycle without changing the generic engine protocol."""
+        from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+        return self.engine.checkpoint if isinstance(self.engine,
+                                                    PyExecutor) else None
+
+    def _is_checkpoint_leader(self) -> bool:
+        """Keep rank-zero response and cancellation handling alive while admission is closed."""
+        return self.rank == 0 and self._native_checkpoint() is not None
+
+    def _require_native_checkpoint(self) -> "NativeCheckpoint":
+        """Return enabled native controls, or reject unsupported worker RPCs."""
+        checkpoint = self._native_checkpoint()
+        if checkpoint is None:
+            raise RuntimeError("Checkpoint lifecycle support is not enabled.")
+        return checkpoint
+
+    def checkpoint_profile(self) -> dict:
+        """Read the fixed participant profile resolved at native startup.
+
+        Returns:
+            Serialized native profile, without a readiness assertion.
+
+        Raises:
+            RuntimeError: If checkpoint lifecycle support is disabled.
+        """
+        checkpoint = self._require_native_checkpoint()
+        self.start()
+        return checkpoint.profile.model_dump()
+
+    def checkpoint_step(self,
+                        step: str,
+                        context: dict,
+                        remaining_seconds: float,
+                        validation_token: str | None = None,
+                        source_session_id: str | None = None) -> list[dict]:
+        """Run one rank-zero coordinated lifecycle step.
+
+        Args:
+            step: Internal lifecycle action.
+            context: Versioned operation identity.
+            remaining_seconds: Remaining operation budget.
+            validation_token: Private, single-use validation capability.
+            source_session_id: Source identity when binding a restore session.
+
+        Returns:
+            Evidence from every participant in the fixed cohort.
+
+        Raises:
+            RuntimeError: If lifecycle support is disabled or a participant fails.
+            TimeoutError: If the native group exceeds its deadline.
+        """
+        return self._require_native_checkpoint().group_step(
+            step, context, remaining_seconds, validation_token,
+            source_session_id)
+
+    def checkpoint_fail_closed(self) -> None:
+        """Revoke local admission after a controller operation fails.
+
+        This does not claim distributed cleanup or authorize resource reuse.
+        """
+        self._require_native_checkpoint().fail_closed()
 
     def submit(self, request: GenerationRequest) -> Optional[GenerationResult]:
         """ Low-level API to the executor. Return a "future" GenerationResult which can be waited.
@@ -835,11 +900,9 @@ class BaseWorker(GenerationExecutor):
             "op_id": op_id,
         }
 
-        # Serialise concurrent sleep/wakeup calls.  control_action() uses an
-        # Event-based barrier, not a mutex, so two concurrent callers can both
-        # pass the barrier and then interleave sends/recvs on _sleep_wakeup_comm,
-        # consuming the wrong ACKs or resuming the event loop prematurely.
-        # _sleep_wakeup_lock turns the whole sequence into a critical section.
+        # Serialize the whole group protocol, including PREPARE and ACK handling.
+        # control_action() separately owns the local scheduler boundary; a
+        # checkpoint can retain that boundary across multiple RPC calls.
         with self.engine._sleep_wakeup_lock, self.engine.control_action(
                 control_id=op_id):
             prepared_ranks = []
@@ -1535,6 +1598,10 @@ class BaseWorker(GenerationExecutor):
         with self._results_lock:
             result = self._results.pop(client_id, None)
             self._client_id_to_request_id.pop(client_id, None)
+        if getattr(self, "_serve_engine_wire_state_key", None) is not None:
+            from .zmq_wire.worker_bridge import clear_client_wire_state
+
+            clear_client_wire_state(self, client_id)
         return result
 
     def __enter__(self):
@@ -1559,6 +1626,11 @@ class AwaitResponseHelper:
         unknown = 0
         single_process_worker = 1
         ipc_batched = 2
+
+    # TLLM_ENGINE_PROTO_MODE mode of the result queues. worker_main sets it when
+    # it gives rank 0 the ZeroMQ IPC result queues; workers with other result
+    # queues (RPC, Ray) keep "off".
+    serve_engine_wire_mode = "off"
 
     def __init__(self, worker: "BaseWorker"):
         # TODO: make worker weakref
@@ -1797,6 +1869,20 @@ class AwaitResponseHelper:
 
     def handle_for_ipc_batched(self, responses: List[tllm.Response]) -> None:
         ''' Perform the IPC in batch explicitly. '''
+        prepared_fallback: list[object] = []
+        record_pickle_published: Optional[Callable[[object, Sequence[object]],
+                                                   None]] = None
+        if self.serve_engine_wire_mode != "off":
+            from .zmq_wire.worker_bridge import (
+                record_pickle_published_responses, worker_publish_responses)
+            record_pickle_published = record_pickle_published_responses
+            if worker_publish_responses(
+                    self.worker,
+                    responses,
+                    mode=self.serve_engine_wire_mode,
+                    enable_postproc=self.enable_postprocprocess_parallel,
+                    fallback_responses_out=prepared_fallback):
+                return
         postproc_batches = [
             []
             for _ in range(self.worker.postproc_config.num_postprocess_workers)
@@ -1812,31 +1898,39 @@ class AwaitResponseHelper:
         # requests, which the proxy drops once it has seen the final.
         packed = []
 
-        for response in responses:
+        if prepared_fallback:
+            for prepared_rsp in prepared_fallback:
+                _send_rsp(self.worker,
+                          prepared_rsp,
+                          postproc_batches=postproc_batches,
+                          rsp_batch=rsp_batch)
+        else:
+            for response in responses:
 
-            if isinstance(response, PackedResponses):
-                packed.append(response)
-                continue
+                if isinstance(response, PackedResponses):
+                    packed.append(response)
+                    continue
 
-            if isinstance(response, ErrorResponse):
-                pass  # send ErrorResponse directly
-            elif _drop_refused_response(self.worker, response):
-                continue
-            elif self.worker._has_background_error():
-                release_undelivered_response(response)
-                response = self.worker._create_error_response(response)
-            elif response.has_error():
-                # Convert to ErrorResponse, because tllm.Response cannot be
-                # serialized when it has error.
-                response = ErrorResponse(response.client_id, response.error_msg,
-                                         response.request_id)
-            else:
-                response = _maybe_wrap_response(self.worker, response)
+                if isinstance(response, ErrorResponse):
+                    pass  # send ErrorResponse directly
+                elif _drop_refused_response(self.worker, response):
+                    continue
+                elif self.worker._has_background_error():
+                    release_undelivered_response(response)
+                    response = self.worker._create_error_response(response)
+                elif response.has_error():
+                    # Convert to ErrorResponse, because tllm.Response cannot be
+                    # serialized when it has error.
+                    response = ErrorResponse(response.client_id,
+                                             response.error_msg,
+                                             response.request_id)
+                else:
+                    response = _maybe_wrap_response(self.worker, response)
 
-            _send_rsp(self.worker,
-                      response,
-                      postproc_batches=postproc_batches,
-                      rsp_batch=rsp_batch)
+                _send_rsp(self.worker,
+                          response,
+                          postproc_batches=postproc_batches,
+                          rsp_batch=rsp_batch)
 
         for response in packed:
             # A packed batch has no client_id to shard by: the other ranks pack
@@ -1870,8 +1964,12 @@ class AwaitResponseHelper:
                         bucket_responses_by_frontend(rsp_batch, len(lanes))):
                     if sub_batch:
                         lanes[frontend_id].put(sub_batch)
+                        if record_pickle_published is not None:
+                            record_pickle_published(self.worker, sub_batch)
             else:
                 self.worker.result_queue.put(rsp_batch)
+                if record_pickle_published is not None:
+                    record_pickle_published(self.worker, rsp_batch)
 
 
 def pack_final_responses(
@@ -1974,6 +2072,8 @@ def _compute_pytorch_prompt_logprobs(
             logprob_params.prompt_logprobs_simple_format))
         if generation_result._streaming:
             generation_result._cached_prompt_logprobs = logprobs_result.prompt
+            setattr(generation_result, "_cached_prompt_logprobs_first_token",
+                    int(first_generation_token[0]))
         return logprobs_result
 
     logprobs_result = compute_prompt_logprobs(
@@ -1984,6 +2084,8 @@ def _compute_pytorch_prompt_logprobs(
     )
     if generation_result._streaming:
         generation_result._cached_prompt_logprobs = logprobs_result.prompt
+        setattr(generation_result, "_cached_prompt_logprobs_first_token",
+                int(first_generation_token[0]))
 
     return logprobs_result
 
