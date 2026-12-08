@@ -22,6 +22,7 @@
 #include "tensorrt_llm/common/logger.h"
 #include "tensorrt_llm/common/nativeMemory.h"
 #include "tensorrt_llm/kernels/moe/loadBalance/moeLoadBalanceKernels.h"
+#include "tensorrt_llm/runtime/memoryCounters.h"
 #include "tensorrt_llm/runtime/moeLoadBalancer/hostAccessibleDeviceAllocator.h"
 #include "tensorrt_llm/runtime/moeLoadBalancer/moeLoadBalancer.h"
 #include "tensorrt_llm/runtime/moeLoadBalancer/unbackedSlotMemory.h"
@@ -1215,6 +1216,21 @@ Unmap driverUnmap()
 //! The number of upcoming cuMemUnmap calls that unmap the range and then fail, as a release does when a later
 //! teardown step fails.
 int sUnmapsToFailAfterUnmapping = 0;
+//! Count and bytes of cuMemUnmap calls since last reset.
+int sUnmapCount = 0;
+size_t sUnmappedBytes = 0;
+
+using Map = CUresult (*)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long);
+
+//! Return the driver's cuMemMap, or nullptr if dlsym does not find it.
+Map driverMap()
+{
+    static auto const map = reinterpret_cast<Map>(dlsym(RTLD_NEXT, "cuMemMap"));
+    return map;
+}
+
+//! Count of cuMemMap calls since last reset.
+int sMapCount = 0;
 
 //! The number of upcoming allocations on this thread that succeed before one fails; negative fails none.
 thread_local int tAllocationsBeforeFailure = -1;
@@ -1277,6 +1293,8 @@ extern "C" CUresult CUDAAPI cuMemSetAccess(CUdeviceptr ptr, size_t size, CUmemAc
 // Defined in the test binary as cuMemSetAccess is, so a test can fail a release after its range is unmapped.
 extern "C" CUresult CUDAAPI cuMemUnmap(CUdeviceptr ptr, size_t size)
 {
+    ++sUnmapCount;
+    sUnmappedBytes += size;
     Unmap const unmap = driverUnmap();
     CUresult const result = unmap != nullptr ? unmap(ptr, size) : CUDA_ERROR_NOT_FOUND;
     if (result == CUDA_SUCCESS && sUnmapsToFailAfterUnmapping > 0)
@@ -1285,6 +1303,15 @@ extern "C" CUresult CUDAAPI cuMemUnmap(CUdeviceptr ptr, size_t size)
         return CUDA_ERROR_UNKNOWN;
     }
     return result;
+}
+
+// Defined in the test binary as cuMemSetAccess is, so a test can count the mappings a change makes.
+extern "C" CUresult CUDAAPI cuMemMap(
+    CUdeviceptr ptr, size_t size, size_t offset, CUmemGenericAllocationHandle handle, unsigned long long flags)
+{
+    ++sMapCount;
+    Map const map = driverMap();
+    return map != nullptr ? map(ptr, size, offset, handle, flags) : CUDA_ERROR_NOT_FOUND;
 }
 
 TEST(UnbackedSlotMemoryTest, SavesOnlyChunksInsideUnbackedSlots)
@@ -1409,7 +1436,7 @@ TEST(UnbackedSlotMemoryTest, FailedAllocationKeepsSlotUnbackedAndRetrySucceeds)
     auto& memory = UnbackedSlotMemory::getInstance();
     auto const granularity = static_cast<int64_t>(slotMemoryGranularity());
     int64_t const before = eplbDeviceBytes();
-    // Slots 1-3 form one unbacked run; backing slot 2 splits it into three runs.
+    // Slots 1-3 are three segments, each an unbacked run; backing slot 2 replaces the middle one.
     void* ptr = memory.allocate(granularity, 4, {1, 2, 3});
     auto* slots = static_cast<uint8_t*>(ptr);
     bool slotBacked = false;
@@ -1493,7 +1520,8 @@ TEST(UnbackedSlotMemoryTest, CoalescesNonGranularityAlignedSlotsIntoOneMapping)
         EXPECT_EQ(readByte(slots, s * slotBytes), static_cast<uint8_t>(0x10 + s));
     }
 
-    // Rejoin unbacks all spare slots in one coalesced scratch mapping, and a second failover stays coalesced.
+    // Rejoin maps the scratch back at every segment of the spare slots with one access grant, and a second failover
+    // backs them in one mapping again.
     sAccessGrantCount = 0;
     EXPECT_EQ(memory.setBacked(ptr, spareSlots, false), expectedBacked);
     EXPECT_EQ(sAccessGrantCount, 1);
@@ -1502,6 +1530,66 @@ TEST(UnbackedSlotMemoryTest, CoalescesNonGranularityAlignedSlotsIntoOneMapping)
     EXPECT_EQ(sAccessGrantCount, 1);
 
     memory.free(ptr);
+    EXPECT_EQ(eplbDeviceBytes(), before);
+}
+
+// The unbacked chunks form segments, each holding bytes of the same slots, and every segment of one size maps the same
+// scratch. Backing a slot unmaps only its segments and maps only its own memory, so the other spare slots keep their
+// scratch mappings.
+TEST(UnbackedSlotMemoryTest, BackingASlotRemapsOnlyItsSegments)
+{
+    TLLM_CUDA_CHECK(cudaSetDevice(0));
+    auto& memory = UnbackedSlotMemory::getInstance();
+    size_t const granularity = slotMemoryGranularity();
+    // With 3.5 chunks per slot, each spare slot has a segment of three chunks of its own, and every other slot boundary
+    // has a segment of one chunk shared by two slots: chunks 7-9 hold slot 2, chunk 10 slots 2 and 3, chunks 11-13
+    // slot 3, and so on.
+    size_t const slotBytes = 3 * granularity + granularity / 2;
+    int const slotCount = 8;
+    std::vector<int> const spareSlots = {2, 3, 4, 5, 6, 7};
+    auto& counters = MemoryCounters::getInstance();
+    size_t const gpuBefore = counters.getGpu();
+    int64_t const before = eplbDeviceBytes();
+    void* ptr = memory.allocate(slotBytes, slotCount, spareSlots);
+    auto* slots = static_cast<uint8_t*>(ptr);
+    // Slots 0 and 1 have the seven chunks before chunk 7 of their own; the nine segments share one scratch of three
+    // chunks and one of one chunk.
+    EXPECT_EQ(counters.getGpu() - gpuBefore, (7 + 3 + 1) * granularity);
+
+    // Slot 3 holds bytes of chunks 10 to 13.
+    sUnmapCount = 0;
+    sUnmappedBytes = 0;
+    sMapCount = 0;
+    sAccessGrantCount = 0;
+    EXPECT_EQ(memory.setBacked(ptr, {3}, true), 4 * granularity);
+    EXPECT_EQ(sUnmapCount, 2);
+    EXPECT_EQ(sUnmappedBytes, 4 * granularity);
+    EXPECT_EQ(sMapCount, 1);
+    EXPECT_EQ(sAccessGrantCount, 1);
+    // Every chunk is still mapped with access, and slot 3 keeps its own bytes.
+    TLLM_CUDA_CHECK(cudaMemset(slots, 0x11, slotCount * slotBytes));
+    TLLM_CUDA_CHECK(cudaMemset(slots + 3 * slotBytes, 0x33, slotBytes));
+    EXPECT_EQ(readByte(slots, 3 * slotBytes), 0x33);
+    EXPECT_EQ(readByte(slots, 4 * slotBytes - 1), 0x33);
+    EXPECT_EQ(memory.bytesToBack(ptr, {2}), 3 * granularity);
+    EXPECT_EQ(memory.bytesToBack(ptr, {4}), 4 * granularity);
+
+    // Unbacking unmaps only slot 3's memory and maps the scratch back at its two segments with one access grant.
+    sUnmapCount = 0;
+    sUnmappedBytes = 0;
+    sMapCount = 0;
+    sAccessGrantCount = 0;
+    EXPECT_EQ(memory.setBacked(ptr, {3}, false), 4 * granularity);
+    EXPECT_EQ(sUnmapCount, 1);
+    EXPECT_EQ(sUnmappedBytes, 4 * granularity);
+    EXPECT_EQ(sMapCount, 2);
+    EXPECT_EQ(sAccessGrantCount, 1);
+    TLLM_CUDA_CHECK(cudaMemset(slots, 0x11, slotCount * slotBytes));
+    EXPECT_EQ(memory.bytesToBack(ptr, spareSlots), 21 * granularity);
+    EXPECT_EQ(counters.getGpu() - gpuBefore, (7 + 3 + 1) * granularity);
+
+    memory.free(ptr);
+    EXPECT_EQ(counters.getGpu(), gpuBefore);
     EXPECT_EQ(eplbDeviceBytes(), before);
 }
 
