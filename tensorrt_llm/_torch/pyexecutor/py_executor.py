@@ -14184,6 +14184,12 @@ class PyExecutor:
             request.py_encoder_output_ready_event = None
         if self.gather_all_responses or self.dist.rank == 0:
             self._response_channel.release(request.py_request_id)
+            group = getattr(request, "py_sequence_group", None)
+            if (group is not None and group.retire(request.py_request_id)
+                    and group.error_sent is True):
+                self._response_channel.retire(
+                    request.parent_request_id if getattr(
+                        request, "is_child", False) else request.py_request_id)
 
     def _on_disagg_pp_termination(self, request: LlmRequest) -> None:
         """Finish a PP-synchronized termination and any deferred recompute."""
@@ -15064,6 +15070,16 @@ class PyExecutor:
                     new_active_requests.append(request)
                     continue
 
+            # The group's error ended its client result: a surviving sequence
+            # retires through the finish path below without another response,
+            # once no context transfer reads its blocks.
+            group = getattr(request, "py_sequence_group", None)
+            group_ended = (group is not None and group.error_sent is True
+                           and not request.is_disagg_context_transmission_state)
+            if group_ended and not is_finished:
+                request.state = LlmRequestState.GENERATION_COMPLETE
+                is_finished = True
+
             publish_execution_metadata(request)
 
             # append_step_metrics returns immediately while metrics are off.
@@ -15109,6 +15125,7 @@ class PyExecutor:
                         request.py_gen_first_emitted = True
                     request_done = request.is_finished
                     new_responses.append((req_id, response))
+            request_done = request_done or group_ended
 
             if request_done:
                 # PP=1-only early termination; release_transfer completes it

@@ -951,6 +951,21 @@ class SequenceGroupState:
 
     # The group's client result ends with its first error response.
     error_sent: bool = False
+    # Sequences in the group, and the request ids of those already retired.
+    size: int = 1
+    retired: set[int] = field(default_factory=set)
+
+    def retire(self, request_id: int) -> bool:
+        """Record that a sequence retired.
+
+        Args:
+            request_id: The retired sequence's request id.
+
+        Returns:
+            Whether every sequence of the group has retired.
+        """
+        self.retired.add(request_id)
+        return len(self.retired) == self.size
 
 
 @dataclass
@@ -1608,6 +1623,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # Register only after all input copies and Python initialization succeed.
         self._register_child_request(child)
         self.child_requests.append(child)
+        self.py_sequence_group.size += 1
 
 
 def _validate_optional_int_sequence(values: Any,

@@ -1145,6 +1145,72 @@ def test_sequence_group_drains_in_publication_order() -> None:
     assert delivered == drained
     assert worker._results == {}
 
+    # After a reader took the error, a later token of the group stays dropped;
+    # another group still delivers.
+    other = sequence(2, None)
+    other.py_sequence_group = SequenceGroupState()
+    channel.publish([(1, token(parent)), (2, token(other))])
+    assert channel.await_single(1, 0, **_NO_EXECUTOR_ERROR) == []
+    assert [(r.request_id, r.result.sequence) for r in channel.await_any(0, **_NO_SHUTDOWN)] == [
+        (2, 2)
+    ]
+
+
+_NO_SHUTDOWN = {"is_shutdown": lambda: False}
+_NO_EXECUTOR_ERROR = {
+    **_NO_SHUTDOWN,
+    "read_error": lambda: None,
+    "mark_error_delivered": lambda: None,
+}
+
+
+def test_ended_sequence_group_retires_without_another_response() -> None:
+    """A group's surviving sequence retires silently, and its key reopens once every sequence retired."""
+    group = SequenceGroupState(error_sent=True, size=2)
+    # A streaming step that would emit, were the group not ended.
+    parent = _make_gen_only_stream_request(1, decoding_iter=20)
+    parent.is_generation_only_request = False
+    parent.is_disagg_context_transmission_state = False
+    parent.is_disagg_context_complete_state = False
+    parent.py_sequence_group = group
+    executor = _make_stream_executor([parent])
+    executor.should_exclude_last_generation_logits = False
+    executor.force_terminate_ctx_for_partial_reuse = False
+    executor._terminate_request = MagicMock()
+
+    PyExecutor._handle_responses(executor)
+
+    parent.create_response.assert_not_called()
+    assert parent.state == LlmRequestState.GENERATION_COMPLETE
+    executor._enqueue_responses.assert_called_once_with([])
+    executor._terminate_request.assert_called_once_with(parent)
+    assert executor.active_requests == []
+
+    channel = ResponseChannel()
+    channel.publish([(1, LlmResponse(request_id=1, error_msg="bad grammar"))])
+    channel.await_any(0, **_NO_SHUTDOWN)
+    executor._response_channel = channel
+    executor.gather_all_responses = False
+    executor._free_request_resources = MagicMock()
+    executor._release_multimodal_resources = MagicMock()
+
+    def late_token() -> list[LlmResponse]:
+        channel.publish([(1, LlmResponse(request_id=1, result=types.SimpleNamespace()))])
+        return channel.await_any(0, **_NO_SHUTDOWN)
+
+    for request_id, is_child, reopened in [(10, True, False), (1, False, True)]:
+        PyExecutor._do_terminate_request(
+            executor,
+            types.SimpleNamespace(
+                py_request_id=request_id,
+                is_child=is_child,
+                parent_request_id=1 if is_child else None,
+                is_finished=True,
+                py_sequence_group=group,
+            ),
+        )
+        assert bool(late_token()) is reopened
+
 
 @pytest.mark.parametrize("replicas", [None, 1, 2])
 def test_inline_encoder_admission_rejects_only_incomplete_distributed_requests(replicas):
