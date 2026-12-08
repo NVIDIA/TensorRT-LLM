@@ -10,7 +10,7 @@ import pytest
 import torch
 from transformers import AutoConfig, AutoTokenizer
 from transformers.configuration_utils import PretrainedConfig
-from utils.util import force_ampere
+from utils.util import force_ampere, skip_ray
 
 from tensorrt_llm import LLM
 from tensorrt_llm._torch.model_config import ModelConfig as _ModelConfig
@@ -34,7 +34,7 @@ from .llm_test_utils import (global_kvcache_config, llm_test_harness, prompts,
                              run_llm_abort_request,
                              sampling_params_for_aborting_request,
                              tinyllama_logits_processor_test_harness)
-from .model_paths import llama_model_path
+from .model_paths import get_model_path, llama_model_path
 
 
 @force_ampere
@@ -226,6 +226,36 @@ class TestLlmInputValidation:
 
         # ensure engine remains responsive
         llm.generate(prompts)
+
+
+@skip_ray
+def test_llm_kv_reuse_deterministic_logits(monkeypatch):
+    monkeypatch.setenv("FORCE_BATCH_INVARIANT", "1")
+    model_path = get_model_path("Qwen3/Qwen3-0.6B")
+    prompt = "The future of AI is " * 20
+    sampling_params = SamplingParams(temperature=0,
+                                     max_tokens=1,
+                                     ignore_eos=True,
+                                     return_perf_metrics=True,
+                                     return_generation_logits=True)
+
+    with LLM(
+            model=model_path,
+            kv_cache_config=KvCacheConfig(enable_block_reuse=True),
+            gather_generation_logits=True,
+    ) as llm:
+        cold, warm, again = (llm.generate(prompt, sampling_params).outputs[0]
+                             for _ in range(3))
+
+    # Without reuse the logits would match trivially.
+    reused_blocks = [
+        output.request_perf_metrics.kv_cache_metrics.num_reused_blocks
+        for output in (cold, warm, again)
+    ]
+    assert reused_blocks[0] == 0
+    assert reused_blocks[1] > 0 and reused_blocks[2] > 0
+    assert torch.equal(cold.generation_logits, warm.generation_logits)
+    assert torch.equal(warm.generation_logits, again.generation_logits)
 
 
 @pytest.mark.parametrize("sparse", [True, False])
