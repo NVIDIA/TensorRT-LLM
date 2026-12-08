@@ -2294,6 +2294,21 @@ class NemotronHMultimodalInputProcessor(
             num_tokens_per_frame_lst.append(num_tokens_per_frame)
         return num_tokens_per_frame_lst
 
+    def _prompt_item_refs(self, prompt: str, mm_data: Dict[str, Any]) -> List[Tuple[str, int]]:
+        """Return the media items in the order of their markers in the prompt."""
+        markers = {
+            "image": self.img_context_token,
+            "video": self.video_context_token,
+            "audio": self._sound_context_token,
+        }
+        items = sorted(
+            (match.start(), modality, i)
+            for modality, marker in markers.items()
+            if mm_data.get(modality) is not None
+            for i, match in enumerate(re.finditer(re.escape(marker), prompt))
+        )
+        return [(modality, i) for _, modality, i in items]
+
     def call_with_token_ids(
         self, inputs: TextPrompt, sampling_params: SamplingParams
     ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
@@ -2306,18 +2321,7 @@ class NemotronHMultimodalInputProcessor(
             # Images and video frames share a feature token. Expand their distinct
             # placeholders in the caller's prompt, keeping the IDs for tiling.
             prompt = self.tokenizer.decode(inputs["prompt_token_ids"], skip_special_tokens=False)
-            items = sorted(
-                (match.start(), modality, i)
-                for modality, marker in (
-                    ("image", self.img_context_token),
-                    ("video", self.video_context_token),
-                )
-                for i, match in enumerate(re.finditer(re.escape(marker), prompt))
-            )
-            order = [{"modality": modality, "index": i} for _, modality, i in items]
-            return self.call_with_text_prompt(
-                {**inputs, "prompt": prompt, "mm_item_order": order}, sampling_params
-            )
+            return self.call_with_text_prompt({**inputs, "prompt": prompt}, sampling_params)
         return super().call_with_token_ids(inputs, sampling_params)
 
     @torch.inference_mode()
@@ -2430,8 +2434,7 @@ class NemotronHMultimodalInputProcessor(
 
         # Legacy `modality_type` disambiguates the single-modality bucket for
         # code paths (EVS merge, encoder-only EPD) that predate the mixin's
-        # per-modality dispatch. Mixed requests carry `mm_item_order` from
-        # chat parsing, which the mixin uses instead.
+        # per-modality dispatch. Mixed requests use the item metadata instead.
         modalities = [m for m in ("image", "video", "audio") if m in multimodal_data]
         if len(modalities) == 1:
             m = modalities[0]
@@ -2439,13 +2442,14 @@ class NemotronHMultimodalInputProcessor(
             if self.video_pruning_rate > 0 and m != "video":
                 multimodal_data[m]["evs_ids"] = input_ids[0].to(torch.int32)
         manifest = inputs.get("mm_item_order")
-        if manifest:
+        if len(modalities) > 1:
+            # The markers give the prompt order. The wrapper checks the
+            # caller's item order against it.
+            refs = self._prompt_item_refs(text_prompt, mm_data)
+        elif manifest:
             refs = [(entry["modality"], entry["index"]) for entry in manifest]
-        elif len(modalities) == 1:
-            modality = modalities[0]
-            refs = [(modality, i) for i in range(len(output_lengths[modality]))]
         else:
-            refs = []
+            refs = [(modalities[0], i) for i in range(len(output_lengths[modalities[0]]))]
         if refs:
             multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
                 refs, output_embedding_lengths=[output_lengths[m][i] for m, i in refs]
