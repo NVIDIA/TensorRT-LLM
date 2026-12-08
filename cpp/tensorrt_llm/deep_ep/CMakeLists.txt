@@ -102,11 +102,14 @@ set(NVSHMEM_STAMP_FILE ${CMAKE_CURRENT_BINARY_DIR}/nvshmem_stamp.txt)
 file(SHA256 ${DEEP_EP_SOURCE_DIR}/third-party/nvshmem.patch NVSHMEM_PATCH_HASH)
 file(SHA256 ${CMAKE_CURRENT_SOURCE_DIR}/nvshmem_fast_build.patch
      NVSHMEM_PATCH_2_HASH)
+file(SHA256 ${CMAKE_CURRENT_SOURCE_DIR}/nvshmem_ibgda_device_enum.patch
+     NVSHMEM_PATCH_3_HASH)
 set(NVSHMEM_STAMP_CONTENT "${NVSHMEM_URL_HASH}")
 string(APPEND NVSHMEM_STAMP_CONTENT " PATCH_COMMAND v1")
 string(APPEND NVSHMEM_STAMP_CONTENT " ${NVSHMEM_PATCH_HASH}")
 string(APPEND NVSHMEM_STAMP_CONTENT " 103")
 string(APPEND NVSHMEM_STAMP_CONTENT " ${NVSHMEM_PATCH_2_HASH}")
+string(APPEND NVSHMEM_STAMP_CONTENT " ${NVSHMEM_PATCH_3_HASH}")
 set(OLD_NVSHMEM_STAMP_CONTENT "")
 if(EXISTS ${NVSHMEM_STAMP_FILE})
   file(READ ${NVSHMEM_STAMP_FILE} OLD_NVSHMEM_STAMP_CONTENT)
@@ -119,7 +122,8 @@ set_property(
   DIRECTORY APPEND
   PROPERTY CMAKE_CONFIGURE_DEPENDS
            ${DEEP_EP_SOURCE_DIR}/third-party/nvshmem.patch
-           ${CMAKE_CURRENT_SOURCE_DIR}/nvshmem_fast_build.patch)
+           ${CMAKE_CURRENT_SOURCE_DIR}/nvshmem_fast_build.patch
+           ${CMAKE_CURRENT_SOURCE_DIR}/nvshmem_ibgda_device_enum.patch)
 
 # Add NVSHMEM
 # ===========
@@ -156,6 +160,8 @@ ExternalProject_Add(
   COMMAND sed "s/_STANDARD 11/_STANDARD 17/" -i src/CMakeLists.txt
   COMMAND patch -p1 --forward --batch -i
           ${CMAKE_CURRENT_SOURCE_DIR}/nvshmem_fast_build.patch
+  COMMAND patch -p1 --forward --batch -i
+          ${CMAKE_CURRENT_SOURCE_DIR}/nvshmem_ibgda_device_enum.patch
   CMAKE_CACHE_ARGS
     -DCMAKE_C_COMPILER:STRING=${CMAKE_C_COMPILER}
     -DCMAKE_C_COMPILER_LAUNCHER:STRING=${CMAKE_C_COMPILER_LAUNCHER}
