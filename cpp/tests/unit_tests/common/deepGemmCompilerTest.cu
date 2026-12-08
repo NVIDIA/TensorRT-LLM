@@ -19,6 +19,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -37,6 +38,7 @@
 #include <cuda.h>
 #include <nvrtc.h>
 
+#include "scopedSigchldIgnore.h"
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/logger.h"
 
@@ -73,6 +75,30 @@ FakeNvrtcState& nvrtcState()
     static FakeNvrtcState state;
     return state;
 }
+
+struct FakeCudaState
+{
+    CUresult nextLibraryLoadResult{CUDA_SUCCESS};
+    std::string nextKernelName{"fp8_gemm_kernel"};
+    std::atomic<int> libraryLoadCalls{0};
+    std::atomic<int> libraryUnloadCalls{0};
+};
+
+FakeCudaState& cudaState()
+{
+    static FakeCudaState state;
+    return state;
+}
+
+struct ScopedFakeCudaReset
+{
+    ~ScopedFakeCudaReset()
+    {
+        auto& state = cudaState();
+        state.nextLibraryLoadResult = CUDA_SUCCESS;
+        state.nextKernelName = "fp8_gemm_kernel";
+    }
+};
 
 void setEnvVar(char const* key, std::string const& value)
 {
@@ -379,27 +405,81 @@ extern "C"
         return NVRTC_SUCCESS;
     }
 
-    CUresult CUDAAPI cuGetErrorString(CUresult /*error*/, char const** pStr)
+    CUresult CUDAAPI cuGetErrorString(CUresult error, char const** pStr)
     {
         if (pStr != nullptr)
         {
-            *pStr = "CUDA_STUB_ERROR";
+            if (error == CUDA_ERROR_OUT_OF_MEMORY)
+            {
+                *pStr = "CUDA_ERROR_OUT_OF_MEMORY";
+            }
+            else if (error == CUDA_ERROR_INVALID_IMAGE)
+            {
+                *pStr = "CUDA_ERROR_INVALID_IMAGE";
+            }
+            else
+            {
+                *pStr = "CUDA_STUB_ERROR";
+            }
         }
         return CUDA_SUCCESS;
     }
 
     CUresult CUDAAPI cuLibraryUnload(CUlibrary /*library*/)
     {
+        cudaState().libraryUnloadCalls.fetch_add(1);
         return CUDA_SUCCESS;
     }
 
-    CUresult CUDAAPI cuLibraryLoadData(CUlibrary* library, void const* /*code*/, CUjit_option* /*jitOptions*/,
+    CUresult CUDAAPI cuLibraryLoadData(CUlibrary* library, void const* code, CUjit_option* /*jitOptions*/,
         void** /*jitOptionsValues*/, unsigned int /*numJitOptions*/, CUlibraryOption* /*libraryOptions*/,
         void** /*libraryOptionValues*/, unsigned int /*numLibraryOptions*/)
     {
+        auto& state = cudaState();
+        state.libraryLoadCalls.fetch_add(1);
+        if (state.nextLibraryLoadResult != CUDA_SUCCESS)
+        {
+            return state.nextLibraryLoadResult;
+        }
+        if (code == nullptr)
+        {
+            return CUDA_ERROR_INVALID_IMAGE;
+        }
+        auto const* bytes = static_cast<unsigned char const*>(code);
+        if (bytes[0] != 'C' || bytes[1] != 'U' || bytes[2] != 'B' || bytes[3] != 'N')
+        {
+            return CUDA_ERROR_INVALID_IMAGE;
+        }
         if (library != nullptr)
         {
-            *library = nullptr;
+            *library = reinterpret_cast<CUlibrary>(static_cast<uintptr_t>(1));
+        }
+        return CUDA_SUCCESS;
+    }
+
+    CUresult CUDAAPI cuLibraryLoadFromFile(CUlibrary* library, char const* fileName, CUjit_option* /*jitOptions*/,
+        void** /*jitOptionsValues*/, unsigned int /*numJitOptions*/, CUlibraryOption* /*libraryOptions*/,
+        void** /*libraryOptionValues*/, unsigned int /*numLibraryOptions*/)
+    {
+        auto& state = cudaState();
+        state.libraryLoadCalls.fetch_add(1);
+        if (state.nextLibraryLoadResult != CUDA_SUCCESS)
+        {
+            return state.nextLibraryLoadResult;
+        }
+        if (fileName == nullptr)
+        {
+            return CUDA_ERROR_INVALID_IMAGE;
+        }
+        std::ifstream in(fileName, std::ios::binary);
+        std::string const content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if ((!in.good() && !in.eof()) || content.size() < 4U || content.compare(0U, 4U, "CUBN") != 0)
+        {
+            return CUDA_ERROR_INVALID_IMAGE;
+        }
+        if (library != nullptr)
+        {
+            *library = reinterpret_cast<CUlibrary>(static_cast<uintptr_t>(1));
         }
         return CUDA_SUCCESS;
     }
@@ -408,14 +488,17 @@ extern "C"
     {
         if (count != nullptr)
         {
-            *count = 0U;
+            *count = 1U;
         }
         return CUDA_SUCCESS;
     }
 
-    CUresult CUDAAPI cuLibraryEnumerateKernels(
-        CUkernel* /*kernels*/, unsigned int /*numKernels*/, CUlibrary /*library*/)
+    CUresult CUDAAPI cuLibraryEnumerateKernels(CUkernel* kernels, unsigned int numKernels, CUlibrary /*library*/)
     {
+        if (kernels != nullptr && numKernels > 0U)
+        {
+            kernels[0] = reinterpret_cast<CUkernel>(static_cast<uintptr_t>(1));
+        }
         return CUDA_SUCCESS;
     }
 
@@ -423,7 +506,7 @@ extern "C"
     {
         if (name != nullptr)
         {
-            *name = "fp8_gemm_kernel";
+            *name = cudaState().nextKernelName.c_str();
         }
         return CUDA_SUCCESS;
     }
@@ -575,6 +658,52 @@ TEST(DeepGemmCompilerTest, NvccBuildPropagatesFailureAndCleansTemporaryDirectory
         EXPECT_EQ(countDirEntries(deep_gemm::jit::getTmpDir()), 0U);
     }
 
+#if !defined(_WIN32)
+    auto countCachedCubins = []() -> std::size_t
+    {
+        std::size_t count = 0U;
+        if (fs::exists(deep_gemm::jit::getCacheDir()))
+        {
+            for (auto const& entry : fs::recursive_directory_iterator(deep_gemm::jit::getCacheDir()))
+            {
+                if (entry.path().filename() == deep_gemm::jit::kKernelName)
+                {
+                    ++count;
+                }
+            }
+        }
+        return count;
+    };
+
+    // Reusing the same failing compiler (writes PARTIAL and exits 2) under SIGCHLD=SIG_IGN (ECHILD)
+    // must reach cuLibraryLoadFromFile, reject PARTIAL recoverably, preserve both compiler and validation diagnostics,
+    // clean tmp/, and leave no cached cubin on disk.
+    {
+        tensorrt_llm::testing::ScopedSigchldIgnore sigGuard;
+        ScopedFakeCudaReset cudaReset;
+        int const loadsBefore = cudaState().libraryLoadCalls.load();
+
+        uint32_t const partialFailShapeN = nextShapeN();
+        try
+        {
+            (void) deep_gemm::jit::Compiler::getInstance().build(
+                partialFailShapeN, 128, 64, 64, 128, 1, 4, 1, deep_gemm::GemmType::Normal, false);
+            FAIL() << "Expected std::runtime_error when failing nvcc writes PARTIAL under SIG_IGN";
+        }
+        catch (std::runtime_error const& exc)
+        {
+            std::string const msg(exc.what());
+            EXPECT_NE(msg.find("NVCC compilation failed"), std::string::npos) << msg;
+            EXPECT_NE(msg.find("SYNTHETIC_NVCC_STDERR_DIAG"), std::string::npos) << msg;
+            EXPECT_NE(msg.find("cuLibraryLoadFromFile failed"), std::string::npos) << msg;
+            EXPECT_NE(msg.find("CUDA_ERROR_INVALID_IMAGE"), std::string::npos) << msg;
+        }
+        EXPECT_EQ(cudaState().libraryLoadCalls.load(), loadsBefore + 1);
+        EXPECT_EQ(countDirEntries(deep_gemm::jit::getTmpDir()), 0U);
+        EXPECT_EQ(countCachedCubins(), 0U) << "Failed PARTIAL artifact must not be published to disk cache";
+    }
+#endif
+
 #if defined(_WIN32)
     // A configured .cmd compiler wrapper must launch cleanly and remove tmp/.
     {
@@ -588,11 +717,12 @@ TEST(DeepGemmCompilerTest, NvccBuildPropagatesFailureAndCleansTemporaryDirectory
         f << "shift\r\n";
         f << "goto loop\r\n";
         f << ":done\r\n";
-        f << "echo FAKE_NVCC_CUBIN>\"%out%\"\r\n";
+        f << "echo CUBN>\"%out%\"\r\n";
         f << "exit /b 0\r\n";
     }
 #else
-    // An executable shell wrapper without a #! shebang must still launch cleanly and clean up tmp/.
+    // An executable shell wrapper without a #! shebang emits the fake CUBN marker
+    // (and optional stderr diagnostics when TRTLLM_DG_TEST_NVCC_STDERR is set).
     {
         std::ofstream f(fakeNvccPath);
         ASSERT_TRUE(f.good());
@@ -601,7 +731,8 @@ TEST(DeepGemmCompilerTest, NvccBuildPropagatesFailureAndCleansTemporaryDirectory
         f << "  if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; fi\n";
         f << "  shift\n";
         f << "done\n";
-        f << "printf 'FAKE_NVCC_CUBIN' > \"$out\"\n";
+        f << "if [ -n \"$TRTLLM_DG_TEST_NVCC_STDERR\" ]; then echo \"$TRTLLM_DG_TEST_NVCC_STDERR\" >&2; fi\n";
+        f << "printf 'CUBN' > \"$out\"\n";
     }
     ASSERT_EQ(chmod(fakeNvccPath.c_str(), 0755), 0);
 #endif
@@ -609,7 +740,111 @@ TEST(DeepGemmCompilerTest, NvccBuildPropagatesFailureAndCleansTemporaryDirectory
     auto* rt = deep_gemm::jit::Compiler::getInstance().build(
         nextShapeN(), 128, 64, 64, 128, 1, 4, 1, deep_gemm::GemmType::Normal, false);
     ASSERT_NE(rt, nullptr);
+    EXPECT_NE(rt->getKernel(), nullptr);
     EXPECT_EQ(countDirEntries(deep_gemm::jit::getTmpDir()), 0U);
+
+#if !defined(_WIN32)
+    // Reuse fakeNvccPath via a wrapper-with-arguments ("/bin/sh <fakeNvcc>") and under SIGCHLD=SIG_IGN.
+    {
+        ScopedEnvVar wrappedEnv("TRTLLM_DG_NVCC_COMPILER", "/bin/sh '" + fakeNvccPath.string() + "'");
+        auto* rtWrapped = deep_gemm::jit::Compiler::getInstance().build(
+            nextShapeN(), 128, 64, 64, 128, 1, 4, 1, deep_gemm::GemmType::Normal, false);
+        ASSERT_NE(rtWrapped, nullptr);
+        EXPECT_EQ(countDirEntries(deep_gemm::jit::getTmpDir()), 0U);
+    }
+    {
+        tensorrt_llm::testing::ScopedSigchldIgnore sigGuard;
+        ScopedFakeCudaReset cudaReset;
+
+        // Driver-level cuLibraryLoadFromFile failure on a valid cubin under ECHILD must not terminate the process,
+        // must preserve both compiler output and driver error, clean tmp/, and populate neither disk nor memory cache.
+        {
+            uint32_t const driverFailShapeN = nextShapeN();
+            std::size_t const cachedBefore = countCachedCubins();
+            int const loadsBefore = cudaState().libraryLoadCalls.load();
+            int const unloadsBefore = cudaState().libraryUnloadCalls.load();
+            cudaState().nextLibraryLoadResult = CUDA_ERROR_OUT_OF_MEMORY;
+            ScopedEnvVar stderrEnv("TRTLLM_DG_TEST_NVCC_STDERR", "DRIVER_LOAD_STDERR_DIAG");
+            try
+            {
+                (void) deep_gemm::jit::Compiler::getInstance().build(
+                    driverFailShapeN, 128, 64, 64, 128, 1, 4, 1, deep_gemm::GemmType::Normal, false);
+                FAIL() << "Expected std::runtime_error on CUDA driver load failure under SIG_IGN";
+            }
+            catch (std::runtime_error const& exc)
+            {
+                std::string const msg(exc.what());
+                EXPECT_NE(msg.find("NVCC compilation failed"), std::string::npos) << msg;
+                EXPECT_NE(msg.find("DRIVER_LOAD_STDERR_DIAG"), std::string::npos) << msg;
+                EXPECT_NE(msg.find("cuLibraryLoadFromFile failed"), std::string::npos) << msg;
+                EXPECT_NE(msg.find("CUDA_ERROR_OUT_OF_MEMORY"), std::string::npos) << msg;
+            }
+            EXPECT_EQ(cudaState().libraryLoadCalls.load(), loadsBefore + 1);
+            EXPECT_EQ(cudaState().libraryUnloadCalls.load(), unloadsBefore);
+            EXPECT_EQ(countDirEntries(deep_gemm::jit::getTmpDir()), 0U);
+            EXPECT_EQ(countCachedCubins(), cachedBefore);
+
+            // Retrying the same shape after clearing the driver error must validate once, retain the loaded library
+            // and kernel, publish to cache, and serve the first getKernel() call without a second driver load.
+            cudaState().nextLibraryLoadResult = CUDA_SUCCESS;
+            auto* rtRecovered = deep_gemm::jit::Compiler::getInstance().build(
+                driverFailShapeN, 128, 64, 64, 128, 1, 4, 1, deep_gemm::GemmType::Normal, false);
+            ASSERT_NE(rtRecovered, nullptr);
+            EXPECT_EQ(cudaState().libraryLoadCalls.load(), loadsBefore + 2);
+            EXPECT_EQ(cudaState().libraryUnloadCalls.load(), unloadsBefore);
+            EXPECT_EQ(countDirEntries(deep_gemm::jit::getTmpDir()), 0U);
+            EXPECT_EQ(countCachedCubins(), cachedBefore + 1U);
+
+            cudaState().nextLibraryLoadResult = CUDA_ERROR_OUT_OF_MEMORY;
+            EXPECT_NE(rtRecovered->getKernel(), nullptr);
+            EXPECT_EQ(cudaState().libraryLoadCalls.load(), loadsBefore + 2);
+            cudaState().nextLibraryLoadResult = CUDA_SUCCESS;
+        }
+
+        // Kernel-name validation failure after cuLibraryLoadFromFile succeeds must unload the rejected library,
+        // survive, preserve both compiler and validation diagnostics, clean tmp/, and populate neither cache.
+        {
+            uint32_t const missingKernelShapeN = nextShapeN();
+            std::size_t const cachedBefore = countCachedCubins();
+            int const loadsBefore = cudaState().libraryLoadCalls.load();
+            int const unloadsBefore = cudaState().libraryUnloadCalls.load();
+            cudaState().nextKernelName = "unexpected_kernel";
+            ScopedEnvVar stderrEnv("TRTLLM_DG_TEST_NVCC_STDERR", "MISSING_KERNEL_STDERR_DIAG");
+            try
+            {
+                (void) deep_gemm::jit::Compiler::getInstance().build(
+                    missingKernelShapeN, 128, 64, 64, 128, 1, 4, 1, deep_gemm::GemmType::Normal, false);
+                FAIL() << "Expected std::runtime_error when fp8_gemm_kernel is missing under SIG_IGN";
+            }
+            catch (std::runtime_error const& exc)
+            {
+                std::string const msg(exc.what());
+                EXPECT_NE(msg.find("NVCC compilation failed"), std::string::npos) << msg;
+                EXPECT_NE(msg.find("MISSING_KERNEL_STDERR_DIAG"), std::string::npos) << msg;
+                EXPECT_NE(msg.find("Failed to find fp8_gemm_kernel"), std::string::npos) << msg;
+            }
+            EXPECT_EQ(cudaState().libraryLoadCalls.load(), loadsBefore + 1);
+            EXPECT_EQ(cudaState().libraryUnloadCalls.load(), unloadsBefore + 1);
+            EXPECT_EQ(countDirEntries(deep_gemm::jit::getTmpDir()), 0U);
+            EXPECT_EQ(countCachedCubins(), cachedBefore);
+
+            cudaState().nextKernelName = "fp8_gemm_kernel";
+            auto* rtSigIgn = deep_gemm::jit::Compiler::getInstance().build(
+                missingKernelShapeN, 128, 64, 64, 128, 1, 4, 1, deep_gemm::GemmType::Normal, false);
+            ASSERT_NE(rtSigIgn, nullptr);
+            EXPECT_EQ(cudaState().libraryLoadCalls.load(), loadsBefore + 2);
+            EXPECT_EQ(cudaState().libraryUnloadCalls.load(), unloadsBefore + 1);
+            EXPECT_EQ(countDirEntries(deep_gemm::jit::getTmpDir()), 0U);
+            EXPECT_EQ(countCachedCubins(), cachedBefore + 1U);
+
+            cudaState().nextLibraryLoadResult = CUDA_ERROR_OUT_OF_MEMORY;
+            EXPECT_NE(rtSigIgn->getKernel(), nullptr);
+            EXPECT_EQ(cudaState().libraryLoadCalls.load(), loadsBefore + 2);
+            cudaState().nextLibraryLoadResult = CUDA_SUCCESS;
+        }
+    }
+#endif
+
     writeChildSentinelIfPassed();
 }
 
@@ -750,6 +985,54 @@ TEST(DeepGemmCompilerTest, WindowsPopenLaunchFailureReportsExecutableAndOsError)
         EXPECT_EQ(
             deep_gemm::jit::detail::formatNvccFailureMessage(rc, captured), "NVCC compilation failed (exit code 3)");
     }
+
+    EXPECT_EQ(deep_gemm::jit::detail::formatNvccFailureMessage(-1, "   \n", true),
+        "NVCC compilation failed (child exit status unavailable and no valid cubin produced)");
 }
+
+#if !defined(_WIN32)
+TEST(DeepGemmCompilerTest, ParseNvccCompilerCommandExpandsVarsTildeQuotesAndRejectsCmdSub)
+{
+    std::vector<std::string> argv;
+    std::string err;
+
+    {
+        ScopedEnvVar varGuard("TRTLLM_TEST_CUDA_DIR", "/opt/cuda 12.8");
+        ASSERT_TRUE(
+            deep_gemm::jit::detail::parseNvccCompilerCommand("\"$TRTLLM_TEST_CUDA_DIR/bin/nvcc\" --opt", argv, &err))
+            << err;
+        EXPECT_EQ(argv, (std::vector<std::string>{"/opt/cuda 12.8/bin/nvcc", "--opt"}));
+    }
+
+    fs::path const tempDir = fs::temp_directory_path() / ("trtllm_dg_parse_test_" + deep_gemm::jit::generateUniqueId());
+    ASSERT_TRUE(fs::create_directories(tempDir)) << "Failed to create unique test directory " << tempDir;
+    ScopedTempDir tempGuard{tempDir};
+
+    {
+        ScopedEnvVar homeGuard("HOME", tempGuard.dir.string());
+        ASSERT_TRUE(deep_gemm::jit::detail::parseNvccCompilerCommand("~/bin/nvcc", argv, &err)) << err;
+        EXPECT_EQ(argv, (std::vector<std::string>{(tempGuard.dir / "bin" / "nvcc").string()}));
+    }
+
+    // Existing unquoted path with spaces must stay a single executable path rather than splitting.
+    fs::path const spacedDir = tempGuard.dir / "dir with spaces";
+    ASSERT_TRUE(fs::create_directories(spacedDir));
+    fs::path const spacedExe = spacedDir / "fake_nvcc";
+    {
+        std::ofstream out(spacedExe);
+        ASSERT_TRUE(out.good());
+        out << "#!/bin/sh\n";
+    }
+    ASSERT_TRUE(deep_gemm::jit::detail::parseNvccCompilerCommand(spacedExe.string(), argv, &err)) << err;
+    EXPECT_EQ(argv, (std::vector<std::string>{spacedExe.string()}));
+
+    // Command substitution and unbalanced quotes must be rejected cleanly.
+    EXPECT_FALSE(deep_gemm::jit::detail::parseNvccCompilerCommand("$(echo nvcc)", argv, &err));
+    EXPECT_NE(err.find("command substitution"), std::string::npos) << err;
+
+    EXPECT_FALSE(deep_gemm::jit::detail::parseNvccCompilerCommand("\"ccache nvcc", argv, &err));
+    EXPECT_FALSE(err.empty());
+}
+#endif
 
 } // namespace

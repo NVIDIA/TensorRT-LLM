@@ -68,7 +68,7 @@ struct JitIncludeDirsResult
     std::vector<std::filesystem::path> includeDirs;
     std::string errorDetail;
     // Directory descriptors that must be inherited solely by an external compiler child (e.g. NVCC).
-    std::vector<int> inheritedDirFds;
+    int inheritedDirFd{-1};
     // Owns any OS directory descriptors referenced by includeDirs.
     std::shared_ptr<void> dirHandle;
 
@@ -122,11 +122,14 @@ struct FmhaExecPathResult
 [[nodiscard]] std::string const& getFmhaExecPath(std::string_view buildRelPath, std::string_view buildAbsDir = {});
 
 #if !defined(_WIN32)
-//! \brief Runs an external compiler command without shell word-splitting, resolving the executable in the parent and
-//! clearing FD_CLOEXEC strictly inside the spawned child for inheritedDirFds before calling execve(). Captures both
-//! stdout and stderr into capturedOutput and returns the child's exit code (or -1 on spawn/signal error).
-int runCommandWithInheritedFds(std::vector<std::string> const& command, std::vector<int> const& inheritedDirFds,
-    std::string* capturedOutput = nullptr);
+//! \brief Runs an external compiler command directly via posix_spawn() for ordinary executables (falling back to
+//! /bin/sh only when an executable candidate returns ENOEXEC, e.g., an executable text wrapper without a #! shebang),
+//! clearing FD_CLOEXEC strictly in the spawned child for inheritedDirFd (when > STDERR_FILENO). Captures both stdout
+//! and stderr into capturedOutput and returns the child's exit code (126/127 on spawn/exec failure, or -1 on
+//! signal/wait error). If waitpid() returns ECHILD after a successful spawn (e.g., SIGCHLD ignored or externally
+//! reaped), sets *statusUnavailable to true when non-null and returns -1.
+int runCommandWithInheritedFds(std::vector<std::string> const& command, int inheritedDirFd = -1,
+    std::string* capturedOutput = nullptr, bool* statusUnavailable = nullptr);
 #endif
 
 } // namespace common

@@ -32,8 +32,11 @@
 #else
 #include <cerrno>
 #include <climits>
+#include <csignal>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <spawn.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #if defined(__linux__)
@@ -1441,7 +1444,7 @@ JitIncludeDirsResult resolveDeepGemmIncludeDirs(PackageLocationResult const& pac
         auto handle = std::shared_ptr<OwnedDirDescriptors>(new OwnedDirDescriptors());
         handle->fds.push_back(std::move(incFd));
         result.dirHandle = std::move(handle);
-        result.inheritedDirFds.push_back(rawFd);
+        result.inheritedDirFd = rawFd;
         usableIncludeDir = procSelfFdPath(rawFd);
     }
     else if (includeDir.native().size() + kDeepGemmHeaderHeadroom >= static_cast<std::size_t>(PATH_MAX))
@@ -1567,10 +1570,22 @@ std::string const& getFmhaExecPath(std::string_view buildRelPath, std::string_vi
 
 #if !defined(_WIN32)
 int runCommandWithInheritedFds(
-    std::vector<std::string> const& command, std::vector<int> const& inheritedDirFds, std::string* capturedOutput)
+    std::vector<std::string> const& command, int inheritedDirFd, std::string* capturedOutput, bool* statusUnavailable)
 {
+    if (capturedOutput != nullptr)
+    {
+        capturedOutput->clear();
+    }
+    if (statusUnavailable != nullptr)
+    {
+        *statusUnavailable = false;
+    }
     if (command.empty() || command[0].empty())
     {
+        if (capturedOutput != nullptr)
+        {
+            *capturedOutput = "empty command";
+        }
         return -1;
     }
 
@@ -1631,8 +1646,89 @@ int runCommandWithInheritedFds(
         int mFd{-1};
     };
 
-    // Declared before pipe fds so if capturedOutput->append() throws, the read ends of
-    // both pipes close first (preventing child write deadlock) before waitpid() reaps pid.
+    class ScopedSpawnAttr
+    {
+    public:
+        ScopedSpawnAttr() = default;
+
+        ~ScopedSpawnAttr()
+        {
+            if (mInitialized)
+            {
+                (void) ::posix_spawnattr_destroy(&mAttr);
+            }
+        }
+
+        ScopedSpawnAttr(ScopedSpawnAttr const&) = delete;
+        ScopedSpawnAttr& operator=(ScopedSpawnAttr const&) = delete;
+
+        int initResetSigchld() noexcept
+        {
+            int rc = ::posix_spawnattr_init(&mAttr);
+            if (rc != 0)
+            {
+                return rc;
+            }
+            mInitialized = true;
+            sigset_t sigdef{};
+            sigemptyset(&sigdef);
+            sigaddset(&sigdef, SIGCHLD);
+            rc = ::posix_spawnattr_setsigdefault(&mAttr, &sigdef);
+            if (rc == 0)
+            {
+                rc = ::posix_spawnattr_setflags(&mAttr, POSIX_SPAWN_SETSIGDEF);
+            }
+            return rc;
+        }
+
+        posix_spawnattr_t const* get() const noexcept
+        {
+            return &mAttr;
+        }
+
+    private:
+        posix_spawnattr_t mAttr{};
+        bool mInitialized{false};
+    };
+
+    class ScopedSpawnFileActions
+    {
+    public:
+        ScopedSpawnFileActions() = default;
+
+        ~ScopedSpawnFileActions()
+        {
+            if (mInitialized)
+            {
+                (void) ::posix_spawn_file_actions_destroy(&mActions);
+            }
+        }
+
+        ScopedSpawnFileActions(ScopedSpawnFileActions const&) = delete;
+        ScopedSpawnFileActions& operator=(ScopedSpawnFileActions const&) = delete;
+
+        int init() noexcept
+        {
+            int const rc = ::posix_spawn_file_actions_init(&mActions);
+            if (rc == 0)
+            {
+                mInitialized = true;
+            }
+            return rc;
+        }
+
+        posix_spawn_file_actions_t* get() noexcept
+        {
+            return &mActions;
+        }
+
+    private:
+        posix_spawn_file_actions_t mActions{};
+        bool mInitialized{false};
+    };
+
+    // Declared before pipe fds so if capturedOutput->append() throws, the read end of the
+    // output pipe closes first (preventing child write deadlock) before waitpid() reaps pid.
     class ScopedChildProcess
     {
     public:
@@ -1643,7 +1739,8 @@ int runCommandWithInheritedFds(
             if (mPid > 0)
             {
                 int ignoredStatus = 0;
-                (void) wait(ignoredStatus);
+                int ignoredErrno = 0;
+                (void) wait(ignoredStatus, ignoredErrno);
             }
         }
 
@@ -1655,8 +1752,9 @@ int runCommandWithInheritedFds(
             mPid = pid;
         }
 
-        bool wait(int& status) noexcept
+        bool wait(int& status, int& waitErrno) noexcept
         {
+            waitErrno = 0;
             if (mPid <= 0)
             {
                 return false;
@@ -1666,6 +1764,7 @@ int runCommandWithInheritedFds(
             {
                 if (errno != EINTR)
                 {
+                    waitErrno = errno;
                     mPid = -1;
                     return false;
                 }
@@ -1678,11 +1777,136 @@ int runCommandWithInheritedFds(
         pid_t mPid{-1};
     };
 
-    // Precompute ordered candidate pathnames in the parent without pre-filtering via
-    // access() so the child's ordered execve() attempts apply glibc execvp() selection
-    // and error precedence. Skip raw PATH directory entries with length >= PATH_MAX and
-    // preserve the raw directory spelling when appending '/' + command[0] so eligible
-    // entries near PATH_MAX reach execve() and report ENAMETOOLONG natively.
+    auto openCloexecPipeAboveStdio = [](ScopedFd& readEnd, ScopedFd& writeEnd) -> bool
+    {
+        int rawFds[2] = {-1, -1};
+#if defined(__linux__)
+        if (::pipe2(rawFds, O_CLOEXEC) != 0)
+        {
+            return false;
+        }
+#else
+        if (::pipe(rawFds) != 0)
+        {
+            return false;
+        }
+        if (::fcntl(rawFds[0], F_SETFD, FD_CLOEXEC) != 0 || ::fcntl(rawFds[1], F_SETFD, FD_CLOEXEC) != 0)
+        {
+            int const savedErr = errno;
+            ::close(rawFds[0]);
+            ::close(rawFds[1]);
+            errno = savedErr;
+            return false;
+        }
+#endif
+        ScopedFd localRead(rawFds[0]);
+        ScopedFd localWrite(rawFds[1]);
+        auto moveAboveStdio = [](ScopedFd& fd) -> bool
+        {
+            if (fd.get() > STDERR_FILENO)
+            {
+                return true;
+            }
+            int const moved = ::fcntl(fd.get(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+            if (moved < 0)
+            {
+                return false;
+            }
+            fd.reset(moved);
+            return true;
+        };
+        if (!moveAboveStdio(localRead) || !moveAboveStdio(localWrite))
+        {
+            return false;
+        }
+        readEnd = std::move(localRead);
+        writeEnd = std::move(localWrite);
+        return true;
+    };
+
+    std::vector<char*> argv;
+    argv.reserve(command.size() + 1U);
+    for (auto const& arg : command)
+    {
+        argv.push_back(const_cast<char*>(arg.c_str()));
+    }
+    argv.push_back(nullptr);
+
+    ScopedChildProcess childReaper;
+    ScopedFd outRead;
+    ScopedFd outWrite;
+    if (!openCloexecPipeAboveStdio(outRead, outWrite))
+    {
+        int const err = errno;
+        if (capturedOutput != nullptr)
+        {
+            *capturedOutput = "failed to launch '" + command[0] + "': " + std::strerror(err);
+        }
+        return -1;
+    }
+
+    int const outReadFd = outRead.get();
+    int const outWriteFd = outWrite.get();
+
+    // Reset SIGCHLD to SIG_DFL inside the spawned child so tools like nvcc that spawn
+    // sub-processes (gcc, cicc, ptxas) can waitpid() on them even when the parent ignores SIGCHLD.
+    ScopedSpawnAttr spawnAttr;
+    int actionErr = spawnAttr.initResetSigchld();
+    ScopedSpawnFileActions fileActions;
+    if (actionErr == 0)
+    {
+        actionErr = fileActions.init();
+    }
+    if (actionErr == 0)
+    {
+        actionErr = ::posix_spawn_file_actions_adddup2(fileActions.get(), outWriteFd, STDOUT_FILENO);
+    }
+    if (actionErr == 0)
+    {
+        actionErr = ::posix_spawn_file_actions_adddup2(fileActions.get(), outWriteFd, STDERR_FILENO);
+    }
+    if (actionErr == 0)
+    {
+        actionErr = ::posix_spawn_file_actions_addclose(fileActions.get(), outReadFd);
+    }
+    if (actionErr == 0)
+    {
+        actionErr = ::posix_spawn_file_actions_addclose(fileActions.get(), outWriteFd);
+    }
+
+    // Clear FD_CLOEXEC in the child on the optional owned long-path directory fd via dup2()
+    // from a distinct temporary O_CLOEXEC duplicate (portable across glibc <= 2.28 and >= 2.29
+    // while keeping FD_CLOEXEC set on the parent descriptor at all times).
+    ScopedFd inheritedDup;
+    if (actionErr == 0 && inheritedDirFd > STDERR_FILENO)
+    {
+        int const dupFd = ::fcntl(inheritedDirFd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        if (dupFd < 0)
+        {
+            actionErr = errno;
+        }
+        else
+        {
+            inheritedDup.reset(dupFd);
+            actionErr = ::posix_spawn_file_actions_adddup2(fileActions.get(), dupFd, inheritedDirFd);
+            if (actionErr == 0)
+            {
+                actionErr = ::posix_spawn_file_actions_addclose(fileActions.get(), dupFd);
+            }
+        }
+    }
+
+    if (actionErr != 0)
+    {
+        if (capturedOutput != nullptr)
+        {
+            *capturedOutput = "failed to launch '" + command[0] + "': " + std::strerror(actionErr);
+        }
+        return -1;
+    }
+
+    // Build ordered executable candidates so an ENOEXEC fallback binds directly to the exact
+    // candidate that returned ENOEXEC rather than guessing with a second PATH scan.
     std::vector<std::string> candidates;
     bool const searchedPath = (command[0].find('/') == std::string::npos);
     if (!searchedPath)
@@ -1716,12 +1940,12 @@ int runCommandWithInheritedFds(
                 }
                 else
                 {
-                    std::string candidateStr;
-                    candidateStr.reserve(dir.size() + 1U + command[0].size());
-                    candidateStr.append(dir);
-                    candidateStr.push_back('/');
-                    candidateStr.append(command[0]);
-                    candidates.push_back(std::move(candidateStr));
+                    std::string candidate;
+                    candidate.reserve(dir.size() + 1U + command[0].size());
+                    candidate.append(dir);
+                    candidate.push_back('/');
+                    candidate.append(command[0]);
+                    candidates.push_back(std::move(candidate));
                 }
             }
             if (next == pathView.size())
@@ -1731,241 +1955,81 @@ int runCommandWithInheritedFds(
             pos = next + 1U;
         }
     }
-    if (candidates.empty())
+
+    pid_t pid = -1;
+    int spawnErr = ENOENT;
+    std::string failedTarget = command[0];
+    bool gotEacces = false;
+    std::string eaccesTarget;
+
+    for (std::string const& candidate : candidates)
     {
-        if (capturedOutput != nullptr)
+        pid = -1;
+        spawnErr = ::posix_spawn(&pid, candidate.c_str(), fileActions.get(), spawnAttr.get(), argv.data(), ::environ);
+        if (spawnErr == 0)
         {
-            *capturedOutput = "failed to execute '" + command[0] + "': " + std::strerror(ENOENT);
-        }
-        return 127;
-    }
-
-    // Prepare all child-read pointer tables before opening pipes so an allocation
-    // failure cannot leak file descriptors and the child performs zero allocations.
-    std::vector<char const*> candidatePaths;
-    candidatePaths.reserve(candidates.size());
-    for (auto const& candidate : candidates)
-    {
-        candidatePaths.push_back(candidate.c_str());
-    }
-
-    std::vector<char*> argv;
-    argv.reserve(command.size() + 1U);
-    for (auto const& arg : command)
-    {
-        argv.push_back(const_cast<char*>(arg.c_str()));
-    }
-    argv.push_back(nullptr);
-
-    // Pre-sized /bin/sh fallback argv for executable scripts without a #! shebang (ENOEXEC).
-    // Slot [2] is populated with the failing candidate path in the child before execve().
-    static char shPath[] = "/bin/sh";
-    static char shEndOpts[] = "--";
-    std::vector<char*> shArgv;
-    shArgv.reserve(command.size() + 3U);
-    shArgv.push_back(shPath);
-    shArgv.push_back(shEndOpts);
-    shArgv.push_back(nullptr);
-    for (std::size_t idx = 1U; idx < command.size(); ++idx)
-    {
-        shArgv.push_back(const_cast<char*>(command[idx].c_str()));
-    }
-    shArgv.push_back(nullptr);
-
-    auto openCloexecPipeAboveStdio = [](ScopedFd& readEnd, ScopedFd& writeEnd) -> bool
-    {
-        int rawFds[2] = {-1, -1};
-#if defined(__linux__)
-        if (::pipe2(rawFds, O_CLOEXEC) != 0)
-        {
-            return false;
-        }
-#else
-        if (::pipe(rawFds) != 0)
-        {
-            return false;
-        }
-        if (::fcntl(rawFds[0], F_SETFD, FD_CLOEXEC) != 0 || ::fcntl(rawFds[1], F_SETFD, FD_CLOEXEC) != 0)
-        {
-            int const savedErr = errno;
-            ::close(rawFds[0]);
-            ::close(rawFds[1]);
-            errno = savedErr;
-            return false;
-        }
-#endif
-        ScopedFd localRead(rawFds[0]);
-        ScopedFd localWrite(rawFds[1]);
-        // Relocate pipe ends above standard-stream slots (0, 1, 2) so redirecting
-        // stdout/stderr in the child cannot close or overwrite the pipes when stdio was closed.
-        auto moveAboveStdio = [](ScopedFd& fd) -> bool
-        {
-            if (fd.get() > STDERR_FILENO)
-            {
-                return true;
-            }
-            int const moved = ::fcntl(fd.get(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
-            if (moved < 0)
-            {
-                return false;
-            }
-            fd.reset(moved);
-            return true;
-        };
-        if (!moveAboveStdio(localRead) || !moveAboveStdio(localWrite))
-        {
-            return false;
-        }
-        readEnd = std::move(localRead);
-        writeEnd = std::move(localWrite);
-        return true;
-    };
-
-    ScopedChildProcess childReaper;
-    ScopedFd outRead;
-    ScopedFd outWrite;
-    ScopedFd errRead;
-    ScopedFd errWrite;
-    if (!openCloexecPipeAboveStdio(outRead, outWrite) || !openCloexecPipeAboveStdio(errRead, errWrite))
-    {
-        int const err = errno;
-        if (capturedOutput != nullptr)
-        {
-            *capturedOutput = "failed to launch '" + command[0] + "': " + std::strerror(err);
-        }
-        return -1;
-    }
-
-    struct ExecFailure
-    {
-        int errnum;
-        std::size_t candidateIdx;
-    };
-
-    constexpr std::size_t kLaunchStepFailureIdx = static_cast<std::size_t>(-1);
-
-    char const* const* candidatePathsPtr = candidatePaths.data();
-    std::size_t const candidateCount = candidatePaths.size();
-    char* const* argvPtr = argv.data();
-    char** shArgvPtr = shArgv.data();
-    char* const* envPtr = ::environ;
-    int const* fdsData = inheritedDirFds.data();
-    std::size_t const fdsCount = inheritedDirFds.size();
-    int const outReadFd = outRead.get();
-    int const outWriteFd = outWrite.get();
-    int const errReadFd = errRead.get();
-    int const errWriteFd = errWrite.get();
-
-    pid_t const pid = ::fork();
-    if (pid < 0)
-    {
-        int const err = errno;
-        if (capturedOutput != nullptr)
-        {
-            *capturedOutput = "failed to launch '" + command[0] + "': " + std::strerror(err);
-        }
-        return -1;
-    }
-
-    if (pid == 0)
-    {
-        ::close(outReadFd);
-        ::close(errReadFd);
-
-        auto reportFailureAndExit = [errWriteFd](int errnum, std::size_t candidateIdx, int exitCode) -> void
-        {
-            ExecFailure const failure{errnum, candidateIdx};
-            char const* ptr = reinterpret_cast<char const*>(&failure);
-            std::size_t remaining = sizeof(failure);
-            while (remaining > 0U)
-            {
-                ssize_t const written = ::write(errWriteFd, ptr, remaining);
-                if (written > 0)
-                {
-                    ptr += written;
-                    remaining -= static_cast<std::size_t>(written);
-                }
-                else if (written < 0 && errno == EINTR)
-                {
-                    continue;
-                }
-                else
-                {
-                    break;
-                }
-            }
-            ::close(errWriteFd);
-            ::_exit(exitCode);
-        };
-
-        if (::dup2(outWriteFd, STDOUT_FILENO) < 0 || ::dup2(outWriteFd, STDERR_FILENO) < 0)
-        {
-            reportFailureAndExit(errno, kLaunchStepFailureIdx, 127);
-        }
-        ::close(outWriteFd);
-
-        for (std::size_t idx = 0U; idx < fdsCount; ++idx)
-        {
-            int const fd = fdsData[idx];
-            if (fd > STDERR_FILENO && fd != errWriteFd)
-            {
-                int const flags = ::fcntl(fd, F_GETFD);
-                if (flags >= 0)
-                {
-                    (void) ::fcntl(fd, F_SETFD, flags & ~FD_CLOEXEC);
-                }
-            }
-        }
-
-        int lastErr = ENOENT;
-        std::size_t lastIdx = 0U;
-        bool gotEacces = false;
-        std::size_t eaccesIdx = 0U;
-        for (std::size_t idx = 0U; idx < candidateCount; ++idx)
-        {
-            char const* const candidate = candidatePathsPtr[idx];
-            ::execve(candidate, argvPtr, envPtr);
-            int err = errno;
-            if (err == ENOEXEC)
-            {
-                shArgvPtr[2] = const_cast<char*>(candidate);
-                ::execve(shPath, shArgvPtr, envPtr);
-                err = errno;
-            }
-            // Match glibc __execvpe_common(): continue searching PATH only for missing or
-            // inaccessible entries while remembering the first EACCES; stop immediately on
-            // execution errors such as ETXTBSY, ELOOP, or ENOMEM.
-            if (err == EACCES)
-            {
-                if (!gotEacces)
-                {
-                    gotEacces = true;
-                    eaccesIdx = idx;
-                }
-                continue;
-            }
-            if (err == ENOENT || err == ESTALE || err == ENOTDIR || err == ENODEV || err == ETIMEDOUT)
-            {
-                lastErr = err;
-                lastIdx = idx;
-                continue;
-            }
             gotEacces = false;
-            lastErr = err;
-            lastIdx = idx;
             break;
         }
-        if (gotEacces)
+        if (spawnErr == ENOEXEC)
         {
-            lastErr = EACCES;
-            lastIdx = eaccesIdx;
+            static char shPath[] = "/bin/sh";
+            static char shEndOpts[] = "--";
+            std::vector<char*> shArgv;
+            shArgv.reserve(command.size() + 3U);
+            shArgv.push_back(shPath);
+            shArgv.push_back(shEndOpts);
+            shArgv.push_back(const_cast<char*>(candidate.c_str()));
+            for (std::size_t idx = 1U; idx < command.size(); ++idx)
+            {
+                shArgv.push_back(const_cast<char*>(command[idx].c_str()));
+            }
+            shArgv.push_back(nullptr);
+            pid = -1;
+            spawnErr = ::posix_spawn(&pid, shPath, fileActions.get(), spawnAttr.get(), shArgv.data(), ::environ);
+            gotEacces = false;
+            failedTarget = candidate;
+            break;
         }
-        reportFailureAndExit(lastErr, lastIdx, (lastErr == ENOENT || lastErr == ENOTDIR) ? 127 : 126);
+        if (spawnErr == EACCES)
+        {
+            if (!gotEacces)
+            {
+                gotEacces = true;
+                eaccesTarget = candidate;
+            }
+            continue;
+        }
+        if (spawnErr == ENOENT || spawnErr == ESTALE || spawnErr == ENOTDIR || spawnErr == ENODEV
+            || spawnErr == ETIMEDOUT)
+        {
+            failedTarget = (searchedPath && spawnErr == ENOENT) ? command[0] : candidate;
+            continue;
+        }
+        gotEacces = false;
+        failedTarget = candidate;
+        break;
+    }
+    if (spawnErr != 0 && gotEacces)
+    {
+        spawnErr = EACCES;
+        failedTarget = eaccesTarget;
+    }
+
+    inheritedDup.reset();
+    outWrite.reset();
+
+    if (spawnErr != 0)
+    {
+        outRead.reset();
+        if (capturedOutput != nullptr)
+        {
+            *capturedOutput = "failed to execute '" + failedTarget + "': " + std::strerror(spawnErr);
+        }
+        return (spawnErr == ENOENT || spawnErr == ENOTDIR) ? 127 : 126;
     }
 
     childReaper.adopt(pid);
-    outWrite.reset();
-    errWrite.reset();
 
     std::array<char, 256> buffer{};
     while (true)
@@ -1989,50 +2053,15 @@ int runCommandWithInheritedFds(
     }
     outRead.reset();
 
-    ExecFailure execFailure{0, kLaunchStepFailureIdx};
-    std::size_t errBytesRead = 0U;
-    char* errPtr = reinterpret_cast<char*>(&execFailure);
-    while (errBytesRead < sizeof(execFailure))
-    {
-        ssize_t const nRead = ::read(errReadFd, errPtr + errBytesRead, sizeof(execFailure) - errBytesRead);
-        if (nRead > 0)
-        {
-            errBytesRead += static_cast<std::size_t>(nRead);
-        }
-        else if (nRead == 0)
-        {
-            break;
-        }
-        else if (errno != EINTR)
-        {
-            break;
-        }
-    }
-    errRead.reset();
-
     int status = 0;
-    if (!childReaper.wait(status))
+    int waitErrno = 0;
+    if (!childReaper.wait(status, waitErrno))
     {
+        if (waitErrno == ECHILD && statusUnavailable != nullptr)
+        {
+            *statusUnavailable = true;
+        }
         return -1;
-    }
-
-    if (errBytesRead == sizeof(execFailure) && capturedOutput != nullptr)
-    {
-        std::string const failedTarget
-            = (execFailure.candidateIdx < candidates.size() && !(searchedPath && execFailure.errnum == ENOENT))
-            ? candidates[execFailure.candidateIdx]
-            : command[0];
-        std::string const launchErr = (execFailure.candidateIdx < candidates.size())
-            ? ("failed to execute '" + failedTarget + "': " + std::strerror(execFailure.errnum))
-            : ("failed to launch '" + command[0] + "': " + std::strerror(execFailure.errnum));
-        if (capturedOutput->empty())
-        {
-            *capturedOutput = launchErr;
-        }
-        else
-        {
-            *capturedOutput += "\n" + launchErr;
-        }
     }
 
     if (WIFEXITED(status))

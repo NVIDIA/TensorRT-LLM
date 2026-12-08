@@ -42,6 +42,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <wordexp.h>
 #endif
 
 namespace deep_gemm::jit
@@ -112,7 +114,89 @@ inline int runCommandWithPopen(
     return pipeGuard.close();
 }
 
-inline std::string formatNvccFailureMessage(int const nvccExitCode, std::string output)
+#if !defined(_WIN32)
+inline bool parseNvccCompilerCommand(
+    std::string const& raw, std::vector<std::string>& outArgv, std::string* errorDetail = nullptr)
+{
+    outArgv.clear();
+    if (raw.empty())
+    {
+        if (errorDetail != nullptr)
+        {
+            *errorDetail = "TRTLLM_DG_NVCC_COMPILER is empty";
+        }
+        return false;
+    }
+
+    // Preserve an existing literal executable path verbatim (including unquoted spaces or '&').
+    std::error_code ec;
+    if (std::filesystem::exists(raw, ec) && !ec && !std::filesystem::is_directory(raw, ec) && !ec)
+    {
+        outArgv.push_back(raw);
+        return true;
+    }
+
+    struct ScopedWordexp
+    {
+        wordexp_t data{};
+        bool active{false};
+
+        ~ScopedWordexp()
+        {
+            if (active)
+            {
+                ::wordfree(&data);
+            }
+        }
+    } expanded;
+
+    int const wrc = ::wordexp(raw.c_str(), &expanded.data, WRDE_NOCMD);
+    if (wrc == 0 || wrc == WRDE_NOSPACE)
+    {
+        expanded.active = true;
+    }
+    if (wrc != 0)
+    {
+        if (errorDetail != nullptr)
+        {
+            char const* reason = "invalid syntax";
+            if (wrc == WRDE_CMDSUB)
+            {
+                reason = "command substitution is not permitted";
+            }
+            else if (wrc == WRDE_BADCHAR)
+            {
+                reason = "contains unsupported shell metacharacter";
+            }
+            else if (wrc == WRDE_NOSPACE)
+            {
+                reason = "out of memory";
+            }
+            *errorDetail = "invalid TRTLLM_DG_NVCC_COMPILER '" + raw + "': " + reason;
+        }
+        return false;
+    }
+
+    if (expanded.data.we_wordc == 0U || expanded.data.we_wordv[0] == nullptr || expanded.data.we_wordv[0][0] == '\0')
+    {
+        if (errorDetail != nullptr)
+        {
+            *errorDetail = "TRTLLM_DG_NVCC_COMPILER '" + raw + "' expanded to an empty command";
+        }
+        return false;
+    }
+
+    outArgv.reserve(expanded.data.we_wordc);
+    for (std::size_t idx = 0U; idx < expanded.data.we_wordc; ++idx)
+    {
+        outArgv.emplace_back(expanded.data.we_wordv[idx]);
+    }
+    return true;
+}
+#endif
+
+inline std::string formatNvccFailureMessage(int const nvccExitCode, std::string output,
+    bool const statusUnavailable = false, std::string const& validationError = {})
 {
     while (!output.empty() && (output.back() == '\n' || output.back() == '\r' || output.back() == ' '))
     {
@@ -122,6 +206,21 @@ inline std::string formatNvccFailureMessage(int const nvccExitCode, std::string 
     if (!output.empty())
     {
         message += ": " + output;
+        if (statusUnavailable && !validationError.empty())
+        {
+            message += " (child exit status unavailable; cubin validation failed: " + validationError + ")";
+        }
+    }
+    else if (statusUnavailable)
+    {
+        if (!validationError.empty())
+        {
+            message += " (child exit status unavailable; cubin validation failed: " + validationError + ")";
+        }
+        else
+        {
+            message += " (child exit status unavailable and no valid cubin produced)";
+        }
     }
     else
     {
@@ -198,42 +297,41 @@ inline std::filesystem::path getCacheDir()
     return getDefaultUserDir() / "cache";
 }
 
-std::string getNvccCompiler()
+inline std::vector<std::string> getNvccCompilerCommand()
 {
-    static std::string compiler;
-    if (compiler.empty())
+    char const* envCompiler = getenv("TRTLLM_DG_NVCC_COMPILER");
+    if (envCompiler != nullptr && envCompiler[0] != '\0')
     {
-        // Check environment variable
-        char const* envCompiler = getenv("TRTLLM_DG_NVCC_COMPILER");
-        if (envCompiler)
+#if !defined(_WIN32)
+        std::vector<std::string> parsed;
+        std::string parseError;
+        if (!detail::parseNvccCompilerCommand(envCompiler, parsed, &parseError))
         {
-            compiler = envCompiler;
+            std::string const message = "NVCC compilation failed: " + parseError;
+            TLLM_LOG_ERROR("%s", message.c_str());
+            throw std::runtime_error(message);
         }
-        else
-        {
-            // Check CUDA_HOME
-            char const* cudaHome = getenv("CUDA_HOME");
-            if (cudaHome)
-            {
-                std::filesystem::path cudaPath(cudaHome);
-#ifdef _WIN32
-                compiler = (cudaPath / "bin" / "nvcc.exe").string();
+        return parsed;
 #else
-                compiler = (cudaPath / "bin" / "nvcc").string();
+        return {envCompiler};
 #endif
-            }
-            else
-            {
-// Default to system nvcc
-#ifdef _WIN32
-                compiler = "nvcc.exe";
-#else
-                compiler = "nvcc";
-#endif
-            }
-        }
     }
-    return compiler;
+
+    char const* cudaHome = getenv("CUDA_HOME");
+    if (cudaHome != nullptr && cudaHome[0] != '\0')
+    {
+        std::filesystem::path cudaPath(cudaHome);
+#ifdef _WIN32
+        return {(cudaPath / "bin" / "nvcc.exe").string()};
+#else
+        return {(cudaPath / "bin" / "nvcc").string()};
+#endif
+    }
+#ifdef _WIN32
+    return {"nvcc.exe"};
+#else
+    return {"nvcc"};
+#endif
 }
 
 inline tensorrt_llm::common::JitIncludeDirsResult const& getRequiredJitIncludeDirsResult()
@@ -476,6 +574,7 @@ public:
             TLLM_LOG_INFO("Generated kernel code:\n%s", code.c_str());
         }
 
+        std::unique_ptr<Runtime> prevalidatedRuntime;
         if (kJitUseNvcc)
         {
             std::filesystem::path tmpSrcPath = tmpPath / "kernel.cu";
@@ -486,7 +585,10 @@ public:
             srcFile.close();
 
             // Build command
-            std::vector<std::string> command = {getNvccCompiler(), tmpSrcPath.string(), "-o", tmpCubinPath.string()};
+            std::vector<std::string> command = getNvccCompilerCommand();
+            command.push_back(tmpSrcPath.string());
+            command.push_back("-o");
+            command.push_back(tmpCubinPath.string());
             command.insert(command.end(), flags.begin(), flags.end());
 
             // Time the compilation
@@ -494,9 +596,11 @@ public:
             std::string result;
 
 #if !defined(_WIN32)
-            int const nvccExitCode
-                = tensorrt_llm::common::runCommandWithInheritedFds(command, includeDirsResult.inheritedDirFds, &result);
+            bool nvccStatusUnavailable = false;
+            int const nvccExitCode = tensorrt_llm::common::runCommandWithInheritedFds(
+                command, includeDirsResult.inheritedDirFd, &result, &nvccStatusUnavailable);
 #else
+            bool const nvccStatusUnavailable = false;
             int const nvccExitCode = detail::runCommandWithPopen(
                 command, [](char const* cmdLine, char const* mode) { return _popen(cmdLine, mode); },
                 [](FILE* stream) { return _pclose(stream); }, &result);
@@ -508,9 +612,26 @@ public:
                 TLLM_LOG_INFO("NVCC compilation took %d ms", duration.count());
                 TLLM_LOG_INFO("Compilation log:\n%s", result.c_str());
             }
-            if (nvccExitCode != 0)
+            bool nvccSucceeded = (nvccExitCode == 0);
+            std::string cubinValidationError;
+            if (!nvccSucceeded && nvccStatusUnavailable)
             {
-                std::string const message = detail::formatNvccFailureMessage(nvccExitCode, std::move(result));
+                std::error_code ec;
+                if (!std::filesystem::is_regular_file(tmpCubinPath, ec) || ec)
+                {
+                    cubinValidationError = "no cubin file produced";
+                }
+                else
+                {
+                    prevalidatedRuntime
+                        = Runtime::tryCreateFromCubinFile(path.string(), tmpCubinPath, gemm_type, cubinValidationError);
+                    nvccSucceeded = (prevalidatedRuntime != nullptr);
+                }
+            }
+            if (!nvccSucceeded)
+            {
+                std::string const message = detail::formatNvccFailureMessage(
+                    nvccExitCode, std::move(result), nvccStatusUnavailable, cubinValidationError);
                 TLLM_LOG_ERROR("%s", message.c_str());
                 throw std::runtime_error(message);
             }
@@ -621,8 +742,9 @@ public:
             TLLM_LOG_ERROR("Warning: Failed to copy kernel files to cache: %s", e.what());
         }
 
-        // Create runtime and cache it
-        auto runtime = std::make_unique<Runtime>(path.string(), std::vector<char>(), gemm_type);
+        // Create runtime and cache it (reusing prevalidatedRuntime if already loaded on ECHILD)
+        auto runtime = prevalidatedRuntime ? std::move(prevalidatedRuntime)
+                                           : std::make_unique<Runtime>(path.string(), std::vector<char>(), gemm_type);
         Runtime* result = runtime.get();
         runtimeCache.set(path.string(), std::move(runtime));
         return result;

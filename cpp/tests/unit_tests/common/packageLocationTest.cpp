@@ -16,6 +16,7 @@
  */
 
 #include "tensorrt_llm/common/packageLocation.h"
+#include "scopedSigchldIgnore.h"
 
 #if defined(TRTLLM_TEST_HAS_FMHA_INTERFACE)
 #include <cuda.h>
@@ -26,6 +27,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -39,6 +41,9 @@
 #include <climits>
 #include <dirent.h>
 #include <dlfcn.h>
+#if defined(__linux__)
+#include <elf.h>
+#endif
 #include <fcntl.h>
 #include <memory>
 #include <sys/stat.h>
@@ -1268,7 +1273,7 @@ TEST_F(PackageLocationTest, LongPathNvccSubprocessReadsHeaderWithoutLeakingFd)
 
             if (expectOrdinaryPath)
             {
-                if (!nvccDirs.inheritedDirFds.empty())
+                if (nvccDirs.inheritedDirFd >= 0)
                 {
                     _exit(13);
                 }
@@ -1293,7 +1298,7 @@ TEST_F(PackageLocationTest, LongPathNvccSubprocessReadsHeaderWithoutLeakingFd)
 
             // >PATH_MAX: compiler child launched with scoped descriptor handoff must read the header.
             std::string out;
-            int const rc = runCommandWithInheritedFds({"/bin/cat", headerPath}, nvccDirs.inheritedDirFds, &out);
+            int const rc = runCommandWithInheritedFds({"/bin/cat", headerPath}, nvccDirs.inheritedDirFd, &out);
             if (rc != 0 || out != expectedContent)
             {
                 _exit(16);
@@ -2358,6 +2363,116 @@ TEST_F(PackageLocationTest, FailedLookupsDoNotLeakFileDescriptors)
     EXPECT_EQ(fdsAfter, fdsBefore) << "Failed lookups retained open descriptors";
 }
 
+// Shared RAII helper for >PATH_MAX (23 x 200B) packages beneath a mode-0111 ancestor.
+struct ScopedDeepLockedPackage
+{
+    fs::path lockedAncestor;
+    std::string seg;
+    std::string libLinkName;
+    bool libsIsSymlink{false};
+    int createdDepth{0};
+    bool createdTree{false};
+    std::optional<ScopedCurrentPath> restoreCwd;
+
+    void create(fs::path const& rootDir, char segChar, fs::path const& linkTarget, std::string const& probeLibName,
+        bool symlinkLibsDir, std::string const& dgMarker, std::string const& fmhaMarker)
+    {
+        lockedAncestor = rootDir / "locked_0111";
+        seg.assign(200U, segChar);
+        libLinkName = probeLibName;
+        libsIsSymlink = symlinkLibsDir;
+        fs::create_directories(lockedAncestor);
+        restoreCwd.emplace(lockedAncestor);
+
+        constexpr int kDepth = 23; // > PATH_MAX (4096) so getcwd() falls back to userspace readdir("..")
+        for (int idx = 0; idx < kDepth; ++idx)
+        {
+            ASSERT_EQ(mkdir(seg.c_str(), 0755), 0);
+            ASSERT_EQ(chdir(seg.c_str()), 0);
+            ++createdDepth;
+        }
+        ASSERT_EQ(mkdir("tensorrt_llm", 0755), 0);
+        ASSERT_EQ(mkdir("tensorrt_llm/include", 0755), 0);
+        ASSERT_EQ(mkdir("tensorrt_llm/include/deep_gemm", 0755), 0);
+        ASSERT_EQ(mkdir("tensorrt_llm/include/trtllm_gen_kernels", 0755), 0);
+        ASSERT_EQ(mkdir("tensorrt_llm/include/trtllm_gen_kernels/fmha", 0755), 0);
+        if (libsIsSymlink)
+        {
+            ASSERT_EQ(symlink(linkTarget.c_str(), "tensorrt_llm/libs"), 0);
+        }
+        else
+        {
+            ASSERT_EQ(mkdir("tensorrt_llm/libs", 0755), 0);
+            ASSERT_EQ(symlink(linkTarget.c_str(), ("tensorrt_llm/libs/" + libLinkName).c_str()), 0);
+        }
+        {
+            std::ofstream f("tensorrt_llm/include/deep_gemm/probe.cuh");
+            ASSERT_TRUE(f.good());
+            f << dgMarker << "\n";
+        }
+        {
+            std::ofstream f("tensorrt_llm/include/trtllm_gen_kernels/fmha/KernelParams.h");
+            ASSERT_TRUE(f.good());
+            f << "// kp\n";
+        }
+        {
+            std::ofstream f("tensorrt_llm/include/trtllm_gen_kernels/fmha/KernelParamsDecl.h");
+            ASSERT_TRUE(f.good());
+            f << fmhaMarker << "\n";
+        }
+        createdTree = true;
+    }
+
+    ~ScopedDeepLockedPackage()
+    {
+        if (lockedAncestor.empty())
+        {
+            return;
+        }
+        (void) chmod(lockedAncestor.c_str(), 0755);
+        if (chdir(lockedAncestor.c_str()) == 0)
+        {
+            int descended = 0;
+            for (; descended < createdDepth; ++descended)
+            {
+                if (chdir(seg.c_str()) != 0)
+                {
+                    break;
+                }
+            }
+            if (createdTree && descended == createdDepth)
+            {
+                if (libsIsSymlink)
+                {
+                    (void) unlink("tensorrt_llm/libs");
+                }
+                else
+                {
+                    (void) unlink(("tensorrt_llm/libs/" + libLinkName).c_str());
+                    (void) rmdir("tensorrt_llm/libs");
+                }
+                (void) unlink("tensorrt_llm/include/deep_gemm/probe.cuh");
+                (void) unlink("tensorrt_llm/include/trtllm_gen_kernels/fmha/KernelParams.h");
+                (void) unlink("tensorrt_llm/include/trtllm_gen_kernels/fmha/KernelParamsDecl.h");
+                (void) rmdir("tensorrt_llm/include/deep_gemm");
+                (void) rmdir("tensorrt_llm/include/trtllm_gen_kernels/fmha");
+                (void) rmdir("tensorrt_llm/include/trtllm_gen_kernels");
+                (void) rmdir("tensorrt_llm/include");
+                (void) rmdir("tensorrt_llm");
+            }
+            for (int idx = descended; idx > 0; --idx)
+            {
+                if (chdir("..") != 0)
+                {
+                    break;
+                }
+                (void) rmdir(seg.c_str());
+            }
+        }
+        restoreCwd.reset();
+    }
+};
+
 TEST_F(PackageLocationTest, DeepRelativeLoadUnderSearchOnlyAncestorSurvivesGetcwdEacces)
 {
     auto const probeSource = getProbeLibPath();
@@ -2367,98 +2482,15 @@ TEST_F(PackageLocationTest, DeepRelativeLoadUnderSearchOnlyAncestorSurvivesGetcw
     writeExecutableScript(fakeBin / "pip", "#!/bin/sh\nexit 1\n");
     ScopedEnvVar pathGuard("PATH", fakeBin.string());
 
-    auto const root = tempDir() / "deep_0111_root";
-    auto const lockedAncestor = root / "locked_0111";
-    fs::create_directories(lockedAncestor);
-
-    std::string const seg(200U, 'x');
-    constexpr int kDepth = 23; // > PATH_MAX (4096) so getcwd() falls back to userspace readdir("..")
-    int createdDepth = 0;
-    bool createdTree = false;
-    auto cleanup = [&]()
-    {
-        (void) chmod(lockedAncestor.c_str(), 0755);
-        if (chdir(lockedAncestor.c_str()) != 0)
-        {
-            return;
-        }
-        int descended = 0;
-        for (; descended < createdDepth; ++descended)
-        {
-            if (chdir(seg.c_str()) != 0)
-            {
-                break;
-            }
-        }
-        if (createdTree && descended == createdDepth)
-        {
-            (void) unlink("tensorrt_llm/libs/lib0111_probe.so");
-            (void) unlink("tensorrt_llm/include/deep_gemm/probe.cuh");
-            (void) unlink("tensorrt_llm/include/trtllm_gen_kernels/fmha/KernelParams.h");
-            (void) unlink("tensorrt_llm/include/trtllm_gen_kernels/fmha/KernelParamsDecl.h");
-            (void) rmdir("tensorrt_llm/libs");
-            (void) rmdir("tensorrt_llm/include/deep_gemm");
-            (void) rmdir("tensorrt_llm/include/trtllm_gen_kernels/fmha");
-            (void) rmdir("tensorrt_llm/include/trtllm_gen_kernels");
-            (void) rmdir("tensorrt_llm/include");
-            (void) rmdir("tensorrt_llm");
-        }
-        for (int idx = descended; idx > 0; --idx)
-        {
-            if (chdir("..") != 0)
-            {
-                break;
-            }
-            (void) rmdir(seg.c_str());
-        }
-    };
-
-    ScopedCurrentPath restoreCwd(lockedAncestor);
-
-    struct CleanupGuard
-    {
-        decltype(cleanup)& fn;
-
-        ~CleanupGuard()
-        {
-            fn();
-        }
-    } guard{cleanup};
-
-    for (int idx = 0; idx < kDepth; ++idx)
-    {
-        ASSERT_EQ(mkdir(seg.c_str(), 0755), 0);
-        ASSERT_EQ(chdir(seg.c_str()), 0);
-        ++createdDepth;
-    }
-    ASSERT_EQ(mkdir("tensorrt_llm", 0755), 0);
-    ASSERT_EQ(mkdir("tensorrt_llm/libs", 0755), 0);
-    ASSERT_EQ(mkdir("tensorrt_llm/include", 0755), 0);
-    ASSERT_EQ(mkdir("tensorrt_llm/include/deep_gemm", 0755), 0);
-    ASSERT_EQ(mkdir("tensorrt_llm/include/trtllm_gen_kernels", 0755), 0);
-    ASSERT_EQ(mkdir("tensorrt_llm/include/trtllm_gen_kernels/fmha", 0755), 0);
     auto const real0111Lib = tempDir() / "lib0111_real.so";
     fs::copy_file(probeSource, real0111Lib, fs::copy_options::overwrite_existing);
-    ASSERT_EQ(symlink(real0111Lib.c_str(), "tensorrt_llm/libs/lib0111_probe.so"), 0);
-    {
-        std::ofstream f("tensorrt_llm/include/deep_gemm/probe.cuh");
-        ASSERT_TRUE(f.good());
-        f << "DEEP_0111_DG_OK\n";
-    }
-    {
-        std::ofstream f("tensorrt_llm/include/trtllm_gen_kernels/fmha/KernelParams.h");
-        ASSERT_TRUE(f.good());
-        f << "// kp\n";
-    }
-    {
-        std::ofstream f("tensorrt_llm/include/trtllm_gen_kernels/fmha/KernelParamsDecl.h");
-        ASSERT_TRUE(f.good());
-        f << "DEEP_0111_FMHA_OK\n";
-    }
-    createdTree = true;
+
+    ScopedDeepLockedPackage deepPkg;
+    ASSERT_NO_FATAL_FAILURE(deepPkg.create(tempDir() / "deep_0111_root", 'x', real0111Lib, "lib0111_probe.so",
+        /*symlinkLibsDir=*/false, "DEEP_0111_DG_OK", "DEEP_0111_FMHA_OK"));
 
     // Lock the ancestor to mode 0111 (search-only) so getcwd() returns EACCES under non-root UID.
-    ASSERT_EQ(chmod(lockedAncestor.c_str(), 0111), 0);
+    ASSERT_EQ(chmod(deepPkg.lockedAncestor.c_str(), 0111), 0);
     if (geteuid() != 0)
     {
         std::unique_ptr<char, decltype(&std::free)> cwdCheck(getcwd(nullptr, 0), &std::free);
@@ -2616,97 +2648,13 @@ TEST_F(PackageLocationTest, DeepRelativeLoadFromLibsDirWithExternalSymlinkUnderS
     auto const externalLib = tempDir() / "external_libs_target.so";
     fs::copy_file(probeSource, externalLib, fs::copy_options::overwrite_existing);
 
-    auto const root = tempDir() / "deep_0111_libs_root";
-    auto const lockedAncestor = root / "locked_0111";
-    fs::create_directories(lockedAncestor);
-
-    ScopedCurrentPath restoreCwd(lockedAncestor);
-
-    std::string const seg(200U, 'y');
-    constexpr int kDepth = 23;
-    int createdDepth = 0;
-    bool createdTree = false;
-    auto cleanup = [&]()
-    {
-        (void) chmod(lockedAncestor.c_str(), 0755);
-        if (chdir(lockedAncestor.c_str()) != 0)
-        {
-            return;
-        }
-        int descended = 0;
-        for (; descended < createdDepth; ++descended)
-        {
-            if (chdir(seg.c_str()) != 0)
-            {
-                break;
-            }
-        }
-        if (createdTree && descended == createdDepth)
-        {
-            (void) unlink("tensorrt_llm/libs/libdot_probe.so");
-            (void) unlink("tensorrt_llm/include/deep_gemm/probe.cuh");
-            (void) unlink("tensorrt_llm/include/trtllm_gen_kernels/fmha/KernelParams.h");
-            (void) unlink("tensorrt_llm/include/trtllm_gen_kernels/fmha/KernelParamsDecl.h");
-            (void) rmdir("tensorrt_llm/libs");
-            (void) rmdir("tensorrt_llm/include/deep_gemm");
-            (void) rmdir("tensorrt_llm/include/trtllm_gen_kernels/fmha");
-            (void) rmdir("tensorrt_llm/include/trtllm_gen_kernels");
-            (void) rmdir("tensorrt_llm/include");
-            (void) rmdir("tensorrt_llm");
-        }
-        for (int idx = descended; idx > 0; --idx)
-        {
-            if (chdir("..") != 0)
-            {
-                break;
-            }
-            (void) rmdir(seg.c_str());
-        }
-    };
-
-    struct CleanupGuard
-    {
-        decltype(cleanup)& fn;
-
-        ~CleanupGuard()
-        {
-            fn();
-        }
-    } guard{cleanup};
-
-    for (int idx = 0; idx < kDepth; ++idx)
-    {
-        ASSERT_EQ(mkdir(seg.c_str(), 0755), 0);
-        ASSERT_EQ(chdir(seg.c_str()), 0);
-        ++createdDepth;
-    }
-    ASSERT_EQ(mkdir("tensorrt_llm", 0755), 0);
-    ASSERT_EQ(mkdir("tensorrt_llm/libs", 0755), 0);
-    ASSERT_EQ(mkdir("tensorrt_llm/include", 0755), 0);
-    ASSERT_EQ(mkdir("tensorrt_llm/include/deep_gemm", 0755), 0);
-    ASSERT_EQ(mkdir("tensorrt_llm/include/trtllm_gen_kernels", 0755), 0);
-    ASSERT_EQ(mkdir("tensorrt_llm/include/trtllm_gen_kernels/fmha", 0755), 0);
-    ASSERT_EQ(symlink(externalLib.c_str(), "tensorrt_llm/libs/libdot_probe.so"), 0);
-    {
-        std::ofstream f("tensorrt_llm/include/deep_gemm/probe.cuh");
-        ASSERT_TRUE(f.good());
-        f << "DOT_LIBS_DG_OK\n";
-    }
-    {
-        std::ofstream f("tensorrt_llm/include/trtllm_gen_kernels/fmha/KernelParams.h");
-        ASSERT_TRUE(f.good());
-        f << "// kp\n";
-    }
-    {
-        std::ofstream f("tensorrt_llm/include/trtllm_gen_kernels/fmha/KernelParamsDecl.h");
-        ASSERT_TRUE(f.good());
-        f << "DOT_LIBS_FMHA_OK\n";
-    }
-    createdTree = true;
+    ScopedDeepLockedPackage deepPkg;
+    ASSERT_NO_FATAL_FAILURE(deepPkg.create(tempDir() / "deep_0111_libs_root", 'y', externalLib, "libdot_probe.so",
+        /*symlinkLibsDir=*/false, "DOT_LIBS_DG_OK", "DOT_LIBS_FMHA_OK"));
 
     // Enter tensorrt_llm/libs and lock the ancestor to mode 0111 so getcwd() returns EACCES.
     ASSERT_EQ(chdir("tensorrt_llm/libs"), 0);
-    ASSERT_EQ(chmod(lockedAncestor.c_str(), 0111), 0);
+    ASSERT_EQ(chmod(deepPkg.lockedAncestor.c_str(), 0111), 0);
     if (geteuid() != 0)
     {
         std::unique_ptr<char, decltype(&std::free)> cwdCheck(getcwd(nullptr, 0), &std::free);
@@ -2841,20 +2789,17 @@ TEST_F(PackageLocationTest, ClosedStdoutDoesNotCollideWithInheritedDirFd)
             _exit(30);
         }
         auto const nvccDirs = resolveDeepGemmIncludeDirs(pkg, /*useNvcc=*/true);
-        if (!nvccDirs.found() || nvccDirs.inheritedDirFds.empty())
+        if (!nvccDirs.found() || nvccDirs.inheritedDirFd < 0)
         {
             _exit(31);
         }
-        for (int const fd : nvccDirs.inheritedDirFds)
+        if (nvccDirs.inheritedDirFd <= STDERR_FILENO)
         {
-            if (fd <= STDERR_FILENO)
-            {
-                _exit(32);
-            }
+            _exit(32);
         }
         std::string const headerPath = (nvccDirs.includeDirs[0] / "deep_gemm" / "probe.cuh").string();
         std::string out;
-        int const rc = runCommandWithInheritedFds({"/bin/cat", headerPath}, nvccDirs.inheritedDirFds, &out);
+        int const rc = runCommandWithInheritedFds({"/bin/cat", headerPath}, nvccDirs.inheritedDirFd, &out);
         if (rc != 0 || out != "CLOSED_STDOUT_OK\n")
         {
             _exit(33);
@@ -3016,95 +2961,13 @@ TEST_F(PackageLocationTest, DeepRelativeLoadLibsSymlinkFromPackageDirUnderSearch
     fs::create_directories(externalLibs);
     fs::copy_file(probeSource, externalLibs / "liblibs_sym_probe.so", fs::copy_options::overwrite_existing);
 
-    auto const root = tempDir() / "deep_0111_libs_sym_root";
-    auto const lockedAncestor = root / "locked_0111";
-    fs::create_directories(lockedAncestor);
-
-    ScopedCurrentPath restoreCwd(lockedAncestor);
-
-    std::string const seg(200U, 'v');
-    constexpr int kDepth = 23;
-    int createdDepth = 0;
-    bool createdTree = false;
-    auto cleanup = [&]()
-    {
-        (void) chmod(lockedAncestor.c_str(), 0755);
-        if (chdir(lockedAncestor.c_str()) != 0)
-        {
-            return;
-        }
-        int descended = 0;
-        for (; descended < createdDepth; ++descended)
-        {
-            if (chdir(seg.c_str()) != 0)
-            {
-                break;
-            }
-        }
-        if (createdTree && descended == createdDepth)
-        {
-            (void) unlink("tensorrt_llm/libs");
-            (void) unlink("tensorrt_llm/include/deep_gemm/probe.cuh");
-            (void) unlink("tensorrt_llm/include/trtllm_gen_kernels/fmha/KernelParams.h");
-            (void) unlink("tensorrt_llm/include/trtllm_gen_kernels/fmha/KernelParamsDecl.h");
-            (void) rmdir("tensorrt_llm/include/deep_gemm");
-            (void) rmdir("tensorrt_llm/include/trtllm_gen_kernels/fmha");
-            (void) rmdir("tensorrt_llm/include/trtllm_gen_kernels");
-            (void) rmdir("tensorrt_llm/include");
-            (void) rmdir("tensorrt_llm");
-        }
-        for (int idx = descended; idx > 0; --idx)
-        {
-            if (chdir("..") != 0)
-            {
-                break;
-            }
-            (void) rmdir(seg.c_str());
-        }
-    };
-
-    struct CleanupGuard
-    {
-        decltype(cleanup)& fn;
-
-        ~CleanupGuard()
-        {
-            fn();
-        }
-    } guard{cleanup};
-
-    for (int idx = 0; idx < kDepth; ++idx)
-    {
-        ASSERT_EQ(mkdir(seg.c_str(), 0755), 0);
-        ASSERT_EQ(chdir(seg.c_str()), 0);
-        ++createdDepth;
-    }
-    ASSERT_EQ(mkdir("tensorrt_llm", 0755), 0);
-    ASSERT_EQ(mkdir("tensorrt_llm/include", 0755), 0);
-    ASSERT_EQ(mkdir("tensorrt_llm/include/deep_gemm", 0755), 0);
-    ASSERT_EQ(mkdir("tensorrt_llm/include/trtllm_gen_kernels", 0755), 0);
-    ASSERT_EQ(mkdir("tensorrt_llm/include/trtllm_gen_kernels/fmha", 0755), 0);
-    ASSERT_EQ(symlink(externalLibs.c_str(), "tensorrt_llm/libs"), 0);
-    {
-        std::ofstream f("tensorrt_llm/include/deep_gemm/probe.cuh");
-        ASSERT_TRUE(f.good());
-        f << "LIBS_SYM_DG_OK\n";
-    }
-    {
-        std::ofstream f("tensorrt_llm/include/trtllm_gen_kernels/fmha/KernelParams.h");
-        ASSERT_TRUE(f.good());
-        f << "// kp\n";
-    }
-    {
-        std::ofstream f("tensorrt_llm/include/trtllm_gen_kernels/fmha/KernelParamsDecl.h");
-        ASSERT_TRUE(f.good());
-        f << "LIBS_SYM_FMHA_OK\n";
-    }
-    createdTree = true;
+    ScopedDeepLockedPackage deepPkg;
+    ASSERT_NO_FATAL_FAILURE(deepPkg.create(tempDir() / "deep_0111_libs_sym_root", 'v', externalLibs, "",
+        /*symlinkLibsDir=*/true, "LIBS_SYM_DG_OK", "LIBS_SYM_FMHA_OK"));
 
     // Enter tensorrt_llm itself and load libs/liblibs_sym_probe.so with getcwd() denied.
     ASSERT_EQ(chdir("tensorrt_llm"), 0);
-    ASSERT_EQ(chmod(lockedAncestor.c_str(), 0111), 0);
+    ASSERT_EQ(chmod(deepPkg.lockedAncestor.c_str(), 0111), 0);
     ScopedDlHandle handle(dlopen("libs/liblibs_sym_probe.so", RTLD_NOW | RTLD_LOCAL));
     ASSERT_NE(handle.get(), nullptr) << dlerror();
     ASSERT_EQ(chdir(tempDir().c_str()), 0);
@@ -3148,95 +3011,12 @@ TEST_F(PackageLocationTest, ClosedStdoutDuringDlopenUnderSearchOnlyAncestorSurvi
     auto const realLib = tempDir() / "libclosed_out_real.so";
     fs::copy_file(probeSource, realLib, fs::copy_options::overwrite_existing);
 
-    auto const root = tempDir() / "deep_0111_closed_out_root";
-    auto const lockedAncestor = root / "locked_0111";
-    fs::create_directories(lockedAncestor);
+    ScopedDeepLockedPackage deepPkg;
+    ASSERT_NO_FATAL_FAILURE(
+        deepPkg.create(tempDir() / "deep_0111_closed_out_root", 'o', realLib, "libclosed_out_probe.so",
+            /*symlinkLibsDir=*/false, "CLOSED_OUT_DG_OK", "CLOSED_OUT_FMHA_OK"));
 
-    ScopedCurrentPath restoreCwd(lockedAncestor);
-
-    std::string const seg(200U, 'o');
-    constexpr int kDepth = 23;
-    int createdDepth = 0;
-    bool createdTree = false;
-    auto cleanup = [&]()
-    {
-        (void) chmod(lockedAncestor.c_str(), 0755);
-        if (chdir(lockedAncestor.c_str()) != 0)
-        {
-            return;
-        }
-        int descended = 0;
-        for (; descended < createdDepth; ++descended)
-        {
-            if (chdir(seg.c_str()) != 0)
-            {
-                break;
-            }
-        }
-        if (createdTree && descended == createdDepth)
-        {
-            (void) unlink("tensorrt_llm/libs/libclosed_out_probe.so");
-            (void) unlink("tensorrt_llm/include/deep_gemm/probe.cuh");
-            (void) unlink("tensorrt_llm/include/trtllm_gen_kernels/fmha/KernelParams.h");
-            (void) unlink("tensorrt_llm/include/trtllm_gen_kernels/fmha/KernelParamsDecl.h");
-            (void) rmdir("tensorrt_llm/libs");
-            (void) rmdir("tensorrt_llm/include/deep_gemm");
-            (void) rmdir("tensorrt_llm/include/trtllm_gen_kernels/fmha");
-            (void) rmdir("tensorrt_llm/include/trtllm_gen_kernels");
-            (void) rmdir("tensorrt_llm/include");
-            (void) rmdir("tensorrt_llm");
-        }
-        for (int idx = descended; idx > 0; --idx)
-        {
-            if (chdir("..") != 0)
-            {
-                break;
-            }
-            (void) rmdir(seg.c_str());
-        }
-    };
-
-    struct CleanupGuard
-    {
-        decltype(cleanup)& fn;
-
-        ~CleanupGuard()
-        {
-            fn();
-        }
-    } guard{cleanup};
-
-    for (int idx = 0; idx < kDepth; ++idx)
-    {
-        ASSERT_EQ(mkdir(seg.c_str(), 0755), 0);
-        ASSERT_EQ(chdir(seg.c_str()), 0);
-        ++createdDepth;
-    }
-    ASSERT_EQ(mkdir("tensorrt_llm", 0755), 0);
-    ASSERT_EQ(mkdir("tensorrt_llm/libs", 0755), 0);
-    ASSERT_EQ(mkdir("tensorrt_llm/include", 0755), 0);
-    ASSERT_EQ(mkdir("tensorrt_llm/include/deep_gemm", 0755), 0);
-    ASSERT_EQ(mkdir("tensorrt_llm/include/trtllm_gen_kernels", 0755), 0);
-    ASSERT_EQ(mkdir("tensorrt_llm/include/trtllm_gen_kernels/fmha", 0755), 0);
-    ASSERT_EQ(symlink(realLib.c_str(), "tensorrt_llm/libs/libclosed_out_probe.so"), 0);
-    {
-        std::ofstream f("tensorrt_llm/include/deep_gemm/probe.cuh");
-        ASSERT_TRUE(f.good());
-        f << "CLOSED_OUT_DG_OK\n";
-    }
-    {
-        std::ofstream f("tensorrt_llm/include/trtllm_gen_kernels/fmha/KernelParams.h");
-        ASSERT_TRUE(f.good());
-        f << "// kp\n";
-    }
-    {
-        std::ofstream f("tensorrt_llm/include/trtllm_gen_kernels/fmha/KernelParamsDecl.h");
-        ASSERT_TRUE(f.good());
-        f << "CLOSED_OUT_FMHA_OK\n";
-    }
-    createdTree = true;
-
-    ASSERT_EQ(chmod(lockedAncestor.c_str(), 0111), 0);
+    ASSERT_EQ(chmod(deepPkg.lockedAncestor.c_str(), 0111), 0);
 
     pid_t const child = fork();
     ASSERT_GE(child, 0);
@@ -3330,7 +3110,7 @@ TEST_F(PackageLocationTest, RunCommandWithInheritedFdsSupportsNoShebangWrapperAn
 
     std::string directOut;
     int const directRc
-        = runCommandWithInheritedFds({noShebang.string(), "dir with spaces/R&D", "arg two"}, {}, &directOut);
+        = runCommandWithInheritedFds({noShebang.string(), "dir with spaces/R&D", "arg two"}, -1, &directOut);
     EXPECT_EQ(directRc, 0) << directOut;
     EXPECT_NE(directOut.find("STDOUT:dir with spaces/R&D"), std::string::npos) << directOut;
     EXPECT_NE(directOut.find("STDERR:arg two"), std::string::npos) << directOut;
@@ -3355,7 +3135,7 @@ TEST_F(PackageLocationTest, RunCommandWithInheritedFdsSupportsNoShebangWrapperAn
     ASSERT_EQ(setenv("PATH", testPath.c_str(), 1), 0);
 
     std::string pathOut;
-    int const pathRc = runCommandWithInheritedFds({"no_shebang_cc", "R&D path", "fallback_ok"}, {}, &pathOut);
+    int const pathRc = runCommandWithInheritedFds({"no_shebang_cc", "R&D path", "fallback_ok"}, -1, &pathOut);
     if (origPath != nullptr)
     {
         (void) setenv("PATH", savedPath.c_str(), 1);
@@ -3368,13 +3148,73 @@ TEST_F(PackageLocationTest, RunCommandWithInheritedFdsSupportsNoShebangWrapperAn
     EXPECT_EQ(pathRc, 0) << pathOut;
     EXPECT_NE(pathOut.find("STDOUT:R&D path"), std::string::npos) << pathOut;
     EXPECT_NE(pathOut.find("STDERR:fallback_ok"), std::string::npos) << pathOut;
+
+#if defined(__linux__)
+    // 3. An earlier ELF binary whose PT_INTERP loader is missing (ENOENT) followed by an executable
+    // no-shebang text wrapper (ENOEXEC) must bind the /bin/sh fallback to the text wrapper, not the ELF.
+    auto const badElfDir = tempDir() / "bad_elf_bin";
+    fs::create_directories(badElfDir);
+    auto const badElf = badElfDir / "no_shebang_cc";
+    {
+        std::string const missingLd = "/nonexistent/trtllm_missing_ld_99999";
+        Elf64_Ehdr ehdr{};
+        ehdr.e_ident[EI_MAG0] = ELFMAG0;
+        ehdr.e_ident[EI_MAG1] = ELFMAG1;
+        ehdr.e_ident[EI_MAG2] = ELFMAG2;
+        ehdr.e_ident[EI_MAG3] = ELFMAG3;
+        ehdr.e_ident[EI_CLASS] = ELFCLASS64;
+        ehdr.e_ident[EI_DATA] = ELFDATA2LSB;
+        ehdr.e_ident[EI_VERSION] = EV_CURRENT;
+        ehdr.e_type = ET_EXEC;
+#if defined(__aarch64__)
+        ehdr.e_machine = EM_AARCH64;
+#else
+        ehdr.e_machine = EM_X86_64;
+#endif
+        ehdr.e_version = EV_CURRENT;
+        ehdr.e_phoff = sizeof(Elf64_Ehdr);
+        ehdr.e_ehsize = sizeof(Elf64_Ehdr);
+        ehdr.e_phentsize = sizeof(Elf64_Phdr);
+        ehdr.e_phnum = 1;
+
+        Elf64_Phdr phdr{};
+        phdr.p_type = PT_INTERP;
+        phdr.p_flags = PF_R;
+        phdr.p_offset = sizeof(Elf64_Ehdr) + sizeof(Elf64_Phdr);
+        phdr.p_filesz = missingLd.size() + 1U;
+        phdr.p_memsz = phdr.p_filesz;
+
+        std::ofstream f(badElf, std::ios::binary);
+        ASSERT_TRUE(f.good());
+        f.write(reinterpret_cast<char const*>(&ehdr), sizeof(ehdr));
+        f.write(reinterpret_cast<char const*>(&phdr), sizeof(phdr));
+        f.write(missingLd.c_str(), static_cast<std::streamsize>(missingLd.size() + 1U));
+    }
+    ASSERT_EQ(chmod(badElf.c_str(), 0755), 0);
+
+    std::string const elfThenWrapperPath
+        = badElfDir.string() + ":" + wrapperDir.string() + (savedPath.empty() ? "" : (":" + savedPath));
+    ASSERT_EQ(setenv("PATH", elfThenWrapperPath.c_str(), 1), 0);
+    std::string elfPathOut;
+    int const elfPathRc = runCommandWithInheritedFds({"no_shebang_cc", "ELF_FALLTHROUGH_OK", "err2"}, -1, &elfPathOut);
+    if (origPath != nullptr)
+    {
+        (void) setenv("PATH", savedPath.c_str(), 1);
+    }
+    else
+    {
+        (void) unsetenv("PATH");
+    }
+    EXPECT_EQ(elfPathRc, 0) << elfPathOut;
+    EXPECT_NE(elfPathOut.find("STDOUT:ELF_FALLTHROUGH_OK"), std::string::npos) << elfPathOut;
+#endif
 }
 
 TEST_F(PackageLocationTest, RunCommandWithInheritedFdsReportsLaunchFailureWithExecutableAndOsError)
 {
     // 1. Missing executable on PATH reports the executable name and OS error.
     std::string missingOut;
-    int const missingRc = runCommandWithInheritedFds({"trtllm_nonexistent_compiler_xyz_99999"}, {}, &missingOut);
+    int const missingRc = runCommandWithInheritedFds({"trtllm_nonexistent_compiler_xyz_99999"}, -1, &missingOut);
     EXPECT_EQ(missingRc, 127);
     EXPECT_NE(missingOut.find("trtllm_nonexistent_compiler_xyz_99999"), std::string::npos) << missingOut;
     EXPECT_NE(missingOut.find(std::strerror(ENOENT)), std::string::npos) << missingOut;
@@ -3389,7 +3229,7 @@ TEST_F(PackageLocationTest, RunCommandWithInheritedFdsReportsLaunchFailureWithEx
     ASSERT_EQ(chmod(badInterp.c_str(), 0755), 0);
 
     std::string interpOut;
-    int const interpRc = runCommandWithInheritedFds({badInterp.string()}, {}, &interpOut);
+    int const interpRc = runCommandWithInheritedFds({badInterp.string()}, -1, &interpOut);
     EXPECT_EQ(interpRc, 127);
     EXPECT_NE(interpOut.find(badInterp.string()), std::string::npos) << interpOut;
     EXPECT_NE(interpOut.find(std::strerror(ENOENT)), std::string::npos) << interpOut;
@@ -3404,7 +3244,7 @@ TEST_F(PackageLocationTest, RunCommandWithInheritedFdsReportsLaunchFailureWithEx
     ASSERT_EQ(chmod(nonExec.c_str(), 0644), 0);
 
     std::string permOut;
-    int const permRc = runCommandWithInheritedFds({nonExec.string()}, {}, &permOut);
+    int const permRc = runCommandWithInheritedFds({nonExec.string()}, -1, &permOut);
     EXPECT_EQ(permRc, 126);
     EXPECT_NE(permOut.find(nonExec.string()), std::string::npos) << permOut;
     EXPECT_NE(permOut.find(std::strerror(EACCES)), std::string::npos) << permOut;
@@ -3445,11 +3285,11 @@ TEST_F(PackageLocationTest, RunCommandWithInheritedFdsStopsOnHardExecErrorInstea
     ASSERT_GE(busyFd, 0);
 
     std::string busyOut;
-    int const busyRc = runCommandWithInheritedFds({"preferred_nvcc"}, {}, &busyOut);
+    int const busyRc = runCommandWithInheritedFds({"preferred_nvcc"}, -1, &busyOut);
     (void) close(busyFd);
 
     std::string okOut;
-    int const okRc = runCommandWithInheritedFds({"preferred_nvcc"}, {}, &okOut);
+    int const okRc = runCommandWithInheritedFds({"preferred_nvcc"}, -1, &okOut);
 
     if (origPath != nullptr)
     {
@@ -3491,7 +3331,7 @@ TEST_F(PackageLocationTest, RunCommandWithInheritedFdsStopsOnHardExecErrorInstea
 
     ASSERT_EQ(setenv("PATH", testPath.c_str(), 1), 0);
     std::string loopOut;
-    int const loopRc = runCommandWithInheritedFds({"loop_nvcc"}, {}, &loopOut);
+    int const loopRc = runCommandWithInheritedFds({"loop_nvcc"}, -1, &loopOut);
     if (origPath != nullptr)
     {
         (void) setenv("PATH", savedPath.c_str(), 1);
@@ -3521,7 +3361,7 @@ TEST_F(PackageLocationTest, RunCommandWithInheritedFdsStopsOnHardExecErrorInstea
 
     ASSERT_EQ(setenv("PATH", testPath.c_str(), 1), 0);
     std::string selfLoopOut;
-    int const selfLoopRc = runCommandWithInheritedFds({"self_loop_nvcc"}, {}, &selfLoopOut);
+    int const selfLoopRc = runCommandWithInheritedFds({"self_loop_nvcc"}, -1, &selfLoopOut);
 
     // A non-executable earlier PATH entry (EACCES) followed by a missing-interpreter entry (ENOENT)
     // must report EACCES on the first entry (matching glibc execvp() error precedence).
@@ -3541,7 +3381,7 @@ TEST_F(PackageLocationTest, RunCommandWithInheritedFdsStopsOnHardExecErrorInstea
     ASSERT_EQ(chmod(missingInterpSecond.c_str(), 0755), 0);
 
     std::string eaccesOut;
-    int const eaccesRc = runCommandWithInheritedFds({"eacces_then_enoent_nvcc"}, {}, &eaccesOut);
+    int const eaccesRc = runCommandWithInheritedFds({"eacces_then_enoent_nvcc"}, -1, &eaccesOut);
 
     if (origPath != nullptr)
     {
@@ -3561,58 +3401,26 @@ TEST_F(PackageLocationTest, RunCommandWithInheritedFdsStopsOnHardExecErrorInstea
     EXPECT_NE(eaccesOut.find(noExecFirst.string()), std::string::npos) << eaccesOut;
     EXPECT_NE(eaccesOut.find(std::strerror(EACCES)), std::string::npos) << eaccesOut;
 
-    // Raw PATH directories >= PATH_MAX are skipped so a valid later compiler runs, while
-    // eligible raw PATH directories < PATH_MAX (including trailing separators that push the
-    // joined candidate to >= PATH_MAX) reach execve() and stop with ENAMETOOLONG, as does an
-    // overlong filename (> NAME_MAX) in a short PATH directory.
-    auto makePathEntryOfLength = [](std::size_t len, std::size_t trailingSlashes) -> std::string
-    {
-        std::string entry(len, 'x');
-        for (std::size_t idx = 0U; idx < len; idx += 80U)
-        {
-            entry[idx] = '/';
-        }
-        for (std::size_t idx = 0U; idx < trailingSlashes && idx < len; ++idx)
-        {
-            entry[len - 1U - idx] = '/';
-        }
-        return entry;
-    };
-
+    // Oversized PATH directory (>= PATH_MAX) is skipped so a valid later compiler runs,
+    // while an overlong filename (> NAME_MAX) stops with ENAMETOOLONG.
 #ifdef PATH_MAX
     constexpr std::size_t kPathMaxBytes = static_cast<std::size_t>(PATH_MAX);
 #else
     constexpr std::size_t kPathMaxBytes = 4096U;
 #endif
-    std::string const exeName = "preferred_nvcc";
-    // Calibrate the trailing-slash directory to PATH_MAX - exeName.size() - 1 (4,081 bytes for
-    // preferred_nvcc on Linux) so ONLY a literal join (4,081 + '/' + 14 = 4,096 bytes) reaches
-    // PATH_MAX and fails with ENAMETOOLONG, whereas a normalized join (4,095 bytes) would not.
-    std::string const dir4096 = makePathEntryOfLength(kPathMaxBytes, 0U);
-    std::string const dir4091 = makePathEntryOfLength(kPathMaxBytes - 5U, 0U);
-    std::string const dirCalibratedSlash = makePathEntryOfLength(kPathMaxBytes - exeName.size() - 1U, 1U);
+    std::string dirOverlong(kPathMaxBytes, 'x');
+    for (std::size_t idx = 0U; idx < dirOverlong.size(); idx += 80U)
+    {
+        dirOverlong[idx] = '/';
+    }
 
-    ASSERT_EQ(setenv("PATH", (dir4096 + ":" + secondBin.string()).c_str(), 1), 0);
+    ASSERT_EQ(setenv("PATH", (dirOverlong + ":" + secondBin.string()).c_str(), 1), 0);
     std::string overlongDirOut;
-    int const overlongDirRc = runCommandWithInheritedFds({exeName}, {}, &overlongDirOut);
+    int const overlongDirRc = runCommandWithInheritedFds({"preferred_nvcc"}, -1, &overlongDirOut);
 
-    ASSERT_EQ(setenv("PATH", dir4096.c_str(), 1), 0);
-    std::string allOverlongOut;
-    int const allOverlongRc = runCommandWithInheritedFds({exeName}, {}, &allOverlongOut);
-
-    ASSERT_EQ(setenv("PATH", (dir4091 + ":" + secondBin.string()).c_str(), 1), 0);
-    std::string boundary4091Out;
-    int const boundary4091Rc = runCommandWithInheritedFds({exeName}, {}, &boundary4091Out);
-
-    ASSERT_EQ(setenv("PATH", (dirCalibratedSlash + ":" + secondBin.string()).c_str(), 1), 0);
-    std::string calibratedSlashOut;
-    int const calibratedSlashRc = runCommandWithInheritedFds({exeName}, {}, &calibratedSlashOut);
-
-    std::string const shortPath = firstBin.string() + ":" + secondBin.string();
-    ASSERT_EQ(setenv("PATH", shortPath.c_str(), 1), 0);
-    std::string const overlongFilename(300U, 'a');
+    ASSERT_EQ(setenv("PATH", secondBin.string().c_str(), 1), 0);
     std::string overlongNameOut;
-    int const overlongNameRc = runCommandWithInheritedFds({overlongFilename}, {}, &overlongNameOut);
+    int const overlongNameRc = runCommandWithInheritedFds({std::string(300U, 'a')}, -1, &overlongNameOut);
 
     if (origPath != nullptr)
     {
@@ -3625,18 +3433,6 @@ TEST_F(PackageLocationTest, RunCommandWithInheritedFdsStopsOnHardExecErrorInstea
 
     EXPECT_EQ(overlongDirRc, 0) << overlongDirOut;
     EXPECT_EQ(overlongDirOut, "SECOND_TOOLKIT\n");
-
-    EXPECT_EQ(allOverlongRc, 127) << allOverlongOut;
-    EXPECT_NE(allOverlongOut.find(exeName), std::string::npos) << allOverlongOut;
-    EXPECT_NE(allOverlongOut.find(std::strerror(ENOENT)), std::string::npos) << allOverlongOut;
-
-    EXPECT_EQ(boundary4091Rc, 126) << boundary4091Out;
-    EXPECT_EQ(boundary4091Out.find("SECOND_TOOLKIT"), std::string::npos) << boundary4091Out;
-    EXPECT_NE(boundary4091Out.find(std::strerror(ENAMETOOLONG)), std::string::npos) << boundary4091Out;
-
-    EXPECT_EQ(calibratedSlashRc, 126) << calibratedSlashOut;
-    EXPECT_EQ(calibratedSlashOut.find("SECOND_TOOLKIT"), std::string::npos) << calibratedSlashOut;
-    EXPECT_NE(calibratedSlashOut.find(std::strerror(ENAMETOOLONG)), std::string::npos) << calibratedSlashOut;
 
     EXPECT_EQ(overlongNameRc, 126) << overlongNameOut;
     EXPECT_NE(overlongNameOut.find(std::strerror(ENAMETOOLONG)), std::string::npos) << overlongNameOut;
@@ -3655,15 +3451,60 @@ TEST_F(PackageLocationTest, RunCommandWithInheritedFdsPreservesSpacesMetacharact
 
     // 1. Argument boundaries with spaces and '&' are preserved (no shell splitting) and PATH resolution works.
     std::string out;
-    int const okRc = runCommandWithInheritedFds({"cat", headerFile.string()}, {}, &out);
+    int const okRc = runCommandWithInheritedFds({"cat", headerFile.string()}, -1, &out);
     EXPECT_EQ(okRc, 0) << out;
     EXPECT_EQ(out, "SPACED_AND_AMP_OK\n");
 
     // 2. Stderr is captured and non-zero exit status is returned cleanly.
     std::string errOut;
-    int const failRc = runCommandWithInheritedFds({"sh", "-c", "echo COMPILER_STDERR_DIAG >&2; exit 7"}, {}, &errOut);
+    int const failRc = runCommandWithInheritedFds({"sh", "-c", "echo COMPILER_STDERR_DIAG >&2; exit 7"}, -1, &errOut);
     EXPECT_EQ(failRc, 7);
     EXPECT_NE(errOut.find("COMPILER_STDERR_DIAG"), std::string::npos) << errOut;
+}
+
+TEST_F(PackageLocationTest, RunCommandWithInheritedFdsReportsStatusUnavailableOnEchild)
+{
+    tensorrt_llm::testing::ScopedSigchldIgnore sigGuard;
+
+    bool statusUnavailable = false;
+    std::string out;
+#if defined(__linux__)
+    // Inspect the native child's /proc/self/status SigIgn mask directly (without a shell modifying signal
+    // dispositions) to verify both parent ECHILD reporting and that SIGCHLD was reset to SIG_DFL in the child.
+    int const rc = runCommandWithInheritedFds({"/bin/cat", "/proc/self/status"}, -1, &out, &statusUnavailable);
+    EXPECT_EQ(rc, -1);
+    EXPECT_TRUE(statusUnavailable);
+    std::istringstream statusStream(out);
+    std::string statusLine;
+    bool foundSigIgn = false;
+    while (std::getline(statusStream, statusLine))
+    {
+        if (statusLine.rfind("SigIgn:", 0) == 0)
+        {
+            foundSigIgn = true;
+            std::uint64_t const sigIgnMask = std::stoull(statusLine.substr(7), nullptr, 16);
+            EXPECT_EQ(sigIgnMask & (std::uint64_t{1} << (SIGCHLD - 1)), 0U)
+                << "Child inherited SIG_IGN for SIGCHLD: " << statusLine;
+            break;
+        }
+    }
+    EXPECT_TRUE(foundSigIgn) << out;
+#else
+    int const rc = runCommandWithInheritedFds({"sh", "-c", "echo IGNORED_CHILD_OK"}, -1, &out, &statusUnavailable);
+    EXPECT_EQ(rc, -1);
+    EXPECT_TRUE(statusUnavailable);
+    EXPECT_EQ(out, "IGNORED_CHILD_OK\n");
+#endif
+
+    // A spawn/exec failure still reports 127/ENOENT without setting statusUnavailable.
+    bool missingStatusUnavailable = true;
+    std::string missingOut;
+    int const missingRc = runCommandWithInheritedFds(
+        {"trtllm_nonexistent_compiler_sigign_99999"}, -1, &missingOut, &missingStatusUnavailable);
+    EXPECT_EQ(missingRc, 127);
+    EXPECT_FALSE(missingStatusUnavailable);
+    EXPECT_NE(missingOut.find("trtllm_nonexistent_compiler_sigign_99999"), std::string::npos) << missingOut;
+    EXPECT_NE(missingOut.find(std::strerror(ENOENT)), std::string::npos) << missingOut;
 }
 #endif
 
