@@ -911,7 +911,8 @@ def get_disagg_handoff_kwargs(model_engine, kv_cache_manager,
           and model_engine.spec_config is not None
           and model_engine.spec_config.spec_dec_mode.is_dflash()):
         worker = getattr(model_engine.model, "spec_worker", None)
-        if isinstance(worker, DFlashWorker) and holds_draft:
+        if (holds_draft and isinstance(worker, DFlashWorker)
+                and worker.supports_generic_disagg_handoff()):
             worker.generic_disagg_handoff_enabled = True
             transfer_kwargs["verify_draft_page_reuse"] = True
             transfer_kwargs["context_state_exporter"] = (

@@ -1414,6 +1414,11 @@ class DFlashWorker(SpecWorkerBase):
         draft_layer_ids = tuple(getattr(draft_kv_cache_manager, "draft_layer_ids", ()))
         layer_ids = draft_layer_ids if draft_layer_ids else tuple(range(L))
         if len(layer_ids) != L:
+            if required:
+                raise RuntimeError(
+                    f"DFlash: draft KV cache manager exposes {len(layer_ids)} draft layers, "
+                    f"but the drafter requires {L}"
+                )
             logger.warning(
                 f"DFlash: KV cache manager exposes {len(layer_ids)} draft layers "
                 f"but the drafter has {L}; using the private ctx arena."
@@ -2235,6 +2240,11 @@ class DFlashWorker(SpecWorkerBase):
             "draft_ctx_len": ctx_len,
             "next_position": int(self._req_ctx_pos.get(request_id, ctx_len)),
         }
+
+    @classmethod
+    def supports_generic_disagg_handoff(cls) -> bool:
+        """Specialized workers must opt in if their prefill and decode share the engine cursor."""
+        return cls is DFlashWorker
 
     def export_generic_disagg_context(self, request: "LlmRequest") -> dict:
         """Freeze the cursor only when this request stored a contiguous prompt."""
