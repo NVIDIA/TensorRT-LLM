@@ -300,9 +300,8 @@ def _pack_block(values, first_share, second_gain):
     rounds what the first left of the value (a left operand); otherwise it rounds
     value + second_gain * (value - first block) (a right operand).
 
-    Returns the two code words of each block (value i in bits [4i, 4i + 4) of the words),
-    their scales (byte, value) and the 16 values the two blocks stand for as a left operand
-    (first + second).
+    Returns the two code words of each block (value i in bits [4i, 4i + 4) of the words) and
+    their scales (byte, value).
     """
     scaled = _times(values, Float32(first_share)) if first_share != 1.0 else list(values)
     byte0, scale0 = _scale_of(_max_abs(scaled))
@@ -319,13 +318,8 @@ def _pack_block(values, first_share, second_gain):
         rests = _plus_times(values, rests, Float32(second_gain))
     byte1, scale1 = _scale_of(_max_abs(rests))
     in_codes = _times(rests, Float32(SF_UNIT) / scale1)
-    words1, seconds = [], []
-    for j in range(0, SF_VEC, 8):
-        word, *decoded = _e2m1_word(in_codes[j : j + 8])
-        words1.append(word)
-        seconds += decoded
-    totals = _plus_times(firsts, seconds, scale1 * Float32(1.0 / SF_UNIT))
-    return words0, words1, (byte0, scale0), (byte1, scale1), totals
+    words1 = [_e2m1_word_code(in_codes[j : j + 8]) for j in range(0, SF_VEC, 8)]
+    return words0, words1, (byte0, scale0), (byte1, scale1)
 
 
 def _words(bytes_):
@@ -638,31 +632,18 @@ class PlpaPrepareQueries(_HeadStatistics):
         fold = _float((127 + keys_take - out) << 23)
         steps = steps * _float((127 + out) << 23)
         to_operand = fold / factor
-        # Squared lengths of the row and of what its codes stand for, block by block, so that
-        # a block's values are dead once it is packed.
-        norm_in = Float32(0.0)
-        norm_out = Float32(0.0)
         codes0, codes1, scales0, scales1 = [], [], [], []
         for blk in cutlass.range_constexpr(HEAD_DIM // SF_VEC):
             block = rotated[blk * SF_VEC : (blk + 1) * SF_VEC]
-            norm_in = norm_in + _sum_squares(block)
             if cutlass.const_expr(self.balanced):
-                c0, c1, sf0, sf1, totals = _fit_left_block(_times(block, to_operand))
+                c0, c1, sf0, sf1 = _fit_left_block(_times(block, to_operand))
             else:
-                c0, c1, sf0, sf1, totals = _pack_block(
-                    _times(block, to_operand), PAIR_FIRST_SHARE, None
-                )
-            norm_out = norm_out + _sum_squares(totals)
+                c0, c1, sf0, sf1 = _pack_block(_times(block, to_operand), PAIR_FIRST_SHARE, None)
             codes0 += c0
             codes1 += c1
             scales0.append(sf0[0])
             scales1.append(sf1[0])
-        # The multiplier restores the length the row lost to rounding.
-        from_operand = factor / fold
-        gain = _sqrt(
-            norm_in / cute.arch.fmax(norm_out * from_operand * from_operand, Float32(1e-30))
-        )
-        mult = cute.arch.fmax(_round_even(steps * gain), Float32(1.0))
+        mult = cute.arch.fmax(_round_even(steps), Float32(1.0))
 
         words = codes0 + codes1
         r_out = cute.make_rmem_tensor(HEAD_DIM // 4, Int32)
@@ -853,29 +834,15 @@ class PlpaPrepareBalancedQueries(_HeadStatistics):
         steps = steps * _float((127 + out) << 23)
         to_operand = fold / factor
         # After the balanced reordering block 2 * part + k holds slots k, k + 2, ..., k + 30.
-        codes0, codes1, scales0, scales1, norms_in, norms_out = [], [], [], [], [], []
+        codes0, codes1, scales0, scales1 = [], [], [], []
         for k in cutlass.range_constexpr(2):
             block_values = [rotated[2 * j + k] for j in range(SF_VEC)]
-            norms_in.append(_sum_squares(block_values))
-            c0, c1, sf0, sf1, totals = _fit_left_block(_times(block_values, to_operand))
-            norms_out.append(_sum_squares(totals))
+            c0, c1, sf0, sf1 = _fit_left_block(_times(block_values, to_operand))
             codes0 += c0
             codes1 += c1
             scales0.append(sf0[0])
             scales1.append(sf1[0])
-        # The row's squared lengths, added block by block in block order.
-        base_lane = lane % 32 - part
-        norm_in = Float32(0.0)
-        norm_out = Float32(0.0)
-        for blk in cutlass.range_constexpr(HEAD_DIM // SF_VEC):
-            source = base_lane + blk // 2
-            norm_in = norm_in + cute.arch.shuffle_sync(norms_in[blk % 2], source)
-            norm_out = norm_out + cute.arch.shuffle_sync(norms_out[blk % 2], source)
-        from_operand = factor / fold
-        gain = _sqrt(
-            norm_in / cute.arch.fmax(norm_out * from_operand * from_operand, Float32(1e-30))
-        )
-        mult = cute.arch.fmax(_round_even(steps * gain), Float32(1.0))
+        mult = cute.arch.fmax(_round_even(steps), Float32(1.0))
 
         if valid:
             dst = q4.iterator + (Int64(row) * num_heads + head) * (HEAD_DIM // 4)
@@ -973,11 +940,10 @@ def _fit_left_block(values):
     words0, byte0, scale0, firsts = _fit_block(
         _times(values, Float32(PAIR_FIRST_SHARE)), QUERY_SCALE_FITS
     )
-    words1, byte1, scale1, seconds = _fit_block(
+    words1, byte1, scale1, _ = _fit_block(
         _plus_times(values, firsts, Float32(-1.0)), QUERY_SCALE_FITS
     )
-    totals = [x + y for x, y in zip(firsts, seconds)]
-    return words0, words1, (byte0, scale0), (byte1, scale1), totals
+    return words0, words1, (byte0, scale0), (byte1, scale1)
 
 
 def _store_words(pointer, words):
@@ -1087,7 +1053,7 @@ class PlpaPrepareKeys(_HeadStatistics):
         to_stored = _float((127 + row_exponent - factor_exponent) << 23)
         codes0, codes1, scales0, scales1 = [], [], [], []
         for blk in cutlass.range_constexpr(HEAD_DIM // SF_VEC):
-            c0, c1, sf0, sf1, _ = _pack_block(
+            c0, c1, sf0, sf1 = _pack_block(
                 _times(rotated[blk * SF_VEC : (blk + 1) * SF_VEC], to_operand),
                 1.0,
                 self.key_gain,
@@ -2342,8 +2308,8 @@ def _fit_query_with_tables(values, largest, encoders, decoders):
     first_max = largest * Float32(PAIR_FIRST_SHARE)
     words0, byte0, decoded0 = _fit_query_values(first_values, first_max, encoders, decoders)
     remainder = _plus_times(values, decoded0, Float32(-1.0))
-    words1, byte1, decoded1 = _fit_query_values(remainder, _max_abs(remainder), encoders, decoders)
-    return words0, words1, byte0, byte1, [a + b for a, b in zip(decoded0, decoded1)]
+    words1, byte1, _ = _fit_query_values(remainder, _max_abs(remainder), encoders, decoders)
+    return words0, words1, byte0, byte1
 
 
 def _store_query_smem(pointer, words):
@@ -2746,8 +2712,6 @@ class PlpaPrepareQueriesMMA(_HeadStatistics):
                 steps = steps * _float((127 + out) << 23)
                 to_operand = fold / factor
                 out_row = destination_word + in_tile * (HEAD_DIM // 4)
-                norm_in = Float32(0.0)
-                norm_out = Float32(0.0)
                 scales0 = Int32(0)
                 scales1 = Int32(0)
                 tile_words = Int64(head) * tiles * (ROWS_PER_CTA * 4) + tile * (ROWS_PER_CTA * 4)
@@ -2765,15 +2729,13 @@ class PlpaPrepareQueriesMMA(_HeadStatistics):
                                 4 * half + 2 * pair + k,
                                 packer,
                             )
-                            norm_in = norm_in + _sum_squares(values)
                             block_peak = _abs(block_peaks[4 * half + 2 * pair + k] * to_operand)
-                            c0, c1, sf0, sf1, totals = _fit_query_with_tables(
+                            c0, c1, sf0, sf1 = _fit_query_with_tables(
                                 _times(values, to_operand),
                                 block_peak,
                                 encoders,
                                 decoders,
                             )
-                            norm_out = norm_out + _sum_squares(totals)
                             codes0 += c0
                             codes1 += c1
                             scales0 = scales0 | (sf0 << (8 * (2 * pair + k)))
@@ -2794,11 +2756,7 @@ class PlpaPrepareQueriesMMA(_HeadStatistics):
                     )
                     scales0 = Int32(0)
                     scales1 = Int32(0)
-                from_operand = factor / fold
-                gain = _sqrt(
-                    norm_in / cute.arch.fmax(norm_out * from_operand * from_operand, Float32(1e-30))
-                )
-                mult = cute.arch.fmax(_round_even(steps * gain), Float32(1.0))
+                mult = cute.arch.fmax(_round_even(steps), Float32(1.0))
                 if valid:
                     q_mult[Int64(row) * num_heads + head] = mult
                 cute.arch.fence_view_async_tmem_load()

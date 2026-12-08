@@ -183,7 +183,7 @@ def _model_pair(quantized: PlpaQuantized) -> torch.Tensor:
             out = carry * out + p8 @ v8[:, :, keys]
         else:
             prob = torch.nn.functional.pad(prob, (0, TILE - prob.shape[-1]))
-            code, sf, _ = nvfp4_pack_pair_left(prob)
+            code, sf = nvfp4_pack_pair_left(prob)
             out = carry * out + nvfp4_unpack(code, sf) @ vh[:, :, tile]
         maximum = newmax
     return (out / den * v_scale).transpose(1, 2)

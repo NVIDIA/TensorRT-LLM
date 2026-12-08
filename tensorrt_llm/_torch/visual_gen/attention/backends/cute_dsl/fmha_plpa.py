@@ -187,21 +187,14 @@ def nvfp4_unpack(code: torch.Tensor, sf: torch.Tensor) -> torch.Tensor:
 
 def nvfp4_pack_pair_left(
     x: torch.Tensor, fits: tuple[float, ...] = (1.0,)
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Two NVFP4 blocks of a left operand (|x| <= 1) along the last axis, each block's scale
-    chosen among `fits` as in `nvfp4_pack`.
-
-    Returns E2M1 values (..., 2 W), stored scales (..., 2 W / 16) and x0 + x1, the value the
-    pair stands for.
+    chosen among `fits` as in `nvfp4_pack`: E2M1 values (..., 2 W) and stored scales
+    (..., 2 W / 16). The pair stands for the sum of its two blocks.
     """
     code0, sf0 = nvfp4_pack(PAIR_FIRST_SHARE * x, fits)
-    first = nvfp4_unpack(code0, sf0)
-    code1, sf1 = nvfp4_pack(x - first, fits)
-    return (
-        torch.cat((code0, code1), -1),
-        torch.cat((sf0, sf1), -1),
-        first + nvfp4_unpack(code1, sf1),
-    )
+    code1, sf1 = nvfp4_pack(x - nvfp4_unpack(code0, sf0), fits)
+    return torch.cat((code0, code1), -1), torch.cat((sf0, sf1), -1)
 
 
 def nvfp4_pack_pair_right(
@@ -512,10 +505,9 @@ def plpa_quantize(
             q_fold = 2.0 ** (k_out.repeat_interleave(group, 2) - out)
             k_fold = 2.0**-k_out
             steps = steps * 2.0**out
-        q_code, q_sf, qh = nvfp4_pack_pair_left(
+        q_code, q_sf = nvfp4_pack_pair_left(
             qr / q_factor * q_fold, QUERY_SCALE_FITS if balanced else (1.0,)
         )
-        qh = qh / q_fold
         k_code, k_sf = nvfp4_pack_pair_right(
             kr / row_factor * k_fold, PAIR_KEY_GAIN, KEY_SCALE_FITS if bias_in_values else (1.0,)
         )
@@ -528,7 +520,6 @@ def plpa_quantize(
             v_units = v_units / PAIR_HEADROOM
     else:
         q_code, q_sf = nvfp4_pack(qr / q_factor)
-        qh = nvfp4_unpack(q_code, q_sf)
         k_factor = kr.abs().amax(dim=(1, 3), keepdim=True).clamp_min(1e-30)
         k_code, k_sf = nvfp4_pack(kr / k_factor)
         if not pv_fp8:
@@ -536,10 +527,6 @@ def plpa_quantize(
     if pv_fp8:
         v_code = (v_units * V8_SCALE).to(torch.float8_e4m3fn).float()
         v_sf = v_code.new_empty(0)
-    gain = (
-        qr.square().sum(-1, keepdim=True)
-        / (qh * q_factor).square().sum(-1, keepdim=True).clamp_min(1e-30)
-    ).sqrt()
     km_q = km.repeat_interleave(group, 2)
     kc_q = kc.repeat_interleave(group, 2)
     key_digits = None
@@ -547,9 +534,9 @@ def plpa_quantize(
         first = (key_gain * V8_SCALE).to(torch.float8_e4m3fn).float()
         second = (key_gain * V8_SCALE - first).to(torch.float8_e4m3fn).float()
         key_digits = torch.stack((first, second), -1)
-    q_mult = q_factor * gain * k_factor.repeat_interleave(group, 2) * scale
+    q_mult = q_factor * k_factor.repeat_interleave(group, 2) * scale
     if steps is not None:
-        row_mult = (steps * gain).round().clamp_min(1.0)
+        row_mult = steps.round().clamp_min(1.0)
         q_mult = row_mult * (SF_UNIT**2 / (SCORE_STEPS * math.log2(math.e)))
     return PlpaQuantized(
         q=q,
