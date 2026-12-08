@@ -462,7 +462,7 @@ def test_v2_failed_receive_safe_cancellation_preserves_failure(
     profiler = _profile(owner, monkeypatch)
     req = _request()
     owner.request_and_receive_async(req)
-    session = Mock(status=SessionStatus.ERROR)
+    session = Mock(status=SessionStatus.ERROR, _retirement=None)
     session.has_transferring_tasks.return_value = False
     session.close.return_value = True
     owner._recv_sessions[17] = session
@@ -476,6 +476,7 @@ def test_v2_failed_receive_safe_cancellation_preserves_failure(
     assert owner.cancel_request(req) is True
     assert emit.call_args.args == ("gen_transfer_settled",)
     assert emit.call_args.kwargs["outcome"] == "failed"
+    assert emit.call_args.kwargs["retirement_reason"] == "untracked"
     session.cancel_local.assert_called_once_with()
     session.notify_cancel.assert_called_once_with()
     session.cancel.assert_not_called()
@@ -2837,7 +2838,7 @@ def test_settlement_and_trace_agree_on_failure_before_cancel(
     owner._wait_reqs, owner._recv_sessions = {}, {}
     owner._send_sessions, owner._send_reqs = {}, {}
     req = _request()
-    session = Mock(_enforce_physical_ownership=False, committed_failure=True)
+    session = Mock(_enforce_physical_ownership=False, committed_failure=True, _retirement=None)
     session.has_transferring_tasks.return_value = False
     session.close.return_value = True
     emit = Mock()
@@ -2858,6 +2859,7 @@ def test_settlement_and_trace_agree_on_failure_before_cancel(
     if logging:
         assert emit.call_args.args == ("ctx_transfer_settled",)
         assert emit.call_args.kwargs["outcome"] == "failed"
+        assert emit.call_args.kwargs["retirement_reason"] == "untracked"
     else:
         emit.assert_not_called()
 
