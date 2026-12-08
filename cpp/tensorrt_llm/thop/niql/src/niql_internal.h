@@ -207,6 +207,11 @@ niql__ec_unannounce(niql_eventcount *ec);
 NIQL_HIDDEN void
 niql__hook(int where);
 #define NIQL_HOOK(where) niql__hook(where)
+/* The allocations a test can fail (niql_test_set_alloc_fail): 1, or 0 for the one it picked. */
+NIQL_HIDDEN int
+niql__test_alloc_ok(void);
+#define niql__calloc(n, size) (niql__test_alloc_ok() ? calloc(n, size) : NULL)
+#define niql__malloc(size) (niql__test_alloc_ok() ? malloc(size) : NULL)
 /* The park slices' clock, replaceable by the suite for exact deadline math. */
 NIQL_HIDDEN uint64_t
 niql__slice_clock(void);
@@ -241,14 +246,33 @@ niql_test_set_measure_delay(uint64_t ep_ns, uint64_t fd_ns);
 /* The measured choice's rule on two medians (tests). */
 NIQL_API int
 niql_test_measure_choose(uint64_t ep_ns, uint64_t fd_ns, int *why);
+/* Darwin's poll() round in milliseconds, 0 or less: INT_MAX (tests; a no-op on Linux). */
+NIQL_API void
+niql_test_set_poll_cap_ms(int ms);
 /* The CPU that park_pin's on-the-IRQ-CPU check reads; -1: the real one (tests, Linux). */
 NIQL_API void
 niql_test_set_cpu(int cpu);
+/* This thread's nth allocation through niql__calloc or niql__malloc fails (counting from 1);
+ * 0 fails none. */
+NIQL_API void
+niql_test_set_alloc_fail(int nth);
 /* The RDMA resource table as the storage rule reads it, as text (tests, gates). */
 NIQL_API int
 niql_test_rdma_res(const char *root, char *buf, size_t cap);
+/* The storage rule's list append (det_add), for its bounds (tests, Linux). */
+NIQL_API void
+niql_test_det_add(char *buf, size_t cap, const char *what);
+/* niql_remote_egress_tcp's rtnetlink exchange: fn answers each request in the kernel's place (the
+ * reply's length, or -errno), NULL the kernel; attrs: -1 the kernel's own support for the TCP route
+ * attributes, 0 a kernel without it, 1 one with it (tests, Linux). */
+NIQL_API void
+niql_test_set_rtnl(int (*fn)(const void *req, size_t len, void *reply, size_t cap, void *arg),
+                   void *arg,
+                   int attrs);
 #else
 #define NIQL_HOOK(where) ((void)0)
+#define niql__calloc(n, size) calloc(n, size)
+#define niql__malloc(size) malloc(size)
 #define NIQL_SLICE_NOW() niql__monotonic_ns()
 #endif
 

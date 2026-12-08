@@ -145,6 +145,9 @@ struct niql_remote {
     char bind_dev[32];
     int plfd;
     uint16_t plport;
+    /* NIQL_REMOTE_EP_PIN without a bind_device: a VRF end that takes part in the pin; and, at a
+     * receiver, its listener in the VRF is its pinned one (the blob's pinned port). */
+    int pin_vrf, pin_on_plain;
     int32_t tcp_pin, tcp_pin_why;
     char tcp_dev[32];
 };
@@ -229,6 +232,13 @@ niqlr_sys_topology(const char *root,
  * -ENODEV, -ENOSPC (a netdev name longer than out->netdev), -ENOMEM, or -ENOTSUP off Linux. */
 NIQL_HIDDEN int
 niqlr_sys_path_check(const char *root, uint32_t ip, uint32_t rule, niql_remote_path *out);
+/* niql_remote_egress_tcp's lookup: the kernel's route for a TCP connection to dst (network order),
+ * with port (host order; 0: none) and out of oif (an interface index; 0: any): its source address
+ * in *src (network order). 0; 1 when the kernel cannot take the TCP route attributes (before
+ * Linux 4.17, and off Linux); -errno: the kernel's answer (-ENETUNREACH: no route), -EADDRNOTAVAIL
+ * (a route without a source address), -EPROTO, or the socket's. */
+NIQL_HIDDEN int
+niqlr_sys_route_tcp(uint32_t dst, uint16_t port, int oif, uint32_t *src);
 /* The first IPv4 address (text; cap >= INET_ADDRSTRLEN) that netdev holds, read as the
  * storage rule reads interfaces (with a sys_root, <root>/niql-ifaddrs when it exists), and the
  * netdev's L3 master (its VRF; "" none). 0, -ENOENT when netdev holds no IPv4 address, -EINVAL,

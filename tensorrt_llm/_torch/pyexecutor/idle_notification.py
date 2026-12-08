@@ -80,16 +80,23 @@ class IdleRequestNotification:
         """
         proposed = 0
         if rank == 0:
-            if fetch is not None and not requests and ready is not None and ready():
+            if fetch is not None and not requests and ready is not None:
+                # A failed check fails as a failed fetch does: the followers still
+                # take the wait and then the not-ready notice.
                 try:
-                    requests = fetch()
-                    if not isinstance(requests, list):
-                        raise TypeError("The request queue must return its original request list")
+                    early = ready()
+                    if early:
+                        requests = fetch()
+                        if not isinstance(requests, list):
+                            raise TypeError(
+                                "The request queue must return its original request list"
+                            )
                 except Exception:
                     broadcast(self._WAIT_FOR_REQUEST)
                     self._send_notice((self._epoch, False, None))
                     raise
-                fetch = None
+                if early:
+                    fetch = None
             proposed = (
                 self._WAIT_FOR_REQUEST if fetch is not None and not requests else len(requests)
             )

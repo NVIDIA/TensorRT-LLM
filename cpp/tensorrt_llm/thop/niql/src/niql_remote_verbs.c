@@ -927,7 +927,9 @@ bye_step(niql_remote *ep, uint64_t *id) {
     if (own && !*id && (r = post_bye(ep, id)) < 0 && r != -EAGAIN) {
         return r;
     }
-    while (theirs && !e->peer_bye) {
+    /* At most a ring's worth per look, so a peer that keeps sending cannot hold the caller's loop
+     * past its deadline (the peer's RNR retries wait meanwhile). */
+    for (uint32_t k = 0; theirs && !e->peer_bye && k < e->depth; ++k) {
         struct ibv_wc wc;
         int n = ibv_poll_cq(e->rcq, 1, &wc);
         if (n < 0) {

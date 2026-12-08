@@ -28,7 +28,8 @@ TCP (``TcpDomain``)
     the follower's admission token, binds an address that only a VRF holds
     inside that VRF, and, where NIQL's verdict for the pair pins it, binds
     both ends to their cards' network devices (``Channel``'s
-    ``bind_device``), falling back to the plain path if the pinned one fails.
+    ``bind_device``; a card in a VRF is pinned by its VRF, and ``pinned``
+    tells NIQL so), falling back to the plain path if the pinned one fails.
 
 Both transports take NIQL's wake group alike, and both can be measured
 against each other (``measure``, ``measure_answer``).
@@ -124,9 +125,11 @@ _PATH_SIGNATURES = {
         ],
         True,
     ),
-    "niql_remote_egress_addr": (
+    # NIQL ABI 2.1: the kernel's route for TCP, by protocol and port (and a device); 1 on a
+    # kernel before 4.17, which NIQL answers as niql_remote_egress_addr's UDP query does.
+    "niql_remote_egress_tcp": (
         ctypes.c_int32,
-        [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t],
+        [ctypes.c_char_p, ctypes.c_uint16, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t],
         True,
     ),
 }
@@ -174,20 +177,40 @@ def path_rules(address: str, sys_root: str | None = None) -> tuple[str, tuple[st
     return netdev.value.decode(), tuple(name for bit, name in _NEVER_FLAGS if flags.value & bit)
 
 
-def egress_address(peer: str) -> str:
-    """The IPv4 source address the kernel picks for a connection to ``peer``.
+def egress_address(peer: str, port: int = 0, oif: str | None = None) -> str:
+    """The IPv4 source address the kernel picks for a TCP connection to ``peer``.
 
-    NIQL's ``niql_remote_egress_addr``: a connected UDP socket's local address
-    (nothing is sent), so policy routing applies.
+    NIQL's ``niql_remote_egress_tcp``: the kernel's route lookup for TCP to
+    ``peer`` (and ``port``, 0 for none; through the network device ``oif`` when
+    given), policy routing included, so a rule that selects by protocol or port
+    applies too. A kernel before Linux 4.17 cannot look up a route by protocol
+    and port: NIQL then answers as a connected UDP socket's local address would
+    (``niql_remote_egress_addr``), and the first such answer is logged.
 
     Raises:
-        OSError: The helper cannot be loaded (:func:`remote_library`), or no
-            route reaches ``peer``.
+        OSError: The helper cannot be loaded (:func:`remote_library`), ``oif``
+            is not a network device (``ENODEV``), or no route reaches ``peer``.
     """
     lib = remote_library()
     source = ctypes.create_string_buffer(64)
-    _check(lib.egress_addr(peer.encode(), source, len(source)), "niql_remote_egress_addr")
+    found = lib.egress_tcp(
+        peer.encode(), port, None if oif is None else oif.encode(), source, len(source)
+    )
+    _check(found, "niql_remote_egress_tcp")
+    if found == 1:
+        _udp_route_query_noted()
     return source.value.decode()
+
+
+@functools.cache
+def _udp_route_query_noted() -> None:
+    """Log, once per process, that the route screen took the UDP route query's answer."""
+    from tensorrt_llm.logger import logger
+
+    logger.info(
+        "MPI idle notification: this kernel cannot route by TCP port (before 4.17); "
+        "the route screen used the UDP route query"
+    )
 
 
 def _unscreened(error: OSError) -> str:
@@ -232,21 +255,26 @@ def refused_egress(
     local: str | None = None,
     allow_frontend: bool = False,
     sys_root: str | None = None,
-    egress: Callable[[str], str] | None = None,
+    egress: Callable[..., str] | None = None,
+    *,
+    port: int = 0,
+    oif: str | None = None,
 ) -> str | None:
     """Why a connection to ``peer`` may not leave this host, or ``None`` if it may.
 
     It leaves from ``local`` when the socket binds that address (inside its
-    VRF), else from the source address the kernel picks for ``peer``
-    (:func:`egress_address`, policy routing included). The device that holds
-    that address is judged as in :func:`refused_path`. A peer this host has
-    no path to is refused as ``no path to <peer> (<errno text>)``.
+    VRF), else from the source address the kernel picks for a TCP connection
+    to ``peer`` (:func:`egress_address`, by ``port`` and through ``oif`` when
+    given, policy routing included). The device that holds that address is
+    judged as in :func:`refused_path`. A peer this host has no path to is
+    refused as ``no path to <peer> (<errno text>)``.
 
     Args:
         egress: Stands in for :func:`egress_address` (tests).
     """
     try:
-        source = local if local is not None else (egress or egress_address)(peer)
+        query = egress or egress_address
+        source = local if local is not None else query(peer, port=port, oif=oif)
     except OSError as error:
         if error.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH):
             return f"no path to {peer} ({os.strerror(error.errno)})"
@@ -329,6 +357,10 @@ _F_AFFINE_ONLY, _F_NUMA_ONLY, _F_PARK_ON_IRQ_CPU = 1, 2, 4
 # reaches a mounted file system's server or is LNet's; a job list only narrows the choice.
 _F_FABRIC = 8
 _FOREVER = (1 << 64) - 1
+# How long a send may take to finish a frame that the kernel did not take whole. A live follower
+# has at most one notice unread (each idle round starts with a collective that it joins), so a
+# frame still unsent this long after means that the follower stopped reading.
+_FINISH_S = 10.0
 _MAX_MESSAGE = 64
 _BLOB_BYTES = 512
 
@@ -364,12 +396,16 @@ class _DomainOptions(ctypes.Structure):
     ]
 
 
+# niql_remote_ep_opts.flags (NIQL ABI 2.1): NIQL_REMOTE_EP_PIN, the pair's tcp_pin is 1.
+_EP_PIN = 0x1
+
+
 class _EndpointOptions(ctypes.Structure):
-    """``niql_remote_ep_opts`` (niql_remote.h, ABI 1.11): an endpoint's TCP pin."""
+    """``niql_remote_ep_opts`` (niql_remote.h, ABI 2.1): an endpoint's TCP pin and its flags."""
 
     _fields_ = [
         ("size", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
         ("bind_device", ctypes.c_char_p),
     ]
 
@@ -461,9 +497,11 @@ _SIGNATURES = {
         False,
     ),
     "niql_remote_send_complete": (ctypes.c_int32, [ctypes.c_void_p, ctypes.c_uint64], True),
-    "niql_remote_send": (
-        ctypes.c_int32,
-        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32],
+    # NIQL ABI 2.1: a frame that the nonblocking send did not take, sent by a deadline. As with
+    # niql_remote_send_nowait, a result > 0 means torn (here, at the deadline).
+    "niql_remote_send_by": (
+        ctypes.c_int64,
+        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint64],
         True,
     ),
     "niql_remote_recv": (
@@ -670,9 +708,11 @@ class Card:
     ``tier`` is 1 for the caller's GPU's card (behind a shared PCIe switch, or
     an operator's list), 2 for another fabric card on its NUMA node, 0 for
     neither, with ``why`` saying why: ``default-route``, ``storage`` or
-    ``lnet`` (never used), ``not-listed``, ``not-job-listed``, ``not-fabric``,
-    ``other-socket``, ``no-address`` or ``down``. ``fabric`` is true for a
-    card with fabric evidence and no never rule, on either socket.
+    ``lnet`` (never used), ``names-full`` (more network device names than
+    NIQL can check against those rules), ``not-listed``, ``not-job-listed``,
+    ``not-fabric``, ``other-socket``, ``no-address`` or ``down``. ``fabric``
+    is true for a card with fabric evidence and no never rule, on either
+    socket.
     ``address`` is the GID the card's endpoint uses (an IPv4 address on RoCE,
     the GID itself on InfiniBand), with that GID's ``netdev`` and its ``vrf``;
     ``netdevs`` are all of the card's netdevs and ``signals`` its evidence and
@@ -1245,16 +1285,21 @@ def remote_library() -> types.SimpleNamespace:
     """Load NIQL's ``niql_remote`` from ``TLLM_REMOTE_WAKE_LIBRARY`` or TensorRT-LLM's ``libth_common.so``.
 
     Raises:
-        OSError: The library cannot be loaded, it predates NIQL ABI 1.12
-            (the TCP endpoint measure and the nonblocking send), or it lays out
+        OSError: The library cannot be loaded, it predates NIQL ABI 2.1
+            (the send by a deadline and the TCP route query), or it lays out
             a mirrored struct otherwise.
     """
     return _load(os.environ.get(_LIBRARY_ENV) or _TH_COMMON_LIBRARY)
 
 
 def _deadline_ns(deadline: float) -> int:
-    """A ``time.monotonic()`` deadline as NIQL's absolute ``CLOCK_MONOTONIC`` nanoseconds."""
-    return max(int((deadline - time.monotonic()) * 1e9) + time.monotonic_ns(), 1)
+    """A ``time.monotonic()`` deadline as NIQL's absolute ``CLOCK_MONOTONIC`` nanoseconds.
+
+    On Linux ``time.monotonic()`` reads that clock, so the deadline converts by
+    itself: no second clock read, whose delay would move it. A passed deadline
+    stays in the past (1 at the least), never NIQL's no-wait 0.
+    """
+    return max(int(deadline * 1e9), 1)
 
 
 def _check(result: int, what: str) -> None:
@@ -1426,22 +1471,36 @@ class Channel:
             ``src_bind`` at the leader, ``dst_bind`` at the follower, when the
             pair pins). A pinned path that fails at setup leaves the pair
             connected unpinned (:meth:`info`'s ``tcp_pin``). ``None`` or ``""``:
-            no pin.
+            no device to bind.
+        pinned: Whether NIQL's verdict pins the pair (its ``tcp_pin`` is 1),
+            which both ends pass (``NIQL_REMOTE_EP_PIN``). An end in a VRF has
+            no device to bind, since its VRF pins its sockets; it still takes
+            part in the pin: it offers its listener as the pinned one, and it
+            dials the peer's pinned listener first.
 
     Raises:
         OSError: The endpoint cannot be opened.
     """
 
-    def __init__(self, domain: _Domain, *, receive: bool, bind_device: str | None = None) -> None:
+    def __init__(
+        self,
+        domain: _Domain,
+        *,
+        receive: bool,
+        bind_device: str | None = None,
+        pinned: bool = False,
+    ) -> None:
         self._lib = domain._lib
         self._domain = domain
         self._ep = ctypes.c_void_p()
         role = _ROLE_RECV if receive else _ROLE_SEND
         options = None
-        if bind_device:
+        if bind_device or pinned:
             options = ctypes.byref(
                 _EndpointOptions(
-                    size=ctypes.sizeof(_EndpointOptions), bind_device=bind_device.encode()
+                    size=ctypes.sizeof(_EndpointOptions),
+                    flags=_EP_PIN if pinned else 0,
+                    bind_device=bind_device.encode() if bind_device else None,
                 )
             )
         _check(
@@ -1478,11 +1537,12 @@ class Channel:
         node publish does: a call that releases it can wait a whole switch
         interval to take it back while another thread runs Python. A TCP frame
         the kernel took in part, or not at all, is finished by a send that can
-        wait, with the GIL released (:func:`_finish_send`).
+        wait, with the GIL released, by a deadline (:func:`_finish_send`).
 
         Raises:
             OSError: The send failed (the endpoint failed, or an RDMA send
-                queue was full).
+                queue was full), or a TCP frame was not sent whole by the
+                deadline (``TimeoutError``).
         """
         _finish_send(self, data, self._lib.send_nowait(self._ep, data, len(data)))
 
@@ -1569,24 +1629,33 @@ class Channel:
             self._domain.close()
 
 
-def _finish_send(channel: Channel, data: bytes, result: int) -> None:
+def _finish_send(channel: Channel, data: bytes, result: int, deadline: float | None = None) -> None:
     """Finish a frame a nonblocking send left: ``result`` is that send's (``niql_remote_send_nowait``).
 
-    0: sent. A TCP frame the kernel took in part (``result`` > 0) stays in the
-    endpoint, and ``niql_remote_send_complete`` sends the rest before anything
-    else; one it took none of (``-EAGAIN``) goes by ``niql_remote_send``. Both
-    can wait, and release the GIL. An RDMA queue's ``-EAGAIN`` stays an error:
-    ``niql_remote_send`` returns it again.
+    0: sent. A TCP frame the kernel took none of (``-EAGAIN``: no room, or an
+    earlier torn frame still pending) goes by ``niql_remote_send_by``, which
+    finishes that earlier frame first. A frame left torn by either send (a
+    result > 0) stays in the endpoint, and ``niql_remote_send_complete`` sends
+    the rest before anything else. These calls can wait, with the GIL released,
+    until one ``deadline`` (``time.monotonic()``; by default ``_FINISH_S`` from
+    now). An RDMA queue's ``-EAGAIN`` stays an error: VERBS never waits, and
+    ``niql_remote_send_by`` returns it again.
 
     Raises:
+        TimeoutError: The frame was not sent whole by the deadline.
         OSError: The send failed.
     """
-    if result > 0:
-        _check(channel._lib.send_complete(channel._ep, _FOREVER), "niql_remote_send_complete")
-    elif result == -errno.EAGAIN:
-        _check(channel._lib.send(channel._ep, data, len(data)), "niql_remote_send")
-    else:
+    if result <= 0 and result != -errno.EAGAIN:
         _check(result, "niql_remote_send_nowait")
+        return
+    until = _deadline_ns(time.monotonic() + _FINISH_S if deadline is None else deadline)
+    if result < 0:
+        result = channel._lib.send_by(channel._ep, data, len(data), until)
+        if result <= 0:
+            _check(result, "niql_remote_send_by")
+            return
+    # Torn: NIQL holds the rest, which goes before any other frame, by the same deadline.
+    _check(channel._lib.send_complete(channel._ep, until), "niql_remote_send_complete")
 
 
 # NIQL rc8.16 (ABI 1.12): the measure with a TCP endpoint as its second leg
@@ -1822,9 +1891,10 @@ class NoticeFanout:
         """Send ``record`` to every remote follower, then publish ``value`` on the word.
 
         When the call sends every frame whole, no follower needs Python.
-        Otherwise each follower's torn or refused frame is finished, and one
-        follower's failure stops neither the others' nor the publish's count:
-        the first failure is raised after them.
+        Otherwise each follower's torn or refused frame is finished, all by one
+        deadline ``_FINISH_S`` away, and one follower's failure stops neither
+        the others' nor the publish's count: the first failure is raised after
+        them.
 
         Args:
             record: The notice record (:func:`notice_record`).
@@ -1844,9 +1914,10 @@ class NoticeFanout:
             raise OSError(-result, os.strerror(-result))
         failure = None
         if result:  # how many members did not take their frame whole, or failed their wake
+            deadline = time.monotonic() + _FINISH_S
             for k, channel in enumerate(self._channels):
                 try:
-                    _finish_send(channel, sealed[k], self._results[k])
+                    _finish_send(channel, sealed[k], self._results[k], deadline)
                 except OSError as error:
                     failure = failure or error
         try:

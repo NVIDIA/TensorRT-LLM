@@ -88,7 +88,8 @@ extern "C" {
 #define NIQL_REMOTE_ROLE_RECV 2u
 /* With exactly one of SEND (the writer) or RECV (the reader): a wake-only
  * endpoint, one end of a one-directional pair whose frames are wake hints (doorbells of at most
- * max_msg bytes), never data. Both ends of a pair must be wake-only. It sends
+ * max_msg bytes), never data. Both ends of a pair must be wake-only, one writer and one reader
+ * (niql_remote_connect refuses two of a kind with -EPROTO). It sends
  * no liveness markers and accepts none (niql_remote_set_liveness refuses it), so a writer needs no
  * receive ring: the caller's own channel covers liveness. A plain close (niql_remote_close) is
  * enough, at either end, in either order: a frame still in flight when an end closes may be lost,
@@ -225,7 +226,7 @@ typedef struct niql_remote_stats {
     uint64_t sends;
     uint64_t send_signaled; /* VERBS: signaled sends (selective signaling) */
     uint64_t send_reaped; /* VERBS: send completions reaped */
-    uint64_t send_full; /* -EAGAIN: send queue full */
+    uint64_t send_full; /* -EAGAIN: send queue full (or, by a deadline, -ETIMEDOUT) */
     uint64_t recvs;
     uint64_t waits; /* recv calls */
     uint64_t fast; /* a message was ready at the first check */
@@ -250,8 +251,9 @@ typedef struct niql_remote_stats {
                                longer holds the IRQ CPU (narrowed after the domain opened) */
     uint64_t live_probes; /* VERBS liveness: markers posted while a receive slept idle */
     uint64_t live_failures; /* ... the peer was gone: the receive failed with -ECONNRESET */
-    uint64_t sends_torn; /* TCP: a group send that wrote part of a frame (finish it with
-                            niql_remote_send_complete) */
+    uint64_t
+        sends_torn; /* TCP: a send that wrote part of a frame and left NIQL the rest (a group
+                       send's, or one cut by a deadline; niql_remote_send_complete finishes it) */
     uint64_t tails_completed; /* TCP: torn frames finished by niql_remote_send_complete */
 } niql_remote_stats;
 
@@ -277,24 +279,38 @@ niql_remote_domain_offers(const niql_remote_domain *d);
 NIQL_API int32_t
 niql_remote_open(niql_remote_domain *d, uint32_t role, niql_remote **out);
 
+/* niql_remote_ep_opts.flags */
+#define NIQL_REMOTE_EP_PIN 0x1u /* the pair's tcp_pin is 1 */
+
 /* One endpoint's own options (niql_remote_open_ep). Versioned by size. */
 typedef struct niql_remote_ep_opts {
     uint32_t size; /* sizeof(niql_remote_ep_opts) */
-    uint32_t reserved; /* 0 */
+    uint32_t flags; /* NIQL_REMOTE_EP_*; 0 as before. Other bits: -EINVAL */
     /* The TCP pin: the netdev this endpoint's TCP sockets bind to (SO_BINDTODEVICE, through
      * niql_remote_pin_socket), as well as to the domain's local_ip: niql_pair_choice.src_bind on
      * the source's endpoint, .dst_bind on the destination's, when the pair's tcp_pin is 1. NULL or
      * "": none, as niql_remote_open. A receiving end opens its plain listener as before plus a
      * pinned one (its port goes in the blob); a dialing end tries the peer's pinned listener first,
-     * within a short sub-deadline, then the plain one. So a pin that fails at setup (EPERM, a
-     * peer without a pinned listener, a pinned connect that does not complete) leaves the pair
-     * connected on the unpinned path, never half pinned: niql_remote_info.tcp_pin -1 and its
-     * reason. */
+     * within a short sub-deadline, then the plain one, binding no source address for it (it takes
+     * the main table's route).
+     *   A VRF card's bind is "" (its VRF master pins its sockets). With NIQL_REMOTE_EP_PIN and no
+     * bind_device, a VRF end still takes part in the pin: as receiver, its listener, bound in the
+     * VRF, is its pinned one too (its port goes in the blob as the pinned port); as dialer, it
+     * tries the peer's pinned listener first, and its address bind pins the socket through the
+     * VRF. An end with the flag whose address is not in a VRF has no pin to give: tcp_pin -1
+     * (NIQL_PAIR_PIN_NO_BIND). So open both ends of a pair whose tcp_pin is 1 with the flag, and
+     * each with its bind.
+     *   A pin that fails at setup (EPERM, a peer without a pinned listener, a pinned connect that
+     * does not complete) leaves the pair connected on the unpinned path: niql_remote_info.tcp_pin
+     * -1 and its reason. A VRF end's sockets are in its VRF either way, so where the other end's
+     * pin fails, only the VRF end is pinned; each end's niql_remote_info.tcp_pin says how it
+     * connected. */
     const char *bind_device;
 } niql_remote_ep_opts;
 
 /* niql_remote_open with an endpoint's own options; opts NULL is niql_remote_open. -EINVAL for an
- * opts smaller than its first fields, -ENAMETOOLONG for a bind_device that is not a netdev name. */
+ * opts smaller than its first fields or a flag it does not know, -ENAMETOOLONG for a bind_device
+ * that is not a netdev name. */
 NIQL_API int32_t
 niql_remote_open_ep(niql_remote_domain *d,
                     uint32_t role,
@@ -320,9 +336,11 @@ NIQL_API int32_t
 niql_remote_local_info(const niql_remote *ep, void *buf, size_t cap, size_t *len);
 /* Choose the transport from both blobs and connect. VERBS: RTR/RTS, at once.
  * TCP: the receiving side accepts until the deadline the one connection that
- * presents its token; the other side connects and presents it. Both sides must call it; neither
- * should send before both have returned (a barrier on the caller's channel:
- * niql_remote_barrier_fd). */
+ * presents its token; the other side connects and presents it. The token crosses that connection
+ * in clear: it keeps stray connectors out and authenticates nothing (see Authentication). The
+ * dialing side's 0 means its token was sent; only the receiving side's result says it was
+ * admitted. Both sides must call it; neither should send before both have returned 0 (compare
+ * both results on the caller's channel; niql_remote_barrier_fd is a barrier on it). */
 NIQL_API int32_t
 niql_remote_connect(niql_remote *ep, const void *peer, size_t len, uint64_t deadline_ns);
 NIQL_API int32_t
@@ -377,16 +395,29 @@ NIQL_API int32_t
 niql_remote_set_liveness(niql_remote *ep, uint64_t idle_ns);
 
 /* ------------------------------------------------------------------- data */
-/* Send len <= max_msg bytes. Never sleeps. -EAGAIN: the send queue is full
- * (VERBS); -EMSGSIZE; -ECONNRESET: the connection failed. */
+/* Send len <= max_msg bytes. VERBS never sleeps (-EAGAIN: the send queue is
+ * full). TCP waits until the kernel takes the frame, after the rest of a torn
+ * one; a caller that must not wait uses niql_remote_send_nowait, and one that must have control
+ * back by a time, niql_remote_send_by. -EMSGSIZE;
+ * -ECONNRESET: the connection failed; -EOPNOTSUPP, the endpoint untouched: no
+ * SEND role. */
 NIQL_API int32_t
 niql_remote_send(niql_remote *ep, const void *buf, uint32_t len);
+/* niql_remote_send by a deadline: a TCP endpoint waits for room in its socket buffer only until
+ * deadline_ns (NIQL_NO_WAIT: one try; NIQL_FOREVER: niql_remote_send). 0 sent whole; -ETIMEDOUT,
+ * nothing of this frame written by then (a torn frame still pending stays torn), the endpoint
+ * usable; > 0, torn at the deadline: the bytes written, and the endpoint holds the rest, which
+ * niql_remote_send_complete or the next send finishes before any other frame. VERBS never waits:
+ * niql_remote_send. Otherwise niql_remote_send's results. On Darwin, a test backend, a full buffer
+ * can still block it (as niql_remote_send_nowait). */
+NIQL_API int64_t
+niql_remote_send_by(niql_remote *ep, const void *buf, uint32_t len, uint64_t deadline_ns);
 /* One send per endpoint, in one call: bufs[i] (lens[i]
  * bytes) on eps[i] for every i < n, in array order, each by the rules of
  * niql_remote_send. Every endpoint is tried whatever an earlier one returned,
  * and results[i] gets its result (0, -EAGAIN, -EMSGSIZE, -ECONNRESET,
- * -ENOTCONN, -EINVAL). An endpoint may appear more than once; its sends keep
- * array order. Sleeps no more than niql_remote_send does.
+ * -ENOTCONN, -EINVAL, -EOPNOTSUPP). An endpoint may appear more than once; its sends keep
+ * array order. Waits no more than niql_remote_send does (on TCP, it can).
  *   - VERBS: a signaled post polls its send CQ after the last post rather
  *     than before its own, so the span from the first post to the last holds
  *     no completion polling (a queue that is full still polls before its post,
@@ -408,25 +439,30 @@ niql_remote_send_batch(niql_remote *const *eps,
 NIQL_API int32_t
 niql_remote_recv(niql_remote *ep, void *buf, uint32_t cap, uint32_t *len, uint64_t deadline_ns);
 /* Wait until every message this endpoint sent before the
- * call has reached the peer, or the deadline; then closing loses none of
- * them. For a sender's teardown: a completed exchange flushes, then closes
- * (destroying a VERBS queue pair drops sends the NIC has not finished).
+ * call has reached the peer (VERBS) or the kernel (TCP), or the deadline;
+ * then closing loses none of them. For a sender's teardown: a completed
+ * exchange flushes, then closes (destroying a VERBS queue pair drops sends
+ * the NIC has not finished).
  *   - VERBS: done when the newest send's completion arrives (RC completes
  *     in order). If that send was unsignaled, a signaled zero-length marker
  *     (SEND with immediate data) is posted behind it; the receiver discards
  *     markers and never returns them. Sleeps in steps (20 us doubling to
  *     1 ms) while it waits; nothing outstanding returns at once.
- *   - TCP: 0 at once. A plain close hands queued bytes to the kernel, which
- *     delivers them after the close (niql_remote never sets SO_LINGER 0).
+ *   - TCP: 0 once the kernel holds every byte (a torn frame is finished
+ *     first); it does not wait for the peer. A plain close hands queued bytes
+ *     to the kernel, which delivers them after the close (niql_remote never
+ *     sets SO_LINGER 0).
  * 0, -ETIMEDOUT (nothing failed; the endpoint stays usable), -ECONNRESET
  * (an error completion: the peer is gone), -ENOTCONN. */
 NIQL_API int32_t
 niql_remote_flush(niql_remote *ep, uint64_t deadline_ns);
-/* Finish the frame a wake group's send left torn on a TCP endpoint (its
- * result was positive: part of the frame was written, NIQL holds the rest). It waits, by
+/* Finish the frame a send left torn on a TCP endpoint (a wake group's, niql_remote_send_nowait's
+ * or niql_remote_send_by's, whose result was positive: part of the frame was written, NIQL holds
+ * the rest). It waits, by
  * deadline_ns, until the kernel has taken the rest; call it outside any latency-critical path (in
- * Python, with the GIL released) and before any other frame on the endpoint. niql_remote_send and
- * niql_remote_flush finish a torn frame first themselves. 0 (nothing torn, or finished),
+ * Python, with the GIL released) and before any other frame on the endpoint. niql_remote_send,
+ * niql_remote_send_by (by its deadline) and niql_remote_flush finish a torn frame first
+ * themselves. 0 (nothing torn, or finished),
  * -ETIMEDOUT (the endpoint stays usable, the frame still torn), -ECONNRESET, -ENOTCONN. VERBS
  * never tears a frame: 0. */
 NIQL_API int32_t
@@ -537,6 +573,8 @@ enum {
     NIQL_REMOTE_X_NOT_RULED_OUT = 14, /* the narrow rule: storage use not ruled out */
     NIQL_REMOTE_X_ALL_STORAGE = 15, /* niql_remote_topo.why only: every card on the caller's node
                                        that would qualify carries storage (why_text lists them) */
+    NIQL_REMOTE_X_NAMES_FULL = 16, /* its netdevs (its function's and every GID's) are more than
+                                      the rules' list holds (64), so they cannot clear it */
 };
 
 /* niql_remote_card.flags: the signals the rule read for a card. */
@@ -577,7 +615,7 @@ typedef struct niql_remote_gid {
     int32_t type; /* 1 InfiniBand or RoCE v1, 2 RoCE v2 */
     uint8_t gid[16];
     char netdev[32]; /* the GID's netdev, "" for none */
-    char master[32]; /* that netdev's master device (its VRF), "" for none */
+    char master[32]; /* that netdev's L3 master (its VRF), "" for none (a bond or bridge: none) */
 } niql_remote_gid;
 
 typedef struct niql_remote_card {
@@ -593,11 +631,13 @@ typedef struct niql_remote_card {
     int32_t fabric; /* 1: a fabric card (evidence, and no never rule), wherever its socket */
     int32_t tier; /* for the caller: 1 its GPU's card, 2 another fabric card on its node, 0 none */
     int32_t why; /* NIQL_REMOTE_X_* when tier is 0 */
-    int32_t gid_index; /* the GID an endpoint on this card uses, -1 none */
-    int32_t ngids; /* GIDs recorded (IB: index 0; Ethernet: RoCE v2 GIDs), at most 8 */
+    int32_t gid_index; /* the GID an endpoint on this card uses, -1 none (from every GID) */
+    int32_t ngids; /* GIDs recorded (IB: index 0; Ethernet: RoCE v2 GIDs), at most 8: the first
+                      ones, with gid_index's always among them */
     niql_remote_gid gids[NIQL_REMOTE_TOPO_GIDS];
     uint32_t flags; /* NIQL_REMOTE_CF_* */
-    char netdevs[64]; /* its netdevs, comma-separated: its function's and its GIDs' */
+    char netdevs[64]; /* its netdevs, comma-separated: its function's and every GID's, the whole
+                         names that fit (the rules read them all: NIQL_REMOTE_X_NAMES_FULL) */
     /* NIQL_REMOTE_RULE_STORAGE only, "" otherwise. */
     char reason[160]; /* what was found, e.g. "storage (nvmeof nvme1 traddr=10.1.1.5)" or
                          "fabric (RoCE, no storage use)" */
@@ -735,12 +775,30 @@ niql_remote_path_check(const niql_remote_path_opts *opts, niql_remote_path *out)
  * peer_ipv4. */
 NIQL_API int32_t
 niql_remote_egress_addr(const char *peer_ipv4, char *src, size_t cap);
+/* The IPv4 source address the kernel picks for a TCP connection to peer_ipv4, as text in src
+ * (cap >= 16): the route lookup carries the protocol (TCP), the destination port (port; 0: none)
+ * and the output device (oif: the netdev a pinned end binds; NULL or "": none), so a policy rule
+ * that selects by protocol, port or device answers as it would for the connection. It asks the
+ * kernel (rtnetlink RTM_GETROUTE); nothing is sent to the peer.
+ *   0: the TCP lookup answered. 1: the kernel cannot take the TCP route attributes, so src is
+ * niql_remote_egress_addr's answer (a kernel before Linux 4.17 would ignore them and answer for any
+ * protocol; one that takes NETLINK_GET_STRICT_CHK, 4.20 on, would refuse an attribute it does not
+ * know, so NIQL checks for that first, then the release; the Darwin test backend always answers
+ * so). -EAFNOSUPPORT (IPv6); -EINVAL; -ENOSPC; -ENODEV (oif is not a netdev); -ENETUNREACH or
+ * another -errno when no route reaches peer_ipv4. */
+NIQL_API int32_t
+niql_remote_egress_tcp(const char *peer_ipv4,
+                       uint16_t port,
+                       const char *oif,
+                       char *src,
+                       size_t cap);
 
 /* ------------------------------------------------- out-of-band helpers
  * For callers whose trusted channel is a connected stream socket: send our
  * blob and read the peer's (length-prefixed, both sides call it), and a
  * one-byte barrier. Both bounded by the deadline. They never change the fd's
- * flags (each call is MSG_DONTWAIT), so other threads may use it meanwhile. */
+ * flags (each call is MSG_DONTWAIT), but they own the stream's bytes: nothing
+ * else may read or write the socket until the call returns. */
 NIQL_API int32_t
 niql_remote_exchange_fd(int fd,
                         const void *mine,
@@ -820,7 +878,9 @@ typedef struct niql_remote_measure_opts {
     uint32_t rounds; /* round trips kept per side, at most NIQL_REMOTE_MEASURE_MAX_ROUNDS; 0: 8 */
     uint64_t gap_ns; /* the pause after each step's replies (a pair choice's measure_gap_ns); 0:
                         NIQL_REMOTE_MEASURE_GAP_NS */
-    uint64_t deadline_ns; /* absolute CLOCK_MONOTONIC for the whole call; NIQL_FOREVER: none */
+    uint64_t deadline_ns; /* absolute CLOCK_MONOTONIC for the whole call, its sends included: an
+                             endpoint that cannot take a frame by then (TCP: a reader that stalled,
+                             its buffer full) fails with -ETIMEDOUT; NIQL_FOREVER: none */
 } niql_remote_measure_opts;
 
 typedef struct niql_remote_measure {
@@ -976,8 +1036,9 @@ niql_remote_measure_answer2(niql_remote *ep,
  *
  * Threads: send and close serialize on the group's lock, so they may come from any
  * threads. While the group is open, nothing else may use its endpoints' send side. After
- * niql_wake_group_close returns, no group call is running or will run, and the caller may close
- * the endpoints (niql_remote_close_ordered) and sockets. The group never closes them.
+ * niql_wake_group_close returns, no group call touches the members (a later call returns -EPIPE),
+ * and the caller may close the endpoints (niql_remote_close_ordered) and sockets. The group never
+ * closes them. Free the group only once no thread is in a group call or can still start one.
  *
  * Node words. Publisher (a group call): store or add the value (seq_cst), then load the waiter
  * count (seq_cst); FUTEX_WAKE all only if it is not 0. A waiter must announce itself and re-check
@@ -1022,7 +1083,8 @@ niql_wake_group_create(const niql_wake_group_opts *opts, niql_wake_group **out);
  * MSG_DONTWAIT send of the whole frame. Results, as the group's for an endpoint: 0 sent; > 0 torn
  * (TCP: bytes written; the endpoint keeps the rest, and niql_remote_send_complete sends it, while
  * every later frame waits behind it); -EAGAIN nothing sent (the VERBS send queue full, the socket
- * buffer full, or a torn frame still pending): send it with niql_remote_send, which may wait; or
+ * buffer full, or a torn frame still pending): send it with niql_remote_send, which may wait (or
+ * niql_remote_send_by, until a deadline); or
  * niql_remote_send's errors (the endpoint failed: its failure; -ENOTCONN, -EMSGSIZE, -EINVAL).
  * -EOPNOTSUPP, the endpoint untouched: no SEND role. On Darwin a TCP endpoint's blocking
  * socket can still block it on a full buffer (see the wake group above). */
@@ -1055,7 +1117,8 @@ niql_wake_group_send(niql_wake_group *g,
  * -EPIPE. The members are untouched (the caller closes them). 0. */
 NIQL_API int32_t
 niql_wake_group_close(niql_wake_group *g);
-/* Closes the group if needed, then frees it. */
+/* Closes the group if needed, then frees it, its lock included: no call may be in progress or start
+ * afterwards (stop or join the threads that call it first). */
 NIQL_API void
 niql_wake_group_free(niql_wake_group *g);
 
@@ -1081,7 +1144,8 @@ niql_wake_group_free(niql_wake_group *g);
  *
  * Tiers are guaranteed by placement, never by the CPU a thread happened to run on:
  *   T0 the same thread and T5 a GPU's completion: declared by the caller (niql_pair_opts.tier);
- *   T1 the same process; T2 both allowed masks inside one physical core; T3 inside one package;
+ *   T1 the same process (the same PID, start time and PID namespace, each known); T2 both allowed
+ *   masks inside one physical core; T3 inside one package;
  *   T4 the same node otherwise; T6 another node with the same non-zero rack id; T7 another node in
  *   another or an unknown rack. Correctness never depends on a tier.
  *
@@ -1176,14 +1240,14 @@ typedef struct niql_pair_pin {
     char arp_dev[32]; /* arp_ok 0: the port that can answer; -1: the first that may ("" none) */
 } niql_pair_pin;
 
-/* One endpoint as it describes itself. Versioned by size: a reader uses only the fields that both
- * its own and the writer's size hold. */
+/* One endpoint as it describes itself. Versioned by size: niql_pair_select takes a descriptor of
+ * at least its own size and reads only its own fields; a shorter one is refused (-EINVAL). */
 typedef struct niql_endpoint_desc {
     uint32_t size; /* sizeof(niql_endpoint_desc) */
     uint32_t caps; /* NIQL_CAP_* */
     uint8_t node_id[32]; /* the boot id (16 B), then the IPC and network namespace inodes */
     uint64_t pid;
-    uint64_t start_time; /* clock ticks since boot (the process's start time in /proc) */
+    uint64_t start_time; /* clock ticks since boot (the process's start time in /proc), 0 unknown */
     uint64_t allowed_cpus[NIQL_PAIR_CPU_WORDS]; /* the thread's affinity, inside its cpuset */
     uint64_t packages; /* the packages the allowed CPUs span (bit per id below 64) */
     uint64_t numa; /* the NUMA nodes they span */
@@ -1193,7 +1257,8 @@ typedef struct niql_endpoint_desc {
     uint32_t idle_residency_us; /* the deepest idle state every allowed CPU has: its target
                                    residency (the smallest of theirs), 0 unknown */
     uint32_t idle_exit_us; /* ... its exit latency (the largest), 0 unknown */
-    uint32_t reserved;
+    uint32_t pid_ns; /* its PID namespace (the inode of /proc/self/ns/pid), 0 unknown (rc8.25;
+                        reserved and 0 before) */
     char host[64]; /* the short host name, for logs only */
     char gpu_pci[32]; /* the GPU it serves, "" none */
     uint8_t rack_id[16]; /* the caller's rack id (an NVLink clique, a topology segment), zeros
@@ -1223,7 +1288,9 @@ niql_endpoint_describe(const niql_remote_topo_opts *opts,
 #define NIQL_PAIR_F_NO_MEASURE 0x04u /* the static order decides between safe transports */
 
 /* niql_pair_opts.request: a strict request fails (-ENOENT) rather than bypass a filter. A strict
- * TCP request also takes the front end where NIQL_PAIR_F_FRONT_END allows it. */
+ * TCP request also takes the front end where NIQL_PAIR_F_FRONT_END allows it. An RDMA or TCP
+ * request concerns a remote pair (T6, T7): a pair on one node keeps its local mechanism (T0: the
+ * direct call). A STOCK request applies to every pair. */
 #define NIQL_PAIR_REQ_AUTO 0u
 #define NIQL_PAIR_REQ_RDMA 1u
 #define NIQL_PAIR_REQ_TCP 2u
@@ -1262,14 +1329,16 @@ typedef struct niql_pair_choice {
      * prefix), the address on its netdev alone; c, rp_filter 0 or 2, or the card's route first for
      * its subnet (unknown counts as strict); d, arp_ok. A VRF card is pinned by its VRF already:
      * its end needs no bind_device, and counts as passing. */
-    int32_t tcp_pin; /* 1 pinned: each end opens with its *_bind; 0 off (an end's pin is off, or
-                        TCP on the cards is no candidate); -1 declined (why, end) */
+    int32_t tcp_pin; /* 1 pinned: each end opens with its *_bind and NIQL_REMOTE_EP_PIN; 0 off (an
+                        end's pin is off, or TCP on the cards is no candidate); -1 declined (why,
+                        end) */
     int32_t tcp_pin_why; /* NIQL_PAIR_PIN_* */
     int32_t tcp_pin_end; /* the end the reason names: 1 the source, 2 the destination, 0 both */
     int32_t tcp_off_card; /* 1: unpinned, and an end's card netdev is not its subnet's first route,
                              so that end's TCP leaves by another port: worth an INFO line where
                              the pair's transport is TCP (after niql_pair_settle), not otherwise */
-    char src_bind[32]; /* tcp_pin 1: the source's niql_remote_ep_opts.bind_device ("" a VRF card) */
+    char src_bind[32]; /* tcp_pin 1: the source's niql_remote_ep_opts.bind_device ("" a VRF card,
+                          which takes part through NIQL_REMOTE_EP_PIN) */
     char dst_bind[32]; /* ... the destination's */
     char tcp_pin_note[192]; /* the verdict in words, for the pair line ("" none) */
     /* Where measure is 1, the gap_ns for the pair's measure

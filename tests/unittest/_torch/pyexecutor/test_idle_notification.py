@@ -214,25 +214,26 @@ def test_an_empty_queue_at_the_check_keeps_the_notice_path() -> None:
     ]
 
 
-def test_a_failed_early_fetch_still_releases_the_followers() -> None:
-    """The fetch after a positive check fails: the leader still proposes the wait and sends the
-    not-ready notice before it raises, so every follower leaves its wait as on the notice path."""
+@pytest.mark.parametrize("failing", ["fetch", "ready"])
+def test_a_failed_early_fetch_still_releases_the_followers(failing) -> None:
+    """The check, or the fetch after a positive check, fails: the leader still proposes the wait
+    and sends the not-ready notice before it raises, so every follower leaves its wait as on the
+    notice path. Fail-before ("ready"): the leader raised before any collective."""
     operations = []
 
-    def fetch() -> list:
-        operations.append(("fetch",))
-        raise RuntimeError("queue failure")
+    def failing_call(name):
+        def call():
+            operations.append((name,))
+            raise RuntimeError("queue failure")
 
+        return call
+
+    ready = failing_call("ready") if failing == "ready" else _ordered(operations, "ready", True)
     leader = IdleRequestNotification(_ordered(operations, "notice"), Mock(), 10)
     with pytest.raises(RuntimeError, match="queue failure"):
-        leader.count(
-            0,
-            [],
-            _ordered(operations, "count", -1),
-            fetch,
-            ready=_ordered(operations, "ready", True),
-        )
-    assert operations == [("ready",), ("fetch",), ("count", -1), ("notice", (0, False, None))]
+        leader.count(0, [], _ordered(operations, "count", -1), failing_call("fetch"), ready=ready)
+    fetched = [("fetch",)] if failing == "fetch" else []
+    assert operations == [("ready",), *fetched, ("count", -1), ("notice", (0, False, None))]
 
 
 def test_the_queue_check_needs_the_deferred_fetch() -> None:
@@ -312,24 +313,38 @@ def test_the_queue_check_does_not_wait_for_the_queue_lock() -> None:
         batch_wait_timeout_ms=0,
     )
     requests.request_queue.put(RequestQueueItem(1))
-    held, release = threading.Event(), threading.Event()
+    held, release, checked = threading.Event(), threading.Event(), threading.Event()
+    results = []
 
     def hold_the_lock():
+        # Held until the test releases it; the bound only ends a test that failed to.
         with requests.request_queue.mutex:
             held.set()
-            release.wait(5)
+            release.wait(30)
+
+    def check():
+        results.append(
+            (
+                requests.request_queue_size_snapshot(),
+                requests.can_fetch_without_waiting(wait_for_batch=True),
+            )
+        )
+        checked.set()
 
     holder = threading.Thread(target=hold_the_lock)
+    checker = threading.Thread(target=check)
     holder.start()
     try:
         assert held.wait(5)
-        start = time.monotonic()
-        assert requests.request_queue_size_snapshot() == 1
-        assert requests.can_fetch_without_waiting(wait_for_batch=True) is True
-        assert time.monotonic() - start < 0.5, "the check waited for the queue's lock"
+        checker.start()
+        # The checks complete while the holder still holds the lock.
+        assert checked.wait(5), "the check waited for the queue's lock"
+        assert results == [(1, True)]
     finally:
         release.set()
         holder.join(5)
+        if checker.ident is not None:
+            checker.join(5)
 
 
 def test_request_broadcaster_passes_the_queue_check_to_the_count() -> None:
@@ -690,7 +705,6 @@ def test_dspark_paths_with_other_progress_contracts_keep_the_wait(
     "pending",
     [
         "connector",
-        "send",
         "receive",
         "retiring",
         "context_retirement",
@@ -706,10 +720,6 @@ def test_idle_vote_covers_local_and_remote_progress_owners(pending, peer_pending
     executor = _ordinary_executor()
     if pending == "connector":
         executor._has_pending_connector_transfers = lambda: not peer_pending
-    elif pending == "send":
-        # Includes transceiver sends that outlive active_requests, even with
-        # no kv_connector_manager installed.
-        executor.async_transfer_manager.has_any_inflight_requests = lambda: not peer_pending
     elif pending == "receive":
         executor.kv_cache_transceiver = SimpleNamespace(
             check_gen_transfer_complete=lambda: peer_pending
@@ -737,6 +747,26 @@ def test_idle_vote_covers_local_and_remote_progress_owners(pending, peer_pending
     executor.dist.allgather = Mock(return_value=[not peer_pending, peer_pending])
     assert not can_park_idle_requests(executor)
     executor.dist.allgather.assert_called_once_with(not peer_pending)
+
+
+@pytest.mark.parametrize("connector", [False, True], ids=["transceiver", "connector"])
+def test_a_tracked_send_is_busy_only_when_a_connector_tracks_it(connector) -> None:
+    """A context send that only the KV cache transceiver tracks does not make the vote busy: the
+    idle fetch waits for it no longer than the transfer poll interval, as without notification.
+    With a KV connector attached, every tracked send or save is the connector's pending work and
+    keeps the group busy. Fail-before ("transceiver"): the vote counted the send as busy."""
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    executor = _ordinary_executor()
+    executor.kv_cache_transceiver = SimpleNamespace(check_gen_transfer_complete=lambda: True)
+    executor.async_transfer_manager.has_any_inflight_requests = lambda: True
+    if connector:
+        executor.kv_connector_manager = SimpleNamespace(has_pending_loads=lambda: False)
+    real = PyExecutor._has_pending_connector_transfers
+    executor._has_pending_connector_transfers = lambda: real(executor)
+    executor.dist.allgather = Mock(side_effect=lambda pending: [pending, False])
+    assert can_park_idle_requests(executor) is not connector
+    executor.dist.allgather.assert_called_once_with(connector)
 
 
 @pytest.mark.parametrize("tp_size,cp_size", [(1, 2), (2, 2), (4, 2)])
@@ -1154,6 +1184,43 @@ def test_real_fetch_does_not_block_while_a_receive_retires(enabled) -> None:
         executor.dist.allgather.assert_not_called()
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_a_tracked_send_bounds_the_idle_fetch_by_the_poll_interval(enabled) -> None:
+    """A context send that only the transceiver tracks keeps the wait the fetch has without
+    notification: at most the transfer poll interval. With notification the fetch is deferred with
+    that bound, so the followers park through it instead of every rank running a pass each
+    millisecond. Fail-before: the vote counted the send as busy, and the fetch did not wait."""
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    interval = datetime.timedelta(milliseconds=5000)
+    executor = _ordinary_executor()
+    executor.dist.rank = 0
+    executor.dist.allgather = Mock(side_effect=lambda pending: [pending, False])
+    executor.kv_cache_transceiver = SimpleNamespace(check_gen_transfer_complete=lambda: True)
+    executor.async_transfer_manager.has_any_inflight_requests = lambda: True
+    executor._idle_kv_transfer_poll_timeout = lambda: interval
+    executor._idle_notification_runtime = object() if enabled else None
+    executor.hang_detector = SimpleNamespace(pause=nullcontext)
+    executor.executor_request_queue = SimpleNamespace(get_from_request_queue=Mock(return_value=[]))
+    executor.request_broadcaster = SimpleNamespace(broadcast=Mock(return_value=[]))
+    executor._handle_special_queue_items = lambda items: items
+    waiting = Mock()
+    waiting.__len__ = Mock(return_value=0)
+    PyExecutor._fetch_and_enqueue_requests(executor, waiting, 0)
+
+    fetch = executor.executor_request_queue.get_from_request_queue
+    broadcast = executor.request_broadcaster.broadcast.call_args
+    assert broadcast.kwargs["prefer_cpu"] is True
+    if enabled:
+        executor.dist.allgather.assert_called_once_with(False)
+        # Deferred until the followers park; the leader's fetch then keeps the bound.
+        fetch.assert_not_called()
+        assert broadcast.kwargs["idle_fetch"]() == []
+    else:
+        executor.dist.allgather.assert_not_called()
+    fetch.assert_called_once_with(interval, wait_for_batch=True)
+
+
 @pytest.mark.parametrize("owner", [0, 1])
 @pytest.mark.parametrize("attention_dp", [False, True])
 @pytest.mark.parametrize(
@@ -1183,6 +1250,7 @@ def test_two_rank_fetch_preserves_collective_order_and_progress(
     barrier = threading.Barrier(2, timeout=5)
     values = [None, None]
     notices = queue.Queue()
+    interval = datetime.timedelta(milliseconds=5000)
 
     def gather(rank, value):
         values[rank] = value
@@ -1238,6 +1306,10 @@ def test_two_rank_fetch_preserves_collective_order_and_progress(
         if pending == "retiring":
             # The coordinator reports retirement group-wide under attention DP.
             executor.disagg.has_retiring_gen_receives = attention_dp or rank == owner
+        if pending == "send":
+            # The send's bound, which _idle_kv_transfer_poll_timeout gives every rank: a TP-wide
+            # max under attention DP; without it, every rank tracks the same requests.
+            executor._idle_kv_transfer_poll_timeout = lambda: interval
         broadcaster = RequestBroadcaster(executor.dist, executor.hang_detector)
         broadcaster.idle_notification = IdleRequestNotification(
             notices.put, lambda: notices.get(timeout=5)
@@ -1257,7 +1329,8 @@ def test_two_rank_fetch_preserves_collective_order_and_progress(
                 waiting.add_requests.assert_called_once_with([])
         elif rank == 0:
             waiting.add_requests.assert_called_once_with([])
-            timeout = None if pending == "none" else datetime.timedelta(0)
+            # A send that only the transceiver tracks parks the group, bounded by the interval.
+            timeout = {"none": None, "send": interval}.get(pending, datetime.timedelta(0))
             retiring = (
                 executor.disagg.has_retiring_gen_receives
                 or executor._has_pending_context_retirement()
@@ -1270,7 +1343,7 @@ def test_two_rank_fetch_preserves_collective_order_and_progress(
 
     with ThreadPoolExecutor(max_workers=2) as workers:
         epochs = list(workers.map(run, (0, 1)))
-    assert epochs == ([1, 1] if pending == "none" else [0, 0])
+    assert epochs == ([1, 1] if pending in ("none", "send") else [0, 0])
     assert notices.empty()
 
 
@@ -1509,7 +1582,10 @@ def test_worker_owns_transport_and_never_frees_communicator_on_failure(monkeypat
 
     monkeypatch.setattr(ipc, "ZeroMqQueue", Queue)
     comm = SimpleNamespace(
-        allgather=Mock(return_value=[None, None]), gather=Mock(return_value=None), Free=Mock()
+        allgather=Mock(return_value=[None, None]),
+        gather=Mock(return_value=None),
+        Free=Mock(),
+        Ibarrier=Mock(return_value=SimpleNamespace(Test=Mock(return_value=True))),
     )
     executor = SimpleNamespace(
         dist=SimpleNamespace(rank=1),
@@ -1532,50 +1608,65 @@ def test_worker_owns_transport_and_never_frees_communicator_on_failure(monkeypat
     assert comm.Free.call_count == int(clean)
 
 
-@pytest.mark.parametrize("completed", [True, False])
-def test_last_notice_reaches_a_socket_follower_before_close(monkeypatch, completed) -> None:
-    import zmq
+class _HeldNoticeQueue:
+    """A leader's ZeroMqQueue to one remote follower: the setup's hello reaches it at once, and a
+    later notice waits, as with a follower that reads only after the leader's loop ends. close()
+    sends what waits only within a linger above zero, as ZeroMqQueue's does."""
 
+    def __init__(self, delivered, address, is_server, name):
+        import zmq
+
+        from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import _ZMQ_HELLO
+
+        assert not is_server
+
+        class Socket:
+            def __init__(self) -> None:
+                self.linger = -1
+
+            def getsockopt(self, option) -> int:
+                assert option == zmq.LINGER
+                return self.linger
+
+            def setsockopt(self, option, value) -> None:
+                assert option == zmq.LINGER
+                self.linger = value
+
+        self.socket = Socket()
+        self._hello = _ZMQ_HELLO
+        self._delivered = delivered
+        self.pending = []
+
+    def put(self, notice) -> None:
+        (self._delivered if notice == self._hello else self.pending).append(notice)
+
+    def close(self) -> None:
+        from tensorrt_llm.executor import ipc
+
+        # ZeroMqQueue.close(): an unset linger becomes CLOSE_LINGER_MS, and
+        # the context sends what is queued before that linger expires.
+        if self.socket.linger < 0:
+            self.socket.linger = ipc.CLOSE_LINGER_MS
+        if self.socket.linger > 0:
+            self._delivered.extend(self.pending)
+        self.pending.clear()
+
+
+def _held_notice_group(monkeypatch, met: bool):
+    """The leader of a ZeroMqQueue group with one remote follower, whose setup passed and whose
+    teardown meeting completes if ``met``."""
     from tensorrt_llm.executor import ipc
 
     delivered = []
-
-    class Socket:
-        def __init__(self) -> None:
-            self.linger = -1
-
-        def getsockopt(self, option) -> int:
-            assert option == zmq.LINGER
-            return self.linger
-
-        def setsockopt(self, option, value) -> None:
-            assert option == zmq.LINGER
-            self.linger = value
-
-    class Queue:
-        """Holds each notice until close, like ZeroMqQueue with a slow peer."""
-
-        def __init__(self, address, is_server, name):
-            assert not is_server
-            self.socket = Socket()
-            self.pending = []
-
-        def put(self, notice) -> None:
-            self.pending.append(notice)
-
-        def close(self) -> None:
-            # ZeroMqQueue.close(): an unset linger becomes CLOSE_LINGER_MS, and
-            # the context sends what is queued before that linger expires.
-            if self.socket.linger < 0:
-                self.socket.linger = ipc.CLOSE_LINGER_MS
-            if self.socket.linger > 0:
-                delivered.extend(self.pending)
-            self.pending.clear()
-
-    monkeypatch.setattr(ipc, "ZeroMqQueue", Queue)
+    monkeypatch.setattr(
+        ipc,
+        "ZeroMqQueue",
+        lambda address, is_server, name: _HeldNoticeQueue(delivered, address, is_server, name),
+    )
     comm = SimpleNamespace(
         allgather=Mock(return_value=[None, None]),
         gather=Mock(return_value=[None, ("tcp://192.0.2.2:1234", b"key")]),
+        Ibarrier=Mock(return_value=SimpleNamespace(Test=Mock(return_value=met))),
         Free=Mock(),
     )
     executor = SimpleNamespace(
@@ -1583,17 +1674,53 @@ def test_last_notice_reaches_a_socket_follower_before_close(monkeypatch, complet
         request_broadcaster=SimpleNamespace(idle_notification=None),
         _event_loop_completed=False,
     )
+    return delivered, comm, executor
 
+
+@pytest.mark.parametrize("completed", [True, False])
+def test_last_notice_reaches_a_socket_follower_before_close(monkeypatch, completed) -> None:
+    """The setup's hello reaches the follower before the group commits; the last notice, which can
+    carry the shutdown request, still waits when the leader tears down. A completed loop sends it
+    within the queue's linger, after every rank met; a failed loop drops it and does not meet.
+    Fail-before: the test's queue held the hello until close too, which a real follower would have
+    refused before the group committed."""
+    from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import _ZMQ_HELLO
+
+    delivered, comm, executor = _held_notice_group(monkeypatch, met=True)
     with IdleNotificationRuntime(comm, None).worker(executor):
+        assert delivered == [_ZMQ_HELLO]
         notification = executor.request_broadcaster.idle_notification
         notification.count(0, [], Mock(side_effect=[-1]), lambda: ["shutdown"])
         executor._event_loop_completed = completed
 
-    from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import _ZMQ_HELLO
+    assert delivered == ([_ZMQ_HELLO, (0, True, 1)] if completed else [_ZMQ_HELLO])
+    assert comm.Ibarrier.call_count == comm.Free.call_count == int(completed)
 
-    # Only a failed loop may drop the last notice; a completed one delivers it, after the hello.
-    assert delivered == ([_ZMQ_HELLO, (0, True, 1)] if completed else [])
-    assert comm.Free.call_count == int(completed)
+
+@pytest.mark.parametrize("met", [True, False], ids=["met", "unmet"])
+def test_a_zeromq_follower_that_misses_teardown_ends_the_world(monkeypatch, met) -> None:
+    """ZeroMqQueue reports no delivery, and its close sends a queued notice only within its linger:
+    only the meeting shows that a follower had its last notice. So a completed loop's ranks meet
+    before any queue closes. If not every rank arrives, the leader fails the loop with
+    IdleNotificationUndelivered, and the executor's rank-crash kill ends a world in which the
+    follower may still wait. Fail-before: a ZeroMqQueue group never met, and its leader's loop
+    ended as completed."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+
+    monkeypatch.setattr(runtime, "_REMOTE_MEET_S", 0.05)
+    monkeypatch.setattr(runtime, "_UNMET_MEETINGS", [])
+    _, comm, executor = _held_notice_group(monkeypatch, met=met)
+    worker = IdleNotificationRuntime(comm, None).worker(executor)
+    if met:
+        with worker:
+            executor._event_loop_completed = True
+    else:
+        with pytest.raises(runtime.IdleNotificationUndelivered, match=r"followers \[1\]"):
+            with worker:
+                executor._event_loop_completed = True
+    assert comm.Ibarrier.call_count == 1
+    assert comm.Free.call_count == int(met)
+    assert len(runtime._UNMET_MEETINGS) == int(not met)
 
 
 def test_partial_worker_setup_closes_queues_without_collective_cleanup(monkeypatch) -> None:
@@ -1634,7 +1761,10 @@ def test_worker_context_exception_uses_actual_loop_completion(monkeypatch, compl
     )
     monkeypatch.setattr(ipc, "ZeroMqQueue", Mock(return_value=receiver))
     comm = SimpleNamespace(
-        allgather=Mock(return_value=[None, None]), gather=Mock(return_value=None), Free=Mock()
+        allgather=Mock(return_value=[None, None]),
+        gather=Mock(return_value=None),
+        Free=Mock(),
+        Ibarrier=Mock(return_value=SimpleNamespace(Test=Mock(return_value=True))),
     )
     executor = SimpleNamespace(
         dist=SimpleNamespace(rank=1),
@@ -1667,6 +1797,7 @@ def test_queue_cleanup_error_does_not_skip_peers_normal_collective(monkeypatch) 
     comm = SimpleNamespace(
         allgather=Mock(return_value=[None, None, None]),
         gather=Mock(return_value=[None, ("a", b"key"), ("b", b"key")]),
+        Ibarrier=Mock(return_value=SimpleNamespace(Test=Mock(return_value=True))),
         Free=Mock(),
     )
     executor = SimpleNamespace(
@@ -1973,7 +2104,7 @@ def test_leader_offers_its_node_group_and_unlinks_after_attach() -> None:
     operations = []
     created = _FakeNodeGroup(operations)
     node = _FakeNodeComm([0, 1, 2, 3])
-    comm, mpi = _tier_world(node, [False, True, True, False, False, False])
+    comm, mpi = _tier_world(node, [True, True, True, False, False, False])
     fake_group = SimpleNamespace(create=Mock(return_value=created), attach=Mock())
     with (
         mpi,
@@ -1983,6 +2114,7 @@ def test_leader_offers_its_node_group_and_unlinks_after_attach() -> None:
         tiers, group = runtime._select_wake_tiers(comm, 0, eligible=True)
 
     node_tier, remote = runtime.WakeTier.NODE, runtime.WakeTier.REMOTE
+    comm.allgather.assert_called_once_with(True)
     assert tiers == [remote, node_tier, node_tier, remote, remote, remote]
     assert group is created
     assert node.operations == [("bcast", (created.name, created.nonce)), "barrier", "free"]
@@ -1997,7 +2129,7 @@ def test_same_node_follower_attaches_or_falls_back_to_its_socket(attach_error) -
     attached_group = _FakeNodeGroup([])
     offer = ("trtllm-wake-" + "a" * 32, 11)
     node = _FakeNodeComm([0, 1, 2], offer=offer)
-    comm, mpi = _tier_world(node, [False, True, attach_error is None])
+    comm, mpi = _tier_world(node, [True, True, attach_error is None])
     fake_group = SimpleNamespace(
         create=Mock(),
         attach=Mock(side_effect=attach_error, return_value=attached_group),
@@ -2025,7 +2157,7 @@ def test_node_group_is_skipped_or_released_when_it_cannot_serve(case) -> None:
     operations = []
     created = _FakeNodeGroup(operations)
     node = _FakeNodeComm([0] if case == "alone_on_node" else [0, 1])
-    comm, mpi = _tier_world(node, [False, False])
+    comm, mpi = _tier_world(node, [case == "unused", False])
     fake_group = SimpleNamespace(create=Mock(return_value=created), attach=Mock())
     with (
         mpi,
@@ -2040,6 +2172,160 @@ def test_node_group_is_skipped_or_released_when_it_cannot_serve(case) -> None:
     # Only an unused group was created, and it is unlinked and closed again.
     assert fake_group.create.call_count == int(case == "unused")
     assert operations == (["unlink", "close"] if case == "unused" else [])
+
+
+@pytest.mark.parametrize("close_error", [None, PermissionError("still cannot remove")])
+def test_a_leader_that_cannot_unlink_its_node_group_gives_every_follower_the_remote_tier(
+    monkeypatch, close_error
+) -> None:
+    """Rank 0 cannot remove its node group's name once the followers attached: it closes the
+    group, which wakes and releases it even when that close's retried removal fails too, and
+    says in the tier agreement that it holds no group, so every follower takes the remote tier.
+    Fail-before: the unlink error escaped rank 0's selection before the world allgather that
+    the other ranks were in."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm.logger import logger
+
+    warnings = []
+    monkeypatch.setattr(logger, "warning", warnings.append)
+    created = _FakeNodeGroup([])
+    created.unlink = Mock(side_effect=PermissionError("cannot remove"))
+    created.close = Mock(side_effect=close_error)
+    node = _FakeNodeComm([0, 1, 2])
+    comm, mpi = _tier_world(node, [False, True, True])
+    fake_group = SimpleNamespace(create=Mock(return_value=created), attach=Mock())
+    with (
+        mpi,
+        patch.object(runtime, "NodeWakeGroup", fake_group),
+        patch.object(runtime, "node_wake_supported", return_value=True),
+    ):
+        tiers, group = runtime._select_wake_tiers(comm, 0, eligible=True)
+
+    comm.allgather.assert_called_once_with(False)
+    assert tiers == [runtime.WakeTier.REMOTE] * 3
+    assert group is None
+    created.close.assert_called_once_with()
+    assert node.operations[-2:] == ["barrier", "free"]
+    assert len(warnings) == 1 and "cannot remove" in warnings[0]
+
+
+def test_a_follower_closes_its_attachment_when_rank_0_holds_no_group() -> None:
+    """The follower attached, but rank 0 gave its group up (it could not remove the name): the
+    agreement gives the follower the remote tier, and it closes its attachment. Fail-before:
+    the follower took the node tier from its own attachment alone."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+
+    operations = []
+    attached_group = _FakeNodeGroup(operations)
+    offer = ("trtllm-wake-" + "a" * 32, 11)
+    node = _FakeNodeComm([0, 1], offer=offer)
+    comm, mpi = _tier_world(node, [False, True])
+    fake_group = SimpleNamespace(create=Mock(), attach=Mock(return_value=attached_group))
+    with (
+        mpi,
+        patch.object(runtime, "NodeWakeGroup", fake_group),
+        patch.object(runtime, "node_wake_supported", return_value=True),
+    ):
+        tiers, group = runtime._select_wake_tiers(comm, 1, eligible=True)
+
+    comm.allgather.assert_called_once_with(True)
+    assert tiers == [runtime.WakeTier.REMOTE] * 2
+    assert group is None
+    assert operations == ["close"]
+
+
+@pytest.mark.parametrize("failing", ["split", "node_collective"])
+def test_only_a_refused_node_split_becomes_a_setup_reason(failing) -> None:
+    """MPI refuses the split by node: the selection raises ``_NodeSplitUnavailable`` before any
+    other collective. An MPI error in a later collective stays an MPI error, and the node
+    communicator is still freed. Fail-before ("split"): the selection raised ``MPI.Exception``."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+
+    class MPIError(Exception):
+        pass
+
+    node = _FakeNodeComm([0, 1])
+    comm, _ = _tier_world(node, [False, False])
+    if failing == "split":
+        comm.Split_type = Mock(side_effect=MPIError("MPI_ERR_OTHER"))
+    else:
+        node.allgather = Mock(side_effect=MPIError("MPI_ERR_OTHER"))
+    mpi = SimpleNamespace(COMM_TYPE_SHARED=1, Exception=MPIError)
+    raised = runtime._NodeSplitUnavailable if failing == "split" else MPIError
+    with patch.dict(sys.modules, {"mpi4py": SimpleNamespace(MPI=mpi)}):
+        with pytest.raises(raised, match="MPI_ERR_OTHER"):
+            runtime._select_wake_tiers(comm, 1, eligible=True)
+    comm.allgather.assert_not_called()
+    assert node.operations == ([] if failing == "split" else ["free"])
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_a_runtime_that_cannot_split_by_node_keeps_the_existing_wait(monkeypatch, rank) -> None:
+    """The split by node fails on every rank (a runtime without it, as ``local_mpi_comm`` in
+    ``tensorrt_llm/_utils.py`` notes): the refused ranks meet, every rank arrives, each votes that
+    reason at setup, and the group keeps the existing wait. Fail-before: ``MPI.Exception`` escaped
+    ``prepare_idle_notification``."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm.logger import logger
+
+    class MPIError(Exception):
+        pass
+
+    executor, comm, mpi = _fake_mpi_world(
+        monkeypatch, rank, [["auto", "auto"]] * 2, lambda value: [value, value]
+    )
+    mpi.COMM_TYPE_SHARED, mpi.Exception = 1, MPIError
+    comm.Split_type = Mock(side_effect=MPIError("MPI_ERR_OTHER"))
+    comm.Ibarrier = Mock(return_value=SimpleNamespace(Test=Mock(return_value=True)))
+    monkeypatch.setattr(runtime.remote_wake, "gpu_pci_address", Mock(return_value=None))
+    info = Mock()
+    monkeypatch.setattr(logger, "info", info)
+
+    assert runtime.prepare_idle_notification(executor) is None
+    comm.Ibarrier.assert_called_once_with()  # the refused ranks met: every rank arrived
+    comm.Dup.assert_not_called()
+    reason = "MPI cannot split by node (MPI_ERR_OTHER)"
+    assert comm.allgather.call_args_list[-1].args[0] == reason
+    info.assert_any_call(
+        f"MPI idle notification inactive (auto): rank 0: {reason}; keeping existing wait"
+    )
+
+
+def test_a_node_split_refused_on_some_ranks_only_raises_after_the_bound(monkeypatch) -> None:
+    """MPI refuses the split by node on this rank only, while the other ranks still wait in it
+    (MPI in error). The refused rank meets the others for at most the bound, then raises the
+    refusal, as it did at once before setup caught it. It never enters the setup's vote, a
+    collective the others would not reach, and it keeps the unmet barrier's request. Fail-before:
+    the refused rank went on into the vote, which waited for the others with no bound."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm.logger import logger
+
+    class MPIError(Exception):
+        pass
+
+    executor, comm, mpi = _fake_mpi_world(monkeypatch, 1, [["auto", "auto"]] * 2)
+    mpi.COMM_TYPE_SHARED, mpi.Exception = 1, MPIError
+    comm.Split_type = Mock(side_effect=MPIError("MPI_ERR_OTHER"))
+    unmet = SimpleNamespace(Test=Mock(return_value=False))  # the others never arrive
+    comm.Ibarrier = Mock(return_value=unmet)
+    monkeypatch.setattr(runtime.remote_wake, "gpu_pci_address", Mock(return_value=None))
+    monkeypatch.setattr(runtime, "_SPLIT_MEET_S", 0.05)
+    monkeypatch.setattr(runtime, "_UNMET_MEETINGS", [])
+    error = Mock()
+    monkeypatch.setattr(logger, "error", error)
+
+    start = time.monotonic()
+    with pytest.raises(runtime._NodeSplitUnavailable, match="MPI_ERR_OTHER"):
+        runtime.prepare_idle_notification(executor)
+    assert time.monotonic() - start >= 0.05
+    # The selection, the remote transport and the switches; not the setup's vote.
+    assert comm.allgather.call_count == 3
+    assert runtime._UNMET_MEETINGS == [unmet]
+    comm.Dup.assert_not_called()
+    error.assert_called_once_with(
+        "MPI idle notification: MPI refused the split by node on rank 1, but not every rank "
+        "arrived within 0.05 s; raising the refusal"
+    )
 
 
 @pytest.mark.parametrize("peer_failure", [False, True])
@@ -2127,6 +2413,7 @@ def test_leader_sends_socket_notices_then_one_node_wake(monkeypatch) -> None:
             side_effect=[[None, None, "192.0.2.2"], [None, None, ("tcp://192.0.2.2:1234", b"key")]]
         ),
         bcast=lambda value, root=0: value,
+        Ibarrier=Mock(return_value=SimpleNamespace(Test=Mock(return_value=True))),
         Free=Mock(),
     )
     executor = SimpleNamespace(
@@ -2666,7 +2953,8 @@ def test_two_rank_idle_transitions_make_the_same_collectives(tier, case) -> None
         )
         executor._handle_special_queue_items = special
         if case == "busy" and rank == 1:
-            executor.async_transfer_manager.has_any_inflight_requests = lambda: True
+            # A KV connector's transfer, on rank 1 only.
+            executor._has_pending_connector_transfers = lambda: True
         if case == "retiring" and rank == 1:
             executor.disagg = SimpleNamespace(
                 has_retiring_gen_receives=True, has_local_retiring_gen_receives=True
@@ -2815,6 +3103,19 @@ def test_remote_notices_round_trip(epoch, ready) -> None:
     assert remote_wake.open_notice(key, data, epoch + 2**32) == (epoch + 2**32, ready, 7)
     with pytest.raises(ValueError, match="does not fit"):
         remote_wake.notice_record(epoch, ready, 2**32 - 1)
+
+
+def test_a_deadline_converts_to_niqls_clock_by_itself(monkeypatch) -> None:
+    """``_deadline_ns`` reads no clock: a delay between two reads cannot move the deadline, and a
+    passed deadline stays in the past, never NIQL's no-wait 0. Fail-before: the clock read after
+    a stall pushed the deadline out by the stall."""
+    from tensorrt_llm._torch.pyexecutor import remote_wake
+
+    # A thread stalled for a quarter second between the two reads the old conversion made.
+    stalled = SimpleNamespace(monotonic=lambda: 100.0, monotonic_ns=lambda: 100_250_000_000)
+    monkeypatch.setattr(remote_wake, "time", stalled)
+    assert remote_wake._deadline_ns(100.5) == 100_500_000_000
+    assert remote_wake._deadline_ns(-1.0) == 1
 
 
 @pytest.mark.parametrize(
@@ -3084,16 +3385,33 @@ def test_zeromq_queue_screens_the_leaders_route_before_any_queue_opens(monkeypat
 
 class _ThreadQueue:
     """ZeroMqQueue between thread ranks: a server's address names its box (by its rank), and a
-    client puts into that box unless ``lost`` names it. ``made`` lists every queue."""
+    client puts into that box unless ``lost`` names it. A server on a rank in ``refuse_bind``, or
+    a client to an address in ``refuse_dial``, cannot open; a queue whose address is in
+    ``fail_close`` raises from its close. ``made`` lists every queue that opened."""
 
-    def __init__(self, address, is_server, name, *, boxes, made, lost=(), refuse_bind=()):
+    def __init__(
+        self,
+        address,
+        is_server,
+        name,
+        *,
+        boxes,
+        made,
+        lost=(),
+        refuse_bind=(),
+        refuse_dial=(),
+        fail_close=(),
+    ):
         import zmq
 
         if is_server and _RANK.value in refuse_bind:
             raise zmq.ZMQError(errno.EADDRNOTAVAIL)
+        if not is_server and address[0] in refuse_dial:
+            raise zmq.ZMQError(errno.EMFILE)
         self.address = (f"tcp://fake:{_RANK.value}", b"key") if is_server else address
         self._box = boxes.setdefault(self.address[0], queue.Queue())
         self._lost = not is_server and self.address[0] in lost
+        self._fail_close = is_server and self.address[0] in fail_close
         self.socket = Mock()
         self.closed = 0
         made.append(self)
@@ -3106,19 +3424,28 @@ class _ThreadQueue:
         return self._box.get(timeout=5 if timeout is None else timeout)
 
     def close(self) -> None:
+        import zmq
+
         self.closed += 1
+        if self._fail_close:
+            raise zmq.ZMQError(errno.ENOTSOCK)
 
 
-@pytest.mark.parametrize("case", ["bind", "hello"])
+@pytest.mark.parametrize("case", ["bind", "hello", "dial", "close"])
 def test_a_zeromq_queue_that_is_not_proven_keeps_every_rank_on_the_existing_wait(
     monkeypatch, case
 ) -> None:
     """The leader's TCP connection to follower 1 is refused, so the group falls back to
-    ZeroMqQueue. Then follower 2 cannot bind its queue ("bind"), or the route that refused the
-    TCP connection also loses the leader's hello to follower 1 ("hello"). Every rank learns it
+    ZeroMqQueue. Then follower 2 cannot bind its queue ("bind"); the route that refused the TCP
+    connection also loses the leader's hello to follower 1 ("hello"); or the leader cannot open its
+    queue to follower 2 after its hello to follower 1 went out ("dial"). Every rank learns it
     before the group commits and keeps the existing wait, with the reason logged, and every queue
-    that opened is closed. Fail-before: "bind" ended rank 2's worker before the endpoint gather,
-    where the other ranks waited; "hello" installed a queue that no notice could reach."""
+    that opened is closed. A queue that fails to close on the way ("close": follower 1's, after a
+    lost hello) is logged, and the others still close and every rank's loop still starts.
+    Fail-before: "bind" ended rank 2's worker before the endpoint gather, where the other ranks
+    waited; "hello" installed a queue that no notice could reach; "dial" ended the leader's worker
+    before the vote, where the followers waited; "close" ended follower 1's worker before its
+    loop."""
     import zmq
 
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
@@ -3135,14 +3462,20 @@ def test_a_zeromq_queue_that_is_not_proven_keeps_every_rank_on_the_existing_wait
             name,
             boxes=boxes,
             made=made,
-            lost=("tcp://fake:1",) if case == "hello" else (),
+            lost=("tcp://fake:1",) if case in ("hello", "close") else (),
             refuse_bind=(2,) if case == "bind" else (),
+            refuse_dial=("tcp://fake:2",) if case == "dial" else (),
+            fail_close=("tcp://fake:1",) if case == "close" else (),
         ),
     )
     monkeypatch.setattr(runtime, "_REMOTE_SETUP_S", 1.0)
-    monkeypatch.setattr(runtime, "_REMOTE_HELLO_S", 0.2)
-    info = Mock()
+    # A hello that never comes ends a follower's wait at this bound. Where every hello is sent,
+    # the follower's get returns at the leader's put, and the default bound only protects.
+    if case != "bind":
+        monkeypatch.setattr(runtime, "_REMOTE_HELLO_S", 0.2)
+    info, warning = Mock(), Mock()
     monkeypatch.setattr(logger, "info", info)
+    monkeypatch.setattr(logger, "warning", warning)
     _use_fake_niql(monkeypatch, _FakeNiql(tcp_unreached=(1,)))
     world = _ThreadWorld(3)
     tiers = [runtime.WakeTier.REMOTE] * 3
@@ -3159,16 +3492,26 @@ def test_a_zeromq_queue_that_is_not_proven_keeps_every_rank_on_the_existing_wait
         return worker.remote_transport, installed, executor._idle_notification_runtime
 
     assert _run_ranks(3, run) == [(None, None, None)] * 3
-    # Each follower's queue that bound and the leader's dial to it, all closed once.
-    assert len(made) == (2 if case == "bind" else 4)
+    # Each follower's queue that bound and the leader's dials that opened, all closed once.
+    assert len(made) == {"bind": 2, "hello": 4, "dial": 3, "close": 4}[case]
     assert all(queue.closed == 1 for queue in made)
-    reason = (
-        f"remote follower 2 cannot bind its ZeroMqQueue ({zmq.ZMQError(errno.EADDRNOTAVAIL)})"
-        if case == "bind"
-        else "remote follower 1 got no ZeroMqQueue hello within 0.2 s"
-    )
+    reason = {
+        "bind": (
+            f"remote follower 2 cannot bind its ZeroMqQueue ({zmq.ZMQError(errno.EADDRNOTAVAIL)})"
+        ),
+        "hello": "remote follower 1 got no ZeroMqQueue hello within 0.2 s",
+        "dial": (
+            f"the leader cannot open a queue to remote follower 2 ({zmq.ZMQError(errno.EMFILE)})"
+        ),
+        "close": "remote follower 1 got no ZeroMqQueue hello within 0.2 s",
+    }[case]
     line = f"MPI idle notification inactive (auto): {reason}; keeping existing wait"
     assert [call.args[0] for call in info.call_args_list].count(line) == 3
+    assert [call.args[0] for call in warning.call_args_list] == (
+        [f"MPI idle notification: a queue's close ({zmq.ZMQError(errno.ENOTSOCK)})"]
+        if case == "close"
+        else []
+    )
 
 
 @pytest.mark.parametrize("failure", ["listen", "connect"])
@@ -3181,11 +3524,11 @@ def test_one_remote_setup_failure_keeps_zeromq_queue_on_every_rank(monkeypatch, 
     made = []
 
     class Queue:
-        """ZeroMqQueue between threads: a server's address names its box."""
+        """ZeroMqQueue between threads: a server's address names its box, by its rank."""
 
         def __init__(self, address, is_server, name):
             if is_server:
-                self.address = (f"tcp://fake:{len(boxes)}", b"key")
+                self.address = (f"tcp://fake:{_RANK.value}", b"key")
                 boxes[self.address[0]] = queue.Queue()
                 self._box = boxes[self.address[0]]
             else:
@@ -3308,6 +3651,7 @@ def test_remote_zmq_selection_keeps_zeromq_queue(monkeypatch) -> None:
         allgather=Mock(return_value=[None, None]),
         gather=Mock(side_effect=[[None, "192.0.2.2"], [None, endpoint]]),
         bcast=lambda value, root=0: value,
+        Ibarrier=Mock(return_value=SimpleNamespace(Test=Mock(return_value=True))),
         Free=Mock(),
     )
     worker = IdleNotificationRuntime(comm, None, [runtime.WakeTier.REMOTE] * 2, None, remote=())
@@ -3331,11 +3675,12 @@ class _FakeNiql:
     A blob names a channel; a send lands in the peer's box at once, or is held
     until a flush when ``hold`` is set (a NIC that has not finished it yet).
     RDMA: a follower receives on ``devices[rank]`` (``mlx5_0`` by default);
-    the leader opens the device it names unless its host lacks it
-    (``leader_devices``), the device has no GID for its address (``no_gid``)
-    or it fails (``fail_devices``), and ``mlx5_0`` when it names none. Each
-    device name is a rail: a send reaches only a peer on the same one, unless
-    ``one_fabric``. TCP: a domain opens on any address but those in
+    the leader opens the device it names unless the device has no GID for its
+    address (``no_gid``) or it fails (``fail_devices``), and ``mlx5_0`` when
+    it names none. Every rank's topology lists each of these devices as a
+    fabric card, but the leader's cannot be read with ``no_leader_topology``.
+    Each device name is a rail: a send reaches only a peer on the same one,
+    unless ``one_fabric``. TCP: a domain opens on any address but those in
     ``tcp_refused`` (mapped to the error), a follower in ``tcp_unreached``
     is never connected, and ``pins`` gives a rank's TCP channels their pin
     outcome (``tcp_pin`` and its reason; by default as asked).
@@ -3347,7 +3692,7 @@ class _FakeNiql:
         undelivered=False,
         hold=False,
         devices=None,
-        leader_devices=None,
+        no_leader_topology=False,
         no_gid=(),
         fail_devices=None,
         one_fabric=False,
@@ -3366,7 +3711,7 @@ class _FakeNiql:
         self.undelivered = undelivered
         self.hold = hold
         self.devices = devices or {}
-        self.leader_devices = leader_devices
+        self.no_leader_topology = no_leader_topology
         self.no_gid = no_gid
         self.fail_devices = fail_devices or {}
         self.one_fabric = one_fabric
@@ -3391,8 +3736,6 @@ class _FakeNiql:
             name = "mlx5_0"
         elif device in self.fail_devices:
             raise remote_wake.RdmaUnavailable(self.fail_devices[device])
-        elif self.leader_devices is not None and device not in self.leader_devices:
-            raise remote_wake.RdmaUnavailable("no-device")
         elif device in self.no_gid and address is not None:
             raise remote_wake.RdmaUnavailable("no-gid")
         else:
@@ -3412,6 +3755,16 @@ class _FakeNiql:
             self.domains.append(domain)
         return domain
 
+    def topology(self, *args, **options):
+        """A rank's cards: every device of this fabric, as an up fabric card with an address."""
+        from tensorrt_llm._torch.pyexecutor import remote_wake
+
+        if self.no_leader_topology and getattr(_RANK, "value", None) == 0:
+            raise OSError("the leader's cards cannot be read")
+        names = sorted({"mlx5_0", *self.devices.values(), *self.fail_devices, *self.no_gid})
+        cards = tuple(_card(name) for name in names)
+        return remote_wake.Topology(numa=0, gpu=None, cards=cards, choice=None, why="ok", line="")
+
     def tcp_domain(self, address):
         if address in self.tcp_refused:
             raise self.tcp_refused[address]
@@ -3429,16 +3782,20 @@ class _FakeNiql:
             self.tcp_domains.append(domain)
         return domain
 
-    def channel(self, domain, *, receive, bind_device=None):
-        return _FakeChannel(self, domain, receive, bind_device)
+    def channel(self, domain, *, receive, bind_device=None, pinned=False):
+        return _FakeChannel(self, domain, receive, bind_device, pinned)
 
 
 class _FakeChannel:
-    def __init__(self, fabric: _FakeNiql, domain, receive: bool, bind_device=None) -> None:
+    def __init__(
+        self, fabric: _FakeNiql, domain, receive: bool, bind_device=None, pinned=False
+    ) -> None:
         self.fabric = fabric
         self.domain = domain
         self.receive_end = receive
         self.bind_device = bind_device
+        self.pinned = pinned
+        self.rank = getattr(_RANK, "value", None)
         self.tcp = getattr(domain, "tcp", False)
         self.box: queue.Queue = queue.Queue()
         self.held: list = []
@@ -3506,9 +3863,10 @@ class _FakeChannel:
 
     def info(self) -> dict:
         if self.tcp:
+            # NIQL pins an end that asks with a device or, in a VRF, with the flag alone.
+            asked = bool(self.bind_device) or self.pinned
             pin, why = self.fabric.pins.get(
-                self.domain.rank,
-                (1 if self.bind_device else 0, "ok" if self.bind_device else "off"),
+                self.domain.rank, (1 if asked else 0, "ok" if asked else "off")
             )
             return {
                 "transport": "tcp",
@@ -3552,14 +3910,9 @@ def _use_fake_niql(monkeypatch, fabric: _FakeNiql) -> None:
     monkeypatch.setattr(remote_wake, "RdmaDomain", fabric.domain)
     monkeypatch.setattr(remote_wake, "TcpDomain", fabric.tcp_domain)
     monkeypatch.setattr(remote_wake, "Channel", fabric.channel)
-    # The fake fabric's rails are its device names, the rule without a topology: never this
-    # host's own cards, which a loadable helper would otherwise read from sysfs.
-    monkeypatch.setattr(
-        remote_wake,
-        "topology",
-        Mock(side_effect=OSError("the fake fabric has no topology")),
-        raising=False,
-    )
+    # The fake fabric's own cards, never this host's, which a loadable helper would otherwise
+    # read from sysfs: each rank's rail is its card of the same name.
+    monkeypatch.setattr(remote_wake, "topology", fabric.topology, raising=False)
     # NIQL's wake group sends on NIQL's own endpoints, which the fake fabric has none of: the
     # leader sends in a loop, as with a helper that has no group.
     monkeypatch.setattr(
@@ -3792,7 +4145,7 @@ def test_last_rdma_notice_is_flushed_before_its_queue_pair_closes(monkeypatch, c
     follower = fabric.channel(fabric.domain(None, receiver=True), receive=True)
     key = remote_wake.new_key()
     comm = SimpleNamespace(
-        gather=Mock(return_value=[None, (follower.blob(), key, "mlx5_0", "roce", "", 1)]),
+        gather=Mock(return_value=[None, (follower.blob(), key, "mlx5_0", "ib", "", 1)]),
         scatter=Mock(return_value=None),
         allgather=Mock(return_value=[(None, {}), (None, {})]),
         Ibarrier=Mock(return_value=SimpleNamespace(Test=Mock(return_value=True))),
@@ -3903,12 +4256,12 @@ def test_ranks_stop_waiting_for_a_rank_whose_loop_failed(monkeypatch) -> None:
         return time.monotonic() - ended
 
     waits = _run_ranks(3, run)
-    # The failed rank closes at once; the others close once the bound passes,
-    # without retiring the communicator, and log it.
+    # The failed rank closes without the meeting: its last collective is the notice's bcast.
+    # The others close once the bound passes, without retiring the communicator, and log it.
     assert [kinds[-1] for kinds in world.kinds] == ["ibarrier", "ibarrier", "bcast"]
     assert world.freed == [False, False, False]
     assert all(channel.closed for channel in fabric.channels)
-    assert waits[0] >= 0.2 and waits[1] >= 0.2 and waits[2] < 0.2
+    assert waits[0] >= 0.2 and waits[1] >= 0.2
     assert len(runtime._UNMET_MEETINGS) == 2
     assert [call.args[0] for call in warning.call_args_list] == [
         "MPI idle notification: not every rank reached teardown within 0.2 s; "
@@ -3936,7 +4289,7 @@ def test_a_leader_that_cannot_confirm_its_last_notices_fails_only_if_a_rank_is_m
     follower = fabric.channel(fabric.domain(None, receiver=True), receive=True)
     key = remote_wake.new_key()
     comm = SimpleNamespace(
-        gather=Mock(return_value=[None, (follower.blob(), key, "mlx5_0", "roce", "", 1)]),
+        gather=Mock(return_value=[None, (follower.blob(), key, "mlx5_0", "ib", "", 1)]),
         scatter=Mock(return_value=None),
         allgather=Mock(return_value=[(None, {}), (None, {})]),
         Ibarrier=Mock(return_value=SimpleNamespace(Test=Mock(return_value=met))),
@@ -3994,7 +4347,7 @@ def test_a_last_notice_that_lands_during_the_meeting_does_not_fail_the_leader(mo
         return False
 
     comm = SimpleNamespace(
-        gather=Mock(return_value=[None, (follower.blob(), key, "mlx5_0", "roce", "", 1)]),
+        gather=Mock(return_value=[None, (follower.blob(), key, "mlx5_0", "ib", "", 1)]),
         scatter=Mock(return_value=None),
         allgather=Mock(return_value=[(None, {}), (None, {})]),
         Ibarrier=Mock(return_value=SimpleNamespace(Test=lands)),
@@ -4157,24 +4510,18 @@ def test_rdma_leader_sends_to_each_follower_from_its_rail(monkeypatch) -> None:
     )
 
 
-@pytest.mark.parametrize("one_fabric", [True, False])
-def test_rdma_leader_without_a_followers_card_never_sends_from_another(
-    monkeypatch, one_fabric
-) -> None:
-    # The leader's host has no mlx5_11. It never falls back to another of its
-    # cards (that could be a storage or front-end card), even on one fabric:
-    # follower 2 reads its own socket, and follower 1 keeps RDMA.
-    fabric = _FakeNiql(
-        devices={1: "mlx5_0", 2: "mlx5_11"}, leader_devices=("mlx5_0",), one_fabric=one_fabric
-    )
+def test_rdma_leader_that_cannot_read_its_cards_sends_from_none(monkeypatch) -> None:
+    # The leader cannot read its cards, so it cannot tell a fabric card from a storage or
+    # front-end card of the same name. It opens none for RDMA, not even mlx5_0, which
+    # follower 1 receives on and NIQL would open by name: each follower reads its own socket.
+    fabric = _FakeNiql(devices={1: "mlx5_0", 2: "mlx5_11"}, no_leader_topology=True)
     results, message = _run_rdma_world(monkeypatch, fabric, 3)
-    assert [(d.device, d.address) for d in fabric.domains if not d.receiver] == [
-        ("mlx5_0", "127.0.0.1")
-    ]
-    assert [transport for transport, _, _ in results] == ["rdma+tcp", "rdma", "tcp"]
+    assert [domain for domain in fabric.domains if not domain.receiver] == []
+    assert [transport for transport, _, _ in results] == ["tcp"] * 3
     assert message == (
-        "MPI idle notification remote followers: rdma 1 (the leader sends from mlx5_0 (1)), "
-        "tcp 1; rank 1: rdma on mlx5_0; rank 2: tcp (rdma: the leader's mlx5_11: no-device)"
+        "MPI idle notification remote followers: tcp 2; "
+        "rank 1: tcp (rdma: the leader cannot read its cards); "
+        "rank 2: tcp (rdma: the leader cannot read its cards)"
     )
     assert all(domain.closed for domain in fabric.domains)
 
@@ -4292,6 +4639,8 @@ def test_the_leader_sends_from_its_card_on_the_followers_rail() -> None:
         _card("mlx5_10", link="roce", fabric=False, tier=0, why="storage", address="10.1.0.5"),
         _card("mlx5_8", link="roce", fabric=False, tier=0, why="lnet", address="10.2.0.5"),
         _card("mlx5_6", tier=0, why="not-job-listed"),
+        # More network device names than NIQL can check against the never rules.
+        _card("mlx5_12", tier=0, why="names-full"),
     )
     # The card of the same name and link layer, wherever it is on the leader's host.
     assert runtime._leader_card(rails, "mlx5_11", "ib", "") == "mlx5_11"
@@ -4310,8 +4659,10 @@ def test_the_leader_sends_from_its_card_on_the_followers_rail() -> None:
     assert runtime._leader_card(rails, "mlx5_8", "roce", "") is None
     # Not a card the job's list leaves out, though it is a fabric card: the rail's other one.
     assert runtime._leader_card(rails, "mlx5_6", "ib", "") == "mlx5_0"
-    # Without the leader's topology (it could not be read): the card of the same name.
-    assert runtime._leader_card(None, "mlx5_7", "ib", "") == "mlx5_7"
+    # Nor one whose device names NIQL could not all check, even of the follower's card's name.
+    assert runtime._leader_card(rails, "mlx5_12", "ib", "") == "mlx5_0"
+    # Without the leader's topology (it could not be read): no card, since none is checked.
+    assert runtime._leader_card(None, "mlx5_7", "ib", "") is None
 
 
 def test_a_follower_without_a_fabric_card_names_the_nearest_miss() -> None:
@@ -5137,13 +5488,25 @@ def _host(tmp_path, shape: str):
     return str(root), host.addresses
 
 
+def _helper_or_skip(load, needs: str):
+    """``load()`` from NIQL's helper, skipping only where there is no helper to load.
+
+    The helper is ``TLLM_REMOTE_WAKE_LIBRARY`` or TensorRT-LLM's ``libth_common.so``, which
+    the Linux build always links NIQL's objects into. A helper that is there but cannot be
+    loaded, lacks an export or lays a struct out otherwise fails the test: a skip would hide
+    the broken binding that these tests check.
+    """
+    if not os.environ.get(_remote_wake._LIBRARY_ENV) and not os.path.exists(
+        _remote_wake._TH_COMMON_LIBRARY
+    ):
+        pytest.skip(f"needs {needs} (libth_common.so or TLLM_REMOTE_WAKE_LIBRARY)")
+    return load()
+
+
 @pytest.fixture
 def niql_path_rules():
     """NIQL's path rules, in the helper (libth_common.so or TLLM_REMOTE_WAKE_LIBRARY)."""
-    try:
-        _remote_wake.remote_library()
-    except OSError as error:
-        pytest.skip(f"needs NIQL's path rules in the helper: {error}")
+    _helper_or_skip(_remote_wake.remote_library, "NIQL's path rules in the helper")
 
 
 _RULES = {
@@ -5221,7 +5584,7 @@ def test_the_leaders_connection_leaves_from_the_kernels_source_or_its_vrf(
     niql_path_rules, tmp_path
 ) -> None:
     def source(address):
-        return lambda peer: address
+        return lambda peer, **route: address
 
     root, addresses = _host(tmp_path, "ib-rails")
     # The kernel's source towards a peer on the IPoIB rail is ib0's; towards one only the default
@@ -5245,6 +5608,81 @@ def test_the_kernels_source_for_a_connection(niql_path_rules) -> None:
     assert _remote_wake.egress_address("127.0.0.1") == "127.0.0.1"
 
 
+class _EgressLib:
+    """NIQL's ``niql_remote_egress_tcp``: records each query; answers ``result`` and ``source``."""
+
+    def __init__(self, result: int = 0, source: bytes = b"10.0.0.7") -> None:
+        self.result, self.source = result, source
+        self.queries: list = []
+
+    def egress_tcp(self, peer, port, oif, src, cap):
+        self.queries.append((peer, port, oif, cap))
+        if self.result >= 0:
+            src.value = self.source
+        return self.result
+
+
+def test_the_route_query_asks_for_tcp_with_the_port_and_device(monkeypatch) -> None:
+    """The source comes from NIQL's TCP route query, with the destination port and the device to
+    leave through when the caller has them (0 and none otherwise), and the route screen passes
+    them on. Fail-before: the screen asked by address alone, with a connected UDP socket."""
+    lib = _EgressLib()
+    monkeypatch.setattr(_remote_wake, "remote_library", lambda: lib)
+    assert _remote_wake.egress_address("10.0.0.9", port=4791, oif="rail0") == "10.0.0.7"
+    assert _remote_wake.egress_address("10.0.0.9") == "10.0.0.7"
+    assert lib.queries == [(b"10.0.0.9", 4791, b"rail0", 64), (b"10.0.0.9", 0, None, 64)]
+    monkeypatch.setattr(_remote_wake, "path_rules", Mock(return_value=("rail0", ())))
+    assert _REFUSED_EGRESS("10.0.0.9", port=4791, oif="rail0") is None
+    assert lib.queries[-1] == (b"10.0.0.9", 4791, b"rail0", 64)
+    _remote_wake.path_rules.assert_called_once_with("10.0.0.7", None)
+
+
+def test_a_kernel_without_the_tcp_route_query_logs_the_udp_answer_once(monkeypatch) -> None:
+    """A kernel before 4.17 cannot look up a TCP route by port: NIQL answers as its UDP query does
+    (1), the screen uses that answer, and the process says so once. Fail-before: there was no TCP
+    query to fall back from, and nothing said which query answered."""
+    from tensorrt_llm.logger import logger
+
+    lib = _EgressLib(result=1)
+    monkeypatch.setattr(_remote_wake, "remote_library", lambda: lib)
+    info = Mock()
+    monkeypatch.setattr(logger, "info", info)
+    _remote_wake._udp_route_query_noted.cache_clear()
+    try:
+        assert [_remote_wake.egress_address("10.0.0.9") for _ in range(2)] == ["10.0.0.7"] * 2
+    finally:
+        _remote_wake._udp_route_query_noted.cache_clear()
+    info.assert_called_once_with(
+        "MPI idle notification: this kernel cannot route by TCP port (before 4.17); "
+        "the route screen used the UDP route query"
+    )
+
+
+def _unscreened_answer(code: int) -> str:
+    return f"not screened (niql_remote_egress_tcp: {os.strerror(code)})"
+
+
+@pytest.mark.parametrize(
+    "code, oif, refused",
+    [
+        (errno.ENETUNREACH, None, f"no path to 10.70.0.5 ({os.strerror(errno.ENETUNREACH)})"),
+        (errno.ENODEV, "rail9", "no network device holds or routes it"),
+        (errno.EADDRNOTAVAIL, None, _unscreened_answer(errno.EADDRNOTAVAIL)),
+        (errno.EPROTO, None, _unscreened_answer(errno.EPROTO)),
+    ],
+    ids=["no_route", "not_a_device", "no_source_address", "no_answer"],
+)
+def test_a_failed_route_query_refuses_the_connection(monkeypatch, code, oif, refused) -> None:
+    """NIQL's TCP route query fails: the screen refuses the connection as before. A peer without
+    a route is named; a device that is not one, a route without a source address and a reply
+    that is not an answer are unscreened. Fail-before: the screen took no device and asked
+    NIQL's UDP query."""
+    lib = _EgressLib(result=-code)
+    monkeypatch.setattr(_remote_wake, "remote_library", lambda: lib)
+    assert _REFUSED_EGRESS("10.70.0.5", oif=oif) == refused
+    assert lib.queries == [(b"10.70.0.5", 0, None if oif is None else oif.encode(), 64)]
+
+
 def test_what_niql_cannot_judge_is_refused(niql_path_rules, tmp_path, monkeypatch) -> None:
     root, addresses = _host(tmp_path, "ib-rails")
     assert _REFUSED_PATH("fe80::1", True, root) == "not IPv4, so not screened"
@@ -5254,8 +5692,8 @@ def test_what_niql_cannot_judge_is_refused(niql_path_rules, tmp_path, monkeypatc
 def test_a_peer_without_a_path_is_refused_with_its_errno(code) -> None:
     """The leader's connection to a peer it has no path to is refused, naming the peer."""
 
-    def unreachable(peer):
-        raise OSError(code, f"niql_remote_egress_addr: {os.strerror(code)}")
+    def unreachable(peer, **route):
+        raise OSError(code, f"niql_remote_egress_tcp: {os.strerror(code)}")
 
     assert _REFUSED_EGRESS("10.70.0.5", egress=unreachable) == (
         f"no path to 10.70.0.5 ({os.strerror(code)})"
@@ -5272,7 +5710,10 @@ def test_a_helper_that_cannot_load_refuses_every_socket(tmp_path, monkeypatch) -
     root, addresses = _host(tmp_path, "ib-rails")
     refused = _REFUSED_PATH(addresses["ib0"], True, root)
     assert refused.startswith("not screened (") and "niql_remote_path_rules" in refused
-    assert _REFUSED_EGRESS("172.16.1.9", None, True, root, lambda peer: addresses["ib0"]) == refused
+    assert (
+        _REFUSED_EGRESS("172.16.1.9", None, True, root, lambda peer, **route: addresses["ib0"])
+        == refused
+    )
 
 
 @pytest.mark.parametrize(
@@ -5529,12 +5970,7 @@ def test_the_front_end_switch_is_checked_on_every_rank_and_without_mpi(monkeypat
 
 
 def _remote_library_or_skip():
-    from tensorrt_llm._torch.pyexecutor import remote_wake
-
-    try:
-        return remote_wake.remote_library()
-    except OSError as error:
-        pytest.skip(f"needs NIQL's helper (libth_common.so or TLLM_REMOTE_WAKE_LIBRARY): {error}")
+    return _helper_or_skip(_remote_wake.remote_library, "NIQL's helper")
 
 
 def test_rdma_binding_structures_match_the_helper() -> None:
@@ -5602,11 +6038,13 @@ def test_rdma_domain_says_why_verbs_cannot_serve(tmp_path) -> None:
 
 
 class _SendLib:
-    """NIQL's send for one channel: ``send_nowait`` returns ``result``; the calls that finish it
-    return ``finish`` (an RDMA queue that is still full returns -EAGAIN again)."""
+    """NIQL's send for one channel: ``send_nowait`` returns ``result``, ``send_by`` returns
+    ``finish`` (an RDMA queue that is still full returns -EAGAIN again), and ``send_complete``
+    returns ``complete`` (by default ``finish``)."""
 
-    def __init__(self, result: int, finish: int = 0) -> None:
+    def __init__(self, result: int, finish: int = 0, complete: int | None = None) -> None:
         self.result, self.finish = result, finish
+        self.complete = finish if complete is None else complete
         self.calls: list = []
 
     def send_nowait(self, ep, data, length):
@@ -5615,10 +6053,10 @@ class _SendLib:
 
     def send_complete(self, ep, deadline):
         self.calls.append(("send_complete", deadline))
-        return self.finish
+        return self.complete
 
-    def send(self, ep, data, length):
-        self.calls.append(("send", bytes(data)))
+    def send_by(self, ep, data, length, deadline):
+        self.calls.append(("send_by", bytes(data), deadline))
         return self.finish
 
 
@@ -5633,48 +6071,77 @@ def _channel_on(lib):
 
 
 @pytest.mark.parametrize(
-    "result, finish",
-    [(0, []), (20, ["send_complete"]), (-errno.EAGAIN, ["send"])],
-    ids=["whole", "torn", "refused"],
+    "result, finish, calls",
+    [
+        (0, 0, []),
+        (20, 0, ["send_complete"]),
+        (-errno.EAGAIN, 0, ["send_by"]),
+        (-errno.EAGAIN, 20, ["send_by", "send_complete"]),
+    ],
+    ids=["whole", "torn", "refused", "refused_then_torn"],
 )
-def test_a_channel_sends_without_waiting_then_finishes_what_is_left(result, finish) -> None:
-    """D-4: one send that never waits; a TCP frame the kernel took in part is finished by
-    niql_remote_send_complete (the rest goes before anything else), one it took none of by
-    niql_remote_send, both of which can wait."""
+def test_a_channel_sends_without_waiting_then_finishes_what_is_left(
+    monkeypatch, result, finish, calls
+) -> None:
+    """D-4: one send that never waits; a TCP frame the kernel took none of goes by
+    niql_remote_send_by, and one left torn by either send is finished by niql_remote_send_complete,
+    the rest before anything else. Every call that can wait has the one deadline, _FINISH_S away.
+    Fail-before: they waited with no deadline."""
     from tensorrt_llm._torch.pyexecutor import remote_wake
 
-    lib = _SendLib(result)
+    monkeypatch.setattr(remote_wake, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    lib = _SendLib(result, finish, complete=0)
     _channel_on(lib).send(b"sealed notice")
-    assert [call[0] for call in lib.calls] == ["send_nowait", *finish]
+    assert [call[0] for call in lib.calls] == ["send_nowait", *calls]
     assert lib.calls[0][1] == b"sealed notice"
-    if finish == ["send"]:
+    deadline = int((100.0 + remote_wake._FINISH_S) * 1e9)
+    assert [call[-1] for call in lib.calls[1:]] == [deadline] * len(calls)
+    if "send_by" in calls:
         assert lib.calls[1][1] == b"sealed notice"  # the whole frame, on the path that can wait
-    elif finish:
-        assert lib.calls[1][1] == remote_wake._FOREVER
 
 
 @pytest.mark.parametrize(
-    "result, finish, error",
-    [(-errno.ECONNRESET, 0, ConnectionResetError), (-errno.EAGAIN, -errno.EAGAIN, BlockingIOError)],
-    ids=["failed", "rdma_queue_full"],
+    "result, finish, complete, error",
+    [
+        (-errno.ECONNRESET, 0, 0, ConnectionResetError),
+        (-errno.EAGAIN, -errno.EAGAIN, 0, BlockingIOError),
+        (20, 0, -errno.ETIMEDOUT, TimeoutError),
+        (-errno.EAGAIN, -errno.ETIMEDOUT, 0, TimeoutError),
+        (-errno.EAGAIN, 20, -errno.ETIMEDOUT, TimeoutError),
+    ],
+    ids=[
+        "failed",
+        "rdma_queue_full",
+        "torn_past_deadline",
+        "refused_past_deadline",
+        "refused_then_torn_past_deadline",
+    ],
 )
-def test_a_channel_send_raises_what_it_cannot_send(result, finish, error) -> None:
+def test_a_channel_send_raises_what_it_cannot_send(result, finish, complete, error) -> None:
     """A failed endpoint raises at once; an RDMA send queue that is still full raises too, since
-    niql_remote_send returns -EAGAIN again (it never waits on VERBS)."""
-    lib = _SendLib(result, finish)
+    niql_remote_send_by returns -EAGAIN again (VERBS never waits). A TCP frame not sent whole by
+    its deadline raises TimeoutError: one torn, one with nothing of it written, or one that
+    niql_remote_send_by left torn and niql_remote_send_complete could not finish by then."""
+    lib = _SendLib(result, finish, complete)
     with pytest.raises(error):
         _channel_on(lib).send(b"sealed notice")
 
 
 def test_the_send_keeps_the_gil_and_what_finishes_it_releases_it() -> None:
     """niql_remote_send_nowait never waits, so it keeps the GIL (ctypes.PyDLL), as the node
-    publish does; niql_remote_send and niql_remote_send_complete can wait, so they release it."""
+    publish does; niql_remote_send_by and niql_remote_send_complete can wait, so they release it.
+    niql_remote_send_by returns an int64, as niql_remote_send_nowait does (> 0: bytes of a torn
+    frame). niql_remote_send, which waits with no deadline, is not bound."""
+    import ctypes
+
     from tensorrt_llm._torch.pyexecutor import remote_wake
 
     releases = {name: entry[2] for name, entry in remote_wake._SIGNATURES.items()}
     assert releases["niql_remote_send_nowait"] is False
-    assert releases["niql_remote_send"] is True
+    assert releases["niql_remote_send_by"] is True
     assert releases["niql_remote_send_complete"] is True
+    assert "niql_remote_send" not in releases
+    assert remote_wake._SIGNATURES["niql_remote_send_by"][0] is ctypes.c_int64
 
 
 class _InfoLib:
@@ -5890,12 +6357,13 @@ def test_group_members_are_every_follower_in_rank_order() -> None:
 
 @pytest.mark.parametrize(
     "result, finish",
-    [(10, ["send_complete"]), (-errno.EAGAIN, ["send"])],
+    [(10, ["send_complete"]), (-errno.EAGAIN, ["send_by"])],
     ids=["torn", "refused"],
 )
 def test_group_finishes_a_torn_or_refused_tcp_frame(result, finish) -> None:
     """A TCP follower's frame the kernel took in part is finished by niql_remote_send_complete; one
-    it took none of goes by niql_remote_send, the whole sealed notice. The others are untouched."""
+    it took none of goes by niql_remote_send_by, the whole sealed notice. The others are
+    untouched."""
     from tensorrt_llm._torch.pyexecutor import remote_wake
 
     libs = [_SendLib(0), _SendLib(0)]
@@ -5909,8 +6377,28 @@ def test_group_finishes_a_torn_or_refused_tcp_frame(result, finish) -> None:
     fanout.send(record)
     assert libs[0].calls == []
     assert [call[0] for call in libs[1].calls] == finish
-    if finish == ["send"]:
+    if finish == ["send_by"]:
         assert libs[1].calls[0][1] == remote_wake.seal(keys[1], record)
+
+
+def test_group_finishes_every_follower_by_one_deadline(monkeypatch) -> None:
+    """The finishes of one fanout share one deadline, _FINISH_S from when they start: the call
+    waits at most that long, however many followers need one. Fail-before: each waited with no
+    deadline."""
+    from tensorrt_llm._torch.pyexecutor import remote_wake
+
+    clock = iter([100.0, 107.0])
+    monkeypatch.setattr(remote_wake, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    libs = [_SendLib(0), _SendLib(0)]
+    followers = [
+        (rank, _channel(0x1000 + rank, lib), remote_wake.new_key())
+        for rank, lib in enumerate(libs, start=1)
+    ]
+    library = _GroupLibrary(results={0: 10, 1: -errno.EAGAIN})
+    remote_wake.NoticeFanout(library, followers, None).send(remote_wake.notice_record(0, True, 1))
+    deadline = int((100.0 + remote_wake._FINISH_S) * 1e9)
+    assert libs[0].calls == [("send_complete", deadline)]
+    assert [call[0::2] for call in libs[1].calls] == [("send_by", deadline)]
 
 
 def test_group_raises_a_failed_send_or_publish() -> None:
@@ -6253,15 +6741,7 @@ def test_wake_switches_are_checked_on_every_rank(monkeypatch, index, value, mess
 
 
 def _group_library_or_skip():
-    from tensorrt_llm._torch.pyexecutor import remote_wake
-
-    try:
-        return remote_wake.group_library()
-    except OSError as error:
-        pytest.skip(
-            f"needs the helper's NIQL wake group (libth_common.so or TLLM_REMOTE_WAKE_LIBRARY): "
-            f"{error}"
-        )
+    return _helper_or_skip(_remote_wake.group_library, "the helper's NIQL wake group")
 
 
 def _parked(thread: threading.Thread) -> bool:
@@ -6279,20 +6759,61 @@ def _parked(thread: threading.Thread) -> bool:
     return False
 
 
-def _niql_tcp_pairs(count: int, bind_device: str | None = None) -> list:
-    """``count`` connected NIQL TCP channel pairs on loopback: (the leader's, the follower's)."""
+@pytest.mark.parametrize(
+    "bind_device, pinned, options",
+    [(None, False, None), ("ib_p1r1", True, (1, b"ib_p1r1")), ("", True, (1, None))],
+    ids=["unpinned", "pinned", "vrf_end"],
+)
+def test_a_channel_passes_niql_the_pairs_pin(bind_device, pinned, options) -> None:
+    """An end of a pinned pair passes NIQL_REMOTE_EP_PIN with its device, or, in a VRF, with no
+    device to bind; an unpinned end passes no options. Fail-before: there was no flag, and an end
+    in a VRF passed nothing."""
+    import ctypes
+
     from tensorrt_llm._torch.pyexecutor import remote_wake
 
+    opened = []
+
+    def open_ep(handle, role, opts, out):
+        opened.append(None if opts is None else (opts._obj.flags, opts._obj.bind_device))
+        return 0
+
+    domain = SimpleNamespace(
+        _lib=SimpleNamespace(open_ep=open_ep), _handle=ctypes.c_void_p(1), _channels=0
+    )
+    remote_wake.Channel(domain, receive=True, bind_device=bind_device, pinned=pinned)
+    assert opened == [options]
+    assert domain._channels == 1
+
+
+def _niql_tcp_pairs(count: int, bind_device: str | None = None, plain_follower=False) -> list:
+    """``count`` connected NIQL TCP channel pairs on loopback: (the leader's, the follower's).
+
+    With ``bind_device`` both ends pin to it, telling NIQL the pair pins, as a pinned pair's
+    ends do; with ``plain_follower`` only the leader does, and the follower offers only its
+    plain listener. If a channel fails to open or connect, every channel opened so far closes.
+    """
+    from tensorrt_llm._torch.pyexecutor import remote_wake
+
+    pin = {} if bind_device is None else {"bind_device": bind_device, "pinned": True}
     pairs = []
+    opened = []  # each channel as it opens, the ends of a pair not yet complete among them
     busy = None  # a pair whose admit thread is still in NIQL: never closed under it
+
+    def open_channel(receive, **options):
+        domain = remote_wake.TcpDomain("127.0.0.1")
+        try:
+            channel = remote_wake.Channel(domain, receive=receive, **options)
+        except BaseException:
+            domain.release()
+            raise
+        opened.append(channel)
+        return channel
+
     try:
         for _ in range(count):
-            follower = remote_wake.Channel(
-                remote_wake.TcpDomain("127.0.0.1"), receive=True, bind_device=bind_device
-            )
-            leader = remote_wake.Channel(
-                remote_wake.TcpDomain("127.0.0.1"), receive=False, bind_device=bind_device
-            )
+            follower = open_channel(True, **({} if plain_follower else pin))
+            leader = open_channel(False, **pin)
             pairs.append((leader, follower))
             deadline = time.monotonic() + 5
             admitted = []
@@ -6315,10 +6836,9 @@ def _niql_tcp_pairs(count: int, bind_device: str | None = None) -> list:
                     busy = pairs[-1]
             assert admitted == [None]
     except BaseException:
-        for pair in pairs:
-            if pair is not busy:
-                pair[0].close()
-                pair[1].close()
+        for channel in opened:
+            if busy is None or all(channel is not end for end in busy):
+                channel.close()
         raise
     return pairs
 
@@ -6339,10 +6859,9 @@ def test_the_wake_group_notifies_every_tcp_follower_and_wakes_the_node(impl) -> 
     followers = [
         (rank, leader, key) for rank, ((leader, _), key) in enumerate(zip(pairs, keys), start=1)
     ]
-    group = NodeWakeGroup.create(impl=impl)
-    fanout = None
-    waiter = None
+    group = fanout = waiter = None
     try:
+        group = NodeWakeGroup.create(impl=impl)
         # The native group's word carries its waiter count; the Python group's does not.
         fanout = remote_wake.NoticeFanout(library, followers, group.wake_word())
         notice = remote_wake.notice_record(6, True, 2)
@@ -6364,7 +6883,7 @@ def test_the_wake_group_notifies_every_tcp_follower_and_wakes_the_node(impl) -> 
         # The waiter's wait (bounded at 5 s) is on this group's mapping: close after it.
         if waiter is not None and waiter.ident is not None:
             waiter.join(10)
-        if waiter is None or not waiter.is_alive():
+        if group is not None and (waiter is None or not waiter.is_alive()):
             group.close()
         for leader, follower in pairs:
             leader.close()
@@ -6458,6 +6977,7 @@ def _run_pin_pair(
     followers=None,
     rails=None,
     pins=None,
+    egress=None,
 ):
     """A leader and remote followers on TCP channels (the fake NIQL); by default one follower, both
     on ``mlx5_0``.
@@ -6466,10 +6986,13 @@ def _run_pin_pair(
     leader's cards (device, netdev, address), one per rail. NIQL's descriptions (``describe``:
     (rank, device) or rank -> Endpoint or OSError; by default each card above) and its verdict
     (``choice``: a PairChoice, or a function of the two endpoints) are stubbed and recorded.
-    ``pins``: each rank's pin outcome as NIQL reports it (``_FakeNiql``'s). Returns a namespace
-    with the transports, the first notice's result, every TCP channel's ``(rank, bind device,
-    domain address)`` in the order they opened, the verdict's calls (rank, source bytes,
-    destination bytes), the descriptions, the pin lines and the collectives.
+    ``pins``: each rank's pin outcome as NIQL reports it (``_FakeNiql``'s). ``egress`` stands in
+    for the leader's route screen (``remote_wake.refused_egress``; by default it refuses nothing).
+    Returns a namespace with the transports, the first notice's result (``None`` where the group
+    keeps the existing wait), every TCP channel's ``(rank, bind device, domain address)`` in the
+    order they opened and its ``(rank, pinned)`` (NIQL's pin flag), the verdict's calls (rank,
+    source bytes, destination bytes), the descriptions, the pin lines, the route and inactive
+    lines, and the collectives.
     """
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm._torch.pyexecutor import remote_wake
@@ -6489,7 +7012,7 @@ def _run_pin_pair(
     monkeypatch.setattr(
         remote_wake, "topology", lambda *args, **kwargs: _topology(*cards, choice=rails[0][0])
     )
-    monkeypatch.setattr(remote_wake, "refused_egress", Mock(return_value=None))
+    monkeypatch.setattr(remote_wake, "refused_egress", egress or Mock(return_value=None))
     if describe is None:
         describe = {
             (0, device): _endpoint("host0", device, netdev, address, vrf=vrf)
@@ -6534,7 +7057,10 @@ def _run_pin_pair(
         )
         executor = _remote_executor(rank)
         with worker.worker(executor):
-            result = executor.request_broadcaster.idle_notification.count(
+            notification = executor.request_broadcaster.idle_notification
+            if notification is None:
+                return worker.remote_transport, None
+            result = notification.count(
                 rank,
                 [],
                 lambda count: comm.bcast(count),
@@ -6543,11 +7069,15 @@ def _run_pin_pair(
         return worker.remote_transport, result
 
     results = _run_ranks(size, run)
-    lines = [
-        (name, args[0])
-        for name, args, _ in log.mock_calls
-        if name in ("info", "debug") and str(args[0]).startswith("MPI idle notification TCP pin")
-    ]
+
+    def logged(start):
+        return [
+            (name, args[0])
+            for name, args, _ in log.mock_calls
+            if name in ("info", "debug") and str(args[0]).startswith(start)
+        ]
+
+    lines = logged("MPI idle notification TCP pin")
     return SimpleNamespace(
         results=results,
         binds=[
@@ -6555,9 +7085,14 @@ def _run_pin_pair(
             for channel in fabric.channels
             if channel.tcp
         ],
+        pinned=[
+            (channel.domain.rank, channel.pinned) for channel in fabric.channels if channel.tcp
+        ],
         verdicts=verdicts,
         described=described,
         lines=lines,
+        routes=logged("MPI idle notification TCP route"),
+        inactive=logged("MPI idle notification inactive"),
         kinds=world.kinds,
     )
 
@@ -6576,6 +7111,8 @@ def test_a_pinned_pair_takes_one_verdict_and_opens_both_ends_on_their_cards(monk
     assert (leader, follower) == (0, 1) and pair == seen
     assert pair[0] != pair[1]
     assert run.binds == [(1, "ib_p1r1", "127.0.0.1"), (0, "ib_p1r1", "127.0.0.1")]
+    # Both ends tell NIQL the pair pins.
+    assert run.pinned == [(1, True), (0, True)]
     line = _pin_choice(**_PINNED).line
     assert sorted(run.lines) == [
         ("debug", f"MPI idle notification TCP pin at rank 1: pinned; {line}"),
@@ -6606,6 +7143,7 @@ def test_a_pin_that_fails_at_setup_leaves_the_pair_unpinned_and_says_why(
     assert run.results[0][1] == (["request"], 1)
     # Both ends asked for the pin.
     assert run.binds == [(1, "ib_p1r1", "127.0.0.1"), (0, "ib_p1r1", "127.0.0.1")]
+    assert run.pinned == [(1, True), (0, True)]
     line = _pin_choice(**_PINNED).line
     assert sorted(run.lines) == sorted(
         [
@@ -6621,6 +7159,89 @@ def test_a_pin_that_fails_at_setup_leaves_the_pair_unpinned_and_says_why(
             ),
         ]
     )
+
+
+def _plain_route_refused(peer, local=None, allow_frontend=False, *, port=0, oif=None):
+    """The leader's screen where the main table's route to a follower leaves by the front end's
+    default route, while the route through ``ib_p1r1`` (the pinned card's device) does not."""
+    return None if oif == "ib_p1r1" else "default-route on front0"
+
+
+@pytest.mark.parametrize(
+    "outcome, failure",
+    [
+        (None, None),
+        ({0: (-1, "connect"), 1: (-1, "peer")}, "connect"),
+        ({0: (1, "ok"), 1: (-1, "peer")}, "peer"),
+    ],
+    ids=["pinned", "fell_back", "fell_back_at_the_follower"],
+)
+def test_a_pinned_pair_whose_plain_route_is_refused_is_served_only_pinned(
+    monkeypatch, outcome, failure
+) -> None:
+    """The main table's route to the follower leaves by a never device, but NIQL's verdict pins the
+    pair to its cards. The leader judges the pinned route instead (the kernel's TCP route through
+    the pin's device) and keeps the pair, which may then use only that path: NIQL's plain
+    connection after a failed pin would take the refused route. So where NIQL reports the pair
+    unpinned at either end, the pair fails, and with no other transport the group keeps the
+    existing wait."""
+    screen = Mock(side_effect=_plain_route_refused)
+    run = _run_pin_pair(monkeypatch, _pin_choice(**_PINNED), pins=outcome, egress=screen)
+    assert [(call.args, call.kwargs) for call in screen.call_args_list] == [
+        (("127.0.0.1", None, False), {}),
+        (("127.0.0.1", None, False), {"oif": "ib_p1r1"}),
+    ]
+    # Both ends asked for the pin, the leader with its card's address.
+    assert run.binds == [(1, "ib_p1r1", "127.0.0.1"), (0, "ib_p1r1", "127.0.0.1")]
+    assert run.routes == [
+        (
+            "info",
+            "MPI idle notification TCP route for rank 1: the main table's route is a never path "
+            "(default-route on front0), the pinned route through ib_p1r1 is not; the pair is "
+            "served only while it stays pinned",
+        )
+    ]
+    if failure is None:
+        assert [transport for transport, _ in run.results] == ["tcp", "tcp"]
+        assert run.results[0][1] == (["request"], 1)
+        assert run.inactive == []
+    else:
+        assert run.results == [(None, None), (None, None)]
+        line = (
+            "MPI idle notification inactive (auto): remote follower 1 has neither RDMA nor a "
+            f"socket (tcp: its pin fell back ({failure}), and the leader's path to it is a "
+            "never path (default-route on front0)); keeping existing wait"
+        )
+        assert run.inactive == [("info", line)] * 2
+
+
+@pytest.mark.parametrize(
+    "choice, pinned_route",
+    [
+        (_pin_choice(pin=0, why="off", end="the source", note="unpinned"), None),
+        (_pin_choice(**_PINNED), "storage on ib_p1r1"),
+    ],
+    ids=["unpinned", "pinned_route_refused"],
+)
+def test_a_refused_plain_route_still_refuses_a_pair_the_pin_does_not_clear(
+    monkeypatch, choice, pinned_route
+) -> None:
+    """Where the verdict does not pin the pair, or the pinned route is refused too, the main table's
+    refusal stands, as before: no channel opens and the group keeps the existing wait."""
+
+    def screen(peer, local=None, allow_frontend=False, *, port=0, oif=None):
+        return pinned_route if oif else "default-route on front0"
+
+    run = _run_pin_pair(monkeypatch, choice, egress=Mock(side_effect=screen))
+    assert run.results == [(None, None), (None, None)]
+    assert run.binds == []
+    assert run.routes == []
+    line = (
+        "MPI idle notification inactive (auto): remote follower 1 has neither RDMA nor a socket "
+        "(tcp: the leader's path to it is a never path (default-route on front0)); keeping "
+        "existing wait"
+    )
+    assert run.inactive == [("info", line)] * 2
 
 
 @pytest.mark.parametrize(
@@ -6663,6 +7284,8 @@ def test_a_verdict_that_does_not_pin_opens_plain_channels_and_says_why(
     run = _run_pin_pair(monkeypatch, choice)
     assert [transport for transport, _ in run.results] == ["tcp", "tcp"]
     assert run.binds == [(1, None, "127.0.0.1"), (0, None, None)]
+    # Neither end tells NIQL that the pair pins.
+    assert run.pinned == [(1, False), (0, False)]
     what = "declined" if verdict["pin"] < 0 else "off"
     words = f"unpinned ({what}: {verdict['why']} at {verdict['end']})"
     assert sorted(run.lines) == sorted(
@@ -6675,18 +7298,38 @@ def test_a_verdict_that_does_not_pin_opens_plain_channels_and_says_why(
 
 def test_cards_in_vrfs_are_pinned_by_their_vrfs(monkeypatch) -> None:
     """Rails in per-plane VRFs: both cards' addresses are local only in their VRFs, which pin the
-    channels already. The verdict pins with no device to bind; the leader's channel binds its
-    card's address (NIQL binds it in the VRF), and NIQL reports both ends pinned."""
+    channels already. The verdict pins with no device to bind, and both ends still tell NIQL the
+    pair pins (NIQL_REMOTE_EP_PIN); the leader's channel binds its card's address (NIQL binds it
+    in the VRF), and NIQL reports both ends pinned. Fail-before: neither end passed the flag."""
     choice = _pin_choice(pin=1, note="pinned: the source to vrf_r1, the destination to vrf_r1")
     run = _run_pin_pair(monkeypatch, choice, vrf="vrf_r1", pins={0: (1, "ok"), 1: (1, "ok")})
     assert [transport for transport, _ in run.results] == ["tcp", "tcp"]
     assert run.binds == [(1, "", "127.0.0.1"), (0, "", "127.0.0.1")]
+    assert run.pinned == [(1, True), (0, True)]
     assert sorted(run.lines) == sorted(
         [
             ("debug", f"MPI idle notification TCP pin for rank 1: pinned; {choice.line}"),
             ("debug", f"MPI idle notification TCP pin at rank 1: pinned; {choice.line}"),
         ]
     )
+
+
+def test_a_pair_with_a_vrf_at_one_end_tells_niql_at_both(monkeypatch) -> None:
+    """The verdict pins with no device for the source (its card is in a VRF) and the follower's
+    card's device for the destination. The leader still tells NIQL the pair pins, with no device
+    to bind, so NIQL pins the pair at both ends rather than at the follower's alone. Fail-before:
+    the leader's end passed neither a device nor the flag."""
+    choice = _pin_choice(
+        pin=1, dst="ib_p1r1", note="pinned: the source by its VRF, the destination to ib_p1r1"
+    )
+    run = _run_pin_pair(monkeypatch, choice)
+    assert [transport for transport, _ in run.results] == ["tcp", "tcp"]
+    assert run.binds == [(1, "ib_p1r1", "127.0.0.1"), (0, "", "127.0.0.1")]
+    assert run.pinned == [(1, True), (0, True)]
+    assert sorted(run.lines) == [
+        ("debug", f"MPI idle notification TCP pin at rank 1: pinned; {choice.line}"),
+        ("debug", f"MPI idle notification TCP pin for rank 1: pinned; {choice.line}"),
+    ]
 
 
 def test_each_rail_pair_takes_the_leaders_card_on_that_rail(monkeypatch) -> None:
@@ -6751,6 +7394,7 @@ def test_an_end_without_a_matching_descriptor_keeps_the_pair_unpinned(monkeypatc
     assert [transport for transport, _ in run.results] == ["tcp", "tcp"]
     assert run.verdicts == []
     assert run.binds == [(1, None, "127.0.0.1"), (0, None, None)]
+    assert run.pinned == [(1, False), (0, False)]
     if who == "leader":
         leader = follower = f"the leader: {why}"
     else:
@@ -6802,8 +7446,8 @@ def _run_measured_pair(
     leader, ``answer`` at the follower (by default the same). Returns a namespace with the
     transports, the first notice's result, the measure calls, each end's gap and time left to its
     deadline at its call, the channels by transport, the leader's followers line, the pairs' measure
-    lines, the leader's cost line and the collectives. ``tcp_refused`` refuses TCP domains on those
-    addresses (the fake's)."""
+    lines, the leader's cost line, the collectives, and each rank's channels as (tcp, closed) when
+    it starts to serve. ``tcp_refused`` refuses TCP domains on those addresses (the fake's)."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm._torch.pyexecutor import remote_wake
     from tensorrt_llm.executor import ipc
@@ -6825,22 +7469,31 @@ def _run_measured_pair(
     monkeypatch.setattr(remote_wake, "pair_choice", lambda source, destination: choice)
     calls = []
     bounds = {}
+    entered = {}
+    measure_step = runtime.IdleNotificationRuntime._measure_pairs
+
+    def timed_measure_step(self, rank, *args, **kwargs):
+        # The clock just before the step reads its own to set its deadline.
+        entered[rank] = time.monotonic()
+        return measure_step(self, rank, *args, **kwargs)
 
     def measure_pairs(pairs, gap_ns, deadline):
         calls.append(("time", [(rdma.domain.device, tcp.tcp) for rdma, tcp in pairs]))
-        bounds["leader"] = (gap_ns, deadline - time.monotonic())
+        bounds["leader"] = (gap_ns, deadline, time.monotonic())
         return [verdict] * len(pairs)
 
     def measure_answer(channel, tcp_channel, deadline):
         calls.append(("answer", (channel.tcp, tcp_channel.tcp)))
-        bounds["follower"] = deadline - time.monotonic()
+        bounds["follower"] = (deadline, time.monotonic())
         return verdict if answer is None else answer
 
+    monkeypatch.setattr(runtime.IdleNotificationRuntime, "_measure_pairs", timed_measure_step)
     monkeypatch.setattr(remote_wake, "measure", measure_pairs)
     monkeypatch.setattr(remote_wake, "measure_answer", measure_answer)
     log = _log_levels(monkeypatch)
     world = _ThreadWorld(2)
     tiers = [runtime.WakeTier.REMOTE] * 2
+    ends = [None, None]
 
     def run(rank):
         _RANK.value = rank
@@ -6856,6 +7509,10 @@ def _run_measured_pair(
         )
         executor = _remote_executor(rank)
         with worker.worker(executor):
+            # This rank's channels as it starts to serve: (tcp, closed) for each.
+            with fabric.lock:
+                mine = [channel for channel in fabric.channels if channel.rank == rank]
+            ends[rank] = sorted((channel.tcp, channel.closed) for channel in mine)
             result = executor.request_broadcaster.idle_notification.count(
                 rank,
                 [],
@@ -6871,6 +7528,7 @@ def _run_measured_pair(
         results=results,
         calls=calls,
         bounds=bounds,
+        entered=entered,
         rdma=[channel for channel in fabric.channels if not channel.tcp],
         tcp=[channel for channel in fabric.channels if channel.tcp],
         followers=[text for _, text in messages if text.startswith("MPI idle notification remote")],
@@ -6881,6 +7539,7 @@ def _run_measured_pair(
         ),
         costs=[item for item in messages if item[1].startswith(cost)],
         kinds=world.kinds,
+        ends=ends,
     )
 
 
@@ -6897,11 +7556,13 @@ def _assert_measure_cost(run, *, pairs, gap_ms) -> None:
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm._torch.pyexecutor import remote_wake
 
-    gap_ns, leader_left = run.bounds["leader"]
+    gap_ns, *leader = run.bounds["leader"]
     assert gap_ns == gap_ms * 1_000_000
     bound = runtime._REMOTE_MEASURE_S + remote_wake.MEASURE_STEPS * gap_ms / 1e3
-    for left in (leader_left, run.bounds["follower"]):
-        assert bound - 0.5 < left <= bound
+    # Each end's deadline is the bound past its own clock read in the measure step: between
+    # the test's reads on entering the step and in the measure call (1 µs is float rounding).
+    for rank, (deadline, called) in ((0, leader), (1, run.bounds["follower"])):
+        assert run.entered[rank] + bound - 1e-6 <= deadline <= called + bound + 1e-6
     ((level, text),) = run.costs
     noun = "pair" if pairs == 1 else "pairs"
     assert level == "info"
@@ -6924,6 +7585,9 @@ def test_a_pair_safe_on_both_keeps_the_faster_and_closes_the_other(monkeypatch, 
     # RDMA's setup, TCP's for the measure, the measure's agreement; then the count.
     count = _RDMA_COUNT if choice == "rdma" else ["bcast"]
     assert all(kinds == _RDMA_SETUP + _TCP_SETUP + ["allgather"] + count for kinds in run.kinds)
+    # The loser is closed before either end serves, and the one kept is open; all close at the end.
+    kept = [(False, False), (True, True)] if choice == "rdma" else [(False, True), (True, False)]
+    assert run.ends == [kept, kept]
     assert all(channel.closed for channel in run.rdma + run.tcp)
     words = f"measured rdma 905 µs vs tcp 812 µs, chose {choice}; niql's line"
     assert run.lines == [
@@ -6954,6 +7618,8 @@ def test_a_pair_the_measure_gives_no_verdict_is_set_up_again_on_rdma_alone(
     expected = _RDMA_SETUP + _TCP_SETUP + ["allgather"] + _RDMA_SETUP + _RDMA_COUNT
     assert all(kinds == expected for kinds in run.kinds)
     assert len(run.rdma) == 4 and len(run.tcp) == 2
+    # Both measured channels are closed before either end serves; the new RDMA one is open.
+    assert run.ends == [[(False, False), (False, True), (True, True)]] * 2
     assert all(channel.closed for channel in run.rdma + run.tcp)
     why = os.strerror(errno.ETIMEDOUT)
     assert [level for level, text in run.lines if f"no measure verdict ({why})" in text] == [
@@ -7042,15 +7708,7 @@ def test_native_measure_times_two_endpoints_and_leaves_both_clean() -> None:
 
 
 def _pair_library_or_skip():
-    from tensorrt_llm._torch.pyexecutor import remote_wake
-
-    try:
-        return remote_wake.pair_library()
-    except OSError as error:
-        pytest.skip(
-            f"needs NIQL's pair verdict in the helper (libth_common.so or TLLM_REMOTE_WAKE_LIBRARY; "
-            f"NIQL ABI 1.13): {error}"
-        )
+    return _helper_or_skip(_remote_wake.pair_library, "NIQL's pair verdict in the helper")
 
 
 def test_native_pair_verdict_takes_the_gates_at_both_ends() -> None:
@@ -7117,9 +7775,12 @@ def test_native_pair_verdict_takes_the_gates_at_both_ends() -> None:
     assert in_vrfs.note == "pinned: the source to vrf_r1_n0, the destination to vrf_r1_n0"
 
 
-def test_native_pin_binds_both_ends_of_a_loopback_pair_to_the_device() -> None:
+@pytest.mark.parametrize("plain_follower", [False, True])
+def test_native_pin_binds_both_ends_of_a_loopback_pair_to_the_device(plain_follower) -> None:
     """NIQL's TCP pin for real: a TCP channel pair whose ends both bind lo connects pinned, each end
-    reports lo as its device, and a sealed notice goes through."""
+    reports lo as its device, and a sealed notice goes through. A leader that binds lo while the
+    follower offers only its plain listener connects to that listener: the leader's pin falls back
+    (-1), the follower asked none (0), and the notice still goes through."""
     import socket
 
     from tensorrt_llm._torch.pyexecutor import remote_wake
@@ -7132,11 +7793,17 @@ def test_native_pin_binds_both_ends_of_a_loopback_pair_to_the_device() -> None:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"lo")
         except PermissionError as error:
             pytest.skip(f"this kernel refuses an unprivileged SO_BINDTODEVICE: {error}")
-    ((leader, follower),) = _niql_tcp_pairs(1, bind_device="lo")
+    ((leader, follower),) = _niql_tcp_pairs(1, bind_device="lo", plain_follower=plain_follower)
     try:
-        for end in (leader, follower):
-            info = end.info()
-            assert (info["transport"], info["tcp_pin"], info["tcp_dev"]) == ("tcp", 1, "lo")
+        infos = [end.info() for end in (leader, follower)]
+        if plain_follower:
+            assert [(info["transport"], info["tcp_pin"]) for info in infos] == [
+                ("tcp", -1),
+                ("tcp", 0),
+            ]
+        else:
+            for info in infos:
+                assert (info["transport"], info["tcp_pin"], info["tcp_dev"]) == ("tcp", 1, "lo")
         key = remote_wake.new_key()
         leader.send(remote_wake.seal(key, remote_wake.notice_record(0, True, 1)))
         data = follower.receive(time.monotonic() + 5)

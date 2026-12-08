@@ -48,6 +48,7 @@
 #include <poll.h>
 #include <stdarg.h>
 #include <sys/socket.h>
+#include <sys/utsname.h>
 #endif
 
 int
@@ -223,8 +224,8 @@ niqlr_sys_port_active(const char *root, const char *dev, int port, int *link) {
     if (r < 0) {
         return r;
     }
-    /* "4: ACTIVE" */
-    return atoi(b) == 4 || strstr(b, "ACTIVE") != NULL;
+    /* "4: ACTIVE"; not "5: ACTIVE_DEFER" */
+    return atoi(b) == 4;
 }
 
 /* A GID as sysfs prints it, "0000:0000:0000:0000:0000:ffff:0a59:d870", into its 16 bytes (with
@@ -716,9 +717,49 @@ is_v4_mapped(const uint8_t g[16]) {
     return !memcmp(g, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12);
 }
 
-/* Append a netdev name to a card's comma-separated list, once. */
+/* A list of netdev names, at most TOPO_NDS: the host's for each never rule, and each card's for the
+ * rules. full: a name did not fit, so the list is not complete. */
+#define TOPO_NDS 64
+
+typedef struct topo_nds {
+    int n, full;
+    char name[TOPO_NDS][32];
+} topo_nds;
+
 static void
-card_netdev(niql_remote_card *c, const char *name, size_t len) {
+nds_add(topo_nds *s, const char *name, size_t len) {
+    if (!len) {
+        return;
+    }
+    for (int k = 0; k < s->n; ++k) {
+        if (strlen(s->name[k]) == len && !strncmp(s->name[k], name, len)) {
+            return;
+        }
+    }
+    if (len >= sizeof s->name[0] || s->n == TOPO_NDS) {
+        s->full = 1;
+        return;
+    }
+    memcpy(s->name[s->n], name, len);
+    s->name[s->n][len] = 0;
+    s->n++;
+}
+
+static int
+nds_has(const topo_nds *s, const char *name, size_t len) {
+    for (int k = 0; k < s->n; ++k) {
+        if (strlen(s->name[k]) == len && !strncmp(s->name[k], name, len)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* A netdev of a card: into its list for the rules (nds), and into its reported list
+ * (niql_remote_card.netdevs, comma-separated, once), which keeps only the whole names that fit. */
+static void
+card_netdev(niql_remote_card *c, topo_nds *nds, const char *name, size_t len) {
+    nds_add(nds, name, len);
     if (!len || len >= 32) {
         return;
     }
@@ -741,15 +782,23 @@ card_netdev(niql_remote_card *c, const char *name, size_t len) {
     c->netdevs[have + len] = 0;
 }
 
-/* One port's GIDs: IB, GID 0; Ethernet, its RoCE v2 GIDs other than link-local ones, each with its
- * netdev and that netdev's master. Then the GID an endpoint uses: IB 0; Ethernet, the GID of
- * local_ip, else the first IPv4 one, else the first IPv6 one, on a netdev; -1 none. Every non-zero
- * GID's netdev (VLANs included) joins the card's netdev list. */
+static int
+is_l3_master(const char *root, const char *m);
+
+/* One port's GIDs, every entry of its table: IB, GID 0; Ethernet, its RoCE v2 GIDs other than
+ * link-local ones, each with its netdev and that netdev's VRF. Every non-zero GID's netdev (VLANs
+ * included) joins the card's netdevs, and a usable GID's netdev in an L3 master is the card's VRF
+ * evidence. Then the GID an endpoint uses: IB 0; Ethernet, the GID of local_ip, else the first IPv4
+ * one, else the first IPv6 one, on a netdev; -1 none. gids[] reports the first usable GIDs, the
+ * one an endpoint uses always among them (past the last slot, it takes that slot). */
 static void
-topo_gids(const char *root, niql_remote_card *c, const uint8_t *want) {
+topo_gids(const char *root, niql_remote_card *c, const uint8_t *want, topo_nds *nds) {
     char path[512], b[128];
+    niql_remote_gid pick[3]; /* the first on a netdev: of local_ip, IPv4, IPv6 */
+    int have[3] = {0, 0, 0};
+    memset(pick, 0, sizeof pick);
     c->gid_index = -1;
-    for (int i = 0; i < 1024 && c->ngids < NIQL_REMOTE_TOPO_GIDS; ++i) {
+    for (int i = 0; i < 1024; ++i) {
         snprintf(
             path, sizeof path, "/sys/class/infiniband/%s/ports/%d/gids/%d", c->device, c->port, i);
         int r = niqlr_sys_read(root, path, b, sizeof b);
@@ -769,7 +818,7 @@ topo_gids(const char *root, niql_remote_card *c, const uint8_t *want) {
                  c->port,
                  i);
         if (niqlr_sys_read(root, path, nd, sizeof nd) >= 0) {
-            card_netdev(c, nd, strnlen(nd, sizeof nd));
+            card_netdev(c, nds, nd, strnlen(nd, sizeof nd));
         }
         snprintf(path,
                  sizeof path,
@@ -784,28 +833,42 @@ topo_gids(const char *root, niql_remote_card *c, const uint8_t *want) {
         if (c->link_layer == 1 ? i != 0 : (type != 2 || is_link_local6(g))) {
             continue;
         }
-        niql_remote_gid *x = &c->gids[c->ngids++];
-        x->index = i;
-        x->type = type;
-        memcpy(x->gid, g, 16);
-        size_t ndlen = strnlen(nd, sizeof x->netdev);
-        if (ndlen < sizeof x->netdev) {
-            memcpy(x->netdev, nd, ndlen + 1); /* netdev names are < 16 bytes (IFNAMSIZ) */
+        niql_remote_gid x;
+        memset(&x, 0, sizeof x);
+        x.index = i;
+        x.type = type;
+        memcpy(x.gid, g, 16);
+        size_t ndlen = strnlen(nd, sizeof x.netdev);
+        if (ndlen < sizeof x.netdev) {
+            memcpy(x.netdev, nd, ndlen + 1); /* netdev names are < 16 bytes (IFNAMSIZ) */
         }
-        if (x->netdev[0]) {
+        if (x.netdev[0]) {
             char link[1024], target[1024];
             if (snprintf(
-                    link, sizeof link, "%s/sys/class/net/%s/master", root ? root : "", x->netdev) <
+                    link, sizeof link, "%s/sys/class/net/%s/master", root ? root : "", x.netdev) <
                 (int)sizeof link) {
                 ssize_t len = readlink(link, target, sizeof target - 1);
                 if (len > 0) {
                     target[len] = 0;
                     const char *base = strrchr(target, '/');
                     base = base ? base + 1 : target;
-                    size_t blen = strnlen(base, sizeof x->master);
-                    if (blen < sizeof x->master) {
-                        memcpy(x->master, base, blen + 1);
+                    size_t blen = strnlen(base, sizeof x.master);
+                    if (blen < sizeof x.master && is_l3_master(root, base)) {
+                        memcpy(x.master, base, blen + 1);
+                        c->flags |= NIQL_REMOTE_CF_L3MASTER;
                     }
+                }
+            }
+        }
+        if (c->ngids < NIQL_REMOTE_TOPO_GIDS) {
+            c->gids[c->ngids++] = x;
+        }
+        if (c->link_layer != 1 && x.netdev[0]) {
+            const int k[3] = {want && !memcmp(g, want, 16), is_v4_mapped(g), !is_v4_mapped(g)};
+            for (int j = 0; j < 3; ++j) {
+                if (k[j] && !have[j]) {
+                    pick[j] = x;
+                    have[j] = 1;
                 }
             }
         }
@@ -814,21 +877,17 @@ topo_gids(const char *root, niql_remote_card *c, const uint8_t *want) {
         c->gid_index = c->ngids ? 0 : -1;
         return;
     }
-    int v4 = -1, v6 = -1;
+    const niql_remote_gid *ch = have[0] ? &pick[0] : have[1] ? &pick[1] : have[2] ? &pick[2] : NULL;
+    if (!ch) {
+        return;
+    }
+    c->gid_index = ch->index;
     for (int k = 0; k < c->ngids; ++k) {
-        const niql_remote_gid *x = &c->gids[k];
-        if (!x->netdev[0]) {
-            continue;
-        }
-        if (want && !memcmp(x->gid, want, 16)) {
-            c->gid_index = x->index;
+        if (c->gids[k].index == ch->index) {
             return;
         }
-        if (is_v4_mapped(x->gid) ? v4 < 0 : v6 < 0) {
-            *(is_v4_mapped(x->gid) ? &v4 : &v6) = x->index;
-        }
     }
-    c->gid_index = v4 >= 0 ? v4 : v6;
+    c->gids[c->ngids < NIQL_REMOTE_TOPO_GIDS ? c->ngids++ : NIQL_REMOTE_TOPO_GIDS - 1] = *ch;
 }
 
 /* The position of name in a comma-separated list, -1 when absent. */
@@ -852,39 +911,9 @@ list_pos(const char *list, const char *name) {
 }
 
 /* ---------------------------------------------- the host's signals for the never rules */
-#define TOPO_NDS 64
 
-typedef struct topo_nds {
-    int n;
-    char name[TOPO_NDS][32];
-} topo_nds;
-
-static void
-nds_add(topo_nds *s, const char *name, size_t len) {
-    if (!len || len >= sizeof s->name[0] || s->n == TOPO_NDS) {
-        return;
-    }
-    for (int k = 0; k < s->n; ++k) {
-        if (strlen(s->name[k]) == len && !strncmp(s->name[k], name, len)) {
-            return;
-        }
-    }
-    memcpy(s->name[s->n], name, len);
-    s->name[s->n][len] = 0;
-    s->n++;
-}
-
-static int
-nds_has(const topo_nds *s, const char *name, size_t len) {
-    for (int k = 0; k < s->n; ++k) {
-        if (strlen(s->name[k]) == len && !strncmp(s->name[k], name, len)) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-/* A whole file under root, NUL-terminated, at most max bytes; NULL when absent. Free it. */
+/* A whole file under root, NUL-terminated, at most max bytes; NULL when absent or unreadable (a
+ * read error is never returned as a short or empty text). Free it. */
 static char *
 read_all(const char *root, const char *path, size_t max) {
     char full[PATH_MAX];
@@ -902,7 +931,12 @@ read_all(const char *root, const char *path, size_t max) {
         if (r < 0 && errno == EINTR) {
             continue;
         }
-        if (r <= 0) {
+        if (r < 0) {
+            free(b);
+            b = NULL;
+            break;
+        }
+        if (r == 0) {
             break;
         }
         len += (size_t)r;
@@ -1215,7 +1249,7 @@ is_l3_master(const char *root, const char *m) {
 
 /* A card's function's netdevs (/sys/class/infiniband/<dev>/device/net: IPoIB or Ethernet). */
 static void
-card_function_netdevs(const char *root, niql_remote_card *c) {
+card_function_netdevs(const char *root, niql_remote_card *c, topo_nds *nds) {
     char p[PATH_MAX];
     if (snprintf(
             p, sizeof p, "%s/sys/class/infiniband/%s/device/net", root ? root : "", c->device) >=
@@ -1229,26 +1263,25 @@ card_function_netdevs(const char *root, niql_remote_card *c) {
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
         if (e->d_name[0] != '.') {
-            card_netdev(c, e->d_name, strnlen(e->d_name, 32));
+            card_netdev(c, nds, e->d_name, strnlen(e->d_name, 32));
         }
     }
     closedir(d);
 }
 
-/* Every never signal one of the card's netdevs raises. */
+/* Every never signal one of the card's netdevs (its complete list, nds) raises. */
 static uint32_t
-card_never(const niql_remote_card *c,
+card_never(const topo_nds *nds,
            const topo_nds *defaults,
            const topo_nds *storage,
            const topo_nds *lnet) {
     uint32_t f = 0;
-    for (const char *p = c->netdevs; *p;) {
-        size_t l = strcspn(p, ",");
+    for (int k = 0; k < nds->n; ++k) {
+        const char *p = nds->name[k];
+        size_t l = strlen(p);
         f |= nds_has(defaults, p, l) ? NIQL_REMOTE_CF_DEFAULT_ROUTE : 0;
         f |= nds_has(storage, p, l) ? NIQL_REMOTE_CF_STORAGE : 0;
         f |= nds_has(lnet, p, l) ? NIQL_REMOTE_CF_LNET : 0;
-        p += l;
-        p += *p == ',';
     }
     return f;
 }
@@ -1424,7 +1457,7 @@ netdev_master(const char *root, const char *netdev, char *master, size_t mcap) {
     target[len] = 0;
     const char *base = strrchr(target, '/');
     base = base ? base + 1 : target;
-    if (strlen(base) < mcap) {
+    if (strlen(base) < mcap && is_l3_master(root, base)) {
         memcpy(master, base, strlen(base) + 1);
     }
 }
@@ -2866,7 +2899,7 @@ niql_test_rdma_res(const char *root, char *buf, size_t cap) {
 /* Read every signal once. */
 static stor_host *
 stor_read(const char *root, const topo_route *r, int nr) {
-    stor_host *h = calloc(1, sizeof *h);
+    stor_host *h = niql__calloc(1, sizeof *h);
     if (!h) {
         return NULL;
     }
@@ -2883,20 +2916,6 @@ stor_read(const char *root, const topo_route *r, int nr) {
 }
 
 /* ------------------------------------------- the storage rule on the cards */
-static int
-nd_in(const char *list, const char *name) {
-    size_t n = strlen(name);
-    for (const char *p = list; *p;) {
-        size_t l = strcspn(p, ",");
-        if (l == n && !strncmp(p, name, n)) {
-            return 1;
-        }
-        p += l;
-        p += *p == ',';
-    }
-    return 0;
-}
-
 /* Append ", what" to a list in buf, once. */
 static void
 det_add(char *buf, size_t cap, const char *what) {
@@ -2910,7 +2929,7 @@ det_add(char *buf, size_t cap, const char *what) {
         p += strspn(p, ", ");
     }
     if (have + 2 + wl + 1 > cap) {
-        if (have + 4 < cap && strcmp(buf + have - (have >= 3 ? 3 : have), "...")) {
+        if (have + (have ? 6 : 4) <= cap && strcmp(buf + have - (have >= 3 ? 3 : have), "...")) {
             memcpy(buf + have, have ? ", ..." : "...", have ? 6 : 4);
         }
         return;
@@ -2921,6 +2940,14 @@ det_add(char *buf, size_t cap, const char *what) {
     }
     memcpy(buf + have, what, wl + 1);
 }
+
+#if NIQL_TEST_HOOKS
+/* Tests: det_add itself, for its bounds. */
+void
+niql_test_det_add(char *buf, size_t cap, const char *what) {
+    det_add(buf, cap, what);
+}
+#endif
 
 /* The IPv4 networks of a card's netdevs ("a.b.c.d/len"), with masks. */
 typedef struct stor_net {
@@ -2949,14 +2976,14 @@ typedef struct stor_text {
 /* The marks of every card, the unclassified owners, the checks that could not run, the guard and
  * the narrow rule; then the topology's storage fields. */
 static void
-stor_apply(stor_host *h, niql_remote_topo *t, stor_text *tx) {
+stor_apply(stor_host *h, niql_remote_topo *t, const topo_nds *cnds, stor_text *tx) {
     uint32_t attributed = 0;
     for (int c = 0; c < t->ncards; ++c) {
         niql_remote_card *C = &t->cards[c];
         for (int k = 0; k < h->nmarks; ++k) {
             const stor_mark *m = &h->marks[k];
             int hit = m->netdev[0] ?
-                nd_in(C->netdevs, m->netdev) :
+                nds_has(&cnds[c], m->netdev, strlen(m->netdev)) :
                 !strcmp(m->device, C->device) && (!m->port || m->port == C->port);
             if (hit) {
                 C->flags |= m->flag;
@@ -3021,7 +3048,7 @@ stor_apply(stor_host *h, niql_remote_topo *t, stor_text *tx) {
         }
         for (int k = 0; k < h->nifa && nn < 512; ++k) {
             const stor_ifa *f = &h->ifa[k];
-            if (!f->mask || !nd_in(C->netdevs, f->name)) {
+            if (!f->mask || !nds_has(&cnds[c], f->name, strlen(f->name))) {
                 continue;
             }
             int dup = 0;
@@ -3044,12 +3071,12 @@ stor_apply(stor_host *h, niql_remote_topo *t, stor_text *tx) {
         }
         for (int k = 0; k < h->nifa && !(C->flags & NIQL_REMOTE_CF_STORAGE_NET); ++k) {
             const stor_ifa *f = &h->ifa[k];
-            if (!f->mask || !nd_in(C->netdevs, f->name)) {
+            if (!f->mask || !nds_has(&cnds[c], f->name, strlen(f->name))) {
                 continue;
             }
             for (int q = 0; q < nn; ++q) {
-                if (nets[q].card != c && nets[q].mask == f->mask &&
-                    nets[q].net == (f->addr & f->mask)) {
+                /* Inside the storage network, by its mask: a /32 in a storage /24 is in it. */
+                if (nets[q].card != c && nets[q].net == (f->addr & nets[q].mask)) {
                     const niql_remote_card *S = &t->cards[nets[q].card];
                     char first[96];
                     stor_cpy(first,
@@ -3169,7 +3196,8 @@ topo_run(const char *root,
          const char *job_devices,
          uint32_t rule,
          niql_remote_topo *t,
-         stor_host **keep) {
+         stor_host **keep,
+         topo_nds **keep_nds) {
     uint32_t size = t->size;
     memset(t, 0, sizeof *t);
     t->size = size;
@@ -3192,9 +3220,10 @@ topo_run(const char *root,
     }
     topo_pci *gpci = calloc(NIQL_REMOTE_TOPO_GPUS, sizeof *gpci);
     topo_pci *cpci = calloc(NIQL_REMOTE_TOPO_CARDS, sizeof *cpci);
+    topo_nds *cnds = calloc(NIQL_REMOTE_TOPO_CARDS, sizeof *cnds); /* each card's, for the rules */
     char(*names)[64] = calloc(256, 64);
-    if (!gpci || !cpci || !names) {
-        free(gpci), free(cpci), free(names);
+    if (!gpci || !cpci || !cnds || !names) {
+        free(gpci), free(cpci), free(cnds), free(names);
         return -ENOMEM;
     }
     topo_gpus(root, t, gpci);
@@ -3242,8 +3271,8 @@ topo_run(const char *root,
                 -1;
             c->numa = niqlr_sys_dev_numa(root, names[i]);
             c->gpu = -1;
-            topo_gids(root, c, wantp);
-            card_function_netdevs(root, c);
+            topo_gids(root, c, wantp, &cnds[t->ncards]);
+            card_function_netdevs(root, c, &cnds[t->ncards]);
             t->ncards++;
         }
     }
@@ -3251,7 +3280,7 @@ topo_run(const char *root,
      * may name netdevs for UCX's TCP transport). */
     topo_job *job = calloc(1, sizeof *job);
     if (!job) {
-        free(gpci), free(cpci), free(names);
+        free(gpci), free(cpci), free(cnds), free(names);
         return -ENOMEM;
     }
     if (job_devices) {
@@ -3306,6 +3335,7 @@ topo_run(const char *root,
              *lnet = calloc(1, sizeof *lnet);
     if (!routes || !defaults || !storage || !lnet) {
         free(routes), free(defaults), free(storage), free(lnet), free(job), free(gpci), free(cpci);
+        free(cnds);
         return -ENOMEM;
     }
     int nroutes = topo_routes(root, routes, 512, defaults);
@@ -3326,15 +3356,10 @@ topo_run(const char *root,
     for (int c = 0; c < t->ncards; ++c) {
         niql_remote_card *C = &t->cards[c];
         C->dist = mine ? topo_dist(&gpci[t->gpu], mine->numa, &cpci[c], C->numa) : 0;
-        C->flags |= C->link_layer == 1 ? NIQL_REMOTE_CF_IB : 0;
-        for (int k = 0; k < C->ngids; ++k) {
-            if (is_l3_master(root, C->gids[k].master)) {
-                C->flags |= NIQL_REMOTE_CF_L3MASTER;
-            }
-        }
+        C->flags |= C->link_layer == 1 ? NIQL_REMOTE_CF_IB : 0; /* L3MASTER: topo_gids */
         C->flags |= job->set && job_listed(job, C->device, C->port) ? NIQL_REMOTE_CF_JOB_LISTED : 0;
         C->flags |= devices && list_pos(devices, C->device) >= 0 ? NIQL_REMOTE_CF_LISTED : 0;
-        C->flags |= card_never(C, defaults, storage, lnet);
+        C->flags |= card_never(&cnds[c], defaults, storage, lnet);
     }
     stor_host *h = NULL;
     stor_text *tx = NULL;
@@ -3343,22 +3368,25 @@ topo_run(const char *root,
         tx = calloc((size_t)(t->ncards ? t->ncards : 1), sizeof *tx);
         if (!h || !tx) {
             free(h), free(tx), free(routes), free(defaults), free(storage), free(lnet), free(job);
-            free(gpci), free(cpci);
+            free(gpci), free(cpci), free(cnds);
             return -ENOMEM;
         }
-        stor_apply(h, t, tx);
+        stor_apply(h, t, cnds, tx);
     }
     for (int c = 0; c < t->ncards; ++c) {
         niql_remote_card *C = &t->cards[c];
         int usable = C->active && C->gid_index >= 0;
         /* The storage rule: InfiniBand, or a RoCE v2 GID of an IPv4 address, is enough. */
         int plain = srule && usable && (C->link_layer == 1 || gid_v4(C));
-        C->fabric = usable && !(C->flags & (never | stored)) && ((C->flags & evidence) || plain);
+        C->fabric = usable && !cnds[c].full && !(C->flags & (never | stored)) &&
+            ((C->flags & evidence) || plain);
         int socket = C->numa >= 0 ? C->numa : C->gpu >= 0 ? t->gpus[C->gpu].numa : -1;
         if (!C->active) {
             C->why = NIQL_REMOTE_X_DOWN;
         } else if (C->gid_index < 0) {
             C->why = NIQL_REMOTE_X_NO_ADDRESS;
+        } else if (cnds[c].full) {
+            C->why = NIQL_REMOTE_X_NAMES_FULL; /* the rules cannot clear names they do not hold */
         } else if (C->flags & never) {
             C->why = C->flags & NIQL_REMOTE_CF_DEFAULT_ROUTE ? NIQL_REMOTE_X_DEFAULT_ROUTE :
                 C->flags & NIQL_REMOTE_CF_STORAGE            ? NIQL_REMOTE_X_STORAGE :
@@ -3426,6 +3454,7 @@ topo_run(const char *root,
                                     NIQL_REMOTE_X_DEFAULT_ROUTE,
                                     NIQL_REMOTE_X_STORAGE,
                                     NIQL_REMOTE_X_LNET,
+                                    NIQL_REMOTE_X_NAMES_FULL,
                                     NIQL_REMOTE_X_NO_ADDRESS,
                                     NIQL_REMOTE_X_DOWN};
         /* The nearest miss: among the cards a list names when it names any (so a list naming only
@@ -3493,6 +3522,11 @@ topo_run(const char *root,
     } else {
         free(h);
     }
+    if (keep_nds) {
+        *keep_nds = cnds;
+    } else {
+        free(cnds);
+    }
     free(gpci);
     free(cpci);
     return 0;
@@ -3507,7 +3541,7 @@ niqlr_sys_topology(const char *root,
                    const char *job_devices,
                    uint32_t rule,
                    niql_remote_topo *t) {
-    return topo_run(root, numa, gpu_pci, local_ip, devices, job_devices, rule, t, NULL);
+    return topo_run(root, numa, gpu_pci, local_ip, devices, job_devices, rule, t, NULL, NULL);
 }
 
 /* ---------------------------------------------- the never rules of one IPv4 path */
@@ -3561,23 +3595,36 @@ ifaddrs4(const char *root, char names[][32], uint32_t *addrs, int max) {
  * netdev itself, and the guard for its own addresses. */
 static void
 path_storage(const char *root, const char *dev, niql_remote_path *out) {
-    niql_remote_topo *t = calloc(1, sizeof *t);
+    niql_remote_topo *t = niql__calloc(1, sizeof *t);
     stor_host *h = NULL;
-    if (!t) {
-        return;
+    topo_nds *cnds = NULL;
+    int r = -ENOMEM;
+    if (t) {
+        t->size = sizeof *t;
+        r = topo_run(root, -1, NULL, NULL, NULL, "", NIQL_REMOTE_RULE_STORAGE, t, &h, &cnds);
     }
-    t->size = sizeof *t;
-    if (topo_run(root, -1, NULL, NULL, NULL, "", NIQL_REMOTE_RULE_STORAGE, t, &h) != 0 || !h) {
+    if (r != 0 || !h || !cnds) {
+        /* The scan could not run: the path is unchecked (every caller treats it as unscreened),
+         * never clean. */
+        out->flags |= NIQL_REMOTE_CF_UNCHECKED;
+        stor_fmt(out->reason,
+                 sizeof out->reason,
+                 "%sstorage-unchecked (the storage scan: %s)",
+                 out->flags & NIQL_REMOTE_CF_DEFAULT_ROUTE ? "default-route; " : "",
+                 niqlr_errno_name(r ? r : -ENOMEM));
         free(t);
         free(h);
+        free(cnds);
         return;
     }
     const uint32_t take = CF_STORE | NIQL_REMOTE_CF_STORAGE_NET | NIQL_REMOTE_CF_UNCHECKED |
         NIQL_REMOTE_CF_NOT_RULED_OUT | NIQL_REMOTE_CF_DEFAULT_ROUTE;
     const niql_remote_card *mine = NULL;
+    int partial = 0; /* a card whose netdevs do not all fit: it may hold dev unseen */
     for (int c = 0; c < t->ncards; ++c) {
         const niql_remote_card *C = &t->cards[c];
-        if (!nd_in(C->netdevs, dev)) {
+        partial |= cnds[c].full;
+        if (!nds_has(&cnds[c], dev, strlen(dev))) {
             continue;
         }
         out->flags |= C->flags & take;
@@ -3585,6 +3632,18 @@ path_storage(const char *root, const char *dev, niql_remote_path *out) {
             mine = C;
             stor_fmt(out->card, sizeof out->card, "%.48s:%d", C->device, C->port);
         }
+    }
+    if (!mine && partial) {
+        /* A card whose netdevs do not all fit may hold dev: unchecked, as when the scan fails. */
+        out->flags |= NIQL_REMOTE_CF_UNCHECKED;
+        stor_fmt(out->reason,
+                 sizeof out->reason,
+                 "%sstorage-unchecked (a card's netdevs do not all fit)",
+                 out->flags & NIQL_REMOTE_CF_DEFAULT_ROUTE ? "default-route; " : "");
+        free(t);
+        free(h);
+        free(cnds);
+        return;
     }
     char found[160] = "", net[96] = "";
     for (int k = 0; k < h->nmarks; ++k) {
@@ -3607,10 +3666,11 @@ path_storage(const char *root, const char *dev, niql_remote_path *out) {
                 }
                 for (int q = 0; q < h->nifa; ++q) {
                     const stor_ifa *g = &h->ifa[q];
-                    if (g->mask == f->mask && (g->addr & g->mask) == (f->addr & f->mask) &&
-                        nd_in(S->netdevs, g->name) && strcmp(g->name, dev)) {
+                    /* Inside the storage network, by its mask, as the topology's guard. */
+                    if (g->mask && (f->addr & g->mask) == (g->addr & g->mask) &&
+                        nds_has(&cnds[c], g->name, strlen(g->name)) && strcmp(g->name, dev)) {
                         char text[24];
-                        net_text(f->addr & f->mask, f->mask, text, sizeof text);
+                        net_text(g->addr & g->mask, g->mask, text, sizeof text);
                         stor_fmt(net, sizeof net, "shares %s with %s", text, S->device);
                         out->flags |= NIQL_REMOTE_CF_STORAGE_NET;
                         break;
@@ -3646,6 +3706,7 @@ path_storage(const char *root, const char *dev, niql_remote_path *out) {
     }
     free(t);
     free(h);
+    free(cnds);
 }
 
 int
@@ -3724,7 +3785,228 @@ out:
     return r;
 }
 
+/* ---------------------------------------------- the TCP route of a peer (rtnetlink)
+ * The kernel's uapi values (linux/rtnetlink.h, linux/netlink.h): RTM_GETROUTE's request and its
+ * RTM_NEWROUTE answer, with the attributes a TCP connection's lookup carries. RTA_IP_PROTO,
+ * RTA_SPORT and RTA_DPORT came in Linux 4.17; NETLINK_GET_STRICT_CHK in 4.20. */
+#define RTNL_NEWROUTE 24
+#define RTNL_GETROUTE 26
+
+enum {
+    RTNL_A_DST = 1,
+    RTNL_A_OIF = 4,
+    RTNL_A_PREFSRC = 7,
+    RTNL_A_IP_PROTO = 27,
+    RTNL_A_DPORT = 29
+};
+#ifndef SOL_NETLINK
+#define SOL_NETLINK 270
+#endif
+#ifndef NETLINK_GET_STRICT_CHK
+#define NETLINK_GET_STRICT_CHK 12
+#endif
+
+typedef struct rtnl_rtmsg { /* struct rtmsg */
+    uint8_t family, dst_len, src_len, tos, table, protocol, scope, type;
+    uint32_t flags;
+} rtnl_rtmsg;
+
+typedef struct rtnl_req { /* the request: header, rtmsg, then at most four 4-byte attributes */
+    struct nlmsghdr h;
+    rtnl_rtmsg r;
+    uint8_t attrs[4 * 8];
+} rtnl_req;
+
+#if NIQL_TEST_HOOKS
+static int (*g_rtnl_fn)(const void *req, size_t len, void *reply, size_t cap, void *arg);
+static void *g_rtnl_arg;
+static int g_rtnl_attrs = -1;
+
+void
+niql_test_set_rtnl(int (*fn)(const void *req, size_t len, void *reply, size_t cap, void *arg),
+                   void *arg,
+                   int attrs) {
+    g_rtnl_fn = fn;
+    g_rtnl_arg = arg;
+    g_rtnl_attrs = attrs;
+}
+#endif
+
+/* One attribute at req[*off]: its header, n bytes of data, padding. 0, or -ENOSPC. */
+static int
+rtnl_put(uint8_t *req, size_t cap, size_t *off, uint16_t type, const void *data, size_t n) {
+    const size_t len = (size_t)NLA_HDRLEN + n, step = NLA_ALIGN(len);
+    if (*off > cap || cap - *off < step) {
+        return -ENOSPC;
+    }
+    struct nlattr a = {.nla_len = (uint16_t)len, .nla_type = type};
+    memset(req + *off, 0, step);
+    memcpy(req + *off, &a, sizeof a);
+    memcpy(req + *off + NLA_HDRLEN, data, n);
+    *off += step;
+    return 0;
+}
+
+/* Whether the running kernel's release is at least major.minor. */
+static int
+release_at_least(int major, int minor) {
+    struct utsname u;
+    int a = 0, b = 0;
+    if (uname(&u) != 0 || sscanf(u.release, "%d.%d", &a, &b) != 2) {
+        return 0;
+    }
+    return a > major || (a == major && b >= minor);
+}
+
+int
+niqlr_sys_route_tcp(uint32_t dst, uint16_t port, int oif, uint32_t *src) {
+    int (*fake)(const void *, size_t, void *, size_t, void *) = NULL;
+    void *fake_arg = NULL;
+    int attrs = -1;
+#if NIQL_TEST_HOOKS
+    fake = g_rtnl_fn;
+    fake_arg = g_rtnl_arg;
+    attrs = g_rtnl_attrs;
+#endif
+    int fd = -1;
+    if (!fake) {
+        fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+        if (fd < 0) {
+            return -errno;
+        }
+    }
+    if (attrs < 0) {
+        /* A kernel that takes strict checking (4.20 on) refuses an attribute it does not know, so
+         * one that answers knows the TCP ones; before that, its release says (4.17 on). A kernel
+         * without them would ignore them silently and answer for any protocol. */
+        int one = 1;
+        attrs = fake ||
+            (fd >= 0 &&
+             setsockopt(fd, SOL_NETLINK, NETLINK_GET_STRICT_CHK, &one, sizeof one) == 0) ||
+            release_at_least(4, 17);
+    }
+    if (!attrs) {
+        if (fd >= 0) {
+            close(fd);
+        }
+        return 1;
+    }
+    rtnl_req req;
+    memset(&req, 0, sizeof req);
+    req.h.nlmsg_type = RTNL_GETROUTE;
+    req.h.nlmsg_flags = NLM_F_REQUEST;
+    req.h.nlmsg_seq = 1;
+    req.r.family = AF_INET;
+    req.r.dst_len = 32;
+    size_t off = 0;
+    const uint8_t proto = IPPROTO_TCP;
+    const uint16_t dport = htons(port);
+    const uint32_t ifx = (uint32_t)oif;
+    int r = rtnl_put(req.attrs, sizeof req.attrs, &off, RTNL_A_DST, &dst, 4);
+    if (r == 0) {
+        r = rtnl_put(req.attrs, sizeof req.attrs, &off, RTNL_A_IP_PROTO, &proto, 1);
+    }
+    if (r == 0 && port) {
+        r = rtnl_put(req.attrs, sizeof req.attrs, &off, RTNL_A_DPORT, &dport, 2);
+    }
+    if (r == 0 && oif > 0) {
+        r = rtnl_put(req.attrs, sizeof req.attrs, &off, RTNL_A_OIF, &ifx, 4);
+    }
+    if (r < 0) {
+        if (fd >= 0) {
+            close(fd);
+        }
+        return r;
+    }
+    const size_t len = offsetof(rtnl_req, attrs) + off;
+    req.h.nlmsg_len = (uint32_t)len;
+
+    union { /* h: the alignment of the messages in b */
+        struct nlmsghdr h;
+        uint8_t b[4096];
+    } reply;
+
+    ssize_t n;
+    if (fake) {
+        n = fake(&req, len, reply.b, sizeof reply.b, fake_arg);
+    } else {
+        struct sockaddr_nl to = {.nl_family = AF_NETLINK}, from;
+        memset(&from, 0, sizeof from);
+        socklen_t fl = sizeof from;
+        if (sendto(fd, &req, len, 0, (const struct sockaddr *)&to, sizeof to) < 0) {
+            n = -errno;
+        } else {
+            /* The kernel answers a route request before sendto returns. */
+            do {
+                n = recvfrom(
+                    fd, reply.b, sizeof reply.b, MSG_DONTWAIT, (struct sockaddr *)&from, &fl);
+            } while (n < 0 && errno == EINTR);
+            n = n < 0 ? -errno : from.nl_pid != 0 ? -EPROTO : n;
+        }
+        close(fd);
+    }
+    if (n < 0) {
+        return (int)n;
+    }
+    int left = (int)n;
+    for (const struct nlmsghdr *h = (const struct nlmsghdr *)(const void *)reply.b;
+         NLMSG_OK(h, left);
+         h = NLMSG_NEXT(h, left)) {
+        if (h->nlmsg_seq != 1) {
+            continue;
+        }
+        if (h->nlmsg_type == NLMSG_ERROR) {
+            const struct nlmsgerr *e = NLMSG_DATA(h);
+            if (h->nlmsg_len < NLMSG_LENGTH(sizeof *e) || e->error >= 0) {
+                return -EPROTO;
+            }
+            return e->error;
+        }
+        if (h->nlmsg_type != RTNL_NEWROUTE ||
+            h->nlmsg_len < NLMSG_LENGTH(NLMSG_ALIGN(sizeof(rtnl_rtmsg)))) {
+            continue;
+        }
+        const uint8_t *p = (const uint8_t *)NLMSG_DATA(h) + NLMSG_ALIGN(sizeof(rtnl_rtmsg));
+        size_t rest = h->nlmsg_len - NLMSG_LENGTH(NLMSG_ALIGN(sizeof(rtnl_rtmsg)));
+        while (rest >= (size_t)NLA_HDRLEN) {
+            struct nlattr a;
+            memcpy(&a, p, sizeof a);
+            if (a.nla_len < NLA_HDRLEN || a.nla_len > rest) {
+                break;
+            }
+            if ((a.nla_type & NLA_TYPE_MASK) == RTNL_A_PREFSRC && a.nla_len == NLA_HDRLEN + 4) {
+                memcpy(src, p + NLA_HDRLEN, 4);
+                return 0;
+            }
+            const size_t step = NLA_ALIGN(a.nla_len);
+            if (step >= rest) {
+                break;
+            }
+            p += step;
+            rest -= step;
+        }
+        return -EADDRNOTAVAIL; /* a route, but no source address in it */
+    }
+    return -EPROTO;
+}
+
 #else /* Darwin test backend: no RDMA, no sysfs. */
+
+/* No rtnetlink here: the UDP query's answer stands (niql_remote_egress_tcp returns 1). */
+int
+niqlr_sys_route_tcp(uint32_t dst, uint16_t port, int oif, uint32_t *src) {
+    (void)dst, (void)port, (void)oif, (void)src;
+    return 1;
+}
+
+#if NIQL_TEST_HOOKS
+void
+niql_test_set_rtnl(int (*fn)(const void *req, size_t len, void *reply, size_t cap, void *arg),
+                   void *arg,
+                   int attrs) {
+    (void)fn, (void)arg, (void)attrs;
+}
+#endif
 
 int
 niqlr_sys_path_check(const char *root, uint32_t ip, uint32_t rule, niql_remote_path *out) {
