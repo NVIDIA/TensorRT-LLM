@@ -833,14 +833,46 @@ the MPI executor containment path; other launchers retain their existing path.
 It requires bindings that
 expose `TransferStatus.release`; older bindings log
 `NIXL agent recovery requires rebuilt request-release bindings` and retain the
-legacy path. Released terminal peer errors remain request scoped; an unretirable
-native handle fences the local agent and starts recovery. If replaying a peer's
-metadata fails, healthy peers remain available. The sender retains the failed
-descriptor and retries it on a later request, at most once per second per peer,
-without requiring the receiver to send a new registration message. After three
-consecutive failures for one peer, the sender rebuilds its local agent and replays
-every retained descriptor, because a failed load can leave state that blocks
-later loads of the same peer on that agent.
+legacy path. Released terminal peer errors other than `NIXL_ERR_REMOTE_DISCONNECT` remain request
+scoped; an unretirable native handle fences the local agent and starts recovery.
+When a released transfer fails with `NIXL_ERR_REMOTE_DISCONNECT`, the sender keeps
+recovery peer-local: once active transfers to that peer drain, it defers the peer to
+invalidate and reload its retained descriptor with capped exponential backoff
+(`1 s` to `60 s`) and single-flight probing (at most one probe write in flight per
+disconnected rank and per generation instance). With more than one sender thread
+(`TRTLLM_KV_TRANSFER_NUM_THREADS` > 1), while a disconnected generation rank's probe
+write is in flight, writes to that rank, or to another disconnected rank of the same
+generation instance, that run on another sender thread fail at once with
+`is probing after disconnect`; healthy sibling ranks continue unaffected. With one
+sender thread, nothing is refused for probing, because writes run one at a time.
+
+From a generation instance's second disconnect or post-disconnect reload failure
+onward, the sender also holds further probes for disconnected ranks of that instance
+for `9 × wait_s` (uncapped; up to `9 × kv_transfer_timeout_ms` after a probe that
+times out, e.g. 9 minutes at the 60 s default). Disconnect counts, deferrals, and
+active instance holds are preserved across local-agent rebuilds—the rebuild skips
+replaying disconnected ranks until their backoff and hold pass—and clear once a probe
+write succeeds or when every disconnected rank of the instance registers a new
+descriptor. While a generation rank is unreachable over RDMA, each probe is a real KV
+or AUX write that blocks one of the context rank's sender threads
+(`TRTLLM_KV_TRANSFER_NUM_THREADS`, default 1) until it fails. With several such
+generation instances, probes take about a tenth of a sender thread per instance once
+their holds apply, and more right after the outage starts. Sends queued behind them,
+including sends to healthy generation instances, fail once they pass
+`kv_transfer_timeout_ms`. A probe that outlasts `kv_transfer_timeout_ms` also fences
+and rebuilds the local agent, which fails the context rank's in-flight sends.
+
+If replaying or loading a peer's metadata fails, healthy peers remain available. The
+sender retains the failed descriptor and retries it on a later request (at most once
+per second per peer outside disconnect backoff), without requiring the receiver to
+send a new registration message. After three counted load failures for one peer, the
+sender rebuilds its local agent and replays every eligible retained descriptor,
+because a failed load can leave state that blocks later loads of the same peer on
+that agent. For a disconnected rank, a failed reload counts toward that three-failure
+threshold only if the rank has sent a message (`REGISTER_RANK_INFO` or `REQUEST_DATA`)
+since its disconnect or its previous failed reload; unheard reload failures stay
+peer-local under disconnect backoff without resetting the count, so the counted
+failures need not be consecutive.
 
 The fence closes new send and receive admission. Pending GEN admissions remain
 queued and return speculative allocations while the agent recovers. New CTX

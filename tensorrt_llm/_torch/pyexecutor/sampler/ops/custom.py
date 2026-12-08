@@ -53,7 +53,7 @@ import torch
 
 # First offset of the rows that carry no user seed. They all share one seed, which a user
 # seed may equal, so they take offsets far beyond any a seeded stream reaches counting up
-# from 0.
+# from its sequence position.
 UNSEEDED_OFFSET_BASE: Final = 1 << 62
 
 
