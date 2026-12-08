@@ -2992,6 +2992,7 @@ class OpenAIServer(_VideoRoutesMixin):
                             render_resources,
                             request.add_special_tokens,
                         ))
+                    prompt_embeds_rows = None
             prompt = prompt_inputs(prompt)
 
             if request.prompt_token_ids is not None:
@@ -3115,6 +3116,8 @@ class OpenAIServer(_VideoRoutesMixin):
             )
             _record_input_processing("total", input_started)
             input_started = None
+            # The engine keeps only the identity of prompt_embeds rows it was given.
+            prompt = generate_inputs = None
 
             asyncio.create_task(self.await_disconnected(raw_request, promise))
             if raw_request is not None:
@@ -3741,6 +3744,7 @@ class OpenAIServer(_VideoRoutesMixin):
                     functools.partial(_prepare_completion_embeds, payloads,
                                       model_hidden_size(self.model_config)))
                 prompts = embeds_prompts + list(prompts)
+                embeds_prompts = None
 
             stream_response_id = None
             stream_created = None
@@ -3826,6 +3830,8 @@ class OpenAIServer(_VideoRoutesMixin):
 
             _record_input_processing("total", input_started)
             input_started = None
+            # The engine keeps only the identity of prompt_embeds rows it was given.
+            prompts = prompt = tokens_prompt = None
 
             if request.stream:
                 generators = [

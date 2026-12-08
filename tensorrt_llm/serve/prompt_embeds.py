@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import torch
 
-from tensorrt_llm.inputs.utils import load_base64_tensor
+from tensorrt_llm.inputs.utils import load_base64_tensor_sized
 
 PROMPT_EMBEDS_PART_TYPE = "prompt_embeds"
 
@@ -108,11 +108,10 @@ def decode_prompt_embeds(
                 f"prompt_embeds payloads exceed the {max_bytes}-byte request limit "
                 f"({PROMPT_EMBEDS_MAX_BYTES_ENV})."
             )
-        tensor = load_base64_tensor(payload, max_bytes=remaining)
         # Charge the whole decoded archive, which holds the whole storage even
         # under a smaller view of it.
-        data_chars = len(payload) - sum(payload.count(c) for c in " \t\r\n=")
-        remaining -= data_chars * 3 // 4
+        tensor, archive_bytes = load_base64_tensor_sized(payload, max_bytes=remaining)
+        remaining -= archive_bytes
         if tensor.dim() != 2:
             raise ValueError(
                 f"prompt_embeds[{index}] must have shape [num_tokens, hidden_size], "
