@@ -86,8 +86,8 @@ struct FakeCudaState
 
 FakeCudaState& cudaState()
 {
-    static FakeCudaState state;
-    return state;
+    static auto* state = new FakeCudaState();
+    return *state;
 }
 
 struct ScopedFakeCudaReset
@@ -264,11 +264,11 @@ void runSingleTestInStagedPackage(char const* testFilter)
 #if !defined(_WIN32)
     std::string output;
     int const rc = tensorrt_llm::common::runCommandWithInheritedFds(
-        {stagedExe.string(), filterArg, "--gtest_color=no"}, {}, &output);
+        {stagedExe.string(), filterArg, "--gtest_repeat=1", "--gtest_color=no"}, -1, &output);
     EXPECT_EQ(rc, 0) << output;
     EXPECT_TRUE(fs::exists(sentinelFile)) << "Staged child did not execute target test:\n" << output;
 #else
-    std::string const cmd = "\"" + stagedExe.string() + "\" " + filterArg + " --gtest_color=no 2>&1";
+    std::string const cmd = "\"" + stagedExe.string() + "\" " + filterArg + " --gtest_repeat=1 --gtest_color=no 2>&1";
 
     struct ScopedPopenPipe
     {
@@ -732,6 +732,8 @@ TEST(DeepGemmCompilerTest, NvccBuildPropagatesFailureAndCleansTemporaryDirectory
         f << "  shift\n";
         f << "done\n";
         f << "if [ -n \"$TRTLLM_DG_TEST_NVCC_STDERR\" ]; then echo \"$TRTLLM_DG_TEST_NVCC_STDERR\" >&2; fi\n";
+        f << "if [ -n \"$TRTLLM_DG_TEST_REQUIRE_ASSIGN\" ] && [ \"$CCACHE_DISABLE\" != \"1\" ]; then echo "
+             "'MISSING_ASSIGN' >&2; exit 3; fi\n";
         f << "printf 'CUBN' > \"$out\"\n";
     }
     ASSERT_EQ(chmod(fakeNvccPath.c_str(), 0755), 0);
@@ -744,13 +746,44 @@ TEST(DeepGemmCompilerTest, NvccBuildPropagatesFailureAndCleansTemporaryDirectory
     EXPECT_EQ(countDirEntries(deep_gemm::jit::getTmpDir()), 0U);
 
 #if !defined(_WIN32)
-    // Reuse fakeNvccPath via a wrapper-with-arguments ("/bin/sh <fakeNvcc>") and under SIGCHLD=SIG_IGN.
+    // Reuse fakeNvccPath via wrapper-with-arguments ("/bin/sh <fakeNvcc>"), verify a bare leading assignment fails
+    // with a diagnostic recommending the "env" form, and verify explicit "env CCACHE_DISABLE=1 <fakeNvcc>" succeeds.
     {
         ScopedEnvVar wrappedEnv("TRTLLM_DG_NVCC_COMPILER", "/bin/sh '" + fakeNvccPath.string() + "'");
         auto* rtWrapped = deep_gemm::jit::Compiler::getInstance().build(
             nextShapeN(), 128, 64, 64, 128, 1, 4, 1, deep_gemm::GemmType::Normal, false);
         ASSERT_NE(rtWrapped, nullptr);
         EXPECT_EQ(countDirEntries(deep_gemm::jit::getTmpDir()), 0U);
+    }
+    {
+        ScopedEnvVar unsetCcache("CCACHE_DISABLE", std::nullopt);
+        ScopedEnvVar requireAssign("TRTLLM_DG_TEST_REQUIRE_ASSIGN", "1");
+
+        {
+            ScopedEnvVar bareAssignEnv("TRTLLM_DG_NVCC_COMPILER", "CCACHE_DISABLE=1 '" + fakeNvccPath.string() + "'");
+            try
+            {
+                (void) deep_gemm::jit::Compiler::getInstance().build(
+                    nextShapeN(), 128, 64, 64, 128, 1, 4, 1, deep_gemm::GemmType::Normal, false);
+                FAIL() << "Expected std::runtime_error for bare leading env assignment";
+            }
+            catch (std::runtime_error const& exc)
+            {
+                std::string const msg(exc.what());
+                EXPECT_NE(msg.find("NVCC compilation failed"), std::string::npos) << msg;
+                EXPECT_NE(msg.find("CCACHE_DISABLE=1"), std::string::npos) << msg;
+                EXPECT_NE(msg.find("env CCACHE_DISABLE=1 ccache nvcc"), std::string::npos) << msg;
+            }
+            EXPECT_EQ(countDirEntries(deep_gemm::jit::getTmpDir()), 0U);
+        }
+        {
+            ScopedEnvVar envWrap("TRTLLM_DG_NVCC_COMPILER", "env CCACHE_DISABLE=1 '" + fakeNvccPath.string() + "'");
+            auto* rtAssign = deep_gemm::jit::Compiler::getInstance().build(
+                nextShapeN(), 128, 64, 64, 128, 1, 4, 1, deep_gemm::GemmType::Normal, false);
+            ASSERT_NE(rtAssign, nullptr);
+            EXPECT_NE(rtAssign->getKernel(), nullptr);
+            EXPECT_EQ(countDirEntries(deep_gemm::jit::getTmpDir()), 0U);
+        }
     }
     {
         tensorrt_llm::testing::ScopedSigchldIgnore sigGuard;

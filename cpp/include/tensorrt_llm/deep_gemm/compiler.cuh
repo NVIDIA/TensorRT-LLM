@@ -19,6 +19,7 @@
 
 #include <array>
 #include <cassert>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -31,6 +32,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -190,6 +192,29 @@ inline bool parseNvccCompilerCommand(
     for (std::size_t idx = 0U; idx < expanded.data.we_wordc; ++idx)
     {
         outArgv.emplace_back(expanded.data.we_wordv[idx]);
+    }
+    return true;
+}
+
+inline bool looksLikeEnvAssignment(std::string_view token) noexcept
+{
+    std::size_t const eq = token.find('=');
+    if (eq == 0U || eq == std::string_view::npos)
+    {
+        return false;
+    }
+    unsigned char const first = static_cast<unsigned char>(token[0]);
+    if (std::isalpha(first) == 0 && first != '_')
+    {
+        return false;
+    }
+    for (std::size_t idx = 1U; idx < eq; ++idx)
+    {
+        unsigned char const ch = static_cast<unsigned char>(token[idx]);
+        if (std::isalnum(ch) == 0 && ch != '_')
+        {
+            return false;
+        }
     }
     return true;
 }
@@ -630,8 +655,15 @@ public:
             }
             if (!nvccSucceeded)
             {
-                std::string const message = detail::formatNvccFailureMessage(
+                std::string message = detail::formatNvccFailureMessage(
                     nvccExitCode, std::move(result), nvccStatusUnavailable, cubinValidationError);
+#if !defined(_WIN32)
+                if (nvccExitCode == 127 && !command.empty() && detail::looksLikeEnvAssignment(command.front()))
+                {
+                    message += " (if you intended to set an environment variable, use an explicit wrapper such as 'env "
+                               "CCACHE_DISABLE=1 ccache nvcc')";
+                }
+#endif
                 TLLM_LOG_ERROR("%s", message.c_str());
                 throw std::runtime_error(message);
             }
