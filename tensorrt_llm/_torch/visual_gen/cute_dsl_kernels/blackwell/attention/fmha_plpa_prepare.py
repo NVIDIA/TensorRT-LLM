@@ -3239,20 +3239,6 @@ class PlpaPrepareFittedKeys(_HeadStatistics):
             k_sf[sf_word + atom * ROWS_PER_CTA] = cutlass.select_(valid, sf_words[atom], Int32(0))
 
 
-def _row_sum_tree(values, part: Int32) -> Float32:
-    """`_sum_tree` of the 128 values of a row whose parts hold `values` (slot i of part p being
-    channel `_row_channel(p, i)`), on every thread of the row, with the same additions."""
-    # Channel bit 0, then bits 1 and 2 across the parts, then bits 3 to 6 within the slots.
-    sums = [a + b for a, b in _pairs(values)]
-    for bit in range(2):
-        lower = (part & (1 << bit)) == 0
-        sums = [
-            cutlass.select_(lower, x + other, other + x)
-            for x, other in ((x, cute.arch.shuffle_sync_bfly(x, offset=1 << bit)) for x in sums)
-        ]
-    return _sum_tree(sums)
-
-
 def _e4m3_scale_value(byte: Int32) -> Float32:
     """The value of an E4M3 byte."""
     return cute.arch.inline_ptx(
