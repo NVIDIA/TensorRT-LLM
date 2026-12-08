@@ -4585,18 +4585,29 @@ class PyExecutor:
         The V2 scheduler sizes a generation step's KV growth from the drafts a
         request holds when it is scheduled. A step whose draft length grew
         afterwards pads the drafts, and without the extra slots a request that
-        accepts the padded positions outgrows its capacity.
+        accepts the padded positions outgrows its capacity. If the pool cannot
+        hold the extra slots, the step drafts the length it was sized for.
         """
         recent = self._recent_runtime_draft_lens
-        grew = bool(recent) and self.runtime_draft_len > min(recent)
+        if (recent and self.runtime_draft_len > min(recent)
+                and self._is_kv_manager_v2
+                and not self._extend_kv_to_drafts(scheduled_batch)):
+            # Requests extended before the pool ran out give the unused slots
+            # back when the step is reconciled.
+            self.runtime_draft_len = update_draft_len(self.model_engine,
+                                                      scheduled_batch,
+                                                      draft_len=min(recent))
         recent.append(self.runtime_draft_len)
-        if not grew or not self._is_kv_manager_v2:
-            return
+
+    def _extend_kv_to_drafts(self, scheduled_batch: ScheduledRequests) -> bool:
+        """Extend each generation request's KV to its drafts; False if one does not fit."""
         for manager in (self.kv_cache_manager, self.draft_kv_cache_manager):
             if manager is None:
                 continue
             for request in scheduled_batch.generation_requests:
-                manager.extend_capacity_for_tokens(request)
+                if not manager.try_extend_capacity_for_tokens(request):
+                    return False
+        return True
 
     def _update_batch_acceptance_rate(
             self,
