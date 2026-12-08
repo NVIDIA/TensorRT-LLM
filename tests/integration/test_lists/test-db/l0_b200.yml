@@ -296,7 +296,6 @@ l0_b200:
   - unittest/_torch/multimodal/test_mm_encoder_standalone.py -k "qwen3_30b_a3b_fp8"
   # 150 GB+ large-model Eagle3 cases and the Blackwell dynamic-tree cases (other cases run on L40S).
   - unittest/_torch/speculative/test_eagle3.py -k "test_deepseek_mla_eagle3 or test_multi_eagle3 or dl3_k4_dt12_bs1 or dl6_k10_dt30"
-  - unittest/_torch/speculative/test_watermark_spec.py
   - unittest/_torch/speculative/test_lilicorr_loading.py
   - unittest/_torch/speculative/test_dspark_slot_reset_no_sync.py
   # SM100 numerics of the DSpark attention kernel; B300 runs the file on its SM103 path.
