@@ -386,6 +386,14 @@ def test_llava_next_rejects_mismatched_embedding_width(
         _attach(processor, {"prompt_token_ids": prompt_token_ids}, embeddings)
 
 
+def test_llava_next_rejects_an_expanded_view() -> None:
+    processor = _make_llava_next_processor(hidden_size=4, image_token_index=9)
+    # 1024 embedding vectors that all share one vector's storage.
+    expanded = torch.ones(1, 4).expand(1024, 4)
+    with pytest.raises(ValueError, match="self-overlapping view"):
+        _attach(processor, {"prompt_token_ids": [1, 9]}, [expanded])
+
+
 _LLAMA4_PATCH, _LLAMA4_START, _LLAMA4_SEPARATOR, _LLAMA4_END = 40, 41, 43, 42
 # One image: four patches in two tiles, framed by special tokens.
 _LLAMA4_IMAGE_TOKENS = [
