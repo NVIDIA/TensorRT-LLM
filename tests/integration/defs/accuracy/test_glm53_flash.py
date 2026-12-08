@@ -54,7 +54,7 @@ class TestGLM53FlashFP8(LlmapiAccuracyTestHarness):
     MODEL_PATH = f"{llm_models_root()}/GLM-5.3-Flash"
 
     @staticmethod
-    def _llm_kwargs(tp_size: int, ep_size: int) -> dict:
+    def _llm_kwargs(tp_size: int = 4, ep_size: int = 4) -> dict:
         return dict(
             tensor_parallel_size=tp_size,
             pipeline_parallel_size=1,
