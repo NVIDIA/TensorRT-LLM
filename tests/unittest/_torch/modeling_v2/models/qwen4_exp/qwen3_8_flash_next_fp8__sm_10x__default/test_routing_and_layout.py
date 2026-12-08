@@ -14,6 +14,8 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.configs import Qwen4ExpTextConfig, Qwen4ExpVisionConfig
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2 import _router_index
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import modeling_v2_resolve
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs, ple_host_table, routing
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default import (  # noqa: E501
@@ -527,6 +529,33 @@ def test_the_quantization_picks_the_checkpoint(on_sm103):
         )
     assert _qualified(target) == _NVFP4_DEFAULT_TARGET
     _admitted(_routed_config("tep4"))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("member", ["tp1", "tp2", "tep2", "tp4", "tep4"])
+def test_breakable_prefill_cuda_graph_resolves_without_warnings(on_sm103, monkeypatch, member):
+    """Breakable prefill CUDA graphs under attention TP resolve with zero feature warnings;
+    piecewise still declines."""
+    warnings = []
+    monkeypatch.setattr(
+        _router_index.logger,
+        "warning",
+        lambda msg, *a, **k: warnings.append(msg) if msg.startswith("modeling_v2:") else None,
+    )
+    config = _routed_config(member)
+    for mode in ("auto", "require"):
+        llm_args = _llm_args(mode, prefill_cuda_graph_backend="breakable")
+        target = modeling_v2_resolve(config, llm_args)
+        assert target is M.ModelingV2Qwen38FlashNextFp8Sm10xDefault
+        assert PrefillCudaGraph.gaps(target, config, llm_args) == []
+    assert warnings == []
+
+    assert (
+        modeling_v2_resolve(config, _llm_args("auto", prefill_cuda_graph_backend="piecewise"))
+        is None
+    )
+    with pytest.raises(ValueError, match="piecewise"):
+        modeling_v2_resolve(config, _llm_args("require", prefill_cuda_graph_backend="piecewise"))
 
 
 # ------------------------------------------------------------------------ the core ---

@@ -4149,12 +4149,13 @@
         },
         "mamba_ssm_cache_dtype": {
           "default": "auto",
-          "description": "The data type to use for the Mamba SSM cache. If set to 'auto', the data type will be inferred from the model config.",
+          "description": "The data type to use for the Mamba SSM cache. If set to 'auto', the data type will be inferred from the model config. 'int8' is accepted only when the modeling_v2 target that claims the model declares its state-pool layout; it is refused otherwise.",
           "enum": [
             "auto",
             "float16",
             "bfloat16",
-            "float32"
+            "float32",
+            "int8"
           ],
           "title": "Mamba Ssm Cache Dtype",
           "type": "string"
@@ -5134,7 +5135,7 @@
             }
           ],
           "default": "oom",
-          "description": "'oom' reports out-of-memory errors that the executor's own error handling sees, with component rows for a matching PyTorch snapshot; 'full' also records startup, reports when it completes, compares later reports with that point and reports out-of-memory errors seen anywhere in the process; 'off' produces no reports on its own. YAML's unquoted off and on (booleans) and 0 and 1 are read as 'off' and 'full'. Overridden by TLLM_MEM_MONITOR.",
+          "description": "'oom' reports out-of-memory errors that the executor's own error handling sees (including matching PyTorch allocator failures escaping startup), with component rows for a matching PyTorch snapshot; 'full' also records startup tags and live-block Python stacks, reports when startup completes, compares later reports with that point and reports out-of-memory errors seen anywhere in the process; 'off' produces no reports on its own. YAML's unquoted off and on (booleans) and 0 and 1 are read as 'off' and 'full'. Overridden by TLLM_MEM_MONITOR.",
           "title": "Mode"
         },
         "oom_report_interval_s": {
@@ -5180,7 +5181,7 @@
         },
         "record_stacks": {
           "default": false,
-          "description": "In 'full' mode, record the Python stack of every live PyTorch allocation so that unattributed PyTorch memory is broken down by the code that allocated it. Slows every PyTorch allocation; meant for reproducing a problem. Overridden by TLLM_MEM_MONITOR_STACKS.",
+          "description": "In 'full' mode, continue recording the Python stack of every live PyTorch allocation while serving (live startup allocations already carry Python stacks in full mode) so that unattributed PyTorch memory is broken down by the code that allocated it. Slows every PyTorch allocation while serving; meant for reproducing a problem. Overridden by TLLM_MEM_MONITOR_STACKS.",
           "title": "Record Stacks",
           "type": "boolean"
         },
@@ -5767,6 +5768,14 @@
           "title": "Decay",
           "type": "number"
         },
+        "drift_alpha": {
+          "default": 0.0,
+          "description": "First-order extrapolation gain applied on rounds 2+ to each layer's round-to-round normalized routing distribution delta; 0 disables extrapolation.",
+          "minimum": 0.0,
+          "status": "prototype",
+          "title": "Drift Alpha",
+          "type": "number"
+        },
         "interval_steps": {
           "description": "A placement round every this many steps after start_step.",
           "minimum": 1,
@@ -5840,6 +5849,15 @@
           "status": "prototype",
           "title": "Start Step",
           "type": "integer"
+        },
+        "step_ema": {
+          "default": 0.0,
+          "description": "Per-planned-round exponential smoothing factor over counter increments on rank 0; 0 disables EMA and plans directly on the decayed counters.",
+          "exclusiveMaximum": 1.0,
+          "minimum": 0.0,
+          "status": "prototype",
+          "title": "Step Ema",
+          "type": "number"
         }
       },
       "required": [
