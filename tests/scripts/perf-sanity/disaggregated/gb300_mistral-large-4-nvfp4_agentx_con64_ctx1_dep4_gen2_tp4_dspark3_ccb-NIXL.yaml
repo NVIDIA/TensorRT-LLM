@@ -88,7 +88,10 @@ worker_config:
       enable_block_reuse: false
       free_gpu_memory_fraction: 0.85
       dtype: fp8_ds_mla
-      host_cache_size: 0
+      # With attention TP, every rank keeps the MLA cache of every request on
+      # its server, so 32 agentic sessions can fill the pool. A host tier lets
+      # the scheduler suspend decodes there instead of failing them.
+      host_cache_size: 171798691840
     cache_transceiver_config:
       kv_transfer_timeout_ms: 600000
       backend: NIXL
