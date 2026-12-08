@@ -4,7 +4,7 @@
 import base64
 import gc
 import os
-import pickletools
+import pickletools  # nosec B403
 from typing import Optional
 
 import torch
@@ -21,10 +21,6 @@ _PARAMETER_CLASS_TOKEN = object()
 _TYPED_STORAGE_TOKEN = object()
 _SIZE_TOKEN = object()
 
-_TOKEN_TO_TENSOR_CLASS = {
-    _TENSOR_CLASS_TOKEN: torch.Tensor,
-    _PARAMETER_CLASS_TOKEN: torch.nn.parameter.Parameter,
-}
 _REBUILD_CUDA_TENSOR_ARITY = 15
 _IPC_HANDLE_PICKLE_OPS = frozenset(
     {
@@ -255,8 +251,11 @@ def _deserialize_ipc_weight_handles(serialized_handles: str) -> list:
             event_handle,
             event_sync_required,
         ) = args
-        tensor_cls = _TOKEN_TO_TENSOR_CLASS.get(tensor_cls_token)
-        if tensor_cls is None:
+        if tensor_cls_token is _TENSOR_CLASS_TOKEN:
+            tensor_cls = torch.Tensor
+        elif tensor_cls_token is _PARAMETER_CLASS_TOKEN:
+            tensor_cls = torch.nn.parameter.Parameter
+        else:
             raise ValueError(f"Tensor handle for {param_name!r} uses disallowed tensor class")
         if storage_cls_token is not _TYPED_STORAGE_TOKEN:
             raise ValueError(f"Tensor handle for {param_name!r} uses disallowed storage class")
@@ -268,25 +267,40 @@ def _deserialize_ipc_weight_handles(serialized_handles: str) -> list:
             and tensor_offset >= 0
             and isinstance(dtype, torch.dtype)
             and type(storage_device) is int
-            and (storage_handle is None or isinstance(storage_handle, bytes))
+            and isinstance(requires_grad, bool)
             and type(storage_size_bytes) is int
             and storage_size_bytes >= 0
-            and (
-                (storage_handle is None and storage_offset_bytes is None)
-                or (type(storage_offset_bytes) is int and storage_offset_bytes >= 0)
-            )
-            and isinstance(requires_grad, bool)
-            and (ref_counter_handle is None or isinstance(ref_counter_handle, bytes))
-            and (
-                (storage_handle is None and ref_counter_offset is None)
-                or (type(ref_counter_offset) is int and ref_counter_offset >= 0)
-            )
-            and (event_handle is None or isinstance(event_handle, bytes))
-            and (
-                (storage_handle is None and event_sync_required is None)
-                or isinstance(event_sync_required, bool)
-            )
         ):
+            raise ValueError(f"Tensor handle for {param_name!r} has invalid metadata")
+        if storage_handle is None or storage_size_bytes == 0:
+            storage_valid = (
+                0 in tensor_size
+                and (storage_handle is None or isinstance(storage_handle, bytes))
+                and (storage_handle is not None or storage_size_bytes == 0)
+                and (
+                    storage_offset_bytes is None
+                    or (type(storage_offset_bytes) is int and storage_offset_bytes >= 0)
+                )
+                and (ref_counter_handle is None or isinstance(ref_counter_handle, bytes))
+                and (
+                    ref_counter_offset is None
+                    or (type(ref_counter_offset) is int and ref_counter_offset >= 0)
+                )
+                and (event_handle is None or isinstance(event_handle, bytes))
+                and (event_sync_required is None or isinstance(event_sync_required, bool))
+            )
+        else:
+            storage_valid = (
+                isinstance(storage_handle, bytes)
+                and type(storage_offset_bytes) is int
+                and storage_offset_bytes >= 0
+                and isinstance(ref_counter_handle, bytes)
+                and type(ref_counter_offset) is int
+                and ref_counter_offset >= 0
+                and isinstance(event_handle, bytes)
+                and isinstance(event_sync_required, bool)
+            )
+        if not storage_valid:
             raise ValueError(f"Tensor handle for {param_name!r} has invalid metadata")
 
         resolved_args = (

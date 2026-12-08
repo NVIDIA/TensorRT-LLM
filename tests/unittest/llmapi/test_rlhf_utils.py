@@ -132,8 +132,10 @@ def _make_cuda_handle_args(
     storage_handle: bytes | None = b"\x01" * 64,
     storage_size_bytes: int = 16,
     requires_grad: bool = False,
+    ref_counter_handle: bytes | None = b"\xee" * 64,
+    event_handle: bytes | None = b"\xdd" * 64,
 ) -> tuple:
-    has_storage = storage_handle is not None
+    has_storage = storage_handle is not None and storage_size_bytes > 0
     return (
         tensor_cls,
         torch.Size([2, 2]) if tensor_size is None else tensor_size,
@@ -146,9 +148,9 @@ def _make_cuda_handle_args(
         storage_size_bytes if has_storage else 0,
         0 if has_storage else None,
         requires_grad,
-        b"\xee" * 64 if has_storage else None,
+        ref_counter_handle if has_storage else None,
         0 if has_storage else None,
-        None,
+        event_handle if has_storage else None,
         False if has_storage else None,
     )
 
@@ -203,13 +205,21 @@ def test_update_weights_accepts_serialized_cuda_ipc_handles(
 ) -> None:
     extension, model, model_loader = _make_worker_extension(device_id=3)
     device_uuid = "GPU-test-uuid"
-    dtypes = [torch.bfloat16, torch.float16, torch.float32, torch.float8_e4m3fn, torch.uint8]
+    dtypes = [
+        torch.bfloat16,
+        torch.float16,
+        torch.float32,
+        torch.float8_e4m3fn,
+        torch.uint8,
+        torch.int8,
+    ]
     shapes_and_strides = [
         (torch.Size([]), ()),
         (torch.Size([4]), (1,)),
-        (torch.Size([2, 2]), (2, 1)),
+        (torch.Size([2, 2]), (1, 2)),
         (torch.Size([1, 2, 2]), (4, 2, 1)),
         (torch.Size([1, 1, 2, 2]), (4, 4, 2, 1)),
+        (torch.Size([0, 2]), (2, 1)),
     ]
     handles = []
     cache_keys = []
@@ -230,7 +240,19 @@ def test_update_weights_accepts_serialized_cuda_ipc_handles(
 
     serialized = base64.b64encode(pickle.dumps(handles, protocol=protocol)).decode("ascii")
 
-    def fake_new_shared_cuda(device, *_args):
+    def fake_new_shared_cuda(
+        device,
+        storage_handle,
+        _storage_size_bytes,
+        _storage_offset_bytes,
+        ref_counter_handle,
+        _ref_counter_offset,
+        event_handle,
+        _event_sync_required,
+    ):
+        assert isinstance(storage_handle, bytes)
+        assert isinstance(ref_counter_handle, bytes)
+        assert isinstance(event_handle, bytes)
         seen_devices.append(device)
         return torch.UntypedStorage(16)
 
@@ -262,6 +284,7 @@ def test_update_weights_accepts_serialized_cuda_ipc_handles(
         assert isinstance(tensor, tensor_cls)
         assert tensor.dtype == dtype
         assert tensor.shape == shapes_and_strides[index][0]
+        assert tensor.stride() == shapes_and_strides[index][1]
 
 
 @pytest.mark.parametrize("protocol", [0, 1, 4])
@@ -421,6 +444,45 @@ def test_update_weights_blocks_reconstruction_during_deserialization(payload_obj
             ],
             id="valid_entry_before_rank_mismatch_entry",
         ),
+        pytest.param(
+            [("weight", (rebuild_cuda_tensor, _make_cuda_handle_args(tensor_cls=[])))],
+            id="unhashable_tensor_cls",
+        ),
+        pytest.param(
+            [
+                (
+                    "weight",
+                    (
+                        rebuild_cuda_tensor,
+                        _make_cuda_handle_args(
+                            tensor_size=torch.Size([2, 2]),
+                            tensor_stride=(2, 1),
+                            storage_handle=None,
+                        ),
+                    ),
+                )
+            ],
+            id="nonempty_shape_without_storage",
+        ),
+        *[
+            pytest.param(
+                [
+                    (
+                        "valid_first",
+                        (rebuild_cuda_tensor, _make_cuda_handle_args(storage_handle=b"\x58" * 64)),
+                    ),
+                    (
+                        f"missing_{field}",
+                        (
+                            rebuild_cuda_tensor,
+                            _make_cuda_handle_args(storage_handle=b"\x59" * 64, **{field: None}),
+                        ),
+                    ),
+                ],
+                id=f"valid_entry_before_missing_{field}",
+            )
+            for field in ("ref_counter_handle", "event_handle")
+        ],
     ],
 )
 def test_update_weights_rejects_invalid_handle_metadata_before_reconstruction(payload_obj) -> None:
