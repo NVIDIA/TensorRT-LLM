@@ -54,6 +54,7 @@ async def test_llm_rpc_streaming():
             token_counts.append(len(output.outputs[0].token_ids))
         assert token_counts and token_counts[-1] == 10
         assert token_counts == sorted(token_counts)
+        assert any(0 < count < token_counts[-1] for count in token_counts[:-1]), token_counts
 
 
 @skip_ray
