@@ -227,6 +227,8 @@ def enter_decoder_replay(
     first_layer: Optional[int] = None,
 ) -> None:
     """Rebuild query views and carry encoder publications across the boundary."""
+    metadata.csa2_indexer_offload = None
+    metadata._csa2_offload_pieces = None
     if plan.replay_all_rank_num_tokens is not None:
         metadata.all_rank_num_tokens = plan.replay_all_rank_num_tokens
     if not plan.updates_local_metadata:

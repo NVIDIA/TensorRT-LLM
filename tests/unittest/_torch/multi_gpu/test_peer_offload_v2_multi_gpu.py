@@ -44,15 +44,24 @@ def _run_2gpu_roundtrip_and_timeout(_worker_idx: int) -> bool:
     dev = torch.device("cuda", rank)
     n_gpu = torch.cuda.device_count()
     m = Mapping(world_size=2, tp_size=2, rank=rank, gpus_per_node=n_gpu, enable_attention_dp=True)
+    env_keys = (
+        po.PEER_OFFLOAD_V2_ENV,
+        po.PEER_OFFLOAD_V2_PAY_MB_ENV,
+        po.PEER_OFFLOAD_V2_RES_MB_ENV,
+        po.PEER_OFFLOAD_V2_TIMEOUT_MS_ENV,
+    )
+    saved_env = {k: os.environ.get(k) for k in env_keys}
     os.environ[po.PEER_OFFLOAD_V2_ENV] = "1"
     os.environ[po.PEER_OFFLOAD_V2_PAY_MB_ENV] = "4"
     os.environ[po.PEER_OFFLOAD_V2_RES_MB_ENV] = "2"
     os.environ[po.PEER_OFFLOAD_V2_TIMEOUT_MS_ENV] = "2000"
+    t_ch = None
     try:
         po.close_peer_offload_v2_channels(m)
         assert po.peer_offload_v2_prealloc(m) and po.peer_offload_v2_is_ready(m)
         assert po.peer_offload_v2_available(m)
-        assert po.peer_offload_v2_reserved_bytes(m) == 4 * ((4 + 2) << 20) + 512
+        # 2 MiB IPC-aligned: (16 MiB + 256 B -> 18 MiB) + (8 MiB + 256 B -> 10 MiB) = 28 MiB.
+        assert po.peer_offload_v2_reserved_bytes(m) == (18 + 10) << 20
         chs = po.peer_offload_v2_channels(m)
         assert chs is not None
         ch_pay, ch_res = chs
@@ -101,13 +110,20 @@ def _run_2gpu_roundtrip_and_timeout(_worker_idx: int) -> bool:
                 t_ch.check_fault(sync=True)
             assert t_ch.faulted
         tensorrt_llm.mpi_barrier()
-        t_ch.close()
-        po.close_peer_offload_v2_channels(m)
-        assert not po.peer_offload_v2_is_ready(m)
         return True
     except Exception:
         traceback.print_exc()
         raise
+    finally:
+        if t_ch is not None:
+            t_ch.close()
+        po.close_peer_offload_v2_channels(m)
+        assert not po.peer_offload_v2_is_ready(m)
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 @pytest.mark.skipif(

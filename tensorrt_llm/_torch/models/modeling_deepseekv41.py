@@ -3849,7 +3849,7 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             peer_offload_v2_safety_headroom_bytes,
         )
 
-        mapping = self.model_config.mapping
+        mapping = getattr(getattr(self, "model_config", None), "mapping", None)
         if not peer_offload_v2_is_ready(mapping):
             extra = peer_offload_v2_reserved_bytes(mapping)
             if extra > 0:

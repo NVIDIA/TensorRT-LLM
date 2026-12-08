@@ -1773,11 +1773,17 @@ def _create_py_executor(
     )
     startup_cleanup.callback(kv_cache_creator.release_encoder_profile_output)
 
-    if getattr(sparse_attention_config, "algorithm", None) == "csa2":
-        from tensorrt_llm._torch.distributed.peer_offload_v2 import \
-            peer_offload_v2_prealloc
+    peer_offload_armed = [False]
+    if getattr(sparse_attention_config, "algorithm",
+               None) == "csa2" and not is_decode_only(sparse_attention_config):
+        from tensorrt_llm._torch.distributed.peer_offload_v2 import (
+            close_peer_offload_v2_channels, peer_offload_v2_prealloc)
 
-        peer_offload_v2_prealloc(mapping)
+        with allocation_scope(ExecutorMemoryType.MODEL_EXTRA):
+            if peer_offload_v2_prealloc(mapping):
+                peer_offload_armed[0] = True
+                startup_cleanup.callback(lambda: peer_offload_armed[
+                    0] and close_peer_offload_v2_channels(mapping))
 
     if not skip_est:
         log_memory_usage("after loading weights")
@@ -1994,6 +2000,7 @@ def _create_py_executor(
 
     py_executor.metrics.update(initial_model_engine_metrics)
     _move_model_engine_metrics(py_executor, model_engine, "final")
+    peer_offload_armed[0] = False
 
     return py_executor
 

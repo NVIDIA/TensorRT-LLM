@@ -546,7 +546,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         SWA floors or a private decoder cache), so this rank enters the decoder
         replay whatever its peers' counts are.
         """
-        from tensorrt_llm._torch.distributed.peer_offload_v2 import peer_offload_v2_min_gap_us
+        from tensorrt_llm._torch.distributed.peer_offload_v2 import (
+            peer_offload_v2_mapping_eligible,
+            peer_offload_v2_min_gap_us,
+        )
 
         plan = self.decoder_replay_plan
         input_tokens = self.padded_num_tokens or self.num_tokens
@@ -555,7 +558,9 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         )
         required = int(plan is not None and plan.updates_local_metadata)
         counts = [input_tokens, decoder_tokens, required]
-        if peer_offload_v2_min_gap_us() > 0:
+        if peer_offload_v2_min_gap_us() > 0 and peer_offload_v2_mapping_eligible(
+            getattr(self, "mapping", None)
+        ):
             if getattr(self, "_csa2_pending_prepare", None) is not None:
                 self._prepare_deferred()
             if getattr(self, "_csa2_pending_owner_tables", None) is not None:
@@ -594,13 +599,17 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         dummy step included -- must replay alongside it. An identity plan is dropped
         only when no rank requires its plan and no rank compacts rows.
         """
-        from tensorrt_llm._torch.distributed.peer_offload_v2 import peer_offload_v2_min_gap_us
+        from tensorrt_llm._torch.distributed.peer_offload_v2 import (
+            peer_offload_v2_mapping_eligible,
+            peer_offload_v2_min_gap_us,
+        )
 
         input_counts, decoder_counts, required = counts[:3]
         self.csa2_indexer_offload = None
         min_gap = peer_offload_v2_min_gap_us()
         if (
             min_gap > 0
+            and peer_offload_v2_mapping_eligible(getattr(self, "mapping", None))
             and len(counts) == 3 + _PEER_OFFLOAD_FIELDS
             and len(input_counts) == 2
             and min(input_counts) >= 1
@@ -872,7 +881,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             # DeepGEMM pads each compressed logits row to 256 columns
             return -(-width // 256) * 256
 
-        from tensorrt_llm._torch.distributed.peer_offload_v2 import peer_offload_v2_min_gap_us
+        from tensorrt_llm._torch.distributed.peer_offload_v2 import (
+            peer_offload_v2_mapping_eligible,
+            peer_offload_v2_min_gap_us,
+        )
 
         rows, slices = [], []
         modes = [layout.layer(index) for index in layout.index_source_layer_ids]
@@ -882,7 +894,11 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             decoded,
         )
         offload_pieces: dict[int, list[tuple[int, int, int, int]]] = {}
-        offload_ok = peer_offload_v2_min_gap_us() > 0 and not decoded
+        offload_ok = (
+            peer_offload_v2_min_gap_us() > 0
+            and peer_offload_v2_mapping_eligible(getattr(self, "mapping", None))
+            and not decoded
+        )
         cand_sources = {
             i for i in layout.index_source_layer_ids if layout.layer(i).candidate_source == i
         }
@@ -2394,6 +2410,9 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         """
         from . import kernel
         from .cache_manager import CSA2CacheManager, CSA2CacheRole
+
+        self.csa2_indexer_offload = None
+        self._csa2_offload_pieces = None
 
         self._csa2_deferred_decode_outputs = False
         self._csa2_ready_for_kv_update = False
