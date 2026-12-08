@@ -874,10 +874,10 @@ def _iso_video_seek_anchors(
 
     Map decode ordinals onto a contiguous presentation grid, then find the
     last sync frame at or before each target's initial seek estimate. Return
-    None if the index cannot describe that grid, if FFmpeg could decode
-    another track or seek to samples `stss` does not list, or if that sync
-    sample or the next one does not start with an H.264 or HEVC IDR picture.
-    The reader has its own cursor.
+    None if the index cannot describe that grid, if an edit list hides frames,
+    if FFmpeg could decode another track or seek to samples `stss` does not
+    list, or if that sync sample or the next one does not start with an H.264
+    or HEVC IDR picture. The reader has its own cursor.
     """
     try:
         reader.seek(0, os.SEEK_END)
@@ -909,6 +909,14 @@ def _iso_video_seek_anchors(
                 raise ValueError("invalid MP4 table")
             return values.reshape(-1, width) if width > 1 else values
 
+        def timescale(extent: Tuple[int, int]) -> int:
+            # `mvhd` and `mdhd` hold version 0 or 1 dates, then the timescale.
+            header = read_at(extent[0], 24, extent[1])
+            value = int.from_bytes(header[20:24] if header[0] == 1 else header[12:16], "big")
+            if header[0] > 1 or not 0 < value < 1 << 31:
+                raise ValueError("invalid MP4 timescale")
+            return value
+
         def boxes(start: int, end: int) -> list[tuple[bytes, int, int]]:
             nonlocal headers
             result = []
@@ -937,7 +945,7 @@ def _iso_video_seek_anchors(
         movie = boxes(*one(top, b"moov"))
         if any(tag == b"moof" for tag, _, _ in top) or any(tag == b"mvex" for tag, _, _ in movie):
             return None
-        video_tables = []
+        video_tracks = []
         for tag, start, end in movie:
             if tag != b"trak":
                 continue
@@ -948,14 +956,15 @@ def _iso_video_seek_anchors(
             if handler[:4] != b"\0\0\0\0":
                 return None
             if handler[8:12] == b"vide":
-                video_tables.append(boxes(*one(boxes(*one(media, b"minf")), b"stbl")))
+                video_tracks.append((track, media))
             # FFmpeg makes a track that is not audio a video stream when its
             # sample entry names a video codec, and OpenCV decodes the first one.
-            elif handler[8:12] != b"soun" and not video_tables:
+            elif handler[8:12] != b"soun" and not video_tracks:
                 return None
-        if len(video_tables) != 1:
+        if len(video_tracks) != 1:
             return None
-        table = video_tables[0]
+        track, media = video_tracks[0]
+        table = boxes(*one(boxes(*one(media, b"minf")), b"stbl"))
         # FFmpeg also seeks to partial sync samples and to random access sample
         # groups, which the IDR check below does not read.
         if any(tag in (b"stps", b"sbgp") for tag, _, _ in table):
@@ -975,6 +984,7 @@ def _iso_video_seek_anchors(
         # from the earliest presentation slot.
         run_ends = np.array([count], dtype=np.int64)
         run_shifts = np.zeros(1, dtype=np.int64)
+        earliest = 0  # composition time of the first presented frame
         composition = [(start, end) for tag, start, end in table if tag == b"ctts"]
         if composition:
             if len(composition) != 1:
@@ -999,7 +1009,26 @@ def _iso_video_seek_anchors(
             order = np.argsort(starts)
             if np.any(starts[order][1:] != (starts + runs)[order][:-1]):
                 return None
+            earliest = int(starts.min()) * delta
             run_shifts -= starts.min()
+
+        # FFmpeg drops the frames an edit list hides, which the frame count
+        # still includes, so the last seek would fail. Allow one plain edit
+        # from the first presented frame through the last.
+        if any(tag == b"edts" for tag, _, _ in track):
+            edit = read_table(one(boxes(*one(track, b"edts")), b"elst"))
+            field = 8 if edit[:1] == b"\1" else 4
+            if edit[0] > 1 or edit[4:8] != b"\0\0\0\1" or len(edit) != 12 + 2 * field:
+                return None
+            duration = int.from_bytes(edit[8 : 8 + field], "big")
+            start_time = int.from_bytes(edit[8 + field : 8 + 2 * field], "big", signed=True)
+            duration = duration * timescale(one(media, b"mdhd")) // timescale(one(movie, b"mvhd"))
+            if (
+                edit[8 + 2 * field :] != b"\0\1\0\0"
+                or start_time != earliest
+                or earliest + (count - 1) * delta >= start_time + duration
+            ):
+                return None
 
         # OpenCV's FFmpeg backend first tries a seek 16 frames before the
         # target. It can back off further, so the plan estimates decode work.
