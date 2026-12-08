@@ -1,0 +1,5 @@
+name: re2
+description: RE2 regular expression library bundled with gRPC
+source: fetched
+directory_matches:
+- _deps/grpc-src/third_party/re2

@@ -69,7 +69,7 @@ def request_trim_blocker(request, tail: int) -> Optional[str]:
         return "logits processors"
     if sp.no_repeat_ngram_size:
         return "no_repeat_ngram_size"
-    if sp.bad is not None or sp.bad_token_ids:
+    if sp.bad is not None or sp.bad_token_ids or sp._explicit_bad_word_ids:
         return "bad words"
     if sp.return_context_logits:
         return "context logits"

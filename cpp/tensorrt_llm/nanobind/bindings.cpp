@@ -29,6 +29,7 @@
 #include <torch/extension.h>
 #include <vector>
 
+#include "engineService.h"
 #include "engineWire.h"
 #include "tensorrt_llm/batch_manager/peftCacheManagerConfig.h"
 #include "tensorrt_llm/common/cudaArchitectures.h"
@@ -536,6 +537,9 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
 
     auto mEngineWire = mInternal.def_submodule("engine_wire", "Native codec of the trtllm.engine.v1 wire");
     tensorrt_llm::nanobind::engine_wire::initBindings(mEngineWire);
+    auto mEngineService
+        = mInternal.def_submodule("engine_service", "Native C++ gRPC Callback server for trtllm.engine.v1");
+    tensorrt_llm::nanobind::engine_service::initBindings(mEngineService);
 
     auto mCsa2HostPrep
         = mInternal.def_submodule("csa2_host_prep", "CSA2 and forward host preparation internal bindings");

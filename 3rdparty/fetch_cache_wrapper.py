@@ -31,6 +31,7 @@ Environment (set by CMake):
 
 import argparse
 import os
+import posixpath
 import subprocess
 import sys
 
@@ -73,6 +74,7 @@ def _make_submodule_update_parser() -> _StrictParser:
     p = _StrictParser(prog="git submodule update")
     p.add_argument("--init", action="store_true")
     p.add_argument("--recursive", action="store_true")
+    p.add_argument("paths", nargs="*")
     return p
 
 
@@ -192,11 +194,100 @@ def handle_clone(global_args: list[str], clone_args: list[str]):
     os.execv(REAL_GIT, [REAL_GIT] + new)
 
 
+def _normalize_submodule_path(path: str, prefix: str = "") -> str:
+    """Normalize a submodule pathspec relative to the repository root."""
+    cleaned = path.replace("\\", "/")
+    if prefix:
+        cleaned = posixpath.join(prefix.replace("\\", "/"), cleaned)
+    normalized = posixpath.normpath(cleaned)
+    return "" if normalized == "." else normalized.rstrip("/")
+
+
+def _filter_submodules(
+    entries: list[tuple[str, str]],
+    requested_paths: list[str],
+    prefix: str = "",
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Filter ``(section, sub_path)`` entries by requested submodule paths.
+
+    Returns ``(matched_entries, unmatched_raw_paths)``.  When
+    *requested_paths* is empty, all *entries* are returned unchanged.
+    Each requested path matches any submodule whose normalized path is
+    equal to or nested beneath it (mirroring ``git submodule update``
+    directory-prefix matching).
+    """
+    if not requested_paths:
+        return entries, []
+
+    normalized_entries = [
+        (section, sub_path, _normalize_submodule_path(sub_path))
+        for section, sub_path in entries
+    ]
+
+    matched_indices: set[int] = set()
+    unmatched: list[str] = []
+    for raw_path in requested_paths:
+        req = _normalize_submodule_path(raw_path, prefix=prefix)
+        path_matched = False
+        for idx, (_, _, norm_sub) in enumerate(normalized_entries):
+            if not req or norm_sub == req or norm_sub.startswith(f"{req}/"):
+                matched_indices.add(idx)
+                path_matched = True
+        if not path_matched:
+            unmatched.append(raw_path)
+
+    matched = [entries[idx] for idx in range(len(entries)) if idx in matched_indices]
+    return matched, unmatched
+
+
+def _strip_dir_global_opts(global_args: list[str]) -> list[str]:
+    """Strip ``-C <dir>`` options when invoking git with ``cwd=top``."""
+    stripped: list[str] = []
+    i = 0
+    while i < len(global_args):
+        arg = global_args[i]
+        if arg == "-C":
+            i += 2
+        elif arg.startswith("-C") and len(arg) > 2:
+            i += 1
+        else:
+            stripped.append(arg)
+            i += 1
+    return stripped
+
+
+def _strip_repo_global_opts(global_args: list[str]) -> list[str]:
+    """Strip repo-targeting global options before recursing into a submodule.
+
+    Drops ``-C``, ``--git-dir``, and ``--work-tree`` (in both separate-argument
+    and attached ``--opt=value`` / ``-C<dir>`` forms) so the child invocation
+    resolves its own repository from ``cwd`` instead of re-targeting the parent,
+    while preserving non-targeting options such as ``-c key=value``.
+    """
+    stripped: list[str] = []
+    i = 0
+    while i < len(global_args):
+        arg = global_args[i]
+        if arg in ("-C", "--git-dir", "--work-tree"):
+            i += 2
+        elif (
+            (arg.startswith("-C") and len(arg) > 2)
+            or arg.startswith("--git-dir=")
+            or arg.startswith("--work-tree=")
+        ):
+            i += 1
+        else:
+            stripped.append(arg)
+            i += 1
+    return stripped
+
+
 # ---------------------------------------------------------------------------
 # submodule update --init
 # ---------------------------------------------------------------------------
 
-def handle_submodule(global_args: list[str], sub_args: list[str]):
+
+def handle_submodule(global_args: list[str], sub_args: list[str]) -> None:
     if not sub_args or sub_args[0] != "update":
         passthrough()
 
@@ -209,7 +300,7 @@ def handle_submodule(global_args: list[str], sub_args: list[str]):
     # ── Intercept: per-submodule update with --reference ──
 
     toplevel = subprocess.run(
-        [REAL_GIT, "rev-parse", "--show-toplevel"],
+        [REAL_GIT, *global_args, "rev-parse", "--show-toplevel"],
         capture_output=True, text=True,
     )
     if toplevel.returncode != 0:
@@ -221,7 +312,9 @@ def handle_submodule(global_args: list[str], sub_args: list[str]):
         passthrough()
 
     # Per-path subprocess calls below pin cwd=top so the worktree is
-    # anchored regardless of the caller's CWD.
+    # anchored regardless of the caller's CWD.  Drop any -C from global_args
+    # (already resolved into `top`) while preserving config flags like -c.
+    sub_global_args = _strip_dir_global_opts(global_args)
 
     # Parse .gitmodules
     r = subprocess.run(
@@ -232,14 +325,29 @@ def handle_submodule(global_args: list[str], sub_args: list[str]):
     if r.returncode != 0 or not r.stdout.strip():
         passthrough()
 
-    updated: list[str] = []
+    entries: list[tuple[str, str]] = []
     for line in r.stdout.strip().splitlines():
         parts = line.split(maxsplit=1)
         if len(parts) != 2:
             continue
         key, sub_path = parts
         section = key.rsplit(".path", 1)[0]
+        entries.append((section, sub_path))
 
+    if ns.paths:
+        prefix_proc = subprocess.run(
+            [REAL_GIT, *global_args, "rev-parse", "--show-prefix"],
+            capture_output=True, text=True,
+        )
+        prefix = prefix_proc.stdout.strip() if prefix_proc.returncode == 0 else ""
+        entries, unmatched = _filter_submodules(entries, ns.paths, prefix=prefix)
+        if unmatched:
+            # Delegate to real git so pathspec validation, non-submodule
+            # tracked paths, and exit codes match native git behavior.
+            passthrough()
+
+    updated: list[str] = []
+    for section, sub_path in entries:
         r2 = subprocess.run(
             [REAL_GIT, "config", "--file", gitmodules,
              "--get", f"{section}.url"],
@@ -252,7 +360,7 @@ def handle_submodule(global_args: list[str], sub_args: list[str]):
         # shallow=False; submodules always route to full/.  See
         # fetch-cache.md "Cache layout".
         ref = lookup_cache(sub_url, shallow=False)
-        cmd = [REAL_GIT, "submodule", "update", "--init"]
+        cmd = [REAL_GIT, *sub_global_args, "submodule", "update", "--init"]
         if ref:
             cmd += ["--reference", ref]
             print(f"{TAG} submodule {sub_path}: using reference {ref}",
@@ -262,22 +370,27 @@ def handle_submodule(global_args: list[str], sub_args: list[str]):
         ret = subprocess.run(cmd, cwd=top).returncode
         # Fallback without --reference if it failed
         if ret != 0 and ref:
-            subprocess.run(
-                [REAL_GIT, "submodule", "update", "--init", "--", sub_path],
+            ret = subprocess.run(
+                [REAL_GIT, *sub_global_args, "submodule", "update", "--init", "--", sub_path],
                 cwd=top, check=False,
-            )
+            ).returncode
+        if ret != 0:
+            sys.exit(ret)
         updated.append(sub_path)
 
     # Recurse into submodules that have their own .gitmodules
     if ns.recursive:
+        rec_global_args = _strip_repo_global_opts(sub_global_args)
         for sub_path in updated:
             sub_dir = os.path.join(top, sub_path)
             if os.path.isfile(os.path.join(sub_dir, ".gitmodules")):
-                subprocess.run(
-                    [sys.executable, __file__,
+                rec = subprocess.run(
+                    [sys.executable, __file__, *rec_global_args,
                      "submodule", "update", "--init", "--recursive"],
                     cwd=sub_dir, check=False,
                 )
+                if rec.returncode != 0:
+                    sys.exit(rec.returncode)
 
     sys.exit(0)
 

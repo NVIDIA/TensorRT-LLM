@@ -609,10 +609,14 @@ class BaseWorker(GenerationExecutor):
                 # Resolve worker-handoff handles before constructing the input envelope.
                 request.multimodal_params.to_tensor("multimodal_data")
             processors = request.sampling_params.logits_processor
+            sp_original_end_id = getattr(request.sampling_params,
+                                         "_original_end_id", None)
             executor_request = ExecutorRequest(
                 executor_request,
                 PythonRequestInputs(
-                    original_end_id=request.sampling_params.end_id,
+                    original_end_id=(sp_original_end_id
+                                     if sp_original_end_id is not None else
+                                     request.sampling_params.end_id),
                     num_logprobs=request.sampling_params.logprobs,
                     context_logits_explicit=request.sampling_params.
                     return_context_logits,
@@ -1506,13 +1510,20 @@ class BaseWorker(GenerationExecutor):
 
         return startup_metrics
 
-    def get_engine_config(self) -> dict:
-        """Return resolved model and KV-cache dtype metadata from the runtime."""
-        model_engine = getattr(self.engine, "model_engine", None)
+    def get_engine_config(self) -> dict[str, object]:
+        """Return resolved runtime limits, model, and KV-cache dtype metadata."""
+        config: dict[str, object] = {
+            "max_seq_len":
+            getattr(self, "max_seq_len", None),
+            "max_seq_len_counts_whole_sequence":
+            (self._max_seq_len_counts_whole_sequence()),
+        }
+        engine = getattr(self, "engine", None)
+        model_engine = getattr(engine, "model_engine", None)
         model_config = getattr(getattr(model_engine, "model", None),
                                "model_config", None)
         if model_config is None:
-            return {}
+            return config
 
         from .._utils import torch_dtype_to_str
         dtype = model_config.torch_dtype
@@ -1522,11 +1533,23 @@ class BaseWorker(GenerationExecutor):
         quant_config = getattr(model_config, "quant_config", None)
         kv_algo = getattr(quant_config, "kv_cache_quant_algo", None)
         quant_algo = getattr(quant_config, "quant_algo", None)
-        return {
-            "dtype": None if dtype is None else torch_dtype_to_str(dtype),
-            "kv_cache_dtype": None if kv_algo is None else str(kv_algo),
-            "quantization": None if quant_algo is None else str(quant_algo),
-        }
+        dtype_str: Optional[str] = None
+        if dtype is not None:
+            try:
+                dtype_str = torch_dtype_to_str(dtype)
+            except (KeyError, TypeError, ValueError):
+                logger.warning(
+                    f"Unmapped model torch_dtype {dtype!r} in get_engine_config; "
+                    "omitting dtype string.")
+        config.update({
+            "dtype":
+            dtype_str,
+            "kv_cache_dtype":
+            None if kv_algo is None else str(kv_algo),
+            "quantization":
+            None if quant_algo is None else str(quant_algo),
+        })
+        return config
 
     def start_profile(self,
                       output_dir: Optional[str] = None,

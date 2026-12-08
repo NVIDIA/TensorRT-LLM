@@ -113,7 +113,18 @@ class PatternMatcher:
                 print(f"Warning: Duplicate path '{comp}' in {source.name}", file=sys.stderr)
                 self._warnings.add(comp)
             self.path_aliases[comp] = name
-            self.known_names.add(comp.lower())
+            comp_lower = comp.lower()
+            self.known_names.add(comp_lower)
+            # Register vendored directory components so multi-segment patterns like
+            # "_deps/grpc-src/third_party/address_sorting" satisfy has_unknown_vendor().
+            for marker in VENDOR_MARKERS:
+                idx = comp_lower.find(marker)
+                if idx != -1:
+                    start = idx + len(marker)
+                    end = comp_lower.find("/", start)
+                    vendored_comp = comp_lower[start : end if end != -1 else None]
+                    if vendored_comp:
+                        self.known_names.add(vendored_comp)
             # Absolute paths are used directly as source roots
             if comp.startswith("/"):
                 self.absolute_roots[name] = comp
@@ -152,7 +163,13 @@ class PatternMatcher:
         project_root = Path(__file__).resolve().parents[3]
         root_name = project_root.name
         self.path_aliases[f"{root_name}/cpp"] = "tensorrt-llm"
+        self.path_aliases[f"{root_name}/tensorrt_llm"] = "tensorrt-llm"
         self.known_names.add(root_name.lower())
+
+    def _is_known_fetchcontent_build_dir(self, path: str) -> bool:
+        """Return True if path lies under a known FetchContent /_deps/<name>-build/ directory."""
+        fc_build_match = re.search(r"/_deps/([^/]+-build)/", path)
+        return bool(fc_build_match and fc_build_match.group(1).lower() in self.known_names)
 
     def match(self, file_path: str) -> Optional[DependencyMapping]:
         """Match file to dependency using patterns, path aliases, or library inference."""
@@ -169,16 +186,33 @@ class PatternMatcher:
                     strategy="pattern_match",
                 )
 
-        # Path alias match (rightmost wins), including vendor inference
+        # FetchContent build directories (/_deps/<name>-build/) contain compiled
+        # archives and host-specific CMake-generated headers, not upstream source
+        # files; treat them as internal build artifacts (IGNORED_DEPS) rather than
+        # letting nested third_party/ vendor_inference emit unversioned entries.
+        if self._is_known_fetchcontent_build_dir(file_path):
+            return DependencyMapping(
+                file_path=file_path,
+                dependency="tensorrt-llm",
+                version=self._get_version("tensorrt-llm", file_path),
+                confidence="medium",
+                strategy="path_alias",
+            )
+
+        # Path alias match (rightmost match end wins; break ties by pattern length),
+        # including vendor inference.
         parts = [p for p in file_path.split("/") if p]
-        best_match, best_pos = None, -1
+        best_match, best_pos, best_len = None, -1, 0
 
         for pattern, dep in self.path_aliases.items():
             pattern_parts = pattern.strip("/").split("/")
-            for i in range(len(parts) - len(pattern_parts) + 1):
+            plen = len(pattern_parts)
+            for i in range(len(parts) - plen + 1):
                 if all(fnmatch(parts[i + j], pp) for j, pp in enumerate(pattern_parts)):
-                    if i > best_pos:
-                        best_pos = i
+                    end_pos = i + plen - 1
+                    if end_pos > best_pos or (end_pos == best_pos and plen > best_len):
+                        best_pos = end_pos
+                        best_len = plen
                         best_match = DependencyMapping(
                             file_path=file_path,
                             dependency=dep,
@@ -187,15 +221,17 @@ class PatternMatcher:
                             strategy="path_alias",
                         )
 
-        # Vendor inference: check if any vendor marker appears deeper than best match
+        # Vendor inference: check if any vendor marker appears strictly deeper than best match
         # e.g., "deepgemm-src/third-party/cutlass/..." -> infer "cutlass"
         vendor_markers_no_slash = [m.rstrip("/") for m in VENDOR_MARKERS]
         for i, part in enumerate(parts):
             if part.lower() in vendor_markers_no_slash and i + 1 < len(parts):
-                if i > best_pos:
+                vendor_end_pos = i + 1
+                if vendor_end_pos > best_pos:
                     inferred_dep = parts[i + 1]
                     if inferred_dep and not inferred_dep.startswith("."):
-                        best_pos = i
+                        best_pos = vendor_end_pos
+                        best_len = 2
                         best_match = DependencyMapping(
                             file_path=file_path,
                             dependency=inferred_dep,
@@ -311,12 +347,18 @@ class PatternMatcher:
         }
 
         if dep not in configs:
-            # Vendored dep - use parent version
+            # Vendored dep - use parent version (do not share cache key across
+            # different parent _deps/<parent>-src/ trees).
             match = re.search(r"/_deps/([^/]+)-src/", file_path)
             if match:
                 parent = match.group(1)
+                parent_cache_key = f"special:{dep}:{parent}"
+                if parent_cache_key in self._version_cache:
+                    return self._version_cache[parent_cache_key]
                 if parent in self.fetch_content:
                     version = self.fetch_content[parent].get("git_tag", "")
+                self._version_cache[parent_cache_key] = version
+                return version
             self._version_cache[cache_key] = version
             return version
 
@@ -359,6 +401,8 @@ class PatternMatcher:
     def has_unknown_vendor(self, file_path: str) -> bool:
         """Check if file is in an unknown vendor or FetchContent directory."""
         path_lower = file_path.lower()
+        if self._is_known_fetchcontent_build_dir(path_lower):
+            return False
         for marker in [*VENDOR_MARKERS, "_deps/"]:
             idx = 0
             while (idx := path_lower.find(marker, idx)) != -1:
@@ -398,20 +442,33 @@ class PatternMatcher:
 
         remainder_lower = remainder.lower()
 
-        # Check path_aliases that represent subdirectories (e.g., csrc/cutlass)
-        # These take priority over generic vendor markers
+        # Check path_aliases that represent subdirectories (e.g., csrc/cutlass or
+        # _deps/grpc-src/third_party/cares/cares). Longest matching subdirectory wins
+        # over generic vendor markers.
+        best_vendor_root: Optional[Path] = None
+        best_pattern_len = -1
         for pattern in self.path_aliases:
-            if pattern.startswith("_deps/"):
-                continue  # Skip FetchContent patterns
             pattern_lower = pattern.lower().rstrip("/")
-            idx = remainder_lower.find(pattern_lower)
+            if pattern_lower.startswith("_deps/"):
+                fc_sub = re.match(r"^_deps/([^/]+)-src/(.+)$", pattern_lower)
+                if not fc_sub or fc_sub.group(1) != match.group(1).lower():
+                    continue
+                sub_pattern = fc_sub.group(2)
+            else:
+                sub_pattern = pattern_lower
+            idx = remainder_lower.find(sub_pattern)
             if idx != -1:
-                end_idx = idx + len(pattern_lower)
+                end_idx = idx + len(sub_pattern)
                 # Ensure it's a directory boundary match
-                if end_idx == len(remainder_lower) or remainder[end_idx] == "/":
+                if (idx == 0 or remainder[idx - 1] == "/") and (
+                    end_idx == len(remainder_lower) or remainder[end_idx] == "/"
+                ):
                     vendor_root = root / remainder[:end_idx]
-                    if vendor_root.is_dir():
-                        return vendor_root
+                    if vendor_root.is_dir() and len(sub_pattern) > best_pattern_len:
+                        best_pattern_len = len(sub_pattern)
+                        best_vendor_root = vendor_root
+        if best_vendor_root is not None:
+            return best_vendor_root
 
         # Check standard vendor markers
         for marker in VENDOR_MARKERS:

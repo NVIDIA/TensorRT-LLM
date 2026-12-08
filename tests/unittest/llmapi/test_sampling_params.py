@@ -822,3 +822,65 @@ def test_read_config_eos_token_id_without_a_config_file(tmp_path):
     assert _read_config_eos_token_id(None, None) is None
     (tmp_path / "config.json").write_text("{not json")
     assert _read_config_eos_token_id(tmp_path, None) is None
+
+
+def test_reused_sampling_params_clears_string_stop_and_bad_words_when_reset_to_none():
+    """Resetting stop/bad to None must not leak cached string-derived token sequences."""
+    sp = _prepare_sampling_params(
+        SamplingParams(end_id=7, stop=["Hello world", "STOP"], bad="BAD"),
+        _WordTokenizer(),
+    )
+    assert sp._get_stop_words() == [[1, 2], [3]]
+    assert sp._get_bad_words() == [[4]]
+    assert sp._stop_word_ids == [[1, 2], [3]]
+    assert sp._bad_word_ids == [[4]]
+
+    # Reuse the same SamplingParams object with string stop/bad cleared to None.
+    sp.stop = None
+    sp.bad = None
+    sp = _prepare_sampling_params(sp, _WordTokenizer())
+    assert sp._get_stop_words() == []
+    assert sp._get_bad_words() == []
+    assert sp._get_stop_reasons_and_words() == []
+
+    # Explicit token sequences stay active independently of stop/bad string fields.
+    sp._explicit_stop_word_ids = [[10, 11]]
+    sp._explicit_bad_word_ids = [[20, 21]]
+    assert sp._get_stop_words() == [[10, 11]]
+    assert sp._get_bad_words() == [[20, 21]]
+    assert sp._get_stop_reasons_and_words() == [(None, [10, 11])]
+
+    # Setting new string stop/bad combines with explicit token sequences and clearing
+    # the string fields again drops only the string-derived caches.
+    sp.stop = "STOP"
+    sp.bad = "BAD"
+    sp = _prepare_sampling_params(sp, _WordTokenizer())
+    assert sp._get_stop_words() == [[3], [10, 11]]
+    assert sp._get_bad_words() == [[4], [20, 21]]
+    assert sp._get_stop_reasons_and_words() == [("STOP", [3]), (None, [10, 11])]
+
+    sp.stop = None
+    sp.bad = None
+    assert sp._get_stop_words() == [[10, 11]]
+    assert sp._get_bad_words() == [[20, 21]]
+    assert sp._get_stop_reasons_and_words() == [(None, [10, 11])]
+
+
+def test_original_end_id_private_field_defaults_and_roundtrips() -> None:
+    """_original_end_id is a private init=False, repr=False field that survives pickle and copy."""
+    from collections.abc import Callable
+
+    sp = SamplingParams(end_id=-1, pad_id=2, ignore_eos=False, min_tokens=4)
+    assert sp._original_end_id is None
+    assert "_original_end_id" not in repr(sp)
+    sp_ctor: Callable[..., object] = SamplingParams
+    with pytest.raises(TypeError):
+        sp_ctor(_original_end_id=2)
+
+    for orig_eos in (2, 0):
+        sp._original_end_id = orig_eos
+        assert "_original_end_id" not in repr(sp)
+        restored_pickle = pickle.loads(pickle.dumps(sp))
+        restored_copy = copy.copy(sp)
+        assert restored_pickle._original_end_id == orig_eos
+        assert restored_copy._original_end_id == orig_eos
