@@ -25,9 +25,11 @@ from tensorrt_llm.inputs.qwen4_thinking import (
 )
 from tensorrt_llm.inputs.utils import apply_chat_template
 from tensorrt_llm.llmapi.reasoning_parser import (
+    Qwen4ReasoningParser,
     ReasoningParserFactory,
     detect_auto_reasoning_parser,
 )
+from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.serve.extensions.qwen4 import Qwen4ServingExtension
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
@@ -35,9 +37,11 @@ from tensorrt_llm.serve.openai_protocol import (
     FunctionDefinition,
     KVCacheTruncateRequest,
 )
+from tensorrt_llm.serve.openai_server import _configure_parser_special_token_decoding
+from tensorrt_llm.serve.render import RenderResources, prepare_chat_request
 from tensorrt_llm.serve.resource_governor import _chat_route_request
 from tensorrt_llm.serve.serving_extensions import get_serving_extension
-from tensorrt_llm.serve.tool_parser.qwen3_coder_parser import Qwen3CoderToolParser
+from tensorrt_llm.serve.tool_parser.qwen3_coder_parser import Qwen3CoderToolParser, Qwen4ToolParser
 from tensorrt_llm.serve.tool_parser.tool_parser_factory import (
     ToolParserFactory,
     resolve_auto_tool_parser,
@@ -193,10 +197,22 @@ def test_serving_extension_precedence_and_guards() -> None:
     )
     assert wrapped.chat_template_kwargs == {"enable_thinking": True, "reasoning_effort": "xhigh"}
     for model_type in ("qwen4_exp", "qwen4_moe"):
-        assert isinstance(get_serving_extension(model_type), Qwen4ServingExtension)
+        ext = get_serving_extension(model_type)
+        assert isinstance(ext, Qwen4ServingExtension)
+        assert ext.omit_chat_eos is True
 
 
 def test_governor_and_native_apply_chat_template() -> None:
+    prepared = prepare_chat_request(
+        ChatCompletionRequest(model="qwen4", messages=[USER_MSG], reasoning_effort="none"),
+        RenderResources(
+            tokenizer=Qwen4Tokenizer(),
+            model_type="qwen4_exp",
+            extension=get_serving_extension("qwen4_exp"),
+        ),
+    )
+    assert prepared.request.chat_template_kwargs == _OFF
+
     trunc = KVCacheTruncateRequest(model="qwen4", messages=[USER_MSG], reasoning_effort="none")
     chat_req = _chat_route_request(trunc, get_serving_extension("qwen4_exp"), _resources())
     assert chat_req.chat_template_kwargs == _OFF
@@ -222,7 +238,27 @@ def test_qwen4_parsers(tmp_path) -> None:
         (tmp_path / "config.json").write_text(f'{{"model_type": "{model_type}"}}')
         assert detect_auto_reasoning_parser(str(tmp_path)).parser == expected
         assert resolve_auto_tool_parser(str(tmp_path)) == expected
-    assert isinstance(ToolParserFactory.create_tool_parser("qwen4"), Qwen3CoderToolParser)
+
+    assert Qwen4ReasoningParser.needs_raw_special_tokens is True
+    assert ReasoningParserFactory.needs_raw_special_tokens("qwen4") is True
+    tool_parser = ToolParserFactory.create_tool_parser("qwen4")
+    assert isinstance(tool_parser, Qwen4ToolParser)
+    assert Qwen4ToolParser.needs_raw_special_tokens is True
+    assert Qwen3CoderToolParser.needs_raw_special_tokens is False
+
+    for reasoning_name, tool_name, has_tools, expected_skip in [
+        ("qwen4", None, False, False),
+        (None, "qwen4", True, False),
+        (None, "qwen4", False, True),
+    ]:
+        sp = SamplingParams()
+        _configure_parser_special_token_decoding(
+            sp,
+            reasoning_parser_name=reasoning_name,
+            tool_parser_name=tool_name,
+            has_tools=has_tools,
+        )
+        assert sp.skip_special_tokens is expected_skip
 
     for tail, text, reasoning, content in [
         (
@@ -244,6 +280,16 @@ def test_qwen4_parsers(tmp_path) -> None:
         assert (whole.reasoning_content.strip(), whole.content.strip()) == (reasoning, content)
         assert "".join(p.reasoning_content for p in parts).strip() == reasoning
         assert "".join(p.content for p in parts).strip() == content
+
+    for off_kwargs in ({"thinking": False}, {"reasoning_effort": "none"}):
+        whole = ReasoningParserFactory.create_reasoning_parser("qwen4", off_kwargs).parse(
+            "The answer is 391."
+        )
+        streamed = ReasoningParserFactory.create_reasoning_parser("qwen4", off_kwargs)
+        parts = [streamed.parse_delta(ch) for ch in "The answer is 391."] + [streamed.finish()]
+        assert (whole.reasoning_content, whole.content) == ("", "The answer is 391.")
+        assert "".join(p.reasoning_content for p in parts) == ""
+        assert "".join(p.content for p in parts) == "The answer is 391."
 
     weather_tool = ChatCompletionToolsParam(
         type="function",

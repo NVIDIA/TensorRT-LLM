@@ -58,6 +58,8 @@ def qwen4_chat_template_kwargs(request: ChatCompletionRequest) -> dict[str, Any]
 class Qwen4ServingExtension(ServingExtension):
     """Map OpenAI ``reasoning_effort`` and thinking kwargs for ``Qwen4Tokenizer``."""
 
+    omit_chat_eos = True
+
     def apply_chat_extensions_with_resources(
         self, request: ChatCompletionRequest, res: Any
     ) -> None:

@@ -507,6 +507,33 @@ class GlmReasoningParser(BaseReasoningParser):
 class Qwen4ReasoningParser(GlmReasoningParser):
     """Reasoning parser for Qwen4 (prefills ``<think>``, or ``<think></think>`` when off)."""
 
+    needs_raw_special_tokens = True
+
+    def __init__(
+        self,
+        *,
+        reasoning_at_start: bool = False,
+        chat_template_kwargs: Optional[dict[str, Any]] = None,
+    ) -> None:
+        if chat_template_kwargs:
+            from tensorrt_llm.inputs.qwen4_thinking import \
+                normalize_qwen4_chat_template_kwargs
+
+            thinking_kwargs = {
+                k: v
+                for k, v in chat_template_kwargs.items()
+                if k in ("enable_thinking", "thinking", "reasoning_effort")
+            }
+            if thinking_kwargs:
+                chat_template_kwargs = {
+                    **chat_template_kwargs,
+                    **normalize_qwen4_chat_template_kwargs(thinking_kwargs),
+                }
+        super().__init__(
+            reasoning_at_start=reasoning_at_start,
+            chat_template_kwargs=chat_template_kwargs,
+        )
+
 
 @register_reasoning_parser("deepseek_v4")
 class DeepSeekV4ReasoningParser(BaseReasoningParser):
