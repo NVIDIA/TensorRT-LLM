@@ -372,7 +372,9 @@ class RuntimeHooks:
     # A subclass of the KV cache manager class the engine resolves for the model's own KV cache; the
     # engine builds this subclass instead (KvCacheCreator rejects a class that is not a subclass). A
     # separate draft model's KV cache manager is resolved from the draft model and does not use it.
-    # None keeps the resolved class.
+    # A `MambaHybridCacheManagerV2` subclass for a model whose class declares no recurrent state is
+    # built by the attention-only or MLA branch of `_create_kv_cache_manager`; the recurrent-state
+    # developer guide says what it then handles itself. None keeps the resolved class.
     kv_cache_manager_cls: Optional[type] = None
     # The model's own cold-page codec for its KV cache when no kv_cache_compression_config is set:
     # called once, with the KV cache config, before the KV cache manager is built; returns a
