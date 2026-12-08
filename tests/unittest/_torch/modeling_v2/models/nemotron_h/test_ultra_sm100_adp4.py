@@ -151,6 +151,17 @@ def test_real_mapping_selects_attention_layout(
     assert routing.route(config, _llm_args(), (10, 0)) is targets[layout]
 
 
+def test_breakable_prefill_requires_attention_dp(targets) -> None:
+    args = _llm_args()
+    args.prefill_cuda_graph_backend.value = "breakable"
+    with pytest.raises(NoTarget, match="TEP4.*breakable"):
+        routing.route(_model_config(_mapping(enable_attention_dp=False)), args, (10, 0))
+    config = _model_config(_mapping(enable_attention_dp=True))
+    assert routing.route(config, args, (10, 0)) is targets["dep4"]
+    config.moe_backend_requested = "CUTEDSL"
+    assert routing.route(config, args, (10, 0)) is targets["cutedsl"]
+
+
 def test_cutedsl_refuses_unvalidated_tep4() -> None:
     config = _model_config(_mapping(enable_attention_dp=False))
     config.moe_backend_requested = "CUTEDSL"
