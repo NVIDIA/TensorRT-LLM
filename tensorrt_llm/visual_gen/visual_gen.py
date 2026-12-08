@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Union
 
 from tensorrt_llm._torch.visual_gen import DiffusionRequest, DiffusionResponse
+from tensorrt_llm._torch.visual_gen.action_policy import ActionPolicySpec, ActionSessionCall
 from tensorrt_llm._torch.visual_gen.executor import (
     DiffusionRemoteClient,
     _detect_external_launch,
@@ -41,6 +42,7 @@ __all__ = [
     "VisualGenParams",
     "ExtraParamSchema",
     "RefSlotSpec",
+    "ActionPolicySpec",
     "VisualGenResult",
 ]
 from tensorrt_llm.llmapi.utils import set_api_status
@@ -186,6 +188,38 @@ class VisualGenResult:
         return self._resolved
 
 
+class _ActionSessionResult(VisualGenResult):
+    """Handle of an action session call: ``await`` it or call :meth:`result`.
+
+    Resolves to the session's ``ActionPolicySpec`` when it opens a session and to
+    ``None`` when it closes one. A failure raises as a failed single-prompt generation
+    does: ``ValueError`` for the client's errors, ``MemoryError`` for capacity and
+    ``RuntimeError`` otherwise.
+    """
+
+    def __init__(self, request_id: int, executor: "DiffusionRemoteClient", op: str):
+        super().__init__(request_id, executor)
+        self._op = op
+
+    def _build_resolved(self, response: "DiffusionResponse"):
+        self._error_type = getattr(response, "error_type", None)
+        if response.error_msg is not None:
+            return VisualGenOutput(request_id=self.request_id, error=response.error_msg)
+        return response.output
+
+    def _resolved_value(self):
+        # An error, or the timeout of aresult(), resolves to a VisualGenOutput.
+        if isinstance(self._resolved, VisualGenOutput):
+            message = f"Action session {self._op} failed: {self._resolved.error}"
+            error_type = getattr(self, "_error_type", None)
+            if error_type == "client":
+                raise ValueError(message)
+            if error_type == "capacity":
+                raise MemoryError(message)
+            raise RuntimeError(message)
+        return self._resolved
+
+
 class VisualGen:
     """High-level API for visual generation."""
 
@@ -305,6 +339,19 @@ class VisualGen:
         pipeline takes no reference inputs.
         """
         return self.executor.ref_slot_specs
+
+    @property
+    def action_policy_spec(self) -> Optional["ActionPolicySpec"]:
+        """What the loaded pipeline observes and returns as an action policy.
+
+        ``None`` unless the pipeline is an action policy. Names the camera views
+        an observation carries, the layouts of state and action rows, and whether
+        the pipeline keeps an episode per open session. The observation travels in
+        ``extra_params`` (see ``extra_param_specs``). A session can differ:
+        :meth:`open_action_session` returns the declaration of the one it opens.
+        ``trtllm-serve`` reports this one on ``GET /v1/actions/metadata``.
+        """
+        return self.executor.action_policy_spec
 
     @property
     def default_params(self) -> "VisualGenParams":
@@ -458,6 +505,86 @@ class VisualGen:
         request.refs_to_shm()
         self.executor.enqueue_requests([request])
         return VisualGenResult(req_id, self.executor, batch_size=batch_size)
+
+    @set_api_status("prototype")
+    def open_action_session(
+        self, session_id: str, params: Optional[VisualGenParams] = None
+    ) -> ActionPolicySpec:
+        """Open a session of the loaded action policy. Blocks until every worker opened it.
+
+        A session is one episode of the policy: its steps are :meth:`generate` calls
+        that name it with the ``session_id`` extra parameter, and
+        :meth:`close_action_session` ends it and frees its state. ``trtllm-serve``
+        opens one per ``POST /v1/actions/sessions``.
+
+        Args:
+            session_id: An id that no open session has.
+            params: Settings the pipeline opens the session with, such as the seed of
+                its episode; validated as :meth:`generate_async` validates its
+                parameters. A seed left out is drawn here.
+
+        Returns:
+            What the session's steps observe and return.
+
+        Raises:
+            ValueError: The pipeline is not an action policy, or it refuses the
+                settings.
+            MemoryError: The pipeline has no room for another session.
+        """
+        return self.open_action_session_async(session_id, params).result()
+
+    @set_api_status("prototype")
+    def open_action_session_async(
+        self, session_id: str, params: Optional[VisualGenParams] = None
+    ) -> VisualGenResult:
+        """Async :meth:`open_action_session`: a handle that resolves to the session's declaration.
+
+        Raises:
+            ValueError: The pipeline is not an action policy, or the settings are invalid.
+        """
+        if self.action_policy_spec is None:
+            raise ValueError("The loaded pipeline is not an action policy.")
+        if not isinstance(session_id, str) or not session_id:
+            raise ValueError(f"session_id must be a non-empty string, got {session_id!r}")
+        resolved_params = (params or VisualGenParams()).model_copy(deep=True)
+        if any(
+            getattr(resolved_params, slot)
+            for slot in ("image_reference", "video_reference", "audio_reference")
+        ):
+            raise ValueError("The settings of an action session cannot hold references.")
+        validate_visual_gen_params(
+            resolved_params,
+            declared_defaults=self.executor.default_generation_params,
+            extra_param_specs=self.executor.extra_param_specs,
+            ref_slot_specs=self.executor.ref_slot_specs,
+        )
+        # Drawn on the coordinator, as for a generation, so every rank opens the same episode.
+        if resolved_params.seed is None:
+            resolved_params.seed = secrets.randbits(63)
+        return self._action_session_call(
+            ActionSessionCall(op="open", session_id=session_id, params=resolved_params)
+        )
+
+    @set_api_status("prototype")
+    def close_action_session(self, session_id: str) -> None:
+        """End a session opened by :meth:`open_action_session` and free its state.
+
+        Blocks until every worker closed it. An id that is not open is ignored.
+        """
+        self.close_action_session_async(session_id).result()
+
+    @set_api_status("prototype")
+    def close_action_session_async(self, session_id: str) -> VisualGenResult:
+        """Async :meth:`close_action_session`: a handle that resolves to ``None``."""
+        return self._action_session_call(ActionSessionCall(op="close", session_id=session_id))
+
+    def _action_session_call(self, call: ActionSessionCall) -> _ActionSessionResult:
+        # Queued as a request, so a session call takes its turn behind earlier steps.
+        req_id = next(self._req_counter)
+        self.executor.enqueue_requests(
+            [DiffusionRequest(request_id=req_id, prompt=[], action_session=call)]
+        )
+        return _ActionSessionResult(req_id, self.executor, op=call.op)
 
     def __enter__(self):
         return self

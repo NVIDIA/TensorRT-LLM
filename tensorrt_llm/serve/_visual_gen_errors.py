@@ -29,14 +29,19 @@ class _ErrorResponseFactory(Protocol):
     def __call__(self, *, message: str, err_type: str, status_code: HTTPStatus) -> Response: ...
 
 
+_EXTRA_PARAMS_HINT = "Pass model-specific parameters via 'extra_params' instead."
+
+
 def render_visual_gen_validation_error(
     exc: RequestValidationError | ValidationError,
     create_error_response: _ErrorResponseFactory,
+    *,
+    unknown_field_hint: str = _EXTRA_PARAMS_HINT,
 ) -> Response:
     """Render a VisualGen request validation failure with HTTP status 422.
 
     Locations are dot-separated, omitting ``body`` segments. Unknown fields
-    receive an ``extra_params`` hint; other errors use ``<loc>: <msg>`` or a
+    receive ``unknown_field_hint``; other errors use ``<loc>: <msg>`` or a
     bare message when the location is empty. Messages are joined with ``"; "``;
     an empty error list falls back to ``str(exc)``.
 
@@ -45,6 +50,9 @@ def render_visual_gen_validation_error(
         create_error_response: Called once by keyword with the message,
             ``BadRequestError`` type and HTTP status 422. The factory owns the
             response envelope and any message-derived error code.
+        unknown_field_hint: Sentence after an unknown field's name that says
+            where the route takes what its schema does not name. Defaults to
+            the ``extra_params`` hint of the image and video routes.
 
     Returns:
         The response returned by the shared error-response factory.
@@ -55,10 +63,7 @@ def render_visual_gen_validation_error(
         etype = err.get("type", "")
         msg = err.get("msg", "")
         if etype == "extra_forbidden":
-            parts.append(
-                f"Unknown request field {loc!r}. Pass model-specific "
-                "parameters via 'extra_params' instead."
-            )
+            parts.append(f"Unknown request field {loc!r}. {unknown_field_hint}")
         elif loc:
             parts.append(f"{loc}: {msg}")
         else:

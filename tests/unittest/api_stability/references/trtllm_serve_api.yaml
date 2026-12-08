@@ -1842,3 +1842,216 @@ models:
         default: null
         status: stable
         required: true
+
+  ActionSessionCreateRequest:
+    fields:
+      settings:
+        kind: extension
+        type: Dict[str, Any]
+        default: <factory:dict>
+        status: prototype
+        required: false
+      model:
+        kind: extension
+        type: Optional[str]
+        default: null
+        status: prototype
+        required: false
+
+  ActionSession:
+    fields:
+      id:
+        kind: extension
+        type: str
+        default: null
+        status: prototype
+        required: true
+      object:
+        kind: extension
+        type: Literal['action.session']
+        default: action.session
+        status: prototype
+        required: false
+      model:
+        kind: extension
+        type: str
+        default: null
+        status: prototype
+        required: true
+      created_at:
+        kind: extension
+        type: int
+        default: null
+        status: prototype
+        required: true
+      status:
+        kind: extension
+        type: Literal['idle', 'running']
+        default: null
+        status: prototype
+        required: true
+      steps:
+        kind: extension
+        type: int
+        default: null
+        status: prototype
+        required: true
+      idle_timeout_s:
+        kind: extension
+        type: float
+        default: null
+        status: prototype
+        required: true
+      expires_at:
+        kind: extension
+        type: int
+        default: null
+        status: prototype
+        required: true
+      settings:
+        kind: extension
+        type: Dict[str, Any]
+        default: null
+        status: prototype
+        required: true
+      meta:
+        kind: extension
+        type: ActionSessionMeta
+        default: null
+        status: prototype
+        required: true
+
+  ActionStepRequest:
+    fields:
+      task:
+        kind: extension
+        type: Optional[str]
+        default: null
+        status: prototype
+        required: false
+      observation:
+        kind: extension
+        type: Dict[str, Any]
+        default: <factory:dict>
+        status: prototype
+        required: false
+      parameters:
+        kind: extension
+        type: Dict[str, Any]
+        default: <factory:dict>
+        status: prototype
+        required: false
+      output_format:
+        kind: extension
+        type: Optional[Literal['list', 'numpy']]
+        default: null
+        status: prototype
+        required: false
+      return_timing:
+        kind: extension
+        type: bool
+        default: true
+        status: prototype
+        required: false
+
+  ActionStepResponse:
+    fields:
+      id:
+        kind: extension
+        type: str
+        default: null
+        status: prototype
+        required: true
+      object:
+        kind: extension
+        type: Literal['action.step']
+        default: action.step
+        status: prototype
+        required: false
+      session_id:
+        kind: extension
+        type: str
+        default: null
+        status: prototype
+        required: true
+      index:
+        kind: extension
+        type: int
+        default: null
+        status: prototype
+        required: true
+      created:
+        kind: extension
+        type: int
+        default: <factory:<lambda>>
+        status: prototype
+        required: false
+      model:
+        kind: extension
+        type: str
+        default: null
+        status: prototype
+        required: true
+      action:
+        kind: extension
+        type: Any
+        default: null
+        status: prototype
+        required: false
+      video:
+        kind: extension
+        type: Any
+        default: null
+        status: prototype
+        required: false
+      extras:
+        kind: extension
+        type: Optional[Dict[str, Any]]
+        default: null
+        status: prototype
+        required: false
+      timings:
+        kind: extension
+        type: Optional[Dict[str, float]]
+        default: null
+        status: prototype
+        required: false
+
+  ActionMetadataResponse:
+    fields:
+      object:
+        kind: extension
+        type: Literal['action.metadata']
+        default: action.metadata
+        status: prototype
+        required: false
+      model:
+        kind: extension
+        type: str
+        default: null
+        status: prototype
+        required: true
+      meta:
+        kind: extension
+        type: ActionSessionMeta
+        default: null
+        status: prototype
+        required: true
+      defaults:
+        kind: extension
+        type: Dict[str, Any]
+        default: <factory:dict>
+        status: prototype
+        required: false
+      parameters:
+        kind: extension
+        type: Dict[str, ActionParameterInfo]
+        default: <factory:dict>
+        status: prototype
+        required: false
+      sessions:
+        kind: extension
+        type: ActionSessionLimits
+        default: null
+        status: prototype
+        required: true

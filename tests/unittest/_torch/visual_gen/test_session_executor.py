@@ -1405,6 +1405,7 @@ def test_ready_signal_tells_the_client_whether_the_pipeline_has_sessions(monkeyp
         extra_param_specs={},
         supports_image_edit=False,
         ref_slot_specs={},
+        action_policy_spec=None,
         supports_sessions=supported,
     )
 

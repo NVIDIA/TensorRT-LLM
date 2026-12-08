@@ -127,10 +127,53 @@ When served via `trtllm-serve`, the following OpenAI-compatible endpoints are av
 | `/v1/videos/{id}/content` | GET | Download generated video |
 | `/v1/videos/{id}` | DELETE | Delete generated video |
 | `/v1/videos` | GET | List all videos |
+| `/v1/actions/metadata` | GET | What a session of the served action policy observes and returns, its defaults and the session limits (see [Action Policies](#action-policies)) |
+| `/v1/actions/sessions` | POST | Open an action session with its settings |
+| `/v1/actions/sessions/{id}/steps` | POST | One step of an action session: observation in, action chunk out |
+| `/v1/actions/sessions/{id}` | GET | Action session status |
+| `/v1/actions/sessions/{id}` | DELETE | End an action session and free its state |
 
 The asynchronous `/v1/videos` job advances through `GET /v1/videos/{id}`: `queued` → `generating` (model inference) → `postprocessing` (encode the media and/or write the output file) → `completed`. The `generating` → `postprocessing` transition marks the end of inference; the video is downloadable via `/content` once `completed`.
 
 `response_format="path"` returns the generated file's server-side path (under `TRTLLM_MEDIA_STORAGE_PATH`) for co-located clients, enabled by default. Set `TRTLLM_MEDIA_DISABLE_PATH_RESPONSE=1` to reject such requests with HTTP 400; a VisualGen server refuses to start if the variable holds any value other than `0`, `1` or empty. The former name `TRTLLM_DISALLOW_LOCAL_MEDIA_PATH` is no longer read: a VisualGen server started with it set to a value other than `0` or empty refuses to start and names the new variable. A reference sent with `format="path"` is the other direction, the server reading a file: it is read only when the server is started with `TRTLLM_MEDIA_ALLOWED_INPUT_DIR=<directory>` and the file is a regular file inside that directory, the same policy `/v1/chat/completions` applies to local media URLs. See the [serve examples](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/visual_gen/serve) for the full `response_format` reference.
+
+### Action Policies
+
+A pipeline that turns camera frames and robot state into robot actions returns an `ActionPolicySpec` from `BasePipeline.action_policy_spec` and adds the observation parameters it implies (`action_observation_param_specs`) to its `extra_param_specs`; `VisualGen.action_policy_spec` reports the declaration. `trtllm-serve` serves such a model on `/v1/actions/*`, and other models answer these routes with HTTP 501.
+
+An episode of the policy is a session, a REST resource like a video job: the client opens it with its settings, posts one step per action chunk, and deletes it when the episode ends.
+
+```text
+POST   /v1/actions/sessions                {"settings": {"num_inference_steps": 4, "seed": 0}}
+       -> 201 {"id": "as_...", "object": "action.session", "meta": {"cameras": [...], ...}, ...}
+POST   /v1/actions/sessions/{id}/steps     {"task": "...", "observation": {"images": {...}, "state": ...}}
+       -> 200 {"object": "action.step", "index": 0, "action": [[...]], "extras": {...}, "timings": {...}}
+GET    /v1/actions/sessions/{id}           -> 200 the session: status, steps, expires_at
+DELETE /v1/actions/sessions/{id}           -> 204
+```
+
+- **Settings** are the parameters of every step of the session. A key that names a `VisualGenParams` field (`seed`, `guidance_scale`, `num_inference_steps`, ...) sets that field, and every other key is a model-specific extra parameter. They are checked when the session opens, and a seed left out is drawn then. `GET /v1/actions/metadata` lists the defaults and the model-specific parameters.
+- **A step** carries the language instruction in `task`, the observation in `observation` (`images` maps each camera name to a frame stack `[T, H, W, 3]`, and `state` holds robot state rows `[T, state_dim]`), and parameters of that step only in `parameters`, such as `return_video`. The response holds the action rows in `action`, the predicted video in `video` when the step asked for it, model-specific results such as robot commands in `extras` (`VisualGenOutput.extras`), and server timings in `timings`. Nothing is written to media storage.
+- **The session's meta** says what its steps observe and return: the camera views, the state and action layouts, and whether the policy predicts video. The pipeline declares it per session in `BasePipeline.open_action_session`, so a session's settings can choose, for example, a robot type.
+- **Limits.** The server keeps at most `ActionPolicySpec.max_sessions` sessions open and answers 429 beyond that. A session that goes `session_idle_timeout_s` (10 minutes by default) without a step is ended as a deleted one is. An id that is not open answers 404, and a step sent while another step of the session runs answers 409.
+
+A body is JSON, or msgpack (`Content-Type: application/msgpack`) with numpy arrays as msgpack-numpy maps, the format of openpi-client. A msgpack step, or one that sends `Accept: application/msgpack`, gets a msgpack response. Errors use the JSON error envelope.
+
+Offline, the same session is three calls: every key of a step's observation reaches the pipeline as the extra parameter of the same name, and `session_id` names the open session.
+
+```python
+visual_gen.open_action_session("episode-0", VisualGenParams(seed=0))
+params = VisualGenParams(
+    extra_params={
+        "images": {"exterior": frames, "wrist": wrist_frames},  # uint8 [T, H, W, 3] each
+        "state": state_rows,  # [T, state_dim]
+        "session_id": "episode-0",
+    },
+)
+output = visual_gen.generate(inputs="Put the red block in the bowl.", params=params)
+output.action  # [1, rows, action_dim]
+visual_gen.close_action_session("episode-0")
+```
 
 ### Reference Inputs
 
