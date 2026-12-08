@@ -334,7 +334,7 @@ def test_deco_layer_construction(require_deco_kernels, deco_recipe, kernel_calls
     # This configuration is valid on Rubin. Narrower GPUs reject it during layer construction.
     wide_args = {**args, "quant_attention_config": deco_recipe(q_channels=64)}
     if max_channels == 64:
-        with pytest.raises(ValueError, match="has 64 compensation channels"):
+        with pytest.raises(ValueError, match="is not offered on"):
             DeCoAttention(**wide_args)
     else:
         assert DeCoAttention(**wide_args)._rank == (64, default_rank)
@@ -554,9 +554,9 @@ def test_deco_zero_rank_skips_sampling(
     def unexpected_draw(*args, **kwargs) -> None:
         pytest.fail("a zero-rank attention must not draw basis rows")
 
-    monkeypatch.setattr(deco_attention, "sample_rows", unexpected_draw)
+    monkeypatch.setattr(deco_attention.inputs, "sample_rows", unexpected_draw)
     monkeypatch.setattr(deco_attention.api, "sample_rows", unexpected_draw)
-    monkeypatch.setattr(deco_attention, "modality_grams", unexpected_draw)
+    monkeypatch.setattr(deco_attention.inputs, "modality_grams", unexpected_draw)
     eager = attn.forward(q, k, v, token_tags=tags, key_padding_mask=mask)
     rows, lengths, grams = kernel_inputs[-1]
     assert rows is None and grams is None and lengths.tolist() == [400]

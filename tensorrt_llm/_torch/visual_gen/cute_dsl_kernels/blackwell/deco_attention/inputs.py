@@ -12,8 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Inputs of the DeCo preparation shared by all kernel families: rank_pair, sample_rows, modality_grams, hadamard
-and the record of the compensation of a call that the host API hands to a family (Compensation). What the
+"""Inputs of the DeCo preparation shared by all kernel families: rank_pair, sample_rows, modality_grams, basis_inputs,
+hadamard and the record of the compensation of a call that the host API hands to a family (Compensation). What the
 functions need is built on first use and kept: the default rows per sequence length, row count and device,
 the priorities of a tagged sequence and the rotation per device. Building them is not capturable, so a first use under
 CUDA graph capture raises (the rule of a capture: api.py). The last two draws of given tokens are kept as well, for
@@ -72,11 +72,14 @@ class Compensation(NamedTuple):
 def rank_pair(rank: int | tuple[int, int] | list[int] | None) -> tuple[int, int]:
     """Return the rank (r_q, r_k), the channels of the Q-residual and of the K-residual compensation term, of a rank
     argument: None (the target's default rank for each), an int r (r each) or a pair, a tuple or a list
-    of two ints. ValueError for any other value, bools and floats among them, and unless both are multiples of
-    QK_BLOCK from 0 up whose sum is within the target's max_comp_channels()."""
+    of two ints. A None term of a pair takes the target's default rank. ValueError for any other value, bools and
+    floats among them, and unless both are multiples of QK_BLOCK from 0 up whose sum is within the target's
+    max_comp_channels()."""
+    default = target.default_rank()
     if rank is None:
-        default = target.default_rank()
         return default, default
+    if isinstance(rank, (tuple, list)) and len(rank) == 2:
+        rank = tuple(default if r is None else r for r in rank)
     return _explicit_rank(rank, target.family().max_comp_channels())
 
 
@@ -484,3 +487,51 @@ def modality_grams(
                 32,
             )
         return out
+
+
+def basis_inputs(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    rank: tuple[int, int],
+    tokens: torch.Tensor | None,
+    valid_seq_lens: torch.Tensor | None,
+    token_tags: torch.Tensor | None,
+    *,
+    visual_weight: float,
+    q_rate: float,
+    k_rate: float,
+    min_rows: int,
+) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None, torch.Tensor | None]:
+    """Return the rows and grams arguments of prepare for a call. One of the two is None.
+
+    A tagged sequence gets modality-weighted Grams from modality_grams. An untagged sequence gets sampled rows
+    from sample_rows. The rows are one draw when Q and K have equal sample budgets and a pair of draws otherwise.
+    Both results are None without compensation channels.
+
+    * rank is the rank (r_q, r_k) that rank_pair returns.
+    * tokens is the caller's mask [B, S], or None. The sampler keeps its last draws by mask identity and version.
+    * valid_seq_lens is the int32 [B] count of leading tokens per sample on the q device, or None without a mask.
+    * q_rate, k_rate and min_rows give the sample budgets of Q and K as in sample_count. min_rows is capped at S.
+    """
+    if rank == (0, 0):
+        return None, None
+    seq_len = q.shape[1]
+    min_rows = min(min_rows, seq_len)
+    q_budget, k_budget = (
+        min(seq_len, sample_count(seq_len, rank, rate, min_rows)) for rate in (q_rate, k_rate)
+    )
+    if token_tags is not None:
+        if valid_seq_lens is not None:
+            positions = torch.arange(seq_len, dtype=torch.int32, device=q.device)
+            tokens = positions < valid_seq_lens[:, None]
+        grams = modality_grams(
+            q, k, token_tags, tokens, q_rows=q_budget, k_rows=k_budget, visual_weight=visual_weight
+        )
+        return None, grams
+    rows = sample_rows(seq_len, q.device, rank, tokens, rate=q_rate, min_rows=min_rows)
+    if q_budget == k_budget:
+        return rows, None
+    return (
+        rows,
+        sample_rows(seq_len, q.device, rank, tokens, rate=k_rate, min_rows=min_rows),
+    ), None

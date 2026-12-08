@@ -56,26 +56,6 @@ def supported_v_dtypes() -> tuple[str, ...]:
         return ()
 
 
-def _compensation_rank(config: DeCoQuantAttentionConfig) -> tuple[int, int]:
-    assert deco_attention is not None
-    default_rank = deco_attention.default_rank()
-    max_channels = deco_attention.max_comp_channels()
-    q_channels = default_rank if config.q_channels is None else config.q_channels
-    k_channels = default_rank if config.k_channels is None else config.k_channels
-    if q_channels + k_channels > max_channels:
-        raise ValueError(
-            f"DeCo-Attention has {max_channels} compensation channels on this GPU; an unset "
-            f"term takes {default_rank}. Got q_channels={config.q_channels} and "
-            f"k_channels={config.k_channels}."
-        )
-    return q_channels, k_channels
-
-
-def _valid_prefix(lengths: torch.Tensor, seq_len: int) -> torch.Tensor:
-    positions = torch.arange(seq_len, dtype=torch.int32, device=lengths.device)
-    return positions < lengths[:, None]
-
-
 def _as_kernel_input(x: torch.Tensor) -> torch.Tensor:
     """Keep aligned contiguous tensors and strided views into fused QKV projections."""
     assert deco_attention is not None
@@ -126,7 +106,9 @@ class DeCoAttention(AttentionBackend):
         self.num_kv_heads = num_kv_heads
         self.dtype = dtype
         self.quant_attention_config = quant_attention_config
-        self._rank = _compensation_rank(quant_attention_config)
+        self._rank = deco_attention.rank_pair(
+            (quant_attention_config.q_channels, quant_attention_config.k_channels)
+        )
 
         kernel_head_dim = deco_attention.constants.HEAD_DIM
         self._has_kernel_geometry = head_dim == kernel_head_dim and num_kv_heads == num_heads
@@ -203,7 +185,8 @@ class DeCoAttention(AttentionBackend):
         padded = None
         if mask is not None and q.shape[1] == k.shape[1] == v.shape[1]:
             lengths = mask.sum(dim=1, dtype=torch.int32)
-            valid = _valid_prefix(lengths, q.shape[1])
+            positions = torch.arange(q.shape[1], dtype=torch.int32, device=q.device)
+            valid = positions < lengths[:, None]
             kwargs["key_padding_mask"] = valid
             padded = ~valid[:, :, None, None]
             # A NaN in a padded key or value can propagate through SDPA even at zero weight.
@@ -213,56 +196,6 @@ class DeCoAttention(AttentionBackend):
             q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), **kwargs
         ).transpose(1, 2)
         return out if padded is None else out.masked_fill(padded, 0)
-
-    def _basis_inputs(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        token_tags: torch.Tensor | None,
-        mask: torch.Tensor | None,
-        valid_lengths: torch.Tensor | None,
-    ) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None, torch.Tensor | None]:
-        """Return modality-weighted Grams for tagged inputs or sampled rows for untagged inputs."""
-        if self._rank == (0, 0):
-            return None, None
-
-        kernels = deco_attention
-        assert kernels is not None
-        config = self.quant_attention_config
-        seq_len = q.shape[1]
-        min_rows = min(config.min_sample_rows, seq_len)
-        q_budget, k_budget = (
-            min(seq_len, kernels.sample_count(seq_len, self._rank, rate, min_rows))
-            for rate in (config.q_sample_rate, config.k_sample_rate)
-        )
-        if token_tags is not None:
-            valid = _valid_prefix(valid_lengths, seq_len) if valid_lengths is not None else None
-            grams = kernels.modality_grams(
-                q,
-                k,
-                token_tags,
-                valid,
-                q_rows=q_budget,
-                k_rows=k_budget,
-                visual_weight=config.visual_weight,
-            )
-            return None, grams
-
-        def draw(rate: float) -> torch.Tensor:
-            # The sampler caches draws by the original mask's identity and version.
-            return kernels.sample_rows(
-                seq_len,
-                q.device,
-                rank=self._rank,
-                tokens=mask,
-                rate=rate,
-                min_rows=min_rows,
-            )
-
-        rows = draw(config.q_sample_rate)
-        if q_budget == k_budget:
-            return rows, None
-        return (rows, draw(config.k_sample_rate)), None
 
     @torch.compiler.disable
     def _launch(
@@ -285,12 +218,24 @@ class DeCoAttention(AttentionBackend):
             )
         valid_lengths = None
         if key_padding_mask is not None:
-            key_padding_mask = key_padding_mask.to(device=q.device, dtype=torch.bool)
-            valid_lengths = key_padding_mask.sum(dim=1, dtype=torch.int32)
+            valid_lengths = key_padding_mask.to(device=q.device, dtype=torch.bool).sum(
+                dim=1, dtype=torch.int32
+            )
 
         q, k, v = map(_as_kernel_input, (q, k, v))
-        rows, grams = self._basis_inputs(q, k, token_tags, key_padding_mask, valid_lengths)
         config = self.quant_attention_config
+        rows, grams = kernels.basis_inputs(
+            q,
+            k,
+            self._rank,
+            key_padding_mask,
+            valid_lengths,
+            token_tags,
+            visual_weight=config.visual_weight,
+            q_rate=config.q_sample_rate,
+            k_rate=config.k_sample_rate,
+            min_rows=config.min_sample_rows,
+        )
         with torch.cuda.device(q.device):
             num_bytes = kernels.workspace_size(
                 batch_size,

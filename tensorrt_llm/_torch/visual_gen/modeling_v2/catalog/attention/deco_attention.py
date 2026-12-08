@@ -44,25 +44,11 @@ def deco_unavailable_reason(
             f"DeCo-Attention has no kernel for qk_dtype={qk_dtype!r}, v_dtype={v_dtype!r} on this "
             f"GPU, whose kernels take qk_dtype='nvfp4' with v_dtype in {formats}."
         )
-    rank = _compensation_rank(kernels, q_channels, k_channels)
-    max_channels = kernels.max_comp_channels()
-    if sum(rank) > max_channels:
-        return (
-            f"DeCo-Attention has {max_channels} compensation channels on this GPU; an unset "
-            f"term takes {kernels.default_rank()}. Got q_channels={q_channels} and "
-            f"k_channels={k_channels}."
-        )
+    try:
+        kernels.rank_pair((q_channels, k_channels))
+    except ValueError as error:
+        return f"DeCo-Attention {error}"
     return None
-
-
-def _compensation_rank(
-    kernels: ModuleType, q_channels: int | None, k_channels: int | None
-) -> tuple[int, int]:
-    default_rank = kernels.default_rank()
-    return (
-        default_rank if q_channels is None else q_channels,
-        default_rank if k_channels is None else k_channels,
-    )
 
 
 def deco_attention_ineligible_reason(
@@ -105,57 +91,6 @@ def _unquantized(
     return out if padded is None else out.masked_fill(padded, 0)
 
 
-def _basis_inputs(
-    kernels: ModuleType,
-    q: torch.Tensor,
-    k: torch.Tensor,
-    rank: tuple[int, int],
-    key_padding_mask: torch.Tensor | None,
-    token_counts: torch.Tensor | None,
-    token_tags: torch.Tensor | None,
-    visual_weight: float,
-    q_sample_rate: float,
-    k_sample_rate: float,
-    min_sample_rows: int,
-) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None, torch.Tensor | None]:
-    """Return modality-weighted Grams for tagged inputs or sampled rows for untagged inputs."""
-    if rank == (0, 0):
-        return None, None
-
-    seq_len = q.shape[1]
-    min_sample_rows = min(min_sample_rows, seq_len)
-    q_budget, k_budget = (
-        min(seq_len, kernels.sample_count(seq_len, rank, rate, min_sample_rows))
-        for rate in (q_sample_rate, k_sample_rate)
-    )
-    if token_tags is not None:
-        tokens = None
-        if token_counts is not None:
-            # The kernels read the mask as each sample's count of leading tokens.
-            positions = torch.arange(seq_len, dtype=torch.int32, device=q.device)
-            tokens = positions < token_counts[:, None]
-        grams = kernels.modality_grams(
-            q, k, token_tags, tokens, q_rows=q_budget, k_rows=k_budget, visual_weight=visual_weight
-        )
-        return None, grams
-
-    def draw(rate: float) -> torch.Tensor:
-        # The sampler keeps its last draws by the identity and version of the caller's mask.
-        return kernels.sample_rows(
-            seq_len,
-            q.device,
-            rank=rank,
-            tokens=key_padding_mask,
-            rate=rate,
-            min_rows=min_sample_rows,
-        )
-
-    rows = draw(q_sample_rate)
-    if q_budget == k_budget:
-        return rows, None
-    return (rows, draw(k_sample_rate)), None
-
-
 @torch.compiler.disable
 def _launch(
     q: torch.Tensor,
@@ -184,20 +119,19 @@ def _launch(
     batch_size, seq_len, num_heads, _ = q.shape
     token_counts = None
     if key_padding_mask is not None:
-        token_counts = key_padding_mask.sum(dim=1, dtype=torch.int32)
-    rank = _compensation_rank(kernels, q_channels, k_channels)
-    rows, grams = _basis_inputs(
-        kernels,
+        token_counts = key_padding_mask.to(q.device).sum(dim=1, dtype=torch.int32)
+    rank = kernels.rank_pair((q_channels, k_channels))
+    rows, grams = kernels.basis_inputs(
         q,
         k,
         rank,
         key_padding_mask,
         token_counts,
         token_tags,
-        visual_weight,
-        q_sample_rate,
-        k_sample_rate,
-        min_sample_rows,
+        visual_weight=visual_weight,
+        q_rate=q_sample_rate,
+        k_rate=k_sample_rate,
+        min_rows=min_sample_rows,
     )
     with torch.cuda.device(q.device):
         num_bytes = kernels.workspace_size(
@@ -270,9 +204,6 @@ class DeCoAttention(OpWrapper):
     ) -> torch.Tensor:
         if not q.shape == k.shape == v.shape:
             raise ValueError("DeCo-Attention takes self-attention: q, k and v of one shape.")
-        # A traced no-op copy would add a graph in a compiled caller.
-        if key_padding_mask is not None and key_padding_mask.device != q.device:
-            key_padding_mask = key_padding_mask.to(q.device)
         reason = deco_attention_ineligible_reason(q, k, v)
         if reason is None:
             return _launch(
@@ -294,6 +225,9 @@ class DeCoAttention(OpWrapper):
             f"DeCo-Attention runs unquantized because of {reason}.",
             key=("deco_unquantized", reason),
         )
+        # A traced no-op copy would add a graph in a compiled caller.
+        if key_padding_mask is not None and key_padding_mask.device != q.device:
+            key_padding_mask = key_padding_mask.to(q.device)
         return _unquantized(q, k, v, key_padding_mask)
 
     def reference(
