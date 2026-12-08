@@ -69,7 +69,7 @@ def test_deco_attention(spec, require_deco_kernels):
             assert prepare.call_args.kwargs["grams"] is not None
         else:
             rows = provider.sample_rows(
-                tokens, q.device, tokens=tokens_mask, rate=untagged_rate, min_rows=64, prefix=True
+                tokens, q.device, tokens=tokens_mask, rate=untagged_rate, min_rows=64
             )
             torch.testing.assert_close(prepare.call_args.kwargs["rows"], rows)
     assert torch.equal(actual[~tokens_mask], torch.zeros_like(actual[~tokens_mask]))

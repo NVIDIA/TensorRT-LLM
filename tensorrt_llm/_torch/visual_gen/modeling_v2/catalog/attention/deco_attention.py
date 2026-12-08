@@ -148,7 +148,6 @@ def _basis_inputs(
             tokens=key_padding_mask,
             rate=rate,
             min_rows=min_sample_rows,
-            prefix=key_padding_mask is not None,
         )
 
     rows = draw(q_sample_rate)

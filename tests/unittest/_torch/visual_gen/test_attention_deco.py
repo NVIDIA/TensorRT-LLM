@@ -540,15 +540,6 @@ def test_deco_mask_holes_follow_the_valid_prefix(
     graph.replay()
     assert torch.equal(captured, expected)
 
-    # Standalone callers may instead select the actual bits. The same tensor caches both draws.
-    sample_args = dict(tokens=holes, min_rows=1024)
-    raw = deco_attention.sample_rows(seq_len, device, **sample_args)
-    compact = deco_attention.sample_rows(seq_len, device, **sample_args, prefix=True)
-    assert deco_attention.sample_rows(seq_len, device, **sample_args) is raw
-    assert deco_attention.sample_rows(seq_len, device, **sample_args, prefix=True) is compact
-    assert holes.gather(1, raw.long()).all() and (compact < lengths[:, None]).all()
-    assert not torch.equal(raw, compact)
-
 
 def test_deco_zero_rank_skips_sampling(
     require_deco_kernels, kernel_inputs: list, monkeypatch: pytest.MonkeyPatch
@@ -1341,7 +1332,7 @@ def test_deco_prefix_mask_attends_the_prefix(
     positions = torch.arange(seq_len, device=device).expand(batch_size, -1)
     prefix_mask = positions < num_tokens
     expected = attn.forward(q, k, v, key_padding_mask=prefix_mask)
-    rows = deco_attention.sample_rows(seq_len, device, tokens=prefix_mask, prefix=True)
+    rows = deco_attention.sample_rows(seq_len, device, tokens=prefix_mask)
     torch.testing.assert_close(kernel_inputs[-1][0], rows)
 
     assert expected.shape == q.shape and expected.dtype == torch.bfloat16

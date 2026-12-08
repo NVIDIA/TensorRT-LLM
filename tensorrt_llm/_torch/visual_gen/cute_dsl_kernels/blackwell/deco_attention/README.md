@@ -52,7 +52,7 @@ attention(operands, out)                   # BF16 [B, S, H, 128] out
 | `prepare(q, k, v, workspace, pv, rank, rows, valid_seq_lens, *, bases, grams, basis)` | The operands of the attention, views into the workspace that hold until it is written again. |
 | `attention(operands, out, *, rescale_threshold)` | `out`, written by the attention kernel. |
 | `sample_count(s, rank=None, rate=None, min_rows=None)` | Requested row count for a sequence of length `s`, including the sampling floor. It can exceed `s` for short sequences. |
-| `sample_rows(seq_len, device, rank, tokens, *, rate, min_rows, prefix)` | Basis row indices for `prepare`. With `prefix=True`, each mask describes a valid prefix by its token count. |
+| `sample_rows(seq_len, device, rank, tokens, *, rate, min_rows)` | Basis row indices for `prepare`. A mask describes each sample's valid prefix by its token count. |
 | `modality_grams(q, k, token_tags, tokens, *, q_rows, k_rows, visual_weight)` | FP32 Q and K Gram matrices with the caller's modality weights, ready for `prepare(..., grams=...)`. |
 
 `workspace_size` and `prepare` raise `ValueError` for a PV format or a rank that the GPU does not offer, for an

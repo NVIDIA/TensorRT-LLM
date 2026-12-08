@@ -257,7 +257,6 @@ class DeCoAttention(AttentionBackend):
                 tokens=mask,
                 rate=rate,
                 min_rows=min_rows,
-                prefix=mask is not None,
             )
 
         rows = draw(config.q_sample_rate)

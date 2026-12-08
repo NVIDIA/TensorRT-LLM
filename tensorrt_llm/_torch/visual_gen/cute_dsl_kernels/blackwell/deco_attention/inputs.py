@@ -36,7 +36,7 @@ _NOT_DRAWN = 1 << 30
 # Smallest number of positions a priority table is built for.
 _MIN_PRIORITIES = 1 << 16
 # The last draws of given tokens outside a capture, the newest first: per draw its key (tokens, their version
-# counter, s, device, row count, prefix mode), its rows and the event of their completion on the draw stream.
+# counter, s, device, row count), its rows and the event of their completion on the draw stream.
 # Two are kept: the rows of Q and the rows of K of a call may be draws of two rates.
 _KEPT_DRAWS = 2
 _token_draws = []
@@ -183,7 +183,6 @@ def sample_rows(
     *,
     rate: float | None = None,
     min_rows: int | None = None,
-    prefix: bool = False,
 ) -> torch.Tensor:
     """Return the draw of the tokens that estimate a compensation basis: int32 indices, for
     m = sample_count(s, rank, rate, min_rows) [min(m, s)] of the default draw, [B, m] with `tokens`.
@@ -191,10 +190,9 @@ def sample_rows(
     * Default draw (no tokens): the first min(m, s) tokens of a permutation from a CUDA generator seeded 0, built
       once per length, m and device: the same tokens every call, and the draw of a smaller m is the start of a
       larger one's.
-    * tokens (bool tensor [B, s]): True where a batch element holds a token. The draw takes the valid tokens in the
-      order of the default permutation and repeats them if needed; a sample without tokens gets row 0.
-      With prefix=True, use the first n positions of each sample, where n is the number of True entries in its
-      mask. This follows the kernels' valid prefix lengths and lets repeated calls reuse the original mask's draw.
+    * tokens is a mask [B, s]. The number n of nonzero mask entries of a batch element is its count of leading
+      tokens. The kernels read valid lengths the same way. The draw takes the first n tokens in default permutation
+      order and repeats them if needed. A sample without tokens gets row 0.
     * A draw with tokens runs on the device and reads nothing back to the host: a torch.cuda.CUDAGraph can capture
       it. Outside a capture the last _KEPT_DRAWS are reused when the mask has a version counter and its identity and
       version match. Inference tensors have no version counter and are sampled again.
@@ -208,10 +206,8 @@ def sample_rows(
         m = _sample_count(s, pair, rate, min_rows)
     else:
         m = sample_count(s, rank, rate, min_rows)
-    if tokens is not None and (
-        tokens.dtype != torch.bool or tokens.dim() != 2 or tokens.shape[1] != s
-    ):
-        raise ValueError(f"tokens must be a bool tensor [B, {s}], got {tuple(tokens.shape)}")
+    if tokens is not None and (tokens.dim() != 2 or tokens.shape[1] != s):
+        raise ValueError(f"tokens must be a mask [B, {s}], got {tuple(tokens.shape)}")
     if s == 0:
         shape = (0,) if tokens is None else (tokens.shape[0], m)
         return torch.zeros(shape, dtype=torch.int32, device=device)
@@ -222,7 +218,7 @@ def sample_rows(
     token_version = _version(tokens)
     key = None
     if graph is None and token_version is not None:
-        key = (tokens, token_version, s, device, m, prefix)
+        key = (tokens, token_version, s, device, m)
         for kept, rows, drawn in _token_draws:
             if kept[0] is tokens and kept[1:] == key[1:]:
                 if drawn is not None:
@@ -231,10 +227,8 @@ def sample_rows(
                     stream.wait_event(drawn)
                     rows.record_stream(stream)
                 return rows
-    tokens = tokens.to(device)
-    token_counts = tokens.sum(-1, keepdim=True)
-    if prefix:
-        tokens = torch.arange(s, device=device) < token_counts
+    token_counts = tokens.to(device=device, dtype=torch.bool).sum(-1, keepdim=True)
+    tokens = torch.arange(s, device=device) < token_counts
     k = min(m, s)
     priority = _on_current_stream(rank_table)
     drawn_rows = torch.where(tokens, priority, s).topk(k, largest=False).indices
