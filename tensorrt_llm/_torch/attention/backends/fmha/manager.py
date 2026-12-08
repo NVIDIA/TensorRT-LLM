@@ -32,6 +32,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
     CustomAttentionMask,
 )
+from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm.functional import AttentionMaskType
 from tensorrt_llm.logger import logger
 
@@ -190,20 +191,11 @@ def _normalize_fmha_cache_grid_value(value: int, grid: tuple[int, ...]) -> int:
     return grid[min(index, len(grid) - 1)]
 
 
-_AUTOTUNER_CLS = None
-
-
 def _is_fmha_cache_enabled() -> bool:
     # Selection policy may differ while tuning (currently for CuTe DSL MLA).
     # Keep all temporary selections out of the serving cache so future FMHAs
     # inherit the same cache boundary.
-    global _AUTOTUNER_CLS
-    if _AUTOTUNER_CLS is None:
-        from tensorrt_llm._torch.autotuner import AutoTuner
-
-        _AUTOTUNER_CLS = AutoTuner
-
-    autotuner = _AUTOTUNER_CLS._instance
+    autotuner = AutoTuner._instance
     return autotuner is None or not autotuner.is_tuning_mode
 
 
@@ -402,7 +394,7 @@ class FmhaManager:
         # support follows that plan.
         available = tuple(type(fmha) for fmha in self.fmha_libs)
         self._planning_libs = tuple(fmha_cls for fmha_cls in available if fmha_cls.plans_steps())
-        self._paired_mixed_libs_src = None
+        self._paired_mixed_libs_src: list[Fmha] | None = None
         self._paired_mixed_libs: tuple[PhasedFmha, ...] = ()
         self._layer_idx = getattr(attn, "layer_idx", None)
         # Only a library that serves uniform generation rows alone makes the key check them.

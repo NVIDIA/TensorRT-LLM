@@ -1285,6 +1285,7 @@ class AttentionForwardArgs:
         return torch.int8 if self.sage_attn_qk_int8 else torch.float8_e4m3fn
 
     def shallow_copy(self) -> "AttentionForwardArgs":
+        """Return a shallow copy of this dataclass; every field is shared by reference."""
         copied = AttentionForwardArgs.__new__(AttentionForwardArgs)
         copied.output = self.output
         copied.output_sf = self.output_sf

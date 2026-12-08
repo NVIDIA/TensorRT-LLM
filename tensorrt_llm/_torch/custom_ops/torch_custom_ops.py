@@ -43,6 +43,7 @@ from ..cublaslt_utils import IS_CUBLASLT_AVAILABLE
 from ..cute_dsl_utils import (IS_CUTLASS_DSL_AVAILABLE,
                               IS_CUTLASS_DSL_RUBIN_AVAILABLE)
 from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE, get_env_enable_pdl
+from ..modules.low_m_gemm import LOWM_FP8_MMA_MAX_M
 from . import mxfp8_cute_pinned_tactics as _mxfp8_cute_pinned
 from .fast_custom_op import fast_custom_op
 from .mxfp8_gemm import MXFP8_DEFAULT_BACKENDS, MXFP8GemmUnifiedRunner
@@ -2631,8 +2632,6 @@ class RouterGemmRunner(TunableRunner):
 
 
 _ROUTER_GEMM_AUTOTUNED_OP = "trtllm::router_gemm_autotuned::gemm"
-# Matches lowm_fp8_mma_fits's M upper bound and the small-M tuning buckets (1..64).
-_SMALL_M_MAX_M = 64
 
 
 def small_m_applies_on_tuning_group(
@@ -2653,7 +2652,7 @@ def router_gemm_autotuned(input: torch.Tensor,
     tuner = AutoTuner.get()
     if (is_torch_compiling()
             or (not tuner.is_tuning_mode
-                and not (0 < input.shape[0] <= _SMALL_M_MAX_M))):
+                and not (0 < input.shape[0] <= LOWM_FP8_MMA_MAX_M))):
         return torch.ops.trtllm.dsv3_router_gemm_op(input,
                                                     weight.t(),
                                                     bias=None,
@@ -2750,7 +2749,7 @@ def fp8_block_scale_swiglu_prefers_bf16(
     tuner = AutoTuner.get()
     if not tuner.is_tuning_mode and (
             block_scale is None
-            or not (0 < gate_up.shape[0] <= _SMALL_M_MAX_M)):
+            or not (0 < gate_up.shape[0] <= LOWM_FP8_MMA_MAX_M)):
         return False
     runner = FP8BlockScaleSwigluGemmRunner(
         swiglu_limit, use_cute_dsl_rubin=use_cute_dsl_rubin)

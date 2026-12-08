@@ -58,12 +58,8 @@ _GEN_FMHA_COMPRESS_RATIO = 2
 
 
 def _fresh_forward_args(args: AttentionForwardArgs) -> AttentionForwardArgs:
-    """``dataclasses.replace(args)`` without re-running its init: every field of the slots
-    dataclass is an init field, so copying the slots is the same shallow copy."""
-    fresh = object.__new__(AttentionForwardArgs)
-    for name in AttentionForwardArgs.__slots__:
-        setattr(fresh, name, getattr(args, name))
-    return fresh
+    """``dataclasses.replace(args)`` without re-running its init."""
+    return args.shallow_copy()
 
 
 @functools.cache

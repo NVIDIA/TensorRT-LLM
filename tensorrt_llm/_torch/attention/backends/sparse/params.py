@@ -182,6 +182,7 @@ class SparseRuntimeParams:
     block_sparse_inputs: Optional[BlockSparseForwardInputs] = None
 
     def shallow_copy(self) -> "SparseRuntimeParams":
+        """Return a shallow copy of this dataclass; every field is shared by reference."""
         copied = SparseRuntimeParams.__new__(SparseRuntimeParams)
         copied.sparse_kv_indices = self.sparse_kv_indices
         copied.sparse_kv_offsets = self.sparse_kv_offsets

@@ -2658,6 +2658,7 @@ _UPLOAD_DEVICES = [
 
 def _upload_metadata(device):
     metadata = object.__new__(CSA2TrtllmMetadata)
+    metadata.fmha_step_caches = {}
     metadata.is_cuda_graph = False
     metadata.num_sparse_topk = 256
     for name in ("query_lens_host", "kv_lens", "prompt_lens_cpu", "host_request_types"):

@@ -130,19 +130,24 @@ def _host_max(t: torch.Tensor, start: int, end: int) -> int:
     return int(t[start:end].max())
 
 
-_HOST_MAX_CACHE_KEY = "phased.host_max"
+HOST_MAX_CACHE_KEY = "phased.host_max"
 
 
 def _cached_host_max(
     metadata: "TrtllmAttentionMetadata", t: torch.Tensor, start: int, end: int
 ) -> int:
-    """Per-step cached ``_host_max`` stored in ``metadata.fmha_step_caches``."""
+    """Per-step cached ``_host_max`` stored in ``metadata.fmha_step_caches``.
+
+    Host values derived from runtime length views are keyed by tensor identity; code
+    that updates ``kv_lens_runtime`` / ``prompt_lens_cpu_runtime`` in place or rebinds
+    them outside ``prepare()`` must drop them via ``metadata._drop_host_length_maxima()``.
+    """
     if not t.is_cpu:
-        return int(t[start:end].max())
+        return _host_max(t, start, end)
     step_caches = getattr(metadata, "fmha_step_caches", None)
     if not isinstance(step_caches, dict):
         return _host_max(t, start, end)
-    cache = step_caches.get(_HOST_MAX_CACHE_KEY)
+    cache = step_caches.get(HOST_MAX_CACHE_KEY)
     key = (id(t), start, end)
     if cache is not None:
         hit = cache.get(key)
@@ -152,8 +157,8 @@ def _cached_host_max(
             cache.clear()
     else:
         cache = {}
-        step_caches[_HOST_MAX_CACHE_KEY] = cache
-    val = int(t.numpy()[start:end].max())
+        step_caches[HOST_MAX_CACHE_KEY] = cache
+    val = _host_max(t, start, end)
     cache[key] = (t, val)
     return val
 

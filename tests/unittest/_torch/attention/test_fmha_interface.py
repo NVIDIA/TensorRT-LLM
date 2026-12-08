@@ -24,7 +24,7 @@ from fmha_test_utils import FakeAttention, FakePhasedFmha, native_batch, native_
 
 from tensorrt_llm._torch.attention.backends.fmha.fallback import NATIVE_FMHA_LIBS, FallbackFmha
 from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha, FmhaPhase
-from tensorrt_llm._torch.attention.backends.fmha.phased import PhasedFmha
+from tensorrt_llm._torch.attention.backends.fmha.phased import FmhaParams, PhasedFmha
 from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
@@ -433,10 +433,10 @@ def test_phased_fmha_host_max_tracks_step_updates() -> None:
     recorded: list[tuple[str, int, int | None]] = []
 
     class _RecordingPhasedFmha(FakePhasedFmha):
-        def run_context(self, params) -> None:
+        def run_context(self, params: FmhaParams) -> None:
             recorded.append(("context", params.input_seq_length, params.max_past_kv_length))
 
-        def run_generation(self, params) -> None:
+        def run_generation(self, params: FmhaParams) -> None:
             recorded.append(("generation", params.max_past_kv_length, None))
 
     with native_batch(torch.bfloat16, num_contexts=1, num_generations=1) as (attn, metadata, qkv):
