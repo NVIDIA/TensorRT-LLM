@@ -11,6 +11,7 @@ cases:
   member: tep4
   devices: 4
   llm:
+    checkpoint_format: mistral
     enable_chunked_prefill: false
     cuda_graph_config:
       enable_padding: true
@@ -59,6 +60,7 @@ cases:
   member: dep4
   devices: 4
   llm:
+    checkpoint_format: mistral
     enable_chunked_prefill: false
     cuda_graph_config:
       enable_padding: true
@@ -107,6 +109,7 @@ cases:
   member: tp4
   devices: 4
   llm:
+    checkpoint_format: mistral
     enable_chunked_prefill: false
     cuda_graph_config:
       enable_padding: true
@@ -155,6 +158,7 @@ cases:
   member: dep4
   devices: 4
   llm:
+    checkpoint_format: mistral
     enable_chunked_prefill: false
     cuda_graph_config:
       enable_padding: true
