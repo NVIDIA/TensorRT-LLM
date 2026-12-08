@@ -93,6 +93,10 @@ if TYPE_CHECKING:
     TLLM_NCCL_SYMMETRIC_ZERO_COPY: Optional[str]
     TRTLLM_PROXY_BATCH_REQUESTS: Optional[str]
     TRTLLM_GPU_KEEPALIVE: Optional[str]
+    TLLM_ENGINE_ENDPOINT: Optional[str]
+    TLLM_ENGINE_READY_TIMEOUT: Optional[str]
+    TLLM_ENGINE_CONTROL_TIMEOUT: Optional[str]
+    TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG: bool
     # Launcher-internal variables.
     TRTLLM_DISAGG_CONFIG_FILE: str
     TRTLLM_DISAGG_COORDINATOR_URL: str
@@ -561,6 +565,49 @@ _DEPLOY: tuple[EnvVar, ...] = (
         also_read_by=(
             "tensorrt_llm/_torch/pyexecutor/checkpoint.py",
             "tensorrt_llm/_torch/pyexecutor/gpu_keepalive.py",
+        ),
+    ),
+    EnvVar(
+        "TLLM_ENGINE_ENDPOINT",
+        "deploy",
+        _raw("TLLM_ENGINE_ENDPOINT"),
+        default="unset",
+        description=(
+            "Remote trtllm.engine.v1 gRPC endpoint attached by trtllm-serve when running in "
+            "CPU-only gRPC frontend mode."
+        ),
+    ),
+    EnvVar(
+        "TLLM_ENGINE_READY_TIMEOUT",
+        "deploy",
+        _raw("TLLM_ENGINE_READY_TIMEOUT"),
+        default="unset",
+        description=(
+            "Optional startup readiness timeout in seconds for the remote trtllm.engine.v1 gRPC "
+            "engine configured via TLLM_ENGINE_ENDPOINT."
+        ),
+    ),
+    EnvVar(
+        "TLLM_ENGINE_CONTROL_TIMEOUT",
+        "deploy",
+        _raw("TLLM_ENGINE_CONTROL_TIMEOUT"),
+        default="unset",
+        description=(
+            "Optional control-RPC timeout in seconds for the remote trtllm.engine.v1 gRPC engine "
+            "configured via TLLM_ENGINE_ENDPOINT."
+        ),
+    ),
+    EnvVar(
+        "TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG",
+        "deploy",
+        lambda: (
+            os.getenv("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", "").strip().lower()
+            in ("1", "true", "yes", "on")
+        ),
+        default="unset (false)",
+        description=(
+            "Include gRPC endpoint and session_id debug fields in server_info when set to "
+            "1, true, yes, or on."
         ),
     ),
 )

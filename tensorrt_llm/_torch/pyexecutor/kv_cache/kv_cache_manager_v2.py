@@ -806,18 +806,6 @@ def get_host_memory_limits(mapping: Mapping) -> HostMemoryLimits:
     return HostMemoryLimits(local_ranks, mem_available, memlock_limit)
 
 
-def _skips_auto_host_tier(has_cp_helix: bool, is_disagg: bool, spec_config) -> bool:
-    """Whether to leave out the automatic host tier.
-
-    Suspending a DSpark request under aggregated helix is not validated yet, so
-    that combination keeps a GPU-only pool, where recompute-pause reclaims
-    pages. An explicit ``host_cache_size`` still provisions a tier.
-    """
-    return (
-        has_cp_helix and not is_disagg and getattr(spec_config, "decoding_type", None) == "DSpark"
-    )
-
-
 def _compute_auto_host_tier_quota(
     quota: int,
     local_ranks: int,
@@ -1039,8 +1027,10 @@ def _host_tier_numa_node(quota: int, mapping: Mapping) -> int:
         if available < quota * ranks_on_node:
             problem = (
                 f"kv_cache_config.host_cache_bind_to_gpu_numa_node: NUMA node {node} of "
-                f"{placement[0]} has {available} bytes available, but {ranks_on_node} rank(s) "
-                f"bind {quota}-byte host cache tiers to it ({quota * ranks_on_node} bytes). "
+                f"{placement[0]} has {available} bytes available (after any memory already taken "
+                f"on the node, such as a remote cache donation via remote_cache_config.donor.size), "
+                f"but {ranks_on_node} rank(s) bind {quota}-byte host cache tiers to it "
+                f"({quota * ranks_on_node} bytes). "
                 "Lower kv_cache_config.host_cache_size or turn the field off."
             )
     failed = int(problem is not None)
@@ -2384,6 +2374,7 @@ class KVCacheManagerV2(BaseResourceManager):
     gen_preemption_headroom: int = 0
     # Host memory this rank donates to remote cache levels (remote_cache_config.donor); closed by shutdown().
     _remote_donor: Optional["RemoteMemDonor"] = None
+    _donation_prefers_gpu_node: bool = True
     # The remote config of a donation this manager owns, started or not; a failure leaves its marker.
     _planned_donation: Optional[RemoteCacheConfig] = None
     # True while a __init__ wrapped by _withdraws_remote_donation_on_error runs.
@@ -3268,12 +3259,6 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         elif kv_cache_config.host_cache_size is not None and kv_cache_config.host_cache_size >= 0:
             host_quota = kv_cache_config.host_cache_size
-        elif _skips_auto_host_tier(self._has_cp_helix, is_disagg, spec_config):
-            host_quota = 0
-            logger.info(
-                "KV cache manager v2 automatic host tier disabled under aggregated "
-                "helix with DSpark; set kv_cache_config.host_cache_size to enable one."
-            )
         else:
             # The V2 MAX_UTILIZATION scheduler relies on suspend/resume to
             # evict and later restore KV cache pages. Without a secondary
@@ -3371,6 +3356,7 @@ class KVCacheManagerV2(BaseResourceManager):
             if kv_cache_config.host_cache_bind_to_gpu_numa_node:
                 host_tier_numa_node = _host_tier_numa_node(int(host_quota), mapping)
             cache_tiers.append(HostCacheTierConfig(quota=int(host_quota)))
+        self._donation_prefers_gpu_node = host_tier_numa_node is None
         disk_cache_size = kv_cache_config.disk_cache_size
         if disk_cache_size is not None and disk_cache_size > 0:
             disk_cache_path = kv_cache_config.disk_cache_path
@@ -7957,6 +7943,19 @@ class KVCacheManagerV2(BaseResourceManager):
         """Whether any remote cache level of this manager failed on this rank (a transfer or its donor did)."""
         return self.impl.any_remote_level_failed
 
+    def has_evictable_gpu_pages(self) -> bool:
+        """True when some GPU page can still be evicted to make room.
+
+        Counts, across all pool groups, suspended pages still on GPU when a
+        tier below exists, and reusable cached blocks. A failed allocation
+        evicts nothing, so this can stay True with too few evictable pages to
+        help. With a live tier below GPU, False means no suspended request has
+        pages left on GPU. Every CP rank gets the same answer under aggregated
+        Helix, since one ledger block is one page per rank and quotas are
+        MIN-synced.
+        """
+        return any(stats.evictable > 0 for stats in self._get_storage_statistics(GPU_LEVEL))
+
     def has_pending_preemption(self) -> bool:
         """True while a deferred preemption is still waiting on a connector."""
         return bool(self._pending_preemption)
@@ -10185,7 +10184,11 @@ class KVCacheManagerV2(BaseResourceManager):
         )
         if remote_config.donor is not None and self._remote_donor is None:
             # This rank's memory joins the pool before its own cache exists: clients wait for donors.
-            self._remote_donor = start_donation(remote_config, torch.cuda.current_device())
+            self._remote_donor = start_donation(
+                remote_config,
+                torch.cuda.current_device(),
+                prefer_gpu_numa_node=self._donation_prefers_gpu_node,
+            )
         level = remote_config.level
         if level is not None:
             if level.expected is not None:
