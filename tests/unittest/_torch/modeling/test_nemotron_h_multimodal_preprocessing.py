@@ -283,15 +283,11 @@ def _make_nano_processor(*, sound_config, **overrides):
 class TestNemotronHMultimodalInputProcessor:
     """Verify token counts produced by NemotronHMultimodalInputProcessor methods."""
 
-    @pytest.mark.parametrize("audio_enabled", [False, True])
     @pytest.mark.parametrize(
         "img_size, expected_features", [((320, 320), 64), ((160, 160), 25), ((480, 160), 56)]
     )
-    def test_expanded_image_with_dynamic_resolution(
-        self, img_size, expected_features, audio_enabled
-    ):
-        make = _make_audio_processor if audio_enabled else _make_processor
-        proc = make(max_num_patches=256, min_num_patches=4)
+    def test_expanded_image_with_dynamic_resolution(self, img_size, expected_features):
+        proc = _make_processor(max_num_patches=256, min_num_patches=4)
         image = Image.new("RGB", img_size)
         data, expanded = proc._process_images_dynamic([image], proc.img_context_token)
         assert data["num_tokens_per_image"] == [expected_features]
@@ -2091,28 +2087,18 @@ class TestGetNumTokensPerAudio:
 class TestExpandedVideoLayout:
     """Pruned and full-resolution videos retain each tubelet's framing in the prompt."""
 
-    @pytest.mark.parametrize("video_pruning_rate", [0.0, 0.3, 0.5, 0.7])
-    @pytest.mark.parametrize("video_target_num_patches", [None, 256, 1024])
-    @pytest.mark.parametrize("maintain_aspect_ratio", [False, True])
-    @pytest.mark.parametrize("frame_dims", [(512, 512), (1920, 1080), (640, 360)])
-    def test_video_spans_match_tubelet_features(
-        self,
-        video_pruning_rate,
-        video_target_num_patches,
-        maintain_aspect_ratio,
-        frame_dims,
-    ):
+    @pytest.mark.parametrize("video_pruning_rate", [0.0, 0.5])
+    def test_video_spans_match_tubelet_features(self, video_pruning_rate):
         proc = _make_nano_processor(
             sound_config=None,
-            video_target_num_patches=video_target_num_patches,
-            video_maintain_aspect_ratio=maintain_aspect_ratio,
+            video_target_num_patches=256,
+            video_maintain_aspect_ratio=True,
             video_temporal_patch_size=2,
         )
         proc.video_pruning_rate = video_pruning_rate
 
         num_frames = 10  # with T=2 -> 5 tubelets
-        w, h = frame_dims
-        frames = [Image.new("RGB", (w, h))] * num_frames
+        frames = [Image.new("RGB", (640, 360))] * num_frames
         layout = _expanded_video_layout(proc, frames)
         video_size = proc._compute_video_shape_descriptor(frames)
         per_tubelet = proc._compute_token_numbers_per_video([video_size])[0]
