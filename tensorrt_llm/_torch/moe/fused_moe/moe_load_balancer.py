@@ -1296,7 +1296,8 @@ def _create_warmup_placement(
         model_config: "ModelConfig", ep_rank: int,
         ep_size: int) -> Optional["WarmupPlacementController"]:
     """The controller of ``moe_load_balancer.warmup_placement``, or None when unset."""
-    from .moe_warmup_placement import (WarmupPlacementController,
+    from .moe_warmup_placement import (OnlineDriftConfig,
+                                       WarmupPlacementController,
                                        register_controller)
     settings = model_config.moe_load_balancer.warmup_placement
     if settings is None:
@@ -1306,10 +1307,13 @@ def _create_warmup_placement(
     if text_config is None:
         text_config = model_config.pretrained_config
     num_layers = getattr(text_config, "num_hidden_layers", None)
+    drift_config = OnlineDriftConfig(step_ema=settings.step_ema,
+                                     drift_alpha=settings.drift_alpha)
     controller = WarmupPlacementController(settings,
                                            ep_rank=ep_rank,
                                            ep_size=ep_size,
-                                           num_target_layers=num_layers)
+                                           num_target_layers=num_layers,
+                                           drift_config=drift_config)
     register_controller(controller)
     return controller
 

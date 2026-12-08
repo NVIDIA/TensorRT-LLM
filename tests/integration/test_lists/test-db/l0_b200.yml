@@ -161,6 +161,7 @@ l0_b200:
   - unittest/_torch/speculative/test_spec_store_scatter.py
   - unittest/_torch/speculative/test_verify_logits_dtype.py
   # Fused DS-V4 routing and activation quantization for the TRTLLM and MegaMoE backends.
+  - unittest/_torch/moe/test_moe_warmup_placement.py::test_count_routing_early_exit_mask_and_cuda_graph
   - unittest/_torch/moe/test_moe_module.py::test_dsv4_fused_route_quant_matches_separate_launches
   - unittest/_torch/moe/test_moe_module.py::test_dspark_draft_fused_route_quant_matches_separate_launches
   - unittest/_torch/modules/test_gated_mlp.py::test_fp8_block_scale_mlp_small_m_matches_deep_gemm
@@ -390,7 +391,7 @@ l0_b200:
   - unittest/_torch/modeling/test_musespark_open_moe_prepare_overlap.py
   # The single-GPU layer-wise benchmark cases in one entry, so they share one inner pytest
   # session and its nsys capability check instead of paying for both per case.
-  - unittest/tools/test_layer_wise_benchmarks.py::test_deepseek_r1_ctx_dep[1] unittest/tools/test_layer_wise_benchmarks.py::test_nemotron_gen_dep[1] unittest/tools/test_layer_wise_benchmarks.py::test_qwen3_next_gen_tep[1] unittest/tools/test_layer_wise_benchmarks.py::test_kimi_k3_gen_dep[1]
+  - unittest/tools/test_layer_wise_benchmarks.py::test_deepseek_r1_ctx_dep[1] unittest/tools/test_layer_wise_benchmarks.py::test_nemotron_gen_dep[1] unittest/tools/test_layer_wise_benchmarks.py::test_qwen3_next_gen_tep[1] unittest/tools/test_layer_wise_benchmarks.py::test_kimi_k3_gen_dep[1] unittest/tools/test_layer_wise_benchmarks.py::test_gpt_oss_gen_engine[1]
   - unittest/tools/test_layer_wise_benchmarks.py::test_performance_alignment[1]
   - unittest/kv_cache_manager_v2_tests -k "not RemoteInPlaceOfDisk"
   - llmapi/test_llm_api_connector.py::test_connector_priorities[kv_cache_manager_v1]
