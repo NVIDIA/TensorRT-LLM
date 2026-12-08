@@ -44,8 +44,6 @@ Calls:
       launch.py of a kernel package for its attention.
 """
 
-import functools
-
 import torch
 
 from ..constants import COMP_CHANNELS, KEY_TILE
@@ -85,12 +83,11 @@ def max_comp_channels() -> int:
     return COMP_CHANNELS
 
 
-@functools.cache
 def _layout(
     pv: str, b: int, s: int, h: int, nsm: int, rank: tuple[int, int], bases: str
 ) -> tuple[Layout, int]:
     """Return the buffers of one call in workspace order (the layout of the kernel package of PV format pv) and
-    their bytes, built once per PV format, shape, SM count, rank and bases kind."""
+    their bytes."""
     layout = _KERNELS[pv].layout(b, s, h, nsm, rank, bases)
     return layout, workspace_bytes(layout)
 

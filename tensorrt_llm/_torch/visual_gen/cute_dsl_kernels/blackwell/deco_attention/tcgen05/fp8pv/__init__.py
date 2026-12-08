@@ -29,8 +29,6 @@ Attention:
       eight key tiles.
 """
 
-import functools
-
 import torch
 
 from ...constants import HEAD_DIM, QK_ROW_BYTES, key_tiles, qk_channels, qk_scale_atoms
@@ -39,10 +37,8 @@ from ...runtime import Layout
 from . import launch, prep
 
 
-@functools.cache
 def layout(b: int, s: int, h: int, rank: tuple[int, int], bases: str, nsm: int) -> Layout:
-    """Return the buffers of one call in workspace order, name -> (dtype, shape): the operands, then the scratch.
-    Built once per shape, rank, bases and SM count; read only."""
+    """Return the buffers of one call in workspace order, name -> (dtype, shape): the operands, then the scratch."""
     tiles = key_tiles(s)
     atoms = qk_scale_atoms(qk_channels(rank))
     return {
