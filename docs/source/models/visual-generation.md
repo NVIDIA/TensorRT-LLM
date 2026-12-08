@@ -231,16 +231,12 @@ are not supported. See the
   `modular_model_index.json`, `transformer/config.json`, `text_encoder/*`, `vae/*` and
   `variants/<variant>/*`, then pass the local directory.
 - `nvfp4` and `fp8r` checkpoints, and load-time `FP8_PER_CHANNEL_PER_TOKEN`, run fused GEMM
-  kernels automatically on SM100/SM103/SM107 (and `nvfp4` on SM120/SM121 at `tp_size` 1); blocks
-  that don't fit keep TRT-LLM's GEMMs. `TRTLLM_DISABLE_FLUX3_FUSED_KERNELS=1` turns the fused
-  GEMMs and the fused AdaLN off everywhere.
-  The SM100/SM103/SM107 kernels launch with PDL, so `TRTLLM_ENABLE_PDL=0` keeps TRT-LLM's GEMMs there.
-  At `TLLM_LOG_LEVEL=info` the load log reports how many blocks fused. Set
-  `TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE=1` to autotune the fused `fp8r` GEMMs during warmup (needs
-  `torch_compile_config.enable_autotune`, on by default); tactics are cached under
-  `TRTLLM_FLUX3_PRIMS_TS_CACHE_DIR` (default `~/.cache/tensorrt_llm/flux3_prims_ts`), which every
-  rank must be able to read, and later warmups load them. Without tactics the pinned tiles run,
-  with a warning.
+  kernels on SM100/SM103/SM107 (these need `TRTLLM_ENABLE_PDL=1`, the default) and, for `nvfp4`,
+  on SM120/SM121 at `tp_size` 1. `TRTLLM_DISABLE_FLUX3_FUSED_KERNELS=1` turns them and the
+  fused AdaLN off.
+- `TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE=1` autotunes the fused `fp8r` GEMMs during warmup and caches the
+  tactics in `TRTLLM_FLUX3_PRIMS_TS_CACHE_DIR` (default `~/.cache/tensorrt_llm/flux3_prims_ts`),
+  which every rank must be able to read.
 - SOL-Attn is recommended with `tau: 1.0` and `disabled_until_timestep: 0.96`. It requires
   `parallel_config.ulysses_size: 1`.
 - For VC-Attention, set `algorithm: vc_attention` with `repair_budget: 0.005` to run faster
