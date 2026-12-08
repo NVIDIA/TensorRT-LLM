@@ -999,6 +999,18 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
                 "pixel_values_videos": processed["pixel_values_videos"].to(self._dtype),
                 "video_grid_thw": processed["video_grid_thw"],
             }
+        if images and video_datas:
+            # Images and video frames expand to one token; the text markers
+            # give the prompt order.
+            image_token, video_token = self.processor.image_token, self.processor.video_token
+            seen = {"image": 0, "video": 0}
+            refs = []
+            pattern = f"{re.escape(image_token)}|{re.escape(video_token)}"
+            for marker in re.findall(pattern, text_prompt):
+                modality = "image" if marker == image_token else "video"
+                refs.append((modality, seen[modality]))
+                seen[modality] += 1
+            multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(refs)
         fused_input_ids = processed["input_ids"][0]
         return fused_input_ids.to(torch.int32).tolist(), {"multimodal_data": multimodal_data}
 

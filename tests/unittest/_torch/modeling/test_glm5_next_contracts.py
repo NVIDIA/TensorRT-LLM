@@ -374,6 +374,33 @@ def test_mixed_processor_kwargs(overrides, image_rescale, video_rescale, sample_
     assert kwargs["videos_kwargs"] is not overrides.get("videos_kwargs")
 
 
+@pytest.mark.cpu_only
+def test_mixed_items_follow_the_prompt_markers():
+    from PIL import Image
+
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+    from tensorrt_llm.inputs.multimodal import get_multimodal_item_metadata
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+    from tensorrt_llm.llmapi import SamplingParams
+
+    processor = Glm5NextInputProcessor("unused", _config(), tokenizer=Mock())
+    processor._processor = Mock(
+        image_token="<|image|>",
+        video_token="<|video|>",
+        return_value={"input_ids": torch.tensor([[1, 2]])},
+    )
+    video = VideoData(frames=[torch.zeros(3, 28, 28)] * 2, metadata={})
+    _, extra = processor.call_with_text_prompt(
+        {
+            "prompt": "<|video|>then<|image|><|video|>",
+            "multi_modal_data": {"image": [Image.new("RGB", (28, 28))], "video": [video, video]},
+        },
+        SamplingParams(),
+    )
+    metadata = get_multimodal_item_metadata(extra["multimodal_data"])
+    assert metadata.item_refs == (("video", 0), ("image", 0), ("video", 1))
+
+
 @pytest.fixture
 def glm_processor():
     native = pytest.importorskip("transformers.models.glm5_next.processing_glm5_next")

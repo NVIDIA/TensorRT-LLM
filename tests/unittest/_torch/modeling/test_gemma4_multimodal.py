@@ -2083,6 +2083,14 @@ class TestGemma4EncoderItems(unittest.TestCase):
         metadata = unified.get_mm_item_metadata([], {"image": image})
         self.assertEqual(metadata.output_embedding_lengths, (2, 4))
         self.assertIsNone(metadata.encoder_token_lengths)
+        # Mixed modalities without an item order follow their prompt slots.
+        unified._config = SimpleNamespace(image_token_id=7, audio_token_id=8)
+        audio = {"audio_features": torch.zeros(1, 3, 4)}
+        metadata = unified.get_mm_item_metadata(
+            [7, 7, 0, 8, 8, 8, 0, 7, 7, 7, 7], {"image": image, "audio": audio}
+        )
+        self.assertEqual(metadata.item_refs, (("image", 0), ("audio", 0), ("image", 1)))
+        self.assertEqual(metadata.output_embedding_lengths, (2, 3, 4))
 
 
 # ---------------------------------------------------------------------------
