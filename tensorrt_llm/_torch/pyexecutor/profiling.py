@@ -958,7 +958,7 @@ class PyExecutorProfileManager:
         if self._executor.print_log and self._metrics_log_rank_enabled:
             kv_pool_text = (
                 self._kv_pool_log_text(record) if self._kv_pool_log_enabled else ""
-            ) + getattr(self._executor, "batch_wait_iter_log", "")
+            ) + self._executor.batch_wait_iter_log
             self.metrics_logger.emit(record, kv_pool_text=kv_pool_text)
 
     def _sample_kv_pools(self, snapshot: Mapping) -> None:

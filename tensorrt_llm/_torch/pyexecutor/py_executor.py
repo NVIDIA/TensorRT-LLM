@@ -980,6 +980,8 @@ class PyExecutor:
     ctx_decoder_batcher: Optional[CtxDecoderBatcher] = None
     # Process-wide PyTorch CUDA memory fraction applied for this executor on creation.
     _torch_mem_fraction: Optional[float] = None
+    enable_batch_waiting: bool = False
+    batch_wait_iter_log: str = ""
 
     def __init__(
         self,
@@ -2533,8 +2535,7 @@ class PyExecutor:
                     node_server.close()
                     self._openengine_node_server = None
                 self._executor_loop_cleanup()
-                if getattr(self, "enable_batch_waiting", False):
-                    # Flush the counters accumulated since the last periodic log.
+                if self.enable_batch_waiting:
                     self._maybe_log_batch_wait_stats(force=True)
             finally:
                 if not crashed:
@@ -11662,12 +11663,8 @@ class PyExecutor:
         - Every scheduled context request has been held fewer than `self.batch_wait_timeout_iters` iterations.
         - The number of scheduled tokens (both context and generation) is smaller than `self.batch_wait_max_tokens_ratio * self.max_num_tokens`
 
-        Each request counts its own held iterations (`py_batch_wait_iters`). A released request gets the
-        full count, so it is never held again: neither its continuation chunks nor a request a capacity
-        filter defers after a timeout or token release. Context that `_schedule` admits without a wait
-        check is marked only once it is actually scheduled (see `_release_batch_wait`).
-        A request is therefore held for at most `batch_wait_timeout_iters` iterations in total, however the
-        scheduler orders it.
+        Held iterations are tracked per request (`py_batch_wait_iters`); once released,
+        a request is marked at the limit and never held again.
         """
         limit = self.batch_wait_timeout_iters
         if any(req.py_batch_wait_iters >= limit for req in context_requests):
@@ -11689,27 +11686,19 @@ class PyExecutor:
         return []
 
     def _init_batch_wait_stats(self) -> None:
-        # The largest per-request hold count of the current held iteration, 0 otherwise.
         self.batch_wait_iters_count = 0
         self._batch_wait_stats = dict.fromkeys(
             ("held_iters", "release_timeout", "release_drain", "release_tokens",
              "max_hold"), 0)
         self._batch_wait_stats_logged = dict(self._batch_wait_stats)
         self._batch_wait_stats_logged_at = time.monotonic()
-        # Appended to the iteration log line: the hold count of a held
-        # iteration, "" otherwise.
         self.batch_wait_iter_log = ""
 
     def _release_batch_wait(self, context_requests: list[LlmRequest],
                             reason: str) -> list[LlmRequest]:
-        """Admit `context_requests` and mark them released so they are never held again.
+        """Admit `context_requests` and mark them at the hold limit so they are not held again.
 
-        A "timeout" or "tokens" release marks the whole list the wait logic released, before the capacity
-        filters in `_schedule` (Mamba capacity, attended-KV cap), so a request those filters defer is not
-        held again on a later pass. A "drain" release (context admitted without a wait check, e.g. with no
-        generation scheduled) marks only the requests `_schedule` finally schedules, after those filters:
-        a request they defer keeps its count, so it can still be held on a later pass. A "drain" release
-        is counted only when it ends a hold.
+        `drain` releases apply after capacity filters and count only when ending a hold.
         """
         limit = self.batch_wait_timeout_iters
         if reason != "drain" or any(0 < req.py_batch_wait_iters < limit
@@ -12061,8 +12050,6 @@ class PyExecutor:
             batch_wait_held = not scheduled_context_requests
         elif self.enable_batch_waiting and len(
                 scheduler_output.context_requests) > 0:
-            # Context admitted without a wait check (e.g. no generation
-            # scheduled) is released as well, after the capacity filters below.
             release_without_wait_check = True
 
         num_fitting = scheduler_output.num_fitting_requests
@@ -12091,10 +12078,7 @@ class PyExecutor:
 
         if self.enable_batch_waiting:
             if release_without_wait_check:
-                # Mark only the context requests that survived the capacity
-                # filters, so they are never held later. A request the filters
-                # deferred keeps its count, so it can still be held on a later
-                # pass.
+                # Mark only context requests surviving capacity filters.
                 self._release_batch_wait(scheduled_context_requests, "drain")
             self.batch_wait_iter_log = (
                 f", batch_wait_hold = {self.batch_wait_iters_count}"

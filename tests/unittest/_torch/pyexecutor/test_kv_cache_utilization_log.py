@@ -57,6 +57,7 @@ def _executor(manager, is_v2=True):
         _is_kv_manager_v2=is_v2,
         is_warmup=False,
         print_log=True,
+        batch_wait_iter_log="",
         _perf_metrics=PerfMetricsCollector(),
     )
 
