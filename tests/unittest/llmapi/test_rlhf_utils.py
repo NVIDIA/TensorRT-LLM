@@ -522,6 +522,31 @@ def test_update_weights_blocks_reconstruction_during_deserialization(
             )
             for field in ("ref_counter_handle", "event_handle")
         ],
+        pytest.param(
+            [("weight", (rebuild_cuda_tensor, _make_cuda_handle_args(tensor_size=(True, 2))))],
+            "invalid metadata",
+            id="bool_tensor_size",
+        ),
+        pytest.param(
+            [("weight", (rebuild_cuda_tensor, _make_cuda_handle_args(tensor_offset=-1)))],
+            "invalid metadata",
+            id="negative_tensor_offset",
+        ),
+        pytest.param(
+            [("weight", (rebuild_cuda_tensor, _make_cuda_handle_args(requires_grad=1)))],
+            "invalid metadata",
+            id="non_bool_requires_grad",
+        ),
+        pytest.param(
+            [("weight", (rebuild_cuda_tensor, _make_cuda_handle_args(storage_handle="x")))],
+            "invalid metadata",
+            id="non_bytes_storage_handle",
+        ),
+        pytest.param(
+            [("weight", (rebuild_cuda_tensor, _make_cuda_handle_args(ref_counter_offset=-1)))],
+            "invalid metadata",
+            id="negative_ref_counter_offset",
+        ),
     ],
 )
 def test_update_weights_rejects_invalid_handle_metadata_before_reconstruction(
@@ -553,6 +578,16 @@ def test_update_weights_rejects_invalid_handle_metadata_before_reconstruction(
             pickle.dumps([], protocol=4) + b"\x00",
             "pickle is malformed",
             id="trailing_bytes_after_stop",
+        ),
+        pytest.param(
+            b"\x80\x04\x8c\x05torch\x8c\x04Size\x93J\xff\xff\xff\xff\x85\x85R.",
+            "Unsupported REDUCE",
+            id="negative_size_reduce",
+        ),
+        pytest.param(
+            b"ctorch extra\nTensor\n.",
+            "pickle is malformed",
+            id="global_module_with_space",
         ),
     ],
 )
