@@ -9960,7 +9960,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
     from ..attention.kernels.blackwell.paged_mqa_logits.mqa_logits_util import (
         is_uneven_split, legal_atoms, validate_atom_split)
 
-    @functools.lru_cache(maxsize=128)
+    @functools.lru_cache(maxsize=128, typed=True)
     def _validated_atom_split(next_n: int, num_heads: int,
                               num_next_n_atoms: int, atom: Optional[int],
                               max_n_tile: int) -> Tuple[int, bool]:

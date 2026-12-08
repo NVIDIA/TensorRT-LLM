@@ -826,11 +826,6 @@ class AutoTunerProfilingCache:
 
         return False, *self.fallback_entry()
 
-    @staticmethod
-    @lru_cache(maxsize=1024)
-    def _format_unique_id(unique_id) -> str:
-        return str(unique_id)
-
     def get_cache_key(
         self,
         custom_op: str,
@@ -839,15 +834,10 @@ class AutoTunerProfilingCache:
         tuning_config: TuningConfig,
         apply_map_to_tuning_buckets: bool = True,
     ) -> Tuple:
-        uid = runner.unique_id()
-        try:
-            uid_str = self._format_unique_id(uid)
-        except TypeError:
-            uid_str = str(uid)
         cache_key = (
             custom_op,
             runner.__class__.__name__,
-            uid_str,
+            str(runner.unique_id()),
             AutoTuner._find_nearest_profile(
                 input_shapes,
                 tuning_config.dynamic_tensor_specs,

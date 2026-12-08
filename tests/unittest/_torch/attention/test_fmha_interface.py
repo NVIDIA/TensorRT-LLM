@@ -464,3 +464,18 @@ def test_phased_fmha_host_max_tracks_step_updates() -> None:
                 ("context", 12, 12),
                 ("generation", 15, None),
             ]
+
+    with native_batch(torch.bfloat16, num_contexts=0, num_generations=1) as (attn, metadata, qkv):
+        fmha = _RecordingPhasedFmha(attn, {FmhaPhase.GENERATION}, "rec", [])
+        forward_args = native_forward_args(attn, metadata, qkv)
+        with torch.inference_mode():
+            recorded.clear()
+            kv_lens_before = metadata.kv_lens_runtime
+            fmha.forward(qkv, None, None, metadata, forward_args)
+            assert recorded == [("generation", 9, None)]
+
+            metadata.prepare_steady_gen_step(num_real=1, refresh_block_offsets=False)
+            assert metadata.kv_lens_runtime is kv_lens_before
+            recorded.clear()
+            fmha.forward(qkv, None, None, metadata, forward_args)
+            assert recorded == [("generation", 10, None)]
