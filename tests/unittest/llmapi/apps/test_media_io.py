@@ -14,6 +14,7 @@ from PIL import Image
 import tensorrt_llm.inputs.media_io as media_io_module
 from tensorrt_llm.inputs import MultimodalDataTracker
 from tensorrt_llm.inputs.media_io import AudioMediaIO, BaseMediaIO, ImageMediaIO, VideoMediaIO
+from tensorrt_llm.inputs.utils import load_image
 from tensorrt_llm.metrics.perf_utils import _input_processing_observer
 from tensorrt_llm.serve.chat_utils import parse_chat_message_content_part
 
@@ -336,14 +337,11 @@ class TestAudioDecodedSizeLimit:
         reservation.commit.assert_not_called()
         reservation.release.assert_called_once()
 
-    def test_audio_base64_over_encoded_limit_is_rejected(self, monkeypatch, audio_reads):
+    def test_audio_base64_over_encoded_limit_is_rejected(self, monkeypatch):
         encoded = _flac_bytes(frames=self.LIMIT // 2, channels=2)
         monkeypatch.setattr(media_io_module, "_MAX_RESPONSE_BYTES", len(encoded) // 2)
         with pytest.raises(ValueError, match="Base64 media input exceeds"):
             AudioMediaIO().load_base64("audio/flac", base64.b64encode(encoded).decode())
-        with pytest.raises(ValueError, match="Media input exceeds"):
-            AudioMediaIO().load_bytes(encoded)
-        assert audio_reads == []
 
     @pytest.mark.asyncio
     async def test_chat_audio_part_over_limit_is_rejected(self):
@@ -357,12 +355,28 @@ class TestAudioDecodedSizeLimit:
             await result["data"]
 
 
-def test_image_bytes_over_encoded_limit_are_rejected(monkeypatch):
+def test_offline_media_has_no_encoded_size_limit(monkeypatch, tmp_path):
+    # The limit applies to downloads and video, not to the caller's own image or audio.
     buffer = BytesIO()
     Image.new("RGB", (4, 3)).save(buffer, format="PNG")
     png = buffer.getvalue()
-    monkeypatch.setattr(media_io_module, "_MAX_RESPONSE_BYTES", len(png) - 1)
-    with pytest.raises(ValueError, match="Media input exceeds"):
-        ImageMediaIO().load_bytes(png)
-    monkeypatch.setattr(media_io_module, "_MAX_RESPONSE_BYTES", len(png))
-    assert ImageMediaIO().load_bytes(png).size == (4, 3)
+    path = tmp_path / "image.png"
+    path.write_bytes(png)
+    data_uri = "data:image/png;base64," + base64.b64encode(png).decode()
+    flac = _flac_bytes(frames=8, channels=1)
+    monkeypatch.setattr(media_io_module, "_MAX_RESPONSE_BYTES", 4)
+    assert media_io_module.read_media_bytes(png) == png
+    assert media_io_module.read_media_bytes(path) == png
+    assert media_io_module.read_media_bytes(data_uri) == png
+    loader = ImageMediaIO()
+    assert loader.load_bytes(png).size == (4, 3)
+    assert loader.load_file(str(path)).size == (4, 3)
+    assert loader.load_base64("image/png", base64.b64encode(png).decode()).size == (4, 3)
+    assert len(AudioMediaIO().load_bytes(flac)[0]) == 8
+    # A video locator is refused before it is read or decoded.
+    for locator in (png, path, str(path), data_uri):
+        with pytest.raises(ValueError, match="exceeds maximum allowed size"):
+            media_io_module.read_media_bytes(locator, limited=True)
+    # The offline image loader reports a missing file as PIL does.
+    with pytest.raises(FileNotFoundError):
+        load_image(str(tmp_path / "missing.png"))

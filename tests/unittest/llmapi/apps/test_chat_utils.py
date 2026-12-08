@@ -1242,6 +1242,27 @@ class TestRequestLocalMediaPaths:
         assert image.size == (8, 8)
 
     @pytest.mark.asyncio
+    async def test_file_that_grows_after_the_size_check_is_refused(self, monkeypatch, media_dirs):
+        """The size limit holds for the bytes read, not only for the size seen at open."""
+        from tensorrt_llm.inputs import media_io
+
+        allowed, _ = media_dirs
+        monkeypatch.setenv(self._ENV, str(allowed))
+        path = allowed / "img.png"
+        monkeypatch.setattr(media_io, "_MAX_RESPONSE_BYTES", path.stat().st_size)
+        real_open = media_io.open_allowed_local_media
+
+        def open_then_grow(url):
+            fd = real_open(url)
+            with open(path, "ab") as grown:
+                grown.write(b"\0")
+            return fd
+
+        monkeypatch.setattr(media_io, "open_allowed_local_media", open_then_grow)
+        with pytest.raises(ValueError, match="exceeds maximum allowed size"):
+            await self._load(f"file://{path}")
+
+    @pytest.mark.asyncio
     async def test_loaded_without_descriptor_directory(self, monkeypatch, media_dirs):
         """Without /proc/self/fd the open file is read into memory and decoded from bytes."""
         allowed, _ = media_dirs

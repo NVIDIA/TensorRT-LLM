@@ -177,7 +177,7 @@ async def _close_aiohttp_session() -> None:
         await session.close()
 
 
-# Maximum encoded media size (200 MiB).
+# Maximum allowed response size and encoded video input size (200 MiB).
 _MAX_RESPONSE_BYTES = 200 * 1024 * 1024
 
 # Chunk size used while enforcing the response size cap.
@@ -1123,9 +1123,10 @@ def is_local_media_url(url: str) -> bool:
     return urlparse(url).scheme in ("", "file")
 
 
-# A directory whose entries name this process's open descriptors. ``load_file``
-# can read through ``<dir>/<fd>`` without looking up the request's path again.
-# Where this directory is unavailable, read directly from the open descriptor.
+# A directory whose entries name this process's open descriptors. An opened
+# file is read through ``<dir>/<fd>`` without looking up the request's path
+# again. Where this directory is unavailable, read directly from the open
+# descriptor.
 _DESCRIPTOR_DIR = next((d for d in ("/proc/self/fd", "/dev/fd") if os.path.isdir(d)), None)
 
 # A directory where ``readlink`` on a descriptor's entry gives the location of
@@ -1380,26 +1381,30 @@ def _parse_data_uri(path: str, mime_prefix: str | None) -> tuple[str, str]:
     return media_type, payload
 
 
-def read_media_bytes(item: str | Path | bytes) -> bytes:
-    """Read one encoded offline media item under the shared size limit.
+def read_media_bytes(item: str | Path | bytes, *, limited: bool = False) -> bytes:
+    """Read one encoded offline media item.
 
-    The decoder determines the format of data URI payloads from their bytes.
+    Downloads are limited in size. The caller's own bytes, files and data URIs
+    are read whole unless `limited` is set, as for video: an item over the
+    encoded size limit is then rejected before it is read or decoded. The
+    decoder determines the format of data URI payloads from their bytes.
     """
+    max_bytes = _MAX_RESPONSE_BYTES if limited else None
     if isinstance(item, bytes):
-        _check_media_size(len(item), _MAX_RESPONSE_BYTES)
+        if max_bytes is not None:
+            _check_media_size(len(item), max_bytes)
         return item
     if isinstance(item, Path):
         # A path is a local file even when its name looks like a URL.
-        return _safe_read_local_file(str(item), max_bytes=_MAX_RESPONSE_BYTES)
-    location = str(item)
-    parsed = urlparse(location)
+        return _safe_read_local_file(str(item), max_bytes=max_bytes)
+    parsed = urlparse(item)
     if parsed.scheme in ("http", "https"):
-        return _safe_request_get(location).content
+        return _safe_request_get(item).content
     if parsed.scheme == "data":
         _, payload = _parse_data_uri(parsed.path, None)
-        return _decode_base64_with_limit(payload)
+        return _decode_base64_with_limit(payload) if limited else base64.b64decode(payload)
     if parsed.scheme in ("", "file"):
-        return _safe_read_local_file(location, max_bytes=_MAX_RESPONSE_BYTES)
+        return _safe_read_local_file(item, max_bytes=max_bytes)
     raise ValueError(f"Unsupported URL scheme: {parsed.scheme!r}")
 
 
@@ -1496,12 +1501,12 @@ class BaseMediaIO(ABC, Generic[_MediaT]):
         ...
 
     def load_base64(self, media_type: str, data: str) -> _MediaT:
-        """Decode bounded base64 media."""
+        """Decode base64 media of at most the encoded size limit."""
         return self.load_bytes(_decode_base64_with_limit(data))
 
     def load_file(self, url: str) -> _MediaT:
         """Read and decode a local file URL or bare path."""
-        return self.load_bytes(_safe_read_local_file(url, max_bytes=_MAX_RESPONSE_BYTES))
+        return self.load_bytes(_safe_read_local_file(url))
 
     async def async_load(self, url: str) -> _MediaT:
         """Fetch and decode media from a URL.
@@ -1549,7 +1554,10 @@ class BaseMediaIO(ABC, Generic[_MediaT]):
         try:
             if _DESCRIPTOR_DIR is None:
                 return self.load_bytes(_read_open_media(fd, url))
-            return self.load_file(f"{_DESCRIPTOR_DIR}/{fd}")
+            # The file can grow after the size check at open.
+            return self.load_bytes(
+                _safe_read_local_file(f"{_DESCRIPTOR_DIR}/{fd}", max_bytes=_MAX_RESPONSE_BYTES)
+            )
         finally:
             os.close(fd)
 
@@ -1621,7 +1629,6 @@ class ImageMediaIO(BaseMediaIO[Union[Image.Image, torch.Tensor, np.ndarray]]):
         )
 
     def load_bytes(self, data: bytes) -> Union[Image.Image, torch.Tensor, np.ndarray]:
-        _check_media_size(len(data), _MAX_RESPONSE_BYTES)
         if self._format in ("np", "pt"):
             decoded = _decode_jpeg_image(data)
             if decoded is not None:
@@ -1631,6 +1638,11 @@ class ImageMediaIO(BaseMediaIO[Union[Image.Image, torch.Tensor, np.ndarray]]):
         except OSError:
             raise ValueError("Invalid image data") from None
         return self._postprocess(image)
+
+    def load_base64(
+        self, media_type: str, data: str
+    ) -> Union[Image.Image, torch.Tensor, np.ndarray]:
+        return self.load_bytes(base64.b64decode(data))
 
 
 class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int]]):
@@ -1650,7 +1662,6 @@ class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int]]):
             )
 
     def load_bytes(self, data: bytes) -> Tuple[np.ndarray, int]:
-        _check_media_size(len(data), _MAX_RESPONSE_BYTES)
         try:
             return self._read(BytesIO(data))
         except soundfile.LibsndfileError:
@@ -1836,6 +1847,9 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
                 max_decoded_frame_bytes=self._max_decoded_frame_bytes,
                 decoded_memory_reserver=self._decoded_memory_reserver,
             )
+
+    def load_file(self, url: str) -> VideoData:
+        return self.load_bytes(_safe_read_local_file(url, max_bytes=_MAX_RESPONSE_BYTES))
 
 
 MEDIA_IO_REGISTRY: Mapping[MediaModality, Type[BaseMediaIO]] = MappingProxyType(

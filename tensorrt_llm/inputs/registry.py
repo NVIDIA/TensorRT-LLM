@@ -1850,7 +1850,9 @@ def create_input_processor_with_hash(
             values = []
             for item in items:
                 if isinstance(item, (bytes, str, Path)):
-                    item = read_media_bytes(item)
+                    # The video decoder rejects an item over the encoded size
+                    # limit, so do not read one.
+                    item = read_media_bytes(item, limited=loader is None)
                     if loader:
                         item = loader.load_bytes(item)
                     else:
