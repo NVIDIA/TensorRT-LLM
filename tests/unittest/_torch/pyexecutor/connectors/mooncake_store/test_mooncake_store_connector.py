@@ -1846,11 +1846,23 @@ def test_codec_load_treats_a_short_read_as_a_failure(store_config, fake_store, m
     assert codec.calls == []
 
 
-def test_codec_load_stops_at_the_first_failed_batch(store_config, fake_store):
-    """Batches before the failure are decoded; nothing after it is read or decoded."""
+def test_codec_load_stops_at_the_first_failed_batch(store_config, fake_store, monkeypatch):
+    """Batches before the failure are decoded and drained on the load stream; nothing after it is
+    read or decoded."""
     set_pool_setting(store_config, transfer_batch_size=1)
     codec = FakeCodec({0: 24})
+    events: list[str] = []
+    monkeypatch.setattr(worker_module, "_record_event", lambda _stream: None)
+    monkeypatch.setattr(worker_module, "_wait_event", lambda _event: None)
+
+    class RecordingLoadStream:
+        cuda_stream = 23
+
+        def synchronize(self):
+            events.append("sync")
+
     with make_worker(fake_store, layout=codec_layout(codec)) as worker:
+        worker._load_stream = RecordingLoadStream()
         hashes = [bytes([index + 20]) * 16 for index in range(3)]
         for block_hash in hashes:
             fake_store.objects.add(worker._namespaces[0].key(block_hash))
@@ -1868,6 +1880,8 @@ def test_codec_load_stops_at_the_first_failed_batch(store_config, fake_store):
         )
         with pytest.raises(RuntimeError, match="already reported as computed"):
             worker.start_load_kv(None)
+        events.append("raised")
+        assert events == ["sync", "raised"]
     assert len(fake_store.get_calls) == 2
     assert [call[3] for call in codec.calls] == [[1]]
 
@@ -2112,7 +2126,7 @@ def test_codec_keys_separate_incompatible_kv_row_orders(store_config, fake_store
         assert writer.count_prefix_hit([block_hash]) == 1
     with make_worker(fake_store, layout=codec_layout(nhd_codec)) as nhd_reader:
         assert nhd_reader.count_prefix_hit([block_hash]) == 0
-    # VANILLA attention backend stores NHD even when the base cache manager reports HND.
+    # Dense VANILLA attention backend stores NHD even when the base cache manager reports HND.
     vanilla_args = make_llm_args()
     vanilla_args.attn_backend = "VANILLA"
     vanilla_worker = MooncakeStoreConnectorWorker(vanilla_args)
@@ -2123,6 +2137,35 @@ def test_codec_keys_separate_incompatible_kv_row_orders(store_config, fake_store
         assert ".NHD/" in vanilla_worker._namespaces[0].key(block_hash)
     finally:
         vanilla_worker.shutdown()
+
+    # With MiniMax-M3 sparse attention under attn_backend="VANILLA", the sparse registry
+    # dispatches to MSA (HND) or Triton (NHD for FP8), so the worker must preserve the
+    # cache manager's physical layout instead of overriding both to NHD.
+    m3_sparse = SimpleNamespace(algorithm="minimax_m3", sparse_disable_index_value=True)
+    m3_msa_args = make_llm_args()
+    m3_msa_args.attn_backend = "VANILLA"
+    m3_msa_args.sparse_attention_config = m3_sparse
+    m3_triton_args = make_llm_args()
+    m3_triton_args.attn_backend = "VANILLA"
+    m3_triton_args.sparse_attention_config = m3_sparse
+    m3_msa_writer = MooncakeStoreConnectorWorker(m3_msa_args)
+    m3_msa_reader = MooncakeStoreConnectorWorker(m3_msa_args)
+    m3_triton_reader = MooncakeStoreConnectorWorker(m3_triton_args)
+    fake_store.workers.extend([m3_msa_writer, m3_msa_reader, m3_triton_reader])
+    m3_msa_writer.register_kv_cache_layout(codec_layout(hnd_codec))
+    m3_msa_reader.register_kv_cache_layout(codec_layout(hnd_codec))
+    m3_triton_reader.register_kv_cache_layout(codec_layout(nhd_codec))
+    try:
+        m3_hash = b"\x34" * 16
+        fake_store.objects.add(m3_msa_writer._namespaces[0].key(m3_hash))
+        assert ".HND/" in m3_msa_writer._namespaces[0].key(m3_hash)
+        assert ".NHD/" in m3_triton_reader._namespaces[0].key(m3_hash)
+        assert m3_msa_reader.count_prefix_hit([m3_hash]) == 1
+        assert m3_triton_reader.count_prefix_hit([m3_hash]) == 0
+    finally:
+        m3_msa_writer.shutdown()
+        m3_msa_reader.shutdown()
+        m3_triton_reader.shutdown()
 
 
 def test_codec_transfers_use_host_base_for_store_and_device_base_for_codec(
@@ -2212,6 +2255,81 @@ def test_oversized_codec_arena_rechecks_node_budget_for_both_directions(
     with make_worker(fake_store, layout=codec_layout(codec)) as ok_worker:
         assert ok_worker._load_arena.capacity == 1536
         assert ok_worker._save_arena.capacity == 1536
+
+
+def test_oversized_codec_arena_does_not_double_charge_mounted_segment(
+    store_config, fake_store, monkeypatch
+):
+    """After `_open_store()` has mounted the local segment, the oversized-arena budget recheck
+    counts only the outstanding staging arenas against post-mount `MemAvailable`."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import codec_staging, validation
+
+    gib = 1 << 30
+    segment = 24 * gib
+    page_bytes = 576 << 20  # 2 * 576 MiB = 1152 MiB per direction -> 2.25 GiB for `both`
+    both_arenas = 2 * (2 * page_bytes)  # 2.25 GiB
+    set_pool_setting(store_config, global_segment_size=segment)
+
+    class StubPinnedBuffer:
+        def __init__(self, nbytes: int):
+            self.nbytes = nbytes
+            self.address = 0x300000
+            self.device_address = 0x300000
+            self.numa_node = 0
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(codec_staging, "PinnedHostBuffer", StubPinnedBuffer)
+    codec = FakeCodec({0: page_bytes})
+
+    # Before mount: reserve + 48 GiB (covers 24 GiB segment + 24 GiB remaining).
+    # After mount: reserve + 24 GiB (24 GiB headroom >= 2.25 GiB arenas -> must succeed).
+    readings_ok = iter(
+        [
+            validation.NODE_BUDGET_RESERVE_BYTES + 48 * gib,
+            validation.NODE_BUDGET_RESERVE_BYTES + 24 * gib,
+        ]
+    )
+    monkeypatch.setattr(
+        worker_module,
+        "validate_node_budget",
+        lambda config, **kwargs: validation.validate_node_budget(
+            config, ranks_on_node=1, available_bytes=next(readings_ok), **kwargs
+        ),
+    )
+    llm_args = make_llm_args()
+    llm_args.kv_cache_compression_config = "configured"
+    worker = MooncakeStoreConnectorWorker(llm_args)
+    fake_store.workers.append(worker)
+    try:
+        worker.register_kv_cache_layout(codec_layout(codec))
+        assert worker._load_arena.capacity == 2 * page_bytes
+        assert worker._save_arena.capacity == 2 * page_bytes
+    finally:
+        worker.shutdown()
+
+    # Post-mount headroom below 2.25 GiB must be rejected.
+    readings_tight = iter(
+        [
+            validation.NODE_BUDGET_RESERVE_BYTES + 48 * gib,
+            validation.NODE_BUDGET_RESERVE_BYTES + both_arenas - 1,
+        ]
+    )
+    monkeypatch.setattr(
+        worker_module,
+        "validate_node_budget",
+        lambda config, **kwargs: validation.validate_node_budget(
+            config, ranks_on_node=1, available_bytes=next(readings_tight), **kwargs
+        ),
+    )
+    tight_worker = MooncakeStoreConnectorWorker(llm_args)
+    fake_store.workers.append(tight_worker)
+    try:
+        with pytest.raises(ValueError, match="cannot afford"):
+            tight_worker.register_kv_cache_layout(codec_layout(codec))
+    finally:
+        tight_worker.shutdown()
 
 
 def test_node_budget_counts_codec_arenas_without_stage_through_host():

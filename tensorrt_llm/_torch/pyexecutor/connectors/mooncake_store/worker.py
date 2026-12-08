@@ -238,7 +238,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._rank = mpi_rank()
         self._world_size = mpi_world_size()
         self._model_key = self._config.resolve_model_key(llm_args.model)
-        self._attn_backend = str(getattr(llm_args, "attn_backend", "") or "").upper()
+        attn_backend = str(getattr(llm_args, "attn_backend", "") or "").upper()
+        sparse_algo = getattr(getattr(llm_args, "sparse_attention_config", None), "algorithm", None)
+        # VanillaAttention (and sparse variants inheriting it) stores NHD while
+        # KVCacheManagerV2's base spec says HND; MiniMax-M3 dispatches to its
+        # own MSA (HND) or Triton (NHD/HND) backends whose manager reports the
+        # exact physical row order via page_table_spec().
+        self._uses_vanilla_nhd = attn_backend == "VANILLA" and sparse_algo != "minimax_m3"
 
         self._addressing: Optional[PageAddressing] = None
         # Namespaces for this rank, used for both directions of transfer.
@@ -412,7 +418,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 encoding = None
             else:
                 bytes_per_page = codec.page_bytes(layer_group_id)
-                if self._attn_backend == "VANILLA":
+                if self._uses_vanilla_nhd:
                     encoding = codec.encoding(layer_group_id, kv_layout="NHD")
                 else:
                     encoding = codec.encoding(layer_group_id)
@@ -572,12 +578,14 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         half = pad_up(half, ENCODED_GROUP_ALIGNMENT)
         capacity = 2 * half
         if capacity > MAX_STAGING_BUFFER_BYTES:
-            # Startup budgeted MAX_STAGING_BUFFER_BYTES per direction; re-check
-            # the oversized arena across all ranks and both directions first.
+            # Startup budgeted MAX_STAGING_BUFFER_BYTES per direction before
+            # mounting the local segment; re-check only the outstanding
+            # oversized staging arenas against current available memory.
             validate_node_budget(
                 self._config,
                 may_encode_pages=True,
                 staging_bytes_per_direction=capacity,
+                include_segment=False,
             )
         if half < wanted_half:
             logger.warning(

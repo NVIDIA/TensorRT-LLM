@@ -133,7 +133,7 @@ scales, sliding-window attention and hybrid models without any of them being a s
 | `layout.groups` | The layer groups, as `KvCacheLayerGroupLayout`. |
 | `layout.group(layer_group_id)` | One group by id. Raises `KeyError` if absent. |
 | `layout.group_of_layer(layer_id)` | The group owning a model layer — what the per-layer hooks route on. |
-| `layout.page_codec` | The cache manager's `KvCachePageCodec` when compression provides a named cold-page format and the manager runs no local cold tier, else `None`. Callers serialize calls, pass created CUDA streams only, include `page_codec.encoding(group_id)` in pool keys, and call `close()` before the manager shuts down. |
+| `layout.page_codec` | The cache manager's `KvCachePageCodec` when compression provides a named cold-page format and the manager runs no local cold tier, else `None`. Callers serialize calls, pass created CUDA streams only, include `page_codec.encoding(group_id)` in pool keys, and call `close()` before the manager shuts down. `close()` does not wait for enqueued work, so drain every stream passed to the codec before the manager releases its pools. |
 | `layout.as_single_pool_tensor()` | The `[num_blocks, num_layers, kv_factor, block_size]` view a single-pool cache hands `register_kv_caches`, or `None` when the cache cannot be described that way. This is what the default `register_kv_cache_layout` calls. |
 
 Each `KvCacheLayerGroupLayout`:

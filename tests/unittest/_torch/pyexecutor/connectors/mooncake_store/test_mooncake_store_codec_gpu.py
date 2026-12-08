@@ -27,7 +27,6 @@ import ctypes
 import json
 import os
 import threading
-import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -511,27 +510,27 @@ def test_the_forward_stream_waits_for_the_decodes_on_the_device(memory_store, qu
                 )
             )
             forward = torch.cuda.current_stream()
-            forward_done = torch.cuda.Event()
+            waited_events: list[torch.cuda.Event] = []
+
+            class _WatchingStream:
+                def wait_event(self, event):
+                    waited_events.append(event)
+                    return forward.wait_event(event)
+
+                def __getattr__(self, name):
+                    return getattr(forward, name)
+
             try:
-                worker.start_load_kv(forward)
+                worker.start_load_kv(_WatchingStream())
                 # Copied on the forward stream with no host wait in between; the
                 # decode stream is still held behind the gate so a missing
-                # device-side wait would let `forward` finish immediately and read zeros.
+                # device-side wait would let `forward` read zeros.
                 seen = {
                     (group.layer_group_id, target): page_bytes(layout, group, target)
                     for group in layout.groups
                     for target in targets
                 }
-                forward_done.record(forward)
-                # Bounded observation: with device-side ordering, `forward` stays
-                # blocked behind the gated load stream; without `wait_event`, this
-                # small clone completes within microseconds and fails immediately.
-                deadline = time.monotonic() + 0.05
-                while time.monotonic() < deadline:
-                    assert not forward_done.query(), (
-                        "the forward stream completed while decodes were still held behind the gate"
-                    )
-                    time.sleep(0.002)
+                assert len(waited_events) == 1 and not waited_events[0].query()
                 assert gates and not worker._load_stream.query()
             finally:
                 for gate in gates:
