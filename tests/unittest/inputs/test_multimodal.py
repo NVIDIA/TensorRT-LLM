@@ -1159,6 +1159,9 @@ def test_processor_fingerprint_keeps_its_checkpoint_snapshot(tmp_path, monkeypat
     alias = tmp_path / "other-mount"
     alias.symlink_to(tmp_path, target_is_directory=True)
     assert image_key(processor(alias)) == first
+    # A config loaded from a hub snapshot carries its commit; the files decide.
+    snapshot = SimpleNamespace(_commit_hash="0123abcd")
+    assert image_key(processor(config=snapshot)) == first
     assert image_key(processor(_use_fast=False)) != first
     assert image_key(processor(_vision_gpu_normalize=True)) != first
     assert image_key(processor(get_cache_fingerprint=lambda: b"custom settings")) != first

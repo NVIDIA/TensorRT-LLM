@@ -284,8 +284,11 @@ class BaseMultimodalInputProcessor(ABC):
         """Identify this processor's checkpoint and fixed preprocessing settings.
 
         The default snapshots configuration files on first use so equivalent
-        checkpoints mounted at different paths share a fingerprint. Processors
-        with additional output-affecting settings can extend this digest.
+        checkpoints mounted at different paths share a fingerprint. A
+        remote-code processor's module name includes its checkpoint directory,
+        so such checkpoints match only under the same directory name.
+        Processors with additional output-affecting settings can extend this
+        digest.
         """
         if self._processor_fingerprint is not None:
             return self._processor_fingerprint
@@ -295,7 +298,6 @@ class BaseMultimodalInputProcessor(ABC):
         hf_processor = getattr(self, "processor", None)
         settings = (
             self.get_preferred_media_io_kwargs(),
-            getattr(config, "_commit_hash", None) or "",
             type(self).__module__,
             type(self).__qualname__,
             type(hf_processor).__module__,
