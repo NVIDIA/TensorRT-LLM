@@ -922,12 +922,15 @@ class BaseMultimodalInputProcessor(ABC):
         # auxiliary streams (e.g. video evs_ids) computed against this dummy
         # text are stale w.r.t. the real prompt and get overwritten below.
         # Keep the original IDs for processors that budget media against the
-        # caller's text length.
+        # caller's text length. The placeholder text has no chat template.
         get_text = getattr(self, "get_text_with_mm_placeholders")
         assert callable(get_text)
         dummy_ids, extra_processed_inputs = self.call_with_text_prompt(
             {
-                **inputs, "prompt": get_text(mm_counts)
+                **{
+                    key: value
+                    for key, value in inputs.items() if key != "chat_template_applied"
+                }, "prompt": get_text(mm_counts)
             },
             sampling_params,
         )
