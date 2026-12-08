@@ -33,7 +33,8 @@ from transformers.utils import HF_MODULES_CACHE
 
 from tensorrt_llm._errors import ModelLoadError
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
-from tensorrt_llm._torch.pyexecutor.config_utils import (is_nemotron_hybrid,
+from tensorrt_llm._torch.pyexecutor.config_utils import (SSMStatePoolGeometry,
+                                                         is_nemotron_hybrid,
                                                          load_pretrained_config)
 from tensorrt_llm._utils import (get_sm_version, is_sm_100f, is_sm_120f,
                                  torch_dtype_to_binding)
@@ -562,6 +563,7 @@ class ModelConfig(Generic[TConfig]):
     # The modeling_v2 target class to build, or None for the built-in
     # implementation. Set by the model loader, read by `_resolve_class`.
     modeling_v2_target: Optional[type] = None
+    ssm_state_pool_geometry: Optional[SSMStatePoolGeometry] = None
 
     def get_encoder_attention_backend(self, encoder: str, default: str) -> str:
         """Return the attention backend selected for a logical encoder.
@@ -633,6 +635,8 @@ class ModelConfig(Generic[TConfig]):
         and 'pretrained_config' attributes for mutimodal models.
         'quant_config' is allowed to be modified to set different quantization for VLM.
         '_kv_cache_layer_specs' is set by models that publish per-layer KV geometry.
+        'ssm_state_pool_geometry' is set with the recurrent-state cache dtype, which
+        is resolved against the selected target after the config is built.
         '_preserve_kv_cache_quant_algo' scopes an explicit draft KV precision override.
         All the other attributes are frozen.
         This can be bypassed by manually setting '_frozen' to False. The design is
@@ -642,6 +646,7 @@ class ModelConfig(Generic[TConfig]):
             if key not in ('_frozen', 'extra_attrs', 'pretrained_config',
                            'quant_config', '_kv_cache_layer_specs',
                            '_mm_encoder_parallel_layout',
+                           'ssm_state_pool_geometry',
                            '_preserve_kv_cache_quant_algo'):
                 raise AttributeError(
                     f"Cannot modify ModelConfig.'{key}' - instance is frozen")

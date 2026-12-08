@@ -327,6 +327,7 @@ def merge_helix_requests(
         # generated token can span, which this rank's slice may not hold.
         tail_len = max((len(word) - 1 for word in req.py_stop_words_list or ()), default=0)
         prompt_tail = input_token_ids[max(0, len(input_token_ids) - tail_len) :].tolist()
+        # The children hold this rank's slice too; give them the whole length.
         for request in (req, *req.child_requests):
             request.total_input_len_cp = input_len
             request.py_helix_prompt_tail = prompt_tail

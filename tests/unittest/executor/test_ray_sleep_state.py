@@ -26,6 +26,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import pytest
 from utils.sleep import V2SleepWorkerExtension, assert_v2_gpu_pool_bytes
 
+from tensorrt_llm import LLM
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
     ExecutorRequestQueue,
     RequestAdmissionState,
@@ -871,13 +872,17 @@ def test_ray_partial_memory_failure_blocks_all_entrypoints(method: str, failure_
         patch("tensorrt_llm.executor.ray.executor.ray.put", side_effect=lambda value: value),
         patch("tensorrt_llm.executor.ray.executor.ray.get", side_effect=lambda refs: refs),
     ):
-        assert executor.collective_rpc("get_memory_status") == [
-            {"state": "failed", "parked_tags": []},
-            {"state": "failed", "parked_tags": []},
+        failed = {"state": "failed", "parked_tags": [], "failure_reason": "sleep_wakeup"}
+        assert executor.collective_rpc("get_memory_status") == [failed, failed]
+        assert executor.collective_rpc("get_memory_status", target_ranks=0, non_block=True) == [
+            failed
         ]
-        assert (
-            len(executor.collective_rpc("get_memory_status", target_ranks=0, non_block=True)) == 1
-        )
+        llm = object.__new__(LLM)
+        llm.shutdown = MagicMock()
+        llm.args = _Args()
+        llm._encode_only = False
+        llm._executor = executor
+        assert llm.get_memory_status().model_dump(mode="json") == failed
 
 
 @pytest.mark.asyncio

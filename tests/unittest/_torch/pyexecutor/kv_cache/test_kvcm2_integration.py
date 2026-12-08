@@ -2471,6 +2471,30 @@ class TestRemoteTierInitStatus:
         target_donor.close.assert_not_called()
         assert list(tmp_path.iterdir()) == []  # nor does the draft mark a donation failed
 
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("bind_host_tier", [False, True])
+    def test_strict_host_tier_binding_controls_donation_gpu_numa_preference(
+        self, bind_host_tier: bool
+    ) -> None:
+        config = KvCacheConfig(
+            max_gpu_total_bytes=16 << 20,
+            host_cache_size=16 << 20,
+            host_cache_bind_to_gpu_numa_node=bind_host_tier,
+        )
+        with (
+            patch(f"{self.module}._host_tier_numa_node", return_value=0) as mock_node,
+            patch(
+                f"{self.module}._sync_kv_cache_manager_init_status",
+                side_effect=lambda status, mapping: status,
+            ),
+        ):
+            manager, _ = _make_manager_for_cache_tier_test(config, [Mock()])
+        assert manager._donation_prefers_gpu_node is (not bind_host_tier)
+        if bind_host_tier:
+            mock_node.assert_called_once()
+        else:
+            mock_node.assert_not_called()
+
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("peer_failed", [False, True])
