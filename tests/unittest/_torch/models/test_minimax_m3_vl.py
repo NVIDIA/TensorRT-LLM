@@ -2546,16 +2546,22 @@ def test_token_id_request_takes_the_fast_path_without_detokenizing():
     # grid [1, 4, 4] at merge 2 -> 4 placeholders + the two framing tokens.
 
     ids, extra = proc(
-        {"prompt_token_ids": [1, _IMG_TOK, 2], "multi_modal_data": {"image": [image]}},
+        {
+            "prompt_token_ids": [1, _IMG_TOK, 2],
+            "multi_modal_data": {"image": [image]},
+            "chat_template_applied": True,
+        },
         SamplingParams(),
     )
 
     assert ids == [1, _VS_TOK] + [_IMG_TOK] * 4 + [_VE_TOK, 2]
     assert torch.equal(extra["multimodal_data"]["image"]["image_grid_thw"], grid)
     # The vision tower ran once, on the dummy placeholder prompt with the
-    # real image, not on a detokenized copy of the request.
+    # real image, not on a detokenized copy of the request. The placeholder
+    # text is not a templated prompt.
     assert [c.get("prompt") for c in text_calls] == [""]
     assert text_calls[0]["multi_modal_data"] == {"image": [image]}
+    assert "chat_template_applied" not in text_calls[0]
 
 
 # ---------------------------------------------------------------------------
