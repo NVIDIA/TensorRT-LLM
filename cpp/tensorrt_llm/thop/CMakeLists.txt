@@ -53,6 +53,7 @@ add_th_common_family(
   th_common_attention
   mlaPreprocessOp.cpp
   attentionOp.cpp
+  phasedFmha.cpp
   fmhaPackMaskOp.cpp
   deepseekV4BlockTableOp.cpp
   inverseRopeFp8QuantOp.cpp
@@ -166,7 +167,8 @@ add_th_common_family(
   rotateRowsOp.cpp
   scatterKvSlotsOp.cpp
   denseFp8FmhaOp.cpp
-  fusedDiTQKNormRopeFp8Op.cpp)
+  fusedDiTQKNormRopeFp8Op.cpp
+  fusedResidualNormQuantOp.cpp)
 # denseFp8FmhaOp.cpp includes the trtllm-gen FMHA runner headers; the interface
 # target carries the compile definitions those headers need to match the
 # library's struct layouts.
@@ -194,6 +196,7 @@ add_library(
   $<TARGET_OBJECTS:th_common_sequence>
   $<TARGET_OBJECTS:th_common_visual_gen>
   $<TARGET_OBJECTS:th_common_decoding>)
+tllm_localize_cutlass_runtime_helpers(th_common)
 set_property(TARGET th_common PROPERTY POSITION_INDEPENDENT_CODE ON)
 set_target_properties(th_common PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED
                                                            ON)

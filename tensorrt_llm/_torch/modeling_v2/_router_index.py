@@ -27,10 +27,15 @@ Two levels, on purpose:
   reason in words. Reading that one file tells you where any configuration
   lands.
 
-Tuning knobs -- ``max_batch_size``, ``max_num_tokens``, CUDA graph settings --
-are deliberately not routing inputs. They do not change which code runs, so a
-target claims a configuration regardless of them; ``require`` promises that the
-target ran, not that a particular knob setting was measured.
+Sizing and batching knobs -- ``max_batch_size``, ``max_num_tokens``, and decode
+CUDA graph sizing (``cuda_graph_config``) -- are deliberately not routing inputs:
+they do not change which code runs, so a target claims a configuration
+regardless of them (``require`` promises that the target ran, not that a
+particular knob setting was measured). Engine features that change what the
+engine computes or whether a step target runs properly (such as
+``PrefillCudaGraph``, ``MoeLoadBalancer``, and ``KvCacheBlockReuse``) are
+declared on each step target via ``_features`` decorators and ``step_targets``,
+and checked by ``modeling_v2_resolve`` once ``route`` returns.
 
 Routing modules are imported on the first resolve, all of them, and hold no
 modeling code: a target's modeling code is imported only on the ``route``
@@ -42,9 +47,26 @@ from __future__ import annotations
 
 import enum
 import os
-from typing import TYPE_CHECKING, Callable, Dict, Optional, Set, Tuple
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from tensorrt_llm.logger import logger
+
+from ._features import AdvancedFeature, BasicFeature
+
+_CHECK_FEATURES: ContextVar[bool] = ContextVar("_modeling_v2_check_features", default=True)
+
+
+@contextmanager
+def without_feature_checks() -> Iterator[None]:
+    """Defer ``_features`` checks when pre-resolving a V2-only target solely for its defaults."""
+    token = _CHECK_FEATURES.set(False)
+    try:
+        yield
+    finally:
+        _CHECK_FEATURES.reset(token)
+
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -52,9 +74,10 @@ if TYPE_CHECKING:
 
 # architectures[0] -> the ``route`` that decides where it lands, filled by ``@routes``.
 _ROUTES: Dict[str, Callable[..., type]] = {}
+_V2_ONLY_ARCHITECTURES: Set[str] = set()
 
 
-def routes(*architectures: str):
+def routes(*architectures: str, has_builtin: bool = True):
     """Declare that the decorated ``route`` decides where these ``architectures[0]`` values land."""
 
     def register(route):
@@ -63,9 +86,41 @@ def routes(*architectures: str):
                 f"{arch} routed by both {_ROUTES[arch].__module__} and {route.__module__}"
             )
             _ROUTES[arch] = route
+            if not has_builtin:
+                _V2_ONLY_ARCHITECTURES.add(arch)
         return route
 
     return register
+
+
+# architectures[0] -> ``fn(config) -> input processor class``, filled by ``@input_processor_for``.
+_INPUT_PROCESSORS: Dict[str, Callable[..., Optional[type]]] = {}
+
+
+def input_processor_for(*architectures: str):
+    """Declare the input processor of these ``architectures[0]`` values, which no zoo class registers.
+
+    The decorated ``fn(config) -> Optional[type]`` returns the input processor class for the
+    checkpoint's config, or None for the default tokenizer path. The driver process builds the
+    input processor without building the model, so no target is routed for it.
+    """
+
+    def register(fn):
+        for arch in architectures:
+            _INPUT_PROCESSORS[arch] = fn
+        return fn
+
+    return register
+
+
+def modeling_v2_input_processor(config) -> Optional[type]:
+    """The input processor class the family of ``config.architectures[0]`` declares, or None."""
+    architectures = getattr(config, "architectures", None) or []
+    if not architectures:
+        return None
+    registered_routes()  # imports every family's routing module
+    fn = _INPUT_PROCESSORS.get(architectures[0])
+    return fn(config) if fn is not None else None
 
 
 def registered_routes() -> Dict[str, Callable[..., type]]:
@@ -122,9 +177,9 @@ class NoTarget(ValueError):
     the engine arguments set is not the one it is written for.
 
     The message says, in words, which fact ruled the targets out. Under
-    ``auto`` the resolver logs it and falls back to the built-in implementation
-    (for a refusal at construction, ``AutoModelForCausalLM.from_config`` does);
-    under ``require`` it becomes the error the user sees.
+    ``auto`` a routing refusal falls back to the built-in implementation when the
+    architecture has one. A v2-only architecture reports the refusal to the user.
+    Under ``require`` a refusal is always an error.
     """
 
 
@@ -306,16 +361,34 @@ def _refuse_unhonored_moe_tactic(
     )
 
 
+def moe_eplb_mode(config: "ModelConfig") -> Optional[str]:
+    """The EPLB mode the engine runs this deployment with, for a route to gate layouts on.
+
+    ``static``, ``online`` or ``per_layer_dynamic`` (see ``moe_load_balancer_mode``),
+    or None when the engine creates no MoE load balancer. Which modes a target
+    implements is not a route's check: the target declares them with
+    ``@MoeLoadBalancer.supported`` (``_features``).
+    """
+    from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import moe_load_balancer_mode
+
+    return moe_load_balancer_mode(config, config.mapping)
+
+
 def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Optional[type]:
     """Decide which modeling_v2 target, if any, this deployment builds.
 
-    Returns the target class, or None for the built-in implementation:
-    when ``llm_args.modeling_v2`` is ``off``, when no ``route`` is registered
-    for the architecture, or when that ``route`` raises ``NoTarget``.
-    In ``require`` every one of those but ``off`` raises ``ValueError`` instead.
-    It also returns None for a ``@disable_v2_by_default`` target when
-    ``modeling_v2`` was left at its default.
-
+    Returns the target class, or None when ``llm_args.modeling_v2`` is ``off``.
+    In ``auto``, a missing route or a route refusal falls back to the built-in
+    implementation. This includes an :class:`AdvancedFeature` (such as an EPLB
+    mode or prefill CUDA graph setting) that an innermost step target of the
+    returned class does not serve with ``warning_if_not_support=False``. For an
+    architecture without a built-in fallback, ``auto`` raises ``NoTarget``. In
+    ``require``, these refusals raise ``ValueError``. A ``@disable_v2_by_default``
+    target also falls back when ``modeling_v2`` was left at its default, before
+    any check of the target.
+    It raises ``ValueError`` in every mode when the deployment turns on a basic
+    feature that an innermost step target declares it does not serve, and warns
+    when an unserved advanced feature has ``warning_if_not_support=True``.
     """
     mode = ModelingV2Mode.of(llm_args)
     if mode is ModelingV2Mode.OFF:
@@ -325,6 +398,8 @@ def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Opti
     if not getattr(pretrained_config, "architectures", None):
         return None
     arch = pretrained_config.architectures[0]
+    check_features = _CHECK_FEATURES.get()
+    warnings: List[str] = []
 
     try:
         route = registered_routes().get(arch)
@@ -332,23 +407,46 @@ def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Opti
             known = ", ".join(sorted(registered_routes())) or "(none)"
             raise NoTarget(f"no route for this architecture; routed architectures: {known}")
         target = route(config, llm_args, _device_compute_capability())
+        if target in _V2_DISABLED_BY_DEFAULT and not _modeling_v2_set_explicitly(llm_args):
+            logger.info(
+                f"modeling_v2: {target.__name__} fits {arch!r} but is built only when modeling_v2 "
+                "is set; using the built-in implementation"
+            )
+            return None
         if target is not None:
             _refuse_unhonored_moe_tactics(config, target, arch)
+            if check_features:
+                unserved = BasicFeature.gaps(target, config, llm_args)
+                if unserved:
+                    raise ValueError(
+                        f"modeling_v2: {arch!r} routes to {target.__name__}, but {'; '.join(unserved)}"
+                    )
+                refusals, warnings = AdvancedFeature.partition_gaps(target, config, llm_args)
+                if refusals:
+                    raise NoTarget("; ".join(refusals))
     except NoTarget as why:
         if mode is ModelingV2Mode.REQUIRE:
             raise ValueError(f"modeling_v2='require', but no target fits {arch!r}: {why}") from None
-        logger.info(
-            f"modeling_v2: no target fits {arch!r} ({why}); using the built-in implementation"
-        )
-        return None
-    if target in _V2_DISABLED_BY_DEFAULT and not _modeling_v2_set_explicitly(llm_args):
-        logger.info(
-            f"modeling_v2: {target.__name__} fits {arch!r} but is built only when modeling_v2 "
-            "is set; using the built-in implementation"
-        )
+        if arch in _V2_ONLY_ARCHITECTURES:
+            raise NoTarget(
+                f"{arch!r} has no built-in fallback, and no modeling_v2 target matches this deployment: {why}"
+            ) from None
+        from ..models.modeling_auto import AutoModelForCausalLM
+
+        if AutoModelForCausalLM._resolve_class(config) is None:
+            logger.warning(
+                f"modeling_v2: no target fits {arch!r} ({why}); "
+                "no built-in implementation is available as a fallback"
+            )
+        else:
+            logger.info(
+                f"modeling_v2: no target fits {arch!r} ({why}); using the built-in implementation"
+            )
         return None
     if target is not None:
         _RESOLVED_MODES[target] = mode
+        for why in warnings:
+            logger.warning(f"modeling_v2: {why}; building it anyway")
     return target
 
 

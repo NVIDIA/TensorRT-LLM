@@ -21,8 +21,10 @@ preemption and request state, not attention.
 """
 
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Optional, Protocol
 from unittest.mock import Mock, patch
 
 import pytest
@@ -115,56 +117,82 @@ SCENARIOS = {
 }
 
 
-def _make_rank(
-    cp_rank: int, scenario: Scenario, host_cache_size: Optional[int] = 0
-) -> tuple[KVCacheManagerV2, KVCacheV2Scheduler]:
-    """`host_cache_size=None` provisions the automatic host tier."""
-    distributed = Mock()
-    distributed.allreduce.side_effect = lambda value, op: value
-    distributed.local_world_size = 1
-    with patch.object(Distributed, "get", return_value=distributed):
-        manager = KVCacheManagerV2(
-            KvCacheConfig(
-                max_tokens=POOL_TOKENS, host_cache_size=host_cache_size, enable_block_reuse=False
-            ),
-            CacheType.SELF,
-            num_layers=NUM_LAYERS,
-            num_kv_heads=NUM_KV_HEADS,
-            head_dim=HEAD_DIM,
-            tokens_per_block=TOKENS_PER_BLOCK,
-            max_seq_len=max(scenario.prompt_lens.values())
-            + max(map(scenario.new_tokens, scenario.prompt_lens))
-            + TOKENS_PER_BLOCK,
-            max_batch_size=scenario.batch_size(),
-            mapping=Mapping(
-                world_size=CP_SIZE,
-                rank=cp_rank,
-                cp_size=CP_SIZE,
-                cp_config={"cp_type": CpType.HELIX},
-            ),
-            dtype=DataType.HALF,
-            is_disagg=False,
-        )
-    scheduler = KVCacheV2Scheduler(
-        max_batch_size=scenario.batch_size(),
-        max_num_tokens=scenario.max_num_tokens,
-        kv_cache_manager=manager,
-        scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
-        ctx_chunk_config=(
-            None
-            if scenario.chunk_unit is None
-            else (ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, scenario.chunk_unit)
-        ),
-        enable_recompute_pause=True,
-    )
-    return manager, scheduler
+class _RankFactory(Protocol):
+    def __call__(
+        self,
+        cp_rank: int,
+        scenario: Scenario,
+        host_cache_size: Optional[int] = 0,
+        enable_block_reuse: bool = False,
+    ) -> tuple[KVCacheManagerV2, KVCacheV2Scheduler]: ...
 
 
-def _make_request(request_id: int, scenario: Scenario) -> LlmRequest:
+@pytest.fixture
+def _make_rank() -> Iterator[_RankFactory]:
+    """Create ranks and shut down their managers before reference cycles are collected."""
+    with ExitStack() as cleanup:
+
+        def make_rank(
+            cp_rank: int,
+            scenario: Scenario,
+            host_cache_size: Optional[int] = 0,
+            enable_block_reuse: bool = False,
+        ) -> tuple[KVCacheManagerV2, KVCacheV2Scheduler]:
+            """`host_cache_size=None` provisions the automatic host tier."""
+            distributed = Mock()
+            distributed.allreduce.side_effect = lambda value, op: value
+            distributed.local_world_size = 1
+            with patch.object(Distributed, "get", return_value=distributed):
+                manager = KVCacheManagerV2(
+                    KvCacheConfig(
+                        max_tokens=POOL_TOKENS,
+                        host_cache_size=host_cache_size,
+                        enable_block_reuse=enable_block_reuse,
+                    ),
+                    CacheType.SELF,
+                    num_layers=NUM_LAYERS,
+                    num_kv_heads=NUM_KV_HEADS,
+                    head_dim=HEAD_DIM,
+                    tokens_per_block=TOKENS_PER_BLOCK,
+                    max_seq_len=max(scenario.prompt_lens.values())
+                    + max(map(scenario.new_tokens, scenario.prompt_lens))
+                    + TOKENS_PER_BLOCK,
+                    max_batch_size=scenario.batch_size(),
+                    mapping=Mapping(
+                        world_size=CP_SIZE,
+                        rank=cp_rank,
+                        cp_size=CP_SIZE,
+                        cp_config={"cp_type": CpType.HELIX},
+                    ),
+                    dtype=DataType.HALF,
+                    is_disagg=False,
+                )
+            cleanup.callback(manager.shutdown)
+            scheduler = KVCacheV2Scheduler(
+                max_batch_size=scenario.batch_size(),
+                max_num_tokens=scenario.max_num_tokens,
+                kv_cache_manager=manager,
+                scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+                ctx_chunk_config=(
+                    None
+                    if scenario.chunk_unit is None
+                    else (ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, scenario.chunk_unit)
+                ),
+                enable_recompute_pause=True,
+            )
+            return manager, scheduler
+
+        yield make_rank
+
+
+def _make_request(request_id: int, scenario: Scenario, shared_prefix_len: int = 0) -> LlmRequest:
+    prompt_len = scenario.prompt_lens[request_id]
+    # Prompt ids start past the shared prefix's, so only the prefix matches.
+    unique = range(shared_prefix_len + request_id, shared_prefix_len + request_id + prompt_len)
     return LlmRequest(
         request_id=request_id,
         max_new_tokens=scenario.new_tokens(request_id),
-        input_tokens=list(range(request_id, request_id + scenario.prompt_lens[request_id])),
+        input_tokens=(list(range(shared_prefix_len)) + list(unique))[:prompt_len],
         sampling_config=SamplingConfig(1),
         is_streaming=False,
     )
@@ -240,7 +268,10 @@ def _step(
     for request in out.generation_requests:
         _check_helix_fields(request, cp_rank)
     decided = (
-        tuple((r.py_request_id, r.context_chunk_size) for r in out.context_requests),
+        tuple(
+            (r.py_request_id, r.context_current_position, r.context_chunk_size)
+            for r in out.context_requests
+        ),
         tuple(r.py_request_id for r in out.generation_requests),
         tuple(r.py_request_id for r in out.paused_requests),
         tuple(r.py_request_id for r in out.recompute_paused_requests),
@@ -252,13 +283,14 @@ def _step(
     batch.generation_requests = list(out.generation_requests)
 
     # Forward pass: prefill chunks advance, every finished prefill and every
-    # decode step samples one token.
-    manager.update_context_resources(batch)
+    # decode step samples one token. As in the executor, the chunk advances
+    # before update_context_resources publishes the context blocks.
     for request in out.context_requests:
         request.move_to_next_context_chunk()
         if request.context_remaining_length == 0:
             request.state = LlmRequestState.GENERATION_IN_PROGRESS
             request.add_new_token(0, 0)
+    manager.update_context_resources(batch)
     for request in out.generation_requests:
         request.add_new_token(0, 0)
         request.py_decoding_iter += 1
@@ -275,10 +307,24 @@ def _step(
     return decided
 
 
-@pytest.mark.parametrize("scenario_name", SCENARIOS)
-def test_agg_helix_preempts_identically_and_re_prefills_correctly(scenario_name: str) -> None:
+# The shared prefix saves enough pages that decode_pressure no longer runs out
+# with reuse on.
+@pytest.mark.parametrize(
+    "scenario_name, enable_block_reuse",
+    [(name, False) for name in SCENARIOS]
+    + [("chunked_context_pressure", True), ("chunked_staggered_arrivals", True)],
+)
+def test_agg_helix_preempts_identically_and_re_prefills_correctly(
+    _make_rank: _RankFactory, scenario_name: str, enable_block_reuse: bool
+) -> None:
+    """With block reuse, the requests share a one-ledger-block prefix, and
+    every rank must claim the same reused depth while pages are evicted and
+    requests preempted."""
     scenario = SCENARIOS[scenario_name]
-    ranks = [_make_rank(cp_rank, scenario) for cp_rank in range(CP_SIZE)]
+    ranks = [
+        _make_rank(cp_rank, scenario, enable_block_reuse=enable_block_reuse)
+        for cp_rank in range(CP_SIZE)
+    ]
     context_preemptions = [0] * CP_SIZE
     for cp_rank, (manager, scheduler) in enumerate(ranks):
         # host_cache_size=0 leaves no tier below GPU, so recompute-pause is the
@@ -294,13 +340,20 @@ def test_agg_helix_preempts_identically_and_re_prefills_correctly(scenario_name:
             return preempted
 
         scheduler._try_preempt_for_pages = record_context_preemption
-    pending = [{i: _make_request(i, scenario) for i in scenario.prompt_lens} for _ in ranks]
+    shared_prefix_len = CP_SIZE * TOKENS_PER_BLOCK if enable_block_reuse else 0
+    pending = [
+        {i: _make_request(i, scenario, shared_prefix_len) for i in scenario.prompt_lens}
+        for _ in ranks
+    ]
     active = [[] for _ in ranks]
 
     preempted_at_tokens: dict[int, int] = {}
     preemptions: Counter = Counter()
     re_prefilled: set[int] = set()
     decoded_after_re_prefill: set[int] = set()
+    # Where each prefill (first run or re-prefill) begins, after any reuse.
+    prefill_starts: list[int] = []
+    prefilling: set[int] = set()
     for iteration in range(MAX_ITERATIONS):
         for rank_pending, rank_active in zip(pending, active):
             for request_id in list(rank_pending):
@@ -320,10 +373,14 @@ def test_agg_helix_preempts_identically_and_re_prefills_correctly(scenario_name:
             if request.py_request_id in recompute_paused:
                 preempted_at_tokens[request.py_request_id] = request.get_num_tokens(0)
                 preemptions[request.py_request_id] += 1
+                prefilling.discard(request.py_request_id)
                 # A repeat preemption replays a longer prompt; check that one too.
                 re_prefilled.discard(request.py_request_id)
                 decoded_after_re_prefill.discard(request.py_request_id)
-        for request_id, _ in ctx:
+        for request_id, position, _ in ctx:
+            if request_id not in prefilling:
+                prefilling.add(request_id)
+                prefill_starts.append(position)
             if request_id in preempted_at_tokens and request_id not in re_prefilled:
                 for rank_active in active:
                     request = next(r for r in rank_active if r.py_request_id == request_id)
@@ -338,10 +395,65 @@ def test_agg_helix_preempts_identically_and_re_prefills_correctly(scenario_name:
     assert preempted_at_tokens, "the pool never ran out, so nothing was preempted"
     assert decoded_after_re_prefill == set(preempted_at_tokens)
     assert context_preemptions[0] == context_preemptions[1]
-    assert (context_preemptions[0] > 0) == scenario.expect_context_preemption
+    if not enable_block_reuse:
+        # The scenarios size prefill pressure for unshared prompts.
+        assert (context_preemptions[0] > 0) == scenario.expect_context_preemption
     # Requests taking turns preempting each other would preempt the same
     # ones over and over; each preemption here has to make lasting room.
     assert max(preemptions.values()) <= MAX_PREEMPTIONS_PER_REQUEST, preemptions
+    # A request that reuses the shared prefix starts its prefill past it.
+    assert any(prefill_starts) == enable_block_reuse, prefill_starts
+
+
+def test_agg_helix_reuses_whole_ledger_blocks_identically(_make_rank: _RankFactory) -> None:
+    """A repeated 100-token prompt reuses one 64-token ledger block on every
+    rank: a reusable block spans one page on each rank, and partial reuse is
+    off, so the 36 tokens past it are recomputed."""
+    prompt_len = 100
+    scenario = Scenario(
+        prompt_lens={1: prompt_len, 2: prompt_len},
+        max_num_tokens=256,
+        max_new_tokens={1: 4, 2: 4},
+    )
+    ranks = [_make_rank(cp_rank, scenario, enable_block_reuse=True) for cp_rank in range(CP_SIZE)]
+    for manager, _ in ranks:
+        assert manager.enable_block_reuse and not manager.enable_partial_reuse
+
+    def make_request(request_id: int) -> LlmRequest:
+        return LlmRequest(
+            request_id=request_id,
+            max_new_tokens=scenario.new_tokens(request_id),
+            input_tokens=list(range(prompt_len)),
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+        )
+
+    def reused_tokens() -> list[int]:
+        """Prompt tokens a new request with the same prompt reuses, per rank."""
+        reused = []
+        for manager, scheduler in ranks:
+            request = make_request(2)
+            out = scheduler.schedule_request([request], set())
+            assert [r.py_request_id for r in out.context_requests] == [2]
+            reused.append(request.context_current_position)
+            manager.free_resources(request)
+        return reused
+
+    active = [[make_request(1)] for _ in ranks]
+    for step in range(MAX_ITERATIONS):
+        if not any(active):
+            break
+        decisions = [
+            _step(cp_rank, manager, scheduler, rank_active, scenario)
+            for cp_rank, ((manager, scheduler), rank_active) in enumerate(zip(ranks, active))
+        ]
+        assert all(d == decisions[0] for d in decisions), decisions
+        if step == 0:
+            # The prompt fits one chunk: the prefill alone publishes the
+            # block, before any decode step commits.
+            assert reused_tokens() == [CP_SIZE * TOKENS_PER_BLOCK] * CP_SIZE
+    assert not any(active), "request 1 did not finish"
+    assert reused_tokens() == [CP_SIZE * TOKENS_PER_BLOCK] * CP_SIZE
 
 
 # The smallest host tier the manager provisions: four pages.
@@ -349,7 +461,9 @@ HOST_TIER_BYTES = 2 << 20
 
 
 @pytest.mark.parametrize("cp_rank", range(CP_SIZE))
-def test_suspended_pages_migrate_to_host_until_the_host_tier_is_full(cp_rank: int) -> None:
+def test_suspended_pages_migrate_to_host_until_the_host_tier_is_full(
+    _make_rank: _RankFactory, cp_rank: int
+) -> None:
     """Suspending a request makes its GPU pages eligible to migrate: the next
     allocation that needs room moves them to the host tier, so a new request
     fits. Once the host tier is full they have nowhere to go and stay on GPU,
@@ -402,7 +516,6 @@ def test_suspended_pages_migrate_to_host_until_the_host_tier_is_full(cp_rank: in
     finally:
         for request in requests.values():
             manager.free_resources(request)
-        manager.shutdown()
 
 
 # Enough host pages that every suspend in decode_pressure finds room.
@@ -412,7 +525,9 @@ ROOMY_HOST_TIER_BYTES = 8 << 20
 @pytest.mark.parametrize(
     "host_cache_size", [ROOMY_HOST_TIER_BYTES, None], ids=["explicit_host_tier", "auto_host_tier"]
 )
-def test_agg_helix_suspends_and_resumes_identically(host_cache_size: Optional[int]) -> None:
+def test_agg_helix_suspends_and_resumes_identically(
+    _make_rank: _RankFactory, host_cache_size: Optional[int]
+) -> None:
     """Under decode pressure with room on the host tier, every rank suspends
     the same requests and resumes them later, and a resumed request decodes
     on from where it stopped with consistent helix fields. The generation
@@ -481,7 +596,9 @@ HOST_TIER_CHUNKED_SCENARIOS = {
 
 
 @pytest.mark.parametrize("scenario_name", HOST_TIER_CHUNKED_SCENARIOS)
-def test_agg_helix_chunked_prefill_with_host_tier(scenario_name: str) -> None:
+def test_agg_helix_chunked_prefill_with_host_tier(
+    _make_rank: _RankFactory, scenario_name: str
+) -> None:
     """Chunked prefill under pressure with a host tier: every rank suspends the
     same requests and lets the same prompts wait, and a request suspended
     mid-prefill resumes chunking from where it stopped."""
@@ -528,7 +645,7 @@ def test_agg_helix_chunked_prefill_with_host_tier(scenario_name: str) -> None:
 
         for request_id in recompute_paused:
             suspended_at_position.pop(request_id, None)
-        for request_id, _ in ctx:
+        for request_id, _, _ in ctx:
             if request_id in suspended_at_position:
                 position = suspended_at_position.pop(request_id)
                 for positions in context_positions:
@@ -591,7 +708,9 @@ def _fill_pool_with_prefills(
     return [[rank_requests[1], rank_requests[2]] for rank_requests in requests]
 
 
-def test_prefill_only_pressure_recompute_pauses_with_host_tier() -> None:
+def test_prefill_only_pressure_recompute_pauses_with_host_tier(
+    _make_rank: _RankFactory,
+) -> None:
     """Two half-prefilled prompts fill the pool and no decode request holds
     pages, so the generation path has nothing to suspend. The context path
     recompute-pauses the newer prompt, every rank picks the same one, and both
@@ -624,7 +743,9 @@ def test_prefill_only_pressure_recompute_pauses_with_host_tier() -> None:
     assert first_recompute_paused == (2,)
 
 
-def test_suspended_prefill_preempts_a_newer_prefill_to_resume() -> None:
+def test_suspended_prefill_preempts_a_newer_prefill_to_resume(
+    _make_rank: _RankFactory,
+) -> None:
     """Request 1 is suspended to the host tier mid-prefill, and the newer
     request 2 takes part of the freed GPU room for its next chunk, so request
     1's pages cannot come back. The context path recompute-pauses request 2
@@ -647,7 +768,7 @@ def test_suspended_prefill_preempts_a_newer_prefill_to_resume() -> None:
         for cp_rank, ((manager, scheduler), rank_active) in enumerate(zip(ranks, active))
     ]
     assert all(d == decisions[0] for d in decisions), decisions
-    assert decisions[0][0] == ((2, 128),)
+    assert decisions[0][0] == ((2, 256, 128),)
 
     decisions = [
         _step(cp_rank, manager, scheduler, rank_active, scenario)
@@ -669,7 +790,7 @@ def test_suspended_prefill_preempts_a_newer_prefill_to_resume() -> None:
             for cp_rank, ((manager, scheduler), rank_active) in enumerate(zip(ranks, active))
         ]
         assert all(d == decisions[0] for d in decisions), decisions
-        if resumed_at is None and any(request_id == 1 for request_id, _ in decisions[0][0]):
+        if resumed_at is None and any(request_id == 1 for request_id, _, _ in decisions[0][0]):
             resumed_at = [rank_positions[1] for rank_positions in positions]
 
     assert not any(active), "requests did not finish"
@@ -686,7 +807,9 @@ SUSPENDED_DECODES_BEHIND_PREFILLS = Scenario(
 )
 
 
-def test_context_fallback_skips_requests_given_up_earlier_in_the_pass() -> None:
+def test_context_fallback_skips_requests_given_up_earlier_in_the_pass(
+    _make_rank: _RankFactory,
+) -> None:
     """Prompts 1 and 2 fill the pool ahead of decodes 3 and 4, both suspended
     to the host tier. Decode 3 cannot resume, so the generation path
     recompute-pauses decode 4; prompt 1 then needs pages, and the context path
@@ -707,7 +830,7 @@ def test_context_fallback_skips_requests_given_up_earlier_in_the_pass() -> None:
         for cp_rank, ((manager, scheduler), rank_requests) in enumerate(zip(ranks, requests))
     ]
     assert all(d == decisions[0] for d in decisions), decisions
-    assert decisions[0][0] == ((3, 64), (4, 64))
+    assert decisions[0][0] == ((3, 0, 64), (4, 0, 64))
     for (_, scheduler), rank_requests in zip(ranks, requests):
         for request_id in (3, 4):
             assert rank_requests[request_id].state == LlmRequestState.GENERATION_IN_PROGRESS
@@ -731,7 +854,9 @@ def test_context_fallback_skips_requests_given_up_earlier_in_the_pass() -> None:
     assert first_recompute_paused == (4, 2)
 
 
-def test_context_fallback_skips_a_request_given_up_earlier_with_no_active_victim() -> None:
+def test_context_fallback_skips_a_request_given_up_earlier_with_no_active_victim(
+    _make_rank: _RankFactory,
+) -> None:
     """As above, but prompt 2 is left out of the active list, so every
     candidate behind prompt 1 is suspended and the context path falls back to
     suspended victims. Decode 3 cannot resume and the generation path
@@ -799,7 +924,9 @@ def _decode_behind_a_partial_prefill(ranks: list) -> list:
     return [[rank_requests[1], rank_requests[2]] for rank_requests in requests]
 
 
-def test_full_host_tier_recompute_pauses_a_suspended_request_holding_gpu_pages() -> None:
+def test_full_host_tier_recompute_pauses_a_suspended_request_holding_gpu_pages(
+    _make_rank: _RankFactory,
+) -> None:
     """Request 2 suspends itself, and request 1's chunks move its pages to the
     host tier until that is full. The rest of request 2's pages stay on GPU, so
     request 1 can continue only once the context path recompute-pauses request
@@ -869,22 +996,29 @@ def _make_hybrid_rank(
     distributed = Mock()
     distributed.allreduce.side_effect = lambda value, op: value
     distributed.local_world_size = 1
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+
+    mamba_mask = [True] * NUM_KDA_LAYERS + [False] * num_attention_layers
+    attn_mask = [False] * NUM_KDA_LAYERS + [True] * num_attention_layers
     with patch.object(Distributed, "get", return_value=distributed):
         manager = MambaHybridCacheManagerV2(
-            mamba_d_state=128,
-            mamba_d_conv=4,
-            mamba_num_heads=6,
-            mamba_n_groups=6,
-            mamba_head_dim=128,
-            mamba_num_layers=NUM_KDA_LAYERS,
-            mamba_layer_mask=[True] * NUM_KDA_LAYERS + [False] * num_attention_layers,
-            mamba_cache_dtype=torch.bfloat16,
-            mamba_ssm_cache_dtype=torch.float32,
+            mamba_params=MambaKVCacheParams(
+                state_size=128,
+                conv_kernel=4,
+                num_heads=6,
+                n_groups=6,
+                head_dim=128,
+                mamba_layer_mask=mamba_mask,
+                target_full_attention_layer_mask=attn_mask,
+                num_mamba_layers=NUM_KDA_LAYERS,
+                num_draft_layers=0,
+                dtype=torch.bfloat16,
+                mamba_ssm_cache_dtype=torch.float32,
+            ),
             kv_cache_config=KvCacheConfig(
                 max_tokens=768, host_cache_size=host_cache_size, enable_block_reuse=False
             ),
             kv_cache_type=layout["kv_cache_type"],
-            num_layers=num_attention_layers,
             num_kv_heads=layout["num_kv_heads"],
             head_dim=layout["head_dim"],
             tokens_per_block=TOKENS_PER_BLOCK,
@@ -897,7 +1031,7 @@ def _make_hybrid_rank(
                 cp_config={"cp_type": CpType.HELIX},
             ),
             dtype=DataType.HALF,
-            layer_mask=[False] * NUM_KDA_LAYERS + [True] * num_attention_layers,
+            layer_mask=attn_mask,
             vocab_size=1024,
             conv_state_layout="q_k_v",
             is_disagg=False,

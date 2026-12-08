@@ -12,8 +12,8 @@ class from. The rule maps paths, not names, so it is safe only while:
 * no code reaches into a target except the target itself and the family's
   ``routing.py``;
 * test directories mirror source directories: every target has accuracy tests in
-  ``accuracy/modeling_v2/<family>/<D>/``, and every accuracy directory names a
-  target;
+  ``accuracy/modeling_v2/<family>/<D>/`` (except the targets in
+  ``_WAIVED_ACCURACY_TARGETS``), and every accuracy directory names a target;
 * some test-db entry runs every modeling_v2 unit test, and some test-db or QA list
   entry runs every target's accuracy tests;
 * every dynamic import names a module the rule's import analysis can read.
@@ -242,7 +242,36 @@ def test_accuracy_directories_are_targets(repo: Path = _REPO):
 
 # Families that ship directly constructed components without a registered model.
 # An exemption is invalid as soon as routing or registry imports are introduced.
-_COMPONENT_ONLY_FAMILIES: set[str] = {"beam", "inkling2"}
+_COMPONENT_ONLY_FAMILIES: set[str] = {"inkling2"}
+
+# Routed targets waived from having accuracy tests, as ``<family>/<target>``, with why no accuracy
+# test can run them. An entry is invalid once its target gains accuracy tests or is no longer routed.
+_WAIVED_ACCURACY_TARGETS: dict[str, str] = {
+    "kimi_k31/kimi_k31_pro_nvfp4__sm_107__helix8": (
+        "a disaggregated Helix CP8 generation server behind a DEP16 context server (24 Rubin GPUs "
+        "on six trays), which no CI stage or QA launcher can start"
+    ),
+    "kimi_k3_vl/kimi_k3_nvfp4__sm_107__tp1": (
+        "disaggregated one-GPU DWDP context servers (16 Rubin GPUs on four trays) paired with a "
+        "disaggregated generation server; no CI stage or QA functional launcher starts this "
+        "deployment (multi-node perf coverage runs via qa/llm_perf_multinode.yml)"
+    ),
+    "kimi_k3_vl/kimi_k3_nvfp4__sm_107__dep16": (
+        "a disaggregated DEP16 generation server behind 16 DWDP context servers (32 Rubin GPUs "
+        "on eight trays); no CI stage or QA functional launcher starts this deployment "
+        "(multi-node perf coverage runs via qa/llm_perf_multinode.yml)"
+    ),
+    "kimi_k3_vl/kimi_k3_nvfp4__sm_107__helix8_moeep8": (
+        "a disaggregated Helix CP8 MoE EP8 generation server behind 16 DWDP context servers "
+        "(24 Rubin GPUs on six trays); no CI stage or QA functional launcher starts this "
+        "deployment (multi-node perf coverage runs via qa/llm_perf_multinode.yml)"
+    ),
+    "kimi_k3_vl/kimi_k3_nvfp4__sm_107__helix8_moetp2ep4": (
+        "a disaggregated Helix CP8 MoE TP2xEP4 generation server behind 16 DWDP context servers "
+        "(24 Rubin GPUs on six trays); no CI stage or QA functional launcher starts this "
+        "deployment (multi-node perf coverage runs via qa/llm_perf_multinode.yml)"
+    ),
+}
 
 
 def test_every_routed_target_has_accuracy_tests(repo: Path = _REPO):
@@ -253,6 +282,7 @@ def test_every_routed_target_has_accuracy_tests(repo: Path = _REPO):
     same way, and tests a family whole while one of its returns is unknown.
     """
     problems = []
+    waived = set()
     for family_dir in _families(repo):
         routing = family_dir / "routing.py"
         where = routing.relative_to(repo)
@@ -277,11 +307,23 @@ def test_every_routed_target_has_accuracy_tests(repo: Path = _REPO):
                     f"{where}:{node.lineno}: returns something other than a name bound only by "
                     "`from .<D>.<module> import <Class>`, so its target is unknown"
                 )
+            elif f"{family_dir.name}/{target}" in _WAIVED_ACCURACY_TARGETS:
+                waived.add(f"{family_dir.name}/{target}")
             elif not (repo / _ACC / family_dir.name / target).is_dir():
                 problems.append(
                     f"{where}:{node.lineno}: {node.value.id} from {target}/ has no "
                     f"{_ACC}/{family_dir.name}/{target}/"
                 )
+    for key in sorted(_WAIVED_ACCURACY_TARGETS):
+        family = key.split("/")[0]
+        if not (repo / _PY / "models" / family).is_dir():
+            continue
+        if key not in waived:
+            problems.append(f"_WAIVED_ACCURACY_TARGETS: {key} is not a target its family routes to")
+        elif any((repo / _ACC / key).rglob("test_*.py")):
+            problems.append(
+                f"_WAIVED_ACCURACY_TARGETS: {key} has tests in {_ACC}/{key}/; remove the waiver"
+            )
     assert not problems, "\n".join(problems)
 
 
@@ -315,23 +357,42 @@ def _runs(entry: str, path: str) -> bool:
     return True
 
 
+def _qa_case(line: str) -> str:
+    """A QA list line without its optional trailing `` | HH:MM:SS`` timeout."""
+    return line.split(" | ", 1)[0].strip()
+
+
 def _qa_entries(repo: Path) -> list[str]:
-    """The QA list entries: the lines of each text list and the cases of each YAML case list."""
+    """The QA list entries: the lines of each text list and the cases of each YAML case list.
+
+    A YAML list holds its cases either as top-level ``tests: [{case: ...}, ...]`` or as
+    blocks ``<list name>: [{condition: ..., tests: [<case>, ...]}, ...]``
+    (``llm_perf_multinode.yml``).
+    """
     entries = [
-        line.strip()
+        _qa_case(line)
         for path in sorted((repo / _QA_LISTS).rglob("*.txt"))
         for line in path.read_text().splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     ]
     for path in sorted((repo / _QA_LISTS).rglob("*.yml")):
         data = yaml.safe_load(path.read_text())
-        tests = data.get("tests") if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            continue
+        tests = data.get("tests")
         if isinstance(tests, list):
             entries.extend(
                 test["case"]
                 for test in tests
                 if isinstance(test, dict) and isinstance(test.get("case"), str)
             )
+        for key, blocks in data.items():
+            if key == "tests" or not isinstance(blocks, list):
+                continue
+            for block in blocks:
+                block_tests = block.get("tests") if isinstance(block, dict) else None
+                if isinstance(block_tests, list):
+                    entries.extend(_qa_case(t) for t in block_tests if isinstance(t, str))
     return entries
 
 
@@ -513,3 +574,62 @@ def test_models_import_dynamically_only_what_cbts_can_read(repo: Path = _REPO):
     assert not offenders, "\n".join(offenders)
     stale = sorted(set(_CONFINED_DYNAMIC_IMPORTS) - confined)
     assert not stale, f"no longer needed in _CONFINED_DYNAMIC_IMPORTS: {stale}"
+
+
+def _decorator_feature_call(dec: ast.expr) -> str | None:
+    """If ``dec`` is ``<Feature>.supported(...)`` or ``<Feature>.unsupported(...)``, return its name."""
+    func = dec.func if isinstance(dec, ast.Call) else dec
+    if isinstance(func, ast.Attribute) and func.attr in ("supported", "unsupported"):
+        return ast.unparse(func)
+    return None
+
+
+def _step_target_names(cls_node: ast.ClassDef) -> tuple[str, ...] | None:
+    """Names listed in ``step_targets = (...)`` on ``cls_node``, or None when absent."""
+    for stmt in cls_node.body:
+        if isinstance(stmt, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "step_targets" for t in stmt.targets
+        ):
+            if isinstance(stmt.value, (ast.Tuple, ast.List)):
+                return tuple(elt.id for elt in stmt.value.elts if isinstance(elt, ast.Name))
+            return ()
+    return None
+
+
+def test_feature_decorators_are_on_innermost_step_targets(repo: Path = _REPO):
+    """Feature decorators live on the innermost target classes: a class with ``step_targets``
+    carries no direct feature decorator, and any decorated ``PrefillTarget`` / ``DecodeTarget``
+    is listed in its deployment class's ``step_targets``."""
+    offenders = []
+    for family_dir in _families(repo):
+        for target_dir in _targets(family_dir):
+            modeling = target_dir / "modeling.py"
+            if not modeling.is_file():
+                continue
+            tree = ast.parse(modeling.read_text())
+            top_classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+            all_step_targets: set[str] = set()
+            for cls_node in top_classes.values():
+                step_names = _step_target_names(cls_node)
+                if step_names is None:
+                    continue
+                all_step_targets.update(step_names)
+                for dec in cls_node.decorator_list:
+                    if name := _decorator_feature_call(dec):
+                        offenders.append(
+                            f"{modeling.relative_to(repo)}:{cls_node.lineno}: {cls_node.name} defines "
+                            f"step_targets and must not carry @{name} on the outer class"
+                        )
+            for inner_name in ("PrefillTarget", "DecodeTarget"):
+                inner = top_classes.get(inner_name)
+                if inner is None:
+                    continue
+                for dec in inner.decorator_list:
+                    if (
+                        name := _decorator_feature_call(dec)
+                    ) and inner_name not in all_step_targets:
+                        offenders.append(
+                            f"{modeling.relative_to(repo)}:{inner.lineno}: {inner_name} carries "
+                            f"@{name} without being listed in step_targets"
+                        )
+    assert not offenders, "\n".join(offenders)

@@ -7,7 +7,7 @@ import dataclasses
 import os
 import time
 from collections.abc import Iterator
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, cast
 
 if TYPE_CHECKING:
     from .executor_request_queue import ExecutorRequestQueue, RequestQueueItem
@@ -322,13 +322,14 @@ def merge_helix_requests(
             locality_domain_id=req_item.locality_domain_id,
             vocab_size=vocab_size,
         )
-        req.total_input_len_cp = input_len
         req.seqlen_this_rank_cp = len(input_ids_this_rank)
         # The prompt tokens a multi-token stop word ending at the first
         # generated token can span, which this rank's slice may not hold.
         tail_len = max((len(word) - 1 for word in req.py_stop_words_list or ()), default=0)
         prompt_tail = input_token_ids[max(0, len(input_token_ids) - tail_len) :].tolist()
+        # The children hold this rank's slice too; give them the whole length.
         for request in (req, *req.child_requests):
+            request.total_input_len_cp = input_len
             request.py_helix_prompt_tail = prompt_tail
         req_with_children.append(req)
         if req.child_requests:
@@ -399,7 +400,28 @@ def merge_requests(
 
 # A tag of its own: other point-to-point traffic (PP, autotuner) shares the world communicator.
 _OWNER_PROMPT_TAG = 21000
+# Bound combined int32 payloads and receive buffers to 4 MiB, not total in-flight memory.
+# A single longer prompt is sent alone.
+_PROMPT_BATCH_TOKEN_CAPACITY = 1 << 20
 _PROMPT_PLACEHOLDER = np.zeros(1, dtype=np.int32).tobytes()
+
+
+def _prompt_batch_slices(lengths: list[int]) -> Iterator[tuple[int, int, int]]:
+    """Yield (start, stop, total_tokens) for consecutive prompts sent as one message.
+
+    The sender and receiver must use the same lengths in the same order so
+    message boundaries and receive-buffer sizes agree.
+    """
+    start = 0
+    total_tokens = 0
+    for index, num_tokens in enumerate(lengths):
+        if index > start and total_tokens + num_tokens > _PROMPT_BATCH_TOKEN_CAPACITY:
+            yield start, index, total_tokens
+            start = index
+            total_tokens = 0
+        total_tokens += num_tokens
+    if start < len(lengths):
+        yield start, len(lengths), total_tokens
 
 
 def _request_without_prompt(request: ExecutorRequest) -> ExecutorRequest:
@@ -666,17 +688,26 @@ class RequestBroadcaster:
         if not self.prompts_to_owners:
             return
         if self.dist.rank == 0:
-            prompts, sends = [], []
+            payloads, sends = [], []
             for rank, items in all_ranks_new_requests.items():
-                if rank == 0:
+                if rank == 0 or not items:
                     continue
-                for item in items:
-                    prompts.append(item.request.get_input_token_ids_array())
-                    sends.append(self.dist.isend(prompts[-1], rank, _OWNER_PROMPT_TAG))
+                lengths = [item.request.num_input_tokens for item in items]
+                for start, stop, _ in _prompt_batch_slices(lengths):
+                    batch = [item.request.get_input_token_ids_array() for item in items[start:stop]]
+                    payloads.append(batch[0] if len(batch) == 1 else np.concatenate(batch))
+                    sends.append(self.dist.isend(payloads[-1], rank, _OWNER_PROMPT_TAG))
             for send in sends:
                 send.Wait()
             return
-        for item in all_ranks_new_requests[self.dist.rank]:
-            prompt = np.empty(item.num_input_tokens, dtype=np.int32)
-            self.dist.recv(prompt, 0, _OWNER_PROMPT_TAG)
-            item.prompt_token_ids = prompt
+        items = all_ranks_new_requests[self.dist.rank]
+        if not items:
+            return
+        lengths = [cast(int, item.num_input_tokens) for item in items]
+        for start, stop, total_tokens in _prompt_batch_slices(lengths):
+            payload = np.empty(total_tokens, dtype=np.int32)
+            self.dist.recv(payload, 0, _OWNER_PROMPT_TAG)
+            offset = 0
+            for item, num_tokens in zip(items[start:stop], lengths[start:stop]):
+                item.prompt_token_ids = payload[offset : offset + num_tokens]
+                offset += num_tokens

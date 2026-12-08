@@ -24,6 +24,8 @@ import triton
 import triton.language as tl
 import triton.language.extra.libdevice as tldevice
 
+from tensorrt_llm.logger import logger
+
 from ...._utils import get_sm_version
 from ...utils import Fp4QuantizedTensor
 
@@ -132,13 +134,27 @@ def _layer_norm_fwd_1pass_kernel(
     tl.store(Y + cols, y.to(Y.dtype.element_ty), mask=mask)
 
 
-# Rows per program of the multi-row gated-RMSNorm kernel. At the GDN decode
+# Rows per tile of the multi-row gated-RMSNorm kernel. At the GDN decode
 # shape (thousands of 128-element rows) one row per CTA leaves the kernel
 # launch-limited; 4 rows with 4 warps reproduces the single-row kernel's
-# reduction order (bitwise-identical output) at ~2x the throughput.
+# reduction order (bitwise-identical output) at ~2x the throughput. From
+# _MULTIROW_TALL_MIN_ROWS rows, shorter rows take taller tiles, so every thread
+# loads whole 16-byte vectors of x and z, and add each row in the 4-row tile's
+# order (_row_sum_sq), so every tile height gives the same output bits. Fewer
+# rows keep 4-row tiles, whose larger grids run faster on inputs too small to
+# fill the GPU.
 _MULTIROW_ROWS = 4
 _MULTIROW_NUM_WARPS = 4
 _MULTIROW_MAX_N = 256
+_MULTIROW_TALL_MIN_ROWS = 12288
+
+
+def _multirow_rows(N: int, element_size: int) -> int:
+    """Rows per tile of the multi-row kernel for rows of N elements."""
+    if N < 32:
+        return _MULTIROW_ROWS
+    num_threads = 32 * _MULTIROW_NUM_WARPS
+    return max(_MULTIROW_ROWS, num_threads * (16 // element_size) // N)
 
 
 @functools.lru_cache(maxsize=None)
@@ -190,16 +206,42 @@ def _gated_rows_load(X, Z, r0, M, stride_x_row, stride_z_tok, N: tl.constexpr,
 
 
 @triton.jit
+def _row_sum_sq(x, ROWS: tl.constexpr, SUM_LANES: tl.constexpr,
+                SUM_SPLIT: tl.constexpr, SUM_CHUNK: tl.constexpr):
+    """Sum of x * x per row, added in the order of a 4-row tile.
+
+    A 4-row tile gives each row one warp: every lane adds its SUM_CHUNK
+    elements, then lanes are combined at distances 16, 8, ..., 1. A taller tile
+    holds SUM_SPLIT of those chunks per thread and SUM_LANES threads per row, so
+    it adds each chunk on its own, combines the threads (distances 16 down to
+    SUM_SPLIT), then its own chunks (the smaller distances, largest first).
+    """
+    if SUM_SPLIT == 1:
+        total = tl.sum(x * x, axis=1)
+    else:
+        s = tl.sum(tl.reshape(x * x, (ROWS, SUM_LANES, SUM_SPLIT, SUM_CHUNK)),
+                   axis=3)
+        s = tl.sum(s, axis=1)
+        if SUM_SPLIT == 8:
+            s = tl.sum(tl.reshape(s, (ROWS, 2, 4)), axis=1)
+        if SUM_SPLIT >= 4:
+            s = tl.sum(tl.reshape(s, (ROWS, 2, 2)), axis=1)
+        total = tl.sum(s, axis=1)
+    return total
+
+
+@triton.jit
 def _gated_rows_store(X, Y, Rstd, FP8_SCALE, x, z, w, r0, M, eps, stride_y_row,
                       N: tl.constexpr, ROWS: tl.constexpr,
                       GATE_SIGMOID: tl.constexpr, SAVE_RSTD: tl.constexpr,
                       OUTPUT_FP8: tl.constexpr, CONTIG: tl.constexpr,
-                      EVEN: tl.constexpr):
+                      EVEN: tl.constexpr, SUM_LANES: tl.constexpr,
+                      SUM_SPLIT: tl.constexpr, SUM_CHUNK: tl.constexpr):
     """Gated RMSNorm of one loaded tile, stored to Y (and Rstd)."""
     rows = r0 + tl.arange(0, ROWS)
     cols = tl.arange(0, N)
     x = x.to(tl.float32)
-    var = tl.sum(x * x, axis=1) / N
+    var = _row_sum_sq(x, ROWS, SUM_LANES, SUM_SPLIT, SUM_CHUNK) / N
     rstd = 1.0 / tl.sqrt(var + eps)
     if SAVE_RSTD:
         if EVEN:
@@ -236,7 +278,9 @@ def _gated_rows_store(X, Y, Rstd, FP8_SCALE, x, z, w, r0, M, eps, stride_y_row,
 
 @triton.heuristics({"OUTPUT_FP8": lambda args: args["FP8_SCALE"] is not None})
 @triton.heuristics({"SAVE_RSTD": lambda args: args["Rstd"] is not None})
-@triton.jit
+# M follows the batch and only bounds the row masks; specializing it on == 1
+# and % 16 compiled variants mid-serving that ran no faster.
+@triton.jit(do_not_specialize=["M"])
 def _rms_norm_gated_fwd_multirow_kernel(
     X,  # pointer to the input
     Y,  # pointer to the output
@@ -262,6 +306,10 @@ def _rms_norm_gated_fwd_multirow_kernel(
     CONTIG: tl.constexpr = False,  # X and Y rows dense (stride == N)
     EVEN: tl.constexpr = False,  # M % (ROWS * GROUPS) == 0: no row masks
     GROUPS: tl.constexpr = 1,
+    # Layout of a tile taller than 4 rows for _row_sum_sq (1: a 4-row tile).
+    SUM_LANES: tl.constexpr = 32,
+    SUM_SPLIT: tl.constexpr = 1,
+    SUM_CHUNK: tl.constexpr = 1,
 ):
     """Gated rmsnorm(x), several short rows per program.
 
@@ -303,16 +351,171 @@ def _rms_norm_gated_fwd_multirow_kernel(
                                               HEADS_PER_TOK, CONTIG, EVEN)
         _gated_rows_store(X, Y, Rstd, FP8_SCALE, x_cur, z_cur, w, r0, M, eps,
                           stride_y_row, N, ROWS, GATE_SIGMOID, SAVE_RSTD,
-                          OUTPUT_FP8, CONTIG, EVEN)
+                          OUTPUT_FP8, CONTIG, EVEN, SUM_LANES, SUM_SPLIT,
+                          SUM_CHUNK)
     if LAUNCH_WITH_PDL and not EARLY_TRIGGER:
         # Release only after both Rstd (when present) and Y have been stored.
         tl.extra.cuda.gdc_launch_dependents()
 
 
 # Tiles per program of rms_norm_gated_token_major from _MULTIROW_GROUPS_MIN_ROWS
-# rows (prefill-sized inputs).
+# rows (prefill-sized inputs), for 4-row tiles only; taller tiles run one per
+# program.
 _MULTIROW_GROUPS = 4
 _MULTIROW_GROUPS_MIN_ROWS = 1 << 16
+
+# Compiled variants of the multi-row kernel whose siblings have been compiled
+# too (see _launch_multirow_kernel).
+_multirow_variants_with_siblings = set()
+
+
+def _multirow_tile(x, M, stride_x, contig):
+    """ROWS and _row_sum_sq's layout constants for M rows of x.
+
+    A taller tile adds in the 4-row tile's order only when each thread holds
+    whole 16-byte vectors of x, which Triton emits only for 16-byte aligned
+    rows; other rows, and fewer than _MULTIROW_TALL_MIN_ROWS rows, keep 4-row
+    tiles.
+    """
+    N = x.shape[1]
+    rows = _multirow_rows(N, x.element_size())
+    if (M < _MULTIROW_TALL_MIN_ROWS or x.data_ptr() % 16 != 0
+            or not (contig or stride_x % 16 == 0)):
+        rows = _MULTIROW_ROWS
+    split = 1
+    if rows > _MULTIROW_ROWS:
+        split = (16 // x.element_size()) // (N // 32)
+    return dict(ROWS=rows,
+                SUM_LANES=32 // split,
+                SUM_SPLIT=split,
+                SUM_CHUNK=max(N // 32, 1))
+
+
+def _compile_multirow_siblings(args, kwargs, device_index, launched=None):
+    """Compile the multi-row kernel for args and kwargs (which fix GROUPS) with
+    every reachable pair of LAUNCH_WITH_PDL and EVEN but ``launched``."""
+    rows_per_program = kwargs["ROWS"] * kwargs["GROUPS"]
+    # PDL runs only below one wave of programs, which the grids from
+    # _MULTIROW_GROUPS_MIN_ROWS rows may never be.
+    min_rows = 1 if kwargs["GROUPS"] == 1 else _MULTIROW_GROUPS_MIN_ROWS
+    min_grid = triton.cdiv(min_rows, rows_per_program)
+    for pdl in {False, _multirow_pdl(min_grid, device_index)}:
+        for even in (False, True):
+            if (pdl, even) != launched:
+                _multirow_variants_with_siblings.add(
+                    _rms_norm_gated_fwd_multirow_kernel.warmup(
+                        *args,
+                        grid=(1, ),
+                        LAUNCH_WITH_PDL=pdl,
+                        EVEN=even,
+                        launch_pdl=pdl,
+                        **kwargs))
+
+
+def _launch_multirow_kernel(x,
+                            y,
+                            weight,
+                            z,
+                            rstd,
+                            fp8_scale,
+                            eps,
+                            *,
+                            grouped,
+                            early_trigger=False,
+                            **kwargs) -> None:
+    """Gated RMSNorm of x's rows into y with the multi-row kernel.
+
+    ``grouped`` lets each program run _MULTIROW_GROUPS 4-row tiles from
+    _MULTIROW_GROUPS_MIN_ROWS rows. ``early_trigger`` releases PDL dependents
+    at the start of each program where PDL is allowed (EARLY_TRIGGER).
+    ``kwargs`` are the call's remaining constexprs (HEADS_PER_TOK,
+    GATE_SIGMOID, WEIGHT_IS_DELTA).
+
+    Two compile-time flags follow the row count at every size: EVEN, and
+    LAUNCH_WITH_PDL through the grid size. A server warmed up on some row
+    counts would compile a new variant the first time a serving batch flips
+    one of them, while every request in flight waits. So the first launch of a
+    variant also compiles its siblings, the same call with the other values
+    of these flags. GROUPS changes only from _MULTIROW_GROUPS_MIN_ROWS rows,
+    which a warmup of the largest batch reaches; the siblings of a grouped
+    launch include the same call with one tile per program, which smaller
+    batches run. ROWS changes at _MULTIROW_TALL_MIN_ROWS rows, so the siblings
+    of a launch on either side include the same call with the other tile
+    height. (Under torch.compile the launch is traced, not run, so there is
+    no variant to pair.)
+
+    The row strides are compile keys too (== 1, % 16, and CONTIG), and a
+    one-token batch can change them: PyTorch gives a dimension of size 1 the
+    dense stride, so a gate viewed in a wider projection, or a column-sliced
+    x, arrives with other strides when it holds one token. Where those differ
+    from this launch's, the siblings include the one-token launches.
+    """
+    M, N = x.shape
+    stride_x, stride_y = x.stride(0), y.stride(0)
+    contig = stride_x == N and stride_y == N
+    tile = _multirow_tile(x, M, stride_x, contig)
+    rows = tile["ROWS"]
+    groups = (_MULTIROW_GROUPS if grouped and M >= _MULTIROW_GROUPS_MIN_ROWS
+              and rows == _MULTIROW_ROWS else 1)
+    rows_per_program = rows * groups
+    grid = (triton.cdiv(M, rows_per_program), )
+    device_index = x.device.index
+    launch_with_pdl = _multirow_pdl(grid[0], device_index)
+    early_trigger = early_trigger and _pdl_device_policy(device_index)[0]
+    even = M % rows_per_program == 0
+    args = (x, y, weight, z, rstd, fp8_scale, stride_x, stride_y, z.stride(0),
+            M, eps)
+    kwargs.update(N=N,
+                  GROUPS=groups,
+                  CONTIG=contig,
+                  **tile,
+                  EARLY_TRIGGER=early_trigger,
+                  num_warps=_MULTIROW_NUM_WARPS)
+    with torch.cuda.device(device_index):
+        variant = _rms_norm_gated_fwd_multirow_kernel[grid](
+            *args,
+            LAUNCH_WITH_PDL=launch_with_pdl,
+            EVEN=even,
+            launch_pdl=launch_with_pdl,
+            **kwargs)
+        if (torch.compiler.is_compiling()
+                or variant in _multirow_variants_with_siblings):
+            return
+        heads = kwargs["HEADS_PER_TOK"]
+        logger.info(
+            f"Compiling the multi-row gated RMSNorm kernel's variants for "
+            f"N={N}, HEADS_PER_TOK={heads}, GROUPS={groups}, row strides "
+            f"{args[6:9]}")
+        _multirow_variants_with_siblings.add(variant)
+        _compile_multirow_siblings(args,
+                                   kwargs,
+                                   device_index,
+                                   launched=(launch_with_pdl, even))
+        if groups != 1 or rows != _MULTIROW_ROWS:
+            # Fewer rows run single 4-row tiles.
+            one_tile = dict(kwargs,
+                            GROUPS=1,
+                            **_multirow_tile(x, 1, stride_x, contig))
+            _compile_multirow_siblings(args, one_tile, device_index)
+        tall = _multirow_tile(x, _MULTIROW_TALL_MIN_ROWS, stride_x, contig)
+        if rows == _MULTIROW_ROWS and tall["ROWS"] != _MULTIROW_ROWS:
+            # From _MULTIROW_TALL_MIN_ROWS rows, taller tiles.
+            _compile_multirow_siblings(args, dict(kwargs, GROUPS=1, **tall),
+                                       device_index)
+        # One token: `heads` rows, dense x and y rows when that is one row,
+        # and a dense gate. All four of its variants are compiled, so that
+        # every variant in the set has its siblings.
+        one_token = (N if heads == 1 else stride_x,
+                     N if heads == 1 else stride_y, heads * N)
+        if one_token != args[6:9]:
+            contig = one_token[:2] == (N, N)
+            _compile_multirow_siblings(
+                (*args[:6], *one_token, *args[9:]),
+                dict(kwargs,
+                     GROUPS=1,
+                     CONTIG=contig,
+                     **_multirow_tile(x, heads, one_token[0],
+                                      contig)), device_index)
 
 
 def _multirow_gated_rmsnorm_eligible(N, ngroups, bias, z, norm_before_gate,
@@ -372,38 +575,22 @@ def rms_norm_gated_token_major(
     out = torch.empty_like(x, dtype=out_dtype)
     # rstd is not consumed on this path; Rstd=None skips both the scratch
     # allocation and the (measurably expensive) extra store in the kernel.
-    device_index = x.device.index
-    groups = _MULTIROW_GROUPS if M >= _MULTIROW_GROUPS_MIN_ROWS else 1
-    grid_size = triton.cdiv(M, _MULTIROW_ROWS * groups)
-    launch_with_pdl = _multirow_pdl(grid_size, device_index)
-    with torch.cuda.device(device_index):
-        _rms_norm_gated_fwd_multirow_kernel[(grid_size, )](
-            x,
-            out,
-            weight,
-            z,
-            None,
-            fp8_scale,
-            x.stride(0),
-            out.stride(0),
-            z.stride(0),
-            M,
-            eps,
-            N=N,
-            ROWS=_MULTIROW_ROWS,
-            HEADS_PER_TOK=heads,
-            GATE_SIGMOID=gate_sigmoid,
-            WEIGHT_IS_DELTA=False,
-            LAUNCH_WITH_PDL=launch_with_pdl,
-            CONTIG=(x.stride(0) == N and out.stride(0) == N),
-            EVEN=(M % (_MULTIROW_ROWS * groups) == 0),
-            num_warps=_MULTIROW_NUM_WARPS,
-            # Dependents (out_proj) prefetch their weights; they read Y only
-            # after their own griddepcontrol.wait.
-            EARLY_TRIGGER=_pdl_device_policy(device_index)[0],
-            GROUPS=groups,
-            launch_pdl=launch_with_pdl,
-        )
+    _launch_multirow_kernel(
+        x,
+        out,
+        weight,
+        z,
+        None,
+        fp8_scale,
+        eps,
+        grouped=True,
+        # Dependents (out_proj) prefetch their weights; they read Y only
+        # after their own griddepcontrol.wait.
+        early_trigger=True,
+        HEADS_PER_TOK=heads,
+        GATE_SIGMOID=gate_sigmoid,
+        WEIGHT_IS_DELTA=False,
+    )
     return out
 
 
@@ -470,34 +657,17 @@ def _layer_norm_fwd(
     rstd = torch.empty((ngroups * M, ), dtype=torch.float32, device=x.device)
     if _multirow_gated_rmsnorm_eligible(group_size, ngroups, bias, z,
                                         norm_before_gate, is_rms_norm):
-        grid_size = triton.cdiv(M, _MULTIROW_ROWS)
-        device_index = x.device.index
-        launch_with_pdl = _multirow_pdl(grid_size, device_index)
-        with torch.cuda.device(device_index):
-            _rms_norm_gated_fwd_multirow_kernel[(grid_size, )](
-                x,
-                out,
-                weight,
-                z,
-                rstd,
-                fp8_scale,
-                x.stride(0),
-                out.stride(0),
-                z.stride(0),
-                M,
-                eps,
-                N=group_size,
-                ROWS=_MULTIROW_ROWS,
-                HEADS_PER_TOK=1,
-                GATE_SIGMOID=gate_sigmoid,
-                WEIGHT_IS_DELTA=weight_is_delta,
-                LAUNCH_WITH_PDL=launch_with_pdl,
-                CONTIG=(x.stride(0) == group_size
-                        and out.stride(0) == group_size),
-                EVEN=(M % _MULTIROW_ROWS == 0),
-                num_warps=_MULTIROW_NUM_WARPS,
-                launch_pdl=launch_with_pdl,
-            )
+        _launch_multirow_kernel(x,
+                                out,
+                                weight,
+                                z,
+                                rstd,
+                                fp8_scale,
+                                eps,
+                                grouped=False,
+                                HEADS_PER_TOK=1,
+                                GATE_SIGMOID=gate_sigmoid,
+                                WEIGHT_IS_DELTA=weight_is_delta)
         return out, mean, rstd
     # Less than 64KB per feature: enqueue fused kernel
     MAX_FUSED_SIZE = 65536 // x.element_size()

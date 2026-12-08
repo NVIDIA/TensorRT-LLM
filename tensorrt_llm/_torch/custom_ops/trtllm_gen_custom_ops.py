@@ -17,7 +17,7 @@ import os
 from abc import abstractmethod
 from dataclasses import dataclass, replace
 from functools import cache, lru_cache
-from typing import Callable, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
 
 import torch
 
@@ -30,6 +30,9 @@ from tensorrt_llm._torch.utils import (ActType_TrtllmGen, Fp4QuantizedTensor,
 from ..autotuner import (AutoTuner, ConstraintSpec, DistributedTuningStrategy,
                          DynamicTensorSpec, OptimizationProfile, TunableRunner,
                          TuningConfig)
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.moe.fused_moe.routing import BaseMoeRoutingMethod
 
 _MOE_AUTOTUNE_DUMMY_DISTRIBUTION_ENV = (
     "TRTLLM_GEN_MOE_AUTOTUNE_DUMMY_DISTRIBUTION")
@@ -256,9 +259,8 @@ def prepare_dummy_topk_and_hook(
         return topk_weights, topk_ids
 
     def make_selected_dummy_topk(
-            num_tokens: int, device: torch.device,
-            logits: Optional[torch.Tensor]
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+            num_tokens: int,
+            device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
         if is_balanced:
             return make_balanced_dummy_topk(num_tokens, device)
         # Random regime: `is_local` decides whether the dummy topk
@@ -266,10 +268,9 @@ def prepare_dummy_topk_and_hook(
         # The local path bypasses `routing_method.apply` and does a plain
         # `torch.topk` on per-rank logits, since the model's routing
         # method emits global indices and would have to be re-projected.
-        return make_routing_dummy_topk(num_tokens, device,
-                                       None if is_local else logits)
+        return make_routing_dummy_topk(num_tokens, device)
 
-    def make_routing_method():
+    def make_routing_method(device: torch.device) -> "BaseMoeRoutingMethod":
 
         # Lazy import to avoid circular import: fused_moe imports from this module.
         from tensorrt_llm._torch.moe.fused_moe.routing import (
@@ -278,6 +279,8 @@ def prepare_dummy_topk_and_hook(
         # Get routing method
         routing_cls_kwargs = {}
         if routing_method_type == RoutingMethodType.DeepSeekV3:
+            # Zero correction bias: sigmoid(logits) is in (0, 1), so a unit-normal
+            # bias dominates scores and collapses dummy routing onto ~top_k experts.
             routing_cls_kwargs.update({
                 'n_group':
                 n_group,
@@ -288,16 +291,14 @@ def prepare_dummy_topk_and_hook(
                 'is_fused':
                 False,  # fuse_routing_kernel
                 'callable_e_score_correction_bias':
-                lambda: torch.randn(num_experts,
-                                    dtype=torch.bfloat16,
-                                    device=hidden_states.device)
+                lambda: torch.zeros(
+                    num_experts, dtype=torch.bfloat16, device=device)
             })
         if routing_method_type == RoutingMethodType.MiniMax2:
             routing_cls_kwargs.update({
                 'callable_e_score_correction_bias':
-                lambda: torch.randn(num_experts,
-                                    dtype=torch.bfloat16,
-                                    device=hidden_states.device),
+                lambda: torch.zeros(
+                    num_experts, dtype=torch.bfloat16, device=device),
                 'num_experts':
                 num_experts,
             })
@@ -308,12 +309,22 @@ def prepare_dummy_topk_and_hook(
         return ROUTING_METHOD_TYPE_TO_CLASS[routing_method_type](
             top_k=top_k, **routing_cls_kwargs)
 
+    def make_dummy_routing_logits(num_tokens: int,
+                                  device: torch.device) -> torch.Tensor:
+        gen = torch.Generator(device=device)
+        gen.manual_seed(num_tokens)
+        return torch.randn(num_tokens,
+                           num_experts,
+                           dtype=torch.bfloat16,
+                           device=device,
+                           generator=gen)
+
     def make_routing_dummy_topk(
         num_tokens: int,
         device: torch.device,
-        logits: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Random topk dummy.
+        """Random topk dummy, seeded per bucket size so tuning is independent of
+        the caller's RNG state and call order.
 
         `is_local` selects between two MoE deployment regimes (see the
         module-level distribution comment):
@@ -338,13 +349,14 @@ def prepare_dummy_topk_and_hook(
             would observe.
         """
         if is_local:
+            gen = torch.Generator(device=device)
+            gen.manual_seed(num_tokens)
             k_fill = min(top_k, local_num_experts)
-            if (logits is None or logits.shape[0] != num_tokens
-                    or logits.shape[-1] != local_num_experts):
-                logits = torch.randn(num_tokens,
-                                     local_num_experts,
-                                     dtype=torch.bfloat16,
-                                     device=device)
+            logits = torch.randn(num_tokens,
+                                 local_num_experts,
+                                 dtype=torch.bfloat16,
+                                 device=device,
+                                 generator=gen)
             # Plain topk over local logits — bypasses the model's
             # routing_method on purpose (see docstring caveat re:
             # grouped routings like DeepSeekV3 / Llama4). If the shard has
@@ -358,64 +370,57 @@ def prepare_dummy_topk_and_hook(
                                       dtype=torch.bfloat16,
                                       device=device)
             return topk_weights, topk_ids
-        routing_method = make_routing_method()
-        if logits is None or logits.shape[0] != num_tokens:
-            logits = torch.randn(num_tokens,
-                                 num_experts,
-                                 dtype=torch.bfloat16,
-                                 device=device)
+        routing_method = make_routing_method(device)
+        logits = make_dummy_routing_logits(num_tokens, device)
         topk_ids, topk_weights = routing_method.apply(logits)
         return topk_weights.to(torch.bfloat16), topk_ids
 
-    if routing_logits is None:
-        routing_logits_for_tuner = torch.randn(hidden_states.shape[0],
-                                               num_experts,
-                                               dtype=torch.bfloat16,
-                                               device=hidden_states.device)
-    else:
-        routing_logits_for_tuner = routing_logits
-
-    # Determine if we need dummy topk tensors (attention DP scenario)
-    need_dummy_topk = (topk_weights is not None or topk_ids is not None)
-
-    # Create dummy topk tensors for attention DP scenario
+    # Create dummy topk tensors for precomputed top-k scenario
     if need_dummy_topk:
-        # Attention DP: topk is pre-computed, no routing needed
+        # Attention DP / separated routing: topk is pre-computed, no routing needed
         topk_weights_for_tuner, topk_ids_for_tuner = make_selected_dummy_topk(
-            hidden_states.shape[0], hidden_states.device,
-            routing_logits_for_tuner)
+            hidden_states.shape[0], hidden_states.device)
         # Don't pass routing_logits to avoid C++ warning about all three being provided
         routing_logits_for_tuner = None
     else:
         # Normal routing: need routing_logits, topk will be computed by kernel
+        if routing_logits is None:
+            routing_logits_for_tuner = make_dummy_routing_logits(
+                hidden_states.shape[0], hidden_states.device)
+        else:
+            routing_logits_for_tuner = routing_logits
         topk_weights_for_tuner = topk_weights
         topk_ids_for_tuner = topk_ids
         assert topk_weights_for_tuner is None
         assert topk_ids_for_tuner is None
 
-    # Define hook to recreate dummy tensors for every profiled bucket
+    # Define hook to supply deterministic per-bucket dummy tensors during profiling
     def recreate_dummy_topk_if_needed(
             inputs: List[torch.Tensor]) -> List[torch.Tensor]:
-        """Give every profiled bucket its own dummy routing: the AutoTuner fills a
-        bucket's int top-k by repeating the tuned call's rows."""
+        """Supply per-bucket dummy routing for every profiled bucket.
+
+        AutoTuner._prepare_input_tensors fills int top-k by repeating the tuned
+        call's rows and overwrites bf16 weights with random values, so the hook
+        restores the initial pair on a matching row count and generates a
+        seeded pair for resized buckets.
+        """
         current_num_tokens = inputs[hidden_states_index].shape[0]
 
         # Only recreate if we originally created dummies
         if need_dummy_topk:
             if inputs[-1] is not None:
-                topk_weights_for_tuner, topk_ids_for_tuner = make_selected_dummy_topk(
-                    current_num_tokens, inputs[hidden_states_index].device,
-                    None)
-                inputs[-1] = topk_ids_for_tuner
-                inputs[-2] = topk_weights_for_tuner
+                if current_num_tokens == hidden_states.shape[0]:
+                    inputs[-2], inputs[-1] = (topk_weights_for_tuner,
+                                              topk_ids_for_tuner)
+                else:
+                    inputs[-2], inputs[-1] = make_selected_dummy_topk(
+                        current_num_tokens, inputs[hidden_states_index].device)
             # Note: routing_logits is None in attention DP, no need to adjust
             assert inputs[0] is None
         # Recreate routing logits if token count changed
         elif inputs[0] is None or inputs[0].shape[0] != current_num_tokens:
-            inputs[0] = torch.randn(current_num_tokens,
-                                    num_experts,
-                                    dtype=torch.bfloat16,
-                                    device=inputs[hidden_states_index].device)
+            inputs[0] = make_dummy_routing_logits(
+                current_num_tokens, inputs[hidden_states_index].device)
 
         return inputs
 
@@ -1371,7 +1376,7 @@ def _fp4_block_scale_moe_fake(
         routed_scaling_factor,
         routing_method_type,
         do_finalize,
-        act_type,
+        act_type: int = ActType_TrtllmGen.SwiGlu.value,
         topk_weights: Optional[torch.Tensor] = None,
         topk_ids: Optional[torch.Tensor] = None,
         output: Optional[torch.Tensor] = None,

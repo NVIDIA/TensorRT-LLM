@@ -30,6 +30,7 @@ from ..modules.embedding import Embedding, LMHead, get_masked_input_and_mask
 from ..modules.gated_mlp import GatedMLP
 from ..modules.linear import (Linear, TensorParallelMode, WeightMode,
                               WeightsLoadingConfig)
+from ..modules.logits_processor import LogitsProcessor
 from ..modules.rms_norm import RMSNorm
 from ..moe.fused_moe import moe_load_balancer_set_repeated_for_next_layer
 from ..pyexecutor.dwdp import get_global_dwdp_manager
@@ -1559,40 +1560,16 @@ def _draft_moe_selection(
     *,
     load_balancer: Optional[MoeLoadBalancerConfigType],
 ) -> Optional[MoESelection]:
-    """The MoE selection a draft model or MTP layers make for themselves, or
-    None when they inherit the target's.
+    """``MoESelection.for_draft`` for the target ``model_config``.
 
-    ``speculative_config.moe_tactic`` pins, else
-    ``speculative_config.moe_backend`` selects. With neither the draft
-    inherits the target's literal, unless ``moe_config.tactic`` pins the
-    target: that tactic names implementations of the target's experts, so the
-    draft resolves AUTO for its own weights. AUTO never resolves to VANILLA
-    and no tactic names it, so this default never changes the expert weight
-    layout of Nemotron-H embedded MTP, which goes through the target's
-    checkpoint weight mapper.
-
-    Args:
-        model_config: The target's config.
-        spec_config: The speculative config, read for ``moe_tactic`` and
-            ``moe_backend``.
-        load_balancer: The EPLB config the draft's MoE layers register into
-            when they share the target's balancer, else None. An AUTO
-            selection resolves under it as the target's does
-            (``auto_moe_backend_for_load_balancer``). Every caller passes it,
-            so that each draft path states whether it shares the balancer.
+    ``load_balancer`` is the EPLB config the draft's MoE layers register into
+    when they share the target's balancer, else None. Every caller passes it,
+    so that each draft path states whether it shares the balancer.
     """
-    moe_tactic = getattr(spec_config, "moe_tactic", None)
-    if moe_tactic is not None:
-        return MoESelection(tactic=moe_tactic)
-    moe_backend = getattr(spec_config, "moe_backend", None)
-    if moe_backend is None:
-        if model_config.moe_tactic is None:
-            return None
-        # A tactic admits no other backend, so moe_config.backend is AUTO.
-        moe_backend = "AUTO"
-    if moe_backend == "AUTO":
-        moe_backend = auto_moe_backend_for_load_balancer(load_balancer)
-    return MoESelection(backend=moe_backend)
+    target_pinned = model_config.moe_tactic is not None
+    return MoESelection.for_draft(spec_config,
+                                  target_pinned=target_pinned,
+                                  load_balancer=load_balancer)
 
 
 def _draft_loader_moe_kwargs(
@@ -2064,6 +2041,13 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
         them where they are validated."""
         return False
 
+    @classmethod
+    def supports_ragged_verification(cls, model_config: ModelConfig) -> bool:
+        """Whether this target verifies a different number of draft tokens for
+        each request of a step, which DSpark confidence scheduling relies on.
+        A model enables it for the configurations where it is validated."""
+        return False
+
     def __init__(self,
                  model: TModel,
                  model_config: ModelConfig[TConfig],
@@ -2252,6 +2236,18 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                 mapping, _key_exchange_max_rows(model_config))
         self.spec_worker.enable_vocab_parallel_argmax(self.lm_head,
                                                       key_exchange)
+
+    @property
+    def spec_samples_sharded_temperature(self) -> bool:
+        """Whether the spec worker draws the target tokens of temperature-only
+        batches on the LM head's vocab shard, so the engine captures the
+        temperature-only CUDA graph variant for it. A model that replaces the
+        plain logits processor keeps the gathered logits (the worker checks
+        the processor per step), so it captures no variant it would not use.
+        Configuration only: identical on every TP rank."""
+        return (self.spec_worker is not None
+                and self.spec_worker.samples_sharded_temperature
+                and type(self.logits_processor) is LogitsProcessor)
 
     def setup_aliases(self) -> None:
         if (self.draft_model is not None
