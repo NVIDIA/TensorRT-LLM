@@ -527,6 +527,28 @@ def test_node_lock_wait_is_bounded_per_holder(tmp_path, monkeypatch):
     assert FakeStore.instances == []
 
 
+def test_late_bound_does_not_count_the_wait_for_the_node_lock(tmp_path, monkeypatch):
+    fcntl = pytest.importorskip("fcntl")
+    lock = tmp_path / "locks" / "node.lock"
+    lock.parent.mkdir(mode=0o700)
+    donor = make_donor([shd.DonorShare(0, GIB, GIB)], node_lock=str(lock))
+    donor.start_startup()
+    donor.wait_startup()
+    monkeypatch.setattr(shd, "STARTUP_TIMEOUT_S", 0.2)
+    with open(lock, "w") as holder:
+        # Another owner registers for 0.8 s, longer than this rank's bound.
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        timer = threading.Timer(0.8, fcntl.flock, (holder, fcntl.LOCK_UN))
+        timer.start()
+        try:
+            donor.register_late()
+        finally:
+            timer.join()
+    (store,) = FakeStore.instances
+    assert ("mount", GIB, "rdma", "cpu:0") in store.calls
+    assert donor.close()
+
+
 def test_bind_failure_never_reaches_mooncake():
     def broken_bind(_node):
         raise OSError(22, "Invalid argument")
@@ -964,6 +986,37 @@ def test_auto_late_shrinks_to_cgroup_room_at_registration(logs):
     assert donor.close()
 
 
+@pytest.mark.parametrize("late_mode", ["auto", "same_client"])
+def test_auto_late_opens_no_client_whose_buffer_cannot_fit(logs, late_mode):
+    # 100 MiB is left under the job limit after the 2 x (24 + 2.5) GiB reserve:
+    # no room for the 1 GiB transfer buffer, nor for a late share.
+    job = {"limit": 1200 * GIB, "nonfile": 1200 * GIB - 53 * GIB - 100 * MIB}
+    donor = auto_donor(head=False, job=job, late_mode=late_mode)
+    assert donor.has_late
+    donor.start_startup()
+    donor.wait_startup()
+    assert FakeStore.instances == []
+    donor.register_late()
+    assert records(logs, "LATE_AUTO")[0]["worker_late"] == 0
+    assert FakeStore.instances == [] and donor.close()
+
+
+@pytest.mark.parametrize("late_mode", ["auto", "same_client"])
+def test_auto_late_gets_a_fitted_client_once_room_appears(logs, late_mode):
+    # No room for the startup client; others free memory before the late call.
+    job = {"limit": 1200 * GIB, "nonfile": 1200 * GIB - 53 * GIB - 100 * MIB}
+    donor = auto_donor(head=False, job=lambda: job, late_mode=late_mode)
+    donor.start_startup()
+    donor.wait_startup()
+    assert FakeStore.instances == []
+    job["nonfile"] = 100 * GIB
+    donor.register_late()
+    late = [r for r in records(logs, "REGISTERED") if r["phase"] == "late"]
+    assert [(r["numa_node"], r["bytes"], r["client"]) for r in late] == [(0, 37 * GIB, "new")]
+    (store,) = FakeStore.instances
+    assert donor.close() and store.closed
+
+
 def test_auto_late_new_client_fits_its_own_socket(logs):
     # The thread binding keeps a new client on socket 0: a full socket 1 does not shrink it.
     donor = auto_donor(head=False, late_mode="new_client", meminfo=socket_one_has(20))
@@ -1372,11 +1425,8 @@ def test_failed_construction_keeps_another_executors_donor(monkeypatch):
     assert closed == [True] and shd.active_donor() is None
 
 
-def test_executor_shutdown_retires_donor_after_worker_join(monkeypatch):
-    from tensorrt_llm._torch.pyexecutor import py_executor as pe
-
-    order = []
-    donor = object()
+def _shutdown_double(pe, order, donor):
+    """A PyExecutor stand-in with just what its shutdown path touches."""
 
     def event():
         return SimpleNamespace(set=lambda: None, wait=lambda: None)
@@ -1406,8 +1456,26 @@ def test_executor_shutdown_retires_donor_after_worker_join(monkeypatch):
         _shutdown_resource_managers=lambda managers: None,
     )
     executor._retire_store_host_donor = lambda: pe.PyExecutor._retire_store_host_donor(executor)
+    # No model engine owns graphs here, so skip the MoE workspace release
+    # (it needs the compiled custom ops).
+    executor._release_execution_resources = lambda **_kwargs: (
+        pe.PyExecutor._release_execution_resources(executor)
+    )
+    return executor
+
+
+def test_executor_shutdown_retires_donor_after_worker_join(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor import py_executor as pe
+
+    order = []
+    donor = object()
+    executor = _shutdown_double(pe, order, donor)
     results = iter([False, True])
-    monkeypatch.setattr(shd, "close_active_donor", lambda: order.append("donor") or next(results))
+    monkeypatch.setattr(
+        shd,
+        "close_active_donor",
+        lambda expected: (expected is donor and order.append("donor")) or next(results),
+    )
     monkeypatch.setattr(pe.torch.cuda, "is_available", lambda: False)
     assert pe.PyExecutor._release_execution_resources(executor)
     assert order == ["join", "donor"]
@@ -1417,3 +1485,37 @@ def test_executor_shutdown_retires_donor_after_worker_join(monkeypatch):
     executor._shutdown_runtime_complete = True
     assert pe.PyExecutor._release_execution_resources(executor)
     assert order == ["join", "donor", "donor"] and executor.store_host_donor is None
+
+
+def test_public_shutdown_retries_a_failed_donor_retirement(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor import py_executor as pe
+
+    order = []
+    donor = object()
+    executor = _shutdown_double(pe, order, donor)
+    executor._closed = False
+    executor._resources_released = False
+    executor._terminal_model_engines = ()
+    results = iter([False, True])
+    monkeypatch.setattr(
+        shd,
+        "close_active_donor",
+        lambda expected: (expected is donor and order.append("donor")) or next(results),
+    )
+    monkeypatch.setattr(pe.torch.cuda, "is_available", lambda: False)
+    pe.PyExecutor.shutdown(executor)
+    assert executor._closed and executor.store_host_donor is donor
+    # A second public shutdown of the closed executor retries only the donor.
+    pe.PyExecutor.shutdown(executor)
+    assert order == ["join", "donor", "donor"] and executor.store_host_donor is None
+
+
+def test_a_retried_retirement_never_closes_a_newer_donor():
+    old, new = make_donor([]), make_donor([])
+    shd._ACTIVE = new
+    try:
+        # The old executor's retry closes its own donor only.
+        assert shd.close_active_donor(old)
+        assert old._closed and not new._closed and shd.active_donor() is new
+    finally:
+        assert shd.close_active_donor() and shd._ACTIVE is None

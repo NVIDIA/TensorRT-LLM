@@ -552,6 +552,47 @@ def effective_eviction_ratio(eviction_ratio: float, args: Sequence[str]) -> floa
     return eviction_ratio
 
 
+#: Master flags passed only when the binary knows them: older masters (such as
+#: the v0.3.7.post2 that `docker/common/install_mooncake.sh` builds) exit on an
+#: unknown flag.
+OPTIONAL_MASTER_FLAGS = ("tenant_eviction_high_watermark_ratio",)
+
+
+def _master_help(binary: str) -> str:
+    """The flag list ``binary --helpfull`` prints; empty when it cannot be read."""
+    try:
+        done = subprocess.run(  # nosec B603
+            [binary, "--helpfull"], capture_output=True, timeout=30, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return (done.stdout + done.stderr).decode(errors="replace")
+
+
+def supported_master_args(
+    binary: str, args: Sequence[str], help_text: Optional[str] = None
+) -> List[str]:
+    """``args`` without the `OPTIONAL_MASTER_FLAGS` that ``binary`` does not list.
+
+    The binary is asked only when such a flag is present. A help text that
+    cannot be read leaves the arguments as they are.
+    """
+    names = {arg.lstrip("-").split("=", 1)[0] for arg in args}
+    if not names.intersection(OPTIONAL_MASTER_FLAGS):
+        return list(args)
+    text = _master_help(binary) if help_text is None else help_text
+    if not text:
+        return list(args)
+    kept = []
+    for arg in args:
+        name = arg.lstrip("-").split("=", 1)[0]
+        if name in OPTIONAL_MASTER_FLAGS and f"-{name}" not in text:
+            logger.warning(f"mooncake-store: {binary} has no --{name}; not passing {arg}")
+            continue
+        kept.append(arg)
+    return kept
+
+
 def _launch_master(
     run_dir: str,
     *,
@@ -579,6 +620,7 @@ def _launch_master(
             "point the servers' pool at the manifest it publishes."
         )
 
+    passed = supported_master_args(resolved, passed)
     host = local_address()
     log_path = os.path.join(run_dir, MASTER_LOG_NAME)
 

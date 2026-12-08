@@ -139,9 +139,9 @@ _DEFAULT_LOCK = object()
 #: one holder may keep the node lock before a waiter gives up.
 JOIN_TIMEOUT_S = 900.0
 #: Seconds `wait_startup` waits for the startup registrations by default, and
-#: `register_late` for the late ones. A native setup or mount that never
-#: returns then fails this rank, and the vote fails the others, instead of
-#: holding every rank in the collective.
+#: `register_late` lets one late setup or mount run with the node lock held. A
+#: native call that never returns then fails this rank, and the vote fails the
+#: others, instead of holding every rank in the collective.
 STARTUP_TIMEOUT_S = 3600.0
 _LOCK_POLL_S = 0.2
 _LOCK_LOG_S = 30.0
@@ -711,6 +711,95 @@ class _Registration:
     own_client: bool = True
 
 
+def _private_lock_file(path: str) -> int:
+    """Open ``path`` in a directory only this user can enter."""
+    directory = os.path.dirname(path)
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(directory, 0o700)
+    info = os.lstat(directory)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise OSError(f"{directory} is not a directory owned by uid {os.getuid()}")
+    if info.st_mode & 0o077:
+        raise OSError(f"{directory} is open to other users (mode {info.st_mode & 0o777:o})")
+    return os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+
+
+def _acquire(fd: int, path: str, stop: threading.Event) -> None:
+    """Take the lock, giving up once one holder keeps it past JOIN_TIMEOUT_S."""
+    import fcntl
+
+    holder, since, logged = None, time.monotonic(), time.monotonic()
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            pass
+        # Each hold writes a record of itself, so the timer restarts for
+        # every new holder and a queue of owners is not cut short.
+        try:
+            current = os.pread(fd, 128, 0).decode(errors="replace").strip()
+        except OSError:
+            current = holder
+        now = time.monotonic()
+        if current != holder:
+            holder, since = current, now
+        if now - since > JOIN_TIMEOUT_S:
+            raise RuntimeError(
+                f"{LOG_TAG}: the node-local lock {path} has been held by "
+                f"{holder or 'an unknown holder'} for over {JOIN_TIMEOUT_S:.0f} s; "
+                "refusing to wait longer"
+            )
+        if now - logged >= _LOCK_LOG_S:
+            logged = now
+            logger.warning(f"{LOG_TAG}: waiting for the node-local lock {path} ({holder})")
+        if stop.wait(_LOCK_POLL_S):
+            raise _Stopped()
+    with contextlib.suppress(OSError):  # the record is informational
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, f"pid {os.getpid()} at {time.time():.3f}".encode(), 0)
+
+
+@contextlib.contextmanager
+def node_lock(
+    lock_path: Optional[str] = "", stop: Optional[threading.Event] = None
+) -> Iterator[None]:
+    """Hold the node-local lock; refuse to allocate when no lock can be taken.
+
+    Every donor on a node, in a server or standalone, takes it around its room
+    check and its allocation, so two of them never both count the same room.
+    ``""`` means `NODE_LOCK_PATH` and ``None`` no lock at all. The temporary
+    directory is the fallback when the lock path is unusable.
+    """
+    if lock_path == "":
+        lock_path = NODE_LOCK_PATH
+    fd, path = None, None
+    if lock_path:
+        errors = []
+        name = os.path.basename(os.path.dirname(lock_path))
+        for candidate in (
+            lock_path,
+            os.path.join(tempfile.gettempdir(), name, os.path.basename(lock_path)),
+        ):
+            try:
+                fd, path = _private_lock_file(candidate), candidate
+                break
+            except OSError as error:
+                errors.append(f"{candidate}: {error}")
+        if fd is None:
+            raise RuntimeError(
+                f"{LOG_TAG}: cannot take the node-local lock ({'; '.join(errors)}); refusing "
+                "to allocate without serializing this node's owners"
+            )
+    try:
+        if fd is not None:
+            _acquire(fd, str(path), stop if stop is not None else threading.Event())
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)  # closing releases the flock
+
+
 def _default_store_factory() -> Any:
     try:
         from mooncake.store import MooncakeDistributedStore
@@ -785,7 +874,8 @@ class StoreHostDonor:
             raise ValueError(f"{LOG_TAG}: late_auto needs the NUMA node list")
         self._head_role = head_role
         self._job_memory = job_memory if job_memory is not None else _default_job_memory
-        self._node_lock_path = NODE_LOCK_PATH if node_lock is _DEFAULT_LOCK else node_lock
+        self._node_lock_path = "" if node_lock is _DEFAULT_LOCK else node_lock
+        self._held_since: Optional[float] = None
         self.late_auto_record: Optional[Dict[str, Any]] = None
         self._late_auto_role: Optional[tuple] = None
         self._store_factory = store_factory
@@ -810,86 +900,15 @@ class StoreHostDonor:
 
         return local_address(self.master)
 
-    @staticmethod
-    def _private_lock_file(path: str) -> int:
-        """Open ``path`` in a directory only this user can enter."""
-        directory = os.path.dirname(path)
-        with contextlib.suppress(FileExistsError):
-            os.mkdir(directory, 0o700)
-        info = os.lstat(directory)
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-            raise OSError(f"{directory} is not a directory owned by uid {os.getuid()}")
-        if info.st_mode & 0o077:
-            raise OSError(f"{directory} is open to other users (mode {info.st_mode & 0o777:o})")
-        return os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-
-    def _acquire(self, fd: int, path: str) -> None:
-        """Take the lock, giving up once one holder keeps it past JOIN_TIMEOUT_S."""
-        import fcntl
-
-        holder, since, logged = None, time.monotonic(), time.monotonic()
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                pass
-            # Each hold writes a record of itself, so the timer restarts for
-            # every new holder and a queue of owners is not cut short.
-            try:
-                current = os.pread(fd, 128, 0).decode(errors="replace").strip()
-            except OSError:
-                current = holder
-            now = time.monotonic()
-            if current != holder:
-                holder, since = current, now
-            if now - since > JOIN_TIMEOUT_S:
-                raise RuntimeError(
-                    f"{LOG_TAG}: the node-local lock {path} has been held by "
-                    f"{holder or 'an unknown holder'} for over {JOIN_TIMEOUT_S:.0f} s; "
-                    "refusing to wait longer"
-                )
-            if now - logged >= _LOCK_LOG_S:
-                logged = now
-                logger.warning(f"{LOG_TAG}: waiting for the node-local lock {path} ({holder})")
-            if self._stop.wait(_LOCK_POLL_S):
-                raise _Stopped()
-        with contextlib.suppress(OSError):  # the record is informational
-            os.ftruncate(fd, 0)
-            os.pwrite(fd, f"pid {os.getpid()} at {time.time():.3f}".encode(), 0)
-
     @contextlib.contextmanager
     def _node_serialized(self) -> Iterator[None]:
-        """Hold the node-local lock; refuse to allocate when no lock can be taken.
-
-        Without it two socket owners could each count the same cgroup room.
-        The temporary directory is the fallback when the lock path is unusable.
-        """
-        fd, path = None, None
-        if self._node_lock_path:
-            errors = []
-            name = os.path.basename(os.path.dirname(self._node_lock_path))
-            for candidate in (
-                self._node_lock_path,
-                os.path.join(tempfile.gettempdir(), name, os.path.basename(self._node_lock_path)),
-            ):
-                try:
-                    fd, path = self._private_lock_file(candidate), candidate
-                    break
-                except OSError as error:
-                    errors.append(f"{candidate}: {error}")
-            if fd is None:
-                raise RuntimeError(
-                    f"{LOG_TAG}: cannot take the node-local lock ({'; '.join(errors)}); refusing "
-                    "to allocate without serializing this node's owners"
-                )
-        try:
-            if fd is not None:
-                self._acquire(fd, str(path))
-            yield
-        finally:
-            if fd is not None:
-                os.close(fd)  # closing releases the flock
+        """Hold the node-local lock (see `node_lock`) and time how long it is held."""
+        with node_lock(self._node_lock_path, self._stop):
+            self._held_since = time.monotonic()
+            try:
+                yield
+            finally:
+                self._held_since = None
 
     def _check_headroom(self, node: int, size: int, client: bool = False) -> Dict[str, int]:
         """Refuse an allocation the NUMA node or the job cgroup cannot take.
@@ -1223,8 +1242,46 @@ class StoreHostDonor:
                 or (share.late_bytes > 0 and self.late_mode == "same_client")
                 or late_pending
             )
-            if needs_client:
-                self._open_client(_Registration("startup", share, share.startup_bytes))
+            if not needs_client:
+                continue
+            reg = _Registration("startup", share, share.startup_bytes)
+            if share.startup_bytes > 0 or (
+                share.late_bytes > 0 and self.late_mode == "same_client"
+            ):
+                self._open_client(reg)
+                continue
+            # Only an AUTO late share needs this client: open it only when the
+            # job can back its transfer buffer and at least one late granule.
+            with self._node_serialized():
+                if self._late_auto_bootstrap_fits():
+                    self._open_client_locked(reg)
+
+    def _late_auto_bootstrap_fits(self) -> bool:
+        """Whether the AUTO job bound has room for a client opened only for a late share.
+
+        That client's transfer buffer is allocated at startup, before the late
+        share is sized, so it must fit with the per-GPU reserve the sizing
+        keeps plus one granule to lend. Call with the node lock held.
+        """
+        auto = self.late_auto
+        assert auto is not None
+        head, _ = self._late_auto_head()
+        bound = _job_bound(self._job_memory(), auto.job_memory_limit)
+        if not bound.limited:
+            return True
+        peak = auto.head_process_peak_per_gpu if head else auto.process_peak_per_gpu
+        need = self.local_buffer_size + auto.granularity
+        fits = (
+            bound.room is not None
+            and bound.room - self.local_size * (peak + auto.margin_per_gpu) >= need
+        )
+        if not fits:
+            logger.info(
+                f"{LOG_TAG}: not opening a startup client for the AUTO late share on rank "
+                f"{self.rank}: the job bound has no room for its "
+                f"{self.local_buffer_size / _GIB:.2f} GiB transfer buffer"
+            )
+        return fits
 
     def _late_base(self, node: int) -> Optional[_Registration]:
         """The client a late segment on ``node`` mounts on, or None for a new client."""
@@ -1232,6 +1289,10 @@ class StoreHostDonor:
             return None
         base = self._base_for(node)
         if self.late_mode == "same_client":
+            if base is None and self.late_auto is not None:
+                # The AUTO startup client was not opened (no room for it):
+                # a late share that fits now gets a fitted client of its own.
+                return None
             if base is None:
                 raise RuntimeError(
                     f"{LOG_TAG}: no startup client on NUMA node {node} for the late segment"
@@ -1400,10 +1461,11 @@ class StoreHostDonor:
     def register_late(self) -> None:
         """Register the late portion now (after warmup, before serving).
 
-        Raises TimeoutError if it is still running after ``STARTUP_TIMEOUT_S``
-        seconds; the donor then stays open, since the registration can still
-        finish, as after a startup timeout, and a second call raises while it
-        runs.
+        Raises TimeoutError once a setup or mount has run with the node lock
+        held for over ``STARTUP_TIMEOUT_S`` seconds (time queued behind other
+        owners does not count). The donor then stays open, since the
+        registration can still finish, as after a startup timeout, and a
+        second call raises while it runs.
         """
         self.wait_startup()
         box: Dict[str, BaseException] = {}
@@ -1430,9 +1492,15 @@ class StoreHostDonor:
                 self._late_thread = None
             raise
         timeout = STARTUP_TIMEOUT_S
-        thread.join(timeout)
-        if thread.is_alive():
-            raise TimeoutError(f"{LOG_TAG}: late registration still running after {timeout:g} s")
+        # Only time spent holding the node lock counts: waiting for other
+        # owners' registrations is already bounded per holder by the lock.
+        while thread.is_alive():
+            thread.join(_LOCK_POLL_S)
+            since = self._held_since
+            if thread.is_alive() and since is not None and time.monotonic() - since > timeout:
+                raise TimeoutError(
+                    f"{LOG_TAG}: late registration still running after {timeout:g} s"
+                )
         if "error" in box:
             raise box["error"]
 
@@ -1544,11 +1612,18 @@ def active_donor() -> Optional[StoreHostDonor]:
     return None if donor is _RESERVED else donor
 
 
-def close_active_donor() -> bool:
-    """Release the process's donor, if any. Safe to call more than once."""
+def close_active_donor(expected: Optional["StoreHostDonor"] = None) -> bool:
+    """Release the process's donor, if any. Safe to call more than once.
+
+    With ``expected``, release only that donor: one already replaced as the
+    active donor (retired, then another started) is closed on its own, which
+    is a no-op once closed, and the newer donor is left alone.
+    """
     global _ACTIVE
     with _ACTIVE_LOCK:
         donor = _ACTIVE
+    if expected is not None and donor is not expected:
+        return expected.close()
     if donor is None or donor is _RESERVED:
         return True
     ok = donor.close()

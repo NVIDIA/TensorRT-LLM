@@ -3148,6 +3148,8 @@ class PyExecutor:
     def shutdown(self) -> None:
         """Finally close the executor; closed executors cannot be rebound."""
         if self._closed:
+            # A donor whose earlier retirement failed is retried here.
+            self._retire_store_host_donor()
             return
         # Capture model owners before any rank-local shutdown step can fail;
         # outer workers still need them for an all-rank unsafe preflight.
@@ -3162,6 +3164,7 @@ class PyExecutor:
                     release_model_owned_graphs=True):
                 return
         else:
+            self._retire_store_host_donor()
             for engine in self._terminal_model_engines:
                 engine.release_executor_resources(
                     release_model_owned_graphs=True)
@@ -3179,7 +3182,7 @@ class PyExecutor:
         if self.store_host_donor is None:
             return
         from .store_host_donor import close_active_donor
-        if close_active_donor():
+        if close_active_donor(self.store_host_donor):
             self.store_host_donor = None
         else:
             logger.error(

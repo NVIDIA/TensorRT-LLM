@@ -197,7 +197,8 @@ def _master_flags(
     default=None,
     callback=lambda _ctx, _param, value: _finite(value, "--eviction_high_watermark_ratio"),
     help="Pool occupancy at which the master starts evicting, applied to the "
-    "global and the tenant watermark. Unset keeps the master's default.",
+    "global watermark and, on a master that has one, the tenant watermark. "
+    "Unset keeps the master's default.",
 )
 @click.option(
     "--default_kv_lease_ttl",

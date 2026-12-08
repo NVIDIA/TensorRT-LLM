@@ -32,6 +32,7 @@ import json
 import os
 import signal
 import sys
+import threading
 import time
 import types
 from types import SimpleNamespace
@@ -317,6 +318,41 @@ def test_the_launched_master_gets_the_environment_flags_then_the_given_ones(monk
         "--default_kv_lease_ttl=60000",
         "--eviction_ratio=0.01",
     ]
+
+
+def test_an_old_master_gets_no_tenant_watermark(monkeypatch, tmp_path):
+    args = ["--eviction_high_watermark_ratio=0.8", "--tenant_eviction_high_watermark_ratio=0.8"]
+    old = "    -eviction_high_watermark_ratio (...) type: double default: 0.95\n"
+    new = old + "    -tenant_eviction_high_watermark_ratio (...) type: double\n"
+    assert master_module.supported_master_args("m", args, old) == args[:1]
+    assert master_module.supported_master_args("m", args, new) == args
+    # Help that cannot be read changes nothing.
+    assert master_module.supported_master_args("m", args, "") == args
+
+    # The launched argv of an old master (v0.3.7.post2 knows no tenant flag).
+    launched = []
+
+    class Process:
+        pid = 1
+
+        def __init__(self, command, **_kwargs):
+            launched.append(command)
+
+        def poll(self):
+            return None
+
+    monkeypatch.delenv(master_module.MASTER_ARGS_ENV, raising=False)
+    monkeypatch.setattr(master_module.shutil, "which", lambda binary: f"/opt/bin/{binary}")
+    monkeypatch.setattr(master_module.subprocess, "Popen", Process)
+    monkeypatch.setattr(master_module, "_wait_until_accepting", lambda *a, **k: 0.0)
+    monkeypatch.setattr(master_module, "_master_help", lambda binary: old)
+    master_module._launch_master(str(tmp_path), extra_args=args)
+    (command,) = launched
+    assert command[-1] == "--eviction_high_watermark_ratio=0.8"
+    assert not any("tenant" in arg for arg in command)
+    # The binary is asked only when an optional flag is passed.
+    monkeypatch.setattr(master_module, "_master_help", lambda binary: pytest.fail("asked"))
+    assert master_module.supported_master_args("m", args[:1]) == args[:1]
 
 
 @pytest.mark.parametrize(
@@ -636,6 +672,92 @@ def test_the_donor_refuses_a_tcp_pool(
                 ):
                     pass
     assert mooncake_binding == []
+
+
+def test_two_donors_on_a_node_never_count_the_same_room(
+    tmp_path, monkeypatch, pool_manifest, mooncake_binding
+):
+    from tensorrt_llm._torch.pyexecutor import store_host_donor as shd
+
+    locks = tmp_path / "locks"
+    locks.mkdir(mode=0o700)
+    monkeypatch.setattr(shd, "NODE_LOCK_PATH", str(locks / "node.lock"))
+    gib = 1024**3
+    available, room_checks = [100 * gib], []
+
+    def read_available():
+        room_checks.append(threading.current_thread().name)
+        return available[0]
+
+    monkeypatch.setattr(validation_module, "_available_host_memory", read_available)
+    monkeypatch.setattr(validation_module, "_cgroup_room", lambda: None)
+    second_attempted = threading.Event()
+
+    def wait_for_master(*_args, **_kwargs):
+        # Reached by each donor just before it takes the node lock.
+        if threading.current_thread().name == "second":
+            second_attempted.set()
+        return 0.0
+
+    monkeypatch.setattr(donor_module, "wait_for_master", wait_for_master)
+    entered, release = threading.Event(), threading.Event()
+
+    def setup(self, *args):
+        self.setup_args = args
+        entered.set()
+        release.wait(30)
+        # The registration pins the segment and the transfer buffer.
+        available[0] -= args[2] + args[3]
+        return 0
+
+    def close(self):
+        self.closed = True
+        available[0] += self.setup_args[2] + self.setup_args[3]
+
+    store_class = sys.modules["mooncake.store"].MooncakeDistributedStore
+    monkeypatch.setattr(store_class, "setup", setup)
+    monkeypatch.setattr(store_class, "close", close)
+    outcome, second_done = {}, threading.Event()
+
+    def donate(name):
+        try:
+            with donor_module.donate_segment(
+                f"file://{pool_manifest}", 60 * gib, local_hostname="10.0.0.9"
+            ):
+                outcome[name] = "lent"
+                # The first donation stays lent until the second attempt ends.
+                if name == "first":
+                    second_done.wait(30)
+        except ValueError as error:
+            outcome[name] = error
+        finally:
+            if name == "second":
+                second_done.set()
+
+    first = threading.Thread(target=donate, args=("first",), name="first", daemon=True)
+    second = threading.Thread(target=donate, args=("second",), name="second", daemon=True)
+    try:
+        first.start()
+        assert entered.wait(30)
+        second.start()
+        assert second_attempted.wait(30)
+        # The second donor is at the lock while the first setup is paused:
+        # it has neither checked the room nor opened a store.
+        second.join(0.5)
+        assert second.is_alive()
+        assert room_checks == ["first"] and len(mooncake_binding) == 1
+    finally:
+        release.set()
+        if second.ident is None:  # never started: do not hold the first donation
+            second_done.set()
+        first.join(30)
+        second.join(30)
+    # Rechecked while the first donation still holds its memory: the 40 GiB
+    # left cannot back another 60 GiB.
+    assert room_checks == ["first", "second"]
+    assert outcome["first"] == "lent"
+    assert "cannot back a 60.0 GiB donation" in str(outcome["second"])
+    assert len(mooncake_binding) == 1
 
 
 def test_a_failed_setup_lends_nothing(

@@ -34,6 +34,7 @@ from typing import Any, Iterator, Optional
 
 from tensorrt_llm.logger import logger
 
+from ...store_host_donor import node_lock
 from .config import local_address
 from .ledger import DONOR_ROLE, record_segment
 from .master import (
@@ -143,24 +144,28 @@ def donate_segment(
         f"pool at {manifest.describe()}, devices={devices}"
     )
 
-    # Before setup allocates anything, so an oversized donation fails here
-    # instead of reaching the OOM killer.
-    validate_donation_budget(segment_size, local_buffer_size)
-    store = MooncakeDistributedStore()
-    started = time.monotonic()
-    try:
-        status = store.setup(
-            host,
-            manifest.metadata_server,
-            segment_size,
-            local_buffer_size,
-            manifest.protocol,
-            devices,
-            manifest.master_server_address,
-        )
-    except BaseException:
-        _close_after_failed_setup(store)
-        raise
+    # The node lock every donor on this node takes (servers' store host
+    # donors included) holds from the room check until setup has registered
+    # the segment, so two donors never both count the same room.
+    with node_lock():
+        # Before setup allocates anything, so an oversized donation fails here
+        # instead of reaching the OOM killer.
+        validate_donation_budget(segment_size, local_buffer_size)
+        store = MooncakeDistributedStore()
+        started = time.monotonic()
+        try:
+            status = store.setup(
+                host,
+                manifest.metadata_server,
+                segment_size,
+                local_buffer_size,
+                manifest.protocol,
+                devices,
+                manifest.master_server_address,
+            )
+        except BaseException:
+            _close_after_failed_setup(store)
+            raise
     elapsed = time.monotonic() - started
     if status != 0:
         # A failed setup can hold part of what it allocated until closed.
