@@ -249,8 +249,9 @@ static struct ibv_device **g_real_list = NULL;
 static struct ibv_device **g_ret_list = NULL;
 static int g_using_dup_list = 0;
 static struct ibv_pd *g_first_pd = NULL;
+static struct ibv_context *g_first_pd_ctx = NULL;
 static int g_get_list = 0, g_free_list = 0;
-static int g_open = 0, g_close = 0;
+static int g_open = 0, g_close = 0, g_failed_pd_ctx_close_attempts = 0;
 static int g_alloc_pd = 0, g_dealloc_pd_attempts = 0, g_dealloc_pd_ok = 0;
 static int g_max_port = 0;
 
@@ -340,6 +341,9 @@ struct ibv_context *ibv_open_device(struct ibv_device *dev) {
 
 int ibv_close_device(struct ibv_context *ctx) {
     int (*fn)(struct ibv_context *) = real_sym("ibv_close_device");
+    if (env_int("FWD_FAIL_FIRST_PD", 0) && ctx && ctx == g_first_pd_ctx) {
+        g_failed_pd_ctx_close_attempts++;
+    }
     int rc = fn ? fn(ctx) : -1;
     if (rc == 0) g_close++;
     return rc;
@@ -379,7 +383,10 @@ struct ibv_pd *ibv_alloc_pd(struct ibv_context *ctx) {
     struct ibv_pd *pd = fn ? fn(ctx) : NULL;
     if (pd) {
         g_alloc_pd++;
-        if (!g_first_pd) g_first_pd = pd;
+        if (!g_first_pd) {
+            g_first_pd = pd;
+            g_first_pd_ctx = ctx;
+        }
     }
     return pd;
 }
@@ -458,9 +465,11 @@ int ibv_destroy_ah(struct ibv_ah *ah) {
 
 __attribute__((destructor)) static void report_fwd_stats(void) {
     printf("FWD_STATS get_list=%d free_list=%d open=%d close=%d alloc_pd=%d "
-           "dealloc_pd_attempts=%d dealloc_pd_ok=%d max_port=%d\n",
+           "dealloc_pd_attempts=%d dealloc_pd_ok=%d max_port=%d "
+           "failed_pd_ctx_close_attempts=%d\n",
            g_get_list, g_free_list, g_open, g_close, g_alloc_pd,
-           g_dealloc_pd_attempts, g_dealloc_pd_ok, g_max_port);
+           g_dealloc_pd_attempts, g_dealloc_pd_ok, g_max_port,
+           g_failed_pd_ctx_close_attempts);
     fflush(stdout);
     if (g_real) dlclose(g_real);
 }
@@ -920,6 +929,7 @@ def test_mlx5_finalize_error_cleans_up_remaining_devices(
     assert stats["dealloc_pd_attempts"] == 2
     assert stats["dealloc_pd_ok"] == 1
     assert stats["close"] == stats["open"] - 1
+    assert stats["failed_pd_ctx_close_attempts"] == 0
     assert stats["get_list"] >= 1
     assert stats["free_list"] == stats["get_list"]
     assert stats["ibv_loaded"] == 0
