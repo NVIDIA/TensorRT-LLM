@@ -35,6 +35,7 @@ BROKER_IMAGE = (
 )
 DOCKER = ("/usr/bin/docker", "--host=unix:///var/run/docker.sock")
 CONTAINERD_SOCKET = "/run/docker/containerd/containerd.sock"
+RESIDENT_RESOURCE_ARGS = ("--shm-size=1g", "--cpus=16", "--memory=128g", "--memory-swap=128g")
 DRIVER = Path(__file__).resolve().with_name("host_driver")
 _DRIVER_FILES = (
     "main.go",
@@ -65,8 +66,9 @@ _GPU = re.compile(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _LABEL = "com.nvidia.trtllm.warp.deployment"
 _INPUT_LABEL = "com.nvidia.trtllm.warp.build-inputs"
 _BROKER_USER = "0:0"
+_BROKER_SOCKET = "pagebroker/control/pagebroker.sock"
 _BROKER_ARGS = [
-    "/pagebroker/control/pagebroker.sock",
+    "/" + _BROKER_SOCKET,
     "/pagebroker/staging",
     "/checkpoints",
     "--max-concurrent-requests",
@@ -402,7 +404,7 @@ def _service(config: Deployment, cid: str, deadline: float) -> dict:
         or cc["Cmd"] != _BROKER_ARGS
         or cc["User"] != _BROKER_USER
         or cc.get("Healthcheck") != image["Config"].get("Healthcheck")
-        or cc.get("WorkingDir") != image["Config"].get("WorkingDir")
+        or cc.get("WorkingDir", "") != image["Config"].get("WorkingDir", "")
         or sorted(cc["Env"]) != sorted(f"{k}={v}" for k, v in env.items())
         or hc["Privileged"] is not True
         or hc["PidMode"] != "host"
@@ -426,7 +428,7 @@ def _service(config: Deployment, cid: str, deadline: float) -> dict:
 
 
 def _probe(config: Deployment, deadline: float) -> dict:
-    path = config.root / "pagebroker/control/pagebroker.sock"
+    path = config.root / _BROKER_SOCKET
     if not stat.S_ISSOCK(path.lstat().st_mode):
         raise ValueError("PageBroker control path is not a socket")
     caps = json.loads(_run([str(config.root / "broker-health"), str(path)], deadline))
@@ -555,8 +557,8 @@ def _install(root: Path, gpu: str, storage: Path, deadline: float) -> None:
     cid = _docker("create", "--pull=never", "--network=none", image, deadline=deadline)
     if not re.fullmatch("[0-9a-f]{64}", cid):
         raise ValueError("No immutable export container ID")
-    _write(root / "build/export.json", {"id": cid, "image": image})
     try:
+        _write(root / "build/export.json", {"id": cid, "image": image})
         for name, src in _ASSETS.items():
             _docker("cp", "-L", f"{cid}:{src}", str(root / name), deadline=deadline)
     finally:
@@ -604,6 +606,9 @@ def setup(root: Path, gpu: str, *, allow_privileged_host_driver: bool = False) -
     if allow_privileged_host_driver is not True:
         raise ValueError("Setup requires --allow-privileged-host-driver on an authorized host")
     _private_root(root)
+    # Linux sockaddr_un.sun_path has 108 bytes including its terminator.
+    if len(os.fsencode(root / _BROKER_SOCKET)) >= 108:
+        raise ValueError("Deployment root is too long for the PageBroker Unix socket")
     # A host preflight has no install side effects. Leave the root untouched on failure.
     deadline = time.monotonic() + 1800
     storage = _host(gpu, deadline)

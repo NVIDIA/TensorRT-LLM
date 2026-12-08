@@ -14,6 +14,7 @@
 # limitations under the License.
 """CPU-only private transport tests. No Docker daemon, container, or external endpoint."""
 
+import importlib.util
 import io
 import json
 import signal
@@ -30,13 +31,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from examples.serve.checkpoint import docker_transport
-
 from . import test_checkpoint_engine_client as lifecycle
 
 pytestmark = pytest.mark.cpu_only
 endpoint = lifecycle.endpoint
 client = lifecycle.client
+spec = importlib.util.spec_from_file_location("checkpoint_docker_transport", client._EXEC_HELPER)
+assert spec is not None and spec.loader is not None
+docker_transport = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(docker_transport)
 _ID = "ab" * 32
 _POPEN = subprocess.Popen
 
@@ -208,6 +211,21 @@ def test_failed_inner_connect_does_not_claim(local_exec: _LocalExec) -> None:
                 lambda: pytest.fail("no dispatch before connect"),
             )
     assert local_exec.routes == ["/checkpoint/prepare_capture"]
+
+
+@pytest.mark.parametrize("code", [126, 127])
+@pytest.mark.parametrize("diagnostic", ["", "OCI runtime exec failed: private diagnostic"])
+def test_unusable_exec_is_not_a_readiness_timeout(
+    local_exec: _LocalExec, code: int, diagnostic: str
+) -> None:
+    local_exec.replace_helper = f"import os; os.write(1, {diagnostic.encode()!r}); os._exit({code})"
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        client.EngineClient(8000, lifecycle.KEY, container=_ID)._exchange(
+            "/ready", time.monotonic() + 5
+        )
+    assert exc.value.returncode == code
+    assert "private diagnostic" not in str(exc.value)
+    assert local_exec.routes == ["/ready"]
 
 
 def test_helper_times_out_without_release(endpoint: tuple) -> None:

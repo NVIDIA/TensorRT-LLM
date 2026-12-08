@@ -43,6 +43,46 @@ func validRequest() request {
 		Containerd: "/run/docker/containerd/containerd.sock", TimeoutSeconds: 60, DeadlineMonotonic: 100.5}
 }
 
+func TestResolveImageUsesOnlyTheVerifiedContainer(t *testing.T) {
+	req := validRequest()
+	rt := &dockerRuntime{request: req}
+	if _, err := rt.ResolveContainerImageID(context.Background(), req.Container); err == nil {
+		t.Fatal("unverified image accepted")
+	}
+	rt.verifiedImage = req.Image
+	if got, err := rt.ResolveContainerImageID(context.Background(), req.Container); err != nil || got != req.Image {
+		t.Fatalf("image: %q, %v", got, err)
+	}
+	if _, err := rt.ResolveContainerImageID(context.Background(), strings.Repeat("f", 64)); err == nil {
+		t.Fatal("image accepted for a different container")
+	}
+}
+
+func TestBrokerOutcomeTracksOnlyTheExecutor(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"success", nil, "committed"},
+		{"failed", errors.New("executor failed"), "unknown"},
+		{"restore cleanup", executor.NewRestoreCleanupError(errors.New("cleanup failed")), "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report := map[string]any{"broker_outcome": "not_started"}
+			value, err := trackedBrokerCall(report, func() (int, error) {
+				if report["broker_outcome"] != "unknown" {
+					t.Fatal("unconfirmed broker work classified as safe")
+				}
+				return 42, tc.err
+			})
+			if value != 42 || err != tc.err || report["broker_outcome"] != tc.want {
+				t.Fatalf("result %d, %v; outcome %v", value, err, report["broker_outcome"])
+			}
+		})
+	}
+}
+
 func TestRequestValidation(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

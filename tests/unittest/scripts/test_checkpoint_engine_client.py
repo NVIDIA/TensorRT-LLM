@@ -189,7 +189,7 @@ def endpoint() -> Iterator[tuple[int, Engine]]:
                     KEY, self.command, self.path, body, self.headers, replay
                 )
             except ValueError:
-                code, data = 403, {"detail": KEY}
+                code, data = 401, {"detail": KEY}
             else:
                 route = self.path.removeprefix("/checkpoint/")
                 assert self.path == "/checkpoint/" + route
@@ -239,6 +239,21 @@ def test_import_without_gpu_package() -> None:
         check=True,
         timeout=10,
     )
+
+
+def test_responses_match_engine_models(endpoint: tuple[int, Engine]) -> None:
+    from tensorrt_llm.executor.checkpoint import CheckpointResult, CheckpointStatus
+
+    port, engine = endpoint
+
+    def validate(route: str, data: dict) -> tuple[int, dict]:
+        model = CheckpointStatus if route == "status" else CheckpointResult
+        return 200, model.model_validate(data).model_dump(mode="json")
+
+    engine.response = validate
+    api = client.EngineClient(port, KEY)
+    api.prepare("template", 10, PROBE, before_dispatch=lambda: None)
+    api.validate_and_activate(IDENTITY, "restore", "final-host-result", PROBE, 10)
 
 
 def test_signed_lifecycle(endpoint: tuple[int, Engine], monkeypatch: pytest.MonkeyPatch) -> None:
@@ -531,7 +546,7 @@ def test_http_failures_are_private(
 ) -> None:
     """Neither rejected authentication nor redirects expose server-controlled text or credentials."""
     port, engine = endpoint
-    with pytest.raises(RuntimeError, match=r"^Checkpoint HTTP 403\.$"):
+    with pytest.raises(RuntimeError, match=r"^Checkpoint HTTP 401\.$"):
         client.EngineClient(port, "incorrect-key").prepare(
             "template", 10, PROBE, before_dispatch=lambda: None
         )

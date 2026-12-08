@@ -7,7 +7,9 @@ import json
 import shlex
 import stat
 import subprocess
+import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import TextIO
@@ -54,7 +56,15 @@ def mod(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 
 
 @pytest.fixture
-def cfg(mod: ModuleType, tmp_path: Path):
+def trusted_parent() -> Iterator[Path]:
+    # CI can set TMPDIR to a group-writable directory; use the system sticky directory.
+    with tempfile.TemporaryDirectory(dir=Path("/tmp").resolve()) as directory:
+        yield Path(directory)
+
+
+@pytest.fixture
+def cfg(mod: ModuleType, trusted_parent: Path):
+    tmp_path = trusted_parent
     root = (tmp_path / "deployment").resolve()
     root.mkdir(mode=0o700)
     for name in mod._PRIVATE_DIRS:
@@ -95,6 +105,7 @@ def _broker(mod: ModuleType, cfg) -> tuple[dict, dict]:
             "Entrypoint": ["broker"],
             "Cmd": list(mod._BROKER_ARGS),
             "User": "0:0",
+            "WorkingDir": "",
             "Env": ["PATH=/bin", f"NVIDIA_VISIBLE_DEVICES={GPU}"],
         },
         "HostConfig": {
@@ -123,13 +134,66 @@ def test_setup_requires_authorization_before_access(mod: ModuleType) -> None:
         mod.main(["setup", "--root", "/missing", "--gpu", GPU])
 
 
+@pytest.mark.parametrize("length", [107, 108])
+def test_setup_checks_broker_socket_before_host_access(
+    mod: ModuleType, trusted_parent: Path, monkeypatch: pytest.MonkeyPatch, length: int
+) -> None:
+    """Accept the longest Linux socket name; reject overflow before provisioning."""
+    base = len(str(trusted_parent / "pagebroker/control/pagebroker.sock")) + 1
+    root = trusted_parent / ("x" * (length - base))
+    root.mkdir(mode=0o700)
+    host = Mock(side_effect=FileNotFoundError("reached host preflight"))
+    monkeypatch.setattr(mod, "_host", host)
+    if length == 107:
+        with pytest.raises(FileNotFoundError, match="reached host preflight"):
+            mod.setup(root, GPU, allow_privileged_host_driver=True)
+    else:
+        with pytest.raises(ValueError, match="too long"):
+            mod.setup(root, GPU, allow_privileged_host_driver=True)
+        host.assert_not_called()
+    assert not any(root.iterdir())
+
+
+def test_export_receipt_failure_removes_only_stopped_export(
+    mod: ModuleType, trusted_parent: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A receipt write failure must remove the known export container before any copy."""
+    root = trusted_parent / "deployment"
+    root.mkdir(mode=0o700)
+    monkeypatch.setattr(mod, "_build", Mock(return_value=HOST))
+    docker = Mock(side_effect=["", CID, CID])
+    monkeypatch.setattr(mod, "_docker", docker)
+    monkeypatch.setattr(mod, "_write", Mock(side_effect=OSError("receipt unavailable")))
+    with pytest.raises(OSError, match="receipt unavailable"):
+        mod._install(root, GPU, trusted_parent / "storage", time.monotonic() + 20)
+    assert [c.args[0] for c in docker.call_args_list] == ["pull", "create", "rm"]
+    assert docker.call_args.args == ("rm", CID)
+
+
 def test_reject_unsupported_hosts_and_tp(mod: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(mod.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(mod.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(Path, "exists", lambda self: False)
+    monkeypatch.setattr(Path, "is_file", lambda self: False)
+    for name in ("SLURM_JOB_ID", "KUBERNETES_SERVICE_HOST"):
+        monkeypatch.delenv(name, raising=False)
     with pytest.raises(ValueError, match="standalone"):
         mod._host(GPU, time.monotonic() + 10)
     for gpu in ("0", "all", f"{GPU},{GPU}", "MIG-" + GPU):
         with pytest.raises(ValueError, match="TP1"):
             mod._host(gpu, time.monotonic() + 10)
+
+
+def test_private_root_rejects_writable_ancestor(mod: ModuleType, trusted_parent: Path) -> None:
+    parent = trusted_parent / "shared"
+    parent.mkdir()
+    root = parent / "deployment"
+    root.mkdir(mode=0o700)
+    parent.chmod(0o777)
+    with pytest.raises(ValueError, match="Untrusted ancestor"):
+        mod._private_root(root)
+    parent.chmod(0o700)
+    mod._private_root(root)
 
 
 def test_subprocess_environment_and_deadline(
@@ -233,6 +297,7 @@ def test_build_failure_keeps_pinned_inputs_and_logs(
         "mount",
         "extra_mount",
         "entrypoint",
+        "working_directory",
         "user",
         "argv",
         "network",
@@ -257,6 +322,7 @@ def test_refuse_foreign_service_without_mutation(
         "mount": (ctr["Mounts"][0], "Source", "/wrong"),
         "extra_mount": (ctr, "Mounts", [*ctr["Mounts"], ctr["Mounts"][0]]),
         "entrypoint": (app, "Entrypoint", ["other"]),
+        "working_directory": (app, "WorkingDir", "/other"),
         "user": (app, "User", image["Config"]["User"]),
         "argv": (app, "Cmd", []),
         "network": (host, "NetworkMode", "host"),
@@ -291,7 +357,9 @@ def test_create_or_verify_matching_service(
     assert cmds[0][:2] == ("container", "ls")
     if not existing:
         assert cmds[1][0] == "create" and mod.BROKER_IMAGE in cmds[1]
-        assert {"--user=0:0", "--ipc=host"} <= set(cmds[1][: cmds[1].index(mod.BROKER_IMAGE)])
+        assert {"--user=0:0", "--ipc=host", "--network=none"} <= set(
+            cmds[1][: cmds[1].index(mod.BROKER_IMAGE)]
+        )
         assert cmds[2] == ("start", CID)
     else:
         assert len(cmds) == 1
@@ -361,11 +429,11 @@ def test_probe_fails_closed_for_stale_socket_or_bad_response(
 
 
 def test_setup_builds_once_and_rechecks_on_reuse(
-    mod: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    mod: ModuleType, trusted_parent: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = (tmp_path / "installation").resolve()
+    root = trusted_parent / "installation"
     root.mkdir(mode=0o700)
-    storage = (tmp_path / "docker-storage").resolve()
+    storage = trusted_parent / "docker-storage"
     monkeypatch.setattr(mod, "_host", Mock(return_value=storage))
     inspect = Mock(return_value={"Id": HOST})
     monkeypatch.setattr(mod, "_inspect", inspect)
