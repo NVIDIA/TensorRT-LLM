@@ -223,10 +223,15 @@ def test_update_weights_accepts_serialized_cuda_ipc_handles(
     ]
     handles = []
     cache_keys = []
+    expected_handles = []
     seen_devices = []
+    seen_handles = []
     for index, dtype in enumerate(dtypes):
         storage_handle = bytes([index + 1]) * 64
+        ref_counter_handle = bytes([0x80 + index]) * 64
+        event_handle = bytes([0xC0 + index]) * 64
         cache_keys.append((storage_handle, 0))
+        expected_handles.append((storage_handle, ref_counter_handle, event_handle))
         shape, stride = shapes_and_strides[index]
         args = _make_cuda_handle_args(
             tensor_cls=tensor_cls,
@@ -235,6 +240,8 @@ def test_update_weights_accepts_serialized_cuda_ipc_handles(
             dtype=dtype,
             storage_device=99,
             storage_handle=storage_handle,
+            ref_counter_handle=ref_counter_handle,
+            event_handle=event_handle,
         )
         handles.append((f"layer.{index}.weight", (rebuild_cuda_tensor, args)))
 
@@ -250,10 +257,8 @@ def test_update_weights_accepts_serialized_cuda_ipc_handles(
         event_handle,
         _event_sync_required,
     ):
-        assert isinstance(storage_handle, bytes)
-        assert isinstance(ref_counter_handle, bytes)
-        assert isinstance(event_handle, bytes)
         seen_devices.append(device)
+        seen_handles.append((storage_handle, ref_counter_handle, event_handle))
         return torch.UntypedStorage(16)
 
     try:
@@ -277,6 +282,7 @@ def test_update_weights_accepts_serialized_cuda_ipc_handles(
     model_loader.abort_update_weights.assert_not_called()
     assert hasattr(model, "first_pre_reload_weights")
     assert seen_devices == [3] * len(dtypes)
+    assert seen_handles == expected_handles
     reloaded_weights = model_loader.reload.call_args.args[1]
     assert len(reloaded_weights) == len(dtypes)
     for index, dtype in enumerate(dtypes):
@@ -487,3 +493,16 @@ def test_update_weights_blocks_reconstruction_during_deserialization(payload_obj
 )
 def test_update_weights_rejects_invalid_handle_metadata_before_reconstruction(payload_obj) -> None:
     _assert_update_weights_rejected(payload_obj)
+
+
+@pytest.mark.parametrize(
+    "payload_bytes",
+    [
+        pytest.param(b"\x80\x04h\x00.", id="missing_memo"),
+        pytest.param(b"\x80\x04a.", id="append_underflow"),
+        pytest.param(b"\x80\x04\x95\xff\x00\x00\x00\x00\x00\x00\x00].", id="oversized_frame"),
+        pytest.param(pickle.dumps([], protocol=4) + b"\x00", id="trailing_bytes_after_stop"),
+    ],
+)
+def test_update_weights_rejects_malformed_pickle_streams(payload_bytes: bytes) -> None:
+    _assert_update_weights_rejected(payload_bytes=payload_bytes)
