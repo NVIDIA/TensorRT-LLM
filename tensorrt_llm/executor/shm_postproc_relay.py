@@ -50,6 +50,7 @@ _MPI_PFX = tuple(
 KIND_RAW_ZMQ_WIRE, KIND_QUIT_WID, KIND_SHUTDOWN_ALL = 1, 3, 4
 _QUIT_WIRE = pickle.dumps([None], protocol=pickle.HIGHEST_PROTOCOL)
 _MAX_LANE_PENDING_BYTES, _GRACEFUL_DRAIN_S = 32 * 1024 * 1024, 5.0
+_MAX_RECENT_TERMINALS, _MAX_ERR_PUT_RETRIES = 256, 3
 _SHM_SEQ, _LIVE_LOCK, _LIVE_RES = itertools.count(1), threading.Lock(), []
 
 
@@ -101,6 +102,14 @@ class RelayLaneFaultError(RuntimeError):
         self.wid, self.failed_requests = wid, tuple(failed_requests)
 
 
+class RelayOversizeFrameError(ValueError):
+    """Raised when a single serialized item exceeds the POSIX SHM ring capacity."""
+
+    def __init__(self, wid: int, failed_requests: Sequence[tuple[int, int]] = ()) -> None:
+        super().__init__(f"ShmPostprocRelay item on lane {wid} exceeds ring capacity")
+        self.wid, self.failed_requests = wid, tuple(failed_requests)
+
+
 class ShmProxyQueue:
     def __init__(
         self, wid: int, address: tuple[str, bytes | None], relay: ShmPostprocRelay
@@ -121,11 +130,21 @@ class ShmProxyQueue:
 
 
 def _finalize_relay(res: SimpleNamespace, *, close_error_queues: bool = True) -> None:
-    if res.closed:
-        return
-    res.closed = True
+    lock = getattr(res, "lock", None)
+    acquired = lock.acquire(timeout=0.05) if lock is not None else False
+    try:
+        if res.closed:
+            return
+        res.closed = True
+        if acquired:
+            # Serialize KIND_SHUTDOWN_ALL with send_generic() so SPSC writePos is never raced.
+            with suppress(Exception):
+                res.writer.push_frame(0, KIND_SHUTDOWN_ALL, b"", 0, 500)
+    finally:
+        if acquired and lock is not None:
+            lock.release()
+    # Close writer outside lock: wakes any blocked send_generic() via mClosing, then sets closed=1.
     with suppress(Exception):
-        res.writer.push_frame(0, KIND_SHUTDOWN_ALL, b"", 0, 500)
         res.writer.close(unlink_shm=False)
     with _LIVE_LOCK:
         with suppress(OSError):
@@ -172,18 +191,25 @@ class ShmPostprocRelay:
             raise ValueError(f"Invalid relay config: workers={num_workers}, cap_mb={capacity_mb}")
         n = int(num_workers)
         self._num_workers, self._push_timeout_ms = n, int(push_timeout_ms)
+        self._cap_bytes = int(capacity_mb) * 1024 * 1024
         self._proxy_addrs = list(proxy_result_addrs or ())
         self.shm_name = f"/trtllm_r0pp_{os.getpid()}_{next(_SHM_SEQ)}_{secrets.token_hex(4)}"
-        w = ext.ShmRing(self.shm_name, int(capacity_mb) * 1024 * 1024)
+        w = ext.ShmRing(self.shm_name, self._cap_bytes)
+        self._lock = threading.Lock()
         self._res = SimpleNamespace(
-            writer=w, proc=None, alive_wfd=None, error_queues=[], closed=False
+            writer=w, proc=None, alive_wfd=None, error_queues=[], closed=False, lock=self._lock
         )
-        self._lock, self._lane_seq, self._open_q = threading.Lock(), [0] * n, n
+        self._lane_seq, self._open_q = [0] * n, n
         self._in_flight: list[deque[tuple[int, list[tuple[int, int]]]]] = [
             deque() for _ in range(n)
         ]
+        self._recent_terminals: list[deque[tuple[int, int]]] = [
+            deque(maxlen=_MAX_RECENT_TERMINALS) for _ in range(n)
+        ]
         self._faulted: set[int] = set()
         self._reported_cids: dict[int, None] = {}
+        self._pending_err_buckets: list[tuple[int, list[tuple[int, int]], str, int]] = []
+        self._dead_escalated = False
         self._finalizer: weakref.finalize | None = None
         rfd = wfd = alive_rfd = -1
         try:
@@ -246,6 +272,11 @@ class ShmPostprocRelay:
         m = 0 if self._res.closed else int(self._res.writer.faulted_mask())
         return {w for w in range(self._num_workers) if (m >> w) & 1} | self._faulted
 
+    def is_child_dead(self) -> int | None:
+        if self._res.closed or self._res.proc is None:
+            return None
+        return self._res.proc.poll()
+
     def mark_lane_faulted(self, wid: int) -> None:
         if not self._res.closed:
             with suppress(Exception):
@@ -257,7 +288,19 @@ class ShmPostprocRelay:
             q.popleft()
         reqs = [p for _, ps in q for p in ps]
         q.clear()
+        if self._recent_terminals[wid]:
+            reqs.extend(self._recent_terminals[wid])
+            self._recent_terminals[wid].clear()
         return reqs
+
+    def drain_all_undelivered(self) -> list[tuple[int, list[tuple[int, int]]]]:
+        with self._lock:
+            out: list[tuple[int, list[tuple[int, int]]]] = []
+            for w in range(self._num_workers):
+                reqs = self._drain_undelivered(w)
+                if reqs:
+                    out.append((w, reqs))
+            return out
 
     def poll_new_faults(self) -> list[tuple[int, list[tuple[int, int]]]]:
         if self._res.closed or not (m := int(self._res.writer.faulted_mask())):
@@ -277,38 +320,75 @@ class ShmPostprocRelay:
             return True
         return False
 
-    def send_generic(self, wid: int, obj: Any) -> None:
+    def _check_alive(self) -> None:
         if self._res.closed:
             raise RuntimeError("ShmPostprocRelay is closed")
         if self._res.proc is not None and (rc := self._res.proc.poll()) is not None:
             raise RuntimeError(f"shm_postproc_relay child exited unexpectedly (rc={rc})")
+
+    def send_generic(self, wid: int, obj: Any) -> None:
+        self._check_alive()
         batch = obj if isinstance(obj, list) else [obj]
         wire = pickle.dumps(batch, protocol=pickle.HIGHEST_PROTOCOL)
-        pairs = [
-            (c, r if type(r) is int else -1)
-            for x in batch
-            for rsp in (getattr(x, "rsp", x),)
-            if type(c := getattr(rsp, "client_id", None)) is int
-            for r in (getattr(rsp, "request_id", -1),)
-        ]
+        pairs: list[tuple[int, int]] = []
+        term_pairs: list[tuple[int, int]] = []
+        for x in batch:
+            rsp = getattr(x, "rsp", x)
+            c = getattr(rsp, "client_id", None)
+            if type(c) is int:
+                r = getattr(rsp, "request_id", -1)
+                pair = (c, r if type(r) is int else -1)
+                pairs.append(pair)
+                has_err = (
+                    bool(rsp.has_error())
+                    if callable(getattr(rsp, "has_error", None))
+                    else getattr(rsp, "error_msg", None) is not None
+                )
+                is_term = has_err
+                if not is_term:
+                    with suppress(Exception):
+                        is_term = bool(getattr(getattr(rsp, "result", None), "is_final", False))
+                if is_term:
+                    term_pairs.append(pair)
+        # Split oversized multi-item buckets so large batches never fail the lane or later lanes.
+        if len(wire) + 64 >= self._cap_bytes:
+            if len(batch) > 1:
+                mid = len(batch) // 2
+                self.send_generic(wid, batch[:mid])
+                self.send_generic(wid, batch[mid:])
+                return
+            raise RelayOversizeFrameError(wid, pairs)
         with self._lock:
+            if self._res.closed:
+                raise RuntimeError("ShmPostprocRelay is closed")
             if self._is_bad(wid):
                 raise RelayLaneFaultError(wid, self._drain_undelivered(wid))
             acked, q = int(self._res.writer.lane_ack_seq(wid)), self._in_flight[wid]
             while q and q[0][0] <= acked:
                 q.popleft()
             seq = self._lane_seq[wid] + 1
-            if self._res.writer.push_frame(
-                wid, KIND_RAW_ZMQ_WIRE, wire, seq, self._push_timeout_ms
-            ):
+            try:
+                pushed = self._res.writer.push_frame(
+                    wid, KIND_RAW_ZMQ_WIRE, wire, seq, self._push_timeout_ms
+                )
+            except ValueError:
+                if len(batch) > 1:
+                    pushed = None
+                else:
+                    raise RelayOversizeFrameError(wid, pairs) from None
+            if pushed:
                 self._lane_seq[wid] = seq
                 if pairs:
                     q.append((seq, pairs))
+                if term_pairs:
+                    self._recent_terminals[wid].extend(term_pairs)
                 return
-        if self._res.closed:
-            raise RuntimeError("ShmPostprocRelay is closed")
-        if self._res.proc is not None and (rc := self._res.proc.poll()) is not None:
-            raise RuntimeError(f"shm_postproc_relay child exited unexpectedly (rc={rc})")
+        if pushed is None:
+            mid = len(batch) // 2
+            self.send_generic(wid, batch[:mid])
+            self.send_generic(wid, batch[mid:])
+            return
+        self._check_alive()
         with self._lock:
             if self._is_bad(wid):
                 raise RelayLaneFaultError(wid, self._drain_undelivered(wid))
@@ -327,6 +407,119 @@ class ShmPostprocRelay:
         _finalize_relay(self._res, close_error_queues=close_error_queues)
 
 
+def _extract_batch_pairs(batch: Sequence[Any]) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    for inp in batch:
+        rsp = getattr(inp, "rsp", inp)
+        cid = getattr(rsp, "client_id", None)
+        if type(cid) is int:
+            rid = getattr(rsp, "request_id", -1)
+            out.append((cid, rid if type(rid) is int else -1))
+    return out
+
+
+def _retire_reported(
+    worker: Any, reported: dict[int, None], items: Sequence[tuple[int, int]]
+) -> None:
+    for cid, _ in items:
+        reported[cid] = None
+        while len(reported) > 4096:
+            reported.pop(next(iter(reported)))
+        if cid in worker._results:
+            worker._refused_client_ids.add(cid)
+            with suppress(Exception):
+                if callable(fn := getattr(worker, "abort_request", None)):
+                    fn(cid)
+            worker._pop_result(cid)
+
+
+def _deliver_errors(
+    worker: Any,
+    relay: ShmPostprocRelay | None,
+    items: Sequence[tuple[int, int]],
+    rsp_batch: list[Any],
+    msg: str,
+) -> None:
+    from tensorrt_llm.logger import logger
+
+    from .ipc import IpcQueue
+    from .utils import ErrorResponse, bucket_responses_by_frontend
+
+    reported = relay._reported_cids if relay is not None else {}
+    pending = [(cid, rid) for cid, rid in dict(items).items() if cid not in reported]
+    if not pending:
+        return
+    if worker.frontend_result_queues is not None or worker.result_queue is not None:
+        _retire_reported(worker, reported, pending)
+        rsp_batch.extend(ErrorResponse(cid, msg, rid) for cid, rid in pending)
+        return
+    if relay is not None and relay._proxy_addrs and not relay._res.closed:
+        qs = relay._res.error_queues
+        if not qs:
+            qs[:] = [
+                IpcQueue(a, is_server=False, socket_type=zmq.PUSH, name=f"shm_err_{i}")
+                for i, a in enumerate(relay._proxy_addrs)
+            ]
+        errs = [ErrorResponse(cid, msg, rid) for cid, rid in pending]
+        buckets = [errs] if len(qs) == 1 else bucket_responses_by_frontend(errs, len(qs))
+        for fid, (q, sub) in enumerate(zip(qs, buckets)):
+            if not sub:
+                continue
+            sub_pairs = [(e.client_id, e.request_id) for e in sub]
+            try:
+                q.put(sub)
+            except Exception as err:
+                logger.warning(f"Failed to emit ErrorResponse on frontend {fid}: {err}")
+                relay._pending_err_buckets.append((fid, sub_pairs, msg, 1))
+            else:
+                _retire_reported(worker, reported, sub_pairs)
+        return
+    _retire_reported(worker, reported, pending)
+    if (err_q := getattr(worker, "_error_queue", None)) is not None:
+        err_q.put(RuntimeError(msg))
+
+
+def retry_pending_relay_errors(worker: Any, relay: ShmPostprocRelay) -> None:
+    """Retry any frontend ErrorResponse buckets whose previous put() failed."""
+    if not relay._pending_err_buckets or relay._res.closed:
+        return
+    from .utils import ErrorResponse
+
+    qs = relay._res.error_queues
+    still_pending = []
+    for fid, pairs, msg, attempts in relay._pending_err_buckets:
+        sub_pairs = [(c, r) for c, r in pairs if c not in relay._reported_cids]
+        if not sub_pairs:
+            continue
+        if fid >= len(qs):
+            continue
+        try:
+            qs[fid].put([ErrorResponse(c, msg, r) for c, r in sub_pairs])
+        except Exception as err:
+            if attempts < _MAX_ERR_PUT_RETRIES:
+                still_pending.append((fid, sub_pairs, msg, attempts + 1))
+            elif (err_q := getattr(worker, "_error_queue", None)) is not None:
+                err_q.put(RuntimeError(f"Failed delivering ErrorResponse to frontend {fid}: {err}"))
+        else:
+            _retire_reported(worker, relay._reported_cids, sub_pairs)
+    relay._pending_err_buckets = still_pending
+
+
+def handle_relay_oversize(
+    worker: Any,
+    relay: ShmPostprocRelay | None,
+    wid: int,
+    failed_requests: Sequence[tuple[int, int]],
+    rsp_batch: list[Any],
+) -> None:
+    """Fail only the single oversized item without faulting the postprocess lane."""
+    from tensorrt_llm.logger import logger
+
+    msg = f"Postprocess response on lane {wid} exceeds SHM relay ring capacity"
+    logger.error(msg)
+    _deliver_errors(worker, relay, failed_requests, rsp_batch, msg)
+
+
 def handle_relay_lane_fault(
     worker: Any,
     relay: ShmPostprocRelay | None,
@@ -336,51 +529,52 @@ def handle_relay_lane_fault(
 ) -> None:
     from tensorrt_llm.logger import logger
 
-    from .ipc import IpcQueue
-    from .utils import ErrorResponse, bucket_responses_by_frontend
-
     n = worker.postproc_config.num_postprocess_workers
-    reported = relay._reported_cids if relay is not None else {}
     affected = dict(failed_requests)
     for cid in list(worker._results):
         if (cid % n) == wid:
             affected.setdefault(cid, worker._client_id_to_request_id.get(cid, -1))
-    errors = []
-    for cid, rid in affected.items():
-        if cid not in reported:
-            reported[cid] = None
-            while len(reported) > 4096:
-                reported.pop(next(iter(reported)))
-            if cid in worker._results:
-                worker._refused_client_ids.add(cid)
-                with suppress(Exception):
-                    if callable(fn := getattr(worker, "abort_request", None)):
-                        fn(cid)
-                worker._pop_result(cid)
-            errors.append(
-                ErrorResponse(cid, f"Postprocess worker lane {wid} stalled or failed", rid)
-            )
-    if errors:
-        logger.error(f"Isolated SHM postproc lane {wid} fault; failing {len(errors)} request(s)")
-        if worker.frontend_result_queues is not None or worker.result_queue is not None:
-            rsp_batch.extend(errors)
-        elif relay is not None and relay._proxy_addrs and not relay._res.closed:
-            qs = relay._res.error_queues
-            if not qs:
-                qs[:] = [
-                    IpcQueue(a, is_server=False, socket_type=zmq.PUSH, name=f"shm_err_{i}")
-                    for i, a in enumerate(relay._proxy_addrs)
-                ]
-            buckets = [errors] if len(qs) == 1 else bucket_responses_by_frontend(errors, len(qs))
-            for q, sub in zip(qs, buckets):
-                if sub:
-                    with suppress(Exception):
-                        q.put(sub)
-        elif (err_q := getattr(worker, "_error_queue", None)) is not None:
-            err_q.put(RelayLaneFaultError(wid, list(affected.items())))
+    if affected:
+        logger.error(f"Isolated SHM postproc lane {wid} fault; failing {len(affected)} request(s)")
+        _deliver_errors(
+            worker,
+            relay,
+            list(affected.items()),
+            rsp_batch,
+            f"Postprocess worker lane {wid} stalled or failed",
+        )
     if relay is not None and len(relay.faulted_lanes) >= relay._num_workers:
         if (err_q := getattr(worker, "_error_queue", None)) is not None:
             err_q.put(RuntimeError("All SHM postprocess worker lanes have faulted"))
+
+
+def handle_relay_dead(
+    worker: Any,
+    relay: ShmPostprocRelay,
+    unsent_batches: Sequence[Sequence[Any]],
+    err: Exception,
+    rsp_batch: list[Any],
+) -> None:
+    """Fail all unsent, in-flight, and active requests when the relay subprocess dies."""
+    from tensorrt_llm.logger import logger
+
+    affected: dict[int, int] = {}
+    for batch in unsent_batches:
+        for cid, rid in _extract_batch_pairs(batch):
+            affected.setdefault(cid, rid)
+    for _, reqs in relay.drain_all_undelivered():
+        for cid, rid in reqs:
+            affected.setdefault(cid, rid)
+    for cid in list(worker._results):
+        affected.setdefault(cid, worker._client_id_to_request_id.get(cid, -1))
+    msg = f"SHM postprocess relay failed: {err}"
+    if affected:
+        logger.error(f"{msg}; failing {len(affected)} request(s)")
+        _deliver_errors(worker, relay, list(affected.items()), rsp_batch, msg)
+    if not relay._dead_escalated:
+        relay._dead_escalated = True
+        if (err_q := getattr(worker, "_error_queue", None)) is not None:
+            err_q.put(err)
 
 
 def _run_child(cfg: list[Any]) -> None:
