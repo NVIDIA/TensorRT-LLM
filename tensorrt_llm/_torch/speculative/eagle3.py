@@ -475,6 +475,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
     _promotion_stream: Optional[torch.cuda.Stream] = None
     _promotion_done: Optional[torch.cuda.Event] = None
     _exchange_draft_embeddings: bool = False
+    _draft_embedding_exchange_prepared: bool = False
 
     def __init__(self,
                  spec_config: "EagleDecodingConfig",
@@ -553,7 +554,9 @@ class Eagle3OneModelWorker(SpecWorkerBase):
 
     def prepare_draft_embedding_exchange(self, draft_model: nn.Module) -> None:
         """Agree on the draft packet format once, after loading the weights."""
-        self._exchange_draft_embeddings = False
+        # Refits update the weights without changing the packet format.
+        if self._draft_embedding_exchange_prepared:
+            return
         mapping = self.mapping
         if (self.is_mtp_eagle or mapping is None or mapping.world_size != 2
                 or mapping.tp_size != 2 or mapping.enable_attention_dp):
@@ -576,6 +579,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
 
         # A rank with the flag disabled must also participate in setup.
         signatures = TpMnnvlMemory.get_comm(mapping).allgather(signature)
+        self._draft_embedding_exchange_prepared = True
         if signature is not None:
             self._exchange_draft_embeddings = (len(signatures)
                                                == mapping.tp_size

@@ -2257,9 +2257,16 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
     def cache_derived_state(self) -> None:
         super().cache_derived_state()
         if self.spec_worker is not None:
+            from ..speculative.eagle3 import Eagle3OneModelWorker
+
             # Fused BF16 LM head + argmax + key exchange for greedy draft
             # steps, from the current draft LM head weights.
             self.spec_worker.build_fused_draft_head(self.draft_model)
+            # Read-only weight sharing also runs this stage, after materializing
+            # the draft weights and without the full post-load hooks.
+            if isinstance(self.spec_worker, Eagle3OneModelWorker):
+                self.spec_worker.prepare_draft_embedding_exchange(
+                    self.draft_model)
         spec_config = self.spec_config
         if (self.spec_worker is not None and spec_config is not None
                 and spec_config.spec_dec_mode.is_mtp_eagle_one_model()
@@ -2277,13 +2284,8 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
     def post_load_weights(self) -> None:
         super().post_load_weights()
         if self.spec_worker is not None:
-            from ..speculative.eagle3 import Eagle3OneModelWorker
-
             # Collective over the TP group; every rank loads in step.
             self.spec_worker.prepare_vocab_sharded_sampling(self.lm_head)
-            if isinstance(self.spec_worker, Eagle3OneModelWorker):
-                self.spec_worker.prepare_draft_embedding_exchange(
-                    self.draft_model)
 
     @property
     def samples_from_vocab_shards(self) -> bool:

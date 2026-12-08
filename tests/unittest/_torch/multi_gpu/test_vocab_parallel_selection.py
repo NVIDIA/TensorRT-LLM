@@ -210,7 +210,14 @@ def _argmax_embedding_check(rank, tp, mnnvl):
 
 @torch.inference_mode()
 def _eagle3_embedding_handoff_check(rank, tp, mnnvl):
-    from tensorrt_llm._torch.models.modeling_speculative import Eagle3DraftModel
+    from unittest import mock
+
+    from tensorrt_llm._torch.distributed.mnnvl_memory import TpMnnvlMemory
+    from tensorrt_llm._torch.models.checkpoints.model_hooks import walk_cache_state
+    from tensorrt_llm._torch.models.modeling_speculative import (
+        Eagle3DraftModel,
+        SpecDecOneEngineForCausalLM,
+    )
     from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
     from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker
     from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
@@ -261,9 +268,20 @@ def _eagle3_embedding_handoff_check(rank, tp, mnnvl):
         max_draft_len=3,
         _use_shared_kv_cache=False,
     )
-    worker = Eagle3OneModelWorker(spec_config, mapping=lm_head.mapping)
-    assert worker.enable_vocab_parallel_argmax(lm_head, key_exchange=None)
-    worker.set_draft_model(draft_model)
+    target = object.__new__(SpecDecOneEngineForCausalLM)
+    torch.nn.Module.__init__(target)
+    target.spec_config = spec_config
+    target.draft_model = draft_model
+
+    def load_worker():
+        worker = Eagle3OneModelWorker(spec_config, mapping=lm_head.mapping)
+        assert worker.enable_vocab_parallel_argmax(lm_head, key_exchange=None)
+        worker.set_draft_model(draft_model)
+        target.spec_worker = worker
+        # The GMS reader uses this cache walk without post_load_weights.
+        walk_cache_state(target)
+        return worker
+
     lengths = torch.tensor([4], device="cuda", dtype=torch.int32)
     metadata = SimpleNamespace(
         seq_lens_cuda=lengths,
@@ -326,11 +344,30 @@ def _eagle3_embedding_handoff_check(rank, tp, mnnvl):
             # Both disabled and a mixed setting must use the same fallback.
             for flag in ("0", str(rank)):
                 patch.setenv(EAGLE3_EMBEDDING_EXCHANGE_ENV_VAR, flag)
-                worker.prepare_draft_embedding_exchange(draft_model)
+                worker = load_worker()
                 check(run(), token_ids[0], 3)
 
             patch.setenv(EAGLE3_EMBEDDING_EXCHANGE_ENV_VAR, "1")
-            worker.prepare_draft_embedding_exchange(draft_model)
+            # Both tables are eligible locally, but their packet signatures differ.
+            if rank == 1:
+                model.embed_tokens = Embedding(
+                    vocab,
+                    HIDDEN,
+                    dtype=torch.float16,
+                    mapping=lm_head.mapping,
+                    tensor_parallel_mode=TensorParallelMode.COLUMN,
+                ).cuda()
+            assert supports_argmax_embedding_exchange(lm_head, model.embed_tokens)
+            assert not load_worker()._exchange_draft_embeddings
+            model.embed_tokens = embedding
+
+            worker = load_worker()
+            assert worker._exchange_draft_embeddings
+            # Rebuilding caches for a refit keeps the startup agreement.
+            with mock.patch.object(TpMnnvlMemory, "get_comm") as get_comm:
+                walk_cache_state(target)
+            get_comm.assert_not_called()
+            assert worker._exchange_draft_embeddings
             check(run(), token_ids[0], 1)
             graph, replayed = _capture(run, hidden)
             graph.replay()
