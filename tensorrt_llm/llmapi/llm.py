@@ -1346,14 +1346,15 @@ class BaseLLM:
         export_handles = False
         restore_mrope = raw_media and layout is None and decode_mrope_shape is not None
 
-        # This branch is applicable for Encode --> Prefill handoff scenario,
-        # in E/P/D/ and E/PD settings. Prefill worker executes this code path.
+        # Prepared inputs, also with prepared embeddings, skip the processor.
         if prepared is not None and not is_gen_only and (
                 not is_mm_disagg or
             (prepared.multimodal_params is not None and "multimodal_embedding"
              in prepared.multimodal_params.multimodal_data)):
             prompt_token_ids = inputs["prompt_token_ids"]
             multimodal_params = prepared.multimodal_params
+        # This branch is applicable for Encode --> Prefill handoff scenario,
+        # in E/P/D/ and E/PD settings. Prefill worker executes this code path.
         elif disaggregated_params is not None and is_mm_disagg and not is_gen_only:
             if not getattr(self.input_processor, "support_mm_disagg", False):
                 raise ValueError(

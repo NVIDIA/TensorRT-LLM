@@ -498,19 +498,17 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
         return encoder_token_lengths, output_embedding_lengths
 
     @staticmethod
-    def _audio_item_lengths(
-        modality_data: Dict[str, Any], *, stride: int = _AUDIO_SUBSAMPLING_FACTOR
-    ) -> Tuple[List[int], List[int]]:
+    def _audio_item_lengths(modality_data: Dict[str, Any]) -> Tuple[List[int], List[int]]:
         """Return the subsampled frame cost and valid output frame count of every audio clip."""
         audio_features = modality_data["audio_features"]
         num_clips, num_mel_frames = (int(size) for size in audio_features.shape[:2])
         # Every clip is padded to the longest clip in the request.
-        encoder_tokens = len(range(0, num_mel_frames, stride))
+        encoder_tokens = len(range(0, num_mel_frames, _AUDIO_SUBSAMPLING_FACTOR))
         mask = modality_data.get("audio_features_mask")
         output_embedding_lengths = (
             [encoder_tokens] * num_clips
             if mask is None
-            else mask[:, ::stride].bool().sum(dim=-1).tolist()
+            else mask[:, ::_AUDIO_SUBSAMPLING_FACTOR].bool().sum(dim=-1).tolist()
         )
         return [encoder_tokens] * num_clips, output_embedding_lengths
 

@@ -76,8 +76,8 @@ _HASHING_PROBE_LOCK = threading.Lock()
 class MultimodalItemSpans(NamedTuple):
     """Prompt token runs of the media items, in prompt order.
 
-    These are the MultimodalInputLayout fields without the prompt copy, which
-    only the encoder handoff needs.
+    These are the MultimodalInputLayout fields without the prompt copy and
+    the item types, which only the encoder handoff needs.
     """
     multimodal_lengths: list[int]
     multimodal_positions: list[int]
