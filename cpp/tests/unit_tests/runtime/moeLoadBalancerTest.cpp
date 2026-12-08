@@ -35,6 +35,7 @@
 #include <exception>
 #include <future>
 #include <memory>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1215,7 +1216,50 @@ Unmap driverUnmap()
 //! teardown step fails.
 int sUnmapsToFailAfterUnmapping = 0;
 
+//! The number of upcoming allocations on this thread that succeed before one fails; negative fails none.
+thread_local int tAllocationsBeforeFailure = -1;
+
+//! Return whether caller is code of this binary, which compiles unbackedSlotMemory.cpp. Allocations inside the CUDA
+//! driver are never failed: an exception thrown there leaves the driver call half done.
+bool calledFromThisBinary(void const* caller)
+{
+    Dl_info callerInfo{};
+    Dl_info selfInfo{};
+    return dladdr(caller, &callerInfo) != 0
+        && dladdr(reinterpret_cast<void const*>(&calledFromThisBinary), &selfInfo) != 0
+        && callerInfo.dli_fbase == selfInfo.dli_fbase;
+}
+
 } // namespace
+
+// Replaced in the test binary so a test can fail one allocation; the deletes below pair with its malloc.
+void* operator new(std::size_t size)
+{
+    if (tAllocationsBeforeFailure >= 0 && calledFromThisBinary(__builtin_return_address(0)))
+    {
+        if (tAllocationsBeforeFailure == 0)
+        {
+            tAllocationsBeforeFailure = -1;
+            throw std::bad_alloc();
+        }
+        --tAllocationsBeforeFailure;
+    }
+    if (void* ptr = std::malloc(size == 0 ? 1 : size))
+    {
+        return ptr;
+    }
+    throw std::bad_alloc();
+}
+
+void operator delete(void* ptr) noexcept
+{
+    std::free(ptr);
+}
+
+void operator delete(void* ptr, std::size_t /*size*/) noexcept
+{
+    std::free(ptr);
+}
 
 // Defined in the test binary, which compiles unbackedSlotMemory.cpp, so a test can fail one access grant.
 extern "C" CUresult CUDAAPI cuMemSetAccess(CUdeviceptr ptr, size_t size, CUmemAccessDesc const* desc, size_t count)
@@ -1349,6 +1393,52 @@ TEST(UnbackedSlotMemoryTest, FailedReleaseKeepsSlotUnbackedAndRetrySucceeds)
     EXPECT_EQ(memory.setBacked(ptr, {1}, true), size_t(granularity));
     TLLM_CUDA_CHECK(cudaMemset(slots + granularity, 0xCD, granularity));
     EXPECT_EQ(readByte(slots, granularity), 0xCD);
+    EXPECT_EQ(eplbDeviceBytes() - before, 2 * granularity);
+    memory.free(ptr);
+    EXPECT_EQ(eplbDeviceBytes(), before);
+}
+
+// Any allocation that setBacked makes can fail, including those after the mappings changed; each failure leaves the
+// slot as it was, and the retry backs it.
+TEST(UnbackedSlotMemoryTest, FailedAllocationKeepsSlotUnbackedAndRetrySucceeds)
+{
+    TLLM_CUDA_CHECK(cudaSetDevice(0));
+    // TLLM_CU_CHECK creates the driver wrapper when nothing holds it, and that allocation can fail after the checked
+    // call succeeded. A serving process holds it from its attention kernels, so the test holds it too.
+    auto const driver = tensorrt_llm::common::CUDADriverWrapper::getInstance();
+    auto& memory = UnbackedSlotMemory::getInstance();
+    auto const granularity = static_cast<int64_t>(slotMemoryGranularity());
+    int64_t const before = eplbDeviceBytes();
+    // Slots 1-3 form one unbacked run; backing slot 2 splits it into three runs.
+    void* ptr = memory.allocate(granularity, 4, {1, 2, 3});
+    auto* slots = static_cast<uint8_t*>(ptr);
+    bool slotBacked = false;
+    for (int failure = 0; failure < 1000 && !slotBacked; ++failure)
+    {
+        size_t bytes = 0;
+        bool failed = false;
+        tAllocationsBeforeFailure = failure;
+        try
+        {
+            bytes = memory.setBacked(ptr, {2}, true);
+        }
+        catch (std::exception const&)
+        {
+            failed = true;
+        }
+        tAllocationsBeforeFailure = -1;
+        if (failed)
+        {
+            ASSERT_EQ(memory.bytesToBack(ptr, {2}), size_t(granularity)) << "after failing allocation " << failure;
+            ASSERT_EQ(eplbDeviceBytes() - before, granularity) << "after failing allocation " << failure;
+            continue;
+        }
+        EXPECT_EQ(bytes, size_t(granularity));
+        slotBacked = true;
+    }
+    ASSERT_TRUE(slotBacked);
+    TLLM_CUDA_CHECK(cudaMemset(slots + 2 * granularity, 0xCD, granularity));
+    EXPECT_EQ(readByte(slots, 2 * granularity), 0xCD);
     EXPECT_EQ(eplbDeviceBytes() - before, 2 * granularity);
     memory.free(ptr);
     EXPECT_EQ(eplbDeviceBytes(), before);

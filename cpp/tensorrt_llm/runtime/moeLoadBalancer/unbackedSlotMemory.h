@@ -134,7 +134,7 @@ private:
     size_t lastSlotOfChunk(size_t chunk, size_t slotBytes, size_t slots) const;
 
     Allocation& findAllocation(void* ptr, std::vector<int> const& slots);
-    //! Return whether any unbacked slot overlapping chunk is marked in backed.
+    //! Return whether any unbacked slot overlapping the unbackable chunk is marked in backed.
     static bool chunkNeedsBacked(Allocation const& allocation, size_t chunk, std::vector<uint8_t> const& backed);
 
     //! Map [address, address + size) to memory of its own if backed, else to tiled shared scratch.

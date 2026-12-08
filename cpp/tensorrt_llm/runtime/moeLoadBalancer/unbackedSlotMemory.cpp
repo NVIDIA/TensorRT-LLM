@@ -464,10 +464,6 @@ bool UnbackedSlotMemory::chunkNeedsBacked(
     Allocation const& allocation, size_t chunk, std::vector<uint8_t> const& backed)
 {
     auto const& info = allocation.chunkInfo[chunk];
-    if (!info.unbackable)
-    {
-        return true;
-    }
     int const lastSlot = std::min(info.lastSlot, static_cast<int>(backed.size()) - 1);
     return std::any_of(backed.begin() + info.firstSlot, backed.begin() + lastSlot + 1,
         [](uint8_t slotBacked) { return slotBacked != 0; });
@@ -613,6 +609,7 @@ size_t UnbackedSlotMemory::setBacked(std::vector<SlotRange> const& ranges, bool 
                 }
             }
         }
+        size_t addedRuns = 0;
         for (size_t i = 0; i < nRuns;)
         {
             if (!includeRun[i])
@@ -660,9 +657,13 @@ size_t UnbackedSlotMemory::setBacked(std::vector<SlotRange> const& ranges, bool 
                 rep.newSpecs.push_back(SubRunSpec{c, cEnd - c, want});
                 c = cEnd;
             }
+            addedRuns += rep.newSpecs.size();
             planList.push_back(std::move(rep));
             i = end;
         }
+        // The commit below must not allocate: a failed insert there would unmap the applied runs after every mapping
+        // has changed. Reserving here, before any mapping changes, bounds every intermediate size of the commit.
+        allocation->runs.reserve(nRuns + addedRuns);
     }
 
     size_t totalBytes = 0;
