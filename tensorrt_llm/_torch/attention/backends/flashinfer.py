@@ -3424,10 +3424,10 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
             else:
                 empty = (metadata._helix_runtime[2, :metadata.num_generations]
                          == 0)[:, None].expand(-1, self.num_heads)
+                if softmax_stats_tensor is not None:
+                    lse.masked_fill_(empty, float("-inf"))
             output.view(-1, self.num_heads,
                         self.head_dim).masked_fill_(empty[..., None], 0)
-            if softmax_stats_tensor is not None:
-                lse.masked_fill_(empty, float("-inf"))
             return
 
         # Triton prefill fallback: trtllm-gen cannot handle custom
