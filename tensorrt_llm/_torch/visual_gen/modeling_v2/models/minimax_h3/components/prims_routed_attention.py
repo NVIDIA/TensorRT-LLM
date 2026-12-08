@@ -6,18 +6,23 @@
 from __future__ import annotations
 
 import math
-import struct
+from typing import Any
 
 import torch
 
-from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
     BaseQuantAttentionConfig,
+    QuantAttentionConfig,
     SageQuantAttentionConfig,
     VCQuantAttentionConfig,
 )
-from tensorrt_llm.visual_gen.sparse_attention import SolAttentionConfig
+from tensorrt_llm.visual_gen.sparse_attention import (
+    SkipSoftmaxAttentionConfig,
+    SolAttentionConfig,
+    VideoSparseAttentionConfig,
+)
 
 from ....catalog.attention import KeyPadding
 from ....catalog.attention.prims_routed_attention import (
@@ -26,41 +31,36 @@ from ....catalog.attention.prims_routed_attention import (
     prims_routed_attention,
     supports_dense_sage_profile,
 )
-from .fmha_registry import H3FmhaRegistry
-from .skip_softmax_threshold import H3SkipSoftmax, dense_prefix
-from .trtllm_context_attention import (
-    H3TrtllmContextAttention,
-    _compact,
+from .skip_softmax_threshold import (
+    H3SkipSoftmax,
+    dense_prefix,
+    normalize_sol_params,
     resolve_skip_softmax_params,
+    resolve_skip_softmax_threshold_scale_factor,
+)
+from .trtllm_common import (
+    H3TrtllmAttentionBase,
+    require_separate_qkv,
     trim_host_prefix,
+    validate_trtllm_self_attention,
 )
 
 
-def _normalize_sol_params(sparse: SolAttentionConfig) -> SolAttentionConfig:
-    try:
-        tau = struct.unpack("=f", struct.pack("=f", sparse.tau))[0]
-    except (OverflowError, ValueError, struct.error) as error:
-        raise ValueError("SOL tau must be representable as float32") from error
-    if not math.isfinite(tau):
-        raise ValueError("SOL tau must be finite")
-    return sparse.model_copy(update={"tau": tau, "dense_layers": list(sparse.dense_layers or ())})
-
-
-class H3PrimsRoutedAttention:
-    """Explicit block-sparse routes and V-smoothed Sage via ``prims_routed_attention``."""
-
-    heads_first = False
-    takes_token_tags = False
+class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
+    """Explicit block-sparse routes (VSA) and V-smoothed Sage via ``prims_routed_attention``."""
 
     @staticmethod
     def claims(attention_config: AttentionConfig) -> bool:
         if attention_config.backend != "TRTLLM":
             return False
-        if isinstance(
-            getattr(attention_config, "sparse_attention_config", None), SolAttentionConfig
-        ):
-            return False
+        sparse = getattr(attention_config, "sparse_attention_config", None)
         recipe = getattr(attention_config, "quant_attention_config", None)
+        if isinstance(sparse, VideoSparseAttentionConfig):
+            return recipe is None or isinstance(
+                recipe, (QuantAttentionConfig, SageQuantAttentionConfig)
+            )
+        if sparse is not None and not isinstance(sparse, SkipSoftmaxAttentionConfig):
+            return False
         return isinstance(recipe, SageQuantAttentionConfig) and recipe.smooth_v
 
     @staticmethod
@@ -68,12 +68,17 @@ class H3PrimsRoutedAttention:
         del attention_config
         return KeyPadding.NONE
 
-    @staticmethod
-    def support_fused_qkv() -> bool:
-        return False
-
     @classmethod
-    def build(cls, config, *, num_heads: int, head_dim: int, layer_idx: int, module_name: str):
+    def build(
+        cls,
+        config: DiffusionModelConfig,
+        *,
+        num_heads: int,
+        head_dim: int,
+        layer_idx: int,
+        module_name: str,
+    ) -> H3PrimsRoutedAttention:
+        """Construct ``H3PrimsRoutedAttention`` from a model config."""
         return cls(
             layer_idx=layer_idx,
             num_heads=num_heads,
@@ -95,28 +100,32 @@ class H3PrimsRoutedAttention:
         num_kv_heads: int | None = None,
         sparse_params: H3SkipSoftmax | None = None,
     ) -> None:
-        if attention_metadata_state is None:
-            raise ValueError("TRTLLM attention requires model-scoped attention metadata state.")
-        self.num_heads = num_heads
-        self.num_kv_heads = num_kv_heads or num_heads
-        self.head_dim = head_dim
-        self.layer_idx = layer_idx
+        """Initialize routed PrimTS block-sparse or V-smoothed Sage attention.
+
+        Args:
+            num_heads: Local query head count.
+            head_dim: Per-head channel width.
+            attention_metadata_state: Model-scoped mutable cache holding block-sparse plans.
+            recipe: Optional per-tensor FP8 or Sage quantization configuration.
+            layer_idx: Transformer block index.
+            num_kv_heads: Local KV head count, defaulting to ``num_heads``.
+            sparse_params: Optional resolved per-layer skip-softmax schedule.
+        """
+        super().__init__(
+            num_heads=num_heads,
+            head_dim=head_dim,
+            attention_metadata_state=attention_metadata_state,
+            layer_idx=layer_idx,
+            num_kv_heads=num_kv_heads,
+        )
         self.recipe = recipe
-        self.metadata_state = attention_metadata_state
         self.sparse = sparse_params
         self.skip_softmax = isinstance(sparse_params, H3SkipSoftmax)
-        self.fmha = H3FmhaRegistry()
-
-    @torch.compiler.disable
-    def _skip_threshold_active(self, timestep) -> bool:
-        if not self.skip_softmax:
-            return False
-        assert isinstance(self.sparse, H3SkipSoftmax)
-        return (
-            False
-            if dense_prefix(timestep, self.sparse.disabled_until_timestep)
-            else bool(self.sparse.threshold)
-        )
+        if isinstance(recipe, QuantAttentionConfig) and not self.fmha.has("prims_ts_block_sparse"):
+            raise RuntimeError(
+                "The per-tensor FP8 routed recipe requires an available PrimTS block-sparse "
+                "provider (TLLM_FMHA_LIBS=+prims_ts_block_sparse)."
+            )
 
     @torch.compiler.disable
     def _run_routed(
@@ -194,74 +203,78 @@ class H3PrimsRoutedAttention:
         timestep: torch.Tensor | None = None,
         routes: PrimsRoutes | None = None,
         attention_mask: str = "full",
-        **kwargs,
+        **kwargs: object,
     ) -> torch.Tensor:
         del batch_size, kwargs
-        if seq_len_kv not in (None, seq_len) or attention_mask != "full":
-            raise ValueError("H3 TRTLLM attention requires full self-attention.")
-        if discard_padded_queries and (valid_seq_len is not None or key_padding_mask is not None):
-            raise ValueError(
-                "TRTLLM padding requires dense self-attention with discarded padded queries."
-            )
-        if k is None or v is None:
-            raise ValueError("Quantized and sparse H3 attention require separate Q, K and V.")
-        q, k, v = _compact(q, k, v)
+        validate_trtllm_self_attention(
+            seq_len=seq_len,
+            seq_len_kv=seq_len_kv,
+            attention_mask=attention_mask,
+            discard_padded_queries=discard_padded_queries,
+            valid_seq_len=valid_seq_len,
+            key_padding_mask=key_padding_mask,
+            allow_padding=False,
+            routes=routes,
+            allow_routes=True,
+        )
+        q, k, v = require_separate_qkv(q, k, v)
+        skip_threshold_active = (
+            resolve_skip_softmax_threshold_scale_factor(None, self.sparse, timestep) is not None
+            if self.skip_softmax
+            else False
+        )
         return self._run_routed(
-            q, k, v, routes, skip_threshold_active=self._skip_threshold_active(timestep)
+            q, k, v, routes, skip_threshold_active=skip_threshold_active
         ).flatten(2)
 
 
-class H3TrtllmSolAttention:
-    """SOL sparse attention composing ``H3TrtllmContextAttention`` and ``H3PrimsRoutedAttention``."""
-
-    heads_first = False
-    takes_token_tags = False
+class H3TrtllmSolAttention(H3TrtllmAttentionBase):
+    """SOL sparse attention composing a dense TRTLLM adapter with ``H3PrimsRoutedAttention``."""
 
     @staticmethod
     def claims(attention_config: AttentionConfig) -> bool:
-        return attention_config.backend == "TRTLLM" and isinstance(
+        if attention_config.backend != "TRTLLM":
+            return False
+        if not isinstance(
             getattr(attention_config, "sparse_attention_config", None), SolAttentionConfig
+        ):
+            return False
+        recipe = getattr(attention_config, "quant_attention_config", None)
+        return recipe is None or isinstance(
+            recipe, (QuantAttentionConfig, SageQuantAttentionConfig)
         )
 
     @staticmethod
     def key_padding(attention_config: AttentionConfig) -> KeyPadding:
+        """Unquantized TRTLLM SOL trims to one host prefix per batch before dispatching its
+        dense or routed child, while the underlying catalog ops declare ``KeyPadding.NONE``."""
         if getattr(attention_config, "quant_attention_config", None) is not None:
             return KeyPadding.NONE
         return KeyPadding.PREFIX
 
-    @staticmethod
-    def support_fused_qkv() -> bool:
-        return False
-
     @classmethod
-    def build(cls, config, *, num_heads: int, head_dim: int, layer_idx: int, module_name: str):
-        from .dense_attention import create_h3_attention
-
+    def build(
+        cls,
+        config: DiffusionModelConfig,
+        *,
+        num_heads: int,
+        head_dim: int,
+        layer_idx: int,
+        module_name: str,
+        dense_attention: Any,
+    ) -> H3TrtllmSolAttention:
+        """Construct ``H3TrtllmSolAttention`` with its caller-built dense TRTLLM delegate."""
+        del module_name
         sparse = config.attention.sparse_attention_config
         assert isinstance(sparse, SolAttentionConfig)
-        dense_config = config.model_copy(
-            deep=False,
-            update={
-                "attention": config.attention.model_copy(update={"sparse_attention_config": None})
-            },
-        )
-        dense_attention = create_h3_attention(
-            dense_config,
-            num_heads=num_heads,
-            head_dim=head_dim,
-            layer_idx=layer_idx,
-            module_name=module_name,
-        )
         return cls(
             layer_idx=layer_idx,
             num_heads=num_heads,
             num_kv_heads=num_heads,
             head_dim=head_dim,
-            quant_config=config.quant_config,
-            dtype=config.torch_dtype,
             attention_config=config.attention,
             attention_metadata_state=config.attention_metadata_state,
-            sparse_params=_normalize_sol_params(sparse),
+            sparse_params=normalize_sol_params(sparse),
             dense_attention=dense_attention,
         )
 
@@ -272,36 +285,33 @@ class H3TrtllmSolAttention:
         head_dim: int,
         attention_metadata_state: dict,
         sparse_params: SolAttentionConfig,
+        dense_attention: Any,
         layer_idx: int = 0,
         num_kv_heads: int | None = None,
-        quant_config: QuantConfig | None = None,
-        dtype: torch.dtype | None = None,
         attention_config: AttentionConfig | None = None,
-        dense_attention=None,
     ) -> None:
-        if attention_metadata_state is None:
-            raise ValueError("TRTLLM attention requires model-scoped attention metadata state.")
-        self.num_heads = num_heads
-        self.num_kv_heads = num_kv_heads or num_heads
-        self.head_dim = head_dim
-        self.layer_idx = layer_idx
+        """Initialize SOL sparse attention over a dense TRTLLM delegate and routed PrimTS child.
+
+        Args:
+            num_heads: Local query head count.
+            head_dim: Per-head channel width.
+            attention_metadata_state: Model-scoped mutable cache shared with child adapters.
+            sparse_params: Normalized SOL configuration.
+            dense_attention: TRTLLM adapter used on ``dense_layers`` and dense-prefix steps.
+            layer_idx: Transformer block index.
+            num_kv_heads: Local KV head count, defaulting to ``num_heads``.
+            attention_config: Optional attention config supplying an optional quantization recipe.
+        """
+        super().__init__(
+            num_heads=num_heads,
+            head_dim=head_dim,
+            attention_metadata_state=attention_metadata_state,
+            layer_idx=layer_idx,
+            num_kv_heads=num_kv_heads,
+        )
         self.sparse = sparse_params
         self.recipe = attention_config.quant_attention_config if attention_config else None
-        self._dense = (
-            dense_attention
-            if dense_attention is not None
-            else H3TrtllmContextAttention(
-                layer_idx=layer_idx,
-                num_heads=num_heads,
-                num_kv_heads=self.num_kv_heads,
-                head_dim=head_dim,
-                quant_config=quant_config,
-                dtype=dtype,
-                attention_config=attention_config,
-                attention_metadata_state=attention_metadata_state,
-                sparse_params=None,
-            )
-        )
+        self._dense = dense_attention
         self._routed = H3PrimsRoutedAttention(
             layer_idx=layer_idx,
             num_heads=num_heads,
@@ -313,7 +323,7 @@ class H3TrtllmSolAttention:
 
     @torch.compiler.disable
     def _sol_routes(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, timestep
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, timestep: object
     ) -> PrimsRoutes | None:
         from ....catalog.attention.sol_predictor import SOL_BLOCK_SIZE, sol_predictor
 
@@ -350,17 +360,28 @@ class H3TrtllmSolAttention:
         discard_padded_queries: bool = False,
         key_padding_mask: torch.Tensor | None = None,
         timestep: torch.Tensor | None = None,
+        routes: object = None,
         attention_mask: str = "full",
-        **kwargs,
+        **kwargs: object,
     ) -> torch.Tensor:
         del kwargs
-        if seq_len_kv not in (None, seq_len) or attention_mask != "full":
-            raise ValueError("H3 TRTLLM attention requires full self-attention.")
-        if discard_padded_queries and (valid_seq_len is not None or key_padding_mask is not None):
-            if self.recipe is not None:
-                raise ValueError(
-                    "TRTLLM padding requires dense self-attention with discarded padded queries."
-                )
+        allow_padding = self.recipe is None
+        validate_trtllm_self_attention(
+            seq_len=seq_len,
+            seq_len_kv=seq_len_kv,
+            attention_mask=attention_mask,
+            discard_padded_queries=discard_padded_queries,
+            valid_seq_len=valid_seq_len,
+            key_padding_mask=key_padding_mask,
+            allow_padding=allow_padding,
+            routes=routes,
+            allow_routes=False,
+        )
+        if (
+            allow_padding
+            and discard_padded_queries
+            and (valid_seq_len is not None or key_padding_mask is not None)
+        ):
             trimmed = trim_host_prefix(
                 q,
                 k,
@@ -375,12 +396,10 @@ class H3TrtllmSolAttention:
             )
             if trimmed is not None:
                 return trimmed
-        if k is None or v is None:
-            raise ValueError("Quantized and sparse H3 attention require separate Q, K and V.")
-        q, k, v = _compact(q, k, v)
-        routes = self._sol_routes(q, k, v, timestep)
-        if routes is not None:
-            return self._routed.forward(
-                q, k, v, batch_size=batch_size, seq_len=seq_len, routes=routes
-            )
+        q, k, v = require_separate_qkv(q, k, v)
+        sol_routes = self._sol_routes(q, k, v, timestep)
+        if sol_routes is not None:
+            return self._routed._run_routed(
+                q, k, v, sol_routes, skip_threshold_active=False
+            ).flatten(2)
         return self._dense.forward(q, k, v, batch_size=batch_size, seq_len=seq_len)

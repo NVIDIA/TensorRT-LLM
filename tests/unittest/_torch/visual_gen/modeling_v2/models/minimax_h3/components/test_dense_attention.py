@@ -5,8 +5,12 @@ import pytest
 import torch
 from torch.nn import functional as F
 
+from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import KeyPadding
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+    dense_attention as dense_module,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.dense_attention import (
     H3CudnnAttention,
     H3CuteFMHAAttention,
@@ -28,6 +32,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.pri
     H3PrimsRoutedAttention,
     H3TrtllmSolAttention,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.skip_softmax_threshold import (
+    H3SkipSoftmax,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.trtllm_context_attention import (
     H3TrtllmContextAttention,
 )
@@ -38,22 +45,20 @@ from tensorrt_llm.visual_gen.args import (
     SageQuantAttentionConfig,
     VCQuantAttentionConfig,
 )
-from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig, SolAttentionConfig
+from tensorrt_llm.visual_gen.sparse_attention import (
+    SkipSoftmaxAttentionConfig,
+    SolAttentionConfig,
+    VideoSparseAttentionConfig,
+)
 
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    ("config", "expected_cls", "expected_padding", "expected_tags", "expected_heads_first"),
+    ("config", "expected_cls", "expected_padding", "expected_tags"),
     [
-        (AttentionConfig(backend="VANILLA"), H3VanillaAttention, KeyPadding.MASK, False, True),
-        (AttentionConfig(backend="FA4"), H3FA4Attention, KeyPadding.PREFIX, False, False),
-        (
-            AttentionConfig(backend="FLASHINFER"),
-            H3FlashInferAttention,
-            KeyPadding.MASK,
-            False,
-            False,
-        ),
+        (AttentionConfig(backend="VANILLA"), H3VanillaAttention, KeyPadding.MASK, False),
+        (AttentionConfig(backend="FA4"), H3FA4Attention, KeyPadding.PREFIX, False),
+        (AttentionConfig(backend="FLASHINFER"), H3FlashInferAttention, KeyPadding.MASK, False),
         (
             AttentionConfig.model_construct(
                 backend="FLASHINFER",
@@ -62,10 +67,9 @@ from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig,
             H3FlashInferAttention,
             KeyPadding.NONE,
             False,
-            False,
         ),
-        (AttentionConfig(backend="CUDNN"), H3CudnnAttention, KeyPadding.NONE, False, False),
-        (AttentionConfig(backend="CUTEDSL"), H3CuteFMHAAttention, KeyPadding.NONE, False, False),
+        (AttentionConfig(backend="CUDNN"), H3CudnnAttention, KeyPadding.NONE, False),
+        (AttentionConfig(backend="CUTEDSL"), H3CuteFMHAAttention, KeyPadding.NONE, False),
         (
             AttentionConfig.model_construct(
                 backend="CUTEDSL",
@@ -74,6 +78,23 @@ from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig,
             H3CuteFMHAAttention,
             KeyPadding.NONE,
             False,
+        ),
+        (
+            AttentionConfig.model_construct(
+                backend="CUTEDSL",
+                sparse_attention_config=SkipSoftmaxAttentionConfig(threshold_scale_factor=8.0),
+            ),
+            H3CuteFMHAAttention,
+            KeyPadding.NONE,
+            False,
+        ),
+        (
+            AttentionConfig.model_construct(
+                backend="CUTEDSL",
+                sparse_attention_config=VideoSparseAttentionConfig(vsa_sparsity=0.8),
+            ),
+            H3CuteFMHAAttention,
+            KeyPadding.NONE,
             False,
         ),
         (
@@ -84,7 +105,6 @@ from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig,
             H3DeCoAttention,
             KeyPadding.PREFIX,
             True,
-            False,
         ),
         (
             AttentionConfig.model_construct(
@@ -94,15 +114,8 @@ from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig,
             H3SolAttention,
             KeyPadding.NONE,
             False,
-            False,
         ),
-        (
-            AttentionConfig(backend="TRTLLM"),
-            H3TrtllmContextAttention,
-            KeyPadding.PREFIX,
-            False,
-            False,
-        ),
+        (AttentionConfig(backend="TRTLLM"), H3TrtllmContextAttention, KeyPadding.PREFIX, False),
         (
             AttentionConfig.model_construct(
                 backend="TRTLLM",
@@ -110,7 +123,6 @@ from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig,
             ),
             H3TrtllmContextAttention,
             KeyPadding.NONE,
-            False,
             False,
         ),
         (
@@ -123,7 +135,6 @@ from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig,
             H3TrtllmContextAttention,
             KeyPadding.NONE,
             False,
-            False,
         ),
         (
             AttentionConfig.model_construct(
@@ -135,6 +146,26 @@ from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig,
             H3PrimsRoutedAttention,
             KeyPadding.NONE,
             False,
+        ),
+        (
+            AttentionConfig.model_construct(
+                backend="TRTLLM",
+                quant_attention_config=SageQuantAttentionConfig(
+                    qk_dtype="fp8", v_dtype="fp8", q_block_size=1, k_block_size=16, smooth_v=True
+                ),
+                sparse_attention_config=SkipSoftmaxAttentionConfig(threshold_scale_factor=8.0),
+            ),
+            H3PrimsRoutedAttention,
+            KeyPadding.NONE,
+            False,
+        ),
+        (
+            AttentionConfig.model_construct(
+                backend="TRTLLM",
+                sparse_attention_config=VideoSparseAttentionConfig(vsa_sparsity=0.8),
+            ),
+            H3PrimsRoutedAttention,
+            KeyPadding.NONE,
             False,
         ),
         (
@@ -145,7 +176,6 @@ from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig,
             H3PrimsDenseAttention,
             KeyPadding.NONE,
             False,
-            False,
         ),
         (
             AttentionConfig.model_construct(
@@ -154,7 +184,6 @@ from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig,
             ),
             H3PrimsDenseAttention,
             KeyPadding.NONE,
-            False,
             False,
         ),
         (
@@ -165,19 +194,211 @@ from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig,
             H3TrtllmSolAttention,
             KeyPadding.PREFIX,
             False,
+        ),
+        (
+            AttentionConfig.model_construct(
+                backend="TRTLLM",
+                quant_attention_config=QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8"),
+                sparse_attention_config=SolAttentionConfig(tau=0.5, thresh_type="exact"),
+            ),
+            H3TrtllmSolAttention,
+            KeyPadding.NONE,
             False,
         ),
     ],
 )
 def test_h3_attention_claims_are_disjoint_and_consistent(
-    config, expected_cls, expected_padding, expected_tags, expected_heads_first
+    config, expected_cls, expected_padding, expected_tags
 ):
     claimants = [cls for cls in h3_attention_classes() if cls.claims(config)]
     assert claimants == [expected_cls]
-    assert resolve_h3_attention_cls(config) is expected_cls
     assert key_padding(config) is expected_padding
     assert takes_token_tags(config) is expected_tags
-    assert expected_cls.heads_first is expected_heads_first
+
+
+@pytest.mark.cpu_only
+def test_h3_attention_resolver_rejects_unknown_and_overlapping_claims(monkeypatch):
+    unknown = AttentionConfig.model_construct(
+        backend="CUTEDSL",
+        quant_attention_config=SageQuantAttentionConfig(
+            qk_dtype="fp8", v_dtype="fp8", q_block_size=1, k_block_size=16
+        ),
+    )
+    assert resolve_h3_attention_cls(unknown) is None
+    with pytest.raises(ValueError, match="backend='CUTEDSL'.*SageQuantAttentionConfig"):
+        create_h3_attention(
+            DiffusionModelConfig.model_construct(attention=unknown, attention_metadata_state={}),
+            num_heads=2,
+            head_dim=128,
+            layer_idx=0,
+            module_name="attn",
+        )
+
+    class _DuplicateVanilla(H3VanillaAttention):
+        pass
+
+    monkeypatch.setattr(
+        dense_module, "h3_attention_classes", lambda: (H3VanillaAttention, _DuplicateVanilla)
+    )
+    with pytest.raises(RuntimeError, match="H3VanillaAttention, _DuplicateVanilla"):
+        resolve_h3_attention_cls(AttentionConfig(backend="VANILLA"))
+
+
+@pytest.mark.cpu_only
+def test_create_h3_attention_builds_skip_softmax_and_trtllm_sol_delegates(monkeypatch):
+    for name in ("prims_ts", "prims_ts_block_sparse"):
+        monkeypatch.setattr(FMHA_LIBS[name], "is_available", staticmethod(lambda layer: True))
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+
+    skip = SkipSoftmaxAttentionConfig(threshold_scale_factor=6.0, disabled_until_timestep=0.5)
+    for backend, expected_cls in (
+        ("TRTLLM", H3TrtllmContextAttention),
+        ("CUTEDSL", H3CuteFMHAAttention),
+    ):
+        built = create_h3_attention(
+            DiffusionModelConfig(
+                attention=AttentionConfig.model_construct(
+                    backend=backend, sparse_attention_config=skip
+                ),
+                attention_metadata_state={},
+            ),
+            num_heads=2,
+            head_dim=128,
+            layer_idx=0,
+            module_name="transformer_blocks.0.attn",
+        )
+        assert isinstance(built, expected_cls)
+        resolved = (
+            built.sparse if isinstance(built, H3TrtllmContextAttention) else built.sparse_params
+        )
+        assert resolved == H3SkipSoftmax(6.0, 0.5)
+
+    sol = SolAttentionConfig(tau=0.5, thresh_type="exact", disabled_until_timestep=0.6)
+    bf16_sol = create_h3_attention(
+        DiffusionModelConfig(
+            attention=AttentionConfig(backend="TRTLLM", sparse_attention_config=sol),
+            attention_metadata_state={},
+        ),
+        num_heads=2,
+        head_dim=128,
+        layer_idx=0,
+        module_name="attn",
+    )
+    assert isinstance(bf16_sol, H3TrtllmSolAttention)
+    assert isinstance(bf16_sol._dense, H3TrtllmContextAttention)
+
+    fp8 = QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8")
+    fp8_sol = create_h3_attention(
+        DiffusionModelConfig(
+            attention=AttentionConfig.model_construct(
+                backend="TRTLLM",
+                quant_attention_config=fp8,
+                sparse_attention_config=sol,
+            ),
+            attention_metadata_state={},
+        ),
+        num_heads=2,
+        head_dim=128,
+        layer_idx=0,
+        module_name="attn",
+    )
+    assert isinstance(fp8_sol, H3TrtllmSolAttention)
+    assert isinstance(fp8_sol._dense, H3PrimsDenseAttention)
+
+    calls: list[tuple[str, object]] = []
+    q = torch.randn(1, 8, 2, 128, dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    dense_out = torch.ones(1, 8, 256, dtype=torch.bfloat16)
+    routed_out = torch.full((1, 8, 2, 128), 2.0, dtype=torch.bfloat16)
+    sentinel_routes = {"q_block_size": 128, "kv_block_size": 128}
+
+    monkeypatch.setattr(
+        fp8_sol._dense,
+        "forward",
+        lambda q_in, k_in, v_in, **kw: (calls.append(("dense", fp8_sol._dense.recipe)), dense_out)[
+            1
+        ],
+    )
+    monkeypatch.setattr(
+        fp8_sol,
+        "_sol_routes",
+        lambda q_in, k_in, v_in, ts: None if ts >= 0.6 else sentinel_routes,
+    )
+    monkeypatch.setattr(
+        fp8_sol._routed,
+        "_run_routed",
+        lambda q_in, k_in, v_in, routes, **kw: (calls.append(("routed", routes)), routed_out)[1],
+    )
+
+    out_dense = fp8_sol.forward(q, k, v, batch_size=1, seq_len=8, timestep=0.6)
+    out_sparse = fp8_sol.forward(q, k, v, batch_size=1, seq_len=8, timestep=0.5)
+    assert torch.equal(out_dense, dense_out)
+    assert torch.equal(out_sparse, routed_out.flatten(2))
+    assert calls == [("dense", fp8), ("routed", sentinel_routes)]
+
+
+@pytest.mark.cpu_only
+def test_h3_cutedsl_sol_forward_switches_across_cutoff(monkeypatch):
+    sol = SolAttentionConfig(tau=0.5, thresh_type="exact", disabled_until_timestep=0.6)
+    attn = create_h3_attention(
+        DiffusionModelConfig(
+            attention=AttentionConfig.model_construct(
+                backend="CUTEDSL", sparse_attention_config=sol
+            ),
+            attention_metadata_state={},
+        ),
+        num_heads=2,
+        head_dim=128,
+        layer_idx=0,
+        module_name="attn",
+    )
+    assert isinstance(attn, H3SolAttention)
+    calls: list[str] = []
+    q = torch.randn(1, 8, 2, 128, dtype=torch.bfloat16)
+    dense_out = torch.ones_like(q)
+    sol_out = torch.full_like(q, 3.0)
+
+    monkeypatch.setattr(
+        attn,
+        "_dense_fallback",
+        lambda q_in, k_in, v_in: (calls.append("dense"), dense_out)[1],
+    )
+    monkeypatch.setattr(
+        attn,
+        "sol",
+        lambda q_in, k_in, v_in, **kw: (calls.append("sol"), sol_out)[1],
+    )
+
+    assert torch.equal(attn.forward(q, q, q, timestep=torch.tensor([0.6])), dense_out)
+    assert torch.equal(attn.forward(q, q, q, timestep=torch.tensor([0.5])), sol_out)
+    assert calls == ["dense", "sol"]
+
+
+@pytest.mark.cpu_only
+def test_non_routed_h3_adapters_reject_routes(monkeypatch):
+    for name in ("prims_ts", "prims_ts_block_sparse"):
+        monkeypatch.setattr(FMHA_LIBS[name], "is_available", staticmethod(lambda layer: True))
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+    q = torch.randn(1, 8, 2, 128, dtype=torch.bfloat16)
+    routes = {"q_block_size": 64, "kv_block_size": 64}
+
+    context = H3TrtllmContextAttention(num_heads=2, head_dim=128, attention_metadata_state={})
+    with pytest.raises(ValueError, match="block-sparse routes"):
+        context.forward(q, q, q, batch_size=1, seq_len=8, routes=routes)
+
+    dense = H3PrimsDenseAttention(
+        num_heads=2,
+        head_dim=128,
+        recipe=QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8"),
+        attention_metadata_state={},
+    )
+    with pytest.raises(ValueError, match="block-sparse routes"):
+        dense.forward(q, q, q, batch_size=1, seq_len=8, routes=routes)
+
+    vanilla = H3VanillaAttention(num_heads=2, head_dim=128)
+    with pytest.raises(ValueError, match="block-sparse routes"):
+        vanilla.forward(q.transpose(1, 2), q.transpose(1, 2), q.transpose(1, 2), routes=routes)
 
 
 @pytest.mark.parametrize("backend", ["VANILLA", "FA4", "FLASHINFER", "CUTEDSL", "CUDNN"])

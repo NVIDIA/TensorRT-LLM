@@ -25,7 +25,7 @@ class H3FmhaRegistry:
         self.fallback_enabled = any(
             FMHA_LIBS[name] in enabled for name in FMHA_LIB_GROUPS["fallback"]
         )
-        self.dense_explicitly_enabled = FMHA_LIBS["prims_ts"] in enabled and any(
+        self.prims_ts_explicitly_enabled = FMHA_LIBS["prims_ts"] in enabled and any(
             token.strip().removeprefix("+").strip() == "prims_ts"
             for token in os.environ.get("TLLM_FMHA_LIBS", "").split(",")
         )

@@ -47,6 +47,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.dense_attention import (
     H3DeCoAttention,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.prims_routed_attention import (
+    H3PrimsRoutedAttention,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.weights import (
     remap_feed_forward_weights,
 )
@@ -59,6 +62,7 @@ from tensorrt_llm.visual_gen.args import (
     DeCoQuantAttentionConfig,
     ParallelConfig,
     QuantAttentionConfig,
+    SageQuantAttentionConfig,
 )
 from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig, SolAttentionConfig
 
@@ -306,12 +310,50 @@ def test_vsa_gate_loads_bf16_weights_with_dynamic_quantization(algo: QuantAlgo) 
         layer_idx=0,
         module_name="transformer_blocks.0.attn",
     )
+    assert isinstance(attention.attn, H3PrimsRoutedAttention)
     gate = attention.to_gate_compress
     gate.create_weights()
     name = "transformer_blocks.0.attn.to_gate_compress"
     weight = torch.linspace(-0.25, 0.25, 128 * 128, dtype=torch.bfloat16).reshape(128, 128)
     assert gate.load_checkpoint(name, {f"{name}.weight": weight}, config) == []
     torch.testing.assert_close(gate.weight, weight, rtol=0, atol=0)
+
+
+def test_vsa_direct_construction_validates_quant_exclusions() -> None:
+    sage = SageQuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8", q_block_size=1, k_block_size=16)
+    config = _make_model_config()
+    config.skip_create_weights_in_init = True
+    config.attention = AttentionConfig(backend="TRTLLM", quant_attention_config=sage)
+    config.attention_metadata_state = create_attention_metadata_state()
+    attention = attention_module.MiniMaxH3VSAAttention(
+        model_config=config,
+        hidden_size=128,
+        num_attention_heads=1,
+        attention_head_dim=128,
+        qk_norm_eps=1e-5,
+        layer_idx=0,
+        module_name="transformer_blocks.0.attn",
+    )
+    assert isinstance(attention.attn, H3PrimsRoutedAttention)
+
+    for excluded in (
+        sage.model_copy(update={"ignore": ["transformer_blocks.0.attn"]}),
+        sage.model_copy(update={"ignore_steps": [0]}),
+    ):
+        bad_config = _make_model_config()
+        bad_config.skip_create_weights_in_init = True
+        bad_config.attention = AttentionConfig(backend="TRTLLM", quant_attention_config=excluded)
+        bad_config.attention_metadata_state = create_attention_metadata_state()
+        with pytest.raises(NotImplementedError, match="ignore"):
+            attention_module.MiniMaxH3VSAAttention(
+                model_config=bad_config,
+                hidden_size=128,
+                num_attention_heads=1,
+                attention_head_dim=128,
+                qk_norm_eps=1e-5,
+                layer_idx=0,
+                module_name="transformer_blocks.0.attn",
+            )
 
 
 @pytest.mark.parametrize(

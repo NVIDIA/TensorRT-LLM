@@ -22,6 +22,7 @@ import torch
 from torch import nn
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+from tensorrt_llm.visual_gen.sparse_attention import VideoSparseAttentionConfig
 
 from ..ops.rope import apply_minimax_h3_qk_norm_rope_bf16, apply_minimax_h3_rotary_emb
 from ..ops.vsa import H3VSAMetadata, h3_vsa_attention
@@ -47,9 +48,8 @@ def _head_bounds(num_kv_heads: int, tp_size: int, rank: int, ulysses_size: int) 
 
 def _dense_attention_model_config(model_config: DiffusionModelConfig) -> DiffusionModelConfig:
     """Return a shallow config copy with VSA disabled for non-video attention."""
-
-    sparse_config = getattr(model_config.attention, "sparse_attention_config", None)
-    if sparse_config is None or getattr(sparse_config, "algorithm", None) != "vsa":
+    sparse_config = model_config.attention.sparse_attention_config
+    if not isinstance(sparse_config, VideoSparseAttentionConfig):
         return model_config
 
     dense_config = model_config.model_copy(deep=False)
@@ -171,9 +171,8 @@ class MiniMaxH3Attention(nn.Module):
                 )
             ]
         )
-        dense = _dense_attention_model_config(model_config)
-        inner = self._build_inner_attention(
-            dense,
+        inner = create_h3_attention(
+            self._inner_attention_config(model_config),
             num_heads=self.local_num_attention_heads // u,
             head_dim=attention_head_dim,
             layer_idx=layer_idx,
@@ -183,22 +182,8 @@ class MiniMaxH3Attention(nn.Module):
             inner, visual_gen_mapping=vgm, async_ulysses=self.use_async_ulysses, config=model_config
         )
 
-    def _build_inner_attention(
-        self,
-        config: DiffusionModelConfig,
-        *,
-        num_heads: int,
-        head_dim: int,
-        layer_idx: int,
-        module_name: str,
-    ):
-        return create_h3_attention(
-            config,
-            num_heads=num_heads,
-            head_dim=head_dim,
-            layer_idx=layer_idx,
-            module_name=module_name,
-        )
+    def _inner_attention_config(self, model_config: DiffusionModelConfig) -> DiffusionModelConfig:
+        return _dense_attention_model_config(model_config)
 
     def get_qkv(self, x):
         if self.use_async_ulysses:
@@ -365,8 +350,8 @@ class MiniMaxH3VSAAttention(MiniMaxH3Attention):
         mapping = model_config.visual_gen_mapping or model_config.mapping
         if mapping.world_size != 1:
             raise ValueError("MiniMax-H3 VSA currently supports a single GPU.")
-        self._vsa_backend = model_config.attention.backend
-        if self._vsa_backend not in ("TRTLLM", "CUTEDSL"):
+        backend = model_config.attention.backend
+        if backend not in ("TRTLLM", "CUTEDSL"):
             raise ValueError("MiniMax-H3 VSA requires the TRTLLM or CUTEDSL backend.")
         super().__init__(
             model_config=model_config,
@@ -375,6 +360,7 @@ class MiniMaxH3VSAAttention(MiniMaxH3Attention):
             attention_head_dim=attention_head_dim,
             **kwargs,
         )
+        self._vsa_backend = backend
         self.to_gate_compress = Linear(
             hidden_size,
             num_attention_heads * attention_head_dim,
@@ -384,32 +370,16 @@ class MiniMaxH3VSAAttention(MiniMaxH3Attention):
             skip_create_weights_in_init=model_config.skip_create_weights_in_init,
         )
 
-    def _build_inner_attention(
-        self,
-        config: DiffusionModelConfig,
-        *,
-        num_heads: int,
-        head_dim: int,
-        layer_idx: int,
-        module_name: str,
-    ):
-        if self._vsa_backend == "TRTLLM":
-            from .prims_routed_attention import H3PrimsRoutedAttention
-
-            return H3PrimsRoutedAttention(
-                layer_idx=layer_idx,
-                num_heads=num_heads,
-                num_kv_heads=num_heads,
-                head_dim=head_dim,
-                recipe=config.attention.quant_attention_config,
-                attention_metadata_state=config.attention_metadata_state,
-            )
-        return super()._build_inner_attention(
-            config,
-            num_heads=num_heads,
-            head_dim=head_dim,
-            layer_idx=layer_idx,
-            module_name=module_name,
+    def _inner_attention_config(self, model_config: DiffusionModelConfig) -> DiffusionModelConfig:
+        if isinstance(model_config.attention.sparse_attention_config, VideoSparseAttentionConfig):
+            return model_config
+        return model_config.model_copy(
+            deep=False,
+            update={
+                "attention": model_config.attention.model_copy(
+                    update={"sparse_attention_config": VideoSparseAttentionConfig()}
+                )
+            },
         )
 
     def forward(

@@ -7,10 +7,13 @@ from __future__ import annotations
 
 import math
 import os
+from collections.abc import Callable
+from typing import Any, Protocol
 
 import torch
 import torch.nn.functional as F
 
+from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import resolved_extra_key
 from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import (
@@ -18,12 +21,23 @@ from tensorrt_llm.visual_gen.args import (
     DeCoQuantAttentionConfig,
     QuantAttentionConfig,
 )
-from tensorrt_llm.visual_gen.sparse_attention import SolAttentionConfig
+from tensorrt_llm.visual_gen.sparse_attention import (
+    SkipSoftmaxAttentionConfig,
+    SolAttentionConfig,
+    VideoSparseAttentionConfig,
+)
 
 from ....catalog.attention import KeyPadding
-from .prims_routed_attention import _normalize_sol_params
-from .skip_softmax_threshold import dense_prefix, resolve_skip_softmax_threshold_scale_factor
-from .trtllm_context_attention import resolve_skip_softmax_params
+from .prims_dense_attention import H3PrimsDenseAttention
+from .prims_routed_attention import H3PrimsRoutedAttention, H3TrtllmSolAttention
+from .skip_softmax_threshold import (
+    H3SkipSoftmax,
+    dense_prefix,
+    normalize_sol_params,
+    resolve_skip_softmax_params,
+    resolve_skip_softmax_threshold_scale_factor,
+)
+from .trtllm_context_attention import H3TrtllmContextAttention
 
 PADDED_ATTENTION = (
     "VANILLA, FA4, unquantized FLASHINFER, TRTLLM without a quantized recipe or skip-softmax, "
@@ -31,12 +45,66 @@ PADDED_ATTENTION = (
 )
 
 
+class H3AttentionAdapter(Protocol):
+    """Contract shared by MiniMax-H3's per-backend attention adapters."""
+
+    heads_first: bool
+    takes_token_tags: bool
+
+    @staticmethod
+    def claims(attention_config: AttentionConfig) -> bool: ...
+
+    @staticmethod
+    def key_padding(attention_config: AttentionConfig) -> KeyPadding: ...
+
+    def support_fused_qkv(self) -> bool: ...
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: Any = None,
+        v: Any = None,
+        **kwargs: Any,
+    ) -> torch.Tensor: ...
+
+
+class _H3LeafAttentionAdapter(H3AttentionAdapter, Protocol):
+    @classmethod
+    def build(
+        cls,
+        config: DiffusionModelConfig,
+        *,
+        num_heads: int,
+        head_dim: int,
+        layer_idx: int,
+        module_name: str,
+    ) -> H3AttentionAdapter: ...
+
+
+H3AttentionAdapterClass = type[_H3LeafAttentionAdapter] | type[H3TrtllmSolAttention]
+
+
 def uses_deco_attention(attention_config: AttentionConfig) -> bool:
-    recipe = getattr(attention_config, "quant_attention_config", None)
-    return attention_config.backend == "CUTEDSL" and isinstance(recipe, DeCoQuantAttentionConfig)
+    """Return whether ``attention_config`` selects CuTe DSL DeCo-Attention."""
+    return attention_config.backend == "CUTEDSL" and isinstance(
+        getattr(attention_config, "quant_attention_config", None), DeCoQuantAttentionConfig
+    )
 
 
-def _cute_output(q, k, v, scale, *, recipe=None, threshold=None):
+def _reject_routes(routes: object) -> None:
+    if routes is not None:
+        raise ValueError("This H3 attention adapter does not support block-sparse routes.")
+
+
+def _cute_output(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    scale: float,
+    *,
+    recipe: QuantAttentionConfig | None = None,
+    threshold: float | None = None,
+) -> torch.Tensor:
     from ....catalog.attention.cute_fmha import cute_fmha
 
     dtype = q.dtype
@@ -62,7 +130,7 @@ def _run_sol(
     *,
     tau: float,
     thresh_type: str,
-    dense_fn,
+    dense_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
 ) -> torch.Tensor:
     from ....catalog.attention.sol_attention import sol_attention, sol_attention_ineligible_reason
 
@@ -94,8 +162,7 @@ class _H3DenseBase:
         self.head_dim = head_dim
         self.scale = 1.0 / math.sqrt(head_dim)
 
-    @staticmethod
-    def support_fused_qkv() -> bool:
+    def support_fused_qkv(self) -> bool:
         return False
 
 
@@ -106,7 +173,11 @@ class H3VanillaAttention(_H3DenseBase):
 
     @staticmethod
     def claims(attention_config: AttentionConfig) -> bool:
-        return attention_config.backend == "VANILLA"
+        return (
+            attention_config.backend == "VANILLA"
+            and getattr(attention_config, "quant_attention_config", None) is None
+            and getattr(attention_config, "sparse_attention_config", None) is None
+        )
 
     @staticmethod
     def key_padding(attention_config: AttentionConfig) -> KeyPadding:
@@ -114,12 +185,31 @@ class H3VanillaAttention(_H3DenseBase):
         return KeyPadding.MASK
 
     @classmethod
-    def build(cls, config, *, num_heads: int, head_dim: int, layer_idx: int, module_name: str):
+    def build(
+        cls,
+        config: DiffusionModelConfig,
+        *,
+        num_heads: int,
+        head_dim: int,
+        layer_idx: int,
+        module_name: str,
+    ) -> H3VanillaAttention:
+        """Construct ``H3VanillaAttention`` from a model config."""
         del config, layer_idx, module_name
         return cls(num_heads=num_heads, head_dim=head_dim)
 
-    def forward(self, q, k, v, *, key_padding_mask=None, **kwargs):
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        key_padding_mask: torch.Tensor | None = None,
+        routes: object = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
         del kwargs
+        _reject_routes(routes)
         mask = key_padding_mask[:, None, None, :] if key_padding_mask is not None else None
         return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=self.scale)
 
@@ -129,7 +219,11 @@ class H3FA4Attention(_H3DenseBase):
 
     @staticmethod
     def claims(attention_config: AttentionConfig) -> bool:
-        return attention_config.backend == "FA4"
+        return (
+            attention_config.backend == "FA4"
+            and getattr(attention_config, "quant_attention_config", None) is None
+            and getattr(attention_config, "sparse_attention_config", None) is None
+        )
 
     @staticmethod
     def key_padding(attention_config: AttentionConfig) -> KeyPadding:
@@ -139,12 +233,31 @@ class H3FA4Attention(_H3DenseBase):
         return flash_attention_4.key_padding()
 
     @classmethod
-    def build(cls, config, *, num_heads: int, head_dim: int, layer_idx: int, module_name: str):
+    def build(
+        cls,
+        config: DiffusionModelConfig,
+        *,
+        num_heads: int,
+        head_dim: int,
+        layer_idx: int,
+        module_name: str,
+    ) -> H3FA4Attention:
+        """Construct ``H3FA4Attention`` from a model config."""
         del config, layer_idx, module_name
         return cls(num_heads=num_heads, head_dim=head_dim)
 
-    def forward(self, q, k, v, *, key_padding_mask=None, **kwargs):
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        key_padding_mask: torch.Tensor | None = None,
+        routes: object = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
         del kwargs
+        _reject_routes(routes)
         from ....catalog.attention.flash_attention_4 import flash_attention_4
 
         lengths = (
@@ -162,7 +275,12 @@ class H3FlashInferAttention(_H3DenseBase):
 
     @staticmethod
     def claims(attention_config: AttentionConfig) -> bool:
-        return attention_config.backend == "FLASHINFER"
+        recipe = getattr(attention_config, "quant_attention_config", None)
+        return (
+            attention_config.backend == "FLASHINFER"
+            and getattr(attention_config, "sparse_attention_config", None) is None
+            and (recipe is None or isinstance(recipe, QuantAttentionConfig))
+        )
 
     @staticmethod
     def key_padding(attention_config: AttentionConfig) -> KeyPadding:
@@ -175,25 +293,45 @@ class H3FlashInferAttention(_H3DenseBase):
         )
 
     @classmethod
-    def build(cls, config, *, num_heads: int, head_dim: int, layer_idx: int, module_name: str):
+    def build(
+        cls,
+        config: DiffusionModelConfig,
+        *,
+        num_heads: int,
+        head_dim: int,
+        layer_idx: int,
+        module_name: str,
+    ) -> H3FlashInferAttention:
+        """Construct ``H3FlashInferAttention`` from a model config."""
         del layer_idx, module_name
         return cls(config, num_heads=num_heads, head_dim=head_dim)
 
-    def __init__(self, config, *, num_heads: int, head_dim: int) -> None:
+    def __init__(self, config: DiffusionModelConfig, *, num_heads: int, head_dim: int) -> None:
+        """Initialize FlashInfer prefill attention and its shared plan cache."""
         from ....catalog.attention.flashinfer_prefill import FlashInferPrefillRunner
 
         super().__init__(num_heads=num_heads, head_dim=head_dim)
         if config.attention_metadata_state is None:
             raise ValueError("FLASHINFER requires shared attention metadata state.")
-        self.recipe = getattr(config.attention, "quant_attention_config", None)
+        self.recipe = config.attention.quant_attention_config
         self.runner = FlashInferPrefillRunner(
             num_heads=num_heads,
             head_dim=head_dim,
             plan_cache=config.attention_metadata_state,
         )
 
-    def forward(self, q, k, v, *, key_padding_mask=None, **kwargs):
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        key_padding_mask: torch.Tensor | None = None,
+        routes: object = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
         del kwargs
+        _reject_routes(routes)
         from ....catalog.attention.flashinfer_prefill import flashinfer_prefill
 
         output, _ = flashinfer_prefill(
@@ -213,7 +351,12 @@ class H3CudnnAttention(_H3DenseBase):
 
     @staticmethod
     def claims(attention_config: AttentionConfig) -> bool:
-        return attention_config.backend == "CUDNN"
+        recipe = getattr(attention_config, "quant_attention_config", None)
+        return (
+            attention_config.backend == "CUDNN"
+            and getattr(attention_config, "sparse_attention_config", None) is None
+            and (recipe is None or isinstance(recipe, QuantAttentionConfig))
+        )
 
     @staticmethod
     def key_padding(attention_config: AttentionConfig) -> KeyPadding:
@@ -223,15 +366,25 @@ class H3CudnnAttention(_H3DenseBase):
         return cudnn_sdpa.key_padding()
 
     @classmethod
-    def build(cls, config, *, num_heads: int, head_dim: int, layer_idx: int, module_name: str):
+    def build(
+        cls,
+        config: DiffusionModelConfig,
+        *,
+        num_heads: int,
+        head_dim: int,
+        layer_idx: int,
+        module_name: str,
+    ) -> H3CudnnAttention:
+        """Construct ``H3CudnnAttention`` from a model config."""
         del layer_idx, module_name
         return cls(config, num_heads=num_heads, head_dim=head_dim)
 
-    def __init__(self, config, *, num_heads: int, head_dim: int) -> None:
+    def __init__(self, config: DiffusionModelConfig, *, num_heads: int, head_dim: int) -> None:
+        """Initialize cuDNN dense SDPA attention and its model-scoped graph cache."""
         from ....catalog.attention.cudnn_sdpa import CudnnSdpaRunner
 
         super().__init__(num_heads=num_heads, head_dim=head_dim)
-        self.recipe = getattr(config.attention, "quant_attention_config", None)
+        self.recipe = config.attention.quant_attention_config
         if config.attention_metadata_state is None:
             config.attention_metadata_state = {}
         self.runner = CudnnSdpaRunner(
@@ -249,8 +402,18 @@ class H3CudnnAttention(_H3DenseBase):
             scales=config.attention_metadata_state.setdefault("h3_cudnn_softmax_scales", {}),
         )
 
-    def forward(self, q, k, v, *, key_padding_mask=None, **kwargs):
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        key_padding_mask: torch.Tensor | None = None,
+        routes: object = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
         del kwargs
+        _reject_routes(routes)
         if key_padding_mask is not None:
             raise NotImplementedError("CUDNN requires an unpadded H3 sequence")
         from ....catalog.attention.cudnn_sdpa import cudnn_sdpa
@@ -265,8 +428,9 @@ class H3DeCoAttention(_H3DenseBase):
 
     @staticmethod
     def claims(attention_config: AttentionConfig) -> bool:
-        return uses_deco_attention(attention_config) and not isinstance(
-            getattr(attention_config, "sparse_attention_config", None), SolAttentionConfig
+        return (
+            uses_deco_attention(attention_config)
+            and getattr(attention_config, "sparse_attention_config", None) is None
         )
 
     @staticmethod
@@ -277,11 +441,23 @@ class H3DeCoAttention(_H3DenseBase):
         return deco_attention.key_padding()
 
     @classmethod
-    def build(cls, config, *, num_heads: int, head_dim: int, layer_idx: int, module_name: str):
+    def build(
+        cls,
+        config: DiffusionModelConfig,
+        *,
+        num_heads: int,
+        head_dim: int,
+        layer_idx: int,
+        module_name: str,
+    ) -> H3DeCoAttention:
+        """Construct ``H3DeCoAttention`` from a model config."""
         del layer_idx, module_name
-        return cls(config.attention.quant_attention_config, num_heads=num_heads, head_dim=head_dim)
+        recipe = config.attention.quant_attention_config
+        assert isinstance(recipe, DeCoQuantAttentionConfig)
+        return cls(recipe, num_heads=num_heads, head_dim=head_dim)
 
     def __init__(self, recipe: DeCoQuantAttentionConfig, *, num_heads: int, head_dim: int) -> None:
+        """Initialize DeCo-Attention after validating hardware kernel availability."""
         from ....catalog.attention.deco_attention import deco_unavailable_reason
 
         super().__init__(num_heads=num_heads, head_dim=head_dim)
@@ -290,8 +466,19 @@ class H3DeCoAttention(_H3DenseBase):
             raise ValueError(reason)
         self.recipe = recipe
 
-    def forward(self, q, k, v, *, key_padding_mask=None, token_tags=None, **kwargs):
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        key_padding_mask: torch.Tensor | None = None,
+        token_tags: torch.Tensor | None = None,
+        routes: object = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
         del kwargs
+        _reject_routes(routes)
         from ....catalog.attention.deco_attention import deco_attention
 
         return deco_attention(
@@ -309,8 +496,12 @@ class H3SolAttention(_H3DenseBase):
 
     @staticmethod
     def claims(attention_config: AttentionConfig) -> bool:
-        return attention_config.backend == "CUTEDSL" and isinstance(
-            getattr(attention_config, "sparse_attention_config", None), SolAttentionConfig
+        return (
+            attention_config.backend == "CUTEDSL"
+            and isinstance(
+                getattr(attention_config, "sparse_attention_config", None), SolAttentionConfig
+            )
+            and getattr(attention_config, "quant_attention_config", None) is None
         )
 
     @staticmethod
@@ -321,12 +512,21 @@ class H3SolAttention(_H3DenseBase):
         return sol_attention.key_padding()
 
     @classmethod
-    def build(cls, config, *, num_heads: int, head_dim: int, layer_idx: int, module_name: str):
+    def build(
+        cls,
+        config: DiffusionModelConfig,
+        *,
+        num_heads: int,
+        head_dim: int,
+        layer_idx: int,
+        module_name: str,
+    ) -> H3SolAttention:
+        """Construct ``H3SolAttention`` from a model config."""
         del module_name
         sparse = config.attention.sparse_attention_config
         assert isinstance(sparse, SolAttentionConfig)
         return cls(
-            _normalize_sol_params(sparse),
+            normalize_sol_params(sparse),
             num_heads=num_heads,
             head_dim=head_dim,
             layer_idx=layer_idx,
@@ -340,6 +540,7 @@ class H3SolAttention(_H3DenseBase):
         head_dim: int,
         layer_idx: int,
     ) -> None:
+        """Initialize CuTe DSL SOL sparse attention with dense fallback selection."""
         from ....catalog.attention.cute_fmha import is_cute_fmha_supported
 
         super().__init__(num_heads=num_heads, head_dim=head_dim)
@@ -349,21 +550,32 @@ class H3SolAttention(_H3DenseBase):
         self.cute_dense_available = is_cute_fmha_supported()
 
     @torch.compiler.disable
-    def _sol_dense_by_step(self, timestep) -> bool:
+    def _sol_dense_by_step(self, timestep: object) -> bool:
         phase = resolved_extra_key("sparse_attn_phase")
         if phase is not None:
             return phase == 0
         return dense_prefix(timestep, self.sol_params.disabled_until_timestep)
 
-    def _dense_fallback(self, q, k, v):
+    def _dense_fallback(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         if self.cute_dense_available and q.is_cuda:
             return _cute_output(q, k, v, self.scale)
         return F.scaled_dot_product_attention(
             q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
         ).transpose(1, 2)
 
-    def forward(self, q, k, v, *, key_padding_mask=None, timestep=None, **kwargs):
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        key_padding_mask: torch.Tensor | None = None,
+        timestep: torch.Tensor | None = None,
+        routes: object = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
         del kwargs
+        _reject_routes(routes)
         if key_padding_mask is not None:
             raise NotImplementedError("CUTEDSL requires an unpadded H3 sequence")
         if self.sol_dense_layer or (
@@ -386,13 +598,15 @@ class H3CuteFMHAAttention(_H3DenseBase):
 
     @staticmethod
     def claims(attention_config: AttentionConfig) -> bool:
-        return (
-            attention_config.backend == "CUTEDSL"
-            and not uses_deco_attention(attention_config)
-            and not isinstance(
-                getattr(attention_config, "sparse_attention_config", None), SolAttentionConfig
-            )
-        )
+        if attention_config.backend != "CUTEDSL":
+            return False
+        sparse = getattr(attention_config, "sparse_attention_config", None)
+        if sparse is not None and not isinstance(
+            sparse, (SkipSoftmaxAttentionConfig, VideoSparseAttentionConfig)
+        ):
+            return False
+        recipe = getattr(attention_config, "quant_attention_config", None)
+        return recipe is None or isinstance(recipe, QuantAttentionConfig)
 
     @staticmethod
     def key_padding(attention_config: AttentionConfig) -> KeyPadding:
@@ -402,39 +616,60 @@ class H3CuteFMHAAttention(_H3DenseBase):
         return cute_fmha.key_padding()
 
     @classmethod
-    def build(cls, config, *, num_heads: int, head_dim: int, layer_idx: int, module_name: str):
+    def build(
+        cls,
+        config: DiffusionModelConfig,
+        *,
+        num_heads: int,
+        head_dim: int,
+        layer_idx: int,
+        module_name: str,
+    ) -> H3CuteFMHAAttention:
+        """Construct ``H3CuteFMHAAttention`` from a model config."""
         del layer_idx
+        recipe = config.attention.quant_attention_config
+        assert recipe is None or isinstance(recipe, QuantAttentionConfig)
         return cls(
-            config.attention.quant_attention_config,
+            recipe,
             num_heads=num_heads,
             head_dim=head_dim,
             sparse_params=resolve_skip_softmax_params(config, module_name=module_name),
         )
 
-    def __init__(self, recipe, *, num_heads: int, head_dim: int, sparse_params=None) -> None:
+    def __init__(
+        self,
+        recipe: QuantAttentionConfig | None,
+        *,
+        num_heads: int,
+        head_dim: int,
+        sparse_params: H3SkipSoftmax | None = None,
+    ) -> None:
+        """Initialize CuTe DSL FMHA with an optional quantization recipe and skip-softmax schedule."""
         super().__init__(num_heads=num_heads, head_dim=head_dim)
-        if recipe is not None and not isinstance(recipe, QuantAttentionConfig):
-            raise NotImplementedError(
-                f"MiniMax-H3 Modeling V2 does not implement algorithm={recipe.algorithm!r} "
-                "on CUTEDSL."
-            )
         self.recipe = recipe
         self.sparse_params = sparse_params
 
-    def forward(self, q, k, v, *, key_padding_mask=None, timestep=None, **kwargs):
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        key_padding_mask: torch.Tensor | None = None,
+        timestep: torch.Tensor | None = None,
+        routes: object = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
         del kwargs
+        _reject_routes(routes)
         if key_padding_mask is not None:
             raise NotImplementedError("CUTEDSL requires an unpadded H3 sequence")
         threshold = resolve_skip_softmax_threshold_scale_factor(None, self.sparse_params, timestep)
         return _cute_output(q, k, v, self.scale, recipe=self.recipe, threshold=threshold)
 
 
-def h3_attention_classes() -> tuple[type, ...]:
+def h3_attention_classes() -> tuple[H3AttentionAdapterClass, ...]:
     """Return every H3 attention adapter class registered for config dispatch."""
-    from .prims_dense_attention import H3PrimsDenseAttention
-    from .prims_routed_attention import H3PrimsRoutedAttention, H3TrtllmSolAttention
-    from .trtllm_context_attention import H3TrtllmContextAttention
-
     return (
         H3VanillaAttention,
         H3FA4Attention,
@@ -450,12 +685,17 @@ def h3_attention_classes() -> tuple[type, ...]:
     )
 
 
-def resolve_h3_attention_cls(attention_config: AttentionConfig) -> type | None:
-    """Return the single H3 attention adapter class claiming ``attention_config``, or None."""
-    for cls in h3_attention_classes():
-        if cls.claims(attention_config):
-            return cls
-    return None
+def resolve_h3_attention_cls(
+    attention_config: AttentionConfig,
+) -> H3AttentionAdapterClass | None:
+    """Return the unique H3 attention adapter class claiming ``attention_config``, or None."""
+    claimants = [cls for cls in h3_attention_classes() if cls.claims(attention_config)]
+    if len(claimants) > 1:
+        names = ", ".join(cls.__name__ for cls in claimants)
+        raise RuntimeError(
+            f"Multiple H3 attention adapters claimed backend={attention_config.backend!r}: {names}"
+        )
+    return claimants[0] if claimants else None
 
 
 def key_padding(attention_config: AttentionConfig) -> KeyPadding:
@@ -470,18 +710,61 @@ def takes_token_tags(attention_config: AttentionConfig) -> bool:
     return bool(cls is not None and cls.takes_token_tags)
 
 
-def create_h3_attention(config, *, num_heads: int, head_dim: int, layer_idx: int, module_name: str):
-    recipe = getattr(config.attention, "quant_attention_config", None)
-    if recipe is not None and (
-        getattr(recipe, "ignore", None) or getattr(recipe, "ignore_steps", None)
-    ):
+def create_h3_attention(
+    config: DiffusionModelConfig,
+    *,
+    num_heads: int,
+    head_dim: int,
+    layer_idx: int,
+    module_name: str,
+) -> H3AttentionAdapter:
+    """Resolve and build the MiniMax-H3 attention adapter for ``config.attention``.
+
+    Args:
+        config: Model configuration carrying ``attention``, ``attention_metadata_state``,
+            ``quant_config``, ``torch_dtype``, ``component_name`` and ``pretrained_config``.
+        num_heads: Local query head count after TP and Ulysses partitioning.
+        head_dim: Per-head channel width.
+        layer_idx: Transformer block index.
+        module_name: Layer path relative to the transformer component.
+    """
+    attention = config.attention
+    recipe = attention.quant_attention_config
+    if recipe is not None and (recipe.ignore or recipe.ignore_steps):
         raise NotImplementedError(
             "MiniMax-H3 does not yet support quant_attention_config.ignore or "
             "quant_attention_config.ignore_steps."
         )
-    cls = resolve_h3_attention_cls(config.attention)
+    cls = resolve_h3_attention_cls(attention)
     if cls is None:
-        raise ValueError(f"Unsupported H3 attention backend {config.attention.backend}")
+        sparse = attention.sparse_attention_config
+        raise ValueError(
+            f"Unsupported H3 attention configuration: backend={attention.backend!r}, "
+            f"quant={type(recipe).__name__ if recipe is not None else None}, "
+            f"sparse={sparse.algorithm if sparse is not None else None!r}"
+        )
+    if issubclass(cls, H3TrtllmSolAttention):
+        dense_config = config.model_copy(
+            deep=False,
+            update={
+                "attention": attention.model_copy(update={"sparse_attention_config": None}),
+            },
+        )
+        dense_child = create_h3_attention(
+            dense_config,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            layer_idx=layer_idx,
+            module_name=module_name,
+        )
+        return cls.build(
+            config,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            layer_idx=layer_idx,
+            module_name=module_name,
+            dense_attention=dense_child,
+        )
     return cls.build(
         config,
         num_heads=num_heads,

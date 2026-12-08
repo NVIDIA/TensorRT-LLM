@@ -52,14 +52,52 @@ def test_sparse_only_admission_for_fp8_and_vc(monkeypatch):
             recipe=VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"),
             attention_metadata_state={},
         )
+    with pytest.raises(RuntimeError, match="per-tensor FP8 recipe requires an available dense"):
+        prims_dense.H3PrimsDenseAttention(
+            num_heads=1,
+            head_dim=128,
+            recipe=QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"),
+            attention_metadata_state={},
+        )
     assert not probes
-    prims_dense.H3PrimsDenseAttention(
+    prims_routed.H3PrimsRoutedAttention(
         num_heads=1,
         head_dim=128,
         recipe=QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"),
         attention_metadata_state={},
     )
     assert probes == [False]
+
+    monkeypatch.setattr(
+        FMHA_LIBS["prims_ts_block_sparse"], "is_available", staticmethod(lambda layer: False)
+    )
+    with pytest.raises(RuntimeError, match="per-tensor FP8 routed recipe requires"):
+        prims_routed.H3PrimsRoutedAttention(
+            num_heads=1,
+            head_dim=128,
+            recipe=QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"),
+            attention_metadata_state={},
+        )
+
+
+def test_dense_prims_rejects_skip_softmax_at_load(monkeypatch, prims_available):
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.skip_softmax_threshold import (
+        H3SkipSoftmax,
+    )
+
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+    for recipe, expected in (
+        (QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8"), "Per-tensor FP8"),
+        (VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"), "VC"),
+    ):
+        with pytest.raises(ValueError, match=f"{expected} PrimTS attention does not support"):
+            prims_dense.H3PrimsDenseAttention(
+                num_heads=1,
+                head_dim=128,
+                recipe=recipe,
+                attention_metadata_state={},
+                sparse_params=H3SkipSoftmax(4.0, None),
+            )
 
 
 @pytest.mark.parametrize(
@@ -78,6 +116,7 @@ def test_h3_dense_prims_policy(monkeypatch, prims_available, value, explicit_den
     else:
         monkeypatch.setenv("TLLM_FMHA_LIBS", value)
     recipe = QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8")
+    vc_recipe = VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8")
     q = torch.empty(1, 16, 1, 128, dtype=torch.bfloat16)
     monkeypatch.setattr(prims_dense, "prims_dense_attention", lambda q, k, v, **kwargs: v)
     if explicit_dense:
@@ -87,10 +126,13 @@ def test_h3_dense_prims_policy(monkeypatch, prims_available, value, explicit_den
         assert impl._run_dense(q, q, q) is q
     else:
         with pytest.raises(RuntimeError, match="per-tensor FP8"):
-            impl = prims_dense.H3PrimsDenseAttention(
+            prims_dense.H3PrimsDenseAttention(
                 num_heads=1, head_dim=128, recipe=recipe, attention_metadata_state={}
             )
-            impl._run_dense(q, q, q)
+        with pytest.raises(RuntimeError, match="VC attention"):
+            prims_dense.H3PrimsDenseAttention(
+                num_heads=1, head_dim=128, recipe=vc_recipe, attention_metadata_state={}
+            )
 
 
 def test_routed_sage_passes_quantization_recipe(monkeypatch, prims_available):

@@ -238,7 +238,9 @@ class MiniMaxH3TokenRefiner(nn.Module):
     ) -> None:
         super().__init__()
         self._attn_backend = model_config.attention.backend.upper()
-        self._supports_key_padding_mask = takes_key_padding_mask(model_config.attention)
+        self._supports_key_padding_mask = takes_key_padding_mask(
+            _dense_attention_model_config(model_config).attention
+        )
         self.sharder = H3SequenceSharder(
             model_config.visual_gen_mapping,
             num_attention_heads=num_attention_heads,
@@ -453,7 +455,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         attention_cls: type[MiniMaxH3Attention] | None = None,
     ) -> None:
         super().__init__(model_config)
-        self._attn_backend = getattr(model_config.attention, "backend", "VANILLA")
+        self._attn_backend = model_config.attention.backend
         padding = key_padding(model_config.attention)
         self._supports_key_padding_mask = padding is not KeyPadding.NONE
         self._requires_trailing_padding = padding is KeyPadding.PREFIX

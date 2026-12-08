@@ -9,18 +9,22 @@ import math
 
 import torch
 
+from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
     QuantAttentionConfig,
     VCQuantAttentionConfig,
 )
-from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig, SolAttentionConfig
+from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig
 
 from ....catalog.attention import KeyPadding
 from ....catalog.attention.prims_dense_attention import prims_dense_attention, vc_token_permutation
-from .fmha_registry import H3FmhaRegistry
-from .skip_softmax_threshold import H3SkipSoftmax
-from .trtllm_context_attention import _compact, resolve_skip_softmax_params
+from .skip_softmax_threshold import H3SkipSoftmax, resolve_skip_softmax_params
+from .trtllm_common import (
+    H3TrtllmAttentionBase,
+    require_separate_qkv,
+    validate_trtllm_self_attention,
+)
 
 _VC_SMOOTH_FRACTION = 0.25
 _VC_REFRESH_INTERVAL = 4
@@ -29,13 +33,13 @@ _VC_REFRESH_INTERVAL = 4
 class PrimTSValueGrouping:
     """Token permutation and centroids held across denoising steps."""
 
-    def __init__(self):
-        self.permutation = None
-        self.centroids = None
+    def __init__(self) -> None:
+        self.permutation: torch.Tensor | None = None
+        self.centroids: torch.Tensor | None = None
 
     def refresh(self, v: torch.Tensor, *, cold: bool) -> None:
         perm, centroids = vc_token_permutation(v, init_centroids=None if cold else self.centroids)
-        if self.permutation is None:
+        if self.permutation is None or self.centroids is None:
             self.permutation = perm.to(torch.int32)
             self.centroids = centroids
         else:
@@ -44,40 +48,45 @@ class PrimTSValueGrouping:
             self.centroids.copy_(centroids)
 
 
-class H3PrimsDenseAttention:
+class H3PrimsDenseAttention(H3TrtllmAttentionBase):
     """Per-tensor FP8 and VC-Attention backed by ``prims_dense_attention``."""
-
-    heads_first = False
-    takes_token_tags = False
 
     @staticmethod
     def claims(attention_config: AttentionConfig) -> bool:
         if attention_config.backend != "TRTLLM":
             return False
-        if isinstance(
-            getattr(attention_config, "sparse_attention_config", None), SolAttentionConfig
-        ):
+        sparse = getattr(attention_config, "sparse_attention_config", None)
+        if sparse is not None and not isinstance(sparse, SkipSoftmaxAttentionConfig):
             return False
-        recipe = getattr(attention_config, "quant_attention_config", None)
-        return isinstance(recipe, (VCQuantAttentionConfig, QuantAttentionConfig))
+        return isinstance(
+            getattr(attention_config, "quant_attention_config", None),
+            (VCQuantAttentionConfig, QuantAttentionConfig),
+        )
 
     @staticmethod
     def key_padding(attention_config: AttentionConfig) -> KeyPadding:
         del attention_config
         return KeyPadding.NONE
 
-    @staticmethod
-    def support_fused_qkv() -> bool:
-        return False
-
     @classmethod
-    def build(cls, config, *, num_heads: int, head_dim: int, layer_idx: int, module_name: str):
+    def build(
+        cls,
+        config: DiffusionModelConfig,
+        *,
+        num_heads: int,
+        head_dim: int,
+        layer_idx: int,
+        module_name: str,
+    ) -> H3PrimsDenseAttention:
+        """Construct ``H3PrimsDenseAttention`` from a model config."""
+        recipe = config.attention.quant_attention_config
+        assert isinstance(recipe, (QuantAttentionConfig, VCQuantAttentionConfig))
         return cls(
             layer_idx=layer_idx,
             num_heads=num_heads,
             num_kv_heads=num_heads,
             head_dim=head_dim,
-            recipe=config.attention.quant_attention_config,
+            recipe=recipe,
             attention_metadata_state=config.attention_metadata_state,
             sparse_params=resolve_skip_softmax_params(config, module_name=module_name),
         )
@@ -91,30 +100,42 @@ class H3PrimsDenseAttention:
         attention_metadata_state: dict,
         layer_idx: int = 0,
         num_kv_heads: int | None = None,
-        sparse_params: H3SkipSoftmax | SkipSoftmaxAttentionConfig | None = None,
+        sparse_params: H3SkipSoftmax | None = None,
     ) -> None:
-        if attention_metadata_state is None:
-            raise ValueError("TRTLLM attention requires model-scoped attention metadata state.")
-        self.num_heads = num_heads
-        self.num_kv_heads = num_kv_heads or num_heads
-        self.head_dim = head_dim
-        self.layer_idx = layer_idx
+        """Initialize dense PrimTS per-tensor FP8 or VC-Attention.
+
+        Args:
+            num_heads: Local query head count.
+            head_dim: Per-head channel width.
+            recipe: Per-tensor FP8 or VC quantization configuration.
+            attention_metadata_state: Model-scoped mutable cache carrying ``denoise_step``.
+            layer_idx: Transformer block index.
+            num_kv_heads: Local KV head count, defaulting to ``num_heads``.
+            sparse_params: Optional resolved skip-softmax schedule; rejected because dense PrimTS
+                does not support skip-softmax.
+        """
+        super().__init__(
+            num_heads=num_heads,
+            head_dim=head_dim,
+            attention_metadata_state=attention_metadata_state,
+            layer_idx=layer_idx,
+            num_kv_heads=num_kv_heads,
+        )
         self.recipe = recipe
-        self.metadata_state = attention_metadata_state
-        self.skip_softmax = isinstance(sparse_params, (H3SkipSoftmax, SkipSoftmaxAttentionConfig))
-        self.fmha = H3FmhaRegistry()
-        if isinstance(recipe, VCQuantAttentionConfig) and not self.fmha.has("prims_ts"):
-            raise RuntimeError(
-                "VC attention requires an available dense PrimTS provider (TLLM_FMHA_LIBS=+prims_ts)."
+        if sparse_params is not None:
+            label = "VC" if isinstance(recipe, VCQuantAttentionConfig) else "Per-tensor FP8"
+            raise ValueError(f"{label} PrimTS attention does not support skip-softmax.")
+        if not self.fmha.prims_ts_explicitly_enabled or not self.fmha.has("prims_ts"):
+            label = (
+                "VC attention"
+                if isinstance(recipe, VCQuantAttentionConfig)
+                else "The per-tensor FP8 recipe"
             )
-        if isinstance(recipe, QuantAttentionConfig) and not (
-            self.fmha.has("prims_ts") or self.fmha.has("prims_ts_block_sparse")
-        ):
             raise RuntimeError(
-                "The per-tensor FP8 recipe requires an available PrimTS provider (TLLM_FMHA_LIBS=+prims_ts)."
+                f"{label} requires an available dense PrimTS provider (TLLM_FMHA_LIBS=+prims_ts)."
             )
         self.dense_plans: dict = {}
-        self.vc_shape = None
+        self.vc_shape: tuple[int, ...] | None = None
         self.vc_grouping: PrimTSValueGrouping | None = None
         self.vc_step: int | None = None
         self.vc_last_step: int | None = None
@@ -122,14 +143,8 @@ class H3PrimsDenseAttention:
 
     @torch.compiler.disable
     def _run_dense(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-        if not self.fmha.dense_explicitly_enabled or not self.fmha.has("prims_ts"):
-            raise RuntimeError(
-                "The per-tensor FP8 recipe requires an available dense PrimTS provider (TLLM_FMHA_LIBS=+prims_ts)."
-            )
-        if self.skip_softmax:
-            raise ValueError("Per-tensor and VC PrimTS attention require dense attention.")
         recipe = self.recipe
-        vc = {}
+        vc: dict[str, object] = {}
         if isinstance(recipe, VCQuantAttentionConfig):
             if recipe.repair_budget:
                 vc["vc_repair_budget"] = recipe.repair_budget
@@ -181,17 +196,21 @@ class H3PrimsDenseAttention:
         valid_seq_len: int | None = None,
         discard_padded_queries: bool = False,
         key_padding_mask: torch.Tensor | None = None,
+        routes: object = None,
         attention_mask: str = "full",
-        **kwargs,
+        **kwargs: object,
     ) -> torch.Tensor:
         del batch_size, kwargs
-        if seq_len_kv not in (None, seq_len) or attention_mask != "full":
-            raise ValueError("H3 TRTLLM attention requires full self-attention.")
-        if discard_padded_queries and (valid_seq_len is not None or key_padding_mask is not None):
-            raise ValueError(
-                "TRTLLM padding requires dense self-attention with discarded padded queries."
-            )
-        if k is None or v is None:
-            raise ValueError("Quantized and sparse H3 attention require separate Q, K and V.")
-        q, k, v = _compact(q, k, v)
+        validate_trtllm_self_attention(
+            seq_len=seq_len,
+            seq_len_kv=seq_len_kv,
+            attention_mask=attention_mask,
+            discard_padded_queries=discard_padded_queries,
+            valid_seq_len=valid_seq_len,
+            key_padding_mask=key_padding_mask,
+            allow_padding=False,
+            routes=routes,
+            allow_routes=False,
+        )
+        q, k, v = require_separate_qkv(q, k, v)
         return self._run_dense(q, k, v).flatten(2)
