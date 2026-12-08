@@ -617,6 +617,8 @@ def test_vision_item_costs_follow_local_indices() -> None:
     metadata = processor.get_mm_item_metadata([], data)
     assert metadata is not None
     assert metadata.encoder_token_lengths == (12, 8, 16)
+    # The identity search reads these lengths to place each item.
+    assert metadata.output_embedding_lengths == (3, 2, 4)
 
     data["video"] = {}
     assert processor.get_mm_item_metadata([], data) == record

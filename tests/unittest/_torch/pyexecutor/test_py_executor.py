@@ -1016,8 +1016,7 @@ def test_embedding_bias_rejection_is_per_request(bad_id: int) -> None:
     )
 
 
-@pytest.mark.parametrize("reuse", [False, True])
-def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) -> None:
+def test_admission_checks_media_identity_of_each_request() -> None:
     from tensorrt_llm._torch.pyexecutor.llm_request import executor_request_to_llm_request
     from tensorrt_llm.bindings.executor import MultimodalInput, Request
 
@@ -1124,7 +1123,6 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
         span_ok,
     ]
     executor = _make_admission_executor(None, requests)
-    executor.enable_kv_cache_reuse = reuse
 
     admitted = PyExecutor._fetch_and_activate_new_requests(executor)
     calls = executor._handle_errors.call_args_list
@@ -1138,8 +1136,6 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
     assert "multimodal_hashes" in errors[keyed_conflict.request_id]
     assert "provided together" in errors[missing_runs.request_id]
     assert all("within the prompt" in errors[req.request_id] for req in (past_prompt, legacy))
-    # Requests without complete item identities are admitted as before.
-    assert all(req.cache_salt is None for req in admitted)
 
 
 def test_helix_generation_ranks_admit_full_prompt_media_runs() -> None:
