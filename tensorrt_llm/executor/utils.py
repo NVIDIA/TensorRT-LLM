@@ -388,9 +388,30 @@ class IntraProcessQueue:
 
     def __init__(self):
         self.queue = Queue()
+        self._ring: Optional[Callable[[], None]] = None
+        self._ring_failed = False
 
     def put(self, obj: Any):
         self.queue.put(obj)
+        ring = self._ring
+        if ring is None:
+            return
+        try:
+            ring()
+        except Exception as error:
+            # The item is already queued, so the put stands.
+            if not self._ring_failed:
+                self._ring_failed = True
+                logger.warning(
+                    f"IntraProcessQueue: the doorbell ring after a put failed "
+                    f"({error!r}); the item stays queued")
+
+    def set_ring(self, ring: Optional[Callable[[], None]]) -> None:
+        """Call ``ring`` after each later put, from the putting thread; None calls nothing.
+
+        The executor sets it to its idle pacing's doorbell, so a put ends that wait.
+        """
+        self._ring = ring
 
     def get(self, timeout=None) -> Any:
         return self.queue.get(timeout=timeout)

@@ -8,6 +8,8 @@ While a KV transfer is pending and the executor loop has nothing else to do, the
 - the threads that advance transfers, when a session finishes or fails, or a settlement or
   cancellation arrives;
 - the request queue, when an item is put on it;
+- the resource governor's queue, when a request is put on it in this process; one that comes
+  from another process arrives on a ZeroMQ socket, whose descriptor the doorbell watches instead;
 - a helper thread, when a CUDA fence the loop polls completes.
 
 The executor also registers deadlines that it re-checks each iteration.
@@ -29,7 +31,7 @@ import select
 import sys
 import threading
 import time
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Set
 
 
 class TransferProgress:
@@ -46,6 +48,8 @@ class TransferProgress:
         self._fences: Optional[queue.SimpleQueue] = None
         self._fence_thread: Optional[threading.Thread] = None
         self._relay: Optional[Callable[[], None]] = None
+        # Descriptors whose readiness ends a parked wait as a ring does (watch).
+        self._watched: Set[int] = set()
 
     @staticmethod
     def supported() -> bool:
@@ -94,6 +98,27 @@ class TransferProgress:
         whose wait ends the group's pace.
         """
         self._relay = relay
+
+    def watch(self, fd: int) -> None:
+        """End a parked wait when ``fd`` turns readable, as a ring would; no-op until started.
+
+        For a queue whose puts come from another process and so ring nothing in
+        this one: the resource governor's ZeroMQ socket, whose descriptor turns
+        readable when a request arrives. Call it, and :meth:`unwatch`, from the
+        thread that waits.
+        """
+        if self._poller is None or fd in self._watched:
+            return
+        self._poller.register(fd, select.POLLIN)
+        self._watched.add(fd)
+
+    def unwatch(self, fd: int) -> None:
+        """Stop ending waits on ``fd`` (:meth:`watch`); a no-op for one not watched."""
+        if fd not in self._watched:
+            return
+        self._watched.discard(fd)
+        if self._poller is not None:
+            self._poller.unregister(fd)
 
     def ring(self) -> None:
         """Count a ring, and end the wait if one is parked; no-op until started."""
@@ -227,7 +252,8 @@ class TransferProgress:
 
         Returns:
             Whether a ring after ``since``, or a write to the eventfd (a group follower's relay
-            on this node), ended the wait. Another source of ``poller`` ends it too, returning
+            on this node), ended the wait. A watched descriptor (:meth:`watch`) that turned
+            readable counts as a ring. Another source of ``poller`` ends it too, returning
             False. A registered deadline that has passed ends it at once.
         """
         if self._deadlines:
@@ -252,15 +278,20 @@ class TransferProgress:
         finally:
             self._armed = False
         written = False
-        for fd, _ in events:
-            if fd != self._fd:
-                if ready is not None:
-                    ready.append(fd)
-                continue
-            try:
-                written = os.eventfd_read(self._fd) > 0
-            except BlockingIOError:
-                pass
+        for fd, event in events:
+            if fd == self._fd:
+                try:
+                    written = os.eventfd_read(self._fd) > 0
+                except BlockingIOError:
+                    pass
+            elif fd in self._watched:
+                if event & select.POLLNVAL:
+                    # Closed while watched: it can never turn readable again.
+                    self.unwatch(fd)
+                else:
+                    self._rings += 1
+            elif ready is not None:
+                ready.append(fd)
         return self._rings != since or written
 
     def _forget(self) -> None:
@@ -275,6 +306,7 @@ class TransferProgress:
         self._fences = None
         self._fence_thread = None
         self._relay = None
+        self._watched = set()
 
 
 TRANSFER_PROGRESS = TransferProgress()

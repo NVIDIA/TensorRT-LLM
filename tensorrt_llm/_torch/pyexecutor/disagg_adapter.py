@@ -66,6 +66,11 @@ class PyExecutorRequestRegistry(ActiveRequestRegistry):
         return self._executor.canceled_req_ids
 
     def has_queued_requests(self) -> bool:
+        # A resource governor request waits on its own queue until the next loop
+        # head drains it, whatever the fetch takes. Its put ends a later wait, but
+        # one that came before the wait shows only here.
+        if self._executor._resource_governor_work_pending():
+            return True
         # With a control request pending, the fetch takes no new request: under
         # attention DP it may take nothing, and otherwise only cancellations.
         if self._executor.control_requests:

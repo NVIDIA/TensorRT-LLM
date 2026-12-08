@@ -250,6 +250,24 @@ class ZeroMqQueue:
         else:
             return False
 
+    def fileno(self) -> int:
+        """The socket's ``zmq.FD``, for an event loop outside ZeroMQ.
+
+        It turns readable when the socket has events to handle, such as an
+        arriving message, and stays so until a call on the socket (``poll``,
+        ``get``, ``drain``) handles them. Readable does not mean that a message
+        is ready: ``poll(0)`` says. Use it from the thread that uses the socket.
+
+        Raises:
+            RuntimeError: The queue is closed.
+        """
+        self.setup_lazily()
+        self._check_thread_safety()
+        socket = self.socket
+        if socket is None:
+            raise RuntimeError(f"ZeroMqQueue [{self.name}] is closed")
+        return socket.getsockopt(zmq.FD)
+
     def put(self, obj: Any, routing_id: Optional[bytes] = None):
         self.setup_lazily()
         self._check_thread_safety()

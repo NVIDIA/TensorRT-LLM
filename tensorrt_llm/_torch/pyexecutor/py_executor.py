@@ -1010,6 +1010,11 @@ class PyExecutor:
     _pin_remask_thread: Optional[threading.Thread] = None
     # Whether the waiting queue's wait cap needs rank 0's clock on every rank.
     _waiting_queue_needs_clock = False
+    # The resource governor queue whose requests end the idle pacing's wait,
+    # and the descriptor the doorbell watches for it, if it needs one
+    # (_wake_on_resource_governor_queue).
+    _resource_governor_woken: object = None
+    _resource_governor_watched_fd: Optional[int] = None
     # Whether the ADP rank-state allgather carries rank 0's pending-request
     # count for the busy-path fetch; set at construction.
     _fetch_hint_enabled = False
@@ -1897,12 +1902,11 @@ class PyExecutor:
         # The idle pacing waits for transfer progress instead of sleeping 1 ms
         # where every change it waits for rings TRANSFER_PROGRESS or has a
         # deadline (paces_on_transfer_progress). Timed generation admission and
-        # the waiting queue's wait cap act on the clock alone, and the resource
-        # governor's requests come on a queue of their own that rings nothing
-        # (only the loop head drains it), so they keep the sleep.
+        # the waiting queue's wait cap act on the clock alone, so they keep the
+        # sleep. The resource governor's requests end the wait too
+        # (_wake_on_resource_governor_queue).
         announced = (not self._gen_admission.enabled
-                     and not self._waiting_queue_needs_clock
-                     and resource_governor_queue is None)
+                     and not self._waiting_queue_needs_clock)
         self._paces_on_transfer_progress = (paces_on_transfer_progress(
             self.kv_cache_transceiver, self.dist, self.kv_connector_manager
             is not None) and announced and TRANSFER_PROGRESS.start())
@@ -4375,7 +4379,8 @@ class PyExecutor:
         ``queue`` is an IpcQueue (multi-process / proxy path) or an
         IntraProcessQueue (single-process / BaseWorker path). The resource
         governor enablement flag must already have been established during
-        construction before the worker thread starts.
+        construction before the worker thread starts. The loop's next drain of
+        the new queue lets its requests end the idle pacing's wait.
         """
         self._resource_governor_queue = queue
 
@@ -9218,11 +9223,13 @@ class PyExecutor:
         serializing and deserializing an empty Python list on every iteration.
         """
         if self.dist.rank == 0:
-            if self._resource_governor_queue is not None:
-                resource_governor_requests = self._resource_governor_queue.drain(
-                )
+            queue = self._resource_governor_queue
+            if queue is not None:
+                resource_governor_requests = queue.drain()
             else:
                 resource_governor_requests = []
+            if getattr(self, "_paces_on_transfer_progress", False):
+                self._wake_on_resource_governor_queue(queue)
             count = len(resource_governor_requests)
         else:
             resource_governor_requests = None
@@ -9241,6 +9248,43 @@ class PyExecutor:
                     request.messages, len(request.messages_to_retain))
             else:
                 raise ValueError(f"Invalid request type: {type(request)}.")
+
+    def _wake_on_resource_governor_queue(self, queue) -> None:
+        """Let a resource governor request end the idle pacing's wait, as a request put does.
+
+        Rank 0 drains the governor's queue at each loop head, and the pacing on a
+        single-rank world can wait for a transfer's progress alone. An in-process
+        queue rings the pacing's doorbell after each put. The multi-process
+        queue's puts come from another process and arrive on its ZeroMQ socket,
+        so the doorbell watches that socket's descriptor instead. Runs on the
+        loop thread, which owns that socket, after each drain; a swapped queue
+        (set_resource_governor_queue) takes over at the next drain. A group pace
+        needs MPI idle notification, which does not run with the governor.
+        """
+        if queue is self._resource_governor_woken:
+            return
+        previous = self._resource_governor_woken
+        if previous is not None and hasattr(previous, "set_ring"):
+            previous.set_ring(None)
+        if self._resource_governor_watched_fd is not None:
+            TRANSFER_PROGRESS.unwatch(self._resource_governor_watched_fd)
+            self._resource_governor_watched_fd = None
+        self._resource_governor_woken = queue
+        if queue is None:
+            return
+        if hasattr(queue, "set_ring"):
+            queue.set_ring(TRANSFER_PROGRESS.ring)
+        else:
+            fd = queue.fileno()
+            TRANSFER_PROGRESS.watch(fd)
+            self._resource_governor_watched_fd = fd
+
+    def _resource_governor_work_pending(self) -> bool:
+        """Whether rank 0's resource governor queue holds a request that the next loop head drains."""
+        queue = getattr(self, "_resource_governor_queue", None)
+        return bool(queue is not None
+                    and getattr(self, "_resource_governor_enabled", False)
+                    and self.dist.rank == 0 and queue.poll(0))
 
     def _can_pause_for_rebalance(self) -> bool:
         """Gate KV pool rebalance to the cases the hook supports.
