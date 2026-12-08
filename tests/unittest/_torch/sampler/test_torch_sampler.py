@@ -2758,9 +2758,20 @@ class TestBatchedSampling:
             if dense:
                 seq_slots = list(range(start, end))
             else:
+                required_slots = []
+                if include_first:
+                    required_slots.append(0)
+                if include_last:
+                    required_slots.append(total_seq_slots - 1)
                 allowed_slots = np.arange(start, end)
-                num_seq_slots = rng.integers(len(allowed_slots) // 2, len(allowed_slots))
-                seq_slots = list(rng.choice(allowed_slots, num_seq_slots, replace=False))
+                num_seq_slots = rng.integers(len(allowed_slots) // 2, len(allowed_slots)).item()
+                remaining_pool = np.setdiff1d(allowed_slots, required_slots, assume_unique=True)
+                sampled = rng.choice(
+                    remaining_pool, num_seq_slots - len(required_slots), replace=False
+                )
+                seq_slots = [*required_slots, *sampled.tolist()]
+            assert (0 in seq_slots) is include_first
+            assert ((total_seq_slots - 1) in seq_slots) is include_last
             seq_slot_assignments.append(
                 (
                     seq_slots,
