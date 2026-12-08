@@ -126,6 +126,7 @@ worker_config:
     max_seq_len: 1048576
     num_postprocess_workers: 8
     reasoning_parser: minimax_m3
+    cuda_graph_config: null
     torch_compile_config:
       enable_fullgraph: true
       enable_inductor: false

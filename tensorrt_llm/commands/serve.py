@@ -3437,21 +3437,9 @@ def _launch_disaggregated_server(disagg_config_file: str, llm_args: dict):
     disagg_config = parse_disagg_config_file(disagg_config_file)
     server_cfg = disagg_config.server_configs[int(instance_idx)]
 
-    # Set disagg role for telemetry and worker startup (server_cfg.type is 'ctx' or 'gen')
-    role = _DISAGG_SERVER_ROLES.get(server_cfg.type, "")
-    os.environ[DisaggLauncherEnvs.TLLM_DISAGG_ROLE] = role
-    if role:
-        # Existing MPI workers (trtllm-llmapi-launch) predate this proxy process and do not
-        # inherit os.environ above; propagate the role via worker_main's env_overrides as
-        # launch_server(..., server_role=...) does.
-        llm_args = {
-            **llm_args,
-            "env_overrides": {
-                **(llm_args.get("env_overrides") or {}),
-                DisaggLauncherEnvs.TLLM_DISAGG_ROLE.value:
-                role,
-            },
-        }
+    # Set disagg role for telemetry (server_cfg.type is 'ctx' or 'gen')
+    os.environ[DisaggLauncherEnvs.TLLM_DISAGG_ROLE] = _DISAGG_SERVER_ROLES.get(
+        server_cfg.type, "")
 
     logger.info(
         f"rank {mpi_rank()} for index {instance_idx} launch the disagg server")

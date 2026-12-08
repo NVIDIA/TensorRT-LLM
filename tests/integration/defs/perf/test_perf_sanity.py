@@ -2658,11 +2658,6 @@ class ServerConfig:
             "--config",
             config_path,
         ]
-        if disagg_serving_type == "CTX":
-            # The context server's role, as a production launch passes it: the workers
-            # see TRTLLM_DISAGG_ROLE=context and skip what only a generation step uses,
-            # such as the generation CUDA graphs.
-            cmd += ["--server_role", "CONTEXT"]
         return cmd
 
     def to_env(self) -> Dict[str, str]:

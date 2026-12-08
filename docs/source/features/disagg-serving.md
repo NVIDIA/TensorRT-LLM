@@ -422,16 +422,6 @@ generation_servers:
 A fleet worker fails fast if its coordinator is unreachable: on startup it probes the coordinator's `/cluster_info` with bounded retry (up to `--server_start_timeout` seconds) and exits with an error rather than coming up and returning `Cluster is not ready` for every request.
 ```
 
-### Context server role
-
-Launch context servers with `trtllm-serve serve ... --server_role context`; the
-disaggregated MPI launch sets the role from each server's type. Python API
-deployments export `TRTLLM_DISAGG_ROLE=context` in the launch environment (or
-pass `env_overrides={"TRTLLM_DISAGG_ROLE": "context"}` when launching under
-`trtllm-llmapi-launch`, where MPI workers predate the script process). A context
-server never runs a generation step, so with the role it captures no generation
-CUDA graphs at startup; prefill CUDA graphs are captured as configured.
-
 ### DeepSeek-V4.1 DSpark context KV
 
 For ordinary native KV transfer, enable the same DSpark configuration on both

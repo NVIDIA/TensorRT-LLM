@@ -81,9 +81,7 @@ worker_config:
     max_batch_size: 16
     max_num_tokens: 8192
     trust_remote_code: true
-    cuda_graph_config:
-      enable_padding: true
-      max_batch_size: 16
+    cuda_graph_config: null
     kv_cache_config:
       enable_block_reuse: false
       use_kv_cache_manager_v2: true

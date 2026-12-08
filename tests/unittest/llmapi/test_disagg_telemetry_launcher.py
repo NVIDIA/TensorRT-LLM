@@ -439,7 +439,7 @@ def test_launch_disaggregated_server_sets_worker_role(
     monkeypatch.setenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX, "0")
     monkeypatch.delenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_ROLE, raising=False)
 
-    llm_args = {"model": "dummy/model", "env_overrides": {"EXISTING_VAR": "1"}}
+    llm_args = {"model": "dummy/model"}
     server_config = SimpleNamespace(type=server_type, hostname="127.0.0.1", port=8000)
     disagg_config = SimpleNamespace(
         server_configs=[server_config],
@@ -454,17 +454,10 @@ def test_launch_disaggregated_server_sets_worker_role(
         serve._launch_disaggregated_server("disagg.yaml", llm_args)
 
     assert os.environ[serve.DisaggLauncherEnvs.TLLM_DISAGG_ROLE] == expected_role
-    assert llm_args["env_overrides"] == {"EXISTING_VAR": "1"}
     mock_launch_server.assert_called_once_with(
         host="127.0.0.1",
         port=8000,
-        llm_args={
-            "model": "dummy/model",
-            "env_overrides": {
-                "EXISTING_VAR": "1",
-                serve.DisaggLauncherEnvs.TLLM_DISAGG_ROLE.value: expected_role,
-            },
-        },
+        llm_args=llm_args,
         allow_request_chat_template=False,
         multi_frontend_enabled=False,
     )

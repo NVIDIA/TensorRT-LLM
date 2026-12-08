@@ -52,7 +52,6 @@ from tensorrt_llm._torch.speculative import (
 )
 from tensorrt_llm._torch.speculative.utils import get_static_draft_len
 from tensorrt_llm._torch.utils import get_per_request_prefill_cuda_graph_flag
-from tensorrt_llm._utils import normalize_disagg_role
 from tensorrt_llm.inputs.multimodal import _has_mm_payload_keys
 from tensorrt_llm.llmapi.llm_args import BaseSparseAttentionConfig, PrefillCudaGraphBackend
 from tensorrt_llm.logger import logger
@@ -651,38 +650,6 @@ class DecoderCudaGraphs:
             return "the ranks cannot agree on it through this engine's communicator"
         return None
 
-    def _serves_context_requests_only(self, kv_cache_manager: object) -> bool:
-        """Whether this worker never runs a generation step: its cache was pruned for context
-        requests (``context_swa_layer_limit``), or it is a disaggregated context server.
-
-        The serving launcher publishes a disaggregated worker's role in ``TRTLLM_DISAGG_ROLE``
-        (``trtllm-serve --server_role``, and the disaggregated MPI launch per server type), and
-        every rank of the worker inherits it.
-        """
-        if getattr(kv_cache_manager, "context_swa_layer_limit", None) is not None:
-            return True
-        return (
-            self._config.is_disagg
-            and normalize_disagg_role(os.environ.get("TRTLLM_DISAGG_ROLE")) == "context"
-        )
-
-    def _agreed_context_only(self, kv_cache_manager: object) -> bool:
-        """Reconcile the context-only decision across the forward group on disaggregated workers.
-
-        A rank reading a different TRTLLM_DISAGG_ROLE than its peers would skip collective-bearing
-        decode-graph loops while peers enter them; agreeing keeps every rank on the same path.
-        """
-        local = self._serves_context_requests_only(kv_cache_manager)
-        if not self._config.is_disagg:
-            return local
-        agreed = self._agreement.agree_flag(local)
-        if agreed != local:
-            logger.warning(
-                "TRTLLM_DISAGG_ROLE differs across the ranks of this worker; "
-                "capturing generation CUDA graphs on every rank."
-            )
-        return agreed
-
     def _flashinfer_mxfp8_autotune_methods(self) -> list["MXFP8LinearMethod"]:
         """The FlashInfer MXFP8 decode GEMMs whose tactics the warmup-only pass tunes."""
         from tensorrt_llm._torch.modules.linear import MXFP8LinearMethod
@@ -1105,10 +1072,11 @@ class DecoderCudaGraphs:
                 kv_cache_manager = resource_manager.get_resource_manager(
                     ResourceManagerType.KV_CACHE_MANAGER
                 )
+                context_only = (
+                    getattr(kv_cache_manager, "context_swa_layer_limit", None) is not None
+                )
                 # Context-only workers only use the separate prefill capture.
-                if self._agreed_context_only(kv_cache_manager):
-                    logger.info("Skipping generation CUDA graph capture: context-only worker.")
-                else:
+                if not context_only:
                     from tensorrt_llm._torch.modules.linear import (
                         cuda_graph_gemm_tuning,
                         flashinfer_mxfp8_autotune,
@@ -1664,10 +1632,6 @@ class DecoderCudaGraphs:
         # The logits allocations grow with the number of requests and are not
         # part of the captured model body. Warm up the largest request count so
         # those allocations can be reused during stable inference.
-        kv_cache_manager = resource_manager.get_resource_manager(
-            ResourceManagerType.KV_CACHE_MANAGER
-        )
-        context_only = self._agreed_context_only(kv_cache_manager)
         with timing_metric("post_ctx_cuda_graph_capture_warmup_seconds", self._metrics):
             for num_tokens in prefill_cuda_graph_num_tokens:
                 warmup_request = self._dummy_requests.create_warmup_request(
@@ -1695,13 +1659,12 @@ class DecoderCudaGraphs:
                                 steps=1,
                             )
                     else:
-                        with self.no_cuda_graph() if context_only else contextlib.nullcontext():
-                            self.forward_discarded_warmup(
-                                batch,
-                                resource_manager,
-                                enable_spec_decode=enable_spec_decode,
-                                runtime_draft_len=runtime_draft_len,
-                            )
+                        self.forward_discarded_warmup(
+                            batch,
+                            resource_manager,
+                            enable_spec_decode=enable_spec_decode,
+                            runtime_draft_len=runtime_draft_len,
+                        )
                     torch.cuda.synchronize()
 
     def release(self, *, release_nccl_window_owners: bool = True) -> None:
