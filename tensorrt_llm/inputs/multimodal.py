@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from itertools import accumulate
 from operator import itemgetter
+from types import SimpleNamespace
 from typing import (Any, Container, Dict, Hashable, Iterable, List, NamedTuple,
                     Optional, Sequence, Tuple, Union, cast)
 
@@ -38,11 +39,33 @@ _MM_TOKEN_LAYOUT_FIELDS = (*_MM_SPAN_FIELDS, "multimodal_item_run_cu_offsets",
                            "multimodal_run_positions", "multimodal_run_lengths")
 
 
-def _conflicting_mm_field(
-        bound: object,
-        supplied: object,
-        fields: Iterable[str] = _MM_TOKEN_LAYOUT_FIELDS) -> str | None:
-    """Return the first field that both records set to different values."""
+def _mm_token_layout(record: object) -> SimpleNamespace:
+    """Read the token layout of a record as the KV key reads it.
+
+    A record with item spans and no runs holds one run per item.
+    """
+    positions, lengths, offsets, starts, sizes = (getattr(
+        record, name) for name in _MM_TOKEN_LAYOUT_FIELDS)
+    if (positions and lengths is not None and offsets is None and starts is None
+            and sizes is None):
+        offsets, starts, sizes = (list(range(len(positions) + 1)), positions,
+                                  lengths)
+    return SimpleNamespace(**dict(
+        zip(_MM_TOKEN_LAYOUT_FIELDS, (positions, lengths, offsets, starts,
+                                      sizes))))
+
+
+def _conflicting_mm_field(bound: object,
+                          supplied: object,
+                          fields: Iterable[str] | None = None) -> str | None:
+    """Return the first field that both records set to different values.
+
+    Without `fields`, the two token layouts are compared as the KV key reads
+    them.
+    """
+    if fields is None:
+        bound, supplied = _mm_token_layout(bound), _mm_token_layout(supplied)
+        fields = _MM_TOKEN_LAYOUT_FIELDS
     for name in fields:
         actual, expected = getattr(bound, name), getattr(supplied, name)
         if actual is not None and expected is not None and actual != expected:

@@ -18,7 +18,7 @@ from tensorrt_llm.bindings import executor as tllm_executor
 from tensorrt_llm.executor.logprobs import SimpleTokenLogprobs, TokenLogprobs
 from tensorrt_llm.inputs.multimodal import (
     _MM_SPAN_FIELDS, _MM_TOKEN_LAYOUT_FIELDS, MultimodalEncoderRequestState,
-    MultimodalParams, _conflicting_mm_field,
+    MultimodalParams, _conflicting_mm_field, _mm_token_layout,
     _validate_multimodal_positions_and_lengths, _validate_multimodal_run_order,
     _validate_multimodal_runs, get_multimodal_item_metadata)
 from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
@@ -2034,26 +2034,24 @@ def _check_mm_identity(req: LlmRequest, prompt_len: int) -> None:
     hashes = req.multimodal_hashes
     params = req.py_disaggregated_params
     layout = params.multimodal_input_layout if params is not None else None
+    # The KV key reads the spans the request binds. A request without spans is
+    # checked against the handoff layout.
+    source = req if req.multimodal_positions is not None or layout is None else layout
+    bound = _mm_token_layout(source)
+    positions, lengths, offsets, starts, sizes = (getattr(
+        bound, name) for name in _MM_TOKEN_LAYOUT_FIELDS)
     if params is not None:
         conflict = _conflicting_mm_field(req, params, _MM_SPAN_FIELDS)
         if params.multimodal_hashes is not None and hashes is not None and params.multimodal_hashes != hashes:
             conflict = "multimodal_hashes"
         elif layout is not None and conflict is None:
-            conflict = (_conflicting_mm_field(req, layout) or
+            conflict = (_conflicting_mm_field(bound, layout) or
                         _conflicting_mm_field(params, layout, _MM_SPAN_FIELDS))
         if conflict:
             raise ValueError(
                 f"Multimodal handoff differs from the bound identity: {conflict}"
             )
 
-    positions, lengths, offsets, starts, sizes = (
-        getattr(req, name) if getattr(req, name) is not None or layout is None
-        else getattr(layout, name) for name in _MM_TOKEN_LAYOUT_FIELDS)
-    if (positions and lengths is not None and offsets is None and starts is None
-            and sizes is None):
-        # Without runs, the KV key reads each item span as one run.
-        offsets = list(range(len(positions) + 1))
-        starts, sizes = positions, lengths
     if positions is not None and lengths is not None:
         _validate_multimodal_positions_and_lengths(
             positions, lengths,
