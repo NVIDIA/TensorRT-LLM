@@ -1181,21 +1181,37 @@ class TestBuildManagersBudgetGates:
         for config in self._configs_passed_to_managers(c):
             assert (config.remote_cache_config is None) == estimating_kv_cache
 
-    def _gen_style_donation(self, tmp_path, monkeypatch):
+    def _gen_style_donation(
+        self,
+        tmp_path,
+        monkeypatch,
+        *,
+        host_cache_size: int | None = 0,
+        host_cache_bind_to_gpu_numa_node: bool = False,
+        recorded_kwargs: list[dict] | None = None,
+    ):
         """A donation-only (GEN-style) creator whose donation start and manager constructions are recorded in order."""
 
         events = []
         donor = Mock()
+
+        def fake_start_donation(config, device, **kwargs):
+            if recorded_kwargs is not None:
+                recorded_kwargs.append(kwargs)
+            events.append("donation")
+            return donor
+
         monkeypatch.setattr(
             remote_donor,
             "start_donation",
-            (lambda config, device: events.append("donation") or donor),
+            fake_start_donation,
         )
         monkeypatch.setattr(torch.cuda, "current_device", (lambda: 0))
         c = self._make_build_creator(20 * GB, total_gpu=10 * GB, disk_path=str(tmp_path))
         c._kv_cache_config = KvCacheConfig(
             max_gpu_total_bytes=10 * GB,
-            host_cache_size=0,
+            host_cache_size=host_cache_size,
+            host_cache_bind_to_gpu_numa_node=host_cache_bind_to_gpu_numa_node,
             remote_cache_config={"directory": str(tmp_path), "donor": {"size": 4 * GB}},
         )
         c._create_kv_cache_manager.side_effect = lambda *args, **kwargs: (
@@ -1278,7 +1294,7 @@ class TestBuildManagersBudgetGates:
         monkeypatch.setattr(
             remote_donor,
             "start_donation",
-            (lambda config, device: early),
+            (lambda config, device, **kwargs: early),
         )
         monkeypatch.setattr(torch.cuda, "current_device", (lambda: 0))
         c = self._make_build_creator(20 * GB, total_gpu=10 * GB, disk_path=str(tmp_path))
@@ -1402,7 +1418,7 @@ class TestBuildManagersBudgetGates:
         monkeypatch.setattr(
             remote_donor,
             "start_donation",
-            (lambda config, device: placed.append(place(176)) or Mock()),
+            (lambda config, device, **kwargs: placed.append(place(176)) or Mock()),
         )
         monkeypatch.setattr(torch.cuda, "current_device", (lambda: 0))
         c = self._make_build_creator(20 * GB, total_gpu=10 * GB, disk_path=str(tmp_path))
@@ -1471,6 +1487,36 @@ class TestBuildManagersBudgetGates:
 
         assert events == [("target", None)]
 
+    @pytest.mark.parametrize(
+        "bind_host_tier, host_cache_size, expected_prefer",
+        [
+            (True, 0, True),
+            (True, None, False),
+            (True, 20 * GB, False),
+            (False, 20 * GB, True),
+        ],
+    )
+    def test_early_donation_respects_strict_host_tier_binding(
+        self,
+        bind_host_tier: bool,
+        host_cache_size: int | None,
+        expected_prefer: bool,
+        tmp_path,
+        monkeypatch,
+    ) -> None:
+        recorded_kwargs: list[dict] = []
+        c, _, _ = self._gen_style_donation(
+            tmp_path,
+            monkeypatch,
+            host_cache_size=host_cache_size,
+            host_cache_bind_to_gpu_numa_node=bind_host_tier,
+            recorded_kwargs=recorded_kwargs,
+        )
+
+        c.build_managers({}, estimating_kv_cache=True)
+
+        assert recorded_kwargs == [{"prefer_gpu_numa_node": expected_prefer}]
+
     def test_gpu_budget_split_stays_skipped_during_estimation(self, tmp_path):
         """Estimation sizes GPU pools from max_tokens, so it keeps the budget whole."""
         c = self._make_build_creator(20 * GB, total_gpu=10 * GB, disk_path=str(tmp_path))
@@ -1489,7 +1535,9 @@ class TestRemoteLevelOwnership:
     """
 
     @staticmethod
-    def _add_remote_level(is_draft, tmp_path, monkeypatch, transport="nixl"):
+    def _add_remote_level(
+        is_draft, tmp_path, monkeypatch, transport="nixl", *, donation_prefers_gpu_node: bool = True
+    ):
         from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2
 
         transport_cls = Mock(options_from=remote_donor.DONOR_TRANSPORTS[transport].options_from)
@@ -1509,6 +1557,7 @@ class TestRemoteLevelOwnership:
         monkeypatch.setattr(kv_cache_manager_v2.torch.cuda, "current_device", lambda: 0)
         manager = make_host_cache_manager()
         manager.is_draft = is_draft
+        manager._donation_prefers_gpu_node = donation_prefers_gpu_node
         config = RemoteCacheConfig(
             directory=str(tmp_path),
             level={"size": 4 * GB},
@@ -1523,7 +1572,17 @@ class TestRemoteLevelOwnership:
         manager, tiers, donor_cls = self._add_remote_level(False, tmp_path, monkeypatch)
         assert len(tiers) == 1
         donor_cls.assert_called_once()
+        assert donor_cls.call_args.kwargs["prefer_gpu_numa_node"] is True
         manager._remote_donor.start_in_background.assert_called_once_with()
+
+    def test_strict_host_tier_disables_donation_gpu_numa_preference(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        _, _, donor_cls = self._add_remote_level(
+            False, tmp_path, monkeypatch, donation_prefers_gpu_node=False
+        )
+        donor_cls.assert_called_once()
+        assert donor_cls.call_args.kwargs["prefer_gpu_numa_node"] is False
 
     @pytest.mark.parametrize(
         "transport, options",

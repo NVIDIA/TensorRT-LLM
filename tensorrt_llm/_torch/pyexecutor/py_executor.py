@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import traceback
+import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from enum import IntEnum
@@ -161,9 +162,10 @@ from .request_utils import (RequestBroadcaster,
                             derive_attention_dp_per_rank_request_cap,
                             drain_queued_items, get_from_waiting_queue,
                             get_num_child_requests, merge_requests)
-from .resource_manager import (KVCacheManager, NoFreeSlotsError,
-                               ResourceManager, ResourceManagerType,
-                               is_context_only_kv_cache, request_context)
+from .resource_manager import (BaseResourceManager, KVCacheManager,
+                               NoFreeSlotsError, ResourceManager,
+                               ResourceManagerType, is_context_only_kv_cache,
+                               request_context)
 from .response_utils import prepare_response, publish_execution_metadata
 from .runtime_hooks import ExecutorEvents, RuntimeHooks, runtime_hooks_of
 from .sampler import (AsyncWorkerMixin, Sampler, SamplerEvent, SampleState,
@@ -899,6 +901,11 @@ def _without_batch_idx_first(requests: List[LlmRequest]) -> List[LlmRequest]:
     ]
 
 
+_TORCH_MEM_FRACTION_LOCK = threading.Lock()
+_ACTIVE_TORCH_MEM_FRACTIONS: dict[int, weakref.WeakKeyDictionary["PyExecutor",
+                                                                 float]] = {}
+
+
 class PyExecutor:
     # Requests generate tokens, rather than finish after one forward.
     is_generation_model = True
@@ -972,6 +979,8 @@ class PyExecutor:
     _fetch_may_block = False
     # Holds context final windows across passes when that empties decoder passes (set by __init__).
     ctx_decoder_batcher: Optional[CtxDecoderBatcher] = None
+    # Process-wide PyTorch CUDA memory fraction applied for this executor on creation.
+    _torch_mem_fraction: Optional[float] = None
 
     def __init__(
         self,
@@ -1406,15 +1415,14 @@ class PyExecutor:
         self._finish_inforward_snapshots = (
             self._is_kv_manager_v2
             and self.kv_cache_manager.inforward_snapshot_rows > 0)
-        # A request's unique tokens are read only by block reuse, V1 managers
-        # and a transceiver that keys transfers on them; otherwise none are built.
-        self.track_unique_tokens = any(
-            not isinstance(manager, KVCacheManagerV2)
-            or manager.enable_block_reuse
-            for manager in (self.kv_cache_manager, self.draft_kv_cache_manager)
-            if manager is not None) or (
-                self.kv_cache_transceiver is not None
-                and self.kv_cache_transceiver.reads_unique_tokens)
+        cross_kv_cache_manager = self.resource_manager.resource_managers.get(
+            ResourceManagerType.CROSS_KV_CACHE_MANAGER)
+        self.track_unique_tokens = self._should_track_unique_tokens(
+            self.kv_cache_manager,
+            self.draft_kv_cache_manager,
+            cross_kv_cache_manager,
+            self.kv_cache_transceiver,
+        )
         self.enable_joint_kv_cache_reuse = (
             self._is_kv_manager_v2
             and self.kv_cache_manager.enable_joint_kv_cache_reuse)
@@ -3141,6 +3149,63 @@ class PyExecutor:
             self.executed_batch_response_queue = None
         self._resources_released = True
 
+    def register_torch_mem_fraction(self, fraction: Optional[float]) -> None:
+        """Record this executor as an active memory-cap owner on its CUDA device."""
+        self._torch_mem_fraction = fraction
+        with _TORCH_MEM_FRACTION_LOCK:
+            owners = _ACTIVE_TORCH_MEM_FRACTIONS.get(self.device_id)
+            if fraction is None:
+                if owners is not None:
+                    owners.pop(self, None)
+                    if not owners:
+                        _ACTIVE_TORCH_MEM_FRACTIONS.pop(self.device_id, None)
+                return
+            if owners is None:
+                owners = weakref.WeakKeyDictionary()
+                _ACTIVE_TORCH_MEM_FRACTIONS[self.device_id] = owners
+            owners[self] = fraction
+
+    def _release_torch_mem_fraction(self) -> None:
+        """Release this executor's memory-cap ownership on its CUDA device."""
+        own_fraction = self._torch_mem_fraction
+        self._torch_mem_fraction = None
+        if own_fraction is None:
+            return
+        with _TORCH_MEM_FRACTION_LOCK:
+            owners = _ACTIVE_TORCH_MEM_FRACTIONS.get(self.device_id)
+            if owners is not None:
+                owners.pop(self, None)
+                if not owners:
+                    _ACTIVE_TORCH_MEM_FRACTIONS.pop(self.device_id, None)
+            remaining_caps = list(owners.values()) if owners else []
+            if not (torch.cuda.is_available() and torch.cuda.is_initialized()):
+                return
+            try:
+                current = torch.cuda.get_per_process_memory_fraction(
+                    self.device_id)
+                if remaining_caps:
+                    if math.isclose(current,
+                                    own_fraction,
+                                    rel_tol=0.0,
+                                    abs_tol=1e-6):
+                        target = min(remaining_caps)
+                        if not math.isclose(
+                                current, target, rel_tol=0.0, abs_tol=1e-6):
+                            torch.cuda.set_per_process_memory_fraction(
+                                target, device=self.device_id)
+                elif math.isclose(current,
+                                  own_fraction,
+                                  rel_tol=0.0,
+                                  abs_tol=1e-6):
+                    torch.cuda.set_per_process_memory_fraction(
+                        1.0, device=self.device_id)
+            except RuntimeError as exc:
+                logger.warning(
+                    "Failed to restore PyTorch CUDA memory fraction on device %s: %s",
+                    self.device_id,
+                    exc,
+                )
+
     def shutdown(self) -> None:
         """Finally close the executor; closed executors cannot be rebound."""
         if self._closed:
@@ -3163,6 +3228,8 @@ class PyExecutor:
                     release_model_owned_graphs=True)
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
+        if self._torch_mem_fraction is not None:
+            self._release_torch_mem_fraction()
         self._closed = True
         # The snapshot above keeps the model owners reachable for the outer
         # worker's collective terminal cleanup.
@@ -14853,6 +14920,28 @@ class PyExecutor:
                 return
             self._intake_window.wait(deadline - now)
 
+    @staticmethod
+    def _should_track_unique_tokens(
+        kv_cache_manager: Optional[BaseResourceManager],
+        draft_kv_cache_manager: Optional[BaseResourceManager],
+        cross_kv_cache_manager: Optional[BaseResourceManager],
+        kv_cache_transceiver: Optional[KvCacheTransceiver],
+    ) -> bool:
+        """Whether admitted requests must build C++ UniqueToken vectors.
+
+        KVCacheManagerV2 keys block reuse on raw prompt token views rather than
+        LlmRequest unique tokens (and cross-attention encoder unique tokens are
+        populated independently of ``mTrackUniqueTokens``). Tracking remains
+        enabled whenever any V1 KV cache manager or a transceiver that reads
+        unique tokens is active.
+        """
+        if any(not isinstance(manager, KVCacheManagerV2)
+               for manager in (kv_cache_manager, draft_kv_cache_manager,
+                               cross_kv_cache_manager) if manager is not None):
+            return True
+        return (kv_cache_transceiver is not None
+                and kv_cache_transceiver.reads_unique_tokens)
+
     @nvtx_range("_handle_first_token_response")
     def _handle_first_token_response(self,
                                      scheduled_batch,
@@ -15195,16 +15284,26 @@ class PyExecutor:
         Each rank runs its own scheduler, so the ranks agree only while every
         decision reads rank-invariant inputs; a divergence would otherwise show
         up as a hang or corrupt KV in the next CP collective. Every rank raises
-        together, since each compares the same gathered summaries.
+        together, since each compares the same gathered summaries. A paired
+        draft pool is not CP-sharded, so its committed depth is compared too:
+        ranks that reuse different draft prefixes draft from different K/V.
 
         Only the non-PP executor loops run it: with pipeline parallelism the
         first rank schedules and broadcasts the result. Set
         TLLM_HELIX_AGG_CHECK_SCHEDULE on every rank, since a rank without it
         skips the gather and the others wait on it.
         """
+        draft_caches = (self.draft_kv_cache_manager.kv_cache_map
+                        if self.enable_joint_kv_cache_reuse else {})
+
+        def draft_committed_tokens(request: LlmRequest) -> Optional[int]:
+            kv_cache = draft_caches.get(request.py_request_id)
+            return None if kv_cache is None else kv_cache.num_committed_tokens
+
         summary = (
             tuple((r.py_request_id, r.context_current_position,
-                   r.context_chunk_size, r.prompt_len, r.total_input_len_cp)
+                   r.context_chunk_size, r.prompt_len, r.total_input_len_cp,
+                   draft_committed_tokens(r))
                   for r in scheduled_batch.context_requests),
             tuple((r.py_request_id, r.py_helix_decode_group_index)
                   for r in scheduled_batch.generation_requests),
@@ -15217,7 +15316,7 @@ class PyExecutor:
         # under-size the global ledger.
         sliced = [
             request_id
-            for request_id, _, _, prompt_len, total_len in summaries[0][0]
+            for request_id, _, _, prompt_len, total_len, _ in summaries[0][0]
             if prompt_len != total_len
         ]
         if sliced or any(s != summaries[0] for s in summaries[1:]):
