@@ -4588,20 +4588,28 @@ class PyExecutor:
         step drafts the longest length every request was sized for.
 
         Ranks that run a forward together need the same draft length, but
-        with attention DP, context or pipeline parallelism each rank grows
-        its own pool, so one can run out where the others do not. The caller
-        runs this only for a batch every rank queues, so all ranks reach the
-        reduction together and draft the shortest length any of them holds.
+        with attention DP or context parallelism each rank grows its own
+        pool, so one can run out where the others do not. The caller runs
+        this only for a batch every rank queues, so the TP and CP ranks of a
+        stage reach the reduction together and draft the shortest length any
+        of them holds. Pipeline stages are left out: the first stage
+        schedules for all of them and every stage gets the same token
+        capacity, so they grow alike, while a reduction across stages could
+        wait on a stage that is still on an earlier microbatch.
         """
         if not self._is_kv_manager_v2:
             return
-        if self._extend_kv_to_drafts(scheduled_batch):
+        if self.speculation_permanently_disabled:
+            # A rank that drafts nothing holds every slot it needs and must
+            # not narrow its peers.
+            draft_len = self.model_engine.max_draft_len
+        elif self._extend_kv_to_drafts(scheduled_batch):
             draft_len = self.runtime_draft_len
         else:
             draft_len = self._allocated_draft_len(scheduled_batch)
-        if self.dist is not None and self.dist.world_size > 1:
-            draft_len = self.dist.allreduce(draft_len, op=ReduceOp.MIN)
-        if draft_len == self.runtime_draft_len:
+        if self.dist is not None and self.dist.tp_size * self.dist.cp_size > 1:
+            draft_len = int(self.dist.tp_cp_allgather_int64([draft_len]).min())
+        if draft_len >= self.runtime_draft_len:
             return
         # Requests extended past the length the step drafts give the unused
         # slots back when the step is reconciled.
@@ -6337,7 +6345,9 @@ class PyExecutor:
                 scheduled_batch,
                 speculation_permanently_disabled=self.
                 speculation_permanently_disabled)
-            if spec_config is not None and spec_config.draft_len_schedule is not None:
+            if (spec_config is not None
+                    and spec_config.draft_len_schedule is not None
+                    and spec_config.spec_dec_mode.support_dynamic_draft_len()):
                 self._grow_kv_for_longer_drafts(scheduled_batch)
             return
 
