@@ -16,6 +16,7 @@ import asyncio
 import json
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -146,12 +147,12 @@ def test_download_hf_model_keeps_whole_repo_download(monkeypatch, tmp_path):
 
 @pytest.mark.cpu_only
 def test_download_hf_model_warns_before_download_on_cache_miss(
-        monkeypatch, tmp_path):
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     calls = []
     warnings = []
     events = []
 
-    def snapshot(repo_id, **kwargs):
+    def snapshot(repo_id: str, **kwargs: object) -> str:
         calls.append((repo_id, kwargs))
         events.append("probe" if kwargs["local_files_only"] else "download")
         if kwargs["local_files_only"]:
@@ -159,7 +160,7 @@ def test_download_hf_model_warns_before_download_on_cache_miss(
         (tmp_path / "dspark").mkdir()
         return str(tmp_path)
 
-    def warn(message):
+    def warn(message: str) -> None:
         warnings.append(message)
         events.append("warning")
 
@@ -187,7 +188,8 @@ def test_download_hf_model_warns_before_download_on_cache_miss(
 
 
 @pytest.mark.cpu_only
-def test_download_hf_model_warm_cache_does_not_warn(monkeypatch, tmp_path):
+def test_download_hf_model_warm_cache_does_not_warn(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     snapshot = MagicMock(return_value=str(tmp_path))
     warning = MagicMock()
     monkeypatch.setattr("tensorrt_llm.llmapi.utils.snapshot_download", snapshot)
@@ -202,7 +204,7 @@ def test_download_hf_model_warm_cache_does_not_warn(monkeypatch, tmp_path):
 
 @pytest.mark.cpu_only
 def test_download_hf_model_offline_does_not_warn_about_download(
-        monkeypatch, tmp_path):
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     snapshot = MagicMock(return_value=str(tmp_path))
     warnings = MagicMock()
     monkeypatch.setattr("tensorrt_llm.llmapi.utils.snapshot_download", snapshot)
@@ -217,8 +219,9 @@ def test_download_hf_model_offline_does_not_warn_about_download(
 
 
 @pytest.mark.cpu_only
-def test_download_hf_model_propagates_download_error(monkeypatch):
-    def snapshot(repo_id, **kwargs):
+def test_download_hf_model_propagates_download_error(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    def snapshot(repo_id: str, **kwargs: object) -> str:
         if kwargs["local_files_only"]:
             return "/cached/snapshot"
         raise RuntimeError("download failed")
@@ -230,7 +233,8 @@ def test_download_hf_model_propagates_download_error(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_local_model_path_bypasses_hub_download(monkeypatch, tmp_path):
+def test_local_model_path_bypasses_hub_download(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     loader = CachedModelLoader(TorchLlmArgs(model=str(tmp_path), gpus_per_node=1))
     model = SimpleNamespace(is_hub_model=False,
                             model_name=str(tmp_path),
