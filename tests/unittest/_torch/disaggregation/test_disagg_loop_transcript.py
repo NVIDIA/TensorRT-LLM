@@ -129,6 +129,8 @@ def _idle_executor(monkeypatch, calls: list) -> PyExecutor:
     executor._flush_pending_transfer_responses = lambda **kwargs: calls.append(
         ("flush_pending_transfer_responses",)
     )
+    # Moves buffers onto the next gather without a collective of its own.
+    executor._merge_pending_transfer_responses = Mock()
     executor.kv_cache_transceiver = Mock()
     executor.async_transfer_manager = Mock()
     executor.async_transfer_manager.has_any_inflight_requests.return_value = False
