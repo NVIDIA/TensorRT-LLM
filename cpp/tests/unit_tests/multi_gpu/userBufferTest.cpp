@@ -63,6 +63,14 @@ bool withinTolerance(float actual, float expected, float tolerance)
     return std::fabs(actual - expected) <= tolerance;
 }
 
+float fp8E4m3StepTolerance(float expectedRaw, float scaleVal)
+{
+    float const absRaw = std::fabs(expectedRaw);
+    float const step
+        = (absRaw >= std::ldexp(1.0f, -6)) ? std::ldexp(1.0f, std::ilogb(absRaw) - 3) : std::ldexp(1.0f, -9);
+    return step * scaleVal * 1.01f + 1e-5f;
+}
+
 bool allRanksTrue(mpi::MpiComm const& mpiComm, bool localVal)
 {
     int const local = localVal ? 1 : 0;
@@ -114,7 +122,8 @@ int runNarrowFusedRmsNormChecks(tr::ub::communicator* activeComm, tr::ub::UBBuff
     std::vector<half> hostExpectedSum(elements);
     for (size_t idx = 0; idx < elements; ++idx)
     {
-        float const v0 = static_cast<float>((static_cast<int>(idx) % 7) - 3) * 0.25f;
+        int const col = static_cast<int>(idx % static_cast<size_t>(hiddenSize));
+        float const v0 = (col >= 256) ? 4.0f : static_cast<float>((static_cast<int>(idx) % 7) - 3) * 0.25f;
         float const v1 = static_cast<float>((static_cast<int>(idx) % 5) - 2) * 0.35f;
         float const vr = static_cast<float>((static_cast<int>(idx) % 9) - 4) * 0.2f;
         hostRank0[idx] = __float2half(v0);
@@ -149,16 +158,18 @@ int runNarrowFusedRmsNormChecks(tr::ub::communicator* activeComm, tr::ub::UBBuff
     TLLM_CUDA_CHECK(cudaMemcpy(devScale, &scaleVal, sizeof(float), cudaMemcpyHostToDevice));
 
     std::vector<half> hostGotRes(elements);
+    std::vector<half> hostGotGatheredRes(elements);
     std::vector<half> hostGotNorm(elements);
     std::vector<__nv_fp8_e4m3> hostGotQuant(elements);
 
     auto const& localInput = (rank == 0) ? hostRank0 : hostRank1;
-    auto prepareInput = [&](int delayPattern)
+    auto prepareInput = [&]()
     {
+        TLLM_CUDA_CHECK(cudaMemsetAsync(ubOut.addr, 0x5a, bytes, nullptr));
         if (rank == 1)
         {
             TLLM_CUDA_CHECK(cudaMemcpy(ubIn.addr, hostPoison.data(), bytes, cudaMemcpyHostToDevice));
-            TLLM_CUDA_CHECK(cudaMemsetAsync(devScratch, delayPattern & 0xff, delayBytes, nullptr));
+            TLLM_CUDA_CHECK(cudaMemsetAsync(devScratch, 0xa5, delayBytes, nullptr));
         }
         TLLM_CUDA_CHECK(cudaMemcpyAsync(ubIn.addr, localInput.data(), bytes, cudaMemcpyHostToDevice, nullptr));
     };
@@ -169,7 +180,7 @@ int runNarrowFusedRmsNormChecks(tr::ub::communicator* activeComm, tr::ub::UBBuff
 
     for (int iter = 0; iter < kIters; ++iter)
     {
-        prepareInput(iter);
+        prepareInput();
         tk::ub::allreduce2_userbuff_rmsnorm_launcher(ubIn.handle, 0, ubOut.handle, 0, elements, hiddenSize, nullptr,
             devGamma, eps, devResidualIn, devResidualOut, tensorrt_llm::DataType::kHALF, activeComm, nullptr);
         tk::ub::allgather2_userbuff_residual_launcher(
@@ -177,6 +188,7 @@ int runNarrowFusedRmsNormChecks(tr::ub::communicator* activeComm, tr::ub::UBBuff
         TLLM_CUDA_CHECK(cudaDeviceSynchronize());
 
         TLLM_CUDA_CHECK(cudaMemcpy(hostGotRes.data(), devResidualOut, bytes, cudaMemcpyDeviceToHost));
+        TLLM_CUDA_CHECK(cudaMemcpy(hostGotGatheredRes.data(), ubIn.addr, bytes, cudaMemcpyDeviceToHost));
         TLLM_CUDA_CHECK(cudaMemcpy(hostGotNorm.data(), ubOut.addr, bytes, cudaMemcpyDeviceToHost));
         for (size_t idx = 0; idx < elements; ++idx)
         {
@@ -186,13 +198,17 @@ int runNarrowFusedRmsNormChecks(tr::ub::communicator* activeComm, tr::ub::UBBuff
             {
                 ++mismatches;
             }
+            if (!withinTolerance(__half2float(hostGotGatheredRes[idx]), __half2float(hostExpectedSum[idx]), 2e-2f))
+            {
+                ++mismatches;
+            }
             if (!withinTolerance(__half2float(hostGotNorm[idx]), refNorm[idx], 5e-2f))
             {
                 ++mismatches;
             }
         }
 
-        prepareInput(iter + 1);
+        prepareInput();
         tk::ub::allreduce2_userbuff_inplace_rmsnorm_quant_launcher(ubIn.handle, 0, ubOut.handle, 0, elements,
             hiddenSize, nullptr, devGamma, eps, devScale, devResidualIn, devResidualOut, tensorrt_llm::DataType::kHALF,
             activeComm, nullptr);
@@ -201,6 +217,7 @@ int runNarrowFusedRmsNormChecks(tr::ub::communicator* activeComm, tr::ub::UBBuff
         TLLM_CUDA_CHECK(cudaDeviceSynchronize());
 
         TLLM_CUDA_CHECK(cudaMemcpy(hostGotRes.data(), devResidualOut, bytes, cudaMemcpyDeviceToHost));
+        TLLM_CUDA_CHECK(cudaMemcpy(hostGotGatheredRes.data(), ubIn.addr, bytes, cudaMemcpyDeviceToHost));
         TLLM_CUDA_CHECK(
             cudaMemcpy(hostGotQuant.data(), ubOut.addr, elements * sizeof(__nv_fp8_e4m3), cudaMemcpyDeviceToHost));
         for (size_t idx = 0; idx < elements; ++idx)
@@ -211,8 +228,14 @@ int runNarrowFusedRmsNormChecks(tr::ub::communicator* activeComm, tr::ub::UBBuff
             {
                 ++mismatches;
             }
-            float const expectedQuant = static_cast<float>(__nv_fp8_e4m3(refNorm[idx] / scaleVal)) * scaleVal;
-            if (!withinTolerance(static_cast<float>(hostGotQuant[idx]) * scaleVal, expectedQuant, 0.25f))
+            if (!withinTolerance(__half2float(hostGotGatheredRes[idx]), __half2float(hostExpectedSum[idx]), 2e-2f))
+            {
+                ++mismatches;
+            }
+            float const expectedRaw = static_cast<float>(__nv_fp8_e4m3(refNorm[idx] / scaleVal));
+            float const expectedQuant = expectedRaw * scaleVal;
+            float const quantTol = fp8E4m3StepTolerance(expectedRaw, scaleVal);
+            if (!withinTolerance(static_cast<float>(hostGotQuant[idx]) * scaleVal, expectedQuant, quantTol))
             {
                 ++mismatches;
             }
@@ -269,22 +292,27 @@ TEST(UserBuffer, narrowHiddenStridedBarrier)
 
     constexpr int kNumTokens = 16;
     constexpr int kHiddenSize = 8;
-    constexpr size_t kBytes = static_cast<size_t>(kNumTokens) * kHiddenSize * sizeof(half);
+    constexpr int kMixedWarpHiddenSize = 272;
+    constexpr size_t kBytes = static_cast<size_t>(kNumTokens) * kMixedWarpHiddenSize * sizeof(half);
     auto ubIn = tr::ub::ub_allocate(kBytes);
     auto ubOut = tr::ub::ub_allocate(kBytes);
     ASSERT_FALSE(ubIn.invalid());
     ASSERT_FALSE(ubOut.invalid());
 
-    // Narrow hidden (hiddenSize = 8 -> blockDim.x = 1 < RANKS = 2) exercises strided peer sync.
+    // Narrow hidden (hiddenSize = 8 -> blockDim.x = 1 < RANKS = 2) exercises strided peer sync and single-thread
+    // reduction; hiddenSize = 272 (blockDim.x = 34) exercises a full warp plus a 2-thread trailing warp.
     int const narrowOneshotMismatches
         = runNarrowFusedRmsNormChecks(comm, ubIn, ubOut, rank, kNumTokens, kHiddenSize, 1);
     int const narrowTwoshotMismatches
         = runNarrowFusedRmsNormChecks(comm, ubIn, ubOut, rank, kNumTokens, kHiddenSize, 0);
+    int const mixedWarpOneshotMismatches
+        = runNarrowFusedRmsNormChecks(comm, ubIn, ubOut, rank, kNumTokens, kMixedWarpHiddenSize, 1);
     tr::ub::ub_deallocate(ubOut.addr);
     tr::ub::ub_deallocate(ubIn.addr);
 
     EXPECT_EQ(narrowOneshotMismatches, 0);
     EXPECT_EQ(narrowTwoshotMismatches, 0);
+    EXPECT_EQ(mixedWarpOneshotMismatches, 0);
 }
 
 TEST(UserBuffer, nonMulticastInplaceRwAndRr)
@@ -324,12 +352,9 @@ TEST(UserBuffer, nonMulticastInplaceRwAndRr)
 
     int const origUseMc = comm->use_mc;
     int const origUseRr = comm->use_rr_kernel;
-    comm->use_mc = 0;
     int mismatches = 0;
-
-    for (int rrMode : {0, 1})
+    auto runInplaceMode = [&]()
     {
-        comm->use_rr_kernel = rrMode;
         for (int iter = 0; iter < 10; ++iter)
         {
             auto const& localInput = (rank == 0) ? hostRank0 : hostRank1;
@@ -347,6 +372,18 @@ TEST(UserBuffer, nonMulticastInplaceRwAndRr)
                 }
             }
         }
+    };
+
+    comm->use_mc = 0;
+    for (int rrMode : {0, 1})
+    {
+        comm->use_rr_kernel = rrMode;
+        runInplaceMode();
+    }
+    if (allRanksTrue(mpiComm, origUseMc != 0 && (comm->memflags[ubBuf.handle] & UB_MEM_MC_CREATED) != 0))
+    {
+        comm->use_mc = 1;
+        runInplaceMode();
     }
 
     comm->use_mc = origUseMc;

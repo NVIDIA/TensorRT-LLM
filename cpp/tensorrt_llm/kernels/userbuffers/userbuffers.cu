@@ -66,6 +66,10 @@ __forceinline__ __device__ void multi_gpu_block_barrier(int reduce_id, int* flag
     }
 }
 
+// Region-0 barrier layout: block b owns RANKS flag slots at baseptr + RANKS * b (slot r written by TP rank r),
+// and its per-block reduce id at baseptr - MAX_OPS + b (updated by thread 0 after exit sync).
+// compute_launch_sms caps gridDim.x so RANKS * gridDim.x <= 2 * MAX_NVLINK * MAX_SMS and gridDim.x <= MAX_SMS <=
+// MAX_OPS.
 __forceinline__ __device__ void multi_gpu_block_sync(int const reduce_id, int const myrank, int const firstrank,
     int const gpustep, int const flagoffset, int const blockflagoffset, int const RANKS, void** const commbuff,
     int* const myptr)
@@ -144,9 +148,10 @@ __global__ void __launch_bounds__(MAX_THREADS)
 
     __syncthreads();
     multi_gpu_block_sync(reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
-    __syncthreads();
     if (threadIdx.x == 0)
+    {
         *reduceidptr = reduce_id;
+    }
 #if __CUDA_ARCH__ >= 900
     cudaTriggerProgrammaticLaunchCompletion();
 #endif
@@ -245,15 +250,21 @@ __global__ void __launch_bounds__(MAX_THREADS)
     }
     __syncthreads();
     multi_gpu_block_sync(reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
-    __syncthreads();
     if (threadIdx.x == 0)
+    {
         *reduceidptr = reduce_id;
+    }
 #if __CUDA_ARCH__ >= 900
     cudaTriggerProgrammaticLaunchCompletion();
 #endif
 } // fp16 inplace reduce kernel (Ampere)
 
 #if __CUDA_ARCH__ >= 900
+__device__ __forceinline__ void fence_proxy_alias()
+{
+    asm volatile("fence.proxy.alias;" ::: "memory");
+}
+
 template <typename ValType, typename PtrType>
 __device__ __forceinline__ void MULTIMEM_ST(ValType val, PtrType ptr)
 {
@@ -355,11 +366,14 @@ __global__ void __launch_bounds__(MAX_THREADS) userbuffers_fp16_sum_inplace_gpu_
         MULTIMEM_LD<DType, DISABLE_FP32_ACC>(val, mc_ptr + (lineoffset + line));
         MULTIMEM_ST(val, mc_ptr + (lineoffset + line));
     }
+    fence_proxy_alias();
     __syncthreads();
     multi_gpu_block_sync(reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
     __syncthreads();
     if (threadIdx.x == 0)
+    {
         *reduceidptr = reduce_id;
+    }
 } // fp16 inplace reduce kernel (Hopper) MC
 
 #else  // __CUDA_ARCH__ >= 900
@@ -579,7 +593,6 @@ __global__ void __launch_bounds__(MAX_THREADS)
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
     constexpr int SF_VEC_SIZE = 16;
     using PackedVec = PackedVec<DType>;
-    float sf = *scale;
     __shared__ float s_variance;
     int hidden_dim = blockDim.x * UNROLL_NLINES * sizeof(int4) / sizeof(DType);
 
@@ -589,6 +602,7 @@ __global__ void __launch_bounds__(MAX_THREADS)
     int* const myptr = baseptr + blockflagoffset;
     int* const reduceidptr = baseptr - MAX_OPS + blockIdx.x;
     cudaGridDependencySynchronize();
+    float const sf = *scale;
     int reduce_id = next_flag(*reduceidptr);
     multi_gpu_block_sync(reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
     reduce_id = next_flag(reduce_id);
@@ -660,11 +674,13 @@ __global__ void __launch_bounds__(MAX_THREADS)
             MULTIMEM_ST(val, mc_ptr_out + (out_lineoffset + line + g * loop_step0));
         }
     }
+    fence_proxy_alias();
     __syncthreads();
     multi_gpu_block_sync(reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
-    __syncthreads();
     if (threadIdx.x == 0)
+    {
         *reduceidptr = reduce_id;
+    }
     cudaTriggerProgrammaticLaunchCompletion();
 #endif
 }
@@ -680,7 +696,6 @@ __global__ void __launch_bounds__(MAX_THREADS)
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
     constexpr int SF_VEC_SIZE = 16;
     using PackedVec = PackedVec<DType>;
-    float sf = *scale;
     __shared__ float s_variance;
     int hidden_dim = blockDim.x * UNROLL_NLINES * sizeof(int4) / sizeof(DType);
 
@@ -690,6 +705,7 @@ __global__ void __launch_bounds__(MAX_THREADS)
     int* const myptr = baseptr + blockflagoffset;
     int* const reduceidptr = baseptr - MAX_OPS + blockIdx.x;
     cudaGridDependencySynchronize();
+    float const sf = *scale;
     int reduce_id = next_flag(*reduceidptr);
     multi_gpu_block_sync(reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
     reduce_id = next_flag(reduce_id);
@@ -758,11 +774,13 @@ __global__ void __launch_bounds__(MAX_THREADS)
                 = cvt_warp_fp16_to_fp4<DType, SF_VEC_SIZE, false>(valout, sf, sf_out);
         }
     }
+    fence_proxy_alias();
     __syncthreads();
     multi_gpu_block_sync(reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
-    __syncthreads();
     if (threadIdx.x == 0)
+    {
         *reduceidptr = reduce_id;
+    }
     cudaTriggerProgrammaticLaunchCompletion();
 #endif
 }
@@ -845,11 +863,13 @@ __global__ void __launch_bounds__(MAX_THREADS)
             MULTIMEM_ST(val[g], mc_ptr_out + (out_lineoffset + line + g * loop_step0));
         }
     }
+    fence_proxy_alias();
     __syncthreads();
     multi_gpu_block_sync(reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
-    __syncthreads();
     if (threadIdx.x == 0)
+    {
         *reduceidptr = reduce_id;
+    }
     cudaTriggerProgrammaticLaunchCompletion();
 } // fp16 inplace reduce kernel (Hopper) MC with rmsNorm fused
 
@@ -929,11 +949,13 @@ __global__ void __launch_bounds__(MAX_THREADS)
             uc_ptr_out[out_lineoffset + line + g * loop_step0] = val[g];
         }
     }
+    fence_proxy_alias();
     __syncthreads();
     multi_gpu_block_sync(reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
-    __syncthreads();
     if (threadIdx.x == 0)
+    {
         *reduceidptr = reduce_id;
+    }
     cudaTriggerProgrammaticLaunchCompletion();
 } // fp16 inplace reduce kernel (Hopper) MC with rmsNorm fused oneshot
 
@@ -944,7 +966,6 @@ __global__ void __launch_bounds__(MAX_THREADS) userbuffers_fp16_sum_inplace_gpu_
     float const eps, int const RANKS, float2* mc_ptr_out, size_t const out_lineoffset, float const* scale,
     uint4* residual_in, uint4* residual_out, int res_offset)
 {
-    float const sf = 1.f / (*scale);
     __shared__ float s_variance;
     int hidden_dim = blockDim.x * UNROLL_NLINES * sizeof(int4) / sizeof(DType);
 
@@ -954,6 +975,7 @@ __global__ void __launch_bounds__(MAX_THREADS) userbuffers_fp16_sum_inplace_gpu_
     int* const myptr = baseptr + blockflagoffset;
     int* const reduceidptr = baseptr - MAX_OPS + blockIdx.x;
     cudaGridDependencySynchronize();
+    float const sf = 1.f / (*scale);
     int reduce_id = next_flag(*reduceidptr);
     multi_gpu_block_sync(reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
     reduce_id = next_flag(reduce_id);
@@ -1018,11 +1040,13 @@ __global__ void __launch_bounds__(MAX_THREADS) userbuffers_fp16_sum_inplace_gpu_
             MULTIMEM_ST2(valout, mc_ptr_out + (out_lineoffset + line + g * loop_step0));
         }
     }
+    fence_proxy_alias();
     __syncthreads();
     multi_gpu_block_sync(reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
-    __syncthreads();
     if (threadIdx.x == 0)
+    {
         *reduceidptr = reduce_id;
+    }
     cudaTriggerProgrammaticLaunchCompletion();
 } // quant kernel fp16->fp8 twoshot
 
@@ -1033,7 +1057,6 @@ __global__ void __launch_bounds__(MAX_THREADS) userbuffers_fp16_sum_inplace_gpu_
     float const eps, int const RANKS, uint2* mc_ptr_out, size_t const out_lineoffset, float const* scale,
     uint4* residual_in, uint4* residual_out, int res_offset)
 {
-    float const sf = 1.f / (*scale);
     __shared__ float s_variance;
     int hidden_dim = blockDim.x * UNROLL_NLINES * sizeof(int4) / sizeof(DType);
 
@@ -1043,6 +1066,7 @@ __global__ void __launch_bounds__(MAX_THREADS) userbuffers_fp16_sum_inplace_gpu_
     int* const myptr = baseptr + blockflagoffset;
     int* const reduceidptr = baseptr - MAX_OPS + blockIdx.x;
     cudaGridDependencySynchronize();
+    float const sf = 1.f / (*scale);
     int reduce_id = next_flag(*reduceidptr);
     multi_gpu_block_sync(reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
     reduce_id = next_flag(reduce_id);
@@ -1108,11 +1132,13 @@ __global__ void __launch_bounds__(MAX_THREADS) userbuffers_fp16_sum_inplace_gpu_
             mc_ptr_out[out_lineoffset + line + g * loop_step0] = valout;
         }
     }
+    fence_proxy_alias();
     __syncthreads();
     multi_gpu_block_sync(reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
-    __syncthreads();
     if (threadIdx.x == 0)
+    {
         *reduceidptr = reduce_id;
+    }
     cudaTriggerProgrammaticLaunchCompletion();
 } // quant kernel fp16->fp8 oneshot
 
@@ -1150,11 +1176,13 @@ __global__ void __launch_bounds__(MAX_THREADS)
         for (int i = 0; i < UNROLL_NLINES; i++)
             MULTIMEM_ST(val[i], mc_ptr + (lineoffset + line + i * loop_step0));
     }
+    fence_proxy_alias();
     __syncthreads();
     multi_gpu_block_sync(reduce_id, myrank, firstrank, gpustep, flagoffset, blockflagoffset, RANKS, commbuff, myptr);
-    __syncthreads();
     if (threadIdx.x == 0)
+    {
         *reduceidptr = reduce_id;
+    }
     cudaTriggerProgrammaticLaunchCompletion();
 } // residual allgather kernel
 

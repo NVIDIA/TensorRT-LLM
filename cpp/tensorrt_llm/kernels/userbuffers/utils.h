@@ -628,13 +628,55 @@ __inline__ __device__ T warpReduceSumV2(T* val)
 }
 
 template <typename T, int NUM>
+__inline__ __device__ void warpReduceSumPartialV2(T* val, int const warp_size)
+{
+    if (warp_size <= 1)
+    {
+        return;
+    }
+    unsigned const active_mask = (1u << warp_size) - 1u;
+    int const lane = threadIdx.x & 0x1f;
+#pragma unroll
+    for (int i = 0; i < NUM; i++)
+    {
+        T sum = val[i];
+        for (int offset = 1; offset < warp_size; ++offset)
+        {
+            T const peer = __shfl_sync(active_mask, val[i], offset);
+            if (lane == 0)
+            {
+                sum += peer;
+            }
+        }
+        if (lane == 0)
+        {
+            val[i] = sum;
+        }
+    }
+}
+
+template <typename T, int NUM>
 __inline__ __device__ T blockReduceSumV2(T* val)
 {
     static __shared__ T shared[NUM][33];
-    int lane = threadIdx.x & 0x1f;
-    int wid = threadIdx.x >> 5;
+    int const lane = threadIdx.x & 0x1f;
+    int const wid = threadIdx.x >> 5;
+    int const warp_size = min(32, static_cast<int>(blockDim.x) - (wid << 5));
 
-    warpReduceSumV2<T, NUM>(val);
+    if (warp_size == 32)
+    {
+        warpReduceSumV2<T, NUM>(val);
+    }
+    else
+    {
+        warpReduceSumPartialV2<T, NUM>(val, warp_size);
+    }
+
+    int const num_warps = (static_cast<int>(blockDim.x) + 31) >> 5;
+    if (num_warps == 1)
+    {
+        return (T) 0.0f;
+    }
 
     if (lane == 0)
     {
@@ -647,13 +689,16 @@ __inline__ __device__ T blockReduceSumV2(T* val)
 
     __syncthreads();
 
-    bool is_mask = threadIdx.x < (blockDim.x / 32.f);
-#pragma unroll
-    for (int i = 0; i < NUM; i++)
+    if (wid == 0)
     {
-        val[i] = is_mask ? shared[i][lane] : (T) (0.0f);
+        bool const is_mask = lane < num_warps;
+#pragma unroll
+        for (int i = 0; i < NUM; i++)
+        {
+            val[i] = is_mask ? shared[i][lane] : (T) (0.0f);
+        }
+        warpReduceSumV2<T, NUM>(val);
     }
-    warpReduceSumV2<T, NUM>(val);
     return (T) 0.0f;
 }
 

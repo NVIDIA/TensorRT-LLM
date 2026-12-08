@@ -36,6 +36,9 @@ MPI.pickle.__init__(
     pickle.HIGHEST_PROTOCOL,
 )
 
+_UNITTEST_DIR = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 # needed since we reuse the mpi executor pool, first test running will leak a thread
 pytestmark = pytest.mark.threadleak(enabled=False)
 
@@ -239,13 +242,31 @@ def run_single_rank_ar_rms_norm_fp8(tensor_parallel_size, a, b, c, gamma,
         mapping = create_tp_mapping(tensor_parallel_size, rank)
 
         ar = AllReduce(mapping=mapping, strategy=AllReduceStrategy.UB)
+        added_unittest_dir = _UNITTEST_DIR not in sys.path
+        if added_unittest_dir:
+            sys.path.insert(0, _UNITTEST_DIR)
+        try:
+            from _torch.helpers import late_copy
+        finally:
+            if added_unittest_dir and _UNITTEST_DIR in sys.path:
+                sys.path.remove(_UNITTEST_DIR)
+
+        scale_buf = torch.full_like(scale, 1e6)
+        late_copy(scale, scale_buf, 1000)
         ar_params = AllReduceParams(
             strategy=AllReduceStrategy.UB,
             fusion_op=AllReduceFusionOp.RESIDUAL_RMS_NORM_QUANT_FP8,
             residual=c,
             norm_weight=gamma,
-            scale=scale,
+            scale=scale_buf,
             eps=eps)
+        warmup_res = ar.forward(hidden, all_reduce_params=ar_params)
+        torch.cuda.synchronize()
+        del warmup_res
+        scale_buf.fill_(1e6)
+        torch.cuda.synchronize()
+        MPI.COMM_WORLD.barrier()
+        late_copy(scale, scale_buf, 2_000_000)
         res, residual = ar.forward(hidden, all_reduce_params=ar_params)
         res = dequant(res, scale, torch.float16)
         residual = userbuffers_allreduce_finalize(residual, False)
@@ -544,10 +565,10 @@ def _create_ar_rmsnorm_model(mapping,
                         norm, scale))
                 if live_scale:
                     # static_quantize_e4m3_per_tensor leaves its 2nd output
-                    # uninitialized (see fp8Op.cpp:112). Keep q_scale live so
+                    # (scales_ in fp8Op.cpp) uninitialized. Keep q_scale live so
                     # the live-scale fusion pattern still matches, but override
-                    # its value with the input scale (in input.dtype) so eager
-                    # and fused outputs are comparable.
+                    # its value with the input scale (in input_tensor.dtype) so
+                    # eager and fused outputs are comparable.
                     q_scale = (q_scale.to(input_tensor.dtype) * 0 +
                                scale.to(input_tensor.dtype))
                     dequantized = dequant(q_norm, q_scale, input_tensor.dtype)
