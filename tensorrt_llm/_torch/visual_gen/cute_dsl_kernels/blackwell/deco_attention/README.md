@@ -81,10 +81,7 @@ with `rows` and `basis`. A pair (`rank`, `rows`, `basis`) is a tuple or a list o
 - **CUDA graphs.** After an eager warm-up with the same shape and arguments, `prepare` and `attention` can
   run in one graph using the supplied workspace and output. Warm-up compiles their kernels and builds the
   sampled rows and rotation matrix. A first use of any of them during capture raises a `RuntimeError`.
-  For sampling with a mask, warm the sequence length immediately before capture. If four other
-  (length, device) pairs evict its inverse permutation before capture starts, warm that length again.
-  Once captured, a PyTorch CUDA graph retains its table until reset or
-  destruction. Use `torch.cuda.graph` for masked sampling and for tagged Grams so PyTorch manages
+  Use `torch.cuda.graph` for masked sampling and for tagged Grams so PyTorch manages
   the intermediate storage throughout replay. Replay reads the current contents of the mask and tags.
   Clone sampled rows before modifying them because eager calls can share a cached draw.
 

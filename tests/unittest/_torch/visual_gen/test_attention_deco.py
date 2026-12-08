@@ -21,7 +21,6 @@ and fails it when the kernel package does not import.
 import importlib
 import itertools
 import multiprocessing
-import weakref
 
 import pytest
 import torch
@@ -425,6 +424,9 @@ def test_deco_unmasked_draw_matches_a_full_prefix(
     mask = torch.ones(2, seq_len, dtype=torch.bool, device=device)
     assert torch.equal(attn.forward(q, k, v, key_padding_mask=mask), unmasked)
     assert torch.equal(kernel_inputs[-1][0], rows.expand(2, -1))
+    # The capture must succeed after sixteen other sequence lengths were warmed.
+    for other_len in range(seq_len + 1, seq_len + 17):
+        deco_attention.inputs._permutation_ranks(other_len, device)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = attn.forward(q, k, v, key_padding_mask=mask)
@@ -436,15 +438,8 @@ def test_deco_unmasked_draw_matches_a_full_prefix(
     assert torch.equal(shorter_rows[0], rows) and torch.equal(shorter_rows[1], expected_short.int())
     assert torch.equal(shorter[0], unmasked[0]) and not shorter[1, 700:].any()
 
-    # Evict the original rank table. Only this graph should keep its address live for replay.
-    table = weakref.ref(deco_attention.inputs._permutation_ranks(seq_len, device)[0])
-    for other_len in range(seq_len + 1, seq_len + 17):
-        deco_attention.inputs._permutation_ranks(other_len, device)
-    assert table() is not None
     graph.replay()
     assert torch.equal(captured, shorter)
-    graph.reset()
-    assert table() is None
 
 
 def test_deco_temporary_inputs_require_pytorch_graph(require_deco_kernels) -> None:

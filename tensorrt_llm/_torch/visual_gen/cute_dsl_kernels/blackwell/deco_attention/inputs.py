@@ -237,11 +237,6 @@ def sample_rows(
         tokens = torch.arange(s, device=device) < token_counts
     k = min(m, s)
     priority = _on_current_stream(rank_table)
-    if graph is not None:
-        graph.retain_object(priority, synchronize_before_release=True)
-    elif priority.is_cuda:
-        # Eviction can precede the last consumer stream's read.
-        priority.record_stream(torch.cuda.current_stream(device))
     drawn_rows = torch.where(tokens, priority, s).topk(k, largest=False).indices
     num_drawn = token_counts.clamp(max=m)
     # Slot j holds draw j modulo the number drawn: a short draw repeats.
@@ -279,7 +274,7 @@ def _permutation(s: int, device: torch.device) -> torch.Tensor:
         return torch.randperm(s, device=device, generator=generator)
 
 
-@functools.lru_cache(maxsize=4)
+@functools.cache
 def _permutation_ranks(
     s: int, device: torch.device
 ) -> tuple[torch.Tensor, torch.cuda.Event | None]:
