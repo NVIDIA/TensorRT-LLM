@@ -323,11 +323,11 @@ def test_h3_attention_quant_ignore_steps_real_kernels(backend, recipe):
         MiniMaxH3Attention,
     )
 
-    state = create_attention_metadata_state()
     config = DiffusionModelConfig(
         attention=AttentionConfig(backend=backend, quant_attention_config=recipe),
-        attention_metadata_state=state,
+        attention_metadata_state=create_attention_metadata_state(),
     )
+    state = config.attention_metadata_state
     layer = (
         MiniMaxH3Attention(
             hidden_size=256,
@@ -362,6 +362,13 @@ def test_h3_attention_quant_ignore_steps_real_kernels(backend, recipe):
         .to("cuda", dtype=torch.bfloat16)
         .eval()
     )
+    torch.manual_seed(7)
+    with torch.no_grad():
+        for name, param in layer.named_parameters():
+            if "norm" in name:
+                param.fill_(1.0)
+            else:
+                param.normal_(0.0, 0.05)
     bf16_ref.load_state_dict(layer.state_dict())
 
     rng = torch.Generator(device="cuda").manual_seed(7)
@@ -371,9 +378,11 @@ def test_h3_attention_quant_ignore_steps_real_kernels(backend, recipe):
         assert layer.attn is layer._bf16_attn
         ignored_out = layer(x)
         expected_bf16 = bf16_ref(x)
+        assert torch.isfinite(ignored_out).all()
         torch.testing.assert_close(ignored_out, expected_bf16, rtol=0, atol=0)
 
         state["attention_quant_ignored"] = False
         assert layer.attn is layer._attn
         quant_out = layer(x)
+        assert torch.isfinite(quant_out).all()
         assert not torch.equal(quant_out, expected_bf16)
