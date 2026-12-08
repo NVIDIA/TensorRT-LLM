@@ -58,7 +58,6 @@ l0_rtx_pro_6000:
   - unittest/_torch/modeling_v2/models/qwen3_5
   - unittest/_torch/modeling_v2/gemm/test_modeling_v2_cublas_mm.py
   - unittest/_torch/modeling_v2/quantization/test_modeling_v2_fp4_quantize.py
-  - test_e2e.py::test_ptp_quickstart_bert[VANILLA-BertForSequenceClassification-bert/bert-base-uncased-yelp-polarity]
   - test_e2e.py::test_ptp_quickstart_bert[TRTLLM-BertForSequenceClassification-bert/bert-base-uncased-yelp-polarity]
   - test_e2e.py::test_ptp_quickstart_advanced[Qwen3-30B-A3B-Qwen3/Qwen3-30B-A3B] # 3mins
   - test_e2e.py::test_ptp_quickstart_advanced[Qwen3-30B-A3B_fp8_hf-Qwen3/saved_models_Qwen3-30B-A3B_fp8_hf] # 3mins
