@@ -380,6 +380,7 @@ def _ordinary_executor() -> SimpleNamespace:
         _pending_response_terminations=[],
         control_requests=[],
         request_accumulated=[],
+        is_shutdown=False,
         _has_pending_connector_transfers=lambda: False,
         disagg=SimpleNamespace(
             has_retiring_gen_receives=False,
@@ -697,6 +698,7 @@ def test_dspark_paths_with_other_progress_contracts_keep_the_wait(
         "response",
         "control",
         "queued",
+        "shutdown",
     ],
 )
 @pytest.mark.parametrize("peer_pending", [False, True])
@@ -727,6 +729,9 @@ def test_idle_vote_covers_local_and_remote_progress_owners(pending, peer_pending
         executor._pending_response_terminations = [] if peer_pending else [object()]
     elif pending == "control":
         executor.control_requests = [] if peer_pending else [object()]
+    elif pending == "shutdown":
+        # A fatal error marks its own rank only (_handle_errors).
+        executor.is_shutdown = not peer_pending
     else:
         executor.request_accumulated = [] if peer_pending else [object()]
     executor.dist.allgather = Mock(return_value=[not peer_pending, peer_pending])
@@ -1109,7 +1114,8 @@ def test_real_fetch_does_not_park_while_a_peer_has_pending_work(
     executor.executor_request_queue.get_from_request_queue.assert_called_once_with(
         expected_timeout, wait_for_batch=not shutdown
     )
-    should_vote = enabled and not live_requests and not shutdown
+    # A shutdown is a busy vote, not a reason to skip the vote that idle peers enter.
+    should_vote = enabled and not live_requests
     assert executor.dist.allgather.call_count == int(should_vote)
     if enabled:
         assert executor.request_broadcaster.broadcast.call_args.kwargs["idle_fetch"] is None
@@ -1413,6 +1419,71 @@ def test_a_two_rank_benchmark_transition_with_different_local_live_counts(attent
     assert notices.empty()
 
 
+@pytest.mark.parametrize("shutdown", [(True, False), (False, True), (True, True)])
+def test_a_rank_local_shutdown_votes_with_its_idle_peers(shutdown) -> None:
+    """A fatal error sets is_shutdown on its own rank only (_handle_errors), and without
+    attention DP nothing tells the other ranks before the next fetch, where rank 0's queue
+    holds the shutdown request that its fatal path enqueued. With every rank at the empty
+    boundary, each enters the vote, which counts the shutdown as busy, so the count and
+    payload broadcasts carry that request to every rank. The fetch, vote and broadcast bodies
+    are the real ones. Fail-before: the rank with the shutdown skipped the vote and broadcast
+    the count while its idle peer waited in the vote's allgather.
+    """
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    barrier = threading.Barrier(2, timeout=5)
+    slots = [None, None]
+    kinds = ([], [])
+
+    def collective(rank, kind, value):
+        kinds[rank].append(kind)
+        slots[rank] = (kind, value)
+        barrier.wait()
+        pair = list(slots)
+        barrier.wait()
+        assert pair[0][0] == pair[1][0], f"collective mismatch: {pair[0][0]} != {pair[1][0]}"
+        return [value for _, value in pair]
+
+    request = object()  # the shutdown request rank 0's fatal path enqueued
+    notices = []
+
+    def run(rank):
+        executor = _ordinary_executor()
+        executor.dist.rank = rank
+        executor.dist.has_pp = False
+        executor.dist.supports_single_round_broadcast = False
+        executor.dist.allgather = lambda value: collective(rank, "allgather", value)
+        executor.dist.broadcast_int64 = lambda header, **kw: collective(rank, "count", header)[0]
+        executor.dist.broadcast = lambda payload, root=0: collective(rank, "payload", payload)[0]
+        executor.is_shutdown = shutdown[rank]
+        executor._idle_notification_runtime = object()
+        executor.hang_detector = SimpleNamespace(pause=nullcontext)
+        executor.executor_request_queue = SimpleNamespace(
+            get_from_request_queue=lambda timeout, **kw: [request] if shutdown[0] else [],
+            can_fetch_without_waiting=lambda **kwargs: False,
+        )
+        executor._handle_special_queue_items = lambda items: items
+        broadcaster = RequestBroadcaster(executor.dist, executor.hang_detector)
+        parked = Mock(side_effect=AssertionError("no rank parks"))
+        broadcaster.idle_notification = IdleRequestNotification(
+            notices.append, parked, runtime.NODE_NOTICE_MAX_COUNT
+        )
+        executor.request_broadcaster = broadcaster
+        added = []
+        waiting = Mock()
+        waiting.__len__ = Mock(return_value=0)
+        waiting.add_requests = added.append
+        PyExecutor._fetch_and_enqueue_requests(executor, waiting, 0)
+        return added
+
+    added = _run_ranks(2, run)
+    expected = ["allgather", "count", "payload"] if shutdown[0] else ["allgather", "count"]
+    assert kinds[0] == kinds[1] == expected
+    assert added == [[[request] if shutdown[0] else []]] * 2
+    assert notices == []
+
+
 @pytest.mark.parametrize("clean", [False, True])
 def test_worker_owns_transport_and_never_frees_communicator_on_failure(monkeypatch, clean) -> None:
     import zmq
@@ -1421,6 +1492,8 @@ def test_worker_owns_transport_and_never_frees_communicator_on_failure(monkeypat
 
     queues = []
 
+    from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import _ZMQ_HELLO
+
     class Queue:
         def __init__(self, **kwargs):
             self.address = ("tcp://192.0.2.1:1234", b"test-only-authentication")
@@ -1428,11 +1501,16 @@ def test_worker_owns_transport_and_never_frees_communicator_on_failure(monkeypat
             self.closed = False
             queues.append(self)
 
+        def get(self, timeout=None):
+            return _ZMQ_HELLO
+
         def close(self) -> None:
             self.closed = True
 
     monkeypatch.setattr(ipc, "ZeroMqQueue", Queue)
-    comm = SimpleNamespace(gather=Mock(return_value=None), Free=Mock())
+    comm = SimpleNamespace(
+        allgather=Mock(return_value=[None, None]), gather=Mock(return_value=None), Free=Mock()
+    )
     executor = SimpleNamespace(
         dist=SimpleNamespace(rank=1),
         request_broadcaster=SimpleNamespace(idle_notification=None),
@@ -1496,7 +1574,9 @@ def test_last_notice_reaches_a_socket_follower_before_close(monkeypatch, complet
 
     monkeypatch.setattr(ipc, "ZeroMqQueue", Queue)
     comm = SimpleNamespace(
-        gather=Mock(return_value=[None, ("tcp://192.0.2.2:1234", b"key")]), Free=Mock()
+        allgather=Mock(return_value=[None, None]),
+        gather=Mock(return_value=[None, ("tcp://192.0.2.2:1234", b"key")]),
+        Free=Mock(),
     )
     executor = SimpleNamespace(
         dist=SimpleNamespace(rank=0),
@@ -1509,8 +1589,10 @@ def test_last_notice_reaches_a_socket_follower_before_close(monkeypatch, complet
         notification.count(0, [], Mock(side_effect=[-1]), lambda: ["shutdown"])
         executor._event_loop_completed = completed
 
-    # Only a failed loop may drop the last notice; a completed one delivers it.
-    assert delivered == ([(0, True, 1)] if completed else [])
+    from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import _ZMQ_HELLO
+
+    # Only a failed loop may drop the last notice; a completed one delivers it, after the hello.
+    assert delivered == ([_ZMQ_HELLO, (0, True, 1)] if completed else [])
     assert comm.Free.call_count == int(completed)
 
 
@@ -1541,13 +1623,19 @@ def test_partial_worker_setup_closes_queues_without_collective_cleanup(monkeypat
 
 @pytest.mark.parametrize("completed", [False, True])
 def test_worker_context_exception_uses_actual_loop_completion(monkeypatch, completed) -> None:
+    from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import _ZMQ_HELLO
     from tensorrt_llm.executor import ipc
 
     receiver = SimpleNamespace(
-        address=("tcp://192.0.2.1:1234", b"test-only-authentication"), socket=Mock(), close=Mock()
+        address=("tcp://192.0.2.1:1234", b"test-only-authentication"),
+        socket=Mock(),
+        close=Mock(),
+        get=Mock(return_value=_ZMQ_HELLO),
     )
     monkeypatch.setattr(ipc, "ZeroMqQueue", Mock(return_value=receiver))
-    comm = SimpleNamespace(gather=Mock(return_value=None), Free=Mock())
+    comm = SimpleNamespace(
+        allgather=Mock(return_value=[None, None]), gather=Mock(return_value=None), Free=Mock()
+    )
     executor = SimpleNamespace(
         dist=SimpleNamespace(rank=1),
         request_broadcaster=SimpleNamespace(idle_notification=None),
@@ -1571,11 +1659,15 @@ def test_queue_cleanup_error_does_not_skip_peers_normal_collective(monkeypatch) 
 
     from tensorrt_llm.executor import ipc
 
-    first = SimpleNamespace(socket=Mock(), close=Mock(side_effect=zmq.ZMQError(zmq.EINVAL)))
-    second = SimpleNamespace(socket=Mock(), close=Mock())
+    first = SimpleNamespace(
+        socket=Mock(), put=Mock(), close=Mock(side_effect=zmq.ZMQError(zmq.EINVAL))
+    )
+    second = SimpleNamespace(socket=Mock(), put=Mock(), close=Mock())
     monkeypatch.setattr(ipc, "ZeroMqQueue", Mock(side_effect=[first, second]))
     comm = SimpleNamespace(
-        gather=Mock(return_value=[None, ("a", b"key"), ("b", b"key")]), Free=Mock()
+        allgather=Mock(return_value=[None, None, None]),
+        gather=Mock(return_value=[None, ("a", b"key"), ("b", b"key")]),
+        Free=Mock(),
     )
     executor = SimpleNamespace(
         dist=SimpleNamespace(rank=0),
@@ -2030,6 +2122,7 @@ def test_leader_sends_socket_notices_then_one_node_wake(monkeypatch) -> None:
     # The leader gathers the remote followers' addresses for its route screen, then the
     # endpoints; the screen's verdict is broadcast.
     comm = SimpleNamespace(
+        allgather=Mock(return_value=[None, None, None]),
         gather=Mock(
             side_effect=[[None, None, "192.0.2.2"], [None, None, ("tcp://192.0.2.2:1234", b"key")]]
         ),
@@ -2050,6 +2143,7 @@ def test_leader_sends_socket_notices_then_one_node_wake(monkeypatch) -> None:
     assert (requests, count) == (["request"], 1)
     assert operations == [
         "connect",
+        ("put", runtime._ZMQ_HELLO),
         ("put", (0, True, 1)),
         ("publish", runtime._node_notice(0, True, 1)),
         "socket-close",
@@ -2500,7 +2594,8 @@ class _ThreadedNodeGroup:
 
 _COMPOSITION_KINDS = {
     "request": ["allgather", "count", "payload"] * 2,
-    "shutdown": ["allgather", "count", "payload", "count"],
+    # The second fetch after the shutdown still votes, and the vote counts the shutdown as busy.
+    "shutdown": ["allgather", "count", "payload", "allgather", "count"],
     "empty": ["allgather", "count", "allgather", "count", "payload"],
     "overflow": ["allgather", "count", "count", "payload"] * 2,
     "busy": ["allgather", "count"] * 2,
@@ -2987,6 +3082,95 @@ def test_zeromq_queue_screens_the_leaders_route_before_any_queue_opens(monkeypat
     assert [call.args[0] for call in info.call_args_list].count(line) == 3
 
 
+class _ThreadQueue:
+    """ZeroMqQueue between thread ranks: a server's address names its box (by its rank), and a
+    client puts into that box unless ``lost`` names it. ``made`` lists every queue."""
+
+    def __init__(self, address, is_server, name, *, boxes, made, lost=(), refuse_bind=()):
+        import zmq
+
+        if is_server and _RANK.value in refuse_bind:
+            raise zmq.ZMQError(errno.EADDRNOTAVAIL)
+        self.address = (f"tcp://fake:{_RANK.value}", b"key") if is_server else address
+        self._box = boxes.setdefault(self.address[0], queue.Queue())
+        self._lost = not is_server and self.address[0] in lost
+        self.socket = Mock()
+        self.closed = 0
+        made.append(self)
+
+    def put(self, item) -> None:
+        if not self._lost:
+            self._box.put(item)
+
+    def get(self, timeout=None):
+        return self._box.get(timeout=5 if timeout is None else timeout)
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+@pytest.mark.parametrize("case", ["bind", "hello"])
+def test_a_zeromq_queue_that_is_not_proven_keeps_every_rank_on_the_existing_wait(
+    monkeypatch, case
+) -> None:
+    """The leader's TCP connection to follower 1 is refused, so the group falls back to
+    ZeroMqQueue. Then follower 2 cannot bind its queue ("bind"), or the route that refused the
+    TCP connection also loses the leader's hello to follower 1 ("hello"). Every rank learns it
+    before the group commits and keeps the existing wait, with the reason logged, and every queue
+    that opened is closed. Fail-before: "bind" ended rank 2's worker before the endpoint gather,
+    where the other ranks waited; "hello" installed a queue that no notice could reach."""
+    import zmq
+
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm.executor import ipc
+    from tensorrt_llm.logger import logger
+
+    boxes, made = {}, []
+    monkeypatch.setattr(
+        ipc,
+        "ZeroMqQueue",
+        lambda address, is_server, name: _ThreadQueue(
+            address,
+            is_server,
+            name,
+            boxes=boxes,
+            made=made,
+            lost=("tcp://fake:1",) if case == "hello" else (),
+            refuse_bind=(2,) if case == "bind" else (),
+        ),
+    )
+    monkeypatch.setattr(runtime, "_REMOTE_SETUP_S", 1.0)
+    monkeypatch.setattr(runtime, "_REMOTE_HELLO_S", 0.2)
+    info = Mock()
+    monkeypatch.setattr(logger, "info", info)
+    _use_fake_niql(monkeypatch, _FakeNiql(tcp_unreached=(1,)))
+    world = _ThreadWorld(3)
+    tiers = [runtime.WakeTier.REMOTE] * 3
+    addresses = [None, "127.0.0.1", "127.0.0.1"]
+
+    def run(rank):
+        _RANK.value = rank
+        worker = IdleNotificationRuntime(
+            world.comm(rank), addresses[rank], tiers, None, remote=("tcp",)
+        )
+        executor = _remote_executor(rank)
+        with worker.worker(executor):
+            installed = executor.request_broadcaster.idle_notification
+        return worker.remote_transport, installed, executor._idle_notification_runtime
+
+    assert _run_ranks(3, run) == [(None, None, None)] * 3
+    # Each follower's queue that bound and the leader's dial to it, all closed once.
+    assert len(made) == (2 if case == "bind" else 4)
+    assert all(queue.closed == 1 for queue in made)
+    reason = (
+        f"remote follower 2 cannot bind its ZeroMqQueue ({zmq.ZMQError(errno.EADDRNOTAVAIL)})"
+        if case == "bind"
+        else "remote follower 1 got no ZeroMqQueue hello within 0.2 s"
+    )
+    line = f"MPI idle notification inactive (auto): {reason}; keeping existing wait"
+    assert [call.args[0] for call in info.call_args_list].count(line) == 3
+
+
 @pytest.mark.parametrize("failure", ["listen", "connect"])
 def test_one_remote_setup_failure_keeps_zeromq_queue_on_every_rank(monkeypatch, failure) -> None:
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
@@ -3012,8 +3196,8 @@ def test_one_remote_setup_failure_keeps_zeromq_queue_on_every_rank(monkeypatch, 
         def put(self, notice) -> None:
             self._box.put(notice)
 
-        def get(self):
-            return self._box.get(timeout=5)
+        def get(self, timeout=None):
+            return self._box.get(timeout=5 if timeout is None else timeout)
 
         def close(self) -> None:
             pass
@@ -3121,6 +3305,7 @@ def test_remote_zmq_selection_keeps_zeromq_queue(monkeypatch) -> None:
 
     monkeypatch.setattr(ipc, "ZeroMqQueue", Queue)
     comm = SimpleNamespace(
+        allgather=Mock(return_value=[None, None]),
         gather=Mock(side_effect=[[None, "192.0.2.2"], [None, endpoint]]),
         bcast=lambda value, root=0: value,
         Free=Mock(),
@@ -3131,7 +3316,7 @@ def test_remote_zmq_selection_keeps_zeromq_queue(monkeypatch) -> None:
         notification = executor.request_broadcaster.idle_notification
         notification.count(0, [], Mock(side_effect=[-1]), lambda: ["request"])
     assert worker.remote_transport == "zmq"
-    assert puts == [(0, True, 1)]
+    assert puts == [runtime._ZMQ_HELLO, (0, True, 1)]
 
 
 # ---------------------------------------------------------------------------
@@ -6099,6 +6284,7 @@ def _niql_tcp_pairs(count: int, bind_device: str | None = None) -> list:
     from tensorrt_llm._torch.pyexecutor import remote_wake
 
     pairs = []
+    busy = None  # a pair whose admit thread is still in NIQL: never closed under it
     try:
         for _ in range(count):
             follower = remote_wake.Channel(
@@ -6110,17 +6296,29 @@ def _niql_tcp_pairs(count: int, bind_device: str | None = None) -> list:
             pairs.append((leader, follower))
             deadline = time.monotonic() + 5
             admitted = []
-            admit = threading.Thread(
-                target=lambda: admitted.append(follower.connect(leader.blob(), deadline))
-            )
+
+            def admit_one(leader=leader, follower=follower, deadline=deadline):
+                try:
+                    admitted.append(follower.connect(leader.blob(), deadline))
+                except OSError as error:
+                    admitted.append(error)
+
+            admit = threading.Thread(target=admit_one)
             admit.start()
-            leader.connect(follower.blob(), deadline)
-            admit.join(5)
+            try:
+                leader.connect(follower.blob(), deadline)
+            finally:
+                # The admit thread's connect runs on ``follower`` with the GIL released, until
+                # its deadline: nothing closes before it returns.
+                admit.join(10)
+                if admit.is_alive():
+                    busy = pairs[-1]
             assert admitted == [None]
     except BaseException:
-        for leader, follower in pairs:
-            leader.close()
-            follower.close()
+        for pair in pairs:
+            if pair is not busy:
+                pair[0].close()
+                pair[1].close()
         raise
     return pairs
 
@@ -6143,6 +6341,7 @@ def test_the_wake_group_notifies_every_tcp_follower_and_wakes_the_node(impl) -> 
     ]
     group = NodeWakeGroup.create(impl=impl)
     fanout = None
+    waiter = None
     try:
         # The native group's word carries its waiter count; the Python group's does not.
         fanout = remote_wake.NoticeFanout(library, followers, group.wake_word())
@@ -6162,7 +6361,11 @@ def test_the_wake_group_notifies_every_tcp_follower_and_wakes_the_node(impl) -> 
     finally:
         if fanout is not None:
             fanout.close()
-        group.close()
+        # The waiter's wait (bounded at 5 s) is on this group's mapping: close after it.
+        if waiter is not None and waiter.ident is not None:
+            waiter.join(10)
+        if waiter is None or not waiter.is_alive():
+            group.close()
         for leader, follower in pairs:
             leader.close()
             follower.close()
@@ -6798,6 +7001,7 @@ def test_native_measure_times_two_endpoints_and_leaves_both_clean() -> None:
 
     _remote_library_or_skip()
     first, second = _niql_tcp_pairs(2)
+    answer = None
     try:
         deadline = time.monotonic() + 10
         answers = []
@@ -6828,9 +7032,13 @@ def test_native_measure_times_two_endpoints_and_leaves_both_clean() -> None:
             data = follower.receive(time.monotonic() + 5)
             assert remote_wake.open_notice(key, data, 3) == (3, True, 1)
     finally:
-        for leader, follower in (first, second):
-            leader.close()
-            follower.close()
+        # The answer runs in NIQL on the follower ends until its deadline: close after it.
+        if answer is not None and answer.ident is not None:
+            answer.join(15)
+        if answer is None or not answer.is_alive():
+            for leader, follower in (first, second):
+                leader.close()
+                follower.close()
 
 
 def _pair_library_or_skip():

@@ -456,10 +456,17 @@ class NodeWakeGroup:
                 raise OSError(-result, os.strerror(-result))
 
     def unlink(self) -> None:
-        """Remove the segment's name; attached processes keep their mapping."""
+        """Remove the segment's name; attached processes keep their mapping.
+
+        A name that something else already removed (a ``/dev/shm`` cleanup) counts
+        as removed; any other failure leaves it to remove again.
+        """
         if self._linked:
+            try:
+                os.unlink(os.path.join(_SHM_DIR, self._name))
+            except FileNotFoundError:
+                pass
             self._linked = False
-            os.unlink(os.path.join(_SHM_DIR, self._name))
 
     def close(self) -> None:
         """Release this process's mapping.

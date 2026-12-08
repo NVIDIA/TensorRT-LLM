@@ -8,8 +8,9 @@ Idle request notification is an **automatic, opt-out** host-CPU wait policy for 
 MPI worker groups. When the leader's request queue is empty, followers
 wait on a notification instead of remaining inside the request-count MPI
 collective. When new work arrives, the leader's notice carries its request
-count, so followers skip the count collective, and the existing payload
-broadcast resumes. Sampling and the model computation are unchanged.
+count (up to 2,097,150), so followers skip the count collective, and the
+existing payload broadcast resumes. Sampling and the model computation are
+unchanged.
 
 Each follower is notified through the tier that matches where it runs.
 Followers on the leader's node wait on one shared-memory futex, so a single
@@ -166,8 +167,9 @@ participating MPI rank through the launcher's normal environment mechanism:
     ``/proc`` only.
 
 ``TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP``
-    Unset or ``0``: notices never travel over a front-end, management or
-    storage path. A TCP follower's address is its fabric card's (see
+    Unset or ``0``: setup refuses a notice path that the checks below find to
+    be a front-end, management or storage path. A TCP follower's address is
+    its fabric card's (see
     ``TLLM_MPI_IDLE_NOTIFICATION_REMOTE``), and it is still refused when the
     network device that holds it meets one of the rules that keep RDMA off a
     card: it carries a default route, the server of a mounted network file
@@ -185,16 +187,17 @@ participating MPI rank through the launcher's normal environment mechanism:
     holds and no route reaches. For an address that no local device holds, the
     rules take the device of the main routing table's longest matching route;
     policy rules and VRF tables are not read there.
-    A follower without a fabric card has no socket address, so the group
-    keeps the original wait across nodes, and every rank logs why. ``1``
-    allows the front end, for hosts whose only path to the leader is the front
-    end: a follower without a fabric card then takes the address its host's
-    routing table sends from to the leader's host (as the follower's host
-    resolves the leader's host name), whose device may carry a default route
-    and reach file servers, but must not be LNet's. A device that only reaches
-    storage, or that LNet's networks name, stays refused. A follower with a
-    fabric card keeps its card's address. Every rank takes the leader's value;
-    other values are rejected collectively.
+    A follower without a fabric card, or whose card has no IPv4 address these
+    rules accept, has no socket address, so the group keeps the original wait
+    across nodes, and every rank logs why. ``1`` allows the front end, for
+    hosts whose only path to the leader is the front end: such a follower then
+    takes the address its host's routing table sends from to the leader's host
+    (as the follower's host resolves the leader's host name), whose device may
+    carry a default route and reach file servers, but must not be LNet's. A
+    device that only reaches storage, or that LNet's networks name, stays
+    refused. A follower whose card has an IPv4 address these rules accept keeps
+    that address. Every rank takes the leader's value; other values are
+    rejected collectively.
 
 ``TLLM_NODE_WAKE_LIBRARY`` and ``TLLM_REMOTE_WAKE_LIBRARY``
     For tests: the path of a library that exports the native node-wake helper,
@@ -245,7 +248,9 @@ Do not put credentials or authentication keys in this map. The existing
 ``ZeroMqQueue`` creates authentication material and exchanges endpoints through
 MPI bootstrap. It selects an available port; no fixed port is required in the
 map. Successful local binding alone does not establish cross-host reachability
-or firewall admission: the setup's connection does.
+or firewall admission: the setup's connection does. For ``ZeroMqQueue`` that is
+a hello the leader puts on each remote follower's queue at setup; a follower
+that does not get it within the bound keeps every rank on the original wait.
 
 An address may be local only inside a VRF, as on hosts that put each rail's
 RoCE virtual functions in a per-plane VRF: a plain bind of it fails and the
@@ -336,7 +341,8 @@ Disaggregated prefill/decode and KV connectors are supported through a shared
 quiescence vote before blocking. Every rank must have no live/waiting requests,
 pending connector work, asynchronous sends/saves, receive sessions, cancelled
 receives that are still retiring, deferred transfer responses or queued
-control/accumulated requests. One busy rank keeps
+control/accumulated requests, and must not be shutting down (a fatal error
+marks its own rank only). One busy rank keeps
 all ranks on the ordinary nonblocking executor loop, including its existing
 transfer completion/error/timeout processing. Completed requests can still own
 transfers, so an empty active-request list alone never establishes quiescence.
@@ -406,8 +412,8 @@ leader node's shared-memory segment, and duplicates the metadata communicator
 before executor workers start. Each worker creates, uses and closes its own
 notification channels. A completed loop waits, for at most one second, until
 the notices the leader sent have reached each remote follower, since closing a
-queue pair drops sends the NIC has not finished; a TCP channel's close still
-delivers what was written. In a group with RDMA followers,
+queue pair drops sends the NIC has not finished; a TCP channel's close does
+not drop what was written, though it confirms nothing. In a group with RDMA followers,
 the ranks of a completed loop then meet before any of them closes, for at most
 two seconds: a follower that closed its queue pair while the leader's flush was
 still under way would fail that flush. If a rank does not arrive in time (its

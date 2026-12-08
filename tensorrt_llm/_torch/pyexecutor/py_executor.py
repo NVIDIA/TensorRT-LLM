@@ -10947,15 +10947,17 @@ class PyExecutor:
         notification_enabled = getattr(self, "_idle_notification_runtime",
                                        None) is not None
         idle = (not control_pending and total_num_live_requests == 0
-                and len(waiting_queue) == 0 and not self.is_shutdown)
+                and len(waiting_queue) == 0)
         if idle:
             if notification_enabled:
                 # All ranks enter this vote, before any owner-local predicate
                 # can make their collective/parking choices differ. The vote
-                # counts a held cancellation, transfers and retirement as busy.
+                # counts a held cancellation, transfers, retirement and a
+                # shutdown as busy: a fatal error sets is_shutdown on its own
+                # rank only (_handle_errors), so it must not decide entry.
                 idle = can_park_idle_requests(self)
             else:
-                idle = (not pending_cancel_holds_vote
+                idle = (not self.is_shutdown and not pending_cancel_holds_vote
                         and not self._has_pending_connector_transfers()
                         and not pending_retirement)
         # Only trust the hint on the busy path; `idle`, `control_pending` and
