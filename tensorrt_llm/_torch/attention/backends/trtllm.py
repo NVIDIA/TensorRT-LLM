@@ -83,6 +83,7 @@ from .sparse.skip_softmax import SkipSoftmaxParams
 from .utils import log_attention_failure_context
 
 _SKIP_CORRECTION_SUPPORTED_SMS = frozenset((100, 103))
+_CSA2_HOST_PREP = None
 
 # Set to 0 to run the locality domains one at a time instead of concurrently.
 # Each domain still uses its own stream, workspace and metadata, so only the
@@ -461,6 +462,10 @@ class TrtllmAttentionMetadata(AttentionMetadata):
     # rows. A subclass that sequences those steps with its own per-step state
     # clears this and calls the builders itself.
     uses_base_ragged_row_hooks: ClassVar[bool] = True
+    # Opt-in flag for native C++ host-length preparation in prepare(). Off by
+    # default on the shared base class; subclasses such as CSA2TrtllmMetadata
+    # enable it once validated.
+    _native_host_lengths: ClassVar[bool] = False
     # Query tokens per generation request this step, in batch order. None
     # denotes the uniform runtime stride.
     ragged_verify_lens: Optional[List[int]] = None
@@ -1934,6 +1939,122 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         self.host_uploader.upload(key, value, destination)
         return True
 
+    def _upload_prompt_lens_h2d(self) -> None:
+        if device_copy.current() is not None:
+            # The model declares a copy plan, which owns the engine's copies. Never
+            # skipped: CUDA graph metadata of every graph key takes this buffer from
+            # one pool, so no host record proves its device contents.
+            device_copy.copy(CopySite.ATTN_PROMPT_LENS,
+                             self.prompt_lens_cuda[:self.num_seqs],
+                             self.prompt_lens_cpu[:self.num_seqs])
+        elif not self._upload_to_device(
+                "prompt_lens", self.prompt_lens_cuda[:self.num_seqs],
+                self.prompt_lens_cpu[:self.num_seqs], h2d_cache.enabled()):
+            copy_h2d_pool_shared(self.prompt_lens_cuda[:self.num_seqs],
+                                 self.prompt_lens_cpu[:self.num_seqs],
+                                 pack=True)
+
+    def _upload_kv_lens_h2d(self, kv_lens: torch.Tensor) -> None:
+        if device_copy.current() is not None:
+            device_copy.copy(CopySite.ATTN_KV_LENS,
+                             self.kv_lens_cuda[:self.num_seqs],
+                             maybe_pin_memory(kv_lens[:self.num_seqs]))
+        elif not self._upload_to_device(
+                "kv_lens", self.kv_lens_cuda[:self.num_seqs],
+                kv_lens[:self.num_seqs], step_inputs.is_open()):
+            step_inputs.copy_(self.kv_lens_cuda[:self.num_seqs],
+                              maybe_pin_memory(kv_lens[:self.num_seqs]))
+
+    def _get_native_host_views(
+        self,
+    ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+        """Return cached CPU NumPy views of the four host length output buffers."""
+        prompt_t = self.prompt_lens_cpu
+        kv_t = self.kv_lens
+        totals_t = self.host_total_kv_lens
+        types_t = self.host_request_types
+        cached = getattr(self, "_native_host_views", None)
+        if (cached is not None and cached[0][0] is prompt_t
+                and cached[0][1] is kv_t and cached[0][2] is totals_t
+                and cached[0][3] is types_t):
+            return cached[1]
+        if (prompt_t.device.type != "cpu" or kv_t.device.type != "cpu"
+                or totals_t.device.type != "cpu"
+                or types_t.device.type != "cpu"):
+            return None
+        views = (
+            prompt_t.numpy(),
+            kv_t.numpy(),
+            totals_t.numpy(),
+            types_t.numpy(),
+        )
+        self._native_host_views = ((prompt_t, kv_t, totals_t, types_t), views)
+        return views
+
+    def _try_native_host_lengths(self) -> Optional[Tuple[int, torch.Tensor]]:
+        """Compute per-sequence host length buffers via native ``host_prep.host_lengths``.
+
+        Returns ``(max_kv_len, kv_lens)`` on success, or ``None`` with all host
+        outputs untouched when any precondition fails so the PyTorch path runs.
+        """
+        if not self._native_host_lengths:
+            return None
+        global _CSA2_HOST_PREP
+        host_prep = _CSA2_HOST_PREP
+        if host_prep is None:
+            from .sparse.csa2 import host_prep as _host_prep
+            _CSA2_HOST_PREP = _host_prep
+            host_prep = _host_prep
+        num_seqs = self.num_seqs
+        kv_cache_params = self.kv_cache_params
+        seq_lens_kv = self.seq_lens_kv
+        if (self.kv_cache_manager is None or kv_cache_params is None
+                or not kv_cache_params.use_cache or self.enable_flash_mla
+                or self.enable_helix or self.fp4_mla_state is not None
+                or num_seqs == 0 or seq_lens_kv is None
+                or seq_lens_kv.device.type != "cpu"
+                or seq_lens_kv.dtype != torch.int32
+                or not host_prep.available()):
+            return None
+        views = self._get_native_host_views()
+        if views is None:
+            return None
+        prompt_lens = self.prompt_lens
+        cached = kv_cache_params.num_cached_tokens_per_seq
+        if isinstance(prompt_lens, torch.Tensor):
+            if (prompt_lens.device.type != "cpu" or prompt_lens.ndim != 1
+                    or prompt_lens.dtype not in (torch.int32, torch.int64)):
+                return None
+            prompt_lens = prompt_lens.numpy()
+        if isinstance(cached, torch.Tensor):
+            if (cached.device.type != "cpu" or cached.ndim != 1
+                    or cached.dtype not in (torch.int32, torch.int64)):
+                return None
+            cached = cached.numpy()
+        if (not isinstance(prompt_lens, (list, tuple, np.ndarray))
+                or not isinstance(cached, (list, tuple, np.ndarray)) or
+            (isinstance(prompt_lens, np.ndarray) and prompt_lens.ndim != 1)
+                or (isinstance(cached, np.ndarray) and cached.ndim != 1)
+                or len(prompt_lens) != num_seqs or len(cached) != num_seqs):
+            return None
+        out_prompt, out_host_kv, out_totals, out_request_types = views
+        kv = np.empty(num_seqs, dtype=np.int32)
+        max_kv_len = host_prep.host_lengths(
+            prompt_lens,
+            cached,
+            seq_lens_kv.numpy(),
+            self.num_contexts,
+            kv_cache_params.num_extra_kv_tokens,
+            out_prompt,
+            kv,
+            out_host_kv,
+            out_totals,
+            out_request_types,
+        )
+        if max_kv_len is None:
+            return None
+        return max_kv_len, torch.from_numpy(kv)
+
     def prepare(self) -> None:
         super().prepare()
         self.context_plan = None
@@ -1960,103 +2081,107 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             self.kv_cache_block_offsets = None
             self.block_ids_per_seq = None
 
-        prompt_lens = torch.as_tensor(
-            self.prompt_lens,
-            dtype=torch.int,
-            device='cpu',
-        )
-        self.prompt_lens_cpu[:self.num_seqs].copy_(prompt_lens)
-        if device_copy.current() is not None:
-            # The model declares a copy plan, which owns the engine's copies. Never
-            # skipped: CUDA graph metadata of every graph key takes this buffer from
-            # one pool, so no host record proves its device contents.
-            device_copy.copy(CopySite.ATTN_PROMPT_LENS,
-                             self.prompt_lens_cuda[:self.num_seqs],
-                             self.prompt_lens_cpu[:self.num_seqs])
-        elif not self._upload_to_device(
-                "prompt_lens", self.prompt_lens_cuda[:self.num_seqs],
-                self.prompt_lens_cpu[:self.num_seqs], h2d_cache.enabled()):
-            copy_h2d_pool_shared(self.prompt_lens_cuda[:self.num_seqs],
-                                 self.prompt_lens_cpu[:self.num_seqs],
-                                 pack=True)
-
-        # number of tokens in the kv cache for each sequence in the batch
-        cached_token_lens = torch.tensor(
-            self.kv_cache_params.num_cached_tokens_per_seq,
-            dtype=torch.int,
-            device='cpu',
-        ) if self.kv_cache_params.use_cache else None
-
-        self._prepare_helix_context_slots(cached_token_lens)
-
-        if self.enable_flash_mla:
-            self.prepare_flash_mla()
-
-        # number of tokens needed in the kv cache for each sequence after the next pass.
-        if self.enable_helix:
-            # If helix is inactive, attend to the previously cached tokens only.
-            assert cached_token_lens is not None, "cached_token_lens should be set for helix"
-            # The helix per-sequence buffers are GENERATION-relative: the
-            # packing loops in model_engine append only for extend and plain
-            # generation rows, so update_helix_param writes exactly
-            # [0, num_generations). Every device consumer indexes them the
-            # same way (the MLA rope generation kernel, the XQA preprocessing
-            # kernels, the FP4 MLA generation kernel), so the host read cannot
-            # slice them from 0 against a contexts-first cached_token_lens:
-            # that both shifts every pairing by num_contexts and reads past
-            # the written region, which for helix_is_inactive_rank_cpu is
-            # uninitialized memory. Pair them with the generation slice of the
-            # batch-indexed tensors instead.
-            num_gen = self.num_generations
-            gen = slice(self.num_contexts, self.num_seqs)
-            # Context rows are not part of a verify group and are not packed
-            # into the helix buffers at all; they append every one of their
-            # tokens, exactly like the non-helix path below.
-            kv_lens = cached_token_lens + self.seq_lens_kv
-            if self._helix_spec_tokens_valid:
-                # Speculative verify groups: a group may straddle a page
-                # boundary, so ownership of this step's new tokens is a
-                # per-sequence COUNT, not a boolean. Provisional host values;
-                # recompute_helix_spec_buffers overrides the device copy
-                # after the overlap correction.
-                kv_lens[gen] = (cached_token_lens[gen] +
-                                self.helix_owned_new_tokens_cpu[:num_gen])
+        native_lengths = self._try_native_host_lengths()
+        max_kv_len = None
+        if native_lengths is not None:
+            max_kv_len, kv_lens = native_lengths
+            self._upload_prompt_lens_h2d()
+            self._upload_kv_lens_h2d(kv_lens)
+            if self.enable_context_mla_with_cached_kv:
+                cached_token_lens = torch.tensor(
+                    self.kv_cache_params.num_cached_tokens_per_seq,
+                    dtype=torch.int,
+                    device='cpu',
+                )
+                self._prepare_helix_context_slots(cached_token_lens)
+                self.prepare_context_mla_with_cached_kv(cached_token_lens,
+                                                        kv_lens)
             else:
-                inactive_rank = self.helix_is_inactive_rank_cpu[:num_gen]
-                kv_lens[gen] = torch.where(inactive_rank,
-                                           cached_token_lens[gen], kv_lens[gen])
+                self.helix_context_local_slots = None
         else:
-            kv_lens = cached_token_lens + \
-                self.seq_lens_kv if cached_token_lens is not None else self.seq_lens_kv
+            prompt_lens = torch.as_tensor(
+                self.prompt_lens,
+                dtype=torch.int,
+                device='cpu',
+            )
+            self.prompt_lens_cpu[:self.num_seqs].copy_(prompt_lens)
+            self._upload_prompt_lens_h2d()
 
-        # self.kv_lens is the valid kv cache length, while the self.kv_lens_cuda is
-        # the sequence length including the cached tokens and the input tokens.
-        self.kv_lens[:self.num_seqs].copy_(
-            kv_lens + self.kv_cache_params.num_extra_kv_tokens)
-        if device_copy.current() is not None:
-            device_copy.copy(CopySite.ATTN_KV_LENS,
-                             self.kv_lens_cuda[:self.num_seqs],
-                             maybe_pin_memory(kv_lens[:self.num_seqs]))
-        elif not self._upload_to_device(
-                "kv_lens", self.kv_lens_cuda[:self.num_seqs],
-                kv_lens[:self.num_seqs], step_inputs.is_open()):
-            step_inputs.copy_(self.kv_lens_cuda[:self.num_seqs],
-                              maybe_pin_memory(kv_lens[:self.num_seqs]))
-        # total kv lens for context requests and generation requests, without extra tokens
-        self.host_total_kv_lens[0] = kv_lens[:self.num_contexts].sum().item()
-        self.host_total_kv_lens[1] = kv_lens[self.num_contexts:self.
-                                             num_seqs].sum().item()
-        self.host_request_types[:self.num_contexts].fill_(0)
-        self.host_request_types[self.num_contexts:self.num_seqs].fill_(1)
+            # number of tokens in the kv cache for each sequence in the batch
+            kv_cache_params = self.kv_cache_params
+            cached_token_lens = torch.tensor(
+                kv_cache_params.num_cached_tokens_per_seq,
+                dtype=torch.int,
+                device='cpu',
+            ) if (kv_cache_params is not None
+                  and kv_cache_params.use_cache) else None
 
-        # prepare for kv cache reuse/chunked context in MLA
-        if self.enable_context_mla_with_cached_kv:
-            self.prepare_context_mla_with_cached_kv(cached_token_lens, kv_lens)
+            self._prepare_helix_context_slots(cached_token_lens)
+
+            if self.enable_flash_mla:
+                self.prepare_flash_mla()
+
+            # number of tokens needed in the kv cache for each sequence after the next pass.
+            if self.enable_helix:
+                # If helix is inactive, attend to the previously cached tokens only.
+                assert cached_token_lens is not None, "cached_token_lens should be set for helix"
+                # The helix per-sequence buffers are GENERATION-relative: the
+                # packing loops in model_engine append only for extend and plain
+                # generation rows, so update_helix_param writes exactly
+                # [0, num_generations). Every device consumer indexes them the
+                # same way (the MLA rope generation kernel, the XQA preprocessing
+                # kernels, the FP4 MLA generation kernel), so the host read cannot
+                # slice them from 0 against a contexts-first cached_token_lens:
+                # that both shifts every pairing by num_contexts and reads past
+                # the written region, which for helix_is_inactive_rank_cpu is
+                # uninitialized memory. Pair them with the generation slice of the
+                # batch-indexed tensors instead.
+                num_gen = self.num_generations
+                gen = slice(self.num_contexts, self.num_seqs)
+                # Context rows are not part of a verify group and are not packed
+                # into the helix buffers at all; they append every one of their
+                # tokens, exactly like the non-helix path below.
+                kv_lens = cached_token_lens + self.seq_lens_kv
+                if self._helix_spec_tokens_valid:
+                    # Speculative verify groups: a group may straddle a page
+                    # boundary, so ownership of this step's new tokens is a
+                    # per-sequence COUNT, not a boolean. Provisional host values;
+                    # recompute_helix_spec_buffers overrides the device copy
+                    # after the overlap correction.
+                    kv_lens[gen] = (cached_token_lens[gen] +
+                                    self.helix_owned_new_tokens_cpu[:num_gen])
+                else:
+                    inactive_rank = self.helix_is_inactive_rank_cpu[:num_gen]
+                    kv_lens[gen] = torch.where(inactive_rank,
+                                               cached_token_lens[gen],
+                                               kv_lens[gen])
+            else:
+                kv_lens = cached_token_lens + \
+                    self.seq_lens_kv if cached_token_lens is not None else self.seq_lens_kv
+
+            # self.kv_lens is the valid kv cache length, while the self.kv_lens_cuda is
+            # the sequence length including the cached tokens and the input tokens.
+            self.kv_lens[:self.num_seqs].copy_(
+                kv_lens + self.kv_cache_params.num_extra_kv_tokens)
+            self._upload_kv_lens_h2d(kv_lens)
+            # total kv lens for context requests and generation requests, without extra tokens
+            self.host_total_kv_lens[0] = kv_lens[:self.num_contexts].sum().item(
+            )
+            self.host_total_kv_lens[1] = kv_lens[self.num_contexts:self.
+                                                 num_seqs].sum().item()
+            self.host_request_types[:self.num_contexts].fill_(0)
+            self.host_request_types[self.num_contexts:self.num_seqs].fill_(1)
+
+            # prepare for kv cache reuse/chunked context in MLA
+            if self.enable_context_mla_with_cached_kv:
+                self.prepare_context_mla_with_cached_kv(cached_token_lens,
+                                                        kv_lens)
 
         # kv block offsets
         assert self.request_ids is not None
         if self.kv_cache_manager is not None:
-            max_kv_len = int(self.kv_lens[:self.num_seqs].max())
+            if max_kv_len is None:
+                max_kv_len = int(self.kv_lens[:self.num_seqs].max())
             assert max_kv_len <= self.kv_cache_manager.max_seq_len, (
                 f"The max KV cache length of input sequences ({max_kv_len}) "
                 f"exceeds the KV cache manager's maximum supported length "
@@ -2208,6 +2333,10 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             self._prepare_ragged_row_kv_lens(row_kv_lens)
             self._prepare_token_major_gen_rows(row_kv_lens)
 
+        # Refresh FMHA plans before forward, including CUDA graph capture and replay.
+        for fmha_cls in step_planning_fmha_lib_classes():
+            fmha_cls.plan_step(self)
+
     @property
     def redirects_mixed_precision_block_offsets(self) -> bool:
         """Dense attention: the block offsets of held blocks point at the high layer's blocks."""
@@ -2315,12 +2444,6 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                                 int(manager.kv_offset[pool_id]),
                                 pool_block_offsets[:, 1],
                                 out=pool_block_offsets[:, 1])
-
-        # Per-step host planning of the enabled FMHA libraries that plan steps
-        # (Fmha.plan_step). It must run here, ahead of every forward of the
-        # step, so that under CUDA graphs it precedes both capture and replay.
-        for fmha_cls in step_planning_fmha_lib_classes():
-            fmha_cls.plan_step(self)
 
     def _on_mixed_precision_kv_prepared(self, view) -> None:
         """Lay out the staging pages as TRTLLM block offsets for this batch."""
@@ -2541,7 +2664,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         ``prepare()``), no FP4-MLA state, no helix / cross attention / locality
         domains / flash-MLA / MLA cached-kv prefill handling, no mixed-precision
         KV staging or cold-page window (prepare() redirects its block offsets),
-        and a KV cache manager with a known block size.
+        no FMHA step planner, and a KV cache manager with a known block size.
         """
         return (type(self) is TrtllmAttentionMetadata
                 and self.fp4_mla_state is None
@@ -2554,7 +2677,8 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                 and not self._has_mixed_precision_staging()
                 and self.mixed_precision_high_block_table is None
                 and self.kv_cache_params is not None
-                and self.kv_cache_params.use_cache)
+                and self.kv_cache_params.use_cache
+                and not step_planning_fmha_lib_classes())
 
     def prepare_steady_gen_step(self, num_real: int, *,
                                 refresh_block_offsets: bool) -> None:
@@ -3852,6 +3976,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         cache_context_plan: bool = False,
         context_fmha_head_dim_per_stage_kv: int = 0,
         context_last_rows_only: bool = False,
+        fmha_libs: list[str | type["Fmha"]] | None = None,
+        use_fmha_libs_env: bool = True,
         **kwargs,
     ) -> None:
         """
@@ -3883,6 +4009,9 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                 kernel from that plan (dense, non-sparse layers only).
             context_fmha_head_dim_per_stage_kv (int): See the class attribute.
             context_last_rows_only (bool): See the class attribute.
+            fmha_libs: Ordered FMHA names or classes for this layer. None
+                uses the default candidates.
+            use_fmha_libs_env: Apply TLLM_FMHA_LIBS to the layer's candidates.
         """
         super().__init__(layer_idx, num_heads, head_dim, num_kv_heads,
                          quant_config, **kwargs)
@@ -3954,6 +4083,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         self.kv_scale_orig_quant = 1.0 / self.kv_cache_scaling_factor
 
         self.local_layer_idx: Optional[int] = None
+        self._fmha_libs = None if fmha_libs is None else tuple(fmha_libs)
+        self._use_fmha_libs_env = use_fmha_libs_env
         self._fmha_manager: Optional[FmhaManager] = None
         self.gqa_decode = gqa_decode
         if context_fmha_head_dim_per_stage_kv < 0 or (
@@ -4029,22 +4160,28 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
 
     def update_quant_config(self, new_quant_config: Optional[QuantConfig]):
         self._set_layer_quant_config(new_quant_config)
-        self._fmha_manager = FmhaManager(self)
+        self._rebuild_fmha_manager()
+
+    def _rebuild_fmha_manager(self) -> None:
+        manager = FmhaManager(self,
+                              fmha_libs=self._fmha_libs,
+                              use_fmha_libs_env=self._use_fmha_libs_env)
+        self._fmha_manager = manager
         # Every layer input of the FMHA selection and of the context workspace size.
         self._context_plan_layer_key = ()
         if self.cache_context_plan:
             self._context_plan_layer_key = (tuple(
-                type(fmha)
-                for fmha in self._fmha_manager.fmha_libs), self.num_heads,
+                type(fmha) for fmha in manager.fmha_libs), self.num_heads,
                                             self.num_kv_heads, self.head_dim,
                                             self.rope_dim, self.quant_mode,
                                             self.position_embedding_type,
                                             self.attention_chunk_size,
                                             self.q_scaling, self.kv_cache_dtype)
         from .fmha.gqa_decode import GqaDecodeFmha
-        self.gqa_decode_fmha = next((fmha
-                                     for fmha in self._fmha_manager.fmha_libs
-                                     if isinstance(fmha, GqaDecodeFmha)), None)
+        self.gqa_decode_fmha = next(
+            (fmha
+             for fmha in manager.fmha_libs if isinstance(fmha, GqaDecodeFmha)),
+            None)
 
     @classmethod
     def runtime_workspace_bytes_per_token(cls, model_config: "ModelConfig",

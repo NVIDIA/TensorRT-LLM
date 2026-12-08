@@ -71,6 +71,7 @@ worker_config:
       free_gpu_memory_fraction: 0.85
       dtype: fp8_ds_mla
     cache_transceiver_config:
+      kv_transfer_timeout_ms: 600000
       backend: NIXL
       transceiver_runtime: PYTHON
     speculative_config: &dspark
@@ -101,6 +102,7 @@ worker_config:
       free_gpu_memory_fraction: 0.85
       dtype: fp8_ds_mla
     cache_transceiver_config:
+      kv_transfer_timeout_ms: 600000
       backend: NIXL
       transceiver_runtime: PYTHON
     speculative_config: *dspark
