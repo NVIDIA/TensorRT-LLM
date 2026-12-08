@@ -1388,6 +1388,9 @@ def read_media_bytes(item: str | Path | bytes) -> bytes:
     if isinstance(item, bytes):
         _check_media_size(len(item), _MAX_RESPONSE_BYTES)
         return item
+    if isinstance(item, Path):
+        # A path is a local file even when its name looks like a URL.
+        return _safe_read_local_file(str(item), max_bytes=_MAX_RESPONSE_BYTES)
     location = str(item)
     parsed = urlparse(location)
     if parsed.scheme in ("http", "https"):

@@ -2341,7 +2341,8 @@ class NemotronHMultimodalInputProcessor(
             # Reject before encoding; forward would fail the whole batch.
             raise ValueError(
                 "EVS video pruning is not supported for mixed-modality "
-                "requests (image/video/audio in the same prompt)."
+                "requests (image/video/audio in the same prompt); set "
+                "video_pruning_rate to 0 to serve them."
             )
         images = mm_data.get("image", None)
         videos = mm_data.get("video", None)

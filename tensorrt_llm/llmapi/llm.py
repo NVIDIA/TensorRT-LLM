@@ -1527,7 +1527,8 @@ class BaseLLM:
                 assert multimodal_params is not None
                 typed_layout = self.input_processor.get_disagg_prefill_inputs(
                     prompt_token_ids, multimodal_params)
-            if (prompt_token_ids != layout.prompt_token_ids or
+            if (self._normalize_token_ids(prompt_token_ids, "prompt_token_ids")
+                    != layout.prompt_token_ids or
                 (typed_layout is not None
                  and _conflicting_mm_field(typed_layout, layout, vars(layout)))
                     or (mm_input is not None

@@ -1460,7 +1460,10 @@ def int32_to_hexdigest(int32_values: list[int]) -> str:
     """Recover the 256-bit digest carried by eight signed KV event words."""
     if len(int32_values) != 8:
         raise ValueError(f"Expected 8 int32 values, got {len(int32_values)}")
-    return struct.pack(">8i", *int32_values).hex()
+    try:
+        return struct.pack(">8i", *int32_values).hex()
+    except struct.error as error:
+        raise ValueError(f"Expected 8 int32 values: {error}") from error
 
 
 # Keys in py_multimodal_data that carry metadata (not vision/audio content).
