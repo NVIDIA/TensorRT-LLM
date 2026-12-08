@@ -920,6 +920,27 @@ _SM107_GENERIC_KERNEL_BUCKETS: frozenset[int] = frozenset()
 _SM107_IN_KERNEL_FC2_REDUCE_BUCKETS: frozenset[int] = frozenset({32})
 
 
+# Plain TMA bulk scale-factor transport (sf_plain_transport=True) avoids the 2x LL wire bloat and
+# word-by-word LL polling once the received plain SF plane reaches 4 MiB (16 MiB double-buffered LL
+# inbox), while keeping tagged LL words for smaller and EP4 launches where LL's lower fence latency
+# wins. Capping row width at 512 B (hidden <= 8192) bounds plain refine staging SMEM at 132 KiB
+# (~148 KiB refine lifetime, safely within GenphaseTokenComm.default_smem_limit_bytes = 227 KiB).
+_SM107_GENPHASE_SF_PLAIN_MIN_BYTES = 4 << 20
+_SM107_GENPHASE_SF_PLAIN_MAX_ROW_BYTES = 512
+
+
+def _sm107_genphase_sf_plain_transport(
+    world_size: int, max_tokens_per_rank: int, hidden_size: int
+) -> bool:
+    sf_row_bytes = megamoe_activation_sf_bytes_per_row(int(hidden_size))
+    if sf_row_bytes > _SM107_GENPHASE_SF_PLAIN_MAX_ROW_BYTES:
+        return False
+    return (
+        int(world_size) * int(max_tokens_per_rank) * sf_row_bytes
+        >= _SM107_GENPHASE_SF_PLAIN_MIN_BYTES
+    )
+
+
 def _sm107_tactic_bucket(max_tokens_per_rank: int) -> Optional[int]:
     if (
         min(_SM107_GENPHASE_TACTICS) <= max_tokens_per_rank
@@ -1456,7 +1477,7 @@ def _construct_megamoe_kernel(
             ugpu_kernel_cls = RubinInferenceMegaMoE
     impl_desc = ImplDesc(impl_values)
 
-    def construct(kernel_cls):
+    def construct(kernel_cls, desc=impl_desc):
         # ProblemDesc.validate ignores undeclared keys, so a kernel without the SwiGLU
         # constants would silently run plain SwiGLU.
         if (
@@ -1464,10 +1485,17 @@ def _construct_megamoe_kernel(
             and "swiglu_alpha" not in kernel_cls.problem_desc_require()
         ):
             raise NotImplementedError(f"{kernel_cls.__name__} does not support swiglu_alpha.")
-        return kernel_cls(problem_desc, impl_desc)
+        return kernel_cls(problem_desc, desc)
 
     def construct_genphase():
-        kernel = construct(RubinInferenceGenphaseMegaMoE)
+        gen_impl_desc = (
+            ImplDesc({**impl_values, "sf_plain_transport": True})
+            if _sm107_genphase_sf_plain_transport(
+                common["world_size"], common["max_tokens_per_rank"], hidden_size
+            )
+            else impl_desc
+        )
+        kernel = construct(RubinInferenceGenphaseMegaMoE, gen_impl_desc)
         # The gen kernel addresses activation rows by its padded strides, while the backend
         # stages compact rows (megamoe_activation_sf_bytes_per_row); with dynamic layouts a
         # mismatch is only caught by a trap at launch, so reject it here (e.g. hidden 2880).
