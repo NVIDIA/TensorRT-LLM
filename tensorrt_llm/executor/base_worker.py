@@ -61,8 +61,10 @@ from .ipc import IpcQueue
 from .logprobs import (LogProbsResult, compute_prompt_logprobs,
                        prompt_logprobs_from_reduced, reduce_prompt_logprobs)
 from .request import GenerationRequest, LoRARequest, PostprocParams
-from .shm_postproc_relay import (RelayLaneFaultError, ShmProxyQueue,
-                                 handle_relay_lane_fault)
+from .shm_postproc_relay import (RelayLaneFaultError, RelayOversizeFrameError,
+                                 ShmProxyQueue, handle_relay_dead,
+                                 handle_relay_lane_fault, handle_relay_oversize,
+                                 retry_pending_relay_errors)
 from .startup_checks import no_visible_gpu_error
 from .utils import (ErrorResponse, PackedResponses, PostprocWorkerConfig,
                     RequestError, ResponseWrapper, bucket_responses_by_frontend,
@@ -2087,11 +2089,15 @@ class AwaitResponseHelper:
             pp_queues = self.worker.postproc_queues
             relay = (pp_queues[0].relay if pp_queues
                      and isinstance(pp_queues[0], ShmProxyQueue) else None)
+            relay_dead = False
             for wid, batch in enumerate(postproc_batches):
                 if not batch:
                     continue
                 try:
                     pp_queues[wid].put(batch)
+                except RelayOversizeFrameError as exc:
+                    handle_relay_oversize(self.worker, relay, wid,
+                                          exc.failed_requests, rsp_batch)
                 except RelayLaneFaultError as exc:
                     batch_pairs = [
                         (inp.rsp.client_id, getattr(inp.rsp, "request_id", -1))
@@ -2101,10 +2107,25 @@ class AwaitResponseHelper:
                     handle_relay_lane_fault(
                         self.worker, relay, wid,
                         (*batch_pairs, *exc.failed_requests), rsp_batch)
-            if relay is not None:
-                for wid, failed_reqs in relay.poll_new_faults():
-                    handle_relay_lane_fault(self.worker, relay, wid,
-                                            failed_reqs, rsp_batch)
+                except RuntimeError as exc:
+                    if relay is None:
+                        raise
+                    relay_dead = True
+                    handle_relay_dead(self.worker, relay,
+                                      postproc_batches[wid:], exc, rsp_batch)
+                    break
+            if relay is not None and not relay_dead:
+                retry_pending_relay_errors(self.worker, relay)
+                if (rc := relay.is_child_dead()) is not None:
+                    handle_relay_dead(
+                        self.worker, relay, (),
+                        RuntimeError(
+                            f"shm_postproc_relay child exited unexpectedly (rc={rc})"
+                        ), rsp_batch)
+                else:
+                    for wid, failed_reqs in relay.poll_new_faults():
+                        handle_relay_lane_fault(self.worker, relay, wid,
+                                                failed_reqs, rsp_batch)
 
         if rsp_batch:
             if (lanes := self.worker.frontend_result_queues) is not None:

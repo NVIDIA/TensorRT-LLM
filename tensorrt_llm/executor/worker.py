@@ -22,6 +22,7 @@ import time
 import traceback
 from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import wait as wait_futures
 from pathlib import Path
 from typing import List, Optional
 
@@ -519,6 +520,7 @@ def worker_main(
 
     shm_relay: Optional[ShmPostprocRelay] = None
     postproc_worker_pool: Optional[ProcessPoolExecutor] = None
+    postprocess_worker_futures = []
     proxy_result_addrs: Optional[List[tuple[str, Optional[bytes]]]] = None
 
     if is_leader:
@@ -629,7 +631,7 @@ def worker_main(
     postproc_shutting_down = False
 
     def stop_local_postproc_workers(*, shutdown_pool: bool = False) -> None:
-        nonlocal shm_relay, postproc_shutting_down, worker_publisher_stopped
+        nonlocal shm_relay, postproc_shutting_down, worker_publisher_stopped, postproc_worker_pool
         postproc_shutting_down = True
         pub_stopped = True
         resp_t = getattr(worker, "await_response_thread", None) if (
@@ -656,18 +658,40 @@ def worker_main(
             shm_relay = None
         all_failed = bool(failed_wids) and len(failed_wids) >= len(result_queues
                                                                    or ())
-        if postproc_worker_pool is not None and (shutdown_pool or all_failed):
+        if postproc_worker_pool is not None and (shutdown_pool or failed_wids):
+            if failed_wids and not shutdown_pool and not all_failed:
+                # Let healthy postprocess lanes drain their quit sentinels before
+                # retiring any remaining tasks blocked on faulted lanes.
+                healthy_futs = [
+                    fut for idx, fut in enumerate(postprocess_worker_futures)
+                    if idx not in failed_wids
+                ]
+                if healthy_futs:
+                    wait_futures(healthy_futs, timeout=5.0)
             if failed_wids:
                 logger.warning(
                     f"Postproc quit failed ({failed_wids}); terminating pool.")
-            for p in list((getattr(postproc_worker_pool, "_processes", None)
-                           or {}).values()):
+            procs = list((getattr(postproc_worker_pool, "_processes", None)
+                          or {}).values())
+            for p in procs:
                 try:
                     p.terminate()
                 except OSError:
                     pass
-            if shutdown_pool:
-                postproc_worker_pool.shutdown(wait=False, cancel_futures=True)
+            for p in procs:
+                if callable(getattr(p, "join", None)):
+                    try:
+                        p.join(timeout=1.0)
+                        if callable(
+                                getattr(p, "is_alive",
+                                        None)) and p.is_alive() and callable(
+                                            getattr(p, "kill", None)):
+                            p.kill()
+                            p.join(timeout=0.5)
+                    except OSError:
+                        pass
+            postproc_worker_pool.shutdown(wait=False, cancel_futures=True)
+            postproc_worker_pool = None
 
     def notify_proxy_threads_to_quit(raise_on_failure: bool = True) -> None:
         nonlocal notified_proxy_threads, worker_publisher_stopped, all_result_lanes_failed
@@ -775,7 +799,6 @@ def worker_main(
             assert result_queues is not None
             stop_local_postproc_workers()
 
-    postprocess_worker_futures = []
     if is_leader and postproc_worker_config.enabled:
         logger_debug(f"initiate postprocess workers...", "yellow")
 
