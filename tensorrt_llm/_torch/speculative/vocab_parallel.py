@@ -188,7 +188,8 @@ def _pack_argmax_embedding(
     packet = packets + row * (WORDS + 2)
     tl.store(packet, score.to(tl.int32, bitcast=True))
     tl.store(packet + 1, local_id + vocab_offset)
-    packed_embedding = tl.load(weight + local_id * WORDS + offsets, offsets < WORDS)
+    weight_row = weight + local_id.to(tl.int64) * WORDS
+    packed_embedding = tl.load(weight_row + offsets, offsets < WORDS)
     tl.store(packet + 2 + offsets, packed_embedding, offsets < WORDS)
 
 

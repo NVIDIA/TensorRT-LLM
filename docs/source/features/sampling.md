@@ -357,7 +357,9 @@ For linear EAGLE3 with two tensor-parallel ranks, set
 embedding in the same NCCL all-gather that selects the token. This applies
 between draft passes for decode-only batches of up to 32 requests when the
 draft head and input embedding use matching, unpadded vocabulary shards
-and the low-latency TP key exchange is unavailable.
+and the low-latency TP key exchange is unavailable. Both TP ranks must
+enable the setting and agree on the packet format when loading the model.
+To change the setting, restart the TP group.
 
 ## Beam search
 

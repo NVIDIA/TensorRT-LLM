@@ -500,9 +500,6 @@ class Eagle3OneModelWorker(SpecWorkerBase):
 
         # Mode flag: True = MTP Eagle one-model, False = Eagle3 one-model.
         self.is_mtp_eagle = spec_config.spec_dec_mode.is_mtp_eagle_one_model()
-        self._exchange_draft_embeddings = os.environ.get(
-            EAGLE3_EMBEDDING_EXCHANGE_ENV_VAR, "0").strip() == "1"
-
         # SA enhancer (common to both modes)
         self.sa_enhancer: Optional[SADraftEnhancer] = None
         if getattr(spec_config, 'sa_config', None) is not None:
@@ -553,6 +550,40 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 and not self._uses_external_shared_target_kv):
             self._promotion_stream = torch.cuda.Stream()
             self._promotion_done = torch.cuda.Event()
+
+    def prepare_draft_embedding_exchange(self, draft_model: nn.Module) -> None:
+        """Agree on the draft packet format once, after loading the weights."""
+        self._exchange_draft_embeddings = False
+        mapping = self.mapping
+        if (self.is_mtp_eagle or mapping is None or mapping.world_size != 2
+                or mapping.tp_size != 2 or mapping.enable_attention_dp):
+            return
+
+        from ..distributed.mnnvl_memory import TpMnnvlMemory
+        from ..models.modeling_speculative import Eagle3DraftModel
+
+        signature = None
+        model = getattr(draft_model, "model", None)
+        if (os.environ.get(EAGLE3_EMBEDDING_EXCHANGE_ENV_VAR, "0").strip()
+                == "1" and type(model) is Eagle3DraftModel and self._d2t is None
+                and self.key_exchange is None
+                and self._draft_head_shards(draft_model, False)):
+            embedding = model.embed_tokens
+            if supports_argmax_embedding_exchange(draft_model.lm_head,
+                                                  embedding):
+                signature = (embedding.num_embeddings,
+                             embedding.weight.shape[1], embedding.weight.dtype)
+
+        # A rank with the flag disabled must also participate in setup.
+        signatures = TpMnnvlMemory.get_comm(mapping).allgather(signature)
+        if signature is not None:
+            self._exchange_draft_embeddings = (len(signatures)
+                                               == mapping.tp_size
+                                               and all(peer == signature
+                                                       for peer in signatures))
+            if not self._exchange_draft_embeddings:
+                logger.warning("EAGLE3 draft embedding exchange requires both "
+                               "TP ranks to agree on the packet format.")
 
     def _step0_draft_layer_picks_rows(self, draft_model: nn.Module,
                                       use_epilogue: bool) -> bool:
@@ -937,23 +968,16 @@ class Eagle3OneModelWorker(SpecWorkerBase):
         num_gens = batch_size - num_contexts
         next_draft_tokens = []
         draft_embedding = None
-        if (self._exchange_draft_embeddings and not self.is_mtp_eagle
+        if (not self.is_mtp_eagle and self._exchange_draft_embeddings
                 and runtime_draft_len > 1 and num_contexts == 0
                 and 0 < batch_size <= 32 and spec_metadata.is_all_greedy_sample
-                and self._d2t is None and self.key_exchange is None
                 and self._draft_head_shards(
                     draft_model, spec_metadata.wants_advanced_draft_sampling)):
-            from ..models.modeling_speculative import Eagle3DraftModel
-
-            if type(draft_model.model) is Eagle3DraftModel:
-                embedding = draft_model.model.embed_tokens
-                if supports_argmax_embedding_exchange(draft_model.lm_head,
-                                                      embedding):
-                    draft_embedding = embedding
-                    self._log_shard_path_once(
-                        ("draft_embedding", ), lambda:
-                        ("greedy draft tokens share an NCCL all-gather with "
-                         "their next-step embeddings"))
+            draft_embedding = draft_model.model.embed_tokens
+            self._log_shard_path_once(
+                ("draft_embedding", ), lambda:
+                ("greedy draft tokens share an NCCL all-gather with "
+                 "their next-step embeddings"))
         # MTP Eagle: step 0's gather ids, hidden rows, later positions and
         # step-0 -> 1 metadata update in one launch (the step-0 epilogue). It
         # reads the pre-loop sequence lengths, since it writes the live ones.

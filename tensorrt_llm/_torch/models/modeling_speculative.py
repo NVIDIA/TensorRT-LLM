@@ -2277,8 +2277,13 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
     def post_load_weights(self) -> None:
         super().post_load_weights()
         if self.spec_worker is not None:
+            from ..speculative.eagle3 import Eagle3OneModelWorker
+
             # Collective over the TP group; every rank loads in step.
             self.spec_worker.prepare_vocab_sharded_sampling(self.lm_head)
+            if isinstance(self.spec_worker, Eagle3OneModelWorker):
+                self.spec_worker.prepare_draft_embedding_exchange(
+                    self.draft_model)
 
     @property
     def samples_from_vocab_shards(self) -> bool:

@@ -48,6 +48,7 @@ from tensorrt_llm._torch.nccl_window_graph import nccl_window_graph_capture
 from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
 from tensorrt_llm._torch.speculative.vocab_parallel import (
+    EAGLE3_EMBEDDING_EXCHANGE_ENV_VAR,
     VocabParallelHead,
     VocabShardedLogits,
     _PairExchange,
@@ -205,6 +206,142 @@ def _argmax_embedding_check(rank, tp, mnnvl):
     local.copy_(_shard(full, rank))
     graph.replay()
     check(output)
+
+
+@torch.inference_mode()
+def _eagle3_embedding_handoff_check(rank, tp, mnnvl):
+    from tensorrt_llm._torch.models.modeling_speculative import Eagle3DraftModel
+    from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
+    from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker
+    from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
+
+    head, vocab = _make_head(rank, tp, mnnvl)
+    lm_head = head.lm_head
+    embedding = Embedding(
+        vocab,
+        HIDDEN,
+        dtype=torch.bfloat16,
+        mapping=lm_head.mapping,
+        tensor_parallel_mode=TensorParallelMode.COLUMN,
+    ).cuda()
+    token_ids = ([1, SHARD + 2, 3], [SHARD + 4, 5, SHARD + 6])
+    full_embedding = torch.arange(vocab, device="cuda", dtype=torch.int32)
+    full_embedding = (full_embedding % 173).to(torch.bfloat16)
+    full_embedding = full_embedding[:, None].repeat(1, HIDDEN)
+    embedding.weight.copy_(full_embedding[rank * SHARD : (rank + 1) * SHARD])
+    lm_head.weight.zero_()
+    for column, token in enumerate(token_ids[0] + token_ids[1]):
+        if rank == token // SHARD:
+            lm_head.weight[token % SHARD, column] = 1
+
+    # Feed chosen hidden vectors through the real LM head while recording the
+    # embeddings that reach the real Eagle3 draft forward's decoder layer.
+    hidden = torch.eye(HIDDEN, device="cuda", dtype=torch.bfloat16)[:3].clone()
+    seen_embeddings = []
+    lookups = []
+
+    def decoder_layer(*, embeds, **kwargs):
+        step = len(seen_embeddings)
+        seen_embeddings.append(embeds)
+        return hidden[step].expand(embeds.shape[0], -1), None
+
+    model = object.__new__(Eagle3DraftModel)
+    torch.nn.Module.__init__(model)
+    model.embed_tokens = embedding
+    model.midlayer = decoder_layer
+    model.norm = lambda states, residual: (states, states)
+    model.num_layers = 1
+    model.supports_pick_rows = False
+    model.dtype = torch.bfloat16
+    model._eh_proj_before_attn = False
+    model._return_hidden_post_norm = False
+    draft_model = SimpleNamespace(model=model, lm_head=lm_head, logits_processor=LogitsProcessor())
+    spec_config = SimpleNamespace(
+        spec_dec_mode=SpeculativeDecodingMode.EAGLE3_ONE_MODEL,
+        max_draft_len=3,
+        _use_shared_kv_cache=False,
+    )
+    worker = Eagle3OneModelWorker(spec_config, mapping=lm_head.mapping)
+    assert worker.enable_vocab_parallel_argmax(lm_head, key_exchange=None)
+    worker.set_draft_model(draft_model)
+    lengths = torch.tensor([4], device="cuda", dtype=torch.int32)
+    metadata = SimpleNamespace(
+        seq_lens_cuda=lengths,
+        _seq_lens_cuda=lengths,
+        _seq_lens=torch.tensor([4], dtype=torch.int32),
+        num_ctx_tokens=0,
+        kv_cache_manager=None,
+        use_spec_decoding=True,
+        all_rank_num_tokens=None,
+        on_update=lambda: None,
+    )
+    spec_metadata = SimpleNamespace(
+        runtime_draft_len=3,
+        is_all_greedy_sample=True,
+        wants_advanced_draft_sampling=False,
+        batch_indices_cuda=torch.zeros(1, device="cuda", dtype=torch.int32),
+        all_rank_num_tokens=None,
+        subseq_all_rank_num_tokens=None,
+    )
+    first_tokens = torch.tensor([7, 8, 9, 10], device="cuda", dtype=torch.int32)
+    positions = torch.arange(4, device="cuda", dtype=torch.int32)
+    accepted = torch.ones(1, device="cuda", dtype=torch.int32)
+
+    def run():
+        seen_embeddings.clear()
+        lookups.clear()
+        lengths.fill_(4)
+        metadata._seq_lens.fill_(4)
+        metadata.use_spec_decoding = True
+        tokens, _ = worker._forward_linear_draft_loop(
+            {
+                "input_ids": first_tokens,
+                "position_ids": positions,
+                "hidden_states": hidden[0].expand(4, -1),
+                "spec_metadata": spec_metadata,
+            },
+            metadata,
+            spec_metadata,
+            draft_model,
+            None,
+            0,
+            1,
+            accepted,
+            None,
+        )
+        return tokens, tuple(seen_embeddings), len(lookups)
+
+    def check(result, ids, expected_lookups):
+        tokens, seen, num_lookups = result
+        assert torch.equal(tokens, tokens.new_tensor([ids]))
+        assert num_lookups == expected_lookups
+        assert len(seen) == 3
+        assert torch.equal(seen[0], full_embedding[first_tokens])
+        for value, token in zip(seen[1:], ids[:2]):
+            assert torch.equal(value, full_embedding[token : token + 1])
+
+    with pytest.MonkeyPatch.context() as patch:
+        handle = embedding.register_forward_pre_hook(lambda *_: lookups.append(True))
+        try:
+            # Both disabled and a mixed setting must use the same fallback.
+            for flag in ("0", str(rank)):
+                patch.setenv(EAGLE3_EMBEDDING_EXCHANGE_ENV_VAR, flag)
+                worker.prepare_draft_embedding_exchange(draft_model)
+                check(run(), token_ids[0], 3)
+
+            patch.setenv(EAGLE3_EMBEDDING_EXCHANGE_ENV_VAR, "1")
+            worker.prepare_draft_embedding_exchange(draft_model)
+            check(run(), token_ids[0], 1)
+            graph, replayed = _capture(run, hidden)
+            graph.replay()
+            check(replayed, token_ids[0], 1)
+
+            # Change the winner of every pass, including its owning rank.
+            hidden.copy_(torch.eye(HIDDEN, device="cuda", dtype=torch.bfloat16)[3:6])
+            graph.replay()
+            check(replayed, token_ids[1], 1)
+        finally:
+            handle.remove()
 
 
 @torch.inference_mode()
@@ -792,6 +929,7 @@ def test_fused_draft_head(mpi_pool_executor):
 _CHECKS = {
     "argmax": _argmax_check,
     "argmax_embedding": _argmax_embedding_check,
+    "eagle3_embedding_handoff": _eagle3_embedding_handoff_check,
     "sample": _sample_check,
     "markov": _markov_check,
     "markov_sampled": _markov_sampled_check,
@@ -801,7 +939,7 @@ _CHECKS = {
 }
 # Checks that run at TP2 only: what they add over the other checks (the worker
 # plumbing) does not depend on the TP size.
-_TP2_ONLY_CHECKS = {"argmax_embedding", "worker_argmax"}
+_TP2_ONLY_CHECKS = {"argmax_embedding", "eagle3_embedding_handoff", "worker_argmax"}
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs 2 GPUs")

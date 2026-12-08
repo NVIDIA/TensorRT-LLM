@@ -35,7 +35,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from tensorrt_llm._torch.modules.embedding import LMHead
+from tensorrt_llm._torch.modules.embedding import Embedding, LMHead
 from tensorrt_llm._torch.modules.linear import TensorParallelMode
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
@@ -47,6 +47,7 @@ from tensorrt_llm._torch.speculative.vocab_parallel import (
     _PairExchange,
     is_vocab_sharded_lm_head,
     shard_argmax,
+    supports_argmax_embedding_exchange,
     vocab_parallel_argmax_enabled,
     vocab_parallel_temperature_enabled,
 )
@@ -177,6 +178,23 @@ def _lm_head(tp=2, rank=0, vocab=4096, adp=False, gather_output=True, padded=Fal
     ).cuda()
     torch.nn.init.normal_(head.weight, std=0.05)
     return head
+
+
+@pytest.mark.parametrize("table", ["compatible", "noncontiguous", "fp32", "different_vocab"])
+def test_draft_embedding_exchange_requires_matching_16bit_vocab_shards(table):
+    head = _lm_head()
+    embedding = Embedding(
+        head.num_embeddings + (2 if table == "different_vocab" else 0),
+        HIDDEN,
+        dtype=torch.float32 if table == "fp32" else torch.bfloat16,
+        mapping=head.mapping,
+        tensor_parallel_mode=TensorParallelMode.COLUMN,
+        reduce_output=False,
+    ).cuda()
+    if table == "noncontiguous":
+        embedding.weight = torch.nn.Parameter(embedding.weight.T.contiguous().T)
+        assert not embedding.weight.is_contiguous()
+    assert supports_argmax_embedding_exchange(head, embedding) == (table == "compatible")
 
 
 @pytest.fixture
