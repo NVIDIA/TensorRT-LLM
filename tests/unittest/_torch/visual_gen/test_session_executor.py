@@ -569,6 +569,23 @@ def test_values_given_together_are_applied_by_one_advance(harness):
             assert pipe.robot_inputs[1]["gain"] == 2.0  # the live value stays until replaced
 
 
+class WritesAnotherDtype(CountingPipeline):
+    """Writes a view that fits the slot but is not what the stream declares."""
+
+    def advance(self, state, inputs, slot):
+        view = slot["video"].view((1, FRAMES, H, W), torch.int16)
+        view.zero_()
+        return AdvanceResult(done=False, written={"video": view})
+
+
+def test_result_the_stream_does_not_declare_ends_the_session_with_the_error(harness):
+    with harness(WritesAnotherDtype(initial=False)) as h:
+        with h.open() as s:
+            terminal = s.advance(_in(s, "controls", 1))
+            assert terminal.done
+            assert "expected dtype torch.uint8, got torch.int16" in terminal.error
+
+
 class CrashingValidationPipeline(CountingPipeline):
     """Its input check fails with an error that is neither a ValueError nor a TypeError."""
 
@@ -982,20 +999,20 @@ def test_missing_declared_initial_result_ends_the_session_with_an_error(harness)
 
 
 class RankOneViewPipeline(CountingPipeline):
-    """Reports a view without the stream axis (the video stream counts along axis 1)."""
+    """Reports a view of another rank than the video stream declares."""
 
     def advance(self, state, inputs, slot):
         view = slot["video"].view((4,), torch.uint8)
         return AdvanceResult(written={"video": view})
 
 
-def test_view_without_the_stream_axis_ends_the_session_and_frees_its_slot(harness):
+def test_view_of_another_rank_ends_the_session_and_frees_its_slot(harness):
     with harness(RankOneViewPipeline(initial=False), SimpleNamespace(delivery_slots=1)) as h:
         with h.open() as s:
             s.submit(_in(s, "controls", 1))
             with s.results() as results:
                 terminal = next(results)
-            assert terminal.done and "has no axis 1" in terminal.error
+            assert terminal.done and "expected 5 dimensions" in terminal.error
 
 
 class StridedViewPipeline(CountingPipeline):

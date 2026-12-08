@@ -233,6 +233,18 @@ class SessionStreamSpec(StrictBaseModel):
     def max_bytes(self) -> int:
         return math.prod(self.max_shape) * self.dtype.itemsize
 
+    def mismatch(self, shape: Tuple[int, ...], dtype: torch.dtype) -> Optional[str]:
+        """Why a result of ``shape`` and ``dtype`` is not one this stream declares,
+        or ``None`` when it is: the declared dtype, the rank of ``max_shape`` and
+        no axis longer than ``max_shape`` allows."""
+        if dtype != self.dtype:
+            return f"expected dtype {self.dtype}, got {dtype}"
+        if len(shape) != len(self.max_shape):
+            return f"expected {len(self.max_shape)} dimensions, got shape {tuple(shape)}"
+        if any(size > limit for size, limit in zip(shape, self.max_shape)):
+            return f"shape {tuple(shape)} exceeds the declared maximum {self.max_shape}"
+        return None
+
 
 class SessionCapabilities(StrictBaseModel):
     """What a pipeline declares for one session request.

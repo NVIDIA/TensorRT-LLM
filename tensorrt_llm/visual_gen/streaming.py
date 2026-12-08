@@ -12,7 +12,42 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""A VisualGen engine that also serves streaming sessions."""
+"""A VisualGen engine that also serves streaming sessions.
+
+A session keeps the model state for one prompt alive on the worker, delivers
+results one advance at a time and takes input while it runs. The inputs it
+accepts and the streams it produces are what its pipeline declares; read them
+from ``session.capabilities``. With a pipeline that declares the inputs
+``action`` and ``camera``::
+
+    from tensorrt_llm.visual_gen import SessionInput, StreamingVisualGen
+
+    engine = StreamingVisualGen(model)
+
+    # An interactive pipeline: one call is one advance and returns its result.
+    with engine.open_session("a robot arm stacks the blocks") as session:
+        action = session.capabilities.input("action")
+        camera = session.capabilities.input("camera")
+        for move, pose in steps:
+            result = session.advance(SessionInput(action, move), SessionInput(camera, pose))
+            if result.done:
+                break
+            show(result.video)  # valid until the next advance; copy() keeps it
+
+    # Any pipeline: submit ahead and read the results as they arrive.
+    with engine.open_session("a robot arm stacks the blocks") as session:
+        action = session.capabilities.input("action")
+        camera = session.capabilities.input("camera")
+        session.submit(SessionInput(action, move), SessionInput(camera, pose))
+        with session.results() as results:
+            for result in results:
+                if result.done:
+                    break
+                show(result.video)
+
+Each call has an async form: ``open_session_async()``, ``advance_async()``,
+``submit_async()``, ``close_async()`` and ``async for`` over ``results()``.
+"""
 
 import asyncio
 import secrets

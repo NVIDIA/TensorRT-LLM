@@ -276,8 +276,12 @@ def test_media_result_advances_the_stream_positions():
     with pytest.raises(ValueError):
         state.media_result(2, 0, {"depth": ((1, 8, 4, 6), torch.uint8)})  # not declared
     assert state.stream_positions == {"video": 16, "audio": 1000}  # nothing moved
-    with pytest.raises(ValueError, match="has no axis 1"):
-        state.media_result(2, 0, {"video": ((8,), torch.uint8)})  # no stream axis
+    with pytest.raises(ValueError, match="expected 5 dimensions"):
+        state.media_result(2, 0, {"video": ((8,), torch.uint8)})  # not the declared rank
+    with pytest.raises(ValueError, match="expected dtype torch.uint8, got torch.int16"):
+        state.media_result(2, 0, {"video": ((1, 8, 4, 6, 3), torch.int16)})
+    with pytest.raises(ValueError, match="exceeds the declared maximum"):
+        state.media_result(2, 0, {"video": ((1, 8, 4, 12, 1), torch.uint8)})  # fits in bytes
     assert state.stream_positions == {"video": 16, "audio": 1000}
     terminal = state.terminal_result()
     assert terminal.type is ResultType.TERMINAL and terminal.error is None
