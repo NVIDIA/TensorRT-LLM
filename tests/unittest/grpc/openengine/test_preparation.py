@@ -293,6 +293,46 @@ def test_prepared_long_video_decode_gets_the_aggregated_cap():
     assert prepared == aggregated == 128 + 1 - (5 + 96)
 
 
+def test_prepared_decode_ends_at_the_context_token_when_no_decode_step_fits():
+    from _torch.pyexecutor.llm_request_factory import make_llm_request
+
+    from tensorrt_llm._torch.pyexecutor.engine.multimodal import validate_mrope_positions
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm.bindings import executor as trtllm
+
+    llm, request, capture, _ = _fixture()
+    # The prompt ends at the last table position, so one draft token leaves no decode step.
+    positions = torch.tensor([0, 1, 1, 1, 127]).reshape(1, 1, 5).expand(3, 1, 5)
+    mrope_config = {"mrope_position_ids": positions, "mrope_position_deltas": torch.tensor([[123]])}
+    capture["state"] = llm.input_processor.export_decode_state({"mrope_config": mrope_config})
+    _handoff(request, _decode_preparation(request, llm, capture))
+    params = _prepared_decode_from_request(request, llm).multimodal_params
+    params.to_tensor("multimodal_data")
+    config = {k: v.clone() for k, v in params.multimodal_data["mrope_config"].items()}
+    params.release_handles()
+    dist = SimpleNamespace(mapping=SimpleNamespace(has_cp_helix=lambda: False))
+    executor = SimpleNamespace(dist=dist, sampler=SimpleNamespace(max_seq_len=128))
+    tokens = capture["prompt_token_ids"]
+    generation_only = trtllm.RequestType.REQUEST_TYPE_GENERATION_ONLY
+
+    def finish_reason(max_tokens, can_finish=True, **options):
+        # make_llm_request gives a generation-only request the context worker's first token.
+        generation = make_llm_request(
+            1, generation_only, input_token_ids=tokens, max_tokens=max_tokens, **options
+        )
+        validate_mrope_positions(
+            generation, config, 128, 1, can_finish_disagg_on_first_token=can_finish
+        )
+        return PyExecutor._first_gen_token_finish_reason(executor, generation)
+
+    for max_tokens in (1, 128 - 5):
+        assert finish_reason(max_tokens) == trtllm.FinishReason.LENGTH
+        # Beam search and a connector that moves KV need a decode step on this worker.
+        for options in ({"sampling_config": trtllm.SamplingConfig(2)}, {"can_finish": False}):
+            with pytest.raises(ValueError, match="M-RoPE positions from 128"):
+                finish_reason(max_tokens, **options)
+
+
 @pytest.mark.parametrize("max_tokens", [None, 8])
 def test_prepared_decode_uses_model_bound_when_runtime_limit_is_inferred(max_tokens):
     llm, request, capture, _ = _fixture()

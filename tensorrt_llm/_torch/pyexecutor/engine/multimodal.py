@@ -249,6 +249,9 @@ def validate_mrope_positions(
         # Prefill produces the first token, and the final sampled token is never forwarded.
         # Decode forwards decode_start + max_new_tokens - 2 at most, plus the lookahead tokens.
         fitting = table_size + 1 - decode_start - decode_lookahead
+        if request.is_generation_only_request and decode_start <= table_size:
+            # The first token came from the context worker: end there when no decode step fits.
+            fitting = max(fitting, 1)
         if decode_start < 0 or fitting < (2 if needs_disagg_decode_check else 1):
             raise ValueError(
                 f"M-RoPE positions from {decode_start} exceed the model's rotary table "
