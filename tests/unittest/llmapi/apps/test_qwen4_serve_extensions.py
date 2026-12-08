@@ -36,11 +36,16 @@ from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionToolsParam,
     FunctionDefinition,
     KVCacheTruncateRequest,
+    ResponseFormat,
+    _response_format_to_guided_decoding_params,
 )
 from tensorrt_llm.serve.openai_server import _configure_parser_special_token_decoding
 from tensorrt_llm.serve.render import RenderResources, prepare_chat_request
 from tensorrt_llm.serve.resource_governor import _chat_route_request
-from tensorrt_llm.serve.serving_extensions import get_serving_extension
+from tensorrt_llm.serve.serving_extensions import (
+    get_serving_extension,
+    structured_output_format_for,
+)
 from tensorrt_llm.serve.tool_parser.qwen3_coder_parser import Qwen3CoderToolParser, Qwen4ToolParser
 from tensorrt_llm.serve.tool_parser.tool_parser_factory import (
     ToolParserFactory,
@@ -290,6 +295,38 @@ def test_qwen4_parsers(tmp_path) -> None:
         assert (whole.reasoning_content, whole.content) == ("", "The answer is 391.")
         assert "".join(p.reasoning_content for p in parts) == ""
         assert "".join(p.content for p in parts) == "The answer is 391."
+
+    # Prompt-resolved enable_thinking=True wins even if raw reasoning_effort="off" stayed in kwargs.
+    resolved_on = ReasoningParserFactory.create_reasoning_parser(
+        "qwen4", {"enable_thinking": True, "thinking": True, "reasoning_effort": "off"}
+    ).parse("17*23 is 391.</think>The answer is 391.")
+    assert (resolved_on.reasoning_content, resolved_on.content) == (
+        "17*23 is 391.",
+        "The answer is 391.",
+    )
+
+    assert structured_output_format_for("qwen4") is not None
+    for off_kwargs in (_OFF, {"thinking": False}, {"reasoning_effort": "none"}):
+        params = _response_format_to_guided_decoding_params(
+            ResponseFormat(type="json_object"),
+            reasoning_parser="qwen4",
+            chat_template_kwargs=off_kwargs,
+        )
+        assert params.structural_tag is None
+        assert params.json_object is True
+
+    for on_kwargs in (None, {"enable_thinking": True}, {"reasoning_effort": "high"}):
+        params = _response_format_to_guided_decoding_params(
+            ResponseFormat(type="json_object"),
+            reasoning_parser="qwen4",
+            chat_template_kwargs=on_kwargs,
+        )
+        fmt = json.loads(params.structural_tag)["format"]
+        assert fmt["type"] == "sequence"
+        assert fmt["elements"][0]["type"] == "tag"
+        assert fmt["elements"][0]["begin"] == ""
+        assert fmt["elements"][0]["end"] == "</think>"
+        assert fmt["elements"][1]["type"] == "json_schema"
 
     weather_tool = ChatCompletionToolsParam(
         type="function",

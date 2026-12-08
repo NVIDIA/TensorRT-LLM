@@ -517,18 +517,13 @@ class Qwen4ReasoningParser(GlmReasoningParser):
     ) -> None:
         if chat_template_kwargs:
             from tensorrt_llm.inputs.qwen4_thinking import \
-                normalize_qwen4_chat_template_kwargs
+                resolve_qwen4_thinking_enabled
 
-            thinking_kwargs = {
-                k: v
-                for k, v in chat_template_kwargs.items()
-                if k in ("enable_thinking", "thinking", "reasoning_effort")
+            chat_template_kwargs = {
+                **chat_template_kwargs,
+                "enable_thinking":
+                resolve_qwen4_thinking_enabled(chat_template_kwargs),
             }
-            if thinking_kwargs:
-                chat_template_kwargs = {
-                    **chat_template_kwargs,
-                    **normalize_qwen4_chat_template_kwargs(thinking_kwargs),
-                }
         super().__init__(
             reasoning_at_start=reasoning_at_start,
             chat_template_kwargs=chat_template_kwargs,

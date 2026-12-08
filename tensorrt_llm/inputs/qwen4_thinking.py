@@ -98,6 +98,29 @@ def normalize_qwen4_chat_template_kwargs(kwargs: Optional[Mapping[str, Any]]) ->
     return normalized
 
 
+def resolve_qwen4_thinking_enabled(kwargs: Optional[Mapping[str, Any]]) -> bool:
+    """Resolve whether Qwen4 thinking is enabled from normalized or raw chat-template kwargs.
+
+    An explicit boolean ``enable_thinking`` (including the prompt-resolved mode set by the server)
+    takes precedence over ``thinking`` and ``reasoning_effort``. Defaults to ``True``.
+    """
+    if not kwargs:
+        return True
+    enable = kwargs.get("enable_thinking")
+    if isinstance(enable, bool):
+        return enable
+    thinking = kwargs.get("thinking")
+    if isinstance(thinking, bool):
+        return thinking
+    effort = kwargs.get("reasoning_effort")
+    if effort is not None:
+        try:
+            return normalize_qwen4_reasoning_effort(effort) != "off"
+        except ValueError:
+            return True
+    return True
+
+
 def is_qwen4_tokenizer(tokenizer: Any) -> bool:
     """Return whether ``tokenizer`` (or its wrapped HF tokenizer) is ``Qwen4Tokenizer``."""
     tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
