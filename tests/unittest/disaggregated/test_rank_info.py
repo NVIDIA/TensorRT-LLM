@@ -73,6 +73,19 @@ def test_rank_info_layout_rejects_contradicting_fields(overrides: dict, message:
         validate_rank_info_layout(_rank_info(**overrides))
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"dp_size": 2, "dp_rank": 1},
+        {"pp_size": 2, "pp_rank": 1, "layer_num_per_pp": [16, 0]},
+    ],
+    ids=["dp-group", "pp-split"],
+)
+def test_rank_info_layout_accepts_consistent_fields(overrides: dict[str, object]) -> None:
+    """Layout fields that agree pass validation."""
+    validate_rank_info_layout(_rank_info(**overrides))
+
+
 def test_rank_info_construction():
     ri = RankInfo(
         instance_name="gen_0",
@@ -354,7 +367,9 @@ _MISSING = object()
         "missing-size",
     ],
 )
-def test_rank_info_from_bytes_rejects_malformed_payloads(payload, message: str) -> None:
+def test_rank_info_from_bytes_rejects_malformed_payloads(
+    payload: bytes | dict[str, object], message: str
+) -> None:
     """Peer fields that later code cannot use are rejected while decoding.
 
     The peer overlap divides by the parallel sizes, and a bool would pass an

@@ -23,6 +23,7 @@ import secrets
 import struct
 import threading
 import time
+import traceback
 import weakref
 from collections import OrderedDict, defaultdict
 from contextlib import contextmanager, nullcontext
@@ -425,8 +426,15 @@ class PeerIncompatibleError(ValueError):
     Subclasses ValueError so existing ``except ValueError`` handlers still
     match, while letting dispatch_task catch peer incompatibility narrowly and
     fail only the requests targeting that peer instead of crashing the
-    executor loop.
+    executor loop. Inside dispatch_task it also distinguishes peer
+    incompatibility from per-request handoff and ZMQ failures, which are
+    logged and cached differently.
     """
+
+
+_MAX_INCOMPATIBLE_PEERS = 1024
+_MAX_PEER_ERROR_CHARS = 1024
+_MAX_INFO_ENDPOINT_LEN = 1024
 
 
 class TaskStatus(Enum):
@@ -4708,10 +4716,10 @@ class Receiver(ReceiverBase):
                 except ValueError as error:
                     message = (
                         f"context peer at '{info_endpoint}' cannot provide requested KV "
-                        f"lifecycle enforcement: {str(error)[:1024]}; restart this generation "
+                        f"lifecycle enforcement: {str(error)[:_MAX_PEER_ERROR_CHARS]}; restart this generation "
                         "worker to re-validate after correcting the peer configuration"
                     )
-                    if len(self._context_first_incompatible_peers) >= 1024:
+                    if len(self._context_first_incompatible_peers) >= _MAX_INCOMPATIBLE_PEERS:
                         self._context_first_incompatible_peers.pop(
                             next(iter(self._context_first_incompatible_peers))
                         )
@@ -4727,9 +4735,14 @@ class Receiver(ReceiverBase):
             # only after the request reaches the completion-processing set.
             # The task is already in the session's _kv_tasks, and session._sender_endpoints is still
             # empty, so the unpublished owner can close locally.
+            reason = (
+                "context peer rejected"
+                if isinstance(e, (PeerIncompatibleError, RankInfoAuthenticationError))
+                else "request cannot be handed off"
+            )
             logger.error(
-                "dispatch_task: context peer rejected, failing request "
-                f"unique_rid={task._unique_rid}: {e}"
+                f"dispatch_task: {reason}, failing request "
+                f"unique_rid={task._unique_rid}: {type(e).__name__}: {str(e)[:_MAX_PEER_ERROR_CHARS]}"
             )
             session = self._get_session(task._unique_rid)
             if session is None:
@@ -4898,6 +4911,8 @@ class Receiver(ReceiverBase):
             raise ValueError("ctx_info_endpoint is required")
         if not isinstance(ep, str) or not ep:
             raise ValueError("ctx_info_endpoint must be a non-empty string")
+        if len(ep) > _MAX_INFO_ENDPOINT_LEN:
+            raise ValueError(f"ctx_info_endpoint exceeds {_MAX_INFO_ENDPOINT_LEN} characters")
         return ep  # str (backward compat)
 
     def _live_recovery_sender(self) -> Optional[Sender]:
@@ -5042,14 +5057,21 @@ class Receiver(ReceiverBase):
                 AttributeError,
                 ArithmeticError,
             ) as e:
+                if not isinstance(e, ValueError):
+                    logger.warning(
+                        f"Unexpected error validating context peer at '{info_endpoint}': "
+                        f"{e}\n{traceback.format_exc()}"
+                    )
                 msg = (
-                    f"context peer at '{info_endpoint}' is incompatible: {str(e)[:1024]} "
-                    "(cached: all further requests to this context peer fail "
-                    "fast; restart this generation worker to re-validate, "
+                    f"context peer at '{info_endpoint}' is incompatible: {str(e)[:_MAX_PEER_ERROR_CHARS]} "
+                    f"(cached alongside up to {_MAX_INCOMPATIBLE_PEERS} "
+                    "endpoints, the oldest evicted and re-validated on its "
+                    "next request: all further requests to this context peer "
+                    "fail fast; restart this generation worker to re-validate, "
                     "e.g. after redeploying a compatible server on the same "
                     "endpoint)"
                 )
-                if len(self._incompatible_peers) >= 1024:
+                if len(self._incompatible_peers) >= _MAX_INCOMPATIBLE_PEERS:
                     self._incompatible_peers.pop(next(iter(self._incompatible_peers)))
                 self._incompatible_peers[info_endpoint] = msg
                 raise PeerIncompatibleError(msg) from e

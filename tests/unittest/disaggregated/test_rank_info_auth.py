@@ -187,11 +187,22 @@ def _keyless_receiver() -> Receiver:
 
 
 def _look_up(
-    receiver: Receiver, reply_frames: list, make_dealer: Callable[[str], Mock]
+    receiver: Receiver,
+    reply_frames: list[object],
+    make_dealer: Callable[[str], Mock],
+    *,
+    key: bytes | None = None,
 ) -> RankInfo:
     """Look up _ENDPOINT, which replies ``reply_frames``; dealers come from ``make_dealer``."""
     info_messenger = Mock()
-    info_messenger.receive.return_value = reply_frames
+    if key is not None:
+        receiver._rank_info_auth_key = key
+        info_messenger.receive.side_effect = [
+            [MessageType.AUTHENTICATION_CHALLENGE, b"n" * 32],
+            reply_frames,
+        ]
+    else:
+        info_messenger.receive.return_value = reply_frames
 
     def make_messenger(*, mode: str, endpoint: str) -> Mock:
         return info_messenger if endpoint == _ENDPOINT else make_dealer(endpoint)
@@ -205,9 +216,15 @@ def _look_up(
 
 
 @pytest.mark.parametrize(
-    ("reply", "overlap"),
+    ("reply", "overlap", "key", "match"),
     [
-        ([_context_rank_info().to_bytes(), b"extra"], PeerOverlap(ranks=[0])),
+        (
+            [_context_rank_info().to_bytes(), b"extra"],
+            PeerOverlap(ranks=[0]),
+            _AUTH_KEY,
+            "Invalid RankInfo reply",
+        ),
+        ([], PeerOverlap(ranks=[0]), _AUTH_KEY, "Invalid RankInfo reply"),
         (
             [
                 msgpack.packb(
@@ -215,11 +232,20 @@ def _look_up(
                 )
             ],
             PeerOverlap(ranks=[0]),
+            None,
+            "is incompatible",
         ),
-        ([_context_rank_info(dp_size=3).to_bytes()], PeerOverlap(ranks=[0])),
+        (
+            [_context_rank_info(dp_size=3).to_bytes()],
+            PeerOverlap(ranks=[0]),
+            None,
+            "is incompatible",
+        ),
         (
             [_context_rank_info(tp_size=2, sender_endpoints=["tcp://ctx-sender", ""]).to_bytes()],
             PeerOverlap(ranks=[0]),
+            None,
+            "is incompatible",
         ),
         (
             [
@@ -229,12 +255,20 @@ def _look_up(
                 ).to_bytes()
             ],
             PeerOverlap(ranks=[0]),
+            None,
+            "is incompatible",
         ),
-        ([_context_rank_info().to_bytes()], PeerOverlap(ranks=[1])),
-        ([_context_rank_info().to_bytes()], AttributeError("bad overlap")),
+        ([_context_rank_info().to_bytes()], PeerOverlap(ranks=[1]), None, "is incompatible"),
+        (
+            [_context_rank_info().to_bytes()],
+            AttributeError("bad overlap"),
+            None,
+            "is incompatible",
+        ),
     ],
     ids=[
         "two-frames",
+        "zero-frames",
         "malformed-payload",
         "dp-not-divide",
         "empty-endpoint",
@@ -243,7 +277,9 @@ def _look_up(
         "overlap-error",
     ],
 )
-def test_receiver_rejects_invalid_rank_info_before_caching(reply, overlap) -> None:
+def test_receiver_rejects_invalid_rank_info_before_caching(
+    reply: list[object], overlap: object, key: bytes | None, match: str
+) -> None:
     """A reply that does not decode to a usable RankInfo rejects the peer before any dealer."""
     receiver = _keyless_receiver()
     if isinstance(overlap, Exception):
@@ -252,8 +288,8 @@ def test_receiver_rejects_invalid_rank_info_before_caching(reply, overlap) -> No
         receiver._registrar.compute_peer_overlap.return_value = overlap
     make_dealer = Mock()
 
-    with pytest.raises(PeerIncompatibleError, match="is incompatible"):
-        _look_up(receiver, reply, make_dealer)
+    with pytest.raises(PeerIncompatibleError, match=match):
+        _look_up(receiver, reply, make_dealer, key=key)
 
     assert _ENDPOINT in receiver._incompatible_peers
     assert not receiver._sender_ep_instance_map
@@ -305,51 +341,103 @@ def test_receiver_rejects_an_unusable_ctx_info_endpoint() -> None:
 
 
 @pytest.mark.parametrize(
-    ("params", "sender_info"),
+    ("params", "sender_info", "exc_type", "match"),
     [
-        (DisaggregatedParams(ctx_request_id=7, disagg_request_id=7), None),
-        (DisaggregatedParams(ctx_info_endpoint="", ctx_request_id=7, disagg_request_id=7), None),
-        (DisaggregatedParams(ctx_info_endpoint=5, ctx_request_id=7, disagg_request_id=7), None),
+        (
+            DisaggregatedParams(ctx_request_id=7, disagg_request_id=7),
+            None,
+            ValueError,
+            "ctx_info_endpoint is required",
+        ),
+        (
+            DisaggregatedParams(ctx_info_endpoint="", ctx_request_id=7, disagg_request_id=7),
+            None,
+            ValueError,
+            "non-empty string",
+        ),
+        (
+            DisaggregatedParams(ctx_info_endpoint=5, ctx_request_id=7, disagg_request_id=7),
+            None,
+            ValueError,
+            "non-empty string",
+        ),
+        (
+            DisaggregatedParams(
+                ctx_info_endpoint="a" * 1025, ctx_request_id=7, disagg_request_id=7
+            ),
+            None,
+            ValueError,
+            "exceeds",
+        ),
+        (
+            DisaggregatedParams(
+                ctx_info_endpoint="not-an-endpoint", ctx_request_id=7, disagg_request_id=7
+            ),
+            None,
+            zmq.ZMQError,
+            "",
+        ),
         (
             DisaggregatedParams(
                 ctx_info_endpoint=_ENDPOINT, ctx_request_id=2**64, disagg_request_id=7
             ),
-            None,
+            "unexpected",
+            ValueError,
+            "64-bit integer",
         ),
         (
             DisaggregatedParams(
-                ctx_info_endpoint=_ENDPOINT, ctx_request_id=7, disagg_request_id=7, ctx_dp_rank=1
+                ctx_info_endpoint=_ENDPOINT,
+                ctx_request_id=7,
+                disagg_request_id=7,
+                ctx_dp_rank=1,
             ),
             SimpleNamespace(dp_size=1),
+            ValueError,
+            "not a DP rank",
         ),
         (
             DisaggregatedParams(
-                ctx_info_endpoint=_ENDPOINT, ctx_request_id=7, disagg_request_id=7, ctx_dp_rank="0"
+                ctx_info_endpoint=_ENDPOINT,
+                ctx_request_id=7,
+                disagg_request_id=7,
+                ctx_dp_rank="0",
             ),
             SimpleNamespace(dp_size=1),
+            ValueError,
+            "not a DP rank",
         ),
     ],
     ids=[
         "missing-endpoint",
         "empty-endpoint",
         "int-endpoint",
+        "long-endpoint",
+        "bad-zmq-endpoint",
         "id-over-int64",
         "dp-rank-oob",
         "dp-rank-str",
     ],
 )
-def test_receiver_dispatch_task_isolates_invalid_handoff(params, sender_info) -> None:
+def test_receiver_dispatch_task_isolates_invalid_handoff(
+    params: DisaggregatedParams, sender_info: object, exc_type: type[Exception], match: str
+) -> None:
     """A bad handoff field fails only its request and reaches no peer cache."""
     receiver = _keyless_receiver()
     receiver._get_session = Mock(return_value=Mock(lock=threading.Lock()))
-    if sender_info is not None:
+    if sender_info == "unexpected":
+        receiver._get_sender_info = Mock(side_effect=AssertionError("unexpected peer lookup"))
+    elif sender_info is not None:
         receiver._get_sender_info = Mock(return_value=sender_info)
     task = Mock(_enforce_physical_ownership=False, _unique_rid=7, _params=params)
 
     receiver.dispatch_task(task)
 
     task.fail.assert_called_once()
-    assert isinstance(task.fail.call_args.args[0], ValueError)
+    err = task.fail.call_args.args[0]
+    assert isinstance(err, exc_type)
+    assert match in str(err)
+    assert not receiver._incompatible_peers
     receiver._registrar.get_peer_overlap.assert_not_called()
 
 

@@ -244,6 +244,15 @@ def validate_rank_info_layout(rank_info: RankInfo) -> None:
     size by the DP size and builds lists as long as the peer's rank count, so a
     peer whose fields disagree, or that claims more ranks than an instance can
     have, is rejected before any of that runs.
+
+    Args:
+        rank_info: The peer's decoded RankInfo. Both the parallel layout
+            fields and the identity/descriptor types (``instance_name``,
+            ``instance_rank``, ``transfer_engine_info``) are validated.
+
+    Raises:
+        ValueError: If any field's type or value contradicts the layout the
+            rest of the metadata describes.
     """
     for rank_name, size_name in (
         ("tp_rank", "tp_size"),
@@ -261,7 +270,8 @@ def validate_rank_info_layout(rank_info: RankInfo) -> None:
     if num_ranks > MAX_INSTANCE_RANKS:
         raise ValueError(
             f"RankInfo describes an instance of {num_ranks} ranks; at most "
-            f"{MAX_INSTANCE_RANKS} are supported"
+            f"{MAX_INSTANCE_RANKS} are supported (bounds per-peer overlap and "
+            "endpoint lists)"
         )
     if rank_info.tp_size % rank_info.dp_size:
         raise ValueError(

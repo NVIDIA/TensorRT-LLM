@@ -111,7 +111,7 @@ class ZMQMessenger(MessengerInterface):
                 self._socket.connect(endpoint)
                 self._endpoint = endpoint
         except zmq.ZMQError:
-            # A rejected address leaves nothing usable; release the sockets.
+            # A rejected address leaves nothing usable; release the sockets and context.
             self.stop()
             raise
 

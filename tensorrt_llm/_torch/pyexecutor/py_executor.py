@@ -14584,7 +14584,7 @@ class PyExecutor:
         if self.kv_cache_transceiver is None or not self.canceled_req_ids:
             return
         cancelled_ids = set(self.canceled_req_ids)
-        retired_ids = set()
+        retired_objects = set()
         retired_cancel_ids = set()
         for request in self.active_requests:
             cancel_id = (request.parent_request_id
@@ -14602,12 +14602,13 @@ class PyExecutor:
                 self._pending_transfer_responses.append(
                     (request.py_request_id, response))
             self._pending_response_terminations.append(request)
-            retired_ids.add(id(request))
+            retired_objects.add(id(request))
             retired_cancel_ids.add(cancel_id)
-        if not retired_ids:
+        if not retired_objects:
             return
         self.active_requests[:] = [
-            req for req in self.active_requests if id(req) not in retired_ids
+            req for req in self.active_requests
+            if id(req) not in retired_objects
         ]
         active_cancel_ids = {
             req.parent_request_id if req.is_child else req.py_request_id
