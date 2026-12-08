@@ -1171,6 +1171,55 @@ def test_nonfinite_logits_context_is_not_handed_off_before_it_fails() -> None:
     assert executor._nonfinite_request_ids == frozenset()
 
 
+def test_nonfinite_logits_requests_get_no_first_token() -> None:
+    requests = [_sequence(i) for i in range(2)]
+    batch = BatchState(
+        scheduled_requests=ScheduledRequests(),
+        sample_state=SampleState(requests=requests, nonfinite_requests=[requests[1]]),
+    )
+    executor = _nonfinite_logits_executor(requests)
+    executor.capturable_guided_decoder = None
+
+    assert executor._failed_request_ids(batch) == {1}
+
+
+def test_attention_dp_nonfinite_errors_ride_on_the_batch_response_gather() -> None:
+    requests = [_sequence(i) for i in range(2)]
+    batch = ScheduledRequests()
+    batch.generation_requests = list(requests)
+    executor = _nonfinite_logits_executor(requests)
+    executor.enable_attention_dp = True
+    executor.dist = types.SimpleNamespace(rank=0, tp_size=2, pp_size=1, world_size=2)
+    executor._merged_transfer_flush = None
+    executor.capturable_guided_decoder = None
+    executor.previous_batch = BatchState(
+        scheduled_requests=batch,
+        sample_state=SampleState(requests=requests, nonfinite_requests=list(requests)),
+    )
+    executor._update_v2_generation_resources = Mock()
+    executor._handle_canceled_requests = Mock()
+    executor.model_engine = types.SimpleNamespace(attn_metadata=None, kv_cache_dtype_byte_size=2.0)
+    executor.enable_iter_perf_stats = False
+    executor.enable_early_first_token_response = False
+    gathered = []
+    # The batch's response gather publishes the merged flush; capture it there.
+    executor._handle_responses = Mock(
+        side_effect=lambda **kwargs: gathered.append(executor._merged_transfer_flush)
+    )
+
+    # Every remaining request fails, so no later iteration would flush them.
+    executor._process_previous_batch()
+
+    (merged,) = gathered
+    responses, terminations = merged
+    assert [(rid, r.error_msg) for rid, r in responses] == [
+        (0, NONFINITE_LOGITS_ERROR),
+        (1, NONFINITE_LOGITS_ERROR),
+    ]
+    assert terminations == requests
+    assert executor.active_requests == []
+
+
 def test_model_validation_runs_after_the_sampler_and_before_the_budget() -> None:
     order = []
     model = types.SimpleNamespace(validate_request=lambda request: order.append("model"))
@@ -6037,6 +6086,7 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
             scheduled_requests=batch, sample_state=SampleState(requests=[])
         )
         executor.enable_early_first_token_response = False
+        executor._merge_pending_transfer_responses = Mock()
         executor._process_previous_batch()
     else:
         executor._update_requests = Mock()
@@ -6044,6 +6094,7 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
         executor._update_v2_context_resources = Mock()
         executor.kv_cache_transceiver = None
         executor._flush_pending_transfer_responses = Mock()
+        executor._merge_pending_transfer_responses = Mock()
         executor._disagg_coordinator = Mock()
         executor._remove_inflight_ids = Mock()
         executor._commit_kv_cache_stats = Mock()

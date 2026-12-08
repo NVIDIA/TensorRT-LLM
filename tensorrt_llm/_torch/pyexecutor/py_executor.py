@@ -2395,18 +2395,12 @@ class PyExecutor:
         ``merge`` under multi-rank attention DP, every rank defers the buffers
         to its next _enqueue_responses call instead of gathering here.
         """
+        if merge and self._merge_pending_transfer_responses():
+            return
         responses = self._pending_transfer_responses
         self._pending_transfer_responses = []
         requests_to_terminate = self._pending_response_terminations
         self._pending_response_terminations = []
-        if (merge and self.enable_attention_dp and self.dist.world_size != 1
-                and not self.gather_all_responses):
-            if self._merged_transfer_flush is None:
-                self._merged_transfer_flush = (responses, requests_to_terminate)
-            else:
-                self._merged_transfer_flush[0].extend(responses)
-                self._merged_transfer_flush[1].extend(requests_to_terminate)
-            return
         if responses or self.enable_attention_dp:
             # Even when this rank has no responses we must participate in the
             # collective when ADP is enabled so that the other rank's gather
@@ -2414,6 +2408,27 @@ class PyExecutor:
             self._enqueue_responses(responses)
         for request in requests_to_terminate:
             self._terminate_request(request)
+
+    def _merge_pending_transfer_responses(self) -> bool:
+        """Defer the buffered responses to the next _enqueue_responses call.
+
+        Only under multi-rank attention DP without gathering every response,
+        where that call's gather publishes them; returns whether it deferred.
+        Issues no collective, so any rank may call it.
+        """
+        if not (self.enable_attention_dp and self.dist.world_size != 1
+                and not self.gather_all_responses):
+            return False
+        responses = self._pending_transfer_responses
+        self._pending_transfer_responses = []
+        requests_to_terminate = self._pending_response_terminations
+        self._pending_response_terminations = []
+        if self._merged_transfer_flush is None:
+            self._merged_transfer_flush = (responses, requests_to_terminate)
+        else:
+            self._merged_transfer_flush[0].extend(responses)
+            self._merged_transfer_flush[1].extend(requests_to_terminate)
+        return True
 
     def _flush_iter_stats_synced(self):
         """ADP-safe drain of the TLLM_METRICS_ALL_RANKS dict-gather collective.
@@ -5960,6 +5975,9 @@ class PyExecutor:
                 self._handle_nonfinite_logits(executed_batch.sample_state)
                 self._handle_capturable_guided_decoder_errors(
                     scheduled_requests, executed_batch.guided_batch_id)
+                # Rides on _handle_responses' gather; see
+                # _process_previous_batch.
+                self._merge_pending_transfer_responses()
                 self._handle_canceled_requests()
 
                 finished_requests = self._handle_responses()
@@ -8344,6 +8362,9 @@ class PyExecutor:
                         self._handle_nonfinite_logits(sample_state)
                         self._handle_capturable_guided_decoder_errors(
                             scheduled_batch, guided_batch_id)
+                        # Rides on _handle_responses' gather; see
+                        # _process_previous_batch.
+                        self._merge_pending_transfer_responses()
                         self._handle_canceled_requests()
                         finished_requests = self._handle_responses()
                         # Complete ctx send sessions AFTER responses are created so
@@ -8500,14 +8521,7 @@ class PyExecutor:
             if batch is not None:
                 self._emit_first_token_responses(
                     batch.scheduled_requests,
-                    skip_request_ids={
-                        req_id
-                        for req_id, _ in self._take_capturable_guided_failures(
-                            batch)
-                    } | {
-                        request.py_request_id
-                        for request in batch.sample_state.nonfinite_requests
-                    })
+                    skip_request_ids=self._failed_request_ids(batch))
             else:
                 self._enqueue_responses([])
         self._flush_pending_transfer_responses()
@@ -9550,16 +9564,8 @@ class PyExecutor:
                         self._stage_mark('send_kv')
                         self._emit_first_token_responses(
                             self.previous_batch.scheduled_requests,
-                            skip_request_ids={
-                                req_id
-                                for req_id, _ in
-                                self._take_capturable_guided_failures(
-                                    self.previous_batch)
-                            } | {
-                                request.py_request_id
-                                for request in self.previous_batch.sample_state.
-                                nonfinite_requests
-                            })
+                            skip_request_ids=self._failed_request_ids(
+                                self.previous_batch))
                     else:
                         # Pair the attention-DP gather invoked by
                         # `_emit_first_token_responses` on the active branch.
@@ -9753,6 +9759,10 @@ class PyExecutor:
         self._handle_guided_decoder_errors(
             scheduled_requests,
             self._take_capturable_guided_failures(self.previous_batch))
+        # Under multi-rank attention DP those failures are buffered; send them
+        # with this batch's response gather below rather than the next
+        # iteration's flush, which an idle request fetch may never reach.
+        self._merge_pending_transfer_responses()
         self._handle_canceled_requests()
         # Skip iter-1 emission when `_emit_first_token_responses` already
         # handled it.
@@ -15656,6 +15666,20 @@ class PyExecutor:
             logger.warning(
                 f"Guided decoding failure of request {req_id} has no request in its batch: {error_msg}"
             )
+
+    def _failed_request_ids(self, batch_state: BatchState) -> Set[int]:
+        """Requests of a synchronized batch that get an error instead of a first token.
+
+        Those are its capturable guided decoding failures and its requests
+        with non-finite logits; _process_previous_batch fails them.
+        """
+        return {
+            req_id
+            for req_id, _ in self._take_capturable_guided_failures(batch_state)
+        } | {
+            request.py_request_id
+            for request in batch_state.sample_state.nonfinite_requests
+        }
 
     def _capturable_guided_batch_id(self) -> Optional[int]:
         """Number of the batch last handed to the capturable guided decoder; None without one."""

@@ -147,8 +147,8 @@ def test_negative_infinity_is_a_legal_mask_value() -> None:
     assert all(request.get_num_tokens(0) == 4 for request in requests)
 
 
-def test_beam_padding_rows_are_not_checked() -> None:
-    # Static width 4, scoring 2 beams on its first iteration.
+def _vbws_request() -> LlmRequest:
+    """A beam-search request at static width 4 that scores 2 beams on its first iteration."""
     request = LlmRequest(
         request_id=0,
         seq_slot=0,
@@ -163,6 +163,11 @@ def test_beam_padding_rows_are_not_checked() -> None:
         is_streaming=False,
     )
     request.py_decoding_iter = request.decoding_iter = 1
+    return request
+
+
+def test_beam_padding_rows_are_not_checked() -> None:
+    request = _vbws_request()
     num_beams = torch.tensor([1, 4], dtype=torch.int32)
     num_steps = torch.tensor([1, 1], dtype=torch.int32)
 
@@ -172,6 +177,33 @@ def test_beam_padding_rows_are_not_checked() -> None:
 
     request.py_decoding_iter = request.decoding_iter = 2
     assert TorchSampler._live_beam_rows([request, request], num_beams, num_steps) is None
+
+
+@pytest.mark.parametrize(("bad_row", "flagged"), [(1, [0]), (3, [])], ids=["live", "padding"])
+def test_beam_search_flags_only_live_beam_rows(bad_row: int, flagged: list[int]) -> None:
+    sampler = TorchSampler(
+        TorchSampler.Args(
+            max_seq_len=32,
+            max_draft_len=0,
+            max_num_sequences=1,
+            max_beam_width=4,
+            max_total_draft_tokens=0,
+            disable_overlap_scheduler=True,
+        )
+    )
+    request = _vbws_request()
+    _admit(sampler, [request])
+    request.state = LlmRequestState.GENERATION_IN_PROGRESS
+    batch = ScheduledRequests()
+    batch.generation_requests = [request]
+    # The forward lays out the static width: rows 0-1 are live beams, 2-3 padding.
+    logits = torch.randn(4, VOCAB_SIZE, device="cuda")
+    logits[bad_row, 5] = float("nan")
+
+    state = sampler.sample_async(batch, {"logits": logits}, num_context_logits_prefix_sum=[0])
+    torch.cuda.synchronize()
+
+    assert state.host.nonfinite_rows.request_indices() == flagged
 
 
 def test_flagged_rows_map_to_their_requests() -> None:
