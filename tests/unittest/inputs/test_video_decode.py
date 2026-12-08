@@ -168,9 +168,10 @@ def _sample_sparse_video(
     with_sync_table: bool = True,
     mismatch: str | None = None,
     decoded_memory_reserver: _ReservationLog | None = None,
+    captures: list[_SparseVideoCapture] | None = None,
 ) -> tuple[VideoData, list[_SparseVideoCapture]]:
     frame_count = 1024
-    captures: list[_SparseVideoCapture] = []
+    captures = [] if captures is None else captures
 
     def open_capture(*_args: Any) -> _SparseVideoCapture:
         capture = _SparseVideoCapture(frame_count, None if captures else mismatch)
@@ -263,8 +264,15 @@ def test_cancelled_sparse_seek_does_not_restart(monkeypatch: pytest.MonkeyPatch)
         return landed
 
     monkeypatch.setattr(media_io, "_cv2_seek_and_grab", cancel_on_failed_seek)
+    captures: list[_SparseVideoCapture] = []
     with pytest.raises(ValueError, match="cancelled"):
-        _sample_sparse_video(monkeypatch, mismatch="position", decoded_memory_reserver=reservations)
+        _sample_sparse_video(
+            monkeypatch,
+            mismatch="position",
+            decoded_memory_reserver=reservations,
+            captures=captures,
+        )
+    assert len(captures) == 1
     assert reservations.events == ["reserve", "release"]
 
 
