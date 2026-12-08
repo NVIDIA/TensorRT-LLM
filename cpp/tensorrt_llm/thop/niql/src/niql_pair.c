@@ -633,6 +633,8 @@ niql_endpoint_describe(const niql_remote_topo_opts *opts,
     put_u64(out->node_id + 24, ns_inode(root, "net"));
     out->pid = (uint64_t)getpid();
     out->start_time = start_time(root);
+    const uint64_t pid_ns = ns_inode(root, "pid"); /* nsfs inode numbers fit 32 bits */
+    out->pid_ns = pid_ns <= UINT32_MAX ? (uint32_t)pid_ns : 0;
 
     /* The allowed CPUs: the thread's affinity (inside its cpuset); a test tree's list instead. */
     if (*root && niqlr_sys_read(root, "/niql-affinity", buf, sizeof buf) > 0) {
@@ -746,7 +748,10 @@ guaranteed_tier(const niql_endpoint_desc *s, const niql_endpoint_desc *d) {
             NIQL_PAIR_T6 :
             NIQL_PAIR_T7;
     }
-    if (s->pid == d->pid && s->start_time == d->start_time) {
+    /* The same process: the same PID, start time and PID namespace, each known (two PID namespaces
+     * can each hold the PID, started in the same tick). */
+    if (s->pid == d->pid && s->start_time && s->start_time == d->start_time && s->pid_ns &&
+        s->pid_ns == d->pid_ns) {
         return NIQL_PAIR_T1;
     }
     int one_pkg = __builtin_popcountll(s->packages) == 1 && s->packages == d->packages;

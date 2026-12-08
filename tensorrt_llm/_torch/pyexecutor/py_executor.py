@@ -11029,16 +11029,19 @@ class PyExecutor:
             }
             if idle_tick is not None:
                 fetch_kwargs["idle_tick"] = idle_tick
-            if notification_enabled and timeout is None:
+            if notification_enabled and (timeout is None
+                                         or timeout.total_seconds() > 0):
                 # Defer the complete original fetch, including its one
-                # batch deadline. A timeout=0 "probe" still waits for a
-                # batch and would introduce a second deadline on an empty
-                # queue. Followers park before either queue wait instead.
+                # batch deadline and its wait bound (a tracked KV send's
+                # poll interval, an idle heartbeat's). A timeout=0 "probe"
+                # still waits for a batch and would introduce a second
+                # deadline on an empty queue. Followers park before either
+                # queue wait instead, until the fetch returns.
                 def idle_fetch() -> list[RequestQueueItem]:
                     self._fetch_may_block = True
                     try:
                         return self.executor_request_queue.get_from_request_queue(
-                            None, **fetch_kwargs)
+                            timeout, **fetch_kwargs)
                     finally:
                         self._fetch_may_block = False
             else:

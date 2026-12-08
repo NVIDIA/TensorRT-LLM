@@ -82,6 +82,9 @@ def _delta(before: dict[str, int], after: dict[str, int]) -> dict[str, int]:
 
 # A waiter thread's own bound: far past a healthy wake, so only a missed one meets it.
 _WAIT_S = 10
+# A child process's own bound: longer than all of the parent's waits after the child starts
+# waiting, so a result that the parent receives comes from a wake, not from this bound.
+_CHILD_WAIT_S = 30
 
 
 def _close_after(waiter: threading.Thread, follower: NodeWakeGroup) -> None:
@@ -106,30 +109,36 @@ def _parked_on(pid: int, tid: int, address: int) -> bool | None:
     return fields[:2] == [str(cpu_wake._SYS_FUTEX[platform.machine()]), hex(address)]
 
 
-def _wait_until_parked(thread: threading.Thread, address: int) -> None:
-    """Return once ``thread`` sleeps in its futex wait on ``address``, its group's word.
+def _wait_until_parked(thread: threading.Thread, group: NodeWakeGroup) -> None:
+    """Return once ``thread`` sleeps in its futex wait on ``group``'s word.
 
     A sleeping state alone does not tell: a thread that waits for the GIL before
     its wait reaches the futex sleeps too, and a publish then finds no waiter.
+    Where the thread's system call cannot be read, a native group's waiter count
+    shows that the waiter counted itself; a Python waiter does not count itself,
+    so the test is skipped, and the waiter ends at its own bound.
     """
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        parked = _parked_on(os.getpid(), thread.native_id, address)
-        if parked is None:  # no syscall file here: the task's state is all there is
-            with open(f"/proc/{os.getpid()}/task/{thread.native_id}/stat") as stat_file:
-                parked = stat_file.read().rsplit(")", 1)[1].split()[0] == "S"
+        parked = _parked_on(os.getpid(), thread.native_id, group._address)
+        if parked is None:
+            if group.impl != "native":
+                pytest.skip("cannot see a Python waiter park: its system call is unreadable")
+            parked = group._waiters.value > 0
         if parked:
             return
         time.sleep(0.001)
     pytest.fail("The waiter did not park on its word")
 
 
-def _wait_for_child_park(where: tuple[int, int, int], group: NodeWakeGroup) -> None:
+def _wait_for_child_park(
+    where: tuple[int, int, int], group: NodeWakeGroup, child: multiprocessing.Process
+) -> None:
     """Return once the child's thread ``where`` (pid, tid, word address) sleeps in its futex wait.
 
     Where this process may not read the child's system call, a native group's
     waiter count shows that the child counted itself; a Python waiter does not
-    count itself, so the check falls back to a short delay.
+    count itself, so the child is stopped and the test is skipped.
     """
     pid, tid, address = where
     deadline = time.monotonic() + 10
@@ -137,8 +146,8 @@ def _wait_for_child_park(where: tuple[int, int, int], group: NodeWakeGroup) -> N
         parked = _parked_on(pid, tid, address)
         if parked is None:
             if group.impl != "native":
-                time.sleep(0.05)
-                return
+                child.terminate()
+                pytest.skip("cannot see a Python child park: its system call is unreadable")
             parked = group._waiters.value > 0
         if parked:
             return
@@ -184,12 +193,12 @@ def test_publish_wakes_a_parked_waiter_once(make_group, futex_calls, impl) -> No
     group = make_group(impl)
     follower = NodeWakeGroup.attach(group.name, group.nonce, impl=impl)
     result = []
-    # A missed wake ends the wait with TimeoutError, which the result check then fails.
+    # A missed wake leaves the waiter parked past the join below, which the check then fails.
     waiter = threading.Thread(target=lambda: result.append(follower.wait(0, timeout=_WAIT_S)))
     try:
         before = futex_calls()
         waiter.start()
-        _wait_until_parked(waiter, follower._address)
+        _wait_until_parked(waiter, follower)
         group.publish(9)
         waiter.join(5)
         assert not waiter.is_alive() and result == [9]
@@ -264,7 +273,7 @@ def _wait_in_child(name: str, nonce: int, impl: str, ready, results) -> None:
     follower = NodeWakeGroup.attach(name, nonce, impl=impl)
     # Where the parent can watch this thread's wait: its process, thread and word.
     ready.put((os.getpid(), threading.get_native_id(), follower._address))
-    results.put(follower.wait(0, timeout=10))
+    results.put(follower.wait(0, timeout=_CHILD_WAIT_S))
     follower.close()
 
 
@@ -282,7 +291,7 @@ def test_publish_wakes_a_waiter_in_another_process(make_group, impl) -> None:
         where = ready.get(timeout=10)
         group.unlink()
         # The child is in its futex wait, not about to read: the publish must wake it.
-        _wait_for_child_park(where, group)
+        _wait_for_child_park(where, group, child)
         group.publish(MAX_WAKE_VALUE)
         assert results.get(timeout=10) == MAX_WAKE_VALUE
     finally:
@@ -346,6 +355,45 @@ def test_a_name_already_removed_still_unlinks_and_closes(make_group, impl, first
 
 @needs_node_wake
 @pytest.mark.parametrize("impl", IMPLS)
+def test_close_wakes_and_releases_even_when_the_name_cannot_be_removed(
+    make_group, monkeypatch, impl
+) -> None:
+    # Removing the name fails, and not because it is gone: the close still wakes the parked
+    # follower and releases the mapping, then raises the error, and a later unlink retries.
+    group = make_group(impl)
+    follower = NodeWakeGroup.attach(group.name, group.nonce, impl=impl)
+    path = os.path.join(cpu_wake._SHM_DIR, group.name)
+    errors = []
+
+    def wait() -> None:
+        try:
+            follower.wait(0, timeout=_WAIT_S)
+        except ConnectionAbortedError as error:
+            errors.append(error)
+
+    def refuse(name: str) -> None:
+        raise PermissionError(f"cannot remove {name}")
+
+    waiter = threading.Thread(target=wait)
+    try:
+        waiter.start()
+        _wait_until_parked(waiter, follower)
+        with monkeypatch.context() as patched:
+            patched.setattr(os, "unlink", refuse)
+            with pytest.raises(PermissionError):
+                group.close()
+        waiter.join(5)
+        assert not waiter.is_alive() and len(errors) == 1
+        assert group._memory.closed and os.path.exists(path)
+        group.unlink()
+        assert not os.path.exists(path)
+    finally:
+        _close_after(waiter, follower)
+        group.unlink()
+
+
+@needs_node_wake
+@pytest.mark.parametrize("impl", IMPLS)
 @pytest.mark.parametrize("published", [None, 4])
 def test_close_wakes_a_parked_waiter_and_later_waits(make_group, impl, published) -> None:
     # The waiter has read everything published, nothing or 4, when the group closes.
@@ -367,7 +415,7 @@ def test_close_wakes_a_parked_waiter_and_later_waits(make_group, impl, published
     waiter = threading.Thread(target=wait)
     try:
         waiter.start()
-        _wait_until_parked(waiter, follower._address)
+        _wait_until_parked(waiter, follower)
         group.close()
         waiter.join(5)
         assert not waiter.is_alive() and len(errors) == 1
@@ -409,7 +457,7 @@ def _read_after_close_in_child(name: str, nonce: int, impl: str, ready, closed, 
     if closed is not None and not closed.wait(10):
         results.put("the creator did not close")
         return
-    outcome = [follower.wait(0, timeout=10)]
+    outcome = [follower.wait(0, timeout=_CHILD_WAIT_S)]
     try:
         follower.wait(outcome[0], timeout=10)
     except ConnectionAbortedError:
@@ -438,7 +486,7 @@ def test_a_value_published_just_before_close_reaches_another_process(
         where = ready.get(timeout=10)
         group.unlink()
         if reader == "parked":
-            _wait_for_child_park(where, group)
+            _wait_for_child_park(where, group, child)
         group.publish(7)
         group.close()
         closed.set()
@@ -467,6 +515,24 @@ def test_attach_checks_name_nonce_owner_mode_and_size(make_group, impl) -> None:
     os.truncate(path, 2 * os.path.getsize(path))
     with pytest.raises(PermissionError):
         NodeWakeGroup.attach(group.name, group.nonce, impl=impl)
+
+
+@needs_node_wake
+@pytest.mark.parametrize("impl", IMPLS)
+def test_attach_refuses_a_segment_of_another_owner(make_group, monkeypatch, impl) -> None:
+    # Only the owner differs: the name, nonce, mode, size and mapping are the group's own.
+    group = make_group(impl)
+    fstat = os.fstat
+
+    def foreign(fd):
+        fields = list(fstat(fd)[:10])
+        fields[4] += 1  # st_uid
+        return os.stat_result(fields)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(cpu_wake.os, "fstat", foreign)
+        with pytest.raises(PermissionError, match="owner or mode"):
+            NodeWakeGroup.attach(group.name, group.nonce, impl=impl)
 
 
 @needs_node_wake

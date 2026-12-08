@@ -50,14 +50,11 @@ def _validate_speculative_progress(executor: PyExecutor) -> None:
     if config is None and drafter is None and executor.draft_model_engine is None:
         return
 
-    from tensorrt_llm.llmapi import (
-        DSparkDecodingConfig,
-        MTPDecodingConfig,
-        NGramDecodingConfig,
-        SADecodingConfig,
-    )
-
-    if type(config) is MTPDecodingConfig:
+    # The engine does not import the frontend's config classes: each config's decoding_type
+    # names its kind, as for the engine's other dispatches. The worker, drafter and metadata
+    # types below stay exact.
+    decoding = getattr(config, "decoding_type", None)
+    if config is not None and decoding == "MTP":
         from ..speculative.eagle3 import Eagle3OneModelSpecMetadata, MTPEagleWorker
         from ..speculative.mtp import MTPSpecMetadata, MTPWorker
         from ..speculative.mtp_dynamic_tree import MTPEagleDynamicTreeWorker
@@ -77,7 +74,7 @@ def _validate_speculative_progress(executor: PyExecutor) -> None:
             drafter is not None
             or executor.draft_model_engine is not None
             or type(worker) is not worker_type
-            or type(worker.spec_config) is not MTPDecodingConfig
+            or type(worker.spec_config) is not type(config)
             or worker.spec_config != config
             or worker._auxiliary_state_handlers
             or type(metadata) is not metadata_type
@@ -88,7 +85,7 @@ def _validate_speculative_progress(executor: PyExecutor) -> None:
             )
         return
 
-    if type(config) is DSparkDecodingConfig:
+    if config is not None and decoding == "DSpark":
         from ..speculative.dflash import DFlashSpecMetadata
         from ..speculative.dspark import DSparkSpecMetadata, DSparkWorker, DSv4DSparkWorker
         from .resource_manager import ResourceManagerType
@@ -112,7 +109,7 @@ def _validate_speculative_progress(executor: PyExecutor) -> None:
             drafter is not None
             or executor.draft_model_engine is not None
             or type(worker) is not worker_type
-            or type(worker.spec_config) is not DSparkDecodingConfig
+            or type(worker.spec_config) is not type(config)
             or worker.spec_config != config
             or worker._auxiliary_state_handlers
             or type(metadata) is not metadata_type
@@ -126,7 +123,7 @@ def _validate_speculative_progress(executor: PyExecutor) -> None:
             )
         return
 
-    if type(config) is SADecodingConfig:
+    if config is not None and decoding == "SA":
         from ..speculative.sa_worker import SASpecMetadata, SAWorker
         from ..speculative.suffix_automaton import SuffixAutomatonManager
         from .resource_manager import ResourceManagerType
@@ -148,7 +145,7 @@ def _validate_speculative_progress(executor: PyExecutor) -> None:
             or executor.draft_model_engine is not None
             or type(worker) is not SAWorker
             or model.spec_worker is not worker
-            or type(model.spec_config) is not SADecodingConfig
+            or type(model.spec_config) is not type(config)
             or worker.spec_config is not model.spec_config
             or model.spec_config != config
             or model.draft_model is not None
@@ -168,7 +165,7 @@ def _validate_speculative_progress(executor: PyExecutor) -> None:
     # executor. Exact types intentionally exclude user-provided implementations
     # whose progress contract is not implied by the Drafter base class.
     if (
-        type(config) is not NGramDecodingConfig
+        decoding != "NGram"
         or type(drafter) is not NGramDrafter
         or type(drafter.spec_resource_manager) is not NGramPoolManager
         or drafter.spec_config is not config
@@ -184,19 +181,24 @@ def can_park_idle_requests(executor: PyExecutor) -> bool:
 
     Call only at a group-uniform idle boundary (no pending control request,
     global live-request count and replicated waiting queue both empty). A
-    completed request can still own a send/save, a cancelled generation receive
-    or a context source claim can still be retiring, a cancellation can still
-    wait for the loop-head vote, and an attention-DP peer can own work absent on
-    rank zero, and a fatal error sets ``is_shutdown`` on its own rank only.
-    Each of these may hold on one rank only, so each counts as busy here rather
-    than at the boundary. Keep the ordinary executor loop progressing until
-    every rank has drained it.
+    completed request can still own a send or save that a KV connector tracks,
+    a cancelled generation receive or a context source claim can still be
+    retiring, a cancellation can still wait for the loop-head vote, and an
+    attention-DP peer can own work absent on rank zero, and a fatal error sets
+    ``is_shutdown`` on its own rank only. Each of these may hold on one rank
+    only, so each counts as busy here rather than at the boundary. Keep the
+    ordinary executor loop progressing until every rank has drained it.
+
+    A context send that only the KV cache transceiver tracks is not busy here.
+    As without notification, the idle fetch then waits no longer than the
+    transfer poll interval (``PyExecutor._idle_kv_transfer_poll_timeout``,
+    which every rank of the group agrees on), the followers park through that
+    wait, and the next pass reaps the sends that completed.
     """
     transceiver = executor.kv_cache_transceiver
     pending = (
         executor.is_shutdown
         or executor._has_pending_connector_transfers()
-        or executor.async_transfer_manager.has_any_inflight_requests()
         or (transceiver is not None and not transceiver.check_gen_transfer_complete())
         or executor.disagg.has_local_retiring_gen_receives
         or executor._has_pending_context_retirement()
@@ -354,11 +356,16 @@ _REMOTE_MEASURE_S = 2.0
 _REMOTE_FLUSH_S = 1.0
 _REMOTE_MEET_S = 2.0
 _REMOTE_MEET_POLL_S = 0.001
+# How long the ranks that MPI refused the split by node meet before they keep the existing wait. A
+# runtime without the split refuses it on every rank, and they all arrive at once; MPI in error may
+# refuse it on some ranks only, while the others still wait in the split.
+_SPLIT_MEET_S = 10.0
 # One remote follower's channel at one end: the follower's rank, the channel and its MAC key.
 _Link = tuple[int, remote_wake.Channel, bytes]
-# Teardown barriers that a rank did not reach in time. They stay referenced for
-# the process's life: MPI forbids freeing a nonblocking collective's request
-# before it completes.
+# Barriers that a rank did not reach in time: a teardown meeting, or the meeting
+# of the ranks that MPI refused the split by node. They stay referenced for the
+# process's life: MPI forbids freeing a nonblocking collective's request before
+# it completes.
 _UNMET_MEETINGS: list[MPI.Request] = []
 
 
@@ -420,7 +427,8 @@ def _meet(comm: MPI.Comm, until: float) -> MPI.Request | None:
     """Wait until every rank of ``comm`` has arrived, or until ``until``.
 
     MPI has no barrier with a time limit, so this tests a nonblocking one and
-    sleeps between tests. It runs once, when a completed loop tears down.
+    sleeps between tests. It runs at most twice per executor: where MPI refused
+    the split by node at setup, and when a completed loop tears down.
 
     Args:
         comm: The group's communicator.
@@ -509,13 +517,16 @@ def _leader_rdma_domain(address: str | None, device: str) -> remote_wake.RdmaDom
 
 
 # Cards the leader never sends from: down or without an address, excluded by a never rule (a default
-# route, a file system's server, LNet), or left out by an operator's or the job's device list.
+# route, a file system's server, LNet) or with more network device names than NIQL can check
+# against those rules (NIQL_REMOTE_X_NAMES_FULL), or left out by an operator's or the job's device
+# list.
 _NOT_A_LEADER_CARD = (
     "down",
     "no-address",
     "default-route",
     "storage",
     "lnet",
+    "names-full",
     "not-listed",
     "not-job-listed",
 )
@@ -555,12 +566,18 @@ def _leader_card(
 ) -> str | None:
     """The name of the leader's card on a follower's rail (:func:`_leader_rail_card`).
 
-    Without the leader's topology (it could not be read), the card of the same name.
+    ``None`` also without the leader's topology (it could not be read): then no
+    card of the leader's is known to pass the never rules, and NIQL checks a
+    named device only for an active port and a GID.
     """
     if topology is None:
-        return device
+        return None
     card = _leader_rail_card(topology, device, link, vrf)
     return None if card is None else card.device
+
+
+# Why the leader sends no RDMA when its topology cannot be read (:func:`_leader_card`).
+_NO_LEADER_CARDS = "the leader cannot read its cards"
 
 
 def _no_rail_card(device: str, link: str | None, vrf: str | None) -> str:
@@ -798,6 +815,24 @@ def _pin_state(
     return choice.pin < 0 or choice.off_card, f"unpinned ({what}: {choice.why} at {choice.end})"
 
 
+def _lost_pin(refused: str | None, channel: remote_wake.Channel) -> str | None:
+    """Why a pair that may use only its pinned path cannot be served, or ``None``.
+
+    ``refused`` is the screen's refusal of the pair's plain path (``None``: no
+    such pair). NIQL's plain connection after a pin fails at setup takes that
+    path, so the pair is served only if NIQL reports it pinned.
+    """
+    if refused is None:
+        return None
+    try:
+        info = channel.info()
+    except OSError as error:
+        return f"its pin state: {_error_name(error)}"
+    if info["tcp_pin"] == 1:
+        return None
+    return f"its pin fell back ({info['tcp_pin_why']}), and {_LEADER_PATH} ({refused})"
+
+
 def _log_at(text: str, info: bool) -> None:
     from tensorrt_llm.logger import logger
 
@@ -995,6 +1030,10 @@ def _follower_address(
     return _SocketAddress(None, "; ".join(misses), None, None, choice)
 
 
+class _NodeSplitUnavailable(RuntimeError):
+    """MPI cannot split the world by node (``MPI_COMM_TYPE_SHARED``)."""
+
+
 def _select_wake_tiers(
     comm: MPI.Comm, rank: int, eligible: bool
 ) -> tuple[list[WakeTier], NodeWakeGroup | None]:
@@ -1002,12 +1041,24 @@ def _select_wake_tiers(
 
     Followers that share rank 0's node and attach to its node wake group get
     ``WakeTier.NODE``; every other rank gets ``WakeTier.REMOTE``. Rank 0
-    unlinks the segment once its node's followers have tried to attach.
+    unlinks the segment once its node's followers have tried to attach. If it
+    cannot, it closes the group, and every follower gets ``WakeTier.REMOTE``
+    and closes its attachment.
+
+    Raises:
+        _NodeSplitUnavailable: MPI refused the split by node, before any other
+            collective of this call. An MPI error in a later collective
+            propagates as it is.
     """
     from mpi4py import MPI
 
     group: NodeWakeGroup | None = None
-    node = comm.Split_type(MPI.COMM_TYPE_SHARED, key=rank)
+    try:
+        node = comm.Split_type(MPI.COMM_TYPE_SHARED, key=rank)
+    except MPI.Exception as error:
+        # A runtime without the split (local_mpi_comm in tensorrt_llm/_utils.py)
+        # refuses it on every rank.
+        raise _NodeSplitUnavailable(f"MPI cannot split by node ({error})") from error
     try:
         if 0 in node.allgather(rank):
             offer = None
@@ -1027,12 +1078,31 @@ def _select_wake_tiers(
                     group = None
             node.Barrier()
             if rank == 0 and group is not None:
-                group.unlink()
+                try:
+                    group.unlink()
+                except OSError as error:
+                    from tensorrt_llm.logger import logger
+
+                    logger.warning(
+                        f"MPI idle notification: cannot remove the node wake group's name "
+                        f"({error}); every follower uses the remote tier"
+                    )
+                    try:
+                        group.close()
+                    except OSError:
+                        pass  # The close retried the removal; it still woke and released.
+                    group = None
     finally:
         node.Free()
-    attached = comm.allgather(rank != 0 and group is not None)
-    tiers = [WakeTier.NODE if value else WakeTier.REMOTE for value in attached]
-    if rank == 0 and group is not None and WakeTier.NODE not in tiers:
+    # Each rank says whether it holds the group: rank 0 its own, a follower its attachment.
+    held = comm.allgather(group is not None)
+    tiers = [
+        WakeTier.NODE if member != 0 and value and held[0] else WakeTier.REMOTE
+        for member, value in enumerate(held)
+    ]
+    used = WakeTier.NODE in tiers if rank == 0 else tiers[rank] is WakeTier.NODE
+    if group is not None and not used:
+        # Rank 0's group without node followers, or an attachment to a group rank 0 gave up.
         group.close()
         group = None
     return tiers, group
@@ -1152,6 +1222,7 @@ class IdleNotificationRuntime:
         led: dict[int, str],
         deadline: float,
         dial_s: float | None = None,
+        pinned_only: dict[int, str] | None = None,
     ) -> dict[int, str]:
         """Connect the channels a setup opened, then prove each; all ranks call it together.
 
@@ -1159,7 +1230,10 @@ class IdleNotificationRuntime:
         or this follower's own; on the leader, ``peers`` holds each follower's
         blob and ``blobs`` its own blob for each (``None`` where it failed
         for that follower: ``led`` says why). With ``dial_s``, each of the
-        leader's connections has at most that long. Once both sides have
+        leader's connections has at most that long. ``pinned_only`` maps each
+        follower whose pair may use only its pinned path to the screen's
+        refusal of its plain one; where NIQL fell back to that path, either
+        end fails the pair (:func:`_lost_pin`). Once both sides have
         connected, the leader sends each follower a sealed hello and waits for
         its delivery, and each follower checks its hello. Allgathers of every
         rank's outcome keep exactly the followers whose path delivered and
@@ -1169,6 +1243,7 @@ class IdleNotificationRuntime:
             Every follower of ``wanted`` that failed, with its reason, the
             same on every rank.
         """
+        pinned_only = pinned_only or {}
         # No peer blob means the leader failed for this follower and reports why.
         peer = self._comm.scatter(blobs, root=0)
         if rank in wanted and mine is None and peer is not None:
@@ -1176,6 +1251,8 @@ class IdleNotificationRuntime:
                 links[0][1].connect(peer, deadline)
             except OSError as error:
                 mine = f"connect: {_error_name(error)}"
+            else:
+                mine = _lost_pin(pinned_only.get(rank), links[0][1])
         elif rank == 0:
             for follower, channel, _ in links:
                 until = deadline if dial_s is None else min(time.monotonic() + dial_s, deadline)
@@ -1183,6 +1260,10 @@ class IdleNotificationRuntime:
                     channel.connect(peers[follower], until)
                 except OSError as error:
                     led[follower] = f"connect: {_error_name(error)}"
+                else:
+                    lost = _lost_pin(pinned_only.get(follower), channel)
+                    if lost is not None:
+                        led[follower] = lost
         failed = _merge_failures(self._comm.allgather((mine, led)), wanted)
         # The hello proves that each remaining path delivers and authenticates.
         hello = remote_wake.hello_record()
@@ -1293,7 +1374,11 @@ class IdleNotificationRuntime:
                     self._rdma_cards[follower] = device
                     name = _leader_card(topology, device, link, vrf)
                     if name is None:
-                        led[follower] = _no_rail_card(device, link, vrf)
+                        led[follower] = (
+                            _NO_LEADER_CARDS
+                            if topology is None
+                            else _no_rail_card(device, link, vrf)
+                        )
                         continue
                     try:
                         if name not in on_device:
@@ -1334,13 +1419,18 @@ class IdleNotificationRuntime:
         (:func:`_leader_socket_source`): bound to that card's address where
         only its VRF holds it or the pair pins, else from the source the main
         routing table picks; that source, as the follower's address, must
-        keep off NIQL's never paths. It takes NIQL's verdict for the pair
-        (:func:`_leader_choice`) and broadcasts whom it connects to, with its
+        keep off NIQL's never paths. Where the main table's route does not,
+        but NIQL's verdict pins the pair, the kernel's TCP route through the
+        pin's device is judged instead, and the pair is served only while it
+        stays pinned (:meth:`_link`): NIQL's plain connection after a pin
+        fails at setup would take the refused route. It takes NIQL's verdict
+        for the pair (:func:`_leader_choice`) and broadcasts whom it connects to, with its
         descriptor for each, so the follower takes the same verdict from the
         same bytes, and the verdict's measure gap, which every rank needs to
         bound the measure alike (:meth:`_measure_pairs`). Both ends then open their TCP
         endpoints (``remote_wake.TcpDomain``), each with the verdict's bind
-        device when the pair pins; NIQL falls back to the plain path if the
+        device and NIQL's pin flag when the pair pins (an end in a VRF has no
+        device: its VRF pins it); NIQL falls back to the plain path if the
         pinned one fails at setup. MAC keys and blobs (which carry the
         follower's admission token) reach the other side only through the MPI
         bootstrap, and the leader connects to each follower in rank order
@@ -1399,23 +1489,44 @@ class IdleNotificationRuntime:
                 # table picks the source, which the screen judges, unless the pair pins (below).
                 bound = local if vrf else None
                 refused = remote_wake.refused_egress(address, bound, self._allow_frontend)
-                if refused is not None:
-                    led[follower] = f"{_LEADER_PATH} ({refused})"
-                    continue
                 source = choice = None
                 note = f"the follower: {why or 'no descriptor'}"
-                if data is not None:
+                if data is not None and (refused is None or not vrf):
                     source, choice, note = _leader_choice(
                         topology, self._gpu_pci, card, data, local, described
                     )
+                strict = None
+                # The device the leader's socket binds when NIQL's verdict pins the pair.
+                device = choice.src_bind if choice is not None and choice.pin == 1 else ""
+                if refused is not None:
+                    # The main table's route leaves from a never device. A pair that NIQL pins
+                    # leaves through its card's device instead: the kernel's TCP route through
+                    # that device is judged, and the pair may then use only its pinned path.
+                    if (
+                        not device
+                        or remote_wake.refused_egress(
+                            address, None, self._allow_frontend, oif=device
+                        )
+                        is not None
+                    ):
+                        led[follower] = f"{_LEADER_PATH} ({refused})"
+                        continue
+                    strict = refused
                 if follower not in followers and (choice is None or not choice.measure):
                     # It keeps RDMA alone, unmeasured: TCP is not as safe for the pair.
                     unmeasured[follower] = note if choice is None else choice.line
                     continue
+                if strict is not None:
+                    _log_at(
+                        f"MPI idle notification TCP route for rank {follower}: the main table's "
+                        f"route is a never path ({strict}), the pinned route through {device} is "
+                        "not; the pair is served only while it stays pinned",
+                        True,
+                    )
                 if choice is not None and choice.pin == 1:
                     bound = local  # a pinned channel binds its card's address and device
                 gap = 0 if choice is None else choice.measure_gap_ns
-                dialing[follower] = (None if source is None else source.data, note, gap)
+                dialing[follower] = (None if source is None else source.data, note, gap, strict)
                 plans[follower] = (bound, choice, note)
         dialing = self._comm.bcast(dialing, root=0)
         # Each pair's follower card, as this rank knows it: the leader all, a follower its own.
@@ -1434,7 +1545,7 @@ class IdleNotificationRuntime:
             choice_note = own_note
             ours = None
             if rank in dialing:
-                source, note, _ = dialing[rank]
+                source, note, _, _ = dialing[rank]
                 if own is not None and source is None:
                     choice_note = note
                 elif own is not None:
@@ -1447,7 +1558,10 @@ class IdleNotificationRuntime:
                 pin = choice.dst_bind if choice is not None and choice.pin == 1 else None
                 try:
                     domains.append(remote_wake.TcpDomain(self._address))
-                    channel = remote_wake.Channel(domains[0], receive=True, bind_device=pin)
+                    # When the pair pins, both ends say so, an end in a VRF with no device.
+                    channel = remote_wake.Channel(
+                        domains[0], receive=True, bind_device=pin, pinned=pin is not None
+                    )
                 except OSError as error:
                     mine = f"listen: {_error_name(error)}"
                 else:
@@ -1470,7 +1584,10 @@ class IdleNotificationRuntime:
                             on_address[local] = remote_wake.TcpDomain(local)
                             domains.append(on_address[local])
                         channel = remote_wake.Channel(
-                            on_address[local], receive=False, bind_device=pin
+                            on_address[local],
+                            receive=False,
+                            bind_device=pin,
+                            pinned=pin is not None,
                         )
                     except OSError as error:
                         led[follower] = f"the leader's endpoint: {_error_name(error)}"
@@ -1478,8 +1595,9 @@ class IdleNotificationRuntime:
                     links.append((follower, channel, theirs[follower][1]))
                     peers[follower] = theirs[follower][0]
                     blobs[follower] = channel.blob()
+            pinned_only = {f: plan[3] for f, plan in dialing.items() if plan[3] is not None}
             missed = self._link(
-                rank, wanted, links, peers, blobs, mine, led, deadline, _REMOTE_DIAL_S
+                rank, wanted, links, peers, blobs, mine, led, deadline, _REMOTE_DIAL_S, pinned_only
             )
             agreed = {follower for follower in dialing if follower not in missed}
             failed = {follower: why for follower, why in missed.items() if follower in followers}
@@ -1671,6 +1789,8 @@ class IdleNotificationRuntime:
             raise RuntimeError("A same-node follower has no node wake group")
         queues: list[ZeroMqQueue] = []
         senders: list[ZeroMqQueue] = []
+        # The leader's remote followers that ZeroMqQueue serves, in rank order.
+        zmq_followers: list[int] = []
         receiver: ZeroMqQueue | None = None
         # Remote followers' own channels (RDMA queue pairs or TCP connections):
         # the leader's (rank, channel, key) per follower in rank order, or this
@@ -1683,7 +1803,8 @@ class IdleNotificationRuntime:
         notification: IdleRequestNotification | None = None
         last_value = 0
         # Whether a completed loop's ranks meet before any closes: in a group
-        # with RDMA followers, which every rank knows from the agreed setups.
+        # with RDMA or ZeroMqQueue followers, which every rank knows from the
+        # agreed setups.
         meet = False
 
         def check_owner() -> None:
@@ -1837,11 +1958,20 @@ class IdleNotificationRuntime:
                             raise RuntimeError("Inconsistent idle notification wake tiers")
                         if endpoint is None:
                             continue  # same-node, or its bind failed, which it reports
-                        queue = ZeroMqQueue(
-                            address=endpoint, is_server=False, name="idle-request-notification"
-                        )
+                        try:
+                            queue = ZeroMqQueue(
+                                address=endpoint, is_server=False, name="idle-request-notification"
+                            )
+                        except zmq.ZMQError as error:
+                            # Into the vote below, where the followers already wait.
+                            zmq_failure = zmq_failure or (
+                                f"the leader cannot open a queue to remote follower {follower} "
+                                f"({error})"
+                            )
+                            continue
                         queues.append(queue)
                         senders.append(queue)
+                        zmq_followers.append(follower)
                         try:
                             queue.put(_ZMQ_HELLO)
                         except zmq.ZMQError as error:
@@ -1863,6 +1993,9 @@ class IdleNotificationRuntime:
                         )
                 if followers is None or followers:
                     inactive = next((why for why in self._comm.allgather(zmq_failure) if why), None)
+                    # ZeroMqQueue confirms no delivery: a completed loop's ranks meet before
+                    # any closes, and only the meeting shows a follower had its last notice.
+                    meet = inactive is None
             if inactive is not None:
                 from tensorrt_llm.logger import logger
 
@@ -1875,10 +2008,18 @@ class IdleNotificationRuntime:
                 self.remote_transport = None
                 executor._idle_notification_runtime = None
                 # A queue this setup opened closes now, without sending what is queued.
+                # Every rank has agreed on the existing wait, so a close that fails is
+                # only logged: the others still close, and this rank's loop starts.
                 for queue in queues:
-                    if queue.socket is not None:
-                        queue.socket.setsockopt(zmq.LINGER, 0)
-                    queue.close()
+                    try:
+                        if queue.socket is not None:
+                            queue.socket.setsockopt(zmq.LINGER, 0)
+                    except zmq.ZMQError as error:
+                        logger.warning(f"MPI idle notification: a queue's linger ({error})")
+                    try:
+                        queue.close()
+                    except zmq.ZMQError as error:
+                        logger.warning(f"MPI idle notification: a queue's close ({error})")
                 queues.clear()
                 senders.clear()
                 yield
@@ -2005,6 +2146,11 @@ class IdleNotificationRuntime:
                         for follower in unconfirmed
                         if not links[follower].flush(time.monotonic())
                     ]
+                # A queue's close sends what is queued only within its bounded linger, and
+                # ZeroMqQueue reports no delivery: without the meeting, no follower of a
+                # completed loop's queues is confirmed.
+                if completed and not met:
+                    unconfirmed += zmq_followers
                 for channel in [entry[1] for entry in direct] + (
                     [direct_in[0]] if direct_in is not None else []
                 ):
@@ -2037,8 +2183,9 @@ class IdleNotificationRuntime:
                     self._comm.Free()
             # If not every rank reached teardown, a follower whose last notices
             # the leader could not confirm may still be waiting for them, and
-            # nothing ends an RDMA follower's wait. Fail as a crashed loop does,
-            # so that the executor's rank-crash kill ends the world.
+            # nothing ends an RDMA or ZeroMqQueue follower's wait. Fail as a
+            # crashed loop does, so that the executor's rank-crash kill ends the
+            # world.
             if unconfirmed and not met:
                 raise IdleNotificationUndelivered(
                     "MPI idle notification: could not confirm the last notices to remote "
@@ -2115,7 +2262,27 @@ def prepare_idle_notification(executor: PyExecutor) -> IdleNotificationRuntime |
             or MPI.Query_thread() < MPI.THREAD_MULTIPLE
         ):
             failure = "MPI rank/world or thread capability unavailable"
-    tiers, node_group = _select_wake_tiers(comm, executor.dist.rank, eligible=failure is None)
+    try:
+        tiers, node_group = _select_wake_tiers(comm, executor.dist.rank, eligible=failure is None)
+    except _NodeSplitUnavailable as error:
+        # A runtime without the split refuses it on every rank, but MPI in error
+        # may refuse it on some ranks only, while the others still wait in the
+        # split and would never reach the vote below. So the refused ranks first
+        # meet, for at most _SPLIT_MEET_S. Where every rank refused, all arrive:
+        # every follower counts as remote, and the reason fails this rank in the
+        # vote, so every rank keeps the existing wait. Otherwise this rank raises
+        # the refusal after the bound, as it did at once before setup caught it.
+        unmet = _meet(comm, time.monotonic() + _SPLIT_MEET_S)
+        if unmet is not None:
+            _UNMET_MEETINGS.append(unmet)
+            logger.error(
+                f"MPI idle notification: MPI refused the split by node on rank "
+                f"{executor.dist.rank}, but not every rank arrived within {_SPLIT_MEET_S:g} s; "
+                "raising the refusal"
+            )
+            raise
+        tiers, node_group = [WakeTier.REMOTE] * comm.Get_size(), None
+        failure = failure or str(error)
     socket_follower = executor.dist.rank != 0 and tiers[executor.dist.rank] is WakeTier.REMOTE
     rdma_devices = None
     if failure is None:

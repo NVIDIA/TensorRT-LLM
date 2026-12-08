@@ -108,15 +108,20 @@ niql_idle_deepest(const char *sys_root,
         return -EINVAL;
     }
     const char *root = sys_root ? sys_root : "";
-    uint32_t r_min = UINT32_MAX, x_max = 0;
+    /* Per state, over the CPUs that enable it: the smallest residency, the largest exit latency. */
+    uint32_t r_min[16], x_max[16], common = 0xffffu; /* common: enabled on every CPU so far */
     int any = 0;
+    for (int k = 0; k < 16; ++k) {
+        r_min[k] = UINT32_MAX;
+        x_max[k] = 0;
+    }
     for (uint32_t w = 0; w < words; ++w) {
         for (int bit = 0; bit < 64; ++bit) {
             if (!((cpus[w] >> bit) & 1u)) {
                 continue;
             }
             int cpu = (int)(w * 64u + (uint32_t)bit);
-            long r = -1, x = -1;
+            uint32_t on = 0;
             for (int k = 0; k < 16; ++k) {
                 long rk = idle_value(root, cpu, k, "residency");
                 long xk = idle_value(root, cpu, k, "latency");
@@ -126,22 +131,26 @@ niql_idle_deepest(const char *sys_root,
                 if (idle_value(root, cpu, k, "disable") > 0) {
                     continue; /* a disabled state is never entered */
                 }
-                r = rk;
-                x = xk;
+                on |= 1u << k;
+                r_min[k] = (uint32_t)rk < r_min[k] ? (uint32_t)rk : r_min[k];
+                x_max[k] = (uint32_t)xk > x_max[k] ? (uint32_t)xk : x_max[k];
             }
-            if (r < 0) {
+            if (!on) {
                 return -ENOENT;
             }
             any = 1;
-            r_min = (uint32_t)r < r_min ? (uint32_t)r : r_min;
-            x_max = (uint32_t)x > x_max ? (uint32_t)x : x_max;
+            common &= on;
         }
     }
-    if (!any) {
+    if (!any || !common) {
         return -ENOENT;
     }
-    *residency_us = r_min;
-    *exit_us = x_max;
+    int k = 15;
+    while (!((common >> k) & 1u)) {
+        --k; /* the deepest state every CPU has enabled */
+    }
+    *residency_us = r_min[k];
+    *exit_us = x_max[k];
     return 0;
 }
 
@@ -190,6 +199,9 @@ niql_slice_repark(niql_slice *s) {
     if (s->next_ns >= s->deadline_ns) {
         return 0; /* the caller's own deadline */
     }
+    if (s->deadline_ns != NIQL_FOREVER && NIQL_SLICE_NOW() >= s->deadline_ns) {
+        return 0; /* it passed while the caller ran: no time left to park */
+    }
     s->reparks++;
     return 1;
 }
@@ -212,6 +224,9 @@ tstate_free(void *p) {
     tstate *t = p;
     if (!t) {
         return;
+    }
+    if (t_state == t) {
+        t_state = NULL; /* a later exit destructor finds no state, not a freed one */
     }
     niql__timers_close(&t->t);
     free(t);

@@ -110,7 +110,10 @@ participating MPI rank through the launcher's normal environment mechanism:
     rail: its card of the same name and link layer (an adapter of one name is
     cabled to the same rail on every host), else a fabric card of the same link
     layer in the same VRF. It never sends from another card, nor from one the
-    never rules or a device list exclude. After the queue
+    never rules or a device list exclude, nor from one with more network
+    device names than NIQL can check against the never rules. A leader that
+    cannot read its cards sends RDMA from none of them, since it cannot check
+    them; its remote followers then fall back as without RDMA. After the queue
     pairs connect, the leader sends each follower an authenticated hello and
     waits for its delivery; a follower whose path does not deliver uses TCP,
     and the others keep RDMA. Where RDMA and TCP are both safe for a pair, a
@@ -147,8 +150,9 @@ participating MPI rank through the launcher's normal environment mechanism:
     their cards' devices; a card in a VRF is pinned by its VRF already, when
     its address bound there. NIQL keeps a plain listener beside the pinned
     one, and if the pinned connection fails at setup it connects the plain
-    one. A pair with a VRF at one end only is bound by its VRF at that end
-    and stays unpinned at the other. Each end logs the pair's outcome,
+    one. Both ends tell NIQL when the pair pins, so a pair with a VRF at one
+    end only is bound by its VRF at that end and pinned to its card's device
+    at the other. Each end logs the pair's outcome,
     as NIQL reports it, with NIQL's verdict: at DEBUG when pinned, at INFO
     when it stays unpinned for a reason.
 
@@ -177,19 +181,28 @@ participating MPI rank through the launcher's normal environment mechanism:
     likewise does not connect to a follower when its connection would leave
     from such a device: the one that holds the address the connection leaves
     from, which is the leader's own card's address when it binds inside that
-    card's VRF, else the source address the kernel picks for a UDP socket
-    connected to the follower (policy routing included). The check does not
-    see a policy rule that selects by protocol or port, or one that selects
-    by the card's address, which the plain connection binds after a pinned
-    one fails at setup. The remote tier applies the same rules to a
-    TCP channel's path as to an RDMA card (``niql_remote_path_rules``). An address
+    card's VRF, else the source address the kernel's route lookup gives for
+    a TCP connection to the follower (policy routing included, a rule that
+    selects by protocol too). The lookup carries no destination port: the
+    leader checks before the follower's socket has one. A kernel before Linux
+    4.17 cannot look up a route by protocol and port; NIQL then answers as
+    for a UDP socket connected to the follower, and the first such answer is
+    logged. A plain connection after a pinned one fails at setup binds no
+    source address, so it takes that route. Where that route leaves from
+    such a device but NIQL's verdict pins the pair, the leader judges the
+    pinned route instead (the kernel's route through the pin's device) and
+    serves the pair only while it stays pinned: if the pin fails at setup,
+    the pair gets no socket notices. The remote tier applies the same rules
+    to a TCP channel's path as to an RDMA card (``niql_remote_path_rules``). An address
     they cannot judge is refused: an IPv6 address, or one that no local device
     holds and no route reaches. For an address that no local device holds, the
     rules take the device of the main routing table's longest matching route;
     policy rules and VRF tables are not read there.
     A follower without a fabric card, or whose card has no IPv4 address these
-    rules accept, has no socket address, so the group keeps the original wait
-    across nodes, and every rank logs why. ``1`` allows the front end, for
+    rules accept, has no socket address. One with a fabric card still receives
+    over RDMA where RDMA is allowed; otherwise, or when its RDMA path fails,
+    the group keeps the original wait across nodes, and every rank logs why.
+    ``1`` allows the front end, for
     hosts whose only path to the leader is the front end: such a follower then
     takes the address its host's routing table sends from to the leader's host
     (as the follower's host resolves the leader's host name), whose device may
@@ -304,8 +317,9 @@ same-node value. When the wake group cannot be created, the leader seals and
 sends each follower's notice in turn, with the same send that does not wait.
 Either way, the leader keeps the GIL through those sends, and a TCP frame the
 kernel takes only in part, or not at all, is finished afterwards with the GIL
-released. ``ZeroMqQueue`` followers are unchanged. MPI rank zero logs the
-send in use.
+released. A live follower has at most one notice unread, so a frame still
+unsent 10 seconds later fails the leader's loop instead of waiting on.
+``ZeroMqQueue`` followers are unchanged. MPI rank zero logs the send in use.
 
 A remote follower that RDMA serves, and whose pair NIQL's verdict finds safe
 on TCP too (the same card pair, both addresses clear of the never rules),
@@ -339,13 +353,17 @@ router or Dynamo does not by itself enable this policy in backend workers.
 
 Disaggregated prefill/decode and KV connectors are supported through a shared
 quiescence vote before blocking. Every rank must have no live/waiting requests,
-pending connector work, asynchronous sends/saves, receive sessions, cancelled
-receives that are still retiring, deferred transfer responses or queued
-control/accumulated requests, and must not be shutting down (a fatal error
-marks its own rank only). One busy rank keeps
+pending connector work (with a connector, that includes every tracked send or
+save), receive sessions, cancelled receives that are still retiring, deferred
+transfer responses or queued control/accumulated requests, and must not be
+shutting down (a fatal error marks its own rank only). One busy rank keeps
 all ranks on the ordinary nonblocking executor loop, including its existing
 transfer completion/error/timeout processing. Completed requests can still own
 transfers, so an empty active-request list alone never establishes quiescence.
+A context send that only the KV cache transceiver tracks does not keep the
+group busy: as without notification, the leader's request fetch then waits no
+longer than the transfer poll interval (``kv_transfer_poll_interval_ms``), the
+followers park until it returns, and the next pass reaps the completed sends.
 The vote is not added to the active-request path and adds no polling timer.
 
 The built-in NGram drafter and its built-in NGram pool are supported: draft
@@ -413,16 +431,19 @@ before executor workers start. Each worker creates, uses and closes its own
 notification channels. A completed loop waits, for at most one second, until
 the notices the leader sent have reached each remote follower, since closing a
 queue pair drops sends the NIC has not finished; a TCP channel's close does
-not drop what was written, though it confirms nothing. In a group with RDMA followers,
-the ranks of a completed loop then meet before any of them closes, for at most
-two seconds: a follower that closed its queue pair while the leader's flush was
-still under way would fail that flush. If a rank does not arrive in time (its
-loop failed), the others log it and close as a failed loop does, without
-retiring the communicator. If the leader also could not confirm its last
-notices to a remote follower, even with one more look after the meeting, that
-follower may still be waiting for them, so the leader's executor then fails as
-a crashed loop does and the rank-crash kill ends the world, even when a client
-has received the error. A failed loop closes at once. The ready path keeps
+not drop what was written, though it confirms nothing. In a group with RDMA or
+``ZeroMqQueue`` followers, the ranks of a completed loop then meet before any of
+them closes, for at most two seconds: a follower that closed its queue pair
+while the leader's flush was still under way would fail that flush, and
+``ZeroMqQueue`` confirms no delivery, while its close sends a queued notice
+only within its bounded linger. If a rank does not arrive in time (its loop
+failed), the others log it and close as a failed loop does, without retiring
+the communicator. If the leader also could not confirm its last notices to a
+remote follower, even with one more look after the meeting, that follower may
+still be waiting for them; without the meeting, no ``ZeroMqQueue`` follower is
+confirmed. The leader's executor then fails as a crashed loop does and the
+rank-crash kill ends the world, even when a client has received the error. A
+failed loop closes at once. The ready path keeps
 its existing count/payload behavior; active single-round broadcasting is not
 routed through notification. No Python polling thread or periodic wake timer is
 added. The leader closes its shared-memory segment when its executor loop ends.

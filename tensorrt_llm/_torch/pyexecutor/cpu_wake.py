@@ -475,16 +475,23 @@ class NodeWakeGroup:
         wakes every waiter, and a wait then returns the last published value
         if it is new to the waiter, or else raises
         :class:`ConnectionAbortedError`. Closing twice is allowed.
+
+        If the name cannot be removed, the group still closes and the mapping
+        is still released before the error is raised; :meth:`unlink` can try
+        the removal again.
         """
         if self._memory.closed:
             return
-        if self._creator:
-            self.unlink()
-            # Only the creator stores the word, so it holds the last published value.
-            self._publish(_CLOSED_BIT | self._word.value, force=True)
-        del self._word
-        del self._waiters
-        self._memory.close()
+        try:
+            if self._creator:
+                self.unlink()
+        finally:
+            if self._creator:
+                # Only the creator stores the word, so it holds the last published value.
+                self._publish(_CLOSED_BIT | self._word.value, force=True)
+            del self._word
+            del self._waiters
+            self._memory.close()
 
     def _publish(self, value: int, force: bool) -> None:
         """Store ``value``, then wake the waiters; ``force`` wakes even when none is counted."""
