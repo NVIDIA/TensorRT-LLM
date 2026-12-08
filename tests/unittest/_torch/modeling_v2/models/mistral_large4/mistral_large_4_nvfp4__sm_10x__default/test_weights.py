@@ -16,7 +16,7 @@ Checks:
   1536, and no vision / draft parameters declared even when `vision_config` / `spec_config`
   are present on the config);
 * manifests, expert-window x width-slice tiling across all 4 ranks, and `lm_head_shard`
-  matching `DecoderModelForCausalLM.__init__`;
+  matching `LMHead.__init__` (including direct checks against real `LMHead` instances);
 * full-checkpoint key coverage (`expected_unconsumed`) against the checkpoint's real key
   schema (vision, DSpark draft, off-rank experts);
 * scaled-down synthetic CPU loads verified bit-for-bit on every rank for all five layouts,
@@ -38,6 +38,8 @@ import torch
 import torch.nn as nn
 
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4 import weight_table as WT
+from tensorrt_llm._torch.modules.embedding import LMHead
+from tensorrt_llm._torch.modules.linear import TensorParallelMode
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.quantization.utils.fp8_utils import (
     check_sf_layout,
@@ -204,7 +206,7 @@ class _Core(nn.Module):
 
 
 class _Shell(nn.Module):
-    """Causal-LM shell whose `lm_head` shape matches `DecoderModelForCausalLM.__init__`."""
+    """Causal-LM shell whose `lm_head` shape matches real `LMHead.__init__`."""
 
     def __init__(
         self,
@@ -218,7 +220,9 @@ class _Shell(nn.Module):
         self.model = _Core(config, layout, rank, device)
         mapping = self.model.model_config.mapping
         if lm_rows is None:
-            replicated = mapping.enable_attention_dp and not mapping.enable_lm_head_tp_in_adp
+            # LMHead.__init__ forces tensor_parallel_mode=None under attention DP regardless of
+            # enable_lm_head_tp_in_adp, keeping full [vocab, hidden] weights on every rank.
+            replicated = mapping.enable_attention_dp
             lm_rows = config["vocab_size"] if replicated else config["vocab_size"] // mapping.tp_size
         self.lm_head = nn.Module()
         self.lm_head.weight = nn.Parameter(
@@ -352,7 +356,7 @@ _EXPECTED_AT = {
         shared=6144,
         local_experts=32,
         moe_inter=6144,
-        lm_rows=51200,
+        lm_rows=204800,
     ),
     "tp4_moetp2_ep2": SimpleNamespace(
         heads=16,
@@ -537,26 +541,49 @@ def test_manifest_declaration_agreement_and_expert_partition(layout: str):
 
 @_EACH_LAYOUT
 def test_lm_head_shard_matches_causal_lm_layout(layout: str):
-    """`lm_head_shard` returns `None` only for `dep4` without `enable_lm_head_tp_in_adp`, and
-    the rank's exact vocab slice otherwise (including `dep4_lm_head_tp`)."""
+    """`lm_head_shard` returns `None` under attention DP (both `dep4` and `dep4_lm_head_tp`),
+    and the rank's exact vocab slice under attention TP — matching a real `LMHead` instance
+    constructed as `DecoderModelForCausalLM.__init__` builds it."""
     at = _EXPECTED_AT[layout]
     vocab = _CONFIG["vocab_size"]
+    hidden = _CONFIG["hidden_size"]
+    attn_dp = _LAYOUTS[layout]["enable_attention_dp"]
     dummy_lm = torch.arange(vocab)[:, None].expand(vocab, 4)
     shards = []
     for rank in range(_WORLD):
         core = _core(_CONFIG, layout, rank)
+        mapping = core.model_config.mapping
         d = W.MODEL_WEIGHTS.dims(core)
         shard_fn = W.MODEL_WEIGHTS.lm_head_shard(d)
-        if layout == "dep4":
+        # Construct a real LMHead on meta device the same way DecoderModelForCausalLM.__init__
+        # builds it (passing TensorParallelMode.COLUMN for dep4_lm_head_tp, which LMHead.__init__
+        # clears to None under attention DP).
+        with torch.device("meta"):
+            if mapping.enable_attention_dp and not mapping.enable_lm_head_tp_in_adp:
+                real_lm_head = LMHead(vocab, hidden, dtype=torch.bfloat16)
+            else:
+                real_lm_head = LMHead(
+                    vocab,
+                    hidden,
+                    dtype=torch.bfloat16,
+                    mapping=mapping,
+                    tensor_parallel_mode=TensorParallelMode.COLUMN,
+                    gather_output=True,
+                    reduce_output=False,
+                )
+        assert tuple(real_lm_head.weight.shape) == (at.lm_rows, hidden), (layout, rank)
+        if attn_dp:
             assert shard_fn is None
             got = dummy_lm
+            assert real_lm_head.enable_lm_head_tp_in_adp is bool(mapping.enable_lm_head_tp_in_adp)
         else:
             assert shard_fn is not None
             got = shard_fn(dummy_lm)
             assert got.shape == (at.lm_rows, 4)
             assert torch.equal(got[:, 0], torch.arange(rank * at.lm_rows, (rank + 1) * at.lm_rows))
+        assert got.shape[0] == real_lm_head.weight.shape[0]
         shards.append(got[:, 0])
-    if layout != "dep4":
+    if not attn_dp:
         assert torch.equal(torch.cat(shards), torch.arange(vocab))
 
 
@@ -867,7 +894,7 @@ def test_tiny_load_values(layout: str, rank: int):
         assert torch.equal(_bytes(param), _bytes(ref)), (layout, rank, key)
 
     mapping = model.model.model_config.mapping
-    if mapping.enable_attention_dp and not mapping.enable_lm_head_tp_in_adp:
+    if mapping.enable_attention_dp:
         assert torch.equal(model.lm_head.weight.data, ck["output.weight"])
     else:
         lm_rows = _TINY["vocab_size"] // mapping.tp_size
@@ -1050,18 +1077,51 @@ def test_tiny_load_without_vision_or_draft_or_off_rank_codes():
     W.MODEL_WEIGHTS.load(_Shell(_TINY, "tp4_moetp2_ep2", 0, "cpu"), ck)
 
 
+def test_tiny_load_with_real_lm_head_in_dep4_lm_head_tp():
+    """Loading into a shell carrying a real `LMHead` built as `DecoderModelForCausalLM.__init__`
+    constructs it for `dep4_lm_head_tp` fills the full `[vocab, hidden]` weight cleanly."""
+    ck = _tiny_checkpoint()
+    mapping = _mapping("dep4_lm_head_tp", 2)
+
+    class _RealLmHeadShell(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = _Core(_TINY, "dep4_lm_head_tp", 2, "cpu")
+            self.lm_head = LMHead(
+                _TINY["vocab_size"],
+                _TINY["hidden_size"],
+                dtype=torch.bfloat16,
+                mapping=mapping,
+                tensor_parallel_mode=TensorParallelMode.COLUMN,
+                gather_output=True,
+                reduce_output=False,
+            )
+
+    shell = _RealLmHeadShell()
+    assert shell.lm_head.enable_lm_head_tp_in_adp is True
+    assert tuple(shell.lm_head.weight.shape) == (_TINY["vocab_size"], _TINY["hidden_size"])
+    W.MODEL_WEIGHTS.load(shell, dict(ck))
+    assert torch.equal(shell.lm_head.weight.data, ck["output.weight"])
+
+
 def test_tiny_load_refusals():
     """Wrong lm_head size, missing keys, unknown keys, non-UE8M0 scales, and inconsistent expert
     scalars are rejected loudly."""
     ck = _tiny_checkpoint()
-    # dep4 without enable_lm_head_tp_in_adp rejects a sharded lm_head; dep4_lm_head_tp rejects whole.
+    # Both dep4 and dep4_lm_head_tp keep a full [vocab, hidden] lm_head and reject a sharded one;
+    # tp4 shards lm_head and rejects a full one.
     with pytest.raises(AssertionError, match="output.weight"):
         W.MODEL_WEIGHTS.load(
             _Shell(_TINY, "dep4", 1, "cpu", lm_rows=_TINY["vocab_size"] // _WORLD), dict(ck)
         )
     with pytest.raises(AssertionError, match="output.weight"):
         W.MODEL_WEIGHTS.load(
-            _Shell(_TINY, "dep4_lm_head_tp", 1, "cpu", lm_rows=_TINY["vocab_size"]), dict(ck)
+            _Shell(_TINY, "dep4_lm_head_tp", 1, "cpu", lm_rows=_TINY["vocab_size"] // _WORLD),
+            dict(ck),
+        )
+    with pytest.raises(AssertionError, match="output.weight"):
+        W.MODEL_WEIGHTS.load(
+            _Shell(_TINY, "tp4", 1, "cpu", lm_rows=_TINY["vocab_size"]), dict(ck)
         )
     # Unknown extra tensor fails coverage.
     extra = dict(ck)
