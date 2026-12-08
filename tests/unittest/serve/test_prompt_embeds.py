@@ -284,6 +284,7 @@ def test_chat_part_placement(serve_env: ServeTestEnv) -> None:
         ({"prompt_token_ids": [1, 2]}, [], "prompt_token_ids"),
         ({"truncate_prompt_tokens": 4}, [], "truncate_prompt_tokens"),
         ({"echo": True}, [], "echo"),
+        ({"mm_processor_kwargs": {"fps": 1}}, [], "mm_processor_kwargs"),
     ],
 )
 def test_chat_unsupported_combinations(

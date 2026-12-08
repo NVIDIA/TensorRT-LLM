@@ -149,7 +149,7 @@ from tensorrt_llm.serve.prompt_embeds import (DISABLED_MESSAGE,
                                               ChatPromptEmbedsPart,
                                               decode_prompt_embeds,
                                               has_prompt_embeds_parts,
-                                              model_hidden_size, pop_chat_parts,
+                                              model_hidden_size,
                                               prompt_embeds_max_bytes)
 from tensorrt_llm.serve.render import (HarmonyConversionError, RenderResources,
                                        UnsupportedRenderError,
@@ -2503,6 +2503,25 @@ class OpenAIServer(_VideoRoutesMixin):
             raise ValueError(
                 "prompt_embeds is not supported with disaggregated serving.")
 
+    def _check_chat_prompt_embeds(
+            self, request: ChatCompletionRequest,
+            disaggregated_params: Optional[LlmDisaggregatedParams]) -> None:
+        """Reject a chat request whose options cannot apply to prompt_embeds parts."""
+        self._check_prompt_embeds_allowed(disaggregated_params)
+        if request.prompt_token_ids is not None or request.prompt_token_ids_b64:
+            raise ValueError(
+                "prompt_embeds parts cannot be combined with prompt_token_ids.")
+        if request.truncate_prompt_tokens is not None:
+            raise ValueError(
+                "truncate_prompt_tokens is not supported with prompt_embeds parts."
+            )
+        if request.echo:
+            raise ValueError("echo is not supported with prompt_embeds parts.")
+        if request.mm_processor_kwargs:
+            raise ValueError(
+                "mm_processor_kwargs is not supported with prompt_embeds parts."
+            )
+
     async def _decode_prompt_embeds(self,
                                     payloads: List[str]) -> List[torch.Tensor]:
         """Decode a request's prompt_embeds payloads off the event loop."""
@@ -2867,6 +2886,7 @@ class OpenAIServer(_VideoRoutesMixin):
                                  (request.prompt_token_ids is not None
                                   or request.prompt_token_ids_b64))
 
+            prompt_embeds_parts: List[ChatPromptEmbedsPart] = []
             try:
                 conversation, mm_coroutines, mm_placeholder_counts, mm_item_order = parse_chat_messages_coroutines(
                     request.messages,
@@ -2874,44 +2894,32 @@ class OpenAIServer(_VideoRoutesMixin):
                     self.multimodal_server_config,
                     request_media_io_kwargs=request.media_io_kwargs,
                     resolve_media=resolve_media,
-                    accept_prompt_embeds=True,
+                    prompt_embeds_parts=prompt_embeds_parts,
                 )
             except ValidationError:
                 # ValidatorIterator rejects extra fields; fall back to raw JSON.
                 raw_body = await raw_request.json()
                 raw_messages = raw_body.get("messages", [])
+                prompt_embeds_parts = []
                 conversation, mm_coroutines, mm_placeholder_counts, mm_item_order = parse_chat_messages_coroutines(
                     raw_messages,
                     self.model_config,
                     self.multimodal_server_config,
                     request_media_io_kwargs=request.media_io_kwargs,
                     resolve_media=resolve_media,
-                    accept_prompt_embeds=True,
+                    prompt_embeds_parts=prompt_embeds_parts,
                 )
 
-            prompt_embeds_parts = pop_chat_parts(conversation)
             prompt_embeds_rows = None
             if prompt_embeds_parts:
                 try:
-                    self._check_prompt_embeds_allowed(disaggregated_params)
-                    if (request.prompt_token_ids is not None
-                            or request.prompt_token_ids_b64):
-                        raise ValueError("prompt_embeds parts cannot be "
-                                         "combined with prompt_token_ids.")
-                    if request.truncate_prompt_tokens is not None:
-                        raise ValueError("truncate_prompt_tokens is not "
-                                         "supported with prompt_embeds parts.")
-                    if request.echo:
-                        raise ValueError(
-                            "echo is not supported with prompt_embeds parts.")
-                    if any(message.get("media") for message in conversation):
-                        raise ValueError("prompt_embeds parts cannot be "
-                                         "combined with multimodal content.")
+                    self._check_chat_prompt_embeds(request,
+                                                   disaggregated_params)
                     prompt_embeds_rows = await self._decode_prompt_embeds(
                         [part.data for part in prompt_embeds_parts])
                 except Exception:
                     # Run the tracker's coroutine so it closes the loads it
-                    # parked; with media beside parts it only discards them.
+                    # parked.
                     await mm_coroutines
                     raise
 

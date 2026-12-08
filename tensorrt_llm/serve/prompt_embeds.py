@@ -25,10 +25,6 @@ from tensorrt_llm.inputs.utils import load_base64_tensor
 
 PROMPT_EMBEDS_PART_TYPE = "prompt_embeds"
 
-# Key under which a parsed chat message carries its prompt_embeds parts. The
-# chat route pops it before rendering.
-PROMPT_EMBEDS_MESSAGE_KEY = "prompt_embeds_parts"
-
 PROMPT_EMBEDS_MAX_BYTES_ENV = "TRTLLM_PROMPT_EMBEDS_MAX_BYTES"
 DEFAULT_PROMPT_EMBEDS_MAX_BYTES = 256 * 1024 * 1024
 
@@ -158,11 +154,3 @@ def has_prompt_embeds_parts(messages: Any) -> bool:
         ):
             return True
     return False
-
-
-def pop_chat_parts(conversation: List[Dict[str, Any]]) -> List[ChatPromptEmbedsPart]:
-    """Remove and return the ``prompt_embeds`` parts of parsed chat messages."""
-    parts: List[ChatPromptEmbedsPart] = []
-    for message in conversation:
-        parts.extend(message.pop(PROMPT_EMBEDS_MESSAGE_KEY, None) or ())
-    return parts

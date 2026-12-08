@@ -946,13 +946,17 @@ class MultimodalDataTracker:
         Placeholder counts and `item_order` are unaffected; `add_data` builds
         both synchronously.
         """
+        self.discard_all()
+        return None, None
+
+    def discard_all(self) -> None:
+        """Close the pending loads without running them, for a caller that raises instead."""
         for pending in (self._data, self._embeddings):
             for items in pending.values():
                 for item in items:
                     if asyncio.iscoroutine(item):
                         item.close()
             pending.clear()
-        return None, None
 
     def retrieve_all_sync(
         self
