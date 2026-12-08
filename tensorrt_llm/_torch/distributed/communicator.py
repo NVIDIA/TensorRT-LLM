@@ -20,7 +20,7 @@ import threading
 from abc import ABC, abstractmethod
 from enum import IntEnum
 from functools import lru_cache, wraps
-from typing import Any, Callable, List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Protocol, Tuple
 
 import numpy as np
 import torch
@@ -102,6 +102,13 @@ _reduce_op_to_mpi_dict = {
 def reduce_op_to_mpi(op: ReduceOp) -> MPI.Op:
     _check_reduce_op(op)
     return _reduce_op_to_mpi_dict[op]
+
+
+class _ObjectSendHandle(Protocol):
+
+    def wait(self) -> object:
+        """Wait until the object send completes."""
+        ...
 
 
 class Distributed(ABC):
@@ -201,6 +208,18 @@ class Distributed(ABC):
     @abstractmethod
     def tp_barrier(self):
         pass
+
+    def isend_object(self,
+                     obj: object,
+                     dest: int,
+                     tag: int = 0) -> Optional[_ObjectSendHandle]:
+        """Start sending a Python object on backends with point-to-point transport."""
+        raise NotImplementedError("This backend does not support object sends")
+
+    def recv_object(self, src: int, tag: int = 0) -> Any:
+        """Receive a Python object on backends with point-to-point transport."""
+        raise NotImplementedError(
+            "This backend does not support object receives")
 
     @abstractmethod
     def broadcast(self, obj, root=0, prefer_cpu=False):
