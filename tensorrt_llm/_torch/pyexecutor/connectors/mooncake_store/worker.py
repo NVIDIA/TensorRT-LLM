@@ -130,6 +130,15 @@ _LOCAL_WORKER_READY = threading.Event()
 #: once every thread has stopped.
 SAVE_DRAIN_TIMEOUT = 30.0
 
+# Per-key `batch_get_into_multi_buffers` results Mooncake returns before it
+# submits a transfer for the key, so nothing can still be writing into its
+# destination: OBJECT_NOT_FOUND from the batch query, and INVALID_REPLICA when
+# no replica can be read. Any other failure may come from a transfer that has
+# not drained, so its destination must not be handed back for recompute.
+_OBJECT_NOT_FOUND = -704
+_INVALID_REPLICA = -702
+_QUIESCENT_GET_FAILURES = frozenset({_OBJECT_NOT_FOUND, _INVALID_REPLICA})
+
 #: One parked request's load, as the load threads take it off their queue: the
 #: request id, its page transfers, when it was queued, and the allocation fence
 #: bound in the iteration that parked it. The fence is never None; see
@@ -582,6 +591,15 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # thread and pin no load staging.
         self._async_load = self._config.async_load and loads
         self._async_workers = self._config.async_load_workers if self._async_load else 0
+        if (
+            self._async_load
+            and self._rank == 0
+            and getattr(llm_args, "disable_overlap_scheduler", True) is False
+        ):
+            logger.warning(
+                "mooncake-store async_load is tested only with disable_overlap_scheduler: "
+                "true; running it under the overlap scheduler is untested"
+            )
         # One shared FIFO: an idle load thread takes the next request, so each
         # request is handled by exactly one thread, in arrival order.
         self._load_queue: "Queue[Optional[_QueuedLoad]]" = Queue()
@@ -1306,7 +1324,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             batch_size: Pages per store call.
             recover: Whether a missing page is handed back rather than raised.
                 The pages of a request that already lost one are then skipped,
-                since the request restarts and recomputes all of them.
+                since the request restarts and recomputes all of them. Only a
+                quiescent miss (see `_QUIESCENT_GET_FAILURES`) is handed back:
+                after any other failure the native transfer may still write the
+                destination, and a restart would recompute into those pages.
             phases: Per-phase totals the describe, get, unstage and sync
                 phases add to, or None to time nothing; see `_timed_phase`.
 
@@ -1318,7 +1339,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
         Raises:
             RuntimeError: On the first batch with a missing page when `recover`
-                is False.
+                is False, or with a failure that is not a quiescent miss.
         """
         failed_requests: Set[int] = set()
         first_failure: Optional[str] = None
@@ -1347,7 +1368,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     batch_keys, target_addresses, target_sizes
                 )
             store_calls += 1
-            if len(results) != len(batch_keys):
+            quiescent = len(results) == len(batch_keys)
+            if not quiescent:
                 # Which pages landed is unknowable, so none of them counts.
                 results = [-1] * len(batch_keys)
             landed = [
@@ -1361,10 +1383,21 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 for position, index in enumerate(indices):
                     if position in landed_set:
                         continue
+                    quiescent = quiescent and results[position] in _QUIESCENT_GET_FAILURES
                     failed_requests.add(owners[index])
                     num_failed_pages += 1
                     if first_failure is None:
                         first_failure = batch_keys[position]
+                if recover and not quiescent:
+                    # The native read can report failure before its transfer is
+                    # terminal. Restarting would free these pages for recompute
+                    # while that write may still land in them.
+                    raise RuntimeError(
+                        f"mooncake-store failed to load {len(batch_keys) - len(landed)} of "
+                        f"{len(batch_keys)} pages with a result that does not rule out an "
+                        f"in-flight write (results {list(results)}); the request cannot "
+                        f"restart safely. First failure: {first_failure!r}"
+                    )
                 if not recover:
                     # The runtime already counted these tokens as computed, so a
                     # partial load would leave the forward pass reading

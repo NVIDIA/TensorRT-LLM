@@ -94,6 +94,9 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
 pytestmark = pytest.mark.cpu_only
 
 TOKENS_PER_BLOCK = 4
+# Mooncake `ErrorCode` values a per-key get result can carry.
+OBJECT_NOT_FOUND = -704
+TRANSFER_FAIL = -800
 
 
 # ---- fixtures and fakes ----
@@ -116,7 +119,10 @@ class FakeStore:
         self.get_calls = []
         self.exist_calls = []
         self.closed = False
+        #: Keys whose get fails as a miss found before any transfer.
         self.fail_gets_for = set()
+        #: Keys whose get fails after its transfer was submitted.
+        self.fail_transfers_for = set()
         #: Workers built against this store. `make_worker` shuts each one down;
         #: the fixture repeats it as a backstop for early failures.
         self.workers = []
@@ -147,7 +153,11 @@ class FakeStore:
     def batch_get_into_multi_buffers(self, keys, addresses, sizes):
         self.get_calls.append((list(keys), [list(a) for a in addresses], [list(s) for s in sizes]))
         return [
-            -1 if (key in self.fail_gets_for or key not in self.objects) else sum(size)
+            TRANSFER_FAIL
+            if key in self.fail_transfers_for
+            else OBJECT_NOT_FOUND
+            if (key in self.fail_gets_for or key not in self.objects)
+            else sum(size)
             for key, size in zip(keys, sizes)
         ]
 
@@ -314,9 +324,11 @@ def make_llm_args(
     enable_attention_dp: bool = False,
     local_reuse_backoff: str = "off",
     speculative_config: SpeculativeConfig | None = None,
+    disable_overlap_scheduler: bool = True,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         model="/models/test-model",
+        disable_overlap_scheduler=disable_overlap_scheduler,
         kv_cache_config=SimpleNamespace(tokens_per_block=TOKENS_PER_BLOCK),
         tensor_parallel_size=1,
         enable_attention_dp=enable_attention_dp,
@@ -361,6 +373,7 @@ def make_worker(
     enable_attention_dp: bool = False,
     local_reuse_backoff: str = "off",
     speculative_config=None,
+    disable_overlap_scheduler: bool = True,
 ) -> Iterator[MooncakeStoreConnectorWorker]:
     """Build a worker and shut it down before the test call phase ends.
 
@@ -374,6 +387,7 @@ def make_worker(
             enable_attention_dp=enable_attention_dp,
             local_reuse_backoff=local_reuse_backoff,
             speculative_config=speculative_config,
+            disable_overlap_scheduler=disable_overlap_scheduler,
         )
     )
     fake_store.workers.append(worker)
@@ -1045,14 +1059,13 @@ def test_worker_load_skips_the_rest_of_a_failed_request_and_keeps_the_others(
         assert worker._load_stats.batches == 1
 
 
-def test_worker_load_counts_a_short_answer_as_every_page_failed(
-    store_config, fake_store, monkeypatch
-):
-    """A store answer of the wrong length cannot say which pages landed.
+def test_worker_load_fails_on_a_short_answer(store_config, fake_store, monkeypatch):
+    """A store answer of the wrong length cannot say which pages landed or are landing.
 
     Both pages exist, but the store answers for the first one only. Reading
     that as one landed page would let request 7 compute over a page nothing
-    confirmed, so every request in the call restarts.
+    confirmed, and restarting either request could recompute into a page a
+    transfer may still write, so the rank fails even where a miss would restart.
     """
     with make_worker(fake_store, layout=make_layout()) as worker:
         first, second = bytes([1]) * 16, bytes([2]) * 16
@@ -1071,10 +1084,69 @@ def test_worker_load_counts_a_short_answer_as_every_page_failed(
         ]
         worker.bind_allocation_fence(AllocationFence(fake_store))
         worker.bind_connector_meta(SimpleNamespace(loads=loads, saves=[]))
-        worker.start_load_kv(None)
+        assert worker._recover_failed_loads
+        with pytest.raises(RuntimeError, match="does not rule out an in-flight write"):
+            worker.start_load_kv(None)
 
         assert len(fake_store.get_calls) == 1
-        assert worker.take_failed_load_requests() == {7, 8}
+        assert worker.take_failed_load_requests() == set()
+
+
+def test_worker_load_fails_on_a_transfer_failure_where_a_miss_restarts(store_config, fake_store):
+    """A failed transfer may still write its pages, so they are never handed back for recompute.
+
+    A miss in the same deployment restarts the request; see
+    `test_worker_load_reports_the_request_when_a_page_is_missing`.
+    """
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        assert worker._recover_failed_loads
+        block_hash = b"\x0e" * 16
+        key = worker._namespaces[0].key(block_hash)
+        fake_store.objects.add(key)
+        fake_store.fail_transfers_for.add(key)
+        worker.bind_allocation_fence(AllocationFence(fake_store))
+        worker.bind_connector_meta(
+            SimpleNamespace(loads=[RequestTransfers(7, [PageTransfer(block_hash, 0, 1)])], saves=[])
+        )
+        with pytest.raises(RuntimeError, match="does not rule out an in-flight write"):
+            worker.start_load_kv(None)
+        assert worker.take_failed_load_requests() == set()
+
+
+@pytest.mark.parametrize(
+    "async_load, disable_overlap_scheduler, warned",
+    [(True, False, True), (True, True, False), (False, False, False)],
+    ids=["async_overlap", "async_no_overlap", "sync_overlap"],
+)
+def test_worker_warns_about_async_load_under_the_overlap_scheduler(
+    store_config, fake_store, monkeypatch, async_load, disable_overlap_scheduler, warned
+):
+    """Only the untested combination, async loads under the overlap scheduler, is named."""
+    if async_load:
+        enable_async_load(store_config)
+    warnings = []
+    monkeypatch.setattr(worker_module.logger, "warning", warnings.append)
+    with make_worker(fake_store, disable_overlap_scheduler=disable_overlap_scheduler):
+        pass
+    assert any("overlap scheduler is untested" in message for message in warnings) is warned
+
+
+def test_worker_async_load_transfer_failure_is_fatal(store_config, fake_store):
+    """On a load thread too, only a miss restarts the request; a failed transfer fails the rank."""
+    enable_async_load(store_config)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        assert worker._recover_failed_loads
+        block_hash = b"\x0f" * 16
+        key = worker._namespaces[0].key(block_hash)
+        fake_store.objects.add(key)
+        fake_store.fail_transfers_for.add(key)
+        queue_async(worker, RequestTransfers(5, [PageTransfer(block_hash, 0, 1)]))
+        wait_async_idle(worker)
+
+        with pytest.raises(RuntimeError, match="background load failed") as excinfo:
+            worker.get_finished([], [5])
+        assert "does not rule out an in-flight write" in str(excinfo.value)
+        assert worker.take_failed_async_load_requests() == set()
 
 
 def test_worker_failed_load_drops_that_requests_saves_from_the_pass(store_config, fake_store):
@@ -1261,8 +1333,17 @@ def test_worker_reports_the_saves_it_queued(store_config, fake_store, monkeypatc
         assert worker.take_submitted_saves() == set()
 
 
-def test_worker_reports_a_pass_with_only_confirmations(store_config, fake_store):
+def test_worker_reports_a_pass_with_only_confirmations(store_config, fake_store, monkeypatch):
     """A pass with nothing to save still reports the requests it was bound to confirm."""
+
+    class FakeEvent:
+        def record(self, stream):
+            pass
+
+        def synchronize(self):
+            pass
+
+    monkeypatch.setattr(worker_module.torch.cuda, "Event", FakeEvent)
     with make_worker(fake_store, layout=make_layout()) as worker:
         metadata = MooncakeStoreMetadata(confirms=[4, 5])
         assert metadata
