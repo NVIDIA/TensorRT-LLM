@@ -1166,8 +1166,9 @@ class DecodeTarget:
 class ModelingV2Nemotron3UltraNvfp4Sm100Dep4(
     SpecDecOneEngineForCausalLM[NemotronUltraDep4ModelingV2, PretrainedConfig]
 ):
-    moe_impls_honored = ("trtllm.trtllm_gen.fused_moe.nvfp4",)
-    draft_moe_impls_honored = ("trtllm.cutlass.grouped_gemm.bf16",)
+    resets_recurrent_state_in_context = True
+    moe_impls_honored = frozenset({"trtllm.trtllm_gen.fused_moe.nvfp4"})
+    draft_moe_impls_honored = frozenset({"trtllm.cutlass.grouped_gemm.none"})
 
     def __init__(self, model_config: ModelConfig):
         cap = torch.cuda.get_device_capability()
@@ -1224,4 +1225,4 @@ class ModelingV2Nemotron3UltraNvfp4Sm100Dep4(
 class ModelingV2Nemotron3UltraNvfp4Sm100Dep4CuteDsl(ModelingV2Nemotron3UltraNvfp4Sm100Dep4):
     """ADP4 with checkpoint-order CuteDSL NVFP4 routed expert operands."""
 
-    moe_impls_honored = ("trtllm.cutedsl.grouped_gemm.nvfp4",)
+    moe_impls_honored = frozenset({"trtllm.cutedsl.grouped_gemm.nvfp4"})
