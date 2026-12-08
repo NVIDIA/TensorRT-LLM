@@ -1336,7 +1336,7 @@ def test_none_tokenizer_num_postprocess_workers():
 
 
 # ===========================================================================
-# Fix 3  -  incomplete (never-closed) tool call guard (see #17437 / #16377)
+# Incomplete (never-closed) tool call guard
 # ===========================================================================
 
 

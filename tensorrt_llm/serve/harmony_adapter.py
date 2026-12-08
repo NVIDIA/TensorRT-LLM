@@ -1712,11 +1712,8 @@ def handle_streaming_response(tools: List[ChatCompletionToolsParam],
 
     def end_streaming(res, stop_reason=None):
         # Clean up state
-        if stop_reason is None:
-            harmony_adapter.cleanup_stream_state(request_id)
-        else:
-            harmony_adapter.cleanup_stream_state(request_id,
-                                                 stop_reason=stop_reason)
+        harmony_adapter.cleanup_stream_state(request_id,
+                                             stop_reason=stop_reason)
 
         if not include_usage:
             return
