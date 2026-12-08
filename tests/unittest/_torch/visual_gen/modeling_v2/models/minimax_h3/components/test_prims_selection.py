@@ -157,3 +157,37 @@ def test_vc_denoising_schedule(monkeypatch, prims_available, steps):
         perm, demean = impl(v, v, v, None, skip_softmax=False, skip_threshold_active=False)
         assert torch.equal(perm, expected_perm)
         assert demean == expected_demean
+
+
+def test_h3_thop_workspace_lru_evicts_and_recreates(monkeypatch):
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+        trtllm_attention as trtllm_mod,
+    )
+
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "fallback")
+    state = {}
+    attn = trtllm_mod.H3TrtllmAttention(num_heads=2, head_dim=16, attention_metadata_state=state)
+    attn._max_thop_workspaces = 3
+    seen_workspaces = []
+
+    def fake_ctx(q, k, v, workspace, skip_stats, **kwargs):
+        del k, v, skip_stats, kwargs
+        workspace.scratch = torch.ones(workspace.length, dtype=torch.int8)
+        seen_workspaces.append((workspace.length, workspace))
+        return q[:, :, : attn.num_heads, :]
+
+    monkeypatch.setattr(trtllm_mod, "trtllm_context_attention", fake_ctx)
+    for length in (16, 32, 48, 16, 64, 80):
+        qkv = torch.zeros(length, 3 * 2 * 16, dtype=torch.bfloat16)
+        attn._thop(qkv, None, None, 1, length, None)
+        assert len(state["h3_thop"]) <= 3
+
+    # Touching 16 kept it fresher than 32, so 32 and 48 were evicted while 16, 64, 80 remain.
+    assert [key[2] for key in state["h3_thop"]] == [16, 64, 80]
+    evicted = [ws for length, ws in seen_workspaces if length in (32, 48)]
+    assert all(ws.scratch.numel() == 0 for ws in evicted)
+
+    # Revisiting an evicted length creates a new workspace cleanly.
+    qkv = torch.zeros(32, 3 * 2 * 16, dtype=torch.bfloat16)
+    attn._thop(qkv, None, None, 1, 32, None)
+    assert [key[2] for key in state["h3_thop"]] == [64, 80, 32]

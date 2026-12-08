@@ -37,6 +37,7 @@ class _FakeMiniMaxH3Transformer(torch.nn.Module):
         self.device = torch.device("cpu")
         self.config = SimpleNamespace(patch_size=(1, 2, 2))
         self.static_context: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.static_context_token_tags: torch.Tensor | None = None
         self.static_context_calls = 0
         self.forward_calls = 0
         self.inference_modes: list[bool] = []
@@ -46,8 +47,11 @@ class _FakeMiniMaxH3Transformer(torch.nn.Module):
         self,
         encoder_hidden_states: torch.Tensor,
         position_ids: torch.Tensor,
+        *,
+        token_tags: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         self.static_context_calls += 1
+        self.static_context_token_tags = token_tags
         self.static_context = (encoder_hidden_states, position_ids)
         return self.static_context
 

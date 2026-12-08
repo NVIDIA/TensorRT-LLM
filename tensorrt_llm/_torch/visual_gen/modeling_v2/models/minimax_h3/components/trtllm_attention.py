@@ -5,6 +5,7 @@
 
 import math
 import os
+from collections import OrderedDict
 
 import torch
 from torch.nn import functional as F
@@ -41,6 +42,9 @@ def _compact(q, k, v):
     return q.contiguous(), k.contiguous(), v.contiguous()
 
 
+_MAX_THOP_WORKSPACES = 4
+
+
 class H3TrtllmAttention:
     """Full self-attention on NHD activations with one host prefix length per batch."""
 
@@ -48,17 +52,18 @@ class H3TrtllmAttention:
 
     @staticmethod
     def key_padding(
-        recipe: BaseQuantAttentionConfig | None,
+        *,
+        recipe: BaseQuantAttentionConfig | None = None,
         sparse_config: SkipSoftmaxAttentionConfig
         | SolAttentionConfig
         | VideoSparseAttentionConfig
-        | None,
+        | None = None,
     ) -> KeyPadding:
         """Dense and SOL calls trim padding to one prefix length shared by the batch; quantized
         and skip-softmax calls take no padding."""
         if recipe is not None or isinstance(sparse_config, SkipSoftmaxAttentionConfig):
             return KeyPadding.NONE
-        return KeyPadding.PREFIX
+        return KeyPadding.HOST_PREFIX
 
     def __init__(
         self,
@@ -88,6 +93,7 @@ class H3TrtllmAttention:
         self.prims = H3PrimTS(self.recipe, attention_metadata_state)
         self.skip_stats = None
         self.print_stats = os.getenv("TRTLLM_PRINT_SKIP_SOFTMAX_STAT") == "1"
+        self._max_thop_workspaces = _MAX_THOP_WORKSPACES
 
     def support_fused_qkv(self) -> bool:
         return self.recipe is None and not self.sol
@@ -130,9 +136,17 @@ class H3TrtllmAttention:
     def _thop(self, q, k, v, batch, length, threshold):
         if not self.prims.fallback_enabled:
             raise RuntimeError("Uncached H3 context attention requires the fallback FMHA library.")
-        cache = self.state.setdefault("h3_thop", {})
+        cache = self.state.get("h3_thop")
+        if not isinstance(cache, OrderedDict):
+            cache = OrderedDict(cache) if cache else OrderedDict()
+            self.state["h3_thop"] = cache
         key = (q.device, batch, length)
-        if key not in cache:
+        if key in cache:
+            cache.move_to_end(key)
+        else:
+            while len(cache) >= self._max_thop_workspaces:
+                _, evicted = cache.popitem(last=False)
+                evicted.scratch = torch.empty(0, dtype=torch.int8, device=evicted.scratch.device)
             cache[key] = TrtllmContextWorkspace(batch, length, q.device)
         if self.skip_stats is None or self.skip_stats.device != q.device:
             self.skip_stats = q.new_zeros((2,), dtype=torch.uint32)

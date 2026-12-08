@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ..quantization.fp8_quantize import native_fp8_per_tensor_quantize
+from ._key_padding import AttentionOpWrapper
 
 
 class VcTokenPermutation(OpWrapper):
@@ -97,7 +98,7 @@ def _vc_operands(q, k, v, quantize_qk, permutation, demean, repair_budget):
     return vc_quantize(k, v, perm=permutation, demean=demean)
 
 
-class PrimsDenseAttention(OpWrapper):
+class PrimsDenseAttention(AttentionOpWrapper):
     """Noncausal BSHD attention with per-tensor FP8 or per-channel value compression.
 
     A token permutation selects VC grouping; a positive repair budget selects VC repair tiles.

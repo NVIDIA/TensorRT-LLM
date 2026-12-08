@@ -40,6 +40,7 @@ CUDA graphs:
 
 import functools
 import importlib
+import sys
 from types import ModuleType
 from typing import NamedTuple
 
@@ -48,6 +49,9 @@ import torch
 from . import target
 from .constants import DEFAULT_RANK, HEAD_DIM
 from .inputs import sample_rows
+
+# Diffusion self-attention over fewer rows runs unquantized.
+SELF_ATTENTION_MIN_SEQ_LEN = 8192
 
 
 class Operands(NamedTuple):
@@ -268,3 +272,80 @@ def attention(operands: Operands, out: torch.Tensor) -> torch.Tensor:
     _check((*operands.shape, HEAD_DIM), device, out=out)
     _family().attention(operands.buffers, out, operands.pv, operands.rank, operands.valid_seq_lens)
     return out
+
+
+def ineligible_reason(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    min_seq_len: int = SELF_ATTENTION_MIN_SEQ_LEN,
+) -> str | None:
+    """Return why a self-attention call of q, k, v ``[B, S, H, D]`` cannot run on the DeCo kernels,
+    or None when the kernels accept it."""
+    if q.ndim != 4 or q.shape[-1] != HEAD_DIM:
+        return f"head_dim {q.shape[-1]}, while the kernels take {HEAD_DIM}"
+    if not q.is_cuda:
+        return "inputs that are not on a CUDA device"
+    if q.numel() == 0:
+        return "empty inputs"
+    if q.shape[1] < min_seq_len:
+        return f"a sequence of {q.shape[1]} rows, under the {min_seq_len} the kernels take"
+    if not q.dtype == k.dtype == v.dtype == torch.bfloat16:
+        dtypes = sorted({str(x.dtype) for x in (q, k, v)} - {"torch.bfloat16"})
+        return f"{' and '.join(dtypes)} inputs"
+    return None
+
+
+@torch.compiler.disable
+def run_self_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    pv: str | None = None,
+    rank: int = DEFAULT_RANK,
+    key_padding_mask: torch.Tensor | None = None,
+    token_tags: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Prepare aligned operands, compute device-side lengths/rows, and launch DeCo self-attention."""
+    pkg = sys.modules[__package__]
+    q, k, v = (
+        x
+        if (x.is_contiguous() or pkg.token_rows(x)) and x.data_ptr() % TENSOR_ALIGNMENT == 0
+        else x.clone(memory_format=torch.contiguous_format)
+        for x in (q, k, v)
+    )
+    batch_size, seq_len, num_heads, _ = q.shape
+    if key_padding_mask is not None and key_padding_mask.shape != (batch_size, seq_len):
+        raise ValueError(
+            f"key_padding_mask must have shape {(batch_size, seq_len)}, got "
+            f"{tuple(key_padding_mask.shape)}."
+        )
+    if token_tags is not None and token_tags.numel() != seq_len:
+        raise ValueError(
+            f"DeCo-Attention got {token_tags.numel()} token tags for a sequence of "
+            f"{seq_len} tokens."
+        )
+    token_counts, rows = None, None
+    if key_padding_mask is not None:
+        if key_padding_mask.dtype != torch.bool:
+            key_padding_mask = key_padding_mask.bool()
+        if key_padding_mask.device != q.device:
+            key_padding_mask = key_padding_mask.to(q.device)
+        token_counts = key_padding_mask.sum(dim=1, dtype=torch.int32)
+    if token_tags is not None:
+        rows = pkg.sample_rows(seq_len, q.device, token_tags, rank=rank, tokens=key_padding_mask)
+    num_bytes = pkg.workspace_size(batch_size, seq_len, num_heads, q.device, pv, rank)
+    with torch.cuda.device(q.device):
+        operands = pkg.prepare(
+            q,
+            k,
+            v,
+            torch.empty(num_bytes, dtype=torch.uint8, device=q.device),
+            pv,
+            rank=rank,
+            rows=rows,
+            valid_seq_lens=token_counts,
+        )
+        return pkg.attention(operands, torch.empty_like(q))

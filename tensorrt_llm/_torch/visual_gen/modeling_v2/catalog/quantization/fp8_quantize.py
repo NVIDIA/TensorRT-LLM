@@ -97,10 +97,11 @@ class QuantizeE4M3PerTensorRunner(TunableRunner):
             if quantizer is None:
                 raise RuntimeError("Transformer Engine FP8 quantization is unavailable.")
             fp8 = quantizer.quantize(x)
-            return fp8._data.view(torch.float8_e4m3fn), fp8._scale_inv.to(x.dtype).reshape(
+            return fp8._data.view(torch.float8_e4m3fn), fp8._scale_inv.to(torch.float32).reshape(
                 [1] * x.ndim
             )
-        return native_fp8_per_tensor_quantize(x)
+        data, scale = native_fp8_per_tensor_quantize(x)
+        return data, scale.to(torch.float32)
 
 
 @torch.library.custom_op(
@@ -116,14 +117,20 @@ def _tuned_quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 @_tuned_quantize.register_fake
 def _(x):
-    return x.new_empty(x.shape, dtype=torch.float8_e4m3fn), x.new_empty([1] * x.ndim)
+    return x.new_empty(x.shape, dtype=torch.float8_e4m3fn), x.new_empty(
+        [1] * x.ndim, dtype=torch.float32
+    )
 
 
 class TunedFp8PerTensorQuantize(NativeFp8PerTensorQuantize):
-    """Select native or Transformer Engine quantization for the input shape."""
+    """Select native or Transformer Engine quantization, returning an FP32 descale of rank x.ndim."""
 
     def __call__(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return _tuned_quantize(x)
+
+    def reference(self, x):
+        codes, scale = super().reference(x)
+        return codes, scale.to(torch.float32)
 
 
 quantize_e4m3_per_tensor = TunedFp8PerTensorQuantize()

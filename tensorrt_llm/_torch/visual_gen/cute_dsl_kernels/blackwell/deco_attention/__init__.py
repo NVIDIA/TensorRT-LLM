@@ -16,24 +16,30 @@
 PV on RTX PRO 6000 (README.md)."""
 
 from .api import (
+    SELF_ATTENTION_MIN_SEQ_LEN,
     TENSOR_ALIGNMENT,
     attention,
+    ineligible_reason,
     min_seq_len,
     prepare,
     pv_formats,
     ranks,
+    run_self_attention,
     token_rows,
     workspace_size,
 )
 from .inputs import sample_rows
 
 __all__ = [
+    "SELF_ATTENTION_MIN_SEQ_LEN",
     "TENSOR_ALIGNMENT",
     "attention",
+    "ineligible_reason",
     "min_seq_len",
     "prepare",
     "pv_formats",
     "ranks",
+    "run_self_attention",
     "sample_rows",
     "token_rows",
     "workspace_size",

@@ -261,3 +261,119 @@ def test_sol_trtllm_predictor_and_dense_prefix():
         strict=True,
     ):
         torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+
+
+def test_h3_thop_workspace_cache_is_bounded_across_shapes():
+    """Many distinct packed lengths bound retained workspace memory and preserve outputs on revisit."""
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.trtllm_attention import (
+        _MAX_THOP_WORKSPACES,
+    )
+
+    state = {}
+    attn = H3TrtllmAttention(num_heads=4, head_dim=128, attention_metadata_state=state)
+    lengths = [128 + 64 * i for i in range(_MAX_THOP_WORKSPACES * 3)]
+    first_inputs = {}
+    first_outputs = {}
+    steady_bytes = []
+
+    for idx, length in enumerate(lengths):
+        rng = torch.Generator(device="cuda").manual_seed(100 + length)
+        q, k, v = [
+            torch.randn(1, length, 4, 128, device="cuda", dtype=torch.bfloat16, generator=rng)
+            for _ in range(3)
+        ]
+        out = attn.forward(q, k, v, batch_size=1, seq_len=length)
+        assert len(state["h3_thop"]) <= _MAX_THOP_WORKSPACES
+        if idx < 2:
+            first_inputs[length] = (q, k, v)
+            first_outputs[length] = out.detach().clone()
+        del q, k, v, out
+        retained = sum(ws.scratch.untyped_storage().nbytes() for ws in state["h3_thop"].values())
+        steady_bytes.append(retained)
+
+    assert len(state["h3_thop"]) == _MAX_THOP_WORKSPACES
+    assert steady_bytes[-1] <= max(steady_bytes)
+    for length, expected in first_outputs.items():
+        q, k, v = first_inputs[length]
+        revisited = attn.forward(q, k, v, batch_size=1, seq_len=length)
+        torch.testing.assert_close(revisited, expected, rtol=0, atol=0)
+    assert len(state["h3_thop"]) == _MAX_THOP_WORKSPACES
+
+
+@pytest.mark.parametrize(
+    ("backend", "recipe"),
+    [
+        (
+            "TRTLLM",
+            SageQuantAttentionConfig(
+                qk_dtype="fp8", v_dtype="fp8", q_block_size=1, k_block_size=16, ignore_steps=[0]
+            ),
+        ),
+        ("CUTEDSL", QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8", ignore_steps=[0])),
+    ],
+    ids=["trtllm-sage", "cutedsl-fp8"],
+)
+def test_h3_attention_quant_ignore_steps_real_kernels(backend, recipe):
+    """Excluded steps run the independent BF16 backend and active steps run quantized."""
+    from tensorrt_llm._torch.visual_gen.config import (
+        DiffusionModelConfig,
+        create_attention_metadata_state,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
+        MiniMaxH3Attention,
+    )
+
+    state = create_attention_metadata_state()
+    config = DiffusionModelConfig(
+        attention=AttentionConfig(backend=backend, quant_attention_config=recipe),
+        attention_metadata_state=state,
+    )
+    layer = (
+        MiniMaxH3Attention(
+            hidden_size=256,
+            num_attention_heads=2,
+            attention_head_dim=128,
+            qk_norm_eps=1e-6,
+            model_config=config,
+            layer_idx=0,
+            module_name="transformer_blocks.0.attn",
+        )
+        .to("cuda", dtype=torch.bfloat16)
+        .eval()
+    )
+    assert layer._bf16_attn is not None
+    assert "bf16_attention_metadata_state" in state
+    assert state["bf16_attention_metadata_state"] is not state
+
+    bf16_config = DiffusionModelConfig(
+        attention=AttentionConfig(backend=backend),
+        attention_metadata_state=create_attention_metadata_state(),
+    )
+    bf16_ref = (
+        MiniMaxH3Attention(
+            hidden_size=256,
+            num_attention_heads=2,
+            attention_head_dim=128,
+            qk_norm_eps=1e-6,
+            model_config=bf16_config,
+            layer_idx=0,
+            module_name="transformer_blocks.0.attn",
+        )
+        .to("cuda", dtype=torch.bfloat16)
+        .eval()
+    )
+    bf16_ref.load_state_dict(layer.state_dict())
+
+    rng = torch.Generator(device="cuda").manual_seed(7)
+    x = torch.randn(1, 256, 256, device="cuda", dtype=torch.bfloat16, generator=rng)
+    with torch.inference_mode():
+        state["attention_quant_ignored"] = True
+        assert layer.attn is layer._bf16_attn
+        ignored_out = layer(x)
+        expected_bf16 = bf16_ref(x)
+        torch.testing.assert_close(ignored_out, expected_bf16, rtol=0, atol=0)
+
+        state["attention_quant_ignored"] = False
+        assert layer.attn is layer._attn
+        quant_out = layer(x)
+        assert not torch.equal(quant_out, expected_bf16)

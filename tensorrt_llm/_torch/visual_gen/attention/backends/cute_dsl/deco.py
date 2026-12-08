@@ -64,7 +64,7 @@ except (ImportError, OSError) as e:
     _deco_import_error = e
 
 # Self-attention over fewer rows runs on VANILLA, such as the text of a token refiner.
-MIN_SEQ_LEN = 8192
+MIN_SEQ_LEN = deco_attention.SELF_ATTENTION_MIN_SEQ_LEN if deco_attention is not None else 8192
 
 
 def supported_v_dtypes() -> tuple[str, ...]:
@@ -150,15 +150,10 @@ class DeCoAttention(AttentionBackend):
     ) -> str | None:
         """Return why a self-attention call of the kernels' geometry runs on VANILLA, None when
         the kernels take it."""
-        if not q.is_cuda:
-            return "inputs that are not on a CUDA device"
-        if q.numel() == 0:
-            return "empty inputs"
-        if q.shape[1] < MIN_SEQ_LEN:
-            return f"a sequence of {q.shape[1]} rows, under the {MIN_SEQ_LEN} the kernels take"
-        if not q.dtype == k.dtype == v.dtype == torch.bfloat16:
-            dtypes = sorted({str(x.dtype) for x in (q, k, v)} - {"torch.bfloat16"})
-            return f"{' and '.join(dtypes)} inputs"
+        assert deco_attention is not None
+        reason = deco_attention.ineligible_reason(q, k, v, min_seq_len=MIN_SEQ_LEN)
+        if reason is not None:
+            return reason
         if kwargs.get("attention_mask", PredefinedAttentionMask.FULL) != (
             PredefinedAttentionMask.FULL
         ):
@@ -190,14 +185,6 @@ class DeCoAttention(AttentionBackend):
             out = out.masked_fill(padded, 0)
         return out
 
-    @staticmethod
-    def _kernel_input(x: torch.Tensor) -> bool:
-        """Whether the kernels read x in place: contiguous or a view of a fused projection, at an
-        aligned address."""
-        return (
-            x.is_contiguous() or deco_attention.token_rows(x)
-        ) and x.data_ptr() % deco_attention.TENSOR_ALIGNMENT == 0
-
     @torch.compiler.disable
     def _launch(
         self,
@@ -207,56 +194,16 @@ class DeCoAttention(AttentionBackend):
         key_padding_mask: torch.Tensor | None,
         token_tags: torch.Tensor | None,
     ) -> torch.Tensor:
-        """Run the preparation and the attention kernel. Everything that reads a tensor address
-        or launches a kernel is here, outside compiled code.
-
-        What the padding and the tags give the kernels is computed on the device:
-
-        * token_counts: Tokens per sample, int32 ``[B]`` (the kernels' ``valid_seq_lens``); None
-          without a mask.
-        * rows: Tokens that estimate the compensation basis, drawn by modality from the tokens
-          of every sample (the kernels' ``sample_rows``, which keeps the last draw); None, the
-          kernels' own draw, without tags.
-        """
-        # The kernels read the slices of a fused projection in place; a tensor of another
-        # layout, or at an address that is not aligned, is copied.
-        q, k, v = (
-            x if self._kernel_input(x) else x.clone(memory_format=torch.contiguous_format)
-            for x in (q, k, v)
+        """Run the preparation and the attention kernel outside compiled code."""
+        assert deco_attention is not None
+        return deco_attention.run_self_attention(
+            q,
+            k,
+            v,
+            pv=self.quant_attention_config.v_dtype,
+            key_padding_mask=key_padding_mask,
+            token_tags=token_tags,
         )
-        batch_size, seq_len, num_heads, _ = q.shape
-        if key_padding_mask is not None and key_padding_mask.shape != (batch_size, seq_len):
-            raise ValueError(
-                f"key_padding_mask must have shape {(batch_size, seq_len)}, got "
-                f"{tuple(key_padding_mask.shape)}."
-            )
-        if token_tags is not None and token_tags.numel() != seq_len:
-            raise ValueError(
-                f"DeCo-Attention got {token_tags.numel()} token tags for a sequence of "
-                f"{seq_len} tokens."
-            )
-        token_counts, rows = None, None
-        pv = self.quant_attention_config.v_dtype
-        if key_padding_mask is not None:
-            key_padding_mask = key_padding_mask.to(q.device)
-            token_counts = key_padding_mask.sum(dim=1, dtype=torch.int32)
-        if token_tags is not None:
-            rows = deco_attention.sample_rows(
-                seq_len, q.device, token_tags, tokens=key_padding_mask
-            )
-        num_bytes = deco_attention.workspace_size(batch_size, seq_len, num_heads, q.device, pv)
-        # The kernels compile and launch on the current device, which is the device of q here.
-        with torch.cuda.device(q.device):
-            operands = deco_attention.prepare(
-                q,
-                k,
-                v,
-                torch.empty(num_bytes, dtype=torch.uint8, device=q.device),
-                pv,
-                rows=rows,
-                valid_seq_lens=token_counts,
-            )
-            return deco_attention.attention(operands, torch.empty_like(q))
 
     @torch.compiler.disable
     def _note_unquantized(self, reason: str) -> None:

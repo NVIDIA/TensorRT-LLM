@@ -8,7 +8,9 @@ from typing import TypedDict
 import torch
 from typing_extensions import NotRequired
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell
+
+from ._key_padding import AttentionOpWrapper
 
 
 class PrimsRoutes(TypedDict):
@@ -139,7 +141,7 @@ def _sage_operands(q, k, v, k_summary, v_summary, spec):
     )
 
 
-class PrimsRoutedAttention(OpWrapper):
+class PrimsRoutedAttention(AttentionOpWrapper):
     """Attention over explicit per-batch, per-KV-head routes on compact BSHD tensors.
 
     BSR lists or packed exact-block bits select full KV blocks. Optional summary

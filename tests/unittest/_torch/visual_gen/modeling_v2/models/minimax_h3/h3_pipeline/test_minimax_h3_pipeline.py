@@ -1848,19 +1848,46 @@ def test_pipeline_rejects_unvalidated_ulysses_attention(
 
 
 @pytest.mark.parametrize(
-    "recipe",
+    ("backend", "world_size", "recipe"),
     [
-        QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8", ignore=["transformer_blocks.0.attn"]),
-        QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8", ignore_steps=[0]),
+        (
+            "CUTEDSL",
+            1,
+            QuantAttentionConfig(
+                qk_dtype="fp8", v_dtype="fp8", ignore=["transformer_blocks.0.attn"]
+            ),
+        ),
+        ("CUTEDSL", 1, QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8", ignore_steps=[0])),
+        (
+            "CUTEDSL",
+            2,
+            DeCoQuantAttentionConfig(
+                qk_dtype="nvfp4",
+                v_dtype="fp8",
+                ignore=["transformer_blocks.0.attn"],
+                ignore_steps=[0],
+            ),
+        ),
     ],
-    ids=["ignore", "ignore_steps"],
+    ids=["ignore", "ignore_steps", "deco-ulysses-ignore"],
 )
-def test_pipeline_rejects_attention_quant_exclusions(recipe: QuantAttentionConfig) -> None:
-    config = _ulysses_pipeline_config(1)
-    config.attention.backend = "CUTEDSL"
+def test_pipeline_accepts_attention_quant_exclusions(
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    world_size: int,
+    recipe: BaseQuantAttentionConfig,
+) -> None:
+    initialized = []
+    monkeypatch.setattr(
+        family_pipeline.BasePipeline,
+        "__init__",
+        lambda self, cfg: (torch.nn.Module.__init__(self), initialized.append(cfg))[1],
+    )
+    config = _ulysses_pipeline_config(world_size)
+    config.attention.backend = backend
     config.attention.quant_attention_config = recipe
-    with pytest.raises(NotImplementedError, match="quant_attention_config.ignore"):
-        MiniMaxH3Pipeline(config)
+    MiniMaxH3Pipeline(config)
+    assert initialized == [config]
 
 
 @pytest.mark.parametrize("size", [0, 9])
@@ -1959,6 +1986,8 @@ def test_h3_forward_decodes_only_on_vae_ranks(
     assert calls == (["video", "audio"] if rank < size else [])
     assert (output.video is not None) == (rank < size)
     assert (output.audio is not None) == (rank < size)
+    assert pipeline.transformer.static_context_token_tags is not None
+    assert pipeline.transformer.static_context_token_tags.device.type == "cpu"
 
 
 def test_pipeline_accepts_fa4_ulysses(monkeypatch: pytest.MonkeyPatch) -> None:

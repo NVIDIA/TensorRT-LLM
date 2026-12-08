@@ -47,7 +47,13 @@ from .dense_attention import key_padding, uses_deco_attention
 from .linear import Linear
 from .mlp import GatedMLP
 from .norm import RMSNorm
-from .sequence_sharder import H3SequenceSharder, shard_dit_inputs, shard_refiner_inputs
+from .sequence_sharder import (
+    H3SequenceSharder,
+    H3TokenPadding,
+    describe_token_tags,
+    shard_dit_inputs,
+    shard_refiner_inputs,
+)
 
 MINIMAX_H3_MODALITY_NUM = 3
 
@@ -70,6 +76,7 @@ class MiniMaxH3StaticContext:
 
     text_embeds: torch.Tensor
     rotary_emb: tuple[torch.Tensor, torch.Tensor]
+    token_padding: H3TokenPadding | None = None
 
     @property
     def sequence_length(self) -> int:
@@ -238,7 +245,7 @@ class MiniMaxH3TokenRefiner(nn.Module):
     ) -> None:
         super().__init__()
         self._attn_backend = model_config.attention.backend.upper()
-        self._supports_key_padding_mask = takes_key_padding_mask(model_config.attention)
+        self._key_padding = key_padding(model_config.attention)
         self.sharder = H3SequenceSharder(
             model_config.visual_gen_mapping,
             num_attention_heads=num_attention_heads,
@@ -269,7 +276,7 @@ class MiniMaxH3TokenRefiner(nn.Module):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         seq_len = hidden_states.shape[1]
         hidden_states, key_padding_mask, valid_seq_len = shard_refiner_inputs(
-            hidden_states, self.sharder, self._attn_backend, self._supports_key_padding_mask
+            hidden_states, self.sharder, self._key_padding, backend=self._attn_backend
         )
         for block in self.refiner_blocks:
             hidden_states = block(
@@ -454,9 +461,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
     ) -> None:
         super().__init__(model_config)
         self._attn_backend = getattr(model_config.attention, "backend", "VANILLA")
-        padding = key_padding(model_config.attention)
-        self._supports_key_padding_mask = padding is not KeyPadding.NONE
-        self._requires_trailing_padding = padding is KeyPadding.PREFIX
+        self._key_padding = key_padding(model_config.attention)
         self._uses_deco = uses_deco_attention(model_config.attention)
         quant_algo = model_config.quant_config.quant_algo
         if quant_algo is not None and not (
@@ -638,6 +643,8 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         self,
         encoder_hidden_states: torch.Tensor,
         position_ids: torch.Tensor,
+        *,
+        token_tags: Optional[torch.Tensor] = None,
     ) -> MiniMaxH3StaticContext:
         """Project/refine text and build RoPE once for an entire request."""
 
@@ -646,6 +653,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         return MiniMaxH3StaticContext(
             text_embeds=text_embeds,
             rotary_emb=self.rope(position_ids),
+            token_padding=describe_token_tags(token_tags) if token_tags is not None else None,
         )
 
     def _validate_layout(
@@ -754,9 +762,9 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             token_tags,
             rotary_emb,
             self.sharder,
-            self._attn_backend,
-            self._supports_key_padding_mask,
-            self._requires_trailing_padding,
+            self._key_padding,
+            backend=self._attn_backend,
+            token_padding=static_context.token_padding,
         )
 
         attention_inputs = {} if vsa_metadata is None else {"vsa_metadata": vsa_metadata}

@@ -3681,7 +3681,9 @@ class QuantizeE4M3PerTensorRunner(TunableRunner):
     def _quantize_trtllm(
             self, input: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """TensorRT-LLM backend."""
-        return torch.ops.tensorrt_llm.quantize_e4m3_per_tensor(input)
+        quantized_data, scale = torch.ops.tensorrt_llm.quantize_e4m3_per_tensor(
+            input)
+        return quantized_data, scale.to(torch.float32)
 
     def _quantize_te(self,
                      input: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -3698,7 +3700,7 @@ class QuantizeE4M3PerTensorRunner(TunableRunner):
         quantized_data = fp8_tensor._data.view(torch.float8_e4m3fn)
 
         scale_shape = [1] * input.dim()
-        scale = fp8_tensor._scale_inv.to(input.dtype).reshape(scale_shape)
+        scale = fp8_tensor._scale_inv.to(torch.float32).reshape(scale_shape)
 
         return quantized_data, scale
 
@@ -3713,7 +3715,7 @@ def quantize_e4m3_per_tensor(
         input: Input tensor to quantize
 
     Returns:
-        (quantized_tensor, scale): Quantized FP8 tensor and per-tensor scale
+        (quantized_tensor, scale): Quantized FP8 tensor and FP32 per-tensor scale
 
     Note:
         - AutoTuner will profile all backends and select the faster one
@@ -3740,7 +3742,7 @@ def _(input: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     scale_shape = [1] * input.dim()
     return (
         input.new_empty(input.shape, dtype=torch.float8_e4m3fn),
-        input.new_empty(scale_shape, dtype=input.dtype),
+        input.new_empty(scale_shape, dtype=torch.float32),
     )
 
 

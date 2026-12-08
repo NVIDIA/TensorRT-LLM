@@ -29,6 +29,7 @@ from tensorrt_llm._torch.visual_gen.config import (
     DiffusionModelConfig,
     create_attention_metadata_state,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import KeyPadding
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import (
     deco_attention as deco_catalog,
 )
@@ -1063,30 +1064,31 @@ def _attention_config(backend: str) -> AttentionConfig:
 
 
 @pytest.mark.parametrize(
-    ("backend", "mask", "trailing"),
+    ("backend", "expected_padding"),
     [
-        ("VANILLA", True, False),
-        ("FA4", True, True),
-        ("TRTLLM", True, True),
-        ("FLASHINFER", True, False),
-        ("CUTEDSL", False, False),
-        ("CUDNN", False, False),
-        ("DECO", True, True),
-        ("FLASHINFER+NVFP4", False, False),
-        ("TRTLLM+FP8", False, False),
-        ("TRTLLM+SKIP", False, False),
-        ("TRTLLM+SOL", True, True),
-        ("CUTEDSL+SOL", False, False),
+        ("VANILLA", KeyPadding.MASK),
+        ("FA4", KeyPadding.PREFIX),
+        ("TRTLLM", KeyPadding.HOST_PREFIX),
+        ("FLASHINFER", KeyPadding.MASK),
+        ("CUTEDSL", KeyPadding.NONE),
+        ("CUDNN", KeyPadding.NONE),
+        ("DECO", KeyPadding.PREFIX),
+        ("FLASHINFER+NVFP4", KeyPadding.NONE),
+        ("TRTLLM+FP8", KeyPadding.NONE),
+        ("TRTLLM+SKIP", KeyPadding.NONE),
+        ("TRTLLM+SOL", KeyPadding.HOST_PREFIX),
+        ("CUTEDSL+SOL", KeyPadding.NONE),
     ],
 )
-def test_padding_support_tracks_attention_backend(backend: str, mask: bool, trailing: bool) -> None:
+def test_padding_support_tracks_attention_backend(
+    backend: str, expected_padding: KeyPadding
+) -> None:
     config = _make_model_config()
     config.attention = _attention_config(backend)
     model = h3.MiniMaxH3Transformer3DModel(config)
 
-    assert model._supports_key_padding_mask is mask
-    assert model.token_refiner._supports_key_padding_mask is mask
-    assert model._requires_trailing_padding is trailing
+    assert model._key_padding is expected_padding
+    assert model.token_refiner._key_padding is expected_padding
     assert model._uses_deco is (backend == "DECO")
 
 
@@ -1183,7 +1185,7 @@ def test_forward_rejects_padded_rows_on_backend_that_ignores_the_mask() -> None:
     # The VANILLA model honours the mask, so it runs.
     model(**inputs)
 
-    model._supports_key_padding_mask = False
+    model._key_padding = KeyPadding.NONE
     model._attn_backend = "CUTEDSL"
     with pytest.raises(NotImplementedError, match="key_padding_mask"):
         model(**inputs)
@@ -1613,7 +1615,9 @@ def test_ulysses_refiner_masks_padding_and_restores_sequence(
         class MaskedBlock(nn.Module):
             def forward(self, tensor, key_padding_mask, valid_seq_len):
                 assert valid_seq_len == (
-                    sequence_length if padded_length != sequence_length else None
+                    sequence_length
+                    if backend == "TRTLLM" and padded_length != sequence_length
+                    else None
                 )
                 if backend == "TRTLLM" or padded_length == sequence_length:
                     assert key_padding_mask is None
@@ -1626,7 +1630,7 @@ def test_ulysses_refiner_masks_padding_and_restores_sequence(
         refiner = h3.MiniMaxH3TokenRefiner.__new__(h3.MiniMaxH3TokenRefiner)
         nn.Module.__init__(refiner)
         refiner._attn_backend = backend
-        refiner._supports_key_padding_mask = True
+        refiner._key_padding = KeyPadding.HOST_PREFIX if backend == "TRTLLM" else KeyPadding.MASK
         refiner.sharder = RankSharder()
         refiner.refiner_blocks = nn.ModuleList([MaskedBlock()])
         refiner.final_norm = nn.Identity()
@@ -1726,6 +1730,7 @@ def test_ulysses_forward_aligns_metadata_and_unpads_outputs(
             torch.testing.assert_close(args[2], full_timesteps.chunk(world_size)[rank])
 
         model._attn_backend = backend
+        model._key_padding = KeyPadding.HOST_PREFIX if backend == "TRTLLM" else KeyPadding.MASK
         model.sharder = RankSharder()
         model.transformer_blocks = nn.ModuleList([CaptureBlock()])
         handle = model.norm_out.register_forward_pre_hook(check_norm_indices)
@@ -1740,7 +1745,7 @@ def test_refiner_rejects_padding_without_mask_support() -> None:
     refiner = h3.MiniMaxH3TokenRefiner.__new__(h3.MiniMaxH3TokenRefiner)
     nn.Module.__init__(refiner)
     refiner._attn_backend = "CUTEDSL"
-    refiner._supports_key_padding_mask = False
+    refiner._key_padding = KeyPadding.NONE
     refiner.sharder = SimpleNamespace(size=2)
     with pytest.raises(NotImplementedError, match="key_padding_mask"):
         refiner(torch.zeros(1, 3, 4))
@@ -1897,3 +1902,132 @@ def test_load_weights_accepts_diffusers_layout_with_async_ulysses(
     # Every parameter, including the re-ordered gate_up_proj and the renamed down_proj.
     for name, parameter in model.named_parameters():
         torch.testing.assert_close(parameter, expected[name].to(parameter.dtype), rtol=0, atol=0)
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    "padding",
+    [KeyPadding.MASK, KeyPadding.PREFIX, KeyPadding.HOST_PREFIX],
+    ids=["mask", "prefix", "host_prefix"],
+)
+@pytest.mark.parametrize("tags", [[1, 0, 2, 0], [1, 0, 2, -1]], ids=["unpadded", "trailing"])
+def test_shard_dit_inputs_with_host_token_padding_avoids_device_sync(
+    padding: KeyPadding, tags: list[int]
+) -> None:
+    """Host-derived token_padding avoids device syncs in shard_dit_inputs while matching fallback."""
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.sequence_sharder import (
+        H3SequenceSharder,
+        describe_token_tags,
+        shard_dit_inputs,
+    )
+
+    cpu_tags = torch.tensor(tags, dtype=torch.long)
+    summary = describe_token_tags(cpu_tags)
+    device_tags = cpu_tags.to("cuda")
+    hidden = torch.randn(1, len(tags), 8, device="cuda", dtype=torch.bfloat16)
+    adaln_idx = torch.zeros(len(tags), dtype=torch.long, device="cuda")
+    ts_idx = torch.zeros(len(tags), dtype=torch.long, device="cuda")
+    rope = (
+        torch.ones(len(tags), 8, device="cuda"),
+        torch.zeros(len(tags), 8, device="cuda"),
+    )
+    sharder = H3SequenceSharder(None, num_attention_heads=2)
+
+    expected = shard_dit_inputs(
+        hidden, adaln_idx, ts_idx, device_tags, rope, sharder, padding, backend="TEST"
+    )
+    prev_mode = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        actual = shard_dit_inputs(
+            hidden,
+            adaln_idx,
+            ts_idx,
+            device_tags,
+            rope,
+            sharder,
+            padding,
+            backend="TEST",
+            token_padding=summary,
+        )
+    finally:
+        torch.cuda.set_sync_debug_mode(prev_mode)
+
+    assert actual[5] == expected[5]
+    if expected[4] is None:
+        assert actual[4] is None
+    else:
+        assert torch.equal(actual[4], expected[4])
+    assert torch.equal(actual[6], expected[6])
+
+    if padding in (KeyPadding.PREFIX, KeyPadding.HOST_PREFIX):
+        interior_cpu = torch.tensor([1, -1, 2, 0], dtype=torch.long)
+        with pytest.raises(NotImplementedError, match="trailing"):
+            shard_dit_inputs(
+                hidden,
+                adaln_idx,
+                ts_idx,
+                interior_cpu.to("cuda"),
+                rope,
+                sharder,
+                padding,
+                backend="TEST",
+                token_padding=describe_token_tags(interior_cpu),
+            )
+
+
+def test_h3_attention_quant_ignore_layer_and_step_switching(monkeypatch) -> None:
+    """Layer ignore, step ignore with isolated BF16 state, and DeCo padded BF16 fallback."""
+    monkeypatch.setattr(deco_catalog, "deco_unavailable_reason", lambda *_: None)
+
+    # Layer ignore builds an unquantized backend for excluded layers only, matching both relative
+    # and component-qualified module paths.
+    ignore_recipe = DeCoQuantAttentionConfig(
+        qk_dtype="nvfp4",
+        v_dtype="fp8",
+        ignore=["transformer_blocks.0.attn", "transformer.token_refiner.refiner_blocks.0.attn"],
+    )
+    config = _make_model_config(num_layers=2, num_refiner_layers=1, attention_head_dim=128)
+    config.component_name = "transformer"
+    config.attention = AttentionConfig(backend="CUTEDSL", quant_attention_config=ignore_recipe)
+    model = h3.MiniMaxH3Transformer3DModel(config)
+
+    assert model.transformer_blocks[0].attn._quantization_excluded is True
+    assert model.transformer_blocks[0].attn.attn.recipe is None
+    assert model.transformer_blocks[0].attn.attn._mask_fallback is True
+    assert model.transformer_blocks[0].attn._bf16_attn is None
+    assert model.token_refiner.refiner_blocks[0].attn._quantization_excluded is True
+    assert model.token_refiner.refiner_blocks[0].attn.attn.recipe is None
+    assert model.transformer_blocks[1].attn._quantization_excluded is False
+    assert model.transformer_blocks[1].attn.attn.deco is True
+
+    # Excluded DeCo layer handles padded sequences (e.g. under Ulysses) via masked BF16 SDPA.
+    q = torch.randn(1, 6, 2, 128, dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    mask = torch.tensor([[True, True, True, True, False, False]])
+    k[~mask] = float("nan")
+    v[~mask] = float("nan")
+    out = model.transformer_blocks[0].attn.attn.forward(q, k, v, key_padding_mask=mask)
+    ref = deco_catalog.deco_attention.reference(q, k, v, v_dtype="fp8", key_padding_mask=mask)
+    assert torch.equal(out[~mask], torch.zeros_like(out[~mask]))
+    torch.testing.assert_close(out[mask].float(), ref[mask].float(), rtol=0.02, atol=0.02)
+
+    # Step ignore builds an isolated BF16 metadata state and switches per step on the flag.
+    step_recipe = DeCoQuantAttentionConfig(qk_dtype="nvfp4", v_dtype="fp8", ignore_steps=[0, 2])
+    step_state = create_attention_metadata_state()
+    step_config = _make_model_config(num_layers=1, num_refiner_layers=0, attention_head_dim=128)
+    step_config.attention = AttentionConfig(backend="CUTEDSL", quant_attention_config=step_recipe)
+    step_config.attention_metadata_state = step_state
+    step_model = h3.MiniMaxH3Transformer3DModel(step_config)
+    attn = step_model.transformer_blocks[0].attn
+    assert attn._bf16_attn is not None and attn._bf16_attn._mask_fallback is True
+    assert "bf16_attention_metadata_state" in step_state
+    assert step_state["bf16_attention_metadata_state"] is not step_state
+
+    step_state["attention_quant_ignored"] = True
+    assert not attn.attention_quantization_enabled and attn.attn is attn._bf16_attn
+    padded_out = attn.attn.forward(q, k, v, key_padding_mask=mask)
+    torch.testing.assert_close(padded_out[mask].float(), ref[mask].float(), rtol=0.02, atol=0.02)
+    step_state["attention_quant_ignored"] = False
+    assert attn.attention_quantization_enabled and attn.attn is attn._attn

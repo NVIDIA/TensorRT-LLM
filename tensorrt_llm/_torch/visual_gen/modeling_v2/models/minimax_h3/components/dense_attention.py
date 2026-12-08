@@ -8,10 +8,13 @@ import struct
 import torch
 import torch.nn.functional as F
 
+from tensorrt_llm._torch.visual_gen.config import create_attention_metadata_state
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import resolved_extra_key
 from tensorrt_llm.logger import logger
+from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
+    BaseQuantAttentionConfig,
     DeCoQuantAttentionConfig,
     QuantAttentionConfig,
 )
@@ -23,6 +26,51 @@ from .skip_softmax_threshold import (
     dense_prefix,
     resolve_skip_softmax_threshold_scale_factor,
 )
+
+
+def _qualified_module_name(component_name: str | None, module_name: str | None) -> str | None:
+    if module_name is None or not component_name:
+        return module_name
+    prefix = f"{component_name}."
+    return module_name if module_name.startswith(prefix) else f"{prefix}{module_name}"
+
+
+def _is_quant_excluded(recipe: BaseQuantAttentionConfig, module_name: str | None) -> bool:
+    if not recipe.ignore:
+        return False
+    if module_name is None:
+        raise ValueError("Attention ignore requires a module_name for matching layer paths.")
+    matcher = QuantConfig(exclude_modules=recipe.ignore)
+    relative_name = module_name.split(".", 1)[1] if "." in module_name else module_name
+    return matcher.is_module_excluded_from_quantization(
+        module_name
+    ) or matcher.is_module_excluded_from_quantization(relative_name)
+
+
+def _masked_prefix_sdpa(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    key_padding_mask: torch.Tensor,
+    *,
+    scale: float,
+) -> torch.Tensor:
+    """Prefix-masked BF16 SDPA on NHD tensors matching DeCo-Attention's padding semantics."""
+    mask = key_padding_mask.to(device=q.device, dtype=torch.bool)
+    counts = mask.sum(dim=1, dtype=torch.int32)
+    positions = torch.arange(q.shape[1], dtype=torch.int32, device=q.device)
+    valid = positions[None] < counts[:, None]
+    padded = ~valid[:, :, None, None]
+    k = k.masked_fill(padded, 0)
+    v = v.masked_fill(padded, 0)
+    out = F.scaled_dot_product_attention(
+        q.transpose(1, 2),
+        k.transpose(1, 2),
+        v.transpose(1, 2),
+        attn_mask=valid[:, None, None, :],
+        scale=scale,
+    ).transpose(1, 2)
+    return out.masked_fill(padded, 0)
 
 
 def uses_deco_attention(attention_config: AttentionConfig) -> bool:
@@ -48,7 +96,7 @@ def key_padding(attention_config: AttentionConfig) -> KeyPadding:
     if backend == "TRTLLM":
         from .trtllm_attention import H3TrtllmAttention
 
-        return H3TrtllmAttention.key_padding(recipe, sparse)
+        return H3TrtllmAttention.key_padding(recipe=recipe, sparse_config=sparse)
     if uses_deco_attention(attention_config):
         from ....catalog.attention.deco_attention import deco_attention
 
@@ -127,13 +175,24 @@ def _run_sol(
 
 
 class H3DenseAttention:
-    def __init__(self, config, backend, num_heads, head_dim, layer_idx, sparse_params):
+    def __init__(
+        self,
+        config,
+        backend,
+        num_heads,
+        head_dim,
+        layer_idx,
+        sparse_params,
+        *,
+        mask_fallback: bool = False,
+    ):
         self.backend = backend
         self.num_heads = num_heads
         self.head_dim = head_dim
         self.scale = 1.0 / math.sqrt(head_dim)
         self.recipe = getattr(config.attention, "quant_attention_config", None)
         self.deco = uses_deco_attention(config.attention)
+        self._mask_fallback = mask_fallback
         if (
             backend == "CUTEDSL"
             and self.recipe is not None
@@ -281,6 +340,8 @@ class H3DenseAttention:
             )
             return output
         if key_padding_mask is not None:
+            if self.backend == "CUTEDSL" and self._mask_fallback:
+                return _masked_prefix_sdpa(q, k, v, key_padding_mask, scale=self.scale)
             raise NotImplementedError(f"{self.backend} requires an unpadded H3 sequence")
         if self.backend == "CUTEDSL":
             threshold = resolve_skip_softmax_threshold_scale_factor(
@@ -294,26 +355,13 @@ class H3DenseAttention:
         raise ValueError(f"Unsupported H3 attention backend {self.backend}")
 
 
-def create_h3_attention(config, *, num_heads, head_dim, layer_idx, module_name):
-    recipe = getattr(config.attention, "quant_attention_config", None)
-    if recipe is not None and (
-        getattr(recipe, "ignore", None) or getattr(recipe, "ignore_steps", None)
-    ):
-        raise NotImplementedError(
-            "MiniMax-H3 does not yet support quant_attention_config.ignore or "
-            "quant_attention_config.ignore_steps."
-        )
+def _build_h3_attention(config, *, num_heads, head_dim, layer_idx, module_name, mask_fallback):
     backend = config.attention.backend
     sparse = config.attention.sparse_attention_config
     params = None
     if backend in ("TRTLLM", "CUTEDSL"):
         if isinstance(sparse, SkipSoftmaxAttentionConfig):
-            prefix = config.component_name
-            qualified = (
-                f"{prefix}.{module_name}"
-                if prefix and not module_name.startswith(prefix + ".")
-                else module_name
-            )
+            qualified = _qualified_module_name(config.component_name, module_name)
             params = H3SkipSoftmax.from_config(sparse, qualified, config.pretrained_config)
         elif isinstance(sparse, SolAttentionConfig):
             try:
@@ -339,4 +387,89 @@ def create_h3_attention(config, *, num_heads, head_dim, layer_idx, module_name):
             attention_metadata_state=config.attention_metadata_state,
             sparse_params=params,
         )
-    return H3DenseAttention(config, backend, num_heads, head_dim, layer_idx, params)
+    return H3DenseAttention(
+        config,
+        backend,
+        num_heads,
+        head_dim,
+        layer_idx,
+        params,
+        mask_fallback=mask_fallback,
+    )
+
+
+def _bf16_attention_config(config, metadata_state):
+    return config.model_copy(
+        deep=False,
+        update={
+            "attention": config.attention.model_copy(update={"quant_attention_config": None}),
+            "attention_metadata_state": metadata_state,
+        },
+    )
+
+
+def create_h3_attention(config, *, num_heads, head_dim, layer_idx, module_name):
+    recipe = getattr(config.attention, "quant_attention_config", None)
+    qualified = _qualified_module_name(config.component_name, module_name)
+    if recipe is not None and _is_quant_excluded(recipe, qualified):
+        return _build_h3_attention(
+            _bf16_attention_config(config, config.attention_metadata_state),
+            num_heads=num_heads,
+            head_dim=head_dim,
+            layer_idx=layer_idx,
+            module_name=module_name,
+            mask_fallback=uses_deco_attention(config.attention),
+        )
+    return _build_h3_attention(
+        config,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        layer_idx=layer_idx,
+        module_name=module_name,
+        mask_fallback=False,
+    )
+
+
+def create_h3_attention_backends(config, *, num_heads, head_dim, layer_idx, module_name):
+    """Build the layer's active attention op and, for step-level exclusions, an isolated BF16 op."""
+    recipe = getattr(config.attention, "quant_attention_config", None)
+    qualified = _qualified_module_name(config.component_name, module_name)
+    excluded = recipe is not None and _is_quant_excluded(recipe, qualified)
+    is_deco = uses_deco_attention(config.attention)
+    if excluded:
+        bf16_only = _build_h3_attention(
+            _bf16_attention_config(config, config.attention_metadata_state),
+            num_heads=num_heads,
+            head_dim=head_dim,
+            layer_idx=layer_idx,
+            module_name=module_name,
+            mask_fallback=is_deco,
+        )
+        return bf16_only, None, True
+
+    default = _build_h3_attention(
+        config,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        layer_idx=layer_idx,
+        module_name=module_name,
+        mask_fallback=False,
+    )
+    bf16 = None
+    if recipe is not None and recipe.ignore_steps:
+        state = config.attention_metadata_state
+        if state is None:
+            state = create_attention_metadata_state()
+            config.attention_metadata_state = state
+        bf16_state = state.setdefault(
+            "bf16_attention_metadata_state", create_attention_metadata_state()
+        )
+        bf16 = _build_h3_attention(
+            _bf16_attention_config(config, bf16_state),
+            num_heads=num_heads,
+            head_dim=head_dim,
+            layer_idx=layer_idx,
+            module_name=module_name,
+            mask_fallback=is_deco,
+        )
+    return default, bf16, False

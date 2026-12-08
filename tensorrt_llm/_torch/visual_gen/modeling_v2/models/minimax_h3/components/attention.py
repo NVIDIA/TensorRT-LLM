@@ -25,7 +25,7 @@ from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 
 from ..ops.rope import apply_minimax_h3_qk_norm_rope_bf16, apply_minimax_h3_rotary_emb
 from ..ops.vsa import H3VSAMetadata, h3_vsa_attention
-from .dense_attention import create_h3_attention
+from .dense_attention import create_h3_attention_backends
 from .linear import Linear, shard_bounds
 from .norm import PerHeadRMSNorm
 from .ulysses_attention import wrap_parallel_attention
@@ -172,16 +172,46 @@ class MiniMaxH3Attention(nn.Module):
             ]
         )
         dense = _dense_attention_model_config(model_config)
-        inner = create_h3_attention(
+        inner, bf16_inner, self._quantization_excluded = create_h3_attention_backends(
             dense,
             num_heads=self.local_num_attention_heads // u,
             head_dim=attention_head_dim,
             layer_idx=layer_idx,
             module_name=module_name,
         )
-        self.attn = wrap_parallel_attention(
+        if (
+            model_config.attention_metadata_state is None
+            and dense.attention_metadata_state is not None
+        ):
+            model_config.attention_metadata_state = dense.attention_metadata_state
+        self._attention_metadata_state = model_config.attention_metadata_state
+        self._attn = wrap_parallel_attention(
             inner, visual_gen_mapping=vgm, async_ulysses=self.use_async_ulysses, config=model_config
         )
+        self._bf16_attn = (
+            wrap_parallel_attention(
+                bf16_inner,
+                visual_gen_mapping=vgm,
+                async_ulysses=self.use_async_ulysses,
+                config=model_config,
+            )
+            if bf16_inner is not None
+            else None
+        )
+
+    @property
+    def attention_quantization_enabled(self) -> bool:
+        return not self._quantization_excluded and not (
+            self._bf16_attn is not None
+            and self._attention_metadata_state is not None
+            and self._attention_metadata_state.get("attention_quant_ignored", False)
+        )
+
+    @property
+    def attn(self):
+        if self._bf16_attn is not None and not self.attention_quantization_enabled:
+            return self._bf16_attn
+        return self._attn
 
     def get_qkv(self, x):
         if self.use_async_ulysses:

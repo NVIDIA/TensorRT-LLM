@@ -6,9 +6,9 @@ import os
 import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import load_flash_attn_cute_forward
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell
 
-from ._key_padding import KeyPadding
+from ._key_padding import AttentionOpWrapper, KeyPadding
 
 
 def _install_flash_attn_tile_scheduler_compatibility() -> None:
@@ -86,7 +86,7 @@ def _run_fa4(q, k, v, softmax_scale, causal, seqused_k):
     return output, lse
 
 
-class FlashAttention4(OpWrapper):
+class FlashAttention4(AttentionOpWrapper):
     """FA4 on NHD queries and KV with optional per-sample valid KV lengths.
 
     Returns NHD output in the query dtype and FP32 logsumexp in [B, Hq, Sq].
@@ -120,7 +120,14 @@ class FlashAttention4(OpWrapper):
         ),
     )
 
-    def key_padding(self) -> KeyPadding:
+    def key_padding(
+        self,
+        *,
+        qk_dtype: str | None = None,
+        v_dtype: str | None = None,
+        is_causal: bool = False,
+    ) -> KeyPadding:
+        del qk_dtype, v_dtype, is_causal
         return KeyPadding.PREFIX
 
     def __call__(
