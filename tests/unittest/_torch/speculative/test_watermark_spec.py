@@ -199,6 +199,7 @@ def test_eagle3_watermark_matches_plain_decoding(dual_key: bool) -> None:
                     differ = sum(routed[i][1] != routed[i + count][1] for i in range(count))
                     assert differ == count, f"only {differ}/{count} repeated prompts diverged"
     finally:
+        graphs = None
         del llm_plain
         gc.collect()
         torch.cuda.empty_cache()
@@ -230,6 +231,7 @@ def test_eagle3_watermark_matches_plain_decoding(dual_key: bool) -> None:
                         ],
                     )
     finally:
+        graphs = None
         del llm_spec
         gc.collect()
         torch.cuda.empty_cache()
