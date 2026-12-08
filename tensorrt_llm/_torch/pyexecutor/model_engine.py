@@ -418,7 +418,12 @@ class ModelEngine:
             else None,
             encoder_batch_size=self.encoder_batch_size,
         )
-        self.enable_attention_dp = self.model.model_config.mapping.enable_attention_dp
+        # An attention-CP model runs with attention-DP semantics, but its
+        # executor schedules every rank of the group like attention TP.
+        self.enable_attention_dp = (
+            self.model.model_config.mapping.enable_attention_dp
+            and not self.mapping.enable_attention_cp
+        )
         self._init_model_capacity()
 
     def _size_cuda_graphs(self) -> None:
@@ -569,6 +574,7 @@ class ModelEngine:
             attention_backend=self.attn_backend,
             dtype=self.model.config.torch_dtype,
             enable_attention_dp=self.enable_attention_dp,
+            enable_attention_cp=self.mapping.enable_attention_cp,
             disable_overlap_scheduler=self.llm_args.disable_overlap_scheduler,
             is_spec_decode=self.is_spec_decode,
             max_draft_len=self.max_draft_len,

@@ -297,6 +297,8 @@ class CSA2ForwardState:
     decode_start: torch.cuda.Event | None = None
     # The module entered the layer and published its cache rows (``publish_layer_rows``) itself.
     rows_published: bool = False
+    # Attention CP already wrote this layer's cache rows of the whole group.
+    cache_rows_published: bool = False
 
 
 @dataclass(frozen=True)

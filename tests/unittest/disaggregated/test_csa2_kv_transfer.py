@@ -190,6 +190,10 @@ def _verify(
         pytest.param(4, 4, True, True, id="dp4-to-dp4"),
         pytest.param(4, 1, True, False, id="dp4-to-tp1"),
         pytest.param(1, 4, False, True, id="tp1-to-dp4"),
+        # A replicated context group (attention TP or attention CP) feeding as
+        # many and more attention-DP generation ranks.
+        pytest.param(2, 2, False, True, id="tp2-to-dp2"),
+        pytest.param(2, 4, False, True, id="tp2-to-dp4"),
     ],
 )
 @pytest.mark.parametrize("update_before_transfer", [False, True])

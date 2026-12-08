@@ -22,6 +22,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, cast
 
+import numpy as np
 import torch
 from torch import nn
 from transformers import PretrainedConfig
@@ -1328,11 +1329,21 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         pre_mix = hc_state.pre_mix
 
         if residual.shape[0] == 0:
-            if after_attention_callback is not None:
+            attention_cp = getattr(attn_metadata, "attention_cp_plan", None) is not None
+            if after_attention_callback is not None and not attention_cp:
                 after_attention_callback()
             # An ADP peer still participates in each MoE collective when other
             # ranks have Decoder queries. Local attention and mHC have no rows.
             if self.mapping.enable_attention_dp and any(attn_metadata.all_rank_num_tokens or ()):
+                if attention_cp:
+                    # An attention-CP rank without rows still joins the Engram
+                    # table-shard exchange and receives this layer's cache rows, in the
+                    # order of the ranks with rows: Engram, attention, then the callback.
+                    if self.engram is not None and engram_embeddings is not None:
+                        self.engram(residual, engram_embeddings, add_residual=True)
+                    self.self_attn.participate_in_attention_cp(attn_metadata)
+                    if after_attention_callback is not None:
+                        after_attention_callback()
                 self.forward_MoE(
                     hidden_states=residual[:, 0, :],
                     attn_metadata=attn_metadata,
@@ -1614,6 +1625,8 @@ class DeepseekV41Model(DeepseekV4Model):
     _engram_adp_exchange = None
     _engram_exchange_layers: tuple[int, ...] = ()
     _engram_forward_hashes: dict | None = None
+    # Engram hashes of the attention-CP group batch, narrowed to this rank's rows.
+    _attention_cp_engram_hashes: dict[int, torch.Tensor] | None = None
     _engram_adp_round = None
     # Class default so a model built without __init__ (unit-test stubs) has no Engram.
     use_engram = False
@@ -1901,6 +1914,8 @@ class DeepseekV41Model(DeepseekV4Model):
         self._prologue_start = self._prologue_event if self._prologue_pending else None
         self._prologue_pending = False
         attn_metadata.begin_model_forward()
+        if getattr(attn_metadata, "attention_cp_plan", None) is not None:
+            self._narrow_attention_cp_inputs(attn_metadata, kwargs)
         spec_metadata = kwargs.get("spec_metadata")
         if isinstance(spec_metadata, DSparkSpecMetadata):
             spec_metadata.context_capture_lens = None
@@ -1963,6 +1978,46 @@ class DeepseekV41Model(DeepseekV4Model):
             complete_encoder_replay(requests)
         return output
 
+    def _narrow_attention_cp_inputs(self, attn_metadata: CSA2TrtllmMetadata, kwargs: dict) -> None:
+        """Keep this rank's rows of the attention-CP group batch in ``kwargs``.
+
+        Engram n-grams are hashed over the whole group batch first, so each
+        slice sees its preceding tokens and every rank advances the same
+        request histories.
+        """
+        plan = attn_metadata.attention_cp_plan
+        input_ids = kwargs.get("input_ids")
+        position_ids = kwargs.get("position_ids")
+        if input_ids is None or kwargs.get("inputs_embeds") is not None:
+            raise ValueError("Attention context parallelism requires token ids as model inputs")
+        group_tokens = sum(plan.group_lengths)
+        if input_ids.numel() != group_tokens:
+            raise ValueError("Attention-CP inputs must hold exactly the scheduled group batch")
+        ranges = plan.group_row_ranges()
+        rows = torch.from_numpy(
+            np.concatenate([np.arange(begin, begin + length) for begin, length in ranges])
+            if ranges
+            else np.empty(0, dtype=np.int64)
+        ).to(input_ids.device, non_blocking=True)
+        if self.use_engram and self.engram_hash_provider is not None:
+            group_seq_lens = attn_metadata.attention_cp_group_seq_lens
+            hashes = self.engram_hash_provider.compute_hashes(
+                input_ids.view(-1),
+                seq_lens=group_seq_lens.to(input_ids.device, non_blocking=True),
+                position_ids=position_ids,
+                request_ids=attn_metadata.request_ids,
+                seq_lens_host=group_seq_lens,
+                max_seq_len=getattr(attn_metadata.kv_cache_manager, "max_seq_len", None),
+                padded_num_tokens=group_tokens,
+            )
+            self._attention_cp_engram_hashes = {
+                layer_id: layer_hashes.index_select(0, rows)
+                for layer_id, layer_hashes in hashes.items()
+            }
+        kwargs["input_ids"] = input_ids.index_select(0, rows)
+        if position_ids is not None:
+            kwargs["position_ids"] = position_ids.index_select(-1, rows)
+
     def _compute_engram_hashes(
         self,
         input_ids: torch.Tensor,
@@ -1974,6 +2029,12 @@ class DeepseekV41Model(DeepseekV4Model):
         refresh: bool = False,
     ) -> dict[int, torch.Tensor]:
         """Keep request history local and exclude graph padding from n-grams."""
+        if self._attention_cp_engram_hashes is not None:
+            # Hashed over the attention-CP group batch, then narrowed to local rows.
+            hashes, self._attention_cp_engram_hashes = self._attention_cp_engram_hashes, None
+            if not refresh and self._engram_adp_exchange is not None:
+                self._engram_forward_hashes = hashes
+            return hashes
         real_num_tokens = attn_metadata.num_tokens
         if padded_num_tokens is None:
             padded_num_tokens = input_ids.numel()
@@ -2458,6 +2519,13 @@ class DeepseekV41Model(DeepseekV4Model):
         from ..pyexecutor.ced_replay import uses_private_decoder_cache
 
         if not plan.updates_local_metadata:
+            if self.ced_kv_precompute and attn_metadata.attention_cp_plan is not None:
+                # The boundary GLOBAL publication is a group collective under
+                # attention CP, so ranks keeping every row publish theirs too.
+                hc_state = self._resolve_hc_state(hc_state)
+                prepare_ced_global_kv(
+                    self.layers[self.decoder_replay_split], hc_state, attn_metadata
+                )
             enter_decoder_replay(attn_metadata, plan)
             return position_ids, input_ids, hc_state
         hc_state = self._resolve_hc_state(hc_state)
@@ -3765,6 +3833,51 @@ class _ContextOnlyLogitsProcessor(nn.Module):
         return hidden_states.new_zeros((batch_size, self.vocab_size), dtype=torch.float32)
 
 
+class _AttentionCpLogitsProcessor(nn.Module):
+    """Last-token logits of an attention-CP group batch, identical on every rank.
+
+    Each request's last row lives on one rank. The owners' rows are gathered
+    over the group in request order, then normalized and projected by the
+    vocabulary-parallel head, which gathers the same logits on every rank.
+    """
+
+    def __init__(self, norm: nn.Module, mapping: Mapping) -> None:
+        super().__init__()
+        # Borrowed from the model body, which owns and loads it.
+        object.__setattr__(self, "_norm", norm)
+        self._mapping = mapping
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        lm_head: nn.Module,
+        attn_metadata: CSA2TrtllmMetadata,
+        return_context_logits: bool = False,
+    ) -> torch.Tensor:
+        if return_context_logits:
+            raise ValueError("Attention context parallelism does not return context logits")
+        plan = attn_metadata.attention_cp_plan
+        device = hidden_states.device
+        counts, _ = plan.logits_gather_order()
+        width = max(counts)
+        local = hidden_states.new_zeros((width, hidden_states.shape[-1]))
+        rows = plan.local_logits_rows()
+        if rows:
+            local[: len(rows)] = hidden_states.index_select(
+                0, torch.tensor(rows, dtype=torch.int64).to(device, non_blocking=True)
+            )
+        gathered = allgather(local, self._mapping, dim=0)
+        offsets = [0] * plan.cp_size
+        order = []
+        for owner in plan.logits_owners:
+            order.append(owner * width + offsets[owner])
+            offsets[owner] += 1
+        batch = gathered.index_select(
+            0, torch.tensor(order, dtype=torch.int64).to(device, non_blocking=True)
+        )
+        return lm_head(self._norm(batch)).float()
+
+
 @register_auto_model("DeepseekV41ForCausalLM")
 class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
     """DeepSeek-V4.1.
@@ -4028,6 +4141,57 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             )
         _validate_candidate_prefilter(model_config)
         super().__init__(model_config)
+        if model_config.mapping.enable_attention_cp:
+            if self.model.disagg_context_only:
+                raise ValueError(
+                    "Attention context parallelism does not support context decoder skipping"
+                )
+            self.logits_processor = _AttentionCpLogitsProcessor(
+                self.model.norm, model_config.mapping
+            )
+
+    def prepare_attention_cp_inputs(
+        self, attn_metadata: CSA2TrtllmMetadata, scheduled_requests
+    ) -> None:
+        """Place the scheduled batch over the attention-CP group and keep this rank's slice.
+
+        Called once per forward, after the scheduler fields describe the group
+        batch and before the attention metadata is prepared.
+        """
+        from ..attention.attention_cp_plan import build_attention_cp_plan
+        from ..pyexecutor.ced_replay import encoder_replay_tokens, requires_full_decoder_prefill
+
+        contexts = scheduled_requests.context_requests
+        num_contexts = attn_metadata.num_contexts
+        if len(contexts) != num_contexts:
+            raise ValueError("Attention context parallelism requires one row group per context")
+        for request in contexts:
+            if requires_full_decoder_prefill(request):
+                raise ValueError(
+                    "Attention context parallelism does not support context logits, "
+                    "additional outputs or multimodal inputs"
+                )
+        mapping = self.model_config.mapping
+        starts = list(attn_metadata.kv_cache_params.num_cached_tokens_per_seq)
+        lengths = attn_metadata.seq_lens.tolist()
+        keys = list(attn_metadata.request_ids)
+        plan = build_attention_cp_plan(
+            starts[:num_contexts],
+            lengths[:num_contexts],
+            keys[:num_contexts],
+            starts[num_contexts:],
+            lengths[num_contexts:],
+            keys[num_contexts:],
+            cp_size=mapping.tp_size,
+            cp_rank=mapping.tp_rank,
+            min_split_tokens=self.model_config.extra_attrs["attention_cp_config"].min_split_tokens,
+            # Encoder recovery rows precede the chunk's new rows from its scheduled start.
+            context_replay_ends=[
+                start + encoder_replay_tokens(request)
+                for start, request in zip(starts[:num_contexts], contexts)
+            ],
+        )
+        attn_metadata.apply_attention_cp_plan(plan)
 
     def prepare_adp_inputs(
         self, attn_metadata, *, all_token_states_required: bool, requests=None

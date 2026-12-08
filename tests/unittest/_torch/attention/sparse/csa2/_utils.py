@@ -371,6 +371,7 @@ class _FakeMetadata:
         self.num_tokens = int(sum(seq_lens))
         self.is_cuda_graph = captured
         self.mapping = _FakeMapping(attention_dp)
+        self.attention_cp_plan = None
         self.kv_cache_manager = _FakeManager(swa_reuse)
         self.kv_cache_params = _FakeKvParams(num_cached or [0] * len(seq_lens))
         self.csa2_candidates = {}

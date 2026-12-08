@@ -1050,6 +1050,75 @@ def test_rejection_sampling_allows_attention_dp(monkeypatch):
 
 
 @pytest.mark.cpu_only
+def test_attention_cp_defaults_expert_parallel_over_the_group():
+    args = TorchLlmArgs(model=llama_model_path,
+                        tensor_parallel_size=4,
+                        enable_attention_cp=True,
+                        cuda_graph_config=None,
+                        attention_cp_config=llm_args_mod.AttentionCpConfig(
+                            min_split_tokens=256))
+    assert args.moe_expert_parallel_size == 4
+    assert args.parallel_config.enable_attention_cp
+    assert args.attention_cp_config.min_split_tokens == 256
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("kwargs,match", [
+    (dict(cuda_graph_config=None,
+          enable_attention_dp=True), "enable_attention_dp"),
+    (dict(), "cuda_graph_config"),
+    (dict(cuda_graph_config=None,
+          tensor_parallel_size=1), "tensor_parallel_size > 1"),
+    (dict(cuda_graph_config=None,
+          bounded_replay_on_generation=True), "bounded_replay_on_generation"),
+])
+def test_attention_cp_rejects_unsupported_features(kwargs, match):
+    kwargs = {"tensor_parallel_size": 2, **kwargs}
+    with pytest.raises(ValueError, match=match):
+        TorchLlmArgs(model=llama_model_path, enable_attention_cp=True, **kwargs)
+
+
+@pytest.mark.cpu_only
+def test_attention_cp_accepts_dspark_only_on_context_workers(
+        tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text(json.dumps({
+        "text_config": {
+            "dspark_target_layer_ids": [37, 38, 39],
+            "dspark_noise_token_id": 0,
+            "dspark_markov_rank": 256,
+        }
+    }),
+                                          encoding="utf-8")
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {
+            "mtp.0.attn.wkv.weight": "model.safetensors"
+        }}),
+                                                           encoding="utf-8")
+
+    def make_args():
+        return TorchLlmArgs(model="/tmp/dummy_model",
+                            skip_tokenizer_init=True,
+                            tensor_parallel_size=2,
+                            enable_attention_cp=True,
+                            cuda_graph_config=None,
+                            speculative_config=DSparkDecodingConfig(
+                                max_draft_len=5, speculative_model=tmp_path))
+
+    monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
+    with pytest.raises(ValueError, match="speculative_config"):
+        make_args()
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    assert make_args().speculative_config.draft_is_embedded_in_target
+
+
+@pytest.mark.cpu_only
+def test_attention_cp_config_requires_enable_attention_cp():
+    with pytest.raises(ValueError, match="requires enable_attention_cp"):
+        TorchLlmArgs(model=llama_model_path,
+                     attention_cp_config=llm_args_mod.AttentionCpConfig())
+
+
+@pytest.mark.cpu_only
 def test_rejection_sampling_still_gated_on_context_parallel():
     """Context parallelism remains an unsupported rejection combination.
 

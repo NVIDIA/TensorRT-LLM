@@ -1661,8 +1661,13 @@ class DecoderWarmup:
             return ran_forward
 
         cache_path = os.environ.get("TLLM_AUTOTUNER_CACHE_PATH", None)
+        # Attention-CP ranks run different slices of the group batch, and only the rank that
+        # owns a request's tail runs its Decoder rows, so their tunable-op calls do not line up
+        # for per-op agreement: tune rank-locally and merge across the group once at the end.
+        merge_dist = self.dist if self._config.enable_attention_cp else None
         ran_native_forward = run_autotuner_pass(
-            autotune(cache_path=cache_path), synchronize_trtllm_cache=True
+            autotune(cache_path=cache_path, post_tune_merge_dist=merge_dist),
+            synchronize_trtllm_cache=True,
         )
         ran_flashinfer_forward = False
         if enable_flashinfer_mxfp8_autotuner:

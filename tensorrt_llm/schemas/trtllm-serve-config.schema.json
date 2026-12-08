@@ -48,6 +48,21 @@
       "title": "AgentTreeConfig",
       "type": "object"
     },
+    "AttentionCpConfig": {
+      "additionalProperties": false,
+      "description": "Configuration for attention context parallelism (``enable_attention_cp``).",
+      "properties": {
+        "min_split_tokens": {
+          "default": 1024,
+          "description": "Context chunks with at least this many tokens are split across all ranks of the attention-CP group; shorter chunks run whole on the least-loaded rank. Every rank still holds the complete KV cache.",
+          "exclusiveMinimum": 0,
+          "title": "Min Split Tokens",
+          "type": "integer"
+        }
+      },
+      "title": "AttentionCpConfig",
+      "type": "object"
+    },
     "AttentionDpConfig": {
       "additionalProperties": false,
       "allOf": [
@@ -9170,6 +9185,19 @@
       "status": "beta",
       "title": "Allreduce Strategy"
     },
+    "attention_cp_config": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AttentionCpConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Token-splitting policy of attention context parallelism. Only used when enable_attention_cp is True.",
+      "status": "prototype"
+    },
     "attention_dp_config": {
       "anyOf": [
         {
@@ -9526,6 +9554,13 @@
       "default": null,
       "description": "DWDP (Distributed Weight Data Parallelism) config.",
       "status": "prototype"
+    },
+    "enable_attention_cp": {
+      "default": false,
+      "description": "Enable attention context parallelism: every rank of the TP group holds the same requests and a full KV cache replica, computes attention for its own slice of each prefill chunk, and runs MoE with expert parallelism over the group.",
+      "status": "prototype",
+      "title": "Enable Attention Cp",
+      "type": "boolean"
     },
     "enable_attention_dp": {
       "default": false,

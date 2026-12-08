@@ -936,6 +936,9 @@ class PyExecutor:
     _benchmark_gate_rearm_pending = False
     # Whether the KV cache manager is a KVCacheManagerV2; set at construction.
     _is_kv_manager_v2 = False
+    # Whether attention CP is on, so every rank ingests its group's requests;
+    # set at construction.
+    _attention_cp = False
     # Context chunks given back since the last stats record, by cause, and their tokens.
     _num_skipped_forward_ctx_chunks = 0
     _num_dropped_ctx_chunks = 0
@@ -1406,6 +1409,7 @@ class PyExecutor:
             ResourceManagerType.DRAFT_KV_CACHE_MANAGER)
         self._is_kv_manager_v2 = isinstance(self.kv_cache_manager,
                                             KVCacheManagerV2)
+        self._attention_cp = self.dist.mapping.enable_attention_cp
         self._defer_generation_only_release = (
             self._is_kv_manager_v2
             and self._execution_config.defer_generation_only_release)
@@ -11090,6 +11094,16 @@ class PyExecutor:
                 self._publish_rank_observations(all_rank_states)
                 return
 
+    def _picks_locality_domains(self) -> bool:
+        """Whether a KVCacheManagerV2 executor places new requests in domains.
+
+        Attention-CP ranks ingest every request of their group, and reading a
+        prompt for the pick copies it into a Python list. With one locality
+        domain the pick is always None, so those ranks skip it.
+        """
+        return (not self._attention_cp
+                or self.kv_cache_manager.num_locality_domains > 1)
+
     @nvtx_range("_fetch_new_requests")
     def _fetch_new_requests(
             self, waiting_queue: WaitingQueue,
@@ -11286,7 +11300,8 @@ class PyExecutor:
 
             new_requests = new_requests_cur_rank
 
-        if getattr(self, "_is_kv_manager_v2", False):
+        if (getattr(self, "_is_kv_manager_v2", False)
+                and self._picks_locality_domains()):
             for req_item in new_requests:
                 if req_item.is_normal_request:
                     request = req_item.request

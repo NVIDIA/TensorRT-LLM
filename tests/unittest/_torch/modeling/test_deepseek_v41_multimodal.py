@@ -460,3 +460,12 @@ def test_prompt_token_cache_shared_by_processes(tmp_path, cap_blocks: int | None
         assert sum(entry.st_mtime == 0 for entry in entries) == len(schedule) - len(conversations)
     else:
         assert 0 < len(entries) < len(schedule)
+
+
+def test_wrapper_forwards_attention_cp_inputs_to_text_model() -> None:
+    # Serving builds the wrapper, and attention CP requires the hook on the top-level model.
+    wrapper = _wrapper()
+    wrapper.llm.prepare_attention_cp_inputs = Mock()
+    metadata, scheduled = object(), object()
+    wrapper.prepare_attention_cp_inputs(metadata, scheduled)
+    wrapper.llm.prepare_attention_cp_inputs.assert_called_once_with(metadata, scheduled)

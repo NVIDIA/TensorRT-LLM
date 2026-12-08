@@ -69,3 +69,6 @@ class DecoderRunnerConfig(RunnerConfig):
     is_disagg: bool = field(kw_only=True)
     # The model opts into loads-first MTP staging, CUDA graph padding and admissions.
     steady_decode_prepare: bool = field(default=False, kw_only=True)
+    # Attention CP: the executor schedules the group like attention TP, while the
+    # model runs this rank's slice of every context chunk.
+    enable_attention_cp: bool = field(default=False, kw_only=True)

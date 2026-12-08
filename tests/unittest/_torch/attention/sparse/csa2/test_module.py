@@ -111,6 +111,7 @@ def test_module_sends_whole_context_and_generation_phases(monkeypatch, implement
     source = SimpleNamespace(
         num_ctx_tokens=contexts,
         csa2_precomputed_kv_layers=set(),
+        attention_cp_plan=None,
         kv_cache_manager=manager,
         csa2_swa_write_slots={0: row_ids},
         csa2_main_write_slots={0: row_ids},

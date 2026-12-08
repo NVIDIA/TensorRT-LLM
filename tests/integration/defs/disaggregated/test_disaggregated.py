@@ -3123,7 +3123,8 @@ def test_disaggregated_qwen3_32b_fp8(disaggregated_test_root,
 
 
 def _deepseek_v41_completion(server_url: str, model: str, prompt: str,
-                             streaming: bool) -> tuple[str, dict[str, int]]:
+                             streaming: bool,
+                             **extra_body) -> tuple[str, dict[str, int]]:
     import requests
     from defs.deepseek_v41_serving import MAX_OUTPUT_TOKENS
 
@@ -3132,7 +3133,8 @@ def _deepseek_v41_completion(server_url: str, model: str, prompt: str,
                 temperature=0,
                 top_p=1,
                 max_tokens=MAX_OUTPUT_TOKENS,
-                stream=streaming)
+                stream=streaming,
+                **extra_body)
     if streaming:
         body["stream_options"] = {"include_usage": True}
     with requests.post(f"{server_url}/v1/completions",
@@ -3248,8 +3250,26 @@ def test_disaggregated_deepseek_v41_gsm8k_ctxdp4_gendp4(llm_venv, model_path,
     _run_deepseek_v41_gsm8k(llm_venv, model_path, tmp_path, attention_dp=True)
 
 
-def _run_deepseek_v41_gsm8k(llm_venv, model_path, tmp_path, *,
-                            attention_dp: bool) -> None:
+@pytest.mark.timeout(GSM8K_TEST_TIMEOUT)
+@skip_pre_blackwell
+@pytest.mark.skip_less_device(6)
+@pytest.mark.parametrize("model_path", ['DeepSeek-V4.1-Flash-NVFP4'])
+def test_disaggregated_deepseek_v41_gsm8k_ctxcep2_gendp4(
+        llm_venv, model_path, tmp_path) -> None:
+    """Check GSM8K accuracy, DSpark AL, and NIXL handoff from an attention-CP2 context worker."""
+    _run_deepseek_v41_gsm8k(llm_venv,
+                            model_path,
+                            tmp_path,
+                            attention_dp=True,
+                            ctx_attention_cp_size=2)
+
+
+def _run_deepseek_v41_gsm8k(llm_venv,
+                            model_path,
+                            tmp_path,
+                            *,
+                            attention_dp: bool,
+                            ctx_attention_cp_size: int = 0) -> None:
     from defs.deepseek_v41_serving import baseline_env, model_kwargs
 
     from tensorrt_llm.tokenizer.deepseek_v41 import DeepseekV41Tokenizer
@@ -3284,6 +3304,16 @@ def _run_deepseek_v41_gsm8k(llm_venv, model_path, tmp_path, *,
         config[role]["kv_cache_config"]["host_cache_size"] = 2 * (1 << 30)
     config["context_servers"].update(cuda_graph_config=None,
                                      disable_overlap_scheduler=True)
+    if ctx_attention_cp_size:
+        # The context worker splits every chunk over its attention-CP group,
+        # keeps a KV replica per rank, and presents as TP to the generation
+        # worker, which keeps `attention_dp`.
+        config["context_servers"].update(
+            tensor_parallel_size=ctx_attention_cp_size,
+            moe_expert_parallel_size=ctx_attention_cp_size,
+            enable_attention_dp=False,
+            enable_attention_cp=True,
+            attention_cp_config={"min_split_tokens": 256})
     config_path = tmp_path / "disagg.yaml"
     config_path.write_text(yaml.safe_dump(config))
     metrics_dir, transfer_dir = str(tmp_path / "metrics"), str(tmp_path /
@@ -3294,6 +3324,8 @@ def _run_deepseek_v41_gsm8k(llm_venv, model_path, tmp_path, *,
         "TRTLLM_KVCACHE_TIME_OUTPUT_PATH": transfer_dir,
         "TLLM_ENABLE_CACHE_TRANSFER_PERF_INFO": "1",
     }
+    if ctx_attention_cp_size:
+        env["TLLM_ATTENTION_CP_CONSISTENCY_CHECK"] = "1"
     _, ctx_workers, gen_workers, server, port, _ = setup_disagg_cluster(
         str(config_path),
         model_name=model_dir,
@@ -3360,6 +3392,208 @@ def _check_deepseek_v41_gsm8k(server_url: str, model_dir: str, tokenizer,
             assert outputs[0] == outputs[1], (case.name, outputs)
     evaluate_gsm8k_server(server_url, model_dir, tokenizer, tmp_path / "gsm8k")
     return seen_ids
+
+
+@pytest.mark.timeout(GSM8K_TEST_TIMEOUT)
+@skip_pre_blackwell
+@pytest.mark.skip_less_device(6)
+@pytest.mark.parametrize("model_path", ['DeepSeek-V4.1-Flash-NVFP4'])
+def test_disaggregated_deepseek_v41_long_context_ctxcep2_gendp4(
+        llm_venv, model_path, tmp_path) -> None:
+    """Check long-prompt recall and multi-turn prefix reuse on an attention-CP2 context worker."""
+    from defs.deepseek_v41_serving import (LONG_CONTEXT_MAX_SEQ_LEN,
+                                           baseline_env, model_kwargs)
+
+    from tensorrt_llm.tokenizer.deepseek_v41 import DeepseekV41Tokenizer
+
+    model_dir = resolve_llm_model_path(model_path)
+    tokenizer = DeepseekV41Tokenizer.from_pretrained(model_dir,
+                                                     trust_remote_code=True,
+                                                     local_files_only=True)
+    config = {
+        "model": model_dir,
+        "hostname": "localhost",
+        "backend": "pytorch",
+        "return_perf_metrics": True
+    }
+    for role, tp_size in (("context_servers", 2), ("generation_servers", 4)):
+        config[role] = model_kwargs(tp_size, attention_dp=True) | {
+            "num_instances": 1,
+            "max_seq_len": LONG_CONTEXT_MAX_SEQ_LEN,
+            "speculative_config": {
+                "decoding_type": "DSpark",
+                "max_draft_len": 5,
+            },
+            "cache_transceiver_config": {
+                "backend": "NIXL",
+                "transceiver_runtime": "PYTHON",
+            },
+        }
+        kv_cache_config = config[role]["kv_cache_config"]
+        # Size the pools from free memory; the baseline token cap holds no long prompt.
+        del kv_cache_config["max_tokens"]
+        # A fixed host tier, as in _run_deepseek_v41_gsm8k: both workers share the node.
+        kv_cache_config["host_cache_size"] = 2 * (1 << 30)
+    ctx = config["context_servers"]
+    ctx.update(cuda_graph_config=None,
+               disable_overlap_scheduler=True,
+               max_num_tokens=16384)
+    # Repeated prompts and later turns must hit the context worker's prefix cache.
+    ctx["kv_cache_config"]["enable_block_reuse"] = True
+    ctx.update(enable_attention_dp=False,
+               enable_attention_cp=True,
+               attention_cp_config={"min_split_tokens": 1024})
+    config_path = tmp_path / "disagg.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+    metrics_dir, transfer_dir = str(tmp_path / "metrics"), str(tmp_path /
+                                                               "transfers")
+    env = baseline_env(llm_venv._new_env) | {
+        "TRTLLM_NIXL_KVCACHE_BACKEND": "UCX",
+        "TRTLLM_NIXL_NUM_THREADS": "1",
+        "TRTLLM_KVCACHE_TIME_OUTPUT_PATH": transfer_dir,
+        "TLLM_ENABLE_CACHE_TRANSFER_PERF_INFO": "1",
+        "TLLM_ATTENTION_CP_CONSISTENCY_CHECK": "1",
+    }
+    _, ctx_workers, gen_workers, server, port, _ = setup_disagg_cluster(
+        str(config_path),
+        model_name=model_dir,
+        env=env,
+        cwd=str(tmp_path),
+        server_start_timeout=5400,
+        save_log=True,
+        perf_metrics_output_dir=metrics_dir)
+    try:
+        _check_deepseek_v41_long_context(f"http://localhost:{port}",
+                                         model_dir,
+                                         tokenizer,
+                                         metrics_dir=metrics_dir,
+                                         transfer_dir=transfer_dir)
+        assert not build_worker_diag(ctx_workers + gen_workers, server)
+    except Exception:
+        print_first_fatal_log_context(
+            [*ctx_workers, *gen_workers, server],
+            patterns=_FATAL_LOG_PATTERNS +
+            ("Assertion `", "Assertion failed:", "CUDA error:"))
+        raise
+    finally:
+        terminate(*ctx_workers, *gen_workers, server)
+
+
+def _deepseek_v41_ctx_reused_blocks(metrics_dir: str, request_id: str) -> int:
+    from pathlib import Path
+
+    for path in Path(metrics_dir).glob("perf_metrics-context-*.jsonl"):
+        for line in path.read_text().splitlines():
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            if str(record.get("disagg_request_id", "")) == request_id:
+                return record["perf_metrics"]["kv_cache_metrics"][
+                    "num_reused_blocks"]
+    raise AssertionError(f"No context record for request {request_id}")
+
+
+def _check_deepseek_v41_long_context(server_url: str, model_dir: str, tokenizer,
+                                     *, metrics_dir: str,
+                                     transfer_dir: str) -> None:
+    """Recall facts from long prompts, reuse prefixes over turns, then mix lengths."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from defs.deepseek_v41_serving import (TOKENS_PER_BLOCK, archive_document,
+                                           archive_question, build_smoke_cases)
+
+    def chat(messages: list[dict[str, str]]) -> str:
+        return tokenizer.apply_chat_template(messages,
+                                             tokenize=False,
+                                             enable_thinking=False,
+                                             add_generation_prompt=True)
+
+    def num_tokens(text: str) -> int:
+        return len(tokenizer.encode(text, add_special_tokens=False))
+
+    seen_ids = set()
+
+    def complete(prompt: str, streaming: bool, **extra_body) -> tuple[str, int]:
+        text, _ = _deepseek_v41_completion(server_url, model_dir, prompt,
+                                           streaming, **extra_body)
+        request_id = _deepseek_v41_handoff(metrics_dir,
+                                           transfer_dir,
+                                           seen_ids,
+                                           attention_dp=True)
+        seen_ids.add(request_id)
+        return text.strip(), _deepseek_v41_ctx_reused_blocks(
+            metrics_dir, request_id)
+
+    def assert_reused(reused_blocks: int, cached_prompt_tokens: int, label):
+        # Reuse stops short of the prompt end by the bounded-replay rows.
+        assert reused_blocks * TOKENS_PER_BLOCK >= 0.9 * cached_prompt_tokens, (
+            label, reused_blocks, cached_prompt_tokens)
+
+    # A fact in the first sentence; the repeated prompt must reuse its prefix.
+    for index, target in enumerate((32768, 131072, 180000)):
+        ledger, number = 47 + index, str(31337 + 7919 * index)
+        assert num_tokens(number) > 1, number
+        prompt = chat([{
+            "role":
+            "user",
+            "content":
+            archive_document(tokenizer, [(ledger, number)], target) +
+            archive_question(ledger),
+        }])
+        length = num_tokens(prompt)
+        conversation = {
+            "conversation_params": {
+                "conversation_id": f"ledger-{ledger}"
+            }
+        }
+        for streaming in (False, True):
+            text, reused = complete(prompt, streaming, **conversation)
+            assert text == number, (length, streaming, text)
+            if streaming:
+                assert_reused(reused, length, ("repeat", length))
+
+    # Three turns over one document; each turn extends the previous prompt.
+    facts = [(11, "52817"), (22, "70493"), (33, "18266")]
+    document = archive_document(tokenizer, facts, 120000)
+    conversation = {"conversation_params": {"conversation_id": "archive"}}
+    messages, previous_tokens = [], 0
+    for turn, (ledger, number) in enumerate(facts):
+        question = archive_question(ledger)
+        messages.append({
+            "role":
+            "user",
+            "content":
+            document + question if turn == 0 else question
+        })
+        prompt = chat(messages)
+        text, reused = complete(prompt, False, **conversation)
+        assert text == number, (turn, text)
+        if turn:
+            assert_reused(reused, previous_tokens, ("turn", turn))
+        previous_tokens = num_tokens(prompt)
+        messages.append({"role": "assistant", "content": text})
+
+    # One batch mixing split long prompts with prompts placed whole on a rank.
+    jobs = []
+    for index in range(2):
+        ledger, number = 61 + index, str(24680 + 1357 * index)
+        jobs.append((chat([{
+            "role":
+            "user",
+            "content":
+            archive_document(tokenizer, [(ledger, number)], 65536) +
+            archive_question(ledger),
+        }]), number))
+    jobs += [(case.prompt, case.expected)
+             for case in build_smoke_cases(tokenizer)
+             if case.name != "long_recall"]
+    with ThreadPoolExecutor(len(jobs)) as pool:
+        texts = list(
+            pool.map(
+                lambda job: _deepseek_v41_completion(server_url, model_dir, job[
+                    0], False)[0], jobs))
+    for (_, expected), text in zip(jobs, texts):
+        assert text.strip() == expected, (expected, text)
 
 
 # The configs these Blackwell cases load pin moe_config.tactic trtllm_gen, whose

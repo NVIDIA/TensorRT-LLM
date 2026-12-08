@@ -26,6 +26,10 @@ def prepare_ced_global_kv(
         raise ValueError("CED requires resolved encoder states and an Engram-free boundary")
     if attention.layer.kv_source != layer.layer_idx or attention.layer.compress_ratio != 1:
         raise ValueError("CED precomputation requires an unpooled GLOBAL owner")
+    if metadata.attention_cp_plan is not None and hc_state.residual.shape[0] == 0:
+        # No local rows: still receive the attention-CP group's GLOBAL rows.
+        attention.participate_in_global_cache(metadata)
+        return None
     collapsed = None
     if getattr(metadata, "csa2_remote_tail_mode", None) == "source":
         # A pruned source retains only the boundary norm and GLOBAL projections.

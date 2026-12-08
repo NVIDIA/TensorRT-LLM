@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import os
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -334,6 +335,18 @@ class CSA2CacheManager(KVCacheManagerV2):
 
     _draft_layer_specs: tuple[KVCacheLayerSpec, ...] = ()
     requires_embedded_dspark_kv_match = True
+
+    @property
+    def is_context_only_cache(self) -> bool:
+        """Whether this is an attention-CP context worker seeding DSpark draft KV.
+
+        Its target logits gather one row per request, so it runs no generation rows.
+        """
+        return (
+            bool(self._draft_layer_specs)
+            and self.mapping.enable_attention_cp
+            and os.environ.get("TRTLLM_DISAGG_ROLE") == "context"
+        )
 
     @classmethod
     def accepts_appended_draft_layers(cls) -> bool:

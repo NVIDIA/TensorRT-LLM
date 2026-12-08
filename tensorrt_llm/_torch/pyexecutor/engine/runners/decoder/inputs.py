@@ -210,6 +210,31 @@ def _zero_fill_row_spans(buffer: torch.Tensor, spans: list[tuple[int, int]]) -> 
     buffer[merged_begin:merged_end].fill_(0)
 
 
+def _pack_token_views(
+    views: Sequence[np.ndarray], starts: Sequence[int]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Concatenate per-request int32 token views and the positions they start at.
+
+    Returns the packed token ids and their positions, ``starts[i] + j`` for the
+    ``j``-th token of ``views[i]``, both int32.
+    """
+    tokens = np.concatenate(views).astype(np.int32, copy=False)
+    positions = np.concatenate(
+        [np.arange(start, start + len(view), dtype=np.int32) for view, start in zip(views, starts)]
+    )
+    return tokens, positions
+
+
+def _pinned_int32(head: np.ndarray, tail: Sequence[int]) -> torch.Tensor:
+    """``head`` followed by ``tail`` as one int32 host tensor, pinned when that is preferred."""
+    out = torch.empty(len(head) + len(tail), dtype=torch.int32, pin_memory=prefer_pinned())
+    values = out.numpy()
+    values[: len(head)] = head
+    if tail:
+        values[len(head) :] = tail
+    return out
+
+
 @dataclass(frozen=True, kw_only=True)
 class DecoderInputBuffers(InputBuffers):
     """Persistent buffers read by decoder execution.
@@ -371,6 +396,10 @@ class HostInputs:
 
     num_ctx_requests: int = 0
     num_ctx_tokens: int = 0
+    # The context token ids and positions of a pass that packs them as int32 arrays
+    # (see DecoderInputPreparer._packs_context_arrays); they precede the list entries.
+    ctx_input_ids: np.ndarray | None = None
+    ctx_position_ids: np.ndarray | None = None
     text_token_indices_ctx: Any = None
     mm_token_indices: Any = None
 
@@ -859,7 +888,7 @@ class DecoderInputPreparer:
         with the exact same requests (dummies included) in the same order.
         """
         cache = self._steady_gen_cache
-        if cache is None or is_dummy:
+        if cache is None or is_dummy or self._config.enable_attention_cp:
             return False
         if (
             new_tokens_device is None
@@ -1611,7 +1640,7 @@ class DecoderInputPreparer:
 
         if scheduled_requests.num_context_requests and (
             (
-                self._config.enable_attention_dp
+                (self._config.enable_attention_dp or self._config.enable_attention_cp)
                 and getattr(self.model, "prepare_adp_inputs", None) is not None
             )
             or uses_private_decoder_cache(getattr(self.model, "model", None), kv_cache_manager)
@@ -1646,6 +1675,28 @@ class DecoderInputPreparer:
                         sa_manager.add_request(request.py_request_id, request.get_tokens(0))
                         sa_manager._initialized_requests.add(request.py_request_id)
 
+    def _packs_context_arrays(
+        self, host: HostInputs, scheduled_requests: ScheduledRequests
+    ) -> bool:
+        """Whether this pass packs its context tokens and positions as int32 arrays.
+
+        Every attention-CP rank packs the whole group batch, so per-token Python
+        lists dominate its input preparation. Only a text-only pass of context
+        requests takes the arrays: the other stages extend the lists and index
+        into them. A DSpark context worker's drafter adds no draft tokens to it.
+        """
+        context_requests = scheduled_requests.context_requests
+        return (
+            self._config.enable_attention_cp
+            and (not self._config.is_spec_decode or self._dspark_context_worker)
+            and not host.use_mrope
+            and host.context_prompt_lookahead is None
+            and bool(context_requests)
+            and not scheduled_requests.generation_requests
+            and not scheduled_requests.is_attention_dp_phase_idle
+            and not any(request.py_multimodal_data for request in context_requests)
+        )
+
     def _pack_context_requests(
         self, host: HostInputs, scheduled_requests: ScheduledRequests
     ) -> None:
@@ -1661,6 +1712,9 @@ class DecoderInputPreparer:
         multimodal_params_list = host.lists.multimodal_params_list
         extra_inputs = host.extra_inputs
         context_prompt_lookahead = host.context_prompt_lookahead
+        token_views = [] if self._packs_context_arrays(host, scheduled_requests) else None
+        view_starts = []
+        num_packed = len(input_ids)
 
         # Chunked prefill keeps the scheduler order: MLA context then runs on
         # the single-kernel path and the context splits fall back to positional.
@@ -1696,17 +1750,24 @@ class DecoderInputPreparer:
             # prefill re-enters this loop for every chunk of the same prompt, so
             # that is O(L) per chunk = O(L^2/chunk) over the prefill.
             # get_tokens_range copies only [begin, end) -> O(chunk).
-            prompt_tokens = request.get_tokens_range(0, begin_compute, end_compute)
-            position_ids.extend(range(begin_compute, begin_compute + len(prompt_tokens)))
+            if token_views is None:
+                prompt_tokens = request.get_tokens_range(0, begin_compute, end_compute)
+                position_ids.extend(range(begin_compute, begin_compute + len(prompt_tokens)))
+                input_ids.extend(prompt_tokens)
+            else:
+                # A zero-copy view; packed below, before anything appends to the tokens.
+                prompt_tokens = request.get_tokens_view(0)[begin_compute:end_compute]
+                token_views.append(prompt_tokens)
+                view_starts.append(begin_compute)
 
             # Start offset of this request's (current-chunk) tokens within the
             # flattened input_ids. Recorded on multimodal_params below so models
             # that rewrite token IDs in place write into the request's own span
             # rather than assuming a contiguous multimodal prefix.
-            context_start_idx = len(input_ids)
-            input_ids.extend(prompt_tokens)
+            context_start_idx = num_packed
+            num_packed += len(prompt_tokens)
 
-            gather_ids.append(len(input_ids) - 1)
+            gather_ids.append(num_packed - 1)
             sequence_lengths.append(len(prompt_tokens))
             prompt_lengths.append(len(prompt_tokens))
             past_seen_token_num = begin_compute
@@ -1726,8 +1787,10 @@ class DecoderInputPreparer:
 
             request.py_batch_idx = request.py_seq_slot
 
+        if token_views is not None:
+            host.ctx_input_ids, host.ctx_position_ids = _pack_token_views(token_views, view_starts)
         num_ctx_requests = scheduled_requests.num_context_requests
-        num_ctx_tokens = len(input_ids)
+        num_ctx_tokens = num_packed
         if len(multimodal_params_list) > 0:
             # input_ids holds only context tokens here; extend/draft tokens are
             # appended below and are by construction text, so we reuse the
@@ -2701,6 +2764,9 @@ class DecoderInputPreparer:
         num_tokens = len(input_ids)
         num_draft_tokens = len(draft_tokens)
         total_num_tokens = len(position_ids)
+        if host.ctx_input_ids is not None:
+            num_tokens += len(host.ctx_input_ids)
+            total_num_tokens += len(host.ctx_position_ids)
         step_gather = self._step_input_gather if enable_spec_decode else None
         assert total_num_tokens <= self._config.max_num_tokens, (
             f"total_num_tokens ({total_num_tokens}) should be less than or equal to max_num_tokens ({self._config.max_num_tokens})"  # noqa: E501
@@ -2724,7 +2790,10 @@ class DecoderInputPreparer:
         )
         # if exist requests that do not have previous batch, copy input_ids and draft_tokens
         if num_tokens > 0 and not staged:
-            input_ids = torch.tensor(input_ids, dtype=torch.int, pin_memory=prefer_pinned())
+            if host.ctx_input_ids is None:
+                input_ids = torch.tensor(input_ids, dtype=torch.int, pin_memory=prefer_pinned())
+            else:
+                input_ids = _pinned_int32(host.ctx_input_ids, input_ids)
             step_inputs.copy_metadata_(self._buffers.input_ids_cuda[:num_tokens], input_ids)
 
         if num_draft_tokens > 0 and not staged:
@@ -2964,7 +3033,13 @@ class DecoderInputPreparer:
             return
         total_num_tokens = host.total_num_tokens
         position_ids = apply_position_id_offset(host.lists.position_ids, model=self.model)
-        host_position_ids = torch.tensor(position_ids, dtype=torch.int, pin_memory=prefer_pinned())
+        if host.ctx_position_ids is None:
+            host_position_ids = torch.tensor(
+                position_ids, dtype=torch.int, pin_memory=prefer_pinned()
+            )
+        else:
+            offset = get_position_id_offset(self.model)
+            host_position_ids = _pinned_int32(host.ctx_position_ids + offset, position_ids)
         # Use the (3,1,N) MRoPE layout whenever the model declares MRoPE, even
         # for text-only batches: keeping position_ids rank-consistent between
         # warmup and serving keeps torch.compile guards stable, so piecewise
@@ -3178,6 +3253,13 @@ class DecoderInputPreparer:
         # pre-prepare counts so the steady-gen recording below stores values
         # that the per-step prepare() can re-clamp from scratch.
         num_cached_tokens_snapshot = list(num_cached_tokens_per_seq)
+        if self._config.enable_attention_cp:
+            # Narrow the group batch to this rank's slice of every context
+            # chunk; the token buffers keep the whole batch, which the model
+            # slices with the same plan.
+            self.model.prepare_attention_cp_inputs(attn_metadata, scheduled_requests)
+            if os.environ.get("TLLM_ATTENTION_CP_CONSISTENCY_CHECK", "0") == "1":
+                self._check_attention_cp_batch(attn_metadata)
         prepare_context_replay = getattr(attn_metadata, "prepare_context_replay", None)
         if prepare_context_replay is not None:
             prepare_context_replay(
@@ -3238,6 +3320,26 @@ class DecoderInputPreparer:
         attn_metadata.locality_domain_num_ctx_tokens = per_locality_domain_ctx_tokens
         attn_metadata.locality_domain_num_gen_tokens = per_locality_domain_gen_tokens
 
+    def _check_attention_cp_batch(self, attn_metadata: AttentionMetadata) -> None:
+        """Fail fast when attention-CP ranks scheduled different group batches.
+
+        Every rank must place the same requests and cached prefixes; a diverged
+        rank would otherwise publish KV rows into other requests' cache pages.
+        """
+        plan = attn_metadata.attention_cp_plan
+        signature = (
+            tuple(attn_metadata.request_ids),
+            plan.num_contexts,
+            plan.group_starts,
+            plan.group_lengths,
+        )
+        signatures = self.dist.tp_allgather(signature)
+        if any(other != signature for other in signatures):
+            raise RuntimeError(
+                "Attention-CP ranks scheduled different batches: "
+                + "; ".join(f"rank {rank}: {other}" for rank, other in enumerate(signatures))
+            )
+
     def _pad_inputs(
         self,
         host: HostInputs,
@@ -3271,9 +3373,10 @@ class DecoderInputPreparer:
             self._config.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE
             and breakable_runner is not None
         )
-        if (
-            self._config.enable_attention_dp or breakable_prefill
-        ) and prepare_adp_inputs is not None:
+        # An attention-CP rank runs its own slice of the group batch, so it
+        # selects rows like attention DP.
+        per_rank_rows = self._config.enable_attention_dp or self._config.enable_attention_cp
+        if (per_rank_rows or breakable_prefill) and prepare_adp_inputs is not None:
             capture_context = (
                 enable_breakable_cuda_graph()
                 if breakable_prefill and breakable_runner.is_capturing
@@ -3297,6 +3400,15 @@ class DecoderInputPreparer:
         if spec_metadata is not None and self._config.enable_attention_dp:
             (attn_all_rank_num_tokens, spec_all_rank_counts) = (
                 self._get_all_rank_num_tokens_and_spec_counts(attn_metadata, spec_metadata)
+            )
+        if self._config.enable_attention_cp:
+            # Each rank runs its own slice of the group batch; exchange the
+            # per-rank row counts over the group as attention DP does.
+            attn_metadata.all_rank_num_tokens = get_all_rank_num_tokens(
+                attn_metadata,
+                enable_attention_dp=True,
+                mapping=self.mapping,
+                dist=self.dist,
             )
         breakable_eligible = True
         if breakable_prefill:

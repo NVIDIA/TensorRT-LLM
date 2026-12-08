@@ -110,7 +110,7 @@ def _make_loader(monkeypatch, *, events, spec_config=None):
     )
     loader = ModelLoader(
         llm_args=llm_args,
-        mapping=MagicMock(name="mapping"),
+        mapping=MagicMock(name="mapping", enable_attention_cp=False),
         spec_config=spec_config,
         sparse_attention_config=None,
         max_num_tokens=128,

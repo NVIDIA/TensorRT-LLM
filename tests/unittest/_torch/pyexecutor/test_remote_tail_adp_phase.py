@@ -591,7 +591,7 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
         world_size=4,
         pp_size=1,
         cp_size=1,
-        mapping=object(),
+        mapping=SimpleNamespace(enable_attention_cp=False),
         barrier=Mock(),
     )
     dummy = object()

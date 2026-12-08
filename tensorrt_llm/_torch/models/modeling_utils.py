@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
+import copy
 import importlib
 import inspect
 import math
@@ -749,11 +750,15 @@ class DecoderModelForCausalLM(nn.Module,
         # The LM head sees every row; under helix + attention DP at tp_size 1
         # the TP group shares requests, so it stays vocab-parallel. A tied LM
         # head shares the embedding weight, so it keeps the embedding layout.
+        # Attention CP gathers its last-token rows over the group, so its LM
+        # head stays vocab-parallel too.
         tied = getattr(config.pretrained_config, "tie_word_embeddings", False)
         lm_head_mapping = (config.mapping
                            if tied else config.mapping.mapping_for_full_rows())
 
-        if lm_head_mapping.enable_attention_dp and not lm_head_mapping.enable_lm_head_tp_in_adp:
+        if (lm_head_mapping.enable_attention_dp
+                and not lm_head_mapping.enable_lm_head_tp_in_adp
+                and not lm_head_mapping.enable_attention_cp):
             self.lm_head = LMHead(
                 vocab_size,
                 hidden_size,
@@ -778,6 +783,11 @@ class DecoderModelForCausalLM(nn.Module,
             if self.has_custom_lm_head:
                 lm_head_quant_config = None
 
+            if lm_head_mapping.enable_attention_cp:
+                # Attention-CP ranks sample the same requests: a vocabulary-
+                # parallel head gathers identical logits on every rank.
+                lm_head_mapping = copy.copy(lm_head_mapping)
+                lm_head_mapping.enable_attention_dp = False
             self.lm_head = LMHead(
                 vocab_size,
                 hidden_size,

@@ -3,7 +3,7 @@
 """Embedded DSpark over the CSA2 manager's explicit draft layers."""
 
 from contextlib import nullcontext
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -17,6 +17,7 @@ from ..pyexecutor import device_copy
 from .dspark import DSparkSpecMetadata, DSv4DSparkWorker
 
 if TYPE_CHECKING:
+    from ..attention.attention_cp_plan import AttentionCpPlan
     from ..attention.backends.interface import AttentionMetadata
     from ..models.modeling_dspark_v41 import DSv41DSparkForCausalLM
     from ..pyexecutor.resource_manager import ResourceManager
@@ -27,6 +28,44 @@ class DSparkCopySite(device_copy.CopySiteEnum):
     PAGE_TABLE_ENTRIES = ("dspark.page_table_entries", device_copy.Direction.H2D)
     REQUEST_SLOTS = ("dspark.request_slots", device_copy.Direction.H2D)
     ROW_TOKEN_CAPACITIES = ("dspark.row_token_capacities", device_copy.Direction.H2D)
+
+
+def attention_cp_seed_rows(
+    plan: "AttentionCpPlan",
+    capture_lens: Sequence[int] | None,
+    window: int,
+    seeded: Sequence[bool],
+) -> tuple[list[int], list[tuple[int, int]], int]:
+    """Select this rank's captured rows that seed draft KV under attention CP.
+
+    A context request seeds draft KV from its last ``window`` captured rows. Each
+    rank holds the captures of its own slices, and every capture is a suffix of
+    its slice: ``capture_lens[request]`` rows, or the whole slice when
+    ``capture_lens`` is None. A request with ``seeded[request]`` false sends
+    nothing.
+
+    Returns:
+        The rows' indices into this rank's packed capture buffer, their
+        ``(request, position)`` keys, and the group's send capacity: the most
+        rows any rank sends, the same on every rank.
+    """
+    rows: list[int] = []
+    keys: list[tuple[int, int]] = []
+    capacity = 0
+    base = 0
+    for request, entry in enumerate(plan.local_entries[: plan.num_contexts]):
+        length = plan.group_lengths[request]
+        if seeded[request] and length:
+            end = plan.group_starts[request] + length
+            capacity += min(window, length)
+            captured = entry.length if capture_lens is None else capture_lens[request]
+            slice_end = entry.start + entry.length
+            first = max(entry.start, slice_end - captured, end - window)
+            for position in range(first, slice_end):
+                rows.append(base + position - entry.start)
+                keys.append((request, position))
+        base += entry.length
+    return rows, keys, capacity
 
 
 class DSv41DSparkWorker(DSv4DSparkWorker):
@@ -56,6 +95,7 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
         self._chunking_ids: set[int] = set()
         # A suspended context can retain its draft pages after releasing its GPU slot.
         self._private_context_history = {}
+        self._attention_cp_pending_history = None
         self._draft_metadata_host_buffers = []
         self._table_slots = None
         self._draft_updates_device = None
@@ -152,6 +192,7 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
             self._managed_residency.clear()
             self._chunking_ids.clear()
             self._private_context_history.clear()
+            self._attention_cp_pending_history = None
             self._table_slots = None
             self._draft_kv_manager = manager
         spec_metadata._dspark_worker = self
@@ -280,6 +321,7 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
             self._managed_residency.pop(rid, None)
         self._chunking_ids.difference_update(released | real_ids)
         self._chunking_ids.update(context_chunking_ids & real_ids)
+        self._apply_attention_cp_history()
         history = self._private_context_history
         for rid, (cache, _) in tuple(history.items()):
             if manager.kv_cache_map.get(rid) is not cache:
@@ -445,6 +487,122 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
         self._managed_residency.update(residency_records)
         self._draft_prepared_batch = batch_snapshot
 
+    def _seed_attention_cp_windows(
+        self, draft_model, spec_metadata: "DSparkSpecMetadata", attn_metadata
+    ) -> None:
+        """Seed the draft windows of an attention-CP group batch on every rank.
+
+        Each rank projects the captured rows of its own slices that fall in a
+        request's last ``win`` rows. The group all-gathers the projections with
+        their ``(request, position)`` keys, and every rank writes all of them
+        through its own draft page tables, so the replicas hold the same rows.
+        """
+        from ..distributed.ops import allgather
+
+        if self._draft_reuse_policy != ReusePolicy.PRIVATE:
+            raise NotImplementedError(
+                "Attention context parallelism seeds request-private DSpark draft KV only"
+            )
+        self._apply_attention_cp_history()
+        plan = attn_metadata.attention_cp_plan
+        request_ids = spec_metadata.request_ids[: plan.num_contexts]
+        slots = [self._req_to_slot.get(rid, self._scratch_slot) for rid in request_ids]
+        seeded = [slot != self._scratch_slot for slot in slots]
+        rows, keys, capacity = attention_cp_seed_rows(
+            plan, spec_metadata.context_capture_lens, self._win, seeded
+        )
+        if capacity == 0:
+            return
+        device = self._ctx_len.device
+        width = draft_model.num_stages * int(draft_model._attn_params["head_dim"])
+        send = torch.zeros((capacity, width), dtype=torch.bfloat16, device=device)
+        send_keys = torch.full((capacity, 2), -1, dtype=torch.int64, device=device)
+        if rows:
+            captured = spec_metadata.get_hidden_states(plan.num_local_rows)
+            if captured is None:
+                raise RuntimeError(
+                    "Embedded DSpark requires captured context to initialize KV history"
+                )
+            index = torch.tensor(rows, dtype=torch.int64, pin_memory=prefer_pinned()).to(
+                device, non_blocking=True
+            )
+            dspark = draft_model.dspark_model
+            main_x = dspark.project_captured(captured.index_select(0, index).unsqueeze(0))
+            send[: len(rows)] = dspark._project_backfill_kv(main_x)[0]
+            send_keys[: len(rows)] = torch.tensor(
+                keys, dtype=torch.int64, pin_memory=prefer_pinned()
+            ).to(device, non_blocking=True)
+        kv, group_keys = allgather([send, send_keys], attn_metadata.mapping, dim=0)
+        mask = group_keys[:, 0] >= 0
+        batch_rows = group_keys[:, 0].clamp_min(0)
+        draft_model.write_context_pages(
+            None,
+            torch.where(mask, group_keys[:, 1] + 1, 0).unsqueeze(1),
+            mask.unsqueeze(1),
+            self._draft_kv_buffers,
+            self._draft_block_tables.index_select(0, batch_rows),
+            self._draft_capacities.index_select(0, batch_rows),
+            kv=kv.unsqueeze(1),
+        )
+        live = [
+            request for request, flag in enumerate(seeded) if flag and plan.group_lengths[request]
+        ]
+        keep = torch.zeros(plan.num_contexts, dtype=torch.int64, device=device).index_add_(
+            0, batch_rows, mask.to(torch.int64)
+        )
+        live_slots = torch.tensor(
+            [slots[request] for request in live], dtype=torch.int64, pin_memory=prefer_pinned()
+        ).to(device, non_blocking=True)
+        ends = [plan.group_starts[request] + plan.group_lengths[request] for request in live]
+        self._ctx_len.index_copy_(
+            0,
+            live_slots,
+            torch.tensor(ends, dtype=self._ctx_len.dtype, pin_memory=prefer_pinned()).to(
+                device, non_blocking=True
+            ),
+        )
+        live_keep = keep.index_select(
+            0,
+            torch.tensor(live, dtype=torch.int64, pin_memory=prefer_pinned()).to(
+                device, non_blocking=True
+            ),
+        )
+        valid_len = (self._valid_len.index_select(0, live_slots) + live_keep).clamp(max=self._win)
+        self._valid_len.index_copy_(0, live_slots, valid_len.to(self._valid_len.dtype))
+        chunking = []
+        for request in live:
+            rid = request_ids[request]
+            if rid in self._chunking_ids:
+                chunking.append((request, rid, self._managed_residency[rid]))
+            else:
+                self._private_context_history.pop(rid, None)
+        if chunking:
+            host_keep = torch.empty(keep.shape, dtype=keep.dtype, pin_memory=prefer_pinned())
+            host_keep.copy_(keep, non_blocking=True)
+            done = torch.cuda.Event()
+            done.record()
+            self._attention_cp_pending_history = (done, host_keep, chunking)
+
+    def _apply_attention_cp_history(self) -> None:
+        """Record the previous attention-CP step's draft history of its chunking contexts.
+
+        The seeded row counts reach the host after that step's GPU work, so reading them
+        does not stall the step that seeded them.
+        """
+        pending = self._attention_cp_pending_history
+        if pending is None:
+            return
+        self._attention_cp_pending_history = None
+        done, keep, chunking = pending
+        done.synchronize()
+        for request, rid, cache in chunking:
+            if keep[request]:
+                previous_len = self._private_context_history.get(rid, (cache, 0))[1]
+                self._private_context_history[rid] = (
+                    cache,
+                    min(self._win, previous_len + int(keep[request])),
+                )
+
     def _seed_context_windows(
         self,
         draft_model,
@@ -458,6 +616,9 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
         A request can arrive in multiple prefill chunks; continuation chunks
         append to the same request's pages.
         """
+        if getattr(attn_metadata, "attention_cp_plan", None) is not None:
+            self._seed_attention_cp_windows(draft_model, spec_metadata, attn_metadata)
+            return
         captured = spec_metadata.get_hidden_states(total_target_tokens)
         capture_lens = spec_metadata.context_capture_lens
         if capture_lens is not None and len(capture_lens) != attn_metadata.num_contexts:

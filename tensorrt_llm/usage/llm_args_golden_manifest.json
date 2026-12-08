@@ -19,6 +19,11 @@
     {
       "capture_policy": "int",
       "kind": "value",
+      "path": "attention_cp_config.min_split_tokens"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
       "path": "attention_dp_config.batching_wait_iters"
     },
     {
@@ -384,6 +389,11 @@
       "capture_policy": "int",
       "kind": "value",
       "path": "dwdp_config.num_prefetch_slots"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "enable_attention_cp"
     },
     {
       "capture_policy": "bool",

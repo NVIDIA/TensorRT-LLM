@@ -34,14 +34,13 @@ from tensorrt_llm import LLM
 from tensorrt_llm._torch.model_config import MoeLoadBalancerConfig
 
 # isort: off
-from tensorrt_llm.llmapi import (AttentionDpConfig, AutoTunerNvMMHConfig,
-                                 CudaGraphConfig, DFlashDecodingConfig,
-                                 DSparkDecodingConfig, Eagle3DecodingConfig,
-                                 KvCacheConfig, MambaStateConfig, MoeConfig,
-                                 MTPDecodingConfig, PrefillCudaGraphBackend,
-                                 QSASparseAttentionConfig, SamplingParams,
-                                 SchedulerConfig, SkipSoftmaxAttentionConfig,
-                                 SAEnhancerConfig, TorchCompileConfig)
+from tensorrt_llm.llmapi import (
+    AttentionCpConfig, AttentionDpConfig, AutoTunerNvMMHConfig, CudaGraphConfig,
+    DFlashDecodingConfig, DSparkDecodingConfig, Eagle3DecodingConfig,
+    KvCacheConfig, MambaStateConfig, MoeConfig, MTPDecodingConfig,
+    PrefillCudaGraphBackend, QSASparseAttentionConfig, SamplingParams,
+    SchedulerConfig, SkipSoftmaxAttentionConfig, SAEnhancerConfig,
+    TorchCompileConfig)
 # isort: on
 from tensorrt_llm.quantization import QuantAlgo
 
@@ -2392,6 +2391,53 @@ class TestDeepSeekV41(LlmapiAccuracyTestHarness):
 
         assert run(PrefillCudaGraphBackend.BREAKABLE) == run(
             PrefillCudaGraphBackend.DISABLED)
+
+    # Overrides the class's GB300-only gate; "B300" also matches GB300.
+    @pytest.mark.skip_device_not_contain(["B300"])
+    @pytest.mark.skip_less_mpi_world_size(2)
+    # Both executor loops; context servers run without the overlap scheduler.
+    @pytest.mark.parametrize("disable_overlap_scheduler", [False, True],
+                             ids=["cep2-overlap", "cep2-no_overlap"])
+    def test_gsm8k_attention_cp(self, monkeypatch: pytest.MonkeyPatch,
+                                tmp_path: Path,
+                                disable_overlap_scheduler: bool) -> None:
+        """Attention CP splits every prompt over the group, including cached prefixes."""
+        for name in tuple(os.environ):
+            if name.startswith("TRTLLM_V41_"):
+                monkeypatch.delenv(name)
+        monkeypatch.setenv("TLLM_ATTENTION_CP_CONSISTENCY_CHECK", "1")
+
+        with LLM(
+                self.MODEL_PATH + "-NVFP4",
+                tensor_parallel_size=2,
+                moe_expert_parallel_size=2,
+                gpus_per_node=4,
+                enable_attention_cp=True,
+                # Small enough that the 32-shot prompts and their cached
+                # prefixes are split over every rank.
+                attention_cp_config=AttentionCpConfig(min_split_tokens=256),
+                custom_tokenizer="deepseek_v41",
+                trust_remote_code=True,
+                max_seq_len=8192,
+                max_num_tokens=8192,
+                max_batch_size=64,
+                enable_chunked_prefill=True,
+                disable_overlap_scheduler=disable_overlap_scheduler,
+                cuda_graph_config=None,
+                moe_config=MoeConfig(backend="TRTLLM"),
+                allreduce_strategy="NCCL",
+                kv_cache_config=KvCacheConfig(dtype="fp8",
+                                              enable_block_reuse=True,
+                                              enable_swa_scratch_reuse=False,
+                                              tokens_per_block=128,
+                                              max_tokens=262144,
+                                              free_gpu_memory_fraction=0.5),
+                sparse_attention_config={"algorithm": "csa2"},
+        ) as llm:
+            request_outputs = []
+            evaluate_gsm8k(llm, tmp_path, request_outputs=request_outputs)
+            assert request_outputs
+            assert all(output.finished for output in request_outputs)
 
 
 _DEEPSEEK_V4_GSM8K_SYSTEM_PROMPT = (

@@ -2979,6 +2979,16 @@ class AttentionDpConfig(StrictBaseModel):
         return self
 
 
+class AttentionCpConfig(StrictBaseModel):
+    """Configuration for attention context parallelism (``enable_attention_cp``)."""
+    min_split_tokens: PositiveInt = Field(
+        default=1024,
+        description=
+        "Context chunks with at least this many tokens are split across all "
+        "ranks of the attention-CP group; shorter chunks run whole on the "
+        "least-loaded rank. Every rank still holds the complete KV cache.")
+
+
 class CpConfig(StrictBaseModel):
     """Configuration for context parallelism."""
     # TODO: given that multiple fields here are only used with specific cp_types, consider
@@ -3024,6 +3034,7 @@ class _ParallelConfig(StrictBaseModel):
     pp_partition: Optional[List[int]] = Field(default=None)
     enable_attention_dp: bool = False
     enable_lm_head_tp_in_adp: bool = False
+    enable_attention_cp: bool = False
 
     _devices: Optional[List[int]] = PrivateAttr(default=None)
 
@@ -3079,6 +3090,7 @@ class _ParallelConfig(StrictBaseModel):
             if self.cp_config and self.cp_size > 1 else {},
             enable_attention_dp=self.enable_attention_dp,
             enable_lm_head_tp_in_adp=self.enable_lm_head_tp_in_adp,
+            enable_attention_cp=self.enable_attention_cp,
             moe_cluster_size=self.moe_cluster_size,
             moe_tp_size=self.moe_tp_size,
             moe_ep_size=self.moe_ep_size)
@@ -8084,6 +8096,15 @@ class BaseLlmArgs(StrictBaseModel):
         "rank.",
         status="prototype")
 
+    enable_attention_cp: bool = Field(
+        default=False,
+        description=
+        "Enable attention context parallelism: every rank of the TP group "
+        "holds the same requests and a full KV cache replica, computes "
+        "attention for its own slice of each prefill chunk, and runs MoE with "
+        "expert parallelism over the group.",
+        status="prototype")
+
     pp_partition: Optional[List[int]] = Field(
         default=None,
         description=
@@ -8418,6 +8439,11 @@ class BaseLlmArgs(StrictBaseModel):
         if self.moe_expert_parallel_size is None:
             self.moe_expert_parallel_size = -1
 
+        if (self.enable_attention_cp and self.moe_expert_parallel_size == -1
+                and self.moe_tensor_parallel_size == -1):
+            # Attention CP dispatches each rank's own tokens to the experts.
+            self.moe_expert_parallel_size = self.tensor_parallel_size
+
         self._parallel_config = _ParallelConfig(
             tp_size=self.tensor_parallel_size,
             pp_size=self.pipeline_parallel_size,
@@ -8428,6 +8454,7 @@ class BaseLlmArgs(StrictBaseModel):
             moe_ep_size=self.moe_expert_parallel_size,
             enable_attention_dp=self.enable_attention_dp,
             enable_lm_head_tp_in_adp=self.enable_lm_head_tp_in_adp,
+            enable_attention_cp=self.enable_attention_cp,
             pp_partition=self.pp_partition,
             cp_config=self.cp_config)
         return self
@@ -8843,6 +8870,12 @@ class TorchLlmArgs(BaseLlmArgs):
         default=None,
         description="Optimized load-balancing for the DP Attention scheduler.",
         status="beta")
+
+    attention_cp_config: Optional[AttentionCpConfig] = Field(
+        default=None,
+        description="Token-splitting policy of attention context parallelism. "
+        "Only used when enable_attention_cp is True.",
+        status="prototype")
 
     disable_overlap_scheduler: bool = Field(
         default=False,
@@ -10765,6 +10798,47 @@ class TorchLlmArgs(BaseLlmArgs):
             f"cp_config.cp_type HELIX, got {got}: the PyTorch backend "
             "supports context parallelism only with cp_type HELIX.")
 
+    @model_validator(mode="after")
+    def validate_attention_cp(self) -> 'TorchLlmArgs':
+        """Reject features that attention context parallelism does not support yet.
+
+        A disaggregated context worker may keep an embedded DSpark drafter, which
+        only seeds the prompt's draft KV there.
+        """
+        from tensorrt_llm._torch.configs.deepseek_v41 import \
+            disagg_context_draft_kv_only_enabled
+
+        if not self.enable_attention_cp:
+            if self.attention_cp_config is not None:
+                raise ValueError(
+                    "attention_cp_config requires enable_attention_cp=True")
+            return self
+        unsupported = {
+            "enable_attention_dp":
+            self.enable_attention_dp,
+            "speculative_config":
+            self.speculative_config is not None and
+            not disagg_context_draft_kv_only_enabled(self.speculative_config),
+            "cuda_graph_config":
+            self.cuda_graph_config is not None,
+            "torch_compile_config":
+            self.torch_compile_config is not None,
+            "prefill_cuda_graph_backend": (self.prefill_cuda_graph_backend
+                                           != PrefillCudaGraphBackend.DISABLED),
+            "bounded_replay_on_generation":
+            self.bounded_replay_on_generation,
+        }
+        enabled = [name for name, value in unsupported.items() if value]
+        if enabled:
+            raise ValueError(
+                f"enable_attention_cp does not support {', '.join(enabled)}; "
+                "disable them (cuda_graph_config must be None).")
+        if self.tensor_parallel_size < 2:
+            raise ValueError(
+                "enable_attention_cp splits prefill tokens over the TP group and "
+                "requires tensor_parallel_size > 1")
+        return self
+
     def warn_on_unstable_feature_usage(self) -> 'TorchLlmArgs':
         """Warn on unstable feature usage."""
         set_fields = self.model_dump(exclude_unset=True).keys()
@@ -10973,6 +11047,7 @@ def update_llm_args_with_extra_dict(
         "moe_config": MoeConfig,
         "nvfp4_gemm_config": Nvfp4GemmConfig,
         "attention_dp_config": AttentionDpConfig,
+        "attention_cp_config": AttentionCpConfig,
         "reorder_policy_config": ReorderRequestPolicyConfig,
         "kv_cache_config": KvCacheConfig,
         "dwdp_config": DwdpConfig,

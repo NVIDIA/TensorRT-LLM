@@ -227,6 +227,10 @@ def enter_decoder_replay(
     first_layer: Optional[int] = None,
 ) -> None:
     """Rebuild query views and carry encoder publications across the boundary."""
+    if getattr(metadata, "attention_cp_plan", None) is not None:
+        # Every attention-CP rank crosses the boundary, including ranks whose rows stay unchanged.
+        metadata.csa2_replay_epoch += 1
+        metadata.begin_attention_cp_swa_deferral()
     if plan.replay_all_rank_num_tokens is not None:
         metadata.all_rank_num_tokens = plan.replay_all_rank_num_tokens
     if not plan.updates_local_metadata:
@@ -330,6 +334,10 @@ def exit_decoder_replay(
     values: every forward rebuilds them from these inputs in ``prepare()``, and
     copying them back would cost a second rebuild to no observable end.
     """
+    if getattr(metadata, "attention_cp_plan", None) is not None:
+        # While the metadata still describes the replayed rows.
+        metadata.flush_attention_cp_swa()
+        metadata.csa2_replay_epoch += 1
     if plan.saved_all_rank_num_tokens is not None:
         metadata.all_rank_num_tokens = plan.saved_all_rank_num_tokens
     if not plan.updates_local_metadata:

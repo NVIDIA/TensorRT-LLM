@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import torch
@@ -35,6 +35,7 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..deepseek_v4.module import project_sparse_attn_output
+from .attention_cp import GlobalRows, publish_cache_rows
 from .compressor import CSA2Compressor, bf16_projection
 from .metadata import PREFETCH_STREAM, ROW_PUBLISH_STREAM, CSA2TrtllmMetadata, csa2_side_stream
 from .params import (
@@ -1133,14 +1134,82 @@ class DeepseekV41Attention(nn.Module):
             metadata.get_compression_batch(layer_idx),
             metadata.get_compressed_positions(layer_idx),
         )
-        metadata.kv_cache_manager.write_global(
-            self.layer.kv_source,
-            metadata.csa2_main_write_slots[self.layer.kv_source],
-            main_kv,
-            index_k,
-            *self.global_transforms(metadata.get_compressed_positions(layer_idx)),
+        transforms = self.global_transforms(metadata.get_compressed_positions(layer_idx))
+        if metadata.attention_cp_plan is not None:
+            publish_cache_rows(
+                metadata,
+                layer_idx,
+                swa=None,
+                global_rows=GlobalRows(self.layer.kv_source, main_kv, index_k, *transforms),
+            )
+        else:
+            metadata.kv_cache_manager.write_global(
+                self.layer.kv_source,
+                metadata.csa2_main_write_slots[self.layer.kv_source],
+                main_kv,
+                index_k,
+                *transforms,
+            )
+        metadata.csa2_precomputed_kv_layers.add(layer_idx)
+
+    def participate_in_global_cache(self, metadata: CSA2TrtllmMetadata) -> None:
+        """``prepare_global_cache`` on an attention-CP rank without encoder rows."""
+        layer_idx = self.layer.layer_idx
+        if layer_idx in metadata.csa2_precomputed_kv_layers:
+            raise ValueError("CSA2 global KV was already precomputed for this forward")
+        # As in prepare_global_cache: run the batch's deferred prepare and owner tables first.
+        metadata.get_compression_batch(layer_idx)
+        device = metadata.kv_lens_cuda.device
+        publish_cache_rows(
+            metadata,
+            layer_idx,
+            swa=None,
+            global_rows=GlobalRows(
+                self.layer.kv_source,
+                torch.empty((0, self.qk_head_dim), dtype=torch.bfloat16, device=device),
+                torch.empty((0, self.index_head_dim), dtype=torch.bfloat16, device=device),
+                None,
+                None,
+            ),
         )
         metadata.csa2_precomputed_kv_layers.add(layer_idx)
+
+    def _publishes_global_rows(self, metadata: CSA2TrtllmMetadata) -> bool:
+        return (
+            self.layer.mode == CSA2Mode.FULL
+            and self.layer.layer_idx not in metadata.csa2_precomputed_kv_layers
+        )
+
+    def participate_in_attention_cp(self, metadata: CSA2TrtllmMetadata) -> None:
+        """Write the attention-CP group's cache rows of this layer on a rank without queries.
+
+        Every rank of the group publishes each layer once; a rank whose batch
+        slice is empty still receives the rows the other ranks computed.
+        """
+        # As in forward: run the batch's deferred prepare (and, at a KV owner layer, its
+        # owner tables) before reading this layer's page tables.
+        metadata.get_compression_batch(self.layer.layer_idx)
+        if self._defers_swa_publication(metadata, None):
+            return
+        device = metadata.kv_lens_cuda.device
+        empty = torch.empty((0, self.qk_head_dim), dtype=torch.bfloat16, device=device)
+        global_rows = None
+        if self._publishes_global_rows(metadata):
+            global_rows = GlobalRows(
+                self.layer.kv_source,
+                empty,
+                torch.empty((0, self.index_head_dim), dtype=torch.bfloat16, device=device),
+                None,
+                None,
+            )
+        publish_cache_rows(
+            metadata,
+            self.layer.layer_idx,
+            swa=(empty, None)
+            if metadata.kv_cache_manager.has_swa_cache(self.layer.layer_idx)
+            else None,
+            global_rows=global_rows,
+        )
 
     def _prepare_auxiliary(
         self,
@@ -1707,6 +1776,55 @@ class DeepseekV41Attention(nn.Module):
         if rows < output.shape[0]:
             output[rows:].zero_()
 
+    def _defers_swa_publication(
+        self, metadata: CSA2TrtllmMetadata, swa_kv: torch.Tensor | None
+    ) -> bool:
+        """Whether a phase that defers SWA publication takes this SWA-only layer's rows."""
+        return (
+            not self._publishes_global_rows(metadata)
+            and metadata.kv_cache_manager.has_swa_cache(self.layer.layer_idx)
+            and metadata.defers_attention_cp_swa(
+                self.layer.layer_idx, 0 if swa_kv is None else swa_kv.shape[0]
+            )
+        )
+
+    def _publish_attention_cp_rows(
+        self, metadata: CSA2TrtllmMetadata, state: CSA2ForwardState
+    ) -> CSA2ForwardState:
+        """Write this layer's cache rows of the attention-CP group before any query reads them."""
+        if self._defers_swa_publication(metadata, state.swa_kv):
+            # The backend writes this rank's rows, which only this rank reads before
+            # the phase publishes them.
+            return state
+        global_rows = None
+        if self._publishes_global_rows(metadata):
+            if state.main_kv is None or state.index_k is None:
+                raise ValueError("Full mode requires main and index rows, including empty rows")
+            global_rows = GlobalRows(
+                self.layer.kv_source,
+                state.main_kv,
+                state.index_k,
+                state.main_transform,
+                state.index_transform,
+            )
+        pack_queries = (
+            self.layer.mode in (CSA2Mode.FULL, CSA2Mode.REINDEX)
+            and state.index_q is not None
+            and state.index_q_scale is None
+        )
+        packed = publish_cache_rows(
+            metadata,
+            self.layer.layer_idx,
+            swa=(state.swa_kv, state.swa_transform)
+            if metadata.kv_cache_manager.has_swa_cache(self.layer.layer_idx)
+            else None,
+            global_rows=global_rows,
+            index_q=state.index_q if pack_queries else None,
+        )
+        if packed is not None:
+            state = replace(state, index_q=packed[0], index_q_scale=packed[1])
+        return replace(state, cache_rows_published=True)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -2076,6 +2194,8 @@ class DeepseekV41Attention(nn.Module):
             decode_start=self._prefetch_events[0] if prefetch_ctas else None,
             rows_published=publish_rows,
         )
+        if attn_metadata.attention_cp_plan is not None:
+            state = self._publish_attention_cp_rows(attn_metadata, state)
         if unit_q and output_fp8 is not None:
             # The fused context kernel writes the O-A input instead of the BF16 output.
             output = _unwritten_rows(q.device, q.shape[0], q[0].numel()).view(q.shape)

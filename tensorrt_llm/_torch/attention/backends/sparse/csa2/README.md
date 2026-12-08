@@ -582,6 +582,40 @@ uses split-KV partial workspace. `fuse_packed_output_rope` additionally fuses
 inverse interleaved RoPE into the output reduction. Both are off by default;
 select them with workload-specific numerical validation and profiling.
 
+## Attention context parallelism
+
+With `enable_attention_cp`, every rank of the TP group schedules the same
+requests and keeps a complete cache replica, as under attention TP, while
+model modules use the attention-DP view of the mapping: each rank runs its own
+slice of the batch and MoE dispatches local tokens. `attention_cp_plan.py`
+places the batch: one entry per request on every rank, a contiguous slice of
+each long context chunk (interior boundaries at even positions, so ratio-two
+groups stay on one rank), short chunks whole on the least-loaded rank, and
+generation rows replicated. A request without local rows keeps a zero-length
+entry, so its page tables still resolve the rows other ranks publish.
+
+Each attention layer publishes before any query reads the cache
+(`attention_cp.py`): every rank quantizes its own SWA and owner rows into
+packed send rows keyed by `(request, position)`, one all-gather exchanges
+them, and every rank scatters all of them through its own page tables, so the
+replicas are byte-identical. A ratio-two chunk ending at an odd position also
+replicates its pending half-pair state. Ranks without rows still join every
+exchange, including the CED boundary publication. Only the rank owning a
+replicated generation row publishes it. A Decoder replay phase of a batch
+without generation rows defers its SWA publication: only the rank owning a
+request's tail reads that request's replayed rows within the phase, so each
+Decoder layer writes this rank's rows natively and, at the phase end, every
+rank reads its rows of all Decoder layers back, one all-gather exchanges them
+and one launch scatters them into every replica. Encoder recovery rows stay in the first
+slice of their chunk, whose rank replays them from the reconstruction boundary;
+the other ranks query the rest of the chunk above the same SWA floor, and the
+whole group enters the bounded Encoder replay together. Context logits,
+additional outputs, multimodal inputs, generation-side bounded replay
+(`bounded_replay_on_generation`), speculative decoding and CUDA graphs are
+rejected.
+
+## Remaining scope
+
 PP/CP and disabled-layer masks are unsupported. Disaggregation tests cover
 owner-role mappings and transferred cache bytes; they do not establish
 whole-model disaggregated serving. The model integrates CED and embedded

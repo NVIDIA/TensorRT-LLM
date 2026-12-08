@@ -26,7 +26,7 @@ from tensorrt_llm._utils import (ENABLE_MULTI_DEVICE, get_sm_version,
                                  local_mpi_comm, mpi_disabled,
                                  str_dtype_to_torch)
 from tensorrt_llm.checkpoint_format import CheckpointFormat
-from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
+from tensorrt_llm.llmapi.llm_args import (AttentionCpConfig, DecodingBaseConfig,
                                           ExecutorMemoryType,
                                           ModelExpressConfig, MultimodalConfig,
                                           PrefillCudaGraphBackend,
@@ -1307,7 +1307,10 @@ class ModelLoader:
                 virtual-memory scope.
         """
         self.llm_args = llm_args
-        self.mapping = mapping
+        # Attention-CP model modules run on per-rank token slices like attention
+        # DP; the executor keeps scheduling the group like attention TP.
+        self.mapping = (mapping.attention_cp_model_view()
+                        if mapping.enable_attention_cp else mapping)
         self.spec_config = spec_config
         self.sparse_attention_config = sparse_attention_config
         self.max_num_tokens = max_num_tokens
@@ -1629,6 +1632,11 @@ class ModelLoader:
 
         validate_lm_head_output_dtype(model, self.llm_args.lm_head_output_dtype)
         validate_confidence_scheduling_support(model, self.spec_config)
+        # Reject unsupported models before loading any weights.
+        if self.mapping.enable_attention_cp and not hasattr(
+                model, "prepare_attention_cp_inputs"):
+            raise ValueError(f"{type(model).__name__} does not support "
+                             "enable_attention_cp")
 
         # raise error when the built model cannot load the checkpoint as is
         _check_post_init_model_compat(model, load_format, checkpoint_loader)
@@ -2028,6 +2036,9 @@ class ModelLoader:
         config.extra_attrs["breakable_prefill_cuda_graph"] = (
             self.llm_args.prefill_cuda_graph_backend ==
             PrefillCudaGraphBackend.BREAKABLE)
+        if self.mapping.enable_attention_cp:
+            config.extra_attrs["attention_cp_config"] = (
+                self.llm_args.attention_cp_config or AttentionCpConfig())
         # Store allreduce pre-allocation config for AllReduce module access.
         # Use get_text_config() so VLM wrapper configs (e.g. KimiK2VLConfig,
         # KimiK25Config) that store the text config under .text_config are

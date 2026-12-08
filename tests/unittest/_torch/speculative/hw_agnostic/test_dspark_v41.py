@@ -14,6 +14,7 @@
 # limitations under the License.
 """V4.1 DSpark stage, checkpoint, and captured-context attention contracts."""
 
+import dataclasses
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -25,6 +26,7 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch import model_config as model_config_module
+from tensorrt_llm._torch.attention.attention_cp_plan import AttentionCpEntry, AttentionCpPlan
 from tensorrt_llm._torch.model_config import ModelConfig, MoESelection
 from tensorrt_llm._torch.models import modeling_dspark
 from tensorrt_llm._torch.models.modeling_deepseekv41 import _v41_load_coverage
@@ -35,6 +37,7 @@ from tensorrt_llm._torch.models.modeling_dspark_v41 import (
 from tensorrt_llm._torch.modules.mhc.hyper_connection import mHC
 from tensorrt_llm._torch.moe.fused_moe.routing import DeepSeekV4MoeRoutingMethod
 from tensorrt_llm._torch.speculative.dspark import DSv4DSparkWorker
+from tensorrt_llm._torch.speculative.dspark_v41 import attention_cp_seed_rows
 from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm._torch.speculative.utils import _build_spec_metadata
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -956,3 +959,39 @@ def test_v41_context_draft_uses_target_spec_when_draft_config_clears_it(
     selected_draft.assert_called_once_with(expected)
     assert wrapper.is_dspark_context_worker is (role == "context")
     assert wrapper.context_kv_only is slim
+
+
+@pytest.mark.cpu_only
+def test_attention_cp_seed_rows_cover_each_window_once_across_the_group():
+    # Request 0 spans both ranks, and rank 0 captured only the last 50 rows of its slice.
+    # Request 1 runs whole on rank 1 with a 40-row capture, shorter than the window.
+    # Request 2 maps to the scratch slot and seeds nothing.
+    entries = (
+        (AttentionCpEntry(100, 200), AttentionCpEntry(0, 0), AttentionCpEntry(500, 32)),
+        (AttentionCpEntry(300, 100), AttentionCpEntry(0, 64), AttentionCpEntry(500, 0)),
+    )
+    plan = AttentionCpPlan(
+        cp_size=2,
+        cp_rank=0,
+        num_contexts=3,
+        group_starts=(100, 0, 500),
+        group_lengths=(300, 64, 32),
+        entries=entries,
+        logits_owners=(1, 1, 0),
+    )
+    capture_lens = ((50, 0, 32), (100, 40, 0))
+    seeded = (True, True, False)
+    results = [
+        attention_cp_seed_rows(
+            dataclasses.replace(plan, cp_rank=rank), capture_lens[rank], 128, seeded
+        )
+        for rank in range(2)
+    ]
+
+    assert [capacity for _, _, capacity in results] == [128 + 64] * 2
+    assert results[0][0] == list(range(172, 200))
+    assert results[1][0] == list(range(100)) + list(range(124, 164))
+    keys = sorted(key for _, rank_keys, _ in results for key in rank_keys)
+    assert keys == [(0, position) for position in range(272, 400)] + [
+        (1, position) for position in range(24, 64)
+    ]
