@@ -111,16 +111,19 @@ def _qwen_processor_for_media(input_processor: "Qwen2VLInputProcessorBase",
             np.issubdtype(item.dtype, np.floating) and _is_scaled_image(item)
             for item in items if isinstance(item, np.ndarray))
 
+    def scaled_images(items: list) -> bool:
+        # Float tensors are already scaled; uint8 tensors hold raw pixels.
+        if isinstance(items[0], torch.Tensor):
+            return items[0].is_floating_point()
+        return scaled_arrays(items)
+
     rescale = {}
     local = processor
     if images:
         image_processor = getattr(processor, "image_processor", None)
         if (len(images) > 1 and type(image_processor) is Qwen2VLImageProcessor
                 and "do_rescale" not in kwargs.get("images_kwargs", {})):
-            scales = [
-                not (isinstance(image, torch.Tensor) or scaled_arrays([image]))
-                for image in images
-            ]
+            scales = [not scaled_images([image]) for image in images]
             rescale["images_kwargs"] = any(scales)
             MultimodalHasher.record_rescale("image", scales)
             if len(set(scales)) > 1:
@@ -145,8 +148,7 @@ def _qwen_processor_for_media(input_processor: "Qwen2VLInputProcessorBase",
                 local_image_processor.preprocess = preprocess
                 setattr(local, "image_processor", local_image_processor)
         else:
-            rescale["images_kwargs"] = not (isinstance(images[0], torch.Tensor)
-                                            or scaled_arrays(images))
+            rescale["images_kwargs"] = not scaled_images(images)
             if "do_rescale" not in kwargs.get("images_kwargs", {}):
                 MultimodalHasher.record_rescale("image",
                                                 rescale["images_kwargs"])

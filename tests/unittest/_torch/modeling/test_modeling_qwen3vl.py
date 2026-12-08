@@ -1629,6 +1629,16 @@ def test_qwen_raw_float_array_batch_rescale(dark_image_first):
 
 
 @pytest.mark.cpu_only
+def test_qwen_uint8_tensor_is_rescaled_like_pil() -> None:
+    processor = _make_qwen_media_processor("qwen2.5")
+    pixels = np.random.default_rng(0).integers(0, 256, (64, 64, 3), dtype=np.uint8)
+    images = [Image.fromarray(pixels), torch.from_numpy(pixels).permute(2, 0, 1)]
+    marker = "<|vision_start|><|image_pad|><|vision_end|>"
+    pil, tensor = processor._preprocess(marker * 2, {"image": images}, {})["pixel_values"].chunk(2)
+    assert torch.equal(pil, tensor)
+
+
+@pytest.mark.cpu_only
 def test_qwen3vl_video_digest_includes_resolved_rescale() -> None:
     from tensorrt_llm.inputs.multimodal_data import VideoData
     from tensorrt_llm.inputs.registry import create_input_processor_with_hash
