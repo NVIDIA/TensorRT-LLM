@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import atexit
+import json
 import os
 import socket
 import threading
@@ -368,6 +369,58 @@ class PreprocessedInputs:
     encoder_input_token_ids: Optional[List[int]] = None
 
 
+def _read_config_eos_token_id(
+        model_dir: Optional[Union[str, Path]],
+        hf_model_config: Any) -> Optional[Union[int, list[int]]]:
+    """The EOS token id or ids a checkpoint's config.json names.
+
+    The top level's `eos_token_id` is read, else its text config's. The file
+    is read rather than the loaded config object, whose class may default a
+    value the file does not set. Ids outside the vocabulary are dropped: its
+    size comes from the loaded config, else from the file, and the check is
+    skipped when neither gives one.
+    """
+    if model_dir is None:
+        return None
+    try:
+        with open(Path(model_dir) / "config.json", encoding="utf-8") as f:
+            config = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(config, Mapping):
+        return None
+    eos_token_id = None
+    for section in (config, config.get("text_config")):
+        if isinstance(section,
+                      Mapping) and section.get("eos_token_id") is not None:
+            eos_token_id = section["eos_token_id"]
+            break
+    if eos_token_id is None:
+        return None
+
+    from .._torch.pyexecutor.config_utils import resolve_vocab_size
+    vocab_size = None
+    if hf_model_config is not None:
+        vocab_size = resolve_vocab_size(hf_model_config)
+    if vocab_size is None:
+        for section in (config, *(config.get(key)
+                                  for key in ("llm_config", "text_config",
+                                              "language_config"))):
+            if isinstance(section, Mapping) and isinstance(
+                    section.get("vocab_size"), int):
+                vocab_size = section["vocab_size"]
+                break
+    ids = eos_token_id if isinstance(eos_token_id, list) else [eos_token_id]
+    ids = [
+        i for i in ids
+        if isinstance(i, int) and not isinstance(i, bool) and 0 <= i and (
+            vocab_size is None or i < vocab_size)
+    ]
+    if not ids:
+        return None
+    return ids if isinstance(eos_token_id, list) else ids[0]
+
+
 class BaseLLM:
     """The base class for all LLM classes.
     """
@@ -535,6 +588,9 @@ class BaseLLM:
 
             self._hf_model_dir: Optional[Path] = None
             self._hf_model_config = None
+            # The EOS token id or ids config.json names, for a tokenizer and
+            # a generation_config.json that name none.
+            self._config_eos_token_id: Optional[Union[int, list[int]]] = None
             self._generation_config = None
             # Raw JSON preserves explicit keys; GenerationConfig fills defaults.
             self._generation_config_explicit_values: dict[str, Any] = {}
@@ -1687,7 +1743,8 @@ class BaseLLM:
                     raise ValueError(
                         "tokenizer is required to reset end_id if it is None, or you can explicitly specify the end_id for sampling_params"
                     )
-                sampling_params._setup(self.tokenizer, self._hf_model_config,
+                sampling_params._setup(self.tokenizer,
+                                       self._config_eos_token_id,
                                        self._generation_config)
             elif (sampling_params.stop is not None
                   or sampling_params.bad is not None):
@@ -2364,6 +2421,8 @@ class _TorchLLM(BaseLLM):
         # It should also be before bindings ExecutorConfig, which may depend on tokenizer info.
         self._tokenizer = self._try_load_tokenizer()
         self._hf_model_config = self._try_load_hf_model_config()
+        self._config_eos_token_id = _read_config_eos_token_id(
+            self._hf_model_dir, self._hf_model_config)
         self._capture_usage_startup(pretrained_config=self._hf_model_config)
         self._reject_token_encoder_config_without_buckets()
         self._generation_config = self._try_load_generation_config()

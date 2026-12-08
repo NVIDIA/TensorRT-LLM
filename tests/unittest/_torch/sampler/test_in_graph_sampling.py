@@ -41,6 +41,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LogprobMode, SamplingConfig
+from tensorrt_llm._torch.pyexecutor.sampler.ops.custom import UNSEEDED_OFFSET_BASE
 from tensorrt_llm._torch.pyexecutor.sampler.sampler import TorchSampler
 from tensorrt_llm._torch.pyexecutor.sampler.sampler_common import SampleType
 from tensorrt_llm._torch.pyexecutor.sampler.sampling_resolution import SlotSamplingParams
@@ -54,7 +55,7 @@ FAST_PARAMS = dict(temperature=0.8, top_k=50, top_p=0.9)
 
 @dataclass
 class _Request:
-    """Exposes exactly what the tier predicates and admission read."""
+    """Exposes exactly what the tier predicates, admission and seeding read."""
 
     sampling_config: SamplingConfig
     py_request_id: int = 0
@@ -72,9 +73,13 @@ class _Request:
     py_guided_decoding_params: Any = None
     py_embedding_bias: Any = None
     py_draft_tokens: Any = None
+    num_tokens: int = 1
 
     def get_beam_width_by_iter(self, for_next_iteration: bool = False) -> int:
         return self.sampling_config.beam_width
+
+    def get_num_tokens(self, beam: int) -> int:
+        return self.num_tokens
 
 
 def make_request(sampling: dict[str, Any] | None = None, **attrs: Any) -> LlmRequest:
@@ -463,3 +468,21 @@ class TestStaging:
         after = sampler._seed_manager._offsets
         moved = [s for s in range(self.MAX_SEQUENCES) if after[s] != before[s]]
         assert moved == [0], f"only the live slot may advance, but {moved} did"
+
+    def test_seeded_stream_starts_at_the_sequence_position(self, sampler):
+        # The row samples the token at index get_num_tokens(0), so a request
+        # resumed from a prefix with the same seed draws what the uninterrupted
+        # request drew at each position.
+        seeded = make_request(
+            sampling={**FAST_PARAMS, "seed": 7}, py_request_id=1, py_seq_slot=0, num_tokens=20
+        )
+        unseeded = make_request(py_request_id=2, py_seq_slot=1, num_tokens=20)
+        batch = self._batch(seeded, unseeded)
+
+        self._stage(sampler, batch, SampleType.FAST)
+        first = sampler._fast_params.offset[:2].tolist()
+        self._stage(sampler, batch, SampleType.FAST)
+        second = sampler._fast_params.offset[:2].tolist()
+
+        assert [first[0], second[0]] == [20, 21]
+        assert [first[1], second[1]] == [UNSEEDED_OFFSET_BASE, UNSEEDED_OFFSET_BASE + 1]

@@ -79,6 +79,8 @@ l0_gb300_multi_gpus_perf_sanity_key_models:
   - perf/test_perf_sanity.py::test_e2e[aggr_upload-deepseek_v41_flash_grace_blackwell-v41_flash_tep4_8k1k] TIMEOUT (30)
   - perf/test_perf_sanity.py::test_e2e[aggr_upload-deepseek_v41_flash_grace_blackwell-v41_flash_dep4_8k1k] TIMEOUT (30)
   - perf/test_perf_sanity.py::test_e2e[aggr_upload-deepseek_v41_flash_grace_blackwell-v41_flash_tep4_dspark_8k1k] TIMEOUT (30)
+  # glm-5.3-flash-fp8 modeling_v2 tp4 mtp3 isl13312 osl33 (aggregated)
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_glm53_flash_fp8_grace_blackwell-glm53_flash_fp8_mv2_tp4_mtp3_isl13312_osl33] TIMEOUT (30)
   # mistral-large-4-nvfp4 8k1k (aggregated: con16 then con1)
   - perf/test_perf_sanity.py::test_e2e[aggr_upload-mistral_large_4_nvfp4_grace_blackwell-mistral_large_4_nvfp4_tp4_dspark3_8k1k] TIMEOUT (30)
   # mistral-large-4-nvfp4 8k1k (ctx_only: con64 and con1024 share the same DEP4 ctx worker)
@@ -121,6 +123,7 @@ l0_gb300_multi_gpus_perf_sanity_warmup:
   - perf/test_perf_sanity.py::test_warmup[aggr_upload-gb300_glm53_flash_fp8_grace_blackwell-glm53_flash_fp8_dep4_mtp3_fp8kv_8k1k] TIMEOUT (30)
   - perf/test_perf_sanity.py::test_warmup[aggr_upload-gb300_glm53_flash_fp8_grace_blackwell-glm53_flash_fp8_dep4_mtp3_fp8kv_maxseq16k_8k1k] TIMEOUT (30)
   - perf/test_perf_sanity.py::test_warmup[aggr_upload-gb300_glm53_flash_fp8_grace_blackwell-glm53_flash_fp8_tp4_mtp3_isl13312_osl33] TIMEOUT (30)
+  - perf/test_perf_sanity.py::test_warmup[aggr_upload-gb300_glm53_flash_fp8_grace_blackwell-glm53_flash_fp8_mv2_tp4_mtp3_isl13312_osl33] TIMEOUT (30)
   # glm-5.3-flash-nvfp4 tp4 mtp3 8k1k (aggregated)
   - perf/test_perf_sanity.py::test_warmup[aggr_upload-gb300_glm53_flash_nvfp4_grace_blackwell-glm53_flash_nvfp4_tp4_mtp3_8k1k] TIMEOUT (30)
   - perf/test_perf_sanity.py::test_warmup[aggr_upload-gb300_glm53_flash_nvfp4_grace_blackwell-glm53_flash_nvfp4_tp4_mtp3_isl13312_osl33] TIMEOUT (35)
@@ -129,3 +132,23 @@ l0_gb300_multi_gpus_perf_sanity_warmup:
   # minimax-m3-fp4 eagle3 150k1k con1 and con64, TP4 gen worker
   - perf/test_perf_sanity.py::test_warmup[aggr_upload-gen_only_no_context-gb300_minimax-m3-fp4_150k1k_con1_ctx1_tp2_gen1_tp4_eplb0_eagle3_ccb-NIXL] TIMEOUT (35)
   - perf/test_perf_sanity.py::test_warmup[aggr_upload-gen_only_no_context-gb300_minimax-m3-fp4_150k1k_con64_ctx1_tp2_gen1_tp4_eplb0_eagle3_ccb-NIXL] TIMEOUT (45)
+# GLM-5.3-Flash NVFP4 modeling_v2 AgentX Pareto points (low/medium/high concurrency), one case per shard.
+l0_gb300_multi_gpus_perf_sanity_glm53_agentx:
+- condition:
+    ranges:
+      system_gpu_count:
+        gte: 4
+        lte: 4
+    wildcards:
+      gpu:
+      - '*gb300*'
+      linux_distribution_name: ubuntu*
+      cpu: aarch64
+    terms:
+      stage: post_merge
+      backend: pytorch
+  tests:
+  # glm-5.3-flash-nvfp4 modeling_v2 agentx (low/medium/high concurrency Pareto points)
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_glm53_flash_nvfp4_agentx_grace_blackwell-glm53_flash_nvfp4_mv2_tp4_mtp3_con1_agentx] TIMEOUT (180)
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_glm53_flash_nvfp4_agentx_grace_blackwell-glm53_flash_nvfp4_mv2_tep4_mtp3_con16_agentx] TIMEOUT (180)
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_glm53_flash_nvfp4_agentx_grace_blackwell-glm53_flash_nvfp4_mv2_tep4_mtp3_con32_agentx] TIMEOUT (180)
